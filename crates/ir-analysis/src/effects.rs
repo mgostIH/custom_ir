@@ -175,24 +175,93 @@ impl Slot {
         self.last().at(before)
     }
 
+    /// Maximal runs of one operation, first first: the operation, the fewest
+    /// loads the run takes, and whether it may take more (a + link in it).
+    fn runs(&self) -> ([(Link, usize, bool); MAX_LOAD_DEPTH], usize) {
+        let mut runs = [(Link::NONE, 0, false); MAX_LOAD_DEPTH];
+        let mut count = 0;
+        for &link in self.links() {
+            let letter = Link { repeated: false, ..link };
+            if count > 0 && runs[count - 1].0 == letter {
+                runs[count - 1].1 += 1;
+                runs[count - 1].2 |= link.repeated;
+            } else {
+                runs[count] = (letter, 1, link.repeated);
+                count += 1;
+            }
+        }
+        (runs, count)
+    }
+
+    /// Whether every path `other` names is one this chain names: the same
+    /// runs of the same operations, each of this chain's taking every count
+    /// of loads the other's may take.
     fn contains(self, other: Self) -> bool {
-        self.base == other.base && self.len == other.len
-            && self.links().iter().zip(other.links()).all(|(&wide, &narrow)| {
-                wide.same_operation(narrow) && (wide.repeated || !narrow.repeated)
+        let ((wide, count), (narrow, other_count)) = (self.runs(), other.runs());
+        self.base == other.base && count == other_count
+            && wide[..count].iter().zip(&narrow[..count]).all(|(&(letter, least, more), &(other_letter, other_least, other_more))| {
+                letter == other_letter && if more { other_least >= least } else { !other_more && other_least == least }
             })
     }
 
-    fn append(mut self, link: Link, widen: bool) -> Option<Self> {
-        if widen && self.last().same_operation(link) {
-            self.links[usize::from(self.len) - 1].repeated = true;
-        } else {
-            if self.loads() >= MAX_LOAD_DEPTH {
+    /// The chain naming the paths of both, at a join where a loop may take
+    /// a run any number of times: the same runs of the same operations,
+    /// where they differ in length the shorter one's loads followed by
+    /// more. `None` for different runs. Never longer than either chain.
+    fn widen(self, other: Self) -> Option<Self> {
+        let ((runs, count), (other_runs, other_count)) = (self.runs(), other.runs());
+        if self.base != other.base || count != other_count {
+            return None;
+        }
+        let mut widened = Self { base: self.base, links: [Link::NONE; MAX_LOAD_DEPTH], len: 0 };
+        for (&(letter, least, more), &(other_letter, other_least, other_more)) in runs[..count].iter().zip(&other_runs[..count]) {
+            if letter != other_letter {
                 return None;
             }
-            self.links[usize::from(self.len)] = link;
-            self.len += 1;
+            let open = more || other_more || least != other_least;
+            for n in 0..least.min(other_least) {
+                widened.links[usize::from(widened.len)] = Link { repeated: open && n + 1 == least.min(other_least), ..letter };
+                widened.len += 1;
+            }
         }
+        Some(widened)
+    }
+
+    /// One more load at `link` past this chain. A + link of the same
+    /// operation takes it in; otherwise it is a cell of its own while the
+    /// chain has room. Only past [`MAX_LOAD_DEPTH`] does a last link of the
+    /// same operation become a + link, or failing that each run of the
+    /// chain one + link ([`Self::compressed`]) to make room, before the
+    /// chain ends.
+    fn append(mut self, link: Link) -> Option<Self> {
+        let last = self.last();
+        if last.repeated && last.same_operation(link) {
+            return Some(self);
+        }
+        if self.loads() >= MAX_LOAD_DEPTH {
+            if last.same_operation(link) {
+                self.links[usize::from(self.len) - 1].repeated = true;
+                return Some(self);
+            }
+            self = self.compressed()?;
+        }
+        self.links[usize::from(self.len)] = link;
+        self.len += 1;
         Some(self)
+    }
+
+    /// Each run of more than one load one + link, which holds the run's
+    /// paths: `None` when no run has more than one link to give up.
+    fn compressed(self) -> Option<Self> {
+        let (runs, count) = self.runs();
+        if count == usize::from(self.len) {
+            return None;
+        }
+        let mut links = [Link::NONE; MAX_LOAD_DEPTH];
+        for (link, &(letter, least, more)) in links.iter_mut().zip(&runs[..count]) {
+            *link = Link { repeated: more || least > 1, ..letter };
+        }
+        Some(Self { base: self.base, links, len: u8::try_from(count).ok()? })
     }
 
     /// Place the first load at `first`; the rest use their own displacements.
@@ -208,12 +277,12 @@ impl Slot {
                 return None;
             }
             let root = bare.or_else(|| link.same_cells(Link::of(first)).then_some(first.base))?;
-            root.read(link, false)?
+            root.read(link)?
         } else {
             RegionBase::reread(first)?
         };
         for &link in &self.links()[1..] {
-            base = base.read(link, false)?;
+            base = base.read(link)?;
         }
         Some(base)
     }
@@ -223,11 +292,13 @@ impl RegionBase {
     /// The pointer read by `cell`, an access of one word, as the root of its
     /// own displacements. An index bound of the cell is dropped. `None` for a
     /// cell in a frame, and past [`MAX_LOAD_DEPTH`] (see [`Self::past_depth`]).
+    /// Loads repeat a link only as [`Slot::append`] says: a loop's runs
+    /// become + links where its way back joins ([`Slot::widen`]).
     fn loaded_at(cell: MemoryRegion) -> Option<Self> {
-        cell.base.read(Link::of(cell), true)
+        cell.base.read(Link::of(cell))
     }
 
-    fn read(self, link: Link, widen: bool) -> Option<Self> {
+    fn read(self, link: Link) -> Option<Self> {
         let slot = |base| Slot::new(base, &[link]).map(Self::LoadedFrom);
         match self {
             Self::Global(address) if link.step == 0 && !link.repeated =>
@@ -236,7 +307,7 @@ impl RegionBase {
             Self::Global(address) => slot(SlotBase::Global(address)),
             Self::Register(reg) => slot(SlotBase::Register(reg)),
             Self::Loaded(key) => slot(SlotBase::Cell(key)),
-            Self::LoadedFrom(chain) => chain.append(link, widen).map(Self::LoadedFrom),
+            Self::LoadedFrom(chain) => chain.append(link).map(Self::LoadedFrom),
             Self::Stack | Self::Parameter(_) => None,
         }
     }
@@ -244,8 +315,7 @@ impl RegionBase {
     /// Whether [`Self::loaded_at`] gives `cell` no pointer only because the
     /// chain it is read through is already [`MAX_LOAD_DEPTH`] loads long.
     pub(crate) fn past_depth(cell: MemoryRegion) -> bool {
-        matches!(cell.base, Self::LoadedFrom(chain) if chain.loads() >= MAX_LOAD_DEPTH
-            && !chain.last().same_operation(Link::of(cell)))
+        matches!(cell.base, Self::LoadedFrom(_)) && Self::loaded_at(cell).is_none()
     }
 
     /// A caller's constant cell can be treated as the word itself only if
@@ -259,7 +329,7 @@ impl RegionBase {
         if !Self::rereadable(cell) {
             return None;
         }
-        cell.base.read(Link::of(cell), false)
+        cell.base.read(Link::of(cell))
     }
 
     /// The entry register this base moves with at a call: the one it is, or
@@ -1198,13 +1268,21 @@ impl Origins {
             // Containment is decided on bounded hulls; a widening merge drops
             // the bounds, so a loop that moves a bounded member still ends.
             let merged = self.iter().enumerate().find_map(|(i, member)| {
-                // A fixed choice of one load is also a member of its + path.
+                // A fixed choice of loads is also a member of its + path.
                 let contains = |wide: Location, narrow: Location| matches!((wide.base, narrow.base),
                     (RegionBase::LoadedFrom(wide), RegionBase::LoadedFrom(narrow)) if wide.contains(narrow))
                     && wide == Location { base: wide.base, ..narrow };
                 if member.base != loc.base {
                     if contains(member, loc) { return Some((i, member)); }
                     if contains(loc, member) { return Some((i, loc)); }
+                    // Where a loop comes back, a run it took once more is
+                    // a run it may take any number of times.
+                    if mode == OriginMerge::Widen && member == (Location { base: member.base, ..loc })
+                        && let (RegionBase::LoadedFrom(chain), RegionBase::LoadedFrom(other)) = (member.base, loc.base)
+                        && let Some(widened) = chain.widen(other)
+                    {
+                        return Some((i, Location { base: RegionBase::LoadedFrom(widened), ..member }));
+                    }
                 }
                 let joined = member.join(loc, true)?;
                 if joined == member || loc.join(member, true) == Some(loc) {
@@ -4256,20 +4334,39 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_link_widens_before_the_depth_limit_and_subsumes_one_load() {
+    fn identical_loads_stay_exact_until_a_loop_join_or_the_depth_limit() {
         let root = RegionBase::Register(RegId(0));
         let location = |base| Location::new(base, Width::B32);
-        let mut current = root;
-        for n in 1..=MAX_LOAD_DEPTH {
-            current = RegionBase::loaded_at(location(current).shift(4 * n as i64).access(Width::B32)).expect("within cap");
-        }
-        let step = location(current).shift(4 * MAX_LOAD_DEPTH as i64).access(Width::B32);
+        let load = |base, offset| RegionBase::loaded_at(location(base).shift(offset).access(Width::B32));
+        // A table of tables read straight through: two loads, not one or more.
+        let once = load(root, 4).expect("one load");
+        let twice = load(once, 4).expect("two loads");
+        let RegionBase::LoadedFrom(chain) = twice else { panic!("{twice:?}") };
+        assert_eq!(chain.loads(), 2);
+        assert!(chain.links().iter().all(|link| !link.repeated), "{chain:?}");
+
+        // Past the depth limit the same displacement again becomes a + link
+        // rather than no place at all; another one ends the chain.
+        let thrice = load(twice, 4).expect("three loads");
+        let step = location(thrice).shift(4).access(Width::B32);
         assert!(!RegionBase::past_depth(step));
         let repeated = RegionBase::loaded_at(step).expect("same link at cap");
         let RegionBase::LoadedFrom(slot) = repeated else { panic!("{repeated:?}") };
         assert!(slot.last().repeated);
         assert_eq!(slot.loads(), MAX_LOAD_DEPTH);
         assert_eq!(RegionBase::loaded_at(MemoryRegion { base: repeated, ..step }), Some(repeated));
+        // Another displacement makes room by giving up the run's count.
+        let Some(RegionBase::LoadedFrom(compressed)) = RegionBase::loaded_at(MemoryRegion { offset: 8, ..step }) else {
+            panic!("room after compressing the run")
+        };
+        assert_eq!(compressed.links().iter().map(|link| (link.offset, link.repeated)).collect::<Vec<_>>(), [(4, true), (8, false)]);
+        // A chain of distinct links has no run to give up.
+        let mut distinct = root;
+        for n in 1..=MAX_LOAD_DEPTH {
+            distinct = load(distinct, 4 * n as i64).expect("within cap");
+        }
+        let step = location(distinct).shift(4 * MAX_LOAD_DEPTH as i64).access(Width::B32);
+        assert!(!RegionBase::past_depth(step));
         for different in [
             MemoryRegion { offset: 0, ..step },
             MemoryRegion { width: Width::B16, ..step },
@@ -4280,10 +4377,49 @@ mod tests {
             assert!(RegionBase::past_depth(different));
             assert_eq!(RegionBase::loaded_at(different), None);
         }
-        let first = Origins::from(location(root)).with(location(current), true).expect("two distinct origins");
-        let widened = first.with(location(repeated), true).expect("the plus can subsume the fixed path");
-        assert_eq!(widened.as_slice(), &[location(root), location(repeated)]);
-        assert_eq!(widened.with(location(current), true), Ok(widened));
+
+        // Where a loop comes back, the run it took once more becomes a +,
+        // which then holds every fixed count; without a loop they stay apart.
+        let RegionBase::LoadedFrom(one) = once else { panic!("{once:?}") };
+        let plus = RegionBase::LoadedFrom(Slot::new(one.base, &[Link { repeated: true, ..one.last() }]).expect("one + link"));
+        let head = Origins::from(location(root)).with(location(once), true).expect("two distinct origins");
+        let widened = head.with(location(twice), true).expect("the + holds both");
+        assert_eq!(widened.as_slice(), &[location(root), location(plus)]);
+        for held in [once, twice, thrice, repeated] {
+            assert_eq!(widened.with(location(held), false), Ok(widened), "{held:?}");
+        }
+        assert_eq!(head.with(location(twice), false).map(|set| set.len), Ok(3));
+    }
+
+    #[test]
+    fn chains_hold_and_widen_by_runs_of_one_operation() {
+        let x = Link { offset: 4, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0, repeated: false };
+        let y = Link { offset: 8, ..x };
+        let plus = Link { repeated: true, ..x };
+        let chain = |links: &[Link]| Slot::new(SlotBase::Register(RegId(0)), links).expect("bounded chain");
+        assert!(chain(&[plus]).contains(chain(&[x, x])));
+        assert!(chain(&[x, plus]).contains(chain(&[x, x, x])));
+        assert!(chain(&[x, plus]).contains(chain(&[plus, x])), "both spell two or more");
+        assert!(!chain(&[x, plus]).contains(chain(&[x])));
+        assert!(!chain(&[x, x]).contains(chain(&[plus])));
+        assert!(!chain(&[plus]).contains(chain(&[x, y])));
+        assert!(!chain(&[plus, y]).contains(chain(&[y, x])));
+
+        assert_eq!(chain(&[y, x]).widen(chain(&[y, x, x])), Some(chain(&[y, plus])));
+        assert_eq!(chain(&[x, y]).widen(chain(&[x, x, y])), Some(chain(&[plus, y])));
+        assert_eq!(chain(&[x, x]).widen(chain(&[x, x, plus])), Some(chain(&[x, plus])));
+        assert_eq!(chain(&[x, x]).widen(chain(&[x, x])), Some(chain(&[x, x])));
+        assert_eq!(chain(&[x]).widen(chain(&[y])), None);
+        assert_eq!(chain(&[x]).widen(chain(&[x, y])), None);
+        let other_root = Slot::new(SlotBase::Register(RegId(1)), &[x, x]).expect("bounded chain");
+        assert_eq!(chain(&[x]).widen(other_root), None);
+
+        // Out of room, runs give up their counts before the chain ends.
+        let z = Link { offset: 12, ..x };
+        assert_eq!(chain(&[x, x, y]).append(z), Some(chain(&[plus, y, z])));
+        assert_eq!(chain(&[x, x, y]).append(y), Some(chain(&[x, x, Link { repeated: true, ..y }])));
+        assert_eq!(chain(&[x, y, z]).append(x), None);
+        assert_eq!(chain(&[x, x]).append(y), Some(chain(&[x, x, y])), "room left: exact");
     }
 
     #[test]

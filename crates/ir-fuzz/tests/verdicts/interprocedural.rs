@@ -2895,6 +2895,61 @@ fn regular_path_oracle_requires_each_segment_in_trace_order() {
     assert!(!held(&[first, Load::new(PROBE_DATA + 0x104, Width::B16, PROBE_DATA + 0x200), last]));
 }
 
+// R19 0A: a run of one displacement becomes a + link only where a loop
+// comes back; read straight through it keeps its exact depth.
+const TWO_HOPS: &str = "fn @two_hops() -> () {
+entry:
+    %root: bv32 = read_reg[0, bv32]
+    %slot: bv32 = add %root, 4:bv32
+    %next: bv32 = read_mem[bv32, le, align=4] %slot
+    %again: bv32 = add %next, 4:bv32
+    %last: bv32 = read_mem[bv32, le, align=4] %again
+    %field: bv32 = add %last, 12:bv32
+    write_mem[bv16, le, align=2] %field, 9:bv16
+    ret
+}";
+
+#[test]
+fn loop_only_repeated_link_controls() -> Result<(), String> {
+    let code = module(&[(LEAF_A, TWO_HOPS.into()), (LEAF_B, REGULAR_WALK.into())])?;
+    let proved = facts(&code, &AAPCS)?;
+    let published = publish(&code, &AAPCS)?;
+    let chain = |region: &MemoryRegion| match region.base {
+        RegionBase::LoadedFrom(slot) if region.offset == 12 => Some(slot.links().iter().map(|link| (link.offset, link.repeated)).collect::<Vec<_>>()),
+        _ => None,
+    };
+    let writes = |function| published.effects[&at(function)].memory_writes.iter().filter_map(chain).collect::<Vec<_>>();
+    assert_eq!(writes(LEAF_A), [vec![(4, false), (4, false)]], "straight-line loads keep their depth");
+    assert!(writes(LEAF_B).contains(&vec![(4, true)]), "a loop's run is a + link: {:?}", writes(LEAF_B));
+
+    let mut entry = Entry::default();
+    entry.regs.insert(RegId(0), Bits::from_u64(Width::B32, PROBE_DATA));
+    for hop in 0..6u64 {
+        let node = PROBE_DATA + hop * 0x100;
+        entry.ram.extend(((node + 0x100) as u32).to_le_bytes().into_iter().enumerate()
+            .map(|(i, byte)| (node + 4 + i as u64, byte)));
+    }
+    entry.regs.insert(RegId(1), Bits::from_u64(Width::B32, 6));
+    check(&GBA, (&proved, Some(&published)), &code, &entry, &mut Tally::default())?;
+    // Each mutant rewrites one function's chains: dropping a load of the
+    // straight-line pair, or fixing the loop's + at two loads.
+    for (function, links, missed) in [(LEAF_A, 1, PROBE_DATA + 0x20c), (LEAF_B, 2, PROBE_DATA + 0x60c)] {
+        let mut mutant = published.clone();
+        let summary = mutant.effects.get_mut(&at(function)).expect("published summary");
+        summary.memory_writes = std::mem::take(&mut summary.memory_writes).into_iter().map(|mut region| {
+            if let RegionBase::LoadedFrom(slot) = region.base {
+                let exact = Link { repeated: false, ..slot.last() };
+                region.base = RegionBase::LoadedFrom(Slot::new(slot.base, &vec![exact; links]).expect("bounded chain"));
+            }
+            region
+        }).collect();
+        let error = check(&GBA, (&proved, Some(&mutant)), &code, &entry, &mut Tally::default())
+            .expect_err("a chain of the wrong depth survived");
+        assert!(error.contains(&format!("omits the write of {missed:#x}")) && error.contains("(index summary)"), "{error}");
+    }
+    Ok(())
+}
+
 // C1: Out-parameter and SRET postconditions.
 #[test]
 fn out_write_private_stack_and_mutant_controls() -> Result<(), String> {
