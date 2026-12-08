@@ -1570,3 +1570,83 @@ for f in SoftReset DoSoftReset; do
   "$B" query "$D/emerald-contract.index" --function "$f"
 done
 ```
+
+## 18. Round 16: frozen whole-image measurements
+
+Rust freeze `23f3730055aae4023a4acb0afb3d4b704fbdc27f`. The workloads are
+§17's, plus the `arm-none-eabi-gcc` 15.2 build of the same Emerald source
+(`ir_benchmarks/gba/emerald_modern`, indexed like the agbcc pair) and twelve
+x86-64 executables (`ir_benchmarks/bin/{rust,cpp}_{easy,medium,hard}`, each
+also stripped). The Emerald declared-contract project now declares
+`SoftReset`'s cleared bytes as one range (`contracts/` in the archive). One
+process per image, serial, after the other gates.
+
+| Index | R15 wall s | R16 wall s | R15 peak KiB | R16 peak KiB | R15 index bytes | R16 index bytes | Records / failed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SM64 default | 30.70 | 30.84 | 400,128 | 400,796 | 501,717 | 519,353 | 2,301 / 0 |
+| SM64 declared | 37.50 | 31.82 | 412,404 | 416,220 | 509,636 | 527,345 | 2,301 / 0 |
+| Emerald default | 96.32 | 83.84 | 591,320 | 595,116 | 3,706,783 | 3,801,242 | 15,913 / 0 |
+| Emerald declared | 94.17 | 86.16 | 605,756 | 615,796 | 3,907,864 | 4,002,729 | 15,913 / 0 |
+| Emerald, modern GCC | 66.30 | 66.94 | 408,692 | 407,636 | 3,238,550 | 3,315,790 | 16,258 / 2 |
+
+Round 15's wall times were taken on a loaded machine (§17); the same-host
+comparison is the alternating run below. The second builds took 28.27, 31.92,
+81.83, 85.14 and 66.07 s, and every second build, x86 included, was
+byte-identical to the first (`determinism.log`). The indexes are schema V11.
+SM64's 55 removed records were the bodiless callees round 15 kept as failed
+rows; they are now external targets of their callers' edges.
+
+Round 15's frozen executable and this round's, alternating on one host
+(`ab-timing.txt`):
+
+| Run | R15 Emerald s | R16 Emerald s | R15 SM64 s | R16 SM64 s | R15 / R16 Emerald peak KiB |
+|---|---:|---:|---:|---:|---:|
+| 1 | 81.14 | 82.79 | 28.25 | 29.19 | 598,312 / 600,104 |
+| 2 | 81.66 | 81.60 | 27.69 | 27.97 | 597,252 / 599,216 |
+
+The round costs about 1% of Emerald wall time and 2 MB of peak memory, and
+about 2% of SM64's.
+
+The x86-64 executables (REPORT round 16 has the per-binary table) index in
+0.03 to 0.20 s and 19 to 30 MiB each, except `rust_hard` (621 functions,
+257,526 operations): 26.2 s and 289 MiB, 270 MiB stripped.
+
+Fresh-process query times on the frozen Emerald default index, three runs each:
+
+| Query | Wall s | Peak KiB |
+|---|---:|---:|
+| `--function Random` | 0.20 | 143,012 to 144,232 |
+| `--transitive-effects CB2_InitBattle` | 0.20 | 142,956 to 144,272 |
+| `--call-paths CB2_InitBattle Random` | 0.19 to 0.20 | 142,748 to 143,272 |
+| `--stats` | 0.24 to 0.25 | 143,420 to 144,104 |
+
+Evidence archive: `~/.cache/custom_ir-round16-23f3730055-evidence.tar.gz`,
+SHA-256 `839d67d9d93b8a06228baced9084f4f3adbf385497f844025f96bbddb397e734`.
+After extraction, all 487 manifest entries passed `sha256sum -c`. It holds the
+seventeen indexes and the release profiles, every gate log and timing, the
+query outputs named in the report, the declared-contract projects and their
+generator, round 15's four indexes and its index of the modern-GCC build, the
+index-to-index diffs, the determinism record, the alternating timing record
+and the additional fuzz seeds. It holds no commercial binaries and none of
+the benchmark executables.
+
+### Reproduction
+
+From the repository root at the freeze, with `POKEEMERALD_DIR` naming a
+directory that holds just the paired `pokeemerald.elf` and `pokeemerald.gba`,
+`ROM` the `.n64` image, and `IR_BENCHMARKS_DIR` the benchmark checkout:
+
+```sh
+export D=$(mktemp -d)
+tar -xzf ~/.cache/custom_ir-round16-23f3730055-evidence.tar.gz -C "$D"
+(cd "$D"; sha256sum --quiet -c contents.sha256)
+E=$D; export D=$(mktemp -d); mkdir "$D/x86"
+cp -r "$E"/{sm64-default,sm64-machine,contracts,first.json,second.json,second-open.json,census.py,frozen.sh,smoke.sh} "$E"/r15-*.index "$D/"
+export POKEEMERALD_DIR=/path/to/paired-images ROM='/path/to/Super Mario 64 (USA).n64' IR_BENCHMARKS_DIR=/path/to/ir_benchmarks
+for gate in clippy workspace external seeds release live indexes contracts determinism; do bash "$D/frozen.sh" "$gate" || exit; done
+for n in sm64-default emerald sm64-contract emerald-contract modern; do cmp "$E/$n.index" "$D/$n.index"; done
+```
+
+The `workspace` gate writes the two-build fixture evidence into
+`$D/two-build`, which must not exist yet. The `abtiming` gate needs round
+15's executable as `$D/custom-ir-r15`.

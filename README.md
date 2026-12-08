@@ -65,7 +65,7 @@ graph LR
 | `ir-cranelift` | Native JIT/AOT from verified IR; the only `unsafe` block in the workspace |
 | `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |
 | `ir-fuzz` | Seeded verified-IR generator and the five-oracle differential test |
-| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `verify`, `check`, `n64` |
+| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `verify`, `check`, `n64`, `elf` (Linux x86-64 executables) |
 | `arch-*` | Lifters: `arch-gba` (ARMv4T plus GBA bus), `arch-mips` (VR4300), `arch-x86` (x86-64 subset) |
 | `gba-image` | Verified GBA cartridge images: ARM32 ELF admission, ROM/ELF byte agreement, executable ARM/Thumb ranges, `--checkout` resolution |
 | `gba-replay` | mGBA trace replay through L0, canonical and fact-guided L1, and native code |
@@ -171,7 +171,7 @@ index, and live `inspect` and `n64` reports given the same project, analyze
 that body in place of the lifted one and mark every row resting on it
 `declared-contract`: an assumption of the project, checked against nothing
 in the image. An ABI whose return pops the stack (x86-64 SysV) cannot use
-declared bodies, and a declared absolute range costs one region per byte.
+declared bodies. A declared absolute range is one access at a bounded index.
 
 ### Real Emerald ROM
 
@@ -297,6 +297,29 @@ input callback or store to an unencoded address makes later fixed-address loads
 unknown.
 
 `custom-ir help COMMAND` lists every option.
+
+### Linux x86-64 executables
+
+`custom-ir elf PATH` (the same as `inspect --elf PATH`) and `check --elf PATH`
+read an ELF64 x86-64 executable under a loader model the index header
+records: `PT_LOAD` segments at their link addresses, a position-independent
+executable at `--base` (default `0x555555554000`); the dynamic relocations of
+`PT_DYNAMIC` applied (RELA, JMPREL, packed RELR; a REL table or an unmodeled
+relocation type refuses the image); each strong import bound to an address
+of its own above the image; weak, IFUNC, TLS and copy slots left mutable; a
+lazily bound slot taken as bound; read-only segments and `PT_GNU_RELRO`
+immutable after relocation. Roots are the function symbols, the entry point,
+init/fini arrays and the unwind table's function starts, so a stripped
+executable keeps its functions; linkage stubs are named `NAME@plt`. A call to
+an import is a direct external edge, and its effects stay unknown.
+
+```sh
+custom-ir elf ./a.out --index-all --index-out a.index
+custom-ir query a.index --unknown-causes
+custom-ir elf ./a.out --symbol parse_packet --max-functions 2 --format brief --index a.index
+custom-ir check --elf ./a.out --symbol count_active_slots --bounds return:rax
+IR_BENCHMARKS_DIR=../ir_benchmarks cargo test --locked -p ir-cli --test x86_benchmarks -- --ignored
+```
 
 ### Formal and oracle checks (CI tier 2)
 

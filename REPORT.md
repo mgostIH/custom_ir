@@ -9,6 +9,242 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 16: what the analysis placed, x86-64 executables, merged regions
+
+Rust freeze `23f3730055aae4023a4acb0afb3d4b704fbdc27f`. Full workspace
+Clippy (`--locked --workspace --all-targets -- -D warnings`) passed. Unfiltered
+`cargo test --locked --workspace`: **1,379 passed, 0 failed, 29 ignored**. Lean and Z3 gates
+(including the rewrite rules and the translation cases), native x86
+(200,980 compared cases of 245,680, zero mismatches), MIPS QEMU (706), the two
+external `emerald-save` tests, the real receipt, `rewrite_corpus` and the new
+x86-64 benchmark gate passed separately. No new unsafe site or Lean proof
+escape, and no line added under `crates/*/src` names a symbol or address of a
+measured image.
+
+All three external fuzzers ran 256 cases at seed `0xdee95eed` with their
+mutant controls; the interprocedural fuzzer also ran 4,096 cases at each of
+four more seeds. The release CLI smoke gate passed **67/67**. Seventeen indexes
+(SM64 and Emerald, default and with declared contracts; the modern-GCC Emerald
+build; twelve x86-64 executables) were each built twice and were
+byte-identical both times. [PROFILE.md §18](PROFILE.md#18-round-16-frozen-whole-image-measurements)
+has the gate commands, wall/RSS, the same-host A/B timing against round 15,
+query latencies and the checksum-verified evidence archive.
+
+This round shows analysts what the effect analysis already knew, adds a
+second instruction set's executables end to end, merges regions before two
+caps cut them, and corrects one misattribution in the unknown-cause report. An independent read-only review
+of the whole round found 14 defects, then 6, 2 and 1 more in three follow-up
+passes; all are fixed with regression tests (see *Review* below).
+
+### What the rows now show
+
+Each change has a regression test.
+
+- **Placed accesses.** A local access the site tables could not place but the
+  effect analysis did (through a returned pointer, at one of several places,
+  at a bounded index) is now a row access, marked `placed by the effect
+  analysis` and, at more than one place, `one of N places, may touch`. A place
+  with no row coordinate (relative to an entry register, in the frame, through
+  a chain of cells) is counted per row (`local places with no listed
+  coordinate`), so a listing never implies coverage it lacks. Emerald rows
+  gained 2,680 local touches on 1,279 rows; `FlagSet` now lists its
+  `sSpecialFlags` and `gSaveBlock1Ptr`+0x1270 byte ranges.
+- **Why a row is unknown.** `--function` names a row's local causes or says
+  they come from a callee; `--transitive-effects` lists the functions of the
+  subtree where each cause enters; `--unknown-causes` separates rows whose
+  analysis failed from unattributed ones.
+- **Briefs list the contracts they use.** A live brief lists the declared
+  bodies it analyzed or called and counts the rest: the `SoftReset` brief fell
+  from 48,622 to 3,025 bytes. A declared byte range is one bounded access, not
+  one region per byte.
+- **Callees first in live reports.** A live inspection of several functions
+  summarizes callees before callers, so a caller's row uses its callee's return
+  places as the index does.
+- **JSON for one row.** `query INDEX --function NAME --format json` prints the
+  stored row.
+
+The index schema is V11: V10 added `Access::places` and per-row `unlisted`
+counts; V11 adds `effects_mode` and the `mode_fixed_return` cause (below).
+
+### Merged regions before a cap
+
+A summary exports at most 128 regions per direction, and a caller keeps at
+most its own regions plus 128 imported ones. Past either cap the effect used
+to become unknown (`export_truncation`, `region_limit`). Now nearby regions
+of one base and address width merge first into a hull: elements of the
+widest member's width starting at every byte from the first member's start to
+the last's, at most 64 KiB. Every member's elements are elements of the hull
+at their own start and at least their width, also where a rebased address
+wraps; a region of a global never wraps the address space; a recursive import
+keeps the hard cap so fixpoints still terminate. A randomized test checks
+byte and element coverage of merged sets, and a verdict control catches a
+caller whose hull stops one word short.
+
+On Emerald this removed `export_truncation` or `region_limit` from 1,392 rows'
+cause sets (export cuts from 832 rows' writes and 332 rows' reads, region
+limits from 892 and 148), but no row lost its unknown flag: each of those
+rows is also unknown through a non-affine address, a callee rebase or an
+unresolved transfer below it.
+`MultiMove_MoveMons` lost its export cut and its read cause; its writes still
+overflow (`region_limit`), because they are relative to several distinct
+loaded bases, which no hull merges.
+
+### Link modes: attribution, not precision
+
+The handoff attributed about 2,676 blocked Emerald functions to `link_mode`
+on `__div0`, `__umodsi3` and `__divsi3`. Measurement showed the effect
+summaries already specialize on the link bit a call establishes: a caller
+whose `bl` sets the bit a mode-fixed callee needs imports the callee's real
+coverage, and a call that does not records the cause itself. Only 53 Emerald
+rows record the cause locally, all of them the mode-fixed helpers. The count
+came from `--unknown-causes` charging a callee's publication to every unknown
+row above it.
+
+Such a row now records `mode_fixed_return` (unknown only for a caller that
+does not establish its mode) and `effects_mode`, what a call that does
+establish it imports (after the export cap). `link_mode` now means only a
+call that did not establish its callee's mode. `--unknown-causes` and
+`--transitive-effects` never propagate `mode_fixed_return`, and walk through
+a mode-fixed row with its mode's coverage. On Emerald: `link_mode` 2,676 → 0
+consumers; `mode_fixed_return` 53 (the rows themselves, 44 of which import no
+unknown at a matching call). The interprocedural verdicts check an activation
+entered in a row's mode against `effects_mode`; a row that understates it is
+caught.
+
+### Not done this round
+
+- **Proved `__umodsi3` receipt in the index (B2).** Not started. The receipt
+  machinery binds receipts for live L3 use only; a whole-index admission needs
+  the receipt's specification as a machine body labeled `proved-receipt`, and
+  `__umodsi3`'s remainder loop needs its own loop invariants for an inductive
+  proof. `CalculateBoxMonChecksum` keeps its unknown read in the default index.
+- **Trampoline targets in effects (B1).** Not done. Of Emerald's 563
+  trampoline calls, 94 have a proved target set (81 constants, 13 read-only
+  tables) in 87 rows; the rest are corroborated or open. Proved targets are
+  known only after the global code-pointer join, after effects are summarized,
+  so importing them needs a second pass or targets proved during cataloging.
+  `_call_via_r1` still roots 2,461 consumers.
+
+### x86-64 executables
+
+`custom-ir elf PATH` (also `inspect --elf`, `check --elf`) loads a Linux
+x86-64 ELF64 executable under an explicit loader model, recorded in the index
+header:
+
+- `PT_LOAD` segments at their link addresses; a position-independent
+  executable at `--base` (default `0x555555554000`).
+- The dynamic relocations the loader applies, read from `PT_DYNAMIC`
+  (`DT_RELA`, `DT_JMPREL`, packed `DT_RELR`); REL tables and relocation types
+  the model does not know refuse the image.
+- Each strong import bound to an address of its own above the image; a weak
+  import, an IFUNC slot, TLS and copy relocations leave their bytes mutable;
+  a lazily bound slot is taken as bound and immutable.
+- Read-only segments and `PT_GNU_RELRO` immutable after relocation.
+- Roots from function symbols, the entry point, init/fini arrays and the
+  unwind table's function starts (stripped executables keep these);
+  linkage stubs named `NAME@plt` after their slot's symbol.
+- A callee the image has no bytes for (an import) is an external target of
+  its caller's edges, not a failed row. This also removed SM64's 55
+  `no canonical function body` rows (2,356 → 2,301 rows; its unknown counts
+  fell by exactly those rows).
+- An `--index` snapshot must have the live executable's load base.
+
+The frame contract now also keeps the return address a call pushed private,
+like a prologue spill, unless a call's stack floor lies above it; without it
+no x86 `ret` was recognized. The header's contract line says so (it changes
+the Emerald and SM64 headers too).
+
+A lifter subagent added the instructions the twelve benchmark executables use
+(SSE moves and packed integer forms, scalar FP with memory operands,
+multiply/divide/bit scans/byte swap/double shifts/exchanges, `LOCK`, `REP
+MOVS/STOS`, FS/GS bases, `ENDBR64`, traps). Each group passed the native
+differential. Unmodeled-instruction sites in the six unstripped executables
+fell from 8,353 to 67 (65 of them scalar FP kept as a policy trap, 2
+`SYSCALL`).
+
+| binary | rows | failed | unknown R / W | indirect sites (closed/partial/open) | wall s | RSS MiB | top read root |
+|---|---:|---:|---|---|---:|---:|---|
+| `rust_easy` | 17 | 0 | 6 / 4 | 1 (1/0/0) | 0.04 | 22 | `flag_clear`: non_affine_address (3) |
+| `rust_easy` stripped | 17 | 0 | 6 / 4 | 1 (1/0/0) | 0.04 | 22 | same function, unnamed (3) |
+| `rust_medium` | 46 | 0 | 20 / 18 | 21 (9/1/11) | 0.20 | 30 | a `core::panicking` function: unresolved_transfer (5) |
+| `rust_medium` stripped | 46 | 0 | 20 / 18 | 21 (9/1/11) | 0.20 | 28 | same function, unnamed (5) |
+| `rust_hard` | 621 | 19 | 558 / 533 | 1,939 (1,444/66/429) | 26.2 | 289 | `__rust_alloc` shim: unresolved_transfer (309) |
+| `rust_hard` stripped | 618 | 23 | 557 / 532 | 1,978 (1,467/65/446) | 26.2 | 270 | same function, unnamed (309) |
+| `cpp_easy` | 27 | 0 | 6 / 5 | 6 (1/0/5) | 0.03 | 21 | `run_filter_chain`: non_affine_address (2) |
+| `cpp_easy` stripped | 24 | 0 | 5 / 4 | 5 (1/0/4) | 0.04 | 21 | same function, unnamed (2) |
+| `cpp_medium` | 50 | 0 | 19 / 17 | 22 (1/0/21) | 0.03 | 19 | `GameActor::draw`: non_affine_address (3) |
+| `cpp_medium` stripped | 47 | 0 | 18 / 16 | 21 (1/0/20) | 0.03 | 19 | same function, unnamed (3) |
+| `cpp_hard` | 100 | 0 | 89 / 93 | 75 (1/0/74) | 0.13 | 29 | `_Unwind_Resume@plt`: unresolved_transfer (22) |
+| `cpp_hard` stripped | 97 | 0 | 88 / 92 | 83 (1/0/82) | 0.14 | 30 | `_ZdlPvm@plt` (named from dynamic symbols): unresolved_transfer (24) |
+
+`rust_hard`'s 19 failures are one mutually recursive SCC of `rustc_demangle`
+printers and a `gimli` reader whose field closure exceeds the analysis work
+budget. Most open sites are `jmp` through import slots (the import's body is
+not in the image) and Rust's dynamic dispatch. Round 15 could not load these
+executables.
+
+### Emerald built with modern GCC
+
+The same source built with `arm-none-eabi-gcc` 15.2 (16,258 functions) indexes
+in 67 s / 398 MiB with 2 failed rows (`DoPokedexSearch`: effect work budget;
+`InitDomeTrainers`: value-analysis budget), unknown reads/writes 8,741 /
+9,225, the same row flags as round 15's index of it. Its top roots are
+not `_call_via_r1` but the interworking veneers `____divsi3_from_thumb`
+(3,110 consumers) and `____udivsi3_from_thumb` (1,960) and `__umodsi3`
+(2,178): each ends in a direct `b` to another function, a tail call this IR
+leaves unresolved. Against the agbcc build, 15,445 functions match by name.
+
+### Before and after
+
+| | R15 | R16 |
+|---|---:|---:|
+| Emerald default: unknown reads / writes | 7,742 / 7,576 | 7,742 / 7,576 |
+| Emerald default: `link_mode` consumers, reads / writes | 2,676 / 2,073 | 0 / 0 (`mode_fixed_return` 53 / 53) |
+| Emerald default: `region_limit` consumers, reads / writes | 1,925 / 2,117 | 1,889 / 1,242 |
+| Emerald default: `export_truncation` consumers, reads / writes | 1,638 / 2,187 | 0 / 0 |
+| Emerald default: local touches | – | +2,680 on 1,279 rows |
+| Emerald declared: unknown reads / writes | 6,390 / 6,739 | 6,388 / 6,718 |
+| SM64 default: rows / failed | 2,356 / 55 | 2,301 / 0 |
+| SM64 default: unknown reads / writes | 1,620 / 1,574 | 1,565 / 1,519 |
+| SM64 declared: unknown reads / writes | 1,606 / 1,567 | 1,551 / 1,512 |
+| Emerald modern GCC: unknown reads / writes | 8,741 / 9,225 | 8,741 / 9,225 |
+| Emerald / SM64 index wall (same host, mean of 2) | 81.4 / 28.0 s | 82.2 / 28.6 s |
+| Emerald / SM64 index RSS (same runs) | 584 / 391 MiB | 586 / 391 MiB |
+
+### Review
+
+The first pass found 14 defects, the follow-ups 9 more (including three
+regressions of earlier fixes); the fixes and their tests:
+
+- a sparse element sequence counted as holding the bytes between its
+  elements (could drop a write without an unknown flag);
+- overflow on huge bounded indices and between far-apart extents;
+- byte hulls that lose a wide access's bytes past the top of a wrapped
+  address (hulls now keep element width);
+- `link_mode` suppression that also hid real nested mismatches, and a
+  matching-mode coverage recorded before the export cap (now a separate
+  `mode_fixed_return` cause, V11);
+- the return-address slot treated as private although a call's frame could
+  cover it;
+- ELF relocations read from section headers instead of `PT_DYNAMIC`, no
+  `DT_RELR`, IFUNC slots bound to their resolver, COPY/TLSDESC holes too
+  short, adjacent read-only segments dropped, unbounded metadata reads, lossy
+  symbol names, and a RELR table that could rewrite its own unread entries;
+- external targets consuming the function cap;
+- snapshots of another load base accepted;
+- schema fields not validated at every location, and pre-V11 `link_mode`
+  snapshots relabeled on rewrite.
+
+The reviewer found no issue in computed-call routing, divide-fault ordering,
+REP iteration commits or FS/GS address formation, and no new `unsafe`, proof
+escape or image literal.
+
+Known assumptions to keep in view: the pushed return-address slot's
+privacy, imports bound to distinct addresses (aliases such as
+`environ`/`__environ` are not modeled), lazily bound slots treated as bound,
+and hulls that over-approximate by up to one element width past their last
+member.
+
 ## Round 15: one decision per rule, causes for unknowns, three loads and byte ranges
 
 Rust freeze `960142c74f920dcab2a6d734fc1adf09415e4063`. Full workspace
