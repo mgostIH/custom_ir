@@ -175,8 +175,12 @@ const LIBRARY_BASE: u64 = 0x1_8000_0000;
 /// `fill(p)` stores 42 to `p[8]` and 1 to a global of the DLL's own;
 /// ordinal-only export 2 stores its second argument to `*p`.
 fn library_dll() -> Vec<u8> {
+    library_dll_at(LIBRARY_BASE)
+}
+
+fn library_dll_at(base: u64) -> Vec<u8> {
     let mut image = PeBuilder::new(true);
-    image.base = LIBRARY_BASE;
+    image.base = base;
     image.module_name = "fill.dll";
     image.exports = vec![
         Export { name: Some("fill"), ordinal: 1, target: ExportTarget::Code(0x1000) },
@@ -275,5 +279,39 @@ fn pe_host_binds_dll_exports_by_name_and_ordinal_only_in_the_named_dll() -> Resu
     assert!(other.effects.unknown_call && !other.linked_library, "{other:?}");
     let lines = linked_lines(&linked);
     assert!(lines.len() == 1 && lines[0].starts_with("fill.dll: SHA-1 ") && lines[0].contains(" (2 imports bound) at 0x7e0000000000 from 0x180000000.."), "{lines:?}");
+    Ok(())
+}
+
+/// A library two linked libraries link takes one window, and an image never
+/// links itself.
+#[test]
+fn a_library_reached_twice_takes_one_window_and_an_image_never_links_itself() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let exe = scratch.path("host.exe");
+    fs::write(&exe, host_exe())?;
+    let mut indexes = Vec::new();
+    for (n, base) in [0x1_8000_0000u64, 0x1_9000_0000, 0x1_a000_0000].into_iter().enumerate() {
+        let dll = scratch.path(&format!("lib{n}.dll"));
+        fs::write(&dll, library_dll_at(base))?;
+        let index = scratch.path(&format!("lib{n}.index"));
+        let mut args = vec!["pe".to_owned(), dll, "--index-all".into(), "--index-exports".into(), "--index-out".into(), index.clone()];
+        if n != 0 {
+            // Both later libraries link the first, binding none of its exports.
+            args.extend(["--link".to_owned(), format!("first.dll={}", indexes[0])]);
+        }
+        custom_ir(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        indexes.push(index);
+    }
+    let first = read(&indexes[0])?.header.sha1;
+    let linked = scratch.path("linked.index");
+    custom_ir(&["pe", &exe, "--link", &format!("fill.dll={}", indexes[1]), "--link", &format!("other.dll={}", indexes[2]),
+        "--index-all", "--index-out", &linked]);
+    let lines: Vec<String> = linked_lines(&read(&linked)?).into_iter().map(str::to_owned).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines.iter().filter(|line| line.contains(&first)).count(), 1, "{lines:?}");
+
+    let own = scratch.path("own.index");
+    custom_ir(&["pe", &exe, "--index-all", "--index-exports", "--index-out", &own]);
+    refused(&["pe", &exe, "--link", &format!("fill.dll={own}"), "--index-all", "--index-out", &scratch.path("x.index")], "is this image");
     Ok(())
 }

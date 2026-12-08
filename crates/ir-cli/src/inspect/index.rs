@@ -74,7 +74,7 @@ fn read_index(path: &Path) -> Result<Index, String> {
 /// same MXCSR and private-stack contracts, with an export table; a PE import
 /// binds only in the DLL it names, an ELF import in exactly one library (two
 /// that define it refuse). An export with no summary leaves its import unbound.
-fn link(links: &[(String, PathBuf)], (isa, abi): (&str, &str), contracts: &[String], extent: (u64, u64), imports: &[ImportRef]) -> Result<Linking, String> {
+fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contracts: &[String], extent: (u64, u64), imports: &[ImportRef]) -> Result<Linking, String> {
     if links.is_empty() { return Ok(Linking::default()); }
     if extent.1 > WINDOWS || extent.0 >= extent.1 {
         return Err("linking applies to ELF and PE images below the address windows linked libraries take".into());
@@ -99,6 +99,12 @@ fn link(links: &[(String, PathBuf)], (isa, abi): (&str, &str), contracts: &[Stri
         if libraries.iter().any(|(other, held, _)| other.eq_ignore_ascii_case(name) || held.header.sha1 == header.sha1) {
             return Err(format!("{what}: the library is linked twice"));
         }
+        // This image's own addresses never move to a window.
+        if header.sha1.eq_ignore_ascii_case(sha1) || header.contracts.iter().filter_map(|c| c.strip_prefix(whole::LINKED_LIBRARY_PREFIX))
+            .any(|line| LinkedLibrary::parse(line).is_ok_and(|nested| nested.sha1.eq_ignore_ascii_case(sha1)))
+        {
+            return Err(format!("{what}: the library is this image, or links it"));
+        }
         let (start, end) = table.image;
         let window = WINDOWS + libraries.len() as u64 * WINDOW;
         if end - start > WINDOW || libraries.len() as u64 >= MAX_WINDOWS {
@@ -115,8 +121,12 @@ fn link(links: &[(String, PathBuf)], (isa, abi): (&str, &str), contracts: &[Stri
         for line in index.header.contracts.iter().filter_map(|c| c.strip_prefix(whole::LINKED_LIBRARY_PREFIX)) {
             let nested = LinkedLibrary::parse(line)?;
             let size = nested.placement.end - nested.placement.start;
-            let window = match libraries.iter().find(|(_, held, _)| held.header.sha1 == nested.sha1) {
-                Some((_, _, placed)) => placed.window,
+            // One library is one window, whichever path reaches it: two
+            // would give its globals two names.
+            let held = libraries.iter().find(|(_, held, _)| held.header.sha1 == nested.sha1).map(|(_, _, placed)| placed.window)
+                .or_else(|| extra.iter().find(|other: &&LinkedLibrary| other.sha1 == nested.sha1).map(|other| other.placement.window));
+            let window = match held {
+                Some(window) => window,
                 None => {
                     let slot = libraries.len() + extra.len();
                     let window = WINDOWS + slot as u64 * WINDOW;
@@ -218,7 +228,7 @@ pub(super) fn build(
     let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
     ir_index::driver::proved_receipt_contracts(&options.proved, &mut contracts);
     let links: Vec<_> = options.links.iter().chain(project.iter().flat_map(|p| &p.linked_libraries)).cloned().collect();
-    let linking = link(&links, (isa, abi_name), &contracts, extent, &imports)?;
+    let linking = link(&links, (sha1, isa, abi_name), &contracts, extent, &imports)?;
     if !linking.libraries.is_empty() {
         contracts.push(whole::LINKED_LIBRARY_CONTRACT.into());
         contracts.extend(linking.libraries.iter().map(|library| format!("{}{}", whole::LINKED_LIBRARY_PREFIX, library.line())));
