@@ -154,6 +154,13 @@ the bound. `custom-ir diff A.index B.index --summary` totals what changed
 between two snapshots: rows gaining or losing each flag, facts, and `via_call`
 witnesses, with the most changed functions.
 
+Discovery takes a constant jump to another root, or to an address the
+decoder refuses, as a tail call when it leaves with the entry stack pointer
+and the return address in place under the frame contract: a call whose
+continuation returns. The index header states this rule. Live reports and the
+index judge the same entries, so they agree on which jumps are tail calls. On
+x86-64 a jump through a linkage stub's bound slot is a tail call of the import.
+
 A project whose manifest lists `"declared-callee-contracts"` may declare in
 `facts/contracts.jsonl` what a function does, for a host or firmware call the
 lifter cannot model: one object per function with `address` `[context, pc]`,
@@ -172,6 +179,16 @@ that body in place of the lifted one and mark every row resting on it
 `declared-contract`: an assumption of the project, checked against nothing
 in the image. An ABI whose return pops the stack (x86-64 SysV) cannot use
 declared bodies. A declared absolute range is one access at a bounded index.
+
+The index, and live `inspect` reports given the same project, also analyze
+each receipt in the project's `facts/summaries.jsonl` (written by `verify
+--export-summary`) in place of the lifted body, and mark every row resting
+on one `proved-receipt` (schema V12). The header names the receipt contract
+and each receipt's SHA-1. A receipt is admitted only if its proof is exact,
+with termination and no precondition, and is checked parametric in the entry
+link, which only the interworking ABI (GBA) checks. Any other receipt
+refuses the index. A register the receipt does not list may come back with
+any value. A declared body at the same entry takes precedence.
 
 ### Real Emerald ROM
 

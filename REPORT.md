@@ -9,6 +9,285 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 17: tail calls, canonical precision, proved receipts in the index
+
+Rust freeze `6f38b78345ad8dc4c4d8cc492615fb008bc40b89`: the round's code
+(`eab899f407`) and two corrections the freeze gates required (*Found by the
+freeze gates* below). Full workspace Clippy passed. Unfiltered `cargo test
+--locked --workspace`: **1,405 passed, 0 failed, 29 ignored**. Lean and Z3
+gates (including the rewrite rules and the translation cases), native x86
+(200,980 compared cases of 245,680, zero mismatches), MIPS QEMU (706), the
+two external `emerald-save` tests, the real receipt, `rewrite_corpus` and the
+x86-64 benchmark gate passed separately. No new
+unsafe site or Lean proof escape, and no line added under `crates/*/src`
+names a symbol or address of a measured image.
+
+All three external fuzzers ran 256 cases at seed `0xdee95eed` with their
+mutant controls; the interprocedural fuzzer also ran 4,096 cases at each of
+four more seeds. The release CLI smoke gate passed **67/67**. Eighteen
+indexes (SM64 default and declared; Emerald default, declared and with the
+proved receipt; the modern-GCC Emerald build; twelve x86-64 executables) were
+each built twice and were byte-identical both times.
+[PROFILE.md §19](PROFILE.md#19-round-17-frozen-whole-image-measurements) has
+the gate commands, wall/RSS, the same-host A/B timing against round 16, query
+latencies and the checksum-verified evidence archive.
+
+This round recognizes tail calls on all three instruction sets, sharpens
+canonical L1 and the edge facts of the value analysis, analyzes over-budget
+recursive groups member by member, admits one exact proof receipt into the
+index under its own provenance (schema V12), and imports proved trampoline
+targets and corroborated dispatch slots. An independent read-only review
+found 10 defects and 1 more in a follow-up; all are fixed (see *Review*).
+
+### Tail calls
+
+A constant transfer to another root, or to an address the decoder refuses,
+made with the entry stack pointer and the return address in place under the
+index's frame contract, is a call whose continuation returns. The index
+header states this rule. Discovery rewrites such a jump into a call with a
+returning continuation, and it judges every candidate again on the grown
+graph in each round. A tail call whose function later gained code that moves
+the stack pointer or the return address goes back to its original transfer,
+and so does whatever was decided for it. The synthetic continuation counts
+against the block cap and is refunded when its tail call is undone. A
+refusal for lack of blocks is not cached, so the target is retried once a
+refund frees space. The return slot counts as intact only if no call made
+above the entry stack pointer could have overwritten it. Live inspection and
+the index pass the same entry set to discovery, so a live brief and its index
+row agree on which jumps are tail calls.
+
+- **x86-64.** A callee proved to return with RSP advanced by exactly the
+  return pop (8) keeps the caller's stack pointer across the call, so
+  wrappers and tail callers keep their return values and effects. A linkage
+  stub's jump through its bound, immutable slot is a tail call of the
+  import's own address: an external target with no body, reported as
+  `unknown_call` rather than an unresolved transfer. `run_command` in
+  `rust_medium` dispatches through tail calls: round 16 saw 2 calls and
+  unknown reads and writes, round 17 sees 8 calls and neither.
+- **Modern-GCC Emerald.** Its interworking veneers (`____divsi3_from_thumb`,
+  `____udivsi3_from_thumb`) and `__umodsi3` end in tail calls. They rooted
+  3,110, 1,960 and 2,178 unknown consumers in round 16 and root none now.
+  Unknown reads/writes fell from 8,741/9,225 to 7,989/8,117 and
+  `unresolved-indirect` rows from 5,833 to 4,972. Functions with proved
+  return values rose from 7,421 to 8,897. `DoPokedexSearch` now completes;
+  `InitDomeTrainers` still exceeds the value-analysis budget. `via_call`
+  witnesses grew from 32,905 to 112,569, and 106 rows now reach the
+  witness cap (`via_call-truncated`). The build indexes in 102.5 s instead
+  of 66.9 s.
+- **Emerald (agbcc).** Few tail calls. `GameCubeMultiBoot_ExecuteProgram`
+  now tail-calls `0x20000c0` in EWRAM, code the image does not hold, so it
+  and the three copyright-screen functions above it record `unknown_call`.
+  `unresolved-local` and `unresolved-indirect` each lost 3 rows.
+
+### Canonical L1 and value precision
+
+- **Value numbering.** Each cleanup iteration numbers total pure expressions
+  in dominator scope and reuses a dominating equal one. Self-operand forms
+  fold (`xor`/`sub` of a value with itself, equal compares, `sbb x, x, 0`
+  guarded on its borrow). Canonical paths drop a `read_reg` nothing uses.
+  `read_input` is never dropped: it is an ordered observable stream in the
+  L0/L1 semantics. Three SM64 rows lost their `read-input` flag only
+  because a guarded division's undefined-result path is now proved
+  unreachable; the `read_input` operations remain in their L1.
+- **Edge facts.** A branch edge refines the source of a masked, extended,
+  truncated or extracted operand (known bits and bounds). It then recomputes
+  the dominating pure definitions that read a refined value, and the edge's
+  own arguments (a `cmov`), a few definitions deep. A contradiction closes
+  the edge. `item_effective_cost` in `rust_easy` lost its unknown read;
+  `rust_medium` went from 20/18 unknown reads/writes to 12/9. Emerald rows
+  with proved return values went from 8,794 to 8,862 (30,035 to 32,442
+  register facts).
+- **Effects at loop headers.** Value numbering exposed a non-monotone step
+  in the effect summaries. Merging per incoming way at a loop header could
+  oscillate (a quicksort in `rust_hard` exhausted the effect budget), and in
+  round 16 it could misplace a `via_call` base without any unknown flag. In
+  `PutNewBattleTowerRecord`, round 16 placed the `memcpy` at
+  `0x81629b8` at `gSaveBlock2Ptr`+0x824 stride 4; the correct place, now
+  recorded, is +0x738. Per-way merging now skips loop headers; 65 Emerald
+  rows' `via_call` touches changed. A rotated ARMv4 load is matched across
+  blocks through its function-wide definition.
+
+### Recursive groups over budget
+
+When a mutually recursive group exceeds the analysis budget, or its bodies
+together exceed the materialization cap, each member is analyzed alone. Its
+peers stay opaque, and their exports are held until the group completes.
+`rust_hard` failures fell from 19 to 0 (stripped: 23 to 3; the three remain
+over the affine field budgets on their own).
+
+### A proved receipt in the index (schema V12)
+
+`__umodsi3` in the agbcc ROM now has an exact inductive receipt: 326
+obligations UNSAT plus termination, proved through the generic `verify`
+path against a specification that restores the ROM's own algorithm (receipt
+SHA-1 `2b99c7b4ac47172a98f17fc1720456e7f6e30620`). The specification
+cannot be `urem`. The ROM routine differs from the unsigned remainder on
+exactly 22 inputs with a nonzero divisor:
+
+- divisor 1 at dividends `0x28000000`, `0x30000000`, `0x38000000` and
+  `k<<28` for k ∈ {5, 6, 7, 10, …, 15};
+- divisor 2 at `k<<28` for k ∈ {5, 6, 7, 12, …, 15};
+- divisor 3 at `0x78000000`, `0x90000000`, `0xa8000000`.
+
+For example, `(0xc0000000, 1)` returns `0x40000000`. A zero divisor
+returns 0. No dividend gives a result ≥ 24 for divisor 24. The compact
+specification `select(d == 0 || fix != 0, fix, urem)` is mathematically
+exact, but its SAT miter exceeded the tick limit, so no receipt exists for
+it.
+
+A project that lists an exact receipt replaces that body in the index under
+the label `proved-receipt` (rows: `proved_receipt`, `proved_receipt_here`,
+`proved_receipt_callers`; sites likewise). Admission requires all of:
+
+- an exact, precondition-free proof bound to the image, the body bytes and
+  the specification;
+- an interworking ABI, whose proof is checked parametric in its entry link.
+  A MIPS receipt is refused, because a proof under one fixed `$ra` says
+  nothing about another caller;
+- a Thumb exit that stays mode-fixed.
+
+Registers the receipt does not list are may-clobber: the synthetic body
+reads each one and may replace it with `havoc`, so no caller sees a
+preservation or overwrite the proof did not establish. The header names the
+receipt contract and one `proved receipt ENTRY: SHA-1 <40 hex>` line per
+receipt; a reader rejects receipt marks without them.
+
+On Emerald, 2,460 rows are marked and `__umodsi3` loses its
+`unresolved-local`, but no row's unknown flag changes (7,741/7,574, the same
+as the default index). A development build appeared to remove 22 unknown
+reads and 19 unknown writes. It wrote `havoc` into the unlisted registers
+(r2, r3 and r12 among them) as a definite overwrite, which lets liveness
+treat values produced before the call as dead; the review caught it, and
+with may-clobber modeling those rows are unknown again.
+`CalculateBoxMonChecksum` keeps its local `non_affine_address`: the
+restoring specification does not let the value analysis bound the
+remainder below 24.
+
+### Trampoline targets and dispatch slots
+
+- **Proved trampoline targets.** A call through a transparent trampoline
+  (`bl _call_via_r1` with a proved target set) imports its targets' effects
+  in place of the trampoline's unresolved transfer. A pre-pass summarizes
+  the targets first, rediscovering them uncached when the cache has no body,
+  so rows do not depend on cache state. The Emerald gain is small: 94 of
+  its 563 trampoline calls have proved targets, in 87 rows, and nearly all
+  of those rows stay unknown through other causes (Emerald lost one unknown
+  read and two unknown writes this round); `_call_via_r1` still roots
+  2,461 unknown readers.
+- **Dispatch slots.** A call through `*(*obj + k)` is corroborated, never
+  proved, against the read-only tables stored into such objects
+  (`slot_of_stored_readonly_tables`). A stride-0 parameter table is read
+  once. With the PLT tail calls, `cpp_hard` went from 75 indirect sites (1
+  closed / 0 partial / 74 open) to 48 (25/14/9), and `cpp_medium` from 22
+  (1/0/21) to 16 (3/6/7).
+
+### Found by the freeze gates
+
+- **Lean certificates.** The new edge facts refined `%raw` in
+  `%limit = zext %raw` past a loop header. The certificate checker replays a
+  loop from its header's claims, which relate pre-loop values only through
+  listed facts and relations, so it rejected two fixtures
+  (`variable_bound_pentagon_and_endpoint`,
+  `wide_header_with_a_narrow_counter_range`). The exporter now omits, at a
+  block past a loop header, facts and relations on a pre-loop value that the
+  block does not read and no later block reads. They constrain nothing
+  there. All eight certificate fixtures pass again.
+- **x86-64 benchmark gate.** It expected the round 16 rendering of a PLT
+  stub (an unavailable indirect transfer); it now expects the tail call of
+  the import.
+
+### Not done this round
+
+- **Entry link token at mode-fixed veneer tail calls.** Not implemented.
+  Neither Emerald build has a `link_mode` consumer at the freeze; the
+  interprocedural fuzz control checks the honest behavior (a caller that
+  does not establish the mode records the cause).
+- **Re-proving the compact `__umodsi3` specification**, and relational
+  `r0 < d` facts that would let callers use the receipt.
+- **A test of the exact-cap retry** with a multi-block destination (the
+  review's last residual).
+- **Cleanups:** an index for `label_at`, and the GBA demo names in
+  `ir-cli` (pre-existing, outside the analysis crates).
+
+### x86-64 executables
+
+| binary | rows | failed | unknown R / W | indirect sites (closed/partial/open) | wall s | RSS MiB | top read root |
+|---|---:|---:|---|---|---:|---:|---|
+| `rust_easy` | 17 | 0 | 5 / 4 | 1 (1/0/0) | 0.04 | 23 | `flag_clear`: non_affine_address (3) |
+| `rust_easy` stripped | 17 | 0 | 5 / 4 | 1 (1/0/0) | 0.04 | 22 | same function, unnamed (3) |
+| `rust_medium` | 46 | 0 | 12 / 9 | 21 (10/4/7) | 0.23 | 30 | a `core::panicking` function: unresolved_transfer (5) |
+| `rust_medium` stripped | 46 | 0 | 12 / 9 | 21 (10/4/7) | 0.23 | 29 | same function, unnamed (5) |
+| `rust_hard` | 621 | 0 | 553 / 529 | 1,990 (1,616/126/248) | 32.0 | 293 | `__rdl_dealloc` shim: unknown_call (341) |
+| `rust_hard` stripped | 618 | 3 | 552 / 528 | 1,895 (1,523/123/249) | 32.7 | 290 | same function, unnamed (341) |
+| `cpp_easy` | 27 | 0 | 5 / 4 | 6 (2/0/4) | 0.05 | 22 | `run_filter_chain`: non_affine_address (2) |
+| `cpp_easy` stripped | 24 | 0 | 4 / 3 | 5 (2/0/3) | 0.05 | 22 | same function, unnamed (2) |
+| `cpp_medium` | 50 | 0 | 18 / 16 | 16 (3/6/7) | 0.05 | 20 | `_ZdlPvm@plt`: unknown_call (7) |
+| `cpp_medium` stripped | 47 | 0 | 17 / 15 | 15 (3/6/6) | 0.05 | 20 | same stub (7) |
+| `cpp_hard` | 102 | 0 | 91 / 95 | 48 (25/14/9) | 0.15 | 30 | `_ZdlPvm@plt`: unknown_call (36) |
+| `cpp_hard` stripped | 98 | 0 | 89 / 93 | 54 (25/20/9) | 0.15 | 29 | same stub (35) |
+
+`rust_hard`'s top roots are now the allocator shims, which call imported
+functions. In `cpp_hard`, 68 rows lost `unresolved-indirect` and 70 gained
+`unknown-call` as stub jumps became external calls; no matched row gained or
+lost an unknown flag, and its two more unknown rows are two new unnamed
+functions (102 rows, from 100).
+
+### Before and after
+
+| | R16 | R17 |
+|---|---:|---:|
+| Emerald default: unknown reads / writes | 7,742 / 7,576 | 7,741 / 7,574 |
+| Emerald default: indirect sites (closed/partial/open) | 707 / 315 / 848 | 708 / 315 / 847 |
+| Emerald default: functions with proved return values | 8,794 | 8,862 |
+| Emerald declared: unknown reads / writes | 6,388 / 6,718 | 6,387 / 6,716 |
+| Emerald proved receipt: unknown reads / writes (rows marked) | – | 7,741 / 7,574 (2,460) |
+| SM64 default: unknown reads / writes | 1,565 / 1,519 | 1,564 / 1,518 |
+| SM64 declared: unknown reads / writes | 1,551 / 1,512 | 1,550 / 1,511 |
+| Emerald modern GCC: failed rows | 2 | 1 |
+| Emerald modern GCC: unknown reads / writes | 8,741 / 9,225 | 7,989 / 8,117 |
+| `rust_hard`: failed rows (stripped) | 19 (23) | 0 (3) |
+| `rust_medium`: unknown reads / writes | 20 / 18 | 12 / 9 |
+| Emerald / SM64 index wall (same host, mean of 2) | 85.96 / 29.66 s | 93.77 / 30.94 s |
+| Emerald / SM64 index peak (same runs) | 595,910 / 400,080 KiB | 600,150 / 363,600 KiB |
+
+### Review
+
+The first pass found 10 defects, 5 of them high, and the re-review 1 more
+high; the fixes and their tests:
+
+- a tail call judged on a control-flow graph that a later admission changed
+  (now judged again every round and undone when stale);
+- tail readiness checked under the private-frame contract even when the
+  index selects strict flat memory (discovery now receives the frame
+  contract);
+- stack-argument exposure dropped at terminal calls, which could let
+  `mem2reg` delete a store a callee reads (only frame-floor accounting is
+  skipped now);
+- receipt `havoc` published as a definite overwrite (unlisted registers are
+  may-clobber);
+- MIPS receipts admitted without a link-parametric proof (refused);
+- trampoline effects that depended on cache availability;
+- different entry sets for live and indexed raw-ROM discovery;
+- a one-block tail wrapper at a one-block cap growing past it, and a rolled
+  back tail keeping its block charged, then a `BlockLimit` refusal cached
+  for good;
+- a recursive group rejected for joint size without trying its members;
+- V12 receipt marks accepted without the receipt contract, or with an empty
+  or 41-digit digest;
+- (re-review) a return slot taken as intact although a call made above the
+  entry stack pointer could overwrite it.
+
+The reviewer found no issue in value numbering, the edge projections,
+rotated loads, the loop-header merge rule, slot and zero-stride tables, the
+x86 `+8` interface checks, or receipt binding, and no new `unsafe`, proof
+escape or image literal.
+
+Known assumptions to keep in view: a tail call's target returns to the
+caller's return address (the frame contract's private return slot); a
+transparent trampoline forwards its target's effects unchanged; dispatch
+slot targets are corroborated, never proved; a receipt covers only its
+listed registers.
+
 ## Round 16: what the analysis placed, x86-64 executables, merged regions
 
 Rust freeze `23f3730055aae4023a4acb0afb3d4b704fbdc27f`. Full workspace
