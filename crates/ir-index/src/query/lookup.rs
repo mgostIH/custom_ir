@@ -277,7 +277,7 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
         });
         let contract = if f.effects.guarded { "; under the private-stack value contract" } else { "" };
         writeln!(out, "  out-writes (proved at every modeled return, {scope}{contract}; each where its address is a multiple \
-                       of its size in ordinary RAM that keeps what is written):")?;
+                       of its size in plain RAM, one address per byte keeping what is written):")?;
         for field in &f.out_writes {
             write!(out, "    [entry {} {}]:bv{} {}", names.register(field.register), Offset(i128::from(field.offset)),
                 field.bits, if field.big_endian { "be" } else { "le" })?;

@@ -354,11 +354,12 @@ pub struct ReturnRemainder {
 }
 
 /// A store postcondition at a displacement from an entry register, holding
-/// wherever that address is a multiple of the field's size in ordinary RAM
-/// that keeps what is written (a bus may round an unaligned access down, and
-/// a device or save-chip region need not keep every byte). `value` uses the
-/// same bounds encoding as a register fact, with the destination register and
-/// the width of the store; `places` describes the payload.
+/// wherever that address is a multiple of the field's size in plain RAM (one
+/// address per byte, keeping what is written): a bus may round an unaligned
+/// access down, a mirror gives a byte a second address, and a device or
+/// save-chip region need not keep every byte. `value` uses the same bounds
+/// encoding as a register fact, with the destination register and the width
+/// of the store; `places` describes the payload.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutWrite {

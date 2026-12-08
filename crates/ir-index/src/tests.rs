@@ -1920,7 +1920,7 @@ fn out_writes_require_v13_and_a_valid_postcondition() -> Result<(), String> {
     assert!(Index::read(old(&index).as_bytes()).expect_err("out-writes in V12").contains("cannot carry out-writes"));
     let shown = query(&index, "--function", Some("fill"))?;
     assert!(shown.contains("out-writes (proved at every modeled return, for any caller; each where its address is a multiple \
-        of its size in ordinary RAM that keeps what is written):\n    [entry r0 +0x4]:bv32 le = 0x7"), "{shown}");
+        of its size in plain RAM, one address per byte keeping what is written):\n    [entry r0 +0x4]:bv32 le = 0x7"), "{shown}");
     index.functions[0].out_writes.push(field);
     assert!(index.write(Vec::new()).expect_err("duplicate fields").contains("sorted and unique"));
     index.functions[0].out_writes.pop();
