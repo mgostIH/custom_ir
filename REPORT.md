@@ -9,6 +9,282 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 18: SSE status, regular pointer paths, out-writes, range keys
+
+Rust freeze `56267ef578f1d0d027c67534634d08b17dc08633`. Full workspace
+Clippy passed. Unfiltered `cargo test --locked --workspace`: **1,438 passed,
+0 failed, 29 ignored**. Lean and Z3 gates (including the rewrite rules and
+the translation cases), native x86 (234,304 compared cases of 245,680, zero
+mismatches), MIPS QEMU (706), the two external `emerald-save` tests, the real
+receipt, `rewrite_corpus` and the x86-64 benchmark gate passed separately.
+The three ignored gates that failed round 17's first sweep (Lean, native x86,
+x86 benchmarks) ran first, before the sweep, and passed. No new unsafe site
+or Lean proof escape, and no line added under `crates/*/src` names a symbol
+or address of a measured image.
+
+All three external fuzzers ran 256 cases at seed `0xdee95eed` with their
+mutant controls; the interprocedural fuzzer also ran 4,096 cases at each of
+four more seeds. The release CLI smoke gate passed **77/77**. Eighteen
+indexes (SM64 default and declared; Emerald default, declared and with the
+proved receipt; the modern-GCC Emerald build; twelve x86-64 executables) were
+each built twice and were byte-identical both times. Two cases of the sweep
+stopped on errors in the gate script and ran again, corrected, at the same
+commit.
+[PROFILE.md §20](PROFILE.md#20-round-18-frozen-whole-image-measurements) has
+the gate commands, wall/RSS, the same-host A/B timing against round 17, query
+latencies and the checksum-verified evidence archive.
+
+The round models the SSE denormal flag exactly and adds an opt-in view that
+assumes the default MXCSR controls; keeps the x86-64 thread pointer across
+calls; turns a proved receipt's clobbered registers into a may-write without
+a read; ends list walks at one repeated path segment; keeps bounded sums of
+bounded addresses; publishes out-write postconditions through entry
+registers; summarizes callees for proved call-site ranges; and adds an
+unknown-effect drilldown and a constant-selector breakdown to queries. The
+index schema is V13. An independent read-only review found 6 defects, its
+two follow-ups 3 more; all are fixed (see *Review*).
+
+### x86-64: SSE status and the thread pointer
+
+Scalar SSE arithmetic now sets the sticky denormal flag (MXCSR.DE) when a
+source operand is denormal and no NaN operand, invalid operation or divide by
+zero outranks it; conversions from integers and truncating conversions to
+integers never set it. The guard that refused subnormal inputs as
+unimplemented is gone: the native differential compared 234,304 of 245,680 cases, 33,324 of them
+with subnormal inputs, with zero mismatches and no case skipped for a
+subnormal input.
+
+Each such instruction still requires the default controls (all exceptions
+masked, DAZ and FTZ off, reserved bits clear) and otherwise reaches an
+unmodeled trap, since a caller may run it under any MXCSR. `custom-ir elf`,
+`inspect --elf` and `check --elf` take `--assume-default-mxcsr`, which assumes
+those controls at every such instruction instead: rounding mode and sticky
+flags stay dynamic. The index header's executable contract, live report
+titles and `check` JSON record the assumption, and a snapshot built under the
+other contract is refused. With it, `cpp_hard` loses all 13 rows with an
+unmodeled instruction of their own (14 counting callees), 12 of its 17
+may-trap rows and all 58 unsupported-instruction diagnostics; `rust_hard`
+goes from 7, 18, 331 and 8 to 3, 14, 329 and 4. Unknown read and write counts
+do not change: the SSE code was never what left those rows open. Without the
+flag those counts are round 17's.
+
+A call preserves the FS base (the psABI's thread pointer). The GS base is not
+callee-saved: the psABI does not reserve it and Linux lets user code change
+it, so a call may return with another value.
+
+### Receipt clobbers
+
+A proved receipt's registers that are neither preserved nor results were
+written with a read of the value they might keep, which made the receipt row
+read every clobbered register. They are now written on one arm of a
+havoc-selected branch and left alone on the other: still a may-write and
+never a definite overwrite, without the read. `__umodsi3`'s row reads
+`[r0, r1]` (round 17: `r0`-`r3`, `r12` and the flags). Between Emerald default
+and Emerald with the receipt, rows whose register interface changes drop from
+2,102 to 65, and rows losing known-caller arguments from 961 to 44.
+
+### Regular pointer paths
+
+A path segment may now be *repeated*: one or more loads through the same cell
+displacement, written `(+0x4)+`. Reading a pointer through the segment a chain
+already ends in marks it repeated instead of growing the chain, so a
+`p = p->next` walk converges to `{root, root -> (+off)+}` within the origin
+limit, and a one-load path is contained in its repeated path. A caller
+rebases a leading repeated segment only where one segment describes every
+iteration (a bare caller root, or a congruent unbounded progression);
+otherwise the access stays unplaced. Rows list these accesses of their
+summary as `regular_accesses`; `--function`, `--transitive-effects`,
+`--global-struct` (as paths, not fixed fields), briefs, dossiers, JSON and
+`diff` show them. The oracle checks a repeated segment with a trace automaton
+in which the segment starts at its predecessor or repeats itself and is never
+skipped. The load limit stays three segments: a limit of four bought no
+named row and cost memory.
+
+The repeated segment is absorbed eagerly. A walk two tables deep through the
+same displacement collapses to one repeated segment and loses its depth:
+Emerald's `Overworld_GetMapHeaderByGroupAndId` returns
+`0x8982500 -> (+0x0 step 4)+` where round 17 had a two-load path, and the
+modern build's `FindMapsWithMon`, which a caller now cannot rebase, gains an
+unknown read. Absorbing only at the load limit instead was worse on Emerald
+(31 more unknown-read and 47 more unknown-write rows) and was not kept.
+
+### Bounded address sums
+
+The sum of two bounded address progressions keeps the greatest common
+divisor of their steps and the exact span when that fits the bounded-span
+limit without crossing the word (unsigned for a global, signed for a
+displacement). Adding a bounded number to any bounded location steps by the
+divisor of its step and the number's known alignment, using the narrower
+signed interval when the unsigned one straddles zero. A product with a
+constant scales the index's numeric range when its origin is unbounded, and
+an overfull origin set tries a bounded hull over one base before widening.
+Emerald's rows with a local `non_affine_address` cause drop from 4,875 to
+4,832 (read) and from 2,235 to 2,163 (write); some of those accesses now meet
+a region limit instead.
+
+### Out-writes
+
+A function whose returning writes are closed publishes up to eight fields
+`[entry reg + offset]` that every modeled return leaves written, with the
+stored value's bounds and/or the places the stored address may point at. A
+later store that may overlap the field kills it: another base, an unplaced
+address, an unsafe or unknown callee, or a store whose span a bus could round
+onto the field. A field is claimed only where its address is a multiple of
+its (power-of-two) size in plain RAM with one address per byte, keeping what
+is written: a bus may round an unaligned store down, a mirror gives a byte a
+second address, and a save chip need not keep every byte of a word. Every view
+states this premise. A function that forwards its own entry register to a
+callee re-exports the callee's fields.
+
+Under `--index-private-stack-values` only, a caller that lends an ABI-private
+frame slot to the first borrowing call, whose callee writes stay in the
+caller's frame, reads the proved payload back from that slot. Rows using such
+a reload are `guarded-effects`, export no return origins and publish no
+known-caller argument places, and their local witnesses carry the
+private-stack caveat. Emerald publishes 1,098 fields in 585 rows, the modern
+build 1,228 in 644, SM64 76 in 28; Emerald's guarded rows grow from 1,491 to
+1,649 with the reloads.
+
+### Range-specialized callee keys
+
+A callee may now be summarized for an unsigned interval of one entry
+register, not only for a constant: at most four tight range keys per callee
+within the existing key and node budgets, each built only where it prunes a
+branch, selects a narrower callee summary or tightens an address or returned
+register. A call site uses the narrowest variant whose interval contains what
+its own analysis proves for that register, otherwise the generic summary; the
+callee's own row stays the summary for any caller, and a variant that leaves
+more open than the generic summary does is not used. Rows resting on a range
+variant are marked `range-specialized-effects`: call-site evidence, never a
+bound for all callers. Emerald marks 2,727 rows, the modern build 2,789, SM64
+466. In both Emerald builds 442 rows lose their may-trap flag, all of them
+through a range variant; no unknown count changed with this track alone.
+
+### Queries
+
+`query INDEX --explain-unknown NAME` (text or JSON) lists a row's recorded
+local causes per direction, its recorded direct callees that carry an unknown
+flag or a cut export (with their causes and call sites), direct call targets
+with no row in the snapshot, and one shortest recorded call path to each
+reachable row with a cause. It says that cause-site PCs are not stored.
+`--global-struct` and `--who-touches` take `--selector-breakdown`: the scalar
+constants known direct callers pass to the functions touching each field,
+labeled as observed evidence, unpaired with individual accesses and not
+exhaustive.
+
+### Schema V13
+
+V13 adds `out_writes`, the `repeated` flag on return places and place cells,
+`regular_accesses`, and the `range-specialized-effects` flag. V12 and older
+snapshots still read, and cannot carry the new fields. A V13 guarded row
+needs the current private-stack contract text, which names out-write reloads;
+rewriting an older snapshot migrates the old wording. `diff` compares V12 with
+V13 and reports the new fields.
+
+### Measurements
+
+Row counts of round 17's frozen snapshots against this round's (`metrics-*.tsv`
+in the archive):
+
+| Index | Unknown read | Unknown write | May trap | Guarded | Range-specialized | Out-write rows / fields | Regular-path rows |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SM64 default | 1,564 → 1,558 | 1,518 → 1,512 | 2,205 → 2,205 | 0 | 466 | 28 / 76 | 307 |
+| SM64 declared | 1,550 → 1,544 | 1,511 → 1,505 | 2,193 → 2,193 | 0 | 466 | 28 / 76 | 307 |
+| Emerald default | 7,741 → 7,660 | 7,574 → 7,460 | 4,044 → 3,602 | 1,491 → 1,649 | 2,727 | 585 / 1,098 | 1,679 |
+| Emerald declared | 6,387 → 6,246 | 6,716 → 6,566 | 0 → 0 | 1,490 → 1,648 | 2,736 | 632 / 1,165 | 1,659 |
+| Emerald proved receipt | 7,741 → 7,660 | 7,574 → 7,460 | 4,044 → 3,602 | 1,491 → 1,649 | 2,727 | 583 / 1,094 | 1,680 |
+| Emerald, modern GCC | 7,989 → 7,922 | 8,117 → 8,055 | 4,059 → 3,617 | 336 → 517 | 2,789 | 644 / 1,228 | 1,853 |
+
+No row of these six snapshots gained an unknown flag or a may-trap flag
+except one: the modern build's `FindMapsWithMon` gained an unknown read (see
+*Regular pointer paths*). Emerald's local causes moved as the tracks
+intended: `load_depth_limit` (6 read, 3 write rows) is gone, as on every
+GBA/N64 index; `non_affine_address` fell from 4,875 to 4,832 read and 2,235 to
+2,163 write rows; `callee_rebase` fell from 3,538 to 3,517 and 3,675 to
+3,663; `region_limit` rose from 740 to 755 and 508 to 563, where accesses that
+are now placed meet the region limit instead. Return origins grew from 1,764
+to 1,769, in 1,695 rows. In the modern build 11 read and 5 write rows now
+reach the origin-set limit, which no row did before.
+
+The x86-64 executables. Each stripped build changes by the same amounts and
+carries the same out-write, range and regular-path rows; `rust_hard` stripped
+keeps its 3 failed rows.
+
+| Executable | Rows | Unknown read | Unknown write | Out-write rows / fields | Range-specialized | Regular-path rows |
+|---|---:|---:|---:|---:|---:|---:|
+| `rust_easy` | 17 | 5 → 5 | 4 → 4 | 1 / 1 | 2 | 0 |
+| `rust_medium` | 46 | 12 → 10 | 9 → 9 | 2 / 4 | 0 | 13 |
+| `rust_hard` | 621 | 553 → 551 | 529 → 529 | 14 / 17 | 10 | 22 |
+| `cpp_easy` | 27 | 5 → 5 | 4 → 4 | 5 / 5 | 0 | 0 |
+| `cpp_medium` | 50 | 18 → 16 | 16 → 16 | 2 / 10 | 0 | 3 |
+| `cpp_hard` | 102 | 91 → 91 | 95 → 95 | 1 / 3 | 0 | 0 |
+
+Under `--assume-default-mxcsr`, against the same executables without it:
+
+| Executable | Unmodeled here | Unmodeled with callees | May trap | Unsupported diagnostics |
+|---|---:|---:|---:|---:|
+| `cpp_hard` (and stripped) | 13 → 0 | 14 → 0 | 17 → 5 | 58 → 0 |
+| `rust_hard` | 7 → 3 | 18 → 14 | 331 → 329 | 8 → 4 |
+| `rust_hard` stripped | 5 → 1 | 11 → 7 | 328 → 326 | 26 → 22 |
+
+### Review
+
+An independent read-only review of the round's diff found six defects; two
+follow-up reviews of the fixes found three more. All are fixed.
+
+1. **An out-write survived a store a bus rounds onto it** (high). A byte
+   store at `r0+0` and a word store at `r0+1` were disjoint, but the GBA bus
+   rounds the word store down onto the byte. Kills, lending and frame-slot
+   privacy now use bus-aware spans, and fields have power-of-two sizes.
+2. **A V13 guarded row could state the older contract** (medium), which
+   covers private spills but not out-write reloads. V13 now requires the
+   current wording.
+3. **Repeated paths lost the address width** (high): a pointer truncated to
+   8 bits and used as an address serialized like the untruncated one. Places
+   whose address (or a link's) is summed in a width other than the pointer's
+   are omitted.
+4. **The SysV preset kept the GS base across calls** (high). It now keeps
+   only FS.
+5. **Local witnesses of guarded rows were unlabeled** (high): a caller can
+   dereference a pointer its callee wrote into its frame and record an
+   ordinary direct access. Every local witness of a guarded row now carries
+   the private-stack caveat (the first fix labeled only placed accesses; the
+   second review found that the site tables record such an access unplaced).
+6. **`--explain-unknown` skipped direct calls with no row** (medium). They are
+   listed, with their sites, without being called causes.
+7. **Alignment alone did not make an out-write hold** (high, follow-up): an
+   aligned word store to the save bus writes one byte. The premise now names
+   RAM that keeps what is written.
+8. **Rewriting an older guarded snapshot failed** (medium, regression from
+   fix 2). Writing now migrates the contract text.
+9. **Mirrors** (follow-up): GBA work RAM is mirrored, so two distinct
+   addresses can name one byte and a store through the other address is not
+   seen by the kill proof. The premise names one address per byte. Lending
+   was already sound: every callee write must fall in the caller's frame.
+
+### Deviations from the plan
+
+- **Receipt clobbers** are a havoc-selected branch rather than a plain havoc
+  write: a plain write would be a definite overwrite, which round 17's review
+  ruled out for registers a receipt may keep.
+- **The GS base is not preserved** (review finding 4); the plan listed FS and
+  GS.
+- **Range keys do not change an unknown count.** Generic rows of the x86
+  `flag_*` wrappers stay unknown, the sound answer for callers that pass any
+  index; `entry_main`'s nested range variants are where the keys apply.
+- **Out-write reloads apply only under the private-stack contract**, so on
+  x86 (indexed without it) only callee rows change.
+
+### Limits
+
+- The snapshot stores causes, not the instructions that raised them.
+- Guarded-row local witnesses are labeled conservatively: an access that does
+  not rest on a reload is labeled too.
+- Out-writes hold only under their stated RAM premise; nothing in the image
+  checks it.
+- Range keys cost wall time (3 to 6% on Emerald when measured alone during
+  development, not on the frozen build) without changing an unknown count.
+
 ## Round 17: tail calls, canonical precision, proved receipts in the index
 
 Rust freeze `6f38b78345ad8dc4c4d8cc492615fb008bc40b89`: the round's code

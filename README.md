@@ -142,17 +142,32 @@ number of distinct flagged rows that reach a row with that cause through
 recorded direct calls, and the roots with the most such rows. It is
 reachability over the call graph, not a proof about any one call.
 
+`query INDEX --explain-unknown NAME` explains one row (text, or `--format
+json`): its recorded local causes per direction, its recorded direct callees
+that carry an unknown flag (with their own causes and call sites), direct call
+targets with no row in the snapshot, and one shortest recorded call path to
+each reachable row with a cause. The snapshot records causes, not the
+instructions that raised them.
+
 *Return origins* in the same record say where a returned address points,
 relative to the function's entry state: null, a global or an element of a
 table, an entry register, or a word loaded from a cell or through a pointer
-(three loads deep at most). An element may be bounded: a step-one range of
-at most 64 KiB from its place, where the value analysis bounds the index.
-A register that only ever returns constants is left to its return values.
-*Return remainders* name a result that is an unsigned
-remainder by an entry register, so a caller passing a nonzero divisor learns
-the bound. `custom-ir diff A.index B.index --summary` totals what changed
-between two snapshots: rows gaining or losing each flag, facts, and `via_call`
-witnesses, with the most changed functions.
+(three path segments at most). A segment written `(+0x4)+` stands for one or
+more loads through the same cell displacement, as a walk of a linked list
+leaves; rows also list such regular-path may-accesses of their summary. An
+element may be bounded: a progression of at most 64 KiB from its place, where
+the value analysis bounds the index. A register that only ever returns
+constants is left to its return values. *Return remainders* name a result
+that is an unsigned remainder by an entry register, so a caller passing a
+nonzero divisor learns the bound. *Out-writes* name fields `[entry r0 +0x8]`
+that every modeled return leaves written, with the stored value's bounds or
+the places it points at; each holds where the field's address is a multiple
+of its size in plain RAM (one address per byte, keeping what is written).
+Under `--index-private-stack-values`, a caller that lends a private frame slot
+to such a callee may read the field back; rows doing so are
+`guarded-effects`. `custom-ir diff A.index B.index --summary` totals what
+changed between two snapshots: rows gaining or losing each flag, facts, and
+`via_call` witnesses, with the most changed functions.
 
 Discovery takes a constant jump to another root, or to an address the
 decoder refuses, as a tail call when it leaves with the entry stack pointer
@@ -160,6 +175,14 @@ and the return address in place under the frame contract: a call whose
 continuation returns. The index header states this rule. Live reports and the
 index judge the same entries, so they agree on which jumps are tail calls. On
 x86-64 a jump through a linkage stub's bound slot is a tail call of the import.
+
+A callee may be summarized for a range of entry values a call site proves
+(an argument masked to 16 bits, say), besides exact constants; the caller's
+row is then marked `range-specialized-effects`, and the callee's own row
+stays the summary for any caller. `--global-struct` and `--who-touches` take
+`--selector-breakdown`: the scalar constants known direct callers pass to the
+functions touching each field, observed evidence unpaired with individual
+accesses and not exhaustive.
 
 A project whose manifest lists `"declared-callee-contracts"` may declare in
 `facts/contracts.jsonl` what a function does, for a host or firmware call the
@@ -328,7 +351,12 @@ lazily bound slot taken as bound; read-only segments and `PT_GNU_RELRO`
 immutable after relocation. Roots are the function symbols, the entry point,
 init/fini arrays and the unwind table's function starts, so a stripped
 executable keeps its functions; linkage stubs are named `NAME@plt`. A call to
-an import is a direct external edge, and its effects stay unknown.
+an import is a direct external edge, and its effects stay unknown. Scalar SSE
+arithmetic requires the default MXCSR controls (exceptions masked, DAZ and FTZ
+off) and otherwise traps as unmodeled; `--assume-default-mxcsr` assumes them
+at every such instruction instead, records the assumption in the header and
+report title, and keeps rounding and sticky flags dynamic. A call preserves
+the FS base (the thread pointer), not the GS base.
 
 ```sh
 custom-ir elf ./a.out --index-all --index-out a.index

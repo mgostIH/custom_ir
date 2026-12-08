@@ -1739,3 +1739,95 @@ for n in sm64-default emerald sm64-contract emerald-contract emerald-proved mode
 The `workspace` gate writes the two-build fixture evidence into
 `$D/two-build`, which must not exist yet. The `abtiming` gate needs round
 16's executable as `$D/custom-ir-r16`.
+
+## 20. Round 18: frozen whole-image measurements
+
+Rust freeze `56267ef578f1d0d027c67534634d08b17dc08633`. The workloads are
+§19's. One process per image, serial, after the other gates, on the release
+executable built at the freeze (`binary.sha256`).
+
+| Index | R17 wall s | R18 wall s | R17 peak KiB | R18 peak KiB | R17 index bytes | R18 index bytes | Records / failed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SM64 default | 30.26 | 31.65 | 365,160 | 367,204 | 521,280 | 528,441 | 2,301 / 0 |
+| SM64 declared | 33.52 | 34.30 | 380,040 | 383,316 | 529,212 | 536,654 | 2,301 / 0 |
+| Emerald default | 90.02 | 94.99 | 601,624 | 614,104 | 3,808,946 | 3,951,987 | 15,913 / 0 |
+| Emerald declared | 92.28 | 96.30 | 625,704 | 639,212 | 4,010,169 | 4,187,135 | 15,913 / 0 |
+| Emerald proved receipt | 90.47 | 92.37 | 605,424 | 599,804 | 3,844,021 | 3,966,717 | 15,913 / 0 |
+| Emerald, modern GCC | 102.51 | 105.98 | 550,100 | 532,852 | 4,131,339 | 4,290,189 | 16,265 / 1 |
+
+The second builds took 30.53, 35.10, 91.49, 95.53, 91.54 and 103.61 s, and
+every second build, x86 included, was byte-identical to the first
+(`determinism.log`, 18 lines). The indexes are schema V13; they grew 1.4% to
+4.4% with out-writes, regular-path accesses and the range flag.
+
+The first sweep (`sweep-main.log`) stopped two cases on errors in the gate
+script, not in the code: the `live` case lacked round 17's learn inputs, and
+one new query named a mangled x86 symbol unmangled. The corrected cases ran
+again at the same commit (`sweep-rerun.log`); the indexes they rebuilt match
+the first builds' hashes in `determinism.log`. The script failures are kept
+(`script-failure-*.log`, `NOTES.txt`).
+
+Round 17's frozen executable and this round's, alternating on one host
+(`ab-timing.txt`):
+
+| Run | R17 Emerald s | R18 Emerald s | R17 SM64 s | R18 SM64 s | R17 / R18 Emerald peak KiB | R17 / R18 SM64 peak KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 90.62 | 94.42 | 30.94 | 31.25 | 602,792 / 603,028 | 364,284 / 366,464 |
+| 2 | 91.03 | 92.68 | 29.43 | 30.08 | 600,560 / 615,380 | 362,996 / 367,476 |
+
+The round costs about 3% of Emerald wall time (means 93.6 against 90.8 s)
+and 2% of SM64's, with peak memory within 2.5%.
+
+The x86-64 executables (REPORT round 18 has the per-binary table) index in
+0.05 to 0.24 s and 20 to 31 MiB each, except `rust_hard` (621 functions):
+33.5 s and 295 MiB, 33.9 s and 284 MiB stripped (round 17: 32.0 s and 293
+MiB, 32.7 s and 290 MiB). Under `--assume-default-mxcsr` the times are the
+same within 1%.
+
+Fresh-process query times on the frozen Emerald default index, three runs each:
+
+| Query | Wall s | Peak KiB |
+|---|---:|---:|
+| `--function Random` | 0.21 to 0.22 | 164,400 to 165,368 |
+| `--transitive-effects CB2_InitBattle` | 0.21 to 0.22 | 163,812 to 165,820 |
+| `--call-paths CB2_InitBattle Random` | 0.21 to 0.22 | 164,664 to 165,688 |
+| `--stats` | 0.26 to 0.27 | 164,124 to 165,108 |
+| `--explain-unknown AddTextPrinter` | 0.21 to 0.22 | 164,104 to 165,592 |
+
+Loading the larger V13 rows costs 0.01 to 0.02 s and about 20 MiB per query
+over round 17.
+
+Evidence archive: `~/.cache/custom_ir-round18-56267ef578-evidence.tar.gz`,
+SHA-256 `a76d1a76eb413c3a4c9873d8de99c6841eda82cd9788d2a322cf0967c81a215c`.
+After extraction, all 679 manifest entries passed `sha256sum -c`. It holds the
+eighteen indexes, the four `--assume-default-mxcsr` x86 indexes and the
+release profiles, every gate log and timing, the query outputs named in the
+report (including the `--explain-unknown` and `--selector-breakdown` cases),
+the declared-contract and proved-receipt projects, round 17's six GBA/N64
+indexes and twelve x86-64 indexes (`baseline/`), the index-to-index diffs,
+the row counts behind the report's tables (`metrics.py`, `metrics-*.tsv`),
+the determinism record, the alternating timing record and the additional
+fuzz seeds. It holds no commercial binaries and none of the benchmark
+executables; the `pokeemerald.*` files under `two-build.*/` are the workspace
+gate's synthetic fixtures.
+
+### Reproduction
+
+From the repository root at the freeze, with `POKEEMERALD_DIR` naming a
+directory that holds just the paired `pokeemerald.elf` and `pokeemerald.gba`,
+`ROM` the `.n64` image, and `IR_BENCHMARKS_DIR` the benchmark checkout:
+
+```sh
+export D=$(mktemp -d)
+tar -xzf ~/.cache/custom_ir-round18-56267ef578-evidence.tar.gz -C "$D"
+(cd "$D"; sha256sum --quiet -c contents.sha256)
+E=$D; export D=$(mktemp -d); mkdir "$D/x86"
+cp -r "$E"/{sm64-default,sm64-machine,contracts,first.json,second.json,second-open.json,census.py,frozen.sh,smoke.sh,baseline} "$D/"
+export POKEEMERALD_DIR=/path/to/paired-images ROM='/path/to/Super Mario 64 (USA).n64' IR_BENCHMARKS_DIR=/path/to/ir_benchmarks
+for gate in preflight clippy workspace external seeds release live indexes contracts determinism; do bash "$D/frozen.sh" "$gate" || exit; done
+for n in sm64-default emerald sm64-contract emerald-contract emerald-proved modern; do cmp "$E/$n.index" "$D/$n.index"; done
+```
+
+Each `frozen.sh` invocation writes the two-build fixture evidence into a
+fresh `$D/two-build.*` directory. The `abtiming` gate needs round 17's
+executable as `$D/custom-ir-r17`.
