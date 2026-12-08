@@ -12,7 +12,7 @@
 //! analyzes as the body a generated contract declares: the code that runs
 //! keeps that contract, so every row resting on it must hold too.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Abi, Lifted};
 use arch_gba::AAPCS;
@@ -20,7 +20,7 @@ use arch_mips::O32;
 use ir_analysis::{
     Analysis, Pc,
     discover::{Limits, discover_scoped},
-    effects::{self, Effects, Link, MemoryRegion, RegionBase, Slot, SlotBase, Stride},
+    effects::{self, Effects, ExportSummary, Link, MemoryRegion, Placement, RegionBase, Slot, SlotBase, Stride},
     globals::CellKey,
     project::{
         ByteRange, RelativeRange,
@@ -274,6 +274,8 @@ struct Published {
     effects: BTreeMap<Address, Effects>,
     /// Callee effect summaries built under entry conditions.
     footprints: usize,
+    /// Functions of a linked library: they run, but have no row here.
+    linked: BTreeSet<Address>,
 }
 
 impl std::ops::Index<&Address> for Published {
@@ -281,6 +283,14 @@ impl std::ops::Index<&Address> for Published {
 
     fn index(&self, function: &Address) -> &FunctionSummary {
         &self.rows[function]
+    }
+}
+
+impl Published {
+    /// The row of `function`, or `None` for a linked library's function,
+    /// which has none in the host's index.
+    fn row(&self, function: &Address) -> Option<&FunctionSummary> {
+        (!self.linked.contains(function)).then(|| &self[function])
     }
 }
 
@@ -340,7 +350,45 @@ fn publish_replacements(code: &Module, abi: &Abi<'_>, private_stack_values: bool
         return Err("the published rows changed in a round trip through their index".into());
     }
     let rows = read.functions.into_iter().map(|f| (f.entry.into(), f)).collect();
-    Ok(Published { rows, effects, footprints: profile.specialization_footprints })
+    Ok(Published { rows, effects, footprints: profile.specialization_footprints, linked: BTreeSet::new() })
+}
+
+/// A library of one exported function, `library`'s only one, as its index
+/// exports it.
+fn exported(library: &Module, abi: &Abi<'_>) -> Result<ExportSummary, String> {
+    let entries: BTreeMap<_, _> = library.keys().map(|&entry| (entry, format!("f{:x}", entry.pc))).collect();
+    let exports: BTreeSet<Address> = library.keys().copied().collect();
+    let limits = Limits { max_functions: 1, ..Limits::default() };
+    let options = whole::BuildOptions { exports: Some(&exports), ..Default::default() };
+    let (_, _, mut summaries) = whole::build_exporting(&entries, abi, &[], Limits::default(), options,
+        |entry| discover_scoped(&[entry], abi, &[], limits, |_, a| Ok(library.get(&a).cloned().map(|f| Lifted::new(f, BTreeMap::new(), 4))), None,
+            ir_analysis::discover::Tails { starts: &|a| library.contains_key(&a), contract: Default::default() }))?;
+    let (_, summary) = summaries.pop_first().ok_or("the library exported nothing")?;
+    Ok(summary)
+}
+
+/// The rows of `code` but the `linked` functions, which run as `code` has
+/// them and are analyzed as the summaries bound at their addresses.
+fn publish_linked(code: &Module, abi: &Abi<'_>, linked: &BTreeMap<Address, (ExportSummary, Vec<Placement>)>) -> Result<Published, String> {
+    let entries: BTreeMap<_, _> = code.keys().filter(|entry| !linked.contains_key(entry)).map(|&entry| (entry, format!("f{:x}", entry.pc))).collect();
+    let limits = Limits { max_functions: 1, ..Limits::default() };
+    let options = whole::BuildOptions { linked: Some(linked), ..Default::default() };
+    let mut effects = BTreeMap::new();
+    let (mut functions, profile) = whole::build_audited(&entries, abi, &[], Limits::default(), options,
+        &mut |function, summary: &Effects| { effects.insert(function, summary.clone()); },
+        |entry| discover_scoped(&[entry], abi, &[], limits, |_, a| Ok(entries.contains_key(&a).then(|| code[&a].clone()).map(|f| Lifted::new(f, BTreeMap::new(), 4))), None,
+            ir_analysis::discover::Tails { starts: &|a| entries.contains_key(&a), contract: Default::default() }))?;
+    functions.sort_unstable_by_key(|f| f.entry);
+    let placement = linked.values().next().and_then(|(_, places)| places.first().copied()).ok_or("nothing linked")?;
+    let line = whole::LinkedLibrary { name: "library".into(), sha1: "cd".repeat(20), bound: linked.len(), placement }.line();
+    let contracts = vec![whole::LINKED_LIBRARY_CONTRACT.to_owned(), format!("{}{line}", whole::LINKED_LIBRARY_PREFIX)];
+    let header = Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts };
+    let index = Index { header, functions, ..Index::default() };
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    let read = Index::read(bytes.as_slice())?;
+    let rows = read.functions.into_iter().map(|f| (f.entry.into(), f)).collect();
+    Ok(Published { rows, effects, footprints: profile.specialization_footprints, linked: linked.keys().copied().collect() })
 }
 
 /// Whether the register's concrete content satisfies every bound of the fact.
@@ -1132,7 +1180,7 @@ impl Runner<'_> {
             if self.facts.analysis.return_values.contains_key(function) {
                 return Err(format!("{function:?} exports return values past an unmodeled instruction"));
             }
-            if self.published.is_some_and(|published| !published[function].unmodeled && published[function].failure.is_none()) {
+            if self.published.and_then(|published| published.row(function)).is_some_and(|row| !row.unmodeled && row.failure.is_none()) {
                 return Err(format!("{function:?} reached an unmodeled instruction its published row does not mark"));
             }
         }
@@ -1161,13 +1209,19 @@ impl Runner<'_> {
     /// `first` are the calling activation's entry state and first event.
     fn passed(&mut self, caller: Address, callee: Address, entry: &Entry, first: usize) -> Result<(), String> {
         let Some(published) = self.published else { return Ok(()) };
-        if published[&caller].failure.is_some() {
+        // Evidence of known callers says nothing of a call from a linked
+        // library, and no row describes a callee outside the module.
+        let (Some(from), Some(to)) = (published.row(&caller), self.code.contains_key(&callee).then(|| published.row(&callee)).flatten()) else {
+            self.tally.add("published", "call across a linked library or out of the module");
+            return Ok(());
+        };
+        if from.failure.is_some() {
             self.tally.add("published", "call from a failed row");
             return Ok(());
         }
         let loads = self.loads(first);
         let stack = self.target.abi.stack_pointer;
-        for argument in &published[&callee].caller_arguments {
+        for argument in &to.caller_arguments {
             let Some(bits) = self.host.state.regs.get(&RegId(argument.register)) else { continue };
             let value = bits.low_u64();
             let wrong = |what: &str| format!("{callee:?} was called by {caller:?} with register {}={value:#x}, {what} of its published evidence {argument:?}",
@@ -1282,8 +1336,7 @@ impl Runner<'_> {
                 (value, by) => Err(format!("{function:?} returned {reg:?}={value:#x}, not below the entry {divisor:?}={by:#x} it is a remainder by")),
             }
         };
-        if let Some(published) = self.published {
-            let row = &published[&function];
+        if let Some(row) = self.published.and_then(|published| published.row(&function)) {
             if row.declared_here {
                 self.tally.add("published", "declared body returned");
             }
@@ -1364,7 +1417,9 @@ impl Runner<'_> {
         let mode = analyzed.link_mode_coverage().filter(|&(bit, _)| entered(bit)).map(|(_, (_, read, write))| (read, write));
         self.covered(function, analyzed, (false, mode), facts.analysis.unmodeled.contains(&function), (entry, first), leave, (machine, fixed.0))?;
         let Some(published) = self.published else { return Ok(()) };
-        let row = &published[&function];
+        // A linked library's function has no row of the host's: its
+        // callers' rows carry what it does.
+        let Some(row) = published.row(&function) else { return Ok(()) };
         // No generated module is beyond the indexer: a failed row would skip the check below.
         if let Some(failure) = &row.failure {
             return Err(format!("{function:?} failed indexing: {failure}"));
@@ -3077,5 +3132,92 @@ back:
         assert_eq!(result[&at(LEAF_A)].out_writes.iter().any(|w| w.register == 0), expected_summary, "{name}: {:?}", result[&at(LEAF_A)]);
         assert!(!result[&at(MID)].effects.guarded && result[&at(MID)].effects.unknown_read, "{name}: {:?}", result[&at(MID)]);
     }
+    Ok(())
+}
+
+// R19 B: a call bound to another image's exported summary. The library's
+// code runs; the host's rows must cover it through the summary alone.
+#[test]
+fn linked_library_controls() -> Result<(), String> {
+    const LIBRARY_GLOBAL: u64 = 0x0300_8000;
+    let leaf = format!("fn @leaf() -> () {{
+entry:
+    %p: bv32 = read_reg[0, bv32]
+    %a: bv32 = add %p, 8:bv32
+    write_mem[bv16, le, align=1] %a, 9:bv16
+    write_mem[bv8, le, align=1] {LIBRARY_GLOBAL}:bv32, 1:bv8
+    write_reg[0, bv32] 3:bv32
+    ret
+}}");
+    // The library's own addresses stay where they are: the code that runs
+    // is the library's as it was indexed.
+    let own = Placement { start: LIBRARY_GLOBAL, end: LIBRARY_GLOBAL + 0x100, window: LIBRARY_GLOBAL };
+    let bind = |summary: &ExportSummary, placement: Placement| BTreeMap::from([(at(LEAF_A), (summary.clone(), vec![placement]))]);
+    // The summary as an importer would take it, edited, and exported again.
+    let edited = |summary: &ExportSummary, edit: &dyn Fn(&mut Effects)| -> Result<ExportSummary, String> {
+        let (mut effects, scheme) = summary.import(&[own])?;
+        edit(&mut effects);
+        Ok(ExportSummary::new(&effects, &scheme))
+    };
+    let summary = exported(&module(&[(LEAF_A, leaf.clone())])?, &AAPCS)?;
+    let code = control(&leaf, CONTROL_MID)?;
+    let proved = facts(&code, &AAPCS)?;
+    let linked = publish_linked(&code, &AAPCS, &bind(&summary, own))?;
+    for (function, marked) in [(MID, true), (TOP, true), (LEAF_B, false)] {
+        let row = &linked[&at(function)];
+        assert_eq!(row.linked_library, marked, "{row:?}");
+        assert!(!row.effects.unknown_call && !row.effects.unknown_write, "{row:?}");
+    }
+    assert_eq!(violation_of((&proved, Some(&linked)), &code), None);
+
+    // A summary missing the library's write to its own global, or one whose
+    // addresses moved to where the host keeps its own data.
+    let dropped = edited(&summary, &|effects| effects.memory_writes.retain(|region| !matches!(region.base, RegionBase::Global(_))))?;
+    let collided = Placement { window: 0x0300_0000, ..own };
+    for (summary, placement, why) in [(&dropped, own, "dropped write"), (&summary, collided, "window collision")] {
+        let mutant = publish_linked(&code, &AAPCS, &bind(summary, placement))?;
+        let error = violation_of((&proved, Some(&mutant)), &code).ok_or_else(|| format!("a {why} survived"))?;
+        assert!(error.contains(&format!("omits the write of {LIBRARY_GLOBAL:#x}")) && error.contains("(index summary)"), "{why}: {error}");
+    }
+
+    // The library calls back into whatever the host passes: the host's rows
+    // know nothing of what it does, unless a summary lies about it.
+    let calling = "fn @leaf() -> () {\nentry:\n    %f: bv32 = read_reg[1, bv32]\n    call 0:bv32, %f, back\nback:\n    ret\n}";
+    let mid = CONTROL_MID.replace("    write_reg[4, bv32] 5:bv32\n", &format!("    write_reg[4, bv32] 5:bv32\n    write_reg[1, bv32] {LEAF_B}:bv32\n"));
+    let code = control(calling, &mid)?;
+    let proved = facts(&code, &AAPCS)?;
+    let summary = exported(&module(&[(LEAF_A, calling.into())])?, &AAPCS)?;
+    let honest = publish_linked(&code, &AAPCS, &bind(&summary, own))?;
+    let row = &honest[&at(MID)];
+    assert!(row.linked_library && row.effects.unknown_call && row.effects.unknown_write, "{row:?}");
+    // Run from the host's functions: the library's, entered alone, calls
+    // wherever its argument points.
+    let from_host = |published: &Published| {
+        let mut rng = Rng::new(DEEP_SEED);
+        (0..16).find_map(|_| {
+            let state = GBA.entry(&mut rng);
+            let roots = code.keys().filter(|&&function| function != at(LEAF_A)).map(|&function| (function, &state));
+            check_entries(&GBA, (&proved, Some(published)), &code, roots, &mut Tally::default()).err()
+        })
+    };
+    assert_eq!(from_host(&honest), None);
+    let quiet = edited(&summary, &|effects| {
+        (effects.unknown_call, effects.unresolved_indirect, effects.unknown_memory_read, effects.unknown_memory_write) = (false, false, false, false);
+        effects.unknown_causes = Default::default();
+    })?;
+    let mutant = publish_linked(&code, &AAPCS, &bind(&quiet, own))?;
+    let error = from_host(&mutant).ok_or("a summary hiding the callback survived")?;
+    assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{error}");
+
+    // An index whose rows rest on a linked library must say which.
+    let mut index = Index {
+        header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts: Vec::new() },
+        functions: honest.rows.into_values().collect(), ..Index::default()
+    };
+    let error = index.write(&mut Vec::new()).expect_err("linked rows without their contract");
+    assert!(error.contains("linked"), "{error}");
+    index.header.contracts.push(whole::LINKED_LIBRARY_CONTRACT.to_owned());
+    let error = index.write(&mut Vec::new()).expect_err("a contract naming no library");
+    assert!(error.contains("linked"), "{error}");
     Ok(())
 }

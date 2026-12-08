@@ -1,0 +1,279 @@
+//! Linking a host index to library indexes' export summaries, end to end
+//! through the CLI, for an ELF executable and shared object (checked-in
+//! fixtures, see `fixtures/link/regenerate.sh`) and a synthetic PE pair.
+
+#[allow(dead_code)] // The loader tests use the rest of the shared builder.
+#[path = "support/pe_fixture.rs"]
+mod pe_fixture;
+
+use std::{error::Error, fs, path::{Path, PathBuf}, process::{Command, Output}, sync::atomic::{AtomicUsize, Ordering}};
+
+use ir_index::{FunctionSummary, Index};
+use pe_fixture::{CODE, Export, ExportTarget, ImportModule, ImportSymbol, PeBuilder, READ_WRITE, RuntimeFunction, Unwind};
+
+type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> std::io::Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("custom-ir-link-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_str().expect("UTF-8 test path").to_owned()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn invoke(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(args).env_remove("POKEEMERALD_DIR").output().expect("custom-ir runs")
+}
+
+fn custom_ir(args: &[&str]) {
+    let output = invoke(args);
+    assert!(output.status.success(), "{args:?}\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
+fn refused(args: &[&str], why: &str) {
+    let output = invoke(args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains(why), "{args:?} should fail with {why:?}:\n{stderr}");
+}
+
+fn read(path: &str) -> Result<Index> {
+    Ok(Index::read(fs::read(path)?.as_slice())?)
+}
+
+fn row<'a>(index: &'a Index, name: &str) -> &'a FunctionSummary {
+    index.functions.iter().find(|row| row.name == name).unwrap_or_else(|| panic!("row {name}"))
+}
+
+fn unknown(row: &FunctionSummary) -> bool {
+    row.effects.unknown_call || row.effects.unknown_read || row.effects.unknown_write
+}
+
+fn linked_lines(index: &Index) -> Vec<&str> {
+    index.header.contracts.iter().filter_map(|line| line.strip_prefix("linked library ")).collect()
+}
+
+fn fixture(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/link").join(name).to_str().expect("UTF-8 fixture path").to_owned()
+}
+
+#[test]
+fn elf_host_binds_shared_object_exports_by_name_and_keeps_callbacks_unknown() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let (library, host) = (fixture("libfill.so"), fixture("host.elf"));
+    let lib_index = scratch.path("libfill.index");
+    custom_ir(&["elf", &library, "--index-all", "--index-exports", "--index-out", &lib_index]);
+    let exports = read(&lib_index)?.exports.expect("export table");
+    let names: Vec<_> = exports.symbols.iter().map(|export| (export.name.as_deref(), export.summary.is_some())).collect();
+    assert_eq!(names, [(Some("fill"), true), (Some("peek"), true), (Some("visit"), true)]);
+
+    let alone = scratch.path("alone.index");
+    custom_ir(&["elf", &host, "--index-all", "--index-out", &alone]);
+    let alone = read(&alone)?;
+    for name in ["host_fill", "host_peek", "host_visit"] {
+        assert!(unknown(row(&alone, name)) && !row(&alone, name).linked_library, "{name} alone");
+    }
+
+    let link = format!("libfill.so={lib_index}");
+    let linked_path = scratch.path("linked.index");
+    custom_ir(&["elf", &host, "--link", &link, "--index-all", "--index-out", &linked_path]);
+    let again = scratch.path("again.index");
+    custom_ir(&["elf", &host, "--link", &link, "--index-all", "--index-out", &again]);
+    assert_eq!(fs::read(&linked_path)?, fs::read(&again)?, "linked builds must be byte-identical");
+    let linked = read(&linked_path)?;
+    for name in ["host_fill", "host_peek"] {
+        let row = row(&linked, name);
+        assert!(!unknown(row) && row.linked_library, "{name}: {row:?}");
+    }
+    // The library calls whatever the host passes: nothing about it is known.
+    let visit = row(&linked, "host_visit");
+    assert!(visit.effects.unknown_call && visit.effects.unknown_write && visit.linked_library, "{visit:?}");
+    assert!(!row(&linked, "bump").linked_library);
+    let lines = linked_lines(&linked);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("libfill.so: SHA-1 ") && lines[0].contains(" (3 imports bound) at 0x7e0000000000 from "), "{}", lines[0]);
+    let window = linked.objects.iter().find(|label| label.name == "libfill.so").expect("window label");
+    assert_eq!((window.base, window.size), (0x7e00_0000_0000, exports.image.1 - exports.image.0));
+
+    // A project naming the library links it the same way.
+    let project = scratch.0.join("project");
+    fs::create_dir(&project)?;
+    fs::copy(&lib_index, project.join("libfill.index"))?;
+    fs::write(project.join("manifest.json"), format!(
+        r#"{{"version":1,"sha1":"{}","isa":"x86","abi":"sysv","linked_libraries":[{{"name":"libfill.so","index":"libfill.index"}}]}}"#,
+        linked.header.sha1))?;
+    let by_project = scratch.path("project.index");
+    custom_ir(&["elf", &host, "--project", project.to_str().expect("UTF-8 path"), "--index-all", "--index-out", &by_project]);
+    assert_eq!(fs::read(&by_project)?, fs::read(&linked_path)?, "project and --link builds must be byte-identical");
+    Ok(())
+}
+
+#[test]
+fn linking_refuses_incompatible_duplicate_or_ambiguous_libraries() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let (library, host) = (fixture("libfill.so"), fixture("host.elf"));
+    let lib_index = scratch.path("libfill.index");
+    custom_ir(&["elf", &library, "--index-all", "--index-exports", "--index-out", &lib_index]);
+    let link = format!("libfill.so={lib_index}");
+    let host_index = scratch.path("host.index");
+    let with = |extra: &[&str]| -> Vec<String> {
+        ["elf", &host, "--index-all", "--index-out", &host_index].into_iter().chain(extra.iter().copied()).map(str::to_owned).collect()
+    };
+    let refuse = |extra: &[&str], why: &str| refused(&with(extra).iter().map(String::as_str).collect::<Vec<_>>(), why);
+
+    let plain = scratch.path("plain.index");
+    custom_ir(&["elf", &library, "--index-all", "--index-out", &plain]);
+    refuse(&["--link", &format!("libfill.so={plain}")], "no export table");
+    let mxcsr = scratch.path("mxcsr.index");
+    custom_ir(&["elf", &library, "--assume-default-mxcsr", "--index-all", "--index-exports", "--index-out", &mxcsr]);
+    refuse(&["--link", &format!("libfill.so={mxcsr}")], "other private-stack or MXCSR contracts");
+    let private = scratch.path("private.index");
+    custom_ir(&["elf", &library, "--index-private-stack-values", "--index-all", "--index-exports", "--index-out", &private]);
+    refuse(&["--link", &format!("libfill.so={private}")], "other private-stack or MXCSR contracts");
+    refuse(&["--link", &link, "--link", &format!("again.so={lib_index}")], "linked twice");
+
+    // The same exports from an image with another digest: an ELF import by
+    // name would bind in either, so the build refuses.
+    let copy = scratch.path("libfill-copy.so");
+    let mut bytes = fs::read(&library)?;
+    bytes.push(0);
+    fs::write(&copy, bytes)?;
+    let copy_index = scratch.path("copy.index");
+    custom_ir(&["elf", &copy, "--index-all", "--index-exports", "--index-out", &copy_index]);
+    refuse(&["--link", &link, "--link", &format!("copy.so={copy_index}")], "defined by more than one linked library");
+
+    // A Win64 library never links into a SysV host.
+    let dll = scratch.path("fill.dll");
+    fs::write(&dll, library_dll())?;
+    let dll_index = scratch.path("dll.index");
+    custom_ir(&["pe", &dll, "--index-all", "--index-exports", "--index-out", &dll_index]);
+    refuse(&["--link", &format!("fill.dll={dll_index}")], "indexed for x86/win64, not x86/sysv");
+    refused(&["inspect", "--elf", &host, "--symbol", "host_fill", "--link", &link], "apply to index builds");
+    Ok(())
+}
+
+const LIBRARY_BASE: u64 = 0x1_8000_0000;
+
+/// `fill(p)` stores 42 to `p[8]` and 1 to a global of the DLL's own;
+/// ordinal-only export 2 stores its second argument to `*p`.
+fn library_dll() -> Vec<u8> {
+    let mut image = PeBuilder::new(true);
+    image.base = LIBRARY_BASE;
+    image.module_name = "fill.dll";
+    image.exports = vec![
+        Export { name: Some("fill"), ordinal: 1, target: ExportTarget::Code(0x1000) },
+        Export { name: None, ordinal: 2, target: ExportTarget::Code(0x1010) },
+    ];
+    image.runtime_functions = vec![
+        RuntimeFunction { code: 0x1000..0x100c, unwind: Unwind::Info(&[1, 0, 0, 0]) },
+        RuntimeFunction { code: 0x1010..0x1013, unwind: Unwind::Info(&[1, 0, 0, 0]) },
+    ];
+    let mut text = vec![0xcc; 0x20];
+    text[..12].copy_from_slice(&[
+        0xc6, 0x41, 0x08, 0x2a, // mov byte [rcx+8], 42
+        0xc6, 0x05, 0xf5, 0x1f, 0x00, 0x00, 0x01, // mov byte [rip+0x1ff5], 1 (RVA 0x3000)
+        0xc3, // ret
+    ]);
+    text[0x10..0x13].copy_from_slice(&[0x89, 0x11, 0xc3]); // mov [rcx], edx; ret
+    image.section(".text", 0x1000, 0x200, CODE, text);
+    image.section(".data", 0x3000, 0x800, READ_WRITE, vec![0; 16]);
+    image.build()
+}
+
+/// Three exported callers: of `fill.dll!fill`, of `fill.dll!#2` and of
+/// `other.dll!fill`, each passing a global of the host's own.
+fn host_exe() -> Vec<u8> {
+    let mut image = PeBuilder::new(false);
+    image.entry = 0x1000;
+    image.module_name = "host.exe";
+    image.imports = vec![
+        ImportModule { name: "FILL.dll", symbols: &[ImportSymbol::Name("fill"), ImportSymbol::Ordinal(2)] },
+        ImportModule { name: "other.dll", symbols: &[ImportSymbol::Name("fill")] },
+    ];
+    image.exports = vec![
+        Export { name: Some("call_fill"), ordinal: 1, target: ExportTarget::Code(0x1000) },
+        Export { name: Some("call_put"), ordinal: 2, target: ExportTarget::Code(0x1020) },
+        Export { name: Some("call_other"), ordinal: 3, target: ExportTarget::Code(0x1040) },
+    ];
+    let frame: &[u8] = &[1, 4, 1, 0, 4, 0x42, 0, 0]; // sub rsp, 40
+    image.runtime_functions = vec![
+        RuntimeFunction { code: 0x1000..0x1016, unwind: Unwind::Info(frame) },
+        RuntimeFunction { code: 0x1020..0x103b, unwind: Unwind::Info(frame) },
+        RuntimeFunction { code: 0x1040..0x104f, unwind: Unwind::Info(frame) },
+    ];
+    let mut text = vec![0xcc; 0x50];
+    text[..0x16].copy_from_slice(&[
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+        0x48, 0x8d, 0x0d, 0xf5, 0x1f, 0x00, 0x00, // lea rcx, [rip+0x1ff5] (RVA 0x3000)
+        0xff, 0x15, 0xef, 0x10, 0x00, 0x00, // call [rip+0x10ef] (IAT 0x2100: fill)
+        0x48, 0x83, 0xc4, 0x28, // add rsp, 40
+        0xc3,
+    ]);
+    text[0x20..0x3b].copy_from_slice(&[
+        0x48, 0x83, 0xec, 0x28,
+        0x48, 0x8d, 0x0d, 0xd5, 0x1f, 0x00, 0x00, // lea rcx, [rip+0x1fd5] (RVA 0x3000)
+        0xba, 0x07, 0x00, 0x00, 0x00, // mov edx, 7
+        0xff, 0x15, 0xd2, 0x10, 0x00, 0x00, // call [rip+0x10d2] (IAT 0x2108: #2)
+        0x48, 0x83, 0xc4, 0x28,
+        0xc3,
+    ]);
+    text[0x40..0x4f].copy_from_slice(&[
+        0x48, 0x83, 0xec, 0x28,
+        0xff, 0x15, 0xce, 0x10, 0x00, 0x00, // call [rip+0x10ce] (IAT 0x2118: other.dll!fill)
+        0x48, 0x83, 0xc4, 0x28,
+        0xc3,
+    ]);
+    image.section(".text", 0x1000, 0x200, CODE, text);
+    image.section(".data", 0x3000, 0x800, READ_WRITE, vec![0; 16]);
+    image.build()
+}
+
+#[test]
+fn pe_host_binds_dll_exports_by_name_and_ordinal_only_in_the_named_dll() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let (dll, exe) = (scratch.path("fill.dll"), scratch.path("host.exe"));
+    fs::write(&dll, library_dll())?;
+    fs::write(&exe, host_exe())?;
+    let dll_index = scratch.path("fill.index");
+    custom_ir(&["pe", &dll, "--index-all", "--index-exports", "--index-out", &dll_index]);
+    let exports = read(&dll_index)?.exports.expect("export table");
+    assert_eq!(exports.image.0, LIBRARY_BASE);
+    assert!(exports.symbols.iter().all(|export| export.summary.is_some()), "{exports:?}");
+
+    let alone = scratch.path("alone.index");
+    custom_ir(&["pe", &exe, "--index-all", "--index-out", &alone]);
+    let alone = read(&alone)?;
+    assert!(["call_fill", "call_put", "call_other"].iter().all(|name| unknown(row(&alone, name))));
+
+    let linked_path = scratch.path("linked.index");
+    custom_ir(&["pe", &exe, "--link", &format!("fill.dll={dll_index}"), "--index-all", "--index-out", &linked_path]);
+    let linked = read(&linked_path)?;
+    for name in ["call_fill", "call_put"] {
+        let row = row(&linked, name);
+        assert!(!unknown(row) && row.linked_library, "{name}: {row:?}");
+    }
+    // The same symbol imported from a DLL nobody linked stays unknown.
+    let other = row(&linked, "call_other");
+    assert!(other.effects.unknown_call && !other.linked_library, "{other:?}");
+    let lines = linked_lines(&linked);
+    assert!(lines.len() == 1 && lines[0].starts_with("fill.dll: SHA-1 ") && lines[0].contains(" (2 imports bound) at 0x7e0000000000 from 0x180000000.."), "{lines:?}");
+    Ok(())
+}

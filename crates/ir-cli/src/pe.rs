@@ -302,6 +302,11 @@ impl Executable {
         }).collect()
     }
 
+    /// The loaded image's own addresses: its headers and every section.
+    pub fn image(&self) -> (u64, u64) {
+        (self.base, self.base + u64::from(self.sections.iter().map(Section::end).max().unwrap_or(PAGE).max(PAGE)))
+    }
+
     pub fn mappings(&self) -> Vec<ir_report::dossier::ImageMapping> {
         self.sections.iter().filter(|s| s.flags & EXECUTE != 0 && s.backed != 0).map(|s| ir_report::dossier::ImageMapping {
             guest: at(self.base, s.start), file_offset: u64::from(s.offset), len: u64::from(s.backed),

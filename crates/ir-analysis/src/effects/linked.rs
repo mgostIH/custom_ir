@@ -1,0 +1,441 @@
+//! Summaries an index exports so that calls from another image into these
+//! functions can be analyzed (linking): the transferable effects
+//! ([`Effects::for_import`]), the register interface and the return values,
+//! in a wire form. Importing one places it in the importer's address space:
+//! the exporting image's own addresses move to a window of their own
+//! ([`Placement`]), a value that may be one of them is dropped, and a region
+//! that may reach into the image without being based in it is not placed.
+use super::{CellKey, Effects, FixedReturnCoverage, Link, MemoryRegion, OutWrite, RegionBase, Slot, SlotBase, Stride, UnknownCause, UnknownCauses, MAX_LOAD_DEPTH};
+use crate::{extract::Interface, module::Scheme, stride::AddressArithmetic, value::{AbsVal, ReturnValues}};
+use ir_core::ast::{Access, Endian, RegId, Width};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Where a range `[start, end)` of an exporting image's addresses goes in
+/// the importer: to `window` and up, in the same order. The image's own
+/// addresses are one range; the windows its own linked libraries took are
+/// others. Other addresses (absolute device or system ones) stay put.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Placement {
+    pub start: u64,
+    pub end: u64,
+    pub window: u64,
+}
+
+/// All the ranges an imported summary moves.
+#[derive(Clone, Copy)]
+struct Places<'a>(&'a [Placement]);
+
+impl Places<'_> {
+    fn holding(self, address: u64) -> Option<Placement> {
+        self.0.iter().copied().find(|range| (range.start..range.end).contains(&address))
+    }
+
+    fn place(self, address: u64) -> u64 {
+        self.holding(address).map_or(address, |range| range.window + (address - range.start))
+    }
+
+    /// Whether `[first, first + bytes)` meets a moved range.
+    fn meets(self, first: u64, bytes: u64) -> bool {
+        self.0.iter().any(|range| first < range.end && first.saturating_add(bytes) > range.start)
+    }
+
+    /// Whether some value `value` may hold is an address that moves.
+    fn may_name(self, value: AbsVal) -> bool {
+        value.unsigned().is_none_or(|(low, high)| self.0.iter().any(|range| low < range.end && high >= range.start))
+    }
+}
+
+/// One exported function, as its index records it for importers.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportSummary {
+    effects: WireEffects,
+    interface: WireInterface,
+    returns: WireReturns,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireEffects {
+    register_inputs: Vec<u16>,
+    raw_register_inputs: Vec<u16>,
+    register_outputs: Vec<u16>,
+    must_write_regs: Vec<u16>,
+    preserved_registers: Vec<u16>,
+    nested_clobbers: Vec<u16>,
+    returning_writes: Option<Vec<u16>>,
+    returning_preserved: Vec<u16>,
+    fixed_return: Option<(bool, Option<[bool; 3]>)>,
+    memory_reads: Vec<WireRegion>,
+    memory_writes: Vec<WireRegion>,
+    /// Set flags by name, sorted.
+    flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "UnknownCauses::is_empty")]
+    unknown_causes: UnknownCauses,
+    return_origins: Vec<(u16, Vec<WireRegion>)>,
+    out_writes: Vec<WireOutWrite>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireRegion {
+    base: WireBase,
+    offset: i64,
+    arithmetic: WireArithmetic,
+    address_bits: u16,
+    bits: u16,
+    stride: Option<(i64, Option<(u64, u64)>)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum WireBase {
+    Global(u64),
+    Register(u16),
+    Parameter(usize),
+    Stack,
+    Loaded { address: u64, bits: u16 },
+    LoadedFrom { root: WireRoot, links: Vec<WireLink> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum WireRoot {
+    Global(u64),
+    Register(u16),
+    Cell { address: u64, bits: u16 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireLink {
+    offset: i64,
+    arithmetic: WireArithmetic,
+    address_bits: u16,
+    bits: u16,
+    step: u64,
+    repeated: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum WireArithmetic {
+    Native,
+    SignExtended { word: u16, outer_offset: i64 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireOutWrite {
+    register: u16,
+    offset: i64,
+    bits: u16,
+    big_endian: bool,
+    align: u16,
+    value: Option<WireValue>,
+    origins: Vec<WireRegion>,
+}
+
+/// An abstract value: its unsigned and signed ranges and known bits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireValue {
+    bits: u16,
+    unsigned: (u64, u64),
+    signed: (i64, i64),
+    known: (u64, u64),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireInterface {
+    inputs: Vec<u16>,
+    outputs: Vec<u16>,
+    definite: Vec<u16>,
+    clobbers: Vec<u16>,
+    returning_preserved: Vec<u16>,
+    fixed_writes: Option<(bool, Vec<u16>)>,
+    opaque: bool,
+    unmodeled: bool,
+    sp_exit: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireReturns {
+    mode: Option<bool>,
+    values: Vec<(u16, WireValue)>,
+    remainders: Vec<(u16, u16)>,
+    never: bool,
+}
+
+const FLAGS: [&str; 17] = [
+    "unresolved_indirect", "device_read", "device_write", "trap", "barrier", "read_input", "trap_resumes",
+    "unknown_call", "unknown_memory_read", "unknown_memory_write", "register_observer", "can_return",
+    "nested_saved_clobber", "guarded", "range_specialized", "declared", "proved_receipt",
+];
+
+fn flags(e: &mut Effects) -> [&mut bool; 17] {
+    [
+        &mut e.unresolved_indirect, &mut e.device_read, &mut e.device_write, &mut e.trap, &mut e.barrier,
+        &mut e.read_input, &mut e.trap_resumes, &mut e.unknown_call, &mut e.unknown_memory_read,
+        &mut e.unknown_memory_write, &mut e.register_observer, &mut e.can_return, &mut e.nested_saved_clobber,
+        &mut e.guarded, &mut e.range_specialized, &mut e.declared, &mut e.proved_receipt,
+    ]
+}
+
+fn regs(set: &BTreeSet<RegId>) -> Vec<u16> {
+    set.iter().map(|reg| reg.0).collect()
+}
+
+fn reg_set(list: &[u16]) -> BTreeSet<RegId> {
+    list.iter().copied().map(RegId).collect()
+}
+
+fn width(bits: u16) -> Result<Width, String> {
+    Width::new(bits).ok_or_else(|| format!("an exported summary names a width of {bits} bits"))
+}
+
+impl WireArithmetic {
+    fn new(arithmetic: AddressArithmetic) -> Self {
+        match arithmetic {
+            AddressArithmetic::Native => Self::Native,
+            AddressArithmetic::SignExtended { word, outer_offset } => Self::SignExtended { word: word.bits(), outer_offset },
+        }
+    }
+
+    fn get(self) -> Result<AddressArithmetic, String> {
+        Ok(match self {
+            Self::Native => AddressArithmetic::Native,
+            Self::SignExtended { word, outer_offset } => AddressArithmetic::SignExtended { word: width(word)?, outer_offset },
+        })
+    }
+}
+
+impl WireValue {
+    fn new(value: AbsVal) -> Option<Self> {
+        Some(Self { bits: value.width().bits(), unsigned: value.unsigned()?, signed: value.signed()?, known: value.known_bits()? })
+    }
+
+    /// The value these bounds describe together; `None` if none or if no
+    /// value fits them.
+    fn get(self) -> Result<Option<AbsVal>, String> {
+        let top = AbsVal::top(width(self.bits)?);
+        Ok(top.restrict_unsigned(self.unsigned.0, self.unsigned.1)
+            .and_then(|value| value.restrict_signed(self.signed.0, self.signed.1))
+            .and_then(|value| value.restrict_known_bits(self.known.0, self.known.1)))
+    }
+}
+
+impl WireRegion {
+    fn new(region: &MemoryRegion) -> Self {
+        let cell = |cell: CellKey| (cell.address, cell.width.bits());
+        let link = |link: &Link| WireLink {
+            offset: link.offset, arithmetic: WireArithmetic::new(link.arithmetic), address_bits: link.address.bits(),
+            bits: link.width.bits(), step: link.step, repeated: link.repeated,
+        };
+        let base = match region.base {
+            RegionBase::Global(address) => WireBase::Global(address),
+            RegionBase::Register(reg) => WireBase::Register(reg.0),
+            RegionBase::Parameter(index) => WireBase::Parameter(index),
+            RegionBase::Stack => WireBase::Stack,
+            RegionBase::Loaded(key) => { let (address, bits) = cell(key); WireBase::Loaded { address, bits } }
+            RegionBase::LoadedFrom(slot) => WireBase::LoadedFrom {
+                root: match slot.base {
+                    SlotBase::Global(address) => WireRoot::Global(address),
+                    SlotBase::Register(reg) => WireRoot::Register(reg.0),
+                    SlotBase::Cell(key) => { let (address, bits) = cell(key); WireRoot::Cell { address, bits } }
+                },
+                links: slot.links().iter().map(link).collect(),
+            },
+        };
+        Self {
+            base, offset: region.offset, arithmetic: WireArithmetic::new(region.arithmetic),
+            address_bits: region.address_width.bits(), bits: region.width.bits(),
+            stride: region.stride.map(|stride| (stride.step, stride.index_bounds)),
+        }
+    }
+
+    /// The region in the importer, or `None` where it may reach into the
+    /// exporting image without being based in it.
+    fn get(&self, placement: Places<'_>) -> Result<Option<MemoryRegion>, String> {
+        let cell = |address: u64, bits: u16| -> Result<CellKey, String> {
+            Ok(CellKey { address: placement.place(address), width: width(bits)? })
+        };
+        let base = match &self.base {
+            &WireBase::Global(address) => RegionBase::Global(placement.place(address)),
+            &WireBase::Register(reg) => RegionBase::Register(RegId(reg)),
+            &WireBase::Parameter(index) => RegionBase::Parameter(index),
+            WireBase::Stack => RegionBase::Stack,
+            &WireBase::Loaded { address, bits } => RegionBase::Loaded(cell(address, bits)?),
+            WireBase::LoadedFrom { root, links } => {
+                let root = match *root {
+                    WireRoot::Global(address) => SlotBase::Global(placement.place(address)),
+                    WireRoot::Register(reg) => SlotBase::Register(RegId(reg)),
+                    WireRoot::Cell { address, bits } => SlotBase::Cell(cell(address, bits)?),
+                };
+                let links = links.iter().map(|link| Ok(Link {
+                    offset: link.offset, arithmetic: link.arithmetic.get()?, address: width(link.address_bits)?,
+                    width: width(link.bits)?, step: link.step, repeated: link.repeated,
+                })).collect::<Result<Vec<_>, String>>()?;
+                if links.len() > MAX_LOAD_DEPTH {
+                    return Err("an exported summary reads a pointer through more cells than the analysis keeps".into());
+                }
+                RegionBase::LoadedFrom(Slot::new(root, &links).ok_or("an exported summary has an empty or overlong pointer chain")?)
+            }
+        };
+        let region = MemoryRegion {
+            base, offset: self.offset, arithmetic: self.arithmetic.get()?, address_width: width(self.address_bits)?,
+            width: width(self.bits)?, stride: self.stride.map(|(step, index_bounds)| Stride { step, index_bounds }),
+        };
+        // An absolute region outside the image stays put, unless some
+        // element of it may be an image address that did not move with it.
+        if let WireBase::Global(address) = self.base && placement.holding(address).is_none() {
+            let reaches = match region.stride {
+                None => {
+                    let first = address.wrapping_add(region.offset as u64);
+                    let bytes = u64::from(region.width.bits().div_ceil(8));
+                    placement.meets(first, bytes)
+                }
+                Some(_) => true,
+            };
+            if reaches { return Ok(None); }
+        }
+        Ok(Some(region))
+    }
+}
+
+impl WireInterface {
+    fn new(interface: &Interface) -> Self {
+        Self {
+            inputs: regs(&interface.inputs), outputs: regs(&interface.outputs), definite: regs(&interface.definite),
+            clobbers: regs(&interface.clobbers), returning_preserved: regs(&interface.returning_preserved),
+            fixed_writes: interface.fixed_writes.as_ref().map(|(bit, writes)| (*bit, regs(writes))),
+            opaque: interface.opaque, unmodeled: interface.unmodeled, sp_exit: interface.sp_exit,
+        }
+    }
+
+    fn get(&self) -> Interface {
+        Interface {
+            inputs: reg_set(&self.inputs), outputs: reg_set(&self.outputs), definite: reg_set(&self.definite),
+            clobbers: reg_set(&self.clobbers), returning_preserved: reg_set(&self.returning_preserved),
+            fixed_writes: self.fixed_writes.as_ref().map(|(bit, writes)| (*bit, reg_set(writes))),
+            opaque: self.opaque, unmodeled: self.unmodeled, sp_exit: self.sp_exit,
+        }
+    }
+}
+
+impl ExportSummary {
+    /// The summary callers in another image take: `effects` as
+    /// [`Effects::for_import`] gives them, and the function's scheme. A
+    /// value no wire form describes (wider than a word) is left out, which
+    /// leaves it unconstrained.
+    pub fn new(effects: &Effects, scheme: &Scheme) -> Self {
+        let mut copy = effects.clone();
+        let set: Vec<String> = FLAGS.iter().zip(flags(&mut copy)).filter(|(_, flag)| **flag).map(|(name, _)| (*name).to_owned()).collect();
+        let regions = |regions: &BTreeSet<MemoryRegion>| regions.iter().map(WireRegion::new).collect();
+        let returns = scheme.return_values();
+        Self {
+            effects: WireEffects {
+                register_inputs: regs(&effects.register_inputs),
+                raw_register_inputs: regs(&effects.raw_register_inputs),
+                register_outputs: regs(&effects.register_outputs),
+                must_write_regs: regs(&effects.must_write_regs),
+                preserved_registers: regs(&effects.preserved_registers),
+                nested_clobbers: regs(&effects.nested_clobbers),
+                returning_writes: effects.returning_writes.as_ref().map(regs),
+                returning_preserved: regs(&effects.returning_preserved),
+                fixed_return: effects.fixed_return.map(|fixed| (fixed.bit, fixed.bounded.map(|(a, b, c)| [a, b, c]))),
+                memory_reads: regions(&effects.memory_reads),
+                memory_writes: regions(&effects.memory_writes),
+                flags: set,
+                unknown_causes: effects.unknown_causes,
+                return_origins: effects.return_origins.iter()
+                    .map(|(reg, places)| (reg.0, places.iter().map(WireRegion::new).collect())).collect(),
+                out_writes: effects.out_writes.iter().map(|field| WireOutWrite {
+                    register: field.register.0, offset: field.offset, bits: field.access.width.bits(),
+                    big_endian: field.access.endian == Endian::Big, align: field.access.align,
+                    value: field.value.and_then(WireValue::new), origins: field.origins.iter().map(WireRegion::new).collect(),
+                }).collect(),
+            },
+            interface: WireInterface::new(scheme.interface()),
+            returns: WireReturns {
+                mode: returns.mode(),
+                values: returns.iter().filter_map(|(reg, value)| Some((reg.0, WireValue::new(value)?))).collect(),
+                remainders: returns.remainders().map(|(reg, divisor)| (reg.0, divisor.0)).collect(),
+                never: returns.never(),
+            },
+        }
+    }
+
+    /// The summary in the importer's address space ([`Placement`]), marked
+    /// [`Effects::linked`], and the scheme its callers use (its type
+    /// constraints withheld). No witness site or address of the exporting
+    /// image's code comes along.
+    pub fn import(&self, placements: &[Placement]) -> Result<(Effects, Scheme), String> {
+        let placement = Places(placements);
+        let wire = &self.effects;
+        let mut effects = Effects {
+            register_inputs: reg_set(&wire.register_inputs),
+            raw_register_inputs: reg_set(&wire.raw_register_inputs),
+            register_outputs: reg_set(&wire.register_outputs),
+            must_write_regs: reg_set(&wire.must_write_regs),
+            preserved_registers: reg_set(&wire.preserved_registers),
+            nested_clobbers: reg_set(&wire.nested_clobbers),
+            returning_writes: wire.returning_writes.as_deref().map(reg_set),
+            returning_preserved: reg_set(&wire.returning_preserved),
+            fixed_return: wire.fixed_return.map(|(bit, bounded)| FixedReturnCoverage { bit, bounded: bounded.map(|[a, b, c]| (a, b, c)) }),
+            unknown_causes: wire.unknown_causes,
+            parameter_accesses_truncated: true,
+            linked: true,
+            ..Effects::default()
+        };
+        for name in &wire.flags {
+            let at = FLAGS.iter().position(|flag| flag == name).ok_or_else(|| format!("an exported summary sets an unknown flag {name:?}"))?;
+            *flags(&mut effects)[at] = true;
+        }
+        for (wire, regions, unknown, causes) in [
+            (&wire.memory_reads, &mut effects.memory_reads, &mut effects.unknown_memory_read, &mut effects.unknown_causes.read),
+            (&wire.memory_writes, &mut effects.memory_writes, &mut effects.unknown_memory_write, &mut effects.unknown_causes.write),
+        ] {
+            for region in wire {
+                match region.get(placement)? {
+                    Some(region) => { regions.insert(region); }
+                    None => {
+                        *unknown = true;
+                        causes.insert(UnknownCause::CalleeRebase);
+                    }
+                }
+            }
+        }
+        let mut origins = BTreeMap::new();
+        for (reg, places) in &wire.return_origins {
+            // A register keeps its origins only if every place is placed.
+            if let Some(places) = places.iter().map(|place| place.get(placement)).collect::<Result<Option<Vec<_>>, _>>()? {
+                origins.insert(RegId(*reg), places);
+            }
+        }
+        effects.return_origins = origins;
+        for field in &wire.out_writes {
+            let Some(origins) = field.origins.iter().map(|place| place.get(placement)).collect::<Result<Option<Vec<_>>, _>>()? else { continue };
+            let value = match field.value { Some(value) => value.get()?.filter(|&value| !placement.may_name(value)), None => None };
+            if value.is_none() && origins.is_empty() { continue; }
+            effects.out_writes.push(OutWrite {
+                register: RegId(field.register), offset: field.offset,
+                access: Access { width: width(field.bits)?, endian: if field.big_endian { Endian::Big } else { Endian::Little }, align: field.align },
+                value, origins,
+            });
+        }
+        let returns = &self.returns;
+        let mut values = Vec::with_capacity(returns.values.len());
+        for &(reg, value) in &returns.values {
+            if let Some(value) = value.get()?.filter(|&value| !placement.may_name(value)) {
+                values.push((RegId(reg), value));
+            }
+        }
+        let returns = ReturnValues::from_parts(returns.mode, values,
+            returns.remainders.iter().map(|&(reg, divisor)| (RegId(reg), RegId(divisor))).collect(), returns.never);
+        Ok((effects, Scheme::linked(self.interface.get(), returns)))
+    }
+}

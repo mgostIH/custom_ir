@@ -10,7 +10,7 @@ use ir_index::ObjectName;
 use ir_passes::ReadOnlyImage;
 use ir_report::dossier::Image;
 
-use super::{Inspection, options::Options, target::Target};
+use super::{Inspection, index::ImportRef, options::Options, target::Target};
 use crate::{elf, pe};
 
 #[derive(Clone, Copy)]
@@ -158,6 +158,10 @@ struct Loaded<'a> {
     imports: &'a BTreeMap<u64, String>,
     objects: Vec<ObjectName>,
     started: std::time::Instant,
+    /// The image's own addresses, its exports and its imports, for linking.
+    extent: (u64, u64),
+    exports: Vec<ir_index::Export>,
+    import_refs: Vec<ImportRef>,
 }
 
 pub(super) fn run(kind: Kind, path: &Path, options: &Options, out: &mut impl Write) -> Result<(), String> {
@@ -179,9 +183,16 @@ pub(super) fn run(kind: Kind, path: &Path, options: &Options, out: &mut impl Wri
                 .chain(image.constructors.iter().chain(image.unwind.keys()).map(|&pc| Address { context: LONG, pc }))
                 .filter(|at| image.code_end(at.pc).is_some())
                 .collect();
+            let exports = image.exports.iter().map(|(name, &pc)| ir_index::Export {
+                name: Some(name.clone()), ordinal: None, entry: Some(Address { context: LONG, pc }.into()), forward: None, summary: None,
+            }).collect();
+            let import_refs = image.imports.iter().map(|(&pc, name)| ImportRef {
+                at: Address { context: LONG, pc }, library: None, name: Some(name.clone()), ordinal: None,
+            }).collect();
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
+                extent: image.image(), exports, import_refs,
             }, |root, at| {
                 if indexing { elf_decode(&image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
@@ -204,9 +215,21 @@ pub(super) fn run(kind: Kind, path: &Path, options: &Options, out: &mut impl Wri
             let objects = if indexing {
                 image.imports.iter().map(|(&base, name)| ObjectName { base, size: 0, name: name.clone() }).collect()
             } else { Vec::new() };
+            let exports = image.exports.iter().map(|export| ir_index::Export {
+                name: export.name.clone(), ordinal: Some(export.ordinal),
+                entry: match export.target { pe::ExportTarget::Address(pc) => Some(Address { context: LONG, pc }.into()), pe::ExportTarget::Forwarder(_) => None },
+                forward: match &export.target { pe::ExportTarget::Forwarder(to) => Some(to.clone()), pe::ExportTarget::Address(_) => None },
+                summary: None,
+            }).collect();
+            let import_refs = image.import_table.iter().map(|import| ImportRef {
+                at: Address { context: LONG, pc: import.address }, library: Some(import.dll.clone()),
+                name: match &import.name { pe::ImportName::Name(name) => Some(name.clone()), pe::ImportName::Ordinal(_) => None },
+                ordinal: match import.name { pe::ImportName::Ordinal(n) => Some(u32::from(n)), pe::ImportName::Name(_) => None },
+            }).collect();
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
+                extent: image.image(), exports, import_refs,
             }, |root, at| decoder.decode(root, at))
         }
     }
@@ -216,7 +239,7 @@ fn run_loaded(
     out: &mut impl Write, options: &Options, loaded: Loaded<'_>,
     decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
 ) -> Result<(), String> {
-    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started } = loaded;
+    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs } = loaded;
     let target = kind.target();
     let abi = target.abi();
     let mut names: BTreeMap<Address, String> = functions.iter().map(|(&at, (name, _))| (at, name.clone())).collect();
@@ -227,11 +250,14 @@ fn run_loaded(
         let label = |&at: &Address| (at, names.get(&at).cloned().unwrap_or_else(|| format!("{:#x}", at.pc)));
         let roots = if selected.is_empty() { starts.iter().map(label).collect() } else { selected.iter().map(label).collect() };
         return super::index::build(out, options, super::index::Input {
-            target, abi, image, roots, names: &names, objects, start: started,
+            target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs,
         }, decode);
     }
     if selected.is_empty() {
         selected.push(entry.ok_or("PE image has no entry point; select a function with --symbol or --entry")?);
+    }
+    if !options.links.is_empty() || options.project.as_ref().is_some_and(|p| !p.linked_libraries.is_empty()) {
+        return Err("--link and project linked libraries apply to index builds (--index-all/--index-out)".into());
     }
     let callee_index = super::load_index(options, target, image.digest)?;
     // Absolute placement and the analysis preconditions must both match.

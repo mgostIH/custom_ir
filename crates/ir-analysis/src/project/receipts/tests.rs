@@ -161,11 +161,11 @@ fn project_with_receipt(verification: Verification, modify: impl FnOnce(&mut Ver
     record.receipt_sha1 = record.computed_seal()?;
     let manifest = Manifest {
         version: 1, sha1: record.image_sha1.clone(), isa: "gba".into(), abi: "aapcs".into(),
-        contracts: vec![], rule_packs: vec![], code: vec![], memory: vec![],
+        contracts: vec![], rule_packs: vec![], code: vec![], memory: vec![], linked_libraries: vec![],
     };
     let specs = BTreeMap::from([(record.spec.clone(), SCALAR.to_owned())]);
     Ok(super::super::Project { manifest, entries: BTreeMap::new(), targets: vec![], annotations: Default::default(),
-        summaries: vec![record], specs, contracts: BTreeMap::new(), proof_artifacts: BTreeSet::new() })
+        summaries: vec![record], specs, contracts: BTreeMap::new(), linked_libraries: vec![], proof_artifacts: BTreeSet::new() })
 }
 
 fn registers() -> impl Iterator<Item = (RegId, Width)> {

@@ -63,6 +63,19 @@ pub struct Manifest {
     pub code: Vec<CodeRange>,
     #[serde(default)]
     pub memory: Vec<MemoryRange>,
+    /// Library indexes whose export tables calls of the image bind to, as
+    /// with `--link NAME=INDEX`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_libraries: Vec<LinkedLibrarySpec>,
+}
+
+/// A library a project links: its name (a PE DLL name) and its index, by a
+/// project-relative path.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedLibrarySpec {
+    pub name: String,
+    pub index: String,
 }
 
 /// One mode-specific half-open range; the caller must still check its byte mapping.
@@ -241,6 +254,8 @@ pub struct Project {
     /// Declared function bodies, by address; empty unless the manifest
     /// declares [`contracts::DECLARED_CALLEE_CONTRACTS`].
     pub contracts: BTreeMap<Address, CalleeContract>,
+    /// The manifest's linked libraries: names and the paths of their indexes.
+    pub linked_libraries: Vec<(String, PathBuf)>,
     proof_artifacts: BTreeSet<String>,
 }
 
@@ -354,7 +369,11 @@ impl Project {
             }
             Ok(())
         })?;
-        Ok(Self { manifest, entries, targets, annotations, summaries, specs, contracts: declared, proof_artifacts })
+        let linked_libraries = manifest.linked_libraries.iter().map(|library| {
+            let index = project_file(&root, &library.index, false)?.expect("required project file");
+            Ok((library.name.clone(), index))
+        }).collect::<Result<_, String>>()?;
+        Ok(Self { manifest, entries, targets, annotations, summaries, specs, contracts: declared, linked_libraries, proof_artifacts })
     }
 
     /// The body each declared function is analyzed as, for a machine whose

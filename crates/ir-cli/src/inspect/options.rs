@@ -20,6 +20,10 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 or a relocatable PE (default: its preferred image base)
   --assume-default-mxcsr         ELF/PE only: assume exception masks set, DAZ/FTZ off and reserved MXCSR
                                 bits clear at each modeled SSE instruction; RC and flags stay dynamic
+  --index-exports               ELF/PE index only: record each exported function's summary for images
+                                that call it (an export table after the rows)
+  --link NAME=INDEX             ELF/PE only (repeatable): take the exports INDEX records for calls bound to
+                                library NAME (PE: the DLL name; ELF: any name, symbols match by name)
   --format text|brief|dossier    Output format (default: text; --dossier is an alias)
   --verbose                     Include the full ABI, contracts and image details in brief
   --symbol NAME                 ELF function or code label (--real; repeatable); with --elf or --pe, an
@@ -88,6 +92,10 @@ pub(super) struct Options {
     /// Alternate load address of an `--elf` or `--pe` executable.
     pub base: Option<u64>,
     pub bound: Option<ir_analysis::project::BoundSummaries>,
+    /// `--index-exports`: record export summaries in the index.
+    pub index_exports: bool,
+    /// `--link NAME=INDEX`, in order.
+    pub links: Vec<(String, PathBuf)>,
 }
 
 impl Options {
@@ -178,6 +186,13 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--assume-default-mxcsr" => options.assume_default_mxcsr = true,
             "--use-summaries" => options.use_summaries = true,
             "--index-sat-indirect" => options.index_sat_indirect = true,
+            "--index-exports" => options.index_exports = true,
+            "--link" => {
+                let raw = value()?;
+                let (name, path) = raw.split_once('=').filter(|(name, path)| !name.is_empty() && !path.is_empty())
+                    .ok_or_else(|| format!("--link {raw:?}: expected NAME=INDEX"))?;
+                options.links.push((name.to_owned(), path.into()));
+            }
             "--index" => {
                 if options.index_file.replace(value()?.into()).is_some() {
                     return Err("specify --index only once".into());
@@ -245,6 +260,12 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.assume_default_mxcsr && !executable && source.as_deref() != Some("--help") {
         return Err("--assume-default-mxcsr requires --elf or --pe".into());
+    }
+    if (options.index_exports || !options.links.is_empty()) && !executable {
+        return Err("--index-exports and --link require --elf or --pe".into());
+    }
+    if options.index_exports && options.index.index_out.is_none() {
+        return Err("--index-exports requires --index-all/--index-out".into());
     }
     if !executable && options.entries.iter().any(|&entry| u32::try_from(entry).is_err()) {
         return Err("a GBA --entry is a 32-bit address".into());

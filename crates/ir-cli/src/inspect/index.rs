@@ -1,14 +1,15 @@
 use super::{Options, Target};
 use arch_common::{Abi, Lifted};
-use ir_analysis::{discover::{IndirectResolver, Limits, discover_scoped}, frame::FrameContract, project::Project};
+use ir_analysis::{discover::{IndirectResolver, Limits, discover_scoped}, effects::{ExportSummary, Placement}, frame::FrameContract, project::Project};
 use ir_report::dossier::Image;
-use ir_index::{Header, Index, ObjectName, driver::DriverTiming, whole};
+use ir_index::{Export, ExportTable, Header, Index, ObjectName, driver::DriverTiming, whole::{self, LinkedLibrary}};
 use ir_core::provenance::Address;
 use ir_passes::MemoryContract;
 use ir_sat::{path, resolve::PathSatResolver};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -32,6 +33,127 @@ pub(super) struct Input<'a> {
     pub names: &'a BTreeMap<Address, String>,
     pub objects: Vec<ObjectName>,
     pub start: Instant,
+    /// The image's own addresses `[start, end)`.
+    pub extent: (u64, u64),
+    /// What it exports, without summaries (`--index-exports`).
+    pub exports: Vec<Export>,
+    /// Its imports (`--link`).
+    pub imports: Vec<ImportRef>,
+}
+
+/// One import: the address its calls are bound to, the library that must
+/// define it (a PE DLL; none in an ELF's flat namespace), and the symbol.
+pub(super) struct ImportRef {
+    pub at: Address,
+    pub library: Option<String>,
+    pub name: Option<String>,
+    pub ordinal: Option<u32>,
+}
+
+/// Where linked libraries' own addresses go: windows of `WINDOW` bytes
+/// from `WINDOWS` up, one per library, clear of any image this CLI loads.
+const WINDOWS: u64 = 0x7e00_0000_0000;
+const WINDOW: u64 = 1 << 36;
+const MAX_WINDOWS: u64 = (0x8000_0000_0000 - WINDOWS) / WINDOW;
+
+/// Calls bound to linked libraries' exports, the header lines naming the
+/// libraries, and labels for their windows.
+#[derive(Default)]
+struct Linking {
+    imports: BTreeMap<Address, (ExportSummary, Vec<Placement>)>,
+    libraries: Vec<LinkedLibrary>,
+}
+
+fn read_index(path: &Path) -> Result<Index, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Index::read(std::io::BufReader::new(file)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Bind `imports` to the exports of the linked indexes (`--link`, then the
+/// project's). A library must be indexed for the same ISA and ABI under the
+/// same MXCSR and private-stack contracts, with an export table; a PE import
+/// binds only in the DLL it names, an ELF import in exactly one library (two
+/// that define it refuse). An export with no summary leaves its import unbound.
+fn link(links: &[(String, PathBuf)], (isa, abi): (&str, &str), contracts: &[String], extent: (u64, u64), imports: &[ImportRef]) -> Result<Linking, String> {
+    if links.is_empty() { return Ok(Linking::default()); }
+    if extent.1 > WINDOWS || extent.0 >= extent.1 {
+        return Err("linking applies to ELF and PE images below the address windows linked libraries take".into());
+    }
+    const MXCSR: &str = "assumes default MXCSR controls";
+    let private = |lines: &[String]| lines.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT);
+    let mxcsr = |lines: &[String]| lines.first().is_some_and(|origin| origin.contains(MXCSR));
+    let mut libraries: Vec<(String, Index, Placement)> = Vec::new();
+    for (name, path) in links {
+        let index = read_index(path)?;
+        let header = &index.header;
+        let what = format!("linked library {name}={}", path.display());
+        if (header.isa.as_str(), header.abi.as_str()) != (isa, abi) {
+            return Err(format!("{what}: indexed for {}/{}, not {isa}/{abi}", header.isa, header.abi));
+        }
+        if private(&header.contracts) != private(contracts) || mxcsr(&header.contracts) != mxcsr(contracts) {
+            return Err(format!("{what}: built under other private-stack or MXCSR contracts than this index"));
+        }
+        let Some(table) = &index.exports else {
+            return Err(format!("{what}: the index has no export table (build it with --index-exports)"));
+        };
+        if libraries.iter().any(|(other, held, _)| other.eq_ignore_ascii_case(name) || held.header.sha1 == header.sha1) {
+            return Err(format!("{what}: the library is linked twice"));
+        }
+        let (start, end) = table.image;
+        let window = WINDOWS + libraries.len() as u64 * WINDOW;
+        if end - start > WINDOW || libraries.len() as u64 >= MAX_WINDOWS {
+            return Err(format!("{what}: no address window fits the library"));
+        }
+        libraries.push((name.clone(), index, Placement { start, end, window }));
+    }
+    // A library's own linked libraries keep their windows' contents: each
+    // moves to the window that library has here, or to one of its own.
+    let mut extra = Vec::new();
+    let mut placements: Vec<Vec<Placement>> = Vec::new();
+    for (_, index, own) in &libraries {
+        let mut ranges = vec![*own];
+        for line in index.header.contracts.iter().filter_map(|c| c.strip_prefix(whole::LINKED_LIBRARY_PREFIX)) {
+            let nested = LinkedLibrary::parse(line)?;
+            let size = nested.placement.end - nested.placement.start;
+            let window = match libraries.iter().find(|(_, held, _)| held.header.sha1 == nested.sha1) {
+                Some((_, _, placed)) => placed.window,
+                None => {
+                    let slot = libraries.len() + extra.len();
+                    let window = WINDOWS + slot as u64 * WINDOW;
+                    if slot as u64 >= MAX_WINDOWS { return Err("no address window is left for a library's own library".into()); }
+                    extra.push(LinkedLibrary { bound: 0, placement: Placement { window, ..nested.placement }, ..nested.clone() });
+                    window
+                }
+            };
+            ranges.push(Placement { start: nested.placement.window, end: nested.placement.window + size, window });
+        }
+        placements.push(ranges);
+    }
+    let mut linking = Linking::default();
+    let mut bound = vec![0usize; libraries.len()];
+    for import in imports {
+        let mut found = None;
+        for (n, (name, index, _)) in libraries.iter().enumerate() {
+            if import.library.as_ref().is_some_and(|library| !library.eq_ignore_ascii_case(name)) { continue; }
+            let table = index.exports.as_ref().expect("checked export table");
+            let export = table.symbols.iter().find(|export| match (&import.name, import.ordinal) {
+                (Some(wanted), _) => export.name.as_ref() == Some(wanted),
+                (None, Some(ordinal)) => export.ordinal == Some(ordinal),
+                (None, None) => false,
+            });
+            if let Some(export) = export && found.replace((n, export)).is_some() {
+                return Err(format!("import {:?} is defined by more than one linked library", import.name));
+            }
+        }
+        if let Some((n, Export { summary: Some(summary), .. })) = found {
+            linking.imports.insert(import.at, (summary.clone(), placements[n].clone()));
+            bound[n] += 1;
+        }
+    }
+    linking.libraries = libraries.iter().zip(bound).map(|((name, index, placement), bound)| LinkedLibrary {
+        name: name.clone(), sha1: index.header.sha1.clone(), bound, placement: *placement,
+    }).chain(extra).collect();
+    Ok(linking)
 }
 
 pub(super) fn build(
@@ -46,8 +168,11 @@ pub(super) fn build(
         image,
         mut roots,
         names,
-        objects,
+        mut objects,
         start,
+        extent,
+        exports,
+        imports,
     } = input;
     let sha1 = image.digest.ok_or("index requires an image digest")?;
     let (isa, abi_name) = target.identity();
@@ -92,10 +217,25 @@ pub(super) fn build(
     let mut build = options.index.build_options(frame, &mut contracts)?;
     let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
     ir_index::driver::proved_receipt_contracts(&options.proved, &mut contracts);
+    let links: Vec<_> = options.links.iter().chain(project.iter().flat_map(|p| &p.linked_libraries)).cloned().collect();
+    let linking = link(&links, (isa, abi_name), &contracts, extent, &imports)?;
+    if !linking.libraries.is_empty() {
+        contracts.push(whole::LINKED_LIBRARY_CONTRACT.into());
+        contracts.extend(linking.libraries.iter().map(|library| format!("{}{}", whole::LINKED_LIBRARY_PREFIX, library.line())));
+        // A window's addresses read as the library's own, from its start.
+        objects.extend(linking.libraries.iter().map(|library| ObjectName {
+            base: library.placement.window, size: library.placement.end - library.placement.start, name: library.name.clone(),
+        }));
+    }
     let header = Header { sha1: sha1.into(), isa: isa.into(), abi: abi_name.into(), view: "canonical".into(), contracts };
     ir_index::driver::header_preflight(&header, project)?;
     build.declared = (!declared.is_empty()).then_some(&declared);
     build.proved = (!options.proved.bodies.is_empty()).then_some(&options.proved.bodies);
+    build.linked = (!linking.imports.is_empty()).then_some(&linking.imports);
+    let exported_entries: BTreeSet<Address> = exports.iter().filter_map(|export| export.entry.map(Address::from)).collect();
+    if options.index_exports {
+        build.exports = Some(&exported_entries);
+    }
     let load_us = start.elapsed().as_micros() as u64;
     let mut decode_time = Duration::ZERO;
     let mut canonical_time = Duration::ZERO;
@@ -109,8 +249,8 @@ pub(super) fn build(
     }).with_discovery_projection();
     let starts = |at: Address| roots.contains_key(&at);
     let tails = ir_analysis::discover::Tails { starts: &starts, contract: frame };
-    let (mut functions, mut profile) =
-        whole::build_with_options(&roots, abi, readonly, limits, build, |root| {
+    let (mut functions, mut profile, summaries) =
+        whole::build_exporting(&roots, abi, readonly, limits, build, |root| {
             let mut decoder = |scope, at| {
                 let start = Instant::now();
                 let unit = lift(scope, at);
@@ -142,12 +282,21 @@ pub(super) fn build(
             f.name.clone_from(name);
         }
     }
+    let exports = options.index_exports.then(|| {
+        let mut symbols: Vec<Export> = exports.into_iter().map(|export| Export {
+            summary: export.entry.and_then(|entry| summaries.get(&Address::from(entry)).cloned()), ..export
+        }).collect();
+        symbols.sort_unstable_by(|a, b| (&a.name, a.ordinal).cmp(&(&b.name, b.ordinal)));
+        symbols.dedup_by(|a, b| (&a.name, a.ordinal) == (&b.name, b.ordinal));
+        ExportTable { image: extent, symbols }
+    });
     let index = Index {
         header,
         functions,
         objects,
         annotations: ir_index::driver::annotations(project),
         version: 0,
+        exports,
     };
     options.index.publish(
         &index,

@@ -75,6 +75,7 @@ fn bound_with_footprint(
         version: 1, sha1: image_sha1(bytes).iter().map(|b| format!("{b:02x}")).collect(),
         isa: isa.into(), abi: abi_name.into(), contracts: vec![], rule_packs: vec![],
         code: vec![CodeRange { context: target.context.0, start: target.pc, end: target.pc + bytes.len() as u64 }], memory: vec![],
+        linked_libraries: vec![],
     };
     footprint.register_reads.extend(contract.parameters.iter().map(|r| r.register));
     footprint.register_writes.extend(contract.results.iter().map(|r| r.register));

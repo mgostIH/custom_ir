@@ -455,6 +455,35 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
     assert!(index.write(Vec::new()).expect_err("invalid or ambiguous request").contains("duplicate index function entry"));
 }
 
+/// An export table travels as a head and one record per symbol; a reader
+/// holds the records to the head's count, order and version.
+#[test]
+fn export_tables_round_trip_and_reject_malformed_records() {
+    let mut index = make_index();
+    index.exports = Some(ExportTable { image: (0x1000, 0x2000), symbols: vec![
+        Export { name: None, ordinal: Some(2), entry: None, forward: Some("other.b".into()), summary: None },
+        Export { name: Some("a".into()), ordinal: Some(1), entry: Some(Pc(0, 0x1100)), forward: None, summary: None },
+    ]});
+    let bytes = wire(&index);
+    assert_eq!(Index::read(Cursor::new(&bytes)).expect("round trip").exports, index.exports);
+    let as_text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
+    let head = as_text.lines().find(|line| line.starts_with("{\"kind\":\"exports\"")).expect("export table head");
+    for (old, new, error) in [
+        ("\"symbols\":2", "\"symbols\":3", "trailer counts"),
+        ("\"symbols\":2", "\"symbols\":1", "more export records"),
+        ("\"version\":14", "\"version\":13", "cannot carry an export table"),
+        ("\"image\":[4096,8192]", "\"image\":[8192,8192]", "image range is empty"),
+        ("\"forward\":\"other.b\"", "\"forward\":\"other.b\",\"entry\":[0,4352]", "one function or forwarder"),
+        ("\"name\":\"a\",", "", "not sorted"),
+        (head, "", "precedes its table's head"),
+    ] {
+        assert!(as_text.contains(old), "fixture does not contain {old}");
+        let text = as_text.replacen(old, new, 1).replace("\n\n", "\n");
+        let failure = Index::read(Cursor::new(text)).expect_err("malformed export table");
+        assert!(failure.contains(error), "expected {error:?}; got {failure:?}");
+    }
+}
+
 /// The preflight agrees with the writer: a header that fits writes, one
 /// that does not (here by the slack alone) is refused before any analysis.
 #[test]
@@ -1779,8 +1808,8 @@ fn unknown_cause_sites_are_validated_shown_and_version_gated() -> Result<(), Str
     assert!(function.contains("sites: non_affine_address block 0 op 2 @0x104/ctx1; callee_rebase block 1 call/transfer @0x110/ctx1;"), "{function}");
     for (from, to, why) in [
         ("\"version\":14", "\"version\":13", "cannot carry unknown cause sites"),
-        ("\"cause\":\"callee_rebase\"", "\"cause\":\"region_limit\"", "name a cause or site the row lacks"),
-        ("\"block\":1", "\"block\":3", "name a cause or site the row lacks"),
+        ("\"cause\":\"callee_rebase\"", "\"cause\":\"region_limit\"", "names a cause or site the row lacks"),
+        ("\"block\":1", "\"block\":3", "names a cause or site the row lacks"),
         ("\"block\":0,\"op\":2", "\"block\":2,\"op\":2", "out of order"),
     ] {
         let error = Index::read(Cursor::new(text.replacen(from, to, 1))).expect_err(why);

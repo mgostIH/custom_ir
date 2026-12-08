@@ -674,6 +674,7 @@ pub(super) fn summarize(
                 .filter_map(|field| crate::OutWrite::from_analysis(field, pointer)).collect(),
             declared: local.declared,
             proved_receipt: local.proved_receipt,
+            linked_library: local.linked,
             unmodeled,
             unmodeled_here: unmodeled && holds_unmodeled(f),
             unknown_causes: local.unknown_causes,

@@ -107,7 +107,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     };
     if options.index.index_out.is_some() {
         return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
-            image,roots:names.clone(),names:&names,objects:Vec::new(),start:started},|root, at| {
+            image,roots:names.clone(),names:&names,objects:Vec::new(),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new()},|root, at| {
             if root==at { decoder.admitted.clear(); decoder.admitted.insert(root); }
             decoder.decode(at,lifter)
         });

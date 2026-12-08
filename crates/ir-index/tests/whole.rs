@@ -2847,3 +2847,75 @@ fn x86_a_call_above_the_entry_stack_spoils_a_later_tail_call() -> Result<(), Str
     assert!(wrapper.calls.iter().all(|c| !(c.kind == ir_index::EdgeKind::Direct && c.target == leaf)), "{:?}", wrapper.calls);
     Ok(())
 }
+
+/// Writes through its argument and to a global of its own image, reads a
+/// device register, and returns an address of its image and a constant.
+const LIBRARY: &str = "fn @library() -> () {
+entry:
+    %p: bv32 = read_reg[0, bv32]
+    write_mem[bv32, le, align=4] %p, 1:bv32
+    write_mem[bv8, le, align=1] 0x03001000:bv32, 2:bv8
+    %d: bv16 = read_mem[bv16, le, align=2] 0x04000000:bv32
+    write_reg[0, bv32] 0x03001010:bv32
+    write_reg[1, bv32] 7:bv32
+    ret
+}";
+
+const LINKED_HOST: &str = "fn @host() -> () {
+entry:
+    write_reg[0, bv32] 0x02000100:bv32
+    call 0:bv32, 8192:bv32, back
+back:
+    ret
+}";
+
+#[test]
+fn an_exported_summary_moves_its_image_into_the_importers_window() -> Result<(), String> {
+    use ir_analysis::effects::{Effects, MemoryRegion, Placement, RegionBase};
+    let globals = |regions: &BTreeSet<MemoryRegion>| regions.iter().filter_map(|region| if let RegionBase::Global(address) = region.base {
+        Some(address.wrapping_add_signed(region.offset))
+    } else { None }).collect::<Vec<_>>();
+    let exports = BTreeSet::from([at(CALLEE)]);
+    let options = whole::BuildOptions { exports: Some(&exports), ..Default::default() };
+    let (_, _, mut summaries) = whole::build_exporting(&BTreeMap::from([named(CALLEE, "library")]), &AAPCS, &[],
+        Limits::default(), options, |entry| root(entry, &[(CALLEE, LIBRARY)]))?;
+    let exported = summaries.remove(&at(CALLEE)).ok_or("no export summary")?;
+    // The summary travels in the library's index unchanged.
+    let index = Index {
+        header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts: Vec::new() },
+        exports: Some(ir_index::ExportTable { image: (0x0300_0000, 0x0300_2000), symbols: vec![ir_index::Export {
+            name: Some("library".into()), ordinal: None, entry: Some(Pc::from(at(CALLEE))), forward: None, summary: Some(exported.clone()),
+        }] }),
+        ..Index::default()
+    };
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    assert_eq!(Index::read(bytes.as_slice())?.exports, index.exports);
+    let window = 0x7e00_0000_0000;
+    let placement = Placement { start: 0x0300_0000, end: 0x0300_2000, window };
+    let (effects, _) = exported.import(&[placement])?;
+    assert!(effects.linked && !effects.unknown_memory_write && !effects.unknown_memory_read, "{effects:?}");
+    assert_eq!(globals(&effects.memory_writes), [window + 0x1000]);
+    assert_eq!(globals(&effects.memory_reads), [0x0400_0000]);
+
+    let linked = BTreeMap::from([(at(CALLEE), (exported, vec![placement]))]);
+    let options = whole::BuildOptions { linked: Some(&linked), ..Default::default() };
+    let mut audited = BTreeMap::new();
+    let (functions, _) = whole::build_audited(&BTreeMap::from([named(MAIN, "host")]), &AAPCS, &[], Limits::default(), options,
+        &mut |function, effects: &Effects| { audited.insert(function, effects.clone()); },
+        |entry| root(entry, &[(MAIN, LINKED_HOST)]))?;
+    let host = summary(&functions, MAIN);
+    assert!(host.linked_library && !host.effects.unknown_call && !host.effects.unknown_read && !host.effects.unknown_write, "{host:?}");
+    // The constant crosses; the library's own address does not.
+    assert!(host.returns.iter().any(|fact| fact.register == 1 && fact.unsigned == (7, 7)), "{host:?}");
+    assert!(!host.returns.iter().any(|fact| fact.register == 0), "{host:?}");
+    let writes = globals(&audited[&at(MAIN)].memory_writes);
+    assert!(writes.contains(&(window + 0x1000)) && writes.contains(&0x0200_0100), "{writes:?}");
+
+    // A linked address is another image's: one of this image's functions there is refused.
+    let error = whole::build_with_options(&BTreeMap::from([named(MAIN, "host"), named(CALLEE, "library")]), &AAPCS, &[],
+        Limits::default(), options, |entry| root(entry, &[(MAIN, LINKED_HOST), (CALLEE, LIBRARY)]))
+        .err().ok_or("a resident function at a linked address was accepted")?;
+    assert!(error.contains("linked"), "{error}");
+    Ok(())
+}

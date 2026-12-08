@@ -57,6 +57,9 @@ pub struct Index {
     /// copy no longer tells which facts its original could not hold. One read
     /// from before V11 that records `link_mode` is not written at all.
     pub version: u32,
+    /// What this image exports to others, with summaries for linking (V14,
+    /// `--index-exports`).
+    pub exports: Option<ExportTable>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -218,6 +221,12 @@ pub struct FunctionSummary {
     /// Known-caller evidence was observed in a row marked `proved_receipt`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub proved_receipt_callers: bool,
+    /// A function this one calls, directly or below, is another image's,
+    /// analyzed as the summary that image's index exports (V14): every fact
+    /// of the row crossing such a call holds only if that index describes the
+    /// library the process loads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub linked_library: bool,
 }
 
 /// What a returned address is measured from.
@@ -853,12 +862,13 @@ impl FunctionSummary {
             ("proved-receipt", self.proved_receipt),
             ("unmodeled-instruction", self.unmodeled),
             ("via_call-truncated", self.via_call_truncated()),
+            ("linked-library", self.linked_library),
         ]
     }
 }
 
 /// How many flags [`FunctionSummary::flags`] lists.
-pub const FLAGS: usize = 16;
+pub const FLAGS: usize = 17;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1109,6 +1119,7 @@ const REPEATED_LINKS: u32 = 13;
 const OUT_WRITES: u32 = 13;
 const CAUSE_SITES: u32 = 14;
 const GUARDED_ACCESSES: u32 = 14;
+const LINKED_LIBRARIES: u32 = 14;
 /// Places one local operation's address may be at, at most: the effect
 /// analysis keeps no more origins per value.
 const MAX_ACCESS_PLACES: u8 = 4;
@@ -1122,10 +1133,15 @@ const TRAILER_ALLOWANCE: usize = 8 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Record<H, A, O, F> {
+enum Record<H, A, O, F, E> {
     Header { version: u32, header: H, annotations: A },
     Object { data: O },
     Function { data: F },
+    /// What the image exports (V14), after the rows: its image range, and
+    /// how many `export` records follow.
+    Exports { image: (u64, u64), symbols: usize },
+    /// One exported symbol (V14), after the `exports` head.
+    Export { data: E },
     End {
         objects: usize,
         functions: usize,
@@ -1135,8 +1151,60 @@ enum Record<H, A, O, F> {
     },
 }
 
-type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary>;
-type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary>;
+/// What an image exports to other images (V14, `--index-exports`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportTable {
+    /// The image's own addresses `[start, end)`: an importer moves these
+    /// to a window of its own.
+    pub image: (u64, u64),
+    /// Sorted by name, then ordinal.
+    pub symbols: Vec<Export>,
+}
+
+/// One exported symbol: by name, ordinal or both.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Export {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<u32>,
+    /// The function, or `None` for a forwarder (`forward` names where to).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<Pc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<String>,
+    /// What a caller in another image takes from it; `None` where this
+    /// index has none to give (a failed row, or one resting on a declared
+    /// or receipt body).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<ir_analysis::effects::ExportSummary>,
+}
+
+impl ExportTable {
+    fn validate(&self) -> Result<(), String> {
+        let (start, end) = self.image;
+        if start >= end {
+            return Err("an export table's image range is empty".into());
+        }
+        let key = |export: &Export| (export.name.clone(), export.ordinal);
+        if self.symbols.windows(2).any(|pair| key(&pair[0]) >= key(&pair[1])) {
+            return Err("export symbols are not sorted by name and ordinal, or repeat".into());
+        }
+        for export in &self.symbols {
+            if export.name.is_none() && export.ordinal.is_none() || export.entry.is_some() == export.forward.is_some()
+                || export.summary.is_some() && export.entry.is_none()
+            {
+                return Err(format!("export {:?}/{:?}: needs a name or ordinal, and one function or forwarder", export.name, export.ordinal));
+            }
+        }
+        Ok(())
+    }
+}
+
+type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export>;
+type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export>;
 
 fn record(out: &mut impl Write, buffer: &mut Vec<u8>, remaining: &mut usize, row: BorrowedRecord<'_>) -> Result<(), String> {
     buffer.clear();
@@ -1355,6 +1423,7 @@ impl Index {
             objects: self.objects.clone(),
             annotations: self.annotations.clone(),
             version: self.version,
+            exports: self.exports.clone(),
         })
     }
 
@@ -1373,7 +1442,8 @@ impl Index {
     }
 
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {
-        if self.functions.len().saturating_add(self.objects.len()) > MAX_INDEX_RECORDS - 2 {
+        let exports = self.exports.as_ref().map_or(0, |table| table.symbols.len() + 1);
+        if self.functions.len().saturating_add(self.objects.len()).saturating_add(exports) > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());
         }
         if self.header.contracts.iter().any(|c| c == whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT) {
@@ -1410,6 +1480,20 @@ impl Index {
                 trailer.push(data.entry);
             }
             record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &data })?;
+        }
+        if let Some(table) = &self.exports {
+            record(&mut out, &mut buffer, &mut remaining, Record::Exports { image: table.image, symbols: table.symbols.len() })?;
+            for data in &table.symbols {
+                // A summary too large for a record leaves its export unlinkable.
+                let bare;
+                let row: BorrowedRecord<'_> = Record::Export { data };
+                let fits = serde_json::to_vec(&row).is_ok_and(|bytes| bytes.len() < MAX_RECORD_BYTES);
+                let data = if fits { data } else {
+                    bare = Export { summary: None, ..data.clone() };
+                    &bare
+                };
+                record(&mut out, &mut buffer, &mut remaining, Record::Export { data })?;
+            }
         }
         // Markers moved off oversize rows never compete with the rows for bytes.
         remaining += TRAILER_ALLOWANCE;
@@ -1483,6 +1567,7 @@ impl Index {
             "range-specialized-effects" => RANGE_SPECIALIZATION,
             "declared-contract" => RETURN_PLACES,
             "proved-receipt" => PROVED_RECEIPTS,
+            "linked-library" => LINKED_LIBRARIES,
             _ => OLDEST_READABLE,
         };
         self.version == 0 || self.version >= since
@@ -1511,6 +1596,8 @@ impl Index {
             return Err(format!("unsupported index version {version} (expected {OLDEST_READABLE} to {VERSION})"));
         }
         let mut index = Self { header, annotations, version, ..Self::default() };
+        // How many export records the table's head announces.
+        let mut exports = 0;
         for line in 2.. {
             let Some((record, remaining)) = records.next()? else {
                 return Err("missing index trailer".into());
@@ -1524,8 +1611,26 @@ impl Index {
                     within_rows(remaining)?;
                     index.functions.push(data);
                 }
+                Record::Exports { image, symbols } => {
+                    within_rows(remaining)?;
+                    if version < LINKED_LIBRARIES || index.exports.is_some() {
+                        return Err(format!("index version {version} cannot carry an export table, or carries two"));
+                    }
+                    exports = symbols;
+                    index.exports = Some(ExportTable { image, symbols: Vec::new() });
+                }
+                Record::Export { data } => {
+                    within_rows(remaining)?;
+                    let table = index.exports.as_mut().ok_or("an export record precedes its table's head")?;
+                    if table.symbols.len() == exports {
+                        return Err("more export records than the table's head announces".into());
+                    }
+                    table.symbols.push(data);
+                }
                 Record::End { objects, functions, delegation_truncated } => {
-                    if objects != index.objects.len() || functions != index.functions.len() {
+                    if objects != index.objects.len() || functions != index.functions.len()
+                        || index.exports.as_ref().is_some_and(|table| table.symbols.len() != exports)
+                    {
                         return Err("index trailer counts do not match records".into());
                     }
                     if version < TYPED_DELEGATION_MARKER
@@ -1655,6 +1760,9 @@ impl Index {
             {
                 return Err(format!("index version {version} cannot carry proved-receipt marks"));
             }
+            if function.linked_library && (version < LINKED_LIBRARIES || !header.contracts.iter().any(|c| c == whole::LINKED_LIBRARY_CONTRACT)) {
+                return Err(format!("linked-library mark on {} in index version {version} or without the linked-library contract", function.entry));
+            }
             if function.proved_receipt_here && !function.proved_receipt {
                 return Err(format!("proved-receipt mark on {} is inconsistent", function.entry));
             }
@@ -1673,6 +1781,18 @@ impl Index {
             if function.proved_receipt_here && !header.contracts.iter().any(names_receipt) {
                 return Err(format!("proved-receipt body {} without its receipt in the header", function.entry));
             }
+        }
+        if let Some(exports) = &self.exports {
+            exports.validate()?;
+        }
+        // Each linked library names its digest, its bound imports and where
+        // its addresses went; the contract comes with them, and only then.
+        let linked: Vec<_> = header.contracts.iter().filter_map(|c| c.strip_prefix(whole::LINKED_LIBRARY_PREFIX)).collect();
+        for line in &linked {
+            whole::LinkedLibrary::parse(line).map_err(|e| format!("linked library header line {line:?}: {e}"))?;
+        }
+        if linked.is_empty() == header.contracts.iter().any(|c| c == whole::LINKED_LIBRARY_CONTRACT) {
+            return Err("linked-library header lines and the linked-library contract must come together".into());
         }
         for caller in self.functions.iter().filter(|f| !f.delegated_accesses.is_empty()) {
             let mut seen = BTreeSet::new();

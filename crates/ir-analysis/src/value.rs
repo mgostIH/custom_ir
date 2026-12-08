@@ -142,6 +142,17 @@ impl ReturnValues {
     pub fn applies(&self, token: Option<bool>) -> bool {
         self.mode.is_none_or(|bit| token == Some(bit))
     }
+
+    /// A summary from its parts, as another image's index exports it: the
+    /// values sorted by register, and no Top among them.
+    pub(crate) fn from_parts(mode: Option<bool>, mut values: Vec<(RegId, AbsVal)>, mut remainders: Vec<(RegId, RegId)>, never: bool) -> Self {
+        values.retain(|&(_, value)| value != AbsVal::top(value.width()));
+        values.sort_unstable_by_key(|&(reg, _)| reg);
+        values.dedup_by_key(|&mut (reg, _)| reg);
+        remainders.sort_unstable();
+        remainders.dedup_by_key(|&mut (reg, _)| reg);
+        Self { mode, values, remainders, never }
+    }
 }
 
 #[derive(Clone, Copy, Default)]

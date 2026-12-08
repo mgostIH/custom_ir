@@ -169,6 +169,20 @@ impl Scheme {
         &self.returns
     }
 
+    /// A scheme for a function of another image, from what its index exports:
+    /// the register interface and return values, with its type constraints
+    /// withheld (callers instantiate none).
+    pub(crate) fn linked(interface: Interface, returns: crate::value::ReturnValues) -> Self {
+        Self {
+            interface, constraints: summary::Summary::default(), candidate: false,
+            guarded: BTreeMap::new(), withheld: true, returns: Arc::new(returns),
+        }
+    }
+
+    pub(crate) fn interface(&self) -> &Interface {
+        &self.interface
+    }
+
     pub(crate) fn preserves(&self, bit: Option<bool>, reg: ir_core::ast::RegId) -> bool {
         self.interface.preserves(bit, reg)
     }

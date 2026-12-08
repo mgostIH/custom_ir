@@ -396,7 +396,7 @@ pub(super) fn substitution(bound: &BoundSummary) -> String {
 fn append(dir: &Path, record: &VerifiedSummary, text: &str, check: impl FnOnce(&Project) -> Result<(), String>) -> Result<(), String> {
     let contents = Manifest {
         version: 1, sha1: record.image_sha1.clone(), isa: "gba".into(), abi: "aapcs".into(),
-        contracts: Vec::new(), rule_packs: Vec::new(), code: Vec::new(), memory: Vec::new(),
+        contracts: Vec::new(), rule_packs: Vec::new(), code: Vec::new(), memory: Vec::new(), linked_libraries: Vec::new(),
     };
     // Refuse what the project loader would reject before anything is written.
     record.validate_for(&contents)?;

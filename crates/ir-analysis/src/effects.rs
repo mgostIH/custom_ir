@@ -2,6 +2,8 @@
 //! touched by observed operations, not object bounds or alias classes.
 pub mod registers;
 mod out_writes;
+mod linked;
+pub use linked::{ExportSummary, Placement};
 pub use out_writes::{MAX_OUT_WRITES, OutWrite};
 pub(crate) use out_writes::clear_of_field;
 use out_writes::Fields;
@@ -966,6 +968,11 @@ pub struct Effects {
     pub declared: bool,
     /// This body or a callee was analyzed using an exact, image-bound proof receipt.
     pub proved_receipt: bool,
+    /// A callee here or below is a function of another image, taken from
+    /// the summary its index exports ([`linked`]): every fact of this
+    /// summary that crosses such a call holds only if that index describes
+    /// the library the process loads.
+    pub linked: bool,
     /// This body's own memory operations placed at constant addresses or
     /// constant cells beyond what the site tables observe
     /// ([`PlacedAccess`]), in site order. Never imported by a caller.
@@ -1064,7 +1071,7 @@ impl Effects {
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
             mut unknown_causes,
-            parameter_accesses, parameter_accesses_truncated, guarded, range_specialized, declared, proved_receipt, return_origins,
+            parameter_accesses, parameter_accesses_truncated, guarded, range_specialized, declared, proved_receipt, linked, return_origins,
             mut out_writes, ..
         } = self;
         // Past the export cap, nearby regions merge into hulls of their bytes
@@ -1091,7 +1098,7 @@ impl Effects {
             unknown_memory_write: unknown_memory_write || cut_writes,
             register_observer, stateful_callees,
             unknown_causes,
-            guarded, range_specialized, declared, proved_receipt, return_origins,
+            guarded, range_specialized, declared, proved_receipt, linked, return_origins,
             out_writes,
             parameter_accesses_truncated: parameter_accesses_truncated
                 || parameter_accesses.len() > PROPAGATED_PARAMETER_ACCESSES,
@@ -2858,7 +2865,7 @@ fn local<'a, 'r>(
         };
         // Do not mix the epistemic scope of a generic out-write and a
         // specialized footprint, or of a replacement and a lifted body.
-        (!summary.guarded && !summary.declared && !summary.proved_receipt).then_some(summary)
+        (!summary.guarded && !summary.declared && !summary.proved_receipt && !summary.linked).then_some(summary)
     };
     let lend = transfers.private_stack_values && !frame.out_loans.is_empty();
     let out = OutPaths { frame, closed, lend, callee: &callee };
@@ -3659,6 +3666,7 @@ fn transfer(
     changed |= add_flag(&mut into.range_specialized, from.range_specialized);
     changed |= add_flag(&mut into.declared, from.declared);
     changed |= add_flag(&mut into.proved_receipt, from.proved_receipt);
+    changed |= add_flag(&mut into.linked, from.linked);
     for &read in &from.memory_reads {
         call.rebase(read, stack, |region| {
             changed |= insert_bounded(&mut into.memory_reads, &mut into.unknown_memory_read, &mut arose.read,

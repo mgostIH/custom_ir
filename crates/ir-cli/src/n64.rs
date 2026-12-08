@@ -658,6 +658,7 @@ pub fn run(
             objects: Vec::new(),
             annotations: driver::annotations(project),
             version: 0,
+            exports: None,
         };
         index.publish(&snapshot, &profile, timing, out)?;
         return Ok(());

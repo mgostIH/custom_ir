@@ -20,7 +20,7 @@ use arch_common::{Lifted, Lifter, Window, image_sha1};
 use arch_x86::LONG;
 use ir_core::provenance::Address;
 use object::{
-    LittleEndian, Object, ObjectSection, ObjectSymbol, SymbolKind,
+    LittleEndian, Object, ObjectSection, ObjectSymbol, SymbolKind, SymbolScope,
     elf,
     read::elf::{ElfFile64, FileHeader, ProgramHeader, SectionHeader},
 };
@@ -64,6 +64,8 @@ pub struct Executable {
     pub constructors: BTreeSet<u64>,
     /// Imports by the address each is bound to.
     pub imports: BTreeMap<u64, String>,
+    /// Defined dynamic function symbols another object may bind to, by name.
+    pub exports: BTreeMap<String, u64>,
     /// Defined data symbols as labels.
     pub objects: Vec<ir_index::ObjectName>,
     /// Relocations applied, and those whose bytes stay mutable.
@@ -167,7 +169,7 @@ impl Executable {
             digest: crate::inspect::target::hex_digest(image_sha1(bytes)),
             base, pie, entry: Address { context: LONG, pc: base.wrapping_add(header.e_entry(endian)) },
             memory, code, readonly: Vec::new(), functions: BTreeMap::new(), unwind: BTreeMap::new(),
-            constructors: BTreeSet::new(), imports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
+            constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
         };
         let (holes, slots) = image.relocate(dynamic, end)?;
         if let Some((start, len)) = relro {
@@ -410,10 +412,26 @@ impl Executable {
                     | SymbolKind::Label | SymbolKind::Tls | _ => {}
             }
         }
+        // Functions other objects may bind to: defined dynamic symbols in code.
+        for symbol in file.dynamic_symbols() {
+            if symbol.is_undefined() || symbol.scope() != SymbolScope::Dynamic || symbol.kind() != SymbolKind::Text { continue; }
+            let name = symbol.name().map_err(|e| format!("symbol name: {e}"))?;
+            let at = self.base.wrapping_add(symbol.address());
+            if !name.is_empty() && self.code_end(at).is_some() {
+                self.exports.insert(name.to_owned(), at);
+            }
+        }
         self.objects = objects.into_iter().map(|((base, size), name)| ir_index::ObjectName { base, size, name })
             .chain(self.imports.iter().map(|(&base, name)| ir_index::ObjectName { base, size: 0, name: name.clone() }))
             .collect();
         Ok(())
+    }
+
+    /// The loaded image's own addresses: from its first segment to the end of its last.
+    pub fn image(&self) -> (u64, u64) {
+        let start = self.memory.iter().map(|(start, _)| *start).min().unwrap_or(self.base);
+        let end = self.memory.iter().map(|(start, data)| start + data.len() as u64).max().unwrap_or(start);
+        (start, end)
     }
 
     /// End of the decodable span holding `at`.
@@ -655,7 +673,7 @@ mod tests {
         Executable {
             digest: String::new(), base: BASE, pie: true, entry: Address { context: LONG, pc: BASE },
             memory: vec![(BASE, data)], code: Vec::new(), readonly: Vec::new(), functions: BTreeMap::new(),
-            unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), objects: Vec::new(),
+            unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(),
             relocated: 0, unresolved: 0,
         }
     }

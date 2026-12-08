@@ -817,6 +817,49 @@ pub const PROVED_RECEIPT_CONTRACT: &str =
 /// Begins an entry-specific receipt header line: entry, `: `, and receipt SHA-1.
 pub const PROVED_RECEIPT_PREFIX: &str = "proved receipt ";
 
+/// The header contract of an index whose calls take linked libraries' exports.
+pub const LINKED_LIBRARY_CONTRACT: &str =
+    "linked libraries: a call bound to a linked library's export takes the summary that library's index exports (its \
+     memory and register effects and return values; no type constraints), with the library's own addresses in a window \
+     of their own; rows marked linked-library hold only if those indexes describe the libraries the process loads";
+
+/// Begins the header line naming one linked library ([`LinkedLibrary`]).
+pub const LINKED_LIBRARY_PREFIX: &str = "linked library ";
+
+/// One library whose exports an index's calls take: its name, the digest
+/// of its image, how many imports were bound to its exports, and where its
+/// own addresses `[start, end)` went: to `window` and up.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinkedLibrary {
+    pub name: String,
+    pub sha1: String,
+    pub bound: usize,
+    pub placement: effects::Placement,
+}
+
+impl LinkedLibrary {
+    /// The header line, after [`LINKED_LIBRARY_PREFIX`].
+    pub fn line(&self) -> String {
+        let effects::Placement { start, end, window } = self.placement;
+        format!("{}: SHA-1 {} ({} imports bound) at {window:#x} from {start:#x}..{end:#x}", self.name, self.sha1, self.bound)
+    }
+
+    pub fn parse(line: &str) -> Result<Self, String> {
+        let malformed = || "expected `NAME: SHA-1 HEX (N imports bound) at WINDOW from START..END`".to_owned();
+        let (name, rest) = line.rsplit_once(": SHA-1 ").ok_or_else(malformed)?;
+        let (sha1, rest) = rest.split_once(" (").ok_or_else(malformed)?;
+        let (bound, rest) = rest.split_once(" imports bound) at ").ok_or_else(malformed)?;
+        let (window, rest) = rest.split_once(" from ").ok_or_else(malformed)?;
+        let (start, end) = rest.split_once("..").ok_or_else(malformed)?;
+        let hex = |text: &str| text.strip_prefix("0x").and_then(|digits| u64::from_str_radix(digits, 16).ok()).ok_or_else(malformed);
+        let placement = effects::Placement { start: hex(start)?, end: hex(end)?, window: hex(window)? };
+        if name.is_empty() || sha1.len() != 40 || !sha1.bytes().all(|b| b.is_ascii_hexdigit()) || placement.start >= placement.end {
+            return Err(malformed());
+        }
+        Ok(Self { name: name.into(), sha1: sha1.into(), bound: bound.parse().map_err(|_| malformed())?, placement })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildOptions<'a> {
     pub frame_contract: FrameContract,
@@ -839,6 +882,15 @@ pub struct BuildOptions<'a> {
     /// Bodies admitted from exact proof receipts. Declared bodies take precedence.
     /// The caller records their evidence via [`PROVED_RECEIPT_CONTRACT`].
     pub proved: Option<&'a BTreeMap<Address, Function>>,
+    /// Functions of other images at the addresses this one's imports are
+    /// bound to: the summary each one's index exports, and where that
+    /// image's own addresses go. Rows calling one directly or below are
+    /// marked `linked_library`; the caller puts [`LINKED_LIBRARY_CONTRACT`]
+    /// and a [`LINKED_LIBRARY_PREFIX`] line per library in the header.
+    pub linked: Option<&'a BTreeMap<Address, (effects::ExportSummary, Vec<effects::Placement>)>>,
+    /// Functions other images may call ([`build_exporting`]): their
+    /// summaries are kept to the end of the build.
+    pub exports: Option<&'a BTreeSet<Address>>,
 }
 
 /// Analyze immutable canonical inputs. An admitted body may be served from
@@ -851,7 +903,26 @@ pub fn build_with_options(
     options: BuildOptions<'_>,
     load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, None, load)
+    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, None, None, load)
+}
+
+/// The summary each exported function gives callers in other images, by entry.
+pub type ExportSummaries = BTreeMap<Address, effects::ExportSummary>;
+
+/// [`build_with_options`], also giving the summary each function of
+/// `options.exports` exports to callers in other images (none for a failed
+/// row, or one resting on a declared or receipt body).
+pub fn build_exporting(
+    entries: &BTreeMap<Address, String>,
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    options: BuildOptions<'_>,
+    load: impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(Vec<FunctionSummary>, RunProfile, ExportSummaries), String> {
+    let mut exported = BTreeMap::new();
+    let (rows, profile) = build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, None, Some(&mut exported), load)?;
+    Ok((rows, profile, exported))
 }
 
 /// Receives an analyzed function and the effect summary its row is recorded from.
@@ -870,7 +941,7 @@ pub fn build_audited(
     audit: &mut Audit<'_>,
     load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, Some(audit), load)
+    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, Some(audit), None, load)
 }
 
 /// Opt in to one bounded wave of independent roots from immutable table words
@@ -889,7 +960,7 @@ pub fn build_with_parameter_table_seeds(
     if readonly.is_empty() {
         return Err("parameter-table seeding requires admitted immutable data".into());
     }
-    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), Some(in_code), None, load)
+    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), Some(in_code), None, None, load)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -902,9 +973,10 @@ fn build_cached(
     mut cache: cache::Cache,
     seed_code: Option<&dyn Fn(Address) -> bool>,
     mut audit: Option<&mut Audit<'_>>,
+    mut exported: Option<&mut ExportSummaries>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, max_region_nodes, cache: _ } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, linked, exports, max_region_nodes, cache: _ } = options;
     let max_region_nodes = max_region_nodes.unwrap_or(MAX_REGION_NODES);
     let declared_body = |entry: &Address| declared.and_then(|bodies| bodies.get(entry));
     let proved_body = |entry: &Address| proved.filter(|_| declared_body(entry).is_none()).and_then(|bodies| bodies.get(entry));
@@ -997,6 +1069,10 @@ fn build_cached(
             }
         }
     }
+    // An exported function's summary outlives its callers in this image.
+    for export in exports.into_iter().flatten() {
+        if let Some(&i) = indices.get(export) { needed[i] += 1; }
+    }
     let mut hints: Vec<_> = catalog.iter_mut().map(|item| std::mem::take(&mut item.guarded)).collect();
     let exact_before = planning.exact;
     let mut plan_reads = Duration::ZERO;
@@ -1083,6 +1159,15 @@ fn build_cached(
         }
     }
     let mut imports = BTreeMap::<Address, Effects>::new();
+    // Calls bound to another image's exports take the summaries its index exports.
+    for (&at, (summary, placement)) in linked.into_iter().flatten() {
+        if indices.contains_key(&at) {
+            return Err(format!("linked import {at:?} is also a function of this image"));
+        }
+        let (effects, scheme) = summary.import(placement)?;
+        imports.insert(at, effects);
+        schemes.insert(at, scheme);
+    }
     // Summaries of imported callees with proved entry intervals; see
     // `specialization::footprints`.
     let mut footprint_variants = effects::Variants::new();
@@ -1477,6 +1562,17 @@ fn build_cached(
                     }
                 }
             }
+        }
+    }
+    for export in exports.into_iter().flatten() {
+        let scheme = schemes.remove(export);
+        for key in scheme.iter().flat_map(|scheme| scheme.variant_keys().collect::<Vec<_>>()) {
+            variants.forget(*export, key);
+        }
+        let summary = imports.get(export).filter(|e| !e.declared && !e.proved_receipt).zip(scheme.as_ref())
+            .map(|(effects, scheme)| effects::ExportSummary::new(effects, scheme));
+        if let (Some(exported), Some(summary)) = (exported.as_deref_mut(), summary) {
+            exported.insert(*export, summary);
         }
     }
     debug_assert_eq!(variants.held, 0);
