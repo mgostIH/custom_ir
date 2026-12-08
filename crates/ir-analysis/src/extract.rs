@@ -188,6 +188,25 @@ fn data_lane(abi: &Abi<'_>, r: RegId) -> bool {
         ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } if reg == r)
 }
 
+fn transfer_use(abi: &Abi<'_>, block: &Block, continuation: Option<&Block>) -> TransferUse {
+    let mut inputs = BTreeMap::new();
+    for inst in block.insts.iter().rev().take_while(|i| !opaque(&i.op)) {
+        if let Op::WriteReg(r, w) = inst.op && abi.args.contains(&r) {
+            inputs.entry(r.0).or_insert(w);
+        }
+    }
+    let mut outputs = BTreeMap::new();
+    let mut replaced = BTreeSet::new();
+    for inst in continuation.into_iter().flat_map(|b| &b.insts).take_while(|i| !opaque(&i.op)) {
+        match inst.op {
+            Op::WriteReg(r, _) => { replaced.insert(r); }
+            Op::ReadReg(r, w) if abi.results.contains(&r) && !replaced.contains(&r) => { outputs.entry(r.0).or_insert(w); }
+            _ => {}
+        }
+    }
+    TransferUse { abi: abi.name.into(), jump: continuation.is_none(), inputs: inputs.into_iter().collect(), outputs: outputs.into_iter().collect() }
+}
+
 impl Interface {
     fn checked_writes(&self, bit: Option<bool>) -> Option<&Regs> {
         self.fixed_writes.as_ref().and_then(|(required, writes)| (bit == Some(*required)).then_some(writes))
@@ -1280,7 +1299,7 @@ pub(crate) fn extract(
             }
         }
         match &bb.term {
-            Term::Call { target, .. } => {
+            Term::Call { target, continuation, .. } => {
                 if destination(&bb.term).is_none() {
                     // A computed call target is a code pointer, and so is the value
                     // it is derived from by clearing mode or alignment bits.
@@ -1290,6 +1309,8 @@ pub(crate) fn extract(
                     };
                     let origins = x.sources.at(Site::Term(block));
                     x.require(node, Tag::CodePointer, Strong, &origins);
+                    let usage = transfer_use(abi, bb, Some(&f.blocks[continuation.block.0 as usize]));
+                    for &o in origins.iter() { x.g.transfer_sites.entry(o).or_default().insert(usage.clone()); }
                 }
                 let footprint = call_interfaces.interface(block, &bb.term);
                 let mode = call_tokens.bit(&bb.term);
@@ -1363,6 +1384,8 @@ pub(crate) fn extract(
                     };
                 let origins = x.sources.at(Site::Term(block));
                 x.require(node, Tag::CodePointer, Strong, &origins);
+                let usage = transfer_use(abi, bb, None);
+                for &o in origins.iter() { x.g.transfer_sites.entry(o).or_default().insert(usage.clone()); }
             }
             Term::IndirectJump { .. } | Term::Jump(_) | Term::TrapExit(_) => {}
         }
@@ -1565,7 +1588,7 @@ mod tests {
                 local.signature.params[0],
                 Claim { direction: Requires, strength: Strong, tag },
             )];
-            assert!(origins.iter().copied().eq([Origin { function: key, site, address }]));
+            assert!(origins.iter().copied().eq([Origin { image: None, function: key, site, address }]));
         }
         Ok(())
     }

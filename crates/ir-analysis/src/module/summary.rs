@@ -1,7 +1,7 @@
 use super::components;
 use crate::{
     Signature,
-    model::{AffineKind, Claim, Field, Graph, Node, Tag, Witnesses},
+    model::{AffineKind, Claim, Field, Graph, Node, Tag},
     solve::{Disjoint, Saturation},
 };
 use ir_core::ast::Width;
@@ -119,6 +119,13 @@ pub(super) fn project(
         if let Some(port) = port {
             for (&claim, origins) in &solved.types[node].evidence {
                 out.observe(port, claim, origins);
+                if claim.tag == Tag::CodePointer {
+                    for origin in origins.iter() {
+                        if let Some(uses) = g.transfer_sites.get(origin) {
+                            out.transfer_sites.entry(*origin).or_insert_with(|| uses.clone());
+                        }
+                    }
+                }
             }
         }
     }
@@ -249,9 +256,7 @@ fn project_extensions(g: &Graph, solved: &Saturation<'_>, live: &[bool]) -> Vec<
     out
 }
 
-/// Walk steps one subtype projection may take. Each step emits at most one edge,
-/// so this also bounds the projected relations: eliminating a transit node with
-/// many ports on each side would otherwise materialize their full product.
+/// Total input edges and attempted bypass edges in one projection.
 const PROJECTION_STEPS: usize = 16_000_000;
 
 /// Preserve directed transit, common subtypes for store/load interaction, and
@@ -272,7 +277,12 @@ fn project_subtypes_within(
     limit: usize,
     steps: usize,
 ) -> Result<(), String> {
-    let mut forward = vec![Vec::new(); g.count];
+    let mut remaining = steps;
+    let mut charge = |n| {
+        remaining = remaining.checked_sub(n).ok_or("type summary projection exceeds analysis work budget")?;
+        Ok::<(), String>(())
+    };
+    let mut reverse = vec![Vec::new(); g.count];
     let mut weak = Disjoint::new(g.count);
     for (a, b) in g.subtypes.iter().copied().chain(
         g.affines
@@ -280,35 +290,43 @@ fn project_subtypes_within(
             .filter(|a| a.identity())
             .map(|a| (a.base, a.result)),
     ) {
-        forward[a.0].push(b.0);
+        charge(1)?;
+        reverse[b.0].push(a.0);
         weak.join(a.0, b.0);
     }
-    let from_port = reachable(
-        &forward,
-        ports.iter().enumerate().filter_map(|(n, p)| p.map(|_| n)),
-    );
-    let mut walk = Walk {
-        graph: &forward,
-        ports,
-        seen: vec![usize::MAX; g.count],
-        stack: Vec::new(),
-        remaining: steps,
-    };
-    let mut lower_bounds = BTreeSet::new();
-    for (root, port) in ports.iter().copied().enumerate() {
-        if let Some(port) = port {
-            walk.next_ports(root, |next| out.flow(port, next))?;
-        } else if !from_port[root] && forward[root].len() > 1 {
-            let mut successors = BTreeSet::new();
-            walk.next_ports(root, |next| {
-                successors.insert(next);
-            })?;
-            if successors.len() > 1 && lower_bounds.insert(successors.clone()) {
-                let hub = fresh(out, limit)?;
-                for next in successors {
-                    out.flow(hub, next);
-                }
+    let reaches = reachable(&reverse, ports.iter().enumerate().filter_map(|(n, p)| p.map(|_| n)));
+    let mut ports = ports.to_vec();
+    let mut pred = vec![BTreeSet::new(); g.count];
+    let mut succ = vec![BTreeSet::new(); g.count];
+    for (b, predecessors) in reverse.into_iter().enumerate().filter(|(b, _)| reaches[*b]) {
+        for a in predecessors {
+            if a != b { pred[b].insert(a); succ[a].insert(b); }
+        }
+    }
+    // Measure degrees in the current graph: earlier contractions can turn
+    // two small diamonds into a much larger product.
+    for v in 0..g.count {
+        if ports[v].is_some() || !reaches[v] { continue; }
+        let (p, s) = (pred[v].len(), succ[v].len());
+        // A common lower bound is itself a witness for store/load interaction.
+        if (p == 0 && s > 1) || p.saturating_mul(s) > p.saturating_add(s) {
+            ports[v] = Some(fresh(out, limit)?);
+            continue;
+        }
+        let before = std::mem::take(&mut pred[v]);
+        let after = std::mem::take(&mut succ[v]);
+        charge(p * s)?;
+        for &b in &after { pred[b].remove(&v); }
+        for a in before {
+            succ[a].remove(&v);
+            for &b in &after {
+                if a != b && succ[a].insert(b) { pred[b].insert(a); }
             }
+        }
+    }
+    for (a, after) in succ.into_iter().enumerate() {
+        if let Some(from) = ports[a] {
+            for b in after { out.flow(from, ports[b].expect("retained successor")); }
         }
     }
 
@@ -343,37 +361,11 @@ fn fresh(g: &mut Graph, limit: usize) -> Result<Node, String> {
     Ok(g.fresh())
 }
 
-struct Walk<'a> {
-    graph: &'a [Vec<usize>],
-    ports: &'a [Option<Node>],
-    seen: Vec<usize>,
-    stack: Vec<usize>,
-    remaining: usize,
-}
-
-impl Walk<'_> {
-    fn next_ports(&mut self, root: usize, mut visit: impl FnMut(Node)) -> Result<(), String> {
-        self.stack.extend(&self.graph[root]);
-        self.seen[root] = root;
-        while let Some(n) = self.stack.pop() {
-            self.remaining = self.remaining.checked_sub(1)
-                .ok_or("type summary projection exceeds analysis work budget")?;
-            if std::mem::replace(&mut self.seen[n], root) != root {
-                if let Some(port) = self.ports[n] {
-                    visit(port);
-                } else {
-                    self.stack.extend(&self.graph[n]);
-                }
-            }
-        }
-        Ok(())
-    }
-}
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum Link<'a> {
+enum Link {
     Sub(bool),
-    Field(bool, Field, Option<&'a Witnesses>),
+    Field(bool, Field),
     Affine(bool, i64, Width, AffineKind),
     Extension(bool, Tag),
 }
@@ -392,17 +384,8 @@ fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<N
         add_edge(a, b, Link::Sub(true), Link::Sub(false));
         values[a.0].push(b.0);
     }
-    for observation @ &(base, field, target) in &g.fields {
-        let origins = g
-            .field_origins
-            .get(observation)
-            .filter(|set| !set.is_empty());
-        add_edge(
-            base,
-            target,
-            Link::Field(true, field, origins),
-            Link::Field(false, field, origins),
-        );
+    for &(base, field, target) in &g.fields {
+        add_edge(base, target, Link::Field(true, field), Link::Field(false, field));
     }
     for a in &g.affines {
         add_edge(
@@ -425,6 +408,12 @@ fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<N
     for &n in roots {
         pins[n.0] = Some(n);
     }
+    // Caller constraints can close a cycle through either port after projection.
+    // The affine solver counts its distinct sources, including in that new cycle.
+    for affine in &g.affines {
+        pins[affine.base.0] = Some(affine.base);
+        pins[affine.result.0] = Some(affine.result);
+    }
     // Widening distinguishes entries and ranks in a cycle. Do not quotient its
     // value states: keep the original affine cycle even when its labels coincide.
     if !g.affines.is_empty() {
@@ -436,9 +425,9 @@ fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<N
             }
         }
     }
-    let mut evidence = vec![Vec::<(Claim, &Witnesses)>::new(); g.count];
-    for (&(node, claim), origins) in &g.tag_origins {
-        evidence[node.0].push((claim, origins));
+    let mut evidence = vec![Vec::<Claim>::new(); g.count];
+    for &(node, claim) in g.tag_origins.keys() {
+        evidence[node.0].push(claim);
     }
     let keys = pins.into_iter().zip(evidence).zip(widths).enumerate()
         .map(|(i, key)| (key, relations[i].is_empty()));
@@ -457,6 +446,7 @@ fn remap(g: Graph, v: &[Node]) -> Graph {
     if v.iter().enumerate().all(|(i, n)| i == n.0) { return g; }
     let mut out = Graph {
         count: v.iter().map(|n| n.0 + 1).max().unwrap_or(0),
+        transfer_sites: g.transfer_sites,
         ..Graph::default()
     };
     for (a, b) in g.subtypes {
@@ -486,6 +476,11 @@ fn remap(g: Graph, v: &[Node]) -> Graph {
                 existing.merge(&origins);
             })
             .or_insert(origins);
+    }
+    if !out.transfer_sites.is_empty() {
+        let retained: BTreeSet<_> = out.tag_origins.iter().filter(|((_, c), _)| c.tag == Tag::CodePointer)
+            .flat_map(|(_, origins)| origins.iter().copied()).collect();
+        out.transfer_sites.retain(|site, _| retained.contains(site));
     }
     for ((base, field, target), origins) in g.field_origins {
         out.field_origins
@@ -562,9 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn eliminating_a_transit_node_between_many_ports_is_metered() -> Result<(), String> {
-        // A_i <: v <: B_j keeping only the A and B ports: projecting `v` away needs
-        // an edge per pair, which the step budget bounds instead of materializing.
+    fn keeps_a_transit_hub_between_many_ports() -> Result<(), String> {
         const SIDE: usize = 40;
         let mut g = Graph::default();
         let v = g.fresh();
@@ -575,14 +568,14 @@ mod tests {
             if i < SIDE { g.flow(n, v) } else { g.flow(v, n) }
             ports[n.0] = Some(out.fresh());
         }
-        let product = SIDE * SIDE;
-        let mut full = Graph { count: out.count, ..Graph::default() };
-        project_subtypes_within(&g, &ports, &mut full, 1_000, 2 * product)?;
-        assert_eq!(full.subtypes.len(), product);
-        let error = project_subtypes_within(&g, &ports, &mut out, 1_000, product / 2)
-            .err().ok_or("the projection must exceed its budget")?;
-        assert!(error.contains("budget"), "{error}");
-        assert!(out.subtypes.len() <= product / 2);
+        project_subtypes_within(&g, &ports, &mut out, 1_000, 2 * SIDE)?;
+        assert_eq!(out.subtypes.len(), 2 * SIDE);
+        assert_eq!(out.count, 2 * SIDE + 1);
+        let hub = Node(2 * SIDE);
+        for i in 0..SIDE {
+            assert!(out.subtypes.contains(&(Node(i), hub)));
+            assert!(out.subtypes.contains(&(hub, Node(SIDE + i))));
+        }
         Ok(())
     }
 }

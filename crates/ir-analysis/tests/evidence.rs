@@ -81,6 +81,7 @@ fn actual_thumb_ldrh_is_not_a_strong_unsigned_consumer() -> Result<(), String> {
             ty,
             weak,
             &[Origin {
+                image: None,
                 function: FN,
                 site: Site::Inst(BlockId(block as u32), ext_index),
                 address: Some(FN),
@@ -91,6 +92,7 @@ fn actual_thumb_ldrh_is_not_a_strong_unsigned_consumer() -> Result<(), String> {
                 ty,
                 strong,
                 &[Origin {
+                    image: None,
                     function: FN,
                     site: cmp_site,
                     address: None,
@@ -107,6 +109,7 @@ fn actual_thumb_ldrh_is_not_a_strong_unsigned_consumer() -> Result<(), String> {
         };
         let base = &a.types[a.values[&(FN, base_id)].0];
         let load_origin = Origin {
+            image: None,
             function: FN,
             site: load_site,
             address: Some(FN),
@@ -140,6 +143,7 @@ fn repeated_demands_keep_bounded_deterministic_witnesses() -> Result<(), String>
     let ty = &a.types[a.signatures[&FN].params[0].0];
     let origins: Vec<_> = (0..Witnesses::LIMIT)
         .map(|i| Origin {
+            image: None,
             function: FN,
             site: Site::Inst(BlockId(0), i),
             address: None,

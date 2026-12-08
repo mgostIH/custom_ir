@@ -99,7 +99,8 @@ pub(super) fn conflicts(out: &mut impl Write, layout: &Layout<'_>, node: Node, f
 }
 
 fn witness(out: &mut (impl Write + ?Sized), origin: &Origin, same_function: Option<Address>) -> io::Result<()> {
-    if same_function != Some(origin.function) { write!(out, "{}:", Addr(origin.function))?; }
+    if let Some(image) = origin.image { write!(out, "linked({image}):")?; }
+    if origin.image.is_some() || same_function != Some(origin.function) { write!(out, "{}:", Addr(origin.function))?; }
     write!(out, "{}", At(origin.site))?;
     if let Some(pc) = origin.address { write!(out, "@{}", Addr(pc))?; }
     Ok(())

@@ -121,6 +121,8 @@ pub type CodePointer = fn(u64) -> Option<Address>;
 /// Register-based ABI evidence for analyses. `stack_alignment` describes SP itself at entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Abi<'a> {
+    /// Attribution for observations made under this register convention.
+    pub name: &'a str,
     pub stack_pointer: RegId,
     /// State of instruction fetch, not a data argument or return port.
     pub program_counter: Option<RegId>,

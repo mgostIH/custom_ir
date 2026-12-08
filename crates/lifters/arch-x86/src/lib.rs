@@ -119,6 +119,7 @@ pub const UNDEFINED_RESULT: u32 = 1;
 /// application-controlled in Linux user mode (`WRGSBASE`, `arch_prctl`), so a
 /// call may change it.
 pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
+    name: "sysv",
     stack_pointer: RSP,
     program_counter: Some(RIP),
     stack_alignment: 8,
@@ -148,6 +149,7 @@ pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
 /// vector registers are the 128-bit XMM6–XMM15. `GS_BASE` preserves the
 /// Windows user-mode thread pointer across ABI-conforming calls.
 pub const WIN64: arch_common::Abi<'static> = arch_common::Abi {
+    name: "win64",
     call_stack_home: 32,
     args: &[RegId(1), RegId(2), RegId(8), RegId(9)],
     results: &[RegId(0)],

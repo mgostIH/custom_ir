@@ -1570,13 +1570,18 @@ impl Index {
         if let Some(table) = &self.exports {
             record(&mut out, &mut buffer, &mut remaining, Record::Exports { image: table.image, symbols: table.symbols.len() })?;
             for data in &table.symbols {
-                // A summary too large for a record leaves its export unlinkable.
-                let bare;
-                let row: BorrowedRecord<'_> = Record::Export { data };
-                let fits = serde_json::to_vec(&row).is_ok_and(|bytes| bytes.len() < MAX_RECORD_BYTES);
-                let data = if fits { data } else {
-                    bare = Export { summary: None, ..data.clone() };
-                    &bare
+                // Structure is optional: don't discard a linkable ABI/effect
+                // summary merely because its additional graph exceeded the cap.
+                let fits = |data: &Export| {
+                    let row: BorrowedRecord<'_> = Record::Export { data };
+                    serde_json::to_vec(&row).is_ok_and(|bytes| bytes.len() < MAX_RECORD_BYTES)
+                };
+                let mut smaller;
+                let data = if fits(data) { data } else {
+                    smaller = data.clone();
+                    if let Some(summary) = &mut smaller.summary { summary.omit_oversized_structure(); }
+                    if !fits(&smaller) { smaller.summary = None; }
+                    &smaller
                 };
                 record(&mut out, &mut buffer, &mut remaining, Record::Export { data })?;
             }

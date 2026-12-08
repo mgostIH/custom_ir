@@ -59,6 +59,8 @@ pub struct ExportSummary {
     effects: WireEffects,
     interface: WireInterface,
     returns: WireReturns,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    structure: Option<crate::module::wire::Structure>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -387,6 +389,12 @@ impl WireInterface {
 }
 
 impl ExportSummary {
+    /// Keep the effect/interface export linkable when only optional structure
+    /// pushes the record over the index byte cap.
+    pub fn omit_oversized_structure(&mut self) {
+        self.structure = Some(crate::module::wire::Structure::OverBudget);
+    }
+
     /// The summary callers in another image take: `effects` as
     /// [`Effects::for_import`] gives them, and the function's scheme. A
     /// value no wire form describes (wider than a word) is left out, which
@@ -421,6 +429,7 @@ impl ExportSummary {
                 }).collect(),
             },
             interface: WireInterface::new(scheme.interface()),
+            structure: Some(crate::module::wire::Structure::export(scheme)),
             returns: WireReturns {
                 mode: returns.mode(),
                 values: returns.iter().filter_map(|(reg, value)| Some((reg.0, WireValue::new(value)?))).collect(),
@@ -477,9 +486,8 @@ impl ExportSummary {
     }
 
     /// The summary in the importer's address space ([`Placement`]), marked
-    /// [`Effects::linked`], and the scheme its callers use (its type
-    /// constraints withheld). No witness site or address of the exporting
-    /// image's code comes along.
+    /// [`Effects::linked`]. Without an image identity structural constraints
+    /// and scoped claims are withheld; foreign PCs never become local sites.
     pub fn import(&self, placements: &[Placement]) -> Result<(Effects, Scheme), String> {
         self.import_with_source(placements, None)
     }
@@ -571,6 +579,10 @@ impl ExportSummary {
             }
         }
         let returns = ReturnValues::from_parts(returns.mode, values, claims, returns.never);
-        Ok((effects, Scheme::linked(self.interface.get(), returns)))
+        let mut scheme = Scheme::linked(self.interface.get(), returns);
+        if let (Some(structure), Some(hash)) = (&self.structure, image_sha1) {
+            structure.install(&mut scheme, hash)?;
+        }
+        Ok((effects, scheme))
     }
 }

@@ -1175,6 +1175,7 @@ mod tests {
         }
         let field = load(0);
         let [left, right] = [a, b].map(|base| Origin {
+            image: None,
             function: Address { context: ARM, pc: 0 },
             site: Site::Inst(BlockId(0), base.0),
             address: None,
@@ -1242,6 +1243,7 @@ mod tests {
             let mut origins = Witnesses::default();
             for index in indices {
                 origins.insert(Origin {
+                    image: None,
                     function: Address { context: ARM, pc: 0 },
                     site: Site::Inst(BlockId(0), index),
                     address: None,

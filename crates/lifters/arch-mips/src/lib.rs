@@ -30,6 +30,7 @@ pub const FCSR: RegId = RegId(67);
 /// An O32 `sw`/`lw` spill round trip preserves the low word of a GPR and
 /// sign-extends it; it does not preserve arbitrary 64-bit entry data.
 pub const O32: Abi<'static> = Abi {
+    name: "o32",
     stack_pointer: RegId(29),
     program_counter: Some(PC),
     stack_alignment: 8,

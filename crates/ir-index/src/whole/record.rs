@@ -415,6 +415,7 @@ impl Schemas<'_, '_> {
                 text
             }
         };
+        self.layout.write_transfer_uses(&mut ty, node);
         if let Some(view) = self.layout.interior_view(node) {
             let _ = write!(ty, " -> S{}{:+}", self.name(view.root), view.offset);
         } else if let Some(shape) = self.layout.shape(node) {

@@ -51,11 +51,13 @@ fn tag(tag: Tag) -> &'static str {
 }
 
 fn origin(origin: &Origin) -> Value {
-    json!({
+    let mut row = json!({
         "function": address(origin.function),
         "site": site(origin.site),
         "pc": origin.address.map(address),
-    })
+    });
+    if let Some(image) = origin.image { row["image_sha1"] = image.to_string().into(); }
+    row
 }
 
 fn witnesses(witnesses: &Witnesses) -> Value {

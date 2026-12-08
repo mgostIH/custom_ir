@@ -9,9 +9,10 @@ use std::{
     ops::Index,
     sync::Arc,
 };
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct Node(pub usize);
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Tag {
     Integer,
     Signed,
@@ -25,28 +26,41 @@ pub enum Tag {
     CodePointer,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Direction {
     Requires,
     Produces,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Strength {
     Weak,
     Strong,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct Claim {
     pub direction: Direction,
     pub strength: Strength,
     pub tag: Tag,
 }
 
+/// SHA-1 of the image in whose original coordinates a linked witness is stated.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct SourceImage(pub [u8; 20]);
+
+impl std::fmt::Display for SourceImage {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 { write!(out, "{byte:02x}")?; }
+        Ok(())
+    }
+}
+
 /// A site in the *originating* function, even on an instantiated callee summary.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct Origin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<SourceImage>,
     pub function: Address,
     pub site: Site,
     /// Only populated from caller-supplied provenance matching the analyzed IR.
@@ -70,6 +84,7 @@ impl Witnesses {
         if let Some(bundle) = provenance.and_then(|p| p.get(&lookup)) {
             for source in bundle.iter() {
                 set.insert(Origin {
+                    image: None,
                     function,
                     site,
                     address: Some(source.address),
@@ -78,6 +93,7 @@ impl Witnesses {
         }
         if set.is_empty() {
             set.insert(Origin {
+                image: None,
                 function,
                 site,
                 address: None,
@@ -132,7 +148,7 @@ impl Witnesses {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum AccessKind {
     Load,
     Store,
@@ -142,7 +158,7 @@ pub enum AccessKind {
 /// it never share a closure label, so a store in one byte order cannot become a
 /// scalar flow into a load of the same bytes in the other. Layouts still merge
 /// them into one field by offset and width.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct Field {
     pub offset: i64,
     pub width: Width,
@@ -193,7 +209,7 @@ pub struct StridedAccess {
 }
 
 /// A directional address preimage, from a derived address back to its base.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct Affine {
     pub base: Node,
     pub result: Node,
@@ -202,7 +218,7 @@ pub struct Affine {
     pub kind: AffineKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum AffineKind {
     /// `result = base + delta` modulo the arithmetic width.
     Exact,
@@ -236,6 +252,20 @@ impl Affine {
     }
 }
 
+/// Describes use of a computed target, not its formals or possible destinations.
+/// Inputs are ABI lanes explicitly written before this transfer; outputs are
+/// ABI lanes read before replacement in its immediate continuation.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferUse {
+    pub abi: String,
+    pub jump: bool,
+    pub inputs: Vec<(u16, Width)>,
+    pub outputs: Vec<(u16, Width)>,
+}
+
+pub type TransferSites = BTreeMap<Origin, BTreeSet<TransferUse>>;
+
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
     pub count: usize,
@@ -246,6 +276,7 @@ pub struct Graph {
     pub produces: BTreeSet<(Node, Tag)>,
     pub tag_origins: BTreeMap<(Node, Claim), Witnesses>,
     pub field_origins: BTreeMap<(Node, Field, Node), Witnesses>,
+    pub transfer_sites: TransferSites,
     /// Extension of a narrow operand to a wide result. Not a subtype/copy edge.
     pub extensions: BTreeSet<(Node, Node, Tag)>,
 }

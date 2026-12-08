@@ -232,6 +232,7 @@ fn at(pc: u64) -> Address {
 
 fn origin(site: usize) -> Origin {
     Origin {
+        image: None,
         function: at(8192),
         site: Site::Inst(BlockId(0), site),
         address: None,

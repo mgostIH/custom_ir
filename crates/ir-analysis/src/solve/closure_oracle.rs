@@ -265,6 +265,7 @@ fn variance_reopens_affine_projection_without_promoting_inherited_fields() -> Re
     g.field(second_base, store(20), output);
     g.field(aligned, store(4), guard);
     let origin = Origin {
+        image: None,
         function: Address { context: ARM, pc: 0 },
         site: Site::Inst(BlockId(0), 0),
         address: None,
@@ -393,6 +394,7 @@ fn staged_affine_deltas_match_full_rescans() -> Result<(), String> {
             let row = (Node(i), load([-4, 0, 4][choose(3)]), Node(8 + choose(2)));
             g.field(row.0, row.1, row.2);
             g.field_origins.entry(row).or_default().insert(Origin {
+                image: None,
                 function: Address { context: ARM, pc: 0 },
                 site: Site::Inst(BlockId(0), i),
                 address: None,
@@ -531,7 +533,7 @@ fn hubs_preserve_pairs_weak_components_sketches_and_evidence() -> Result<(), Str
                 strength: Strength::Strong,
                 tag: [Tag::Signed, Tag::Pointer][choose(2)],
             };
-            let origin = Origin { function: Address { context: ARM, pc: 0 }, site: Site::Inst(BlockId(0), i), address: None };
+            let origin = Origin { image: None, function: Address { context: ARM, pc: 0 }, site: Site::Inst(BlockId(0), i), address: None };
             let mut origins = Witnesses::default();
             origins.insert(origin);
             g.observe(Node(choose(24)), claim, &origins);

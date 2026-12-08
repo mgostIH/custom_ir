@@ -305,6 +305,7 @@ fn private_spills_require_an_abi_valid_entry_stack() -> Result<(), String> {
     let reg = RegId(7);
     for (displacement, alignment, access_alignment, depth, reachable) in offset_cases {
         let abi = Abi {
+            name: "test",
             stack_pointer: reg,
             program_counter: None,
             stack_alignment: alignment,

@@ -167,6 +167,7 @@ pub struct Layout<'a> {
     shapes: Vec<Shape>,
     regions: Vec<Region>,
     locals: BTreeMap<Address, Vec<Local<'a>>>,
+    transfer_sites: &'a TransferSites,
 }
 
 const TAGS: [Tag; 8] = [
@@ -462,6 +463,7 @@ impl<'a> Layout<'a> {
                 let mut fields = Fields::default();
                 for access in &accesses {
                     fields.insert(access.field, access.payload, None).insert(Origin {
+                        image: None,
                         function: key.function, site: access.site, address: None,
                     });
                 }
@@ -497,6 +499,7 @@ impl<'a> Layout<'a> {
             locals.insert(function, scoped);
         }
         Ok(Self {
+            transfer_sites: &analysis.constraints.transfer_sites,
             scalars,
             node_shapes,
             node_views,
@@ -536,6 +539,31 @@ impl<'a> Layout<'a> {
         self.locals.get(&function).map_or(&[], Vec::as_slice)
     }
 
+    /// Retained witnessed uses of this value as a computed transfer target.
+    /// A reported lane is a call-site observation, not a proved callee formal.
+    pub fn transfer_uses(&self, node: Node) -> impl Iterator<Item = (&Origin, &TransferUse)> {
+        let claim = Claim { tag: Tag::CodePointer, strength: Strength::Strong, direction: Direction::Requires };
+        self.scalar(node).and_then(|s| s.evidence.get(&claim)).into_iter().flat_map(Witnesses::iter)
+            .flat_map(|origin| self.transfer_sites.get(origin).into_iter().flatten().map(move |usage| (origin, usage)))
+    }
+
+    pub fn write_transfer_uses(&self, text: &mut String, node: Node) {
+        let mut displayed = BTreeSet::new();
+        for (_, usage) in self.transfer_uses(node) {
+            if !displayed.insert(usage) { continue; }
+            let _ = write!(text, " [observed {} {}", if usage.jump { "jump" } else { "call" }, usage.abi);
+            for (name, ports) in [("prepared", &usage.inputs), ("read-after", &usage.outputs)] {
+                let _ = write!(text, " {name}=(");
+                for (i,(reg,width)) in ports.iter().enumerate() {
+                    if i != 0 { text.push(','); }
+                    let _ = write!(text, "r{reg}:{width}");
+                }
+                text.push(')');
+            }
+            text.push(']');
+        }
+    }
+
     /// Concise type and definition-site facts; conflicts additionally show their witnesses.
     pub fn render_node(&self, node: Node) -> String {
         let Some(scalar) = self.scalar(node) else {
@@ -560,6 +588,7 @@ impl<'a> Layout<'a> {
                 format!("conflict({tags})")
             }
         };
+        self.write_transfer_uses(&mut text, node);
         if let Some(view) = self.interior_view(node) {
             let sign = if view.offset < 0 { '-' } else { '+' };
             let _ = write!(
@@ -820,6 +849,7 @@ fn write_evidence(text: &mut String, scalar: &Scalar<'_>, keep: impl Fn(Claim) -
         }
         let _ = write!(text, "[{direction} {strength} {}", tag_name(claim.tag));
         for origin in witnesses.iter() {
+            if let Some(image) = origin.image { let _ = write!(text, " linked({image})"); }
             let _ = write!(
                 text,
                 " @ {}/{}",

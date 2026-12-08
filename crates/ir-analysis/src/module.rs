@@ -21,6 +21,7 @@ use std::{
 
 pub mod components;
 mod summary;
+pub(crate) mod wire;
 
 fn rebase(n: Node, offset: usize) -> Node {
     Node(n.0 + offset)
@@ -105,6 +106,9 @@ fn append(g: &mut Graph, source: &Graph, limit: usize) -> Result<usize, String> 
         result: v(a.result),
         ..*a
     }));
+    for (&origin, uses) in &source.transfer_sites {
+        g.transfer_sites.entry(origin).or_default().extend(uses.iter().cloned());
+    }
     Ok(offset)
 }
 
@@ -346,6 +350,7 @@ fn without(g: &Graph, omitted: &[(usize, usize)]) -> Graph {
         requires: g.requires.iter().copied().filter(|&(n, _)| keep(n)).collect(),
         produces: g.produces.iter().copied().filter(|&(n, _)| keep(n)).collect(),
         tag_origins: g.tag_origins.iter().filter(|((n, _), _)| keep(*n)).map(|(&k, w)| (k, w.clone())).collect(),
+        transfer_sites: g.transfer_sites.clone(),
         field_origins: g.field_origins.iter().filter(|((a, _, b), _)| keep(*a) && keep(*b))
             .map(|(&k, w)| (k, w.clone())).collect(),
         extensions: g.extensions.iter().copied().filter(|&(a, b, _)| keep(a) && keep(b)).collect(),

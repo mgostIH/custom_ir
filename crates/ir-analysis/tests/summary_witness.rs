@@ -20,6 +20,7 @@ fn site(block: u32, inst: usize) -> Site {
 
 fn origin(pc: u64, block: u32, inst: usize) -> Origin {
     Origin {
+        image: None,
         function: at(pc),
         site: site(block, inst),
         address: None,

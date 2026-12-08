@@ -172,6 +172,10 @@ impl Report<'_> {
         let sources: BTreeSet<_> = witnesses
             .into_iter()
             .map(|origin| {
+                if let Some(image) = origin.image {
+                    return format!("linked({image}):{} {:?}{}", pc(origin.function), origin.site,
+                        origin.address.map_or_else(String::new, |at| format!(" @ {}", pc(at))));
+                }
                 origin.address.map_or_else(
                     || self.at(origin.function, origin.site),
                     |address| self.guest_in(origin.function, &pc(address)),

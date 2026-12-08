@@ -216,7 +216,7 @@ impl Walk<'_, '_> {
 }
 
 fn origin(index: usize) -> Origin {
-    Origin { function: Address { context: ARM, pc: 0 }, site: Site::Inst(BlockId(0), index), address: None }
+    Origin { image: None, function: Address { context: ARM, pc: 0 }, site: Site::Inst(BlockId(0), index), address: None }
 }
 
 fn load(offset: i64) -> Field {

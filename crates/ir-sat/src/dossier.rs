@@ -80,6 +80,7 @@ mod tests {
         let pc = Address { context: ContextId(0), pc: 0x1000 };
         let functions = BTreeMap::from([(pc, f)]);
         let abi = Abi { stack_pointer: RegId(13), stack_alignment: 4, call_return_stack_adjust: 0,
+            name: "test",
             program_counter: None,
             call_stack_home: 0, pointer_width: Width::B32, pointer_displacement: PointerDisplacement::Native,
             return_address: arch_common::ReturnAddress::None,

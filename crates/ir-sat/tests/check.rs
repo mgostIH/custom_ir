@@ -395,6 +395,7 @@ fn replay_rejects_a_private_stack_mapped_as_immutable_memory() -> Result<(), Str
             ret %p
     }")?;
     let abi = Abi {
+        name: "test",
         stack_pointer: RegId(7), program_counter: None, stack_alignment: 1, call_return_stack_adjust: 0,
         call_stack_home: 0, pointer_width: Width::B8, pointer_displacement: PointerDisplacement::Native,
         return_address: ReturnAddress::None, literal_pool_address: None, code_pointer: |_| None,
