@@ -82,6 +82,8 @@ pub struct CallInfo {
     pub stateful: Option<l3::StatefulCall>,
     /// Mode bit established by the actual architectural link write at this site.
     pub return_token_bit: Option<bool>,
+    /// Proved displacement of SP between this call and its continuation.
+    pub(crate) return_stack_delta: Option<i64>,
 }
 pub struct Analysis {
     /// Word and machine address widths when this ABI encodes pointers by sign extension.

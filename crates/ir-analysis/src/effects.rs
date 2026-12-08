@@ -1,6 +1,10 @@
 //! Register and may-memory effects over verified L1. Regions describe addresses
 //! touched by observed operations, not object bounds or alias classes.
 pub mod registers;
+mod out_writes;
+pub use out_writes::{MAX_OUT_WRITES, OutWrite};
+pub(crate) use out_writes::distinct_byte_spans;
+use out_writes::Fields;
 use crate::{
     Analysis,
     globals::{self, CellGround, CellKey, Globals},
@@ -543,6 +547,8 @@ pub struct Transfers {
     /// every target's summary in place of the trampoline's transfer, when each
     /// has one; otherwise the trampoline's.
     pub trampolines: BTreeMap<(Address, BlockId), Vec<Address>>,
+    /// Opt in to forwarding callee writes through ABI-private caller bytes.
+    pub private_stack_values: bool,
 }
 
 pub struct RegionEffects {
@@ -820,12 +826,18 @@ pub struct Effects {
     /// and never an address in its own frame. A caller's origins for the
     /// register after the call, not an effect.
     pub return_origins: BTreeMap<RegId, Vec<MemoryRegion>>,
-    /// A memory effect here (a region, an unknown or device flag, a delegated
-    /// witness) comes from a callee summary restricted to a proved interval
-    /// whose branch decision was followed through a private frame spill:
-    /// holds under the opt-in private-stack value contract. The register
+    /// Proved final payloads of exact entry-register-relative stores.
+    /// When [`Self::out_write_mode`] is set, only that link mode is covered.
+    pub out_writes: Vec<OutWrite>,
+    /// Memory effects (and any out-writes) rely on a callee summary restricted
+    /// to a proved interval whose branch decision was followed through a
+    /// private frame spill, or on an out-write reloaded from a private frame
+    /// slot: they hold under the opt-in private-stack value contract. Register
     /// facts never do ([`Self::memory_over`]).
     pub guarded: bool,
+    /// Local out-write reloads; their dependent call-argument places are not
+    /// published as unguarded known-caller evidence.
+    pub uses_out_write_values: bool,
     /// An effect uses a range variant at a call site that proved its precondition.
     /// It does not impose that precondition on all callers of the selected callee.
     pub range_specialized: bool,
@@ -884,6 +896,19 @@ impl Effects {
         self.fixed_return.is_none_or(|fixed| token == Some(fixed.bit))
     }
 
+    pub fn out_write_mode(&self) -> Option<bool> {
+        self.fixed_return.map(|fixed| fixed.bit)
+    }
+
+    fn out_write_safe(&self, token: Option<bool>) -> bool {
+        (self.returning_writes.is_some() || self.fixed_return.is_some()) && self.mode_matches(token)
+            && {
+                let (indirect, _, write) = self.coverage_for(token);
+                !write && !indirect
+            } && !self.unknown_call
+            && !self.trap_resumes && !self.device_read && !self.device_write && !self.barrier
+    }
+
     /// For a function with a return that is an exit in one link mode only:
     /// that incoming link bit, and (unresolved indirect, unknown reads,
     /// unknown writes) as a call establishing it imports them, after the
@@ -907,14 +932,18 @@ impl Effects {
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
             mut unknown_causes,
-            parameter_accesses, parameter_accesses_truncated, guarded, range_specialized, declared, proved_receipt, return_origins, ..
+            parameter_accesses, parameter_accesses_truncated, guarded, range_specialized, declared, proved_receipt, return_origins,
+            mut out_writes, ..
         } = self;
         // Past the export cap, nearby regions merge into hulls of their bytes
         // first; only what still does not fit is cut.
         let (memory_reads, cut_reads) = exported(memory_reads);
         let (memory_writes, cut_writes) = exported(memory_writes);
         if cut_reads { unknown_causes.read.insert(UnknownCause::ExportTruncation); }
-        if cut_writes { unknown_causes.write.insert(UnknownCause::ExportTruncation); }
+        if cut_writes {
+            unknown_causes.write.insert(UnknownCause::ExportTruncation);
+            out_writes.clear();
+        }
         if let Some((_, read, write)) = fixed_return.as_mut().and_then(|fixed| fixed.bounded.as_mut()) {
             *read |= cut_reads;
             *write |= cut_writes;
@@ -931,6 +960,7 @@ impl Effects {
             register_observer, stateful_callees,
             unknown_causes,
             guarded, range_specialized, declared, proved_receipt, return_origins,
+            out_writes,
             parameter_accesses_truncated: parameter_accesses_truncated
                 || parameter_accesses.len() > PROPAGATED_PARAMETER_ACCESSES,
             parameter_accesses: bounded_parameter_accesses(parameter_accesses),
@@ -1711,6 +1741,7 @@ struct State {
     // Registers definitely overwritten locally before this point. Calls preserve this
     // property, but a callee's *may*-writes cannot establish it.
     overwritten: BTreeSet<RegId>,
+    fields: Fields,
 }
 
 impl State {
@@ -1718,6 +1749,7 @@ impl State {
         self.regs.clone_from(&other.regs);
         self.losses.clone_from(&other.losses);
         self.overwritten.clone_from(&other.overwritten);
+        self.fields.copy_from(&other.fields);
     }
 
     fn apply(&mut self, inst: &Inst, values: &Values) {
@@ -1739,6 +1771,7 @@ impl State {
                 self.losses.extend(self.regs.keys().map(|&reg| (reg, loss)));
             }
             self.regs.clear();
+            self.fields.clear();
         }
     }
 
@@ -1799,11 +1832,13 @@ struct Entry {
     params: Vec<(Option<Origins>, CauseSet)>,
     /// Joins that changed each parameter, and each register, so far.
     refined: (Vec<u8>, FxHashMap<RegId, u8>),
+    /// The fields after all instructions of a normal-return block.
+    returned_fields: Fields,
 }
 
 impl Entry {
     fn new(state: State, params: Vec<(Option<Origins>, CauseSet)>) -> Self {
-        Self { refined: (vec![0; params.len()], FxHashMap::default()), state, params }
+        Self { refined: (vec![0; params.len()], FxHashMap::default()), state, params, returned_fields: Fields::default() }
     }
 
     /// `widen` on an edge back into a loop: there the places one progression
@@ -1814,7 +1849,7 @@ impl Entry {
         // value is at one of its places, each an exact displacement or a
         // progression, whichever edge it came by. Do not recover it from an
         // arbitrary reaching definition or a reversed type-sketch edge.
-        let mut changed = false;
+        let mut changed = self.state.fields.join(&state.fields, widen);
         let (param_counts, register_counts) = &mut self.refined;
         for (&reg, &loss) in &state.losses {
             self.state.losses.entry(reg).or_default().union(loss);
@@ -1870,6 +1905,8 @@ struct Definition {
     inst: Option<usize>,
     exact_constant: Option<Location>,
     current: Option<Origins>,
+    stack_value: Option<AbsVal>,
+    out_reload: bool,
     loss: CauseSet,
     users: Vec<usize>,
 }
@@ -1886,6 +1923,11 @@ fn operand(values: &Values, arg: &Operand) -> Option<Origins> {
         Operand::Imm(bits) => literal(bits).map(Origins::from),
         Operand::Value(id) => values.get(id)?.current,
     }
+}
+
+fn stack_operand(values: &Values, arg: &Operand) -> Option<AbsVal> {
+    let Operand::Value(id) = arg else { return None };
+    values.get(id)?.stack_value
 }
 
 fn operand_loss(values: &Values, arg: &Operand) -> CauseSet {
@@ -2166,14 +2208,17 @@ fn per_way_in(
     joined
 }
 
-fn define(values: &mut Values, id: ValueId, loc: Option<Origins>, loss: CauseSet, work: &mut Work) {
+fn define(values: &mut Values, id: ValueId, loc: Option<Origins>, loss: CauseSet, reload: Option<Option<AbsVal>>, work: &mut Work) {
     let def = values.get_mut(&id).expect("verified SSA definition");
     let next = def.exact_constant.map(Origins::from).or(loc);
     // Explanations ride the geometry's worklist; they never change its order
     // or budget, and a recovered origin needs no explanation.
     def.loss = if next.is_none() { loss } else { CauseSet::default() };
-    if def.current != next {
+    let stack_value = reload.flatten();
+    def.out_reload = reload.is_some();
+    if def.current != next || def.stack_value != stack_value {
         def.current = next;
+        def.stack_value = stack_value;
         for &user in &def.users {
             work.push(user);
         }
@@ -2185,6 +2230,25 @@ fn define(values: &mut Values, id: ValueId, loc: Option<Origins>, loss: CauseSet
 // places; the other facts are displacements from a base, exact or stepped.
 /// `returned` gives the return origins of the callee summarized for the call
 /// ending a block, if it has a finished summary.
+struct OutPaths<'a, 'r> {
+    frame: &'a crate::frame::Frame,
+    closed: Option<Option<bool>>,
+    lend: bool,
+    callee: &'a dyn Fn(BlockId) -> Option<&'r Effects>,
+}
+
+impl OutPaths<'_, '_> {
+    fn returning(&self, block: BlockId, term: &Term) -> bool {
+        self.closed.is_some() && match term {
+            Term::Return(_) => true,
+            Term::IndirectJump { .. } => self.frame.machine_returns.contains_key(&block)
+                || self.frame.fixed_returns.get(&block).is_some_and(|&bit| self.closed == Some(Some(bit))),
+            Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } | Term::TrapExit(_) => false,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn origins<'a>(
     key: Address,
     f: &Function,
@@ -2192,6 +2256,7 @@ fn origins<'a>(
     ranges: &ValueAnalysis,
     abi: &Abi<'_>,
     returned: &dyn Fn(BlockId) -> Option<&'a BTreeMap<RegId, Vec<MemoryRegion>>>,
+    out: OutPaths<'_, '_>,
     budget: &mut Budget,
 ) -> Result<(Values, Vec<Option<Entry>>), String> {
     let mut values = Values::default();
@@ -2221,6 +2286,8 @@ fn origins<'a>(
                     inst,
                     exact_constant: constant,
                     current: constant.map(Origins::from),
+                    stack_value: None,
+                    out_reload: false,
                     loss: CauseSet::default(),
                     users: Vec::new(),
                 },
@@ -2305,18 +2372,35 @@ fn origins<'a>(
         };
         let body = &f.blocks[block];
         let id = BlockId(block as u32);
-        let known = |arg: &Operand| ranges.operand(id, arg);
-        budget
-            .spend(1 + entry.state.regs.len() + entry.state.overwritten.len() + body.insts.len())?;
+        budget.spend(1 + entry.state.regs.len() + entry.state.overwritten.len()
+            + entry.state.fields.len() + body.insts.len())?;
         state.copy_from(&entry.state);
         for (p, &(loc, loss)) in body.params.iter().zip(&entry.params) {
-            let loc = loc.and_then(|set| narrowed(set, || known(&Operand::Value(p.id))));
-            define(&mut values, p.id, loc, loss, &mut work);
+            let loc = loc.and_then(|set| narrowed(set, || ranges.operand(id, &Operand::Value(p.id))));
+            define(&mut values, p.id, loc, loss, None, &mut work);
         }
         for inst in &body.insts {
+            let known = |arg: &Operand| stack_operand(&values, arg).or_else(|| ranges.operand(id, arg));
+            if let Op::WriteMem(access) = inst.op && (out.closed.is_some() || !state.fields.is_empty()) {
+                let address = &inst.args[0];
+                let dst = known(address).and_then(singleton).map(Origins::from)
+                    .or_else(|| narrowed(operand(&values, address)?, || known(address)));
+                let source = &inst.args[1];
+                state.fields.store(dst, access, known(source).and_then(crate::value::stored_value),
+                    operand(&values, source), width, out.closed.is_some());
+            }
             if let Some(p) = inst.results.first() {
                 let mut loss = CauseSet::default();
                 let loc = if let Op::ReadMem(access) = inst.op {
+                    if out.lend && !state.fields.is_empty() {
+                        let address = operand(&values, &inst.args[0]);
+                        let (value, origins) = state.fields.read(address, access, abi);
+                        if value.is_some() || origins.is_some() {
+                            let loc = value.and_then(singleton).map(Origins::from).or(origins);
+                            define(&mut values, p.id, loc, loss, Some(value), &mut work);
+                            continue;
+                        }
+                    }
                     ranges.spill_copies.get(&p.id).and_then(|source| values.get(source)?.current).or_else(|| {
                         let address = &inst.args[0];
                         let at = at_block(ranges, id, address).map(Origins::from)
@@ -2344,9 +2428,12 @@ fn origins<'a>(
                     if let Op::ReadReg(reg, _) = inst.op && let Some(&cause) = state.losses.get(&reg) { loss.union(cause); }
                     if let Some(&spill) = ranges.spill_copies.get(&p.id) { loss.union(operand_loss(&values, &Operand::Value(spill))); }
                 }
-                define(&mut values, p.id, loc, loss, &mut work);
+                define(&mut values, p.id, loc, loss, None, &mut work);
             }
             state.apply(inst, &values);
+        }
+        if out.returning(id, &body.term) {
+            entries[block].as_mut().expect("reachable return").returned_fields.copy_from(&state.fields);
         }
         let taken = match &body.term {
             Term::Call { .. } => {
@@ -2354,9 +2441,39 @@ fn origins<'a>(
                 let arrived: Vec<_> = returned(id).into_iter().flatten()
                     .filter_map(|(&reg, origins)| Some((reg, state.returned(origins)?))).collect();
                 budget.spend(arrived.len())?;
+                let call = analysis.calls.get(&(key, id));
+                let callee = if out.closed.is_some() || out.lend {
+                    call.and_then(|call| (out.callee)(id).filter(|e| e.out_write_safe(call.return_token_bit)))
+                } else { None };
+                if !state.fields.is_empty() {
+                    budget.spend(callee.map_or(1, |e| e.memory_writes.len()))?;
+                    state.fields.killed_by(callee, &state.regs, abi.stack_pointer);
+                }
+                if let Some(callee) = callee.filter(|e| !e.out_writes.is_empty()) {
+                    budget.spend(callee.out_writes.len())?;
+                    if out.lend && out.frame.out_loans.contains_key(&id) {
+                        budget.spend(callee.memory_writes.len() * callee.out_writes.len())?;
+                        let lent = out_writes::lend(out.frame, id, abi, &state, callee);
+                        state.fields.extend(lent);
+                    }
+                    if out.closed.is_some() {
+                        for field in &callee.out_writes {
+                            if let Some(loc) = state.regs.get(&field.register).and_then(|set| set.single()) {
+                                let origins = state.returned(&field.origins);
+                                state.fields.forward(loc, field, origins, width);
+                            }
+                        }
+                    }
+                }
+                let sp = if out.lend {
+                    call.and_then(|call| call.return_stack_delta).and_then(|delta| {
+                        state.regs.get(&abi.stack_pointer)?.map(|loc| Some(loc.shift(delta))).ok()
+                    })
+                } else { None };
                 state.after_call(analysis, key, id, crate::extract::destination(&body.term));
                 for (reg, _) in &arrived { state.losses.remove(reg); }
                 state.regs.extend(arrived);
+                if let Some(sp) = sp { state.regs.insert(abi.stack_pointer, sp); }
                 None
             }
             Term::BranchIf { cond, .. } => at_block(ranges, id, cond)
@@ -2369,7 +2486,7 @@ fn origins<'a>(
             if !ranges.reachable(edge.block) || ranges.ends(id) || taken.is_some_and(|taken| which != taken) {
                 continue;
             }
-            budget.spend(1 + state.regs.len() + state.overwritten.len() + edge.args.len())?;
+            budget.spend(1 + state.regs.len() + state.overwritten.len() + state.fields.len() + edge.args.len())?;
             let params = edge.args.iter().map(|arg| (operand(&values, arg), operand_loss(&values, arg)));
             let changed = if let Some(next) = &mut entries[dest] {
                 next.merge(&state, params, ranges.dominates(dest, block))
@@ -2501,7 +2618,7 @@ fn local<'a, 'r>(
     abi: &Abi<'_>,
     indices: &BTreeMap<Address, usize>,
     imports: Option<Imports<'r>>,
-    resident: &dyn Fn(Address) -> Option<&'r BTreeMap<RegId, Vec<MemoryRegion>>>,
+    resident: &dyn Fn(Address) -> Option<&'r Effects>,
     sources: Option<&BTreeMap<Address, Provenance>>,
     budget: &mut Budget,
     transfers: &Transfers,
@@ -2520,12 +2637,30 @@ fn local<'a, 'r>(
         // A callee in this region speaks for its returns once its own walk
         // is done: what it publishes holds whatever its callers do.
         if indices.contains_key(&target) {
-            return resident(target);
+            return Some(&resident(target)?.return_origins);
         }
         let imports = imports?;
         Some(&imports.get(target, imports.proved(target, ranges, block))?.return_origins)
     };
-    let (values, entries) = origins(key, f, analysis, ranges, abi, &returned, budget)?;
+    let closed = if analysis.unmodeled.contains(&key) { None }
+        else if analysis.closed_writes.contains_key(&key) { Some(None) }
+        else { analysis.fixed_writes.get(&key).map(|&(bit, _)| Some(bit)) };
+    let callee = |block: BlockId| -> Option<&'r Effects> {
+        if transfers.trampolines.contains_key(&(key, block)) { return None; }
+        let target = crate::extract::destination(&f.blocks[block.0 as usize].term)?;
+        let summary = if indices.contains_key(&target) {
+            // Resident effects have not reached their transitive fixed point.
+            resident(target).filter(|e| e.direct_callees.is_empty())?
+        } else {
+            imports?.generic.get(&target)?
+        };
+        // Do not mix the epistemic scope of a generic out-write and a
+        // specialized footprint, or of a replacement and a lifted body.
+        (!summary.guarded && !summary.declared && !summary.proved_receipt).then_some(summary)
+    };
+    let lend = transfers.private_stack_values && !frame.out_loans.is_empty();
+    let out = OutPaths { frame, closed, lend, callee: &callee };
+    let (values, entries) = origins(key, f, analysis, ranges, abi, &returned, out, budget)?;
     let stack: BTreeMap<_, _> = if abi.pointer_displacement == PointerDisplacement::Native {
         frame
             .slots
@@ -2588,11 +2723,34 @@ fn local<'a, 'r>(
     // that closes the returning paths may recognize it under what the callees
     // keep; the join above did not see what it returns.
     let mut unjoined = false;
+    let mut out_results: Option<Fields> = None;
+    let mut out_unjoined = false;
     for (n, (body, entry)) in f.blocks.iter().zip(entries).enumerate() {
-        let Some(Entry { mut state, .. }) = entry else {
+        let Some(Entry { mut state, returned_fields, .. }) = entry else {
             continue;
         };
         let block = BlockId(n as u32);
+        if closed.is_some() && matches!(body.term, Term::Return(_) | Term::IndirectJump { .. }) {
+            let fixed = frame.fixed_returns.get(&block);
+            if matches!(body.term, Term::Return(_)) || frame.machine_returns.contains_key(&block)
+                || fixed.is_some_and(|&bit| closed == Some(Some(bit)))
+            {
+                if let Some(prior) = &mut out_results {
+                    prior.join(&returned_fields, false);
+                } else {
+                    out_results = Some(returned_fields);
+                }
+            } else {
+                out_unjoined |= fixed.is_some() || !dead.contains(&(key, block));
+            }
+        }
+        if lend && !effects.uses_out_write_values && body.insts.iter().any(|inst| {
+            matches!(inst.op, Op::ReadMem(_)) && inst.results.first()
+                .is_some_and(|r| values[&r.id].out_reload)
+        }) {
+            effects.guarded = true;
+            effects.uses_out_write_values = true;
+        }
         for (i, inst) in body.insts.iter().enumerate() {
             state.apply(inst, &values);
             effects.register_observer |= MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Preserve;
@@ -2665,8 +2823,7 @@ fn local<'a, 'r>(
                 | Op::LaneMap { .. } | Op::ByteSelect => continue,
             };
             let arg = &inst.args[0];
-            let input = ranges
-                .operand(block, arg)
+            let input = stack_operand(&values, arg).or_else(|| ranges.operand(block, arg))
                 .ok_or("missing operand in effect value analysis")?;
             // One exact address first; then the indexed form of the access,
             // which may bound its index; then any progression the address is
@@ -2922,7 +3079,9 @@ fn local<'a, 'r>(
         }
     }
     // Closed returning paths: every way back to a caller is one of the returns joined above.
-    if effects.returning_writes.is_some() && effects.fixed_return.is_none() && !unjoined && !analysis.unmodeled.contains(&key) {
+    if effects.returning_writes.is_some() && effects.fixed_return.is_none() && !unjoined
+        && !analysis.unmodeled.contains(&key) && !effects.guarded
+    {
         effects.return_origins = abi.results.iter().zip(results.unwrap_or_default())
             .filter_map(|(&reg, places)| {
                 let places = places?;
@@ -2930,6 +3089,9 @@ fn local<'a, 'r>(
                     .then(|| (reg, places.iter().map(|loc| loc.access(Width::B8)).collect()))
             })
             .collect();
+    }
+    if !out_unjoined && effects.out_write_safe(closed.flatten()) {
+        effects.out_writes = out_results.map_or_else(Vec::new, |fields| fields.exported());
     }
     effects.transitive_callees.extend(&effects.direct_callees);
     effects.exact_values = values
@@ -3564,7 +3726,7 @@ fn region(
     let mut range_uses = Vec::new();
     let arguments = addresses.iter().zip(&calls).flat_map(|(&caller, sites)| {
         sites.iter().map(move |call| (caller, call))
-    }).map(|(caller, call)| {
+    }).filter_map(|(caller, call)| {
         if grounded && let Callee::Imported(callee, Some(key)) = call.callee
             && call.through.is_empty() && key.is_range() && range_uses.len() < MAX_RANGE_USES
         {
@@ -3572,6 +3734,10 @@ fn region(
             let (_, after_read, after_write) = imports.of(callee, Some(key)).coverage_for(call.token);
             range_uses.push(RangeUse { caller, callee, block: call.block, key,
                 bounded_read: before_read && !after_read, bounded_write: before_write && !after_write });
+        }
+        // Places that may rest on an out-write reload are no unguarded caller evidence.
+        if effects[&caller].uses_out_write_values {
+            return None;
         }
         let exact = call.regs.iter().map(|(&reg, loc)| (reg, Place {
             base: loc.base, offset: loc.offset, arithmetic: loc.arithmetic, width: loc.width, stride: None,
@@ -3582,7 +3748,7 @@ fn region(
         }));
         let mut places: Vec<_> = exact.chain(elements).collect();
         places.sort_unstable_by_key(|&(reg, _)| reg);
-        ((caller, call.block), places)
+        Some(((caller, call.block), places))
     }).collect();
     Ok(RegionEffects { effects, globals, delegated, delegation_truncated, arguments, range_uses })
 }
@@ -3861,7 +4027,7 @@ fn summarize_impl<'a>(
     let mut done: Vec<Option<(Effects, Vec<Call<'a>>)>> = (0..functions.len()).map(|_| None).collect();
     for n in callee_first(&static_edges).into_iter().flatten() {
         let (&key, f) = bodies[n];
-        let resident = |target: Address| done[indices[&target]].as_ref().map(|(e, _): &(Effects, _)| &e.return_origins);
+        let resident = |target: Address| done[indices[&target]].as_ref().map(|(e, _)| e);
         let walked = local((key, f), analysis, abi, &indices, imports, &resident, sources, &mut budget, transfers)?;
         let mut walked = walked;
         walked.0.proved_receipt = transfers.proved_receipts.contains(&key);
@@ -3996,6 +4162,7 @@ fn summarize_impl<'a>(
         }
     }
     for e in &mut effects {
+        if !e.out_write_safe(e.out_write_mode()) { e.out_writes.clear(); }
         if !e.register_transfer_safe() { e.must_write_regs.clear(); }
         if let Some(fixed) = &mut e.fixed_return {
             fixed.bounded = Some((e.unresolved_indirect, e.unknown_memory_read, e.unknown_memory_write));

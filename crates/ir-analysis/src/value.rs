@@ -1264,6 +1264,11 @@ pub(crate) fn analyze_registers(
     analyze_verified_with(f, Assumptions { image, call_registers: Some(calls), entry_arg, ..Assumptions::default() })
 }
 
+/// An informative scalar fact small enough to transport across a memory boundary.
+pub(crate) fn stored_value(value: AbsVal) -> Option<AbsVal> {
+    (value.width().bits() <= 64 && !is_top(value)).then_some(value)
+}
+
 /// Summarize what every modeled return of `f` to its caller leaves in the
 /// registers. `mode` is the link bit a mode-fixed exit requires, if the function's
 /// returning paths are closed only under it. Nothing is exported while a reachable

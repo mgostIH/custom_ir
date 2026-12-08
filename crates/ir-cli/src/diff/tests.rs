@@ -514,3 +514,17 @@ fn v13_diff_skips_regular_return_places_only_when_the_other_schema_cannot_record
     let raw = report(&before, &after);
     assert_eq!(raw["changed_functions"][0]["return_origins"]["added"][0]["places"][0]["through"]["repeated"], true);
 }
+
+#[test]
+fn v13_compares_out_writes_only_when_both_schemas_carry_them() {
+    let mut left = Index { version: 12, ..image('a', vec![function("callee", 1, 0x10)]) };
+    let mut right = Index { version: 13, ..left.clone() };
+    right.functions[0].out_writes = vec![OutWrite { register: 0, offset: 8, bits: 32, big_endian: false,
+        value: Some(fact(0, 7)), places: Vec::new() }];
+    let raw = report(&left, &right);
+    assert_eq!(raw["out_writes_available"], json!({"before": false, "after": true}));
+    assert_eq!(raw["changed_functions"], json!([]));
+    left.version = 13;
+    let raw = report(&left, &right);
+    assert_eq!(raw["changed_functions"][0]["out_writes"]["added"][0]["offset"], json!(8));
+}

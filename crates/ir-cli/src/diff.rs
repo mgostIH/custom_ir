@@ -12,7 +12,7 @@ use std::{
 use ir_analysis::Pc;
 use ir_index::{
     Access, CallerArgument, CodePtrConditions, FLAGS, FunctionSummary, Header, Index, IndirectRecord, LinkModeEffects, ObjectName,
-    OriginKind, PlaceRoot, RegisterFact, RelativePlaces, ReturnPlace, ReturnRemainder, UnknownCause, UnknownCauses,
+    OriginKind, OutWrite, PlaceRoot, RegisterFact, RelativePlaces, ReturnPlace, ReturnRemainder, UnknownCause, UnknownCauses,
 };
 use serde::Serialize;
 
@@ -444,6 +444,8 @@ struct FunctionChange<'a> {
     return_origins: Delta<Returned<'a>>,
     #[serde(skip_serializing_if = "Delta::is_empty")]
     return_remainders: Delta<ReturnRemainder>,
+    #[serde(skip_serializing_if = "Delta::is_empty")]
+    out_writes: Delta<&'a OutWrite>,
     /// Register values proved at every modeled return: a changed fact is one
     /// removed and one added for the same register.
     #[serde(skip_serializing_if = "Delta::is_empty")]
@@ -689,6 +691,7 @@ impl fmt::Display for Returned<'_> {
 struct Compared {
     values: bool,
     places: bool,
+    out_writes: bool,
     unknown_causes: bool,
     access_places: bool,
     effects_mode: bool,
@@ -758,6 +761,9 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         proved_receipt_callers: receipts.then(|| changed(a.proved_receipt_callers, b.proved_receipt_callers)).flatten(),
         return_origins: delta(l_origins, r_origins),
         return_remainders: delta(l_remainders, r_remainders),
+        out_writes: if known && compared.out_writes {
+            delta(a.out_writes.iter().collect(), b.out_writes.iter().collect())
+        } else { Delta { removed: Vec::new(), added: Vec::new() } },
         returns: delta(l_returns, r_returns),
         returns_mode: valued.then(|| changed(a.returns_mode, b.returns_mode)).flatten(),
         caller_arguments: delta(l_arguments, r_arguments),
@@ -771,6 +777,7 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         || diff.proved_receipt_here.is_some() || diff.proved_receipt_callers.is_some()
         || diff.effects_mode.is_some() || diff.unlisted.is_some()
         || !diff.return_origins.is_empty() || !diff.return_remainders.is_empty()
+        || !diff.out_writes.is_empty()
         || !diff.returns.is_empty() || diff.returns_mode.is_some()
         || !diff.caller_arguments.is_empty() || diff.caller_arguments_incomplete.is_some()
         || !diff.touches.is_empty()
@@ -810,6 +817,8 @@ struct MemorySchemaChanges {
     #[serde(skip_serializing_if = "Option::is_none")]
     effects_mode_available: Option<Change<bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    out_writes_available: Option<Change<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     link_mode_cause_split: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repeated_links_available: Option<Change<bool>>,
@@ -818,7 +827,8 @@ struct MemorySchemaChanges {
 impl MemorySchemaChanges {
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
         for (what, available) in [("Local access places", &self.access_places_available),
-            ("Unlisted places", &self.unlisted_available), ("Link-mode effects", &self.effects_mode_available)]
+            ("Unlisted places", &self.unlisted_available), ("Link-mode effects", &self.effects_mode_available),
+            ("Out-writes", &self.out_writes_available)]
         {
             if let Some(available) = available {
                 writeln!(out, "{what}: not compared (in the snapshot's schema: {} -> {})", available.before, available.after)?;
@@ -907,6 +917,7 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
     let compared = Compared {
         values: before.carries_register_values() && after.carries_register_values(),
         places: before.carries_return_places() && after.carries_return_places(),
+        out_writes: before.carries_out_writes() && after.carries_out_writes(),
         unknown_causes: before.carries_unknown_causes() && after.carries_unknown_causes(),
         access_places: before.carries_access_places() && after.carries_access_places(),
         effects_mode: before.carries_effects_mode() && after.carries_effects_mode(),
@@ -930,6 +941,7 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
         memory_schema_changes: MemorySchemaChanges {
             access_places_available: access_places(),
             unlisted_available: access_places(),
+            out_writes_available: changed(before.carries_out_writes(), after.carries_out_writes()),
             effects_mode_available,
             link_mode_cause_split: compared.link_mode_cause_split.then_some(
                 "Unknown memory causes: V11 split link_mode into link_mode + mode_fixed_return; compared together across this schema change."),
@@ -999,6 +1011,15 @@ impl Diff<'_> {
             for origin in &f.return_origins.added { writeln!(out, "  + return origin {origin}")?; }
             for r in &f.return_remainders.removed { writeln!(out, "  - return remainder r{} by entry r{}", r.register, r.divisor)?; }
             for r in &f.return_remainders.added { writeln!(out, "  + return remainder r{} by entry r{}", r.register, r.divisor)?; }
+            for (sign, fields) in [('-', &f.out_writes.removed), ('+', &f.out_writes.added)] {
+                for field in fields {
+                    write!(out, "  {sign} out-write [entry r{} {}]:bv{} {}", field.register, Displaced(field.offset),
+                        field.bits, if field.big_endian { "be" } else { "le" })?;
+                    if let Some(value) = &field.value { write!(out, " {}", Fact(value))?; }
+                    if !field.places.is_empty() { write!(out, " ({} payload places)", field.places.len())?; }
+                    writeln!(out)?;
+                }
+            }
             for fact in &f.returns.removed { writeln!(out, "  - return value {}", Fact(fact))?; }
             for fact in &f.returns.added { writeln!(out, "  + return value {}", Fact(fact))?; }
             text_change(out, "return values conditional on link mode", &f.returns_mode)?;
@@ -1113,6 +1134,7 @@ impl<'a> Summary<'a> {
             "via_call touches", "indirect sites", "analysis failures", "register interface (inputs, outputs, preserved)",
             "scope of facts (link mode, coverage, provenance)",
             "unknown memory causes", "link-mode effects", "unlisted places",
+            "out-writes",
         ].map(|fact| FactTotal { fact, moved: Moved::default() });
         let mut ranked = Vec::new();
         for f in &diff.changed_functions {
@@ -1141,6 +1163,7 @@ impl<'a> Summary<'a> {
                     usize::from(f.unknown_causes.as_ref().is_some_and(|c| !c.after.is_empty()))),
                 f.effects_mode.as_ref().map_or((0, 0), |c| (usize::from(c.before.is_some()), usize::from(c.after.is_some()))),
                 f.unlisted.as_ref().map_or((0, 0), |c| (usize::from(!c.before.is_empty()), usize::from(!c.after.is_empty()))),
+                (f.out_writes.removed.len(), f.out_writes.added.len()),
             ];
             for (fact, (removed, added)) in facts.iter_mut().zip(counts) {
                 fact.moved.count(removed, added);

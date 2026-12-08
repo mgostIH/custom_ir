@@ -1681,6 +1681,7 @@ fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String>
     assert!(found.contains("Caller@0x100/ctx1 [analyzed, guarded-effects]") && found.contains("Plain@0x200/ctx1 [analyzed]"), "{found}");
     let described = query(&index, "--function", Some("Caller"))?;
     assert!(described.contains("  effects: guarded-effects\n    guarded-effects: the memory effects use a callee summary for a proved call-site interval \
+        or a callee out-write reloaded from a private frame slot \
         under the private-stack value contract; registers and return values do not\n"), "{described}");
     assert!(!query(&index, "--function", Some("Plain"))?.contains("guarded"));
     let stats = query(&index, "--stats", None)?;
@@ -1884,5 +1885,34 @@ fn v13_regular_paths_round_trip_and_render_without_inventing_fixed_fields() -> R
     let old = Index::read(v12(&returns_only.replace(",\"repeated\":true", "")).as_bytes())?;
     assert!(!old.carries_repeated_links());
     assert!(!old.functions[0].return_origins[0].places[0].cells().next().expect("old single link").repeated);
+    Ok(())
+}
+
+#[test]
+fn out_writes_require_v13_and_a_valid_postcondition() -> Result<(), String> {
+    use ir_analysis::value::AbsVal;
+    use ir_core::ast::Width;
+
+    let mut index = make_index();
+    index.functions.push(function(Pc(1, 0x100), "fill", vec![]));
+    let old = |index: &Index| String::from_utf8(wire(index)).expect("UTF-8")
+        .replacen("\"version\":13", "\"version\":12", 1);
+    let v12 = Index::read(old(&index).as_bytes())?;
+    assert!(!v12.carries_out_writes());
+    assert!(v12.functions[0].out_writes.is_empty());
+    let field = OutWrite { register: 0, offset: 4, bits: 32, big_endian: false,
+        value: RegisterFact::new(0, AbsVal::constant(Width::B32, 7)), places: Vec::new() };
+    index.functions[0].out_writes.push(field.clone());
+    let v13 = Index::read(wire(&index).as_slice())?;
+    assert!(v13.carries_out_writes());
+    assert_eq!(v13.functions[0].out_writes.as_slice(), std::slice::from_ref(&field));
+    assert!(Index::read(old(&index).as_bytes()).expect_err("out-writes in V12").contains("cannot carry out-writes"));
+    let shown = query(&index, "--function", Some("fill"))?;
+    assert!(shown.contains("out-writes (proved at every modeled return, for any caller):\n    [entry r0 +0x4]:bv32 le = 0x7"), "{shown}");
+    index.functions[0].out_writes.push(field);
+    assert!(index.write(Vec::new()).expect_err("duplicate fields").contains("sorted and unique"));
+    index.functions[0].out_writes.pop();
+    index.functions[0].effects.unknown_write = true;
+    assert!(index.write(Vec::new()).expect_err("open write footprint").contains("requires a closed write footprint"));
     Ok(())
 }

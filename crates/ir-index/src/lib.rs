@@ -187,6 +187,10 @@ pub struct FunctionSummary {
     /// remainder by the entry value of another register. Sorted by register.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub return_remainders: Vec<ReturnRemainder>,
+    /// Fields definitely written with these payloads on every modeled return.
+    /// If `effects_mode` exists, only calls establishing its bit are covered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_writes: Vec<OutWrite>,
     /// A function this one calls, directly or below, was analyzed as the
     /// body its project declares in place of the lifted one, or this one was.
     /// Every fact of the row that crosses such a call holds only if the
@@ -347,6 +351,23 @@ pub struct ReturnOrigin {
 pub struct ReturnRemainder {
     pub register: u16,
     pub divisor: u16,
+}
+
+/// A store postcondition at a displacement from an entry register. `value`
+/// uses the same bounds encoding as a register fact, with the destination
+/// register and the width of the store; `places` describes the payload.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutWrite {
+    pub register: u16,
+    pub offset: i64,
+    pub bits: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub big_endian: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<RegisterFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<ReturnPlace>,
 }
 
 /// One register's abstract value: inclusive unsigned and two's-complement
@@ -659,6 +680,7 @@ impl FunctionSummary {
         let facts = !self.returns.is_empty() || self.returns_mode.is_some()
             || !self.caller_arguments.is_empty() || self.caller_arguments_incomplete;
         self.validate_places(version)?;
+        self.validate_out_writes(version)?;
         if !facts && !self.unmodeled && !self.unmodeled_here {
             return Ok(());
         }
@@ -749,10 +771,48 @@ impl FunctionSummary {
             return Err(invalid("not one entry per register"));
         }
         for origin in &self.return_origins {
-            if origin.places.is_empty() || origin.places.len() > MAX_RETURN_PLACES || !origin.places.is_sorted_by(|a, b| a < b)
-                || origin.places.iter().any(|place| !place.valid(version))
-            {
+            if !Self::valid_return_places(version, &origin.places) {
                 return Err(invalid("inconsistent return origin"));
+            }
+        }
+        Ok(())
+    }
+
+    fn valid_return_places(version: u32, places: &[ReturnPlace]) -> bool {
+        !places.is_empty() && places.len() <= MAX_RETURN_PLACES && places.is_sorted_by(|a, b| a < b)
+            && places.iter().all(|place| place.valid(version))
+    }
+
+    fn validate_out_writes(&self, version: u32) -> Result<(), String> {
+        if self.out_writes.is_empty() { return Ok(()); }
+        if version < OUT_WRITES {
+            return Err(format!("index version {version} cannot carry out-writes"));
+        }
+        let invalid = |what: &str| format!("out-writes of {}: {what}", self.entry);
+        if self.failure.is_some() || self.unmodeled || self.effects.unknown_call
+            || self.effects_mode.map_or(self.effects.unknown_write || self.effects.unresolved_indirect,
+                |mode| mode.unknown_write || mode.unresolved_indirect)
+        {
+            return Err(invalid("requires a closed write footprint"));
+        }
+        let key = |w: &OutWrite| (w.register, w.offset, w.bits);
+        if self.out_writes.len() > ir_analysis::effects::MAX_OUT_WRITES
+            || !self.out_writes.is_sorted_by(|a, b| key(a) < key(b))
+        {
+            return Err(invalid("fields are not bounded, sorted and unique"));
+        }
+        for field in &self.out_writes {
+            if field.bits == 0 || field.bits > 64 || !field.bits.is_multiple_of(8)
+                || field.places.is_empty() && field.value.is_none()
+                || !field.places.is_empty() && !Self::valid_return_places(version, &field.places)
+            {
+                return Err(invalid("inconsistent field"));
+            }
+            if let Some(value) = field.value {
+                if value.bits != field.bits || value.register != field.register {
+                    return Err(invalid("field bounds do not match its store"));
+                }
+                value.validate().map_err(invalid)?;
             }
         }
         Ok(())
@@ -814,11 +874,12 @@ pub struct EffectFlags {
     pub trap: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub read_input: bool,
-    /// A memory effect of this row (an absent `unknown_*` or device flag, a
-    /// `via_call` witness) uses a callee summary restricted to a proved
-    /// call-site interval whose branch was followed through a private frame
-    /// spill. It holds under the private-stack value contract of the header;
-    /// register facts, transfers and return values never rest on it.
+    /// Memory effects and out-writes of this row can depend on a callee
+    /// summary restricted to a proved call-site interval whose branch was
+    /// followed through a private frame spill, or on a callee-written value
+    /// reloaded through a private frame slot. They hold under the private-stack
+    /// value contract of the header; register facts, transfers and return
+    /// values never rest on it.
     #[serde(skip_serializing_if = "is_false")]
     pub guarded: bool,
     /// Uses an effect summary selected by a proved range at a call site.
@@ -956,7 +1017,8 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // did not establish their callee's mode.
 // V12 adds provenance for receipts proved against lifted code.
 // V13 adds repeated pointer-path segments to places and regular-path access
-// summaries, and the range-specialized effect mark, scoped to proved call sites.
+// summaries, store postconditions through entry registers (`out_writes`), and
+// the range-specialized effect mark, scoped to proved call sites.
 const VERSION: u32 = 13;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
@@ -970,6 +1032,7 @@ const LINK_MODE_COVERAGE: u32 = 11;
 const PROVED_RECEIPTS: u32 = 12;
 const RANGE_SPECIALIZATION: u32 = 13;
 const REPEATED_LINKS: u32 = 13;
+const OUT_WRITES: u32 = 13;
 /// Places one local operation's address may be at, at most: the effect
 /// analysis keeps no more origins per value.
 const MAX_ACCESS_PLACES: u8 = 4;
@@ -1283,6 +1346,11 @@ impl Index {
         self.version == 0 || self.version >= RETURN_PLACES
     }
 
+    /// Whether this schema records must-write payloads, not just may-effects.
+    pub fn carries_out_writes(&self) -> bool {
+        self.version == 0 || self.version >= OUT_WRITES
+    }
+
     /// Older snapshots have no per-direction memory cause evidence.
     pub fn carries_unknown_causes(&self) -> bool {
         self.version == 0 || self.version >= UNKNOWN_CAUSES
@@ -1453,7 +1521,9 @@ impl Index {
                 if version < GUARDED_EFFECTS {
                     return Err(format!("index version {version} cannot carry guarded effects"));
                 }
-                if !header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT) {
+                if !header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT
+                    || c == whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT)
+                {
                     return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
                 }
             }

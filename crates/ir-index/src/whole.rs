@@ -390,6 +390,7 @@ impl CatalogEntry {
         self.wire.returns_mode = None;
         self.wire.return_origins.clear();
         self.wire.return_remainders.clear();
+        self.wire.out_writes.clear();
         self.wire.unlisted = crate::RelativePlaces::default();
         self.wire.effects_mode = None;
         (self.wire.unmodeled, self.wire.unmodeled_here) = (false, false);
@@ -793,6 +794,9 @@ pub fn build_profiled(
 }
 
 pub const PRIVATE_STACK_VALUE_CONTRACT: &str =
+    "guarded ABI schemes, and the memory effects and out-writes of rows marked guarded, assume ABI entry stack alignment and \
+     value-preserving plain RAM for proved private frame spills and callee out-write reloads";
+pub(crate) const LEGACY_PRIVATE_STACK_VALUE_CONTRACT: &str =
     "guarded ABI schemes, and the memory effects of rows marked guarded, assume ABI entry stack alignment and value-preserving plain RAM for proven private frame spills";
 
 /// The header contract of an index built with declared bodies.
@@ -817,9 +821,9 @@ pub const PROVED_RECEIPT_PREFIX: &str = "proved receipt ";
 pub struct BuildOptions<'a> {
     pub frame_contract: FrameContract,
     /// Permit guarded L2 proofs through proven ABI-private, naturally aligned
-    /// plain RAM spills, and callee effect summaries for a proved call-site
-    /// constant whose branch is reached through one (their users are marked
-    /// `guarded`). Canonical code and generic effects are not rewritten.
+    /// plain RAM spills, including callee summaries restricted by those guards,
+    /// and reloads of proved callee out-writes from caller-owned frame slots.
+    /// Affected memory effects are marked `guarded`.
     pub private_stack_values: bool,
     pub sample_memory: bool,
     pub cache: CacheLimits,
@@ -1148,6 +1152,7 @@ fn build_cached(
                 region_nodes = Some(analysis.constraints.count);
                 let start = Instant::now();
                 let transfers = effects::Transfers {
+                    private_stack_values,
                     incomplete: members.iter().filter(|&&i| catalog[i].wire.local_unresolved).map(|&i| addresses[i]).collect(),
                     dead: members.iter().flat_map(|&i| {
                         let a = addresses[i];

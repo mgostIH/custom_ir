@@ -169,6 +169,12 @@ fn present_effects(effects: &Effects, unmodeled: bool) -> Value {
         }).collect::<Vec<_>>(),
         "immutable_read_sites_omitted": effects.immutable_reads.len().saturating_sub(MAX_SAMPLES),
         "memory_write_count": effects.memory_writes.len(),
+        "out_writes": effects.out_writes.iter().filter_map(ir_index::OutWrite::from_analysis).collect::<Vec<_>>(),
+        "out_writes_scope": (!effects.out_writes.is_empty()).then(|| json!({
+            "at_every_modeled_return": true,
+            "required_link_mode": effects.out_write_mode(),
+            "private_stack_values": effects.guarded,
+        })),
         "memory_read_coverage": coverage(unknown_memory_read),
         "memory_write_coverage": coverage(unknown_memory_write),
         "unknown_memory_read": unknown_memory_read,

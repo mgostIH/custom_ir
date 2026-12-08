@@ -1222,6 +1222,43 @@ impl Runner<'_> {
         Ok(())
     }
 
+    fn out_writes(&mut self, row: &FunctionSummary, entry: &Entry, first: usize) -> Result<(), String> {
+        let pointer = self.target.abi.pointer_width;
+        let mask = u64::MAX >> (64 - pointer.bits());
+        let loads = self.loads(first);
+        for field in &row.out_writes {
+            let Some(base) = entry.regs.get(&RegId(field.register)) else { continue };
+            let at = base.low_u64().wrapping_add_signed(field.offset) & mask;
+            let bytes = field.bits / 8;
+            let mut payload = 0u64;
+            for byte in 0..bytes {
+                let address = at.wrapping_add(u64::from(byte)) & mask;
+                let wrote = self.host.effects[first..].iter().any(|(_, effect)| {
+                    let Effect::Request(Request::WriteMem(dst, access, _)) = effect else { return false };
+                    (address.wrapping_sub(*dst) & mask) < u64::from(access.width.bits().div_ceil(8))
+                });
+                if !wrote { return Err(format!("{} did not write byte {address:#x} of {field:?}", row.entry)); }
+                let bits = *self.host.state.ram.get(&address).ok_or("an out-write did not reach RAM")?;
+                let lane = if field.big_endian { bytes - byte - 1 } else { byte };
+                payload |= u64::from(bits) << (lane * 8);
+            }
+            if let Some(fact) = &field.value
+                && !admits(fact, &Bits::from_u64(Width::new(field.bits).ok_or("invalid field width")?, payload))?
+            {
+                return Err(format!("{} wrote {payload:#x} outside its published out-write {field:?}", row.entry));
+            }
+            if !field.places.is_empty() {
+                let places = field.places.iter().map(|place| self.target.returned(place)).collect::<Option<Vec<_>>>()
+                    .ok_or("out-write place has no address form")?;
+                if !places.iter().any(|place| covers(place, entry, self.target.abi.stack_pointer, &loads, payload, Width::B8)) {
+                    return Err(format!("{} wrote {payload:#x} at none of its published out-write payload places {field:?}", row.entry));
+                }
+            }
+            self.tally.add("published", "out-write held");
+        }
+        Ok(())
+    }
+
     /// The words loads read since event `first`: the bases of loaded-pointer regions.
     fn loads(&self, first: usize) -> Vec<Load> {
         self.host.effects[first..].iter().filter_map(|(_, effect)| match effect {
@@ -1249,6 +1286,9 @@ impl Runner<'_> {
             let row = &published[&function];
             if row.declared_here {
                 self.tally.add("published", "declared body returned");
+            }
+            if !row.out_writes.is_empty() && row.effects_mode.is_none_or(|mode| entered(mode.bit)) {
+                self.out_writes(row, entry, first)?;
             }
             if row.returns_mode.is_some_and(|bit| !entered(bit)) {
                 self.tally.add("published", "return facts of another link mode");
@@ -2853,4 +2893,89 @@ fn regular_path_oracle_requires_each_segment_in_trace_order() {
     assert!(!held(&[first, last, second]));
     assert!(!held(&[first, load(0x108, 0x200), last]), "another offset is not an iteration");
     assert!(!held(&[first, Load::new(PROBE_DATA + 0x104, Width::B16, PROBE_DATA + 0x200), last]));
+}
+
+// C1: Out-parameter and SRET postconditions.
+#[test]
+fn out_write_private_stack_and_mutant_controls() -> Result<(), String> {
+    let leaf = |before: &str, after: &str| format!("fn @fill() -> () {{
+entry:
+    %dst: bv32 = read_reg[0, bv32]
+{before}    write_mem[bv32, le, align=4] %dst, 50331936:bv32
+{after}    ret
+}}");
+    let caller = |before: &str, after: &str| format!("fn @caller() -> () {{
+entry:
+    %sp: bv32 = read_reg[13, bv32]
+    %slot: bv32 = sub %sp, 8:bv32
+    write_reg[13, bv32] %slot
+    write_reg[0, bv32] %slot
+{before}    call 0:bv32, 4096:bv32, back
+back:
+{after}    %p: bv32 = read_mem[bv32, le, align=4] %slot
+    %x: bv8 = read_mem[bv8, le, align=1] %p
+    write_reg[13, bv32] %sp
+    ret
+}}");
+    let code = module(&[(LEAF_A, leaf("", "")), (MID, caller("", ""))])?;
+    let plain = publish(&code, &AAPCS)?;
+    let proved = publish_with(&code, &AAPCS, true)?;
+    let field = &proved[&at(LEAF_A)].out_writes;
+    assert_eq!(field.len(), 1, "{:?}", proved[&at(LEAF_A)]);
+    assert_eq!(field[0].value.map(|fact| fact.unsigned), Some((50331936, 50331936)));
+    let reads = &proved.effects[&at(MID)];
+    assert!(plain[&at(MID)].effects.unknown_read && !reads.unknown_memory_read && reads.guarded, "{reads:?}");
+    assert!(reads.memory_reads.iter().any(|r| r.base == RegionBase::Global(50331936) && r.width == Width::B8));
+
+    let facts = facts_of(&code)?;
+    let mut entry = GBA.entry(&mut Rng::new(DEEP_SEED));
+    entry.ram.insert(50331936, 19);
+    let run = |published, tally: &mut Tally| check_entries(&GBA, (&facts, Some(published)), &code,
+        std::iter::once((at(MID), &entry)), tally);
+    let mut tally = Tally::default();
+    run(&proved, &mut tally)?;
+    assert!(tally.0.contains_key(&("published", "out-write held")), "{:?}", tally.0);
+    let mut wrong = proved.clone();
+    wrong.rows.get_mut(&at(LEAF_A)).expect("published callee").out_writes[0].value =
+        RegisterFact::new(0, AbsVal::constant(Width::B32, 50331940));
+    let error = run(&wrong, &mut Tally::default()).expect_err("wrong out-write value must fail");
+    assert!(error.contains("outside its published out-write"), "{error}");
+
+    // The payload itself can be a rebased entry register, without an
+    // unconditional numeric value in the callee.
+    let relative = leaf("    %src: bv32 = read_reg[1, bv32]\n", "")
+        .replace("%dst, 50331936:bv32", "%dst, %src");
+    let code = module(&[(LEAF_A, relative), (MID, caller("    write_reg[1, bv32] 50331936:bv32\n", ""))])?;
+    let result = publish_with(&code, &AAPCS, true)?;
+    let [field] = result[&at(LEAF_A)].out_writes.as_slice() else { return Err("missing origin-only out-write".into()); };
+    assert!(field.value.is_none() && field.places.len() == 1 && field.places[0].register == 1);
+    assert!(!result[&at(MID)].effects.unknown_read && result[&at(MID)].effects.guarded);
+
+    let fixed = leaf("", "").replace("    ret", "    %link: bv32 = read_reg[14, bv32]\n    %target: bv32 = and %link, 0xfffffffc:bv32\n    indirect_jump 0:bv32, %target");
+    for (token, matched) in [("    write_reg[14, bv32] 8200:bv32\n", true), ("", false)] {
+        let code = module(&[(LEAF_A, fixed.clone()), (MID, caller(token, ""))])?;
+        let result = publish_with(&code, &AAPCS, true)?;
+        let callee = &result[&at(LEAF_A)];
+        assert!(callee.effects_mode.is_some_and(|mode| !mode.bit) && !callee.out_writes.is_empty(), "{callee:?}");
+        assert_eq!(result[&at(MID)].effects.guarded, matched, "{:?}", result[&at(MID)]);
+    }
+
+    let alias = "    %other: bv32 = read_reg[1, bv32]\n    write_mem[bv32, le, align=4] %other, 50331936:bv32\n";
+    let alias_arg = "    write_reg[1, bv32] %slot\n";
+    let publish_addr = "    write_mem[bv32, le, align=4] 50331920:bv32, %slot\n";
+    let unknown = "    %random: bv32 = havoc[bv32]\n    write_mem[bv32, le, align=4] %random, 0:bv32\n";
+    let replaced = "    write_mem[bv32, le, align=4] %slot, 50331940:bv32\n";
+    for (name, leaf, caller, expected_summary) in [
+        ("same slot via another register", leaf(alias, ""), caller(alias_arg, ""), true),
+        ("later possibly aliasing store in callee", leaf("", alias), caller(alias_arg, ""), false),
+        ("escaped slot", leaf("", ""), caller(publish_addr, ""), true),
+        ("unknown store in callee", leaf(unknown, ""), caller("", ""), false),
+        ("intervening caller store", leaf("", ""), caller("", replaced), true),
+    ] {
+        let code = module(&[(LEAF_A, leaf), (MID, caller)])?;
+        let result = publish_with(&code, &AAPCS, true)?;
+        assert_eq!(result[&at(LEAF_A)].out_writes.iter().any(|w| w.register == 0), expected_summary, "{name}: {:?}", result[&at(LEAF_A)]);
+        assert!(!result[&at(MID)].effects.guarded && result[&at(MID)].effects.unknown_read, "{name}: {:?}", result[&at(MID)]);
+    }
+    Ok(())
 }

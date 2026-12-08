@@ -94,6 +94,9 @@ pub struct Frame {
     entry_stack: Option<EntryStack>,
     /// Unclassified ordinary stores proved disjoint from all non-escaping slots.
     pub(crate) disjoint_writes: Vec<Site>,
+    /// Sites that may be the first call exposed to the caller's local addresses.
+    /// Separately from def-use webs; each needs the complete callee footprint.
+    pub(crate) out_loans: BTreeMap<BlockId, i64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,6 +131,16 @@ impl Frame {
     /// from every non-escaping slot under the frame's recovery contract.
     pub fn is_disjoint_write(&self, site: Site) -> bool {
         self.disjoint_writes.binary_search(&site).is_ok()
+    }
+
+    pub(crate) fn private_out_slot(&self, block: BlockId, offset: i64, width: Width, pointer: Width) -> bool {
+        let bytes = i64::from(width.bits() / 8);
+        self.out_loans.get(&block).is_some_and(|&floor| offset >= floor && offset <= -bytes)
+            && self.slots.get(&(offset, width)).is_some_and(|slot| !slot.reads.is_empty())
+            && self.slots.keys().all(|&(other, bits)| {
+                (other, bits) == (offset, width)
+                    || crate::effects::distinct_byte_spans(pointer, offset, width, other, bits)
+            })
     }
 }
 
@@ -957,6 +970,7 @@ fn recover_inner(
         ..Frame::default()
     };
     let mut exposure = Exposure::default();
+    let mut loan_calls = Vec::new();
     let publishes = |arg: &Operand| operand(&values, arg).stack_derived();
     let registers_publish = |regs: &Registers, interface: &[RegId]| {
         interface
@@ -1059,6 +1073,7 @@ fn recover_inner(
             } => {
                 exposure.all |= publishes(context) || publishes(target);
                 if contract == FrameContract::AbiPrivateLocals {
+                    let before = exposure.arguments.len();
                     // An exact argument may still leave the prologue spills private.
                     for reg in abi.args {
                         match regs.get(reg).copied() {
@@ -1069,6 +1084,9 @@ fn recover_inner(
                             Some(Fact::StackUnknown) => exposure.all = true,
                             Some(Fact::Unknown | Fact::Const(_)) | None => (),
                         }
+                    }
+                    if exposure.arguments.len() != before {
+                        loan_calls.push((block, call_stack_floor(&regs, abi, contract)));
                     }
                 } else {
                     exposure.all |= registers_publish(&regs, abi.args);
@@ -1101,6 +1119,23 @@ fn recover_inner(
             }
             Term::Jump(_) | Term::TrapExit(_) => (),
         }
+    }
+    if !exposure.all && !loan_calls.is_empty() && abi.pointer_displacement == PointerDisplacement::Native {
+        // A call might see an alias the preceding borrower exposed. Ignore
+        // any loan reachable from a prior loan, even via its own backedge.
+        let mut pending = Vec::new();
+        let mut seen = vec![false; f.blocks.len()];
+        let follow = |n: usize, seen: &mut [bool], pending: &mut Vec<usize>| {
+            for edge in f.blocks[n].term.edges() {
+                let next = edge.block.0 as usize;
+                if !std::mem::replace(&mut seen[next], true) { pending.push(next); }
+            }
+        };
+        for &(call, _) in &loan_calls { follow(call, &mut seen, &mut pending); }
+        while let Some(n) = pending.pop() { follow(n, &mut seen, &mut pending); }
+        frame.out_loans.extend(loan_calls.into_iter().filter_map(|(call, floor)| {
+            (!seen[call]).then_some((BlockId(call as u32), floor?))
+        }));
     }
     // Published arguments taint every slot except proved prologue spills
     // strictly above all of them; otherwise every slot escapes. Where the

@@ -849,6 +849,10 @@ fn analyze_impl(
                         signature: remap_signature(&site, |n| rebase(n, base)),
                         stateful: stateful_call,
                         return_token_bit: call.return_token_bit,
+                        return_stack_delta: call.target.and_then(|target| known.get(&target))
+                            .filter(|callee| !callee.unmodeled && (!callee.opaque
+                                || callee.fixed_writes.as_ref().is_some_and(|(bit, _)| call.return_token_bit == Some(*bit))))
+                            .and_then(|callee| callee.sp_exit),
                     },
                 );
             }

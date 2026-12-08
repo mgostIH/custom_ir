@@ -511,6 +511,23 @@ fn return_place(region: &MemoryRegion) -> Option<ReturnPlace> {
     Some(ReturnPlace { word: word(region.arithmetic)?, ..place })
 }
 
+impl crate::OutWrite {
+    /// Encode the proved part of one analysis field.
+    pub fn from_analysis(field: &ir_analysis::effects::OutWrite) -> Option<Self> {
+        let value = field.value.and_then(|value| RegisterFact::new(field.register.0, value));
+        let mut places = field.origins.iter().map(return_place).collect::<Option<Vec<_>>>().unwrap_or_default();
+        places.sort_unstable();
+        places.dedup();
+        if value.is_some() && places.iter().all(|place| place.root == PlaceRoot::Constant && place.stride == 0) {
+            places.clear();
+        }
+        (value.is_some() || !places.is_empty()).then_some(Self {
+            register: field.register.0, offset: field.offset, bits: field.access.width.bits(),
+            big_endian: field.access.endian == ir_core::ast::Endian::Big, value, places,
+        })
+    }
+}
+
 pub(super) fn summarize(
     fs: &BTreeMap<Address, Function>,
     sources: &BTreeMap<Address, Provenance>,
@@ -585,6 +602,9 @@ pub(super) fn summarize(
             .collect();
         regular_accesses.sort_unstable();
         regular_accesses.dedup();
+        let effects_mode = local.link_mode_coverage().map(|(bit, (unresolved_indirect, unknown_read, unknown_write))| {
+            LinkModeEffects { bit, unresolved_indirect, unknown_read, unknown_write }
+        });
         records.insert(entry, FunctionSummary {
             entry: entry.into(),
             blocks: count(f.blocks.len()),
@@ -621,14 +641,14 @@ pub(super) fn summarize(
                 (places.len() <= MAX_RETURN_PLACES).then_some(ReturnOrigin { register: reg.0, places })
             }).collect(),
             regular_accesses,
+            out_writes: local.out_writes.iter().filter(|_| effects_mode.is_none_or(|mode| !mode.unresolved_indirect && !mode.unknown_write))
+                .filter_map(crate::OutWrite::from_analysis).collect(),
             declared: local.declared,
             proved_receipt: local.proved_receipt,
             unmodeled,
             unmodeled_here: unmodeled && holds_unmodeled(f),
             unknown_causes: local.unknown_causes,
-            effects_mode: local.link_mode_coverage().map(|(bit, (unresolved_indirect, unknown_read, unknown_write))| {
-                LinkModeEffects { bit, unresolved_indirect, unknown_read, unknown_write }
-            }),
+            effects_mode,
             effects: EffectFlags {
                 unresolved_indirect: local.unresolved_indirect,
                 unknown_call: local.unknown_call,

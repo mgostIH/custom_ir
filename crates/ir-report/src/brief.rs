@@ -351,6 +351,26 @@ fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
             writeln!(out)?;
         }
     }
+    if !e.out_writes.is_empty() {
+        write!(out, "  Out-writes (proved at every modeled return")?;
+        if let Some(bit) = e.out_write_mode() {
+            write!(out, ", only for calls whose link write establishes mode bit {}", u8::from(bit))?;
+        } else {
+            write!(out, ", for any caller")?;
+        }
+        if e.guarded { write!(out, "; under the private-stack value contract")?; }
+        writeln!(out, "):")?;
+        for field in &e.out_writes {
+            write!(out, "    [entry {} {:+#x}]:{} {}", Reg(input.supplements.reg_names, field.register), field.offset,
+                field.access.width, if field.access.endian == ir_core::ast::Endian::Big { "be" } else { "le" })?;
+            if let Some(value) = field.value { write!(out, " {}", Fact(value))?; }
+            if !field.origins.is_empty() {
+                write!(out, " payload at ")?;
+                list(out, &field.origins, " or ", |out, region| memory_region(out, input, region))?;
+            }
+            writeln!(out)?;
+        }
+    }
     let indirect_callees = e.transitive_callees.difference(&e.direct_callees);
     if indirect_callees.clone().next().is_some() {
         write!(out, "    via modeled calls: ")?;

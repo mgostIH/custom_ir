@@ -116,6 +116,10 @@ fn write_causes(out: &mut impl Write, f: &FunctionSummary, causes_recorded: bool
 /// the signed range and the known bits says more than the width alone.
 fn write_fact(out: &mut impl Write, names: &Names<'_>, fact: &RegisterFact) -> io::Result<()> {
     write!(out, "{}:bv{}", names.register(fact.register), fact.bits)?;
+    write_bound(out, fact)
+}
+
+fn write_bound(out: &mut impl Write, fact: &RegisterFact) -> io::Result<()> {
     let (lo, hi) = fact.unsigned;
     if lo == hi {
         return write!(out, " = {lo:#x}");
@@ -220,7 +224,7 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
             instructions at its entry; the row describes that body, an assumption nothing checks against the image")?;
     } else if f.declared {
         writeln!(out, "  declared-contract: a function this one calls, directly or below, is analyzed as a body its project \
-            declares; what this row says across such a call (kept registers, stack position, return values and origins, \
+            declares; what this row says across such a call (kept registers, stack position, return values and origins, out-writes, \
             memory effects) holds only if those declarations do")?;
     }
     if f.declared_callers {
@@ -265,6 +269,26 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
         for remainder in &f.return_remainders {
             writeln!(out, "    {} is an unsigned remainder by entry {}: below it wherever that is not zero",
                 names.register(remainder.register), names.register(remainder.divisor))?;
+        }
+    }
+    if !f.out_writes.is_empty() {
+        let scope = f.effects_mode.map_or_else(|| "for any caller".to_owned(), |mode| {
+            format!("only for calls whose link write establishes mode bit {}", u8::from(mode.bit))
+        });
+        let contract = if f.effects.guarded { "; under the private-stack value contract" } else { "" };
+        writeln!(out, "  out-writes (proved at every modeled return, {scope}{contract}):")?;
+        for field in &f.out_writes {
+            write!(out, "    [entry {} {}]:bv{} {}", names.register(field.register), Offset(i128::from(field.offset)),
+                field.bits, if field.big_endian { "be" } else { "le" })?;
+            if let Some(value) = &field.value { write_bound(out, value)?; }
+            if !field.places.is_empty() {
+                write!(out, " points at{} ", if field.places.len() == 1 { "" } else { " one of" })?;
+                for (i, place) in field.places.iter().enumerate() {
+                    if i != 0 { write!(out, "; ")?; }
+                    write_place(out, names, place)?;
+                }
+            }
+            writeln!(out)?;
         }
     }
     if f.caller_arguments.is_empty() {
@@ -429,6 +453,7 @@ impl Index {
         write_regular_accesses(out, names, f, usize::MAX)?;
         if f.effects.guarded {
             writeln!(out, "    guarded-effects: the memory effects use a callee summary for a proved call-site interval \
+                           or a callee out-write reloaded from a private frame slot \
                            under the private-stack value contract; registers and return values do not")?;
         }
         if f.effects.range_specialized {
