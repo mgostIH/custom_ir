@@ -63,7 +63,7 @@ def bind(index, pack):
         # The writer places all objects before the first function or trailer.
         for row in rows:
             kind = row.get("kind")
-            if kind in ("function", "end"):
+            if kind in ("function", "exports", "reuse", "end"):
                 break
             if kind != "object":
                 raise ValueError(f"unexpected index record {kind!r}")

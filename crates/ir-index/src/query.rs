@@ -180,25 +180,35 @@ impl Index {
     }
 
     fn select_function(&self, names: &Names<'_>, value: &str, functions: &BTreeMap<Pc, &FunctionSummary>) -> Result<Pc, String> {
-        let mut available: BTreeSet<_> = functions.keys().copied().collect();
-        available.extend(self.functions.iter().flat_map(|f| f.calls.iter().filter(|edge| is_call(edge) || is_indirect(edge)).map(|edge| edge.target)));
-        available.extend(self.functions.iter().flat_map(unsourced_calls).flat_map(|site| site.targets.iter().copied()));
-        available.extend(names.function_entries());
-        let named = |pc: Pc, name: &str| {
-            functions.get(&pc).is_some_and(|f| f.name == name) || names.function(pc) == Some(name)
+        let aliases = || self.exports.iter().flat_map(|table| &table.symbols)
+            .filter_map(|symbol| Some((symbol.entry?, symbol.name.as_deref()?)));
+        let matches_name = |name: &str, substring: bool| {
+            let hit = |s: &str| if substring { s.contains(name) } else { s == name };
+            functions.values().filter(|f| hit(&f.name)).map(|f| f.entry)
+                .chain(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)))
+                .chain(aliases().filter_map(|(pc, alias)| hit(alias).then_some(pc)))
+                .collect::<BTreeSet<_>>()
         };
         let (qualifier, coordinate) = value.rsplit_once('@').map_or((None, value), |(name, coord)| (Some(name), coord));
         let (raw, context) = coordinate.split_once("/ctx").map_or((coordinate, None), |(raw, ctx)| (raw, Some(ctx)));
-        let literal = raw.starts_with("0x") || raw.starts_with("0X") || raw.starts_with(|c: char| c.is_ascii_digit())
-            || !available.iter().any(|&pc| named(pc,value));
-        let matches: Vec<_> = if let Some(addr) = self.address(raw).filter(|_|literal) {
+        let exact = matches_name(value, false);
+        let literal = value.starts_with("0x") || value.starts_with("0X") || value.starts_with(|c: char| c.is_ascii_digit());
+        let matches: Vec<_> = if !literal && !exact.is_empty() {
+            exact.into_iter().collect()
+        } else if let Some(addr) = self.address(raw) {
             let context = context.map(str::parse::<u32>).transpose().map_err(|_| format!("invalid context in {value:?}"))?;
+            let qualified = qualifier.map(|name| matches_name(name, false));
+            let mut available: BTreeSet<_> = functions.keys().copied().collect();
+            available.extend(self.functions.iter().flat_map(|f| f.calls.iter().filter(|edge| is_call(edge) || is_indirect(edge)).map(|edge| edge.target)));
+            available.extend(self.functions.iter().flat_map(unsourced_calls).flat_map(|site| site.targets.iter().copied()));
+            available.extend(names.function_entries());
+            available.extend(aliases().map(|(pc, _)| pc));
             available.into_iter().filter(|&pc| {
                 pc.1 == addr && context.is_none_or(|context| pc.0 == context)
-                    && qualifier.is_none_or(|name| named(pc, name))
+                    && qualified.as_ref().is_none_or(|names| names.contains(&pc))
             }).collect()
         } else {
-            available.into_iter().filter(|&pc| named(pc, value)).collect()
+            matches_name(value, true).into_iter().collect()
         };
         match matches.as_slice() {
             &[entry] => Ok(entry),
@@ -537,7 +547,7 @@ impl Index {
         writeln!(out, "functions with unknown callers: {unknown_callers}; unknown calls: {unknown_calls}")?;
         writeln!(out, "caller-dead outputs: {dead} (plus {dead_open} among known callers only)")?;
         let census=globals::counts(layouts);
-        writeln!(out, "observed global layouts: {}; pointer-cell layouts: {}; strided tables: {}; ELF labels: {}",
+        writeln!(out, "observed global layouts: {}; pointer-cell layouts: {}; strided tables: {}; image object/import labels: {}",
             census.observed_globals,census.pointer_cells,census.strided_tables,self.objects.len())?;
         writeln!(out, "observations: direct {direct_sites}, through pointer cells {pointer_sites}, strided {strided_sites} (including strided pointees); \
             of them placed by the effect analysis {placed_sites} ({may_sites} at one of several places)")?;

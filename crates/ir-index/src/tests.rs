@@ -307,6 +307,7 @@ fn overlap_and_ambiguous_names_are_not_resolved_by_order() -> Result<(), String>
     index.annotations.functions.push(FunctionAnnotation { address: Pc(1, 0x100), name: "0x100".into() });
     assert!(query(&index, "--callers", Some("same")).expect_err("invalid or ambiguous request").contains("ambiguous function"));
     assert!(query(&index, "--callers", Some("0x100")).expect_err("invalid or ambiguous request").contains("ambiguous function"));
+    assert!(query(&index, "--callers", Some("sam")).expect_err("ambiguous substring").contains("ambiguous function"));
     assert!(query(&index, "--global-struct", Some("shared")).expect_err("invalid or ambiguous request").contains("ambiguous global"));
     let callers = query(&index, "--callers", Some("same@0x100/ctx0"))?;
     assert!(callers.contains("direct (proved) at 0x108/ctx1 continuation-reads=[r1]"), "{callers}");

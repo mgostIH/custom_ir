@@ -77,11 +77,16 @@ struct WireEffects {
     memory_writes: Vec<WireRegion>,
     /// Set flags by name, sorted.
     flags: Vec<String>,
+    /// Old exports did not distinguish an empty witness set from a withheld one.
+    #[serde(default = "previously_withheld")]
+    parameter_accesses_withheld: bool,
     #[serde(default, skip_serializing_if = "UnknownCauses::is_empty")]
     unknown_causes: UnknownCauses,
     return_origins: Vec<(u16, Vec<WireRegion>)>,
     out_writes: Vec<WireOutWrite>,
 }
+
+fn previously_withheld() -> bool { true }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -402,6 +407,7 @@ impl ExportSummary {
                 memory_writes: regions(&effects.memory_writes),
                 flags: set,
                 unknown_causes: effects.unknown_causes,
+                parameter_accesses_withheld: effects.parameter_accesses_truncated || !effects.parameter_accesses.is_empty(),
                 return_origins: effects.return_origins.iter()
                     .map(|(reg, places)| (reg.0, places.iter().map(WireRegion::new).collect())).collect(),
                 out_writes: effects.out_writes.iter().map(|field| WireOutWrite {
@@ -438,7 +444,7 @@ impl ExportSummary {
             returning_preserved: reg_set(&wire.returning_preserved),
             fixed_return: wire.fixed_return.map(|(bit, bounded)| FixedReturnCoverage { bit, bounded: bounded.map(|[a, b, c]| (a, b, c)) }),
             unknown_causes: wire.unknown_causes,
-            parameter_accesses_truncated: true,
+            parameter_accesses_truncated: wire.parameter_accesses_withheld,
             linked: true,
             ..Effects::default()
         };
