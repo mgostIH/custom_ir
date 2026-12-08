@@ -1,7 +1,7 @@
 use ir_analysis::Pc;
 use super::{CallEdge, Completeness, EdgeKind, FunctionSummary, Header, Index, IndirectRecord, ObjectName, SiteKind, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
 use crate::display::{Arithmetic, HexRange, ObjectLabels, Offset};
-use arch_common::Lifter;
+use arch_common::{Abi, Lifter};
 use ir_analysis::project::{Annotations, FieldAnnotation, ObjectKind, Project};
 use ir_core::ast::{RegId, Width};
 use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, fmt, io::{self, Write}, ops::Range};
@@ -96,7 +96,8 @@ impl Index {
             project,
             hardware,
             functions: &self.functions,
-            lifter: register_lifter(&self.header),
+            lifter: register_model(&self.header).map(|(lifter, _)| lifter),
+            abi: register_model(&self.header).map(|(_, abi)| abi),
             objects: &self.objects,
             labels: OnceCell::new(),
             exact_labels: OnceCell::new(),
@@ -657,11 +658,13 @@ impl Index {
     }
 }
 
-fn register_lifter(header: &Header) -> Option<&'static dyn Lifter> {
+/// The register names and ABI of the image an index was built for.
+fn register_model(header: &Header) -> Option<(&'static dyn Lifter, &'static Abi<'static>)> {
     match (header.isa.as_str(), header.abi.as_str()) {
-        ("gba", "aapcs") => Some(&arch_gba::Gba),
-        ("mips", "o32") => Some(&arch_mips::Vr4300),
-        ("x86", "sysv") => Some(&arch_x86::X86),
+        ("gba", "aapcs") => Some((&arch_gba::Gba, &arch_gba::AAPCS)),
+        ("mips", "o32") => Some((&arch_mips::Vr4300, &arch_mips::O32)),
+        ("x86", "sysv") => Some((&arch_x86::X86, &arch_x86::SYSV)),
+        ("x86", "win64") => Some((&arch_x86::X86, &arch_x86::WIN64)),
         _ => None,
     }
 }
@@ -777,6 +780,8 @@ struct Names<'a> {
     hardware: Option<HardwareNames<'a>>,
     functions: &'a [FunctionSummary],
     lifter: Option<&'static dyn Lifter>,
+    /// The ABI of the image, when the header names one this build knows.
+    abi: Option<&'static Abi<'static>>,
     objects: &'a [ObjectName],
     labels: OnceCell<ObjectLabels<&'a [ObjectName]>>,
     exact_labels: OnceCell<BTreeMap<u64, &'a str>>,

@@ -1,11 +1,14 @@
 //! Caller argument facts are aggregated by callee, not joined to witness PCs.
 use super::{FnName, Names, Observation};
 use ir_analysis::Pc;
+use ir_core::ast::RegId;
 use serde::Serialize;
 use std::{collections::BTreeMap, io::{self, Write}};
 
 const SCOPE: &str = "Observed constant-selector evidence (known direct callers; unpaired by site; not exhaustive)";
 const MAX_GROUPS: usize = 6;
+/// From here up a constant is the size of an address, not a selector.
+const ADDRESS_SIZED: u64 = 1 << 16;
 
 #[derive(Clone, Copy, Default, Serialize)]
 struct Association {
@@ -28,6 +31,14 @@ struct Group<'a> {
     nonconstant_sites: u32,
     known_callers_incomplete: bool,
     field_association: Association,
+}
+
+impl Group<'_> {
+    /// Pointer-valued (an address-sized constant), then utility-wide (more
+    /// constants than the index keeps): both rank after scalar selectors.
+    fn rank(&self) -> (bool, bool) {
+        (self.constants.iter().any(|&constant| constant >= ADDRESS_SIZED), self.constants_truncated)
+    }
 }
 
 #[derive(Serialize)]
@@ -53,29 +64,37 @@ impl<'a> Breakdown<'a> {
             evidence.proved_receipt |= site.function.proved_receipt;
         }
         let mut groups = Vec::new();
-        let mut omitted_groups = 0;
         for (entry, mut evidence) in associated {
             let Some(&row) = names.indexed_functions().get(&entry) else { continue; };
             evidence.declared_contract |= row.declared_callers;
             evidence.proved_receipt |= row.proved_receipt_callers;
             for arg in &row.caller_arguments {
-                // Keep possible scalar selectors, not registers known to hold addresses.
-                if arg.constants.is_empty() || row.input_types.get(&arg.register).is_some_and(|ty| ty.starts_with("ptr") || ty.starts_with("code")) {
+                // Keep possible scalar selectors: ABI argument registers (where
+                // the index names its ABI) not known to hold addresses.
+                if arg.constants.is_empty() || row.input_types.get(&arg.register).is_some_and(|ty| ty.starts_with("ptr") || ty.starts_with("code"))
+                    || names.abi.is_some_and(|abi| !abi.args.contains(&RegId(arg.register)))
+                {
                     continue;
                 }
-                if groups.len() == MAX_GROUPS {
-                    omitted_groups += 1;
-                } else {
-                    groups.push(Group {
-                        function: entry, label: FnName(names, Some(row), entry).to_string(),
-                        register: arg.register, register_name: names.register(arg.register).to_string(),
-                        constants: &arg.constants, constants_truncated: arg.constants_truncated,
-                        observed_direct_sites: arg.sites, nonconstant_sites: arg.nonconstant_sites,
-                        known_callers_incomplete: row.caller_arguments_incomplete, field_association: evidence,
-                    });
-                }
+                groups.push(Group {
+                    function: entry, label: FnName(names, Some(row), entry).to_string(),
+                    register: arg.register, register_name: names.register(arg.register).to_string(),
+                    constants: &arg.constants, constants_truncated: arg.constants_truncated,
+                    observed_direct_sites: arg.sites, nonconstant_sites: arg.nonconstant_sites,
+                    known_callers_incomplete: row.caller_arguments_incomplete, field_association: evidence,
+                });
             }
         }
+        // Scalar selectors first: no address-sized constant, then not more
+        // constants than the index keeps, then the smallest share of
+        // nonconstant sites, then the most sites.
+        groups.sort_by(|a, b| a.rank().cmp(&b.rank())
+            .then_with(|| (u64::from(a.nonconstant_sites) * u64::from(b.observed_direct_sites.max(1)))
+                .cmp(&(u64::from(b.nonconstant_sites) * u64::from(a.observed_direct_sites.max(1)))))
+            .then_with(|| b.observed_direct_sites.cmp(&a.observed_direct_sites))
+            .then_with(|| (a.function, a.register).cmp(&(b.function, b.register))));
+        let omitted_groups = groups.len().saturating_sub(MAX_GROUPS);
+        groups.truncate(MAX_GROUPS);
         Self { groups, omitted_groups }
     }
 

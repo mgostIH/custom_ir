@@ -667,6 +667,31 @@ fn selector_breakdown_reports_callee_constants_without_assigning_to_sites() -> R
 }
 
 #[test]
+fn selector_breakdown_keeps_abi_arguments_and_ranks_scalar_selectors_first() -> Result<(), String> {
+    let mut index = delegation_fixture();
+    let arg = |register, constants: Vec<u64>, sites, nonconstant_sites, constants_truncated| CallerArgument {
+        register, sites, value: None, constants, constants_truncated,
+        nonconstant_sites, origins: vec![], origins_truncated: false,
+    };
+    index.functions[1].caller_arguments = vec![
+        arg(0, vec![7], 4, 2, false),
+        arg(1, vec![0x0200_0000], 9, 0, false),
+        arg(2, vec![1, 2], 9, 0, true),
+        arg(3, vec![0, 1, 2, 3, 4, 5, 0xe], 6, 0, false),
+        // Not an AAPCS argument register: a callee-saved value, never a selector.
+        arg(4, vec![1], 9, 0, false),
+    ];
+    let text = witnesses(&index, "--who-touches", "Pointer", WitnessOptions {
+        selector_breakdown: true, direction: Direction::Writes, limit: Some(0), ..Default::default()
+    })?;
+    let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle} missing: {text}"));
+    assert!(!text.contains("r4="), "{text}");
+    let order = [at("r3={0x0, 0x1"), at("r0={0x7}"), at("r2={0x1, 0x2, …}"), at("r1={0x2000000}")];
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
+    Ok(())
+}
+
+#[test]
 fn legacy_v2_without_delegation_still_decodes_and_queries() -> Result<(), String> {
     let mut legacy = delegation_fixture();
     legacy.functions[0].delegated_accesses.clear();
