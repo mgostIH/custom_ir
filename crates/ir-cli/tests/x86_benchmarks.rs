@@ -49,6 +49,7 @@ fn benchmark_executables_index_with_named_tables_stubs_and_unwind_roots() {
     assert!(stats.contains("strong imports each bound to its own address"), "{stats}");
     let stub = custom_ir(&["query", &cpp, "--function", "strlen@plt"]);
     assert!(stub.contains("Function strlen@plt@"), "{stub}");
-    // The stub's slot is bound and immutable: its jump leaves for the import.
-    assert!(stub.contains("Unavailable at 0:"), "{stub}");
+    // The stub's slot is bound and immutable: its jump is a tail call of the
+    // import's own address, whose body the image does not hold.
+    assert!(stub.contains("direct external (proved target, unavailable body) -> strlen@"), "{stub}");
 }
