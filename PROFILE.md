@@ -1831,3 +1831,148 @@ for n in sm64-default emerald sm64-contract emerald-contract emerald-proved mode
 Each `frozen.sh` invocation writes the two-build fixture evidence into a
 fresh `$D/two-build.*` directory. The `abtiming` gate needs round 17's
 executable as `$D/custom-ir-r17`.
+
+## 21. Round 19: frozen whole-image measurements
+
+Rust freeze `6084c72c0774b4b76b8215b8fcef2c91f9eca405`. The GBA, N64 and x86-64 workloads are §20's. One
+process per image, serial, after the other gates, on the release executable
+built at the freeze (`binary.sha256`); the PE, reuse and determinism builds
+ran concurrently (each build is one single-threaded process; the host has 32
+cores and 91 GiB).
+
+| Index | R18 wall s | R19 wall s | R18 peak KiB | R19 peak KiB | R18 index bytes | R19 index bytes | Records / failed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SM64 default | 31.65 | 32.06 | 367,204 | 368,800 | 528,441 | 599,259 | 2,301 / 0 |
+| SM64 declared | 34.30 | 35.83 | 383,316 | 386,600 | 536,654 | 606,955 | 2,301 / 0 |
+| Emerald default | 94.99 | 97.48 | 614,104 | 626,848 | 3,951,987 | 4,162,173 | 15,913 / 0 |
+| Emerald declared | 96.30 | 101.41 | 639,212 | 645,260 | 4,187,135 | 4,315,236 | 15,913 / 0 |
+| Emerald proved receipt | 92.37 | 98.80 | 599,804 | 622,280 | 3,966,717 | 4,176,971 | 15,913 / 0 |
+| Emerald, modern GCC | 105.98 | 107.61 | 532,852 | 547,220 | 4,290,189 | 4,526,745 | 16,265 / 1 |
+
+The indexes are schema V14; they grew 3% to 13% with the cause sites (SM64
+most: 8,999 sites in 2,301 rows).
+
+Every second build, x86-64 and PE included, was byte-identical to the
+first (`determinism.log`, 22 lines), and so was a second Emerald build with
+reuse records. The 22 second builds ran at once: the six GBA/N64 ones took
+46.51, 53.72, 133.21, 137.21, 132.87 and 143.02 s, 33% to 50% over their
+serial first builds, so concurrent wall times here are not comparable with
+serial ones.
+
+Two earlier sweeps were stopped when review fixes changed the code; this one
+ran every case at the freeze. It stopped two cases on errors in the gate
+script, not in the code: the fuzz-seed summary's pattern missed lines that
+begin with progress dots (all four seeds had passed), and the PE `check`
+case named no query, which ended the `live` case before its last check. The
+corrected cases ran again at the same commit (`sweep-rerun.log`).
+
+Round 18's frozen executable and this round's, alternating on one host
+(`ab-timing.txt`):
+
+| Run | R18 Emerald s | R19 Emerald s | R18 SM64 s | R19 SM64 s | R18 / R19 Emerald peak KiB | R18 / R19 SM64 peak KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 106.86 | 109.09 | 35.41 | 36.54 | 620,164 / 612,180 | 366,120 / 367,748 |
+| 2 | 103.43 | 96.43 | 31.40 | 32.88 | 607,964 / 627,160 | 368,388 / 367,792 |
+
+A workload unrelated to this repository took about three cores of the host
+from shortly before these runs, so the spread between runs (up to 13 s on
+Emerald) exceeds the difference between the executables: Emerald means 105.1
+s (R18) and 102.8 s (R19), SM64 33.4 s and 34.7 s. Against round 18's frozen
+serial builds, this round's took 2.6% longer on Emerald (97.48 against 94.99
+s) and 1.3% on SM64, with peak memory within 2.1%.
+
+The x86-64 executables index in 0.05 to 0.14 s and 20 to 33 MiB each, except
+`rust_hard`: 33.7 s and 300 MiB, 34.3 s and 282 MiB stripped (round 18: 33.5
+s and 295 MiB, 33.9 s and 284 MiB); `--assume-default-mxcsr` is within 1%.
+
+The PE32+ ladder (REPORT round 19 has rows and unknown counts), built
+concurrently with up to seven other builds:
+
+| Index | Wall s | Peak KiB | Retypd s | Aggregation s |
+|---|---:|---:|---:|---:|
+| `zlib1.dll` | 10.80 | 204,624 | | |
+| `libcocos2d.dll` | 70.66 | 1,262,564 | | |
+| `sqlite3.dll` | 328.35 | 647,828 | 247 | 54 |
+| `libExtensions.dll` | 1.98 | 57,088 | | |
+| `fmod.dll` | 960.84 | 2,046,336 | 615 | 299 |
+| `GeometryDash.exe` | 347.37 | 974,496 | 169 | 75 |
+| `libcocos2d.dll` + zlib1 | 71.84 | 1,267,852 | | |
+| `libExtensions.dll` + libcocos2d, sqlite3 | 2.24 | 161,068 | | |
+| `GeometryDash.exe` + libcocos2d, libExtensions, fmod | 343.34 | 1,120,968 | | |
+
+`fmod.dll` and `sqlite3.dll` spend three quarters of their time in type
+inference, and 39 and 30 of their failed rows exceed its inherited-layout
+budget. Keeping export summaries to the end of the build holds about 0.8 GB
+more for `fmod.dll` (1.26 GB without `--index-exports` during development).
+
+Incremental builds (`reuse.log`), cold `--index-reusable` against
+`--reuse-index`, all byte-identical:
+
+| Case | Cold s | Warm s | Cold / warm peak KiB | Reused / analyzed |
+|---|---:|---:|---:|---:|
+| Emerald, unchanged | 118.56 | 16.77 | 733,672 / 641,244 | 15,903 / 0 |
+| SM64, unchanged | 39.31 | 5.32 | 376,904 / 179,796 | 2,300 / 0 |
+| Emerald declared, one contract edited (fallback) | 122.01 | 113.10 | 760,688 / 1,003,628 | 0 / 15,903 |
+| GeometryDash, libcocos2d linked → alone | 391.37 | 374.00 | 1,246,876 / 1,396,804 | 7,408 / 8,284 |
+| GeometryDash, libExtensions linked → alone | 391.74 | 302.98 | 1,204,696 / 1,365,732 | 10,379 / 5,313 |
+
+These ran with up to nine builds at once: the cold Emerald build took 118.6
+s here against 97.5 s alone. Run serially during development, on earlier
+builds of this track, an unchanged Emerald took 95.9 s cold and 15.7 s warm,
+SM64 33.0 s and 5.2 s, and the libExtensions swap 331 s and 272 s. Writing
+the records cost nothing measurable there (Emerald 95.0 s cold reusable
+against 96.7 s plain) and grows the Emerald index to 10.5 MB; a warm
+build also holds the earlier records, which is why a fallback build peaks
+about 240 MB above its cold build.
+
+Fresh-process query times on the frozen Emerald default index, three runs each:
+
+| Query | Wall s | Peak KiB |
+|---|---:|---:|
+| `--function Random` | 0.22 | 167,304 to 169,092 |
+| `--transitive-effects CB2_InitBattle` | 0.22 to 0.23 | 167,988 to 168,628 |
+| `--call-paths CB2_InitBattle Random` | 0.22 to 0.23 | 167,976 to 168,076 |
+| `--stats` | 0.27 to 0.28 | 167,496 to 168,940 |
+| `--explain-unknown AddTextPrinter` | 0.22 | 167,556 to 167,788 |
+
+The V14 rows cost 0.01 s and about 3 MiB per query over round 18.
+
+Evidence archive: `~/.cache/custom_ir-round19-6084c72c07-evidence.tar.gz`,
+SHA-256 `fd553b36e1deb3111c7eb6c7ad332d3a530620d2b327bfa9d44fe2b35ca3a3ac`.
+After extraction, all 846 manifest entries passed `sha256sum -c`. It holds
+the six GBA/N64 indexes, the twelve x86-64 indexes and the four
+`--assume-default-mxcsr` ones, the runtime-pack indexes and projects, the
+reuse indexes of Emerald and SM64 with their records, the release profiles
+(PE included), every gate log and timing, the query outputs named in the
+report, round 18's GBA/N64 and x86-64 indexes (`baseline/`), the
+index-to-index diffs, the row counts behind the report's tables
+(`metrics.py`, `metrics-*.tsv`), the determinism and reuse records, the
+alternating timing record, the additional fuzz seeds and `NOTES.txt`. It
+holds no commercial binaries, none of the benchmark executables and no index
+of a Geometry Dash binary (`pe-indexes.sha256` and `reuse-indexes.sha256`
+hold their hashes); the `pokeemerald.*` files under `two-build.*/` are the
+workspace gate's synthetic fixtures.
+
+### Reproduction
+
+From the repository root at the freeze, with `POKEEMERALD_DIR` naming a
+directory that holds just the paired `pokeemerald.elf` and `pokeemerald.gba`,
+`ROM` the `.n64` image, `IR_BENCHMARKS_DIR` the benchmark checkout, and the
+Geometry Dash installation at the path `frozen.sh` names (`GD`):
+
+```sh
+export D=$(mktemp -d)
+tar -xzf ~/.cache/custom_ir-round19-6084c72c07-evidence.tar.gz -C "$D"
+(cd "$D"; sha256sum --quiet -c contents.sha256)
+E=$D; export D=$(mktemp -d); mkdir "$D/x86"
+cp -r "$E"/{sm64-default,sm64-machine,contracts,first.json,second.json,second-open.json,census.py,metrics.py,frozen.sh,smoke.sh,baseline} "$D/"
+export POKEEMERALD_DIR=/path/to/paired-images ROM='/path/to/Super Mario 64 (USA).n64' IR_BENCHMARKS_DIR=/path/to/ir_benchmarks
+for gate in preflight clippy workspace external seeds release live indexes contracts pe reuse determinism; do bash "$D/frozen.sh" "$gate" || exit; done
+for n in sm64-default emerald sm64-contract emerald-contract emerald-proved modern; do cmp "$E/$n.index" "$D/$n.index"; done
+```
+
+Each `frozen.sh` invocation writes the two-build fixture evidence into a
+fresh `$D/two-build.*` directory. The `abtiming` gate needs round 18's
+executable as `$D/custom-ir-r18`. The PE indexes are not in the archive
+(they derive from commercial binaries); `pe-indexes.sha256` holds their
+hashes.

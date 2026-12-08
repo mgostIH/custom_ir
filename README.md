@@ -146,8 +146,9 @@ reachability over the call graph, not a proof about any one call.
 json`): its recorded local causes per direction, its recorded direct callees
 that carry an unknown flag (with their own causes and call sites), direct call
 targets with no row in the snapshot, and one shortest recorded call path to
-each reachable row with a cause. The snapshot records causes, not the
-instructions that raised them.
+each reachable row with a cause. Since schema V14 a row also records up to
+four sites per direction of its own causes (block, operation or call, and the
+instruction's address), which `--explain-unknown` and `--function` list.
 
 *Return origins* in the same record say where a returned address points,
 relative to the function's entry state: null, a global or an element of a
@@ -165,7 +166,8 @@ the places it points at; each holds where the field's address is a multiple
 of its size in plain RAM (one address per byte, keeping what is written).
 Under `--index-private-stack-values`, a caller that lends a private frame slot
 to such a callee may read the field back; rows doing so are
-`guarded-effects`. `custom-ir diff A.index B.index --summary` totals what
+`guarded-effects`, and (V14) of their local accesses only those whose address
+may rest on such a reload carry the private-stack caveat. `custom-ir diff A.index B.index --summary` totals what
 changed between two snapshots: rows gaining or losing each flag, facts, and
 `via_call` witnesses, with the most changed functions.
 
@@ -180,9 +182,11 @@ A callee may be summarized for a range of entry values a call site proves
 (an argument masked to 16 bits, say), besides exact constants; the caller's
 row is then marked `range-specialized-effects`, and the callee's own row
 stays the summary for any caller. `--global-struct` and `--who-touches` take
-`--selector-breakdown`: the scalar constants known direct callers pass to the
-functions touching each field, observed evidence unpaired with individual
-accesses and not exhaustive.
+`--selector-breakdown`: the scalar constants known direct callers pass in the
+ABI's argument registers to the functions touching each field, observed
+evidence unpaired with individual accesses and not exhaustive. Groups without
+address-sized constants come first, then those not truncated to a byte or
+halfword, then those with the fewest nonconstant call sites.
 
 A project whose manifest lists `"declared-callee-contracts"` may declare in
 `facts/contracts.jsonl` what a function does, for a host or firmware call the
@@ -200,8 +204,9 @@ holds `havoc`, any value, which nothing executes or proves through. The
 index, and live `inspect` and `n64` reports given the same project, analyze
 that body in place of the lifted one and mark every row resting on it
 `declared-contract`: an assumption of the project, checked against nothing
-in the image. An ABI whose return pops the stack (x86-64 SysV) cannot use
-declared bodies. A declared absolute range is one access at a bounded index.
+in the image. Where the ABI's return pops the stack (x86-64), a returning
+declared body pops it too; live inspection refuses declared bodies there. A
+declared absolute range is one access at a bounded index.
 
 The index, and live `inspect` reports given the same project, also analyze
 each receipt in the project's `facts/summaries.jsonl` (written by `verify
@@ -364,6 +369,80 @@ custom-ir query a.index --unknown-causes
 custom-ir elf ./a.out --symbol parse_packet --max-functions 2 --format brief --index a.index
 custom-ir check --elf ./a.out --symbol count_active_slots --bounds return:rax
 IR_BENCHMARKS_DIR=../ir_benchmarks cargo test --locked -p ir-cli --test x86_benchmarks -- --ignored
+```
+
+### Windows x86-64 PE32+ images
+
+`custom-ir pe PATH` (the same as `inspect --pe PATH`) and `check --pe PATH`
+read a PE32+ x86-64 EXE or DLL under the Win64 ABI (`x86/win64`: arguments in
+RCX, RDX, R8, R9, a 32-byte home area, XMM6 to XMM15 callee-saved): sections
+at the preferred image base or `--base` with the base relocations applied,
+the `.pdata` function starts with chained unwind entries kept with their
+parent, the exports (forwarders tagged, not decoded), and each import slot
+bound to an address of its own named `dll!symbol` or `dll!#ordinal`. A call
+through an import slot, directly or through a `jmp [rip+slot]` thunk, is a
+direct external edge. The loader refuses what it does not model. Use
+`--assume-default-mxcsr` for code dominated by scalar SSE.
+
+### Linking indexes of several images
+
+A library's index built with `--index-exports` records an export table: each
+exported function's effects, interface and return values as callers in other
+images take them (type constraints and witness sites stay behind). A host
+built with `--link NAME=LIBRARY.index` (repeatable; or `linked_libraries` in
+its project manifest, `[{"name": NAME, "index": "relative/path"}]`) analyzes
+its calls to that library's exports as those summaries. A PE import binds in
+the DLL it names, an ELF import by symbol name in exactly one linked library
+(a name a library defines at several versions is not exported). The library
+must be indexed for the same ISA and ABI under the same frame, MXCSR and
+private-stack contracts; it is never the host itself. Each library's own
+addresses move to a window of their own (`0x7e00_0000_0000 + k·2^36`, one
+window per library however many paths reach it), labelled with its name, so
+its globals never alias the host's; an absolute region a summary names must lie
+wholly inside the range that moves, or outside it, else it is unknown. Rows
+resting on a linked summary are marked `linked-library`; they lend no
+known-caller evidence, and indirect-site evidence found through them carries
+the same condition. The header names each library with its SHA-1, the
+imports bound and its window.
+
+```sh
+custom-ir elf ./libfoo.so --index-all --index-exports --index-out libfoo.index
+custom-ir elf ./a.out --link libfoo.so=libfoo.index --index-all --index-out a.index
+custom-ir pe Game.exe --link engine.dll=engine.index --link audio.dll=audio.index --index-all --index-out game.index
+```
+
+### Runtime contract packs
+
+`contracts/runtime/` holds opt-in declared-contract packs for common C, C++
+and Rust runtime imports (`sysv.jsonl`, `win64.jsonl`): memory and string
+primitives, allocators, and non-returning throw, abort and terminate helpers.
+`make_project.py INDEX PACK PROJECT` binds a pack to an index's import labels
+and writes a project; rows resting on it are marked `declared-contract`. A
+pack states documented behavior for valid arguments, not a check of the
+library's bytes; see its README.
+
+### Incremental index builds
+
+`--index-reusable` also records what each strongly connected component's
+analysis left behind. A later build with `--reuse-index OLD.index` replays the
+records of components whose inputs digest the same (members' canonical bodies
+and provenance, the build's options and contracts, the read-only image and
+entry set, the specialization requests it sees and which of its callees'
+variants are resident while it is analyzed, and the digests of callee
+components and linked exports) and analyzes the rest, together with
+everything they call (types and effect summaries are not recorded). The index
+it writes is byte for byte the one a build with `--index-reusable` and without
+the old index writes; where that cannot be guaranteed it is that build:
+records of a build that evicted type variants replay only into the same build
+(all of them, nothing analyzed), those of a build that ran out of trampoline
+evaluations never, and a build that may exceed either budget is redone
+without them (`reuse_fallback` in the profile, with `reused_sccs` and
+`reanalyzed_sccs`). Records hold only for the same executable file; they are
+trusted like the index that holds them.
+
+```sh
+custom-ir n64 --rom game.n64 --project p --index-all --index-reusable --index-out v1.index
+custom-ir n64 --rom game.n64 --project p --index-all --reuse-index v1.index --index-out v2.index
 ```
 
 ### Formal and oracle checks (CI tier 2)

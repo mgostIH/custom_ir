@@ -9,6 +9,368 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 19: Windows x64 and PE32+, linked indexes, runtime packs, incremental builds
+
+Rust freeze `6084c72c0774b4b76b8215b8fcef2c91f9eca405`. Full workspace Clippy passed. Unfiltered `cargo test
+--locked --workspace`: **1,471 passed, 0 failed, 29 ignored**. Lean (16) and Z3
+gates (including the rewrite rules and the translation cases), native x86
+(239,344 compared cases of 248,200, 33,714 of them with subnormal inputs, zero
+mismatches), MIPS QEMU (706), the two external `emerald-save` tests, the real
+receipt, `rewrite_corpus` and the x86-64 benchmark gate passed separately. The
+three ignored gates that round 17's first sweep failed (Lean, native x86, x86
+benchmarks) ran first and passed. No new unsafe site or Lean proof escape, and
+no line added under `crates/*/src` names a symbol or address of a measured
+image.
+
+All three external fuzzers ran 256 cases at seed `0xdee95eed` with their
+mutant controls; the interprocedural fuzzer, which now also holds the
+linked-library and reuse controls, ran 4,096 cases at each of four more seeds.
+The release CLI smoke gate passed **86/86**. Twenty-two indexes (the six
+GBA/N64 snapshots, twelve x86-64 executables, three PE32+ indexes, two of them
+linked, and a reusable Emerald index) were each built twice and were
+byte-identical both times, and five builds with `--reuse-index` were
+byte-identical to cold builds of the same inputs. Two cases of the sweep
+stopped on errors in the gate script and ran again, corrected, at the same
+commit. [PROFILE.md §21](PROFILE.md#21-round-19-frozen-whole-image-measurements)
+has the gate commands, wall/RSS, the same-host A/B timing against round 18,
+the PE ladder and reuse timings, query latencies and the checksum-verified
+evidence archive.
+
+The round adds the Win64 calling convention and the four baseline SSE2
+packed conversions; a fail-closed PE32+ loader; export summaries that a host
+index links against, with each library's addresses in a window of their own;
+opt-in runtime contract packs; and incremental index builds that replay
+per-component records and stay byte-identical to cold builds. It also
+polishes round 18: repeated pointer links absorb only around loops, the
+selector breakdown keeps ABI argument registers, and rows name up to four
+sites of their own unknown causes. The index schema is V14. An independent
+read-only review of tracks A to C found 11 defects and its follow-ups of the
+fixes and of track D 15 more; 23 are fixed, 3 are documented (see *Review*).
+
+### Track 0: round 18 polish
+
+**Loop-only repeated links (0A).** A pointer chain absorbs a repeated link
+(`(+0x4)+`) only where a loop widens it; two consecutive identical loads on a
+straight path stay two links while the chain has room. Emerald's
+`Overworld_GetMapHeaderByGroupAndId` keeps its exact two-load path and has no
+unknown effect; the modern build's `FindMapsWithMon` loses the unknown read
+round 18 gave it. `AllocInternal`, SM64 `0x80327d10` and `rust_medium`'s
+`sum_chain` and `read_deep_entity_metric` still converge, and no GBA, N64 or
+x86 row has the `load_depth_limit` cause. Rows listing a regular-path access
+fall from 1,679 to 1,206 on Emerald (14,688 to 13,167 accesses): the paths
+they no longer list were straight-line repeats, now exact links. No row of the
+six GBA/N64 snapshots gained an unknown or may-trap flag.
+
+**Selector breakdown (0B).** `--selector-breakdown` reads the image's ABI from
+the header (AAPCS, O32, SysV, Win64) and keeps only argument registers, so a
+callee-saved register holding a pointer is never a selector. Groups rank
+without address-sized constants first, then not truncated to a byte or
+halfword, then by the smallest share of nonconstant call sites.
+
+**Cause sites and per-access guarded marks (0C, V14).** Each row records the
+first four (site, cause) pairs per direction of its own unknown effects, by
+block then position: an unplaced access, an unknown or receipt-less call, an
+unresolved transfer, or a call whose callee's effects did not rebase, fit or
+match the link mode (at the call). `--explain-unknown` and `--function` list
+them with the instruction's address. Emerald records 29,293 sites (all with
+an address), the modern build 32,148, SM64 8,999. `mode_fixed_return` has no
+site: it is a property of the function. A guarded row's local access carries
+the private-stack caveat only if its address may rest on an out-write reload
+(a may-dependence pass over SSA values, block parameters, spill reloads and
+registers passed on): on Emerald 86 of the 16,012 local accesses of the
+1,649 guarded rows, in 21 rows. V13 and older snapshots keep labelling the
+whole row.
+
+### Track A: Windows x64
+
+**Win64 and SSE2 conversions (A1).** The `x86/win64` preset passes arguments
+in RCX, RDX, R8 and R9, returns RAX, reserves the 32-byte home area
+(`call_stack_home`), and preserves RBX, RBP, RSI, RDI, R12 to R15, XMM6 to
+XMM15 and the GS base (not the FS base). `cvtdq2ps`, `cvtps2pd`, `cvtdq2pd`
+and `cvtpd2ps` follow round 18's scalar MXCSR rules per lane; the native
+differential added 2,520 cases for them, all matching. Frame analysis now
+lets a terminal fault guard write registers before its trap exit without
+exposing the frame. The tests
+cover push/pop, home-area and `movaps`/`movups` XMM spills, saves through a
+copy of the entry RSP, a home-area clobber with a `call_stack_home = 0` mutant
+control, XMM6 kept and XMM0 to XMM5 not across a call, and XMM6/XMM7
+restored from each other's slot (preserving neither).
+
+**PE32+ loader (A2).** `custom-ir pe PATH` (`inspect --pe`, `check --pe`)
+loads an x86-64 PE32+ EXE or DLL fail-closed: sections at the preferred
+image base or `--base` with DIR64 base relocations (any other kind refuses
+the image), headers and non-writable sections immutable after fixups;
+`.pdata` function starts with chained unwind fragments kept with their
+primary; the entry, executable exports, TLS callbacks and unwind handlers as
+roots; forwarded exports tagged, never decoded; and every eager import slot
+bound to an address of its own named `dll!symbol` or `dll!#ordinal`, so
+`call [rip+slot]` and `jmp [rip+slot]` thunks are direct external calls.
+Delay-load slots, control-flow-guard pointers, the security cookie and the
+TLS index stay mutable. `--assume-default-mxcsr` and
+`--index-private-stack-values` behave as for ELF. A PE fixture builder backs
+the loader's unit tests and CLI tests of import calls, thunks and a
+byte-identical rebuild. The Geometry Dash ladder, each image alone (default
+flags, `--index-exports` on the DLLs; these builds ran concurrently):
+
+| Image | Rows | Failed | Unknown call | Unknown read | Unknown write | Wall s | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `zlib1.dll` | 185 | 0 | 108 | 125 | 120 | 10.8 | 200 |
+| `libcocos2d.dll` | 5,358 | 0 | 3,456 | 3,980 | 3,830 | 70.7 | 1,233 |
+| `sqlite3.dll` | 1,611 | 34 | 1,338 | 1,462 | 1,419 | 328.4 | 633 |
+| `libExtensions.dll` | 846 | 0 | 632 | 674 | 666 | 2.0 | 56 |
+| `fmod.dll` | 3,857 | 43 | 2,902 | 3,306 | 3,196 | 960.8 | 1,998 |
+| `GeometryDash.exe` | 15,713 | 8 | 15,443 | 15,485 | 15,490 | 347.4 | 952 |
+
+Failed rows exceed analysis budgets, mostly type inference's inherited-layout
+budget (30 of sqlite3's 34, 39 of fmod's 43). Most rows stay unknown because almost
+every function calls an import (CRT, Win32, C++ runtime) that nothing
+describes; tracks B and C address that.
+
+### Track B: linking indexes
+
+A library index built with `--index-exports` holds an export table: per
+exported function its effects, interface and return values as another image
+takes them (type constraints and witness sites stay behind), and the image
+range they rest on, which covers the addresses its imports are bound to. A
+host built with `--link NAME=INDEX` (or `linked_libraries` in its project)
+analyzes its calls to bound exports as those summaries: a PE import binds in
+the DLL it names, an ELF import by name in exactly one linked library. A
+library's own addresses move to a window of their own,
+`0x7e00_0000_0000 + k·2^36`, one per library however many paths reach it, so
+its globals never alias the host's or another library's; a region, cell or
+chain root that does not lie wholly in a moved range or wholly outside all of
+them, or would leave its address width where it moves, becomes an unknown
+access. Linking refuses a library indexed for another ISA or ABI or under
+other frame, MXCSR or private-stack contracts, one that is or links the host,
+a name two libraries define, and nested windows this tool does not assign.
+Rows resting on a linked summary are `linked-library`; they lend no
+known-caller evidence, and indirect-site evidence found through them carries
+the same condition. The header names each library with its SHA-1, the imports
+bound and its window, and `diff` compares them.
+
+Synthetic ELF (`fill.c`, `host.c`, checked in with `regenerate.sh`) and PE
+pairs test binding end to end; the interprocedural fuzzer's controls catch a
+dropped linked write, a window collision, a callback into the host and a
+contract mismatch. The Geometry Dash ladder linked (default flags):
+
+| Host | Linked | Imports bound | Linked rows | Unknown call | Unknown read | Unknown write | Unresolved indirect | Wall s | Peak MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `libcocos2d.dll` | zlib1 | 11 | 80 | 3,456 → 3,456 | 3,980 → 3,980 | 3,830 → 3,830 | 2,568 → 2,572 | 71.8 | 1,238 |
+| `libExtensions.dll` | libcocos2d (linked), sqlite3 | 415 + 8 of 548 | 377 | 632 → 583 | 674 → 650 | 666 → 636 | 222 → 363 | 2.2 | 157 |
+| `GeometryDash.exe` | libcocos2d, libExtensions, fmod | 854 + 16 + 63 = 933 of 1,147 | 6,790 | 15,443 → 14,963 | 15,485 → 15,466 | 15,490 → 15,138 | 6,161 → 7,006 | 343.3 | 1,095 |
+
+zlib1 is linked into libcocos2d, so it reaches `GeometryDash.exe` through two
+libraries and takes one window there. Unresolved indirect rows grow because
+a linked summary states the library's own unresolved indirect calls, which an
+opaque import call never separated from its unknown call. Unknown reads barely
+move: the bound exports mostly read through pointers their callers pass, and
+the remaining unbound imports (CRT, Win32) still dominate.
+
+### Track C: runtime contract packs
+
+`contracts/runtime/sysv.jsonl` (28 contracts) and `win64.jsonl` (23) declare
+memory and string primitives, allocators and non-returning throw, abort and
+terminate helpers; `make_project.py` binds a pack to an index's import labels
+and writes a declared-contract project. No name is in a library crate. A
+returning declared body now pops the ABI's return stack adjustment (x86-64:
+8), and a replacement body is admitted only if its recovered exit SP equals
+it; live inspection still refuses declared bodies where the return pops. The
+packs on the x86-64 benchmarks:
+
+| Executable | Unknown call | Unknown read | Unknown write | Unresolved indirect | Rows |
+|---|---:|---:|---:|---:|---:|
+| `cpp_hard` | 86 → 48 | 91 → 77 | 95 → 82 | 18 → 10 | 102 → 113 |
+| `cpp_hard` stripped | 84 → 46 | 89 → 75 | 93 → 80 | 12 → 9 | 98 → 109 |
+| `rust_hard` | 474 → 424 | 545 → 521 | 523 → 503 | 433 → 432 | 621 → 635 |
+| `rust_hard` stripped | 473 → 423 | 544 → 520 | 522 → 502 | 430 → 430 | 618 → 632 |
+
+The added rows are the declared imports themselves. `declared_memory` (5 and
+3 rows) marks the unknown memory a pack declares, and `callee_rebase` grows
+(14 to 28 reads on `cpp_hard`) where a caller now meets a declared region it
+cannot place instead of an unknown call. On PE, under
+`--assume-default-mxcsr`:
+
+| Image | Unknown call | Unknown read | Unknown write | Rows |
+|---|---:|---:|---:|---:|
+| `zlib1.dll` | 108 → 97 | 125 → 122 | 120 → 117 | 185 → 191 |
+| `libExtensions.dll` | 632 → 550 | 674 → 615 | 666 → 607 | 846 → 856 |
+
+During development, `GeometryDash.exe` with the Win64 pack went from 15,443
+to 11,055 rows with an unknown call.
+
+### Track D: incremental index builds
+
+`--index-reusable` adds one record per strongly connected component: its
+members' rows before callers' evidence joins them, located call edges,
+code-pointer facts, the caller evidence and arguments it passes on, variant
+and trampoline-budget counts, and exported summaries. Each record is keyed by
+a SHA-1 of what its analysis reads: members' canonical bodies and provenance,
+catalog rows, edges, export, declared and proved status, the specialization
+requests each member sees, which of each callee's admitted variants stay
+resident while it is analyzed, linked export summaries, the digests of
+callee components, and a global digest of the options, ABI data, read-only
+image, entry set, trampolines and dead transfers. A fingerprint of the
+executable file (path, length, modification time, device and inode) and the
+header's global contracts, ISA, ABI and view scopes the table.
+
+`--reuse-index OLD` replays the records whose digest matches and analyzes
+the rest with every component they call: types and effect summaries are not
+recorded, so a callee of a changed component is analyzed again too. Where
+replay could change the result, the build is the cold build instead
+(`reuse_fallback`): records of a build that evicted type variants replay only
+into the same build (the same schedule of component digests, every record,
+nothing analyzed), records of a build that ran out of trampoline evaluations
+never, and a build that may exceed the variant or trampoline budget a cold
+build would have spent reruns cold. The reader refuses malformed digests,
+duplicate or unordered components and code-pointer locations without cells.
+Tests compare reuse with cold builds under an unchanged image, a library
+swap, a body edit and a declared-contract edit, with a stale-digest control;
+the fuzzer's reuse control replayed 16,027 to 16,079 components per seed
+across body and contract edits.
+
+| Case | Reused / analyzed components | Fallback | Cold s | Warm s |
+|---|---:|---|---:|---:|
+| Emerald, unchanged | 15,903 / 0 | no | 118.6 | 16.8 |
+| SM64, unchanged | 2,300 / 0 | no | 39.3 | 5.3 |
+| Emerald declared, one contract edited | 0 / 15,903 | yes: the earlier build evicted type variants | 122.0 | 113.1 |
+| GeometryDash, libcocos2d linked → alone | 7,408 / 8,284 | no | 391.4 | 374.0 |
+| GeometryDash, libExtensions linked → alone | 10,379 / 5,313 | no | 391.7 | 303.0 |
+
+All five warm indexes are byte-identical to their cold builds (`reuse.log`;
+timings from concurrent builds, see §21). Emerald evicts type variants in
+every build, so any edit there reruns cold; SM64 and the PE images do not
+evict. Swapping libcocos2d reaches most of the host's call graph, and the
+callees of every changed component are analyzed again, so it saves little;
+swapping libExtensions reanalyzes a third of the components and saves 23%.
+
+### Measurements
+
+Row counts of round 18's frozen snapshots against this round's
+(`metrics-gba-n64-all.tsv` in the archive):
+
+| Index | Unknown read | Unknown write | May trap | Guarded | Range-specialized | Regular-path rows | Cause sites |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SM64 default | 1,558 → 1,558 | 1,512 → 1,512 | 2,205 | 0 | 466 | 307 → 305 | 8,999 |
+| SM64 declared | 1,544 → 1,544 | 1,505 → 1,505 | 2,193 | 0 | 466 | 307 → 305 | |
+| Emerald default | 7,660 → 7,660 | 7,460 → 7,449 | 3,602 | 1,649 | 2,727 | 1,679 → 1,206 | 29,293 |
+| Emerald declared | 6,246 → 6,246 | 6,566 → 6,536 | 0 | 1,648 | 2,736 | 1,659 → 1,160 | |
+| Emerald proved receipt | 7,660 → 7,660 | 7,460 → 7,449 | 3,602 | 1,649 | 2,727 | 1,680 → 1,206 | |
+| Emerald, modern GCC | 7,922 → 7,921 | 8,055 → 8,053 | 3,617 | 517 | 2,789 | 1,853 → 1,314 | 32,148 |
+
+The unknown writes that go had `callee_rebase` (Emerald 3,663 to 3,653 write
+rows, declared 2,606 to 2,572) and `region_limit` causes. Out-write rows and fields,
+return origins and range keys are unchanged.
+
+The x86-64 executables against round 18 (each stripped build changes the same
+way):
+
+| Executable | Unknown read | Unknown write | Unresolved indirect | Regular-path rows |
+|---|---:|---:|---:|---:|
+| `rust_easy` | 5 → 5 | 4 → 4 | 2 → 2 | 0 → 0 |
+| `rust_medium` | 10 → 10 | 9 → 9 | 8 → 8 | 13 → 4 |
+| `rust_hard` | 551 → 545 | 529 → 523 | 441 → 433 | 22 → 26 |
+| `cpp_easy` | 5 → 5 | 4 → 4 | 1 → 0 | 0 → 0 |
+| `cpp_medium` | 16 → 16 | 16 → 16 | 2 → 2 | 3 → 3 |
+| `cpp_hard` | 91 → 91 | 95 → 95 | 18 → 18 | 0 → 0 |
+
+`rust_hard`'s changes are A1's: the four conversions and the trap-tail frame
+rule leave 26 fewer `unresolved_transfer` rows (275 to 249).
+
+### Review
+
+An independent read-only review of tracks A to C found 11 defects; three
+follow-up reviews of the fixes and of track D found 15 more. 23 are fixed;
+three stand as documented decisions.
+
+Linking (first review):
+1. **A library could export the address of one of its import slots** as a
+   constant (P1). The export range now covers the import tokens, so such a
+   value moves with the library and is dropped.
+2. **ELF names defined at two versions** bound to either (P1). Such a name
+   stays in the export table without an entry: it binds nothing and still
+   blocks binding the name in another library (the second form came from a
+   follow-up).
+3. **A region based inside a library but reaching past it moved wholesale**
+   (P1). Regions, cells and chain roots must lie wholly in their range or
+   wholly outside every range; follow-ups added the address-width checks
+   where a region is and where it moves, and kept a repeated first link's
+   fixed first cell.
+4. **Strict-flat and ABI-private-local frame contracts could link** (P2):
+   the frame contract line must match.
+5. **Known-caller evidence resting on linked summaries was unmarked** (P2):
+   it is withheld, and indirect-site evidence carries the condition.
+6. **Nested windows were not validated** (P2): a nested window must be one
+   this tool assigns, with checked bounds; a host whose import tokens reach
+   the windows is refused (follow-up).
+7. **The declared x86 return omits its return-slot read** (P2). Documented,
+   not changed: the slot holds only what the call pushed, and modelling the
+   read leaves every caller's reads unknown (13 `cpp_hard` callers in a
+   trial) as an access no rebase places.
+
+Reuse (first review and follow-ups):
+8. **The specialization plan was not in the digest** (P1): callers compete
+   for a callee's variants. Every request a callee sees is hashed (effect
+   variants use more than the type keys, a follow-up), and so is which of a
+   callee's variants stay resident while a caller is analyzed (another
+   caller's plan decides when one is released).
+9. **The shared trampoline evaluation budget** was spent in another order on
+   replay (P2): records count their lookups; a build whose records ran out
+   never replays, and a replaying build that could exceed the budget reruns
+   cold.
+10. **The ABI was not in the key** (P2): the fingerprint names ISA, ABI and
+    view, the global digest the ABI's data. Its callbacks (code-pointer
+    decoding, literal pools) are not hashable; the API documents that the
+    fingerprint must name the ABI, which the CLI's does.
+11. **Component records were not validated** (P2): duplicate digests,
+    unordered members, cell-less code-pointer locations and node-count
+    overflow are refused or saturate.
+12. **Eviction carried over from another schedule** (P2, follow-ups): an
+    evicting build's records replay only into the same schedule of
+    component digests, failed components included.
+13. **Fixed-link-mode flags** missed a dropped region (P2), and the schedule
+    digest was not checked on write (P2). Both fixed.
+14. **`diff` compares the new site condition across V14 snapshots** written
+    before it existed (P2). Not changed: V14 is introduced in this round and
+    no released V14 snapshot lacks it.
+
+Found by the main agent: `fe54de4` shipped a Clippy wildcard (fixed in
+`aa8905f`) and `aa8905f` a unit test asserting old wording (fixed in
+`d1b60de`); a library reached through two linked libraries took two windows
+(`738b8b2`); the first Emerald replay fell back to a cold build because the
+variant guard counted every replayed node against one budget even where
+nothing is analyzed; and the WIN64 tests lacked an XMM-spill mutant control
+(`82fd919`).
+
+### Deviations from the plan
+
+- **Module identity is an address window**, not a `ModuleId` field in every
+  address: windows keep single-image snapshots unchanged and need no schema
+  change to `Address`.
+- **Type constraints do not cross images**: an imported scheme has the
+  export's interface and return values; its constraints are withheld.
+- **Exports resting on declared or proved bodies are not linkable**, and
+  **known-caller evidence from linked rows is withheld** rather than marked.
+- **Reuse replays rows, not schemes or effect summaries**, so it analyzes
+  the callees of every changed component again: a library swap reanalyzes
+  more than the components that depend on the export. Records more than
+  double the index (Emerald: 10.5 MB with records against 4.2 MB).
+- **Reuse keys on the executable file**, not its contents (hashing the debug
+  binary took 3.6 s per build).
+- **WIN64 mutant controls are unit tests** in `ir-analysis/tests/win64.rs`,
+  not fuzzer controls.
+
+### Limits
+
+- Linking binds ELF imports by name only; versioned names bind nothing.
+- Index builds are single-threaded: `fmod.dll` with exports takes 961 s
+  (615 s of it type inference) and 2.0 GB.
+- A partial reuse build is no faster than a cold one where the change sits
+  under most of the image (the libcocos2d swap); see §21.
+- Reuse records are trusted like the index that holds them: the reader
+  checks their structure, not that a record matches its digest.
+- Runtime packs state documented behaviour for valid arguments; nothing
+  checks them against the library's bytes.
+
 ## Round 18: SSE status, regular pointer paths, out-writes, range keys
 
 Rust freeze `56267ef578f1d0d027c67534634d08b17dc08633`. Full workspace
