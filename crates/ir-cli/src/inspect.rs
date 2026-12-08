@@ -10,7 +10,7 @@ use ir_passes::MemoryContract;
 use ir_sat::resolve::PathSatResolver;
 
 mod dossier;
-mod executable;
+pub(crate) mod executable;
 pub mod fixture;
 mod hybrid;
 mod index;
@@ -27,7 +27,7 @@ use target::Target;
 impl Target {
     const fn rule_packs(self) -> ir_passes::saturate::RulePacks {
         use ir_passes::saturate::RulePacks;
-        match self { Self::Gba => RulePacks::for_gba(), Self::X86 => RulePacks::for_x86() }
+        match self { Self::Gba => RulePacks::for_gba(), Self::X86 | Self::Win64 => RulePacks::for_x86() }
     }
 }
 
@@ -85,17 +85,17 @@ fn inspect(
     out: &mut impl Write,
     options: &Options,
     module: Inspection<'_>,
-    decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
     resolve_indirect: bool,
 ) -> Result<(), String> {
-    inspect_static(out, options, module, decode, resolve_indirect, options.assume_aligned_loads)
+    inspect_static(out, options, module, |_, at| decode(at), resolve_indirect, options.assume_aligned_loads)
 }
 
 fn inspect_static(
     out: &mut impl Write,
     options: &Options,
     module: Inspection<'_>,
-    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     resolve_indirect: bool,
     aligned: bool,
 ) -> Result<(), String> {
@@ -120,9 +120,9 @@ fn inspect_static(
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let tails = ir_analysis::discover::Tails { starts, contract: frame };
     let mut discovered = if let Some(project) = &options.project {
-        project.discover_with_declared(roots, abi, image.readonly, options.limits, |_, at| decode(at), resolver, &declared.bodies, tails)?
+        project.discover_with_declared(roots, abi, image.readonly, options.limits, &mut decode, resolver, &declared.bodies, tails)?
     } else {
-        discover_scoped(roots, abi, image.readonly, options.limits, |_, at| decode(at), resolver, tails)?
+        discover_scoped(roots, abi, image.readonly, options.limits, &mut decode, resolver, tails)?
     };
     discovered.mark_proved_receipts(options.proved.receipts.keys().copied());
     report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, aligned)
@@ -134,7 +134,7 @@ fn report_discovery(
     module: Inspection<'_>,
     discovered: &ir_analysis::discover::Discovery,
     declared: &Declarations,
-    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     aligned: bool,
 ) -> Result<(), String> {
     let Inspection { label, target, abi, names, roots, image, frame, index: callee_index, .. } = module;
@@ -147,9 +147,9 @@ fn report_discovery(
     let bound=options.bound.as_ref();
     let support=ir_analysis::view::support_inputs(discovered,abi,frame,bound,|entries,limits| {
         let project=options.project.as_ref().filter(|p| !p.manifest.code.is_empty());
-        discover_with_declared(entries,abi,image.readonly,limits,|at| {
+        discover_with_declared(entries,abi,image.readonly,limits,|root, at| {
             if project.is_some_and(|p| !p.admits_code(at,1)) {return Ok(None);}
-            Ok(decode(at)?.filter(|u| project.is_none_or(|p|p.admits_code(at,u.len as u64))))
+            Ok(decode(root, at)?.filter(|u| project.is_none_or(|p|p.admits_code(at,u.len as u64))))
         },None,&declared.bodies)
     });
     let prepared = prepare_module(discovered,abi,frame,view,bound,support)?;
@@ -297,7 +297,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         }),
         Source::Real => real::run(&gba_image::checkout(options.checkout.clone())?, &mut options, out),
         Source::Rom(path) => rom::run(&path, &mut options, out),
-        Source::Elf(path) => executable::run(&path, &mut options, out),
+        Source::Executable(kind, path) => executable::run(kind, &path, &options, out),
         Source::Hardware { traces } => {
             hybrid::run(&gba_image::checkout(options.checkout.clone())?, traces, &mut options, out)
         }

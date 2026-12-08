@@ -1,0 +1,997 @@
+//! A PE32+ x86-64 EXE or DLL as one guest address space.
+//!
+//! Headers are read-only; section raw bytes (excluding file-alignment padding)
+//! are followed by zero fill to VirtualSize. Only executable sections admit
+//! code. Read-only sections are immutable after DIR64 fixups and eager imports
+//! are bound to distinct synthetic addresses above the image, never rebound.
+//! Delay imports are not bound here; their IAT and module handles stay mutable,
+//! as do load-config pointer slots, the security cookie and the TLS index.
+//! Bound-import hints are ignored. Unsupported loader fixups, inconsistent or
+//! overlapping tables, and overlaps between eager IAT slots and other loader
+//! writes are refused. Metadata must fit in file-backed bytes.
+//! Pdata primaries bound discovery to their own range and their chained ranges,
+//! not to the gaps between them. The entry, unwind handlers, TLS callbacks and
+//! code exports also seed roots. Forwarders and data exports do not admit code.
+use std::collections::{BTreeMap, BTreeSet};
+
+use arch_common::{Lifted, Lifter, Window, image_sha1};
+use arch_x86::LONG;
+use ir_core::provenance::Address;
+
+const PAGE: u32 = 4096;
+const IMPORT_STRIDE: u64 = 16;
+const MAX_IMAGE: u32 = 1 << 30;
+const EXECUTE: u32 = 0x2000_0000;
+const WRITE: u32 = 0x8000_0000;
+const ORDINAL: u64 = 1 << 63;
+const EXPORT: usize = 0;
+const IMPORT: usize = 1;
+const EXCEPTION: usize = 3;
+const CERTIFICATE: usize = 4;
+const RELOC: usize = 5;
+const TLS: usize = 9;
+const CONFIG: usize = 10;
+const IAT: usize = 12;
+const DELAY: usize = 13;
+
+type Span = (u32, u32);
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ImportName {
+    Name(String),
+    Ordinal(u16),
+}
+
+/// One eager import, including its guest IAT slot and synthetic binding.
+#[derive(Debug)]
+pub struct Import {
+    pub dll: String,
+    pub name: ImportName,
+    pub slot: u64,
+    pub address: u64,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ExportTarget {
+    Address(u64),
+    Forwarder(String),
+}
+
+/// One export name (or an ordinal-only export), including data and forwarders.
+#[derive(Debug)]
+pub struct Export {
+    pub name: Option<String>,
+    pub ordinal: u32,
+    pub target: ExportTarget,
+}
+
+struct Section {
+    start: u32,
+    offset: u32,
+    backed: u32,
+    flags: u32,
+    bytes: Vec<u8>,
+}
+
+impl Section {
+    fn end(&self) -> u32 { self.start + self.bytes.len() as u32 }
+}
+
+/// One loaded executable, using RVAs internally and guest addresses at its API.
+pub struct Executable {
+    pub digest: String,
+    pub base: u64,
+    pub entry: Option<Address>,
+    pub functions: BTreeMap<Address, (String, u64)>,
+    pub roots: BTreeSet<Address>,
+    pub imports: BTreeMap<u64, String>,
+    pub import_table: Vec<Import>,
+    pub import_counts: BTreeMap<String, usize>,
+    pub exports: Vec<Export>,
+    pub delay_imports: usize,
+    sections: Vec<Section>,
+    readonly: Vec<Span>,
+    /// All pdata ranges, indexed by start: (end, owning primary start).
+    ranges: BTreeMap<u32, (u32, u32)>,
+    relocations: usize,
+    config_slots: usize,
+}
+
+fn u16_at(data: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(*data[at..].first_chunk().expect("validated PE field"))
+}
+
+fn u32_at(data: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(*data[at..].first_chunk().expect("validated PE field"))
+}
+
+fn u64_at(data: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(*data[at..].first_chunk().expect("validated PE field"))
+}
+
+fn at(base: u64, rva: u32) -> Address { Address { context: LONG, pc: base + u64::from(rva) } }
+
+fn canonical_span(start: u64, size: u64) -> bool {
+    let Some(end) = start.checked_add(size) else { return false };
+    arch_x86::canonical(start) && (size == 0 || (arch_x86::canonical(end - 1) && start >> 47 == (end - 1) >> 47))
+}
+
+fn overlap(a: Span, b: Span) -> bool { a.0 < b.1 && b.0 < a.1 }
+
+fn insert_slot(slots: &mut BTreeMap<u32, u32>, start: u32, end: u32, what: &str) -> Result<(), String> {
+    if slots.range(..end).next_back().is_some_and(|(_, &prev_end)| prev_end > start) {
+        return Err(format!("overlapping {what} at RVA {start:#x}"));
+    }
+    slots.insert(start, end);
+    Ok(())
+}
+
+pub(crate) fn analysis_lifter(assume_default_mxcsr: bool) -> impl Lifter {
+    crate::elf::analysis_lifter(assume_default_mxcsr)
+}
+
+impl Executable {
+    pub fn load(bytes: &[u8], base: Option<u64>) -> Result<Self, String> {
+        if bytes.len() < 64 || &bytes[..2] != b"MZ" {
+            return Err("not a PE executable (missing DOS header)".into());
+        }
+        let nt = u32_at(bytes, 60) as usize;
+        let coff = bytes.get(nt..nt + 24).filter(|coff| nt >= 64 && &coff[..4] == b"PE\0\0")
+            .ok_or("not a PE executable (missing PE signature or COFF header)")?;
+        if u16_at(coff, 4) != 0x8664 { return Err("not an x86-64 PE executable (Machine != 0x8664)".into()); }
+        let flags = u16_at(coff, 22);
+        if flags & 2 == 0 { return Err("PE image is not an executable or DLL".into()); }
+        let optional_end = nt + 24 + usize::from(u16_at(coff, 20));
+        let opt = bytes.get(nt + 24..optional_end).filter(|opt| opt.len() >= 112)
+            .ok_or("truncated PE32+ optional header")?;
+        if u16_at(opt, 0) != 0x20b { return Err("not a PE32+ executable (optional-header magic != 0x20b)".into()); }
+        let preferred = u64_at(opt, 24);
+        let base = base.unwrap_or(preferred);
+        let image_size = u32_at(opt, 56);
+        let headers = u32_at(opt, 60);
+        let section_align = u32_at(opt, 32);
+        let file_align = u32_at(opt, 36);
+        if !section_align.is_power_of_two() || section_align < PAGE || !file_align.is_power_of_two()
+            || !(512..=65536).contains(&file_align) || file_align > section_align {
+            return Err("unsupported or malformed PE section/file alignment (sub-page sections not modeled)".into());
+        }
+        if image_size == 0 || image_size > MAX_IMAGE || !image_size.is_multiple_of(section_align) {
+            return Err("invalid or oversized PE SizeOfImage".into());
+        }
+        for (address, align) in [(preferred, 0x10000), (base, u64::from(PAGE))] {
+            if !address.is_multiple_of(align) || !canonical_span(address, u64::from(image_size)) {
+                return Err(format!("PE image at base {address:#x} is unaligned or outside the canonical address space"));
+            }
+        }
+        let section_count = usize::from(u16_at(coff, 6));
+        let section_end = optional_end + section_count * 40;
+        if !(1..=96).contains(&section_count) || headers > image_size || headers as usize > bytes.len()
+            || (headers as usize) < section_end || !headers.is_multiple_of(file_align) {
+            return Err("invalid PE headers or section table bounds".into());
+        }
+        let mut raw = BTreeMap::from([(0, headers)]);
+        let mut virtual_spans = raw.clone();
+        let mut sections = vec![Section { start: 0, offset: 0, backed: headers, flags: 0, bytes: bytes[..headers as usize].to_vec() }];
+        for record in bytes[optional_end..section_end].as_chunks::<40>().0 {
+            let size = u32_at(record, 8);
+            let start = u32_at(record, 12);
+            let raw_size = u32_at(record, 16);
+            let offset = u32_at(record, 20);
+            let flags = u32_at(record, 36);
+            let data = if raw_size == 0 { &[][..] } else {
+                let end = offset.checked_add(raw_size).ok_or("PE section raw size overflow")?;
+                if !offset.is_multiple_of(file_align) || !raw_size.is_multiple_of(file_align) {
+                    return Err("unaligned PE section raw data".into());
+                }
+                insert_slot(&mut raw, offset, end, "PE section raw data")?;
+                bytes.get(offset as usize..end as usize).ok_or("PE section raw data exceeds the file")?
+            };
+            if size == 0 && raw_size == 0 { continue; }
+            let end = start.checked_add(size).filter(|&end| end <= image_size).ok_or("PE section exceeds SizeOfImage")?;
+            if size == 0 || !start.is_multiple_of(section_align)
+                || raw_size > size.next_multiple_of(file_align) {
+                return Err(format!("malformed PE section at RVA {start:#x}"));
+            }
+            insert_slot(&mut virtual_spans, start, end, "PE virtual sections")?;
+            let backed = size.min(raw_size);
+            let mut mapped = vec![0; size as usize];
+            mapped[..backed as usize].copy_from_slice(&data[..backed as usize]);
+            sections.push(Section { start, offset, backed, bytes: mapped, flags });
+        }
+        sections.sort_unstable_by_key(|section| section.start);
+        let mut image = Self {
+            digest: crate::inspect::target::hex_digest(image_sha1(bytes)), base, entry: None,
+            functions: BTreeMap::new(), roots: BTreeSet::new(), imports: BTreeMap::new(), import_table: Vec::new(),
+            import_counts: BTreeMap::new(), exports: Vec::new(), delay_imports: 0, sections,
+            readonly: Vec::new(), ranges: BTreeMap::new(), relocations: 0, config_slots: 0,
+        };
+        let directory_count = u32_at(opt, 108) as usize;
+        if directory_count > 16 || directory_count > (opt.len() - 112) / 8 {
+            return Err("invalid PE data-directory count".into());
+        }
+        let mut dirs = [None; 16];
+        let mut directory_spans = BTreeMap::new();
+        for (i, dst) in dirs.iter_mut().enumerate().take(directory_count) {
+            let start = u32_at(opt, 112 + i * 8);
+            let size = u32_at(opt, 116 + i * 8);
+            if (start, size) == (0, 0) { continue; }
+            let end = start.checked_add(size).ok_or("PE data-directory bounds overflow")?;
+            if start == 0 || size == 0 || matches!(i, 7 | 8 | 14 | 15) {
+                return Err(format!("malformed or unsupported PE data directory {i}"));
+            }
+            if i == CERTIFICATE {
+                if !start.is_multiple_of(8) || end as usize > bytes.len()
+                    || raw.range(..end).next_back().is_some_and(|(_, &raw_end)| raw_end > start) {
+                    return Err("PE certificate table is unaligned, out of file or overlaps mapped data".into());
+                }
+                continue;
+            }
+            image.backed(start, size).ok_or_else(|| format!("PE data directory {i} is not file-backed"))?;
+            insert_slot(&mut directory_spans, start, end, "PE data directories")?;
+            *dst = Some((start, end));
+        }
+        image.finish(&dirs, u32_at(opt, 16), preferred, flags & 1 != 0, image_size)?;
+        Ok(image)
+    }
+
+    fn section(&self, rva: u32) -> Option<&Section> {
+        let i = self.sections.partition_point(|section| section.start <= rva);
+        self.sections.get(i.checked_sub(1)?).filter(|section| rva < section.end())
+    }
+
+    fn backed(&self, rva: u32, len: u32) -> Option<&[u8]> {
+        let section = self.section(rva)?;
+        let start = rva - section.start;
+        let end = start.checked_add(len)?;
+        (end <= section.backed).then(|| &section.bytes[start as usize..end as usize])
+    }
+
+    fn mapped(&self, rva: u32, len: u32) -> bool {
+        self.section(rva).is_some_and(|s| len <= s.end() - rva)
+    }
+
+    fn code_rva_end(&self, rva: u32) -> Option<u32> {
+        self.section(rva).filter(|section| section.flags & EXECUTE != 0).map(Section::end)
+    }
+
+    fn rva(&self, address: u64) -> Option<u32> {
+        u32::try_from(address.checked_sub(self.base)?).ok()
+    }
+
+    fn write_word(&mut self, rva: u32, word: u64) {
+        let index = self.sections.partition_point(|s| s.start <= rva) - 1;
+        let section = &mut self.sections[index];
+        let start = (rva - section.start) as usize;
+        section.bytes[start..start + 8].copy_from_slice(&word.to_le_bytes());
+    }
+
+    pub fn code_end(&self, pc: u64) -> Option<u64> {
+        Some(self.base + u64::from(self.code_rva_end(self.rva(pc)?)?))
+    }
+
+    pub fn decode(&self, address: Address, limit: Option<u64>, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
+        if address.context != LONG { return Ok(None); }
+        let Some(rva) = self.rva(address.pc) else { return Ok(None) };
+        let Some(section) = self.section(rva).filter(|s| s.flags & EXECUTE != 0) else { return Ok(None) };
+        let size = limit.map_or(u64::MAX, |end| end.saturating_sub(address.pc)).min(u64::from(section.end() - rva));
+        if size == 0 { return Ok(None); }
+        let start = (rva - section.start) as usize;
+        lifter.lift(Window { address, bytes: &section.bytes[start..start + size as usize] }).map(Some)
+    }
+
+    fn function_range(&self, rva: u32) -> Option<(u32, u32)> {
+        self.ranges.range(..=rva).next_back().and_then(|(_, &(end, owner))| (rva < end).then_some((end, owner)))
+    }
+
+    pub fn decode_scoped(&self, root: Address, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
+        let owner = self.rva(root.pc).and_then(|rva| self.function_range(rva)).map(|(_, owner)| owner);
+        let range = self.rva(address.pc).and_then(|rva| self.function_range(rva));
+        match (owner, range) {
+            (Some(owner), Some((end, actual))) if owner == actual => self.decode(address, Some(self.base + u64::from(end)), lifter),
+            // A leaf not represented in pdata must not swallow a known body.
+            (None, None) => self.decode(address, self.rva(address.pc).and_then(|rva| self.ranges.range(rva..).next())
+                .map(|(&start, _)| self.base + u64::from(start)), lifter),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn readonly(&self) -> Vec<(u64, &[u8])> {
+        self.readonly.iter().map(|&(start, end)| {
+            let section = self.section(start).expect("immutable spans lie in a section");
+            (self.base + u64::from(start), &section.bytes[(start - section.start) as usize..(end - section.start) as usize])
+        }).collect()
+    }
+
+    pub fn mappings(&self) -> Vec<ir_report::dossier::ImageMapping> {
+        self.sections.iter().filter(|s| s.flags & EXECUTE != 0 && s.backed != 0).map(|s| ir_report::dossier::ImageMapping {
+            guest: at(self.base, s.start), file_offset: u64::from(s.offset), len: u64::from(s.backed),
+        }).collect()
+    }
+
+    pub fn origin(&self, assume_default_mxcsr: bool) -> String {
+        let primary = self.ranges.iter().filter(|&(&start, &(_, owner))| start == owner).count();
+        let named = self.exports.iter().filter(|export| export.name.is_some()).count();
+        let forwarded = self.exports.iter().filter(|export| matches!(export.target, ExportTarget::Forwarder(_))).count();
+        let modules = self.import_counts.iter().map(|(dll, count)| format!("{dll}={count}")).collect::<Vec<_>>().join(", ");
+        let mxcsr = if assume_default_mxcsr { "; assumes default MXCSR controls at modeled scalar SSE instructions (exceptions masked, DAZ, FTZ and reserved bits clear; MXCSR.RC and sticky flags remain dynamic)" } else { "" };
+        format!("Windows x86-64 PE32+ at base {:#x}: read-only headers and non-writable sections immutable after {} DIR64 relocations; \
+            {} imports in {} IAT slots ({modules}), bound at load to distinct synthetic addresses and not rebound; calls through immutable RIP-relative IAT jump thunks target those bindings; {} delay-load IAT slots and module handles mutable, \
+            {} load-config slots (CFG/XFG and other loader pointer slots, security cookie) and the TLS index mutable; \
+            {} pdata entries, {} chained fragments admitted only in their primary's range set; exports: {named} named, {} ordinal-only, {forwarded} forwarded; \
+            roots from pdata primaries, executable exports, entry, unwind handlers and TLS callbacks; assumes 48-bit canonical dynamic data spans and near control targets{mxcsr}",
+            self.base, self.relocations, self.imports.len(), self.import_table.len(), self.delay_imports, self.config_slots,
+            self.ranges.len(), self.ranges.len() - primary, self.exports.len() - named)
+    }
+}
+
+/// File-backed metadata read during loading. Its spans cannot be overwritten
+/// by an import binding or by a slot whose first value the loader supplies.
+struct Metadata<'a> {
+    image: &'a Executable,
+    spans: Vec<Span>,
+    fixups: &'a BTreeMap<u32, u32>,
+}
+
+impl<'a> Metadata<'a> {
+    fn read(&mut self, rva: u32, len: u32, name: &str) -> Result<&'a [u8], String> {
+        let bytes = self.image.backed(rva, len).ok_or_else(|| format!("{name} at RVA {rva:#x} is not file-backed"))?;
+        if self.fixups.range(..rva + len).next_back().is_some_and(|(_, &end)| end > rva) {
+            return Err(format!("DIR64 relocation overlaps {name} at RVA {rva:#x}"));
+        }
+        if len != 0 { self.spans.push((rva, rva + len)); }
+        Ok(bytes)
+    }
+
+    fn text(&mut self, rva: u32, limit: u32, name: &str) -> Result<&'a str, String> {
+        let section = self.image.section(rva).ok_or_else(|| format!("unmapped {name} at RVA {rva:#x}"))?;
+        let end = limit.min(section.start + section.backed);
+        let bytes = end.checked_sub(rva).and_then(|len| self.image.backed(rva, len)).unwrap_or_default();
+        let len = bytes.iter().position(|&b| b == 0).filter(|&len| len != 0)
+            .ok_or_else(|| format!("empty or unterminated {name} at RVA {rva:#x}"))?;
+        let terminated = self.read(rva, len as u32 + 1, name)?;
+        // PE symbol and module names are ASCII. Reject control characters so
+        // labels and the loader contract remain unambiguous in text reports.
+        if !terminated[..len].iter().all(u8::is_ascii_graphic) {
+            return Err(format!("non-ASCII or non-printing {name} at RVA {rva:#x}"));
+        }
+        std::str::from_utf8(&terminated[..len]).map_err(|error| error.to_string())
+    }
+
+    fn directory(&mut self, dir: Span, stride: u32, name: &str) -> Result<&'a [u8], String> {
+        let len = dir.1 - dir.0;
+        if !len.is_multiple_of(stride) { return Err(format!("invalid {name} directory size")); }
+        self.read(dir.0, len, name)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct RuntimeFunction {
+    begin: u32,
+    end: u32,
+    unwind: u32,
+}
+
+impl RuntimeFunction {
+    fn read(record: &[u8]) -> Self {
+        Self { begin: u32_at(record, 0), end: u32_at(record, 4), unwind: u32_at(record, 8) }
+    }
+}
+
+struct ImportSlot {
+    dll: String,
+    name: ImportName,
+    rva: u32,
+}
+
+/// `slots` includes eager terminators, so no other write can alias them.
+#[derive(Default)]
+struct Imports {
+    slots: BTreeMap<u32, u32>,
+    eager: Vec<ImportSlot>,
+    holes: Vec<Span>,
+    delayed: usize,
+}
+
+impl Executable {
+    fn finish(&mut self, dirs: &[Option<Span>; 16], entry: u32, preferred: u64, stripped: bool, size: u32) -> Result<(), String> {
+        let fixups = self.relocate(dirs, preferred, stripped)?;
+        self.relocations = fixups.len();
+        let mut metadata = Metadata {
+            image: self, fixups: &fixups,
+            spans: dirs.iter().enumerate().filter(|(i, _)| *i != IAT).filter_map(|(_, &span)| span)
+                .chain([(0, self.sections[0].end())]).collect(),
+        };
+        let mut additional = BTreeSet::new();
+        if entry != 0 { additional.insert(entry); }
+        let ranges = if let Some(dir) = dirs[EXCEPTION] { metadata.unwind(dir, &mut additional)? } else { BTreeMap::new() };
+        let exports = if let Some(dir) = dirs[EXPORT] { metadata.exports(dir)? } else { Vec::new() };
+        let Imports { slots, eager, mut holes, delayed } = metadata.imports(dirs)?;
+        let config_slots = if let Some(dir) = dirs[CONFIG] { metadata.config(dir, &mut holes)? } else { 0 };
+        if let Some(dir) = dirs[TLS] { metadata.tls(dir, &mut additional, &mut holes)?; }
+        let protected = merge(metadata.spans);
+        for (&start, &end) in &slots {
+            if touches(&protected, (start, end)) {
+                return Err(format!("eager IAT slot at RVA {start:#x} overlaps PE metadata"));
+            }
+        }
+        for &(start, end) in &holes {
+            if touches(&protected, (start, end))
+                || slots.range(..end).next_back().is_some_and(|(_, &limit)| limit > start)
+                || self.code_rva_end(start).is_some() {
+                return Err(format!("mutable loader slot at RVA {start:#x} overlaps metadata, eager IAT or executable bytes"));
+            }
+        }
+        self.readonly = self.immutable(&eager, &merge(holes));
+        self.bind(eager, size)?;
+        self.delay_imports = delayed;
+        self.config_slots = config_slots;
+        self.ranges = ranges;
+        self.entry = (entry != 0).then(|| at(self.base, entry));
+        self.roots.extend(self.ranges.iter().filter(|&(&start, &(_, owner))| start == owner).map(|(&start, _)| at(self.base, start)));
+        for export in exports.iter().filter(|e| e.name.is_some()).chain(exports.iter().filter(|e| e.name.is_none())) {
+            if let ExportTarget::Address(pc) = export.target && self.code_end(pc).is_some() {
+                let rva = self.rva(pc).expect("export in executable section");
+                additional.insert(rva);
+                let length = self.ranges.get(&rva).map_or(0, |&(end, _)| u64::from(end - rva));
+                let name = export.name.clone().unwrap_or_else(|| format!("#{}", export.ordinal));
+                self.functions.entry(at(self.base, rva)).or_insert((name, length));
+            }
+        }
+        for rva in additional {
+            if self.code_rva_end(rva).is_none() {
+                return Err(format!("PE function root at RVA {rva:#x} is not executable"));
+            }
+            if self.function_range(rva).is_some_and(|(_, owner)| {
+                self.ranges.range(..=rva).next_back().is_some_and(|(&start, _)| start != owner)
+            }) {
+                return Err(format!("PE root at RVA {rva:#x} lands in a chained fragment"));
+            }
+            self.roots.insert(at(self.base, rva));
+        }
+        self.exports = exports;
+        Ok(())
+    }
+
+    fn relocate(&mut self, dirs: &[Option<Span>; 16], preferred: u64, stripped: bool) -> Result<BTreeMap<u32, u32>, String> {
+        let mut targets = BTreeMap::new();
+        let Some((start, end)) = dirs[RELOC] else {
+            if self.base != preferred { return Err("cannot rebase PE image without base relocations".into()); }
+            return Ok(targets);
+        };
+        if stripped { return Err("PE base relocation directory contradicts RELOCS_STRIPPED".into()); }
+        let mut table = self.backed(start, end - start).expect("validated relocation directory");
+        let forbidden = dirs.iter().enumerate().filter(|(i, _)| !matches!(*i, TLS | CONFIG))
+            .filter_map(|(_, &dir)| dir).chain([(0, self.sections[0].end())]).collect::<Vec<_>>();
+        let mut previous_page = None;
+        while !table.is_empty() {
+            if table.len() < 8 { return Err("truncated PE base relocation block".into()); }
+            let page = u32_at(table, 0);
+            let size = u32_at(table, 4) as usize;
+            if !page.is_multiple_of(PAGE) || previous_page.is_some_and(|last| page <= last)
+                || size < 8 || !size.is_multiple_of(4) || size > table.len() {
+                return Err("malformed or unsorted PE base relocation block".into());
+            }
+            previous_page = Some(page);
+            for entry in table[8..size].as_chunks::<2>().0 {
+                let value = u16_at(entry, 0);
+                match value >> 12 {
+                    0 => continue,
+                    10 => {}
+                    kind => return Err(format!("unsupported PE base relocation type {kind}")),
+                }
+                let rva = page + u32::from(value & 0x0fff);
+                if !self.mapped(rva, 8) || forbidden.iter().any(|&span| overlap(span, (rva, rva + 8))) {
+                    return Err(format!("PE DIR64 relocation at RVA {rva:#x} is unmapped or overlaps a protected data directory (including IAT)"));
+                }
+                insert_slot(&mut targets, rva, rva + 8, "PE DIR64 relocations")?;
+            }
+            table = &table[size..];
+        }
+        if self.base != preferred {
+            if targets.is_empty() { return Err("cannot rebase PE image without DIR64 relocations".into()); }
+            let delta = self.base.wrapping_sub(preferred);
+            for &rva in targets.keys() {
+                let section = self.section(rva).expect("validated DIR64 target");
+                self.write_word(rva, u64_at(&section.bytes, (rva - section.start) as usize).wrapping_add(delta));
+            }
+        }
+        Ok(targets)
+    }
+
+    fn bind(&mut self, eager: Vec<ImportSlot>, size: u32) -> Result<(), String> {
+        let mut symbols = BTreeMap::new();
+        let mut next = self.base + u64::from(size);
+        for ImportSlot { dll, name, rva } in eager {
+            let address = match symbols.entry((dll.clone(), name.clone())) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    if !canonical_span(next, IMPORT_STRIDE) {
+                        return Err("PE synthetic imports exceed the canonical address space".into());
+                    }
+                    let label = match &name {
+                        ImportName::Name(name) => format!("{dll}!{name}"),
+                        ImportName::Ordinal(ordinal) => format!("{dll}!#{ordinal}"),
+                    };
+                    self.imports.insert(next, label);
+                    let value = *entry.insert(next);
+                    next += IMPORT_STRIDE;
+                    value
+                }
+            };
+            *self.import_counts.entry(dll.clone()).or_default() += 1;
+            self.write_word(rva, address);
+            self.import_table.push(Import { dll, name, slot: self.base + u64::from(rva), address });
+        }
+        Ok(())
+    }
+
+    fn immutable(&self, eager: &[ImportSlot], holes: &[Span]) -> Vec<Span> {
+        let mut spans = Vec::new();
+        for section in self.sections.iter().filter(|s| s.flags & WRITE == 0) {
+            let mut start = section.start;
+            let end = section.end();
+            let first = holes.partition_point(|&(_, hi)| hi <= start);
+            for &(lo, hi) in &holes[first..] {
+                if lo >= end { break; }
+                if lo > start { spans.push((start, lo)); }
+                start = start.max(hi);
+            }
+            if start < end { spans.push((start, end)); }
+        }
+        spans.extend(eager.iter().filter(|slot| self.section(slot.rva).expect("validated IAT slot").flags & WRITE != 0)
+            .map(|slot| (slot.rva, slot.rva + 8)));
+        spans.sort_unstable();
+        spans
+    }
+}
+
+fn merge(mut spans: Vec<Span>) -> Vec<Span> {
+    spans.sort_unstable();
+    let mut merged: Vec<Span> = Vec::new();
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+fn touches(spans: &[Span], span: Span) -> bool {
+    spans.get(spans.partition_point(|&(_, end)| end <= span.0)).is_some_and(|&other| overlap(span, other))
+}
+
+impl Metadata<'_> {
+    fn unwind(&mut self, dir: Span, roots: &mut BTreeSet<u32>) -> Result<BTreeMap<u32, (u32, u32)>, String> {
+        let data = self.directory(dir, 12, "PE exception")?;
+        if !dir.0.is_multiple_of(4) { return Err("unaligned PE exception directory".into()); }
+        let records: Vec<_> = data.as_chunks::<12>().0.iter().map(|record| RuntimeFunction::read(record)).collect();
+        let mut last_end = 0;
+        let mut chain = Vec::with_capacity(records.len());
+        for record in &records {
+            let RuntimeFunction { begin, end, unwind } = *record;
+            if begin < last_end || begin >= end || self.image.code_rva_end(begin).is_none_or(|limit| end > limit) {
+                return Err(format!("invalid, unsorted or overlapping PE RUNTIME_FUNCTION at RVA {begin:#x}"));
+            }
+            last_end = end;
+            if unwind == 0 || !unwind.is_multiple_of(4) {
+                return Err(format!("invalid PE UNWIND_INFO RVA {unwind:#x}"));
+            }
+            let header = self.read(unwind, 4, "PE UNWIND_INFO")?;
+            let version = header[0] & 7;
+            let flags = header[0] >> 3;
+            if !matches!(version, 1 | 2) || flags & !7 != 0 || (flags & 4 != 0 && flags & 3 != 0) {
+                return Err(format!("unsupported PE UNWIND_INFO version or flags at RVA {unwind:#x}"));
+            }
+            let trailer = 4 + 2 * u32::from(header[2]).next_multiple_of(2);
+            let extra = if flags & 4 != 0 { 12 } else if flags & 3 != 0 { 4 } else { 0 };
+            let info = self.read(unwind, trailer + extra, "PE UNWIND_INFO")?;
+            let offset = trailer as usize;
+            if flags & 4 != 0 {
+                let parent = RuntimeFunction::read(&info[offset..]);
+                let index = records.binary_search_by_key(&parent.begin, |record| record.begin).ok()
+                    .filter(|&i| records[i] == parent)
+                    .ok_or_else(|| format!("PE unwind chain at RVA {unwind:#x} does not name a pdata entry"))?;
+                chain.push(Some(index));
+            } else {
+                chain.push(None);
+                if flags & 3 != 0 {
+                    let handler = u32_at(info, offset);
+                    if self.image.code_rva_end(handler).is_some() { roots.insert(handler); }
+                    else if handler == 0 || !self.image.mapped(handler, 1) {
+                        return Err(format!("unmapped PE unwind handler at RVA {handler:#x}"));
+                    }
+                }
+            }
+        }
+        let mut owners = vec![None; records.len()];
+        let mut ranges = BTreeMap::new();
+        for (i, record) in records.iter().enumerate() {
+            let mut cursor = i;
+            let mut path = Vec::new();
+            let owner = loop {
+                if let Some(owner) = owners[cursor] { break owner; }
+                let Some(next) = chain[cursor] else { break records[cursor].begin };
+                if path.len() == 32 || path.contains(&cursor) {
+                    return Err(format!("cyclic or excessive PE unwind chain at RVA {:#x}", record.begin));
+                }
+                path.push(cursor);
+                cursor = next;
+            };
+            owners[cursor] = Some(owner);
+            for index in path { owners[index] = Some(owner); }
+            ranges.insert(record.begin, (record.end, owner));
+        }
+        Ok(ranges)
+    }
+
+    fn exports(&mut self, dir: Span) -> Result<Vec<Export>, String> {
+        if dir.1 - dir.0 < 40 { return Err("truncated PE export directory".into()); }
+        let header = self.read(dir.0, 40, "PE export header")?;
+        self.text(u32_at(header, 12), dir.1, "PE export DLL name")?;
+        let base = u32_at(header, 16);
+        let functions = u32_at(header, 20);
+        let names = u32_at(header, 24);
+        let read_table = |metadata: &mut Self, field, count: u32, width, what| {
+            if count == 0 { return Ok(&[][..]); }
+            let rva = u32_at(header, field);
+            let size = count.checked_mul(width).ok_or("PE export table size overflow")?;
+            if rva < dir.0 || dir.1.checked_sub(rva).is_none_or(|remaining| size > remaining) {
+                return Err(format!("{what} extends outside the PE export directory"));
+            }
+            metadata.read(rva, size, what)
+        };
+        let addresses = read_table(self, 28, functions, 4, "PE export address table")?;
+        let pointers = read_table(self, 32, names, 4, "PE export name pointers")?;
+        let ordinals = read_table(self, 36, names, 2, "PE export ordinals")?;
+        let mut by_index = BTreeMap::<u32, Vec<String>>::new();
+        let mut previous = None;
+        for (ptr, ordinal) in pointers.as_chunks::<4>().0.iter().zip(ordinals.as_chunks::<2>().0) {
+            let i = u32::from(u16_at(ordinal, 0));
+            if i >= functions || u32_at(addresses, i as usize * 4) == 0 {
+                return Err("PE export name refers to a missing ordinal".into());
+            }
+            let rva = u32_at(ptr, 0);
+            if rva < dir.0 { return Err("PE export name lies outside the export directory".into()); }
+            let name = self.text(rva, dir.1, "PE export name")?;
+            if previous.is_some_and(|last| last >= name) { return Err("unsorted or duplicate PE export names".into()); }
+            previous = Some(name);
+            by_index.entry(i).or_default().push(name.to_owned());
+        }
+        let mut exports = Vec::new();
+        for (i, row) in addresses.as_chunks::<4>().0.iter().enumerate() {
+            let rva = u32_at(row, 0);
+            if rva == 0 { continue; }
+            let ordinal = base.checked_add(i as u32).ok_or("PE export ordinal overflow")?;
+            let target = if (dir.0..dir.1).contains(&rva) {
+                let forwarder = self.text(rva, dir.1, "PE forwarded export")?;
+                let Some((module, symbol)) = forwarder.rsplit_once('.') else { return Err("invalid PE export forwarder".into()); };
+                if module.is_empty() || symbol.is_empty()
+                    || symbol.strip_prefix('#').is_some_and(|ordinal| ordinal.parse::<u16>().is_err()) {
+                    return Err("invalid PE export forwarder".into());
+                }
+                ExportTarget::Forwarder(forwarder.to_owned())
+            } else if self.image.mapped(rva, 1) {
+                ExportTarget::Address(self.image.base + u64::from(rva))
+            } else {
+                return Err(format!("PE export ordinal {ordinal} is unmapped at RVA {rva:#x}"));
+            };
+            if let Some(names) = by_index.remove(&(i as u32)) {
+                for name in names {
+                    let target = match &target {
+                        ExportTarget::Address(address) => ExportTarget::Address(*address),
+                        ExportTarget::Forwarder(name) => ExportTarget::Forwarder(name.clone()),
+                    };
+                    exports.push(Export { name: Some(name), ordinal, target });
+                }
+            } else {
+                exports.push(Export { name: None, ordinal, target });
+            }
+        }
+        Ok(exports)
+    }
+
+    fn imports(&mut self, dirs: &[Option<Span>; 16]) -> Result<Imports, String> {
+        let mut imports = Imports::default();
+        for (is_delay, dir, stride, what) in [
+            (false, dirs[IMPORT], 20, "PE import"),
+            (true, dirs[DELAY], 32, "PE delay-import"),
+        ] {
+            let Some(dir) = dir else { continue };
+            let data = self.directory(dir, stride, what)?;
+            let mut terminated = false;
+            for record in data.chunks_exact(stride as usize) {
+                if record.iter().all(|&b| b == 0) {
+                    terminated = true;
+                    continue;
+                }
+                if terminated { return Err(format!("nonzero descriptor after {what} terminator")); }
+                let (name, lookup, iat) = if is_delay {
+                    if u32_at(record, 0) != 1 { return Err("unsupported PE delay-import descriptor attributes (expected RVAs)".into()); }
+                    let handle = u32_at(record, 8);
+                    self.hole(handle, 8, "PE delay-import module handle", &mut imports.holes)?;
+                    (u32_at(record, 4), u32_at(record, 16), u32_at(record, 12))
+                } else {
+                    (u32_at(record, 12), u32_at(record, 0), u32_at(record, 16))
+                };
+                if name == 0 || iat == 0 || !iat.is_multiple_of(8) || is_delay && (lookup == 0 || lookup == iat) {
+                    return Err(format!("invalid {what} descriptor"));
+                }
+                let dll = self.text(name, u32::MAX, "PE import DLL name")?.to_ascii_lowercase();
+                let lookup = if lookup == 0 { iat } else { lookup };
+                if !lookup.is_multiple_of(8) { return Err(format!("unaligned {what} lookup table")); }
+                let mut offset = 0;
+                loop {
+                    let slot = iat.checked_add(offset).ok_or("PE IAT overflow")?;
+                    let source = lookup.checked_add(offset).ok_or("PE ILT overflow")?;
+                    let slot_bytes = self.image.backed(slot, 8).ok_or_else(|| format!("{what} IAT slot at RVA {slot:#x} is not file-backed"))?;
+                    if !is_delay {
+                        if let Some((begin, end)) = dirs[IAT] && (slot < begin || slot + 8 > end) {
+                            return Err(format!("PE import IAT slot at RVA {slot:#x} lies outside the IAT directory"));
+                        }
+                        if self.fixups.range(..slot + 8).next_back().is_some_and(|(_, &end)| end > slot) {
+                            return Err(format!("PE DIR64 relocation overlaps IAT slot at RVA {slot:#x}"));
+                        }
+                        insert_slot(&mut imports.slots, slot, slot + 8, "PE IAT slots")?;
+                    }
+                    let lookup_bytes = if slot == source { slot_bytes } else { self.read(source, 8, "PE import lookup entry")? };
+                    let entry = u64_at(lookup_bytes, 0);
+                    if entry == 0 {
+                        if u64_at(slot_bytes, 0) != 0 { return Err(format!("nonzero {what} IAT terminator")); }
+                        if is_delay {
+                            imports.holes.push((iat, slot + 8));
+                            for field in [20, 24] {
+                                let rva = u32_at(record, field);
+                                if rva != 0 { self.read(rva, offset + 8, "PE delay bound/unload IAT")?; }
+                            }
+                        }
+                        break;
+                    }
+                    let name = if entry & ORDINAL != 0 {
+                        if entry & !(ORDINAL | 0xffff) != 0 { return Err("reserved bits set in PE ordinal import".into()); }
+                        ImportName::Ordinal(entry as u16)
+                    } else {
+                        let rva = u32::try_from(entry).map_err(|_| "invalid PE hint/name RVA")?;
+                        self.read(rva, 2, "PE import hint")?;
+                        ImportName::Name(self.text(rva + 2, u32::MAX, "PE import symbol")?.to_owned())
+                    };
+                    if is_delay { imports.delayed += 1; }
+                    else { imports.eager.push(ImportSlot { dll: dll.clone(), name, rva: slot }); }
+                    offset += 8;
+                }
+            }
+            if !terminated { return Err(format!("unterminated {what} descriptors")); }
+        }
+        Ok(imports)
+    }
+
+    fn hole(&self, rva: u32, width: u32, what: &str, holes: &mut Vec<Span>) -> Result<(), String> {
+        if rva == 0 || !self.image.mapped(rva, width) {
+            return Err(format!("{what} slot at RVA {rva:#x} is not mapped"));
+        }
+        holes.push((rva, rva + width));
+        Ok(())
+    }
+
+    fn va(&self, pointer: u64, what: &str) -> Result<u32, String> {
+        self.image.rva(pointer).ok_or_else(|| format!("{what} VA {pointer:#x} lies outside the PE image"))
+    }
+
+    /// VA-bearing metadata may contain DIR64 entries, but the loader must
+    /// not reinterpret sizes, RVA fields or flags modified by a fixup.
+    fn va_fixups(&self, span: Span, fields: &[u32], what: &str) -> Result<(), String> {
+        for (&start, &end) in self.fixups.range(span.0.saturating_sub(7)..span.1) {
+            if end > span.0 && (start < span.0 || end > span.1 || !fields.contains(&(start - span.0))) {
+                return Err(format!("DIR64 relocation at RVA {start:#x} overlaps a non-VA field of {what}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn config(&self, dir: Span, holes: &mut Vec<Span>) -> Result<usize, String> {
+        self.va_fixups(dir, &[40, 80, 88, 96, 112, 120, 128, 160, 176, 192, 200, 208, 216, 232,
+            248, 256, 264, 280, 288, 296, 304, 312], "PE load-config")?;
+        let all = self.image.backed(dir.0, dir.1 - dir.0).expect("validated load-config directory");
+        if all.len() < 4 { return Err("truncated PE load-config directory".into()); }
+        let size = u32_at(all, 0) as usize;
+        let data = all.get(..size).filter(|data| (4..=320).contains(&data.len()))
+            .ok_or("invalid or unsupported PE load-config declared size")?;
+        let unsupported = [(192, 8), (200, 8), (224, 6), (240, 4), (248, 8)];
+        for (offset, width) in unsupported {
+            if data.get(offset..offset + width).is_some_and(|bytes| bytes.iter().any(|&b| b != 0)) {
+                return Err("unsupported PE dynamic relocations, hybrid image, hot patch or enclave load-config".into());
+            }
+        }
+        let mut count = 0;
+        // SecurityCookie, CF check/dispatch, RF failure/stack check,
+        // XFG check/dispatch/table dispatch, CastGuard, GuardMemcpy.
+        for offset in [88, 112, 120, 216, 232, 280, 288, 296, 304, 312] {
+            if let Some(bytes) = data.get(offset..offset + 8) {
+                let pointer = u64_at(bytes, 0);
+                if pointer != 0 {
+                    self.hole(self.va(pointer, "PE load-config slot")?, 8, "PE load-config", holes)?;
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn tls(&mut self, dir: Span, roots: &mut BTreeSet<u32>, holes: &mut Vec<Span>) -> Result<(), String> {
+        if dir.1 - dir.0 != 40 { return Err("invalid PE TLS directory size".into()); }
+        self.va_fixups(dir, &[0, 8, 16, 24], "PE TLS directory")?;
+        let data = self.image.backed(dir.0, 40).expect("validated TLS directory");
+        let start = u64_at(data, 0);
+        let end = u64_at(data, 8);
+        if start != 0 || end != 0 {
+            let rva = self.va(start, "PE TLS template")?;
+            let len = self.va(end, "PE TLS template end")?.checked_sub(rva).ok_or("invalid PE TLS template range")?;
+            if !self.image.mapped(rva, len) { return Err("unmapped PE TLS template".into()); }
+        }
+        self.hole(self.va(u64_at(data, 16), "PE TLS index")?, 4, "PE TLS index", holes)?;
+        let callbacks = u64_at(data, 24);
+        if callbacks == 0 { return Ok(()); }
+        let mut rva = self.va(callbacks, "PE TLS callbacks")?;
+        if !rva.is_multiple_of(8) { return Err("unaligned PE TLS callback array".into()); }
+        loop {
+            let bytes = self.image.backed(rva, 8).ok_or("unterminated PE TLS callback array")?;
+            self.va_fixups((rva, rva + 8), &[0], "PE TLS callback array")?;
+            self.spans.push((rva, rva + 8));
+            let callback = u64_at(bytes, 0);
+            if callback == 0 { return Ok(()); }
+            roots.insert(self.va(callback, "PE TLS callback")?);
+            rva += 8;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/pe_fixture.rs"]
+mod pe_fixture;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pe_fixture::{CFG_SLOT_RVA, DELAY_IAT_RVA, ENTRY_END_RVA, ENTRY_RVA, FRAGMENT_RVA, IMAGE_BASE, NAMED_IAT_RVA,
+        ORDINAL_IAT_RVA, PDATA_RVA, PRIMARY_RVA, RELOC_RVA, RELOCATED_POINTER_RVA, THUNK_RVA, file_offset, fixture};
+
+    fn error(bytes: &[u8], base: Option<u64>) -> String {
+        Executable::load(bytes, base).err().expect("malformed image must be refused")
+    }
+
+    #[test]
+    fn refuses_wrong_machine_magic_and_base() {
+        let mut bytes = fixture(false);
+        assert!(error(&bytes, Some(IMAGE_BASE + 1)).contains("unaligned"));
+        assert!(error(&bytes, Some(0x0000_8000_0000_0000)).contains("canonical"));
+        bytes[0x98..0x9a].copy_from_slice(&0x10bu16.to_le_bytes());
+        assert!(error(&bytes, None).contains("magic"));
+        bytes[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
+        assert!(error(&bytes, None).contains("Machine"));
+    }
+
+    #[test]
+    fn sections_and_loader_mutability() -> Result<(), String> {
+        let image = Executable::load(&fixture(true), None)?;
+        let readonly = image.readonly();
+        let immutable = |rva: u32| {
+            let pc = IMAGE_BASE + u64::from(rva);
+            readonly.iter().any(|&(start, bytes)| (start..start + bytes.len() as u64).contains(&pc))
+        };
+        assert!(immutable(0));
+        assert!(immutable(ENTRY_RVA));
+        assert!(immutable(NAMED_IAT_RVA));
+        assert!(immutable(ORDINAL_IAT_RVA));
+        assert!(immutable(CFG_SLOT_RVA + 8));
+        assert!(!immutable(CFG_SLOT_RVA));
+        assert!(!immutable(DELAY_IAT_RVA));
+        assert!(!immutable(RELOCATED_POINTER_RVA));
+        assert_eq!(image.delay_imports, 1);
+        assert_eq!(image.config_slots, 1);
+        assert_eq!(image.mappings().len(), 1);
+        assert_eq!(image.mappings()[0].guest, at(IMAGE_BASE, ENTRY_RVA));
+        assert!(image.code_end(IMAGE_BASE + u64::from(THUNK_RVA)).is_some());
+        assert!(image.code_end(IMAGE_BASE + u64::from(NAMED_IAT_RVA)).is_none());
+        let data = image.section(RELOCATED_POINTER_RVA).expect("fixture data section");
+        assert_eq!(data.bytes.len(), 0x800);
+        assert!(data.bytes[8..].iter().all(|&byte| byte == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_overlapping_directories_and_truncated_section_data() {
+        const DIRECTORIES: usize = 0x98 + 112;
+        const SECTION_TABLE: usize = 0x98 + 0xf0;
+        let mut bytes = fixture(false);
+        bytes.copy_within(DIRECTORIES + IMPORT * 8..DIRECTORIES + IMPORT * 8 + 8, DIRECTORIES + DELAY * 8);
+        assert!(error(&bytes, None).contains("overlapping PE data directories"));
+        bytes[DIRECTORIES + DELAY * 8..DIRECTORIES + DELAY * 8 + 8].fill(0);
+        let eof = bytes.len() as u32;
+        bytes[SECTION_TABLE + 20..SECTION_TABLE + 24].copy_from_slice(&eof.to_le_bytes());
+        assert!(error(&bytes, None).contains("raw data exceeds the file"));
+    }
+
+    #[test]
+    fn an_eager_import_is_immutable_even_in_a_writable_section() -> Result<(), String> {
+        const SECTION_TABLE: usize = 0x98 + 0xf0;
+        let mut bytes = fixture(false);
+        let flags = bytes[SECTION_TABLE..].as_chunks::<40>().0.iter().position(|section| &section[..8] == b".rdata\0\0")
+            .expect("fixture .rdata section") * 40 + SECTION_TABLE + 36;
+        let writable = u32_at(&bytes, flags) | WRITE;
+        bytes[flags..flags + 4].copy_from_slice(&writable.to_le_bytes());
+        let image = Executable::load(&bytes, None)?;
+        assert!(image.readonly.iter().any(|&(start, end)| start == NAMED_IAT_RVA && end == start + 8));
+        assert!(!image.readonly.iter().any(|&(start, end)| (start..end).contains(&(NAMED_IAT_RVA + 8))));
+        Ok(())
+    }
+
+    #[test]
+    fn validates_and_applies_dir64_even_for_default_placement() -> Result<(), String> {
+        let mut bytes = fixture(false);
+        let base = IMAGE_BASE - 0x1_0000;
+        let image = Executable::load(&bytes, Some(base))?;
+        assert_eq!(image.entry, Some(at(base, ENTRY_RVA)));
+        assert_eq!(u64_at(image.backed(RELOCATED_POINTER_RVA, 8).expect("fixture data pointer"), 0), base + u64::from(ENTRY_RVA));
+        let first = file_offset(&bytes, RELOC_RVA + 8);
+        let fixup = u16_at(&bytes, first);
+        bytes[first..first + 2].copy_from_slice(&((fixup & 0x0fff) | 0x3000).to_le_bytes());
+        assert!(error(&bytes, None).contains("relocation type 3"));
+        bytes[first..first + 2].copy_from_slice(&(0xa000 | (NAMED_IAT_RVA & 0x0fff) as u16).to_le_bytes());
+        assert!(error(&bytes, None).contains("including IAT"));
+        let reloc_dir = 0x98 + 112 + RELOC * 8;
+        bytes[reloc_dir..reloc_dir + 8].fill(0);
+        assert!(error(&bytes, Some(base)).contains("without base relocations"));
+        Ok(())
+    }
+
+    #[test]
+    fn chained_ranges_belong_to_the_primary_and_cycles_are_refused() -> Result<(), String> {
+        let mut bytes = fixture(false);
+        let image = Executable::load(&bytes, None)?;
+        let entry = at(IMAGE_BASE, ENTRY_RVA);
+        let owner = at(IMAGE_BASE, PRIMARY_RVA);
+        let fragment = at(IMAGE_BASE, FRAGMENT_RVA);
+        assert_eq!(image.ranges[&ENTRY_RVA], (ENTRY_END_RVA, ENTRY_RVA));
+        assert_eq!(image.ranges[&PRIMARY_RVA], (PRIMARY_RVA + 2, PRIMARY_RVA));
+        assert_eq!(image.ranges[&FRAGMENT_RVA], (FRAGMENT_RVA + 5, PRIMARY_RVA));
+        assert_eq!(image.roots, BTreeSet::from([entry, owner]));
+        let lifter = analysis_lifter(false);
+        assert!(image.decode_scoped(owner, fragment, &lifter)?.is_some());
+        assert!(image.decode_scoped(owner, at(IMAGE_BASE, PRIMARY_RVA + 2), &lifter)?.is_none());
+        assert!(image.decode_scoped(entry, fragment, &lifter)?.is_none());
+        let record = file_offset(&bytes, PDATA_RVA + 24);
+        let record_bytes: [u8; 12] = bytes[record..record + 12].try_into().expect("fixture unwind record");
+        let info = file_offset(&bytes, u32_at(&record_bytes, 8));
+        bytes[info + 4..info + 16].copy_from_slice(&record_bytes);
+        assert!(error(&bytes, None).contains("cyclic"));
+        bytes[record..record + 4].copy_from_slice(&PRIMARY_RVA.to_le_bytes());
+        assert!(error(&bytes, None).contains("overlapping PE RUNTIME_FUNCTION"));
+        Ok(())
+    }
+
+    #[test]
+    fn imports_exports_and_bad_descriptor_bounds() -> Result<(), String> {
+        let mut bytes = fixture(false);
+        let image = Executable::load(&bytes, None)?;
+        let named = &image.import_table[0];
+        let ordinal = &image.import_table[1];
+        assert_ne!(named.address, ordinal.address);
+        assert_eq!(image.imports[&named.address], "fixture-a.dll!Acquire");
+        assert_eq!(image.imports[&ordinal.address], "fixture-b.dll!#17");
+        assert_eq!(image.import_counts, BTreeMap::from([("fixture-a.dll".into(), 1), ("fixture-b.dll".into(), 1)]));
+        assert_eq!(named.name, ImportName::Name("Acquire".into()));
+        assert_eq!(ordinal.name, ImportName::Ordinal(17));
+        assert_eq!(u64_at(image.backed(NAMED_IAT_RVA, 8).expect("fixture named IAT slot"), 0), named.address);
+        assert_eq!(u64_at(image.backed(ORDINAL_IAT_RVA, 8).expect("fixture ordinal IAT slot"), 0), ordinal.address);
+        assert_eq!(image.exports[1].target, ExportTarget::Forwarder("other_module.Forwarded".into()));
+        assert_eq!(image.exports[2].name, None);
+        assert_eq!(image.exports[2].ordinal, 3);
+        let dir = 0x98 + 112 + IMPORT * 8;
+        let descriptor = file_offset(&bytes, u32_at(&bytes, dir));
+        bytes[descriptor + 16..descriptor + 20].copy_from_slice(&0xcafe_0000u32.to_le_bytes());
+        assert!(error(&bytes, None).contains("IAT slot"));
+        bytes[dir..dir + 4].copy_from_slice(&0xcafe_0000u32.to_le_bytes());
+        assert!(error(&bytes, None).contains("directory 1 is not file-backed"));
+        Ok(())
+    }
+}

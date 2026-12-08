@@ -883,9 +883,11 @@ fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
     let mips = query(&index, "--function", Some("RegisterNames"))?;
     assert!(mips.contains("inputs [$a0, $a1, $a2, $t5]") && mips.contains("continuation-reads=[$v0, $t7]"), "{mips}");
     index.header.isa = "x86".into();
-    index.header.abi = "sysv".into();
-    let x86 = query(&index, "--function", Some("RegisterNames"))?;
-    assert!(x86.contains("inputs [rsp, rbp, rsi, r13]") && x86.contains("continuation-reads=[rdx, r15]"), "{x86}");
+    for abi in ["sysv", "win64"] {
+        index.header.abi = abi.into();
+        let x86 = query(&index, "--function", Some("RegisterNames"))?;
+        assert!(x86.contains("inputs [rsp, rbp, rsi, r13]") && x86.contains("continuation-reads=[rdx, r15]"), "{x86}");
+    }
     Ok(())
 }
 

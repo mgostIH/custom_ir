@@ -22,7 +22,7 @@ fn gba_label(address: u64, width: Width) -> Option<String> {
 pub(super) fn hardware_map(target: Target) -> Option<&'static HardwareLookup<'static>> {
     match target {
         Target::Gba => Some(&gba_label),
-        Target::X86 => None,
+        Target::X86 | Target::Win64 => None,
     }
 }
 

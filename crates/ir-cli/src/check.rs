@@ -37,9 +37,11 @@ use ir_sat::{
     symabs::{self, Status},
 };
 
+use crate::inspect::executable::{self, Kind, PeDecoder};
+
 pub const USAGE: &str = "\
 Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR] | --n64 --rom FILE --entry ADDR
-                        | --elf FILE (--symbol NAME | --entry ADDR) [--base HEX]) QUERY... [OPTIONS]
+                        | (--elf FILE | --pe FILE) (--symbol NAME | --entry ADDR) [--base HEX]) QUERY... [OPTIONS]
 
 Decide properties of one function at block terminators and sink sites, using the
 bounded SAT/SMT path projection from entry, with cutpoint induction for supported
@@ -47,15 +49,18 @@ loops. Blocks and values use the printed IR numbering (bbN, %N); with --ir they
 may also use the file's block labels and %names.
 The pseudo-block return denotes the unique explicit return or frame-proved machine return.
 Where a query takes a value %V it also takes a register REG, meaning the value REG holds
-at the terminator of bbN: regN, or with --real an ABI name (r0..r12, sp, lr, pc, n, z, c,
-v, t). It resolves to the last write (or an unoverwritten read) of REG in bbN or in its
-single non-call predecessors; otherwise the query fails, naming the register.
---emit-ir prints the checked function (with --real, --n64 or --elf, register accesses carry ABI names).
+at the terminator of bbN: regN, or an architecture register name with --real, --n64,
+--elf or --pe. It resolves to the last write (or an unoverwritten read) of REG in bbN
+or in its single non-call predecessors; otherwise the query fails, naming the register.
+--emit-ir prints the checked function (with --real, --n64, --elf or --pe, register accesses carry ABI names).
 --elf checks one function of a Linux x86-64 ELF64 executable under the loader model of
 custom-ir elf (relocated read-only and RELRO bytes are immutable tables; --base places a
 position-independent executable; --symbol takes an exact name or the one name containing it).
---assume-default-mxcsr is ELF only: assume all exception masks set, DAZ and FTZ off, and
-reserved MXCSR bits clear at each modeled scalar SSE instruction; RC and flags stay dynamic.
+--pe checks one function of a Windows x86-64 PE32+ EXE or DLL under the loader model of
+custom-ir pe. --base optionally rebases it; --symbol takes an exact export or the one
+function whose name contains it; --entry takes an absolute loaded address.
+--assume-default-mxcsr (ELF/PE) assumes all exception masks set, DAZ and FTZ off, and
+reserved MXCSR bits clear at each modeled SSE instruction; RC and flags stay dynamic.
 
 Queries (repeatable):
   --reach bbN              reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
@@ -161,7 +166,7 @@ enum Source<'a> {
     Ir(&'a Path),
     Real { checkout: Option<PathBuf>, root: ElfRoot<'a> },
     N64 { rom: &'a Path, entry: &'a str, project: Option<&'a Path>, aligned: bool },
-    Elf { path: &'a Path, root: ElfRoot<'a>, base: Option<u64>, assume_default_mxcsr: bool },
+    Executable { kind: Kind, path: &'a Path, root: ElfRoot<'a>, base: Option<u64>, assume_default_mxcsr: bool },
 }
 
 struct Options<'a> {
@@ -281,37 +286,40 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
                 windows: Vec::new(), trampolines: BTreeMap::new() };
             report(out, options, &subject)
         }
-        Source::Elf { path, root, base, assume_default_mxcsr } => {
+        Source::Executable { kind, path, root, base, assume_default_mxcsr } => {
             let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let image = crate::elf::Executable::load(&bytes, *base)?;
-            let entry = match *root {
-                ElfRoot::Entry(pc) => Address { context: arch_x86::LONG, pc },
-                ElfRoot::Symbol(name) => {
-                    let exact: Vec<_> = image.functions.iter().filter(|(_, (n, _))| n == name).map(|(&at, _)| at).collect();
-                    let found: Vec<_> = if exact.is_empty() {
-                        image.functions.iter().filter(|(_, (n, _))| n.contains(name)).map(|(&at, _)| at).collect()
-                    } else { exact };
-                    match found.as_slice() {
-                        [at] => *at,
-                        [] => return Err(format!("no function symbol named or containing {name:?}")),
-                        many => return Err(format!("{} function symbols contain {name:?}; give the whole name or --entry", many.len())),
-                    }
-                }
-            };
-            let spans = image.readonly();
-            let lifter = crate::elf::analysis_lifter(*assume_default_mxcsr);
-            let limit = image.extent(entry).map(|length| entry.pc.saturating_add(length));
-            let limits = discover::Limits { max_functions: 1, ..discover::Limits::default() };
-            let mut discovered = discover::discover(&[entry], &arch_x86::SYSV, &spans, limits, |at| image.decode(at, limit, &lifter), None)?;
-            let f = discovered.functions.remove(&entry).ok_or("no lifted root function")?;
-            let readonly = ReadOnlyImage::new(&spans)?;
-            let prepared = PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(&arch_x86::SYSV), options.ordinary_ram)?;
-            let name = image.functions.get(&entry).map_or_else(|| format!("{:#x}", entry.pc), |(name, _)| name.clone());
+            let abi = kind.target().abi();
             let mxcsr_note = if *assume_default_mxcsr { crate::elf::DEFAULT_MXCSR_NOTE } else { "" };
-            let subject = Subject { label: format!("x86-64 ELF {name}@{:#x} sha1={}{mxcsr_note}", entry.pc, image.digest),
-                prepared, names: None, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
-                windows: Vec::new(), trampolines: BTreeMap::new() };
-            report(out, options, &subject)
+            let label = |entry: Address, functions: &BTreeMap<Address, (String, u64)>, digest: &str| {
+                let name = functions.get(&entry)
+                    .map_or_else(|| Cow::Owned(format!("{:#x}", entry.pc)), |(name, _)| Cow::Borrowed(name.as_str()));
+                format!("x86-64 {} {name}@{:#x} sha1={digest}{mxcsr_note}", kind.name(), entry.pc)
+            };
+            match kind {
+                Kind::Elf => {
+                    let image = crate::elf::Executable::load(&bytes, *base)?;
+                    let entry = match *root {
+                        ElfRoot::Symbol(name) => executable::elf_symbol(&image, name)?,
+                        ElfRoot::Entry(pc) => executable::code_entry(pc, |pc| image.code_end(pc))?,
+                    };
+                    let spans = image.readonly();
+                    let lifter = crate::elf::analysis_lifter(*assume_default_mxcsr);
+                    report_executable(out, options, entry, abi, &spans, label(entry, &image.functions, &image.digest),
+                        |root, at| executable::elf_decode(&image, root, at, &lifter))
+                }
+                Kind::Pe => {
+                    let image = crate::pe::Executable::load(&bytes, *base)?;
+                    let entry = match *root {
+                        ElfRoot::Symbol(name) => executable::pe_symbol(&image, name)?,
+                        ElfRoot::Entry(pc) => executable::code_entry(pc, |pc| image.code_end(pc))?,
+                    };
+                    let spans = image.readonly();
+                    let lifter = crate::pe::analysis_lifter(*assume_default_mxcsr);
+                    let decoder = PeDecoder::new(&image, &spans, &lifter, None)?;
+                    report_executable(out, options, entry, abi, &spans, label(entry, &image.functions, &image.digest),
+                        |root, at| decoder.decode(root, at))
+                }
+            }
         }
         Source::Real { checkout: dir, root } => {
             let dir = checkout(dir.clone())?;
@@ -328,6 +336,23 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
             report(out, options, &subject)
         }
     }
+}
+
+fn report_executable(
+    out: &mut impl Write, options: &Options<'_>, entry: Address, abi: &arch_common::Abi<'_>,
+    spans: &[(u64, &[u8])], label: String,
+    decode: impl FnMut(Address, Address) -> Result<Option<arch_common::Lifted>, String>,
+) -> Result<Outcome, String> {
+    let limits = discover::Limits { max_functions: 1, ..discover::Limits::default() };
+    let mut discovered = discover::discover_scoped(&[entry], abi, spans, limits, decode, None, discover::Tails::REFUSED)?;
+    let f = discovered.functions.remove(&entry).ok_or("no lifted root function")?;
+    let readonly = ReadOnlyImage::new(spans)?;
+    let prepared = PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(abi), options.ordinary_ram)?;
+    let subject = Subject {
+        label, prepared, names: None, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
+        windows: Vec::new(), trampolines: BTreeMap::new(),
+    };
+    report(out, options, &subject)
 }
 
 /// Inlined callees have at most this many blocks and no cycle.
@@ -698,14 +723,17 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
         Source::Ir(p) => (json!(p), json!(subject.prepared.function().name), "ir"),
         Source::Real { checkout, root } => (json!({"checkout":checkout}), match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, "gba"),
         Source::N64 { rom, entry, project, .. } => (json!({"rom":rom,"project":project}), json!(entry), "mips"),
-        Source::Elf { path, root, base, .. } => (json!({"elf":path,"base":base}), match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, "x86"),
+        Source::Executable { kind, path, root, base, .. } => {
+            let source = match kind { Kind::Elf => json!({"elf":path,"base":base}), Kind::Pe => json!({"pe":path,"base":base}) };
+            (source, match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, kind.target().identity().0)
+        }
     };
     let record = json!({"format":"custom-ir-check-v2","subject":{"source":source,"label":subject.label,"entry":entry,"isa":isa},
         "view":if options.summaries.is_some() {"summary_l1"} else if options.inline_depth!=0 {"inlined_l1"} else if matches!(options.source,Source::Ir(_)) {"supplied_ir"} else {"canonical_l1"},
         "contract":{"bus":"ir_byte_addresses","readonly_tables":!subject.prepared.readonly().is_empty(),"private_stack":subject.prepared.frame().is_some(),
             "ordinary_ram":subject.prepared.ordinary_ram() || subject.prepared.frame().is_some(),
             "aligned_loads":matches!(options.source,Source::N64{aligned:true,..}),
-            "assume_default_mxcsr":matches!(options.source,Source::Elf{assume_default_mxcsr:true,..}),
+            "assume_default_mxcsr":matches!(options.source,Source::Executable{assume_default_mxcsr:true,..}),
             "callee_summary":options.summaries},
         "receipt_applications":subject.summarized.iter().map(|c| json!({"name":c.callee, "entry":ir_analysis::Pc::from(c.entry),
             "pc":c.pc, "guarded":c.guarded, "fallback_blocks":c.fallbacks.iter().map(|b| b.0).collect::<Vec<_>>()})).collect::<Vec<_>>(),
@@ -747,7 +775,8 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     for call in summarized { writeln!(out, "  {}", call.line).map_err(w)?; }
     for call in retained { writeln!(out, "  {call}").map_err(w)?; }
     let arch: Option<&dyn Lifter> = match options.source {
-        Source::Real { .. } => Some(&Gba), Source::N64 { .. } => Some(&Vr4300), Source::Elf { .. } => Some(&arch_x86::X86), Source::Ir(_) => None,
+        Source::Real { .. } => Some(&Gba), Source::N64 { .. } => Some(&Vr4300),
+        Source::Executable { .. } => Some(&arch_x86::X86), Source::Ir(_) => None,
     };
     let entry = |w: &Witness| witness_entry(w, arch);
     if options.emit_ir {
@@ -763,7 +792,10 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         Query::Sink(s) => matches!(*s, "block:return" | "indirect"),
     });
     let strict_frame = if needs_returns && frame.is_none() {
-        let abi = match options.source { Source::Real { .. } => Some(&AAPCS), Source::N64 { .. } => Some(&O32), Source::Elf { .. } => Some(&arch_x86::SYSV), Source::Ir(_) => None };
+        let abi = match options.source {
+            Source::Real { .. } => Some(&AAPCS), Source::N64 { .. } => Some(&O32),
+            Source::Executable { kind, .. } => Some(kind.target().abi()), Source::Ir(_) => None,
+        };
         abi.map(|abi| ir_analysis::frame::recover_with_contract(function, abi, ir_analysis::frame::FrameContract::StrictFlatMemory)).transpose()?
     } else { None };
     let returns = frame.or(strict_frame.as_ref());
@@ -1164,7 +1196,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
     }
     let mut args = args.iter().map(AsRef::as_ref);
     let (mut ir, mut real, mut symbol, mut dir) = (None, false, None, None);
-    let (mut elf, mut base) = (None, None);
+    let (mut executable, mut base) = (None, None);
     let mut assume_default_mxcsr = false;
     let (mut emit_ir, mut private_stack, mut inline_depth, mut summaries) = (false, false, 0, None);
     let mut ordinary_ram = false;
@@ -1177,7 +1209,12 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
             "--ir" => ir = Some(Path::new(value()?)),
             "--real" => real = true,
             "--n64" => n64 = true,
-            "--elf" => elf = Some(Path::new(value()?)),
+            "--elf" | "--pe" => {
+                let kind = if flag == "--elf" { Kind::Elf } else { Kind::Pe };
+                if executable.replace((kind, Path::new(value()?))).is_some() {
+                    return Err("select only one executable with --elf or --pe".into());
+                }
+            }
             "--assume-default-mxcsr" => assume_default_mxcsr = true,
             "--base" => {
                 let raw = value()?;
@@ -1220,27 +1257,29 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
             _ => return Err(format!("unknown option {flag:?}; try custom-ir help check")),
         }
     }
-    if assume_default_mxcsr && elf.is_none() {
-        return Err("--assume-default-mxcsr requires --elf".into());
+    if assume_default_mxcsr && executable.is_none() {
+        return Err("--assume-default-mxcsr requires --elf or --pe".into());
+    }
+    if base.is_some() && executable.is_none() {
+        return Err("--base places an --elf or --pe executable".into());
     }
     let source = if n64 {
-        if ir.is_some() || real || symbol.is_some() || dir.is_some() || summaries.is_some() || inline_depth != 0 || elf.is_some() {
-            return Err("--n64 cannot combine GBA, ELF or IR options".into());
+        if ir.is_some() || real || symbol.is_some() || dir.is_some() || summaries.is_some() || inline_depth != 0 || executable.is_some() {
+            return Err("--n64 cannot combine GBA, ELF, PE or IR options".into());
         }
         Source::N64 { rom: rom.ok_or("--n64 needs --rom")?, entry: entry.ok_or("--n64 needs --entry")?, project, aligned }
-    } else if let Some(path) = elf {
+    } else if let Some((kind, path)) = executable {
         if ir.is_some() || real || dir.is_some() || summaries.is_some() || inline_depth != 0 || rom.is_some() || project.is_some() || aligned {
-            return Err("--elf cannot combine GBA, N64 or IR options, --callee-summary or --inline-depth".into());
+            return Err(format!("{} cannot combine GBA, N64 or IR options, --callee-summary or --inline-depth", kind.option()));
         }
         let root = match (symbol, entry) {
             (Some(symbol), None) => ElfRoot::Symbol(symbol),
             (None, Some(s)) => ElfRoot::Entry(s.strip_prefix("0x").map_or_else(|| s.parse(), |hex| u64::from_str_radix(hex, 16))
                 .map_err(|_| format!("bad entry {s:?}"))?),
-            _ => return Err("--elf requires one --symbol NAME or --entry ADDR".into()),
+            _ => return Err(format!("{} requires one --symbol NAME or --entry ADDR", kind.option())),
         };
-        Source::Elf { path, root, base, assume_default_mxcsr }
+        Source::Executable { kind, path, root, base, assume_default_mxcsr }
     } else {
-        if base.is_some() { return Err("--base places an --elf executable".into()); }
         if rom.is_some() || project.is_some() || aligned { return Err("--rom/--project/--assume-aligned-loads need --n64".into()); }
         if entry.is_some() && (!real || symbol.is_some()) { return Err("choose one --symbol or --entry with --real".into()); }
         match (ir, real, symbol) {

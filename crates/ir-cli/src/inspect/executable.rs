@@ -1,89 +1,248 @@
-//! `inspect --elf PATH` (also `custom-ir elf PATH`): one Linux x86-64 ELF64
-//! executable under the loader model of [`crate::elf`].
+//! Inspection and indexing of ELF64 and PE32+ executables under their loader models.
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::Path};
 
-use arch_x86::{LONG, SYSV};
+use arch_common::{Lifted, Lifter};
+use arch_x86::LONG;
 use ir_analysis::frame::FrameContract;
+use ir_analysis::project::Project;
 use ir_core::provenance::Address;
+use ir_index::ObjectName;
+use ir_passes::ReadOnlyImage;
 use ir_report::dossier::Image;
 
 use super::{Inspection, options::Options, target::Target};
-use crate::elf::{self, Executable};
+use crate::{elf, pe};
 
-/// The function entries `options` selects by symbol (an exact name, else
-/// the one function whose name contains it) or by absolute entry address.
-fn select(image: &Executable, options: &Options) -> Result<Vec<Address>, String> {
-    let mut roots = Vec::new();
+#[derive(Clone, Copy)]
+pub(crate) enum Kind { Elf, Pe }
+
+impl Kind {
+    pub(crate) const fn option(self) -> &'static str {
+        match self { Self::Elf => "--elf", Self::Pe => "--pe" }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self { Self::Elf => "ELF", Self::Pe => "PE" }
+    }
+
+    pub(crate) const fn target(self) -> Target {
+        match self { Self::Elf => Target::X86, Self::Pe => Target::Win64 }
+    }
+}
+
+pub(crate) fn elf_symbol(image: &elf::Executable, wanted: &str) -> Result<Address, String> {
+    find_symbol(wanted, image.functions.iter().map(|(&at, (name, _))| (name.as_str(), at)))
+}
+
+pub(crate) fn pe_symbol(image: &pe::Executable, wanted: &str) -> Result<Address, String> {
+    // Use the export table rather than the primary name at each address:
+    // distinct export aliases may name the same function.
+    find_symbol(wanted, image.exports.iter().filter_map(|export| {
+        let pe::ExportTarget::Address(pc) = export.target else { return None };
+        let name = export.name.as_deref()?;
+        image.functions.contains_key(&Address { context: LONG, pc }).then_some((name, Address { context: LONG, pc }))
+    }))
+}
+
+fn find_symbol<'a>(wanted: &str, symbols: impl Iterator<Item = (&'a str, Address)>) -> Result<Address, String> {
+    let (mut exact, mut partial) = (None, None);
+    let (mut exact_ambiguous, mut partial_ambiguous) = (false, false);
+    for (name, at) in symbols {
+        let (found, ambiguous) = if name == wanted {
+            (&mut exact, &mut exact_ambiguous)
+        } else if name.contains(wanted) {
+            (&mut partial, &mut partial_ambiguous)
+        } else { continue };
+        *ambiguous |= found.replace(at).is_some_and(|previous| previous != at);
+    }
+    let (found, ambiguous) = if exact.is_some() { (exact, exact_ambiguous) } else { (partial, partial_ambiguous) };
+    if ambiguous {
+        return Err(format!("multiple function symbols match {wanted:?}; give the whole name or --entry"));
+    }
+    found.ok_or_else(|| format!("no function symbol named or containing {wanted:?}"))
+}
+
+fn select(options: &Options, symbol: impl Fn(&str) -> Result<Address, String>, code_end: impl Fn(u64) -> Option<u64>) -> Result<Vec<Address>, String> {
+    let mut roots = Vec::with_capacity(options.symbols.len() + options.entries.len());
     for wanted in &options.symbols {
-        let exact: Vec<_> = image.functions.iter().filter(|(_, (name, _))| name == wanted).map(|(&at, _)| at).collect();
-        let found = if exact.is_empty() {
-            image.functions.iter().filter(|(_, (name, _))| name.contains(wanted.as_str())).map(|(&at, _)| at).collect()
-        } else { exact };
-        match found.as_slice() {
-            [at] => roots.push(*at),
-            [] => return Err(format!("no function symbol named or containing {wanted:?}")),
-            many => return Err(format!("{} function symbols contain {wanted:?}; give the whole name or --entry", many.len())),
-        }
+        roots.push(symbol(wanted)?);
     }
     for &pc in &options.entries {
-        if image.code_end(pc).is_none() {
-            return Err(format!("entry {pc:#x} is outside the executable segments"));
-        }
-        roots.push(Address { context: LONG, pc });
+        roots.push(code_entry(pc, &code_end)?);
     }
     roots.dedup();
     Ok(roots)
 }
 
-pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
+pub(crate) fn code_entry(pc: u64, code_end: impl Fn(u64) -> Option<u64>) -> Result<Address, String> {
+    if code_end(pc).is_none() {
+        return Err(format!("entry {pc:#x} is outside the executable code"));
+    }
+    Ok(Address { context: LONG, pc })
+}
+
+pub(crate) fn elf_decode(
+    image: &elf::Executable, root: Address, at: Address, lifter: &dyn Lifter,
+) -> Result<Option<Lifted>, String> {
+    let end = image.extent(root).map(|length| root.pc.saturating_add(length));
+    if end.is_some() && at.pc < root.pc { return Ok(None); }
+    image.decode(at, end, lifter)
+}
+
+pub(crate) struct PeDecoder<'a> {
+    image: &'a pe::Executable,
+    readonly: ReadOnlyImage<'a>,
+    lifter: &'a dyn Lifter,
+    project: Option<&'a Project>,
+}
+
+impl<'a> PeDecoder<'a> {
+    pub(crate) fn new(
+        image: &'a pe::Executable, readonly: &'a [(u64, &'a [u8])],
+        lifter: &'a dyn Lifter, project: Option<&'a Project>,
+    ) -> Result<Self, String> {
+        Ok(Self { image, readonly: ReadOnlyImage::new(readonly)?, lifter, project })
+    }
+
+    pub(crate) fn decode(&self, root: Address, at: Address) -> Result<Option<Lifted>, String> {
+        let mut unit = self.image.decode_scoped(root, at, self.lifter)?;
+        if !self.image.imports.is_empty()
+            && let Some(call) = unit.as_mut().and_then(|unit| unit.direct_call.as_mut())
+            && let Some(target) = self.bound_thunk(at, call.target)
+        {
+            // Discovery links the call through this metadata. Its machine
+            // push of the caller's return address and its original PC stay intact.
+            call.target = target;
+        }
+        Ok(unit)
+    }
+
+    /// A called IAT thunk is transparent only for an exact immutable
+    /// `jmp qword ptr [rip+disp32]` (optionally preceded by ENDBR64) to a
+    /// known bound import. No other instructions or mutable reads are elided.
+    fn bound_thunk(&self, source: Address, stub: Address) -> Option<Address> {
+        let end = self.image.code_end(stub.pc)?;
+        let bytes = self.immutable_bytes(stub.pc)?;
+        let jump = bytes.strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfa]).unwrap_or(bytes);
+        let [0xff, 0x25, displacement @ ..] = jump.get(..6)? else { return None };
+        let len = (bytes.len() - jump.len()) as u64 + 6;
+        let next = stub.pc.checked_add(len)?;
+        if next > end || self.project.is_some_and(|p| {
+            let jump = Address { pc: next - 6, ..stub };
+            p.contracts.contains_key(&stub)
+                || (!p.manifest.code.is_empty() && !p.admits_code(stub, len))
+                || p.targets.iter().any(|hint| [source, stub, jump].contains(&hint.source))
+        }) {
+            return None;
+        }
+        let slot = next.wrapping_add_signed(i64::from(i32::from_le_bytes(displacement.try_into().ok()?)));
+        let pc = u64::from_le_bytes(self.immutable_bytes(slot)?.get(..8)?.try_into().ok()?);
+        self.image.imports.contains_key(&pc).then_some(Address { context: LONG, pc })
+    }
+
+    fn immutable_bytes(&self, at: u64) -> Option<&[u8]> {
+        let ranges = self.readonly.ranges();
+        let index = ranges.partition_point(|&(base, _)| base <= at).checked_sub(1)?;
+        let (base, bytes) = ranges[index];
+        bytes.get(usize::try_from(at - base).ok()?..)
+    }
+}
+
+struct Loaded<'a> {
+    kind: Kind,
+    image: Image<'a>,
+    entry: Option<Address>,
+    starts: &'a BTreeSet<Address>,
+    selected: Vec<Address>,
+    functions: &'a BTreeMap<Address, (String, u64)>,
+    imports: &'a BTreeMap<u64, String>,
+    objects: Vec<ObjectName>,
+    started: std::time::Instant,
+}
+
+pub(super) fn run(kind: Kind, path: &Path, options: &Options, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let image = Executable::load(&bytes, options.base)?;
-    let lifter = elf::analysis_lifter(options.assume_default_mxcsr);
-    let readonly = image.readonly();
-    let mappings = image.mappings();
-    let origin = image.origin(options.assume_default_mxcsr);
-    let digest = image.digest.clone();
-    let mut names: BTreeMap<Address, String> = image.functions.iter().map(|(&at, (name, _))| (at, name.clone())).collect();
-    for (&pc, name) in &image.imports {
+    let assume_mxcsr = options.assume_default_mxcsr;
+    let indexing = options.index.index_out.is_some();
+    match kind {
+        Kind::Elf => {
+            let mut image = elf::Executable::load(&bytes, options.base)?;
+            let objects = std::mem::take(&mut image.objects);
+            let lifter = elf::analysis_lifter(assume_mxcsr);
+            let readonly = image.readonly();
+            let mappings = image.mappings();
+            let origin = image.origin(assume_mxcsr);
+            let selected = select(options, |name| elf_symbol(&image, name), |pc| image.code_end(pc))?;
+            let starts = image.functions.keys().copied()
+                .chain([image.entry])
+                .chain(image.constructors.iter().chain(image.unwind.keys()).map(|&pc| Address { context: LONG, pc }))
+                .filter(|at| image.code_end(at.pc).is_some())
+                .collect();
+            run_loaded(out, options, Loaded {
+                kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
+                entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
+            }, |root, at| {
+                if indexing { elf_decode(&image, root, at, &lifter) }
+                else { image.decode(at, None, &lifter) }
+            })
+        }
+        Kind::Pe => {
+            let image = pe::Executable::load(&bytes, options.base)?;
+            let lifter = pe::analysis_lifter(assume_mxcsr);
+            let readonly = image.readonly();
+            let mappings = image.mappings();
+            let origin = image.origin(assume_mxcsr);
+            let selected = select(options, |name| pe_symbol(&image, name), |pc| image.code_end(pc))?;
+            let project = options.project.as_ref();
+            let restricted;
+            let thunk_readonly = if let Some(project) = project {
+                restricted = project.readonly(&readonly);
+                restricted.as_slice()
+            } else { &readonly };
+            let decoder = PeDecoder::new(&image, thunk_readonly, &lifter, project)?;
+            let objects = if indexing {
+                image.imports.iter().map(|(&base, name)| ObjectName { base, size: 0, name: name.clone() }).collect()
+            } else { Vec::new() };
+            run_loaded(out, options, Loaded {
+                kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
+                entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
+            }, |root, at| decoder.decode(root, at))
+        }
+    }
+}
+
+fn run_loaded(
+    out: &mut impl Write, options: &Options, loaded: Loaded<'_>,
+    decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+) -> Result<(), String> {
+    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started } = loaded;
+    let target = kind.target();
+    let abi = target.abi();
+    let mut names: BTreeMap<Address, String> = functions.iter().map(|(&at, (name, _))| (at, name.clone())).collect();
+    for (&pc, name) in imports {
         names.entry(Address { context: LONG, pc }).or_insert_with(|| name.clone());
     }
-    let view = Image { origin: &origin, digest: Some(&digest), mappings: &mappings, readonly: &readonly };
-    let selected = select(&image, options)?;
-    // Every function entry the loader model knows: the index's roots, and
-    // the entries a live report treats as distinct functions (tail calls).
-    let starts: BTreeSet<Address> = image.functions.keys().copied()
-        .chain([image.entry])
-        .chain(image.constructors.iter().chain(image.unwind.keys()).map(|&pc| Address { context: LONG, pc }))
-        .filter(|at| image.code_end(at.pc).is_some())
-        .collect();
     if options.index.index_out.is_some() {
-        let roots: BTreeMap<Address, String> = if selected.is_empty() {
-            starts.iter().map(|&at| (at, names.get(&at).cloned().unwrap_or_else(|| format!("{:#x}", at.pc)))).collect()
-        } else {
-            selected.iter().map(|&at| (at, names.get(&at).cloned().unwrap_or_else(|| format!("{:#x}", at.pc)))).collect()
-        };
+        let label = |&at: &Address| (at, names.get(&at).cloned().unwrap_or_else(|| format!("{:#x}", at.pc)));
+        let roots = if selected.is_empty() { starts.iter().map(label).collect() } else { selected.iter().map(label).collect() };
         return super::index::build(out, options, super::index::Input {
-            target: Target::X86, abi: &SYSV, image: view, roots, names: &names, objects: image.objects.clone(), start: started,
-        }, |root, at| {
-            // A known extent bounds the function on both sides.
-            let end = image.extent(root).map(|length| root.pc.saturating_add(length));
-            if end.is_some() && at.pc < root.pc { return Ok(None); }
-            image.decode(at, end, &lifter)
-        });
+            target, abi, image, roots, names: &names, objects, start: started,
+        }, decode);
     }
-    let roots = if selected.is_empty() { vec![image.entry] } else { selected };
-    let callee_index = super::load_index(options, Target::X86, Some(&digest))?;
+    if selected.is_empty() {
+        selected.push(entry.ok_or("PE image has no entry point; select a function with --symbol or --entry")?);
+    }
+    let callee_index = super::load_index(options, target, image.digest)?;
     // Absolute placement and the analysis preconditions must both match.
-    if callee_index.as_ref().is_some_and(|index| !index.has_contract(&origin)) {
+    if callee_index.as_ref().is_some_and(|index| !index.has_contract(image.origin)) {
         return Err("the --index snapshot was built under another loader model, load base, or analysis contract of this executable".into());
     }
-    let label = if options.assume_default_mxcsr {
-        "x86-64 ELF (assumes default MXCSR controls)"
-    } else { "x86-64 ELF" };
-    super::inspect(out, options, Inspection {
-        label, target: Target::X86, abi: &SYSV, names: &names, roots: &roots, image: view,
+    let mxcsr_note = if options.assume_default_mxcsr { elf::DEFAULT_MXCSR_NOTE } else { "" };
+    let label = format!("x86-64 {}{mxcsr_note}", kind.name());
+    super::inspect_static(out, options, Inspection {
+        label: &label, target, abi, names: &names, roots: &selected, image,
         frame: FrameContract::AbiPrivateLocals, index: callee_index.as_ref(),
         starts: &|at| starts.contains(&at),
-    }, |at| image.decode(at, None, &lifter), true)
+    }, decode, true, false)
 }

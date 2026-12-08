@@ -638,7 +638,7 @@ impl Manifest {
         let arch_pack = match (self.isa.as_str(), self.abi.as_str()) {
             ("gba", "aapcs") => "arch_arm",
             ("mips", "o32") => "arch_mips",
-            ("x86", "sysv") => "arch_x86",
+            ("x86", "sysv" | "win64") => "arch_x86",
             _ => return Err(format!("unsupported ISA/ABI {}/{}", self.isa, self.abi)),
         };
         unique(self.contracts.iter().map(|name| (name, name.as_str())), "contract")?;

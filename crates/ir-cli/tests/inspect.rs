@@ -99,7 +99,7 @@ fn option_diagnostics_are_specific() {
         (&["--real", "--entry", "--thumb"], "requires a value"),
         (&["--real", "--entry", "8000100", "--thumb", "--arm"], "mutually exclusive"),
         (&["--fixture", "x86", "--assume-aligned-loads"], "GBA-only contract"),
-        (&["--fixture", "x86", "--assume-default-mxcsr"], "requires --elf"),
+        (&["--fixture", "x86", "--assume-default-mxcsr"], "requires --elf or --pe"),
         (&["--elf", "unused", "--entry", "0x401000", "--export-ir", "unused.ir", "--assume-default-mxcsr"], "cannot encode"),
         (&["--fixture", "thumb", "--max-functions", "0"], "positive integer"),
         (&["--fixture", "thumb", "--symbol", "entry"], "select roots only"),

@@ -209,7 +209,7 @@ fn inspect(
     let frame = scan.frame;
     let view = output.view;
     let support=ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
-        |entries,limits|discover_with_declared(entries,&O32,scan.image.readonly,limits,&mut decode,None,&bodies));
+        |entries,limits|discover_with_declared(entries,&O32,scan.image.readonly,limits,|_, at| decode(at),None,&bodies));
     let prepared=prepare_module(&d,&O32,frame,view,scan.bound,support)?;
     if let Some(path) = &output.export_ir {
         return Ok(crate::emit::export(path, entry, &prepared)?);

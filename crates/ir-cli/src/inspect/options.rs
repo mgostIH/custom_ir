@@ -4,23 +4,28 @@ use arch_gba::{ARM, THUMB};
 use ir_analysis::discover::Limits;
 use ir_core::ast::ContextId;
 
+use super::executable::Kind;
 use crate::format::Format;
 
-pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|thumb|x86] | --real | --rom PATH | --elf PATH | --hardware TRACE...]
+pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|thumb|x86] | --real | --rom PATH | --elf PATH | --pe PATH | --hardware TRACE...]
   --help                        Print this help; -- ends option parsing after a source selector
   --checkout DIR                pokeemerald checkout for --real/--hardware (default: $POKEEMERALD_DIR)
   --elf PATH                    A Linux x86-64 ELF64 executable (also: custom-ir elf PATH ...): executable segments
                                 decodable, read-only segments and RELRO immutable after dynamic relocation,
                                 each strong import bound to an address of its own above the image
-  --base HEX                    Load address of a position-independent --elf executable (default 0x555555554000)
-  --assume-default-mxcsr         ELF only: assume exception masks set, DAZ/FTZ off and reserved MXCSR
-                                bits clear at each modeled scalar SSE instruction; RC and flags stay dynamic
+  --pe PATH                     A Windows x86-64 PE32+ EXE or DLL (also: custom-ir pe PATH ...):
+                                roots from the exception table, entry, exports and callbacks;
+                                imports bound to distinct external addresses in immutable IAT slots
+  --base HEX                    Load base of a position-independent ELF (default 0x555555554000)
+                                or a relocatable PE (default: its preferred image base)
+  --assume-default-mxcsr         ELF/PE only: assume exception masks set, DAZ/FTZ off and reserved MXCSR
+                                bits clear at each modeled SSE instruction; RC and flags stay dynamic
   --format text|brief|dossier    Output format (default: text; --dossier is an alias)
   --verbose                     Include the full ABI, contracts and image details in brief
-  --symbol NAME                 ELF function or code label (--real; repeatable); with --elf, an exact
-                                symbol name or the one function name containing NAME
-  --entry HEX                   Absolute guest entry, not a file offset (repeatable); --elf entries are
-                                loaded addresses, base included
+  --symbol NAME                 ELF function or code label (--real; repeatable); with --elf or --pe, an
+                                exact function symbol/export name or the one containing NAME
+  --entry HEX                   Absolute guest entry, not a file offset (repeatable); --elf and --pe
+                                entries are loaded addresses, base included
   --arm | --thumb               Require an ISA mode; ELF entries otherwise infer it from mappings
                                 An odd Thumb pointer is normalized to its even instruction address
                                 Raw ROM requires --entry and an explicit mode, at base 0x08000000
@@ -80,7 +85,7 @@ pub(super) struct Options {
     /// Explicit pokeemerald checkout; `--real` and `--hardware` otherwise read `POKEEMERALD_DIR`.
     pub checkout: Option<PathBuf>,
     pub use_summaries: bool,
-    /// Load address of a position-independent `--elf` executable.
+    /// Alternate load address of an `--elf` or `--pe` executable.
     pub base: Option<u64>,
     pub bound: Option<ir_analysis::project::BoundSummaries>,
 }
@@ -95,7 +100,7 @@ pub(super) enum Source {
     Fixture(Option<String>),
     Real,
     Rom(PathBuf),
-    Elf(PathBuf),
+    Executable(Kind, PathBuf),
     Hardware { traces: Vec<PathBuf> },
     Help,
 }
@@ -116,9 +121,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             Ok(args.next().expect("peeked argument"))
         };
         match arg.as_str() {
-            "--fixture" | "--real" | "--rom" | "--elf" | "--hardware" | "--help" => {
+            "--fixture" | "--real" | "--rom" | "--elf" | "--pe" | "--hardware" | "--help" => {
                 if source.replace(arg).is_some() {
-                    return Err("specify only one of --fixture, --real, --rom, --elf, --hardware or --help".into());
+                    return Err("specify only one of --fixture, --real, --rom, --elf, --pe, --hardware or --help".into());
                 }
             }
             "--base" => {
@@ -217,7 +222,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             return Err("--index cannot be combined with --index-all/--index-out".into());
         }
         if source.as_deref() == Some("--help") {
-            return Err("--index requires live GBA inspection; not available with --help".into());
+            return Err("--index requires live inspection; not available with --help".into());
         }
         if options.format != Format::Brief {
             return Err("--index requires --format brief".into());
@@ -234,13 +239,14 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         (selected, false) => selected.unwrap_or_default(),
     };
     let has_queries = !options.symbols.is_empty() || !options.entries.is_empty();
-    if options.base.is_some() && source.as_deref() != Some("--elf") {
-        return Err("--base places an --elf executable".into());
+    let executable = matches!(source.as_deref(), Some("--elf" | "--pe"));
+    if options.base.is_some() && !executable {
+        return Err("--base places an --elf or --pe executable".into());
     }
-    if options.assume_default_mxcsr && !matches!(source.as_deref(), Some("--elf" | "--help")) {
-        return Err("--assume-default-mxcsr requires --elf".into());
+    if options.assume_default_mxcsr && !executable && source.as_deref() != Some("--help") {
+        return Err("--assume-default-mxcsr requires --elf or --pe".into());
     }
-    if source.as_deref() != Some("--elf") && options.entries.iter().any(|&entry| u32::try_from(entry).is_err()) {
+    if !executable && options.entries.iter().any(|&entry| u32::try_from(entry).is_err()) {
         return Err("a GBA --entry is a 32-bit address".into());
     }
     let mut values = positional.into_iter();
@@ -248,7 +254,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         Some("--help") => Source::Help,
         None | Some("--fixture") => {
             if has_queries {
-                return Err("--symbol and --entry select roots only in --real, --rom or --elf mode".into());
+                return Err("--symbol and --entry select roots only in --real, --rom, --elf or --pe mode".into());
             }
             let mut fixture = values.next();
             if let Some(mode) = options.mode {
@@ -281,11 +287,12 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             }
             Source::Rom(values.next().map(PathBuf::from).ok_or_else(|| "--rom requires a path".to_owned())?)
         }
-        Some("--elf") => {
+        Some(flag @ ("--elf" | "--pe")) => {
             if options.mode.is_some() || options.assume_aligned_loads {
-                return Err("--arm, --thumb and --assume-aligned-loads are GBA contracts, not available for --elf".into());
+                return Err(format!("--arm, --thumb and --assume-aligned-loads are GBA contracts, not available for {flag}"));
             }
-            Source::Elf(values.next().map(PathBuf::from).ok_or_else(|| "--elf requires a path".to_owned())?)
+            let path = values.next().map(PathBuf::from).ok_or_else(|| format!("{flag} requires a path"))?;
+            Source::Executable(if flag == "--elf" { Kind::Elf } else { Kind::Pe }, path)
         }
         Some("--hardware") => {
             let traces: Vec<_> = values.by_ref().map(PathBuf::from).collect();
@@ -308,7 +315,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.export_ir.is_some() && (options.emit_ir || options.assume_aligned_loads || options.use_summaries || options.format != Format::Text || !options.slices.is_empty()
         || options.index.index_out.is_some() || match &source {
-            Source::Real | Source::Rom(_) | Source::Elf(_) => options.entries.len() + options.symbols.len() != 1,
+            Source::Real | Source::Rom(_) | Source::Executable(..) => options.entries.len() + options.symbols.len() != 1,
             Source::Fixture(mode) => mode.is_none(),
             Source::Hardware { .. } | Source::Help => true,
         }) {

@@ -411,20 +411,21 @@ pub fn discover_scoped(
     discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails)
 }
 
-/// Like [`discover`], without project hints, admitting each of `bodies` in
-/// place of what the image holds at its entry (see [`Declared`]): such an
-/// entry is never lifted, has no provenance, and no call to it is expanded.
+/// Like [`discover_scoped`], admitting each of `bodies` in place of what the
+/// image holds at its entry (see [`Declared`]): such an entry is never lifted,
+/// has no provenance, and no call to it is expanded. Only refused transfers
+/// can become tail calls; no other function entries are supplied.
 pub fn discover_with_declared(
     entries: &[Address],
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
     limits: Limits,
-    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
     bodies: &BTreeMap<Address, Function>,
 ) -> Result<Discovery, String> {
     let declared = Declared { entry: &|entry| bodies.contains_key(&entry), bodies: Some(bodies) };
-    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, &ObservedTargets::default(), &[], declared, Tails::REFUSED)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], declared, Tails::REFUSED)
 }
 
 /// Discovery with project hints and the entries the project declares

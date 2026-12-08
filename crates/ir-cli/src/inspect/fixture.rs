@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use arch_common::{Abi, Lifted, Lifter, Window, image_sha1};
-use arch_gba::{AAPCS, ARM, Gba, THUMB};
-use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
+use arch_gba::{ARM, Gba, THUMB};
+use arch_x86::{LONG, assume_canonical_memory_and_control_targets};
 use ir_core::{ast::ContextId, provenance::Address};
 use ir_report::{dossier::Image, dossier::ImageMapping};
 
@@ -69,7 +69,7 @@ impl Fixture<'_> {
 
     pub fn code_window(&self, address: Address) -> Option<&[u8]> {
         let alignment = match self.target {
-            Target::X86 => 1,
+            Target::X86 | Target::Win64 => 1,
             Target::Gba if self.context == THUMB => 2,
             Target::Gba => 4,
         };
@@ -156,7 +156,7 @@ fn load(
     }).collect();
     inspect(Fixture {
         mode, target, context, lifter, names, roots, code, readonly, mappings, digest,
-        abi: match target { Target::Gba => &AAPCS, Target::X86 => &SYSV },
+        abi: target.abi(),
     }, &image)
 }
 

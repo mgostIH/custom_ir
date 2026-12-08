@@ -636,10 +636,10 @@ pub(super) fn run(
             label: "Emerald hardware — independent project exact-load report",
             image: Image { origin: "matched cartridge bytes; project-restricted view of sampled ELF function extents without trace target hints", ..image },
             ..exact
-        }, |address| program.decode(address, &Gba), true, false)?;
+        }, |_, address| program.decode(address, &Gba), true, false)?;
     } else {
         report_discovery(out, options, exact, &discovered, &super::Declarations::default(),
-            |address| program.decode(address, &Gba), false)?;
+            |_, address| program.decode(address, &Gba), false)?;
     }
     match options.format {
         Format::Dossier => structured::write(out, &captures, &digest, &discovered, &observations, &module, &memory)
@@ -664,7 +664,7 @@ pub(super) fn run(
                 ..image
             },
             ..exact
-        }, |address| program.decode(address, &lifter), true, true)?;
+        }, |_, address| program.decode(address, &lifter), true, true)?;
     }
     Ok(())
 }
