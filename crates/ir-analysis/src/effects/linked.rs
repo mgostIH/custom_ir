@@ -284,13 +284,18 @@ impl WireRegion {
             WireBase::LoadedFrom { root, links } => {
                 let root = match *root {
                     WireRoot::Global(address) => {
-                        // The first cell read: at the first link's displacement, unless it walks.
-                        let first = links.first().filter(|link| link.step == 0 && !link.repeated && matches!(link.arithmetic, WireArithmetic::Native))
-                            .and_then(|link| span(address.checked_add_signed(link.offset)?, link.bits));
-                        if !placement.keeps(address, first) {
+                        // The first cell read: at the first link's displacement
+                        // (a repeated link walks on from the pointer read there),
+                        // a sum that stays within the link's address width, here
+                        // and where it moves.
+                        let first = |base: u64| links.first().filter(|link| link.step == 0 && matches!(link.arithmetic, WireArithmetic::Native))
+                            .and_then(|link| span(base.checked_add_signed(link.offset)?, link.bits)
+                                .filter(|&(_, last)| link.address_bits >= 64 || last >> link.address_bits == 0));
+                        let placed = placement.place(address);
+                        if !placement.keeps(address, first(address)) || first(placed).is_none() {
                             return Ok(None);
                         }
-                        SlotBase::Global(placement.place(address))
+                        SlotBase::Global(placed)
                     }
                     WireRoot::Register(reg) => SlotBase::Register(RegId(reg)),
                     WireRoot::Cell { address, bits } => {
@@ -315,8 +320,11 @@ impl WireRegion {
             width: width(self.bits)?, stride: self.stride.map(|(step, index_bounds)| Stride { step, index_bounds }),
         };
         // An absolute region moves with the range it is based in and must lie
-        // wholly there; one based elsewhere stays put and must not meet one.
-        if let WireBase::Global(address) = self.base && !placement.keeps(address, footprint(address, &region)) {
+        // wholly there, also within its address width where it moves; one
+        // based elsewhere stays put and must not meet one.
+        if let WireBase::Global(address) = self.base
+            && (!placement.keeps(address, footprint(address, &region)) || footprint(placement.place(address), &region).is_none())
+        {
             return Ok(None);
         }
         Ok(Some(region))
@@ -438,19 +446,27 @@ impl ExportSummary {
             let at = FLAGS.iter().position(|flag| flag == name).ok_or_else(|| format!("an exported summary sets an unknown flag {name:?}"))?;
             *flags(&mut effects)[at] = true;
         }
-        for (wire, regions, unknown, causes) in [
+        let mut dropped = [false; 2];
+        for ((wire, regions, unknown, causes), dropped) in [
             (&wire.memory_reads, &mut effects.memory_reads, &mut effects.unknown_memory_read, &mut effects.unknown_causes.read),
             (&wire.memory_writes, &mut effects.memory_writes, &mut effects.unknown_memory_write, &mut effects.unknown_causes.write),
-        ] {
+        ].into_iter().zip(&mut dropped) {
             for region in wire {
                 match region.get(placement)? {
                     Some(region) => { regions.insert(region); }
                     None => {
                         *unknown = true;
                         causes.insert(UnknownCause::CalleeRebase);
+                        *dropped = true;
                     }
                 }
             }
+        }
+        // A caller establishing the fixed link mode reads these flags instead.
+        let [dropped_reads, dropped_writes] = dropped;
+        if let Some((_, read, write)) = effects.fixed_return.as_mut().and_then(|fixed| fixed.bounded.as_mut()) {
+            *read |= dropped_reads;
+            *write |= dropped_writes;
         }
         let mut origins = BTreeMap::new();
         for (reg, places) in &wire.return_origins {
@@ -460,7 +476,9 @@ impl ExportSummary {
             }
         }
         effects.return_origins = origins;
-        for field in &wire.out_writes {
+        // As past the export cap (`Effects::for_import`), out-writes go with
+        // any write the importer cannot state.
+        for field in wire.out_writes.iter().filter(|_| !dropped_writes) {
             let Some(origins) = field.origins.iter().map(|place| place.get(placement)).collect::<Result<Option<Vec<_>>, _>>()? else { continue };
             let value = match field.value { Some(value) => value.get()?.filter(|&value| !placement.may_name(value)), None => None };
             if value.is_none() && origins.is_empty() { continue; }

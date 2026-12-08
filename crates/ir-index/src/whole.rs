@@ -132,7 +132,8 @@ pub struct RunProfile {
     pub reanalyzed_sccs: usize,
     /// The records could not be used without risking another result than a
     /// build without them gives, which this build then was: the earlier
-    /// build evicted type variants, or this one would have.
+    /// build evicted type variants or ran out of trampoline evaluations, or
+    /// this one might have.
     pub reuse_fallback: bool,
     pub discovery_lift_us: u64,
     pub abstract_analysis_us: u64,
@@ -924,6 +925,8 @@ pub struct BuildOptions<'a> {
     pub exports: Option<&'a BTreeSet<Address>>,
     /// Record what each component leaves behind ([`Products::components`]),
     /// under this fingerprint of the tool and the build's global contracts.
+    /// The digests cover the ABI's data, not its callbacks (code-pointer
+    /// decoding, literal pools): the fingerprint must name the ABI.
     pub reusable: Option<&'a str>,
     /// An earlier build's records: a component whose digest one holds is not
     /// analyzed again (see `reuse`). Implies recording under its fingerprint.
@@ -957,12 +960,16 @@ pub struct Products {
     /// `options.reusable` or `options.reuse`.
     pub components: Vec<SccRecord>,
     /// The rows rest on evicted type variants: which variants a call found
-    /// resident depends on more than each component's inputs, so a later
-    /// build replays these records only where it analyzes nothing.
+    /// resident depends on more than each component's inputs, so these
+    /// records replay only into the same build (the same schedule, every
+    /// record replayed, nothing analyzed).
     pub evicted: bool,
     /// The build ran out of trampoline evaluations: its code-pointer facts
     /// rest on the order it spent them in, so none of its records replay.
     pub evaluations_refused: bool,
+    /// The digest of every component's digest in analysis order, failed
+    /// components included.
+    pub schedule: String,
 }
 
 /// Set when a build with an earlier build's records cannot rule out that a
@@ -1201,6 +1208,47 @@ fn build_cached(
         });
     let unplanned: Vec<bool> = hints.iter().map(|hints| !hints.planned()).collect();
     drop(hints);
+    // Requests by callers that will be analyzed: only they can finish one. A caller
+    // the planner did not scan may select any key of a callee it calls directly; it is
+    // recorded once per call edge, not once per key, so this metadata stays linear in
+    // the call graph plus the planner's own requests.
+    let mut unscanned = vec![Vec::new(); addresses.len()];
+    let mut unscanned_callers = vec![0usize; addresses.len()];
+    // The last component among each callee's unscanned callers.
+    let mut last_unscanned = vec![None::<usize>; addresses.len()];
+    for (i, callees) in edges.iter().enumerate() {
+        if unplanned[i] && catalog[i].wire.failure.is_none() {
+            for &j in callees.iter().filter(|&&j| component[j] != component[i]) {
+                unscanned[i].push(addresses[j]);
+                unscanned_callers[j] += 1;
+                last_unscanned[j] = last_unscanned[j].max(Some(component[i]));
+            }
+        }
+    }
+    let mut requests = vec![Vec::new(); addresses.len()];
+    let mut requesters = BTreeMap::<(Address, Key), usize>::new();
+    // The last component whose analysis a variant waits for: it is released
+    // once that one finishes (`None`: it stays while its generic scheme does).
+    let mut released_after = BTreeMap::<(Address, Key), Option<usize>>::new();
+    for (j, demand) in demands.iter().enumerate() {
+        for key in demand.keys() {
+            // Untracked requesters: no caller can finish the variant early; it goes
+            // with its generic scheme or by eviction.
+            if demand.untracked() || key.is_range() {
+                requesters.insert((addresses[j], key), usize::MAX);
+                released_after.insert((addresses[j], key), None);
+                continue;
+            }
+            let planned: BTreeSet<_> = demand.requesters(key)
+                .filter(|&i| !unplanned[i] && catalog[i].wire.failure.is_none())
+                .collect();
+            for &i in &planned {
+                requests[i].push((addresses[j], key));
+            }
+            requesters.insert((addresses[j], key), planned.len() + unscanned_callers[j]);
+            released_after.insert((addresses[j], key), planned.iter().map(|&i| component[i]).max().max(last_unscanned[j]));
+        }
+    }
     // Content digests of the components, callees first (see `reuse`).
     let component_callees: Vec<BTreeSet<usize>> = components.iter().enumerate().map(|(id, members)| {
         members.iter().flat_map(|&i| &edges[i]).map(|&j| component[j]).filter(|&c| c != id).collect()
@@ -1210,8 +1258,9 @@ fn build_cached(
             use std::fmt::Write as _;
             let mut global = format!("{fingerprint}\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n").into_bytes();
             // The calling convention, beyond what the fingerprint names.
-            global.extend(format!("{:?} {:?} {} {} {} {:?} {:?} {:?} {:?}\n", abi.stack_pointer, abi.program_counter, abi.stack_alignment,
-                abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.args, abi.results, abi.callee_saved).into_bytes());
+            global.extend(format!("{:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?}\n", abi.stack_pointer, abi.program_counter, abi.stack_alignment,
+                abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement, abi.return_address,
+                abi.args, abi.results, abi.callee_saved).into_bytes());
             for (base, data) in readonly {
                 global.extend(base.to_le_bytes());
                 global.extend((data.len() as u64).to_le_bytes());
@@ -1228,9 +1277,11 @@ fn build_cached(
                     let (a, item) = (addresses[i], &catalog[i]);
                     let wire = serde_json::to_string(&item.wire).map_err(|e| e.to_string())?;
                     let located: Vec<_> = item.edges.iter().map(|edge| (edge.site, &edge.wire)).collect();
-                    // The variants its callers' plan admits: callers that share a
-                    // callee compete for them, so they are part of what it exports.
-                    let admitted: Vec<Key> = demands[i].keys().collect();
+                    // The variants its callers' plan admits, and the effect
+                    // variants it may build for their requests: callers that
+                    // share a callee compete for them, so they are part of
+                    // what it exports.
+                    let admitted: Vec<Key> = demands[i].requests().collect();
                     let _ = writeln!(text, "member {a:?} {:?} {wire} {located:?} {:?} {:?} {:?} {:?} {:?} {admitted:?} {} {} {} {}",
                         item.content, item.direct, item.dead, through[i], item.trampoline, item.code_discovery, needed[i] != 0,
                         exports.is_some_and(|set| set.contains(&a)), declared_body(&a).is_some(), proved_body(&a).is_some());
@@ -1247,12 +1298,26 @@ fn build_cached(
                 for &callee in &component_callees[id] {
                     let _ = writeln!(text, "callee {}", digests[callee]);
                 }
+                // Which of its callees' variants stay resident while it is
+                // analyzed: other callers' plans decide when they go.
+                let callees: BTreeSet<usize> = sorted.iter().flat_map(|&i| &edges[i]).copied().filter(|&j| component[j] != id).collect();
+                for j in callees {
+                    let resident: Vec<Key> = demands[j].keys()
+                        .filter(|&key| released_after.get(&(addresses[j], key)).is_some_and(|last| last.is_none_or(|last| last >= id)))
+                        .collect();
+                    if !resident.is_empty() {
+                        let _ = writeln!(text, "resident {:?} {resident:?}", addresses[j]);
+                    }
+                }
                 digests.push(reuse::hex_sha1(text.as_bytes()));
             }
             digests
         }
         None => Vec::new(),
     };
+    // Every component's digest in analysis order, failed ones too: two
+    // builds with the same schedule analyze the same inputs in the same order.
+    let schedule = fingerprint.map(|_| reuse::hex_sha1(digests.join("\n").as_bytes()));
     // A component nothing analyzes (all its members failed before analysis) needs no record.
     let analyzable: Vec<bool> = components.iter().map(|members| members.iter().any(|&i| catalog[i].wire.failure.is_none())).collect();
     let old: BTreeMap<&str, &SccRecord> = reuse.iter().flat_map(|table| &table.components).map(|record| (record.digest.as_str(), record)).collect();
@@ -1260,20 +1325,24 @@ fn build_cached(
     let mut again = if reuse.is_some() { reuse::analyzed_again(&known, &component_callees) } else { vec![true; components.len()] };
     let analyzing = again.iter().zip(&analyzable).any(|(&again, &analyzable)| again && analyzable);
     let mut replaying = again.iter().zip(&analyzable).any(|(&again, &analyzable)| !again && analyzable);
+    let mut replayed: Vec<&SccRecord> = digests.iter().zip(&again).zip(&analyzable)
+        .filter(|((_, again), analyzable)| !**again && **analyzable).map(|((digest, _), _)| old[digest.as_str()]).collect();
+    // Every record replays, nothing is analyzed, and the schedule is the
+    // earlier one's: this is the build that wrote the records.
+    let same_build = !analyzing && replayed.len() == old.len() && reuse.is_some_and(|table| Some(&table.schedule) == schedule.as_ref());
     // An earlier build that evicted type variants left rows resting on which
-    // variants their calls found resident: with any component analyzed
-    // again, this build may not find the same ones.
-    // An earlier build that ran out of trampoline evaluations left code-pointer
-    // facts resting on the order it spent them in: none of it replays.
-    let declined = replaying && reuse.is_some_and(|table| table.evaluations_refused || analyzing && table.evicted);
+    // variants their calls found resident: another build may not find the
+    // same ones. An earlier build that ran out of trampoline evaluations left
+    // code-pointer facts resting on the order it spent them in: none of it
+    // replays.
+    let declined = replaying && reuse.is_some_and(|table| table.evaluations_refused || table.evicted && !same_build);
     if declined {
         again.fill(true);
         replaying = false;
+        replayed.clear();
     }
     // Variant nodes the replayed components installed: a build without the
     // records holds them too, so they count against its eviction budget.
-    let replayed: Vec<&SccRecord> = digests.iter().zip(&again).zip(&analyzable)
-        .filter(|((_, again), analyzable)| !**again && **analyzable).map(|((digest, _), _)| old[digest.as_str()]).collect();
     let replayed_nodes = replayed.iter().fold(0usize, |sum, record| sum.saturating_add(record.variant_nodes));
     let replayed_lookups = replayed.iter().fold(0usize, |sum, record| sum.saturating_add(record.trampoline_lookups));
     let mut records: Vec<SccRecord> = Vec::new();
@@ -1293,39 +1362,6 @@ fn build_cached(
     let mut schemes = BTreeMap::<Address, Scheme>::new();
     let mut specialization = specialization::Counts::default();
     let mut variants = VariantCache::default();
-    // Requests by callers that will be analyzed: only they can finish one. A caller
-    // the planner did not scan may select any key of a callee it calls directly; it is
-    // recorded once per call edge, not once per key, so this metadata stays linear in
-    // the call graph plus the planner's own requests.
-    let mut unscanned = vec![Vec::new(); addresses.len()];
-    let mut unscanned_callers = vec![0usize; addresses.len()];
-    for (i, callees) in edges.iter().enumerate() {
-        if unplanned[i] && catalog[i].wire.failure.is_none() {
-            for &j in callees.iter().filter(|&&j| component[j] != component[i]) {
-                unscanned[i].push(addresses[j]);
-                unscanned_callers[j] += 1;
-            }
-        }
-    }
-    let mut requests = vec![Vec::new(); addresses.len()];
-    let mut requesters = BTreeMap::<(Address, Key), usize>::new();
-    for (j, demand) in demands.iter().enumerate() {
-        for key in demand.keys() {
-            // Untracked requesters: no caller can finish the variant early; it goes
-            // with its generic scheme or by eviction.
-            if demand.untracked() || key.is_range() {
-                requesters.insert((addresses[j], key), usize::MAX);
-                continue;
-            }
-            let planned: BTreeSet<_> = demand.requesters(key)
-                .filter(|&i| !unplanned[i] && catalog[i].wire.failure.is_none())
-                .collect();
-            for &i in &planned {
-                requests[i].push((addresses[j], key));
-            }
-            requesters.insert((addresses[j], key), planned.len() + unscanned_callers[j]);
-        }
-    }
     let mut imports = BTreeMap::<Address, Effects>::new();
     // Calls bound to another image's exports take the summaries its index exports.
     for (&at, (summary, placement)) in linked.into_iter().flatten() {
@@ -1788,8 +1824,8 @@ fn build_cached(
         records.extend(record);
         // Without the records, a build would also hold the variants the
         // replayed components installed: it may not evict where this one did
-        // not. (Where nothing is analyzed, no variant is either.)
-        if replaying && analyzing && (variants.evicted > 0 || variants.peak.saturating_add(replayed_nodes) > MAX_HELD_NODES) {
+        // not. (Where every record replays, this is the build that wrote them.)
+        if replaying && !same_build && (variants.evicted > 0 || variants.peak.saturating_add(replayed_nodes) > MAX_HELD_NODES) {
             return Err(REUSE_FALLBACK.into());
         }
     }
@@ -1815,6 +1851,7 @@ fn build_cached(
         // Replayed rows rest on the evictions of the build that recorded them.
         products.evicted = variants.evicted > 0 || (replaying && reuse.is_some_and(|table| table.evicted));
         products.components = records;
+        products.schedule = schedule.unwrap_or_default();
     }
     debug_assert_eq!(variants.held, 0);
     profile.specialization_built = specialization.built;
@@ -1849,9 +1886,9 @@ fn build_cached(
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without
     // a refusal in a build without the records, the order changes nothing.
-    // (Where nothing is analyzed, that build is the one that wrote them.)
+    // (The build that wrote them did not refuse.)
     let refused = evaluations.counts().1 > 0;
-    if replaying && (refused || analyzing && evaluations.spent().saturating_add(replayed_lookups) > codeptr::MAX_TRAMPOLINE_EVALUATIONS) {
+    if replaying && (refused || !same_build && evaluations.spent().saturating_add(replayed_lookups) > codeptr::MAX_TRAMPOLINE_EVALUATIONS) {
         return Err(REUSE_FALLBACK.into());
     }
     if let Some(products) = products {

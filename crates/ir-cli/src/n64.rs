@@ -659,7 +659,7 @@ pub fn run(
             annotations: driver::annotations(project),
             version: 0,
             exports: None,
-            reuse: reuse.fingerprint.map(|fingerprint| ir_index::ReuseTable { fingerprint, evicted: products.evicted, evaluations_refused: products.evaluations_refused, components: products.components }),
+            reuse: reuse.fingerprint.map(|fingerprint| ir_index::ReuseTable { fingerprint, schedule: products.schedule, evicted: products.evicted, evaluations_refused: products.evaluations_refused, components: products.components }),
         };
         index.publish(&snapshot, &profile, timing, out)?;
         return Ok(());

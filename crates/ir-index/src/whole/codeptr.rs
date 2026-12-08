@@ -119,6 +119,22 @@ pub(super) struct Collected {
     pub discovery: Discovered,
 }
 
+impl Collected {
+    /// Every location names at least one cell of one to eight bytes.
+    pub(super) fn validate(&self) -> Result<(), String> {
+        let facts = &self.facts;
+        let sites = facts.sites.iter().filter_map(|site| {
+            if let Some(Origin::Table { location, .. } | Origin::Field(location)) = &site.origin { Some(location) } else { None }
+        });
+        let mut locations = sites.chain(facts.stores.iter().map(|(_, location, _)| location))
+            .chain(facts.parameter_stores.iter().map(|store| &store.location));
+        if locations.any(|location| !(1..=8).contains(&location.bytes) || location.stride != 0 && location.count == Some(0)) {
+            return Err("a code-pointer location names no cell".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct DiscoveredJump {
     block: Option<BlockId>,

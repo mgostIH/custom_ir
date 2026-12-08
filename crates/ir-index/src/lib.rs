@@ -1154,8 +1154,9 @@ enum Record<H, A, O, F, E, C> {
     /// One exported symbol (V14), after the `exports` head.
     Export { data: E },
     /// Reuse records (V14), after the export table: the fingerprint they
-    /// hold under, and how many `component` records follow.
-    Reuse { fingerprint: String, evicted: bool, evaluations_refused: bool, components: usize },
+    /// hold under, the writing build's schedule digest, and how many
+    /// `component` records follow.
+    Reuse { fingerprint: String, schedule: String, evicted: bool, evaluations_refused: bool, components: usize },
     /// One component's record (V14), after the `reuse` head.
     Component { data: C },
     End {
@@ -1186,7 +1187,9 @@ pub struct Export {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordinal: Option<u32>,
-    /// The function, or `None` for a forwarder (`forward` names where to).
+    /// The function; `None` for a forwarder (`forward` names where to) or a
+    /// name the image defines at several addresses (symbol versions), which
+    /// binds nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<Pc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1206,6 +1209,8 @@ pub struct Export {
 #[serde(deny_unknown_fields)]
 pub struct ReuseTable {
     pub fingerprint: String,
+    /// The build's [`whole::Products::schedule`].
+    pub schedule: String,
     /// The build that wrote the records evicted type variants (see
     /// [`whole::Products::evicted`]).
     pub evicted: bool,
@@ -1214,6 +1219,11 @@ pub struct ReuseTable {
     pub evaluations_refused: bool,
     /// Callees first.
     pub components: Vec<whole::SccRecord>,
+}
+
+/// Forty hexadecimal digits.
+fn is_sha1(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl ExportTable {
@@ -1227,10 +1237,10 @@ impl ExportTable {
             return Err("export symbols are not sorted by name and ordinal, or repeat".into());
         }
         for export in &self.symbols {
-            if export.name.is_none() && export.ordinal.is_none() || export.entry.is_some() == export.forward.is_some()
+            if export.name.is_none() && export.ordinal.is_none() || export.entry.is_some() && export.forward.is_some()
                 || export.summary.is_some() && export.entry.is_none()
             {
-                return Err(format!("export {:?}/{:?}: needs a name or ordinal, and one function or forwarder", export.name, export.ordinal));
+                return Err(format!("export {:?}/{:?}: needs a name or ordinal, and at most one function or forwarder", export.name, export.ordinal));
             }
         }
         Ok(())
@@ -1532,13 +1542,19 @@ impl Index {
             }
         }
         if let Some(table) = &self.reuse {
+            if !is_sha1(&table.schedule) {
+                return Err("a reuse table's schedule digest is no SHA-1".into());
+            }
             // A component too large for a record is left out: a later build
             // analyzes it again.
             let fits: Vec<&whole::SccRecord> = table.components.iter().filter(|&data| {
                 let row: BorrowedRecord<'_> = Record::Component { data };
                 serde_json::to_vec(&row).is_ok_and(|bytes| bytes.len() < MAX_RECORD_BYTES)
             }).collect();
-            record(&mut out, &mut buffer, &mut remaining, Record::Reuse { fingerprint: table.fingerprint.clone(), evicted: table.evicted, evaluations_refused: table.evaluations_refused, components: fits.len() })?;
+            record(&mut out, &mut buffer, &mut remaining, Record::Reuse {
+                fingerprint: table.fingerprint.clone(), schedule: table.schedule.clone(), evicted: table.evicted,
+                evaluations_refused: table.evaluations_refused, components: fits.len(),
+            })?;
             for data in fits {
                 record(&mut out, &mut buffer, &mut remaining, Record::Component { data })?;
             }
@@ -1676,13 +1692,16 @@ impl Index {
                     }
                     table.symbols.push(data);
                 }
-                Record::Reuse { fingerprint, evicted, evaluations_refused, components: announced } => {
+                Record::Reuse { fingerprint, schedule, evicted, evaluations_refused, components: announced } => {
                     within_rows(remaining)?;
                     if version < LINKED_LIBRARIES || index.reuse.is_some() {
                         return Err(format!("index version {version} cannot carry reuse records, or carries two tables"));
                     }
+                    if !is_sha1(&schedule) {
+                        return Err("a reuse table's schedule digest is no SHA-1".into());
+                    }
                     components = announced;
-                    index.reuse = Some(ReuseTable { fingerprint, evicted, evaluations_refused, components: Vec::new() });
+                    index.reuse = Some(ReuseTable { fingerprint, schedule, evicted, evaluations_refused, components: Vec::new() });
                 }
                 Record::Component { data } => {
                     within_rows(remaining)?;

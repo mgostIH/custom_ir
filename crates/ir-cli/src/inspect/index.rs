@@ -110,7 +110,7 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
         }
         let (start, end) = table.image;
         let window = WINDOWS + libraries.len() as u64 * WINDOW;
-        if end - start > WINDOW || libraries.len() as u64 >= MAX_WINDOWS {
+        if end > WINDOWS || end - start > WINDOW || libraries.len() as u64 >= MAX_WINDOWS {
             return Err(format!("{what}: no address window fits the library"));
         }
         libraries.push((name.clone(), index, Placement { start, end, window }));
@@ -236,6 +236,11 @@ pub(super) fn build(
     let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
     ir_index::driver::proved_receipt_contracts(&options.proved, &mut contracts);
     let links: Vec<_> = options.links.iter().chain(project.iter().flat_map(|p| &p.linked_libraries)).cloned().collect();
+    // The addresses imports are bound to are this image's own too: a value
+    // naming one moves, and so is dropped, with the image.
+    let low = imports.iter().map(|import| import.at.pc).min().unwrap_or(u64::MAX);
+    let high = imports.iter().map(|import| import.at.pc.saturating_add(1)).max().unwrap_or(0);
+    let extent = (extent.0.min(low), extent.1.max(high));
     let linking = link(&links, (sha1, isa, abi_name), &contracts, extent, &imports)?;
     if !linking.libraries.is_empty() {
         contracts.push(whole::LINKED_LIBRARY_CONTRACT.into());
@@ -309,10 +314,7 @@ pub(super) fn build(
         }).collect();
         symbols.sort_unstable_by(|a, b| (&a.name, a.ordinal).cmp(&(&b.name, b.ordinal)));
         symbols.dedup_by(|a, b| (&a.name, a.ordinal) == (&b.name, b.ordinal));
-        // The addresses imports are bound to are this image's own too: a
-        // value naming one moves, and so is dropped, with the image.
-        let tokens = imports.iter().map(|import| import.at.pc.saturating_add(1)).max().unwrap_or(0);
-        ExportTable { image: (extent.0, extent.1.max(tokens)), symbols }
+        ExportTable { image: extent, symbols }
     });
     let index = Index {
         header,
@@ -321,7 +323,7 @@ pub(super) fn build(
         annotations: ir_index::driver::annotations(project),
         version: 0,
         exports,
-        reuse: reuse.fingerprint.map(|fingerprint| ReuseTable { fingerprint, evicted: products.evicted, evaluations_refused: products.evaluations_refused, components: products.components }),
+        reuse: reuse.fingerprint.map(|fingerprint| ReuseTable { fingerprint, schedule: products.schedule, evicted: products.evicted, evaluations_refused: products.evaluations_refused, components: products.components }),
     };
     options.index.publish(
         &index,

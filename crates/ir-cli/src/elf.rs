@@ -64,8 +64,9 @@ pub struct Executable {
     pub constructors: BTreeSet<u64>,
     /// Imports by the address each is bound to.
     pub imports: BTreeMap<u64, String>,
-    /// Defined dynamic function symbols another object may bind to, by name.
-    pub exports: BTreeMap<String, u64>,
+    /// Defined dynamic function symbols another object may bind to, by name
+    /// (`None`: defined at several addresses, see `symbols`).
+    pub exports: BTreeMap<String, Option<u64>>,
     /// Defined data symbols as labels.
     pub objects: Vec<ir_index::ObjectName>,
     /// Relocations applied, and those whose bytes stay mutable.
@@ -413,18 +414,20 @@ impl Executable {
             }
         }
         // Functions other objects may bind to: defined dynamic symbols in
-        // code. A name defined at two addresses (two symbol versions) is
-        // left out: an import by that name does not say which it binds.
-        let mut versioned = BTreeSet::new();
+        // code. A name defined at two addresses (two symbol versions) keeps
+        // no address: an import by that name does not say which it binds, so
+        // it binds neither, nor to another library's function of that name.
         for symbol in file.dynamic_symbols() {
             if symbol.is_undefined() || symbol.scope() != SymbolScope::Dynamic || symbol.kind() != SymbolKind::Text { continue; }
             let name = symbol.name().map_err(|e| format!("symbol name: {e}"))?;
             let at = self.base.wrapping_add(symbol.address());
-            if !name.is_empty() && self.code_end(at).is_some() && self.exports.insert(name.to_owned(), at).is_some_and(|other| other != at) {
-                versioned.insert(name.to_owned());
+            if !name.is_empty() && self.code_end(at).is_some() {
+                let entry = self.exports.entry(name.to_owned()).or_insert(Some(at));
+                if *entry != Some(at) {
+                    *entry = None;
+                }
             }
         }
-        self.exports.retain(|name, _| !versioned.contains(name));
         self.objects = objects.into_iter().map(|((base, size), name)| ir_index::ObjectName { base, size, name })
             .chain(self.imports.iter().map(|(&base, name)| ir_index::ObjectName { base, size: 0, name: name.clone() }))
             .collect();

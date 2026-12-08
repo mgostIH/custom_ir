@@ -71,13 +71,17 @@ pub struct SccRecord {
 }
 
 impl SccRecord {
-    /// A record a reader can replay: a digest, members in ascending order.
+    /// A record a reader can replay: a digest, members in ascending order,
+    /// code-pointer locations with cells.
     pub fn validate(&self) -> Result<(), String> {
         if self.digest.len() != 40 || !self.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("a component record's digest is no SHA-1".into());
         }
         if self.members.is_empty() || self.members.windows(2).any(|pair| pair[0].row.entry >= pair[1].row.entry) {
             return Err(format!("component record {} lists no members, or not in order", self.digest));
+        }
+        for code in self.members.iter().filter_map(|member| member.code.as_ref()) {
+            code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
         }
         Ok(())
     }

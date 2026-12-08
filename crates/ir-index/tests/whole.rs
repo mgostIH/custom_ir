@@ -2890,12 +2890,16 @@ fn an_exported_summary_moves_its_image_into_the_importers_window() -> Result<(),
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
     assert_eq!(Index::read(bytes.as_slice())?.exports, index.exports);
-    let window = 0x7e00_0000_0000;
+    // A window inside the library's 32-bit address space.
+    let window = 0x0f00_0000;
     let placement = Placement { start: 0x0300_0000, end: 0x0300_2000, window };
     let (effects, _) = exported.import(&[placement])?;
     assert!(effects.linked && !effects.unknown_memory_write && !effects.unknown_memory_read, "{effects:?}");
     assert_eq!(globals(&effects.memory_writes), [window + 0x1000]);
     assert_eq!(globals(&effects.memory_reads), [0x0400_0000]);
+    // One past it would wrap the 32-bit address sums: the write is unknown.
+    let (beyond, _) = exported.import(&[Placement { window: 0x1_0000_0000, ..placement }])?;
+    assert!(beyond.unknown_memory_write && globals(&beyond.memory_writes).is_empty(), "{beyond:?}");
 
     let linked = BTreeMap::from([(at(CALLEE), (exported, vec![placement]))]);
     let options = whole::BuildOptions { linked: Some(&linked), ..Default::default() };
@@ -2983,7 +2987,7 @@ fn reuse_build(host: &[(u64, String)], library: &whole::ExportSummaries, declare
 /// build without them gives, analyzing only what changed and its callees.
 #[test]
 fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), String> {
-    let table = |records: &[whole::SccRecord]| ir_index::ReuseTable { fingerprint: "test".into(), evicted: false, evaluations_refused: false, components: records.to_vec() };
+    let table = |records: &[whole::SccRecord]| ir_index::ReuseTable { fingerprint: "test".into(), schedule: String::new(), evicted: false, evaluations_refused: false, components: records.to_vec() };
     let (v1, v2) = (reuse_library(1)?, reuse_library(2)?);
     let host = reuse_host(5);
     let (rows, profile, records) = reuse_build(&host, &v1, None, None)?;

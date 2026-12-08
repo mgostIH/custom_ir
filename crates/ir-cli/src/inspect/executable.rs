@@ -184,7 +184,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &Options, out: &mut impl Wri
                 .filter(|at| image.code_end(at.pc).is_some())
                 .collect();
             let exports = image.exports.iter().map(|(name, &pc)| ir_index::Export {
-                name: Some(name.clone()), ordinal: None, entry: Some(Address { context: LONG, pc }.into()), forward: None, summary: None,
+                name: Some(name.clone()), ordinal: None, entry: pc.map(|pc| Address { context: LONG, pc }.into()), forward: None, summary: None,
             }).collect();
             let import_refs = image.imports.iter().map(|(&pc, name)| ImportRef {
                 at: Address { context: LONG, pc }, library: None, name: Some(name.clone()), ordinal: None,

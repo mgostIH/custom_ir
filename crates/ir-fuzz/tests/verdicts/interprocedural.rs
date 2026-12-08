@@ -3257,7 +3257,7 @@ fn reuse_controls() -> Result<(), String> {
         let mut run = || -> Result<(), String> {
             let code = module(&sources)?;
             let cold = build_reusing(&code, target.abi, private, declared.as_ref(), None)?;
-            let table = ir_index::ReuseTable { fingerprint: "fuzz".into(), evicted: false, evaluations_refused: false, components: cold.2.clone() };
+            let table = ir_index::ReuseTable { fingerprint: "fuzz".into(), schedule: String::new(), evicted: false, evaluations_refused: false, components: cold.2.clone() };
             let warm = build_reusing(&code, target.abi, private, declared.as_ref(), Some(&table))?;
             if (&warm.0, &warm.2) != (&cold.0, &cold.2) || warm.1.reanalyzed_sccs != 0 {
                 return Err("an unchanged module did not replay to the cold build".into());
