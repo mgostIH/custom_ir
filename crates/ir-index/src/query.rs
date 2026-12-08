@@ -1047,8 +1047,9 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
             1 => " [placed by the effect analysis]".into(),
             n => format!(" [placed by the effect analysis: one of {n} places, may touch]"),
         };
-        // A guarded row's places may rest on a callee out-write reloaded from its frame.
-        let guarded = a.places != 0 && function.effects.guarded;
+        // A guarded row's local accesses may rest on a callee out-write
+        // reloaded from its frame (placed, or at a value it yields).
+        let guarded = function.effects.guarded;
         writeln!(out, " in {caller} witness={}{placed}{}{}{}", Source(a.source),
             if guarded { " [guarded-effects: under the private-stack value contract]" } else { "" },
             if function.declared { DECLARED_MARK } else { "" }, if function.proved_receipt { PROVED_RECEIPT_MARK } else { "" })

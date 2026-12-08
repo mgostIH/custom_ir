@@ -354,10 +354,11 @@ pub struct ReturnRemainder {
 }
 
 /// A store postcondition at a displacement from an entry register, holding
-/// wherever that address is a multiple of the field's size (a bus may round
-/// an unaligned access down). `value` uses the same bounds encoding as a
-/// register fact, with the destination register and the width of the store;
-/// `places` describes the payload.
+/// wherever that address is a multiple of the field's size in ordinary RAM
+/// that keeps what is written (a bus may round an unaligned access down, and
+/// a device or save-chip region need not keep every byte). `value` uses the
+/// same bounds encoding as a register fact, with the destination register and
+/// the width of the store; `places` describes the payload.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutWrite {
@@ -1301,6 +1302,16 @@ impl Index {
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {
         if self.functions.len().saturating_add(self.objects.len()) > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());
+        }
+        if self.header.contracts.iter().any(|c| c == whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT) {
+            // A rewrite states the current wording, whose assumptions include
+            // the ones an older snapshot's guarded rows rest on.
+            let mut migrated = self.clone();
+            migrated.header.contracts.retain(|c| c != whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT);
+            if !migrated.header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT) {
+                migrated.header.contracts.push(whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned());
+            }
+            return migrated.write(out);
         }
         self.validate(VERSION)?;
         // Before V11, `link_mode` also stood for a row's own return in one mode.

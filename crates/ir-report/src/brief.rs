@@ -359,7 +359,7 @@ fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
             write!(out, ", for any caller")?;
         }
         if e.guarded { write!(out, "; under the private-stack value contract")?; }
-        writeln!(out, "; each where its address is a multiple of its size):")?;
+        writeln!(out, "; each where its address is a multiple of its size in ordinary RAM that keeps what is written):")?;
         for field in &e.out_writes {
             write!(out, "    [entry {} {:+#x}]:{} {}", Reg(input.supplements.reg_names, field.register), field.offset,
                 field.access.width, if field.access.endian == ir_core::ast::Endian::Big { "be" } else { "le" })?;

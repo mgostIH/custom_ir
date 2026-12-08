@@ -4,9 +4,10 @@ use super::*;
 pub const MAX_OUT_WRITES: usize = 8;
 
 /// The bytes at an entry-register displacement at every modeled return,
-/// wherever that address is a multiple of the field's width: a bus may round
-/// an unaligned access down to its natural alignment, so no claim is made
-/// for an unaligned field. `origins` describes what was written, not the
+/// wherever that address is a multiple of the field's width in ordinary RAM
+/// that keeps what is written: a bus may round an unaligned access down to
+/// its natural alignment, and a device region need not keep every byte, so
+/// no claim is made there. `origins` describes what was written, not the
 /// current contents of a source cell. The access gives the payload's byte
 /// order and its store alignment.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -173,6 +173,7 @@ fn present_effects(effects: &Effects, unmodeled: bool, pointer: Width) -> Value 
         "out_writes_scope": (!effects.out_writes.is_empty()).then(|| json!({
             "at_every_modeled_return": true,
             "where_address_is_a_multiple_of_its_size": true,
+            "where_destination_is_ordinary_ram_that_keeps_what_is_written": true,
             "required_link_mode": effects.out_write_mode(),
             "private_stack_values": effects.guarded,
         })),

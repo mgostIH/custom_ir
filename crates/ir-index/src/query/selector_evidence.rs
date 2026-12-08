@@ -47,8 +47,8 @@ impl<'a> Breakdown<'a> {
             let evidence = associated.entry(function).or_default();
             evidence.local |= site.via_call.is_none();
             evidence.via_call |= site.via_call.is_some();
-            // A placed local access of a guarded row may rest on an out-write reload.
-            evidence.guarded_effects |= site.function.effects.guarded && (site.via_call.is_some() || site.access.places != 0);
+            // Any access of a guarded row may rest on an out-write reload.
+            evidence.guarded_effects |= site.function.effects.guarded;
             evidence.declared_contract |= site.function.declared;
             evidence.proved_receipt |= site.function.proved_receipt;
         }

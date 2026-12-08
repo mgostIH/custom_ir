@@ -1699,9 +1699,20 @@ fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String>
         let marked = witnesses(&delegated, option, "Pointer", WitnessOptions { all: true, ..Default::default() })?;
         let lines: Vec<_> = marked.lines().filter(|line| line.contains("via_call caller=Caller")).collect();
         assert!(!lines.is_empty() && lines.iter().all(|line| line.ends_with(" [guarded-effects: under the private-stack value contract]")), "{marked}");
-        // The caller's own load is no callee's operation.
-        assert!(marked.lines().any(|line| line.contains("witness=0x104/ctx0") && !line.contains("guarded")), "{marked}");
+        // The caller's own load may rest on a callee out-write it reloaded.
+        assert!(marked.lines().any(|line| line.contains("witness=0x104/ctx0")
+            && line.contains("[guarded-effects: under the private-stack value contract]")), "{marked}");
     }
+    // An older snapshot states the older contract wording: it still reads,
+    // a V13 snapshot cannot claim it, and a rewrite states the current one.
+    delegated.header.contracts.retain(|c| c != whole::PRIVATE_STACK_VALUE_CONTRACT);
+    delegated.header.contracts.push(whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT.to_owned());
+    let rewritten = String::from_utf8(wire(&delegated)).expect("UTF-8 index records");
+    assert!(rewritten.contains(whole::PRIVATE_STACK_VALUE_CONTRACT) && !rewritten.contains(whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT));
+    let legacy = rewritten.replacen(whole::PRIVATE_STACK_VALUE_CONTRACT, whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT, 1);
+    assert!(Index::read(Cursor::new(legacy.as_bytes())).expect_err("V13 with the older wording").contains("private-stack value contract"));
+    let old = Index::read(Cursor::new(legacy.replacen("\"version\":13", "\"version\":12", 1).as_bytes()))?;
+    assert_eq!(old.version, 12);
     Ok(())
 }
 
@@ -1909,7 +1920,7 @@ fn out_writes_require_v13_and_a_valid_postcondition() -> Result<(), String> {
     assert!(Index::read(old(&index).as_bytes()).expect_err("out-writes in V12").contains("cannot carry out-writes"));
     let shown = query(&index, "--function", Some("fill"))?;
     assert!(shown.contains("out-writes (proved at every modeled return, for any caller; each where its address is a multiple \
-        of its size):\n    [entry r0 +0x4]:bv32 le = 0x7"), "{shown}");
+        of its size in ordinary RAM that keeps what is written):\n    [entry r0 +0x4]:bv32 le = 0x7"), "{shown}");
     index.functions[0].out_writes.push(field);
     assert!(index.write(Vec::new()).expect_err("duplicate fields").contains("sorted and unique"));
     index.functions[0].out_writes.pop();
