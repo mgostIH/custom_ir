@@ -243,14 +243,24 @@ fn proved_body_only_preserves_listed_registers_and_returns_in_proved_mode() -> R
         let unlisted = registers().map(|(reg, _)| reg).filter(|&reg|
             Some(reg) != AAPCS.program_counter && !c.preserved.contains(&reg.0) && reg != RegId(0)).collect::<BTreeSet<_>>();
         let analysis = crate::analyze(&view.bodies, &AAPCS)?;
-        // Neither preserved nor a result: it may change, and is never a definite overwrite.
+        // Neither preserved nor a result: it may change, and is never a definite
+        // overwrite; the value it may keep is not read.
         let effects = crate::effects::summarize(&view.bodies, &analysis, &AAPCS)?;
         let e = &effects[&ENTRY];
+        // The link register is read only as the return target.
+        let link = if let arch_common::ReturnAddress::Interwork { reg } = AAPCS.return_address { Some(reg) } else { None };
         for reg in &unlisted {
             assert!(e.register_outputs.contains(reg) && !e.preserves(*reg), "{reg:?} {e:?}");
             assert!(!e.must_write_regs.contains(reg), "{reg:?} is no definite overwrite: {:?}", e.must_write_regs);
+            assert!(Some(*reg) == link || !e.register_inputs.contains(reg), "{reg:?} is no input: {:?}", e.register_inputs);
         }
-        assert_eq!(analysis.frames[&ENTRY].fixed_returns.get(&ir_core::ast::BlockId(0)), Some(&true));
+        let returns: Vec<_> = view.bodies[&ENTRY].blocks.iter().enumerate()
+            .filter(|(_, block)| matches!(block.term, ir_core::ast::Term::IndirectJump { .. }))
+            .map(|(n, _)| ir_core::ast::BlockId(n as u32)).collect();
+        assert!(!returns.is_empty());
+        for block in returns {
+            assert_eq!(analysis.frames[&ENTRY].fixed_returns.get(&block), Some(&true), "{block:?}");
+        }
     }
     Ok(())
 }

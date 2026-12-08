@@ -1,7 +1,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 use arch_common::{Abi, image_sha1};
-use ir_core::{ast::{Binary, Binding, Bits, Block, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width}, provenance::Address};
+use ir_core::{ast::{Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width}, provenance::Address};
 use serde::{Deserialize, Serialize};
 
 use super::{Manifest, label};
@@ -240,23 +240,41 @@ impl BoundSummary {
         body.blocks[0].insts = prologue;
         let havoc: Vec<_> = widths.iter().filter(|&(&reg, _)| Some(reg) != abi.program_counter
             && !contract.preserved.contains(&reg.0) && !contract.results.iter().any(|b| b.register == reg.0)).collect();
+        // Omission from `preserved` is no proof of an overwrite either: such a
+        // register may keep its entry value. A havoc branch either clobbers
+        // every such register or leaves them all: a write on some path, never
+        // a definite overwrite, and no read of the value one may keep.
+        let exits = if havoc.is_empty() { None } else {
+            let clobber = u32::try_from(body.blocks.len()).map_err(|_| "summary model exhausted block identifiers")?;
+            Some((BlockId(clobber), BlockId(clobber.checked_add(1).ok_or("summary model exhausted block identifiers")?)))
+        };
         for block in &mut body.blocks {
             let Term::Return(values) = &mut block.term else { continue };
             for (value, (binding, &width)) in std::mem::take(values).into_iter().zip(contract.results.iter().zip(&body.returns)) {
                 block.insts.push(Inst { op: Op::WriteReg(RegId(binding.register), width), args: vec![value], results: vec![] });
             }
-            // Omission from `preserved` is no proof of an overwrite either: such
-            // a register may keep its entry value (a may-clobber, never a kill).
+            block.term = match exits {
+                Some((clobber, keep)) => {
+                    let which = fresh(Width::B1)?;
+                    block.insts.push(Inst { op: Op::Havoc(Width::B1), args: vec![], results: vec![which] });
+                    Term::BranchIf {
+                        cond: Operand::Value(which.id),
+                        yes: Edge { block: clobber, args: vec![] },
+                        no: Edge { block: keep, args: vec![] },
+                    }
+                }
+                None => return_term.clone(),
+            };
+        }
+        if exits.is_some() {
+            let mut insts = Vec::with_capacity(2 * havoc.len());
             for &(&reg, &width) in &havoc {
-                let (old, any, which, kept) = (fresh(width)?, fresh(width)?, fresh(Width::B1)?, fresh(width)?);
-                block.insts.push(Inst { op: Op::ReadReg(reg, width), args: vec![], results: vec![old] });
-                block.insts.push(Inst { op: Op::Havoc(width), args: vec![], results: vec![any] });
-                block.insts.push(Inst { op: Op::Havoc(Width::B1), args: vec![], results: vec![which] });
-                block.insts.push(Inst { op: Op::Select,
-                    args: vec![Operand::Value(which.id), Operand::Value(any.id), Operand::Value(old.id)], results: vec![kept] });
-                block.insts.push(Inst { op: Op::WriteReg(reg, width), args: vec![Operand::Value(kept.id)], results: vec![] });
+                let any = fresh(width)?;
+                insts.push(Inst { op: Op::Havoc(width), args: vec![], results: vec![any] });
+                insts.push(Inst { op: Op::WriteReg(reg, width), args: vec![Operand::Value(any.id)], results: vec![] });
             }
-            block.term = return_term.clone();
+            body.blocks.push(Block { params: vec![], insts, term: return_term.clone() });
+            body.blocks.push(Block { params: vec![], insts: vec![], term: return_term });
         }
         body.returns.clear();
         ir_core::verify::verify(&body).map_err(|error| format!("invalid receipt body: {error}"))?;
