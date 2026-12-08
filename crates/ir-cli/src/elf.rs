@@ -33,6 +33,14 @@ const IMPORT_STRIDE: u64 = 16;
 /// Largest loadable segment admitted, in bytes.
 const MAX_SEGMENT: u64 = 1 << 30;
 
+/// Short form of the opt-in assumption in an ELF report header.
+pub(crate) const DEFAULT_MXCSR_NOTE: &str = " (assumes default MXCSR controls)";
+
+pub(crate) fn analysis_lifter(assume_default_mxcsr: bool) -> impl Lifter {
+    let view = arch_x86::assume_canonical_memory_and_control_targets();
+    if assume_default_mxcsr { view.and_default_mxcsr() } else { view }
+}
+
 /// One loaded executable.
 pub struct Executable {
     /// SHA-1 of the file, lowercase hex.
@@ -448,7 +456,7 @@ impl Executable {
     }
 
     /// The executable's own contract, as an index header records it.
-    pub fn origin(&self) -> String {
+    pub fn origin(&self, assume_default_mxcsr: bool) -> String {
         let placement = if self.pie {
             format!("position-independent, loaded at base {:#x}", self.base)
         } else {
@@ -458,12 +466,16 @@ impl Executable {
             (Some(first), Some(last)) => format!("; {} strong imports each bound to its own address in [{first:#x}, {:#x}]", self.imports.len(), last + IMPORT_STRIDE - 1),
             _ => String::new(),
         };
+        let mxcsr = if assume_default_mxcsr {
+            "; assumes default MXCSR controls at every modeled scalar SSE instruction \
+             (exceptions masked, DAZ and FTZ off, reserved bits clear; MXCSR.RC and sticky flags remain dynamic)"
+        } else { "" };
         format!("Linux x86-64 ELF64 executable, {placement}: executable PT_LOAD bytes decodable; read-only PT_LOAD and \
             PT_GNU_RELRO bytes immutable after {} dynamic relocations (relative ones, and symbol ones whose symbol is defined \
             or a strong import){imports}; {} relocations without one value (weak import, IFUNC, TLS, copy) leave their bytes \
             mutable; lazily bound slots are taken as bound and immutable; roots from function symbols, linkage stubs named \
             after their slot's symbol, the entry point, init/fini arrays and unwind-table function starts; assumes 48-bit \
-            canonical dynamic data spans and near control targets",
+            canonical dynamic data spans and near control targets{mxcsr}",
             self.relocated, self.unresolved)
     }
 

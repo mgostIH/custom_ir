@@ -405,38 +405,84 @@ fn scalar_special_values_follow_sse_rules() -> Result<(), String> {
 }
 
 #[test]
-fn unmodeled_inputs_and_controls_trap_without_writes_in_l0_and_l1() -> Result<(), String> {
-    let code = [0xf3, 0x0f, 0x5e, 0xc1];
+fn nondefault_controls_trap_unless_explicitly_assumed() -> Result<(), String> {
+    let code = [0xf3, 0x0f, 0x58, 0xc1]; // ADDSS xmm0, xmm1
+    let window = Window { address: Address { context: LONG, pc: PC }, bytes: &code };
     let lifted = lift(&code)?;
     let optimized = ir_passes::optimize(&lifted.function)?;
-    let assumed = assume_canonical_memory_and_control_targets().lift(Window {
-        address: Address {
-            context: LONG,
-            pc: PC,
-        },
-        bytes: &code,
-    })?;
+    let address_view = assume_canonical_memory_and_control_targets();
+    let assumed = address_view.lift(window)?;
+    let default_mxcsr = address_view.and_default_mxcsr().lift(window)?;
     let normal = u128::from(1.0_f32.to_bits());
     for function in [&lifted.function, &optimized, &assumed.function] {
         let exec = Executable::new(function)?;
-        for subnormal in [1, 0x8000_0001] {
-            check_trap(&exec, State::new(UPPER | subnormal, normal, RESET))?;
-            check_trap(&exec, State::new(UPPER | normal, subnormal, RESET))?;
-        }
+        assert!(function.blocks.iter().any(|block| block.term == Term::TrapExit(TrapReason::Unimplemented)));
         for csr in [RESET | 0x40, RESET | 0x8000, RESET | 0x10000, RESET & !0x80] {
             check_trap(&exec, State::new(UPPER | normal, normal, csr))?;
         }
-        for (dst, src, result) in [(0, 0, 0xffc0_0000), (0x7f80_0191, 0xff80_0000, 0x7fc0_0191)] {
-            let mut state = State::new(UPPER | dst, src, RESET | DE);
-            let exit = exec.start(&[])?.run(&mut state, 256)?;
-            executed(&code, exit, &state, UPPER | result, src, RESET | DE | IE);
+    }
+    assert_eq!(default_mxcsr.function.blocks.len(), 1);
+    for (rc, next) in [(0, normal), (2, normal + 1)] {
+        let csr = RESET | IE | (rc << 13);
+        for function in [&lifted.function, &optimized, &assumed.function, &default_mxcsr.function] {
+            let mut state = State::new(UPPER | normal, 1, csr);
+            let exit = Executable::new(function)?.start(&[])?.run(&mut state, 256)?;
+            executed(&code, exit, &state, UPPER | next, 1, csr | DE | PE);
         }
     }
-    let lifted = lift(&[0xf2, 0x0f, 0x5e, 0xc1])?;
-    let exec = Executable::new(&lifted.function)?;
-    for subnormal in [1, 0x8000_0000_0000_0001] {
-        check_trap(&exec, State::new(0x3ff0_0000_0000_0000, subnormal, RESET))?;
+    Ok(())
+}
+
+#[test]
+fn denormal_uses_only_fp_sources_and_respects_exception_priority() -> Result<(), String> {
+    let one = 0x3f80_0000;
+    let inf = 0x7f80_0000;
+    let qnan = inf | 0x0040_0051;
+    let snan = inf | 0x51;
+    for (opcode, lhs, rhs, value, flags) in [
+        (0x58, 1, one, one, DE | PE),
+        (0x58, one, 1, one, DE | PE),
+        (0x58, qnan, 1, qnan, 0),
+        (0x58, 1, qnan, qnan, 0),
+        (0x58, 1, snan, qnan, IE),
+        (0x5d, qnan, 1, 1, IE),      // MIN returns the source on NaN.
+        (0x5f, 1, snan, snan, IE),  // MAX returns the source sNaN unchanged.
+        (0x5e, 1, 0, inf, ZE),      // #Z wins over DE.
+        (0x5e, 0, 1, 0, DE),
+        (0x5e, one, 1, inf, DE | OE | PE),
+        (0x59, 1, 0x3f00_0000, 0, DE | UE | PE),
+        (0x51, 1, one, one, 0),     // SQRT ignores its old destination.
+        (0x51, one, 0x8000_0001, 0xffc0_0000, IE),
+    ] {
+        check(&[0xf3, 0x0f, opcode, 0xc1], UPPER | lhs, rhs, RESET, UPPER | value, RESET | flags)?;
     }
+    check(&[0xf3, 0x0f, 0x58, 0xc0], UPPER | 1, qnan, RESET, UPPER | 2, RESET | DE)?;
+    for (opcode, rhs, flags) in [(0x2e, qnan, 0), (0x2f, qnan, IE), (0x2e, snan, IE), (0x2e, one, DE)] {
+        check(&[0x0f, opcode, 0xc1], 1, rhs, RESET, 1, RESET | flags)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn denormal_exceptions_follow_the_conversion_form() -> Result<(), String> {
+    check(&[0xf3, 0x0f, 0x5a, 0xc1], 0, 1, RESET,
+        u128::from(f64::from(f32::from_bits(1)).to_bits()), RESET | DE)?;
+    check(&[0xf2, 0x0f, 0x5a, 0xc1], UPPER, 1, RESET, UPPER, RESET | DE | UE | PE)?;
+    let rax = RegId(0);
+    for prefix in [0xf3, 0xf2] {
+        let code = [prefix, 0x0f, 0x2c, 0xc1]; // CVTTSS2SI / CVTTSD2SI eax, xmm1
+        let mut state = State::new(UPPER, 1, RESET);
+        let lifted = lift(&code)?;
+        let exit = Executable::new(&lifted.function)?.start(&[])?.run(&mut state, 256)?;
+        executed(&code, exit, &state, UPPER, 1, RESET | PE);
+        assert_eq!(state.ram.regs[&rax].low_u64(), 0);
+    }
+    let code = [0xf3, 0x0f, 0x2a, 0xc0]; // CVTSI2SS xmm0, eax
+    let mut state = State::new(UPPER | 1, 1, RESET);
+    state.ram.regs.insert(rax, Bits::from_u64(Width::B64, 1));
+    let lifted = lift(&code)?;
+    let exit = Executable::new(&lifted.function)?.start(&[])?.run(&mut state, 256)?;
+    executed(&code, exit, &state, UPPER | 0x3f80_0000, 1, RESET);
     Ok(())
 }
 

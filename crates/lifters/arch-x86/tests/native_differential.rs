@@ -749,9 +749,9 @@ fn sample(op: &Op, n: usize, rng: &mut Rng, bytes: &mut [u8]) {
                     fp_put(bytes, if op.memory { MEM } else { XMM + 16 }, format, rhs);
                 }
             }
-            // Initially clear sticky exceptions on half of inputs so each new
-            // exception is observable, while still checking sticky preservation.
-            if n % 8 < 4 {
+            // Observe each new exception in every boundary case, including all
+            // rounding modes; randomized inputs also check sticky preservation.
+            if row < values.len() * if unary || same { 1 } else { values.len() } || n % 8 < 4 {
                 put(bytes, CSR, word(bytes, CSR) & !0x3f);
             }
         }
@@ -781,7 +781,7 @@ fn sample(op: &Op, n: usize, rng: &mut Rng, bytes: &mut [u8]) {
                     fp_put(bytes, if op.memory { MEM } else { XMM + 16 }, format, bits | sign);
                 }
             }
-            if n % 8 < 4 {
+            if n < 4 * values.len() || n % 8 < 4 {
                 put(bytes, CSR, word(bytes, CSR) & !0x3f);
             }
         }
@@ -1387,7 +1387,8 @@ fn native_differential() -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     let mut matched = 0;
     let mut unsupported = BTreeMap::new();
-    let mut subnormal = 0;
+    let mut compared_subnormal = 0;
+    let mut legacy_subnormal_guard = 0;
     let mut rounding = 0;
     let mut typed_subnormal = 0;
     let mut masks = BTreeMap::new();
@@ -1412,22 +1413,17 @@ fn native_differential() -> Result<(), String> {
         if exit == Exit::Trap(TrapReason::Unimplemented) && op.unsupported && model.writes == 0 {
             let key = op.asm.split_whitespace().next().expect("mnemonic");
             *unsupported.entry((key, op.memory)).or_insert(0) += 1;
-        } else if matches!(
-            exit,
-            Exit::Trap(TrapReason::FpSubnormal | TrapReason::Unimplemented)
-        ) && expected_subnormal
-            && model.writes == 0
-        {
-            // X86's legacy subnormal input guard uses Unimplemented, unlike the
-            // typed IR subnormal trap; only classify it with a bit-exact input witness.
-            typed_subnormal += usize::from(exit == Exit::Trap(TrapReason::FpSubnormal));
-            subnormal += 1;
-        } else if exit == expected_next && !op.unsupported && !expected_subnormal {
+        } else if exit == expected_next && !op.unsupported {
             diff = model.difference(output, op, input, next);
             *masks.entry(op.undefined).or_insert(0) += 1;
             matched += usize::from(diff.is_empty());
+            compared_subnormal += usize::from(expected_subnormal);
         } else {
             rounding += usize::from(exit == Exit::Trap(TrapReason::FpRoundingMode));
+            typed_subnormal += usize::from(exit == Exit::Trap(TrapReason::FpSubnormal));
+            legacy_subnormal_guard += usize::from(
+                expected_subnormal && exit == Exit::Trap(TrapReason::Unimplemented) && model.writes == 0,
+            );
             write!(
                 diff,
                 " unexpected exit={exit:?} writes={} unsupported={} subnormal={expected_subnormal}",
@@ -1449,10 +1445,9 @@ fn native_differential() -> Result<(), String> {
         }
     }
     eprintln!(
-        "native x86 seed={SEED:#x}, stubs={}, cases={}, matched={matched}, FpSubnormal={typed_subnormal}, legacy subnormal guard={}, FpRoundingMode={rounding}, unsupported={}, mismatches={}",
+        "native x86 seed={SEED:#x}, stubs={}, cases={}, matched={matched}, subnormal inputs compared={compared_subnormal}, FpSubnormal={typed_subnormal}, legacy subnormal guard={legacy_subnormal_guard}, FpRoundingMode={rounding}, unsupported={}, mismatches={}",
         ops.len(),
         outputs.len() / STATE,
-        subnormal - typed_subnormal,
         unsupported.values().sum::<usize>(),
         mismatches.values().map(|(count, _)| count).sum::<usize>()
     );
@@ -1463,6 +1458,7 @@ fn native_differential() -> Result<(), String> {
     eprintln!("  unavailable CPU features={unavailable:?}");
     assert!(mismatches.is_empty(), "{mismatches:#?}");
     assert!(matched >= 20_000, "only {matched} cases compared");
-    assert!(subnormal > 0);
+    assert!(compared_subnormal > 0);
+    assert_eq!(legacy_subnormal_guard, 0);
     Ok(())
 }

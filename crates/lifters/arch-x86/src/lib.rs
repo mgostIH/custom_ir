@@ -29,8 +29,8 @@ pub struct X86;
 ///
 /// Keep the original lift and byte provenance from [`X86`] as L0; lift the same
 /// source windows with this lifter to obtain the specialized analysis view.
-pub fn assume_canonical_memory() -> impl Lifter {
-    CanonicalAssumptions::Memory
+pub fn assume_canonical_memory() -> AnalysisView {
+    AnalysisView { canonical_memory: true, ..AnalysisView::LOSSLESS }
 }
 
 /// Like [`assume_canonical_memory`], additionally assuming every dynamic near
@@ -39,15 +39,39 @@ pub fn assume_canonical_memory() -> impl Lifter {
 /// Canonical memory addresses do not imply canonical pointer values read from
 /// those addresses. Opt in only when the stronger precondition holds.
 /// Statically known noncanonical control targets are still checked.
-pub fn assume_canonical_memory_and_control_targets() -> impl Lifter {
-    CanonicalAssumptions::MemoryAndControlTargets
+pub fn assume_canonical_memory_and_control_targets() -> AnalysisView {
+    AnalysisView { canonical_control_targets: true, ..assume_canonical_memory() }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CanonicalAssumptions {
-    None,
-    Memory,
-    MemoryAndControlTargets,
+/// An x86-64 analysis lift specialized under explicit execution preconditions.
+/// Retain the separate [`X86`] lift for lossless L0.
+#[derive(Clone, Copy)]
+pub struct AnalysisView {
+    canonical_memory: bool,
+    canonical_control_targets: bool,
+    default_mxcsr: bool,
+}
+
+impl AnalysisView {
+    const LOSSLESS: Self = Self {
+        canonical_memory: false,
+        canonical_control_targets: false,
+        default_mxcsr: false,
+    };
+
+    /// Additionally assume that, at every modeled scalar SSE instruction,
+    /// MXCSR has all exception masks set, DAZ and FTZ off, and reserved bits
+    /// clear. In bit terms, `MXCSR & !0x603f == 0x1f80`.
+    ///
+    /// This does not assume reset values for the rounding control (RC) or the
+    /// sticky exception flags; both are still read from MXCSR as needed.
+    /// The precondition applies at each instruction, not only at function
+    /// entry. In particular, the SysV ABI alone does not require these values.
+    #[must_use]
+    pub fn and_default_mxcsr(mut self) -> Self {
+        self.default_mxcsr = true;
+        self
+    }
 }
 
 /// Contexts are local to the selected architecture and address space.
@@ -90,6 +114,8 @@ pub const UNDEFINED_RESULT: u32 = 1;
 
 /// Integer/pointer SysV AMD64 register convention; floating-point argument classification
 /// requires source-level aggregate information and is not inferred by this preset.
+/// Includes Linux/SysV user-mode thread-pointer preservation (`FS_BASE` and
+/// `GS_BASE`) across ABI-conforming calls.
 pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
     stack_pointer: RSP,
     program_counter: Some(RIP),
@@ -111,6 +137,8 @@ pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
         RegId(13),
         RegId(14),
         RegId(15),
+        FS_BASE,
+        GS_BASE,
     ],
 };
 
@@ -142,11 +170,11 @@ impl Lifter for X86 {
     }
 
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
-        CanonicalAssumptions::None.lift(w)
+        AnalysisView::LOSSLESS.lift(w)
     }
 }
 
-impl Lifter for CanonicalAssumptions {
+impl Lifter for AnalysisView {
     fn register(&self, id: RegId) -> Option<RegDesc> {
         X86.register(id)
     }

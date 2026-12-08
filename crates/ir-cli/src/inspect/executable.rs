@@ -2,13 +2,13 @@
 //! executable under the loader model of [`crate::elf`].
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::Path};
 
-use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
+use arch_x86::{LONG, SYSV};
 use ir_analysis::frame::FrameContract;
 use ir_core::provenance::Address;
 use ir_report::dossier::Image;
 
 use super::{Inspection, options::Options, target::Target};
-use crate::elf::Executable;
+use crate::elf::{self, Executable};
 
 /// The function entries `options` selects by symbol (an exact name, else
 /// the one function whose name contains it) or by absolute entry address.
@@ -39,10 +39,10 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let started = std::time::Instant::now();
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let image = Executable::load(&bytes, options.base)?;
-    let lifter = assume_canonical_memory_and_control_targets();
+    let lifter = elf::analysis_lifter(options.assume_default_mxcsr);
     let readonly = image.readonly();
     let mappings = image.mappings();
-    let origin = image.origin();
+    let origin = image.origin(options.assume_default_mxcsr);
     let digest = image.digest.clone();
     let mut names: BTreeMap<Address, String> = image.functions.iter().map(|(&at, (name, _))| (at, name.clone())).collect();
     for (&pc, name) in &image.imports {
@@ -74,12 +74,15 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     }
     let roots = if selected.is_empty() { vec![image.entry] } else { selected };
     let callee_index = super::load_index(options, Target::X86, Some(&digest))?;
-    // A snapshot's rows are absolute addresses: it must be of the same placement.
+    // Absolute placement and the analysis preconditions must both match.
     if callee_index.as_ref().is_some_and(|index| !index.has_contract(&origin)) {
-        return Err("the --index snapshot was built under another loader model or load base of this executable".into());
+        return Err("the --index snapshot was built under another loader model, load base, or analysis contract of this executable".into());
     }
+    let label = if options.assume_default_mxcsr {
+        "x86-64 ELF (assumes default MXCSR controls)"
+    } else { "x86-64 ELF" };
     super::inspect(out, options, Inspection {
-        label: "x86-64 ELF", target: Target::X86, abi: &SYSV, names: &names, roots: &roots, image: view,
+        label, target: Target::X86, abi: &SYSV, names: &names, roots: &roots, image: view,
         frame: FrameContract::AbiPrivateLocals, index: callee_index.as_ref(),
         starts: &|at| starts.contains(&at),
     }, |at| image.decode(at, None, &lifter), true)

@@ -63,6 +63,7 @@ fn help_documents_live_and_cold_query_modes_and_selector_syntax() -> Result<(), 
         "--help", "--", "--fixture", "--hardware", "--real", "--rom", "--arm", "--thumb",
         "--format", "--dossier", "--verbose", "--emit-ir", "--view", "--mem2reg", "--use-summaries",
         "--symbol", "--entry", "--max-functions", "--assume-aligned-loads", "--slice", "--slice-only",
+        "--assume-default-mxcsr",
         "--index", "--project", "--index-all", "--index-out", "--index-private-stack-values",
         "--profile-out", "--query-index", "--who-touches", "--global-struct", "--callers",
         "--callees", "--include-local", "--stats", "--top-globals", "--witness-limit", "--all-witnesses",
@@ -98,6 +99,8 @@ fn option_diagnostics_are_specific() {
         (&["--real", "--entry", "--thumb"], "requires a value"),
         (&["--real", "--entry", "8000100", "--thumb", "--arm"], "mutually exclusive"),
         (&["--fixture", "x86", "--assume-aligned-loads"], "GBA-only contract"),
+        (&["--fixture", "x86", "--assume-default-mxcsr"], "requires --elf"),
+        (&["--elf", "unused", "--entry", "0x401000", "--export-ir", "unused.ir", "--assume-default-mxcsr"], "cannot encode"),
         (&["--fixture", "thumb", "--max-functions", "0"], "positive integer"),
         (&["--fixture", "thumb", "--symbol", "entry"], "select roots only"),
         (&["--hardware", "trace", "--entry", "8000100"], "trace entry roots"),
@@ -115,6 +118,92 @@ fn option_diagnostics_are_specific() {
         let error = run(args).expect_err("invalid query options");
         assert!(error.contains(reason), "{args:?}: {error}");
     }
+}
+
+/// A fixed-address ELF64 with a single executable segment and no section table.
+fn x86_executable(entry: u64, code: &[u8]) -> Vec<u8> {
+    let mut elf = vec![0; 120];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16..20].copy_from_slice(&[2, 0, 62, 0]); // ET_EXEC, EM_X86_64
+    elf[20] = 1; // EV_CURRENT
+    elf[24..32].copy_from_slice(&entry.to_le_bytes());
+    elf[32] = 64; // e_phoff
+    elf[52..58].copy_from_slice(&[64, 0, 56, 0, 1, 0]); // ELF header size, PH size and count
+    elf[64] = 1; // PT_LOAD
+    elf[68] = 5; // PF_R | PF_X
+    elf[72] = 120; // p_offset
+    elf[80..88].copy_from_slice(&entry.to_le_bytes()); // p_vaddr
+    elf[96..104].copy_from_slice(&(code.len() as u64).to_le_bytes()); // p_filesz
+    elf[104..112].copy_from_slice(&(code.len() as u64).to_le_bytes()); // p_memsz
+    elf[112] = 1; // p_align
+    elf.extend_from_slice(code);
+    elf
+}
+
+#[test]
+fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<(), String> {
+    let dir = TestDir::new();
+    let image = dir.0.join("fp.elf");
+    fs::write(&image, x86_executable(0x401000, &[0xf3, 0x0f, 0x58, 0xc1, 0xc3])) // addss xmm0,xmm1; ret
+        .map_err(|e| e.to_string())?;
+    let image = image.to_str().ok_or("non-UTF8 ELF path")?;
+    let paths = [dir.0.join("guarded.index"), dir.0.join("assumed.index")];
+    let mut origins = Vec::new();
+    for (n, path) in paths.iter().enumerate() {
+        let assume = n == 1;
+        let opt = if assume { &["--assume-default-mxcsr"][..] } else { &[] };
+        let path = path.to_str().ok_or("non-UTF8 index path")?;
+        custom_ir(&[&["elf", image, "--index-all", "--index-out", path], opt].concat())?;
+        let file = std::io::BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?);
+        let index = ir_index::Index::read(file)?;
+        assert_eq!(index.functions.len(), 1);
+        assert_eq!(index.functions[0].unmodeled_here, !assume);
+        assert_eq!(index.functions[0].effects.trap, !assume);
+        let origin = &index.header.contracts[0];
+        assert_eq!(origin.contains("assumes default MXCSR controls"), assume, "{origin}");
+        origins.push(origin.clone());
+
+        let live = ["--elf", image, "--format", "brief", "--index", path];
+        let brief = String::from_utf8_lossy(&run(&[&live[..], opt].concat())?).into_owned();
+        assert_eq!(brief.lines().next().unwrap_or("").contains("assumes default MXCSR controls"), assume, "{brief}");
+        let wrong = if assume { &[][..] } else { &["--assume-default-mxcsr"][..] };
+        assert!(run(&[&live[..], wrong].concat()).expect_err("mixed ELF analysis contracts").contains("another loader model"));
+
+        let check = ["check", "--elf", image, "--entry", "0x401000", "--format", "json", "--emit-ir"];
+        let out: Value = serde_json::from_slice(&custom_ir(&[&check[..], opt].concat())?).map_err(|e| e.to_string())?;
+        assert_eq!(out["contract"]["assume_default_mxcsr"], assume);
+    }
+    assert!(origins[1].starts_with(&origins[0]));
+    Ok(())
+}
+
+#[test]
+fn sysv_frame_contract_keeps_both_thread_pointer_bases() -> Result<(), String> {
+    use arch_x86::{FS_BASE, GS_BASE, SYSV};
+    use ir_analysis::frame::recover;
+    use ir_core::text::parse;
+
+    // The standalone frame contract assumes the unavailable callee conforms
+    // to the ABI; this is not a value or memory-origin proof about that callee.
+    for (reg, name) in [(FS_BASE, "fs"), (GS_BASE, "gs")] {
+        let callee_saved = SYSV.callee_saved.iter().copied().filter(|&r| r != reg).collect::<Vec<_>>();
+        let previous_abi = arch_common::Abi { callee_saved: &callee_saved, ..SYSV };
+        let id = reg.0;
+        let body = |value| parse(&format!("\
+            fn @{name}_base() -> () {{
+            entry:
+                call 0:bv32, 0x401000:bv64, resume
+            resume:
+                %base: bv64 = read_reg[{id}, bv64]
+                write_reg[{id}, bv64] {value}
+                ret
+            }}"));
+        let preserved = body("%base")?;
+        assert!(recover(&preserved, &SYSV)?.preserved_registers.contains(&reg));
+        assert!(!recover(&preserved, &previous_abi)?.preserved_registers.contains(&reg));
+        assert!(!recover(&body("0:bv64")?, &SYSV)?.preserved_registers.contains(&reg));
+    }
+    Ok(())
 }
 
 #[test]

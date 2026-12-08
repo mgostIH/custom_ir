@@ -13,6 +13,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 decodable, read-only segments and RELRO immutable after dynamic relocation,
                                 each strong import bound to an address of its own above the image
   --base HEX                    Load address of a position-independent --elf executable (default 0x555555554000)
+  --assume-default-mxcsr         ELF only: assume exception masks set, DAZ/FTZ off and reserved MXCSR
+                                bits clear at each modeled scalar SSE instruction; RC and flags stay dynamic
   --format text|brief|dossier    Output format (default: text; --dossier is an alias)
   --verbose                     Include the full ABI, contracts and image details in brief
   --symbol NAME                 ELF function or code label (--real; repeatable); with --elf, an exact
@@ -62,6 +64,7 @@ pub(super) struct Options {
     pub mode: Option<ContextId>,
     pub limits: Limits,
     pub assume_aligned_loads: bool,
+    pub assume_default_mxcsr: bool,
     pub emit_ir: bool,
     pub export_ir: Option<PathBuf>,
     pub slices: Vec<String>,
@@ -167,6 +170,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                     .ok_or_else(|| format!("invalid --max-functions {raw:?}; expected a positive integer"))?;
             }
             "--assume-aligned-loads" => options.assume_aligned_loads = true,
+            "--assume-default-mxcsr" => options.assume_default_mxcsr = true,
             "--use-summaries" => options.use_summaries = true,
             "--index-sat-indirect" => options.index_sat_indirect = true,
             "--index" => {
@@ -233,6 +237,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if options.base.is_some() && source.as_deref() != Some("--elf") {
         return Err("--base places an --elf executable".into());
     }
+    if options.assume_default_mxcsr && !matches!(source.as_deref(), Some("--elf" | "--help")) {
+        return Err("--assume-default-mxcsr requires --elf".into());
+    }
     if source.as_deref() != Some("--elf") && options.entries.iter().any(|&entry| u32::try_from(entry).is_err()) {
         return Err("a GBA --entry is a 32-bit address".into());
     }
@@ -295,6 +302,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.export_ir.is_some() && !matches!(options.view, View::Canonical) {
         return Err("--export-ir requires --view canonical; standalone IR cannot encode view assumptions".into());
+    }
+    if options.export_ir.is_some() && options.assume_default_mxcsr {
+        return Err("--export-ir cannot encode the --assume-default-mxcsr analysis contract".into());
     }
     if options.export_ir.is_some() && (options.emit_ir || options.assume_aligned_loads || options.use_summaries || options.format != Format::Text || !options.slices.is_empty()
         || options.index.index_out.is_some() || match &source {

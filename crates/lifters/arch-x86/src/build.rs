@@ -1,4 +1,4 @@
-use crate::{CanonicalAssumptions, GP, LONG, RIP};
+use crate::{AnalysisView, GP, LONG, RIP};
 use iced_x86::{Instruction, OpKind, Register};
 use ir_core::ast::*;
 #[derive(Clone, Copy)]
@@ -24,7 +24,7 @@ impl Val {
     }
 }
 pub(crate) struct Builder {
-    assumptions: CanonicalAssumptions,
+    pub(crate) assumptions: AnalysisView,
     next: u32,
     blocks: Vec<Block>,
     insts: Vec<Inst>,
@@ -33,7 +33,7 @@ pub(crate) struct Builder {
     checked: Option<(Val, Width)>,
 }
 impl Builder {
-    pub(crate) fn new(next_ip: u64, assumptions: CanonicalAssumptions) -> Self {
+    pub(crate) fn new(next_ip: u64, assumptions: AnalysisView) -> Self {
         Self {
             assumptions,
             next: 0,
@@ -258,9 +258,7 @@ impl Builder {
         self.require(ok, reason);
     }
     pub(crate) fn jump(&mut self, v: Val) {
-        if self.assumptions != CanonicalAssumptions::MemoryAndControlTargets
-            || matches!(v, Val::Imm(..))
-        {
+        if !self.assumptions.canonical_control_targets || matches!(v, Val::Imm(..)) {
             self.canonical(v, GP);
         }
         self.target = Some(v);
@@ -400,7 +398,7 @@ impl Builder {
     }
     pub(crate) fn check_access(&mut self, addr: Val, w: Width, reason: TrapReason) {
         let count = u64::from(w.bits() / 8);
-        if self.assumptions != CanonicalAssumptions::None {
+        if self.assumptions.canonical_memory {
             let omit = match addr {
                 Val::Imm(_, first) => {
                     crate::canonical(first)

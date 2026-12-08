@@ -76,19 +76,16 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     };
 
     let mxcsr = b.read(MXCSR, Width::B32);
-    // The profile requires masked exceptions, DAZ/FTZ off, reserved bits clear,
-    // and no subnormal input. A subnormal result can still be produced.
-    let controls = b.bin(Binary::And, mxcsr, lit(Width::B32, u64::from(!MXCSR_FLAGS_AND_RC)));
-    let mut supported = b.bin(Binary::Eq, controls, lit(Width::B32, u64::from(MXCSR_EXCEPTIONS_MASKED)));
-    if !matches!(form, FromInt) {
-        let rhs_normal = not_subnormal(b, rhs, format);
-        supported = b.bin(Binary::And, supported, rhs_normal);
+    // The profile requires masked exceptions, DAZ/FTZ off, and reserved bits clear.
+    if !b.assumptions.default_mxcsr {
+        let controls = b.bin(Binary::And, mxcsr, lit(Width::B32, u64::from(!MXCSR_FLAGS_AND_RC)));
+        let supported = b.bin(Binary::Eq, controls, lit(Width::B32, u64::from(MXCSR_EXCEPTIONS_MASKED)));
+        b.require(supported, TrapReason::Unimplemented);
     }
-    if let Some(lhs) = lhs && !same {
-        let lhs_normal = not_subnormal(b, lhs, format);
-        supported = b.bin(Binary::And, supported, lhs_normal);
-    }
-    b.require(supported, TrapReason::Unimplemented);
+
+    // CVTT*2SI reports only invalid and precision; CVTSI2S* has no FP source.
+    let denormal = (!matches!(form, ToInt | FromInt))
+        .then(|| denormal_source(b, format, rhs, lhs.filter(|_| !same)));
 
     let rm = match form {
         ToInt => lit(Width::B3, 1), // CVTT always truncates, irrespective of MXCSR.RC.
@@ -133,7 +130,7 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
             for flag in [AF, SF, OF] {
                 b.write(flag, lit(Width::B1, 0));
             }
-            update_mxcsr(b, mxcsr, if quiet { quiet_flags } else { signaling_flags });
+            update_mxcsr(b, mxcsr, if quiet { quiet_flags } else { signaling_flags }, denormal);
             return Ok(true);
         }
         FromInt => fp(b, FpKind::FromInt { width: rhs.width(), signed: true }, &[rhs, rm]),
@@ -147,16 +144,31 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         value
     };
     b.store(i, 0, value)?;
-    update_mxcsr(b, mxcsr, flags);
+    update_mxcsr(b, mxcsr, flags, denormal);
     Ok(true)
 }
 
-fn not_subnormal(b: &mut Builder, value: Val, format: FpFormat) -> Val {
-    let width = value.width();
-    let magnitude = b.bin(Binary::And, value, lit(width, !format.sign_mask()));
-    let normal = b.bin(Binary::ULe, lit(width, 1 << format.frac()), magnitude);
-    let zero = b.bin(Binary::Eq, magnitude, lit(width, 0));
-    b.bin(Binary::Or, normal, zero)
+fn denormal_source(b: &mut Builder, format: FpFormat, rhs: Val, lhs: Option<Val>) -> Val {
+    let width = format.width();
+    let magnitude = |b: &mut Builder, value| b.bin(Binary::And, value, lit(width, !format.sign_mask()));
+    let subnormal = |b: &mut Builder, mag| {
+        // 1 <= magnitude <= frac_mask; zero wraps above the range.
+        let offset = b.bin(Binary::Sub, mag, lit(width, 1));
+        b.bin(Binary::ULe, offset, lit(width, format.frac_mask() - 1))
+    };
+    let rhs = magnitude(b, rhs);
+    let rhs_denormal = subnormal(b, rhs);
+    let Some(lhs) = lhs else { return rhs_denormal };
+    let lhs = magnitude(b, lhs);
+    let lhs_denormal = subnormal(b, lhs);
+    // Both signaling and quiet NaN handling take precedence over a denormal
+    // in the other operand, even for an instruction that accepts quiet NaNs.
+    let below_nan = |b: &mut Builder, mag| b.bin(Binary::ULe, mag, lit(width, format.exp_mask()));
+    let lhs_not_nan = below_nan(b, lhs);
+    let rhs_not_nan = below_nan(b, rhs);
+    let rhs_denormal = b.bin(Binary::And, rhs_denormal, lhs_not_nan);
+    let lhs_denormal = b.bin(Binary::And, lhs_denormal, rhs_not_nan);
+    b.bin(Binary::Or, rhs_denormal, lhs_denormal)
 }
 
 fn rounding(b: &mut Builder, mxcsr: Val) -> Val {
@@ -168,15 +180,22 @@ fn rounding(b: &mut Builder, mxcsr: Val) -> Val {
     b.concat(lit(Width::B1, 0), mode)
 }
 
-fn update_mxcsr(b: &mut Builder, mxcsr: Val, flags: Val) {
+fn update_mxcsr(b: &mut Builder, mxcsr: Val, flags: Val, denormal: Option<Val>) {
     // IR flags (high to low): IV DZ OF UF NX. MXCSR: PE UE OE ZE DE IE.
-    // A denormal source cannot reach the operation, so there is no new DE flag.
+    // Invalid and divide-by-zero take precedence over a denormal operand.
+    // A masked denormal exception does not suppress overflow, underflow or precision.
+    let denormal = denormal.map_or(lit(Width::B1, 0), |denormal| {
+        let priority_width = Width::new(2).expect("two flag bits");
+        let higher_priority = b.extract(flags, 3, priority_width);
+        let neither = b.bin(Binary::Eq, higher_priority, lit(priority_width, 0));
+        b.bin(Binary::And, denormal, neither)
+    });
     let mut status = b.extract(flags, 0, Width::B1);
     for bit in 1..4 {
         let flag = b.extract(flags, bit, Width::B1);
         status = b.concat(status, flag);
     }
-    let status = b.concat(status, lit(Width::B1, 0));
+    let status = b.concat(status, denormal);
     let invalid = b.extract(flags, 4, Width::B1);
     let status = b.concat(status, invalid);
     let status = b.extend(status, Width::B32, false);
