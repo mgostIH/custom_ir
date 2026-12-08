@@ -842,16 +842,16 @@ fn a_function_query_without_an_index_names_the_live_selector() {
 #[test]
 fn indirect_tables_show_labeled_locations_owning_callers_and_witness_limits() -> Result<(), String> {
     let mut index = make_index();
-    index.objects = vec![object(0x300_2200, 0x100, "gMain"), object(0x300_5d90, 0, "gSaveBlock2Ptr")];
+    index.objects = vec![object(0x1000, 0x100, "TableOwner"), object(0x2000, 0, "IndirectSlot")];
     for i in 0..4 {
         let entry = Pc(1, 0x100 + i * 0x10);
         let mut caller = function(entry, &format!("Dispatcher{i}"), vec![]);
         caller.calls = (0..10).map(|target| CallEdge {
             target: Pc(1, 0x200 + target * 2), kind: EdgeKind::IndirectTable, source: Pc(1, entry.1 + 4),
-            location: Some(0x300_22c0), reads: None,
+            location: Some(0x10c0), reads: None,
         }).collect();
         caller.calls.push(CallEdge {
-            kind: EdgeKind::IndirectField, location: Some(0x300_5d90), source: Pc(1, entry.1 + 6),
+            kind: EdgeKind::IndirectField, location: Some(0x2000), source: Pc(1, entry.1 + 6),
             ..caller.calls[0].clone()
         });
         index.functions.push(caller);
@@ -865,30 +865,30 @@ fn indirect_tables_show_labeled_locations_owning_callers_and_witness_limits() ->
         assert!(opts.run_query(&mut buf)?);
         String::from_utf8(buf).map_err(|e| e.to_string())
     };
-    let label = "0x30022c0 (gMain+0xc0) table: 4 call sites, 10 targets";
-    let default = run(&["--indirect-tables", "gMain"])?;
-    assert!(default.contains(label) && !default.contains("gSaveBlock2Ptr"), "{default}");
+    let label = "0x10c0 (TableOwner+0xc0) table: 4 call sites, 10 targets";
+    let default = run(&["--indirect-tables", "TableOwner"])?;
+    assert!(default.contains(label) && !default.contains("IndirectSlot"), "{default}");
     assert_eq!(default.matches("\n    caller ").count(), 3, "{default}");
     assert_eq!(default.matches("\n    target ").count(), 3, "{default}");
     assert!(default.contains("caller Dispatcher0@0x100/ctx1 at 0x104/ctx1"), "{default}");
-    let limited = run(&["--indirect-tables", "0x30022c0", "--witness-limit", "1"])?;
+    let limited = run(&["--indirect-tables", "0x10c0", "--witness-limit", "1"])?;
     assert!(limited.contains(label) && limited.contains("3 call sites and 9 targets omitted"), "{limited}");
     assert_eq!(limited.matches("\n    caller ").count(), 1, "{limited}");
     assert_eq!(limited.matches("\n    target ").count(), 1, "{limited}");
-    let only_targets = run(&["--indirect-tables", "gMain", "--witness-limit", "9"])?;
+    let only_targets = run(&["--indirect-tables", "TableOwner", "--witness-limit", "9"])?;
     assert!(only_targets.contains("… 1 target omitted") && !only_targets.contains("… 0 call sites"), "{only_targets}");
-    let only_sites = run(&["--indirect-tables", "gSaveBlock2Ptr", "--witness-limit", "2"])?;
+    let only_sites = run(&["--indirect-tables", "IndirectSlot", "--witness-limit", "2"])?;
     assert!(only_sites.contains("… 2 call sites omitted") && !only_sites.contains("0 targets omitted"), "{only_sites}");
-    let count = run(&["--indirect-tables", "0x30022c0", "--witness-limit", "0"])?;
+    let count = run(&["--indirect-tables", "0x10c0", "--witness-limit", "0"])?;
     assert!(count.contains(label) && !count.contains("\n    caller ") && !count.contains("\n    target "), "{count}");
     let all = run(&["--indirect-tables", "--all-witnesses"])?;
     assert!(all.contains("caller Dispatcher3@0x130/ctx1 at 0x134/ctx1"), "{all}");
     assert_eq!(all.matches("\n    caller ").count(), 8, "{all}");
     assert_eq!(all.matches("\n    target ").count(), 11, "{all}");
-    assert!(all.contains("0x3005d90 (gSaveBlock2Ptr) field: 4 call sites, 1 target"), "{all}");
+    assert!(all.contains("0x2000 (IndirectSlot) field: 4 call sites, 1 target"), "{all}");
     let callers = run(&["--callers", "0x200/ctx1"])?;
-    assert!(callers.contains("from 0x30022c0 (gMain+0xc0)") && callers.contains("from 0x3005d90 (gSaveBlock2Ptr)"), "{callers}");
-    assert!(run(&["--indirect-tables", "gMain", "--writes-only"]).is_err());
+    assert!(callers.contains("from 0x10c0 (TableOwner+0xc0)") && callers.contains("from 0x2000 (IndirectSlot)"), "{callers}");
+    assert!(run(&["--indirect-tables", "TableOwner", "--writes-only"]).is_err());
     Ok(())
 }
 
