@@ -9,6 +9,156 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 21: parallel index builds, vtable slots, receipt reuse — freeze `55576c0c18`
+
+Rust freeze `55576c0c188ca61480d2c21a4332f05674c436d5`; the release CLI's SHA-256
+is `a4dabaaca826585c0ab69cf2e948d1fe2b9ff8d234dddc5a12213a1f4eca3e89`. Workspace
+Clippy (`--all-targets -D warnings`) passed. Unfiltered `cargo test --locked
+--workspace`: **1,500 passed, 0 failed, 30 ignored**. Scaling, determinism and
+reuse measurements are in [PROFILE §23](PROFILE.md#23-round-21-parallel-index-builds).
+No guest C, asm or headers were read. No `unsafe` and no Lean proof escape
+were added. The new image-specific names in `crates/*/src` sit in
+`#[cfg(test)]` modules.
+
+| Track | What changed | What it does not establish |
+|---|---|---|
+| 0 | `share_witnesses` pins affine edges between attached nodes, and affine endpoints on port-to-port paths. The O32 table-projection test asks for `RelatedCandidate`. The linked-library contract names structural imports; V14/V15 wordings stay readable. Lookups try literal, then scoped, then substring matches. The scoped tier does not decode unscoped Itanium templates; exact and substring matching still apply to them. | A caller can still close a cycle through copy nodes or field targets and widen there, as since R19. |
+| 1 | `shape::required` takes its largest source map when it is not shared and merges the smaller ones into it. Emerald `sketch_record` is 2.31 s at the freeze; no before/after pair of this change alone was retained. | sqlite3's 416 widened retries (1.2) and warm planner persistence (1.3) are unchanged. sqlite3 at 1 job is 256 s, not < 120 s. No output-preserving way to skip a doomed exact affine attempt was found. |
+| 2 | `--jobs N`, with these parts:<br>• a callee-first component scheduler that merges in serial order;<br>• type variants that live as long as their generic scheme;<br>• side-by-side alone-retries for members of a failed joint SCC;<br>• a parallel planner body scan;<br>• pipelined catalog discovery with cache artifacts encoded ahead;<br>• parallel gzip members;<br>• concurrent N64 root discovery.<br>39 of 39 indexes at 4/8/12 jobs equal the jobs 1 bytes. At 12 jobs, Emerald, sqlite3, fmod and both GeometryDash builds run 8.1–9.4× faster, and libcocos2d 6.9×. | Peak RSS generally grows with threads (not in every step), up to 5.1× the serial peak (sqlite3: 2,705 MiB). A build whose trampoline budget runs out on several threads is redone on one. |
+| 3 | A slot `*(*(obj + vptr) + slot)` takes only read-only tables stored at that `vptr` displacement (at any displacement when it is unknown) whose code prefix reaches the slot, and slot words that decode to a known entry. Retained witnesses, capped per site, name a candidate's table, storing function and slot. V16 adds `evidence.slot`; `query` prints `slot=+0x60 vptr=+0x0`. A seeded differential kills three mutants: ignore the vptr offset, ignore the extent, accept writable tables. | Candidates are corroborated, never exhaustive. A pointer already adjusted to a base subobject reads at another displacement than the constructor's store, which that site then misses. Tables in a linked DLL's `.rdata` are invisible to the host. Rust `dyn` calls lose all of R19's candidates. GeometryDash.exe leaves 30,584 of 31,570 slot sites open, 29,101 of them at `vptr=+0x0` (see the ideas section). |
+| 4 | An ELF `.so` link fixture: an ops table in a library, and a host calling its exports. The host takes the exports' structural parameter types, including an observed callback through the table; the library itself corroborates the slot target and proves the out-write. jobs 3 equals jobs 1, warm equals cold. The reuse fingerprint ignores receipt, declaration and link presence wordings. | The host gets no slot record or proved out-write of its own. Allocator-lifetime / plain-RAM-cell wiring (4.1) is not done: it needs a cell-aware memory model in `check` or fresh-object places in effects. The receipt improved no caller bound; see below. |
+
+### Reverse-engineering transcripts (in the evidence archive)
+
+* **Lookup.** R20 found nothing for `query --function "CCNode::setPosition"`
+  in libcocos2d, and the substring form `setPosition@CCNode` also matched
+  `offsetPosition`. The freeze resolves `CCNode::setPosition` to exactly the
+  two `CCNode` overloads, `(const CCPoint&)` at `0x180004e60` and
+  `(float, float)` at `0x180004e80`, and asks for a `name@PC`.
+* **`CCNode::update` slots.** Before Track 3 (same tree, Track 2 only), the
+  `+0x60` call had 73 candidates and the `+0x30` call 58. The freeze reports
+  21 and 10. Each retained witness names a table that `CCNode`, `CCNodeRGBA`,
+  `CCAtlasNode`, … store at displacement 0.
+* **Whole images.** libcocos2d table-run edges went from 158,941 to 65,752 and
+  ABI-candidate edges from 4,751 to 619. Table-run sites with candidates went
+  from 1,460 to 1,926 of 1,934. GeometryDash.exe table-run edges went from
+  18,647 to 5,410, and sites with candidates from 166 to 986 of 31,570.
+  `cpp_hard` `SceneRegistry::eval_all` slot `+0x10`: R19 had 6 candidates,
+  the freeze has 3.
+* **Rust trait objects lose candidates.** In `rust_hard`, 63 of 65 table-run
+  sites had candidates in R19 (760 in all); none do now. 64 sites report
+  `no_table_stored_at_the_vptr_offset_reaches_the_slot`. One example is
+  `core::fmt` calls at `slot=+0x18 vptr=+0x8`, which had 13 candidates each.
+  The reason says that no table stored at that displacement yielded a
+  candidate: none had a prefix reaching the slot, or its slot word decoded to
+  no known entry. A likely cause, not checked table by table: a `dyn` call
+  reads its vtable from the second word of a fat pointer, and the size and
+  alignment words after rustc's drop glue are not code.
+* **ELF link.** Alone, `host_make`, `host_height` and `host_area` have unknown
+  inputs. Linked to `libshape.so`, they take `rdi: ptr -> S0`, with
+  structural fields from the library's exports:
+  * `host_make`: written `+0`, `+8` and `+12`;
+  * `host_height`: read `+12`;
+  * `host_area`: a code word read through `+0`, annotated as an observed
+    linked call.
+
+  In the library, `shape_area`'s slot `+0x0` corroborates `rect_area`, read
+  from `rect_ops+0x0`. `shape_init` stores that table and has a proved
+  out-write of it.
+* **Receipt reuse (4.2).** A receipt build over the R19 `__umodsi3` receipt
+  marks 2,460 rows `proved-receipt` and replays 9,680 of 15,903 components of
+  a default reusable build, byte for byte against a cold receipt build.
+  Against the default build, 44 known-caller argument items disappear
+  across 44 rows, and 101 rows' indirect sites change. No caller bound
+  improved. The receipt's spec reproduces the helper's non-remainder results
+  for divisors 1–3, so `result < divisor` does not follow from it.
+  `GetNatureFromPersonality` stays `[0, 0xff]`.
+
+### Verification and exceptions
+
+* Additional checks passed:
+  * Lean: 16/16.
+  * Native x86 differential: 248,200 cases, 0 mismatches.
+  * Oracle fuzz at 256 cases (seed `0xdee95eed`): 44 passed, mutant controls 13/13.
+  * Interprocedural oracles at 4,096 cases for seeds `0x1`, `0x5eed2121`,
+    `0xc0ffee21` and `0x9e3779b97f4a7c15`: 33/33 each.
+  * Slot-join differential: 4,096 cases (seed `0xdee95eed`) and 16,384 cases
+    (two seeds), every mutant killed.
+  * x86 benchmarks and the two Emerald tests (receipt and declared contract): 3/3.
+  * ELF link tests: 7/7.
+* Compared with the R19 baselines, Emerald (15,913 rows) and SM64 (2,301)
+  are unchanged except for the contract text. `cpp_hard` changes 11 rows,
+  all in indirect-site slot evidence and candidate sets. `rust_hard` changes
+  29 rows: 28 with indirect-site changes and 2 with scope changes, one row
+  having both.
+* `tools/check_solver_pin.sh` fails on the sibling checkout. It sits one
+  docs-only commit past the pin (`ee0e68e` vs `d92dd79`, one file under
+  `docs/experiments/`). The script passes on a shared clone at the pin.
+  `../sat_solver` was not modified.
+* Reviews: eight code reviews, two reviews of these docs, and one bounded
+  implementation subagent; the review records are in the evidence archive.
+  Fixed findings are listed in the commits:
+  * affine pins;
+  * lookup tiers;
+  * the streaming merge and worker spawn failures;
+  * per-offset slot writers, width-keyed extents and charged prefix probes;
+  * bounded fallback helpers;
+  * the V16 version gate for records;
+  * demand-driven planner failures;
+  * bounded encode-ahead;
+  * streaming gzip;
+  * `slot_extent_not_checkable` for prefixes that cannot be checked;
+  * slot witness wording.
+
+  The final pass covered the last three commits, and `55576c0` fixed its
+  findings:
+  * a single large write could make a gzip batch exceed `jobs` members;
+  * running discoveries could carry encoded artifacts past the 256 MiB cap;
+  * the slot differential never generated negative offsets or trampolines;
+  * the record version gate was tested only by calling `validate`, never
+    through `Index::read`.
+* Open findings:
+  * The ordered merge buffers finished components' results ahead of its
+    position. That buffer has no cap of its own.
+  * A component may start while a helper is already inside an attempt, so
+    for a moment more threads can run than `--jobs`.
+  * When discovery's own proof closes a slot site, the row is `Exhaustive`
+    and still shows its slot shape. The targets and the proof are
+    discovery's, not the slot join's.
+
+### Ideas worth exploring
+
+1. GeometryDash.exe leaves 29,101 vptr-0 slot sites without candidates. The
+   tables examined had prefixes running through leaf methods without
+   `.pdata` that the catalog had not admitted. Which missing entries account
+   for the whole shortfall is not established. A reverted experiment let
+   prefixes pass any executable address. Sites with candidates went from 986
+   to 4,062 of 31,570, with 245,474 edges (≈60 per site). Without receiver
+   types, nothing separates a class's overrides from other hierarchies'
+   words at the same slot. Admitting vtable words as catalog roots, or
+   filtering by receiver type, would be the next things to try.
+2. libcocos2d has 1,135 open residual indirect jumps. A random sample of 60
+   (`re/residual-jumps-sample.txt`) breaks down as follows:
+   * 47 are `ret` instructions the analysis left as indirect jumps;
+   * 9 are `jmp [reg+disp]`;
+   * 3 are `jmp rax`;
+   * 1 is `jmp [rip+disp]`.
+
+   Outside the sample, `CCSprite::init` ends in a virtual tail call,
+   `jmp [rax+0x380]` (`re/ccsprite-init-disasm.txt`). Slot classification
+   covers calls only.
+3. Rust `dyn` vtables travel beside the data pointer, in a register or a
+   fat-pointer pair. Two untested changes might restore R19's candidates
+   under the new rule. One is admitting the table where the pair is built.
+   The other is an extent that starts after the three header words: drop
+   glue, size and alignment.
+4. sqlite3's jobs 1 profile reports 134.9 s of affine projection over all
+   regions, with 416 widened retries. A predictor would have to keep the
+   bytes identical: try a cheaper exact attempt first only when its failure
+   implies the full one fails.
+5. Cross-DLL vtables need a representation for an external table target
+   before a host can corroborate a slot against a library's `.rdata`.
+
 ## Round 20: review build `110c638e14` — not a certified workspace freeze
 
 The directed field view, scoped remainder consumer and bounded structural

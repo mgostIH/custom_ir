@@ -2026,3 +2026,100 @@ input images, executables or indexes. Verify after extraction with
 set `OLD`, `NEW` to both release CLIs, `D` to an empty scratch directory
 containing the R19 `sm64-default` project, and `GD`, `MODERN`, `ROM` to
 compiled image locations; run `bash serial.sh` from the repository root.
+
+## 23. Round 21: parallel index builds
+
+Frozen Rust commit `55576c0c18`; release CLI SHA-256 `a4dabaaca826585c…`.
+One build per row and job count, run one after another on a shared Ryzen 9
+9950X workstation (32 threads; other users' processes kept running), no
+CPU pinning or cache control; `/usr/bin/time` wall seconds and peak RSS of the
+jobs 1 and jobs 12 runs. PE libraries are built with `--index-exports`;
+linked builds take the jobs 1 library indexes. Emerald uses the modern
+ELF/GBA pair with `--index-private-stack-values`; SM64 the archived R19
+`sm64-default` project; `cpp_hard` and `rust_hard` are the x86-64 benchmark
+executables.
+
+| Build | Records | Index bytes | jobs 1 s | jobs 4 s | jobs 8 s | jobs 12 s | ×12 | RSS 1 MiB | RSS 12 MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SM64 (`sm64-default`) | 2,301 | 594,534 | 30.37 | 9.26 | 6.04 | 4.89 | 6.2 | 412 | 1,457 |
+| Modern Emerald | 15,913 | 4,127,822 | 75.95 | 21.23 | 11.90 | 8.86 | 8.6 | 654 | 1,743 |
+| `cpp_hard` | 102 | 18,667 | 0.16 | 0.08 | 0.07 | 0.07 | 2.3 | 35 | 55 |
+| `rust_hard` | 621 | 214,690 | 31.87 | 12.86 | 10.55 | 9.97 | 3.2 | 340 | 1,292 |
+| zlib1.dll | 185 | 230,351 | 7.63 | 2.19 | 1.86 | 1.89 | 4.0 | 242 | 602 |
+| libExtensions.dll | 846 | 929,619 | 1.75 | 0.56 | 0.39 | 0.40 | 4.4 | 85 | 196 |
+| libExtensions.dll, linked | 846 | 1,867,286 | 2.77 | 1.29 | 1.11 | 1.02 | 2.7 | 332 | 410 |
+| libcocos2d.dll | 5,358 | 12,954,403 | 46.48 | 14.46 | 8.49 | 6.71 | 6.9 | 1,556 | 2,174 |
+| libcocos2d.dll, linked | 5,358 | 12,950,630 | 46.39 | 14.63 | 8.70 | 6.76 | 6.9 | 1,576 | 2,247 |
+| sqlite3.dll | 1,611 | 1,445,269 | 255.50 | 67.27 | 41.83 | 29.81 | 8.6 | 534 | 2,705 |
+| fmod.dll | 3,857 | 5,950,629 | 197.77 | 52.90 | 29.12 | 21.07 | 9.4 | 1,266 | 2,653 |
+| GeometryDash.exe | 15,713 | 5,609,172 | 278.95 | 78.79 | 46.28 | 34.27 | 8.1 | 1,090 | 3,267 |
+| GeometryDash.exe, linked | 15,713 | 5,827,140 | 419.80 | 122.47 | 71.45 | 51.44 | 8.2 | 1,726 | 3,604 |
+
+All 39 indexes built at 4, 8 and 12 jobs are byte-identical to the jobs 1
+index of the same inputs. The same sweep on `b15c4898a1`, the commit before
+the final review fixes, wrote the same 52 index files byte for byte.
+Emerald, sqlite3, fmod and both GeometryDash builds reach 8.1 to 9.4 times at
+12 jobs. libcocos2d reaches 6.9 times. `rust_hard` stops near 3 times (its
+bottleneck was not investigated); libExtensions and zlib1 finish in seconds.
+Peak RSS at 12 jobs is 1.2 to 5.1 times the serial peak (sqlite3: 534 to
+2,705 MiB), though not monotonic in the job count. Workers hold their own
+analyses. The merge
+holds finished components' results until their turn in serial order, with
+no cap of its own. Discovery holds encoded artifacts ahead of the in-order
+catalog consumer, up to 256 MiB. That budget counts each running discovery
+at the largest artifact it may encode (8 MiB), and only the entry the
+catalog waits on may pass it.
+
+Reuse of the records of an `--index-reusable` build, same CLI and inputs:
+
+| Build | Cold s | Warm s | Replayed / analyzed components | Cold = warm bytes |
+|---|---:|---:|---|---|
+| SM64, jobs 1 | 31.13 | 4.98 | 2,300 / 0 | yes |
+| SM64, jobs 12 | 4.93 | 1.04 | 2,300 / 0 | yes |
+| GeometryDash.exe linked, jobs 1 | 416.74 | 56.57 | 15,692 / 0 | yes |
+| GeometryDash.exe linked, jobs 12 | 54.53 | 13.84 | 15,692 / 0 | yes |
+| Emerald with the R19 `__umodsi3` receipt over a default build, jobs 12 | 9.35 | 9.44 | 9,680 / 6,223 | yes |
+
+The reusable indexes are also byte-identical between 1 and 12 jobs. Their
+fingerprint covers the writing executable's path and file metadata, so
+another build of the CLI writes other reusable bytes. In the Emerald receipt
+row, 9,680 components replayed and 6,223 were reanalyzed. This pair showed
+no wall-time gain: 9.35 s cold, 9.44 s warm.
+
+sqlite3's critical path ran through 21-, 41- and 47-member cycles whose joint
+analyses fail. Their members' alone-retries now run side by side, which took
+the 12-job build from 48.1 to 28.1 s (29.81 s in the frozen sweep above). At
+1 job, the frozen profile reports 134.9 s of affine projection over all
+regions and 416 widened retries. No output-preserving way to skip an exact
+attempt that will fail was found.
+
+`shape::required` now takes the largest source map when it is not shared
+(and clones it otherwise), then merges the smaller ones into it. Emerald's
+`sketch_record` time is 2.31 s at the freeze. No before/after pair of that
+change alone is retained. An R20 profile of the same build (10.14 s) was
+taken alongside a `perf` recording and is not comparable. Emerald's rows
+equal R19's except for the contract text.
+
+### Reproduction
+
+Run each stage of `cert.sh` (in the evidence archive) separately from the
+repository root. Start with `D=/tmp/scratch bash cert.sh release`, which
+builds and installs the CLI the other stages run. The remaining stages are
+`clippy`, `workspace`, `gates`, `alone`, `linked`, `determinism`, `reuse`
+and `diffs`. The variables at the script's top name the inputs:
+* the Geometry Dash directory;
+* the SM64 ROM;
+* the Emerald ELF/GBA pair (`POKEEMERALD_DIR`);
+* the `ir_benchmarks` executables;
+* the R19 `sm64-default` project and receipt.
+
+`commands.txt` records each command a stage runs through its `run` helper.
+The extended fuzz commands are in `logs/fuzz-extended/commands.txt`.
+
+Evidence: `~/.cache/custom_ir-round21-55576c0c18-evidence.tar.gz` (SHA-256
+`2ce973f5c093e86aee3d411f50fd4ea42ea14400f7333e2612b1817b9d96f3a6`) holds the
+scripts, logs, tables, profiles, small indexes, diffs, query transcripts and
+review records. It does not hold input images, executables or the PE
+indexes. `built-indexes.sha256` lists the SHA-256 of every index built,
+shipped or not. Verify after extraction with
+`sha256sum --quiet -c contents.sha256`.

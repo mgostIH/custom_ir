@@ -123,6 +123,22 @@ evidence in a brief annotates live machine sites; it is not a proof premise.
 `--verbose` includes index assumptions. See [PROFILE §10](PROFILE.md#10-round-8-bounded-comparisons)
 for a measured example of choosing a narrower contract.
 
+Since schema V16 a computed call through a dispatch slot, `*(*(obj + vptr) +
+slot)`, records the slot displacement and, when known, the `vptr`
+displacement, printed as `slot=+0x30 vptr=+0x0` (`vptr=?` when unknown). Its
+candidates are the slot words that decode to a known entry, read from
+read-only tables stored at that `vptr` displacement (at any displacement when
+it is unknown) whose prefix of known entries or zeros reaches the slot.
+Retained witnesses, capped per site, name the table, the storing function and
+the slot address. A negative or unaligned slot, or a transfer without a fixed
+context, corroborates nothing (`slot_extent_not_checkable`, unless discovery
+resolves the site on its own). The join's candidates are never exhaustive.
+A class whose constructor the index does not contain can add targets. So
+can a pointer already adjusted to a base subobject, which reads at another
+displacement than the constructor's store. A table whose prefix runs through
+code the catalog never admitted, such as a leaf method without unwind data,
+stops at that word.
+
 `query INDEX --function NAME` prints two kinds of register facts under
 separate headings. *Return values* are proved at every modeled return of the
 function, for any caller (or only for calls that establish a stated link
@@ -449,16 +465,49 @@ components and linked exports) and analyzes the rest, together with
 everything they call (types and effect summaries are not recorded). The index
 it writes is byte for byte the one a build with `--index-reusable` and without
 the old index writes; where that cannot be guaranteed it is that build:
-records of a build that evicted type variants replay only into the same build
+records of a build that evicted type variants (no current build does:
+variants live as long as their generic scheme) replay only into the same build
 (all of them, nothing analyzed), those of a build that ran out of trampoline
 evaluations never, and a build that may exceed either budget is redone
 without them (`reuse_fallback` in the profile, with `reused_sccs` and
 `reanalyzed_sccs`). Records hold only for the same executable file; they are
-trusted like the index that holds them.
+trusted like the index that holds them. The header lines that only say a
+project holds receipts, declared contracts or linked libraries no longer
+change the fingerprint. The component digests decide what such evidence
+touches: a component whose digest is unchanged stays eligible for replay,
+within the run-wide refusals above, unless a changed caller needs it
+reanalyzed. `--jobs N` reads and writes the same records as a serial build.
 
 ```sh
 custom-ir n64 --rom game.n64 --project p --index-all --index-reusable --index-out v1.index
 custom-ir n64 --rom game.n64 --project p --index-all --reuse-index v1.index --index-out v2.index
+```
+
+### Parallel index builds
+
+`--jobs N` (with `--index-all`) analyzes independent call-graph components on
+up to `N` worker threads; `--jobs 0` takes one per available CPU, and the
+default is 1. Catalog discovery, the specialization planner's body scan, the
+alone-retries of a cycle whose joint analysis failed, N64 root discovery and
+index compression also run in parallel, each on up to `N` threads. A
+helper can briefly add a thread while a component starts. The index is byte
+for byte the one `--jobs 1` writes:
+* components merge in a serial build's callee-first order;
+* per-component limits and the cross-component join do not depend on `N`;
+* a build whose shared trampoline-evaluation budget ran out on several
+  threads is redone on one.
+
+`profile.json` differs in its `jobs` field, timings, memory high-water marks
+and `parallel_fallback`. A compressed index is a sequence of gzip members of
+up to 4 MiB of NDJSON each, at most 16 compressed at a time (`.jsonl` output
+stays uncompressed). `zcat` and this reader decode the members as one
+stream; on a file of several members, a reader that stops after the first
+sees a truncated index. Peak memory generally grows with the thread count,
+though not in every step; see
+[PROFILE §23](PROFILE.md#23-round-21-parallel-index-builds).
+
+```sh
+custom-ir pe Game.exe --index-all --jobs 12 --index-out game.index
 ```
 
 ### Formal and oracle checks (CI tier 2)
