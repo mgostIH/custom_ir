@@ -4,7 +4,8 @@ use arch_common::{Abi, Lifter, Window};
 use arch_x86::{LONG, RSP, WIN64, X86, assume_canonical_memory_and_control_targets};
 use ir_analysis::{
     analyze,
-    frame::{SlotKind, SlotLifetime},
+    effects::summarize,
+    frame::{FrameContract, SlotKind, SlotLifetime, recover_with_contract},
     mem2reg,
     view::link_calls,
 };
@@ -246,5 +247,98 @@ fn win64_call_preserves_xmm6_but_not_volatile_xmm_lanes() -> Result<(), String> 
     run_call(&fs, 0x1009, &mut ram)?;
     assert_eq!(ram.regs[&XMM6], incoming);
     assert_eq!(ram.regs[&XMM0], incoming);
+    Ok(())
+}
+
+#[test]
+fn win64_home_spills_survive_ordinary_stores_subcalls_and_lower_local_loans() -> Result<(), String> {
+    let view = assume_canonical_memory_and_control_targets();
+    // Non-leaf function saving rbx in Win64 home space (+0x10), pushing rdi (-0x08),
+    // writing through rcx, passing a lower local (-0x28) to a call, and returning.
+    let f = lift(view, CALLER, concat!(
+        "48 89 5c 24 10 ",    // mov [rsp+0x10], rbx      (entry_sp + 0x10)
+        "57 ",                // push rdi                 (entry_sp - 0x08)
+        "48 83 ec 40 ",       // sub rsp, 0x40            (rsp = entry_sp - 0x48)
+        "c7 01 07 00 00 00 ", // mov dword ptr [rcx], 7   (ordinary store)
+        "48 8d 4c 24 20 ",    // lea rcx, [rsp+0x20]      (entry_sp - 0x28, lower local)
+        "bb 09 00 00 00 ",    // mov ebx, 9
+        "bf 0b 00 00 00 ",    // mov edi, 11
+        "e8 db 0f 00 00 ",    // call 0x2000
+        "48 8b 5c 24 58 ",    // mov rbx, [rsp+0x58]      (entry_sp + 0x10)
+        "48 83 c4 40 ",       // add rsp, 0x40
+        "5f c3",              // pop rdi; ret
+    ))?;
+    let leaf = lift(view, CALLEE, "c3")?;
+    let fs = BTreeMap::from([(CALLER, f), (CALLEE, leaf)]);
+    let analysis = analyze(&fs, &WIN64)?;
+    let frame = &analysis.frames[&CALLER];
+    assert_eq!(frame.machine_returns.len(), 1);
+    assert!(frame.preserved_registers.contains(&RBX) && frame.preserved_registers.contains(&RDI), "{frame:?}");
+    let effects = &summarize(&fs, &analysis, &WIN64)?[&CALLER];
+    assert!(!effects.register_inputs.contains(&RBX) && !effects.register_inputs.contains(&RDI),
+        "home-space callee-saved save must not appear as a function input: {:?}", effects.register_inputs);
+
+    // Passing a temporary in Win64 home space (`entry_sp + 0x08`) leaves the return
+    // slot `[0, 8)` and pushed `rdi` (`-8`) private, while tainting `rbx` at `+0x10`.
+    let home_arg = lift(view, CALLER, concat!(
+        "48 89 5c 24 10 ", // mov [rsp+0x10], rbx
+        "57 ",             // push rdi
+        "48 83 ec 20 ",    // sub rsp, 0x20 (rsp = entry_sp - 0x28)
+        "48 8d 4c 24 30 ", // lea rcx, [rsp+0x30] (entry_sp + 0x08)
+        "e8 e7 0f 00 00 ", // call 0x2000
+        "48 8b 5c 24 38 ", // mov rbx, [rsp+0x38]
+        "48 83 c4 20 ",    // add rsp, 0x20
+        "5f c3",           // pop rdi; ret
+    ))?;
+    let home_frame = recover_with_contract(&home_arg, &WIN64, FrameContract::AbiPrivateLocals)?;
+    assert_eq!(home_frame.machine_returns.len(), 1, "home-space arg above return slot must keep ret");
+    assert!(home_frame.preserved_registers.contains(&RDI));
+    assert!(!home_frame.preserved_registers.contains(&RBX), "upward-growing home arg at +8 may overlap +16");
+    Ok(())
+}
+
+#[test]
+fn win64_gs_stack_canary_xor_cancels_and_rejects_unsound_mutants() -> Result<(), String> {
+    let view = assume_canonical_memory_and_control_targets();
+    // Prologue: rax = [rdx]; rax ^= rsp; [rsp+0x30] = rax; Body: call(&[rsp+0x20]);
+    // Epilogue: rcx = [rsp+0x30]; rcx ^= rsp; call __security_check_cookie; ret.
+    let gs = concat!(
+        "48 89 5c 24 10 ",    // mov [rsp+0x10], rbx         (home spill +0x10)
+        "57 ",                // push rdi                    (local spill -0x08)
+        "48 83 ec 40 ",       // sub rsp, 0x40               (rsp = entry_sp - 0x48)
+        "48 8b 02 ",          // mov rax, [rdx]              (non-stack cookie)
+        "48 33 c4 ",          // xor rax, rsp                (cookie ^ (entry_sp - 0x48))
+        "48 89 44 24 30 ",    // mov [rsp+0x30], rax         (canary at entry_sp - 0x18)
+        "48 8d 4c 24 20 ",    // lea rcx, [rsp+0x20]         (lower local at entry_sp - 0x28 < -0x18)
+        "e8 d5 0f 00 00 ",    // call 0x2000
+        "48 8b 4c 24 30 ",    // mov rcx, [rsp+0x30]         (reload canary)
+        "48 33 cc ",          // xor rcx, rsp                (cancel stack address)
+        "e8 c8 0f 00 00 ",    // call 0x2000                 (__security_check_cookie)
+        "48 8b 5c 24 58 ",    // mov rbx, [rsp+0x58]
+        "48 83 c4 40 ",       // add rsp, 0x40
+        "5f c3",              // pop rdi; ret
+    );
+    let f = lift(view, CALLER, gs)?;
+    let frame = recover_with_contract(&f, &WIN64, FrameContract::AbiPrivateLocals)?;
+    assert_eq!(frame.machine_returns.len(), 1, "{frame:?}");
+    assert!(frame.preserved_registers.contains(&RBX) && frame.preserved_registers.contains(&RDI));
+    // Canary slot itself must remain Escaping so mem2reg never folds away the cookie check.
+    assert_eq!(frame.slots[&(-0x18, Width::B64)].lifetime, SlotLifetime::Escaping);
+
+    // Mutant 1:StrictFlatMemory must reject canary isolation.
+    let strict = recover_with_contract(&f, &WIN64, FrameContract::StrictFlatMemory)?;
+    assert!(strict.machine_returns.is_empty());
+
+    // Mutant 2: epilogue omits `xor rcx, rsp` (90 90 90 = nop; nop; nop), leaking `cookie ^ rsp` to call.
+    let raw_leak = lift(view, CALLER, &gs.replace("48 33 cc ", "90 90 90 "))?;
+    assert!(recover_with_contract(&raw_leak, &WIN64, FrameContract::AbiPrivateLocals)?.machine_returns.is_empty());
+
+    // Mutant 3: epilogue XORs with a shifted SP (`lea rax, [rsp+8]; xor rcx, rax`), failing cancellation.
+    let wrong_key = lift(view, CALLER, &gs.replace("48 33 cc ", "48 8d 44 24 08 48 33 c8 "))?;
+    assert!(recover_with_contract(&wrong_key, &WIN64, FrameContract::AbiPrivateLocals)?.machine_returns.is_empty());
+
+    // Mutant 4: body passes `&[rsp+0x30]` (the canary slot itself) to the first call.
+    let aliased_canary = lift(view, CALLER, &gs.replace("48 8d 4c 24 20 ", "48 8d 4c 24 30 "))?;
+    assert!(recover_with_contract(&aliased_canary, &WIN64, FrameContract::AbiPrivateLocals)?.machine_returns.is_empty());
     Ok(())
 }

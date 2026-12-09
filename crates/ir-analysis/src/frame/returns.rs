@@ -318,7 +318,13 @@ pub(super) fn classify(
             };
             memory.insert(read, id);
         }
-        if !web.has_entry && web.offset < 0 && !web.reads.is_empty()
+        let in_home = abi.call_stack_home > 0
+            && web.offset >= i64::from(abi.call_return_stack_adjust)
+            && web.offset.saturating_add(i64::from(web.width.bits() / 8))
+                <= i64::from(abi.call_return_stack_adjust) + i64::from(abi.call_stack_home);
+        if !web.has_entry
+            && (web.offset < 0 || (frame.contract == super::FrameContract::AbiPrivateLocals && in_home))
+            && !web.reads.is_empty()
             && web.reads.iter().all(|&read| Some(read_endian(at(f, read))) == stored_endian)
         {
             for &site in &web.writes { stores.insert(site, saved); }
@@ -400,7 +406,7 @@ pub(super) fn classify(
     // whether it still holds its entry value.
     let constant = |context, target| flow.imm(context, Width::B32).is_some() && flow.imm(target, abi.pointer_width).is_some();
     let tails: Vec<usize> = f.blocks.iter().enumerate().filter(|&(n, b)| stack_at_exit[n] == Some(0) && match &b.term {
-        Term::IndirectJump { context, target } => constant(context, target),
+        Term::IndirectJump { context, .. } => flow.imm(context, Width::B32).is_some(),
         term @ Term::Call { context, target, .. } => super::is_tail_call(f, term) && constant(context, target),
         Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => false,
     }).map(|(n, _)| n).collect();
@@ -442,16 +448,6 @@ pub(super) fn classify(
     let mut fixed_mode = None;
     let mut fixed_complete = true;
     let fact_at_exit = |n, reg| facts[reg_at_exit(n, reg)];
-    for n in tails {
-        let intact = match abi.return_address {
-            ReturnAddress::None => false,
-            ReturnAddress::Stack { .. } => return_slot_intact,
-            ReturnAddress::Link { reg, .. } | ReturnAddress::Interwork { reg } => fact_at_exit(n, reg).is(Entry::Register(reg)),
-        };
-        if intact {
-            frame.tail_ready.insert(BlockId(n as u32));
-        }
-    }
     for (n, b) in f.blocks.iter().enumerate() {
         let block = BlockId(n as u32);
         if let Term::IndirectJump { context: mode, target } = &b.term {
@@ -505,6 +501,20 @@ pub(super) fn classify(
     }
     if !fixed_complete {
         frame.fixed_returns.clear();
+    }
+    for n in tails {
+        let block = BlockId(n as u32);
+        if frame.machine_returns.contains_key(&block) || frame.fixed_returns.contains_key(&block) {
+            continue;
+        }
+        let intact = match abi.return_address {
+            ReturnAddress::None => false,
+            ReturnAddress::Stack { .. } => return_slot_intact,
+            ReturnAddress::Link { reg, .. } | ReturnAddress::Interwork { reg } => fact_at_exit(n, reg).is(Entry::Register(reg)),
+        };
+        if intact {
+            frame.tail_ready.insert(block);
+        }
     }
     if return_exits.is_empty() { return; }
     if !all_exits_known {

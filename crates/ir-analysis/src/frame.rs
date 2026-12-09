@@ -294,13 +294,16 @@ enum Fact {
     Unknown,
     Const(u64),
     Stack(StackAddress),
+    /// `v ^ Stack(key)` for non-stack `v`: still `stack_derived()` at every sink,
+    /// unless algebraically cancelled by `^ Stack(key)` back to `Unknown`.
+    CanaryXor(StackAddress),
     /// Stack-derived on at least one path, but no single affine displacement is valid.
     StackUnknown,
 }
 
 impl Fact {
     fn stack_derived(self) -> bool {
-        matches!(self, Self::Stack(_) | Self::StackUnknown)
+        matches!(self, Self::Stack(_) | Self::CanaryXor(_) | Self::StackUnknown)
     }
 
     fn exact(self) -> Option<Self> {
@@ -375,7 +378,7 @@ fn operand(values: &Values, arg: &Operand) -> Fact {
 
 fn write_reg(regs: &mut Registers, reg: RegId, width: Width, mut fact: Fact, abi: &Abi<'_>) {
     if reg == abi.stack_pointer && width != abi.pointer_width
-        || matches!(fact, Fact::Stack(address) if width != address.width(abi))
+        || matches!(fact, Fact::Stack(address) | Fact::CanaryXor(address) if width != address.width(abi))
     {
         fact = if fact.stack_derived() {
             Fact::StackUnknown
@@ -477,7 +480,7 @@ fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
     let arg = |i: usize| operand(values, &inst.args[i]).exact();
     let carry = || match arg(2)? {
         Const(bits) => Some(bits),
-        Stack(_) | Fact::Unknown | Fact::StackUnknown => None,
+        Stack(_) | Fact::CanaryXor(_) | Fact::Unknown | Fact::StackUnknown => None,
     };
     let mask = u64::MAX >> (64 - width.bits());
     let arith = |op, carry| {
@@ -501,7 +504,7 @@ fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
             }
             PointerDisplacement::Native | PointerDisplacement::SignExtended(_) => None,
         },
-        Stack(_) | Fact::Unknown | Fact::StackUnknown => None,
+        Stack(_) | Fact::CanaryXor(_) | Fact::Unknown | Fact::StackUnknown => None,
     };
     match &inst.op {
         Op::Const(bits) => immediate(bits),
@@ -534,7 +537,7 @@ fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
         Op::ZExt(_) => match arg(0)? {
             Const(bits) => Some(Const(bits)),
             Stack(address) if address.width(abi) == width => Some(Stack(address)),
-            Stack(_) | Fact::Unknown | Fact::StackUnknown => None,
+            Stack(_) | Fact::CanaryXor(_) | Fact::Unknown | Fact::StackUnknown => None,
         },
         Op::SExt(_) => {
             let Stack(address) = arg(0)? else { return None };
@@ -580,11 +583,18 @@ fn stack_taint(inst: &Inst, values: &Values) -> Fact {
     }
 }
 
-fn result(inst: &Inst, values: &Values, regs: &Registers, abi: &Abi<'_>) -> Fact {
+fn result(
+    inst: &Inst,
+    values: &Values,
+    regs: &Registers,
+    abi: &Abi<'_>,
+    contract: FrameContract,
+    canary: Option<((i64, Width), StackAddress)>,
+) -> Fact {
     if let Op::ReadReg(reg, width) = inst.op {
         let fact = regs.get(&reg).copied().unwrap_or(Fact::Unknown);
         if reg == abi.stack_pointer && (width != abi.pointer_width || fact == Fact::Unknown)
-            || matches!(fact, Fact::Stack(address) if width != address.width(abi))
+            || matches!(fact, Fact::Stack(address) | Fact::CanaryXor(address) if width != address.width(abi))
         {
             Fact::StackUnknown
         } else {
@@ -595,7 +605,7 @@ fn result(inst: &Inst, values: &Values, regs: &Registers, abi: &Abi<'_>) -> Fact
         match arg(0) {
             Fact::Const(0) => arg(2),
             Fact::Const(_) => arg(1),
-            cond @ (Fact::Unknown | Fact::Stack(_) | Fact::StackUnknown) => {
+            cond @ (Fact::Unknown | Fact::Stack(_) | Fact::CanaryXor(_) | Fact::StackUnknown) => {
                 let (yes, no) = (arg(1), arg(2));
                 if cond.stack_derived() && (yes != no || yes.exact().is_none()) {
                     Fact::StackUnknown
@@ -604,8 +614,32 @@ fn result(inst: &Inst, values: &Values, regs: &Registers, abi: &Abi<'_>) -> Fact
                 }
             }
         }
+    } else if inst.op == Op::Binary(Binary::Xor)
+        && contract == FrameContract::AbiPrivateLocals
+        && inst.results.first().is_some_and(|r| r.width == abi.pointer_width)
+    {
+        match (operand(values, &inst.args[0]), operand(values, &inst.args[1])) {
+            (Fact::Unknown | Fact::Const(_), Fact::Stack(key))
+            | (Fact::Stack(key), Fact::Unknown | Fact::Const(_))
+                if key.width(abi) == abi.pointer_width && key.displacement(abi, contract).is_some() =>
+            {
+                Fact::CanaryXor(key)
+            }
+            (Fact::CanaryXor(k1), Fact::Stack(k2)) | (Fact::Stack(k2), Fact::CanaryXor(k1)) if k1 == k2 => {
+                Fact::Unknown
+            }
+            (Fact::Stack(k1), Fact::Stack(k2)) if k1 == k2 => Fact::Const(0),
+            _ => exact_result(inst, values, abi).unwrap_or_else(|| stack_taint(inst, values)),
+        }
     } else if inst.op.is_pure() {
         exact_result(inst, values, abi).unwrap_or_else(|| stack_taint(inst, values))
+    } else if let Op::ReadMem(access) = inst.op
+        && let Some(((canary_offset, canary_width), key)) = canary
+        && access.width == canary_width
+        && let Fact::Stack(address) = operand(values, &inst.args[0])
+        && address.displacement(abi, contract) == Some(canary_offset)
+    {
+        Fact::CanaryXor(key)
     } else {
         // A load does not derive its payload from its address. Stores of stack-derived
         // values already make the frame ineligible for splitting.
@@ -704,16 +738,39 @@ struct Exposure {
     arguments: Vec<i64>,
 }
 
-/// Prologue spill slots (see [`FrameContract::AbiPrivateLocals`]) and the
-/// lowest offset of their region, or `None` if any condition fails.
+fn owned_home_slot(abi: &Abi<'_>, contract: FrameContract, offset: i64, width: Width) -> bool {
+    if contract != FrameContract::AbiPrivateLocals || abi.call_stack_home == 0 {
+        return false;
+    }
+    let start = i64::from(abi.call_return_stack_adjust);
+    let end = start + i64::from(abi.call_stack_home);
+    let bytes = i64::from(width.bits() / 8);
+    offset >= start && offset.saturating_add(bytes) <= end
+}
+
+struct ProtectedSpills {
+    local_low: Option<i64>,
+    locals: BTreeSet<(i64, Width)>,
+    home: BTreeSet<(i64, Width)>,
+}
+
+/// Prologue spill slots (see [`FrameContract::AbiPrivateLocals`]): local spills
+/// in `[local_low, 0)` and callee-owned home-space spills in
+/// `[call_return_stack_adjust, call_return_stack_adjust + call_stack_home)`.
 fn prologue_spills(
     f: &Function,
     abi: &Abi<'_>,
+    contract: FrameContract,
     slots: &BTreeMap<(i64, Width), Slot>,
-) -> Option<(i64, BTreeSet<(i64, Width)>)> {
+) -> ProtectedSpills {
+    let mut out = ProtectedSpills {
+        local_low: None,
+        locals: BTreeSet::new(),
+        home: BTreeSet::new(),
+    };
     let entry = &f.blocks[0];
     if f.blocks.iter().any(|b| b.term.edges().any(|e| e.block == BlockId(0))) {
-        return None;
+        return out;
     }
     let link = match abi.return_address {
         ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => Some(reg),
@@ -743,18 +800,40 @@ fn prologue_spills(
             _ => {}
         }
     }
-    let spill = |slot: &Slot| {
+    let is_entry_save = |slot: &Slot| {
         let [Site::Inst(BlockId(0), store)] = slot.writes[..] else { return false };
-        slot.kind == SlotKind::Local
-            && matches!(&entry.insts[store].args[..], [_, Operand::Value(value)] if entry_values.contains_key(value))
+        matches!(&entry.insts[store].args[..], [_, Operand::Value(value)] if entry_values.contains_key(value))
     };
-    let spills: BTreeSet<_> = slots.iter().filter(|(_, slot)| spill(slot)).map(|(&key, _)| key).collect();
-    let low = spills.iter().map(|&(offset, _)| offset).min()?;
-    // No other recovered access may overlap the region from the lowest spill to entry SP.
-    let overlaps = |&(offset, width): &(i64, Width)| {
-        offset < 0 && offset.saturating_add(i64::from(width.bits() / 8)) > low
-    };
-    slots.keys().filter(|key| overlaps(key)).all(|key| spills.contains(key)).then_some((low, spills))
+    let local_candidates: BTreeSet<_> = slots.iter()
+        .filter(|(_, slot)| slot.kind == SlotKind::Local && is_entry_save(slot))
+        .map(|(&key, _)| key)
+        .collect();
+    if let Some(low) = local_candidates.iter().map(|&(offset, _)| offset).min() {
+        // No other recovered access may overlap the region from the lowest spill to entry SP.
+        let overlaps = |&(offset, width): &(i64, Width)| {
+            offset < 0 && offset.saturating_add(i64::from(width.bits() / 8)) > low
+        };
+        if slots.keys().filter(|key| overlaps(key)).all(|key| local_candidates.contains(key)) {
+            out.local_low = Some(low);
+            out.locals = local_candidates;
+        }
+    }
+    if abi.call_return_stack_adjust > 0 && abi.call_stack_home > 0 {
+        for (&key @ (offset, width), slot) in slots {
+            if owned_home_slot(abi, contract, offset, width) && is_entry_save(slot) {
+                let end = offset.saturating_add(i64::from(width.bits() / 8));
+                let disjoint = slots.keys().all(|&other @ (o_off, o_w)| {
+                    other == key
+                        || o_off >= end
+                        || o_off.saturating_add(i64::from(o_w.bits().div_ceil(8))) <= offset
+                });
+                if disjoint {
+                    out.home.insert(key);
+                }
+            }
+        }
+    }
+    out
 }
 
 impl Exposure {
@@ -768,10 +847,12 @@ impl Exposure {
         }
     }
 
-    fn aliases(&self, slot: &Slot) -> bool {
+    fn aliases(&self, slot: &Slot, abi: &Abi<'_>, contract: FrameContract) -> bool {
         self.all
             || self.floor.is_some_and(|floor| {
-                slot.offset < floor || slot.offset > -i64::from(slot.width.bits() / 8)
+                slot.offset < floor
+                    || (slot.offset > -i64::from(slot.width.bits() / 8)
+                        && !owned_home_slot(abi, contract, slot.offset, slot.width))
             })
     }
 }
@@ -786,7 +867,11 @@ pub(crate) fn stack_read_residues<'a>(
     stack_word_width(abi)?;
     let read = Op::ReadReg(abi.stack_pointer, abi.pointer_width);
     let mask = u64::from(abi.stack_alignment - 1) & (u64::MAX >> (64 - abi.pointer_width.bits()));
-    let values = if mask == 0 { Values::new() } else { affine(f, abi, &mut Registers::new(), None)?.values };
+    let values = if mask == 0 {
+        Values::new()
+    } else {
+        affine(f, abi, FrameContract::StrictFlatMemory, None, &mut Registers::new(), None)?.values
+    };
     let reads = f.blocks.iter().flat_map(|b| &b.insts).filter_map(move |inst| {
         if mask != 0 && inst.op == read && let Fact::Stack(address) = values[&inst.results[0].id].fact {
             Some((inst.results[0].id, address.low_offset() & mask))
@@ -839,7 +924,14 @@ fn stack_word_width(abi: &Abi<'_>) -> Result<Width, String> {
     Ok(word)
 }
 
-fn affine(f: &Function, abi: &Abi<'_>, regs: &mut Registers, preserves: Option<&crate::value::Preserves<'_>>) -> Result<Affine, String> {
+fn affine(
+    f: &Function,
+    abi: &Abi<'_>,
+    contract: FrameContract,
+    canary: Option<((i64, Width), StackAddress)>,
+    regs: &mut Registers,
+    preserves: Option<&crate::value::Preserves<'_>>,
+) -> Result<Affine, String> {
     let mut values = definitions(f);
     let mut inputs: Vec<Option<Inputs>> = f.blocks.iter().map(|_| None).collect();
     // Entry has an implicit predecessor even when an IR edge branches back to it.
@@ -891,7 +983,7 @@ fn affine(f: &Function, abi: &Abi<'_>, regs: &mut Registers, preserves: Option<&
             } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
                 regs.clear();
             } else if let Some(binding) = inst.results.first() {
-                let fact = result(inst, &values, regs, abi);
+                let fact = result(inst, &values, regs, abi, contract, canary);
                 work.define(&mut values, binding.id, fact);
                 if inst.results.len() > 1 {
                     let taint = stack_taint(inst, &values);
@@ -927,7 +1019,7 @@ fn affine(f: &Function, abi: &Abi<'_>, regs: &mut Registers, preserves: Option<&
         let taken = match &body.term {
             Term::BranchIf { cond, .. } => match operand(&values, cond) {
                 Fact::Const(bits) => Some(usize::from(bits == 0)),
-                Fact::Unknown | Fact::Stack(_) | Fact::StackUnknown => None,
+                Fact::Unknown | Fact::Stack(_) | Fact::CanaryXor(_) | Fact::StackUnknown => None,
             },
             Term::Jump(_) | Term::IndirectJump { .. } | Term::Call { .. } | Term::Return(_)
             | Term::TrapExit(_) => None,
@@ -971,13 +1063,48 @@ pub(crate) fn recover_with_preservation(
     recover_inner(f, abi, FrameContract::StrictFlatMemory, Some(context), Some(preserves))
 }
 
+fn detect_prologue_canary(
+    f: &Function,
+    abi: &Abi<'_>,
+    contract: FrameContract,
+    values: &Values,
+) -> Option<(Site, (i64, Width), StackAddress)> {
+    if contract != FrameContract::AbiPrivateLocals
+        || f.blocks.iter().any(|b| b.term.edges().any(|e| e.block == BlockId(0)))
+    {
+        return None;
+    }
+    let mut found = None;
+    for (index, inst) in f.blocks[0].insts.iter().enumerate() {
+        let Op::WriteMem(access) = inst.op else { continue };
+        let Fact::CanaryXor(key) = operand(values, &inst.args[1]) else { continue };
+        if access.width != abi.pointer_width {
+            return None;
+        }
+        let Fact::Stack(slot_addr) = operand(values, &inst.args[0]) else { return None };
+        let offset = slot_addr.displacement(abi, contract).filter(|&off| off < 0)?;
+        if found.replace((Site::Inst(BlockId(0), index), (offset, access.width), key)).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
 fn recover_inner(
     f: &Function, abi: &Abi<'_>, contract: FrameContract, context: Option<ContextId>,
     preserves: Option<&crate::value::Preserves<'_>>,
 ) -> Result<Frame, String> {
     let word = stack_word_width(abi)?;
     let mut regs = Registers::new();
-    let Affine { values, inputs } = affine(f, abi, &mut regs, preserves)?;
+    let mut aff = affine(f, abi, contract, None, &mut regs, preserves)?;
+    let mut active_canary = detect_prologue_canary(f, abi, contract, &aff.values);
+    if let Some((site, slot_key, key)) = active_canary {
+        aff = affine(f, abi, contract, Some((slot_key, key)), &mut regs, preserves)?;
+        if detect_prologue_canary(f, abi, contract, &aff.values) != Some((site, slot_key, key)) {
+            active_canary = None;
+        }
+    }
+    let Affine { values, inputs } = aff;
 
     // Emit only fixed-point facts, not provisional offsets seen on the first pass through a loop.
     let mut frame = Frame {
@@ -1045,7 +1172,9 @@ fn recover_inner(
             let address = operand(&values, &inst.args[0]);
             // There are no recovered object bounds, so a published or unbounded stack
             // address may alias anything. Non-stack reads do not kill reaching stores.
-            exposure.all |= address == Fact::StackUnknown || write && publishes(&inst.args[1]);
+            let canary_store = active_canary.is_some_and(|(csite, _, _)| csite == site);
+            exposure.all |= matches!(address, Fact::StackUnknown | Fact::CanaryXor(_))
+                || (write && !canary_store && publishes(&inst.args[1]));
             let offset = if let Fact::Stack(address) = address {
                 let offset = address.displacement(abi, contract);
                 exposure.all |= offset.is_none();
@@ -1101,7 +1230,7 @@ fn recover_inner(
                                 Some(offset) => exposure.arguments.push(offset),
                                 None => exposure.all = true,
                             },
-                            Some(Fact::StackUnknown) => exposure.all = true,
+                            Some(Fact::StackUnknown | Fact::CanaryXor(_)) => exposure.all = true,
                             Some(Fact::Unknown | Fact::Const(_)) | None => (),
                         }
                     }
@@ -1162,21 +1291,52 @@ fn recover_inner(
     // Published arguments taint every slot except proved prologue spills
     // strictly above all of them; otherwise every slot escapes. Where the
     // call pushes the return address, its slot at entry SP is as private as
-    // a prologue spill: arguments strictly below it leave it alone, and so do
-    // calls whose stack floor is not above it.
-    let spills = (!exposure.all && !exposure.arguments.is_empty())
-        .then(|| prologue_spills(f, abi, &frame.slots))
-        .flatten()
-        .filter(|&(low, _)| exposure.arguments.iter().all(|&offset| offset < low));
-    let return_slot = (contract == FrameContract::AbiPrivateLocals && matches!(abi.return_address, ReturnAddress::Stack { .. })
-        && exposure.arguments.iter().all(|&offset| offset < 0)).then_some((0, abi.pointer_width));
-    exposure.all |= !exposure.arguments.is_empty() && spills.is_none() && return_slot.is_none();
+    // a prologue spill: arguments strictly below it (or in upward-growing
+    // home/incoming storage at or above `entry SP + pointer`) leave it alone,
+    // and so do calls whose stack floor is not above it.
+    let pointer = i64::from(abi.pointer_width.bits() / 8);
+    let stack_return = matches!(abi.return_address, ReturnAddress::Stack { .. });
+    if let Some((_, canary_key @ (canary_off, canary_w), _)) = active_canary {
+        let canary_bytes = i64::from(canary_w.bits() / 8);
+        let single_write = frame.slots.get(&canary_key).is_some_and(|s| s.writes.len() == 1);
+        let disjoint = frame.slots.keys().all(|&other @ (o_off, o_w)| {
+            other == canary_key
+                || o_off >= canary_off.saturating_add(canary_bytes)
+                || o_off.saturating_add(i64::from(o_w.bits().div_ceil(8))) <= canary_off
+        });
+        let above_floor = exposure.floor.is_none_or(|floor| canary_off >= floor);
+        let above_args = exposure.arguments.iter().all(|&arg| arg < canary_off || (stack_return && arg >= pointer));
+        if !(single_write && disjoint && above_floor && above_args) {
+            exposure.all = true;
+        }
+    }
+    let protected = (!exposure.all && !exposure.arguments.is_empty()).then(|| prologue_spills(f, abi, contract, &frame.slots));
+    let local_spills = protected.as_ref().and_then(|p| {
+        let low = p.local_low?;
+        exposure.arguments.iter().all(|&offset| offset < low || (stack_return && offset >= pointer)).then_some(&p.locals)
+    });
+    let home_spills = protected.as_ref().and_then(|p| {
+        (!p.home.is_empty() && exposure.arguments.iter().all(|&offset| offset < 0)).then_some(&p.home)
+    });
+    let return_slot = (contract == FrameContract::AbiPrivateLocals && stack_return
+        && exposure.arguments.iter().all(|&offset| offset < 0 || offset >= pointer)).then_some((0, abi.pointer_width));
+    exposure.all |= !exposure.arguments.is_empty() && local_spills.is_none() && home_spills.is_none() && return_slot.is_none();
     for (key, slot) in &mut frame.slots {
+        // Keep a verified canary slot itself escaping so `mem2reg` never folds away
+        // a runtime stack-protector load.
+        if active_canary.is_some_and(|(_, ckey, _)| ckey == *key) {
+            slot.lifetime = SlotLifetime::Escaping;
+            continue;
+        }
         let returned = Some(*key) == return_slot && slot.kind == SlotKind::Incoming;
-        let argument = !exposure.arguments.is_empty() && !returned
-            && spills.as_ref().is_none_or(|(_, spills)| !spills.contains(key));
+        let kept_spill = local_spills.is_some_and(|s| s.contains(key)) || home_spills.is_some_and(|s| s.contains(key));
+        let argument = !exposure.arguments.is_empty() && !returned && !kept_spill;
         // A call made with SP above entry SP lets its callee's frame cover the slot.
-        let clobbered = if returned { exposure.all || exposure.floor.is_some_and(|floor| key.0 < floor) } else { exposure.aliases(slot) };
+        let clobbered = if returned {
+            exposure.all || exposure.floor.is_some_and(|floor| key.0 < floor)
+        } else {
+            exposure.aliases(slot, abi, contract)
+        };
         if argument || clobbered {
             slot.lifetime = SlotLifetime::Escaping;
         }
@@ -1193,7 +1353,6 @@ fn recover_inner(
     // The callee of a tail call returns through the entry return slot: nothing
     // this frame wrote, published or let a callee's frame cover may be there,
     // whether or not this frame ever touched it itself.
-    let pointer = i64::from(abi.pointer_width.bits() / 8);
     let return_slot_intact = !exposure.all && exposure.floor.is_none_or(|floor| floor <= 0) && frame.slots.iter().all(|(&(offset, width), slot)| {
         offset >= pointer || offset + i64::from(width.bits().div_ceil(8)) <= 0
             || slot.writes.is_empty() && slot.lifetime == SlotLifetime::NonEscaping
