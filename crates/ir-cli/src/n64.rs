@@ -12,6 +12,7 @@ use std::{
     collections::BTreeMap, error::Error, ffi::OsString, fs,
     io::{self, Write},
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
 
@@ -633,11 +634,14 @@ pub fn run(
         build.reuse = reuse.old.as_ref();
         build.declared = (!declared.is_empty()).then_some(&declared);
         build.proved = (!proved.bodies.is_empty()).then_some(&proved.bodies);
-        let load = |root| {
-            let mut decoder = |addr| {
+        // One root's canonical discovery. Decoding reads only the immutable
+        // boot payload, so threads may share it.
+        let (decode_us, canonical_us) = (AtomicU64::new(0), AtomicU64::new(0));
+        let discover = |root| {
+            let decoder = |addr| {
                 let started = load_started.map(|_| Instant::now());
                 let result = decode(addr);
-                timing.decode_us = timing.decode_us.saturating_add(started.map_or(0, |t| micros(t.elapsed())));
+                decode_us.fetch_add(started.map_or(0, |t| micros(t.elapsed())), Ordering::Relaxed);
                 result
             };
             let d = if let Some(project) = project {
@@ -646,12 +650,15 @@ pub fn run(
             } else {
                 scan.discover(&[root], single, decoder)?
             };
-            timing.canonical_us = timing.canonical_us.saturating_add(micros(d.canonical_time));
+            canonical_us.fetch_add(micros(d.canonical_time), Ordering::Relaxed);
             Ok(d)
         };
+        build.discover = (index.jobs() > 1).then_some(whole::Discoverer(&discover));
         let in_code = |target| code_end(code, target).is_some();
         let seeds = seed_parameter_tables.then_some(&in_code as &dyn Fn(Address) -> bool);
-        let (functions, profile, products) = whole::build_products(&entries, &O32, image.readonly, limits, build, seeds, load)?;
+        let (functions, profile, products) = whole::build_products(&entries, &O32, image.readonly, limits, build, seeds, discover)?;
+        timing.decode_us = decode_us.into_inner();
+        timing.canonical_us = canonical_us.into_inner();
         let snapshot = Index {
             header,
             functions,
