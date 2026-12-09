@@ -59,6 +59,12 @@ pub(crate) fn layout(tables: &[DispatchTable], base: u64) -> Option<&DispatchTab
     tables.binary_search_by_key(&base, |table| table.base).ok().map(|i| &tables[i])
 }
 
+/// Whether an address lies in any of the sorted, nonoverlapping table spans.
+pub(crate) fn contains_address(tables: &[DispatchTable], address: u64) -> bool {
+    let past = tables.partition_point(|table| table.base <= address);
+    past > 0 && tables[past - 1].geometry().is_some_and(|(_, end)| address < end)
+}
+
 /// Tables referenced by final out-writes only. Stop at another known base or
 /// the first word that does not name an analyzed entry; never scan writable
 /// ranges, guess a target beyond the prefix, or export raw image bytes.

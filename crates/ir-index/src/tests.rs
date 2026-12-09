@@ -827,6 +827,34 @@ fn indirect_call_locations_round_trip() -> Result<(), String> {
 }
 
 #[test]
+fn dependency_exports_reject_slot_targets_inside_other_tables() -> Result<(), String> {
+    let mut index = make_index();
+    let outside = Pc(0, 0x1308);
+    let inside = Pc(0, 0x1304);
+    let method = Pc(0, 0x1100);
+    index.functions = vec![
+        function(outside, "after_table", vec![]),
+        function(inside, "inside_table", vec![]),
+        function(method, "method", vec![]),
+    ];
+    let table = |base, target| DispatchTable { base, bits: 64, big_endian: false, targets: vec![target] };
+    index.exports = Some(ExportTable {
+        image: (0x1000, 0x2000), symbols: Vec::new(), tables: vec![table(0x1200, outside), table(0x1300, method)],
+    });
+    let bytes = wire(&index);
+    assert_eq!(Index::read(bytes.as_slice())?.exports, index.exports);
+
+    index.exports.as_mut().expect("exports").tables[0].targets[0] = inside;
+    let error = index.write(Vec::new()).expect_err("table A targets table B's data");
+    assert!(error.contains("exported dispatch layout"), "{error}");
+    let target = |pc: Pc| format!("\"targets\":[[{},{}]]", pc.0, pc.1);
+    let invalid = String::from_utf8(bytes).expect("index JSON").replacen(&target(outside), &target(inside), 1);
+    let error = Index::read(invalid.as_bytes()).expect_err("malformed dependency archive");
+    assert!(error.contains("exported dispatch layout"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn linked_dispatch_reexports_require_code_entries_outside_all_table_spans() -> Result<(), String> {
     let mut index = make_index();
     let window = 0x4000;
@@ -853,6 +881,41 @@ fn linked_dispatch_reexports_require_code_entries_outside_all_table_spans() -> R
         if claim_entry { invalid.linked_dispatch_entries.push(bad_target); }
         assert!(invalid.write(Vec::new()).expect_err("contradictory dependency evidence").contains("invalid linked dispatch layout"));
     }
+    Ok(())
+}
+
+#[test]
+fn linked_dispatch_record_budget_covers_full_width_tables_and_entry_witnesses() -> Result<(), String> {
+    let mut index = make_index();
+    // Both components of every PC and every table base take their max decimal width.
+    let window = u64::MAX - 0xff_ffff;
+    let dependency = whole::LinkedLibrary {
+        name: "dependency".into(), sha1: "aa".repeat(20), bound: 1,
+        placement: ir_analysis::effects::Placement { start: 0, end: 0x80_0000, window },
+    };
+    index.header.contracts.extend([
+        whole::LINKED_LIBRARY_CONTRACT.into(), format!("{}{}", whole::LINKED_LIBRARY_PREFIX, dependency.line()),
+    ]);
+    let add_tables = |index: &mut Index, range: Range<u64>| {
+        for i in range {
+            let targets: Vec<_> = (0..128).map(|j| Pc(u32::MAX, window + 0x40_0000 + (128 * i + j) * 8)).collect();
+            index.linked_dispatch_entries.extend_from_slice(&targets);
+            index.linked_dispatch.push(DispatchTable { base: window + i * 1024, bits: 64, big_endian: true, targets });
+        }
+    };
+    add_tables(&mut index, 0..1900);
+    let bytes = wire(&index);
+    let largest = bytes.split_inclusive(|&byte| byte == b'\n').map(<[u8]>::len).max().expect("archive records");
+    assert!((MAX_RECORD_BYTES - 128 * 1024..=MAX_RECORD_BYTES).contains(&largest), "{largest}");
+    let decoded = Index::read(bytes.as_slice())?;
+    assert_eq!(decoded.linked_dispatch, index.linked_dispatch);
+    assert_eq!(decoded.linked_dispatch_entries, index.linked_dispatch_entries);
+
+    // A small increase still fits the geometry caps, but not the combined budget.
+    add_tables(&mut index, 1900..1920);
+    let mut output = Vec::new();
+    let error = index.write(&mut output).expect_err("oversized dispatch layout");
+    assert!(error.contains("linked dispatch record exceeds byte budget") && output.is_empty(), "{error}");
     Ok(())
 }
 

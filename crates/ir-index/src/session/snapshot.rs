@@ -1,4 +1,4 @@
-//! QIDX v1: little-endian prefix, contiguous JSON bodies, and a checked
+//! QIDX v2: little-endian prefix, contiguous JSON bodies, and a checked
 //! directory at EOF. The directory is JSON metadata followed by fixed-size
 //! (end offset, SHA-256) entries, one per function in PC order.
 //!
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::sha256::{DigestReader, digest, digest_parts};
 use crate::{CURRENT_SCHEMA_VERSION, FunctionSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 
-const MAGIC: [u8; 8] = *b"IRQIDX\x01\0";
+const MAGIC: [u8; 8] = *b"IRQIDX\x02\0";
 pub(super) const PREFIX_LEN: u64 = 8 + 4 + 8 + 32 + 32;
 const ROW_ENTRY_LEN: usize = 8 + 32;
 const MAX_DIRECTORY_BYTES: usize = 256 << 20;
@@ -229,6 +229,26 @@ fn read_array<const N: usize>(file: &mut File) -> io::Result<[u8; N]> {
 mod tests {
     use super::*;
     use crate::WorkspaceSession;
+
+    #[test]
+    fn query_cache_v1_is_rejected_even_for_a_v17_archive() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("archive");
+        let cache = dir.path().join("cache");
+        let index = Index {
+            header: Header { sha1: "a".repeat(40), isa: "x86".into(), abi: "win64".into(), view: "canonical".into(), contracts: vec![] },
+            ..Default::default()
+        };
+        index.write(File::create(&source)?)?;
+        WorkspaceSession::write_query_cache(&source, &cache)?;
+        WorkspaceSession::open_with_cache(&source, &cache)?;
+
+        // Only the format byte changes; the archive schema and digests still match.
+        File::options().write(true).open(&cache)?.write_all(b"IRQIDX\x01\0")?;
+        let error = WorkspaceSession::open_with_cache(&source, &cache).err().expect("old cache format");
+        assert!(error.contains("not a supported query cache"), "{error}");
+        Ok(())
+    }
 
     #[test]
     fn matching_digests_do_not_make_an_invalid_row_valid() -> Result<(), Box<dyn std::error::Error>> {

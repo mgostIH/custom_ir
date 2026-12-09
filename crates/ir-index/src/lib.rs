@@ -1269,13 +1269,13 @@ impl ExportTable {
             let own = (start..self.image.1).contains(&base);
             let valid = if own {
                 end <= self.image.1 && table.targets.iter().all(|target| {
-                    (start..self.image.1).contains(&target.1) && !(base..end).contains(&target.1)
+                    (start..self.image.1).contains(&target.1)
                         && entries.get(target).is_some_and(|row| row.failure.is_none())
                 })
             } else {
                 dispatch::layout(linked, base) == Some(table)
             };
-            if !valid {
+            if !valid || table.targets.iter().any(|target| dispatch::contains_address(&self.tables, target.1)) {
                 return Err("exported dispatch layout names an out-of-range table or target".into());
             }
         }
@@ -1303,6 +1303,18 @@ impl ExportTable {
 
 type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export, whole::SccRecord, Vec<DispatchTable>, Vec<Pc>>;
 type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, &'a whole::SccRecord, &'a [DispatchTable], &'a [Pc]>;
+
+/// Bound the compact `LinkedDispatch` row after checking table geometry.
+/// The envelopes include the longest decimal fields, the optional endian
+/// flag, and one separator per element (including the last, conservatively).
+fn linked_dispatch_fits(tables: &[DispatchTable], entries: &[Pc]) -> bool {
+    const PC_BYTES: usize = b"[4294967295,18446744073709551615],".len();
+    const TABLE_BYTES: usize = br#"{"base":18446744073709551615,"bits":64,"big_endian":true,"targets":[]},"#.len();
+    const ROW_BYTES: usize = br#"{"kind":"linked_dispatch","tables":[],"entries":[]}"#.len() + 1; // newline
+    let slots: usize = tables.iter().map(|table| table.targets.len()).sum();
+    let budget = MAX_RECORD_BYTES - ROW_BYTES - TABLE_BYTES * tables.len();
+    slots.saturating_add(entries.len()) <= budget / PC_BYTES
+}
 
 fn record(out: &mut impl Write, buffer: &mut Vec<u8>, remaining: &mut usize, row: BorrowedRecord<'_>) -> Result<(), String> {
     buffer.clear();
@@ -1874,10 +1886,6 @@ impl Index {
         }
         let window = |address| windows.range(..=address).next_back().filter(|&(_, end)| address < *end)
             .map(|(&start, &end)| (start, end));
-        let points_into_table = |pc| {
-            let past = self.linked_dispatch.partition_point(|table| table.base <= pc);
-            past > 0 && self.linked_dispatch[past - 1].geometry().is_some_and(|(_, end)| pc < end)
-        };
         let witnesses = &self.linked_dispatch_entries;
         if self.linked_dispatch.len() > dispatch::MAX_TABLES
             || !self.linked_dispatch.is_sorted_by(|a, b| {
@@ -1885,7 +1893,8 @@ impl Index {
             })
             || witnesses.is_empty() != self.linked_dispatch.is_empty()
             || !witnesses.is_sorted_by(|a, b| a < b)
-            || witnesses.iter().any(|pc| window(pc.1).is_none() || points_into_table(pc.1))
+            // Every slot must name a witness, and no witness may be in any table.
+            || witnesses.iter().any(|pc| window(pc.1).is_none() || dispatch::contains_address(&self.linked_dispatch, pc.1))
             || self.linked_dispatch.iter().any(|table| {
                 !table.geometry().and_then(|(base, end)| Some((end, window(base)?)))
                     .is_some_and(|(end, (lo, hi))| end <= hi && table.targets.iter().all(|target| {
@@ -1894,6 +1903,9 @@ impl Index {
             })
         {
             return Err("invalid linked dispatch layout".into());
+        }
+        if !linked_dispatch_fits(&self.linked_dispatch, witnesses) {
+            return Err("linked dispatch record exceeds byte budget".into());
         }
         if let Some(exports) = &self.exports {
             exports.validate(&entries, &self.linked_dispatch)?;
