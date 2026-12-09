@@ -903,6 +903,18 @@ fn linked_dispatch_record_budget_covers_full_width_tables_and_entry_witnesses() 
             index.linked_dispatch.push(DispatchTable { base: window + i * 1024, bits: 64, big_endian: true, targets });
         }
     };
+    let mut compact = index.clone();
+    let witness = Pc(0, window + 0x40_0000);
+    compact.linked_dispatch_entries.push(witness);
+    compact.linked_dispatch = (0..4096).map(|i| DispatchTable {
+        base: window + i * 1024, bits: 64, big_endian: true, targets: vec![witness; 128],
+    }).collect();
+    let bytes = wire(&compact);
+    assert!(bytes.len() < MAX_RECORD_BYTES);
+    let decoded = Index::read(bytes.as_slice())?;
+    assert_eq!(decoded.linked_dispatch, compact.linked_dispatch);
+    assert_eq!(decoded.linked_dispatch_entries, vec![witness]);
+
     add_tables(&mut index, 0..1900);
     let bytes = wire(&index);
     let largest = bytes.split_inclusive(|&byte| byte == b'\n').map(<[u8]>::len).max().expect("archive records");

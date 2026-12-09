@@ -1304,7 +1304,7 @@ impl ExportTable {
 type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export, whole::SccRecord, Vec<DispatchTable>, Vec<Pc>>;
 type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, &'a whole::SccRecord, &'a [DispatchTable], &'a [Pc]>;
 
-/// Bound the compact `LinkedDispatch` row after checking table geometry.
+/// Check the compact `LinkedDispatch` row size after checking table geometry.
 /// The envelopes include the longest decimal fields, the optional endian
 /// flag, and one separator per element (including the last, conservatively).
 fn linked_dispatch_fits(tables: &[DispatchTable], entries: &[Pc]) -> bool {
@@ -1314,6 +1314,10 @@ fn linked_dispatch_fits(tables: &[DispatchTable], entries: &[Pc]) -> bool {
     let slots: usize = tables.iter().map(|table| table.targets.len()).sum();
     let budget = MAX_RECORD_BYTES - ROW_BYTES - TABLE_BYTES * tables.len();
     slots.saturating_add(entries.len()) <= budget / PC_BYTES
+        || {
+            let row: BorrowedRecord<'_> = Record::LinkedDispatch { tables, entries };
+            serde_json::to_vec(&row).is_ok_and(|bytes| bytes.len() < MAX_RECORD_BYTES)
+        }
 }
 
 fn record(out: &mut impl Write, buffer: &mut Vec<u8>, remaining: &mut usize, row: BorrowedRecord<'_>) -> Result<(), String> {
