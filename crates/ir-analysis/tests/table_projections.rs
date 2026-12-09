@@ -128,7 +128,14 @@ fn o32_table_load_preserves_an_unrelated_negative_field_of_the_scaled_index() ->
     );
     let word_ty = &a.types[a.values[&(entry, word_address)].0];
     assert!(word_ty.tags.contains(&Tag::Pointer));
-    assert!(word_ty[&table.field].contains(&table.payload));
+    // The table field reaches the sign-extended word through an ABI-word step:
+    // a logical object offset, which only the exploratory view projects.
+    use ir_analysis::solve::{FieldView, solve_view};
+    let word = a.values[&(entry, word_address)].0;
+    assert!(word_ty.field(&table.field).is_none());
+    assert!(solve_view(&a.constraints, FieldView::Observed)?[word].field(&table.field).is_none());
+    let related = solve_view(&a.constraints, FieldView::RelatedCandidate)?;
+    assert!(related[word][&table.field].contains(&table.payload));
     let ty = &a.types[a.values[&(entry, scaled)].0];
     assert_eq!(
         pointer_origins(ty).collect::<Vec<_>>(),
@@ -140,8 +147,13 @@ fn o32_table_load_preserves_an_unrelated_negative_field_of_the_scaled_index() ->
         width: Width::B8,
         big_endian: false,
     };
-    assert_eq!(ty.fields().map(|(&f, _)| f).collect::<Vec<_>>(), [field]);
-    assert!(ty[&field].contains(&a.values[&(entry, other)]));
+    // `sext` of the scaled word is an ABI-word step too: the negative member is a
+    // logical offset (exploratory only), and the table field never reaches it.
+    let scaled = a.values[&(entry, scaled)].0;
+    assert!(ty.fields().next().is_none());
+    assert!(solve_view(&a.constraints, FieldView::Observed)?[scaled].fields().next().is_none());
+    assert_eq!(related[scaled].fields().map(|(&f, _)| f).collect::<Vec<_>>(), [field]);
+    assert!(related[scaled][&field].contains(&a.values[&(entry, other)]));
     Ok(())
 }
 

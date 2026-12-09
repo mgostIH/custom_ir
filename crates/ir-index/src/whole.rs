@@ -856,8 +856,23 @@ pub const PROVED_RECEIPT_PREFIX: &str = "proved receipt ";
 /// The header contract of an index whose calls take linked libraries' exports.
 pub const LINKED_LIBRARY_CONTRACT: &str =
     "linked libraries: a call bound to a linked library's export takes the summary that library's index exports (its \
+     memory and register effects and return values; when the binding names the exporting image, also its scoped return \
+     claims and its bounded structural type scheme, instantiated with fresh nodes at each call; an export whose scheme \
+     was withheld or exceeds the wire or record bound contributes no type constraints), with the library's own addresses \
+     in a window of their own; rows marked linked-library hold only if those indexes describe the libraries the process \
+     loads";
+
+/// The wording index versions 14 and 15 wrote for [`LINKED_LIBRARY_CONTRACT`].
+/// Version 15 indexes carrying it may still hold structural imports.
+pub const LEGACY_LINKED_LIBRARY_CONTRACT: &str =
+    "linked libraries: a call bound to a linked library's export takes the summary that library's index exports (its \
      memory and register effects and return values; no type constraints), with the library's own addresses in a window \
      of their own; rows marked linked-library hold only if those indexes describe the libraries the process loads";
+
+/// Either wording of the linked-library header contract.
+pub fn is_linked_library_contract(line: &str) -> bool {
+    line == LINKED_LIBRARY_CONTRACT || line == LEGACY_LINKED_LIBRARY_CONTRACT
+}
 
 /// Begins the header line naming one linked library ([`LinkedLibrary`]).
 pub const LINKED_LIBRARY_PREFIX: &str = "linked library ";

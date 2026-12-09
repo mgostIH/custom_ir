@@ -408,11 +408,29 @@ fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<N
     for &n in roots {
         pins[n.0] = Some(n);
     }
-    // Caller constraints can close a cycle through either port after projection.
-    // The affine solver counts its distinct sources, including in that new cycle.
-    for affine in &g.affines {
-        pins[affine.base.0] = Some(affine.base);
-        pins[affine.result.0] = Some(affine.result);
+    // Caller constraints can close a cycle through an affine edge after
+    // projection, and the affine solver counts its distinct sources, including
+    // in that new cycle. A caller adds edges only at interface ports and at
+    // field targets (the closure pairs targets, never bases), so such a cycle
+    // leaves the summary at one of those nodes and re-enters at one. Pin the
+    // endpoints of affine edges on a directed path between them; an acyclic
+    // field-offset chain hanging off a port stays shareable.
+    if !g.affines.is_empty() {
+        let mut reverse = vec![Vec::new(); g.count];
+        for (a, successors) in values.iter().enumerate() {
+            for &b in successors {
+                reverse[b].push(a);
+            }
+        }
+        let attached = || roots.iter().map(|n| n.0).chain(g.fields.iter().map(|&(_, _, t)| t.0));
+        let entered = reachable(&values, attached());
+        let leaves = reachable(&reverse, attached());
+        for affine in &g.affines {
+            if entered[affine.base.0] && leaves[affine.result.0] {
+                pins[affine.base.0] = Some(affine.base);
+                pins[affine.result.0] = Some(affine.result);
+            }
+        }
     }
     // Widening distinguishes entries and ranks in a cycle. Do not quotient its
     // value states: keep the original affine cycle even when its labels coincide.

@@ -9,6 +9,7 @@ use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, Binary
 mod lookup;
 mod reach;
 mod selector_evidence;
+use crate::symbol;
 mod unknown;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -182,8 +183,14 @@ impl Index {
     fn select_function(&self, names: &Names<'_>, value: &str, functions: &BTreeMap<Pc, &FunctionSummary>) -> Result<Pc, String> {
         let aliases = || self.exports.iter().flat_map(|table| &table.symbols)
             .filter_map(|symbol| Some((symbol.entry?, symbol.name.as_deref()?)));
+        // `Class::method` also matches mangled C++ names by whole trailing scope
+        // components; exact and substring matching of the raw names remain.
         let matches_name = |name: &str, substring: bool| {
-            let hit = |s: &str| if substring { s.contains(name) } else { s == name };
+            let scoped = symbol::query_path(name);
+            let hit = |s: &str| {
+                (if substring { s.contains(name) } else { s == name })
+                    || scoped.as_ref().is_some_and(|path| symbol::matches(s, path))
+            };
             functions.values().filter(|f| hit(&f.name)).map(|f| f.entry)
                 .chain(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)))
                 .chain(aliases().filter_map(|(pc, alias)| hit(alias).then_some(pc)))

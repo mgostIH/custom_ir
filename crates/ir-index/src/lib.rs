@@ -8,6 +8,7 @@ pub use edge::EdgeKind;
 pub mod driver;
 mod globals;
 mod query;
+pub mod symbol;
 pub mod whole;
 
 use ir_analysis::{Pc, project::Annotations};
@@ -1902,7 +1903,7 @@ impl Index {
             let linked_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.linked_library
                 || site.evidence.writers.iter().any(|writer| writer.conditions.linked_library));
             if (function.linked_library || linked_evidence)
-                && (version < LINKED_LIBRARIES || !header.contracts.iter().any(|c| c == whole::LINKED_LIBRARY_CONTRACT))
+                && (version < LINKED_LIBRARIES || !header.contracts.iter().any(|c| whole::is_linked_library_contract(c)))
             {
                 return Err(format!("linked-library mark on {} in index version {version} or without the linked-library contract", function.entry));
             }
@@ -1936,7 +1937,7 @@ impl Index {
             let library = whole::LinkedLibrary::parse(line).map_err(|e| format!("linked library header line {line:?}: {e}"))?;
             witness_images.insert(library.sha1.parse::<ir_analysis::model::SourceImage>()?);
         }
-        if linked.is_empty() == header.contracts.iter().any(|c| c == whole::LINKED_LIBRARY_CONTRACT) {
+        if linked.is_empty() == header.contracts.iter().any(|c| whole::is_linked_library_contract(c)) {
             return Err("linked-library header lines and the linked-library contract must come together".into());
         }
         for function in &self.functions {

@@ -44,22 +44,33 @@ pub(crate) fn pe_symbol(image: &pe::Executable, wanted: &str) -> Result<Address,
     }))
 }
 
+/// An exact name, else whole trailing C++ scope components (`Class::method`
+/// against mangled names), else a substring. Several functions at one tier are
+/// ambiguous and listed.
 fn find_symbol<'a>(wanted: &str, symbols: impl Iterator<Item = (&'a str, Address)>) -> Result<Address, String> {
-    let (mut exact, mut partial) = (None, None);
-    let (mut exact_ambiguous, mut partial_ambiguous) = (false, false);
+    let scoped = ir_index::symbol::query_path(wanted);
+    let mut tiers: [BTreeMap<Address, BTreeSet<&str>>; 3] = Default::default();
     for (name, at) in symbols {
-        let (found, ambiguous) = if name == wanted {
-            (&mut exact, &mut exact_ambiguous)
+        let tier = if name == wanted {
+            0
+        } else if scoped.as_ref().is_some_and(|path| ir_index::symbol::matches(name, path)) {
+            1
         } else if name.contains(wanted) {
-            (&mut partial, &mut partial_ambiguous)
+            2
         } else { continue };
-        *ambiguous |= found.replace(at).is_some_and(|previous| previous != at);
+        tiers[tier].entry(at).or_default().insert(name);
     }
-    let (found, ambiguous) = if exact.is_some() { (exact, exact_ambiguous) } else { (partial, partial_ambiguous) };
-    if ambiguous {
-        return Err(format!("multiple function symbols match {wanted:?}; give the whole name or --entry"));
+    let Some(found) = tiers.into_iter().find(|tier| !tier.is_empty()) else {
+        return Err(format!("no function symbol named or containing {wanted:?}"));
+    };
+    if found.len() > 1 {
+        let candidates: Vec<_> = found.iter().take(12)
+            .map(|(at, names)| format!("{} at {:#x}", names.iter().copied().collect::<Vec<_>>().join(" / "), at.pc)).collect();
+        let more = found.len().saturating_sub(candidates.len());
+        let more = if more == 0 { String::new() } else { format!(" and {more} more") };
+        return Err(format!("multiple function symbols match {wanted:?}: {}{more}; give the whole name or --entry", candidates.join(", ")));
     }
-    found.ok_or_else(|| format!("no function symbol named or containing {wanted:?}"))
+    found.into_keys().next().ok_or_else(|| format!("no function symbol named or containing {wanted:?}"))
 }
 
 fn select(options: &Options, symbol: impl Fn(&str) -> Result<Address, String>, code_end: impl Fn(u64) -> Option<u64>) -> Result<Vec<Address>, String> {

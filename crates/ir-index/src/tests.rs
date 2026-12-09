@@ -330,6 +330,29 @@ fn overlap_and_ambiguous_names_are_not_resolved_by_order() -> Result<(), String>
 }
 
 #[test]
+fn scoped_cxx_names_select_mangled_functions_by_whole_components() -> Result<(), String> {
+    let mut index = make_index();
+    index.functions = vec![
+        function(Pc(0, 0x100), "?setPosition@Node@ns@@UEAAXAEBVPoint@2@@Z", vec![]),
+        function(Pc(0, 0x200), "?offsetPosition@Node@ns@@QEAAXXZ", vec![]),
+        function(Pc(0, 0x300), "_ZN2ns4Node6updateEf", vec![]),
+        function(Pc(0, 0x400), "?update@Node@ns@@UEAAXM@Z", vec![]),
+        function(Pc(0, 0x500), "?setPosition@NodeRGBA@ns@@UEAAXAEBVPoint@2@@Z", vec![]),
+    ];
+    let set = query(&index, "--function", Some("Node::setPosition"))?;
+    assert!(set.contains("0x100") && !set.contains("0x200") && !set.contains("0x500"), "{set}");
+    let qualified = query(&index, "--function", Some("ns::Node::setPosition"))?;
+    assert!(qualified.contains("0x100"), "{qualified}");
+    // MSVC and Itanium overloads of one method are both candidates.
+    let ambiguous = query(&index, "--function", Some("Node::update")).expect_err("two matching methods");
+    assert!(ambiguous.contains("ambiguous function") && ambiguous.contains("0x300") && ambiguous.contains("0x400"), "{ambiguous}");
+    // Raw substrings of the mangled names still work, and a scope must match whole components.
+    assert!(query(&index, "--function", Some("offsetPosition@Node"))?.contains("0x200"));
+    assert!(query(&index, "--function", Some("ode::setPosition")).is_err());
+    Ok(())
+}
+
+#[test]
 fn annotation_labels_do_not_turn_conflicts_or_missing_fields_into_facts() -> Result<(), String> {
     let mut index = make_index();
     index.functions.push(function(Pc(0, 0x100), "ElfName", vec![access(0x800, 4, 16, true, None)]));
