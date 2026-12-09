@@ -441,6 +441,7 @@ fn elf_ops_table_library_lends_slots_structure_and_out_writes() -> Result<()> {
     assert_eq!(sites[0].targets, [rect_area], "{sites:?}");
     assert_eq!(sites[0].completeness, ir_index::Completeness::Corroborated);
     assert_eq!(sites[0].reason.as_deref(), Some("slot_of_readonly_tables_stored_at_the_vptr_offset"));
+    assert_eq!(sites[0].evidence.slot, Some(ir_index::DispatchSlot { offset: 0, vptr: Some(0) }));
     let rdi = arch_x86::SYSV.args[0].0;
     let init = row(&lib, "shape_init");
     let ops = init.out_writes.iter().find(|write| write.register == rdi && write.offset == 0).expect("ops out-write");

@@ -247,6 +247,7 @@ impl Index {
                         write!(out, " signed-bv{word} sum, outer-offset={outer_offset:+}")?;
                     }
                 }
+                if let Some(slot) = &site.evidence.slot { write!(out, " {slot}")?; }
                 if let Some(reason) = &site.reason { write!(out, " reason={reason}")?; }
                 for target in site.targets.iter().take(opts.limit()) { write!(out, " {target}")?; }
                 writeln!(out)?;
@@ -256,6 +257,7 @@ impl Index {
                         writer.block, writer.instruction, writer.source.map_or_else(|| "no_pc".to_owned(), |pc| pc.to_string()),
                         names.object_labels().address(writer.base))?;
                     if writer.stride != 0 { write!(out, " stride={}B", writer.stride)?; }
+                    if let Some(slot) = &site.evidence.slot { write!(out, " in table {}", names.object_labels().address(slot.table(writer.base)))?; }
                     if let Some(reg) = writer.parameter { write!(out, " from caller-supplied {}", names.register(reg))?; }
                     if !writer.conditions.is_empty() { write!(out, " {}", writer.conditions)?; }
                     writeln!(out)?;

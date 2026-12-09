@@ -599,11 +599,43 @@ pub struct IndirectEvidence {
     pub writers: Vec<FieldWriter>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub writers_truncated: bool,
+    /// The dispatch slot a table-run target was read from, when the site is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<DispatchSlot>,
 }
 
 impl IndirectEvidence {
     fn is_empty(&self) -> bool {
         self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
+            && self.slot.is_none()
+    }
+}
+
+/// A call through `*(*(object + vptr) + offset)`: the slot's byte offset in
+/// its table, and the table pointer's offset in the object when a constant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchSlot {
+    pub offset: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vptr: Option<i64>,
+}
+
+impl DispatchSlot {
+    /// The table a slot address belongs to.
+    pub fn table(&self, slot: u64) -> u64 {
+        slot.wrapping_add_signed(self.offset.wrapping_neg())
+    }
+}
+
+impl std::fmt::Display for DispatchSlot {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let signed = |v: i64| if v < 0 { format!("-{:#x}", v.unsigned_abs()) } else { format!("+{v:#x}") };
+        write!(out, "slot={}", signed(self.offset))?;
+        match self.vptr {
+            Some(vptr) => write!(out, " vptr={}", signed(vptr)),
+            None => write!(out, " vptr=?"),
+        }
     }
 }
 

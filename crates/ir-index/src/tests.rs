@@ -1276,7 +1276,7 @@ fn field_writer_witnesses_round_trip_and_render_without_inventing_a_source() -> 
         completeness: Completeness::Corroborated, location: Some(0x3000), reason: None, targets: vec![writer.target],
         evidence: IndirectEvidence {
             conditions: CodePtrConditions { open_call_preservation: true, ..Default::default() },
-            writers: vec![writer], writers_truncated: true, parameter_table: None,
+            writers: vec![writer], writers_truncated: true, parameter_table: None, slot: None,
         },
     }]);
     index.functions.push(caller);

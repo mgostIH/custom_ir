@@ -35,7 +35,7 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
 };
 
-use crate::{CallEdge, CodePtrConditions, Completeness, EdgeKind, FieldWriter, IndirectEvidence, IndirectRecord, ParameterTable, SiteKind, SiteOrigin};
+use crate::{CallEdge, CodePtrConditions, Completeness, DispatchSlot, EdgeKind, FieldWriter, IndirectEvidence, IndirectRecord, ParameterTable, SiteKind, SiteOrigin};
 
 /// Total retained site targets in one function, including targets with no source PC.
 pub const MAX_FUNCTION_EDGES: usize = 4096;
@@ -680,6 +680,7 @@ pub(super) fn join(
                 Some(Origin::Slot { offset, access, vptr }) => {
                     profile.table_run += 1;
                     profile.slots += 1;
+                    row.evidence.slot = Some(DispatchSlot { offset: *offset, vptr: *vptr });
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
                     let mut targets = BTreeSet::new();
                     let width = i64::from(access.width.bits() / 8);
@@ -966,6 +967,117 @@ mod tests {
         assert_eq!(targets(3), [0x2010, 0x3010, 0x4010]);
         // A displacement no constructor stored a table at corroborates nothing.
         assert_eq!(targets(4), Vec::<u64>::new());
+        Ok(())
+    }
+
+    /// Seeded differential for dispatch slots against a direct reading of the
+    /// rule (tables stored at the vptr offset, in read-only memory, whose code
+    /// prefix reaches the slot), with mutant controls: a join that ignored the
+    /// vptr offset, the table's extent, or the read-only requirement must
+    /// disagree with it on the corpus. `IR_FUZZ_SEED`/`IR_FUZZ_CASES` override.
+    #[test]
+    fn slot_join_matches_the_rule_and_kills_its_mutants() -> Result<(), String> {
+        let env = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| match v.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        }).unwrap_or(default);
+        let mut state = env("IR_FUZZ_SEED", 0x5107_7ab1e);
+        let mut next = move |bound: u64| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % bound
+        };
+        let at = |pc: u64| Address { context: ContextId(0), pc };
+        let access = ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
+        let is_code = |w: u64| (0x2000..0x2400).contains(&w) && w.is_multiple_of(0x10);
+        const WRITABLE: u64 = 0x9000;
+        #[derive(Clone, Copy)]
+        enum Mutant { Exact, AnyVptr, NoExtent, Writable }
+        let (mut killed, cases) = ([false; 3], env("IR_FUZZ_CASES", 256));
+        for case in 0..cases {
+            // Tables back to back in read-only memory, some ended by a data word,
+            // and a few in memory the image does not hold read-only.
+            let mut words: Vec<u32> = Vec::new();
+            let mut writable: Vec<u32> = Vec::new();
+            let mut tables = Vec::new();
+            for _ in 0..1 + next(5) {
+                let (list, base) = if next(6) == 0 { (&mut writable, WRITABLE) } else { (&mut words, 0x1000) };
+                tables.push(base + 4 * list.len() as u64);
+                for _ in 0..1 + next(5) {
+                    list.push(if next(5) == 0 { 0 } else { 0x2000 + 0x10 * next(64) as u32 });
+                }
+                if next(3) != 0 {
+                    list.push(0x5555);
+                }
+            }
+            words.push(0x5555);
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let spans = [(0x1000u64, bytes.as_slice())];
+            let image = ir_passes::ReadOnlyImage::new(&spans)?;
+            let mut stores = Vec::new();
+            for &table in &tables {
+                for k in [0, 8, 16] {
+                    if next(3) == 0 {
+                        stores.push((table, k));
+                    }
+                }
+            }
+            let sites: Vec<(i64, Option<i64>)> = (0..6).map(|_| {
+                let offset = 4 * next(8) as i64 + if next(10) == 0 { 2 } else { 0 };
+                (offset, [Some(0), Some(8), Some(16), Some(24), None][next(5) as usize])
+            }).collect();
+            let facts = Facts {
+                sites: sites.iter().enumerate().map(|(n, &(offset, vptr))| IndirectSite {
+                    block: BlockId(n as u32), transfer: Some(Transfer::Context(ContextId(0))),
+                    origin: Some(Origin::Slot { offset, access, vptr }), extension: None, conditions: Default::default(),
+                }).collect(),
+                table_stores: stores.iter().enumerate().map(|(n, &(table, _))| (Site::Inst(BlockId(99), n), table)).collect(),
+                table_store_offsets: stores.iter().enumerate().map(|(n, &(_, k))| (Site::Inst(BlockId(99), n), k)).collect(),
+                ..Facts::default()
+            };
+            let collected = BTreeMap::from([(at(0x100), Collected {
+                facts, sources: BTreeMap::new(), writer_sources: BTreeMap::new(), discovery: Discovered::default(),
+            })]);
+            let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a: Address| is_code(a.pc), Some(&image), &|_| Default::default());
+            // The writable mutant also reads tables the image does not hold read-only.
+            let word = |mutant: Mutant, address: u64| {
+                if matches!(mutant, Mutant::Writable) && address >= WRITABLE {
+                    return writable.get(((address - WRITABLE) / 4) as usize).filter(|_| address.is_multiple_of(4)).map(|&w| u64::from(w));
+                }
+                image.read(address, access).map(|w| w.low_u64())
+            };
+            let rule = |mutant: Mutant, offset: i64, vptr: Option<i64>| -> BTreeSet<u64> {
+                let mut out = BTreeSet::new();
+                let stored = stores.iter().filter(|&&(_, k)| matches!(mutant, Mutant::AnyVptr) || vptr.is_none_or(|v| v == k));
+                for table in stored.map(|&(table, _)| table).collect::<BTreeSet<_>>() {
+                    if offset % 4 == 0 && !matches!(mutant, Mutant::NoExtent) {
+                        let extent = (0..).take_while(|&k| word(mutant, table + 4 * k).is_some_and(|w| w == 0 || is_code(w))).count() as i64;
+                        if extent <= offset / 4 {
+                            continue;
+                        }
+                    }
+                    out.extend(word(mutant, table.wrapping_add_signed(offset)).filter(|&w| is_code(w)));
+                }
+                out
+            };
+            for (n, &(offset, vptr)) in sites.iter().enumerate() {
+                let row = &joined.records[&at(0x100)][n];
+                let got: BTreeSet<u64> = row.targets.iter().map(|&pc| Address::from(pc).pc).collect();
+                if got != rule(Mutant::Exact, offset, vptr) {
+                    return Err(format!("case {case} site {n} (slot {offset:+} vptr {vptr:?}): got {got:x?}, rule {:x?}",
+                        rule(Mutant::Exact, offset, vptr)));
+                }
+                // Observed tables never close the target set.
+                assert_ne!(row.completeness, Completeness::Exhaustive, "case {case} site {n}");
+                assert_eq!(row.evidence.slot, Some(DispatchSlot { offset, vptr }));
+                for (kill, mutant) in killed.iter_mut().zip([Mutant::AnyVptr, Mutant::NoExtent, Mutant::Writable]) {
+                    *kill |= rule(mutant, offset, vptr) != got;
+                }
+            }
+        }
+        assert_eq!(killed, [true; 3], "mutants (any vptr, no extent, writable table) survived {cases} cases");
         Ok(())
     }
 
