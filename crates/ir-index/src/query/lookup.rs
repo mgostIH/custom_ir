@@ -440,9 +440,11 @@ impl Index {
     pub(super) fn function_json(&self, names: &Names<'_>, target: &str, out: &mut impl Write) -> io::Result<()> {
         let functions = names.indexed_functions();
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
-        let Some(f) = functions.get(&entry).copied() else {
-            return Err(io::Error::other(format!("{entry}: no indexed body")));
-        };
+        self.render_function_json(entry, functions.get(&entry).copied(), out)
+    }
+
+    pub(super) fn render_function_json(&self, entry: Pc, f: Option<&FunctionSummary>, out: &mut impl Write) -> io::Result<()> {
+        let f = f.ok_or_else(|| io::Error::other(format!("{entry}: no indexed body")))?;
         let row = serde_json::json!({ "version": self.version, "function": f });
         serde_json::to_writer_pretty(&mut *out, &row).map_err(io::Error::other)?;
         writeln!(out)
@@ -454,10 +456,20 @@ impl Index {
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
         let Some(f) = functions.get(&entry).copied() else {
             let called = self.functions.iter().any(|g| g.calls.iter().any(|edge| edge.target == entry && is_call(edge)));
-            let what = if called { ": referenced as a call target," } else { ":" };
-            return writeln!(out, "Function {}{what} no indexed body", FnName(names, None, entry));
+            return Self::render_missing_function(names, entry, called, out);
         };
-        writeln!(out, "Function {} [{}]", FnName(names, Some(f), entry), tags(f))?;
+        self.render_function(names, f, |pc| functions.get(&pc).map(|f| f.name.as_str()), out)
+    }
+
+    pub(super) fn render_missing_function(names: &Names<'_>, entry: Pc, called: bool, out: &mut impl Write) -> io::Result<()> {
+        let what = if called { ": referenced as a call target," } else { ":" };
+        writeln!(out, "Function {}{what} no indexed body", FnName(names, None, entry))
+    }
+
+    pub(super) fn render_function<'a>(
+        &self, names: &Names<'_>, f: &FunctionSummary, name_at: impl Fn(Pc) -> Option<&'a str>, out: &mut impl Write,
+    ) -> io::Result<()> {
+        writeln!(out, "Function {} [{}]", FnName(names, Some(f), f.entry), tags(f))?;
         writeln!(out, "  blocks {}, ops {}; machine returns {}", f.blocks, f.ops, f.machine_returns)?;
         if !f.machine_return_sites.is_empty() {
             writeln!(out, "  machine-return sites: {}", f.machine_return_sites.iter().map(Pc::to_string).collect::<Vec<_>>().join(" "))?;
@@ -513,8 +525,8 @@ impl Index {
         for d in &f.delegated_accesses {
             let a = &d.access;
             let via = fmt::from_fn(|out| write!(out, " via {} leaf {}",
-                FnName(names, functions.get(&d.callee).copied(), d.callee),
-                FnName(names, functions.get(&d.leaf).copied(), d.leaf)));
+                super::FunctionLabel(names, name_at(d.callee), d.callee),
+                super::FunctionLabel(names, name_at(d.leaf), d.leaf)));
             if a.cell && a.stride == 0 && a.arithmetic == "native" {
                 write!(out, "    {} pointer-cell {:#x}:bv{} field {} bv{}{via}",
                     if a.write { "W" } else { "R" }, a.base, a.cell_width.unwrap_or(a.address_bits),
@@ -538,7 +550,7 @@ impl Index {
         calls.sort_unstable();
         writeln!(out, "  transfers ({}):", calls.len())?;
         for edge in calls {
-            write!(out, "    {} -> {} at {}", edge_label(edge), FnName(names, functions.get(&edge.target).copied(), edge.target), edge.source)?;
+            write!(out, "    {} -> {} at {}", edge_label(edge), super::FunctionLabel(names, name_at(edge.target), edge.target), edge.source)?;
             if is_call(edge) {
                 write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
             }

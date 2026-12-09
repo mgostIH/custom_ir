@@ -1,5 +1,5 @@
 //! Shared index file/argument boundary for the GBA and N64 inspectors. Query mode never decodes code.
-use super::{Index, query::{Direction, QueryOptions, WitnessOptions}};
+use super::{Index, WorkspaceSession, query::{Direction, QueryOptions, WitnessOptions}};
 use crate::HardwareLookup;
 use ir_analysis::{frame::FrameContract, project::{Annotations, FunctionAnnotation, Project, ProvedBodies}};
 use crate::whole::RunProfile;
@@ -111,6 +111,7 @@ macro_rules! query_usage {
         --callers TARGET | --callees TARGET | --function TARGET\n      \
         TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
         --function TARGET          One function's recorded signature, effects, accesses and failure\n      \
+        --address TARGET | --symbol TARGET  Aliases for --function\n      \
         --format text|json         JSON for --function, --explain-unknown, or the --selector-breakdown alone\n      \
         --include-local            Show non-call transfers (only with --callees)\n    \
         --transitive-effects TARGET  Footprint below TARGET along proved direct calls: reachable functions,\n                                   \
@@ -417,7 +418,8 @@ impl IndexOptions {
                     }
                 }
                 "--who-touches" | "--global-struct" | "--callers" | "--callees"
-                | "--top-globals" | "--find" | "--function" | "--transitive-effects" | "--explain-unknown" => {
+                | "--top-globals" | "--find" | "--function" | "--address" | "--symbol" | "--transitive-effects" | "--explain-unknown"
+                    if flag != "--symbol" || result.query_index.is_some() => {
                     let query = value()?
                         .into_string()
                         .map_err(|_| format!("{flag} requires UTF-8"))?;
@@ -494,7 +496,7 @@ impl IndexOptions {
                 };
                 rest.drain(at..at + 2);
                 let supports_json = |(flag, _): &(String, Option<String>)| match flag.as_str() {
-                    "--function" | "--explain-unknown" => true,
+                    "--function" | "--address" | "--symbol" | "--explain-unknown" => true,
                     "--who-touches" | "--global-struct" => result.witnesses.selector_breakdown,
                     _ => false,
                 };
@@ -570,11 +572,30 @@ impl IndexOptions {
         if self.queries.is_empty() {
             index.query_with_project("--stats", None, &mut *out, project.as_ref())?;
         }
-        let options = QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth, json: self.json };
+        let options = self.query_options();
         for (flag, value) in &self.queries {
             index.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, options)?;
         }
         Ok(true)
+    }
+
+    /// Run parsed index queries in an existing session without reopening the archive.
+    pub fn run_session_query(
+        &self, session: &mut WorkspaceSession, out: &mut impl Write, hardware: Option<HardwareNames<'_>>,
+    ) -> Result<(), String> {
+        let project = self.project.as_deref().map(Project::load).transpose()?;
+        if self.queries.is_empty() {
+            return session.query_with_options("--stats", None, out, project.as_ref(), hardware, self.query_options());
+        }
+        let options = self.query_options();
+        for (flag, value) in &self.queries {
+            session.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, options)?;
+        }
+        Ok(())
+    }
+
+    fn query_options(&self) -> QueryOptions {
+        QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth, json: self.json }
     }
 
     pub fn publish(

@@ -26,7 +26,7 @@ pub(super) fn hardware_map(target: Target) -> Option<&'static HardwareLookup<'st
     }
 }
 
-pub(super) fn indexed_hardware(isa: &str) -> Option<ir_index::driver::HardwareNames<'static>> {
+pub(crate) fn indexed_hardware(isa: &str) -> Option<ir_index::driver::HardwareNames<'static>> {
     fn register(name: &str) -> Option<(u64, u64)> {
         arch_gba::hardware::REGISTERS.iter()
             .find(|r| r.name == name || r.name.split('/').any(|alias| alias == name))

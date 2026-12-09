@@ -1,0 +1,214 @@
+//! QIDX v1: little-endian prefix, contiguous JSON bodies, and a checked
+//! directory at EOF. The directory is JSON metadata followed by fixed-size
+//! (end offset, SHA-256) entries, one per function in PC order.
+//!
+//! The cache is an integrity-checked derivative, not an authenticated input.
+//! Bump the format byte if the wire layout or cached stats output changes.
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+
+use ir_analysis::project::Annotations;
+use serde::{Deserialize, Serialize};
+
+use super::sha256::{DigestReader, digest, digest_parts};
+use crate::{CURRENT_SCHEMA_VERSION, FunctionSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
+
+const MAGIC: [u8; 8] = *b"IRQIDX\x01\0";
+pub(super) const PREFIX_LEN: u64 = 8 + 4 + 8 + 32 + 32;
+const ROW_ENTRY_LEN: usize = 8 + 32;
+const MAX_DIRECTORY_BYTES: usize = 256 << 20;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Directory {
+    header: Header,
+    annotations: Annotations,
+    objects: Vec<ObjectName>,
+    selectors: Selectors,
+    stats: String,
+}
+
+struct Row {
+    end: u64,
+    digest: [u8; 32],
+}
+
+pub(super) struct Snapshot {
+    pub(super) index: Index,
+    pub(super) stats: String,
+    selectors: Selectors,
+    rows: Vec<Row>,
+    cache: File,
+    archive: File,
+    archive_digest: [u8; 32],
+    decoded: BTreeMap<usize, FunctionSummary>,
+    buffer: Vec<u8>,
+    full: Option<Index>,
+}
+
+impl Snapshot {
+    pub(super) fn open(source: &Path, cache: &Path) -> Result<Self, String> {
+        let archive = File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
+        let cache_file = File::open(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+        Self::read(archive, cache_file).map_err(|e| format!("{}: {e}", cache.display()))
+    }
+
+    fn read(mut archive: File, mut cache: File) -> io::Result<Self> {
+        if read_array::<8>(&mut cache)? != MAGIC { return Err(invalid("not a supported query cache")); }
+        let version = u32::from_le_bytes(read_array(&mut cache)?);
+        crate::check_schema_version(version).map_err(invalid)?;
+        let offset = u64::from_le_bytes(read_array(&mut cache)?);
+        let archive_digest = read_array(&mut cache)?;
+        let dir_digest = read_array(&mut cache)?;
+        let length = cache.metadata()?.len().checked_sub(offset).and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (8..=MAX_DIRECTORY_BYTES).contains(n))
+            .filter(|_| (PREFIX_LEN..=PREFIX_LEN + MAX_INDEX_BYTES as u64).contains(&offset))
+            .ok_or_else(|| invalid("invalid query directory offset or size"))?;
+        let mut reader = DigestReader::new(&mut archive);
+        io::copy(&mut reader, &mut io::sink())?;
+        if reader.finish() != archive_digest { return Err(invalid("query cache source SHA-256 mismatch")); }
+        cache.seek(SeekFrom::Start(offset))?;
+        let mut bytes = vec![0; length];
+        cache.read_exact(&mut bytes)?;
+        if digest_parts([archive_digest.as_slice(), &bytes]) != dir_digest {
+            return Err(invalid("query directory SHA-256 mismatch"));
+        }
+        let (size, bytes) = bytes.split_first_chunk().ok_or_else(|| invalid("missing query directory size"))?;
+        let json_size = usize::try_from(u64::from_le_bytes(*size)).map_err(invalid)?;
+        let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
+        let Directory { header, annotations, objects, selectors, stats } = serde_json::from_slice(json)?;
+        selectors.validate().map_err(invalid)?;
+        let (rows, extra) = rows.as_chunks::<ROW_ENTRY_LEN>();
+        if !extra.is_empty() || rows.len() != selectors.body_count() { return Err(invalid("query directory row count mismatch")); }
+        let mut previous = PREFIX_LEN;
+        let rows: Vec<_> = rows.iter().map(|bytes| {
+            let (end, digest) = bytes.split_first_chunk().expect("fixed query row directory entry");
+            let end = u64::from_le_bytes(*end);
+            if end <= previous || end - previous > MAX_RECORD_BYTES as u64 || end > offset {
+                return Err(invalid("invalid query body extent"));
+            }
+            previous = end;
+            Ok(Row { end, digest: digest.try_into().expect("fixed record digest size") })
+        }).collect::<io::Result<_>>()?;
+        if previous != offset { return Err(invalid("query body extents do not reach the directory")); }
+        let index = Index { header, annotations, objects, version, ..Default::default() };
+        Ok(Self { index, stats, selectors, rows, cache, archive, archive_digest, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
+    }
+
+    pub(super) fn write(source: &Path, output: &Path) -> Result<(), String> {
+        if output.symlink_metadata().is_ok() { return Err(format!("{}: output already exists", output.display())); }
+        let mut file = File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
+        let (index, fingerprint) = read_archive(&mut file).map_err(|e| format!("{}: {e}", source.display()))?;
+        let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let write = || -> io::Result<()> {
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            {
+                let mut out = BufWriter::new(tmp.as_file_mut());
+                write_snapshot(index, fingerprint, &mut out)?;
+                out.flush()?;
+            }
+            tmp.persist_noclobber(output).map_err(|e| e.error)?;
+            Ok(())
+        };
+        write().map_err(|e| format!("{}: {e}", output.display()))
+    }
+
+    pub(super) fn full_index(&mut self) -> Result<&Index, String> {
+        if self.full.is_none() {
+            let (index, digest) = read_archive(&mut self.archive)?;
+            if digest != self.archive_digest { return Err("query cache source SHA-256 mismatch during full load".into()); }
+            self.full = Some(index);
+        }
+        Ok(self.full.as_ref().expect("loaded full index"))
+    }
+
+    pub(super) fn query_function(
+        &mut self, value: &str, hardware: Option<HardwareNames<'_>>, json: bool, out: &mut impl Write,
+    ) -> Result<(), String> {
+        let entry = self.selectors.select(&self.index, value)?;
+        let body = if let Some(slot) = self.selectors.body_slot(entry) {
+            use std::collections::btree_map::Entry;
+            let record = match self.decoded.entry(slot) {
+                Entry::Occupied(row) => row.into_mut(),
+                Entry::Vacant(row) => {
+                    let start = slot.checked_sub(1).map_or(PREFIX_LEN, |prev| self.rows[prev].end);
+                    let Row { end, digest: expected } = self.rows[slot];
+                    let mut read = || -> io::Result<FunctionSummary> {
+                        self.cache.seek(SeekFrom::Start(start))?;
+                        self.buffer.resize((end - start) as usize, 0);
+                        self.cache.read_exact(&mut self.buffer)?;
+                        if digest(&self.buffer) != expected { return Err(invalid("query body SHA-256 mismatch")); }
+                        let body: FunctionSummary = serde_json::from_slice(&self.buffer)?;
+                        if (body.name.as_str(), body.entry) != self.selectors.body(slot) {
+                            return Err(invalid("query body identity does not match directory"));
+                        }
+                        Ok(body)
+                    };
+                    row.insert(read().map_err(|e| format!("{entry}: {e}"))?)
+                }
+            };
+            Some(&*record)
+        } else { None };
+        self.selectors.render_function(&self.index, entry, body, hardware, json, out)
+    }
+}
+
+fn write_snapshot(index: Index, fingerprint: [u8; 32], out: &mut (impl Write + Seek)) -> io::Result<()> {
+    let (selectors, ordinals) = Selectors::build(&index);
+    let mut stats = Vec::new();
+    index.query("--stats", None, &mut stats).map_err(invalid)?;
+    out.write_all(&[0; PREFIX_LEN as usize])?;
+    let mut buffer = Vec::new();
+    let mut offset = PREFIX_LEN;
+    let mut rows = Vec::with_capacity(ordinals.len() * ROW_ENTRY_LEN);
+    for ordinal in ordinals {
+        buffer.clear();
+        serde_json::to_writer(&mut buffer, &index.functions[ordinal])?;
+        offset += buffer.len() as u64;
+        if buffer.len() > MAX_RECORD_BYTES || offset > PREFIX_LEN + MAX_INDEX_BYTES as u64 {
+            return Err(invalid("query cache body bytes exceed archive limits"));
+        }
+        out.write_all(&buffer)?;
+        rows.extend_from_slice(&offset.to_le_bytes());
+        rows.extend_from_slice(&digest(&buffer));
+    }
+    let directory = Directory {
+        header: index.header, annotations: index.annotations, objects: index.objects, selectors,
+        stats: String::from_utf8(stats).map_err(invalid)?,
+    };
+    buffer.clear();
+    buffer.extend_from_slice(&[0; 8]);
+    serde_json::to_writer(&mut buffer, &directory)?;
+    let json_size = (buffer.len() - 8) as u64;
+    buffer[..8].copy_from_slice(&json_size.to_le_bytes());
+    buffer.extend_from_slice(&rows);
+    if buffer.len() > MAX_DIRECTORY_BYTES { return Err(invalid("query directory exceeds byte limit")); }
+    out.write_all(&buffer)?;
+    out.seek(SeekFrom::Start(0))?;
+    out.write_all(&MAGIC)?;
+    out.write_all(&CURRENT_SCHEMA_VERSION.to_le_bytes())?;
+    out.write_all(&offset.to_le_bytes())?;
+    out.write_all(&fingerprint)?;
+    out.write_all(&digest_parts([fingerprint.as_slice(), &buffer]))
+}
+
+fn read_archive(file: &mut File) -> Result<(Index, [u8; 32]), String> {
+    file.rewind().map_err(|e| e.to_string())?;
+    let mut reader = DigestReader::new(file);
+    let index = Index::read(BufReader::new(&mut reader))?;
+    Ok((index, reader.finish()))
+}
+
+fn invalid(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+fn read_array<const N: usize>(file: &mut File) -> io::Result<[u8; N]> {
+    let mut array = [0; N];
+    file.read_exact(&mut array)?;
+    Ok(array)
+}

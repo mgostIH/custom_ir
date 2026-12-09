@@ -1,0 +1,114 @@
+//! Compact lookup metadata shared by archival and seekable query sessions.
+use std::{collections::BTreeSet, io::Write};
+
+use ir_analysis::Pc;
+use serde::{Deserialize, Serialize};
+
+use super::{FunctionLabel, NameTier, Names, is_call, is_indirect, select_entry, unsourced_calls};
+use crate::{FunctionSummary, Index, driver::HardwareNames, symbol};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Selectors {
+    // The pair is sorted by literal name, then PC. Body slots index this
+    // table in PC order; an alias and a body name can share the same pair.
+    names: Vec<(String, Pc)>,
+    bodies: Vec<usize>,
+    addresses: Vec<Pc>,
+    called: Vec<Pc>,
+}
+
+impl Selectors {
+    pub(crate) fn build(index: &Index) -> (Self, Vec<usize>) {
+        let mut names: Vec<_> = index.functions.iter().map(|f| (f.name.clone(), f.entry))
+            .chain(index.annotations.functions.iter().map(|ann| (ann.name.clone(), ann.address)))
+            .chain(index.exports.iter().flat_map(|table| &table.symbols).filter_map(|s| Some((s.name.clone()?, s.entry?))))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut ordinals: Vec<_> = (0..index.functions.len()).collect();
+        ordinals.sort_unstable_by_key(|&ordinal| index.functions[ordinal].entry);
+        let bodies = ordinals.iter().map(|&ordinal| {
+            let f = &index.functions[ordinal];
+            names.binary_search_by_key(&(f.name.as_str(), f.entry), |(name, pc)| (name.as_str(), *pc))
+                .expect("body name was added above")
+        }).collect();
+        let mut addresses: Vec<_> = names.iter().map(|(_, pc)| *pc).collect();
+        let mut called = Vec::new();
+        for f in &index.functions {
+            for edge in &f.calls {
+                if is_call(edge) { called.push(edge.target); }
+                if is_call(edge) || is_indirect(edge) { addresses.push(edge.target); }
+            }
+            addresses.extend(unsourced_calls(f).flat_map(|site| site.targets.iter().copied()));
+        }
+        addresses.sort_unstable_by_key(|&Pc(context, addr)| (addr, context));
+        addresses.dedup();
+        called.sort_unstable();
+        called.dedup();
+        (Self { names, bodies, addresses, called }, ordinals)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !self.names.windows(2).all(|pair| pair[0] < pair[1])
+            || self.bodies.iter().any(|&i| i >= self.names.len())
+            || !self.bodies.windows(2).all(|pair| self.names[pair[0]].1 < self.names[pair[1]].1)
+            || !self.addresses.windows(2).all(|p| (p[0].1, p[0].0) < (p[1].1, p[1].0))
+            || !self.called.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err("invalid query directory ordering or body slot".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn body_count(&self) -> usize { self.bodies.len() }
+
+    pub(crate) fn body(&self, slot: usize) -> (&str, Pc) {
+        let (name, entry) = &self.names[self.bodies[slot]];
+        (name, *entry)
+    }
+
+    pub(crate) fn body_slot(&self, entry: Pc) -> Option<usize> {
+        self.bodies.binary_search_by_key(&entry, |&i| self.names[i].1).ok()
+    }
+
+    fn name_at(&self, entry: Pc) -> Option<&str> {
+        self.body_slot(entry).map(|slot| self.body(slot).0)
+    }
+
+    fn by_name(&self, value: &str, tier: NameTier) -> BTreeSet<Pc> {
+        match tier {
+            NameTier::Exact => {
+                let from = self.names.partition_point(|(name, _)| name.as_str() < value);
+                self.names[from..].iter().take_while(|(name, _)| name == value).map(|(_, pc)| *pc).collect()
+            }
+            NameTier::Scoped => symbol::query_path(value).map_or_else(BTreeSet::new, |path| {
+                self.names.iter().filter(|(name, _)| symbol::matches(name, &path)).map(|(_, pc)| *pc).collect()
+            }),
+            NameTier::Substring => self.names.iter().filter(|(name, _)| name.contains(value)).map(|(_, pc)| *pc).collect(),
+        }
+    }
+
+    pub(crate) fn select(&self, index: &Index, value: &str) -> Result<Pc, String> {
+        let names = index.query_names(None, None);
+        select_entry(&index.header, value, |value, tier| self.by_name(value, tier), |addr| {
+            let from = self.addresses.partition_point(|pc| pc.1 < addr);
+            self.addresses[from..].iter().take_while(|pc| pc.1 == addr).copied().collect()
+        }, |pc| FunctionLabel(&names, self.name_at(pc), pc).to_string())
+    }
+
+    pub(crate) fn render_function(
+        &self, index: &Index, entry: Pc, body: Option<&FunctionSummary>,
+        hardware: Option<HardwareNames<'_>>, json: bool, out: &mut impl Write,
+    ) -> Result<(), String> {
+        let names: Names<'_> = index.query_names(None, hardware);
+        let result = if json {
+            index.render_function_json(entry, body, out)
+        } else if let Some(body) = body {
+            index.render_function(&names, body, |pc| self.name_at(pc), out)
+        } else {
+            Index::render_missing_function(&names, entry, self.called.binary_search(&entry).is_ok(), out)
+        };
+        result.map_err(|e| e.to_string())
+    }
+}

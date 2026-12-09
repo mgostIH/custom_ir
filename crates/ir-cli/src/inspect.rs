@@ -10,6 +10,7 @@ use ir_passes::MemoryContract;
 use ir_sat::resolve::PathSatResolver;
 
 mod dossier;
+pub(crate) use dossier::indexed_hardware;
 pub(crate) mod executable;
 pub mod fixture;
 mod hybrid;

@@ -1,0 +1,108 @@
+//! A retained workspace for repeated queries over an archival index.
+use std::{fs::File, io::{BufReader, Write}, path::Path};
+
+use ir_analysis::project::Project;
+
+use crate::{Header, Index, driver::HardwareNames, query::{QueryOptions, workspace::Selectors}};
+
+mod sha256;
+mod snapshot;
+
+#[cfg(test)]
+mod tests;
+use snapshot::Snapshot;
+
+/// One validated source index. Targeted requests use its compact function
+/// directory; a seekable session reads and retains only the bodies it uses.
+/// Whole-index requests load the archive once, on demand.
+///
+/// Treat the input files as immutable during the session. A session binds to
+/// the file handles it opens, not to subsequent replacements of their paths.
+pub struct WorkspaceSession {
+    backing: Backing,
+}
+
+enum Backing {
+    Archive { index: Box<Index>, selectors: Selectors, ordinals: Vec<usize>, stats: Option<Vec<u8>> },
+    Seekable(Box<Snapshot>),
+}
+
+impl WorkspaceSession {
+    /// Open the archival index in memory. Accepts the same input as [`Index::read`].
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let index = File::open(path).map(BufReader::new).map_err(|e| e.to_string())
+            .and_then(Index::read).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (selectors, ordinals) = Selectors::build(&index);
+        Ok(Self { backing: Backing::Archive { index: Box::new(index), selectors, ordinals, stats: None } })
+    }
+
+    /// Open an explicit cache after checking its schema, directory integrity
+    /// and exact source SHA-256. A corrupted body fails when requested, before
+    /// decoding or rendering; unrequested body bytes are not read.
+    pub fn open_with_cache(source: impl AsRef<Path>, cache: impl AsRef<Path>) -> Result<Self, String> {
+        let snapshot = Snapshot::open(source.as_ref(), cache.as_ref())?;
+        Ok(Self { backing: Backing::Seekable(Box::new(snapshot)) })
+    }
+
+    /// Build a deterministic cache at a new path. Never replaces an existing
+    /// file, hard link or symlink, including aliases for the input archive.
+    pub fn write_query_cache(source: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<(), String> {
+        Snapshot::write(source.as_ref(), output.as_ref())
+    }
+
+    pub fn header(&self) -> &Header {
+        match &self.backing {
+            Backing::Archive { index, .. } => &index.header,
+            Backing::Seekable(snapshot) => &snapshot.index.header,
+        }
+    }
+
+    /// Run one query with the same arguments and text output as [`Index::query`].
+    pub fn query(&mut self, option: &str, arg: Option<&str>, out: impl Write) -> Result<(), String> {
+        self.query_with_options(option, arg, out, None, None, QueryOptions::default())
+    }
+
+    pub(crate) fn query_with_options(
+        &mut self, option: &str, arg: Option<&str>, mut out: impl Write,
+        project: Option<&Project>, hardware: Option<HardwareNames<'_>>, options: QueryOptions,
+    ) -> Result<(), String> {
+        if let Some(project) = project {
+            let header = self.header();
+            project.check_image(&header.sha1, &header.isa, &header.abi)?;
+        }
+        if option == "--stats" {
+            if arg.is_some() { return Err("--stats takes no argument".into()); }
+            let stats = match &mut self.backing {
+                Backing::Archive { stats, index, .. } => {
+                    if stats.is_none() {
+                        let mut bytes = Vec::new();
+                        index.query("--stats", None, &mut bytes)?;
+                        *stats = Some(bytes);
+                    }
+                    stats.as_deref().expect("computed stats")
+                }
+                Backing::Seekable(snapshot) => snapshot.stats.as_bytes(),
+            };
+            return out.write_all(stats).map_err(|e| e.to_string());
+        }
+        if project.is_none() && matches!(option, "--function" | "--address" | "--symbol") {
+            let value = arg.filter(|s| !s.is_empty()).ok_or_else(|| format!("{option} requires a query argument"))?;
+            return match &mut self.backing {
+                Backing::Archive { index, selectors, ordinals, .. } => {
+                    let entry = selectors.select(index, value)?;
+                    let row = selectors.body_slot(entry).map(|slot| &index.functions[ordinals[slot]]);
+                    selectors.render_function(index, entry, row, hardware, options.json, &mut out)
+                }
+                Backing::Seekable(snapshot) => snapshot.query_function(value, hardware, options.json, &mut out),
+            };
+        }
+        // Project overlays change function selection; whole-graph requests
+        // need the input rows themselves, not just the selector directory.
+        let index = match &mut self.backing {
+            Backing::Archive { index, .. } => index,
+            Backing::Seekable(snapshot) => snapshot.full_index()?,
+        };
+        index.query_with_options(option, arg, out, project, hardware, options)
+    }
+}

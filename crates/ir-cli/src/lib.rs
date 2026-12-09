@@ -20,6 +20,7 @@ mod learn;
 pub mod n64;
 pub mod output;
 pub mod pe;
+mod query;
 mod scorecard;
 pub mod verify;
 
@@ -50,10 +51,17 @@ a missing image is an error, never a skip.";
 
 /// Usage of `custom-ir query`, followed by the shared query flags.
 pub const QUERY_USAGE: &str = "\
-Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS]
+Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
+       custom-ir query INDEX [--cache FILE] --batch
+       custom-ir query INDEX --write-query-cache OUTPUT
 
-Query an existing index snapshot without lifting or loading a ROM; the same as
-custom-ir inspect --query-index INDEX QUERY... Queries and filters:";
+Query an existing snapshot without lifting. --cache reads an explicit,
+source-checked query cache. --write-query-cache creates a new file without
+replacing any existing path. --batch reads one JSON array of flags per line,
+runs them in one session, and concatenates the normal query output.
+Example batch line: [\"--function\", \"0x1234\", \"--format\", \"json\"]
+
+Queries and filters:";
 
 /// Run the CLI on `args` (without the program name). Exit status: 0 on success;
 /// 1 on an error or (for `verify`/`check`) a counterexample; 2 on a `verify`/`check`
@@ -73,14 +81,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             help(Some(&OsString::from("query")))
         }
         Some((Some("query"), _)) => {
-            let Some((index, queries)) = strings(rest).ok().and_then(|args| {
-                let (index, queries) = args.split_first()?;
-                (!index.starts_with('-')).then(|| (index.clone(), queries.to_vec()))
-            }) else {
-                return finish("query", Err("usage: custom-ir query INDEX QUERY... (see custom-ir help query)".into()));
-            };
-            let args = ["--query-index".to_owned(), index].into_iter().chain(queries);
-            finish("query", stdout(|out| inspect::run_to(args, out)))
+            finish("query", strings(rest).and_then(|args| stdout(|out| query::run(args, io::stdin().lock(), out))))
         }
         Some((Some("diff"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => {
             help(Some(&OsString::from("diff")))

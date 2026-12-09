@@ -11,6 +11,7 @@ mod reach;
 mod selector_evidence;
 use crate::symbol;
 mod unknown;
+pub(super) mod workspace;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Direction {
@@ -91,19 +92,7 @@ impl Index {
         if let Some(project) = project {
             project.check_image(&self.header.sha1, &self.header.isa, &self.header.abi)?;
         }
-        let names = Names {
-            stored: &self.annotations,
-            overlay: project.map(|p| &p.annotations),
-            project,
-            hardware,
-            functions: &self.functions,
-            lifter: register_model(&self.header).map(|(lifter, _)| lifter),
-            abi: register_model(&self.header).map(|(_, abi)| abi),
-            objects: &self.objects,
-            labels: OnceCell::new(),
-            exact_labels: OnceCell::new(),
-            indexed: OnceCell::new(),
-        };
+        let names = self.query_names(project, hardware);
         let required = || arg.filter(|s| !s.is_empty()).ok_or_else(|| format!("{option} requires a query argument"));
         let result = match option {
             "--callers" | "--callees" => self.query_calls(&names, option, required()?, options.include_local, &mut out),
@@ -156,8 +145,8 @@ impl Index {
                 self.call_paths(&names, ends, depth, options.witnesses.cap(5), &mut out)
             }
             "--find" => self.find(&names, required()?, &mut out),
-            "--function" if options.json => self.function_json(&names, required()?, &mut out),
-            "--function" => self.describe_function(&names, required()?, &mut out),
+            "--function" | "--address" | "--symbol" if options.json => self.function_json(&names, required()?, &mut out),
+            "--function" | "--address" | "--symbol" => self.describe_function(&names, required()?, &mut out),
             "--failures" => {
                 if arg.is_some() {
                     return Err("--failures takes no argument".into());
@@ -169,64 +158,49 @@ impl Index {
         result.map_err(|e| e.to_string())
     }
 
-    fn address(&self, value: &str) -> Option<u64> {
-        let digits = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
-        let addr = u64::from_str_radix(digits, 16).ok()?;
-        Some(if self.header.isa == "mips" && (0x8000_0000..=0xffff_ffff).contains(&addr) {
-            (addr as i32 as i64) as u64
-        } else {
-            addr
-        })
+    fn query_names<'a>(&'a self, project: Option<&'a Project>, hardware: Option<HardwareNames<'a>>) -> Names<'a> {
+        let model = register_model(&self.header);
+        Names {
+            stored: &self.annotations,
+            overlay: project.map(|p| &p.annotations),
+            project,
+            hardware,
+            functions: &self.functions,
+            lifter: model.map(|(lifter, _)| lifter),
+            abi: model.map(|(_, abi)| abi),
+            objects: &self.objects,
+            labels: OnceCell::new(),
+            exact_labels: OnceCell::new(),
+            indexed: OnceCell::new(),
+        }
     }
 
     fn select_function(&self, names: &Names<'_>, value: &str, functions: &BTreeMap<Pc, &FunctionSummary>) -> Result<Pc, String> {
         let aliases = || self.exports.iter().flat_map(|table| &table.symbols)
             .filter_map(|symbol| Some((symbol.entry?, symbol.name.as_deref()?)));
-        // Tiers: a literal name, else whole trailing scope components of a
-        // mangled C++ name (`Class::method`), else (below) a raw substring.
-        #[derive(Clone, Copy)]
-        enum Tier { Exact, Scoped, Substring }
-        let matches_name = |name: &str, tier: Tier| {
+        let matches_name = |name: &str, tier: NameTier| {
             let scoped = symbol::query_path(name);
             let hit = |s: &str| match tier {
-                Tier::Exact => s == name,
-                Tier::Scoped => scoped.as_ref().is_some_and(|path| symbol::matches(s, path)),
-                Tier::Substring => s.contains(name),
+                NameTier::Exact => s == name,
+                NameTier::Scoped => scoped.as_ref().is_some_and(|path| symbol::matches(s, path)),
+                NameTier::Substring => s.contains(name),
             };
             functions.values().filter(|f| hit(&f.name)).map(|f| f.entry)
                 .chain(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)))
                 .chain(aliases().filter_map(|(pc, alias)| hit(alias).then_some(pc)))
                 .collect::<BTreeSet<_>>()
         };
-        let named = |name: &str| Some(matches_name(name, Tier::Exact)).filter(|set| !set.is_empty())
-            .unwrap_or_else(|| matches_name(name, Tier::Scoped));
-        let (qualifier, coordinate) = value.rsplit_once('@').map_or((None, value), |(name, coord)| (Some(name), coord));
-        let (raw, context) = coordinate.split_once("/ctx").map_or((coordinate, None), |(raw, ctx)| (raw, Some(ctx)));
-        let exact = named(value);
-        let literal = value.starts_with("0x") || value.starts_with("0X") || value.starts_with(|c: char| c.is_ascii_digit());
-        let matches: Vec<_> = if !literal && !exact.is_empty() {
-            exact.into_iter().collect()
-        } else if let Some(addr) = self.address(raw) {
-            let context = context.map(str::parse::<u32>).transpose().map_err(|_| format!("invalid context in {value:?}"))?;
-            let qualified = qualifier.map(named);
-            let mut available: BTreeSet<_> = functions.keys().copied().collect();
-            available.extend(self.functions.iter().flat_map(|f| f.calls.iter().filter(|edge| is_call(edge) || is_indirect(edge)).map(|edge| edge.target)));
-            available.extend(self.functions.iter().flat_map(unsourced_calls).flat_map(|site| site.targets.iter().copied()));
-            available.extend(names.function_entries());
-            available.extend(aliases().map(|(pc, _)| pc));
-            available.into_iter().filter(|&pc| {
-                pc.1 == addr && context.is_none_or(|context| pc.0 == context)
-                    && qualified.as_ref().is_none_or(|names| names.contains(&pc))
-            }).collect()
-        } else {
-            matches_name(value, Tier::Substring).into_iter().collect()
+        let addresses = |addr| {
+            functions.keys().copied()
+                .chain(self.functions.iter().flat_map(|f| f.calls.iter().filter(|edge| is_call(edge) || is_indirect(edge)).map(|edge| edge.target)))
+                .chain(self.functions.iter().flat_map(unsourced_calls).flat_map(|site| site.targets.iter().copied()))
+                .chain(names.function_entries())
+                .chain(aliases().map(|(pc, _)| pc))
+                .filter(|pc| pc.1 == addr).collect()
         };
-        match matches.as_slice() {
-            &[entry] => Ok(entry),
-            [] => Err(format!("no indexed function or target matching {value:?}")),
-            many => Err(format!("ambiguous function {value:?}: {} (use a name@PC/context or PC/context)",
-                many.iter().map(|&pc| format!("{}", FnName(names, functions.get(&pc).copied(), pc))).collect::<Vec<_>>().join(", "))),
-        }
+        select_entry(&self.header, value, matches_name, addresses, |pc| {
+            FnName(names, functions.get(&pc).copied(), pc).to_string()
+        })
     }
 
     fn indirect_sites(&self, names: &Names<'_>, focus: Option<Pc>, opts: WitnessOptions, out: &mut impl Write) -> io::Result<()> {
@@ -446,7 +420,7 @@ impl Index {
         if !matches.is_empty() {
             return Err(format!("ambiguous global {value:?}: {} (use a numeric address)", matches.iter().map(|s| format!("{s}")).collect::<Vec<_>>().join(", ")));
         }
-        self.address(value).map(Selector::Address).ok_or_else(|| format!("unknown global name or address {value:?}"))
+        address(&self.header, value).map(Selector::Address).ok_or_else(|| format!("unknown global name or address {value:?}"))
     }
 
     fn stats(&self, layouts: &[Layout<'_>], out: &mut impl Write) -> io::Result<()> {
@@ -699,6 +673,54 @@ impl Index {
     }
 }
 
+fn address(header: &Header, value: &str) -> Option<u64> {
+    let digits = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
+    let addr = u64::from_str_radix(digits, 16).ok()?;
+    Some(if header.isa == "mips" && (0x8000_0000..=0xffff_ffff).contains(&addr) {
+        (addr as i32 as i64) as u64
+    } else {
+        addr
+    })
+}
+
+#[derive(Clone, Copy)]
+enum NameTier { Exact, Scoped, Substring }
+
+fn select_entry(
+    header: &Header,
+    value: &str,
+    by_name: impl Fn(&str, NameTier) -> BTreeSet<Pc>,
+    by_address: impl FnOnce(u64) -> BTreeSet<Pc>,
+    label: impl Fn(Pc) -> String,
+) -> Result<Pc, String> {
+    let named = |name| {
+        let exact = by_name(name, NameTier::Exact);
+        if exact.is_empty() { by_name(name, NameTier::Scoped) } else { exact }
+    };
+    let (qualifier, coordinate) = value.rsplit_once('@').map_or((None, value), |(name, coord)| (Some(name), coord));
+    let (raw, context) = coordinate.split_once("/ctx").map_or((coordinate, None), |(raw, ctx)| (raw, Some(ctx)));
+    let literal = value.starts_with("0x") || value.starts_with("0X") || value.starts_with(|c: char| c.is_ascii_digit());
+    let exact = if literal { BTreeSet::new() } else { named(value) };
+    let matches = if !exact.is_empty() {
+        exact
+    } else if let Some(addr) = address(header, raw) {
+        let context = context.map(str::parse::<u32>).transpose().map_err(|_| format!("invalid context in {value:?}"))?;
+        let qualified = qualifier.map(named);
+        let mut available = by_address(addr);
+        available.retain(|pc| context.is_none_or(|context| pc.0 == context)
+            && qualified.as_ref().is_none_or(|names| names.contains(pc)));
+        available
+    } else {
+        by_name(value, NameTier::Substring)
+    };
+    match matches.len() {
+        0 => Err(format!("no indexed function or target matching {value:?}")),
+        1 => Ok(*matches.first().expect("single function match")),
+        _ => Err(format!("ambiguous function {value:?}: {} (use a name@PC/context or PC/context)",
+            matches.into_iter().map(label).collect::<Vec<_>>().join(", "))),
+    }
+}
+
 /// The register names and ABI of the image an index was built for.
 fn register_model(header: &Header) -> Option<(&'static dyn Lifter, &'static Abi<'static>)> {
     match (header.isa.as_str(), header.abi.as_str()) {
@@ -897,16 +919,23 @@ struct FnName<'a, 'b>(&'a Names<'b>, Option<&'a FunctionSummary>, Pc);
 
 impl fmt::Display for FnName<'_, '_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        FunctionLabel(self.0, self.1.map(|f| f.name.as_str()), self.2).fmt(out)
+    }
+}
+
+struct FunctionLabel<'a, 'b>(&'a Names<'b>, Option<&'a str>, Pc);
+
+impl fmt::Display for FunctionLabel<'_, '_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(human) = self.0.function(self.2) {
             write!(out, "{human}@{} [human]", self.2)?;
-            if let Some(function) = self.1 && function.name != human && !function.name.is_empty() {
-                write!(out, " (indexed name {})", function.name)?;
+            if let Some(name) = self.1 && name != human && !name.is_empty() {
+                write!(out, " (indexed name {name})")?;
             }
             Ok(())
-        } else if let Some(function) = self.1 && !function.name.is_empty() {
-            write!(out, "{}@{}", function.name, self.2)
+        } else if let Some(name) = self.1.filter(|name| !name.is_empty()) {
+            write!(out, "{name}@{}", self.2)
         } else if let Some(label) = self.0.label_at(self.2.1) {
-            // A target with no row, named by a label of the image (an import).
             write!(out, "{label}@{}", self.2)
         } else {
             write!(out, "{}", self.2)
