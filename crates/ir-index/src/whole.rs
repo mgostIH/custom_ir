@@ -139,43 +139,6 @@ impl<'e> Attempt<'e> {
     }
 }
 
-/// One thread counted in a shared tally of analysis threads at work, until dropped.
-struct Busy<'a>(&'a AtomicUsize);
-
-impl<'a> Busy<'a> {
-    fn enter(tally: &'a AtomicUsize) -> Self {
-        tally.fetch_add(1, Ordering::AcqRel);
-        Self(tally)
-    }
-
-    /// Up to `want` more threads, as far as the tally stays within `limit`;
-    /// never waits for capacity.
-    fn enlist(tally: &'a AtomicUsize, want: usize, limit: usize) -> Vec<Self> {
-        let mut current = tally.load(Ordering::Acquire);
-        loop {
-            let count = want.min(limit.saturating_sub(current));
-            if count == 0 {
-                return Vec::new();
-            }
-            match tally.compare_exchange_weak(current, current + count, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return (0..count).map(|_| Self(tally)).collect(),
-                Err(now) => current = now,
-            }
-        }
-    }
-
-    /// More threads are at work than `limit`: a component started meanwhile.
-    fn over(&self, limit: usize) -> bool {
-        self.0.load(Ordering::Acquire) > limit
-    }
-}
-
-impl Drop for Busy<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 impl Index<usize> for Members {
     type Output = CatalogEntry;
 
@@ -1810,13 +1773,9 @@ fn build_once(
     let slots: Vec<Mutex<Option<CatalogEntry>>> = catalog.into_iter().map(|item| Mutex::new(Some(item))).collect();
     let cache = Mutex::new(cache);
     let peaks = Mutex::new(peaks);
-    // Analysis threads at work: component workers, and fallback helpers that
-    // only take capacity no worker is using.
-    let busy = AtomicUsize::new(0);
     // One component, analyzed from its members' bodies and the summaries its
     // callees published (or replayed from an earlier build's record).
-    let task = |id: usize, reloader: &schedule::Reloader| -> Result<ComponentOutput, String> {
-        let _working = Busy::enter(&busy);
+    let task = |id: usize, reloader: &schedule::Reloader, permits: &schedule::Permits<'_>| -> Result<ComponentOutput, String> {
         let mut catalog = Members::take(&slots, &components[id]);
         let mut members = components[id].clone();
         members.retain(|&i| catalog[i].wire.failure.is_none());
@@ -2140,19 +2099,16 @@ fn build_once(
                     attempt.imports = BTreeMap::new();
                     error
                 };
-                let helpers = if jobs > 1 { Busy::enlist(&busy, attempts.len().saturating_sub(1), jobs) } else { Vec::new() };
+                let helpers = if jobs > 1 { permits.enlist(attempts.len().saturating_sub(1)) } else { Vec::new() };
                 if helpers.is_empty() {
                     return attempts.iter_mut().map(run).collect();
                 }
                 let next = AtomicUsize::new(0);
                 let slots: Vec<Mutex<(&mut Alone<'_>, Option<String>)>> =
                     attempts.iter_mut().map(|attempt| Mutex::new((attempt, None))).collect();
-                // A helper stops taking attempts once a component started beside it
-                // would put more than `jobs` threads to work; this worker finishes them.
-                let work = |permit: Option<&Busy<'_>>| loop {
-                    if permit.is_some_and(|permit| permit.over(jobs)) {
-                        break;
-                    }
+                // Each helper holds a scheduler permit until its attempts run out, so
+                // total active analysis threads never exceed `jobs`.
+                let work = || loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(slot) = slots.get(k) else { break };
                     let mut slot = schedule::lock(slot);
@@ -2161,12 +2117,15 @@ fn build_once(
                 };
                 std::thread::scope(|scope| {
                     for permit in helpers {
-                        // A thread the system refuses leaves its share to the others.
-                        if std::thread::Builder::new().spawn_scoped(scope, move || work(Some(&permit))).is_err() {
+                        // A thread the system refuses drops its permit and leaves its share to the others.
+                        if std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let _permit = permit;
+                            work();
+                        }).is_err() {
                             break;
                         }
                     }
-                    work(None);
+                    work();
                 });
                 slots.into_iter().map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).1).collect()
             };

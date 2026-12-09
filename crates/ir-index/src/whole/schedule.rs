@@ -34,7 +34,40 @@ struct State {
     ready: BinaryHeap<Reverse<usize>>,
     remaining: Vec<usize>,
     finished: usize,
+    next_merge: usize,
+    active: usize,
+    limit: usize,
     error: Option<String>,
+}
+
+/// Shared worker-capacity pool for sub-tasks (such as side-by-side SCC-fallback
+/// singleton retries) so active analysis threads never exceed `jobs`.
+pub(super) struct Permits<'a> {
+    state: &'a Mutex<State>,
+    wake: &'a Condvar,
+}
+
+pub(super) struct Permit<'a> {
+    state: &'a Mutex<State>,
+    wake: &'a Condvar,
+}
+
+impl<'a> Permits<'a> {
+    pub(super) fn enlist(&self, want: usize) -> Vec<Permit<'a>> {
+        let mut s = lock(self.state);
+        let count = if s.error.is_some() { 0 } else { want.min(s.limit.saturating_sub(s.active)) };
+        s.active += count;
+        (0..count).map(|_| Permit { state: self.state, wake: self.wake }).collect()
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        let mut s = lock(self.state);
+        s.active = s.active.saturating_sub(1);
+        drop(s);
+        self.wake.notify_all();
+    }
 }
 
 /// Marks the run failed if a worker unwinds, so that the others stop waiting.
@@ -43,21 +76,59 @@ struct Unwinding<'a>(&'a Mutex<State>, &'a Condvar);
 impl Drop for Unwinding<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            lock(self.0).error.get_or_insert_with(|| "a component worker panicked".into());
+            let mut s = lock(self.0);
+            s.error.get_or_insert_with(|| "a component worker panicked".into());
+            drop(s);
             self.1.notify_all();
         }
     }
 }
 
+/// Releases one active component slot even if `task` unwinds.
+struct ActiveSlot<'a>(&'a Mutex<State>, &'a Condvar, bool);
+
+impl<'a> ActiveSlot<'a> {
+    fn finish(mut self) {
+        self.2 = false;
+    }
+}
+
+impl Drop for ActiveSlot<'_> {
+    fn drop(&mut self) {
+        if self.2 {
+            let mut s = lock(self.0);
+            s.active = s.active.saturating_sub(1);
+            drop(s);
+            self.1.notify_all();
+        }
+    }
+}
+
+const MIN_DISPATCH_WINDOW: usize = 1024;
+
 /// Run `task` once per component on up to `jobs` threads (at least one), each
 /// after every component of `callees[id]`, while this thread answers the
 /// workers' rediscovery requests with `load`. `merge` takes the results in
-/// component order as soon as each earlier one has merged, so at most the
-/// out-of-order window waits. The first error stops the run.
+/// component order as soon as each earlier one has merged, with a bounded
+/// out-of-order dispatch window when component IDs are topological (`callee < id`).
+/// The first error stops the run.
 pub(super) fn run<T: Send>(
     jobs: usize,
     callees: &[BTreeSet<usize>],
-    task: &(dyn Fn(usize, &Reloader) -> Result<T, String> + Sync),
+    task: &(dyn Fn(usize, &Reloader, &Permits<'_>) -> Result<T, String> + Sync),
+    merge: &mut (dyn FnMut(T) + Send),
+    load: &mut dyn FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(), String> {
+    let limit = jobs.clamp(1, callees.len().max(1));
+    let window = limit.saturating_mul(128).max(MIN_DISPATCH_WINDOW);
+    run_with_window(jobs, window, callees, task, merge, load)
+}
+
+fn run_with_window<T: Send>(
+    jobs: usize,
+    window: usize,
+    callees: &[BTreeSet<usize>],
+    task: &(dyn Fn(usize, &Reloader, &Permits<'_>) -> Result<T, String> + Sync),
     merge: &mut (dyn FnMut(T) + Send),
     load: &mut dyn FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(), String> {
@@ -65,6 +136,9 @@ pub(super) fn run<T: Send>(
     if n == 0 {
         return Ok(());
     }
+    let limit = jobs.clamp(1, n);
+    let window = window.max(limit);
+    let topological = callees.iter().enumerate().all(|(id, set)| set.iter().all(|&c| c < id));
     let mut users = vec![Vec::new(); n];
     for (id, set) in callees.iter().enumerate() {
         for &callee in set {
@@ -75,6 +149,9 @@ pub(super) fn run<T: Send>(
         ready: (0..n).filter(|&id| callees[id].is_empty()).map(Reverse).collect(),
         remaining: callees.iter().map(BTreeSet::len).collect(),
         finished: 0,
+        next_merge: 0,
+        active: 0,
+        limit,
         error: None,
     });
     let wake = Condvar::new();
@@ -82,11 +159,12 @@ pub(super) fn run<T: Send>(
     let merged = Mutex::new((0usize, BTreeMap::<usize, T>::new(), merge));
     let (requests, served) = mpsc::channel::<Request>();
     std::thread::scope(|scope| {
-        for _ in 0..jobs.clamp(1, n) {
+        for _ in 0..limit {
             let reloader = Reloader(requests.clone());
             let (state, wake, merged, users) = (&state, &wake, &merged, &users);
             let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
                 let _unwinding = Unwinding(state, wake);
+                let permits = Permits { state, wake };
                 loop {
                     let id = {
                         let mut s = lock(state);
@@ -94,14 +172,21 @@ pub(super) fn run<T: Send>(
                             if s.error.is_some() || s.finished == n {
                                 return;
                             }
-                            if let Some(Reverse(id)) = s.ready.pop() {
+                            if s.active < s.limit
+                                && let Some(&Reverse(id)) = s.ready.peek()
+                                && (!topological || id < s.next_merge.saturating_add(window))
+                            {
+                                s.ready.pop();
+                                s.active += 1;
                                 break id;
                             }
                             s = wake.wait(s).unwrap_or_else(PoisonError::into_inner);
                         }
                     };
-                    let result = task(id, &reloader);
+                    let active_slot = ActiveSlot(state, wake, true);
+                    let result = task(id, &reloader, &permits);
                     let ok = result.is_ok();
+                    let mut advanced = None;
                     match result {
                         Ok(value) => {
                             let mut m = lock(merged);
@@ -111,12 +196,18 @@ pub(super) fn run<T: Send>(
                                 merge(value);
                                 *next += 1;
                             }
+                            advanced = Some(*next);
                         }
                         Err(error) => {
                             lock(state).error.get_or_insert(error);
                         }
                     }
+                    active_slot.finish();
                     let mut s = lock(state);
+                    s.active = s.active.saturating_sub(1);
+                    if let Some(next) = advanced {
+                        s.next_merge = s.next_merge.max(next);
+                    }
                     if ok {
                         s.finished += 1;
                         for &user in &users[id] {
@@ -164,7 +255,7 @@ mod tests {
         for jobs in [1, 3] {
             let started = Mutex::new(Vec::new());
             let finished = Mutex::new(BTreeSet::new());
-            let task = |id: usize, _: &super::Reloader| {
+            let task = |id: usize, _: &super::Reloader, _: &super::Permits<'_>| {
                 if !callees[id].iter().all(|c| super::lock(&finished).contains(c)) {
                     return Err(format!("component {id} started before a callee finished"));
                 }
@@ -180,7 +271,7 @@ mod tests {
                 assert_eq!(*super::lock(&started), [0, 1, 2, 3, 4]);
             }
         }
-        let failing = |id: usize, _: &super::Reloader| if id == 2 { Err("boom".to_owned()) } else { Ok(()) };
+        let failing = |id: usize, _: &super::Reloader, _: &super::Permits<'_>| if id == 2 { Err("boom".to_owned()) } else { Ok(()) };
         assert_eq!(run(4, &callees, &failing, &mut |()| {}, &mut |_| Err("none".into())), Err("boom".into()));
         // More threads than components, and no components, both run.
         assert_eq!(run(1 << 20, &callees[..1], &failing, &mut |()| {}, &mut |_| Err("none".into())), Ok(()));
@@ -192,11 +283,54 @@ mod tests {
     fn workers_rediscover_through_the_scheduling_thread() -> Result<(), String> {
         let callees = vec![BTreeSet::new(); 4];
         let mut served = 0;
-        let task = |_: usize, reloader: &super::Reloader| reloader.load(ir_core::provenance::Address { context: ir_core::ast::ContextId(0), pc: 4 })
+        let task = |_: usize, reloader: &super::Reloader, _: &super::Permits<'_>| reloader.load(ir_core::provenance::Address { context: ir_core::ast::ContextId(0), pc: 4 })
             .map(|found| found.functions.len());
         let mut out = Vec::new();
         run(2, &callees, &task, &mut |value| out.push(value), &mut |_| { served += 1; Ok(Default::default()) })?;
         assert_eq!((out, served), (vec![0; 4], 4));
+        Ok(())
+    }
+
+    #[test]
+    fn permits_and_dispatch_window_bound_concurrency_and_unmerged_results() -> Result<(), String> {
+        use std::sync::{Barrier, atomic::{AtomicUsize, Ordering}};
+        let n = 80usize;
+        let window = 16usize;
+        let callees = vec![BTreeSet::new(); n];
+        let running = AtomicUsize::new(0);
+        let peak_running = AtomicUsize::new(0);
+        let unmerged = AtomicUsize::new(0);
+        let peak_unmerged = AtomicUsize::new(0);
+        let hold_zero = Barrier::new(2);
+        let jobs = 4usize;
+        let task = |id: usize, _: &super::Reloader, permits: &super::Permits<'_>| {
+            let now = running.fetch_add(1, Ordering::AcqRel) + 1;
+            peak_running.fetch_max(now, Ordering::AcqRel);
+            if id == 0 {
+                // Enlist helper threads while holding component 0: total active threads must stay <= jobs.
+                let helpers = permits.enlist(8);
+                let with_helpers = running.fetch_add(helpers.len(), Ordering::AcqRel) + helpers.len();
+                peak_running.fetch_max(with_helpers, Ordering::AcqRel);
+                running.fetch_sub(helpers.len(), Ordering::AcqRel);
+                drop(helpers);
+                hold_zero.wait();
+            } else if id == window - 1 {
+                // Component `window - 1` is inside the initial window (`0 + window`), so it runs and releases 0.
+                hold_zero.wait();
+            }
+            unmerged.fetch_add(1, Ordering::AcqRel);
+            running.fetch_sub(1, Ordering::AcqRel);
+            Ok(id)
+        };
+        let mut merged = Vec::with_capacity(n);
+        super::run_with_window(jobs, window, &callees, &task, &mut |id| {
+            let waiting = unmerged.fetch_sub(1, Ordering::AcqRel);
+            peak_unmerged.fetch_max(waiting, Ordering::AcqRel);
+            merged.push(id);
+        }, &mut |_| Err("none".into()))?;
+        assert_eq!(merged, (0..n).collect::<Vec<_>>());
+        assert!(peak_running.load(Ordering::Acquire) <= jobs, "exceeded jobs: {}", peak_running.load(Ordering::Acquire));
+        assert!(peak_unmerged.load(Ordering::Acquire) <= window, "unbounded pending merge buffer: {}", peak_unmerged.load(Ordering::Acquire));
         Ok(())
     }
 }
