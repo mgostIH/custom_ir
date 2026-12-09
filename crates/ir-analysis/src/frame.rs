@@ -583,13 +583,22 @@ fn stack_taint(inst: &Inst, values: &Values) -> Fact {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PrologueCanary {
+    store: Site,
+    slot: (i64, Width),
+    endian: Endian,
+    key: StackAddress,
+}
+
 fn result(
     inst: &Inst,
+    site: Site,
     values: &Values,
     regs: &Registers,
     abi: &Abi<'_>,
     contract: FrameContract,
-    canary: Option<((i64, Width), StackAddress)>,
+    canary: Option<&PrologueCanary>,
 ) -> Fact {
     if let Op::ReadReg(reg, width) = inst.op {
         let fact = regs.get(&reg).copied().unwrap_or(Fact::Unknown);
@@ -634,12 +643,21 @@ fn result(
     } else if inst.op.is_pure() {
         exact_result(inst, values, abi).unwrap_or_else(|| stack_taint(inst, values))
     } else if let Op::ReadMem(access) = inst.op
-        && let Some(((canary_offset, canary_width), key)) = canary
-        && access.width == canary_width
+        && let Some(canary) = canary
+        && access.width == canary.slot.1
+        // The entry block has no predecessors, so the store dominates every
+        // reachable load except earlier loads in that block.
+        && !matches!(site, Site::Inst(BlockId(0), _) if site <= canary.store)
         && let Fact::Stack(address) = operand(values, &inst.args[0])
-        && address.displacement(abi, contract) == Some(canary_offset)
+        && address.displacement(abi, contract) == Some(canary.slot.0)
     {
-        Fact::CanaryXor(key)
+        if access.endian == canary.endian {
+            Fact::CanaryXor(canary.key)
+        } else {
+            // The byte-swapped value still derives from SP, but the
+            // original key no longer cancels it.
+            Fact::StackUnknown
+        }
     } else {
         // A load does not derive its payload from its address. Stores of stack-derived
         // values already make the frame ineligible for splitting.
@@ -750,7 +768,7 @@ fn owned_home_slot(abi: &Abi<'_>, contract: FrameContract, offset: i64, width: W
 
 struct ProtectedSpills {
     local_low: Option<i64>,
-    locals: BTreeSet<(i64, Width)>,
+    local_candidates: BTreeSet<(i64, Width)>,
     home: BTreeSet<(i64, Width)>,
 }
 
@@ -765,7 +783,7 @@ fn prologue_spills(
 ) -> ProtectedSpills {
     let mut out = ProtectedSpills {
         local_low: None,
-        locals: BTreeSet::new(),
+        local_candidates: BTreeSet::new(),
         home: BTreeSet::new(),
     };
     let entry = &f.blocks[0];
@@ -804,18 +822,17 @@ fn prologue_spills(
         let [Site::Inst(BlockId(0), store)] = slot.writes[..] else { return false };
         matches!(&entry.insts[store].args[..], [_, Operand::Value(value)] if entry_values.contains_key(value))
     };
-    let local_candidates: BTreeSet<_> = slots.iter()
+    out.local_candidates = slots.iter()
         .filter(|(_, slot)| slot.kind == SlotKind::Local && is_entry_save(slot))
         .map(|(&key, _)| key)
         .collect();
-    if let Some(low) = local_candidates.iter().map(|&(offset, _)| offset).min() {
+    if let Some(low) = out.local_candidates.iter().map(|&(offset, _)| offset).min() {
         // No other recovered access may overlap the region from the lowest spill to entry SP.
         let overlaps = |&(offset, width): &(i64, Width)| {
             offset < 0 && offset.saturating_add(i64::from(width.bits() / 8)) > low
         };
-        if slots.keys().filter(|key| overlaps(key)).all(|key| local_candidates.contains(key)) {
+        if slots.keys().filter(|key| overlaps(key)).all(|key| out.local_candidates.contains(key)) {
             out.local_low = Some(low);
-            out.locals = local_candidates;
         }
     }
     if abi.call_return_stack_adjust > 0 && abi.call_stack_home > 0 {
@@ -834,6 +851,72 @@ fn prologue_spills(
         }
     }
     out
+}
+
+/// Check only the payload of each late spill, without using stack contents or
+/// the canary-refined CFG. The spill does not itself become a private slot.
+fn saves_entry_registers<'a>(
+    f: &Function, abi: &Abi<'_>, slots: impl Iterator<Item = &'a Slot>,
+) -> bool {
+    let mut stores = Vec::new();
+    for slot in slots {
+        let [Site::Inst(block, index)] = slot.writes[..] else { return false };
+        // Entry-block saves already had their chance in `prologue_spills`.
+        if block == BlockId(0) {
+            return false;
+        }
+        let [_, Operand::Value(value)] = f.blocks[block.0 as usize].insts[index].args[..] else { return false };
+        stores.push(value);
+    }
+    if stores.is_empty() {
+        return true;
+    }
+
+    let mut sources = HashMap::new();
+    let mut clobbers = Vec::with_capacity(f.blocks.len());
+    // A larger register bank is fine; only the first 64 callee-saved registers
+    // participate in this optional proof.
+    let mask = |reg| abi.callee_saved.iter().take(64).position(|&r| r == reg)
+        .filter(|_| reg != abi.stack_pointer).map_or(0, |i| 1u64 << i);
+    for (n, block) in f.blocks.iter().enumerate() {
+        let mut written = 0;
+        for inst in &block.insts {
+            if let Op::WriteReg(reg, _) = inst.op {
+                written |= mask(reg);
+            } else if let Op::ReadReg(reg, width) = inst.op {
+                let still_entry = mask(reg) & !written;
+                if width >= abi.pointer_width && still_entry != 0 {
+                    sources.insert(inst.results[0].id, (n, still_entry));
+                }
+            } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+                written = u64::MAX;
+            }
+        }
+        clobbers.push(written);
+    }
+
+    // May-clobbers before block entry. Join by union: a write on even one
+    // path invalidates the register there. ABI calls preserve these registers;
+    // explicit call-site register writes and all host clobbers were counted above.
+    let mut incoming = vec![None; f.blocks.len()];
+    incoming[0] = Some(0);
+    let mut work = Work { queue: VecDeque::new(), queued: vec![false; f.blocks.len()] };
+    work.push(0);
+    while let Some(n) = work.pop() {
+        let outgoing = incoming[n].expect("queued reachable block") | clobbers[n];
+        for edge in f.blocks[n].term.edges() {
+            let dest = edge.block.0 as usize;
+            let joined = Some(incoming[dest].unwrap_or(0) | outgoing);
+            if incoming[dest] != joined {
+                incoming[dest] = joined;
+                work.push(dest);
+            }
+        }
+    }
+
+    stores.into_iter().all(|value| sources.get(&value).is_some_and(|&(n, still_entry)| {
+        incoming[n].is_some_and(|before| before & still_entry == 0)
+    }))
 }
 
 impl Exposure {
@@ -928,7 +1011,7 @@ fn affine(
     f: &Function,
     abi: &Abi<'_>,
     contract: FrameContract,
-    canary: Option<((i64, Width), StackAddress)>,
+    canary: Option<&PrologueCanary>,
     regs: &mut Registers,
     preserves: Option<&crate::value::Preserves<'_>>,
 ) -> Result<Affine, String> {
@@ -977,13 +1060,14 @@ fn affine(
         for (param, &fact) in body.params.iter().zip(&input.params) {
             work.define(&mut values, param.id, fact);
         }
-        for inst in &body.insts {
+        for (inst_index, inst) in body.insts.iter().enumerate() {
             if let Op::WriteReg(reg, width) = inst.op {
                 write_reg(regs, reg, width, operand(&values, &inst.args[0]), abi);
             } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
                 regs.clear();
             } else if let Some(binding) = inst.results.first() {
-                let fact = result(inst, &values, regs, abi, contract, canary);
+                let site = Site::Inst(BlockId(index as u32), inst_index);
+                let fact = result(inst, site, &values, regs, abi, contract, canary);
                 work.define(&mut values, binding.id, fact);
                 if inst.results.len() > 1 {
                     let taint = stack_taint(inst, &values);
@@ -1068,7 +1152,7 @@ fn detect_prologue_canary(
     abi: &Abi<'_>,
     contract: FrameContract,
     values: &Values,
-) -> Option<(Site, (i64, Width), StackAddress)> {
+) -> Option<PrologueCanary> {
     if contract != FrameContract::AbiPrivateLocals
         || f.blocks.iter().any(|b| b.term.edges().any(|e| e.block == BlockId(0)))
     {
@@ -1083,7 +1167,13 @@ fn detect_prologue_canary(
         }
         let Fact::Stack(slot_addr) = operand(values, &inst.args[0]) else { return None };
         let offset = slot_addr.displacement(abi, contract).filter(|&off| off < 0)?;
-        if found.replace((Site::Inst(BlockId(0), index), (offset, access.width), key)).is_some() {
+        let candidate = PrologueCanary {
+            store: Site::Inst(BlockId(0), index),
+            slot: (offset, access.width),
+            endian: access.endian,
+            key,
+        };
+        if found.replace(candidate).is_some() {
             return None;
         }
     }
@@ -1098,9 +1188,11 @@ fn recover_inner(
     let mut regs = Registers::new();
     let mut aff = affine(f, abi, contract, None, &mut regs, preserves)?;
     let mut active_canary = detect_prologue_canary(f, abi, contract, &aff.values);
-    if let Some((site, slot_key, key)) = active_canary {
-        aff = affine(f, abi, contract, Some((slot_key, key)), &mut regs, preserves)?;
-        if detect_prologue_canary(f, abi, contract, &aff.values) != Some((site, slot_key, key)) {
+    if let Some(canary) = active_canary.as_ref() {
+        let refined = affine(f, abi, contract, Some(canary), &mut regs, preserves)?;
+        if detect_prologue_canary(f, abi, contract, &refined.values) == active_canary {
+            aff = refined;
+        } else {
             active_canary = None;
         }
     }
@@ -1172,7 +1264,7 @@ fn recover_inner(
             let address = operand(&values, &inst.args[0]);
             // There are no recovered object bounds, so a published or unbounded stack
             // address may alias anything. Non-stack reads do not kill reaching stores.
-            let canary_store = active_canary.is_some_and(|(csite, _, _)| csite == site);
+            let canary_store = active_canary.is_some_and(|canary| canary.store == site);
             exposure.all |= matches!(address, Fact::StackUnknown | Fact::CanaryXor(_))
                 || (write && !canary_store && publishes(&inst.args[1]));
             let offset = if let Fact::Stack(address) = address {
@@ -1271,6 +1363,38 @@ fn recover_inner(
             Term::Jump(_) | Term::TrapExit(_) => (),
         }
     }
+    // Published arguments taint every slot except proved prologue spills
+    // strictly above all of them; otherwise every slot escapes. Where the
+    // call pushes the return address, its slot at entry SP is as private as
+    // a prologue spill: arguments strictly below it (or in upward-growing
+    // home/incoming storage at or above `entry SP + pointer`) leave it alone,
+    // and so do calls whose stack floor is not above it.
+    let pointer = i64::from(abi.pointer_width.bits() / 8);
+    let stack_return = matches!(abi.return_address, ReturnAddress::Stack { .. });
+    let protected = (!exposure.all && !exposure.arguments.is_empty()).then(|| prologue_spills(f, abi, contract, &frame.slots));
+    if let Some(canary) = active_canary.filter(|_| !exposure.all) {
+        let canary_key @ (canary_off, canary_w) = canary.slot;
+        let canary_bytes = i64::from(canary_w.bits() / 8);
+        let single_write = frame.slots.get(&canary_key).is_some_and(|s| s.writes.len() == 1);
+        let disjoint = frame.slots.keys().all(|&other @ (o_off, o_w)| {
+            other == canary_key
+                || o_off >= canary_off.saturating_add(canary_bytes)
+                || o_off.saturating_add(i64::from(o_w.bits().div_ceil(8))) <= canary_off
+        });
+        let above_floor = exposure.floor.is_none_or(|floor| canary_off >= floor);
+        let above_args = exposure.arguments.iter().all(|&arg| arg < canary_off || (stack_return && arg >= pointer));
+        // A lower-local loan only protects a canary above ordinary locals.
+        // MSVC can place callee-saved spills above it on conditional paths.
+        let higher_locals = frame.slots.iter().filter_map(|(&key @ (offset, width), slot)| {
+            (key != canary_key && offset < 0
+                && offset.saturating_add(i64::from(width.bits().div_ceil(8))) > canary_off
+                && !protected.as_ref().is_some_and(|p| p.local_candidates.contains(&key)))
+                .then_some(slot)
+        });
+        exposure.all = !(single_write && disjoint && above_floor && above_args
+            && (!exposure.arguments.iter().any(|&arg| arg < canary_off)
+                || saves_entry_registers(f, abi, higher_locals)));
+    }
     if !exposure.all && !loan_calls.is_empty() && abi.pointer_displacement == PointerDisplacement::Native {
         // A call might see an alias the preceding borrower exposed. Ignore
         // any loan reachable from a prior loan, even via its own backedge.
@@ -1288,32 +1412,9 @@ fn recover_inner(
             (!seen[call]).then_some((BlockId(call as u32), floor?))
         }));
     }
-    // Published arguments taint every slot except proved prologue spills
-    // strictly above all of them; otherwise every slot escapes. Where the
-    // call pushes the return address, its slot at entry SP is as private as
-    // a prologue spill: arguments strictly below it (or in upward-growing
-    // home/incoming storage at or above `entry SP + pointer`) leave it alone,
-    // and so do calls whose stack floor is not above it.
-    let pointer = i64::from(abi.pointer_width.bits() / 8);
-    let stack_return = matches!(abi.return_address, ReturnAddress::Stack { .. });
-    if let Some((_, canary_key @ (canary_off, canary_w), _)) = active_canary {
-        let canary_bytes = i64::from(canary_w.bits() / 8);
-        let single_write = frame.slots.get(&canary_key).is_some_and(|s| s.writes.len() == 1);
-        let disjoint = frame.slots.keys().all(|&other @ (o_off, o_w)| {
-            other == canary_key
-                || o_off >= canary_off.saturating_add(canary_bytes)
-                || o_off.saturating_add(i64::from(o_w.bits().div_ceil(8))) <= canary_off
-        });
-        let above_floor = exposure.floor.is_none_or(|floor| canary_off >= floor);
-        let above_args = exposure.arguments.iter().all(|&arg| arg < canary_off || (stack_return && arg >= pointer));
-        if !(single_write && disjoint && above_floor && above_args) {
-            exposure.all = true;
-        }
-    }
-    let protected = (!exposure.all && !exposure.arguments.is_empty()).then(|| prologue_spills(f, abi, contract, &frame.slots));
     let local_spills = protected.as_ref().and_then(|p| {
         let low = p.local_low?;
-        exposure.arguments.iter().all(|&offset| offset < low || (stack_return && offset >= pointer)).then_some(&p.locals)
+        exposure.arguments.iter().all(|&offset| offset < low || (stack_return && offset >= pointer)).then_some(&p.local_candidates)
     });
     let home_spills = protected.as_ref().and_then(|p| {
         (!p.home.is_empty() && exposure.arguments.iter().all(|&offset| offset < 0)).then_some(&p.home)
@@ -1324,7 +1425,7 @@ fn recover_inner(
     for (key, slot) in &mut frame.slots {
         // Keep a verified canary slot itself escaping so `mem2reg` never folds away
         // a runtime stack-protector load.
-        if active_canary.is_some_and(|(_, ckey, _)| ckey == *key) {
+        if active_canary.is_some_and(|canary| canary.slot == *key) {
             slot.lifetime = SlotLifetime::Escaping;
             continue;
         }

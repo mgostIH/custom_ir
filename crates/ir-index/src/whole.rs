@@ -54,7 +54,7 @@ struct Published {
 /// What one component gives the run, merged in the callee-first order.
 #[derive(Default)]
 struct ComponentOutput {
-    record: Option<SccRecord>,
+    record: Option<Box<SccRecord>>,
     uses: BTreeMap<Address, CallerUse>,
     passed: Vec<Passed>,
     cached_exports: Vec<(Address, Option<effects::ExportSummary>)>,
@@ -1768,6 +1768,26 @@ fn build_once(
     }
     let export_set = exports;
     let auditing = audit.is_some();
+    // Reusable and audited results carry much larger payloads than ordinary
+    // builds. Keep their original count limit; for other builds use a cheap
+    // estimate of each pending result's profile and per-call evidence.
+    let byte_offsets = (jobs > 1 && fingerprint.is_none() && !auditing).then(|| {
+        let mut offsets = Vec::with_capacity(components.len() + 1);
+        offsets.push(0usize);
+        let call_bytes = size_of::<(Address, CallerUse)>() + abi.args.len() * size_of::<Passed>();
+        let mut offset = 0usize;
+        for members in &components {
+            let mut size = size_of::<ComponentOutput>();
+            for &i in members {
+                let sites = catalog[i].direct.len().max(catalog[i].edges.len());
+                size = size.saturating_add(size_of::<FunctionProfile>())
+                    .saturating_add(sites.saturating_mul(call_bytes));
+            }
+            offset = offset.saturating_add(size);
+            offsets.push(offset);
+        }
+        offsets
+    });
     let published = Mutex::new(published);
     let needed: Vec<AtomicUsize> = needed.into_iter().map(AtomicUsize::new).collect();
     let slots: Vec<Mutex<Option<CatalogEntry>>> = catalog.into_iter().map(|item| Mutex::new(Some(item))).collect();
@@ -2191,7 +2211,7 @@ fn build_once(
         }
         let Attempt { mut catalog, exports, effect_exports, footprint_exports, profile, shared, specialization, scc_uses, passed, audited, scc_nodes, scc_lookups, .. } = st;
         // What this component leaves behind, as a later build replays it.
-        let record = fingerprint.is_some().then(|| match replayed {
+        let record = fingerprint.is_some().then(|| Box::new(match replayed {
             Some(record) => record.clone(),
             None => SccRecord {
                 digest: digests[id].clone(),
@@ -2206,7 +2226,7 @@ fn build_once(
                 variant_nodes: scc_nodes,
                 trampoline_lookups: scc_lookups,
             },
-        });
+        }));
         for &i in &members {
             // Failed or oversized SCCs may leave artifacts that were never materialized.
             catalog[i].canonical = None;
@@ -2248,14 +2268,16 @@ fn build_once(
     // as every earlier component has merged.
     let mut specialization = specialization::Counts::default();
     let mut audited = Vec::new();
-    schedule::run(jobs, &component_callees, &task, &mut |out: ComponentOutput| {
+    schedule::run(jobs, &component_callees, byte_offsets.as_deref(), &task, &mut |out: ComponentOutput| {
         for (callee, uses) in &out.uses {
             caller_use.entry(*callee).or_default().merge(uses);
         }
         for (callee, reg, value, place) in out.passed {
             caller_arguments.entry(callee).or_default().entry(reg).or_default().observe(value, place);
         }
-        records.extend(out.record);
+        if let Some(record) = out.record {
+            records.push(*record);
+        }
         cached_exports.extend(out.cached_exports);
         shared.include(&out.shared);
         profile.absorb(out.profile);

@@ -12,6 +12,7 @@ use ir_analysis::{
 use ir_core::{
     ast::{Bits, Function, RegId, Width},
     provenance::{Address, Provenance},
+    text::parse,
 };
 use ir_eval::{Executable, Exit, memory::Ram};
 
@@ -340,5 +341,86 @@ fn win64_gs_stack_canary_xor_cancels_and_rejects_unsound_mutants() -> Result<(),
     // Mutant 4: body passes `&[rsp+0x30]` (the canary slot itself) to the first call.
     let aliased_canary = lift(view, CALLER, &gs.replace("48 8d 4c 24 20 ", "48 8d 4c 24 30 "))?;
     assert!(recover_with_contract(&aliased_canary, &WIN64, FrameContract::AbiPrivateLocals)?.machine_returns.is_empty());
+
+    // A lower loan cannot isolate a canary interleaved with ordinary locals.
+    let interleaved = lift(view, CALLER, &gs.replace("48 8d 4c 24 20 ", concat!(
+        "48 c7 44 24 38 07 00 00 00 ", // mov qword ptr [rsp+0x38], 7 (local at -0x10)
+        "48 8d 4c 24 20 ",
+    )))?;
+    assert!(recover_with_contract(&interleaved, &WIN64, FrameContract::AbiPrivateLocals)?.machine_returns.is_empty());
+    Ok(())
+}
+
+#[test]
+fn win64_gs_accepts_a_late_xmm_spill_only_if_every_path_keeps_the_entry_value() -> Result<(), String> {
+    let view = assume_canonical_memory_and_control_targets();
+    let gs = concat!(
+        "57 ",                 // push rdi
+        "48 83 ec 60 ",        // sub rsp, 0x60 (rsp = entry_sp - 0x68)
+        "48 8b 02 48 33 c4 ",  // mov rax, [rdx]; xor rax, rsp
+        "48 89 44 24 40 ",     // mov [rsp+0x40], rax (canary at -0x28)
+        "e8 00 10 00 00 ",     // opaque call preserves xmm6 under Win64
+        "45 85 c0 74 17 ",     // test r8d, r8d; jz past the conditional spill
+        "45 85 c9 74 04 ",     // test r9d, r9d; jz the movaps save
+        "90 90 90 90 ",        // mutant clobbers xmm6 on only this predecessor
+        "0f 29 74 24 50 ",     // movaps [rsp+0x50], xmm6 (late spill at -0x18)
+        "66 0f ef f6 ",        // pxor xmm6, xmm6
+        "0f 28 74 24 50 ",     // movaps xmm6, [rsp+0x50]
+        "48 8d 4c 24 30 ",     // lea rcx, [rsp+0x30] (lower local at -0x38)
+        "e8 00 10 00 00 ",     // opaque call borrows the lower local
+        "48 8b 4c 24 40 ",     // mov rcx, [rsp+0x40]
+        "48 33 cc ",           // xor rcx, rsp
+        "e8 00 10 00 00 ",     // security check
+        "48 83 c4 60 5f c3",   // add rsp, 0x60; pop rdi; ret
+    );
+    let f = lift(view, CALLER, gs)?;
+    let frame = recover_with_contract(&f, &WIN64, FrameContract::AbiPrivateLocals)?;
+    assert_eq!(frame.machine_returns.len(), 1, "{frame:?}");
+    // The late spill only certifies the frame layout; it gets no private web.
+    assert_eq!(frame.slots[&(-0x18, XMM_WIDTH)].lifetime, SlotLifetime::Escaping);
+    let clobbered = lift(view, CALLER, &gs.replace("90 90 90 90 ", "66 0f ef f6 "))?;
+    assert!(recover_with_contract(&clobbered, &WIN64, FrameContract::AbiPrivateLocals)?.machine_returns.is_empty());
+    Ok(())
+}
+
+#[test]
+fn canary_reload_requires_a_prior_store_with_the_same_byte_order() -> Result<(), String> {
+    let read = "%c: bv64 = read_mem[bv64, le, align=8] %slot";
+    let swapped_read = read.replace(", le,", ", be,");
+    let mix = "%x: bv64 = xor %c, %sp";
+    let store = "write_mem[bv64, le, align=8] %slot, %encoded";
+    for (name, body, lifetime) in [
+        ("self-feeding pre-store read",
+            format!("{read}\n{mix}\nwrite_mem[bv64, le, align=8] %slot, %x"),
+            SlotLifetime::Escaping),
+        ("pre-store read with an independent cookie",
+            format!("{read}\n{store}\n{mix}"),
+            SlotLifetime::Escaping),
+        ("opposite-endian reload",
+            format!("{store}\n{swapped_read}\n{mix}"),
+            SlotLifetime::Escaping),
+        ("opposite-endian raw escape",
+            format!("{store}\n{}", swapped_read.replace("%c:", "%x:")),
+            SlotLifetime::Escaping),
+        ("matching reload",
+            format!("{store}\n{read}\n{mix}"),
+            SlotLifetime::NonEscaping),
+    ] {
+        let f = parse(&format!("fn @cookie(%cookie: bv64) -> () {{
+            entry:
+                %sp: bv64 = read_reg[4, bv64]
+                %local: bv64 = sub %sp, 40:bv64
+                %slot: bv64 = sub %sp, 24:bv64
+                write_mem[bv64, le, align=8] %local, 7:bv64
+                %encoded: bv64 = xor %cookie, %sp
+                {body}
+                write_reg[1, bv64] %x
+                call 0:bv32, 0x2000:bv64, done
+            done:
+                ret
+        }}"))?;
+        let frame = recover_with_contract(&f, &WIN64, FrameContract::AbiPrivateLocals)?;
+        assert_eq!(frame.slots[&(-40, Width::B64)].lifetime, lifetime, "{name}");
+    }
     Ok(())
 }

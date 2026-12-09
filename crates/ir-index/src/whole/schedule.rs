@@ -105,29 +105,35 @@ impl Drop for ActiveSlot<'_> {
 }
 
 const MIN_DISPATCH_WINDOW: usize = 1024;
+// The ordinary merge buffer is separate from discovery's artifact budget.
+// Give light components room to finish behind an early expensive component.
+const PENDING_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Run `task` once per component on up to `jobs` threads (at least one), each
 /// after every component of `callees[id]`, while this thread answers the
 /// workers' rediscovery requests with `load`. `merge` takes the results in
-/// component order as soon as each earlier one has merged, with a bounded
-/// out-of-order dispatch window when component IDs are topological (`callee < id`).
+/// component order as soon as each earlier one has merged. For topological
+/// IDs (`callee < id`), dispatch is bounded by component count or, when
+/// `byte_offsets` is supplied, by estimated bytes (a prefix sum by ID).
 /// The first error stops the run.
 pub(super) fn run<T: Send>(
     jobs: usize,
     callees: &[BTreeSet<usize>],
+    byte_offsets: Option<&[usize]>,
     task: &(dyn Fn(usize, &Reloader, &Permits<'_>) -> Result<T, String> + Sync),
     merge: &mut (dyn FnMut(T) + Send),
     load: &mut dyn FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(), String> {
     let limit = jobs.clamp(1, callees.len().max(1));
     let window = limit.saturating_mul(128).max(MIN_DISPATCH_WINDOW);
-    run_with_window(jobs, window, callees, task, merge, load)
+    run_with_window(jobs, window, callees, byte_offsets, task, merge, load)
 }
 
 fn run_with_window<T: Send>(
     jobs: usize,
     window: usize,
     callees: &[BTreeSet<usize>],
+    byte_offsets: Option<&[usize]>,
     task: &(dyn Fn(usize, &Reloader, &Permits<'_>) -> Result<T, String> + Sync),
     merge: &mut (dyn FnMut(T) + Send),
     load: &mut dyn FnMut(Address) -> Result<Discovery, String>,
@@ -174,7 +180,13 @@ fn run_with_window<T: Send>(
                             }
                             if s.active < s.limit
                                 && let Some(&Reverse(id)) = s.ready.peek()
-                                && (!topological || id < s.next_merge.saturating_add(window))
+                                && (!topological || match byte_offsets {
+                                    // Let the first `limit` IDs progress even if one of
+                                    // those components alone exceeds the estimate budget.
+                                    Some(offsets) => id < s.next_merge.saturating_add(limit)
+                                        || offsets[id + 1] - offsets[s.next_merge] <= PENDING_BYTE_BUDGET,
+                                    None => id < s.next_merge.saturating_add(window),
+                                })
                             {
                                 s.ready.pop();
                                 s.active += 1;
@@ -264,7 +276,7 @@ mod tests {
                 Ok(id * 10)
             };
             let mut out = Vec::new();
-            run(jobs, &callees, &task, &mut |value| out.push(value), &mut |_| Err("no rediscovery".into()))?;
+            run(jobs, &callees, None, &task, &mut |value| out.push(value), &mut |_| Err("no rediscovery".into()))?;
             // Results merge in component order whatever order they finish in.
             assert_eq!(out, [0, 10, 20, 30, 40]);
             if jobs == 1 {
@@ -272,10 +284,10 @@ mod tests {
             }
         }
         let failing = |id: usize, _: &super::Reloader, _: &super::Permits<'_>| if id == 2 { Err("boom".to_owned()) } else { Ok(()) };
-        assert_eq!(run(4, &callees, &failing, &mut |()| {}, &mut |_| Err("none".into())), Err("boom".into()));
+        assert_eq!(run(4, &callees, None, &failing, &mut |()| {}, &mut |_| Err("none".into())), Err("boom".into()));
         // More threads than components, and no components, both run.
-        assert_eq!(run(1 << 20, &callees[..1], &failing, &mut |()| {}, &mut |_| Err("none".into())), Ok(()));
-        assert_eq!(run(8, &[], &failing, &mut |()| {}, &mut |_| Err("none".into())), Ok(()));
+        assert_eq!(run(1 << 20, &callees[..1], None, &failing, &mut |()| {}, &mut |_| Err("none".into())), Ok(()));
+        assert_eq!(run(8, &[], None, &failing, &mut |()| {}, &mut |_| Err("none".into())), Ok(()));
         Ok(())
     }
 
@@ -286,7 +298,7 @@ mod tests {
         let task = |_: usize, reloader: &super::Reloader, _: &super::Permits<'_>| reloader.load(ir_core::provenance::Address { context: ir_core::ast::ContextId(0), pc: 4 })
             .map(|found| found.functions.len());
         let mut out = Vec::new();
-        run(2, &callees, &task, &mut |value| out.push(value), &mut |_| { served += 1; Ok(Default::default()) })?;
+        run(2, &callees, None, &task, &mut |value| out.push(value), &mut |_| { served += 1; Ok(Default::default()) })?;
         assert_eq!((out, served), (vec![0; 4], 4));
         Ok(())
     }
@@ -323,7 +335,7 @@ mod tests {
             Ok(id)
         };
         let mut merged = Vec::with_capacity(n);
-        super::run_with_window(jobs, window, &callees, &task, &mut |id| {
+        super::run_with_window(jobs, window, &callees, None, &task, &mut |id| {
             let waiting = unmerged.fetch_sub(1, Ordering::AcqRel);
             peak_unmerged.fetch_max(waiting, Ordering::AcqRel);
             merged.push(id);
@@ -331,6 +343,30 @@ mod tests {
         assert_eq!(merged, (0..n).collect::<Vec<_>>());
         assert!(peak_running.load(Ordering::Acquire) <= jobs, "exceeded jobs: {}", peak_running.load(Ordering::Acquire));
         assert!(peak_unmerged.load(Ordering::Acquire) <= window, "unbounded pending merge buffer: {}", peak_unmerged.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[test]
+    fn small_component_outputs_do_not_idle_workers_behind_an_early_straggler() -> Result<(), String> {
+        use std::{sync::mpsc, time::Duration};
+        let n = 4096;
+        let callees = vec![BTreeSet::new(); n];
+        let offsets: Vec<_> = (0..=n).map(|id| id * 3 * 1024).collect();
+        let (send, receive) = mpsc::channel();
+        let receive = Mutex::new(receive);
+        let task = |id: usize, _: &super::Reloader, _: &super::Permits<'_>| {
+            if id == 0 {
+                super::lock(&receive).recv_timeout(Duration::from_secs(5))
+                    .map_err(|err| format!("worker stalled behind component 0: {err}"))?;
+            } else if id == n - 1 {
+                send.send(()).map_err(|err| err.to_string())?;
+            }
+            Ok(id)
+        };
+        let mut merged = Vec::new();
+        run(2, &callees, Some(&offsets), &task, &mut |id| merged.push(id),
+            &mut |_| Err("none".into()))?;
+        assert_eq!(merged, (0..n).collect::<Vec<_>>());
         Ok(())
     }
 }

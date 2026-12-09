@@ -2170,6 +2170,20 @@ Three effects account for these gains:
    12 jobs (`96` throttled `GeometryDash.exe` to 53.3 s in an experiment) kept
    workers fed without inflating peak RSS (`3,308 → 3,200 MiB`).
 
+The independent Round 22 audit reported this `fmod.dll` slowdown, using
+different runs from the A/B table above:
+
+| Build | Jobs | R21 wall s | R22 wall s |
+|---|---:|---:|---:|
+| `fmod.dll`, standalone | 1 | 197.8 | 231.6 |
+| `fmod.dll`, standalone | 12 | 20.90 | 27.79 |
+
+Serial affine projection still fell from 32.46 to 19.82 s. Improved frame
+recovery exposed more summary information: scheme projection rose from
+16.47 to 41.84 s and aggregation from 19.48 to 33.26 s, despite fewer
+widened-region retries (73 → 48). This was a precision-for-time trade-off,
+not a slowdown in affine projection.
+
 ### 13-build parallel scaling & determinism (`638e3a5f80`)
 
 | Build | Records | Index bytes | jobs 1 s | jobs 4 s | jobs 8 s | jobs 12 s | ×12 | RSS 1 MiB | RSS 12 MiB |
