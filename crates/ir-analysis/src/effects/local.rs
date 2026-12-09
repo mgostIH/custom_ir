@@ -22,7 +22,7 @@ use crate::value::{AbsVal, ValueAnalysis};
 use ir_core::ast::{BlockId, ContextId, FpKind, Function, Op, Operand, RegId, Term, ValueId, Width};
 use ir_core::memory::{MemoryContract, RegisterEffect};
 use ir_core::provenance::{Address, Provenance, Site};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 #[derive(Clone, Copy)]
 pub(super) enum Callee<'a> {
@@ -33,21 +33,25 @@ pub(super) enum Callee<'a> {
     Stateful(&'a Effects),
 }
 
+/// Immutable generic summaries held by a component and all of its callers.
+pub type ImportedEffects = BTreeMap<Address, Arc<Effects>>;
+
 /// Entry-conditioned effect summaries. A call site may use one only when
 /// its proved register interval is a subset of the variant's key.
-pub type Variants = BTreeMap<Address, BTreeMap<Key, Effects>>;
+pub type Variants = BTreeMap<Address, Arc<BTreeMap<Key, Effects>>>;
 
 /// The summaries a region imports: one per callee for any entry state, and
 /// the [`Variants`] a call site may select instead.
 #[derive(Clone, Copy)]
 pub(super) struct Imports<'a> {
-    pub(super) generic: &'a BTreeMap<Address, Effects>,
+    pub(super) generic: &'a ImportedEffects,
     pub(super) variants: Option<&'a Variants>,
 }
 
 impl<'a> Imports<'a> {
     pub(super) fn get(self, callee: Address, key: Option<Key>) -> Option<&'a Effects> {
-        key.and_then(|key| self.variants?.get(&callee)?.get(&key)).or_else(|| self.generic.get(&callee))
+        key.and_then(|key| self.variants?.get(&callee)?.get(&key))
+            .or_else(|| self.generic.get(&callee).map(Arc::as_ref))
     }
 
     /// The summary of an imported call; the call was built against these imports.
@@ -63,7 +67,7 @@ impl<'a> Imports<'a> {
         let key = proved_variant(self.variants?, callee, ranges, block)?;
         let open = |e: &Effects| e.fixed_return.and_then(|fixed| fixed.bounded)
             .unwrap_or((e.unresolved_indirect, e.unknown_memory_read, e.unknown_memory_write));
-        let (variant, generic) = (open(self.get(callee, Some(key))?), self.generic.get(&callee).map(open));
+        let (variant, generic) = (open(self.get(callee, Some(key))?), self.generic.get(&callee).map(Arc::as_ref).map(open));
         let wider = generic.is_some_and(|generic| (variant.0 && !generic.0) || (variant.1 && !generic.1) || (variant.2 && !generic.2));
         (!wider).then_some(key)
     }
@@ -72,7 +76,7 @@ impl<'a> Imports<'a> {
 /// A variant whose entry condition the call site proves. The register value
 /// at the call terminator is the value at the callee's entry.
 pub fn proved_variant(variants: &Variants, callee: Address, ranges: &ValueAnalysis, block: BlockId) -> Option<Key> {
-    Key::select(variants.get(&callee)?, ranges, block)
+    Key::select(variants.get(&callee)?.as_ref(), ranges, block)
 }
 
 pub(super) struct Call<'a> {

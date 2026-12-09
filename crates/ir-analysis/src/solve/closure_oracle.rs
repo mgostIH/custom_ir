@@ -349,20 +349,20 @@ fn affine_delta_skips_unaffected_observations_and_retains_dormant_edges() -> Res
     let mut work = field_work();
     let mut scratch = ProjectionScratch::default();
     let mut index = AddressGraph::new(&g, &g.subtypes, &mut work)?;
-    let initial = index.project_affected(&g, FIELD_LIMITS, &mut scratch, &mut work)?;
+    let initial = index.project_affected(FIELD_LIMITS, &mut scratch, &mut work)?;
     assert_eq!(initial.direct.keys().copied().collect::<Vec<_>>(), [(other_base, load(8), target)]);
     assert!(initial.inherited.is_empty());
 
     index.add_subtypes(&Subtypes::from([(bridge, read), (dormant, other_result)]), &mut work)?;
     let before = work.remaining;
-    let unaffected = index.project_affected(&g, FIELD_LIMITS, &mut scratch, &mut work)?;
+    let unaffected = index.project_affected(FIELD_LIMITS, &mut scratch, &mut work)?;
     assert_eq!(before, work.remaining);
     assert!(unaffected.direct.is_empty() && unaffected.inherited.is_empty() && unaffected.sketches.is_empty());
 
     // The first edge sorts before the one making its source reachable, and
     // neither new edge directly touches the original observation at `read`.
     index.add_subtypes(&Subtypes::from([(entry, bridge), (result, entry)]), &mut work)?;
-    let changed = index.project_affected(&g, FIELD_LIMITS, &mut scratch, &mut work)?;
+    let changed = index.project_affected(FIELD_LIMITS, &mut scratch, &mut work)?;
     assert!(changed.direct.is_empty());
     assert_eq!(
         changed.inherited.keys().copied().collect::<Vec<_>>(),
@@ -415,7 +415,7 @@ fn staged_affine_deltas_match_full_rescans() -> Result<(), String> {
                     .collect();
                 index.add_subtypes(&fresh, &mut work)?;
             }
-            let incremental = index.project_affected(&g, FIELD_LIMITS, &mut scratch, &mut work)?;
+            let incremental = index.project_affected(FIELD_LIMITS, &mut scratch, &mut work)?;
             let rescan = project_fields(&g, &sub, FIELD_LIMITS, &mut oracle_work)?;
             retain(&mut actual.direct, incremental.direct);
             retain(&mut actual.inherited, incremental.inherited);

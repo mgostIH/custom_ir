@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use ir_analysis::model::{Affine, AffineKind};
+use ir_analysis::model::{Affine, AffineKind, TagSet};
 use ir_analysis::{AccessKind, Field, Graph, Node, Tag, solve::solve};
 use ir_core::ast::Width;
 
@@ -50,14 +50,14 @@ fn requirements_and_productions_follow_opposite_directions_on_a_chain() -> Resul
     let common = [Tag::Integer, Tag::Pointer, Tag::Signed, Tag::Unsigned];
     assert_eq!(
         types[source.0].tags,
-        BTreeSet::from_iter(common.into_iter().chain([Tag::Boolean]))
+        TagSet::from_iter(common.into_iter().chain([Tag::Boolean]))
     );
-    assert_eq!(types[middle.0].tags, BTreeSet::from(common));
+    assert_eq!(types[middle.0].tags, common.into_iter().collect::<TagSet>());
     assert_eq!(
         types[sink.0].tags,
-        BTreeSet::from_iter(common.into_iter().chain([Tag::Float32]))
+        TagSet::from_iter(common.into_iter().chain([Tag::Float32]))
     );
-    assert_eq!(types[isolated.0].tags, BTreeSet::from([Tag::Float64]));
+    assert_eq!(types[isolated.0].tags, TagSet::from_iter([Tag::Float64]));
     Ok(())
 }
 
@@ -84,7 +84,7 @@ fn long_chain_propagates_sparse_evidence_and_projections() -> Result<(), String>
     let types = solve(&g)?;
     let inherited = BTreeSet::from([last_value]);
     let common = [Tag::Pointer, Tag::Integer, Tag::Unsigned];
-    let common_tags = BTreeSet::from(common);
+    let common_tags = TagSet::from_iter(common);
     for middle in &types[first.0 + 1..last.0] {
         assert_eq!(middle[&read], inherited);
         assert_eq!(middle.tags, common_tags);
@@ -93,16 +93,16 @@ fn long_chain_propagates_sparse_evidence_and_projections() -> Result<(), String>
     assert_eq!(types[last.0][&read], BTreeSet::from([last_value]));
     assert_eq!(
         types[first.0].tags,
-        BTreeSet::from_iter(common.into_iter().chain([Tag::Boolean]))
+        TagSet::from_iter(common.into_iter().chain([Tag::Boolean]))
     );
     assert_eq!(
         types[last.0].tags,
-        BTreeSet::from_iter(common.into_iter().chain([Tag::Float64]))
+        TagSet::from_iter(common.into_iter().chain([Tag::Float64]))
     );
     for value in [first_value, last_value] {
         assert_eq!(
             types[value.0].tags,
-            BTreeSet::from([Tag::Integer, Tag::Signed])
+            TagSet::from_iter([Tag::Integer, Tag::Signed])
         );
     }
     Ok(())
@@ -146,7 +146,7 @@ fn matching_fields_keep_their_variance_across_a_diamond() -> Result<(), String> 
         (bottom_write, [Tag::Pointer, Tag::Unsigned, Tag::Float64]),
         (top_write, [Tag::Pointer, Tag::Unsigned, Tag::Boolean]),
     ] {
-        assert_eq!(types[node.0].tags, BTreeSet::from(tags));
+        assert_eq!(types[node.0].tags, TagSet::from_iter(tags));
     }
     for arm in [left, right] {
         assert_eq!(
@@ -199,11 +199,11 @@ fn stores_flow_to_loads_at_matching_width_and_offset_through_a_shared_subtype() 
     assert_eq!(types[alias.0][&write], BTreeSet::from([stored]));
     assert_eq!(
         types[stored.0].tags,
-        BTreeSet::from([Tag::Signed, Tag::Integer])
+        TagSet::from_iter([Tag::Signed, Tag::Integer])
     );
     assert_eq!(
         types[loaded.0].tags,
-        BTreeSet::from([Tag::Signed, Tag::Integer, Tag::Float64])
+        TagSet::from_iter([Tag::Signed, Tag::Integer, Tag::Float64])
     );
     assert!(types[wrong_width.0].tags.is_empty());
     assert!(types[wrong_offset.0].tags.is_empty());
@@ -277,21 +277,21 @@ fn unrelated_values_with_a_shared_supertype_do_not_unify() -> Result<(), String>
     g.produce(right, Tag::Boolean);
 
     let types = solve(&g)?;
-    assert_eq!(types[lvalue.0].tags, BTreeSet::from([Tag::Signed]));
-    assert_eq!(types[rvalue.0].tags, BTreeSet::from([Tag::Unsigned]));
+    assert_eq!(types[lvalue.0].tags, TagSet::from_iter([Tag::Signed]));
+    assert_eq!(types[rvalue.0].tags, TagSet::from_iter([Tag::Unsigned]));
     assert_eq!(
         types[left.0].tags,
-        BTreeSet::from([Tag::Pointer, Tag::Integer])
+        TagSet::from_iter([Tag::Pointer, Tag::Integer])
     );
     assert_eq!(
         types[right.0].tags,
-        BTreeSet::from([Tag::Pointer, Tag::Boolean])
+        TagSet::from_iter([Tag::Pointer, Tag::Boolean])
     );
     // Both branches were dereferenced, but neither produces a Pointer and their
     // common supertype was not dereferenced. Inheritance only supplies shape.
     assert_eq!(
         types[joined.0].tags,
-        BTreeSet::from([Tag::Integer, Tag::Boolean])
+        TagSet::from_iter([Tag::Integer, Tag::Boolean])
     );
     assert!(types[joined.0].fields().next().is_none());
     assert!(types[left.0].field(&read).is_none());
@@ -321,8 +321,8 @@ fn sibling_projections_of_the_same_access_do_not_gain_variance() -> Result<(), S
     for (field, left_value, right_value) in projections {
         assert_eq!(types[bottom.0][&field], BTreeSet::from([left_value, right_value]));
         assert!(types[top.0].field(&field).is_none());
-        assert_eq!(types[left_value.0].tags, BTreeSet::from([Tag::Signed]));
-        assert_eq!(types[right_value.0].tags, BTreeSet::from([Tag::Unsigned]));
+        assert_eq!(types[left_value.0].tags, TagSet::from_iter([Tag::Signed]));
+        assert_eq!(types[right_value.0].tags, TagSet::from_iter([Tag::Unsigned]));
     }
     Ok(())
 }
@@ -344,11 +344,11 @@ fn projections_at_the_same_base_participate_in_variance() -> Result<(), String> 
         types[base.0][&read],
         BTreeSet::from([loaded, other_load])
     );
-    assert_eq!(types[stored.0].tags, BTreeSet::from([Tag::Signed]));
+    assert_eq!(types[stored.0].tags, TagSet::from_iter([Tag::Signed]));
     for value in [loaded, other_load] {
         assert_eq!(
             types[value.0].tags,
-            BTreeSet::from([Tag::Integer, Tag::Signed, Tag::Float32])
+            TagSet::from_iter([Tag::Integer, Tag::Signed, Tag::Float32])
         );
     }
     Ok(())
@@ -411,8 +411,8 @@ fn affine_demands_do_not_turn_sibling_loads_into_observations() -> Result<(), St
         types[base.0][&load(8, Width::B32)],
         BTreeSet::from([l, r])
     );
-    assert_eq!(types[l.0].tags, BTreeSet::from([Tag::Signed]));
-    assert_eq!(types[r.0].tags, BTreeSet::from([Tag::Unsigned]));
+    assert_eq!(types[l.0].tags, TagSet::from_iter([Tag::Signed]));
+    assert_eq!(types[r.0].tags, TagSet::from_iter([Tag::Unsigned]));
     Ok(())
 }
 

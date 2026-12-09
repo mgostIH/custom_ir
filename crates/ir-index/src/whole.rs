@@ -42,8 +42,8 @@ pub use memory::HighWater;
 #[derive(Default)]
 struct Published {
     schemes: BTreeMap<Address, Arc<Scheme>>,
-    imports: BTreeMap<Address, Arc<Effects>>,
-    footprints: BTreeMap<Address, Arc<BTreeMap<Key, Effects>>>,
+    imports: effects::ImportedEffects,
+    footprints: effects::Variants,
     /// Variant nodes of the published schemes, and their high-water mark.
     held: usize,
     peak: usize,
@@ -86,9 +86,9 @@ impl Members {
 /// members' own), and what they give the component.
 struct Attempt<'e> {
     catalog: Members,
-    imports: BTreeMap<Address, Effects>,
+    imports: effects::ImportedEffects,
     exports: BTreeMap<Address, Scheme>,
-    effect_exports: BTreeMap<Address, Effects>,
+    effect_exports: effects::ImportedEffects,
     footprint_exports: Vec<(Address, BTreeMap<Key, Effects>)>,
     profile: RunProfile,
     shared: Times,
@@ -102,7 +102,7 @@ struct Attempt<'e> {
 }
 
 impl<'e> Attempt<'e> {
-    fn new(catalog: Members, imports: BTreeMap<Address, Effects>, evaluations: ir_analysis::codeptr::Evaluations<'e>) -> Self {
+    fn new(catalog: Members, imports: effects::ImportedEffects, evaluations: ir_analysis::codeptr::Evaluations<'e>) -> Self {
         Self {
             catalog, imports, evaluations, exports: BTreeMap::new(), effect_exports: BTreeMap::new(), footprint_exports: Vec::new(),
             profile: RunProfile::default(), shared: Times::default(), specialization: specialization::Counts::default(),
@@ -958,7 +958,7 @@ fn reload(
     for &i in members {
         let entry = addresses[i];
         let start = Instant::now();
-        let cached = catalog[i].canonical.take().and_then(|record| schedule::lock(cache).take(record));
+        let cached = catalog[i].canonical.take().and_then(|record| cache::Cache::take(cache, record));
         let (phase, artifact) = if let Some(artifact) = cached {
             ("cache_read", Ok(artifact))
         } else {
@@ -1542,22 +1542,25 @@ fn build_once(
     let mut prescans: Vec<Option<(specialization::Prescan, Duration)>> = (0..catalog.len()).map(|_| None).collect();
     if jobs > 1 {
         let wanted: Vec<usize> = (0..catalog.len()).filter(|&i| catalog[i].canonical.is_some() && hints[i].may_resolve()).collect();
-        let shared = Mutex::new(&mut cache);
+        let shared = Mutex::new(cache);
         let next = AtomicUsize::new(0);
         type Scanned = (Option<(specialization::Prescan, Duration)>, Duration);
         let done: Vec<Mutex<Option<Scanned>>> = wanted.iter().map(|_| Mutex::new(None)).collect();
-        let work = || loop {
-            let k = next.fetch_add(1, Ordering::Relaxed);
-            let Some(&i) = wanted.get(k) else { break };
-            let start = Instant::now();
-            let body = catalog[i].canonical.as_ref().and_then(|stored| schedule::lock(&shared).body_ahead(stored));
-            let read = start.elapsed();
-            let scanned = body.map(|f| {
+        let work = || {
+            let mut scratch = Vec::new();
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&i) = wanted.get(k) else { break };
                 let start = Instant::now();
-                let prescan = hints[i].prescan(&f, guarded);
-                (prescan, start.elapsed())
-            });
-            *schedule::lock(&done[k]) = Some((scanned, read));
+                let body = catalog[i].canonical.as_ref().and_then(|stored| cache::Cache::body_ahead(&shared, stored, &mut scratch));
+                let read = start.elapsed();
+                let scanned = body.map(|f| {
+                    let start = Instant::now();
+                    let prescan = hints[i].prescan(&f, guarded);
+                    (prescan, start.elapsed())
+                });
+                *schedule::lock(&done[k]) = Some((scanned, read));
+            }
         };
         // Bodies no worker took stay unscanned: planning reads them itself.
         std::thread::scope(|scope| {
@@ -1567,6 +1570,7 @@ fn build_once(
                 }
             }
         });
+        cache = shared.into_inner().unwrap_or_else(PoisonError::into_inner);
         for (&i, slot) in wanted.iter().zip(done) {
             let Some((scanned, read)) = slot.into_inner().unwrap_or_else(PoisonError::into_inner) else { continue };
             plan_reads += read;
@@ -1820,8 +1824,8 @@ fn build_once(
             (published_for(&p.schemes, &callees), published_for(&p.imports, &callees), published_for(&p.footprints, &callees))
         };
         let schemes: BTreeMap<Address, Scheme> = schemes.into_iter().map(|(a, s)| (a, Scheme::clone(&s))).collect();
-        let imports: BTreeMap<Address, Effects> = imports.into_iter().map(|(a, e)| (a, Effects::clone(&e))).collect();
-        let footprint_variants: effects::Variants = footprint_variants.into_iter().map(|(a, v)| (a, BTreeMap::clone(&v))).collect();
+        let imports = imports.into_iter().collect();
+        let footprint_variants = footprint_variants.into_iter().collect();
         let mut st = Attempt::new(catalog, imports, evaluations.view());
         st.profile.largest_scc = members.len();
         let replayed = (!again[id]).then(|| old[digests[id].as_str()]);
@@ -1918,21 +1922,23 @@ fn build_once(
                             let a = addresses[i];
                             let start = Instant::now();
                             let reads = record::continuation_reads(&fs[&a], a, &analysis, abi,
-                                |target| effects.get(&target).or_else(|| imports.get(&target)));
+                                |target| effects.get(&target).or_else(|| imports.get(&target).map(Arc::as_ref)));
                             let item = &mut catalog[i];
                             let ranges = &analysis.ranges[&a];
+                            let effect = &effects[&a];
+                            let unobserved = !effect.linked && !item.direct.is_empty() && record::holds_unmodeled(&fs[&a]);
                             for &(block, callee) in &item.direct {
                                 let uses = scc_uses.entry(callee).or_default();
                                 // Evidence resting on another image's summary has no
                                 // premise the callee's row can state: it is withheld.
-                                if effects.get(&a).is_some_and(|summary| summary.linked) {
+                                if effect.linked {
                                     uses.incomplete = true;
                                     continue;
                                 }
                                 uses.known = true;
-                                uses.unobserved |= record::holds_unmodeled(&fs[&a]);
-                                uses.declared |= effects.get(&a).is_some_and(|summary| summary.declared);
-                                uses.proved_receipt |= effects.get(&a).is_some_and(|summary| summary.proved_receipt);
+                                uses.unobserved |= unobserved;
+                                uses.declared |= effect.declared;
+                                uses.proved_receipt |= effect.proved_receipt;
                                 if let Some(reads) = reads.get(&block) {
                                     uses.observed.extend(reads);
                                 } else {
@@ -1997,7 +2003,7 @@ fn build_once(
                             catalog[indices[a]].wire.unknown_causes = import.unknown_causes;
                             // What a caller takes from here it takes from the declared body.
                             import.declared |= declared_body(a).is_some();
-                            visible.insert(*a, import);
+                            visible.insert(*a, Arc::new(import));
                         }
                         Ok(scratch)
                     });
@@ -2107,9 +2113,8 @@ fn build_once(
                 result
             };
             // Members retried alone: no attempt reads another's results (each
-            // starts from the callees' summaries), so idle capacity may help. An
-            // attempt holds its copy of those summaries and its body only while it runs.
-            let alone = |imports: &BTreeMap<Address, Effects>, attempts: &mut [Alone<'_>]| -> Vec<Option<String>> {
+            // starts from the same immutable callees' summaries), so idle capacity may help.
+            let alone = |imports: &effects::ImportedEffects, attempts: &mut [Alone<'_>]| -> Vec<Option<String>> {
                 let run = |(i, resident, attempt): &mut Alone<'_>| {
                     attempt.imports = imports.clone();
                     let resident = resident.take();
@@ -2238,7 +2243,7 @@ fn build_once(
             }
             p.peak = p.peak.max(p.held);
             for (addr, effects) in effect_exports {
-                p.imports.insert(addr, Arc::new(effects));
+                p.imports.insert(addr, effects);
             }
             for (addr, built) in footprint_exports {
                 p.footprints.insert(addr, Arc::new(built));

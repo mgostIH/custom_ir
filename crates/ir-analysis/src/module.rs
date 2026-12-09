@@ -72,12 +72,14 @@ fn remap_signature(s: &Signature, map: impl Fn(Node) -> Node) -> Signature {
     }
 }
 
-fn append(g: &mut Graph, source: &Graph, limit: usize) -> Result<usize, String> {
+fn reserve_nodes(g: &mut Graph, count: usize, limit: usize) -> Result<usize, String> {
     let offset = g.count;
-    g.count = offset
-        .checked_add(source.count)
-        .filter(|&n| n <= limit)
-        .ok_or("type constraints exceed analysis node budget")?;
+    g.count = offset.checked_add(count).filter(|&n| n <= limit).ok_or("type constraints exceed analysis node budget")?;
+    Ok(offset)
+}
+
+fn append(g: &mut Graph, source: &Graph, limit: usize) -> Result<usize, String> {
+    let offset = reserve_nodes(g, source.count, limit)?;
     let v = |n| rebase(n, offset);
     g.subtypes
         .extend(source.subtypes.iter().map(|&(a, b)| (v(a), v(b))));
@@ -106,10 +108,14 @@ fn append(g: &mut Graph, source: &Graph, limit: usize) -> Result<usize, String> 
         result: v(a.result),
         ..*a
     }));
-    for (&origin, uses) in &source.transfer_sites {
-        g.transfer_sites.entry(origin).or_default().extend(uses.iter().cloned());
-    }
+    merge_transfers(&mut g.transfer_sites, &source.transfer_sites);
     Ok(offset)
+}
+
+fn merge_transfers(target: &mut crate::model::TransferSites, source: &crate::model::TransferSites) {
+    for (&origin, uses) in source {
+        target.entry(origin).or_default().extend(uses.iter().cloned());
+    }
 }
 
 /// Return summaries of the callees analyzed or imported so far, checked
@@ -833,7 +839,7 @@ fn analyze_impl(
                         );
                     } else {
                         if let Some(scheme) = summaries[j].as_ref() {
-                            match append(&mut region, &scheme.graph, remaining) {
+                            match scheme.graph.append_to(&mut region, remaining) {
                                 Ok(fresh) => {
                                     connect(&mut region, &site, &scheme.signature, fresh);
                                     result.widths.extend(scheme.widths.iter()
@@ -868,7 +874,7 @@ fn analyze_impl(
                             counts.fallback += usize::from(import.candidate);
                         }
                         let scheme = specialized.map_or(&*import.constraints, |(_, s)| s);
-                        match append(&mut region, &scheme.graph, remaining) {
+                        match scheme.graph.append_to(&mut region, remaining) {
                             Ok(fresh) => {
                                 connect(&mut region, &site, &scheme.signature, fresh);
                                 result.widths.extend(scheme.widths.iter()
@@ -896,7 +902,7 @@ fn analyze_impl(
                             entry.insert(stateful_scheme(record.callee, callee, abi, limit)?)
                         }
                     };
-                    let fresh = append(&mut region, &scheme.graph, remaining)?;
+                    let fresh = scheme.graph.append_to(&mut region, remaining)?;
                     connect(&mut region, &site, &scheme.signature, fresh);
                     result.widths.extend(scheme.widths.iter()
                         .map(|(&n, &w)| (rebase(n, base + fresh), w)));
@@ -1183,7 +1189,7 @@ mod tests {
             })?;
             assert_eq!(counts.used, usize::from(with_guard));
             let summary = effects::summarize_region(&fs, &analysis, abi,
-                &BTreeMap::from([(callee, Effects { can_return: true, ..Effects::default() })]),
+                &BTreeMap::from([(callee, Arc::new(Effects { can_return: true, ..Effects::default() }))]),
                 &Transfers::default(), &sources, DelegationLimits::default())?.effects;
             assert!(summary[&caller].memory_writes.is_empty());
             if let Some(previous) = &previous { assert_eq!(previous, &summary); }

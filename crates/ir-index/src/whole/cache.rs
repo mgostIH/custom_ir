@@ -8,15 +8,21 @@ use ir_core::{
 };
 use serde::Serialize;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs::File,
     hash::{DefaultHasher, Hasher},
     io::{self, Read, Seek, SeekFrom, Write},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 // Independently cap the scratch space and decoder input for one artifact.
 const MAX_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
+
+std::thread_local! {
+    // At most one artifact per SCC worker, freed with the worker.
+    static RELOAD_BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Encoded byte budgets for one sweep. An artifact that does not fit is
 /// rediscovered through the exact canonical callback when needed.
@@ -179,27 +185,36 @@ impl Cache {
 
     /// A planner read that leaves no trace when it fails: the planner's own
     /// read of the same body (see [`Self::body`]) then decides and reports.
-    pub fn body_ahead(&mut self, stored: &Stored) -> Option<Function> {
+    pub fn body_ahead(shared: &Mutex<Self>, stored: &Stored, scratch: &mut Vec<u8>) -> Option<Function> {
+        use super::schedule::lock;
         // Injected faults belong to the planner's own reads.
         #[cfg(test)]
-        if self.planner_faults != 0 {
+        if lock(shared).planner_faults != 0 {
             return None;
         }
-        let mut bytes = match stored {
-            Stored::Memory(bytes) => &bytes[..],
-            Stored::Spool { offset, len, checksum: expected } => {
-                if self.read(*offset, *len).is_err() || checksum(&self.scratch) != *expected {
-                    return None;
-                }
-                &self.scratch[..]
-            }
-        };
+        let mut bytes = Self::shared_bytes(shared, stored, scratch)?;
         let body = body_text(&mut bytes).and_then(|text| text::parse(text).ok())?;
+        let mut cache = lock(shared);
         match stored {
-            Stored::Memory(_) => self.profile.planner_memory_hits += 1,
-            Stored::Spool { .. } => self.profile.planner_spool_hits += 1,
+            Stored::Memory(_) => cache.profile.planner_memory_hits += 1,
+            Stored::Spool { .. } => cache.profile.planner_spool_hits += 1,
         }
         Some(body)
+    }
+
+    fn shared_bytes<'a>(shared: &Mutex<Self>, stored: &'a Stored, scratch: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+        match stored {
+            Stored::Memory(bytes) => Some(bytes),
+            Stored::Spool { offset, len, checksum: expected } => {
+                // Only seek/read need exclusive access to the spool cursor.
+                {
+                    let mut cache = super::schedule::lock(shared);
+                    let file = cache.spool.as_mut()?;
+                    read_spool(file, scratch, *offset, *len).ok()?;
+                }
+                (checksum(scratch) == *expected).then_some(&scratch[..])
+            }
+        }
     }
 
     pub fn body(&mut self, stored: &Stored) -> Option<Function> {
@@ -225,14 +240,16 @@ impl Cache {
         body
     }
 
-    pub fn take(&mut self, stored: Stored) -> Option<(Function, Option<Provenance>)> {
-        let artifact = decode(self.bytes(&stored)?);
+    pub fn take(shared: &Mutex<Self>, stored: Stored) -> Option<(Function, Option<Provenance>)> {
+        let artifact = RELOAD_BYTES.with_borrow_mut(|scratch| Self::shared_bytes(shared, &stored, scratch).map(decode));
+        let profile = &mut super::schedule::lock(shared).profile;
         match (&artifact, stored) {
-            (Some(_), Stored::Memory(_)) => self.profile.memory_hits += 1,
-            (Some(_), Stored::Spool { .. }) => self.profile.spool_hits += 1,
-            (None, _) => self.profile.codec_rejections += 1,
+            (Some(Some(_)), Stored::Memory(_)) => profile.memory_hits += 1,
+            (Some(Some(_)), Stored::Spool { .. }) => profile.spool_hits += 1,
+            (Some(None), _) => profile.codec_rejections += 1,
+            (None, _) => profile.io_errors += 1,
         }
-        artifact
+        artifact.flatten()
     }
 
     fn bytes<'a>(&'a mut self, stored: &'a Stored) -> Option<&'a [u8]> {
@@ -250,13 +267,17 @@ impl Cache {
 
     fn read(&mut self, offset: u64, len: usize) -> io::Result<()> {
         let file = self.spool.as_mut().ok_or(io::ErrorKind::NotFound)?;
-        if len > self.scratch.capacity() {
-            self.scratch.try_reserve_exact(len - self.scratch.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        }
-        self.scratch.resize(len, 0);
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut self.scratch)
+        read_spool(file, &mut self.scratch, offset, len)
     }
+}
+
+fn read_spool(file: &mut File, scratch: &mut Vec<u8>, offset: u64, len: usize) -> io::Result<()> {
+    if len > scratch.capacity() {
+        scratch.try_reserve_exact(len - scratch.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+    }
+    scratch.resize(len, 0);
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(scratch)
 }
 
 fn checksum(bytes: &[u8]) -> u64 {
@@ -454,12 +475,13 @@ mod tests {
         assert_eq!(cache.body(&stored).as_ref(), Some(&f));
         assert_eq!(cache.profile.planner_spool_hits, 1);
         assert_eq!(cache.profile.spool_hits, 0);
-        let (body, restored) = cache.take(stored).ok_or("expected cached artifact")?;
+        let cache = Mutex::new(cache);
+        let (body, restored) = Cache::take(&cache, stored).ok_or("expected cached artifact")?;
         let restored = restored.ok_or("expected source map")?;
         assert_eq!(body, f);
         assert_eq!(restored, source);
         assert!(Arc::ptr_eq(&restored[&inst], &restored[&term]));
-        assert_eq!(cache.profile.spool_hits, 1);
+        assert_eq!(super::super::schedule::lock(&cache).profile.spool_hits, 1);
         Ok(())
     }
 
@@ -473,9 +495,10 @@ mod tests {
         let stored_b = cache.store(&b, None).ok_or("expected spool record B")?;
         assert_eq!(cache.body(&stored_a).as_ref(), Some(&a));
         let stored_c = cache.store(&c, None).ok_or("expected spool record C")?;
-        assert_eq!(cache.take(stored_a), Some((a, None)), "corrupted spool record A");
-        assert_eq!(cache.take(stored_b), Some((b, None)), "corrupted spool record B");
-        assert_eq!(cache.take(stored_c), Some((c, None)), "corrupted spool record C");
+        let cache = Mutex::new(cache);
+        assert_eq!(Cache::take(&cache, stored_a), Some((a, None)), "corrupted spool record A");
+        assert_eq!(Cache::take(&cache, stored_b), Some((b, None)), "corrupted spool record B");
+        assert_eq!(Cache::take(&cache, stored_c), Some((c, None)), "corrupted spool record C");
         Ok(())
     }
 
@@ -491,7 +514,9 @@ mod tests {
         cache.spool.as_ref().ok_or("missing spool")?.set_len(0).map_err(|e| e.to_string())?;
         assert!(cache.body(&stored).is_none());
         assert_eq!(cache.profile.planner_read_errors, 1);
-        assert!(cache.take(stored).is_none());
+        let shared = Mutex::new(cache);
+        assert!(Cache::take(&shared, stored).is_none());
+        let cache = super::super::schedule::lock(&shared);
         assert_eq!(cache.profile.io_errors, 2);
         assert_eq!(cache.profile.spool_hits, 0);
         Ok(())

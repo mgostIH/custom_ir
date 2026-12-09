@@ -26,6 +26,48 @@ pub enum Tag {
     CodePointer,
 }
 
+/// All observed capability tags of a sketch, in `Tag` order. The bounded
+/// vocabulary does not need a separate allocation per inferred node.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct TagSet(u8);
+
+impl TagSet {
+    const ORDER: [Tag; 8] = [
+        Tag::Integer, Tag::Signed, Tag::Unsigned, Tag::Pointer, Tag::Float32,
+        Tag::Float64, Tag::Boolean, Tag::CodePointer,
+    ];
+
+    pub fn contains(&self, tag: &Tag) -> bool {
+        self.0 & (1 << *tag as u8) != 0
+    }
+
+    pub fn is_empty(&self) -> bool { self.0 == 0 }
+
+    pub fn insert(&mut self, tag: Tag) -> bool {
+        let before = self.0;
+        self.0 |= 1 << tag as u8;
+        before != self.0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &'static Tag> + '_ {
+        Self::ORDER.iter().filter(|tag| self.contains(tag))
+    }
+}
+
+impl FromIterator<Tag> for TagSet {
+    fn from_iter<T: IntoIterator<Item = Tag>>(iter: T) -> Self {
+        let mut set = Self::default();
+        for tag in iter { set.insert(tag); }
+        set
+    }
+}
+
+impl std::fmt::Debug for TagSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Direction {
     Requires,
@@ -375,7 +417,7 @@ impl SketchFields {
 
 #[derive(Clone, Debug, Default)]
 pub struct Inferred {
-    pub tags: BTreeSet<Tag>,
+    pub tags: TagSet,
     pub evidence: BTreeMap<Claim, Witnesses>,
     own: SketchFields,
     inherited: Option<Arc<SketchFields>>,

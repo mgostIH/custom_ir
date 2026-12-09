@@ -56,7 +56,7 @@ pub struct Scalar<'a> {
     pub kind: ScalarKind,
     pub width: Option<Width>,
     pub fact: Option<AbsVal>,
-    pub tags: &'a BTreeSet<Tag>,
+    pub tags: &'a TagSet,
     pub evidence: &'a BTreeMap<Claim, Witnesses>,
     strong: Tags,
 }

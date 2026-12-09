@@ -201,7 +201,7 @@ fn truncation_reaches_callers_through_an_empty_export() -> Result<(), String> {
             done: ret
         }}", wrapper.pc))?)]);
     let analysis = crate::analyze(&outer, &AAPCS)?;
-    let imports = BTreeMap::from([(wrapper, export)]);
+    let imports = BTreeMap::from([(wrapper, std::sync::Arc::new(export))]);
     let region = summarize_region(&outer, &analysis, &AAPCS, &imports, &Transfers::default(), &BTreeMap::new(),
         DelegationLimits::default())?;
     assert_eq!(region.delegation_truncated.get(&CALLER), Some(&Truncation::Inherited));

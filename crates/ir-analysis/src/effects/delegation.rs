@@ -1,7 +1,7 @@
 //! Delegated access evidence and region summaries.
 
 use super::address::{MemoryRegion, RegionBase};
-use super::local::{Call, Callee, Imports, Variants};
+use super::local::{Call, Callee, ImportedEffects, Imports, Variants};
 use super::origin::{Location, signed};
 use super::summarize::{Budget, Run, summarize_impl};
 use super::summary::{
@@ -26,7 +26,7 @@ pub fn summarize_region(
     functions: &BTreeMap<Address, Function>,
     analysis: &Analysis,
     abi: &Abi<'_>,
-    imports: &BTreeMap<Address, Effects>,
+    imports: &ImportedEffects,
     transfers: &Transfers,
     sources: &BTreeMap<Address, Provenance>,
     limits: DelegationLimits,
@@ -43,7 +43,7 @@ pub fn summarize_region_with_variants(
     functions: &BTreeMap<Address, Function>,
     analysis: &Analysis,
     abi: &Abi<'_>,
-    imports: &BTreeMap<Address, Effects>,
+    imports: &ImportedEffects,
     variants: Option<&Variants>,
     transfers: &Transfers,
     sources: &BTreeMap<Address, Provenance>,
@@ -61,7 +61,7 @@ pub fn summarize_variant(
     functions: &BTreeMap<Address, Function>,
     analysis: &Analysis,
     abi: &Abi<'_>,
-    imports: &BTreeMap<Address, Effects>,
+    imports: &ImportedEffects,
     variants: Option<&Variants>,
     sources: &BTreeMap<Address, Provenance>,
     limits: DelegationLimits,

@@ -153,19 +153,22 @@ fn saturate_with_limits(g: &Graph, limits: FieldLimits) -> Result<Saturation<'_>
 
 fn solve_with<'g>(g: &'g Graph, limits: FieldLimits, mut phases: Option<&mut KernelPhases>) -> Result<Saturation<'g>, String> {
     validate(g)?;
-    let mut types = Vec::new();
-    types
-        .try_reserve_exact(g.count)
-        .map_err(|error| format!("allocating sketches for {} nodes: {error}", g.count))?;
-    types.resize_with(g.count, Inferred::default);
     let mut subtypes = Cow::Borrowed(&g.subtypes);
     add_affine_identities(&g.affines, &mut subtypes);
-    let mut nodes = g.count;
-    if !g.fields.is_empty() {
-        let projected;
-        (projected, nodes) = saturate_fields(g, &mut subtypes, limits, phases.as_deref_mut())?;
-        // Hubs carry no sketch of their own; they only relay shape and evidence.
-        types.resize_with(nodes, Inferred::default);
+    let (projected, nodes) = if g.fields.is_empty() {
+        (None, g.count)
+    } else {
+        let (projected, nodes) = saturate_fields(g, &mut subtypes, limits, phases.as_deref_mut())?;
+        (Some(projected), nodes)
+    };
+    // Keep sketches out of the closure workspace. In particular a failed
+    // exact pass never allocates sketches that its widened retry cannot use.
+    let mut types = Vec::new();
+    types.try_reserve_exact(nodes)
+        .map_err(|error| format!("allocating sketches for {nodes} nodes: {error}"))?;
+    // Hubs carry no final sketch; they relay shape and evidence while solving.
+    types.resize_with(nodes, Inferred::default);
+    if let Some(projected) = projected {
         let _record = Timer::new(phases.as_deref_mut().map(|p| &mut p.sketch_record));
         shape::record(g, &subtypes, &projected, &mut types, limits.shape_slots, limits.view)?;
     }
@@ -193,7 +196,7 @@ fn saturate_fields(
         } else {
             let _affine = Timer::new(phases.map(|p| &mut p.affine_projection));
             let projected = AddressGraph::new(g, subtypes, &mut work)?
-                .project_affected(g, limits, &mut ProjectionScratch::default(), &mut work)?;
+                .project_affected(limits, &mut ProjectionScratch::default(), &mut work)?;
             Ok((projected, g.count))
         };
     }
@@ -214,7 +217,7 @@ fn saturate_fields(
     loop {
         if let Some(addresses) = &addresses {
             let _affine = Timer::new(phases.as_deref_mut().map(|p| &mut p.affine_projection));
-            let next = addresses.project_affected(g, limits, &mut scratch, &mut work)?;
+            let next = addresses.project_affected(limits, &mut scratch, &mut work)?;
             projected.merge(next, &mut db, limits, &mut work)?;
         }
         let variance = Timer::new(phases.as_deref_mut().map(|p| &mut p.variance_closure));
@@ -297,13 +300,8 @@ fn project_fields(
     limits: FieldLimits,
     work: &mut FieldWork,
 ) -> Result<Projected, String> {
-    AddressGraph::new(g, subtypes, work)?.project(
-        g,
-        g.fields.iter(),
-        limits,
-        &mut ProjectionScratch::default(),
-        work,
-    )
+    let graph = AddressGraph::new(g, subtypes, work)?;
+    graph.project(graph.observations.iter().copied(), limits, &mut ProjectionScratch::default(), work)
 }
 
 fn insert_subtype(subtypes: &mut Cow<'_, Subtypes>, edge: (Node, Node)) -> bool {
@@ -413,6 +411,7 @@ impl Projected {
 }
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
 enum ProjectionKind {
     Direct,
     Inherited,
@@ -458,10 +457,87 @@ impl Step<'_> {
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Demand {
-    at: Node,
     offset: i64,
-    kind: ProjectionKind,
-    widened: bool,
+    // Three kind/closure bits below the node id. In production the address
+    // graph charges every allocated node against the 16M work limit.
+    key: u32,
+}
+
+impl Demand {
+    fn new(at: Node, offset: i64, kind: ProjectionKind, widened: bool) -> Self {
+        debug_assert!(at.0 <= (u32::MAX >> 3) as usize);
+        Self { offset, key: ((at.0 as u32) << 3) | ((kind as u32) << 1) | u32::from(widened) }
+    }
+
+    fn node(self) -> usize { (self.key >> 3) as usize }
+
+    fn widened(self) -> bool { self.key & 1 != 0 }
+
+    fn kind(self) -> ProjectionKind {
+        match (self.key >> 1) & 3 {
+            0 => ProjectionKind::Direct,
+            1 => ProjectionKind::Inherited,
+            2 => ProjectionKind::Aligned,
+            _ => ProjectionKind::Logical,
+        }
+    }
+}
+
+/// One indexed demand per visited node, with hashing only on a second offset
+/// or kind at that node. Each observation group has its own memo.
+#[derive(Default)]
+struct DemandMemo {
+    head: Vec<u32>,
+    first: Vec<(Demand, Scope)>,
+    overflow: FxHashMap<Demand, Scope>,
+}
+
+impl DemandMemo {
+    fn clear(&mut self, nodes: usize) {
+        self.head.resize(nodes, 0);
+        self.first.clear();
+        self.overflow.clear();
+    }
+
+    fn get(&self, demand: Demand) -> Option<Scope> {
+        let node = demand.node();
+        // A head left by an earlier group is valid only if still owned by
+        // this node in the group's current entries.
+        let &(key, scope) = self.first.get(self.head[node] as usize)?;
+        if key == demand { Some(scope) }
+        else if key.node() == node { self.overflow.get(&demand).copied() }
+        else { None }
+    }
+
+    fn insert(&mut self, demand: Demand, scope: Scope) {
+        let node = demand.node();
+        if let Some((key, prior)) = self.first.get_mut(self.head[node] as usize)
+            && key.node() == node
+        {
+            if *key == demand { *prior = scope; }
+            else { self.overflow.insert(demand, scope); }
+        } else {
+            // At most one root plus MAX_DEMANDS frames in a pass.
+            self.head[node] = self.first.len() as u32;
+            self.first.push((demand, scope));
+        }
+    }
+}
+
+type ProjectionSeed<'a> = (Observation, Option<&'a Witnesses>);
+
+fn index_observations(g: &Graph) -> (Vec<usize>, Vec<ProjectionSeed<'_>>) {
+    let mut offsets = vec![0; g.count + 1];
+    let mut origins = g.field_origins.iter().peekable();
+    let observations = g.fields.iter().map(|&row| {
+        let (base, _, _) = row;
+        offsets[base.0 + 1] += 1;
+        while origins.peek().is_some_and(|&(&key, _)| key < row) { origins.next(); }
+        let witnesses = origins.next_if(|&(&key, _)| key == row).map(|(_, witnesses)| witnesses);
+        (row, witnesses)
+    }).collect();
+    for i in 0..g.count { offsets[i + 1] += offsets[i]; }
+    (offsets, observations)
 }
 
 #[derive(Default)]
@@ -517,13 +593,13 @@ struct Frame {
     cursor: usize,
     // Position in the demand node's hub-derived predecessors (see `hub_preds`).
     via_hub: usize,
-    visit: usize,
+    visit: u32,
     // Ancestor cuts encountered in this subtree, including hits on scoped memo entries.
     blockers: Blockers,
 }
 
 impl Frame {
-    fn new(demand: Demand, visit: usize) -> Self {
+    fn new(demand: Demand, visit: u32) -> Self {
         Self {
             demand,
             cursor: 0,
@@ -542,7 +618,7 @@ impl Frame {
 enum Scope {
     Global,
     // The visit stamp distinguishes unrelated DFS branches at the same depth.
-    Under { depth: usize, visit: usize },
+    Under { depth: u32, visit: u32 },
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -563,6 +639,7 @@ struct AddressEdges<'a> {
     backward: Vec<Step<'a>>,
     forward: Vec<Node>,
     unsorted: bool,
+    has_hub: bool,
 }
 
 struct AddressGraph<'a> {
@@ -573,9 +650,9 @@ struct AddressGraph<'a> {
     cycles: Vec<Cycle>,
     finished: Vec<Node>,
     pending: Vec<(Node, usize)>,
-    // Key into the original field set; projected and inherited fields never
-    // become new seeds in a later projection round.
-    first_field: Vec<Option<&'a Observation>>,
+    // Projected rows never become new seeds in a later projection round.
+    observation_offsets: Vec<usize>,
+    observations: Vec<ProjectionSeed<'a>>,
     /// Graph nodes are below this id; closure hubs at or above it.
     original: usize,
 }
@@ -586,7 +663,8 @@ struct ProjectionScratch {
     on_path: Vec<Option<usize>>,
     /// Per graph node: the graph nodes reaching it through closure hubs only,
     /// sorted and without duplicates. Valid for one projection pass.
-    hub_preds: Vec<Option<Vec<Node>>>,
+    hub_preds: FxHashMap<usize, Vec<Node>>,
+    memo: DemandMemo,
     direct: FxHashMap<Observation, Witnesses>,
     inherited: FxHashMap<Observation, Witnesses>,
     sketches: FxHashMap<Observation, Witnesses>,
@@ -601,13 +679,15 @@ impl<'a> AddressGraph<'a> {
                 .saturating_add(g.fields.len()),
             AFFINE_STAGE,
         )?;
+        let (observation_offsets, observations) = index_observations(g);
         let mut graph = Self {
             edges: (0..g.count).map(|_| AddressEdges::default()).collect(),
             component: vec![OUTSIDE; g.count],
             cycles: vec![Cycle::NoShift; g.count],
             finished: Vec::new(),
             pending: Vec::new(),
-            first_field: vec![None; g.count],
+            observation_offsets,
+            observations,
             original: g.count,
         };
         for (base, result, affine) in subtypes
@@ -617,9 +697,6 @@ impl<'a> AddressGraph<'a> {
         {
             graph.edges[result.0].backward.push(Step { to: base, affine });
             graph.edges[base.0].forward.push(result);
-        }
-        for observation @ &(base, ..) in &g.fields {
-            graph.first_field[base.0].get_or_insert(observation);
         }
         for affine in &g.affines {
             graph.mark_descendants(affine.result, work)?;
@@ -639,11 +716,11 @@ impl<'a> AddressGraph<'a> {
             self.edges.resize_with(nodes, AddressEdges::default);
             self.component.resize(nodes, OUTSIDE);
             self.cycles.resize(nodes, Cycle::NoShift);
-            self.first_field.resize(nodes, None);
         }
         for &(from, to) in fresh {
             self.edges[from.0].forward.push(to);
             let incoming = &mut self.edges[to.0];
+            incoming.has_hub |= from.0 >= self.original;
             incoming.unsorted = incoming.unsorted || incoming.backward.last().is_some_and(|step| {
                 step.affine.is_some() || step.to > from
             });
@@ -745,39 +822,33 @@ impl<'a> AddressGraph<'a> {
 
     fn project_affected(
         &self,
-        g: &Graph,
         limits: FieldLimits,
         scratch: &mut ProjectionScratch,
         work: &mut FieldWork,
     ) -> Result<Projected, String> {
-        let observations = self
-            .finished
-            .iter()
-            .filter_map(|base| self.first_field[base.0])
-            .flat_map(|&first| {
-                g.fields.range(first..).take_while(move |observation| observation.0 == first.0)
-            });
-        self.project(g, observations, limits, scratch, work)
+        let observations = self.finished.iter().filter(|n| n.0 < self.original).flat_map(|n| {
+            self.observations[self.observation_offsets[n.0]..self.observation_offsets[n.0 + 1]].iter().copied()
+        });
+        self.project(observations, limits, scratch, work)
     }
 
-    fn project<'g>(
+    fn project(
         &self,
-        g: &Graph,
-        observations: impl Iterator<Item = &'g Observation>,
+        observations: impl Iterator<Item = ProjectionSeed<'a>>,
         limits: FieldLimits,
         scratch: &mut ProjectionScratch,
         work: &mut FieldWork,
     ) -> Result<Projected, String> {
         // Acyclic joins can also have exponentially many candidate offsets. Fail
         // explicitly on such inputs rather than conflating independent paths.
-        const MAX_DEMANDS: usize = 1_000_000;
+        const MAX_DEMANDS: u32 = 1_000_000;
         let mut remaining = MAX_DEMANDS;
         let mut rows = 0;
         // A completed demand covers another visit with additional blocked paths:
         // widening only removes transitions. It does NOT cover a visit that can
         // bypass one of its original blockers. Keep the result until the deepest
         // such ancestor leaves the stack (all shallower ancestors stay with it).
-        let mut memo = FxHashMap::default();
+        // The memo's storage is reused across passes, never its entries.
         // The traversal reads only the base and offset. Observations sharing both
         // (adjacent in field order) share one traversal and emit their own rows.
         let mut group: Vec<(Field, Node, Option<&Witnesses>)> = Vec::new();
@@ -786,6 +857,7 @@ impl<'a> AddressGraph<'a> {
             pending,
             on_path,
             hub_preds,
+            memo,
             direct: out_direct,
             inherited: out_inherited,
             sketches: out_sketches,
@@ -794,37 +866,29 @@ impl<'a> AddressGraph<'a> {
         out_direct.clear();
         out_inherited.clear();
         out_sketches.clear();
-        if self.edges.len() > self.original {
-            for slot in hub_preds.iter_mut() {
-                *slot = None;
-            }
-            if hub_preds.len() < self.original {
-                hub_preds.resize_with(self.original, || None);
-            }
-        }
-        while let Some(&(at, field, target)) = observations.next() {
+        hub_preds.clear();
+        // A widened walk closes on its first same-cycle step. It cannot
+        // revisit an open frame (an inter-component edge cannot return),
+        // so its memo can admit open demands immediately without path state.
+        let track_path = !limits.widen_general;
+        while let Some(((at, field, target), origins)) = observations.next() {
             group.clear();
-            group.push((field, target, g.field_origins.get(&(at, field, target))));
-            while let Some(&(_, next, target)) =
-                observations.next_if(|&&(base, next, _)| base == at && next.offset == field.offset)
+            group.push((field, target, origins));
+            while let Some(((_, next, target), origins)) =
+                observations.next_if(|&((base, next, _), _)| base == at && next.offset == field.offset)
             {
-                group.push((next, target, g.field_origins.get(&(at, next, target))));
+                group.push((next, target, origins));
             }
             if self.component[at.0] == OUTSIDE {
                 continue;
             }
-            if on_path.len() < self.component.len() {
+            if track_path && on_path.len() < self.component.len() {
                 on_path.resize(self.component.len(), None);
             }
-            memo.clear();
+            memo.clear(self.original);
             debug_assert!(pending.is_empty());
-            let seed = Demand {
-                at,
-                offset: field.offset,
-                kind: ProjectionKind::Direct,
-                widened: false,
-            };
-            if self.cycles[self.component[at.0]] == Cycle::General {
+            let seed = Demand::new(at, field.offset, ProjectionKind::Direct, false);
+            if track_path && self.cycles[self.component[at.0]] == Cycle::General {
                 on_path[at.0] = Some(0);
             } else {
                 memo.insert(seed, Scope::Global);
@@ -835,14 +899,14 @@ impl<'a> AddressGraph<'a> {
                 let tip = pending.len() - 1;
                 let frame = &mut pending[tip];
                 let d = frame.demand;
-                let here = self.component[d.at.0];
+                let here = self.component[d.node()];
                 if let Some(step) = self.next_step(frame, hub_preds, work)? {
                     let there = self.component[step.to.0];
                     let same = here == there;
-                    if same && d.widened && step.shifts() {
+                    if same && d.widened() && step.shifts() {
                         continue;
                     }
-                    let Some((offset, kind)) = step.translate(d.offset, d.kind) else {
+                    let Some((offset, kind)) = step.translate(d.offset, d.kind()) else {
                         continue;
                     };
                     if step.affine.is_some() {
@@ -875,29 +939,24 @@ impl<'a> AddressGraph<'a> {
                     // to revisit it first, so zero-step closure suffices. The
                     // widening fallback closes every step inside a general cycle.
                     let mut closed = same
-                        && (d.widened
-                            || self.cycles[here] == Cycle::OneSource(d.at)
+                        && (d.widened()
+                            || self.cycles[here] == Cycle::OneSource(Node(d.node()))
                             || (limits.widen_general && self.cycles[here] == Cycle::General));
-                    if same
+                    if track_path && same
                         && !closed
                         && let Some(depth) = on_path[step.to.0]
                     {
                         frame.blockers.insert(depth);
                         closed = true;
                     }
-                    let next = Demand {
-                        at: step.to,
-                        offset,
-                        kind,
-                        widened: closed,
-                    };
+                    let next = Demand::new(step.to, offset, kind, closed);
                     debug_assert!(step.to.0 < self.original, "hubs are expanded in place");
-                    match memo.get(&next).copied() {
+                    match memo.get(next) {
                         Some(Scope::Global) => continue,
                         Some(Scope::Under { depth, visit })
-                            if pending.get(depth).is_some_and(|f| f.visit == visit) =>
+                            if pending.get(depth as usize).is_some_and(|f| f.visit == visit) =>
                         {
-                            pending[tip].blockers.insert(depth);
+                            pending[tip].blockers.insert(depth as usize);
                             continue;
                         }
                         _ => {}
@@ -905,32 +964,33 @@ impl<'a> AddressGraph<'a> {
                     remaining = remaining
                         .checked_sub(1)
                         .ok_or("affine field projection exceeds analysis state budget")?;
-                    work.charge(self.edges[next.at.0].backward.len(), AFFINE_STAGE)?;
-                    if self.cycles[there] == Cycle::General && !closed {
+                    work.charge(self.edges[next.node()].backward.len(), AFFINE_STAGE)?;
+                    if track_path && self.cycles[there] == Cycle::General && !closed {
                         on_path[step.to.0] = Some(pending.len());
                     } else {
                         memo.insert(next, Scope::Global);
                     }
                     pending.push(Frame::new(next, remaining));
-                } else {
+                } else if track_path && self.cycles[here] == Cycle::General && !d.widened() {
                     let mut blockers = std::mem::take(&mut frame.blockers);
                     pending.pop();
-                    if self.cycles[here] == Cycle::General && !d.widened {
-                        on_path[d.at.0] = None;
-                        // This traversal recreates its own cut; only strict
-                        // ancestors constrain reuse by another branch.
-                        blockers.remove(pending.len());
-                        let scope = blockers
-                            .last()
-                            .map_or(Scope::Global, |depth| Scope::Under {
-                                depth,
-                                visit: pending[depth].visit,
-                            });
-                        memo.insert(d, scope);
-                        if let Some(parent) = pending.last_mut() {
-                            parent.inherit(blockers);
-                        }
+                    on_path[d.node()] = None;
+                    // This traversal recreates its own cut; only strict
+                    // ancestors constrain reuse by another branch.
+                    blockers.remove(pending.len());
+                    let scope = blockers
+                        .last()
+                        .map_or(Scope::Global, |depth| Scope::Under {
+                            // Each pushed frame spent one of MAX_DEMANDS.
+                            depth: depth as u32,
+                            visit: pending[depth].visit,
+                        });
+                    memo.insert(d, scope);
+                    if let Some(parent) = pending.last_mut() {
+                        parent.inherit(blockers);
                     }
+                } else {
+                    pending.pop();
                 }
             }
         }
@@ -950,27 +1010,27 @@ impl<'a> AddressGraph<'a> {
     fn next_step(
         &self,
         frame: &mut Frame,
-        hub_preds: &mut [Option<Vec<Node>>],
+        hub_preds: &mut FxHashMap<usize, Vec<Node>>,
         work: &mut FieldWork,
     ) -> Result<Option<Step<'a>>, String> {
-        let at = frame.demand.at.0;
-        let direct = &self.edges[at].backward;
-        if self.edges.len() <= self.original {
+        let at = frame.demand.node();
+        let edges = &self.edges[at];
+        let direct = &edges.backward;
+        if !edges.has_hub {
             let step = direct.get(frame.cursor).copied();
             if step.is_some() {
                 frame.cursor += 1;
             }
             return Ok(step);
         }
-        let preds = match &mut hub_preds[at] {
-            Some(preds) => &*preds,
-            slot @ None => &*slot.insert(self.through_hubs(at, work)?),
+        let preds = match hub_preds.entry(at) {
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(self.through_hubs(at, work)?),
         };
         if frame.cursor == 0 && frame.via_hub == 0 {
             // A frame's push charged its direct steps; these are charged here.
             work.charge(preds.len(), AFFINE_STAGE)?;
         }
-        let direct = &self.edges[at].backward;
         loop {
             let step = direct.get(frame.cursor).filter(|step| step.to.0 < self.original);
             let hub = preds.get(frame.via_hub).copied();

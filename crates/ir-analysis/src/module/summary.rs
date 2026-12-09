@@ -1,7 +1,7 @@
 use super::components;
 use crate::{
     Signature,
-    model::{AffineKind, Claim, Field, Graph, Node, Tag},
+    model::{Affine, AffineKind, Claim, Field, Graph, Node, Tag, TransferSites, Witnesses},
     solve::{Disjoint, Saturation},
 };
 use ir_core::ast::Width;
@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Summary {
-    pub graph: Graph,
+    pub graph: PackedGraph,
     pub signature: Signature,
     /// Definition widths of projected ports, including instantiated callee ports.
     pub widths: BTreeMap<Node, Width>,
@@ -18,6 +18,63 @@ pub(super) struct Summary {
     pub reduced: bool,
     /// Analysis or an import widened shifting affine walks.
     pub widened: bool,
+}
+
+type FieldRow = (Node, Field, Node);
+
+/// Read-only relations in canonical key order. Frozen schemes never insert,
+/// remove or seek copy/field edges: callers replay them in one pass.
+#[derive(Default)]
+pub(super) struct PackedGraph {
+    pub count: usize,
+    pub subtypes: Box<[(Node, Node)]>,
+    pub fields: Box<[FieldRow]>,
+    pub affines: Box<[Affine]>,
+    requires: Box<[(Node, Tag)]>,
+    produces: Box<[(Node, Tag)]>,
+    pub tag_origins: Box<[((Node, Claim), Witnesses)]>,
+    field_origins: Box<[(FieldRow, Witnesses)]>,
+    pub transfer_sites: TransferSites,
+    pub extensions: Box<[(Node, Node, Tag)]>,
+}
+
+impl From<Graph> for PackedGraph {
+    fn from(g: Graph) -> Self {
+        Self {
+            count: g.count,
+            subtypes: g.subtypes.into_iter().collect(),
+            fields: g.fields.into_iter().collect(),
+            affines: g.affines.into_iter().collect(),
+            requires: g.requires.into_iter().collect(),
+            produces: g.produces.into_iter().collect(),
+            tag_origins: g.tag_origins.into_iter().collect(),
+            field_origins: g.field_origins.into_iter().collect(),
+            transfer_sites: g.transfer_sites,
+            extensions: g.extensions.into_iter().collect(),
+        }
+    }
+}
+
+impl PackedGraph {
+    pub(super) fn field_origins(&self, row: FieldRow) -> Option<&Witnesses> {
+        self.field_origins.binary_search_by_key(&row, |&(key, _)| key)
+            .ok().map(|i| &self.field_origins[i].1)
+    }
+
+    pub(super) fn append_to(&self, g: &mut Graph, limit: usize) -> Result<usize, String> {
+        let offset = super::reserve_nodes(g, self.count, limit)?;
+        let v = |n: Node| super::rebase(n, offset);
+        g.subtypes.extend(self.subtypes.iter().map(|&(a, b)| (v(a), v(b))));
+        g.fields.extend(self.fields.iter().map(|&(a, f, b)| (v(a), f, v(b))));
+        g.requires.extend(self.requires.iter().map(|&(a, t)| (v(a), t)));
+        g.produces.extend(self.produces.iter().map(|&(a, t)| (v(a), t)));
+        g.tag_origins.extend(self.tag_origins.iter().map(|((n, c), w)| ((v(*n), *c), w.clone())));
+        g.field_origins.extend(self.field_origins.iter().map(|((a, f, b), w)| ((v(*a), *f, v(*b)), w.clone())));
+        g.affines.extend(self.affines.iter().map(|a| Affine { base: v(a.base), result: v(a.result), ..*a }));
+        g.extensions.extend(self.extensions.iter().map(|&(a, b, t)| (v(a), v(b), t)));
+        super::merge_transfers(&mut g.transfer_sites, &self.transfer_sites);
+        Ok(offset)
+    }
 }
 
 /// Eliminate body-local transit nodes. Field witnesses and affine edges are kept as
@@ -38,20 +95,14 @@ pub(super) fn project(
         .chain(interface.outputs.values())
         .copied()
         .collect();
-    let mut out = Graph::default();
     if roots.is_empty() {
-        return Ok(Summary {
-            graph: out,
-            signature: Signature::default(),
-            widths: BTreeMap::new(),
-            reduced: false,
-            widened: false,
-        });
+        return Ok(Summary::default());
     }
+    let mut out = Graph::default();
 
     // Solved subtypes may name closure hubs: they only relay (weak) reachability.
     let mut connected = Disjoint::new(solved.nodes);
-    let mut reverse = vec![Vec::new(); solved.nodes];
+    let mut reverse = (!g.affines.is_empty()).then(|| vec![Vec::new(); solved.nodes]);
     for (a, b) in solved
         .subtypes
         .iter()
@@ -59,7 +110,7 @@ pub(super) fn project(
         .chain(g.affines.iter().map(|a| (a.base, a.result)))
     {
         connected.join(a.0, b.0);
-        reverse[b.0].push(a.0);
+        if let Some(reverse) = &mut reverse { reverse[b.0].push(a.0); }
     }
     for &(base, _, target) in &g.fields {
         connected.join(base.0, target.0);
@@ -78,19 +129,14 @@ pub(super) fn project(
             live[target.0] = true;
         }
     }
-    let returns_to_interface = self::reachable(
-        &reverse,
-        live.iter()
-            .enumerate()
-            .filter_map(|(n, &yes)| yes.then_some(n)),
-    );
-    drop(reverse);
-    let affines: Vec<_> = g
-        .affines
-        .iter()
-        .copied()
-        .filter(|a| reachable[a.base.0] && returns_to_interface[a.result.0])
-        .collect();
+    let affines = reverse.map_or_else(Vec::new, |reverse| {
+        let returns_to_interface = self::reachable(
+            &reverse, live.iter().enumerate().filter_map(|(n, &yes)| yes.then_some(n)),
+        );
+        g.affines.iter().copied()
+            .filter(|a| reachable[a.base.0] && returns_to_interface[a.result.0])
+            .collect()
+    });
     for a in &affines {
         live[a.base.0] = true;
         live[a.result.0] = true;
@@ -118,7 +164,9 @@ pub(super) fn project(
     for (node, port) in ports.iter().copied().enumerate() {
         if let Some(port) = port {
             for (&claim, origins) in &solved.types[node].evidence {
-                out.observe(port, claim, origins);
+                // Projected seeds always carry an explicit claim. Do not
+                // construct bare tags just to discard them after compaction.
+                out.tag_origins.insert((port, claim), origins.clone());
                 if claim.tag == Tag::CodePointer {
                     for origin in origins.iter() {
                         if let Some(uses) = g.transfer_sites.get(origin) {
@@ -172,7 +220,11 @@ pub(super) fn project(
     let widths = colors.into_iter().zip(port_widths)
         .filter_map(|(node, width)| Some((node, width?)))
         .collect();
-    Ok(Summary { graph, signature, widths, reduced: false, widened: false })
+    Ok(Summary { graph: graph.into(), signature, widths, reduced: false, widened: false })
+}
+
+fn claim_bit(c: Claim) -> u32 {
+    1 << ((c.direction as usize * 2 + c.strength as usize) * 8 + c.tag as usize)
 }
 
 /// Solving the body also propagated scalar claims *between* its surviving
@@ -182,26 +234,34 @@ pub(super) fn project(
 /// a caller adds constraints. Ascending subtype IDs orient the justifications
 /// acyclically (in reverse order for requirements), even on recursive types.
 fn compact_scalar_seeds(graph: &mut Graph) {
-    use crate::model::{Direction, Strength};
-    let bit = |c: Claim| 1u64 << ((c.direction as usize * 2 + c.strength as usize) * 8 + c.tag as usize);
-    let mut redundant = vec![0u64; graph.count];
+    use crate::model::Direction;
+    if graph.tag_origins.is_empty() || graph.subtypes.is_empty() { return; }
+    let mut offsets = vec![0; graph.count + 1];
+    let seeds: Vec<_> = graph.tag_origins.iter().map(|(&(n, claim), witnesses)| {
+        offsets[n.0 + 1] += 1;
+        (claim, witnesses)
+    }).collect();
+    for i in 0..graph.count {
+        offsets[i + 1] += offsets[i];
+    }
+    let at = |n: Node| &seeds[offsets[n.0]..offsets[n.0 + 1]];
+    let mut redundant = vec![0u32; graph.count];
     for &(sub, sup) in &graph.subtypes {
         if sub >= sup { continue; }
         for (src, dst, direction) in [(sub, sup, Direction::Produces), (sup, sub, Direction::Requires)] {
-            let first = Claim { direction, strength: Strength::Weak, tag: Tag::Integer };
-            let last = Claim { direction, strength: Strength::Strong, tag: Tag::CodePointer };
-            for (&(_, claim), evidence) in graph.tag_origins.range((src, first)..=(src, last)) {
-                if redundant[dst.0] & bit(claim) == 0 && graph.tag_origins.get(&(dst, claim)) == Some(evidence) {
-                    redundant[dst.0] |= bit(claim);
+            let dst_seeds = at(dst);
+            if dst_seeds.is_empty() { continue; }
+            for &(claim, evidence) in at(src) {
+                if claim.direction == direction && redundant[dst.0] & claim_bit(claim) == 0
+                    && let Ok(i) = dst_seeds.binary_search_by_key(&claim, |&(c, _)| c)
+                    && dst_seeds[i].1 == evidence
+                {
+                    redundant[dst.0] |= claim_bit(claim);
                 }
             }
         }
     }
-    graph.tag_origins.retain(|&(n, c), _| redundant[n.0] & bit(c) == 0);
-    // Every projected observation is an explicit Claim. The two bare sets
-    // are for input graphs that provide a tag without strength or origins.
-    graph.requires.clear();
-    graph.produces.clear();
+    graph.tag_origins.retain(|&(n, c), _| redundant[n.0] & claim_bit(c) == 0);
 }
 
 fn reachable(edges: &[Vec<usize>], seeds: impl IntoIterator<Item = usize>) -> Vec<bool> {
@@ -282,7 +342,7 @@ fn project_subtypes_within(
         remaining = remaining.checked_sub(n).ok_or("type summary projection exceeds analysis work budget")?;
         Ok::<(), String>(())
     };
-    let mut reverse = vec![Vec::new(); g.count];
+    let mut reverse = vec![Neighbors::default(); g.count];
     let mut weak = Disjoint::new(g.count);
     for (a, b) in g.subtypes.iter().copied().chain(
         g.affines
@@ -291,42 +351,70 @@ fn project_subtypes_within(
             .map(|a| (a.base, a.result)),
     ) {
         charge(1)?;
-        reverse[b.0].push(a.0);
+        reverse[b.0].insert(a.0);
         weak.join(a.0, b.0);
     }
-    let reaches = reachable(&reverse, ports.iter().enumerate().filter_map(|(n, p)| p.map(|_| n)));
-    let mut ports = ports.to_vec();
-    let mut pred = vec![BTreeSet::new(); g.count];
-    let mut succ = vec![BTreeSet::new(); g.count];
-    for (b, predecessors) in reverse.into_iter().enumerate().filter(|(b, _)| reaches[*b]) {
-        for a in predecessors {
-            if a != b { pred[b].insert(a); succ[a].insert(b); }
+    let mut reaches = vec![false; g.count];
+    let mut pending = Vec::new();
+    for (n, port) in ports.iter().enumerate() {
+        if port.is_some() {
+            reaches[n] = true;
+            pending.push(n);
         }
     }
-    // Measure degrees in the current graph: earlier contractions can turn
-    // two small diamonds into a much larger product.
-    for v in 0..g.count {
-        if ports[v].is_some() || !reaches[v] { continue; }
-        let (p, s) = (pred[v].len(), succ[v].len());
-        // A common lower bound is itself a witness for store/load interaction.
-        if (p == 0 && s > 1) || p.saturating_mul(s) > p.saturating_add(s) {
-            ports[v] = Some(fresh(out, limit)?);
-            continue;
-        }
-        let before = std::mem::take(&mut pred[v]);
-        let after = std::mem::take(&mut succ[v]);
-        charge(p * s)?;
-        for &b in &after { pred[b].remove(&v); }
-        for a in before {
-            succ[a].remove(&v);
-            for &b in &after {
-                if a != b && succ[a].insert(b) { pred[b].insert(a); }
+    while let Some(node) = pending.pop() {
+        for parent in reverse[node].iter() {
+            if !std::mem::replace(&mut reaches[parent], true) {
+                pending.push(parent);
             }
         }
     }
+    // Keep outgoing sets only for demand-reachable nodes. Dense slot order is
+    // original node order, as is the contraction loop below.
+    let mut slot = vec![0; g.count];
+    let mut reached = Vec::new();
+    let mut pred = reverse;
+    for (n, demand) in reaches.into_iter().enumerate() {
+        if demand {
+            slot[n] = reached.len();
+            reached.push(n);
+        } else {
+            pred[n] = Neighbors::Empty;
+        }
+    }
+    let mut kept: Vec<_> = reached.iter().map(|&n| ports[n]).collect();
+    let mut succ = vec![Neighbors::default(); reached.len()];
+    for (i, &b) in reached.iter().enumerate() {
+        pred[b].remove(b);
+        for a in pred[b].iter() { succ[slot[a]].insert(i); }
+    }
+    // Measure degrees in the current graph: earlier contractions can turn
+    // two small diamonds into a much larger product.
+    for (i, &v) in reached.iter().enumerate() {
+        if kept[i].is_some() { continue; }
+        let (p, s) = (pred[v].len(), succ[i].len());
+        // A common lower bound is itself a witness for store/load interaction.
+        // Preserve the transit node instead of materializing a larger product.
+        if (p == 0 && s > 1) || p.saturating_mul(s) > p.saturating_add(s) {
+            kept[i] = Some(fresh(out, limit)?);
+            continue;
+        }
+        let before = std::mem::take(&mut pred[v]);
+        let after = std::mem::take(&mut succ[i]);
+        charge(p * s)?;
+        for b in after.iter() { pred[reached[b]].remove(v); }
+        for a in before.iter() {
+            let a_slot = slot[a];
+            succ[a_slot].remove(i);
+            for b in after.iter() {
+                if a_slot != b && succ[a_slot].insert(b) { pred[reached[b]].insert(a); }
+            }
+        }
+    }
+    drop(pred);
     for (a, after) in succ.into_iter().enumerate() {
-        if let Some(from) = ports[a] {
-            for b in after { out.flow(from, ports[b].expect("retained successor")); }
+        if let Some(from) = kept[a] {
+            for b in after.iter() { out.flow(from, kept[b].expect("retained successor")); }
         }
     }
 
@@ -336,22 +424,63 @@ fn project_subtypes_within(
     for &(a, b) in &out.subtypes {
         projected.join(a.0, b.0);
     }
-    let mut weak_ports: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
-    for (old, port) in ports.iter().copied().enumerate() {
-        if let Some(port) = port {
-            weak_ports
-                .entry(weak.find(old))
-                .or_default()
-                .insert(projected.find(port.0), port);
-        }
-    }
-    for parts in weak_ports.into_values().filter(|parts| parts.len() > 1) {
+    let mut weak_ports: Vec<_> = reached.into_iter().zip(kept).filter_map(|(old, port)| {
+        let port = port?;
+        Some((weak.find(old), projected.find(port.0), old, port))
+    }).collect();
+    weak_ports.sort_unstable();
+    for parts in weak_ports.chunk_by(|a, b| a.0 == b.0) {
+        // Keep the last original node as representative, as before.
+        if parts[0].1 == parts[parts.len() - 1].1 { continue; }
         let hub = fresh(out, limit)?;
-        for p in parts.into_values() {
-            out.flow(p, hub);
+        for part in parts.chunk_by(|a, b| a.1 == b.1) {
+            out.flow(part[part.len() - 1].3, hub);
         }
     }
     Ok(())
+}
+
+/// Most transit nodes have at most one neighbor in each direction. Keep those
+/// edges inline, while retaining ordered, logarithmic updates at fan-out hubs.
+#[derive(Clone, Default)]
+enum Neighbors {
+    #[default]
+    Empty,
+    One(usize),
+    Many(BTreeSet<usize>),
+}
+
+impl Neighbors {
+    fn len(&self) -> usize {
+        match self { Self::Empty => 0, Self::One(_) => 1, Self::Many(neighbors) => neighbors.len() }
+    }
+
+    fn insert(&mut self, node: usize) -> bool {
+        *self = match self {
+            Self::Empty => Self::One(node),
+            Self::One(other) if *other == node => return false,
+            Self::One(other) => Self::Many(BTreeSet::from([*other, node])),
+            Self::Many(neighbors) => return neighbors.insert(node),
+        };
+        true
+    }
+
+    fn remove(&mut self, node: usize) {
+        match self {
+            Self::One(other) if *other == node => *self = Self::Empty,
+            Self::Many(neighbors) => { neighbors.remove(&node); }
+            Self::Empty | Self::One(_) => {}
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let (one, many) = match self {
+            Self::Empty => (None, None),
+            Self::One(node) => (Some(*node), None),
+            Self::Many(neighbors) => (None, Some(neighbors.iter())),
+        };
+        one.into_iter().chain(many.into_iter().flatten().copied())
+    }
 }
 
 fn fresh(g: &mut Graph, limit: usize) -> Result<Node, String> {
@@ -374,36 +503,6 @@ enum Link {
 /// every relation and distinct interface colors matter: e.g. equally typed fields of
 /// disconnected arguments are not equivalent. Each separate instantiation is fresh.
 fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<Node> {
-    let mut relations = vec![Vec::new(); g.count];
-    let mut values = vec![Vec::new(); g.count];
-    let mut add_edge = |a: Node, b: Node, forward, backward| {
-        relations[a.0].push((forward, b));
-        relations[b.0].push((backward, a));
-    };
-    for &(a, b) in &g.subtypes {
-        add_edge(a, b, Link::Sub(true), Link::Sub(false));
-        values[a.0].push(b.0);
-    }
-    for &(base, field, target) in &g.fields {
-        add_edge(base, target, Link::Field(true, field), Link::Field(false, field));
-    }
-    for a in &g.affines {
-        add_edge(
-            a.base,
-            a.result,
-            Link::Affine(true, a.delta, a.width, a.kind),
-            Link::Affine(false, a.delta, a.width, a.kind),
-        );
-        values[a.base.0].push(a.result.0);
-    }
-    for &(narrow, wide, tag) in &g.extensions {
-        add_edge(
-            narrow,
-            wide,
-            Link::Extension(true, tag),
-            Link::Extension(false, tag),
-        );
-    }
     let mut pins = vec![None; g.count];
     for &n in roots {
         pins[n.0] = Some(n);
@@ -423,6 +522,9 @@ fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<N
     // That only omits rows. Pinning every such node (every field target)
     // would keep exponentially many witnesses in call-graph diamonds.
     if !g.affines.is_empty() {
+        let mut values = vec![Vec::new(); g.count];
+        for &(a, b) in &g.subtypes { values[a.0].push(b.0); }
+        for a in &g.affines { values[a.base.0].push(a.result.0); }
         let mut reverse = vec![Vec::new(); g.count];
         for (a, successors) in values.iter().enumerate() {
             for &b in successors {
@@ -443,10 +545,8 @@ fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<N
                 }
             }
         }
-    }
-    // Widening distinguishes entries and ranks in a cycle. Do not quotient its
-    // value states: keep the original affine cycle even when its labels coincide.
-    if !g.affines.is_empty() {
+        // Widening distinguishes entries and ranks in a cycle. Keep the
+        // original value states even when the labels coincide.
         for cycle in components::callee_first(&values) {
             if cycle.len() > 1 || values[cycle[0]].contains(&cycle[0]) {
                 for n in cycle {
@@ -455,9 +555,30 @@ fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<N
             }
         }
     }
-    let mut evidence = vec![Vec::<Claim>::new(); g.count];
+    // A pin is already a singleton partition: it will never be refined.
+    // Unpinned neighbors still see the pin's distinct color.
+    let mut relations = vec![Vec::new(); g.count];
+    let mut add_edge = |a: Node, b: Node, forward, backward| {
+        if pins[a.0].is_none() { relations[a.0].push((forward, b)); }
+        if pins[b.0].is_none() { relations[b.0].push((backward, a)); }
+    };
+    for &(a, b) in &g.subtypes {
+        add_edge(a, b, Link::Sub(true), Link::Sub(false));
+    }
+    for &(base, field, target) in &g.fields {
+        add_edge(base, target, Link::Field(true, field), Link::Field(false, field));
+    }
+    for a in &g.affines {
+        add_edge(a.base, a.result,
+            Link::Affine(true, a.delta, a.width, a.kind),
+            Link::Affine(false, a.delta, a.width, a.kind));
+    }
+    for &(narrow, wide, tag) in &g.extensions {
+        add_edge(narrow, wide, Link::Extension(true, tag), Link::Extension(false, tag));
+    }
+    let mut evidence = vec![0u32; g.count];
     for &(node, claim) in g.tag_origins.keys() {
-        evidence[node.0].push(claim);
+        evidence[node.0] |= claim_bit(claim);
     }
     let keys = pins.into_iter().zip(evidence).zip(widths).enumerate()
         .map(|(i, key)| (key, relations[i].is_empty()));
@@ -551,10 +672,12 @@ mod tests {
                 ..Signature::default()
             };
             let Summary {
-                mut graph,
+                graph: packed,
                 signature,
                 ..
             } = project(&raw, &solve::saturate(&raw)?, &interface, |_| None, 20)?;
+            let mut graph = Graph::default();
+            packed.append_to(&mut graph, 20)?;
             assert_eq!(graph.count, 3);
             let a = signature.outputs[&RegId(0)];
             let b = signature.outputs[&RegId(1)];

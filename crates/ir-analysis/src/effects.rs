@@ -22,7 +22,7 @@ mod tests;
 
 pub use address::{MAX_LOAD_DEPTH, Link, MemoryRegion, RegionBase, Slot, SlotBase, Stride};
 pub use delegation::{summarize_region, summarize_region_with_variants, summarize_variant};
-pub use local::{proved_variant, Variants};
+pub use local::{ImportedEffects, Variants, proved_variant};
 pub use summarize::{Budget, summarize, summarize_with_memory};
 pub use summary::{
     MAX_CAUSE_SITES, MAX_RANGE_USES, CauseSet, CauseSites, DelegationLimits, Effects,

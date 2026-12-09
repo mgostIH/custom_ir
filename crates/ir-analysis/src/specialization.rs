@@ -916,7 +916,7 @@ const MAX_IDLE_CONSTANTS: usize = 8;
 #[derive(Clone, Copy)]
 pub struct Footprints<'a> {
     /// Generic effect summaries of the callees in earlier regions.
-    pub imports: &'a BTreeMap<Address, crate::effects::Effects>,
+    pub imports: &'a crate::effects::ImportedEffects,
     /// Their summaries under proved entry intervals.
     pub variants: &'a crate::effects::Variants,
     pub limits: crate::effects::DelegationLimits,

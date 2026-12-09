@@ -176,7 +176,7 @@ fn assert_layouts(
         .zip(expected)
         .map(|(ty, fields)| {
             let mut eager = Inferred::default();
-            eager.tags.clone_from(&ty.tags);
+            eager.tags = ty.tags;
             eager.evidence.clone_from(&ty.evidence);
             let own = eager.own_fields_mut();
             for (field, targets) in fields {

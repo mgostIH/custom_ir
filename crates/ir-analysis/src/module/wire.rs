@@ -53,11 +53,11 @@ impl Structure {
             inputs: s.signature.inputs.iter().map(|(&r,&n)| (r,n)).collect(),
             outputs: s.signature.outputs.iter().map(|(&r,&n)| (r,n)).collect(),
             widths: s.widths.iter().map(|(&n,&w)| (n,w)).collect(),
-            copies: g.subtypes.iter().copied().collect(),
-            fields: g.fields.iter().map(|row @ &(a, f, b)| (a, f, b,
-                g.field_origins.get(row).into_iter().flat_map(Witnesses::iter).copied().collect())).collect(),
-            claims: g.tag_origins.iter().map(|(&(n,c), w)| (n,c,w.iter().copied().collect())).collect(),
-            affine: g.affines.iter().copied().collect(), extensions: g.extensions.iter().copied().collect(),
+            copies: g.subtypes.to_vec(),
+            fields: g.fields.iter().map(|&(a, f, b)| (a, f, b,
+                g.field_origins((a, f, b)).into_iter().flat_map(Witnesses::iter).copied().collect())).collect(),
+            claims: g.tag_origins.iter().map(|&((n,c), ref w)| (n,c,w.iter().copied().collect())).collect(),
+            affine: g.affines.to_vec(), extensions: g.extensions.to_vec(),
             transfers: g.transfer_sites.iter().flat_map(|(&o, set)| set.iter().map(move |u| (o, u.clone()))).collect(),
             reduced: s.reduced, widened: s.widened,
         }))
@@ -119,7 +119,7 @@ impl Structure {
             g.extensions.insert((a,b,t));
         }
         scheme.constraints = std::sync::Arc::new(Summary {
-            graph: g, signature: Signature { inputs, outputs, ..Default::default() },
+            graph: g.into(), signature: Signature { inputs, outputs, ..Default::default() },
             widths, reduced: s.reduced, widened: s.widened,
         });
         scheme.withheld = false;
@@ -147,7 +147,7 @@ mod tests {
         let interface = Interface { outputs: [RegId(0), RegId(1)].into(), ..Default::default() };
         let mut local = Scheme::linked(interface.clone(), Default::default());
         local.withheld = false;
-        local.constraints = std::sync::Arc::new(Summary { graph: g, signature: Signature { outputs: [(RegId(0),a),(RegId(1),b)].into(), ..Default::default() }, ..Default::default() });
+        local.constraints = std::sync::Arc::new(Summary { graph: g.into(), signature: Signature { outputs: [(RegId(0),a),(RegId(1),b)].into(), ..Default::default() }, ..Default::default() });
         let export = ExportSummary::new(&Effects::default(), &local);
         let json = serde_json::to_string(&export).map_err(|e| e.to_string())?;
         let received: ExportSummary = serde_json::from_str(&json).map_err(|e| e.to_string())?;
@@ -162,7 +162,7 @@ mod tests {
         let mut loads = Vec::new();
         let field = Field { access: AccessKind::Load, offset: 4, width: Width::B32, big_endian: false };
         for insert_store in [true, false] {
-            let offset = super::super::append(&mut region, &linked.constraints.graph, 100)?;
+            let offset = linked.constraints.graph.append_to(&mut region, 100)?;
             let a = Node(a.0 + offset);
             let b = Node(b.0 + offset);
             let load = region.fresh();
