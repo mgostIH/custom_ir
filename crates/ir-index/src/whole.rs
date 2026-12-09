@@ -56,13 +56,15 @@ struct Published {
 struct ComponentOutput {
     record: Option<SccRecord>,
     uses: BTreeMap<Address, CallerUse>,
-    passed: Vec<(Address, u16, Option<ir_analysis::value::AbsVal>, Option<effects::Place>)>,
+    passed: Vec<Passed>,
     cached_exports: Vec<(Address, Option<effects::ExportSummary>)>,
     profile: RunProfile,
     shared: Times,
     counts: specialization::Counts,
     audited: Vec<(Address, Effects)>,
 }
+/// Register contents at a call site, by callee (see [`reuse::Passed`]).
+type Passed = (Address, u16, Option<ir_analysis::value::AbsVal>, Option<effects::Place>);
 
 /// One component's catalog entries, out of the shared slots while it is analyzed.
 struct Members(Vec<(usize, CatalogEntry)>);
@@ -76,6 +78,63 @@ impl Members {
         for (i, item) in self.0 {
             *schedule::lock(&slots[i]) = Some(item);
         }
+    }
+}
+
+/// What analysis attempts on a component's members change: their catalog
+/// entries, the callees' effects they see (plus, outside a fallback, the
+/// members' own), and what they give the component.
+struct Attempt<'e> {
+    catalog: Members,
+    imports: BTreeMap<Address, Effects>,
+    exports: BTreeMap<Address, Scheme>,
+    effect_exports: BTreeMap<Address, Effects>,
+    footprint_exports: Vec<(Address, BTreeMap<Key, Effects>)>,
+    profile: RunProfile,
+    shared: Times,
+    specialization: specialization::Counts,
+    scc_uses: BTreeMap<Address, CallerUse>,
+    passed: Vec<Passed>,
+    audited: Vec<(Address, Effects)>,
+    scc_nodes: usize,
+    scc_lookups: usize,
+    evaluations: ir_analysis::codeptr::Evaluations<'e>,
+}
+
+impl<'e> Attempt<'e> {
+    fn new(catalog: Members, imports: BTreeMap<Address, Effects>, evaluations: ir_analysis::codeptr::Evaluations<'e>) -> Self {
+        Self {
+            catalog, imports, evaluations, exports: BTreeMap::new(), effect_exports: BTreeMap::new(), footprint_exports: Vec::new(),
+            profile: RunProfile::default(), shared: Times::default(), specialization: specialization::Counts::default(),
+            scc_uses: BTreeMap::new(), passed: Vec::new(), audited: Vec::new(), scc_nodes: 0, scc_lookups: 0,
+        }
+    }
+
+    /// A fresh attempt on member `i` alone, from the callees' effects; it takes
+    /// the member's catalog entry until [`Self::absorb`] returns it.
+    fn split(&mut self, i: usize, evaluations: ir_analysis::codeptr::Evaluations<'e>) -> Self {
+        let at = self.catalog.0.iter().position(|(id, _)| *id == i).expect("a member of the component");
+        let entry = self.catalog.0.swap_remove(at);
+        Self::new(Members(vec![entry]), self.imports.clone(), evaluations)
+    }
+
+    /// Take back a split attempt's catalog entries and what it gives the component.
+    fn absorb(&mut self, other: Self) {
+        self.catalog.0.extend(other.catalog.0);
+        self.catalog.0.sort_unstable_by_key(|(id, _)| *id);
+        self.exports.extend(other.exports);
+        self.effect_exports.extend(other.effect_exports);
+        self.footprint_exports.extend(other.footprint_exports);
+        self.profile.absorb(other.profile);
+        self.shared.include(&other.shared);
+        self.specialization.absorb(other.specialization);
+        for (callee, uses) in &other.scc_uses {
+            self.scc_uses.entry(*callee).or_default().merge(uses);
+        }
+        self.passed.extend(other.passed);
+        self.audited.extend(other.audited);
+        self.scc_nodes += other.scc_nodes;
+        self.scc_lookups += other.scc_lookups;
     }
 }
 
@@ -729,6 +788,10 @@ impl CallerUse {
 }
 
 type Resident = (BTreeMap<Address, Function>, BTreeMap<Address, Provenance>);
+/// A failed joint attempt's error and each member, with its own body when held.
+type Fallback = (String, Vec<(usize, Option<Resident>)>);
+/// One member retried alone: its body when held, and its attempt.
+type Alone<'e> = (usize, Option<Resident>, Attempt<'e>);
 
 fn reload(
     members: &[usize],
@@ -1526,19 +1589,10 @@ fn build_once(
             return Ok(ComponentOutput::default());
         }
         members.sort_unstable();
-        let mut profile = RunProfile { largest_scc: members.len(), ..Default::default() };
-        let mut shared = Times::default();
-        let mut specialization = specialization::Counts::default();
-        let mut audited = Vec::new();
-        let mut cached_exports = Vec::new();
         for &i in &members {
             catalog[i].scc_members = members.len();
         }
-        let evaluations = evaluations.view();
-        let code_facts = ir_analysis::extract::CodeFacts {
-            value: &code_value, dead: &dead, declared_body: &is_declared, depends_on_declarations: &depends_on_declarations,
-        };
-        let mut load = |entry| reloader.load(entry);
+        let mut cached_exports = Vec::new();
         // What the members' calls may bind: their callees' published summaries.
         let own: BTreeSet<Address> = members.iter().map(|&i| addresses[i]).collect();
         let callees: BTreeSet<Address> = members.iter()
@@ -1553,24 +1607,19 @@ fn build_once(
             (published_for(&p.schemes, &callees), published_for(&p.imports, &callees), published_for(&p.footprints, &callees))
         };
         let schemes: BTreeMap<Address, Scheme> = schemes.into_iter().map(|(a, s)| (a, Scheme::clone(&s))).collect();
-        let mut imports: BTreeMap<Address, Effects> = imports.into_iter().map(|(a, e)| (a, Effects::clone(&e))).collect();
+        let imports: BTreeMap<Address, Effects> = imports.into_iter().map(|(a, e)| (a, Effects::clone(&e))).collect();
         let footprint_variants: effects::Variants = footprint_variants.into_iter().map(|(a, v)| (a, BTreeMap::clone(&v))).collect();
-        let mut exports = BTreeMap::<Address, Scheme>::new();
-        let mut effect_exports = BTreeMap::new();
-        let mut footprint_exports = Vec::new();
-        let mut passed = Vec::new();
-        let mut scc_uses = BTreeMap::<Address, CallerUse>::new();
-        let mut scc_nodes = 0;
-        let mut scc_lookups = 0usize;
+        let mut st = Attempt::new(catalog, imports, evaluations.view());
+        st.profile.largest_scc = members.len();
         let replayed = (!again[id]).then(|| old[digests[id].as_str()]);
         if let Some(record) = replayed {
             // An earlier build analyzed the same inputs: take what it left behind.
-            profile.reused_sccs += 1;
+            st.profile.reused_sccs += 1;
             if !record.entries().eq(members.iter().map(|&i| Pc::from(addresses[i]))) {
                 return Err(format!("reuse record {} names other members", record.digest));
             }
             for (member, &i) in record.members.iter().zip(&members) {
-                let item = &mut catalog[i];
+                let item = &mut st.catalog[i];
                 item.wire = member.row.clone();
                 item.edges = member.edges.iter().map(|(site, wire)| LocatedEdge { site: *site, wire: wire.clone() }).collect();
                 item.code = member.code.clone();
@@ -1578,18 +1627,26 @@ fn build_once(
                     cached_exports.push((addresses[i], member.export.clone()));
                 }
             }
-            scc_uses.clone_from(&record.uses);
-            passed = record.passed.iter().map(|p| (p.callee, p.register, p.value, p.place)).collect();
+            st.scc_uses.clone_from(&record.uses);
+            st.passed = record.passed.iter().map(|p| (p.callee, p.register, p.value, p.place)).collect();
         } else {
-            profile.reanalyzed_sccs += 1;
-            let resident = reload(&members, &addresses, &mut catalog, &mut load, &peaks, &cache);
-            // `Ok(None)`: the members' own bodies, reloaded for this attempt.
-            let mut analyze = |members: &[usize], resident: Result<Option<&Resident>, String>, fallback: bool| {
+            st.profile.reanalyzed_sccs += 1;
+            let resident = reload(&members, &addresses, &mut st.catalog, &mut |entry| reloader.load(entry), &peaks, &cache);
+            // One attempt on `members`, changing only `st`. `Ok(None)`: the
+            // members' own bodies, reloaded for this attempt.
+            let analyze = |st: &mut Attempt<'_>, members: &[usize], resident: Result<Option<&Resident>, String>, fallback: bool| {
+                let Attempt {
+                    catalog, imports, exports, effect_exports, footprint_exports, profile, shared, specialization,
+                    scc_uses, passed, audited, scc_nodes, scc_lookups, evaluations,
+                } = st;
+                let code_facts = ir_analysis::extract::CodeFacts {
+                    value: &code_value, dead: &dead, declared_body: &is_declared, depends_on_declarations: &depends_on_declarations,
+                };
                 let reloaded;
                 let resident = match resident {
                     Ok(Some(resident)) => Ok(resident),
                     Ok(None) => {
-                        reloaded = reload(members, &addresses, &mut catalog, &mut load, &peaks, &cache);
+                        reloaded = reload(members, &addresses, &mut *catalog, &mut |entry| reloader.load(entry), &peaks, &cache);
                         reloaded.as_ref().map_err(String::clone)
                     }
                     Err(error) => Err(error),
@@ -1605,7 +1662,7 @@ fn build_once(
                     let analysis = module::analyze_region(fs, abi, max_region_nodes, sources, image,
                         module::Region {
                             imports: &schemes, wanted: &wanted, exports: &mut attempt_exports, times: &mut analysis_times,
-                            frame_contract, guard: None, counts: &mut specialization, code: Some(&code_facts), footprint_only: false,
+                            frame_contract, guard: None, counts: &mut *specialization, code: Some(&code_facts), footprint_only: false,
                         });
                     specialization.uses.clear();
                     schedule::lock(&peaks).sample("type_region", Some(addresses[members[0]]), members.len());
@@ -1626,7 +1683,7 @@ fn build_once(
                             through[i].iter().map(move |(block, targets)| ((a, *block), targets.clone()))
                         }).collect(),
                     };
-                    let records = effects::summarize_region_with_variants(fs, &analysis, abi, &imports, Some(&footprint_variants),
+                    let records = effects::summarize_region_with_variants(fs, &analysis, abi, &*imports, Some(&footprint_variants),
                         &transfers, sources, delegation)
                         .and_then(|mut region| {
                         let mut records = record::summarize(fs, sources, &analysis, &region, abi.pointer_width)?;
@@ -1708,10 +1765,10 @@ fn build_once(
                             summary.local_unresolved = item.wire.local_unresolved;
                             summary.diagnostics.append(&mut item.wire.diagnostics);
                             item.wire = summary;
-                            let shared = codeptr::Shared { abi, image, entry: &known_entry, entry_pc: &known_entry_pc, trampolines: &evaluations };
+                            let shared = codeptr::Shared { abi, image, entry: &known_entry, entry_pc: &known_entry_pc, trampolines: &*evaluations };
                             evaluations.watch();
                             item.code = Some(codeptr::collect(a, &fs[&a], &analysis, sources, &shared, std::mem::take(&mut item.code_discovery)));
-                            scc_lookups = scc_lookups.saturating_add(evaluations.watched());
+                            *scc_lookups = scc_lookups.saturating_add(evaluations.watched());
                             item.times.aggregation += start.elapsed();
                         }
                         if auditing {
@@ -1719,8 +1776,8 @@ fn build_once(
                         }
                         // Footprint refinement needs this attempt's own generic effects.
                         // Give it a scratch map with only those and the callees'.
-                        let mut scratch = fallback.then(|| std::mem::take(&mut imports));
-                        let visible = scratch.as_mut().unwrap_or(&mut imports);
+                        let mut scratch = fallback.then(|| std::mem::take(&mut *imports));
+                        let visible = scratch.as_mut().unwrap_or(&mut *imports);
                         for a in &wanted {
                             let mut import = effects.remove(a).expect("effect coverage").for_import();
                             // Export loss blocks consumers, not the resident body's own effects.
@@ -1734,7 +1791,7 @@ fn build_once(
                     joint.aggregation += start.elapsed().saturating_sub(
                         members.iter().map(|&i| catalog[i].times.aggregation).sum::<Duration>());
                     let scratch = records?;
-                    let visible = scratch.as_ref().unwrap_or(&imports);
+                    let visible = scratch.as_ref().unwrap_or(&*imports);
                     let frames = std::mem::take(&mut analysis.frames);
                     drop(analysis);
                     let empty_sources = Provenance::new();
@@ -1746,9 +1803,9 @@ fn build_once(
                                 addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
                                 context: guarded, frame: &frames[&addr], private_stack_values,
                                 demand: &demands[i], imports: &schemes, code: Some(&code_facts),
-                            }, export, &mut analysis_times, &mut specialization);
+                            }, export, &mut analysis_times, &mut *specialization);
                             specialization.uses.clear();
-                            scc_nodes += installed.iter().map(|&(_, nodes)| nodes).sum::<usize>();
+                            *scc_nodes += installed.iter().map(|&(_, nodes)| nodes).sum::<usize>();
                         }
                         // Effect variants live exactly as long as their generic summary
                         // and take no part in the type variants' resident bound.
@@ -1770,7 +1827,7 @@ fn build_once(
                         for a in &wanted {
                             effect_exports.insert(*a, scratch.remove(a).expect("effect export"));
                         }
-                        imports = scratch;
+                        *imports = scratch;
                     }
                     Ok(())
                 })();
@@ -1827,7 +1884,7 @@ fn build_once(
                     if fallback {
                         exports.extend(attempt_exports);
                     } else {
-                        exports = attempt_exports;
+                        *exports = attempt_exports;
                     }
                 } else {
                     (specialization.used, specialization.fallback, _) = selection_counts;
@@ -1836,48 +1893,71 @@ fn build_once(
                 }
                 result
             };
-            let mut failed = Vec::new();
-            let outcome = match resident {
-                // Too large to hold together: each member alone, from its own body.
-                Err(error) if members.len() > 1 => {
-                    for &i in &members {
-                        if let Err(alone_error) = analyze(std::slice::from_ref(&i), Ok(None), true) {
-                            failed.push((i, format!("SCC analysis: {error}; singleton analysis: {alone_error}")));
-                        }
-                    }
-                    Ok(Some(error))
+            // Members retried alone: no attempt reads another's results (each
+            // starts from the callees' summaries), so they may run at once.
+            let alone = |attempts: &mut [Alone<'_>]| -> Vec<Option<String>> {
+                let run = |(i, resident, attempt): &mut Alone<'_>| {
+                    analyze(attempt, std::slice::from_ref(i), Ok(resident.as_ref()), true).err()
+                };
+                if jobs <= 1 || attempts.len() <= 1 {
+                    return attempts.iter_mut().map(run).collect();
                 }
-                Err(error) => analyze(&members, Err(error), false).map(|()| None),
-                Ok(mut resident) => (|| {
-                    let Err(error) = analyze(&members, Ok(Some(&resident)), false) else { return Ok(None) };
-                    if members.len() == 1 {
-                        return Err(error);
+                let next = AtomicUsize::new(0);
+                let slots: Vec<Mutex<(&mut Alone<'_>, Option<String>)>> =
+                    attempts.iter_mut().map(|attempt| Mutex::new((attempt, None))).collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..jobs.min(slots.len()) {
+                        scope.spawn(|| loop {
+                            let k = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(slot) = slots.get(k) else { break };
+                            let mut slot = schedule::lock(slot);
+                            let (attempt, error) = &mut *slot;
+                            *error = run(attempt);
+                        });
                     }
-                    let mut alone = Resident::default();
-                    for &i in &members {
+                });
+                slots.into_iter().map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).1).collect()
+            };
+            // `Ok(Some(..))`: the joint attempt failed; each member goes alone,
+            // from its own body (reloaded when `None`).
+            let outcome: Result<Option<Fallback>, String> = match resident {
+                // Too large to hold together.
+                Err(error) if members.len() > 1 => Ok(Some((error, members.iter().map(|&i| (i, None)).collect()))),
+                Err(error) => analyze(&mut st, &members, Err(error), false).map(|()| None),
+                Ok(mut resident) => match analyze(&mut st, &members, Ok(Some(&resident)), false) {
+                    Ok(()) => Ok(None),
+                    Err(error) if members.len() == 1 => Err(error),
+                    Err(error) => Ok(Some((error, members.iter().map(|&i| {
                         let addr = addresses[i];
-                        alone.0.insert(addr, resident.0.remove(&addr).expect("reloaded body"));
+                        let mut own = Resident::default();
+                        own.0.insert(addr, resident.0.remove(&addr).expect("reloaded body"));
                         if let Some(source) = resident.1.remove(&addr) {
-                            alone.1.insert(addr, source);
+                            own.1.insert(addr, source);
                         }
-                        if let Err(alone_error) = analyze(std::slice::from_ref(&i), Ok(Some(&alone)), true) {
+                        (i, Some(own))
+                    }).collect()))),
+                },
+            };
+            let mut failed = Vec::new();
+            match outcome {
+                Ok(Some((error, residents))) => {
+                    let mut attempts: Vec<_> = residents.into_iter()
+                        .map(|(i, resident)| (i, resident, st.split(i, evaluations.view()))).collect();
+                    let errors = alone(&mut attempts);
+                    // Merged in member order, as one attempt after another would have.
+                    for ((i, _, attempt), alone_error) in attempts.into_iter().zip(errors) {
+                        st.absorb(attempt);
+                        if let Some(alone_error) = alone_error {
                             failed.push((i, format!("SCC analysis: {error}; singleton analysis: {alone_error}")));
                         }
-                        alone.0.clear();
-                        alone.1.clear();
                     }
-                    Ok(Some(error))
-                })(),
-            };
-            match outcome {
-                Ok(Some(error)) => {
-                    profile.scc_fallback_functions += members.len();
+                    st.profile.scc_fallback_functions += members.len();
                     let note = format!("SCC fallback: the joint analysis of {} mutually recursive functions failed ({error}); \
                         retried alone with calls to other members of the cycle treated as unknown calls", members.len());
                     for &i in &members {
-                        catalog[i].wire.diagnostics.push(note.clone());
+                        st.catalog[i].wire.diagnostics.push(note.clone());
                         for &j in edges[i].iter().filter(|&&j| component[j] == id) {
-                            scc_uses.entry(addresses[j]).or_default().incomplete = true;
+                            st.scc_uses.entry(addresses[j]).or_default().incomplete = true;
                         }
                     }
                 }
@@ -1885,19 +1965,20 @@ fn build_once(
                 Err(error) => failed.extend(members.iter().map(|&i| (i, format!("SCC analysis: {error}")))),
             }
             for (i, error) in failed {
-                let item = &mut catalog[i];
+                let item = &mut st.catalog[i];
                 item.failed(error);
                 for &(_, target) in &item.direct {
-                    scc_uses.entry(target).or_default().incomplete = true;
+                    st.scc_uses.entry(target).or_default().incomplete = true;
                 }
             }
             // Members' effects a non-fallback attempt left with the callees'.
             for a in &own {
-                if let Some(effects) = imports.remove(a) {
-                    effect_exports.insert(*a, effects);
+                if let Some(effects) = st.imports.remove(a) {
+                    st.effect_exports.insert(*a, effects);
                 }
             }
         }
+        let Attempt { mut catalog, exports, effect_exports, footprint_exports, profile, shared, specialization, scc_uses, passed, audited, scc_nodes, scc_lookups, .. } = st;
         // What this component leaves behind, as a later build replays it.
         let record = fingerprint.is_some().then(|| match replayed {
             Some(record) => record.clone(),
