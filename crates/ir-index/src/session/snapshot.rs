@@ -235,7 +235,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("archive");
         let cache = dir.path().join("cache");
-        let mut index = Index {
+        let index = Index {
             header: Header { sha1: "a".repeat(40), isa: "x86".into(), abi: "win64".into(), view: "canonical".into(), contracts: vec![] },
             functions: vec![FunctionSummary { entry: ir_analysis::Pc(0, 0x1000), name: "entry".into(), ..Default::default() }],
             ..Default::default()
@@ -243,14 +243,45 @@ mod tests {
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
-        index.functions[0].proved_receipt_here = true;
-        let mut cache_file = File::create(&cache)?;
-        write_snapshot(index, digest(&archive), &mut cache_file)?;
-        drop(cache_file);
-        let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
-        let mut out = Vec::new();
-        let error = session.query("--function", Some("entry"), &mut out).expect_err("invalid cached row");
-        assert!(error.contains("proved-receipt mark") && out.is_empty(), "{error}");
+        let fingerprint = digest(&archive);
+        for (invalid_geometry, expected) in [(false, "proved-receipt mark"), (true, "invalid address or access width")] {
+            let mut index = index.clone();
+            let row = &mut index.functions[0];
+            if invalid_geometry {
+                row.blocks = 1;
+                row.ops = 1;
+                row.delegated_accesses.push(crate::DelegatedAccess {
+                    access: crate::Access { width: 8, address_bits: 64, arithmetic: "native".into(), ..Default::default() },
+                    block: 0, callee: row.entry, leaf: row.entry, leaf_site: (0, 0), leaf_source: None,
+                });
+            } else {
+                row.proved_receipt_here = true;
+            }
+            let mut cursor = io::Cursor::new(Vec::new());
+            write_snapshot(index, fingerprint, &mut cursor)?;
+            let mut bytes = cursor.into_inner();
+            if invalid_geometry {
+                // Change only the body, then repair both digests. The cache's
+                // stats builder would reject this form before writing it.
+                let directory = usize::try_from(u64::from_le_bytes(bytes[12..20].try_into()?))?;
+                let body = &mut bytes[PREFIX_LEN as usize..directory];
+                let valid = b"\"address_bits\":64";
+                let start = body.windows(valid.len()).position(|field| field == valid).expect("fixture address width");
+                body[start + valid.len() - 1] = b'5';
+                let body_digest = digest(body);
+                let row_digest = bytes.len() - body_digest.len(); // sole row's directory entry
+                bytes[row_digest..].copy_from_slice(&body_digest);
+                let dir_digest = digest_parts([fingerprint.as_slice(), &bytes[directory..]]);
+                bytes[PREFIX_LEN as usize - dir_digest.len()..PREFIX_LEN as usize].copy_from_slice(&dir_digest);
+            }
+            std::fs::write(&cache, bytes)?;
+            let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+            for _ in 0..2 {
+                let mut out = Vec::new();
+                let error = session.query("--function", Some("entry"), &mut out).expect_err("invalid cached row");
+                assert!(error.contains(expected) && out.is_empty(), "{error}");
+            }
+        }
         Ok(())
     }
 

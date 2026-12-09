@@ -667,6 +667,7 @@ pub fn run(
             version: 0,
             exports: None,
             linked_dispatch: Vec::new(),
+            linked_dispatch_entries: Vec::new(),
             reuse: reuse.fingerprint.map(|fingerprint| ir_index::ReuseTable { fingerprint, schedule: products.schedule, evicted: products.evicted, evaluations_refused: products.evaluations_refused, components: products.components }),
         };
         index.publish(&snapshot, &profile, timing, out)?;

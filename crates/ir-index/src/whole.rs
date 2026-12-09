@@ -254,7 +254,6 @@ impl RunProfile {
         self.abstract_analysis_us += other.abstract_analysis_us;
         self.retypd_us += other.retypd_us;
         self.aggregation_us += other.aggregation_us;
-        self.scalar_evidence_us += other.scalar_evidence_us;
         self.specialization_kernel_us += other.specialization_kernel_us;
         self.rss_sampling_us += other.rss_sampling_us;
         self.analyzed_functions += other.analyzed_functions;

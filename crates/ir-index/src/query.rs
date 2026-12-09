@@ -282,6 +282,7 @@ impl Index {
             found |= !indirect.is_empty();
             for (caller, edge) in indirect {
                 write!(out, "  {} via {}", label(caller.entry), edge_label(edge))?;
+                write_linked_edge_abi(caller, edge, out)?;
                 if let Some(base) = edge.location {
                     write!(out, " from {}", names.object_labels().address(base))?;
                 }
@@ -335,7 +336,9 @@ impl Index {
             for edge in edges {
                 let call = is_call(edge) || is_indirect(edge);
                 let category = if call { "" } else { " (not a call)" };
-                write!(out, "  {}{category} -> {} at {}", edge_label(edge), label(edge.target), edge.source)?;
+                write!(out, "{}", edge_label(edge))?;
+                write_linked_edge_abi(focus, edge, out)?;
+                write!(out, "{category} -> {} at {}", label(edge.target), edge.source)?;
                 if call {
                     write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
                     if edge_declared(focus, edge) { write!(out, "{DECLARED_MARK}")?; }
@@ -838,6 +841,21 @@ fn edge_label(edge: &CallEdge) -> &str {
         EdgeKind::IndirectLinked => "indirect:linked_library (linked-library corroboration, target set incomplete)",
         EdgeKind::IndirectParam => "indirect:param (corroborated: code pointers known callers pass)",
     }
+}
+
+fn write_linked_edge_abi(owner: &FunctionSummary, edge: &CallEdge, out: &mut impl Write) -> io::Result<()> {
+    if edge.kind == EdgeKind::IndirectLinked {
+        let mut abi = crate::CodePtrConditions::default();
+        for site in owner.indirect_sites.iter().flatten().filter(|site| {
+            site.source == Some(edge.source) && site.evidence.linked_table.is_some()
+                && site.targets.binary_search(&edge.target).is_ok()
+        }) {
+            abi.stack_frame |= site.evidence.conditions.stack_frame;
+            abi.open_call_preservation |= site.evidence.conditions.open_call_preservation;
+        }
+        if abi.abi() { write!(out, " [{abi}]")?; }
+    }
+    Ok(())
 }
 
 struct Names<'a> {

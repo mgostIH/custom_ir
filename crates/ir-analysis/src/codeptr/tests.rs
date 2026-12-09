@@ -83,6 +83,53 @@ fn facts_with(text: &str, setup: Setup<'_>) -> Result<Facts, String> {
     Ok(collect(&f, &ranges, &cx))
 }
 
+#[test]
+fn receiver_forwarding_requires_the_entire_return_push_below_entry_sp() -> Result<(), String> {
+    use ir_core::provenance::{Bundle, SourceInst};
+
+    let abi = &arch_x86::WIN64;
+    let block = BlockId(0);
+    let store = Site::Inst(block, 2);
+    let target = Address { context: ContextId(0), pc: 0x2000 };
+    let instruction: Bundle = vec![SourceInst {
+        address: Address { pc: 0x1000, ..target }, bytes: Box::new([0xe8, 0xfb, 0x0f, 0, 0]),
+    }].into();
+    let source = BTreeMap::from([(store, instruction.clone()), (Site::Term(block), instruction)]);
+    let trampolines = BTreeMap::new();
+    let evaluations = Evaluations::new(&trampolines, 0);
+
+    for (adjust, contract, forwarded) in [
+        (48, FrameContract::AbiPrivateLocals, true),
+        (4, FrameContract::AbiPrivateLocals, false),
+        (48, FrameContract::StrictFlatMemory, false),
+    ] {
+        let body = parse(&format!("fn @forward() -> () {{
+            entry:
+                %sp: bv64 = read_reg[4, bv64]
+                %pushed: bv64 = sub %sp, {adjust}:bv64
+                write_mem[bv64, le, align=1] %pushed, 4101:bv64
+                write_reg[4, bv64] %pushed
+                call 0:bv32, 8192:bv64, done
+            done:
+                write_reg[0, bv64] 0:bv64
+                ret
+        }}"))?;
+        let frame = frame::recover_with_contract(&body, abi, contract)?;
+        assert_eq!(frame.slots[&(-adjust, Width::B64)].lifetime, SlotLifetime::Escaping);
+        let ranges = analyze_verified_with_image(&body, None)?;
+        let cx = Context {
+            abi, image: None, entry: &|a| a == target, entry_pc: &|pc| pc == target.pc,
+            trampolines: &evaluations, frame: Some(&frame),
+            closed_writes: &BTreeMap::new(), returns: &|_| None,
+            indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+        };
+        let facts = collect_dispatch(&body, &ranges, &cx, &source);
+        let expected = [(target, block, Conditions { stack_frame: true, ..Default::default() })];
+        assert_eq!(facts.receiver_arguments, &expected[..usize::from(forwarded)]);
+    }
+    Ok(())
+}
+
 fn facts(text: &str, words: &[u32]) -> Result<Facts, String> {
     facts_with(text, Setup { words, ..Setup::default() })
 }

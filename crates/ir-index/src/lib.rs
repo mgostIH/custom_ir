@@ -64,6 +64,8 @@ pub struct Index {
     pub exports: Option<ExportTable>,
     /// Validated dependency layouts used by this index's re-exports or dispatch sites.
     pub linked_dispatch: Vec<DispatchTable>,
+    /// Relocated dependency function entries witnessing the linked table targets.
+    pub linked_dispatch_entries: Vec<Pc>,
     /// What each component of the build left behind, for a later build to
     /// replay (V14, `--index-reusable`, `--reuse-index`).
     pub reuse: Option<ReuseTable>,
@@ -1166,13 +1168,13 @@ const TRAILER_ALLOWANCE: usize = 8 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Record<H, A, O, F, E, C, D> {
+enum Record<H, A, O, F, E, C, D, P> {
     Header { version: u32, header: H, annotations: A },
     Object { data: O },
     Function { data: F },
     /// Image range and immutable dispatch table prefixes, followed by its symbols.
     Exports { image: (u64, u64), symbols: usize, tables: D },
-    LinkedDispatch { tables: D },
+    LinkedDispatch { tables: D, entries: P },
     /// One exported symbol (V14), after the `exports` head.
     Export { data: E },
     /// Reuse records (V14), after the export table: the fingerprint they
@@ -1299,8 +1301,8 @@ impl ExportTable {
     }
 }
 
-type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export, whole::SccRecord, Vec<DispatchTable>>;
-type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, &'a whole::SccRecord, &'a [DispatchTable]>;
+type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export, whole::SccRecord, Vec<DispatchTable>, Vec<Pc>>;
+type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, &'a whole::SccRecord, &'a [DispatchTable], &'a [Pc]>;
 
 fn record(out: &mut impl Write, buffer: &mut Vec<u8>, remaining: &mut usize, row: BorrowedRecord<'_>) -> Result<(), String> {
     buffer.clear();
@@ -1533,6 +1535,7 @@ impl Index {
             version: self.version,
             exports: self.exports.clone(),
             linked_dispatch: self.linked_dispatch.clone(),
+            linked_dispatch_entries: self.linked_dispatch_entries.clone(),
             reuse: self.reuse.clone(),
         })
     }
@@ -1580,7 +1583,9 @@ impl Index {
             record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &data })?;
         }
         if !self.linked_dispatch.is_empty() {
-            record(&mut out, &mut buffer, &mut remaining, Record::LinkedDispatch { tables: &self.linked_dispatch })?;
+            record(&mut out, &mut buffer, &mut remaining, Record::LinkedDispatch {
+                tables: &self.linked_dispatch, entries: &self.linked_dispatch_entries,
+            })?;
         }
         if let Some(table) = &self.exports {
             record(&mut out, &mut buffer, &mut remaining, Record::Exports { image: table.image, symbols: table.symbols.len(), tables: &table.tables })?;
@@ -1672,12 +1677,13 @@ impl Index {
                     exports = symbols;
                     index.exports = Some(ExportTable { image, symbols: Vec::new(), tables });
                 }
-                Record::LinkedDispatch { tables } => {
+                Record::LinkedDispatch { tables, entries } => {
                     within_rows(remaining)?;
                     if tables.is_empty() || !index.linked_dispatch.is_empty() {
                         return Err("empty or duplicate linked dispatch record".into());
                     }
                     index.linked_dispatch = tables;
+                    index.linked_dispatch_entries = entries;
                 }
                 Record::Export { data } => {
                     within_rows(remaining)?;
@@ -1766,8 +1772,12 @@ impl FunctionSummary {
             return Err(format!("link-mode effects of {} in a failed row or a row with known effects", function.entry));
         }
         // A delegated witness is a callee's site, never a place of this row.
-        if function.delegated_accesses.iter().any(|delegated| delegated.access.places != 0) {
-            return Err(format!("delegated access of {} carries a placed-access count", function.entry));
+        for delegated in &function.delegated_accesses {
+            globals::Form::validate(&delegated.access)
+                .map_err(|e| format!("delegated access in {}: {e}", function.entry))?;
+            if delegated.access.places != 0 {
+                return Err(format!("delegated access of {} carries a placed-access count", function.entry));
+            }
         }
         if !function.unlisted.is_empty() && function.failure.is_some() {
             return Err(format!("unlisted places of {} in a failed row", function.entry));
@@ -1864,14 +1874,22 @@ impl Index {
         }
         let window = |address| windows.range(..=address).next_back().filter(|&(_, end)| address < *end)
             .map(|(&start, &end)| (start, end));
+        let points_into_table = |pc| {
+            let past = self.linked_dispatch.partition_point(|table| table.base <= pc);
+            past > 0 && self.linked_dispatch[past - 1].geometry().is_some_and(|(_, end)| pc < end)
+        };
+        let witnesses = &self.linked_dispatch_entries;
         if self.linked_dispatch.len() > dispatch::MAX_TABLES
             || !self.linked_dispatch.is_sorted_by(|a, b| {
                 a.geometry().zip(b.geometry()).is_some_and(|((_, end), (start, _))| end <= start)
             })
+            || witnesses.is_empty() != self.linked_dispatch.is_empty()
+            || !witnesses.is_sorted_by(|a, b| a < b)
+            || witnesses.iter().any(|pc| window(pc.1).is_none() || points_into_table(pc.1))
             || self.linked_dispatch.iter().any(|table| {
-                !table.geometry().and_then(|(base, end)| Some((base, end, window(base)?)))
-                    .is_some_and(|(base, end, (lo, hi))| end <= hi && table.targets.iter().all(|target| {
-                        (lo..hi).contains(&target.1) && !(base..end).contains(&target.1)
+                !table.geometry().and_then(|(base, end)| Some((end, window(base)?)))
+                    .is_some_and(|(end, (lo, hi))| end <= hi && table.targets.iter().all(|target| {
+                        (lo..hi).contains(&target.1) && witnesses.binary_search(target).is_ok()
                     }))
             })
         {
@@ -1925,7 +1943,6 @@ impl Index {
             let mut seen = BTreeSet::new();
             for delegated in &caller.delegated_accesses {
                 let invalid = |e| format!("delegated access in {}: {e}", caller.entry);
-                globals::Form::validate(&delegated.access).map_err(invalid)?;
                 if caller.failure.is_some() || delegated.block >= caller.blocks {
                     return Err(invalid("invalid caller block"));
                 }

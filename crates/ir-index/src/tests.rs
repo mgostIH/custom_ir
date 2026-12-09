@@ -827,6 +827,36 @@ fn indirect_call_locations_round_trip() -> Result<(), String> {
 }
 
 #[test]
+fn linked_dispatch_reexports_require_code_entries_outside_all_table_spans() -> Result<(), String> {
+    let mut index = make_index();
+    let window = 0x4000;
+    let dependency = whole::LinkedLibrary {
+        name: "dependency".into(), sha1: "aa".repeat(20), bound: 1,
+        placement: ir_analysis::effects::Placement { start: 0x1000, end: 0x2000, window },
+    };
+    index.header.contracts.extend([
+        whole::LINKED_LIBRARY_CONTRACT.into(), format!("{}{}", whole::LINKED_LIBRARY_PREFIX, dependency.line()),
+    ]);
+    let method = Pc(0, window + 0x100);
+    let table = |base| DispatchTable { base, bits: 64, big_endian: false, targets: vec![method] };
+    index.linked_dispatch = vec![table(window + 0x200), table(window + 0x300)];
+    index.linked_dispatch_entries = vec![method];
+    index.exports = Some(ExportTable { image: (0x1000, 0x2000), symbols: Vec::new(), tables: index.linked_dispatch.clone() });
+    let bytes = wire(&index);
+    let archive = Index::read(bytes.as_slice())?;
+    assert_eq!(archive.linked_dispatch_entries, vec![method]);
+
+    for (bad_target, claim_entry) in [(Pc(1, method.1), false), (Pc(0, window + 0x304), true)] {
+        let mut invalid = archive.clone();
+        invalid.linked_dispatch[0].targets[0] = bad_target;
+        invalid.exports.as_mut().expect("re-exports").tables.clone_from(&invalid.linked_dispatch);
+        if claim_entry { invalid.linked_dispatch_entries.push(bad_target); }
+        assert!(invalid.write(Vec::new()).expect_err("contradictory dependency evidence").contains("invalid linked dispatch layout"));
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_delegation_is_rejected_on_write_and_read() {
     let valid = delegation_fixture();
     let bytes = wire(&valid);

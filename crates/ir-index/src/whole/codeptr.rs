@@ -359,6 +359,10 @@ fn join_conditions(into: &mut CodePtrConditions, from: CodePtrConditions) {
     into.linked_library |= from.linked_library;
 }
 
+fn linked_edge_kind(kind: EdgeKind, evidence: &IndirectEvidence) -> EdgeKind {
+    if evidence.linked_table.is_some() { EdgeKind::IndirectLinked } else { kind }
+}
+
 /// The `indirect:*` edges of every function, and the profile counts.
 /// `premises` supplies each row's declaration and receipt provenance for joins.
 #[allow(clippy::too_many_arguments)]
@@ -972,6 +976,7 @@ pub(super) fn join(
                         row.targets.extend(local.iter().copied().map(Pc::from));
                         if let (Some(kind), Some(source)) = (kind, row.source) {
                             profile.edges += local.len();
+                            let kind = linked_edge_kind(kind, &row.evidence);
                             edges.entry(function).or_default().extend(local.iter().map(|&target| CallEdge {
                                 target: target.into(), kind, source, reads: None, location,
                             }));
@@ -1213,7 +1218,7 @@ pub(super) fn join(
                 && !local.is_empty()
             {
                 profile.edges += local.len();
-                let kind = if row.evidence.linked_table.is_some() { EdgeKind::IndirectLinked } else { kind };
+                let kind = linked_edge_kind(kind, &row.evidence);
                 edges.entry(function).or_default().extend(local.iter().map(|&target| CallEdge {
                     target: target.into(), kind, source, reads: None, location,
                 }));

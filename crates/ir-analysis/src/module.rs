@@ -1122,6 +1122,7 @@ mod tests {
 
     #[test]
     fn body_return_survives_an_undischarged_receipt() -> Result<(), String> {
+        use crate::effects::{self, DelegationLimits, Effects, Transfers};
         use crate::value::*;
         let callee = Address { context: arch_gba::THUMB, pc: 8192 };
         let values = BTreeMap::from([(callee, Arc::new(ReturnValues::from_parts(
@@ -1150,6 +1151,55 @@ mod tests {
             let ranges = analyze_registers(&f, None, None, CallFacts { returns: Some(&returns), preserves: None })?;
             assert_eq!(ranges.register(BlockId(1), RegId(0)).and_then(AbsVal::unsigned), Some((0, 0)));
             assert_eq!(ranges.remainder_uses().len(), usize::from(divisor == 4));
+        }
+
+        let caller = Address { pc: 4096, ..callee };
+        let fs = BTreeMap::from([(caller, ir_core::text::parse("fn @guarded() -> () {
+            entry:
+                write_reg[14, bv32] 1:bv32
+                call 1:bv32, 8192:bv32, done
+            done: ret
+        }")?)]);
+        let abi = &arch_gba::AAPCS;
+        let sources = BTreeMap::new();
+        let code = crate::extract::CodeFacts {
+            value: &|_| false, dead: &|_, _| false, declared_body: &|_| false,
+            depends_on_declarations: &|_| false, return_bounds: Some(&receipt_bounds),
+        };
+        let interface = Interface::default();
+        let mut scheme = Scheme::linked(interface.clone(), Default::default());
+        scheme.returns = values[&callee].clone();
+        let imports = BTreeMap::from([(callee, scheme)]);
+        let leaf_effect = Arc::new(Effects { can_return: true, ..Default::default() });
+        for divisor in [0, 4] {
+            let guard = Guard {
+                key: Key::constant(RegId(1), Width::B32, divisor),
+                canonical_blocks: &[BlockId(0), BlockId(1)],
+                interface: &interface, private_stack_values: false,
+            };
+            let analysis = analyze_region(&fs, abi, 1000, &sources, None, Region {
+                imports: &imports, wanted: &BTreeSet::new(), exports: &mut BTreeMap::new(),
+                times: &mut AnalysisTimes::default(), frame_contract: frame::FrameContract::default(),
+                guard: Some(guard), counts: &mut Counts::default(), code: Some(&code), footprint_only: true,
+            })?;
+            assert_eq!(analysis.ranges[&caller].remainder_uses().len(), usize::from(divisor == 4));
+            let variant = effects::summarize_variant(&fs, &analysis, abi,
+                &BTreeMap::from([(callee, leaf_effect.clone())]), None, &sources, DelegationLimits::default())?;
+            assert_eq!(variant.proved_receipt, divisor == 4);
+
+            let outer = Address { pc: 2048, ..caller };
+            let bodies = BTreeMap::from([(outer, ir_core::text::parse("fn @outer() -> () {
+                entry: call 1:bv32, 4096:bv32, done
+                done: ret
+            }")?)]);
+            let analysis = analyze_region(&bodies, abi, 1000, &sources, None, Region {
+                imports: &BTreeMap::new(), wanted: &BTreeSet::new(), exports: &mut BTreeMap::new(),
+                times: &mut AnalysisTimes::default(), frame_contract: frame::FrameContract::default(),
+                guard: None, counts: &mut Counts::default(), code: None, footprint_only: false,
+            })?;
+            let outer_effects = effects::summarize_region(&bodies, &analysis, abi,
+                &BTreeMap::from([(caller, Arc::new(variant))]), &Transfers::default(), &sources, DelegationLimits::default())?;
+            assert_eq!(outer_effects.effects[&outer].proved_receipt, divisor == 4);
         }
         Ok(())
     }

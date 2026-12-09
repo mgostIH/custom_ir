@@ -67,6 +67,7 @@ struct Linking {
     sources: BTreeMap<Address, String>,
     libraries: Vec<LinkedLibrary>,
     tables: BTreeMap<u64, DispatchTable>,
+    code_entries: BTreeSet<ir_analysis::Pc>,
     declared: bool,
 }
 
@@ -157,6 +158,17 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
     let mut conflicting = BTreeSet::new();
     for ((name, index, _), ranges) in libraries.iter().zip(&placements) {
         let tables = &index.exports.as_ref().expect("checked export table").tables;
+        if tables.is_empty() { continue; }
+        // Transport only the dependency function entries that a published
+        // table uses, including evidence retained for a transitive re-export.
+        let needed: BTreeSet<_> = tables.iter().flat_map(|table| table.targets.iter().copied()).collect();
+        let entries = index.functions.iter().filter(|row| row.failure.is_none()).map(|row| row.entry)
+            .chain(index.linked_dispatch_entries.iter().copied());
+        for entry in entries.filter(|entry| needed.contains(entry)) {
+            if let Some(range) = ranges.iter().find(|range| (range.start..range.end).contains(&entry.1)) {
+                linking.code_entries.insert(ir_analysis::Pc(entry.0, range.window + (entry.1 - range.start)));
+            }
+        }
         for table in tables {
             let placed = ranges.iter().find_map(|&range| table.placed(range))
                 .ok_or_else(|| format!("linked library {name}: dispatch table at {:#x} has no placement", table.base))?;
@@ -427,7 +439,9 @@ pub(super) fn build(
         .filter_map(|site| site.evidence.linked_table)
         .chain(exports.iter().flat_map(|exports| exports.tables.iter()).map(|table| table.base))
         .collect();
-    let linked_dispatch = linking.tables.into_values().filter(|table| linked_bases.contains(&table.base)).collect();
+    let linked_dispatch: Vec<_> = linking.tables.into_values().filter(|table| linked_bases.contains(&table.base)).collect();
+    let needed: BTreeSet<_> = linked_dispatch.iter().flat_map(|table| table.targets.iter().copied()).collect();
+    let linked_dispatch_entries = linking.code_entries.into_iter().filter(|entry| needed.contains(entry)).collect();
     let index = Index {
         header,
         functions,
@@ -436,6 +450,7 @@ pub(super) fn build(
         version: 0,
         exports,
         linked_dispatch,
+        linked_dispatch_entries,
         reuse: reuse.fingerprint.map(|fingerprint| ReuseTable { fingerprint, schedule: products.schedule, evicted: products.evicted, evaluations_refused: products.evaluations_refused, components: products.components }),
     };
     options.index.publish(

@@ -90,6 +90,9 @@ pub enum FrameContract {
     /// Callers must also exclude unmodeled outgoing stack arguments and any other
     /// callee-addressable storage not described by `Abi`. Bytes below the current
     /// allocation, including a leaf red zone at a call, are never protected this way.
+    /// An incoming object pointer is disjoint from fresh stack bytes below
+    /// entry SP that a call allocates by committing the pushed SP. This does
+    /// not make the return slot non-escaping across the call.
     /// For word-encoded SPs, the private frame must be a contiguous canonical object.
     ///
     /// Prologue spill isolation: conforming callees (and stores through pointers

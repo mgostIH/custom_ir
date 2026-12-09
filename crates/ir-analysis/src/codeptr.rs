@@ -957,7 +957,8 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         self.private_writes.get_or_init(|| self.cx.frame.into_iter()
             .filter(|frame| frame.contract() == FrameContract::AbiPrivateLocals)
             .flat_map(|frame| frame.slots.values())
-            .filter(|slot| slot.kind == SlotKind::Local && slot.lifetime == SlotLifetime::NonEscaping)
+            .filter(|slot| slot.offset <= -i64::from(slot.width.bits().div_ceil(8))
+                && slot.lifetime == SlotLifetime::NonEscaping)
             .flat_map(|slot| slot.writes.iter().copied())
             .collect()).contains(&site)
     }
@@ -1268,7 +1269,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             for (index, inst) in body.insts[..end].iter().enumerate().rev() {
                 if let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) {
                     let site = Site::Inst(block, index);
-                    if entry_base && (return_push == Some(site) || self.is_private_write(site)) {
+                    if entry_base && (self.is_private_write(site) || vptr.offset == 0 && return_push == Some(site)) {
                         conditions.stack_frame = true;
                         continue;
                     }
@@ -1314,7 +1315,8 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         }
     }
 
-    /// The call's one return-address store, not an arbitrary store in its block.
+    /// A sourced return-address store that commits a fresh stack slot disjoint
+    /// from the entry receiver, not an arbitrary store in the call's block.
     fn return_push(&self, block: BlockId, source: &ir_core::provenance::Provenance) -> Option<Site> {
         let frame = self.cx.frame?;
         let abi = self.cx.abi;
@@ -1336,7 +1338,12 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         {
             return None;
         }
-        frame.slots.values().any(|slot| slot.kind == SlotKind::Local && slot.writes.binary_search(&site).is_ok())
+        // Local classifies only the start. The whole store must lie below entry
+        // SP, within the allocation established by the matching SP write.
+        let bytes = i64::from(access.width.bits() / 8);
+        frame.slots.values().any(|slot| {
+            slot.offset <= -bytes && slot.width == access.width && slot.writes.binary_search(&site).is_ok()
+        })
             .then_some(site)
     }
 

@@ -6,6 +6,14 @@ use ir_analysis::discover::discover;
 use ir_core::{provenance::SourceInst, text::parse};
 use std::sync::Arc;
 
+#[test]
+fn leaf_pass_scalar_evidence_is_counted_once_in_the_profile() -> Result<(), serde_json::Error> {
+    let mut profile = RunProfile { scalar_evidence_us: 11, ..Default::default() };
+    profile.absorb_leaf_pass(RunProfile { scalar_evidence_us: 7, ..Default::default() });
+    assert_eq!(serde_json::to_value(profile)?["scalar_evidence_us"], 18);
+    Ok(())
+}
+
 const GETTER: Address = Address { context: ARM, pc: 0x1000 };
 const CALLER: Address = Address { context: ARM, pc: 0x2000 };
 const BIG: Address = Address { context: ARM, pc: 0x3000 };

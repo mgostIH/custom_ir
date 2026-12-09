@@ -520,18 +520,30 @@ fn dispatch_host() -> Vec<u8> {
     image.imports = vec![ImportModule { name: "dispatch.dll", symbols: &[
         ImportSymbol::Name("init"), ImportSymbol::Name("init_other"), ImportSymbol::Name("init_mutable"),
     ] }];
-    let mut text = vec![0xcc; 0x1c0];
+    let mut text = vec![0xcc; 0x240];
     for (n, name, init, slot) in [(0, "virtual_call", 0x2100, 0), (1, "out_of_bounds", 0x2100, 8),
         (2, "mutable", 0x2110, 0), (3, "conflict", 0x2100, 0), (4, "overwritten", 0x2100, 0),
-        (5, "reload", 0x2100, 0)]
+        (5, "reload", 0x2100, 0), (7, "stack_call", 0x2100, 0), (8, "virtual_tail", 0x2100, 0)]
     {
         let start = 0x1000 + n * 0x40;
         image.exports.push(Export { name: Some(name), ordinal: n as u32 + 1, target: ExportTarget::Code(start as u32) });
-        let frame: &[u8] = &[1, 4, 1, 0, 4, 0x42, 0, 0];
-        let mut code = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp,40
+        let (frame, mut code): (&[u8], _) = if name == "stack_call" {
+            // push rbx; sub rsp,48; lea rbx,[rsp+32]. Keep the private
+            // object's address in a nonvolatile register across the import.
+            (&[1, 5, 2, 0, 5, 0x52, 1, 0x30], vec![0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x5c, 0x24, 0x20])
+        } else {
+            (&[1, 4, 1, 0, 4, 0x42, 0, 0], vec![0x48, 0x83, 0xec, 0x28])
+        };
         // Reloaded pointer-cell origins are not receiver identities.
         let address = if name == "reload" { 0x8b } else { 0x8d };
-        rip(&mut code, start, &[0x48, address, 0x0d], 0x3000);
+        let receiver = |code: &mut Vec<u8>| {
+            if name == "stack_call" {
+                code.extend([0x48, 0x89, 0xd9]); // mov rcx,rbx
+            } else {
+                rip(code, start, &[0x48, address, 0x0d], 0x3000);
+            }
+        };
+        receiver(&mut code);
         if name == "conflict" {
             code.extend([0x85, 0xd2, 0x74, 0x08]); // test edx,edx; jz other
         }
@@ -540,12 +552,18 @@ fn dispatch_host() -> Vec<u8> {
             code.extend([0xeb, 0x06]); // jmp join
             rip(&mut code, start, &[0xff, 0x15], 0x2108);
         }
-        rip(&mut code, start, &[0x48, address, 0x0d], 0x3000);
+        receiver(&mut code);
         if name == "overwritten" {
             code.extend([0xc6, 0x01, 0]); // mov byte [rcx],0
         }
-        code.extend([0x48, 0x8b, 0x01, 0xff, 0x50, slot]); // mov rax,[rcx]; call [rax+slot]
-        code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // add rsp,40; ret
+        code.extend([0x48, 0x8b, 0x01]); // mov rax,[rcx]
+        if name == "virtual_tail" {
+            code.extend([0x48, 0x83, 0xc4, 0x28, 0xff, 0x20]); // add rsp,40; jmp [rax]
+        } else if name == "stack_call" {
+            code.extend([0xff, 0x50, slot, 0x48, 0x83, 0xc4, 0x30, 0x5b, 0xc3]); // call [rax+slot]; add rsp,48; pop rbx; ret
+        } else {
+            code.extend([0xff, 0x50, slot, 0x48, 0x83, 0xc4, 0x28, 0xc3]); // call [rax+slot]; add rsp,40; ret
+        }
         image.runtime_functions.push(RuntimeFunction { code: start as u32..start as u32 + code.len() as u32, unwind: Unwind::Info(frame) });
         let offset = (start - 0x1000) as usize;
         text[offset..offset + code.len()].copy_from_slice(&code);
@@ -554,7 +572,7 @@ fn dispatch_host() -> Vec<u8> {
     let code = [0x48, 0xb8].into_iter().chain(0x7e00_0000_4000u64.to_le_bytes())
         .chain([0x48, 0x89, 0x01, 0xc3]).collect::<Vec<_>>();
     text[0x180..0x180 + code.len()].copy_from_slice(&code);
-    image.section(".text", 0x1000, 0x200, CODE, text);
+    image.section(".text", 0x1000, 0x300, CODE, text);
     image.section(".data", 0x3000, 0x100, READ_WRITE, vec![0; 8]);
     image.build()
 }
@@ -623,6 +641,23 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
         let mut output = Vec::new();
         linked.query(flag, Some(selector), &mut output)?;
         assert!(String::from_utf8(output)?.contains("linked-library corroboration"));
+    }
+    for (name, kind, stack) in [
+        ("stack_call", ir_index::SiteKind::ComputedCall, true),
+        ("virtual_tail", ir_index::SiteKind::IndirectJump, false),
+    ] {
+        let owner = row(&linked, name);
+        let dispatch = virtual_site(owner);
+        assert_eq!((dispatch.kind, dispatch.targets.as_slice()), (kind, site.targets.as_slice()), "{name}: {owner:?}");
+        assert_eq!(dispatch.evidence.conditions.stack_frame, stack, "{dispatch:?}");
+        for (flag, selector) in [("--callees", name), ("--callers", incoming.as_str())] {
+            let mut output = Vec::new();
+            linked.query(flag, Some(selector), &mut output)?;
+            let output = String::from_utf8(output)?;
+            let edge = output.lines().find(|line| line.contains("linked-library corroboration")
+                && (flag == "--callees" || line.contains(name))).expect(&output);
+            assert_eq!(edge.contains("ABI-conditional (stack frame)"), stack, "{edge}");
+        }
     }
 
     let mut reexport = linked.clone();
