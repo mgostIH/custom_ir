@@ -193,8 +193,8 @@ impl<'a> PeDecoder<'a> {
             return None;
         }
         let slot = next.wrapping_add_signed(i64::from(i32::from_le_bytes(displacement.try_into().ok()?)));
-        let pc = u64::from_le_bytes(self.immutable_bytes(slot)?.get(..8)?.try_into().ok()?);
-        self.image.imports.contains_key(&pc).then_some(Address { context: LONG, pc })
+        self.immutable_bytes(slot)?.get(..8)?;
+        Some(Address { context: LONG, pc: self.image.eager_binding(slot)? })
     }
 
     fn immutable_bytes(&self, at: u64) -> Option<&[u8]> {
@@ -258,8 +258,12 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             })
         }
         Kind::Pe => {
-            let image = pe::Executable::load(&bytes, options.base)?;
+            let mut image = pe::Executable::load(&bytes, options.base)?;
             let lifter = pe::analysis_lifter(assume_mxcsr);
+            let selected = select(options, |name| pe_symbol(&image, name), |pc| image.code_end(pc))?;
+            // Restricted builds cannot see every constructor, member or instruction boundary.
+            let leaf_enabled = indexing && selected.is_empty() && !options.index.max_functions_explicit && options.project.is_none();
+            if leaf_enabled { image.track_leaf_boundaries(); }
             let readonly = image.readonly();
             let mappings = image.mappings();
             bind_receipts(options, kind.target(), &bytes, |entry, len| {
@@ -270,7 +274,6 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 file_body(&bytes, &mappings, entry, len, actual)
             })?;
             let origin = image.origin(assume_mxcsr);
-            let selected = select(options, |name| pe_symbol(&image, name), |pc| image.code_end(pc))?;
             let project = options.project.as_ref();
             let restricted;
             let thunk_readonly = if let Some(project) = project {
@@ -295,7 +298,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
-                extent: image.image(), exports, import_refs, leaf_loader: Some(&image),
+                extent: image.image(), exports, import_refs, leaf_loader: leaf_enabled.then_some(&image),
             }, |root, at| decoder.decode(root, at))
         }
     }
@@ -315,9 +318,6 @@ fn run_loaded(
     if options.index.index_out.is_some() {
         let label = |&at: &Address| (at, names.get(&at).cloned().unwrap_or_else(|| format!("{:#x}", at.pc)));
         let roots = if selected.is_empty() { starts.iter().map(label).collect() } else { selected.iter().map(label).collect() };
-        // A selected, capped or manifest-restricted build does not see every
-        // constructor/member and cannot use agreement across the image's runs.
-        let leaf_loader = leaf_loader.filter(|_| selected.is_empty() && !options.index.max_functions_explicit && options.project.is_none());
         let word = |slot| leaf_loader?.table_word(slot);
         let leaf_end = |entry| leaf_loader?.leaf_end(entry);
         let leaf_vtables = leaf_loader.map(|_| ir_index::whole::LeafVtables { word: &word, leaf_end: &leaf_end });

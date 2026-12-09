@@ -268,7 +268,7 @@ pub(super) fn build(
         "canonical L1 outside explicitly listed body replacements; no egglog packs, entry-SP specialization or private-stack promotion; indirect closure only where statically established".into(),
         ir_index::CALL_FACT_SCOPE.into()];
     if leaf_vtables.is_some() {
-        contracts.push("PE leaf-vtable rows: bounded Win64 bodies at constructor-corroborated relocated entries; structural roots are analyzed separately and receiver matches are not exhaustive".into());
+        contracts.push("PE leaf-vtable rows: bounded Win64 bodies at receiver-corroborated relocated entries; structural roots are analyzed separately and receiver matches are not exhaustive".into());
     }
     if options.index_sat_indirect {
         contracts.push("sat_local: bounded exhaustive SAT projection of unresolved local transfers; targets may overapproximate execution".into());
@@ -387,7 +387,23 @@ pub(super) fn build(
             row.diagnostics.push(format!("pe-leaf-vtable: table={:#x} slot={:#x} vptr-store={:#x} body-end={:#x}",
                 leaf.table, leaf.writer.base, writer.1, leaf.end));
         }
+        // The catalog's continuation analysis never saw these callers. Keep
+        // its per-site argument evidence, but do not claim complete coverage.
+        let new_callees: BTreeSet<_> = rows.iter().flat_map(|row| row.calls.iter().map(|call| call.target)).collect();
+        for row in &mut functions {
+            if new_callees.contains(&row.entry) {
+                row.caller_dead.clear();
+                if row.caller_arguments.is_empty() {
+                    row.declared_callers = false;
+                    row.proved_receipt_callers = false;
+                } else {
+                    row.caller_arguments_incomplete = true;
+                }
+            }
+        }
         functions.extend(rows);
+        profile.analyzed_functions += leaf_profile.analyzed_functions;
+        profile.failed_functions += leaf_profile.failed_functions;
         profile.functions.extend(leaf_profile.functions);
     }
     for f in &mut profile.functions {

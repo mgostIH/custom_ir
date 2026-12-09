@@ -12,7 +12,7 @@
 //! Pdata primaries bound discovery to their own range and their chained ranges,
 //! not to the gaps between them. The entry, unwind handlers, TLS callbacks and
 //! code exports also seed roots. Forwarders and data exports do not admit code.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Mutex};
 
 use arch_common::{Lifted, Lifter, Window, image_sha1};
 use arch_x86::LONG;
@@ -77,6 +77,24 @@ impl Section {
     fn end(&self) -> u32 { self.start + self.bytes.len() as u32 }
 }
 
+/// Union of decoded instruction ranges outside pdata, keyed by RVA.
+#[derive(Default)]
+struct DecodedCode(BTreeMap<u32, u32>);
+
+impl DecodedCode {
+    fn insert(&mut self, mut start: u32, mut end: u32) {
+        if let Some((&lo, &hi)) = self.0.range(..=start).next_back() && start <= hi {
+            if end <= hi { return; }
+            start = lo;
+        }
+        while let Some((&lo, &hi)) = self.0.range((std::ops::Bound::Excluded(start), std::ops::Bound::Included(end))).next() {
+            end = end.max(hi);
+            self.0.remove(&lo);
+        }
+        self.0.insert(start, end);
+    }
+}
+
 /// One loaded executable, using RVAs internally and guest addresses at its API.
 pub struct Executable {
     pub digest: String,
@@ -93,6 +111,8 @@ pub struct Executable {
     readonly: Vec<Span>,
     /// All pdata ranges, indexed by start: (end, owning primary start).
     ranges: BTreeMap<u32, (u32, u32)>,
+    /// Populated by catalog discovery only when structural leaf recovery is enabled.
+    decoded_code: Option<Mutex<DecodedCode>>,
     relocations: usize,
     /// File-backed, aligned DIR64 words in immutable non-executable sections.
     table_fixups: Vec<u32>,
@@ -206,6 +226,7 @@ impl Executable {
             functions: BTreeMap::new(), roots: BTreeSet::new(), imports: BTreeMap::new(), import_table: Vec::new(),
             import_counts: BTreeMap::new(), exports: Vec::new(), delay_imports: 0, sections,
             readonly: Vec::new(), ranges: BTreeMap::new(), relocations: 0, table_fixups: Vec::new(), config_slots: 0,
+            decoded_code: None,
         };
         let directory_count = u32_at(opt, 108) as usize;
         if directory_count > 16 || directory_count > (opt.len() - 112) / 8 {
@@ -295,12 +316,22 @@ impl Executable {
 
     pub fn decode_scoped(&self, root: Address, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
         let owner = self.rva(root.pc).and_then(|rva| self.function_range(rva)).map(|(_, owner)| owner);
-        let range = self.rva(address.pc).and_then(|rva| self.function_range(rva));
+        let rva = self.rva(address.pc);
+        let range = rva.and_then(|rva| self.function_range(rva));
         match (owner, range) {
             (Some(owner), Some((end, actual))) if owner == actual => self.decode(address, Some(self.base + u64::from(end)), lifter),
             // A leaf not represented in pdata must not swallow a known body.
-            (None, None) => self.decode(address, self.rva(address.pc).and_then(|rva| self.ranges.range(rva..).next())
-                .map(|(&start, _)| self.base + u64::from(start)), lifter),
+            (None, None) => {
+                let unit = self.decode(address, rva.and_then(|rva| self.ranges.range(rva..).next())
+                    .map(|(&start, _)| self.base + u64::from(start)), lifter)?;
+                if let (Some(decoded), Some(unit), Some(start)) = (&self.decoded_code, &unit, rva)
+                    && self.roots.contains(&root) && unit.len != 0
+                {
+                    // The decoder consumes bytes from this mapped section, smaller than MAX_IMAGE.
+                    decoded.lock().expect("decoded code ranges").insert(start, start + unit.len as u32);
+                }
+                Ok(unit)
+            }
             _ => Ok(None),
         }
     }
@@ -331,9 +362,19 @@ impl Executable {
         Some(at(self.base, target))
     }
 
+    pub(crate) fn track_leaf_boundaries(&mut self) {
+        self.decoded_code = Some(Mutex::default());
+    }
+
+    pub(crate) fn eager_binding(&self, slot: u64) -> Option<u64> {
+        let index = self.import_table.binary_search_by_key(&slot, |import| import.slot).ok()?;
+        Some(self.import_table[index].address)
+    }
+
     pub(crate) fn leaf_end(&self, entry: Address) -> Option<u64> {
         use arch_x86::LeafExit;
         if entry.context != LONG || self.roots.contains(&entry) { return None; }
+        let decoded = self.decoded_code.as_ref()?.lock().expect("decoded code ranges");
         let mut pc = entry.pc;
         let mut entry_end = None;
         // A tail does not make its destination a vtable root. Validate a
@@ -345,18 +386,19 @@ impl Executable {
             if self.function_range(rva).is_some() { return None; }
             let boundary = self.ranges.range(..rva).next_back().map_or(section.start, |(_, &(end, _))| end.max(section.start));
             if rva - boundary > 4096 { return None; }
-            let limit = self.ranges.range(rva..).next().map_or(section.start + section.backed, |(&start, _)| {
-                start.min(section.start + section.backed)
-            });
+            if decoded.0.range(..=rva).next_back().is_some_and(|(_, &end)| rva < end) { return None; }
+            let mut limit = section.start + section.backed;
+            if let Some((&start, _)) = self.ranges.range(rva..).next() { limit = limit.min(start); }
+            if let Some((&start, _)) = decoded.0.range(rva..).next() { limit = limit.min(start); }
+            if let Some(root) = self.roots.range(at(self.base, rva)..).next() {
+                limit = limit.min(self.rva(root.pc)?);
+            }
             let (end, exit) = arch_x86::win64_leaf(self.backed(boundary, limit - boundary)?, self.base + u64::from(boundary), pc)?;
             entry_end.get_or_insert(end);
             match exit {
                 LeafExit::Return => return entry_end,
                 LeafExit::Tail(target) => pc = target,
-                LeafExit::ImportSlot(slot) => {
-                    let binding = self.immutable_word(self.rva(slot)?)?;
-                    return self.imports.contains_key(&binding).then_some(entry_end?);
-                }
+                LeafExit::ImportSlot(slot) => return self.eager_binding(slot).and(entry_end),
             }
         }
         None
@@ -592,6 +634,7 @@ impl Executable {
             self.write_word(rva, address);
             self.import_table.push(Import { dll, name, slot: self.base + u64::from(rva), address });
         }
+        self.import_table.sort_unstable_by_key(|import| import.slot);
         Ok(())
     }
 
@@ -1062,6 +1105,63 @@ mod tests {
         assert!(error(&bytes, None).contains("IAT slot"));
         bytes[dir..dir + 4].copy_from_slice(&0xcafe_0000u32.to_le_bytes());
         assert!(error(&bytes, None).contains("directory 1 is not file-backed"));
+        Ok(())
+    }
+
+    #[test]
+    fn leaf_candidates_cannot_overlap_instructions_decoded_from_non_pdata_roots() -> Result<(), String> {
+        use pe_fixture::{CODE, Export, ExportTarget, PeBuilder};
+
+        let mut builder = PeBuilder::new(false);
+        builder.exports = vec![
+            Export { ordinal: 1, name: None, target: ExportTarget::Code(ENTRY_RVA + 0x11) },
+            Export { ordinal: 2, name: None, target: ExportTarget::Code(ENTRY_RVA + 0x40) },
+        ];
+        let mut text = vec![0xcc; 0x50];
+        text[..3].copy_from_slice(&[0x31, 0xc0, 0xc3]); // valid independent leaf
+        // A sweep decodes the data byte e9 as a jump over the movabs opcode
+        // and lands on `xor eax,eax; ret` in the known instruction's immediate.
+        text[0x10..0x1c].copy_from_slice(&[0xe9, 0x48, 0xb8, 0, 0, 0x31, 0xc0, 0xc3, 0, 0, 0, 0xc3]);
+        // The apparent leaf starts outside the known body, but its first
+        // instruction overlaps a movabs reached by the second export's jump.
+        text[0x20..0x2c].copy_from_slice(&[0xb8, 0x48, 0xb8, 0, 0, 0xc3, 0, 0, 0, 0, 0, 0xc3]);
+        text[0x40..0x42].copy_from_slice(&[0xeb, 0xdf]); // jmp to +0x21
+        builder.section(".text", ENTRY_RVA, text.len() as u32, CODE, text);
+        let mut image = Executable::load(&builder.build(), None)?;
+        image.track_leaf_boundaries();
+        let site = |offset| at(image.base, ENTRY_RVA + offset);
+        let decode = |root, addr| image.decode_scoped(root, addr, &analysis_lifter(false));
+        assert_eq!(decode(site(0x11), site(0x11))?.expect("first export").len, 10);
+        assert_eq!(decode(site(0x40), site(0x40))?.expect("second export").len, 2);
+        assert_eq!(decode(site(0x40), site(0x21))?.expect("export successor").len, 10);
+        assert_eq!(image.leaf_end(site(0)), Some(site(3).pc));
+        assert_eq!(image.leaf_end(site(0x15)), None);
+        assert_eq!(image.leaf_end(site(0x20)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_leaf_import_tail_requires_the_eager_iat_slot_not_its_value() -> Result<(), String> {
+        use pe_fixture::{CODE, ImportModule, ImportSymbol, PeBuilder, READ_ONLY};
+
+        let mut builder = PeBuilder::new(false);
+        builder.imports = vec![ImportModule { name: "fixture.dll", symbols: &[ImportSymbol::Name("import")] }];
+        let mut text = vec![0xcc; 0x30];
+        for (start, slot) in [(0x10, NAMED_IAT_RVA), (0x20, RELOCATED_POINTER_RVA)] {
+            text[start..start + 2].copy_from_slice(&[0xff, 0x25]); // jmp qword ptr [rip+disp32]
+            let disp = slot as i32 - (ENTRY_RVA as i32 + start as i32 + 6);
+            text[start + 2..start + 6].copy_from_slice(&disp.to_le_bytes());
+        }
+        builder.section(".text", ENTRY_RVA, text.len() as u32, CODE, text);
+        builder.section(".const", RELOCATED_POINTER_RVA, 8, READ_ONLY, vec![0; 8]);
+        let mut image = Executable::load(&builder.build(), None)?;
+        let binding = image.import_table[0].address;
+        image.write_word(RELOCATED_POINTER_RVA, binding);
+        assert_eq!(image.immutable_word(RELOCATED_POINTER_RVA), Some(binding));
+        image.track_leaf_boundaries();
+        let site = |offset| at(image.base, ENTRY_RVA + offset);
+        assert_eq!(image.leaf_end(site(0x10)), Some(site(0x16).pc));
+        assert_eq!(image.leaf_end(site(0x20)), None);
         Ok(())
     }
 }

@@ -33,7 +33,7 @@ use ir_passes::ReadOnlyImage;
 
 use crate::{
     extract::destination,
-    frame::{self, Frame, FrameContract, Slot, SlotKind},
+    frame::{self, Frame, FrameContract, Slot, SlotKind, SlotLifetime},
     stride::{self, AddressArithmetic, IndexedObservation},
     value::{self, ValueAnalysis},
 };
@@ -275,10 +275,13 @@ pub struct Facts {
     /// value (`[object + k] = table`, as a constructor installs a vtable).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_store_offsets: Vec<(Site, i64)>,
+    /// Table stores whose destination is based on the incoming first argument.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receiver_table_stores: Vec<(Site, Conditions)>,
     /// Receiver evidence for a slot, kept separate from the generic offset join.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dispatch_receivers: Vec<(BlockId, DispatchReceiver, Conditions)>,
-    /// Direct calls forwarding the unchanged first entry argument.
+    /// Direct calls forwarding the entry receiver with its entry vptr intact.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receiver_arguments: Vec<(Address, BlockId, Conditions)>,
     /// Stores fed by entry registers, with the exact scalar conversion and its assumptions.
@@ -613,6 +616,13 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     facts.table_stores.push((site, raw));
                     if !trace.is_frame_site(site) && let Some(k) = displacement(f, &defs, Some(cx.abi.stack_pointer), address) {
                         facts.table_store_offsets.push((site, k));
+                        let mut conditions = Conditions::default();
+                        if dispatch && let Some(&receiver) = cx.abi.args.first()
+                            && let Some(pointer) = trace.receiver_pointer(Root::Value(address, id), &mut conditions)
+                            && pointer.base == PointerBase::Register(receiver)
+                        {
+                            facts.receiver_table_stores.push((site, conditions));
+                        }
                     }
                 }
                 let Some(location) = location(Site::Inst(id, index), *access, address, id, ranges, cx) else { continue };
@@ -922,13 +932,15 @@ struct Trace<'f, 'a, 'i> {
     indexed: OnceCell<BTreeMap<Site, IndexedObservation>>,
     reloads: OnceCell<BTreeMap<Site, Reload<'f>>>,
     frame_sites: OnceCell<BTreeSet<Site>>,
+    private_writes: OnceCell<BTreeSet<Site>>,
     baseline: Option<&'f ValueAnalysis>,
 }
 
 impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     fn new(f: &'f Function, ranges: &'f ValueAnalysis, cx: &'f Context<'a, 'i>, defs: &'f Definitions, pred: &'f [Vec<BlockId>]) -> Self {
         Self { f, ranges, cx, defs, pred,
-            indexed: OnceCell::new(), reloads: OnceCell::new(), frame_sites: OnceCell::new(), baseline: None }
+            indexed: OnceCell::new(), reloads: OnceCell::new(),
+            frame_sites: OnceCell::new(), private_writes: OnceCell::new(), baseline: None }
     }
 
     fn is_frame_site(&self, site: Site) -> bool {
@@ -938,6 +950,15 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                 .flat_map(|slot| slot.reads.iter().chain(&slot.writes).copied())
                 .collect()
         }).contains(&site)
+    }
+
+    fn is_private_write(&self, site: Site) -> bool {
+        self.private_writes.get_or_init(|| self.cx.frame.into_iter()
+            .filter(|frame| frame.contract() == FrameContract::AbiPrivateLocals)
+            .flat_map(|frame| frame.slots.values())
+            .filter(|slot| slot.kind == SlotKind::Local && slot.lifetime == SlotLifetime::NonEscaping)
+            .flat_map(|slot| slot.writes.iter().copied())
+            .collect()).contains(&site)
     }
 
     fn abi_conditional(mut self, baseline: &'f ValueAnalysis) -> Self {
@@ -1228,12 +1249,79 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         None
     }
 
+    /// Prove the same reaching vptr on every path. Unknown writes and calls may
+    /// alias it even when the receiver register itself survives. As with the
+    /// register walk, revisit the initial block in full if reached by a back edge.
+    fn reaching_vptr(
+        &self, mut block: BlockId, mut end: usize, vptr: Pointer, this: RegId, store_endian: Option<Endian>,
+        conditions: &mut Conditions,
+    ) -> Option<DispatchReceiver> {
+        let entry_base = vptr.base == PointerBase::Register(this);
+        let write_width = self.cx.abi.pointer_width;
+        let mut pending = [BlockId(0); MAX_TRACE_STEPS];
+        let (mut cursor, mut queued) = (0, 0);
+        let mut result = None;
+        loop {
+            let body = &self.f.blocks[block.0 as usize];
+            let mut reaching = None;
+            for (index, inst) in body.insts[..end].iter().enumerate().rev() {
+                if let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) {
+                    let site = Site::Inst(block, index);
+                    if entry_base && self.is_private_write(site) {
+                        conditions.stack_frame = true;
+                        continue;
+                    }
+                    let store = self.receiver_pointer(Root::Value(address, block), conditions)?;
+                    if store.base != vptr.base { return None; }
+                    let distance = store.offset.wrapping_sub(vptr.offset) as i64;
+                    if distance <= -i64::from(access.width.bits().div_ceil(8))
+                        || distance >= i64::from(write_width.bits() / 8)
+                    {
+                        continue;
+                    }
+                    if distance != 0 || access.width != write_width || store_endian != Some(access.endian) {
+                        return None;
+                    }
+                    let table = self.constant(block, value)?;
+                    self.cx.image?.read(table, *access)?;
+                    reaching = Some(DispatchReceiver::Store(site));
+                    break;
+                }
+                if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return None; }
+            }
+            if reaching.is_none() && block == BlockId(0) {
+                if !entry_base || vptr.offset != 0 || !self.pred[0].is_empty() { return None; }
+                reaching = Some(DispatchReceiver::Entry);
+            }
+            if let Some(reaching) = reaching {
+                if result.replace(reaching).is_some_and(|prior| prior != reaching) { return None; }
+            } else {
+                for &previous in &self.pred[block.0 as usize] {
+                    if !self.ranges.reachable(previous) { continue; }
+                    let body = &self.f.blocks[previous.0 as usize];
+                    if matches!(body.term, Term::Call { .. }) { return None; }
+                    if !pending[..queued].contains(&previous) {
+                        *pending.get_mut(queued)? = previous;
+                        queued += 1;
+                    }
+                }
+            }
+            if cursor == queued { return result; }
+            block = pending[cursor];
+            end = self.f.blocks[block.0 as usize].insts.len();
+            cursor += 1;
+        }
+    }
+
     fn forwarded_receiver(&self, block: BlockId) -> Option<Conditions> {
         let &this = self.cx.abi.args.first()?;
         let mut conditions = Conditions::default();
-        let arg = self.receiver_register(block, self.f.blocks[block.0 as usize].insts.len(), this, &mut conditions);
-        (self.receiver_pointer(arg, &mut conditions)? == Pointer { base: PointerBase::Register(this), offset: 0 })
-            .then_some(conditions)
+        let end = self.f.blocks[block.0 as usize].insts.len();
+        let arg = self.receiver_register(block, end, this, &mut conditions);
+        let entry = Pointer { base: PointerBase::Register(this), offset: 0 };
+        if self.receiver_pointer(arg, &mut conditions)? != entry { return None; }
+        self.reaching_vptr(block, end, entry, this, None, &mut conditions)?;
+        Some(conditions)
     }
 
     fn dispatch_receiver(&self, block: BlockId, load: &Read<'_>) -> Option<(DispatchReceiver, Conditions)> {
@@ -1242,42 +1330,8 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         let vptr = self.receiver_pointer(Root::Value(load.address, load.block), &mut conditions)?;
         let arg = self.receiver_register(block, self.f.blocks[block.0 as usize].insts.len(), this, &mut conditions);
         if self.receiver_pointer(arg, &mut conditions)? != vptr { return None; }
-
-        // A straight-line local store to the same receiver does not need
-        // method membership. Do not follow it across calls or unknown writes.
-        let local = || {
-            let mut conditions = conditions;
-            let (mut cursor, mut end) = (load.block, load.index);
-            for _ in 0..MAX_TRACE_STEPS {
-                let body = &self.f.blocks[cursor.0 as usize];
-                for (index, inst) in body.insts[..end].iter().enumerate().rev() {
-                    if let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) {
-                        let store = self.receiver_pointer(Root::Value(address, cursor), &mut conditions)?;
-                        if store.base != vptr.base { return None; }
-                        if store == vptr {
-                            let table = self.constant(cursor, value)?;
-                            self.cx.image?.read(table, *access)?;
-                            return (access.width == self.cx.abi.pointer_width)
-                                .then_some((DispatchReceiver::Store(Site::Inst(cursor, index)), conditions));
-                        }
-                        let distance = store.offset.wrapping_sub(vptr.offset) as i64;
-                        if distance > -i64::from(access.width.bits().div_ceil(8))
-                            && distance < i64::from(self.cx.abi.pointer_width.bits() / 8)
-                        {
-                            return None;
-                        }
-                    }
-                    if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return None; }
-                }
-                let &[previous] = self.pred[cursor.0 as usize].as_slice() else { return None };
-                let body = &self.f.blocks[previous.0 as usize];
-                if matches!(body.term, Term::Call { .. }) { return None; }
-                (cursor, end) = (previous, body.insts.len());
-            }
-            None
-        };
-        local().or_else(|| (vptr == Pointer { base: PointerBase::Register(this), offset: 0 })
-            .then_some((DispatchReceiver::Entry, conditions)))
+        let receiver = self.reaching_vptr(load.block, load.index, vptr, this, Some(load.access.endian), &mut conditions)?;
+        Some((receiver, conditions))
     }
 
     /// A pointer-width load at a constant offset from a pointer itself loaded

@@ -222,11 +222,16 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     const STACK: u32 = 0x12e0;
     const NONVOLATILE: u32 = 0x1300;
     const BEYOND_BAD: u32 = 0x1320;
+    const CALLBACK: u32 = 0x1340;
+    const MERGED: u32 = 0x1360;
+    const MUTATING: u32 = 0x13a0;
+    const MUTATING_HELPER: u32 = 0x13c0;
+    const CATALOG_CALLER: u32 = 0x13e0;
     const DATA: u32 = TABLE + 0x300;
     let va = |rva| IMAGE_BASE + u64::from(rva);
     let mut image = PeBuilder::new(false);
     image.entry = ENTRY_RVA;
-    let mut text = vec![0xcc; 0x400];
+    let mut text = vec![0xcc; 0x440];
     let mut put = |at: u32, body: &[u8]| {
         let start = (at - ENTRY_RVA) as usize;
         text[start..start + body.len()].copy_from_slice(body);
@@ -244,12 +249,15 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
         base
     };
     let main = table(0, &[MEMBERS[0], MEMBERS[1], MEMBERS[2], ZERO, GETTER, TAIL, FORWARDER], true);
-    let other = table(1, &[OTHER_MEMBER, MEMBERS[3], OTHER_MEMBER, OTHER], true);
-    let conflicting = table(2, &[OTHER_MEMBER, MEMBERS[3], MEMBERS[1], ZERO], true);
+    let other = table(1, &[OTHER_MEMBER, MEMBERS[3], OTHER_MEMBER, OTHER, MERGED, MUTATING], true);
+    let conflicting = table(2, &[OTHER_MEMBER, MEMBERS[3], OTHER_MEMBER, ZERO], true);
     table(3, &[OTHER_MEMBER, UNSTORED], true);
     let invalid = [DATA, MID, BAD, STACK, NONVOLATILE].map(|rva| [OTHER_MEMBER, rva, BEYOND_BAD]);
     let invalid = invalid.iter().enumerate().map(|(i, words)| table(4 + i as u32, words, true)).collect::<Vec<_>>();
     let no_relocations = table(9, &[OTHER_MEMBER, UNSTORED], false);
+    // Both words qualify structurally, and the store uses RCX at offset zero,
+    // but no use links this array to virtual dispatch on that receiver.
+    let callbacks = table(10, &[OTHER_MEMBER, CALLBACK], true);
     data[(DATA - TABLE) as usize..(DATA - TABLE) as usize + 3].copy_from_slice(&[0x33, 0xc0, 0xc3]);
     let store = |at: u32, destination: u32, displacement: u8| {
         let offset = (i64::from(destination) - i64::from(at + 7)) as i32;
@@ -259,7 +267,7 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
         body
     };
     let mut pdata = |start, end, unwind| image.runtime_functions.push(RuntimeFunction { code: start..end, unwind: Unwind::Info(unwind) });
-    for (n, base) in [main, other, conflicting, no_relocations].into_iter().chain(invalid).enumerate() {
+    for (n, base) in [main, other, conflicting, no_relocations, callbacks].into_iter().chain(invalid).enumerate() {
         let at = ENTRY_RVA + 16 * n as u32;
         let mut body = store(at, base, 0);
         body.push(0xc3);
@@ -285,7 +293,7 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     body.extend(dispatch(24));
     body.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
     pdata(LOCAL, put(LOCAL, &body), &[1, 4, 1, 0, 4, 0x42, 0, 0]);
-    pdata(OTHER_MEMBER, put(OTHER_MEMBER, &[0xc3]), &[1, 0, 0, 0]);
+    pdata(OTHER_MEMBER, put(OTHER_MEMBER, &[0xb8, 7, 0, 0, 0, 0xc3]), &[1, 0, 0, 0]); // eax = 7
     let mut forwarder = vec![0xe9];
     forwarder.extend(((i64::from(HELPER) - i64::from(FORWARDER + 5)) as i32).to_le_bytes());
     pdata(FORWARDER, put(FORWARDER, &forwarder), &[1, 0, 0, 0]);
@@ -293,12 +301,35 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     helper.extend(dispatch(24));
     helper.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
     pdata(HELPER, put(HELPER, &helper), &[1, 4, 1, 0, 4, 0x42, 0, 0]);
+
+    // The incoming RCX survives, but neither branch leaves its incoming vptr.
+    let mut merged = vec![0x48, 0x83, 0xec, 0x28, 0x85, 0xd2, 0x74, 13]; // sub rsp,40; test edx,edx; jz
+    merged.extend(store(MERGED + 8, main, 0));
+    merged.extend([0xeb, 11]);
+    merged.extend(store(MERGED + 21, conflicting, 0));
+    merged.extend(dispatch(24));
+    merged.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    pdata(MERGED, put(MERGED, &merged), &[1, 4, 1, 0, 4, 0x42, 0, 0]);
+
+    // A table member mutates [rcx] before a receiver-preserving tail jump.
+    let mut mutating = store(MUTATING, main, 0);
+    let next = MUTATING + mutating.len() as u32 + 5;
+    mutating.push(0xe9);
+    mutating.extend((MUTATING_HELPER as i32 - next as i32).to_le_bytes());
+    pdata(MUTATING, put(MUTATING, &mutating), &[1, 0, 0, 0]);
+    pdata(MUTATING_HELPER, put(MUTATING_HELPER, &helper), &[1, 4, 1, 0, 4, 0x42, 0, 0]);
+
+    // This catalog caller discards the result; the separate leaf tail does not.
+    let mut caller = vec![0x48, 0x83, 0xec, 0x28, 0xe8];
+    caller.extend((OTHER_MEMBER as i32 - (CATALOG_CALLER + 9) as i32).to_le_bytes());
+    caller.extend([0x31, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    pdata(CATALOG_CALLER, put(CATALOG_CALLER, &caller), &[1, 4, 1, 0, 4, 0x42, 0, 0]);
     put(ZERO, &[0x33, 0xc0, 0xc3]);
     put(GETTER, &[0x8b, 0x41, 8, 0xc3]);
     let mut tail = vec![0xe9];
     tail.extend(((i64::from(OTHER_MEMBER) - i64::from(TAIL + 5)) as i32).to_le_bytes());
     put(TAIL, &tail);
-    for rva in [OTHER, UNSTORED, BEYOND_BAD] { put(rva, &[0xb0, 1, 0xc3]); }
+    for rva in [OTHER, UNSTORED, BEYOND_BAD, CALLBACK] { put(rva, &[0xb0, 1, 0xc3]); }
     put(MID - 2, &[0xb8, 0, 0x33, 0xc0, 0xc3, 0xc3]); // interior decodes as xor eax,eax; ret
     put(BAD, &[0x0f, 0x0b]); // UD2
     put(STACK, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
@@ -309,9 +340,10 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     let scratch = Scratch::new()?;
     let exe = scratch.0.join("leaf.exe");
     fs::write(&exe, image.build())?;
+    let profile = scratch.0.join("profile.json");
     let run = |jobs| {
         let output = scratch.0.join(format!("j{jobs}.index"));
-        custom_ir(&["pe", path_arg(&exe), "--index-all", "--index-out", path_arg(&output), "--jobs", jobs]);
+        custom_ir(&["pe", path_arg(&exe), "--index-all", "--index-out", path_arg(&output), "--jobs", jobs, "--profile-out", path_arg(&profile)]);
         fs::read(output)
     };
     let bytes = run("1")?;
@@ -323,7 +355,7 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
         assert!(leaf.failure.is_none() && !leaf.unmodeled, "{leaf:?}");
         assert!(leaf.diagnostics.iter().any(|d| d.starts_with("pe-leaf-vtable:") && d.ends_with(&format!("body-end={:#x}", va(rva + extent)))));
     }
-    for rva in [UNSTORED, DATA, MID, BAD, STACK, NONVOLATILE, BEYOND_BAD] {
+    for rva in [UNSTORED, DATA, MID, BAD, STACK, NONVOLATILE, BEYOND_BAD, CALLBACK] {
         assert!(row(rva).is_none(), "must not admit {rva:#x}");
     }
     for (owner, target, slot) in [(MEMBERS[0], ZERO, 24), (MEMBERS[1], GETTER, 32), (MEMBERS[2], TAIL, 40), (LOCAL, ZERO, 24), (HELPER, ZERO, 24)] {
@@ -339,5 +371,26 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     let ambiguous = row(MEMBERS[3]).expect("shared caller");
     let site = ambiguous.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("dispatch site");
     assert_eq!(site.completeness, Completeness::Open, "{site:?}");
+    for rva in [MERGED, MUTATING_HELPER] {
+        let owner = row(rva).expect("catalog dispatch");
+        let slot = owner.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("indirect slot");
+        assert_eq!(slot.completeness, Completeness::Open, "{slot:?}");
+    }
+
+    let catalog = scratch.0.join("catalog.index");
+    custom_ir(&["pe", path_arg(&exe), "--index-all", "--index-out", path_arg(&catalog), "--max-functions", "100"]);
+    let catalog = Index::read(fs::read(catalog)?.as_slice())?;
+    let callee = catalog.functions.iter().find(|f| f.entry.1 == va(OTHER_MEMBER)).expect("catalog callee");
+    assert!(callee.caller_dead.contains(&0), "{callee:?}");
+    assert!(row(OTHER_MEMBER).expect("merged callee").caller_dead.is_empty());
+    let callers = custom_ir(&["query", path_arg(&scratch.0.join("j1.index")), "--callers", &format!("{:#x}", va(OTHER_MEMBER))]);
+    assert!(callers.contains(&format!("{:#x}/ctx0 via", va(TAIL))) && !callers.contains("caller-dead outputs"), "{callers}");
+
+    let profile: Value = serde_json::from_slice(&fs::read(profile)?)?;
+    let run = &profile["run"];
+    let failed = index.functions.iter().filter(|row| row.failure.is_some()).count();
+    assert_eq!(run["analyzed_functions"], index.functions.len() - failed);
+    assert_eq!(run["failed_functions"], failed);
+    assert_eq!(run["functions"].as_array().expect("profile rows").len(), index.functions.len());
     Ok(())
 }
