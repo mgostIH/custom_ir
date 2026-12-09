@@ -2,7 +2,7 @@ use super::{Options, Target};
 use arch_common::{Abi, Lifted};
 use ir_analysis::{discover::{IndirectResolver, Limits, discover_scoped}, effects::{ExportSummary, Placement}, frame::FrameContract, project::Project};
 use ir_report::dossier::Image;
-use ir_index::{Export, ExportTable, Header, Index, ObjectName, ReuseTable, driver::DriverTiming, whole::{self, LinkedLibrary}};
+use ir_index::{DispatchTable, Export, ExportTable, Header, Index, ObjectName, ReuseTable, driver::DriverTiming, whole::{self, LinkedLibrary}};
 use ir_core::provenance::Address;
 use ir_passes::MemoryContract;
 use ir_sat::{path, resolve::PathSatResolver};
@@ -64,6 +64,7 @@ struct Linking {
     imports: BTreeMap<Address, (ExportSummary, Vec<Placement>)>,
     sources: BTreeMap<Address, String>,
     libraries: Vec<LinkedLibrary>,
+    tables: BTreeMap<u64, DispatchTable>,
     declared: bool,
 }
 
@@ -151,6 +152,41 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
         placements.push(ranges);
     }
     let mut linking = Linking::default();
+    let mut conflicting = BTreeSet::new();
+    for ((name, index, _), ranges) in libraries.iter().zip(&placements) {
+        let tables = &index.exports.as_ref().expect("checked export table").tables;
+        for table in tables {
+            let placed = ranges.iter().find_map(|&range| table.placed(range))
+                .ok_or_else(|| format!("linked library {name}: dispatch table at {:#x} has no placement", table.base))?;
+            if conflicting.contains(&placed.base) { continue; }
+            match linking.tables.entry(placed.base) {
+                std::collections::btree_map::Entry::Vacant(slot) => { slot.insert(placed); }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let previous = slot.get();
+                    let count = previous.targets.len().min(placed.targets.len());
+                    if (previous.bits, previous.big_endian) != (placed.bits, placed.big_endian)
+                        || previous.targets[..count] != placed.targets[..count]
+                    {
+                        conflicting.insert(placed.base);
+                        slot.remove();
+                    } else {
+                        slot.get_mut().targets.truncate(count);
+                    }
+                }
+            }
+        }
+    }
+    // Both records are suspect if independently published prefixes overlap.
+    let mut extent: Option<(u64, u64)> = None;
+    for table in linking.tables.values() {
+        let end = table.base + u64::from(table.bits / 8) * table.targets.len() as u64;
+        if let Some((base, past)) = extent && table.base < past {
+            conflicting.extend([base, table.base]);
+            if end <= past { continue; }
+        }
+        extent = Some((table.base, end));
+    }
+    linking.tables.retain(|base, _| !conflicting.contains(base));
     let mut bound = vec![0usize; libraries.len()];
     for import in imports {
         let mut found = None;
@@ -270,6 +306,7 @@ pub(super) fn build(
     build.proved = (!options.proved.bodies.is_empty()).then_some(&options.proved.bodies);
     build.linked = (!linking.imports.is_empty()).then_some(&linking.imports);
     build.linked_sources = Some(&linking.sources);
+    build.linked_tables = Some(&linking.tables);
     let exported_entries: BTreeSet<Address> = exports.iter().filter_map(|export| export.entry.map(Address::from)).collect();
     if options.index_exports {
         build.exports = Some(&exported_entries);
@@ -332,7 +369,7 @@ pub(super) fn build(
         }).collect();
         symbols.sort_unstable_by(|a, b| (&a.name, a.ordinal).cmp(&(&b.name, b.ordinal)));
         symbols.dedup_by(|a, b| (&a.name, a.ordinal) == (&b.name, b.ordinal));
-        ExportTable { image: extent, symbols }
+        ExportTable { image: extent, symbols, tables: products.dispatch_tables }
     });
     let index = Index {
         header,

@@ -497,7 +497,7 @@ fn export_tables_round_trip_and_reject_malformed_records() {
     index.exports = Some(ExportTable { image: (0x1000, 0x2000), symbols: vec![
         Export { name: None, ordinal: Some(2), entry: None, forward: Some("other.b".into()), summary: None },
         Export { name: Some("a".into()), ordinal: Some(1), entry: Some(Pc(0, 0x1100)), forward: None, summary: None },
-    ]});
+    ], tables: Vec::new() });
     let bytes = wire(&index);
     assert_eq!(Index::read(Cursor::new(&bytes)).expect("round trip").exports, index.exports);
     let as_text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
@@ -514,6 +514,30 @@ fn export_tables_round_trip_and_reject_malformed_records() {
         let text = as_text.replacen(old, new, 1).replace("\n\n", "\n");
         let failure = Index::read(Cursor::new(text)).expect_err("malformed export table");
         assert!(failure.contains(error), "expected {error:?}; got {failure:?}");
+    }
+}
+
+#[test]
+fn malformed_v17_dispatch_layouts_are_rejected_on_read() {
+    let mut index = make_index();
+    index.functions.push(function(Pc(0, 0x1100), "method", vec![]));
+    index.exports = Some(ExportTable { image: (0x1000, 0x2000), symbols: Vec::new(), tables: vec![
+        DispatchTable { base: 0x1800, bits: 64, big_endian: false, targets: vec![Pc(0, 0x1100)] },
+    ] });
+    let current = wire(&index);
+    let cold = Index::read(current.as_slice()).expect("valid dispatch layout");
+    assert_eq!(cold.exports, index.exports);
+    let text = std::str::from_utf8(&current).expect("JSONL");
+    for (old, new, error) in [
+        ("\"bits\":64", "\"bits\":16", "malformed exported dispatch table"),
+        ("\"base\":6144", "\"base\":6145", "malformed exported dispatch table"),
+        ("\"targets\":[[0,4352]]", "\"targets\":[]", "malformed exported dispatch table"),
+        ("\"targets\":[[0,4352]]", "\"targets\":[[0,4353]]", "out-of-range table or target"),
+        ("\"targets\":[[0,4352]]", "\"targets\":[[0,8192]]", "out-of-range table or target"),
+    ] {
+        let changed = text.replacen(old, new, 1);
+        assert_ne!(changed, text);
+        assert!(Index::read(changed.as_bytes()).expect_err("tampered layout").contains(error));
     }
 }
 
@@ -764,9 +788,9 @@ fn only_the_current_schema_reads() -> Result<(), String> {
         assert_eq!(Index::read(bytes.as_bytes()).expect_err("wrong schema"),
             format!("unsupported index version {rejected} (expected {CURRENT_SCHEMA_VERSION})"));
     }
-    let foreign = r#"{"kind":"header","version":17,"new_header":{"anything":true}}"#;
+    let foreign = r#"{"kind":"header","version":18,"new_header":{"anything":true}}"#;
     assert_eq!(Index::read(format!("{foreign}\n").as_bytes()).expect_err("foreign header"),
-        "unsupported index version 17 (expected 16)");
+        "unsupported index version 18 (expected 17)");
     let read = Index::read(current.as_slice())?;
     assert_eq!(read.version, CURRENT_SCHEMA_VERSION);
     assert_eq!(wire(&read), current);
@@ -774,7 +798,7 @@ fn only_the_current_schema_reads() -> Result<(), String> {
 }
 
 #[test]
-fn v16_without_delegation_decodes_and_queries() -> Result<(), String> {
+fn current_index_without_delegation_decodes_and_queries() -> Result<(), String> {
     let mut index = delegation_fixture();
     index.functions[0].delegated_accesses.clear();
     let current = wire(&index);
@@ -1283,7 +1307,7 @@ fn field_writer_witnesses_round_trip_and_render_without_inventing_a_source() -> 
         completeness: Completeness::Corroborated, location: Some(0x3000), reason: None, targets: vec![writer.target],
         evidence: IndirectEvidence {
             conditions: CodePtrConditions { open_call_preservation: true, ..Default::default() },
-            writers: vec![writer], writers_truncated: true, parameter_table: None, slot: None,
+            writers: vec![writer], writers_truncated: true, ..Default::default()
         },
     }]);
     index.functions.push(caller);
@@ -2035,7 +2059,7 @@ fn out_writes_require_a_valid_postcondition() -> Result<(), String> {
     let plain = Index::read(wire(&index).as_slice())?;
     assert!(plain.functions[0].out_writes.is_empty());
     let field = OutWrite { register: 0, offset: 4, bits: 32, big_endian: false,
-        value: RegisterFact::new(0, AbsVal::constant(Width::B32, 7)), places: Vec::new() };
+        value: RegisterFact::new(0, AbsVal::constant(Width::B32, 7)), places: Vec::new(), dispatch_table: None };
     index.functions[0].out_writes.push(field.clone());
     let cold = Index::read(wire(&index).as_slice())?;
     assert_eq!(cold.functions[0].out_writes.as_slice(), std::slice::from_ref(&field));

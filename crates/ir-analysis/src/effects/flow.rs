@@ -573,6 +573,7 @@ pub(super) struct OutPaths<'a, 'r> {
     pub(super) closed: Option<Option<bool>>,
     pub(super) lend: bool,
     pub(super) callee: &'a dyn Fn(BlockId) -> Option<&'r Effects>,
+    pub(super) dispatch: bool,
 }
 
 impl OutPaths<'_, '_> {
@@ -596,6 +597,7 @@ pub(super) fn origins<'a>(
     returned: &dyn Fn(BlockId) -> Option<&'a BTreeMap<RegId, Vec<MemoryRegion>>>,
     out: OutPaths<'_, '_>,
     budget: &mut Budget,
+    dispatch_loads: &mut BTreeMap<ValueId, (u64, bool)>,
 ) -> Result<(Values, Vec<Option<Entry>>), String> {
     let mut values = Values::default();
     for (index, p) in f.params.iter().enumerate() {
@@ -730,6 +732,13 @@ pub(super) fn origins<'a>(
             if let Some(p) = inst.results.first() {
                 let mut loss = CauseSet::default();
                 let loc = if let Op::ReadMem(access) = inst.op {
+                    if out.dispatch && access.width == width {
+                        if let Some(table) = state.fields.read_dispatch(operand(&values, &inst.args[0]), access) {
+                            dispatch_loads.insert(p.id, table);
+                        } else if !dispatch_loads.is_empty() {
+                            dispatch_loads.remove(&p.id);
+                        }
+                    }
                     if out.lend && !state.fields.is_empty() {
                         let address = operand(&values, &inst.args[0]);
                         let (value, origins) = state.fields.read(address, access, abi);
@@ -780,7 +789,7 @@ pub(super) fn origins<'a>(
                     .filter_map(|(&reg, origins)| Some((reg, state.returned(origins)?))).collect();
                 budget.spend(arrived.len())?;
                 let call = analysis.calls.get(&(key, id));
-                let callee = if out.closed.is_some() || out.lend {
+                let callee = if out.closed.is_some() || out.lend || out.dispatch {
                     call.and_then(|call| (out.callee)(id).filter(|e| e.out_write_safe(call.return_token_bit)))
                 } else { None };
                 if !state.fields.is_empty() {
@@ -789,17 +798,20 @@ pub(super) fn origins<'a>(
                 }
                 if let Some(callee) = callee.filter(|e| !e.out_writes.is_empty()) {
                     budget.spend(callee.out_writes.len())?;
-                    if out.lend && out.frame.out_loans.contains_key(&id) {
+                    if out.lend && !callee.linked && out.frame.out_loans.contains_key(&id) {
                         budget.spend(callee.memory_writes.len() * callee.out_writes.len())?;
                         let lent = out_writes::lend(out.frame, id, abi, &state, callee);
                         state.fields.extend(lent);
                     }
-                    if out.closed.is_some() {
-                        for field in &callee.out_writes {
-                            if let Some(loc) = state.regs.get(&field.register).and_then(|set| set.single()) {
-                                let origins = state.returned(&field.origins);
-                                state.fields.forward(loc, field, origins, width);
+                    for field in &callee.out_writes {
+                        let Some(loc) = state.regs.get(&field.register).and_then(|set| set.single()) else { continue };
+                        if field.dispatch_table.is_some() {
+                            if let Some(region) = Fields::dispatch_destination(loc, field, abi, out.frame, id) {
+                                state.fields.forward_dispatch(region, field);
                             }
+                        } else if out.closed.is_some() && !callee.linked {
+                            let origins = state.returned(&field.origins);
+                            state.fields.forward(loc, field, origins, width);
                         }
                     }
                 }

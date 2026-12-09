@@ -2,6 +2,8 @@
 //! No lifted program or analysis graph is needed to query a written index.
 //! [`whole`] builds summaries one strongly connected region at a time; this
 //! module defines the gzipped NDJSON wire schema; [`driver`] is the CLI glue.
+mod dispatch;
+pub use dispatch::DispatchTable;
 pub mod display;
 mod edge;
 pub use edge::EdgeKind;
@@ -202,6 +204,9 @@ pub struct FunctionSummary {
     /// If `effects_mode` exists, only calls establishing its bit are covered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub out_writes: Vec<OutWrite>,
+    /// Places linked callees write on return, relative to their call arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_initializers: Vec<ir_analysis::effects::LinkedInitializer>,
     /// A function this one calls, directly or below, was analyzed as the
     /// body its project declares in place of the lifted one, or this one was.
     /// Every fact of the row that crosses such a call holds only if the
@@ -406,6 +411,9 @@ pub struct OutWrite {
     pub value: Option<RegisterFact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub places: Vec<ReturnPlace>,
+    /// Linked table coordinate, never interpreted as a guest numeric value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_table: Option<u64>,
 }
 
 /// One register's abstract value: inclusive unsigned and two's-complement
@@ -598,12 +606,16 @@ pub struct IndirectEvidence {
     /// The dispatch slot a table-run target was read from, when the site is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<DispatchSlot>,
+    /// The table selected by this load of a linked initializer's write, in
+    /// its library window. `slot` and `targets` describe the selected word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_table: Option<u64>,
 }
 
 impl IndirectEvidence {
     fn is_empty(&self) -> bool {
         self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
-            && self.slot.is_none()
+            && self.slot.is_none() && self.linked_table.is_none()
     }
 }
 
@@ -884,7 +896,8 @@ impl FunctionSummary {
         }
         for field in &self.out_writes {
             if field.bits == 0 || field.bits > 64 || !field.bits.is_multiple_of(8) || !(field.bits / 8).is_power_of_two()
-                || field.places.is_empty() && field.value.is_none()
+                || field.places.is_empty() && field.value.is_none() && field.dispatch_table.is_none()
+                || field.dispatch_table.is_some() && (!self.linked_library || field.value.is_some() || !field.places.is_empty())
                 || !field.places.is_empty() && !Self::valid_return_places(&field.places)
             {
                 return Err(invalid("inconsistent field"));
@@ -1127,7 +1140,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 16;
+pub const CURRENT_SCHEMA_VERSION: u32 = 17;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -1149,13 +1162,12 @@ const TRAILER_ALLOWANCE: usize = 8 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Record<H, A, O, F, E, C> {
+enum Record<H, A, O, F, E, C, D> {
     Header { version: u32, header: H, annotations: A },
     Object { data: O },
     Function { data: F },
-    /// What the image exports (V14), after the rows: its image range, and
-    /// how many `export` records follow.
-    Exports { image: (u64, u64), symbols: usize },
+    /// Image range and immutable dispatch table prefixes, followed by its symbols.
+    Exports { image: (u64, u64), symbols: usize, tables: D },
     /// One exported symbol (V14), after the `exports` head.
     Export { data: E },
     /// Reuse records (V14), after the export table: the fingerprint they
@@ -1182,6 +1194,9 @@ pub struct ExportTable {
     pub image: (u64, u64),
     /// Sorted by name, then ordinal.
     pub symbols: Vec<Export>,
+    /// Bounded and sorted by starting address; windows also admit re-exports
+    /// of table pointers through linked dependencies.
+    pub tables: Vec<DispatchTable>,
 }
 
 /// One exported symbol: by name, ordinal or both.
@@ -1232,10 +1247,26 @@ fn is_sha1(text: &str) -> bool {
 }
 
 impl ExportTable {
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, entries: &BTreeMap<Pc, &FunctionSummary>, window: impl Fn(u64) -> Option<(u64, u64)>) -> Result<(), String> {
         let (start, end) = self.image;
         if start >= end {
             return Err("an export table's image range is empty".into());
+        }
+        if self.tables.len() > dispatch::MAX_TABLES || !self.tables.is_sorted_by(|a, b| {
+            a.geometry().zip(b.geometry()).is_some_and(|((_, end), (start, _))| end <= start)
+        }) {
+            return Err("exported dispatch tables overlap, are unsorted, or exceed the table cap".into());
+        }
+        for table in &self.tables {
+            let (base, end) = table.geometry().ok_or("malformed exported dispatch table")?;
+            let own = (start..self.image.1).contains(&base);
+            let range = if own { Some(self.image) } else { window(base) };
+            if !range.is_some_and(|(lo, hi)| end <= hi && table.targets.iter().all(|target| {
+                (lo..hi).contains(&target.1) && !(base..end).contains(&target.1)
+                    && (!own || entries.get(target).is_some_and(|row| row.failure.is_none()))
+            })) {
+                return Err("exported dispatch layout names an out-of-range table or target".into());
+            }
         }
         let out_of_order = |a: &Export, b: &Export| (&a.name, a.ordinal) >= (&b.name, b.ordinal);
         if self.symbols.windows(2).any(|pair| out_of_order(&pair[0], &pair[1])) {
@@ -1249,14 +1280,18 @@ impl ExportTable {
             }
             if let Some(summary) = &export.summary {
                 summary.validate_remainder_claims()?;
+                summary.validate_dispatch_tables(|base, bits, big_endian| {
+                    self.tables.binary_search_by_key(&base, |table| table.base).ok()
+                        .is_some_and(|i| self.tables[i].matches(bits, big_endian))
+                })?;
             }
         }
         Ok(())
     }
 }
 
-type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export, whole::SccRecord>;
-type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, &'a whole::SccRecord>;
+type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export, whole::SccRecord, Vec<DispatchTable>>;
+type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, &'a whole::SccRecord, &'a [DispatchTable]>;
 
 fn record(out: &mut impl Write, buffer: &mut Vec<u8>, remaining: &mut usize, row: BorrowedRecord<'_>) -> Result<(), String> {
     buffer.clear();
@@ -1534,7 +1569,7 @@ impl Index {
             record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &data })?;
         }
         if let Some(table) = &self.exports {
-            record(&mut out, &mut buffer, &mut remaining, Record::Exports { image: table.image, symbols: table.symbols.len() })?;
+            record(&mut out, &mut buffer, &mut remaining, Record::Exports { image: table.image, symbols: table.symbols.len(), tables: &table.tables })?;
             for data in &table.symbols {
                 // Structure is optional: don't discard a linkable ABI/effect
                 // summary merely because its additional graph exceeded the cap.
@@ -1615,13 +1650,13 @@ impl Index {
                     within_rows(remaining)?;
                     index.functions.push(data);
                 }
-                Record::Exports { image, symbols } => {
+                Record::Exports { image, symbols, tables } => {
                     within_rows(remaining)?;
                     if index.exports.is_some() {
                         return Err("index carries two export tables".into());
                     }
                     exports = symbols;
-                    index.exports = Some(ExportTable { image, symbols: Vec::new() });
+                    index.exports = Some(ExportTable { image, symbols: Vec::new(), tables });
                 }
                 Record::Export { data } => {
                     within_rows(remaining)?;
@@ -1776,21 +1811,54 @@ impl Index {
                 return Err(format!("proved-receipt body {} without its receipt in the header", function.entry));
             }
         }
-        if let Some(exports) = &self.exports {
-            exports.validate()?;
-        }
         // Each linked library names its digest, its bound imports and where
         // its addresses went; the contract comes with them, and only then.
         let linked: Vec<_> = header.contracts.iter().filter_map(|c| c.strip_prefix(whole::LINKED_LIBRARY_PREFIX)).collect();
         let mut witness_images = BTreeSet::new();
+        let mut windows = BTreeMap::new();
         for line in &linked {
             let library = whole::LinkedLibrary::parse(line).map_err(|e| format!("linked library header line {line:?}: {e}"))?;
             witness_images.insert(library.sha1.parse::<ir_analysis::model::SourceImage>()?);
+            let placement = library.placement;
+            let end = placement.window + (placement.end - placement.start);
+            if windows.insert(placement.window, end).is_some() {
+                return Err("duplicate linked-library window".into());
+            }
+        }
+        if !windows.iter().is_sorted_by(|(_, end), (start, _)| end <= start) {
+            return Err("overlapping linked-library windows".into());
+        }
+        let window = |address| windows.range(..=address).next_back().filter(|&(_, end)| address < *end)
+            .map(|(&start, &end)| (start, end));
+        if let Some(exports) = &self.exports {
+            exports.validate(&entries, window)?;
         }
         if linked.is_empty() == header.contracts.iter().any(|c| whole::is_linked_library_contract(c)) {
             return Err("linked-library header lines and the linked-library contract must come together".into());
         }
         for function in &self.functions {
+            let valid_initializer = |initializer: &ir_analysis::effects::LinkedInitializer| {
+                initializer.block < function.blocks && window(initializer.table).is_some()
+            };
+            if !function.linked_initializers.is_empty() && (!function.linked_library || function.failure.is_some()
+                || !function.linked_initializers.is_sorted_by(|a, b| a < b)
+                || !function.linked_initializers.iter().all(valid_initializer))
+                || function.out_writes.iter().any(|field| field.dispatch_table.is_some_and(|table| window(table).is_none()))
+            {
+                return Err(format!("invalid linked object initializer in {}", function.entry));
+            }
+            for site in function.indirect_sites.iter().flatten() {
+                if let Some(table) = site.evidence.linked_table {
+                    let valid = window(table).is_some_and(|range| site.evidence.slot.is_some_and(|slot| {
+                        slot.offset >= 0 && table.checked_add_signed(slot.offset).is_some_and(|word| word < range.1)
+                    }) && site.targets.len() == 1 && (range.0..range.1).contains(&site.targets[0].1));
+                    if !valid || !site.evidence.conditions.linked_library || site.origin != SiteOrigin::TableRun
+                        || site.completeness != Completeness::Corroborated || !site.evidence.writers.is_empty()
+                    {
+                        return Err(format!("invalid linked dispatch evidence in {}", function.entry));
+                    }
+                }
+            }
             for scope in function.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref())
                 .chain(function.remainder_uses.iter().map(|site| &site.claim.scoped)) {
                 if let ir_analysis::value::RemainderTransport::Linked { image_sha1 } = &scope.basis.transport

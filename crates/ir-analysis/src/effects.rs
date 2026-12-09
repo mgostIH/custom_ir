@@ -31,5 +31,5 @@ pub use summary::{
 };
 
 pub use linked::{ExportSummary, Placement};
-pub use out_writes::{MAX_OUT_WRITES, OutWrite};
+pub use out_writes::{LinkedInitializer, MAX_OUT_WRITES, OutWrite};
 pub(crate) use out_writes::clear_of_field;

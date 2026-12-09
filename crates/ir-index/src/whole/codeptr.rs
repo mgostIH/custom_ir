@@ -216,6 +216,7 @@ pub(super) fn collect(
     sources: &BTreeMap<Address, Provenance>,
     shared: &Shared<'_, '_>,
     mut discovery: Discovered,
+    dispatch_loads: &BTreeMap<ir_core::ast::ValueId, (u64, bool)>,
 ) -> Collected {
     let indexed = |site: Site| {
         let access = analysis.strided.get(&(entry, site))?;
@@ -258,6 +259,7 @@ pub(super) fn collect(
         returns: &returns,
         indexed: &indexed,
         constant: &constant,
+        dispatch_loads: (!dispatch_loads.is_empty()).then_some(dispatch_loads),
     };
     let facts = codeptr::collect(f, &analysis.ranges[&entry], &cx);
     // The transfer's first machine address: a Thumb `bl` is a bundle of two halfwords,
@@ -351,6 +353,7 @@ pub(super) fn join(
     entry: &dyn Fn(Address) -> bool,
     image: Option<&ir_passes::ReadOnlyImage<'_>>,
     premises: &dyn Fn(Address) -> CodePtrConditions,
+    linked: &BTreeMap<u64, crate::DispatchTable>,
 ) -> Joined {
     // Keep writer sites, not just the union of raw values per location. Share
     // the set of imported arguments across all stores of the same entry register.
@@ -810,11 +813,22 @@ pub(super) fn join(
         site: &IndirectSite,
         offset: i64,
         access: ir_core::ast::Access,
+        linked_table: Option<u64>,
         vptr: Option<i64>,
         cap: usize,
         row: &mut IndirectRecord,
     | -> (Rc<BTreeSet<Address>>, bool, bool) {
         row.evidence.slot = Some(DispatchSlot { offset, vptr });
+        if let Some(base) = linked_table {
+            if let Some(target) = linked.get(&base).and_then(|table| table.target(offset, access, site)) {
+                row.evidence.linked_table = Some(base);
+                row.evidence.conditions.linked_library = true;
+                row.reason = Some("linked_readonly_dispatch_slot".into());
+                return (Rc::new(BTreeSet::from([target])), false, false);
+            }
+            row.reason = Some("linked_dispatch_slot_unavailable".into());
+            return (Rc::new(BTreeSet::new()), false, false);
+        }
         let width = i64::from(access.width.bits() / 8);
         // The slot's index among the table's words, when it names one.
         let index = (offset >= 0 && width > 0 && offset % width == 0).then(|| (offset / width) as u64);
@@ -905,9 +919,9 @@ pub(super) fn join(
                             (None, None, Some(location.base))
                         }
                     }
-                    Some(Origin::Slot { offset, access, vptr }) => {
+                    Some(Origin::Slot { offset, access, vptr, linked_table }) => {
                         row.origin = SiteOrigin::TableRun;
-                        let (targets, budget_empty, abi) = join_slot(site, *offset, *access, *vptr, cap, &mut row);
+                        let (targets, budget_empty, abi) = join_slot(site, *offset, *access, *linked_table, *vptr, cap, &mut row);
                         conditional |= abi;
                         if budget_empty {
                             profile.join_limited += 1;
@@ -936,6 +950,7 @@ pub(super) fn join(
                 } else {
                     row.evidence.writers_truncated |= !row.evidence.writers.is_empty();
                     row.evidence.writers.clear();
+                    row.evidence.linked_table = None;
                 }
                 rows.push(row);
                 continue;
@@ -1091,11 +1106,15 @@ pub(super) fn join(
                         else { "immutable_table_from_known_callers_only" }.into());
                     (Some(EdgeKind::IndirectParam), Some(Rc::new(targets)))
                 }
-                Some(Origin::Slot { offset, access, vptr }) => {
+                Some(Origin::Slot { offset, access, vptr, linked_table }) => {
                     profile.table_run += 1;
                     profile.slots += 1;
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                    let (targets, budget_empty, abi) = join_slot(site, *offset, *access, *vptr, cap, row);
+                    let (targets, budget_empty, abi) = if linked_table.is_some() && item.discovery.calls.contains_key(&site.block) {
+                        (Rc::new(BTreeSet::new()), false, false)
+                    } else {
+                        join_slot(site, *offset, *access, *linked_table, *vptr, cap, row)
+                    };
                     conditional |= abi;
                     if budget_empty {
                         profile.join_limited += 1;
@@ -1122,6 +1141,7 @@ pub(super) fn join(
             if !reserve_targets(&mut written, count, &mut profile, row) {
                 row.evidence.writers_truncated |= !row.evidence.writers.is_empty();
                 row.evidence.writers.clear();
+                row.evidence.linked_table = None;
                 continue;
             }
             written_writers += row.evidence.writers.len();
@@ -1210,6 +1230,13 @@ pub(super) struct Joined {
 mod tests {
     use super::*;
     use ir_core::ast::ContextId;
+
+    fn join(
+        collected: &BTreeMap<Address, Collected>, trampolines: &Evaluations<'_>, entry: &dyn Fn(Address) -> bool,
+        image: Option<&ir_passes::ReadOnlyImage<'_>>, premises: &dyn Fn(Address) -> CodePtrConditions,
+    ) -> Joined {
+        super::join(collected, trampolines, entry, image, premises, &BTreeMap::new())
+    }
 
     /// Review regression: a function's indirect edges are bounded, and a complete
     /// table set is published whole or not at all; every evidenced target is still
@@ -1302,7 +1329,7 @@ mod tests {
         let access = ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
         let slot = |n: u32, offset, vptr| IndirectSite {
             block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
-            origin: Some(Origin::Slot { offset, access, vptr }), extension: None, conditions: Default::default(),
+            origin: Some(Origin::Slot { offset, access, vptr, linked_table: None }), extension: None, conditions: Default::default(),
         };
         let sites = vec![slot(0, 8, Some(0)), slot(1, 0x10, Some(0)), slot(2, 4, Some(8)), slot(3, 4, None), slot(4, 4, Some(16))];
         let stores = [(0, 0x1000, 0), (1, 0x1010, 0), (2, 0x1020, 8)];
@@ -1358,7 +1385,7 @@ mod tests {
         let access = ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
         let slot = |n: u32, offset, vptr| IndirectSite {
             block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
-            origin: Some(Origin::Slot { offset, access, vptr }), extension: None, conditions: Default::default(),
+            origin: Some(Origin::Slot { offset, access, vptr, linked_table: None }), extension: None, conditions: Default::default(),
         };
         // Stored into an unrolled fat-pointer array at offsets +4, +12, +20, +28, +36; C++ table at +0.
         let stores = [
@@ -1503,7 +1530,7 @@ mod tests {
                 sites: sites.iter().enumerate().map(|(n, &(offset, vptr, trampoline))| IndirectSite {
                     block: BlockId(n as u32),
                     transfer: Some(if trampoline { Transfer::Trampoline(at(0x500)) } else { Transfer::Context(ContextId(0)) }),
-                    origin: Some(Origin::Slot { offset, access, vptr }), extension: None, conditions: Default::default(),
+                    origin: Some(Origin::Slot { offset, access, vptr, linked_table: None }), extension: None, conditions: Default::default(),
                 }).collect(),
                 table_stores: stores.iter().enumerate().map(|(n, &(table, _))| (Site::Inst(BlockId(99), n), table)).collect(),
                 table_store_offsets: stores.iter().enumerate().map(|(n, &(_, k))| (Site::Inst(BlockId(99), n), k)).collect(),
@@ -1747,7 +1774,7 @@ mod tests {
         let access = ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
         let slot = |n: u32, offset, vptr| IndirectSite {
             block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
-            origin: Some(Origin::Slot { offset, access, vptr }), extension: None, conditions: Default::default(),
+            origin: Some(Origin::Slot { offset, access, vptr, linked_table: None }), extension: None, conditions: Default::default(),
         };
         let discovery = Discovered {
             calls: BTreeMap::from([(BlockId(2), BTreeMap::from([(at(0x3000), true)]))]),

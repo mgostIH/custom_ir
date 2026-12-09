@@ -550,9 +550,9 @@ impl crate::OutWrite {
         if value.is_some() && places.iter().all(|place| place.root == PlaceRoot::Constant && place.stride == 0) {
             places.clear();
         }
-        (value.is_some() || !places.is_empty()).then_some(Self {
+        (value.is_some() || !places.is_empty() || field.dispatch_table.is_some()).then_some(Self {
             register: field.register.0, offset: field.offset, bits: field.access.width.bits(),
-            big_endian: field.access.endian == ir_core::ast::Endian::Big, value, places,
+            big_endian: field.access.endian == ir_core::ast::Endian::Big, value, places, dispatch_table: field.dispatch_table,
         })
     }
 }
@@ -688,6 +688,7 @@ pub(super) fn summarize(
             regular_accesses,
             out_writes: local.out_writes.iter().filter(|_| effects_mode.is_none_or(|mode| !mode.unresolved_indirect && !mode.unknown_write))
                 .filter_map(|field| crate::OutWrite::from_analysis(field, pointer)).collect(),
+            linked_initializers: local.linked_initializers.clone(),
             declared: local.declared,
             proved_receipt: local.proved_receipt,
             linked_library: local.linked,

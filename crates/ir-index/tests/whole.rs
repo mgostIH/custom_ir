@@ -143,8 +143,8 @@ fn unknown_causes_rank_an_inherited_write_once_per_consumer() -> Result<(), Stri
     let effects = String::from_utf8(effects).expect("text");
     assert!(effects.contains("unknown writes enter through local causes in the subtree:")
         && effects.contains("non_affine_address in 1 function: writer@0x2000/ctx0"), "{effects}");
-    let old_wire = wire.replacen("\"version\":16", "\"version\":8", 1);
-    assert_eq!(Index::read(old_wire.as_bytes()).expect_err("V8 index"), "unsupported index version 8 (expected 16)");
+    let old_wire = wire.replacen(&format!("\"version\":{}", ir_index::CURRENT_SCHEMA_VERSION), "\"version\":8", 1);
+    assert_eq!(Index::read(old_wire.as_bytes()).expect_err("V8 index"), format!("unsupported index version 8 (expected {})", ir_index::CURRENT_SCHEMA_VERSION));
     Ok(())
 }
 
@@ -2971,7 +2971,7 @@ fn an_exported_summary_moves_its_image_into_the_importers_window() -> Result<(),
         header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts: Vec::new() },
         exports: Some(ir_index::ExportTable { image: (0x0300_0000, 0x0300_2000), symbols: vec![ir_index::Export {
             name: Some("library".into()), ordinal: None, entry: Some(Pc::from(at(CALLEE))), forward: None, summary: Some(exported.clone()),
-        }] }),
+        }], tables: Vec::new() }),
         ..Index::default()
     };
     let mut bytes = Vec::new();

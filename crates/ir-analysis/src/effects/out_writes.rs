@@ -23,6 +23,23 @@ pub struct OutWrite {
     pub access: Access,
     pub value: Option<AbsVal>,
     pub origins: Vec<MemoryRegion>,
+    /// A table address in a linked-library coordinate window. Kept apart
+    /// from machine values; it supports structural dispatch evidence only.
+    pub dispatch_table: Option<u64>,
+}
+
+/// An argument-relative field write transported from a linked constructor.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedInitializer {
+    pub block: u32,
+    pub register: u16,
+    pub offset: i64,
+    /// In the importing index's linked-library coordinate space.
+    pub table: u64,
+    /// The caller could place the argument at a specific object location.
+    /// Otherwise the postcondition is only relative to the call argument.
+    pub placed: bool,
 }
 
 /// Whether an access of `width` at `offset` leaves the bytes of a field of
@@ -63,6 +80,7 @@ struct Field {
     access: Access,
     value: Option<AbsVal>,
     origins: Option<Origins>,
+    dispatch_table: Option<u64>,
 }
 
 #[derive(Default)]
@@ -90,17 +108,19 @@ impl Fields {
             let origins = a.origins.zip(b.origins).and_then(|(a, b)| {
                 if widen && a != b { None } else { a.join(b, false).ok() }
             });
-            changed |= (a.access.align, a.value, a.origins) != (alignment, value, origins);
+            let dispatch_table = a.dispatch_table.filter(|_| a.dispatch_table == b.dispatch_table);
+            changed |= (a.access.align, a.value, a.origins, a.dispatch_table) != (alignment, value, origins, dispatch_table);
             a.access.align = alignment;
             a.value = value;
             a.origins = origins;
-            value.is_some() || origins.is_some()
+            a.dispatch_table = dispatch_table;
+            value.is_some() || origins.is_some() || dispatch_table.is_some()
         });
         changed || self.len() != count
     }
 
     fn insert(&mut self, field: Field) {
-        if self.len() < MAX_OUT_WRITES && (field.value.is_some() || field.origins.is_some())
+        if self.len() < MAX_OUT_WRITES && (field.value.is_some() || field.origins.is_some() || field.dispatch_table.is_some())
             && !self.0.iter().any(|held| held.region == field.region)
         {
             self.0.push(field);
@@ -141,8 +161,39 @@ impl Fields {
             let origins = origins.filter(|set| set.width() == out.access.width && set.iter().all(|loc| {
                 !matches!(loc.base, RegionBase::Stack | RegionBase::Parameter(_)) && !loc.residue()
             }));
-            self.insert(Field { region, access: out.access, value: out.value, origins });
+            self.insert(Field { region, access: out.access, value: out.value, origins, dispatch_table: None });
         }
+    }
+
+    pub(super) fn dispatch_destination(loc: Location, out: &OutWrite, abi: &Abi<'_>, frame: &crate::frame::Frame, block: BlockId) -> Option<MemoryRegion> {
+        out.dispatch_table?;
+        if loc.width != abi.pointer_width || loc.step != 0 || loc.residue() || loc.arithmetic != AddressArithmetic::Native
+            || matches!(loc.base, RegionBase::Parameter(_))
+        {
+            return None;
+        }
+        let at = loc.shift(out.offset);
+        let alignment = (out.access.width.bits() / 8).max(out.access.align);
+        if at.constant().is_some_and(|address| !address.is_multiple_of(u64::from(alignment))) { return None; }
+        let region = at.access(out.access.width);
+        if loc.base == RegionBase::Stack && (!aligned(abi, region.offset, alignment)
+            || !frame.private_out_slot(block, region.offset, region.width, abi.pointer_width))
+        {
+            return None;
+        }
+        Some(region)
+    }
+
+    pub(super) fn forward_dispatch(&mut self, region: MemoryRegion, out: &OutWrite) {
+        self.insert(Field { region, access: out.access, value: None, origins: None, dispatch_table: out.dispatch_table });
+    }
+
+    pub(super) fn read_dispatch(&self, address: Option<Origins>, access: Access) -> Option<(u64, bool)> {
+        let at = address?.single().filter(|loc| loc.step == 0 && !loc.residue() && loc.arithmetic == AddressArithmetic::Native)?;
+        let region = at.access(access.width);
+        let field = self.0.iter().find(|field| field.region == region && field.access.endian == access.endian
+            && access.align <= field.access.align.max(access.width.bits() / 8))?;
+        Some((field.dispatch_table?, at.base == RegionBase::Stack))
     }
 
     /// Invalidate also for writes with no new fact (unknown payload, partial
@@ -158,7 +209,7 @@ impl Fields {
         let origins = origins.filter(|set| set.width() == access.width && set.iter().all(|loc| {
             !matches!(loc.base, RegionBase::Stack | RegionBase::Parameter(_)) && !loc.residue()
         }));
-        self.insert(Field { region: loc.access(access.width), access, value, origins });
+        self.insert(Field { region: loc.access(access.width), access, value, origins, dispatch_table: None });
     }
 
     pub(super) fn read(&self, address: Option<Origins>, access: Access, abi: &Abi<'_>) -> (Option<AbsVal>, Option<Origins>) {
@@ -176,7 +227,8 @@ impl Fields {
         let mut fields: Vec<_> = self.0.iter().filter_map(|field| {
             let RegionBase::Register(register) = field.region.base else { return None };
             Some(OutWrite { register, offset: field.region.offset, access: field.access, value: field.value,
-                origins: field.origins.map_or_else(Vec::new, |set| set.iter().map(|loc| loc.access(Width::B8)).collect()) })
+                origins: field.origins.map_or_else(Vec::new, |set| set.iter().map(|loc| loc.access(Width::B8)).collect()),
+                dispatch_table: field.dispatch_table })
         }).collect();
         fields.sort_unstable_by_key(|field| (field.register, field.offset, field.access.width));
         fields
@@ -222,7 +274,7 @@ pub(super) fn lend(frame: &crate::frame::Frame, block: BlockId, abi: &Abi<'_>, s
             distinct(region, placed)
         });
         if safe {
-            fields.insert(Field { region, access: out.access, value: out.value, origins: state.returned(&out.origins) });
+            fields.insert(Field { region, access: out.access, value: out.value, origins: state.returned(&out.origins), dispatch_table: None });
         }
     }
     fields
@@ -269,6 +321,26 @@ mod tests {
             write_mem[bv8, le, align=1] %inside, 5:bv8
         ")?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn relocated_fields_are_separate_from_plain_values_and_drop_on_conflict() {
+        let loc = Location::new(RegionBase::Register(RegId(0)), Width::B32);
+        let access = Access { width: Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
+        let fields = |table| {
+            let mut fields = Fields::default();
+            fields.forward_dispatch(loc.access(Width::B32), &OutWrite {
+                register: RegId(0), offset: 0, access, value: None, origins: Vec::new(), dispatch_table: Some(table),
+            });
+            fields
+        };
+        let mut held = fields(0x1000);
+        assert_eq!(held.read_dispatch(Some(loc.into()), access), Some((0x1000, false)));
+        assert!(held.exported().iter().all(|field| field.value.is_none() && field.origins.is_empty()));
+        assert!(!held.join(&fields(0x1000), false));
+        assert!(held.join(&fields(0x2000), false));
+        assert_eq!(held.read_dispatch(Some(loc.into()), access), None);
+        assert!(held.exported().is_empty());
     }
 
     #[test]

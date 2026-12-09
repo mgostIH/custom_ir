@@ -472,7 +472,7 @@ fn out_writes_are_compared() {
     let left = image('a', vec![function("callee", 1, 0x10)]);
     let mut right = left.clone();
     right.functions[0].out_writes = vec![OutWrite { register: 0, offset: 8, bits: 32, big_endian: false,
-        value: Some(fact(0, 7)), places: Vec::new() }];
+        value: Some(fact(0, 7)), places: Vec::new(), dispatch_table: None }];
     let raw = report(&left, &right);
     assert_eq!(raw["changed_functions"][0]["out_writes"]["added"][0]["offset"], json!(8));
 }
@@ -504,11 +504,11 @@ fn diff_rejects_an_old_index() {
     let mut bytes = Vec::new();
     image('a', Vec::new()).write(&mut bytes).expect("current snapshot");
     let current = String::from_utf8(bytes).expect("NDJSON");
-    std::fs::write(&path, current.replacen("\"version\":16", "\"version\":15", 1)).expect("fixture");
+    std::fs::write(&path, current.replacen("\"version\":17", "\"version\":16", 1)).expect("fixture");
     let args = [path.clone().into_os_string(), path.clone().into_os_string()];
     let result = run(&args, Vec::new());
     std::fs::remove_file(path).expect("remove fixture");
-    assert!(result.expect_err("old snapshot").contains("unsupported index version 15 (expected 16)"));
+    assert!(result.expect_err("old snapshot").contains("unsupported index version 16 (expected 17)"));
 }
 
 #[test]

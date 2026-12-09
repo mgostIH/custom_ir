@@ -303,6 +303,9 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
             write!(out, "    [entry {} {}]:bv{} {}", names.register(field.register), Offset(i128::from(field.offset)),
                 field.bits, if field.big_endian { "be" } else { "le" })?;
             if let Some(value) = &field.value { write_bound(out, value)?; }
+            if let Some(table) = field.dispatch_table {
+                write!(out, " = linked-library table {}", names.object_labels().address(table))?;
+            }
             if !field.places.is_empty() {
                 write!(out, " points at{} ", if field.places.len() == 1 { "" } else { " one of" })?;
                 for (i, place) in field.places.iter().enumerate() {
@@ -311,6 +314,14 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
                 }
             }
             writeln!(out)?;
+        }
+    }
+    if !f.linked_initializers.is_empty() {
+        writeln!(out, "  linked-library object initializers (callee out-writes at call sites):")?;
+        for field in &f.linked_initializers {
+            writeln!(out, "    bb{} [argument {} {}] = table {} ({})", field.block, names.register(field.register),
+                Offset(i128::from(field.offset)), names.object_labels().address(field.table),
+                if field.placed { "placed" } else { "receiver unplaced" })?;
         }
     }
     if f.caller_arguments.is_empty() {

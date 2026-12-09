@@ -78,6 +78,7 @@ fn facts_with(text: &str, setup: Setup<'_>) -> Result<Facts, String> {
         returns: &|_| None,
         indexed: &|site: Site| indexed.filter(|_| matches!(site, Site::Inst(..))),
         constant: &|_: Site| None,
+        dispatch_loads: None,
     };
     Ok(collect(&f, &ranges, &cx))
 }
@@ -520,7 +521,7 @@ fn a_mips_jalr_dispatch_decodes_its_pre_delay_slot_loaded_target() -> Result<(),
         let trampolines = Evaluations::new(&trampolines, 1 << 10);
         let known = |a: Address| a.context == MIPS && entries.contains(&a.pc);
         let cx = Context { abi: &O32, image: Some(&image), entry: &known, entry_pc: &|pc| entries.contains(&pc), trampolines: &trampolines,
-            frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None, indexed: &|_| None, constant: &|_| None };
+            frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None };
         Ok(collect(&f, &ranges, &cx))
     };
     let word = |signed: bool| Some(Extension { signed, from: Width::B32, to: Width::B64 });
@@ -566,6 +567,7 @@ fn a_raw_store_is_kept_when_its_zero_extended_value_is_an_entry() -> Result<(), 
         let cx = Context {
             abi: &O32, image: None, entry: &known, entry_pc: &|pc| pc == entry,
             trampolines: &trampolines, frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None, indexed: &|_| None, constant: &|_| None,
+            dispatch_loads: None,
         };
         collect(&f, &ranges, &cx).stores.len()
     };
@@ -587,7 +589,7 @@ entry:
     let trampolines = BTreeMap::new();
     let eval = Evaluations::new(&trampolines, 8);
     let cx = Context { abi: &arch_mips::O32, image: None, entry: &|a| known_pc(a.pc), entry_pc: &known_pc,
-        trampolines: &eval, frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None, indexed: &|_| None, constant: &|_| None };
+        trampolines: &eval, frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None };
     assert_eq!(collect(&f, &ranges, &cx).stores, [(Site::Inst(BlockId(0), 0), Location::cell(4096, 2, true), 0x8000)]);
     Ok(())
 }
@@ -661,7 +663,7 @@ fn a_stack_reloaded_parameter_table_is_not_a_direct_parameter() -> Result<(), St
         let empty = BTreeMap::new();
         let trampolines = Evaluations::new(&empty, 0);
         let cx = Context { abi: &arch_mips::O32, frame: Some(&frame), closed_writes: &BTreeMap::new(), returns: &|_| None,
-            image: None, entry: &|_| false, entry_pc: &|_| false, trampolines: &trampolines, indexed: &|_| None, constant: &|_| None };
+            image: None, entry: &|_| false, entry_pc: &|_| false, trampolines: &trampolines, indexed: &|_| None, constant: &|_| None, dispatch_loads: None };
         Ok(collect(&f, &ranges, &cx))
     };
     let found = analyze(text)?;
@@ -713,14 +715,14 @@ fn a_slot_of_a_loaded_pointer_and_stored_readonly_tables() -> Result<(), String>
     // The table went to `[object + 0]`, and the slot's pointer came from there.
     assert_eq!(found.table_store_offsets.iter().map(|&(_, k)| k).collect::<Vec<_>>(), [0]);
     let access = Access { width: Width::B32, endian: Endian::Little, align: 4 };
-    assert_eq!(found.sites.iter().map(|s| s.origin.clone()).collect::<Vec<_>>(), [Some(Origin::Slot { offset: 4, access, vptr: Some(0) })]);
+    assert_eq!(found.sites.iter().map(|s| s.origin.clone()).collect::<Vec<_>>(), [Some(Origin::Slot { offset: 4, access, vptr: Some(0), linked_table: None })]);
     // A secondary vptr: the table stored at `[object + 8]` and loaded from there.
     let secondary = caller.replace(&format!("write_mem[bv32, le, align=4] %object, {TABLE}:bv32"),
         &format!("%field: bv32 = add %object, 8:bv32\n    write_mem[bv32, le, align=4] %field, {TABLE}:bv32"))
         .replace("%table: bv32 = read_mem[bv32, le, align=4] %object", "%vfield: bv32 = add %object, 8:bv32\n    %table: bv32 = read_mem[bv32, le, align=4] %vfield");
     let found = facts(&secondary, &[0x0800_0201, 0x0800_0301])?;
     assert_eq!(found.table_store_offsets.iter().map(|&(_, k)| k).collect::<Vec<_>>(), [8]);
-    assert_eq!(found.sites[0].origin, Some(Origin::Slot { offset: 4, access, vptr: Some(8) }));
+    assert_eq!(found.sites[0].origin, Some(Origin::Slot { offset: 4, access, vptr: Some(8), linked_table: None }));
     // A halfword at the slot, or a slot of an entry register rather than of a loaded pointer, is not one.
     let narrow = caller.replace("%target: bv32 = read_mem[bv32, le, align=4] %slot", "%half: bv16 = read_mem[bv16, le, align=2] %slot\n    %target: bv32 = zext[bv32] %half");
     assert_eq!(facts(&narrow, &[])?.sites[0].origin, None);
@@ -794,11 +796,11 @@ fn stack_frame_fat_pointers_and_virtual_tail_jumps_classify_cleanly() -> Result<
     assert_eq!(found.table_stores.len(), 1);
     assert!(found.table_store_offsets.is_empty(), "stack table store must not record a frame offset: {:?}", found.table_store_offsets);
     let access = Access { width: Width::B32, endian: Endian::Little, align: 4 };
-    assert_eq!(found.sites[0].origin, Some(Origin::Slot { offset: 12, access, vptr: None }));
+    assert_eq!(found.sites[0].origin, Some(Origin::Slot { offset: 12, access, vptr: None, linked_table: None }));
 
     let tail_found = facts(&text, &[0x0800_0201, 0x0800_0301])?;
     assert_eq!(tail_found.tail_sites.len(), 1);
-    assert_eq!(tail_found.tail_sites[0].origin, Some(Origin::Slot { offset: 4, access, vptr: Some(0) }));
+    assert_eq!(tail_found.tail_sites[0].origin, Some(Origin::Slot { offset: 4, access, vptr: Some(0), linked_table: None }));
     // Negative control: without restoring LR after the call, the indirect jump is not a tail call.
     let clobbered_lr = text.replace("    write_reg[14, bv32] %lr_restored\n", "");
     assert!(facts(&clobbered_lr, &[0x0800_0201, 0x0800_0301])?.tail_sites.is_empty());

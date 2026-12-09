@@ -211,9 +211,9 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
         let table = read.reuse.expect("reuse table");
         let row = &table.components[0].members[0].row;
         assert_eq!(row.indirect_sites.as_ref().expect("inventory")[0].evidence.slot, slot);
-        let old = text.replacen("\"version\":16", "\"version\":15", 1);
-        assert_eq!(crate::Index::read(old.as_bytes()).expect_err("V15 component index"),
-            "unsupported index version 15 (expected 16)");
+        let old = text.replacen("\"version\":17", "\"version\":16", 1);
+        assert_eq!(crate::Index::read(old.as_bytes()).expect_err("V16 component index"),
+            "unsupported index version 16 (expected 17)");
     }
     Ok(())
 }

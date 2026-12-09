@@ -9,7 +9,7 @@ mod pe_fixture;
 use std::{error::Error, fs, path::{Path, PathBuf}, process::{Command, Output}, sync::atomic::{AtomicUsize, Ordering}};
 
 use ir_index::{FunctionSummary, Index};
-use pe_fixture::{CODE, Export, ExportTarget, ImportModule, ImportSymbol, PeBuilder, READ_WRITE, RuntimeFunction, Unwind};
+use pe_fixture::{CODE, Export, ExportTarget, ImportModule, ImportSymbol, PeBuilder, READ_ONLY, READ_WRITE, RuntimeFunction, Unwind};
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -474,5 +474,129 @@ fn elf_ops_table_library_lends_slots_structure_and_out_writes() -> Result<()> {
     // The dispatcher's callback slot shows through: a code pointer at +0 of the ops table at +0.
     let area = row(&linked, "host_area");
     assert!(area.shapes.iter().any(|shape| shape.contains("+0 bv64 R:code") && shape.contains("linked(")), "{:?}", area.shapes);
+    Ok(())
+}
+
+fn dispatch_dll() -> Vec<u8> {
+    let mut image = PeBuilder::new(true);
+    image.base = LIBRARY_BASE;
+    image.module_name = "dispatch.dll";
+    let mut code = vec![0xcc; 0x80];
+    for (n, name, table) in [(0, "init", 0x4000), (1, "init_other", 0x4010), (2, "init_mutable", 0x5000)] {
+        let rva = 0x1000 + n * 0x10;
+        image.exports.push(Export { name: Some(name), ordinal: n + 1, target: ExportTarget::Code(rva) });
+        let at = (rva - 0x1000) as usize;
+        code[at..at + 3].copy_from_slice(&[0x48, 0x8d, 0x05]); // lea rax,[rip+table]
+        code[at + 3..at + 7].copy_from_slice(&(table - (rva as i32 + 7)).to_le_bytes());
+        code[at + 7..at + 11].copy_from_slice(&[0x48, 0x89, 0x01, 0xc3]); // mov [rcx],rax; ret
+    }
+    for (method, rva) in [("method", 0x1060), ("other_method", 0x1070)] {
+        image.exports.push(Export { name: Some(method), ordinal: rva / 0x10, target: ExportTarget::Code(rva) });
+        let at = (rva - 0x1000) as usize;
+        code[at..at + 6].copy_from_slice(&[0xb8, at as u8, 0, 0, 0, 0xc3]); // mov eax,imm; ret
+    }
+    let mut tables = Vec::new();
+    for pc in [LIBRARY_BASE + 0x1060, 0, LIBRARY_BASE + 0x1070, 0] {
+        tables.extend(pc.to_le_bytes());
+    }
+    image.section(".text", 0x1000, 0x200, CODE, code);
+    image.section(".rodata", 0x4000, 0x100, READ_ONLY, tables);
+    image.section(".data", 0x5000, 0x100, READ_WRITE, (LIBRARY_BASE + 0x1060).to_le_bytes().to_vec());
+    image.build()
+}
+
+fn dispatch_host() -> Vec<u8> {
+    fn rip(code: &mut Vec<u8>, start: i32, opcode: &[u8], target: i32) {
+        code.extend(opcode);
+        code.extend((target - (start + code.len() as i32 + 4)).to_le_bytes());
+    }
+    let mut image = PeBuilder::new(false);
+    image.module_name = "dispatch-host.exe";
+    image.imports = vec![ImportModule { name: "dispatch.dll", symbols: &[
+        ImportSymbol::Name("init"), ImportSymbol::Name("init_other"), ImportSymbol::Name("init_mutable"),
+    ] }];
+    let mut text = vec![0xcc; 0x160];
+    for (n, name, init, slot) in [(0, "virtual_call", 0x2100, 0), (1, "out_of_bounds", 0x2100, 8),
+        (2, "mutable", 0x2110, 0), (3, "conflict", 0x2100, 0), (4, "overwritten", 0x2100, 0)]
+    {
+        let start = 0x1000 + n * 0x40;
+        image.exports.push(Export { name: Some(name), ordinal: n as u32 + 1, target: ExportTarget::Code(start as u32) });
+        let frame: &[u8] = &[1, 4, 1, 0, 4, 0x42, 0, 0];
+        let mut code = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp,40
+        rip(&mut code, start, &[0x48, 0x8d, 0x0d], 0x3000); // lea rcx,[object]
+        if name == "conflict" {
+            code.extend([0x85, 0xd2, 0x74, 0x08]); // test edx,edx; jz other
+        }
+        rip(&mut code, start, &[0xff, 0x15], init); // call [iat]
+        if name == "conflict" {
+            code.extend([0xeb, 0x06]); // jmp join
+            rip(&mut code, start, &[0xff, 0x15], 0x2108);
+        }
+        rip(&mut code, start, &[0x48, 0x8d, 0x0d], 0x3000);
+        if name == "overwritten" {
+            code.extend([0xc6, 0x01, 0]); // mov byte [rcx],0
+        }
+        code.extend([0x48, 0x8b, 0x01, 0xff, 0x50, slot]); // mov rax,[rcx]; call [rax+slot]
+        code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // add rsp,40; ret
+        image.runtime_functions.push(RuntimeFunction { code: start as u32..start as u32 + code.len() as u32, unwind: Unwind::Info(frame) });
+        let offset = (start - 0x1000) as usize;
+        text[offset..offset + code.len()].copy_from_slice(&code);
+    }
+    image.section(".text", 0x1000, 0x200, CODE, text);
+    image.section(".data", 0x3000, 0x100, READ_WRITE, vec![0; 8]);
+    image.build()
+}
+
+#[test]
+fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let (library, host) = (scratch.path("dispatch.dll"), scratch.path("dispatch-host.exe"));
+    fs::write(&library, dispatch_dll())?;
+    fs::write(&host, dispatch_host())?;
+    let lib_index = scratch.path("dispatch.index");
+    custom_ir(&["pe", &library, "--index-all", "--index-exports", "--index-out", &lib_index]);
+    let lib = read(&lib_index)?;
+    let tables = &lib.exports.as_ref().expect("exports").tables;
+    let method = row(&lib, "method").entry;
+    assert_eq!(tables.iter().map(|t| (t.base, t.targets.as_slice())).collect::<Vec<_>>(),
+        [(LIBRARY_BASE + 0x4000, [method].as_slice()), (LIBRARY_BASE + 0x4010, [row(&lib, "other_method").entry].as_slice())]);
+    let mut wire = Vec::new();
+    lib.write(&mut wire)?;
+    let wire = String::from_utf8(wire)?;
+    let table = format!("\"dispatch_table\":{}", tables[0].base);
+    let tampered = wire.replacen(&table, "\"dispatch_table\":0", 1);
+    assert_ne!(tampered, wire, "constructor did not export a relocated out-write");
+    assert!(Index::read(tampered.as_bytes()).expect_err("dangling table pointer").contains("invalid relocated dispatch out-write"));
+    let binding = format!("dispatch.dll={lib_index}");
+    let serial = scratch.path("serial.index");
+    let parallel = scratch.path("parallel.index");
+    for (jobs, path) in [("1", &serial), ("4", &parallel)] {
+        custom_ir(&["pe", &host, "--index-all", "--link", &binding, "--jobs", jobs, "--index-out", path]);
+    }
+    assert_eq!(fs::read(&serial)?, fs::read(&parallel)?);
+    let linked = read(&serial)?;
+    let dependency = ir_index::whole::LinkedLibrary::parse(linked_lines(&linked)[0])?;
+    let relocate = |address| dependency.placement.window + (address - dependency.placement.start);
+    let virtual_site = |caller: &FunctionSummary| {
+        let sites: Vec<_> = caller.indirect_sites.iter().flatten().filter(|site| site.evidence.slot.is_some()).cloned().collect();
+        let [site]: [_; 1] = sites.try_into().unwrap_or_else(|sites| panic!("{}: {sites:?}", caller.name));
+        site
+    };
+    let caller = row(&linked, "virtual_call");
+    let [init] = caller.linked_initializers.as_slice() else { panic!("{caller:?}") };
+    assert_eq!((init.register, init.offset, init.table), (arch_x86::WIN64.args[0].0, 0, relocate(tables[0].base)));
+    assert!(init.placed, "{init:?}");
+    let site = virtual_site(caller);
+    assert_eq!(site.targets, [ir_analysis::Pc(method.0, relocate(method.1))]);
+    assert_eq!(site.evidence.linked_table, Some(init.table));
+    assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
+    assert!(site.evidence.conditions.linked_library && !site.evidence.conditions.proved_receipt);
+    assert!(caller.effects.unknown_call, "a structural candidate must not discharge an unknown call");
+    for name in ["mutable", "out_of_bounds", "conflict", "overwritten"] {
+        let caller = row(&linked, name);
+        let site = virtual_site(caller);
+        assert_eq!(site.completeness, ir_index::Completeness::Open, "{name}: {site:?}");
+        assert!(site.targets.is_empty() && site.evidence.linked_table.is_none(), "{name}: {site:?}");
+    }
     Ok(())
 }

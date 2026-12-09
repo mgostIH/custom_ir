@@ -1133,7 +1133,8 @@ pub const PROVED_RECEIPT_PREFIX: &str = "proved receipt ";
 pub const LINKED_LIBRARY_CONTRACT: &str =
     "linked libraries: a call bound to a linked library's export takes the summary that library's index exports (its \
      memory and register effects and return values; when the binding names the exporting image, also its scoped return \
-     claims and its bounded structural type scheme, instantiated with fresh nodes at each call; an export whose scheme \
+     claims and its bounded structural type scheme, instantiated with fresh nodes at each call; linked dispatch \
+     slots corroborate targets using immutable table layouts and relocated object writes, not execution proofs; an export whose scheme \
      was withheld or exceeds the wire or record bound contributes no type constraints), with the library's own addresses \
      in a window of their own; rows marked linked-library hold only if those indexes describe the libraries the process \
      loads";
@@ -1220,6 +1221,8 @@ pub struct BuildOptions<'a> {
     /// Exporting image identity at each bound address, after ABI/contract checks.
     /// An anonymous binding may use other summaries but not scoped claims.
     pub linked_sources: Option<&'a BTreeMap<Address, String>>,
+    /// Validated immutable dispatch layouts placed in the same windows.
+    pub linked_tables: Option<&'a BTreeMap<u64, crate::DispatchTable>>,
     /// Functions other images may call ([`build_exporting`]): their
     /// summaries are kept to the end of the build.
     pub exports: Option<&'a BTreeSet<Address>>,
@@ -1273,6 +1276,7 @@ pub struct Products {
     /// other images (none for a failed row, or one resting on a declared or
     /// receipt body).
     pub exports: ExportSummaries,
+    pub dispatch_tables: Vec<crate::DispatchTable>,
     /// What each component left behind, callees first, with
     /// `options.reusable` or `options.reuse`.
     pub components: Vec<SccRecord>,
@@ -1419,7 +1423,9 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, linked, linked_sources, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, linked, linked_sources, linked_tables, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover } = options;
+    let empty_tables = BTreeMap::new();
+    let linked_tables = linked_tables.unwrap_or(&empty_tables);
     let mut cache = cache;
     let linked_source = |entry: Address| linked_sources.and_then(|sources| sources.get(&entry)).map(String::as_str);
     // Records of what each component leaves behind, under this fingerprint.
@@ -1654,6 +1660,9 @@ fn build_once(
                 global.extend((data.len() as u64).to_le_bytes());
                 global.extend_from_slice(data);
             }
+            if !linked_tables.is_empty() {
+                global.extend(serde_json::to_vec(linked_tables).map_err(|e| e.to_string())?);
+            }
             global.extend(format!("{addresses:?}\n{rejected_seeds:?} {seeded}\n{trampolines:?}\n{dead_transfers:?}\n").into_bytes());
             let global = reuse::hex_sha1(&global);
             let mut digests: Vec<String> = Vec::with_capacity(components.len());
@@ -1748,7 +1757,9 @@ fn build_once(
         if indices.contains_key(&at) {
             return Err(format!("linked import {at:?} is also a function of this image"));
         }
-        let (effects, scheme) = summary.import_with_source(placement, linked_source(at))?;
+        let (mut effects, scheme) = summary.import_with_source(placement, linked_source(at))?;
+        effects.out_writes.retain(|field| field.dispatch_table.is_none_or(|table| linked_tables.get(&table)
+            .is_some_and(|table| table.matches(field.access.width.bits(), field.access.endian == ir_core::ast::Endian::Big))));
         published.imports.insert(at, Arc::new(effects));
         published.schemes.insert(at, Arc::new(scheme));
     }
@@ -1986,7 +1997,8 @@ fn build_once(
                             item.wire = summary;
                             let shared = codeptr::Shared { abi, image, entry: &known_entry, entry_pc: &known_entry_pc, trampolines: &*evaluations };
                             evaluations.watch();
-                            item.code = Some(codeptr::collect(a, &fs[&a], &analysis, sources, &shared, std::mem::take(&mut item.code_discovery)));
+                            item.code = Some(codeptr::collect(a, &fs[&a], &analysis, sources, &shared,
+                                std::mem::take(&mut item.code_discovery), &effect.dispatch_loads));
                             *scc_lookups = scc_lookups.saturating_add(evaluations.watched());
                             item.times.aggregation += start.elapsed();
                         }
@@ -2340,6 +2352,11 @@ fn build_once(
     profile.canonical_cache = cache.finish();
     let collected: BTreeMap<Address, codeptr::Collected> = addresses.iter().zip(catalog.iter_mut())
         .filter_map(|(&a, item)| Some((a, item.code.take()?))).collect();
+    if let Some(products) = products.as_deref_mut() && exports.is_some() {
+        products.dispatch_tables = crate::dispatch::export(&mut products.exports, image, abi,
+            &|entry| indices.get(&entry).is_some_and(|&i| catalog[i].wire.failure.is_none()),
+            linked_tables, collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)));
+    }
     let marked = |a: Address| {
         let row = indices.get(&a).map(|&i| &catalog[i].wire);
         crate::CodePtrConditions {
@@ -2349,7 +2366,7 @@ fn build_once(
             ..Default::default()
         }
     };
-    let joined = codeptr::join(&collected, &evaluations, &known_entry, image, &marked);
+    let joined = codeptr::join(&collected, &evaluations, &known_entry, image, &marked, linked_tables);
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without
     // a refusal in a build without the records, the order changes nothing.

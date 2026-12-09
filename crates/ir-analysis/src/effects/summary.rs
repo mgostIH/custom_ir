@@ -447,6 +447,10 @@ pub struct Effects {
     /// Proved final payloads of exact entry-register-relative stores.
     /// When [`Self::out_write_mode`] is set, only that link mode is covered.
     pub out_writes: Vec<OutWrite>,
+    /// Structural vptr loads only; never substituted in the value analysis.
+    pub dispatch_loads: BTreeMap<ValueId, (u64, bool)>,
+    /// Object fields supplied by linked callees, by exact call/argument.
+    pub linked_initializers: Vec<super::LinkedInitializer>,
     /// Memory effects (and any out-writes) rely on a callee summary restricted
     /// to a proved interval whose branch decision was followed through a
     /// private frame spill, or on an out-write reloaded from a private frame

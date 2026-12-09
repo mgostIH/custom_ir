@@ -145,6 +145,13 @@ subobject, which reads at another displacement than the constructor's store. A
 table whose prefix runs through code the catalog never admitted, such as a leaf
 method without unwind data, stops at that word.
 
+Schema V17 library indexes (`--index-exports`) also carry bounded dispatch
+table prefixes for immutable table addresses written by exported routines.
+With `--link`, a caller's known object initializer can supply the table used
+at a specific indirect site. The resulting `linked-library` candidate names
+the library's table and slot; it does not close the site or prove it executes.
+An unresolved slot or conflicting initializer is not a linked target.
+
 `query INDEX --function NAME` prints two kinds of register facts under
 separate headings. *Return values* are proved at every modeled return of the
 function, for any caller (or only for calls that establish a stated link

@@ -137,6 +137,10 @@ pub enum Origin {
         access: Access,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vptr: Option<i64>,
+        /// A linked initializer reached this specific vptr load. Its placed
+        /// address is not a machine constant and cannot close the transfer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked_table: Option<u64>,
     },
 }
 
@@ -313,6 +317,7 @@ pub struct Context<'a, 'i> {
     /// Indexed accesses by site, and constant effective addresses by site.
     pub indexed: &'a dyn Fn(Site) -> Option<Indexed>,
     pub constant: &'a dyn Fn(Site) -> Option<u64>,
+    pub dispatch_loads: Option<&'a BTreeMap<ValueId, (u64, bool)>>,
 }
 
 struct SiteReturns<'c, 'a>(&'c (dyn Fn(&Term) -> Option<&'a value::ReturnValues> + 'a));
@@ -517,6 +522,7 @@ pub fn catalog_parameter_facts(
     let cx = Context {
         abi, image, trampolines, frame: frame.as_ref(), closed_writes: &BTreeMap::new(), returns: &|_| None,
         entry: &|_| false, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
+        dispatch_loads: None,
     };
     let mut facts = collect_impl::<true>(f, &ranges, &cx);
     facts.sites.retain(|site| matches!(site.origin, Some(Origin::ParameterTable(_))));
@@ -542,6 +548,7 @@ pub fn catalog_trampoline_targets(
     let cx = Context {
         abi, image, trampolines, frame: Some(&frame), closed_writes: &BTreeMap::new(), returns: &|_| None,
         entry: known, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
+        dispatch_loads: None,
     };
     Ok(collect_impl::<true>(f, &ranges, &cx).sites.into_iter().filter_map(|site| {
         let targets = match site.origin? {
@@ -1112,7 +1119,13 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         let vptr = (!self.is_frame_site(load_site))
             .then(|| displacement(self.f, self.defs, Some(self.cx.abi.stack_pointer), pointer.address))
             .flatten();
-        Some(Origin::Slot { offset, access, vptr })
+        let linked_table = self.cx.dispatch_loads
+            .and_then(|loads| loads.get(&self.f.blocks[pointer.block.0 as usize].insts[pointer.index].results[0].id))
+            .map(|&(table, stack_frame)| {
+                conditions.stack_frame |= stack_frame;
+                table
+            });
+        Some(Origin::Slot { offset, access, vptr, linked_table })
     }
 
     fn indexed(&self, site: Site) -> Option<&IndexedObservation> {

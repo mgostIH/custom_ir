@@ -247,6 +247,10 @@ impl Index {
                     }
                 }
                 if let Some(slot) = &site.evidence.slot { write!(out, " {slot}")?; }
+                if let (Some(table), [target]) = (site.evidence.linked_table, site.targets.as_slice()) {
+                    write!(out, " linked table {} target {}", names.object_labels().address(table),
+                        names.object_labels().address(target.1))?;
+                }
                 if let Some(reason) = &site.reason { write!(out, " reason={reason}")?; }
                 for target in site.targets.iter().take(opts.limit()) { write!(out, " {target}")?; }
                 writeln!(out)?;

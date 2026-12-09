@@ -189,11 +189,16 @@ pub(super) fn local<'a, 'r>(
         };
         // Do not mix the epistemic scope of a generic out-write and a
         // specialized footprint, or of a replacement and a lifted body.
-        (!summary.guarded && !summary.declared && !summary.proved_receipt && !summary.linked).then_some(summary)
+        (!summary.guarded && !summary.declared && !summary.proved_receipt).then_some(summary)
     };
     let lend = transfers.private_stack_values && !frame.out_loans.is_empty();
-    let out = OutPaths { frame, closed, lend, callee: &callee };
-    let (values, entries) = origins(key, f, analysis, ranges, abi, &returned, out, budget)?;
+    let dispatch = f.blocks.iter().enumerate().any(|(n, body)| {
+        matches!(body.term, Term::Call { .. }) && callee(BlockId(n as u32))
+            .is_some_and(|callee| callee.out_writes.iter().any(|field| field.dispatch_table.is_some()))
+    });
+    let out = OutPaths { frame, closed, lend, dispatch, callee: &callee };
+    let mut dispatch_loads = BTreeMap::new();
+    let (values, entries) = origins(key, f, analysis, ranges, abi, &returned, out, budget, &mut dispatch_loads)?;
     let guarded_values = if lend { reload_dependents(f, &values, ranges) } else { BTreeSet::new() };
     let guarded_operand = |arg: &Operand| matches!(arg, Operand::Value(id) if guarded_values.contains(id));
     let stack: BTreeMap<_, _> = if abi.pointer_displacement == PointerDisplacement::Native {
@@ -234,6 +239,7 @@ pub(super) fn local<'a, 'r>(
         returning_preserved: analysis.returning_preserved.get(&key).cloned().unwrap_or_default(),
         fixed_return: analysis.fixed_writes.get(&key)
             .map(|&(bit, _)| FixedReturnCoverage { bit, bounded: None }),
+        dispatch_loads,
         ..Effects::default()
     };
     effects.preserved_registers.clone_from(&frame.preserved_registers);
@@ -497,6 +503,19 @@ pub(super) fn local<'a, 'r>(
             Term::Call {
                 context, target, ..
             } => {
+                if dispatch && let Some(summary) = callee(block)
+                    && analysis.calls.get(&(key, block)).is_some_and(|call| summary.out_write_safe(call.return_token_bit))
+                {
+                    for field in &summary.out_writes {
+                        if let Some(table) = field.dispatch_table {
+                            let placed = state.regs.get(&field.register).and_then(|set| set.single())
+                                .is_some_and(|loc| Fields::dispatch_destination(loc, field, abi, frame, block).is_some());
+                            effects.linked_initializers.push(super::LinkedInitializer {
+                                block: block.0, register: field.register.0, offset: field.offset, table, placed,
+                            });
+                        }
+                    }
+                }
                 let target = if imports.is_some() {
                     crate::extract::destination(&body.term)
                 } else {

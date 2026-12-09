@@ -148,6 +148,21 @@ struct WireOutWrite {
     align: u16,
     value: Option<WireValue>,
     origins: Vec<WireRegion>,
+    /// An exact pointer to an exported immutable table, in the exporting
+    /// index's address space. Not a numeric value in the importing machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch_table: Option<u64>,
+}
+
+impl WireOutWrite {
+    fn table_candidate(&self) -> Option<(u64, u16, bool)> {
+        let address = self.dispatch_table.or_else(|| {
+            let value = self.value?;
+            let (lo, hi) = value.unsigned;
+            (value.bits == self.bits && lo == hi).then_some(lo)
+        })?;
+        Some((address, self.bits, self.big_endian))
+    }
 }
 
 /// An abstract value: its unsigned and signed ranges and known bits.
@@ -389,6 +404,56 @@ impl WireInterface {
 }
 
 impl ExportSummary {
+    /// Exact pointer-shaped payloads for the index builder to check against
+    /// its own immutable image and the dispatch tables of its dependencies.
+    pub fn dispatch_candidates(&self) -> impl Iterator<Item = (u64, u16, bool)> + '_ {
+        let allowed = self.can_relocate_dispatch();
+        self.effects.out_writes.iter().filter(move |_| allowed).filter_map(WireOutWrite::table_candidate)
+    }
+
+    /// Tag only payloads backed by a published immutable dispatch layout.
+    pub fn bind_dispatch_tables(&mut self, mut has_table: impl FnMut(u64, u16, bool) -> bool) {
+        let allowed = self.can_relocate_dispatch();
+        self.effects.out_writes.retain_mut(|field| {
+            if let Some((table, _, _)) = field.table_candidate().filter(|&(table, bits, big)| allowed && has_table(table, bits, big)) {
+                field.dispatch_table = Some(table);
+                field.value = None;
+                field.origins.clear();
+                true
+            } else {
+                field.dispatch_table.is_none()
+            }
+        });
+    }
+
+    fn can_relocate_dispatch(&self) -> bool {
+        let wire = &self.effects;
+        let mode = wire.fixed_return;
+        let closed = mode.map_or_else(|| {
+            wire.returning_writes.is_some() && !wire.flags.iter().any(|flag| matches!(flag.as_str(), "unknown_memory_write" | "unresolved_indirect"))
+        }, |(_, bounded)| bounded.is_some_and(|[indirect, _, write]| !indirect && !write));
+        closed && !self.interface.unmodeled && !self.returns.never
+            && !wire.flags.iter().any(|flag| matches!(flag.as_str(),
+                "unknown_call" | "trap_resumes" | "device_read" | "device_write" | "barrier" | "guarded" | "declared" | "proved_receipt"))
+    }
+
+    /// Reject dangling pointers and writes that mix a relocation with machine values.
+    pub fn validate_dispatch_tables(&self, mut has_table: impl FnMut(u64, u16, bool) -> bool) -> Result<(), String> {
+        let wire = &self.effects;
+        if !wire.out_writes.iter().any(|field| field.dispatch_table.is_some()) { return Ok(()); }
+        if !self.can_relocate_dispatch()
+            || wire.out_writes.len() > super::MAX_OUT_WRITES
+            || !wire.out_writes.is_sorted_by(|a, b| (a.register, a.offset, a.bits) < (b.register, b.offset, b.bits))
+            || wire.out_writes.iter().any(|field| field.dispatch_table.is_some_and(|table| {
+                field.value.is_some() || !field.origins.is_empty() || field.align == 0
+                    || !field.align.is_power_of_two() || !has_table(table, field.bits, field.big_endian)
+            }))
+        {
+            return Err("invalid relocated dispatch out-write in linked summary".into());
+        }
+        Ok(())
+    }
+
     /// Validate image-qualified explanation sites against the exporting index's
     /// dependency list. A digest identifies coordinates; it is not a proof.
     pub fn validate_witness_sources(&self, mut admitted: impl FnMut(crate::model::SourceImage) -> bool) -> Result<(), String> {
@@ -433,6 +498,7 @@ impl ExportSummary {
                     register: field.register.0, offset: field.offset, bits: field.access.width.bits(),
                     big_endian: field.access.endian == Endian::Big, align: field.access.align,
                     value: field.value.and_then(WireValue::new), origins: field.origins.iter().map(WireRegion::new).collect(),
+                    dispatch_table: field.dispatch_table,
                 }).collect(),
             },
             interface: WireInterface::new(scheme.interface()),
@@ -560,11 +626,13 @@ impl ExportSummary {
         for field in wire.out_writes.iter().filter(|_| !dropped_writes) {
             let Some(origins) = field.origins.iter().map(|place| place.get(placement)).collect::<Result<Option<Vec<_>>, _>>()? else { continue };
             let value = match field.value { Some(value) => value.get()?.filter(|&value| !placement.may_name(value)), None => None };
-            if value.is_none() && origins.is_empty() { continue; }
+            let dispatch_table = field.dispatch_table.filter(|_| image_sha1.is_some() && effects.out_write_safe(effects.out_write_mode()))
+                .and_then(|table| { let range = placement.holding(table)?; range.window.checked_add(table - range.start) });
+            if value.is_none() && origins.is_empty() && dispatch_table.is_none() { continue; }
             effects.out_writes.push(OutWrite {
                 register: RegId(field.register), offset: field.offset,
                 access: Access { width: width(field.bits)?, endian: if field.big_endian { Endian::Big } else { Endian::Little }, align: field.align },
-                value, origins,
+                value, origins, dispatch_table,
             });
         }
         let returns = &self.returns;

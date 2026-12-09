@@ -51,7 +51,8 @@ fn o32_sign_extended_callback_with_unoptimized_pointer_spill() -> Result<(), Box
         let check = |entry| {
             let context = Context { abi: &O32, image: None, entry: &known, entry_pc: &|pc| known(Address { context: MIPS, pc }),
                 trampolines: &trampolines, frame: analysis.frames.get(&entry), closed_writes: &analysis.closed_writes, returns: &|_| None,
-                indexed: &|_| None, constant: &|site| analysis.constant_accesses.get(&(entry, site)).map(|a| a.address) };
+                indexed: &|_| None, constant: &|site| analysis.constant_accesses.get(&(entry, site)).map(|a| a.address),
+                dispatch_loads: None };
             collect(&decoded.functions[&entry], &analysis.ranges[&entry], &context)
         };
         let slot = Location::cell(address(symbol("slot").address()).pc, 4, true);
