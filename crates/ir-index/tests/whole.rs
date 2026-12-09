@@ -695,6 +695,33 @@ fn scc_fallback_reports_both_errors_only_on_a_retry_that_fails() -> Result<(), S
     Ok(())
 }
 
+/// Members retried alone after a failed joint attempt may run on several
+/// threads; rows, failures and counts are those of one thread, whether every
+/// retry succeeds or one fails.
+#[test]
+fn scc_fallback_rows_do_not_depend_on_jobs() -> Result<(), String> {
+    let programs = fallback_cycle("fn @outside() -> () {
+        entry: call 0:bv32, 8192:bv32, done
+        done: ret
+    }");
+    let programs = fallback_programs(&programs);
+    let entries = BTreeMap::from([named(MAIN, "outside")]);
+    let build = |cap, jobs| whole::build_with_options(&entries, &AAPCS, &[], Limits::default(),
+        whole::BuildOptions { max_region_nodes: Some(cap), jobs, ..Default::default() }, |entry| root(entry, &programs));
+    let joint = cycle_node_budget(&programs)?;
+    let (_, profile) = build(joint, 1)?;
+    let alone = profile.functions.iter().find(|f| f.entry == at(CALLEE).into()).and_then(|f| f.materialized_nodes)
+        .ok_or("missing singleton node count")?;
+    for (cap, failed) in [(joint, 0), (alone, 1)] {
+        let (serial, one) = build(cap, 1)?;
+        let (parallel, four) = build(cap, 4)?;
+        assert_eq!(serial, parallel, "cap {cap}");
+        assert_eq!((one.scc_fallback_functions, one.failed_functions), (2, failed));
+        assert_eq!((four.scc_fallback_functions, four.failed_functions), (2, failed));
+    }
+    Ok(())
+}
+
 #[test]
 fn native_reads_and_writes_are_delegated_without_changing_local_counts() -> Result<(), String> {
     let caller = "fn @caller() -> () {
