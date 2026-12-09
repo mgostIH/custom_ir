@@ -250,6 +250,11 @@ impl Extension {
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Facts {
     pub sites: Vec<IndirectSite>,
+    /// Computed indirect tail transfers (`Term::IndirectJump` blocks whose frame
+    /// leaves the entry stack pointer and return address intact) that read a
+    /// dispatch-table slot or writable code-pointer field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tail_sites: Vec<IndirectSite>,
     /// Raw code-pointer values stored as constants to memory.
     pub stores: Vec<(Site, Location, u64)>,
     /// Aligned read-only image addresses stored as pointer-width constants,
@@ -579,9 +584,10 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     && raw.is_multiple_of(u64::from(access.width.bits() / 8))
                     && !code(raw) && image.read(raw, *access).is_some()
                 {
-                    facts.table_stores.push((Site::Inst(id, index), raw));
-                    if let Some(k) = displacement(f, &defs, address) {
-                        facts.table_store_offsets.push((Site::Inst(id, index), k));
+                    let site = Site::Inst(id, index);
+                    facts.table_stores.push((site, raw));
+                    if !trace.is_frame_site(site) && let Some(k) = displacement(f, &defs, Some(cx.abi.stack_pointer), address) {
+                        facts.table_store_offsets.push((site, k));
                     }
                 }
                 let Some(location) = location(Site::Inst(id, index), *access, address, id, ranges, cx) else { continue };
@@ -599,6 +605,28 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     }
                 }
             }
+        }
+        if !SITES_ONLY
+            && let Term::IndirectJump { context, target } = &block.term
+            && cx.frame.is_some_and(|frame| frame.tail_ready.contains(&id))
+            && let Some(context) = trace.constant(id, context).and_then(|c| u32::try_from(c).ok()).map(ContextId)
+        {
+            let mut site = IndirectSite {
+                block: id,
+                transfer: Some(Transfer::Context(context)),
+                origin: None,
+                extension: None,
+                conditions: Conditions::default(),
+            };
+            let decode = |pc: u64| Some(Address { context, pc }).filter(|&a| (cx.entry)(a));
+            trace.classify(&mut site, Root::Value(target, id), &decode);
+            if site.origin.is_none() && let Some(fallback) = fallback() {
+                fallback.classify(&mut site, Root::Value(target, id), &decode);
+            }
+            if matches!(site.origin, Some(Origin::Slot { .. } | Origin::Field(_))) {
+                facts.tail_sites.push(site);
+            }
+            continue;
         }
         let Term::Call { context, target, .. } = &block.term else { continue };
         match destination(&block.term) {
@@ -650,24 +678,58 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
 
 type Definitions = BTreeMap<ValueId, (BlockId, usize)>;
 
-/// The constant displacement of an address from the value it adds it to
+/// The constant displacement of an address from its non-stack base value
 /// (`base + k`, `k + base`, `base - k`, modulo and signed at the immediate's
-/// width), else 0 from the address value itself.
-fn displacement(f: &Function, defs: &Definitions, address: &Operand) -> Option<i64> {
+/// width), else 0 from the address value itself. A dynamic sum such as a
+/// virtual-base thunk's `this + *(vptr - k)` is the object pointer, so its
+/// vptr sits at 0. Returns `None` when the base derives from the ABI stack
+/// pointer: a frame slot is no object field.
+fn displacement(f: &Function, defs: &Definitions, stack_pointer: Option<RegId>, address: &Operand) -> Option<i64> {
     let Operand::Value(id) = address else { return None };
-    let Some(&(at, index)) = defs.get(id) else { return Some(0) };
     // `negate` first wraps at the immediate's width: `- 0x80000000:bv32` is `+ 0x80000000:bv32`.
     let signed = |k: &ir_core::bits::Bits, negate: bool| {
         let shift = 64 - u32::from(k.width().bits()).clamp(1, 64);
         let raw = if negate { k.low_u64().wrapping_neg() } else { k.low_u64() };
         ((raw << shift) as i64) >> shift
     };
-    let inst = &f.blocks[at.0 as usize].insts[index];
-    Some(match (&inst.op, inst.args.as_slice()) {
-        (Op::Binary(Binary::Add), [Operand::Value(_), Operand::Imm(k)] | [Operand::Imm(k), Operand::Value(_)]) => signed(k, false),
-        (Op::Binary(Binary::Sub), [Operand::Value(_), Operand::Imm(k)]) => signed(k, true),
-        _ => 0,
-    })
+    let (base, offset) = match defs.get(id) {
+        Some(&(at, index)) => {
+            let inst = &f.blocks[at.0 as usize].insts[index];
+            match (&inst.op, inst.args.as_slice()) {
+                (Op::Binary(Binary::Add), [base @ Operand::Value(_), Operand::Imm(k)] | [Operand::Imm(k), base @ Operand::Value(_)]) => (base, signed(k, false)),
+                (Op::Binary(Binary::Sub), [base @ Operand::Value(_), Operand::Imm(k)]) => (base, signed(k, true)),
+                _ => (address, 0),
+            }
+        }
+        None => (address, 0),
+    };
+    if let Some(sp) = stack_pointer && is_stack_derived(f, defs, sp, base) {
+        return None;
+    }
+    Some(offset)
+}
+
+fn is_stack_derived(f: &Function, defs: &Definitions, sp: RegId, start: &Operand) -> bool {
+    let mut pending = vec![start];
+    let mut steps = 0usize;
+    while let Some(operand) = pending.pop() {
+        let Operand::Value(id) = operand else { continue };
+        steps += 1;
+        if steps > 32 {
+            break;
+        }
+        let Some(&(at, index)) = defs.get(id) else { continue };
+        let inst = &f.blocks[at.0 as usize].insts[index];
+        match (&inst.op, inst.args.as_slice()) {
+            (Op::ReadReg(reg, _), _) if *reg == sp => return true,
+            (Op::Binary(Binary::Add | Binary::Sub | Binary::And), args)
+            | (Op::SExt(_) | Op::ZExt(_) | Op::Trunc(_) | Op::Extract { lo: 0, .. }, args) => {
+                pending.extend(args);
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn definitions(f: &Function) -> Definitions {
@@ -816,13 +878,23 @@ struct Trace<'f, 'a, 'i> {
     pred: &'f [Vec<BlockId>],
     indexed: OnceCell<BTreeMap<Site, IndexedObservation>>,
     reloads: OnceCell<BTreeMap<Site, Reload<'f>>>,
+    frame_sites: OnceCell<BTreeSet<Site>>,
     baseline: Option<&'f ValueAnalysis>,
 }
 
 impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     fn new(f: &'f Function, ranges: &'f ValueAnalysis, cx: &'f Context<'a, 'i>, defs: &'f Definitions, pred: &'f [Vec<BlockId>]) -> Self {
         Self { f, ranges, cx, defs, pred,
-            indexed: OnceCell::new(), reloads: OnceCell::new(), baseline: None }
+            indexed: OnceCell::new(), reloads: OnceCell::new(), frame_sites: OnceCell::new(), baseline: None }
+    }
+
+    fn is_frame_site(&self, site: Site) -> bool {
+        self.frame_sites.get_or_init(|| {
+            self.cx.frame.into_iter()
+                .flat_map(|frame| frame.slots.values())
+                .flat_map(|slot| slot.reads.iter().chain(&slot.writes).copied())
+                .collect()
+        }).contains(&site)
     }
 
     fn abi_conditional(mut self, baseline: &'f ValueAnalysis) -> Self {
@@ -1036,7 +1108,10 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             return None;
         }
         conditions.stack_frame |= base_conditions.stack_frame;
-        let vptr = displacement(self.f, self.defs, pointer.address);
+        let load_site = Site::Inst(pointer.block, pointer.index);
+        let vptr = (!self.is_frame_site(load_site))
+            .then(|| displacement(self.f, self.defs, Some(self.cx.abi.stack_pointer), pointer.address))
+            .flatten();
         Some(Origin::Slot { offset, access, vptr })
     }
 

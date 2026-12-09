@@ -730,20 +730,77 @@ fn a_slot_of_a_loaded_pointer_and_stored_readonly_tables() -> Result<(), String>
 }
 
 /// Review regression: `base - k` and `base + (-k)` name one displacement at the
-/// immediate's width, including its signed minimum.
+/// immediate's width, including its signed minimum. A stack-frame address names
+/// no object `vptr` displacement; a dynamic `base + index` is the object itself.
 #[test]
-fn displacements_negate_and_sign_extend_at_the_immediates_width() -> Result<(), String> {
-    let f = parse("fn @shifted(%base: bv32) -> () {
+fn displacements_negate_and_sign_extend_and_reject_stack_bases() -> Result<(), String> {
+    let f = parse("fn @shifted(%base: bv32, %idx: bv32) -> () {
   entry:
     %a: bv32 = sub %base, 0x80000000:bv32
     %b: bv32 = add %base, 0x80000000:bv32
     %c: bv32 = sub %base, 8:bv32
     %d: bv32 = add 0xfffffff8:bv32, %base
+    %dyn_add: bv32 = add %base, %idx
+    %sp: bv32 = read_reg[13, bv32]
+    %sp_slot: bv32 = sub %sp, 16:bv32
     ret
 }")?;
     let defs = definitions(&f);
-    let at = |n: usize| displacement(&f, &defs, &Operand::Value(f.blocks[0].insts[n].results[0].id));
+    let at = |n: usize| displacement(&f, &defs, Some(AAPCS.stack_pointer), &Operand::Value(f.blocks[0].insts[n].results[0].id));
     assert_eq!((at(0), at(1)), (Some(-0x8000_0000), Some(-0x8000_0000)));
     assert_eq!((at(2), at(3)), (Some(-8), Some(-8)));
+    assert_eq!(at(4), Some(0), "a dynamic sum is the object pointer itself");
+    assert_eq!((at(5), at(6)), (None, None), "stack-derived addresses are not object displacements");
+    Ok(())
+}
+
+#[test]
+fn stack_frame_fat_pointers_and_virtual_tail_jumps_classify_cleanly() -> Result<(), String> {
+    // Frame-pointer-relative vtable loads and stores (`[fp - 0x10]`) must not
+    // masquerade as negative object `vptr` displacements, while a tail
+    // `indirect_jump` that leaves SP and LR intact records a `tail_sites` slot.
+    let text = format!("fn @caller() -> () {{
+  entry:
+    %sp: bv32 = read_reg[13, bv32]
+    %lr: bv32 = read_reg[14, bv32]
+    %lr_save: bv32 = sub %sp, 4:bv32
+    write_mem[bv32, le, align=4] %lr_save, %lr
+    %fp: bv32 = sub %sp, 8:bv32
+    %slot_addr: bv32 = sub %fp, 16:bv32
+    %frame: bv32 = sub %sp, 32:bv32
+    write_reg[13, bv32] %frame
+    write_mem[bv32, le, align=4] %slot_addr, {TABLE}:bv32
+    %reloaded: bv32 = read_mem[bv32, le, align=4] %slot_addr
+    %m: bv32 = add %reloaded, 12:bv32
+    %target: bv32 = read_mem[bv32, le, align=4] %m
+    call 1:bv32, %target, tail
+  tail:
+    %lr_restored: bv32 = read_mem[bv32, le, align=4] %lr_save
+    write_reg[14, bv32] %lr_restored
+    write_reg[13, bv32] %sp
+    %obj: bv32 = read_reg[0, bv32]
+    %vt: bv32 = read_mem[bv32, le, align=4] %obj
+    %tslot: bv32 = add %vt, 4:bv32
+    %ttarget: bv32 = read_mem[bv32, le, align=4] %tslot
+    indirect_jump 1:bv32, %ttarget
+}}");
+    // Also test an address-taken local where `Trace::root` stops at `ReadMem(%slot_addr)`
+    // rather than forwarding the single private store: `vptr` must be `None`, not `-24`.
+    let escaped = text.replace(
+        &format!("write_mem[bv32, le, align=4] %slot_addr, {TABLE}:bv32"),
+        &format!("write_mem[bv32, le, align=4] %slot_addr, {TABLE}:bv32\n    write_reg[0, bv32] %slot_addr\n    call 1:bv32, 0x08000200:bv32, after_escape\n  after_escape:"),
+    );
+    let found = facts(&escaped, &[0x0800_0201, 0x0800_0301, 0x0800_0401, 0x0800_0501])?;
+    assert_eq!(found.table_stores.len(), 1);
+    assert!(found.table_store_offsets.is_empty(), "stack table store must not record a frame offset: {:?}", found.table_store_offsets);
+    let access = Access { width: Width::B32, endian: Endian::Little, align: 4 };
+    assert_eq!(found.sites[0].origin, Some(Origin::Slot { offset: 12, access, vptr: None }));
+
+    let tail_found = facts(&text, &[0x0800_0201, 0x0800_0301])?;
+    assert_eq!(tail_found.tail_sites.len(), 1);
+    assert_eq!(tail_found.tail_sites[0].origin, Some(Origin::Slot { offset: 4, access, vptr: Some(0) }));
+    // Negative control: without restoring LR after the call, the indirect jump is not a tail call.
+    let clobbered_lr = text.replace("    write_reg[14, bv32] %lr_restored\n", "");
+    assert!(facts(&clobbered_lr, &[0x0800_0201, 0x0800_0301])?.tail_sites.is_empty());
     Ok(())
 }

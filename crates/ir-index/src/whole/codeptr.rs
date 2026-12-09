@@ -125,7 +125,7 @@ impl Collected {
     /// Every location names at least one cell of one to eight bytes.
     pub(super) fn validate(&self) -> Result<(), String> {
         let facts = &self.facts;
-        let sites = facts.sites.iter().filter_map(|site| {
+        let sites = facts.sites.iter().chain(&facts.tail_sites).filter_map(|site| {
             if let Some(Origin::Table { location, .. } | Origin::Field(location)) = &site.origin { Some(location) } else { None }
         });
         let mut locations = sites.chain(facts.stores.iter().map(|(_, location, _)| location))
@@ -274,7 +274,8 @@ pub(super) fn collect(
             [inst] => Some((site, inst.address.into())),
             _ => None,
         }).collect();
-    let sources = facts.sites.iter().map(|site| site.block).chain(discovery.folded_calls.iter().map(|&(block, _)| block))
+    let sources = facts.sites.iter().chain(&facts.tail_sites).map(|site| site.block)
+        .chain(discovery.folded_calls.iter().map(|&(block, _)| block))
         .filter_map(|block| Some((block, first(block)?))).collect();
     discovery.jumps.retain(|jump| jump.residual.is_none_or(|block| {
         analysis.ranges[&entry].reachable(block)
@@ -304,6 +305,11 @@ pub struct IndirectProfile {
     /// Dispatch slots of a loaded pointer (included in `table_run`).
     #[serde(skip_serializing_if = "crate::is_zero")]
     pub slots: usize,
+    /// Computed tail jumps that keep the entry frame and read a dispatch slot
+    /// or stored field, joined like call sites of that origin. They are jump
+    /// rows, so they are not in `sites` or the origin counts.
+    #[serde(skip_serializing_if = "crate::is_zero")]
+    pub tail_jumps: usize,
     /// Successfully lifted independent roots added by opt-in parameter-table evidence.
     #[serde(skip_serializing_if = "crate::is_zero")]
     pub parameter_seeded: usize,
@@ -420,25 +426,52 @@ pub(super) fn join(
     // installs a vtable at `[this + k]`), the first writer there.
     let mut stored_tables: BTreeMap<u64, Writer<'_>> = BTreeMap::new();
     let mut tables_at: BTreeMap<i64, BTreeMap<u64, Writer<'_>>> = BTreeMap::new();
+    let mut arg_table_candidates: BTreeMap<u64, Writer<'_>> = BTreeMap::new();
     for (&function, item) in collected {
+        let marked = premises(function);
         let offsets: BTreeMap<Site, i64> = item.facts.table_store_offsets.iter().copied().collect();
         for &(site, table) in &item.facts.table_stores {
             let writer = Writer {
                 owner: function, function: function.into(), site, source: item.writer_sources.get(&site).copied(),
-                value: Value::Constant(table), premises: premises(function),
+                value: Value::Constant(table), premises: marked,
             };
             if let Some(&k) = offsets.get(&site) {
                 tables_at.entry(k).or_default().entry(table).or_insert(writer);
             }
             stored_tables.entry(table).or_insert(writer);
         }
+        for &(_, _, base) in &item.facts.table_arguments {
+            arg_table_candidates.entry(base).or_insert(Writer {
+                owner: function, function: function.into(), site: Site::Term(BlockId(0)), source: None,
+                value: Value::Constant(base), premises: marked,
+            });
+        }
     }
     let no_tables = BTreeMap::new();
     // Leading words of a table that are null or decode (as a site's transfer
-    // does) to a known entry: how far its dispatch slots reach, by the words'
-    // width (bits) and byte order (big-endian).
+    // does) to a known entry, plus optional fat-pointer trait-vtable metadata
+    // header `[drop_or_null, size, align, method_0, ...]`, by word width and
+    // byte order.
+    #[derive(Clone, Copy)]
+    struct TableLayout {
+        prefix: u64,
+        fat_extent: u64,
+    }
+    type FormatKey = (Option<Transfer>, Option<Extension>, u16, bool);
     type Extent = (u64, Option<Transfer>, Option<Extension>, u16, bool);
-    let mut extents: BTreeMap<Extent, u64> = BTreeMap::new();
+    type SlotQuery = (Option<i64>, i64, u16, Option<Transfer>, Option<Extension>, u16, bool);
+    #[derive(Clone)]
+    struct SlotAnswer {
+        targets: Rc<BTreeSet<Address>>,
+        conditions: CodePtrConditions,
+        writers: Vec<FieldWriter>,
+        total_writers: usize,
+        used_fat_outside_vptr: bool,
+        budget_capped: bool,
+    }
+    let mut extents: BTreeMap<Extent, TableLayout> = BTreeMap::new();
+    let mut fat_tables_by_format: BTreeMap<FormatKey, Option<BTreeMap<u64, Writer<'_>>>> = BTreeMap::new();
+    let mut slot_memo: BTreeMap<SlotQuery, SlotAnswer> = BTreeMap::new();
     let mut slot_reads = 0usize;
     let mut comparisons = 0usize;
     // Decode raw values through this consumer. A writer witness names the store
@@ -501,6 +534,322 @@ pub(super) fn join(
         Some((targets, witnesses, truncated, conditions))
     };
     let decode = |site: &IndirectSite, value: u64| site.decode(value, trampolines).filter(|&target| entry(target));
+    let table_layout = |
+        table: u64,
+        site: &IndirectSite,
+        access: ir_core::ast::Access,
+        image: &ir_passes::ReadOnlyImage<'_>,
+        extents: &mut BTreeMap<Extent, TableLayout>,
+        slot_reads: &mut usize,
+    | -> Option<TableLayout> {
+        let bits = access.width.bits();
+        let width = u64::from(bits / 8);
+        let big = access.endian == ir_core::ast::Endian::Big;
+        let key = (table, site.transfer, site.extension, bits, big);
+        if let Some(&layout) = extents.get(&key) {
+            return Some(layout);
+        }
+        // Each probe, the terminating one included, spends the slot-read budget
+        // first; a scan it cuts short is not a cached layout.
+        let word = ir_core::ast::Access { align: width as u16, ..access };
+        let mut prefix = 0u64;
+        let mut first_words = [0u64; 3];
+        let mut first_present = [false; 3];
+        while prefix < MAX_DISPATCH_WORDS {
+            *slot_reads += 1;
+            if *slot_reads > MAX_FIELD_COMPARISONS {
+                return None;
+            }
+            let Some(at) = table.checked_add(prefix.saturating_mul(width)) else { break };
+            if prefix > 0 && stored_tables.contains_key(&at) {
+                break;
+            }
+            let Some(raw) = image.read(at, word).map(|w| w.low_u64()) else { break };
+            if (prefix as usize) < 3 {
+                first_words[prefix as usize] = raw;
+                first_present[prefix as usize] = true;
+            }
+            if raw == 0 || decode(site, raw).is_some() {
+                prefix += 1;
+            } else {
+                break;
+            }
+        }
+        let mut fat_extent = 0u64;
+        // Metadata-headed fat-pointer vtable: `[drop_or_null, size, align, method_0, ...]`.
+        // Word 0 was null or a known entry (`prefix >= 1`); for zero-sized types `prefix`
+        // stops at word 2 (`align`), otherwise at word 1 (`size`). Require non-code `size`
+        // and power-of-two `align` dividing `size` within signed address bounds, followed
+        // by non-null known entries from word 3 onward.
+        if (prefix == 1 || prefix == 2) && (32..=64).contains(&bits) {
+            let max_meta = (1u64 << (u32::from(bits) - 1)) - 1;
+            let probe = |k: usize, slot_reads: &mut usize| -> Result<Option<u64>, ()> {
+                let Some(at) = table.checked_add((k as u64).saturating_mul(width)) else { return Ok(None) };
+                if stored_tables.contains_key(&at) {
+                    return Ok(None);
+                }
+                if first_present[k] {
+                    return Ok(Some(first_words[k]));
+                }
+                *slot_reads += 1;
+                if *slot_reads > MAX_FIELD_COMPARISONS {
+                    return Err(());
+                }
+                Ok(image.read(at, word).map(|w| w.low_u64()))
+            };
+            let valid_header = (|| -> Result<bool, ()> {
+                let Some(w1) = probe(1, slot_reads)? else { return Ok(false) };
+                if w1 > max_meta || decode(site, w1).is_some() {
+                    return Ok(false);
+                }
+                let Some(w2) = probe(2, slot_reads)? else { return Ok(false) };
+                if !w2.is_power_of_two() || w2 > max_meta + 1 || !w1.is_multiple_of(w2) || decode(site, w2).is_some() {
+                    return Ok(false);
+                }
+                *slot_reads += 1;
+                if *slot_reads > MAX_FIELD_COMPARISONS {
+                    return Err(());
+                }
+                let Some(at3) = table.checked_add(3u64.saturating_mul(width)) else { return Ok(false) };
+                if stored_tables.contains_key(&at3) {
+                    return Ok(false);
+                }
+                let Some(w3) = image.read(at3, word).map(|w| w.low_u64()) else { return Ok(false) };
+                Ok(w3 != 0 && decode(site, w3).is_some())
+            })();
+            match valid_header {
+                Err(()) => return None,
+                Ok(true) => {
+                    fat_extent = 4;
+                    while fat_extent < MAX_DISPATCH_WORDS {
+                        *slot_reads += 1;
+                        if *slot_reads > MAX_FIELD_COMPARISONS {
+                            return None;
+                        }
+                        let Some(at) = table.checked_add(fat_extent.saturating_mul(width)) else { break };
+                        if stored_tables.contains_key(&at) {
+                            break;
+                        }
+                        let Some(raw) = image.read(at, word).map(|w| w.low_u64()) else { break };
+                        if raw != 0 && decode(site, raw).is_some() {
+                            fat_extent += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                Ok(false) => {}
+            }
+        }
+        let layout = TableLayout { prefix, fat_extent };
+        extents.insert(key, layout);
+        Some(layout)
+    };
+    let mut query_slot = |
+        site: &IndirectSite,
+        offset: i64,
+        access: ir_core::ast::Access,
+        vptr: Option<i64>,
+        index: u64,
+        image: &ir_passes::ReadOnlyImage<'_>,
+    | -> SlotAnswer {
+        let bits = access.width.bits();
+        let big = access.endian == ir_core::ast::Endian::Big;
+        let query_key = (vptr, offset, access.align, site.transfer, site.extension, bits, big);
+        if let Some(cached) = slot_memo.get(&query_key) {
+            return cached.clone();
+        }
+        let format_key = (site.transfer, site.extension, bits, big);
+        let mut targets = BTreeSet::new();
+        let mut conditions = CodePtrConditions::default();
+        let mut writers = Vec::new();
+        let mut total_writers = 0usize;
+        let mut used_fat_outside_vptr = false;
+        let mut budget_capped = false;
+
+        let mut consider = |
+            table: u64,
+            writer: &Writer<'_>,
+            from_fat_only: bool,
+            extents: &mut BTreeMap<Extent, TableLayout>,
+            slot_reads: &mut usize,
+        | -> bool {
+            *slot_reads += 1;
+            if *slot_reads > MAX_FIELD_COMPARISONS {
+                return false;
+            }
+            let Some(layout) = table_layout(table, site, access, image, extents, slot_reads) else {
+                return false;
+            };
+            let reaches_fat = layout.fat_extent > index && (index == 0 || index >= 3);
+            let reaches = if from_fat_only { reaches_fat } else { layout.prefix > index || reaches_fat };
+            if !reaches {
+                return true;
+            }
+            let Some(slot) = table.checked_add(offset as u64) else { return true };
+            let Some(target) = image.read(slot, access).and_then(|word| decode(site, word.low_u64())) else { return true };
+            targets.insert(target);
+            used_fat_outside_vptr |= from_fat_only;
+            join_conditions(&mut conditions, writer.premises);
+            if let Site::Inst(block, instruction) = writer.site {
+                total_writers += 1;
+                if writers.len() < MAX_WRITERS_PER_SITE {
+                    writers.push(FieldWriter {
+                        function: writer.function,
+                        source: writer.source,
+                        block: block.0,
+                        instruction,
+                        target: target.into(),
+                        base: slot,
+                        stride: 0,
+                        count: Some(1),
+                        parameter: None,
+                        conditions: writer.premises,
+                    });
+                }
+            }
+            true
+        };
+
+        let direct = match vptr {
+            None => &stored_tables,
+            Some(k) => tables_at.get(&k).unwrap_or(&no_tables),
+        };
+        let fat_eligible = index >= 3 || (index == 0 && vptr != Some(0));
+        if fat_eligible && !fat_tables_by_format.contains_key(&format_key) {
+            let width = u64::from(bits / 8);
+            let word = ir_core::ast::Access { align: width as u16, ..access };
+            let mut fat = BTreeMap::new();
+            let mut complete = true;
+            for (&table, writer) in &stored_tables {
+                let Some(layout) = table_layout(table, site, access, image, &mut extents, &mut slot_reads) else {
+                    complete = false;
+                    break;
+                };
+                if layout.fat_extent >= 4 {
+                    fat.insert(table, *writer);
+                }
+            }
+            if complete && width > 0 {
+                for (&table, writer) in &arg_table_candidates {
+                    if stored_tables.contains_key(&table) || !table.is_multiple_of(width)
+                        || decode(site, table).is_some() || image.read(table, word).is_none()
+                    {
+                        continue;
+                    }
+                    let Some(layout) = table_layout(table, site, access, image, &mut extents, &mut slot_reads) else {
+                        complete = false;
+                        break;
+                    };
+                    if layout.fat_extent >= 4 {
+                        fat.insert(table, *writer);
+                    }
+                }
+            }
+            fat_tables_by_format.insert(format_key, complete.then_some(fat));
+        }
+        let fat_map = if fat_eligible {
+            match fat_tables_by_format.get(&format_key) {
+                Some(Some(map)) => Some(map),
+                Some(None) => {
+                    budget_capped = true;
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if !budget_capped {
+            let mut direct_iter = direct.iter().peekable();
+            let mut fat_iter = fat_map.into_iter().flat_map(|m| m.iter()).filter(|(t, _)| !direct.contains_key(t)).peekable();
+            loop {
+                let next_item = match (direct_iter.peek(), fat_iter.peek()) {
+                    (Some(&(&dt, dw)), Some(&(&ft, fw))) => {
+                        if dt <= ft {
+                            direct_iter.next();
+                            Some((dt, dw, false))
+                        } else {
+                            fat_iter.next();
+                            Some((ft, fw, true))
+                        }
+                    }
+                    (Some(&(&dt, dw)), None) => {
+                        direct_iter.next();
+                        Some((dt, dw, false))
+                    }
+                    (None, Some(&(&ft, fw))) => {
+                        fat_iter.next();
+                        Some((ft, fw, true))
+                    }
+                    (None, None) => None,
+                };
+                let Some((table, writer, from_fat_only)) = next_item else { break };
+                if !consider(table, writer, from_fat_only, &mut extents, &mut slot_reads) {
+                    budget_capped = true;
+                    break;
+                }
+            }
+        }
+        let answer = SlotAnswer {
+            targets: Rc::new(targets),
+            conditions,
+            writers,
+            total_writers,
+            used_fat_outside_vptr,
+            budget_capped,
+        };
+        slot_memo.insert(query_key, answer.clone());
+        answer
+    };
+    // The dispatch-slot join shared by computed calls and virtual tail jumps:
+    // fills the row's slot evidence, witnesses and reason, and returns the
+    // candidates, whether the join budget alone left them empty, and whether a
+    // witness rests on ABI conditions.
+    let mut join_slot = |
+        site: &IndirectSite,
+        offset: i64,
+        access: ir_core::ast::Access,
+        vptr: Option<i64>,
+        cap: usize,
+        row: &mut IndirectRecord,
+    | -> (Rc<BTreeSet<Address>>, bool, bool) {
+        row.evidence.slot = Some(DispatchSlot { offset, vptr });
+        let width = i64::from(access.width.bits() / 8);
+        // The slot's index among the table's words, when it names one.
+        let index = (offset >= 0 && width > 0 && offset % width == 0).then(|| (offset / width) as u64);
+        // A candidate is a word of a stored table whose code prefix reaches
+        // it. Trampoline decoding spends a shared budget, so only a site whose
+        // transfer fixes the context can check that prefix; a negative or
+        // unaligned offset names no word. Either way the slot corroborates nothing.
+        let checkable = index.filter(|_| matches!(site.transfer, Some(Transfer::Context(_))));
+        let (mut budget_empty, mut fat_outside, mut abi) = (false, false, false);
+        let targets = if let Some(image) = image && let Some(index) = checkable {
+            let answer = query_slot(site, offset, access, vptr, index, image);
+            let take = answer.writers.len().min(cap);
+            row.evidence.writers.extend_from_slice(&answer.writers[..take]);
+            row.evidence.writers_truncated |= answer.budget_capped || answer.total_writers > cap;
+            join_conditions(&mut row.evidence.conditions, answer.conditions);
+            abi = answer.conditions.abi();
+            budget_empty = answer.budget_capped && answer.targets.is_empty();
+            fat_outside = answer.used_fat_outside_vptr;
+            answer.targets
+        } else {
+            Rc::new(BTreeSet::new())
+        };
+        row.reason = Some(if budget_empty {
+            "join_budget_capped"
+        } else {
+            match (checkable, vptr, targets.is_empty(), fat_outside) {
+                (None, ..) => "slot_extent_not_checkable",
+                (Some(_), Some(_), true, _) => "no_table_stored_at_the_vptr_offset_reaches_the_slot",
+                (Some(_), Some(_), false, false) => "slot_of_readonly_tables_stored_at_the_vptr_offset",
+                (Some(_), Some(_), false, true) | (Some(_), None, false, _) => "slot_of_stored_readonly_tables",
+                (Some(_), None, true, _) => "no_stored_table_holds_a_target_at_the_slot",
+            }
+        }.into());
+        (targets, budget_empty, abi)
+    };
     let mut profile = IndirectProfile::default();
     let (mut tables, mut locations) = (BTreeSet::new(), BTreeSet::new());
     let (mut edges, mut targets_seen): (BTreeMap<Address, Vec<CallEdge>>, BTreeSet<Address>) = Default::default();
@@ -518,6 +867,7 @@ pub(super) fn join(
         let mut written = 0;
         let mut written_writers = 0;
         let rows = records.entry(function).or_insert_with(Vec::new);
+        let tail_sites: BTreeMap<BlockId, &IndirectSite> = item.facts.tail_sites.iter().map(|s| (s.block, s)).collect();
         for jump in &item.discovery.jumps {
             let mut row = IndirectRecord {
                 block: jump.block.map(|b| b.0), source: jump.source, kind: SiteKind::IndirectJump,
@@ -526,6 +876,70 @@ pub(super) fn join(
                 location: None, targets: Vec::new(),
                 evidence: IndirectEvidence::default(),
             };
+            if !jump.closed && jump.targets.is_empty()
+                && let Some(&site) = jump.residual.and_then(|b| tail_sites.get(&b))
+            {
+                row.source = row.source.or_else(|| item.sources.get(&site.block).copied());
+                row.evidence.conditions = site.conditions.into();
+                join_conditions(&mut row.evidence.conditions, premises(function));
+                let mut conditional = !site.conditions.is_empty();
+                let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
+                profile.tail_jumps += usize::from(matches!(site.origin, Some(Origin::Field(_) | Origin::Slot { .. })));
+                let (kind, targets, location) = match &site.origin {
+                    Some(Origin::Field(location)) => {
+                        row.origin = SiteOrigin::Field;
+                        row.location = Some(location.base);
+                        locations.insert(*location);
+                        if let Some((targets, writers, truncated, conditions)) = stored(location, &|raw| decode(site, raw), cap) {
+                            conditional |= conditions.abi();
+                            join_conditions(&mut row.evidence.conditions, conditions);
+                            row.evidence.writers = writers;
+                            row.evidence.writers_truncated = truncated;
+                            row.reason = Some(if targets.is_empty() { "no_admitted_stored_code_pointers" } else { "candidates_not_exhaustive" }.into());
+                            profile.uncorroborated += usize::from(targets.is_empty());
+                            targets_seen.extend(targets.iter().copied());
+                            (Some(EdgeKind::IndirectField), Some(Rc::new(targets)), Some(location.base))
+                        } else {
+                            profile.join_limited += 1;
+                            row.reason = Some("join_budget_capped".into());
+                            (None, None, Some(location.base))
+                        }
+                    }
+                    Some(Origin::Slot { offset, access, vptr }) => {
+                        row.origin = SiteOrigin::TableRun;
+                        let (targets, budget_empty, abi) = join_slot(site, *offset, *access, *vptr, cap, &mut row);
+                        conditional |= abi;
+                        if budget_empty {
+                            profile.join_limited += 1;
+                        } else {
+                            profile.uncorroborated += usize::from(targets.is_empty());
+                        }
+                        targets_seen.extend(targets.iter().copied());
+                        (if budget_empty { None } else { Some(EdgeKind::IndirectTableRun) }, Some(targets), None)
+                    }
+                    _ => (None, None, None),
+                };
+                let kind = if conditional { kind.map(|_| EdgeKind::IndirectAbi) } else { kind };
+                let local = targets.as_deref().unwrap_or(&no_targets);
+                if reserve_targets(&mut written, local.len(), &mut profile, &mut row) {
+                    written_writers += row.evidence.writers.len();
+                    if !local.is_empty() {
+                        row.completeness = Completeness::Corroborated;
+                        row.targets.extend(local.iter().copied().map(Pc::from));
+                        if let (Some(kind), Some(source)) = (kind, row.source) {
+                            profile.edges += local.len();
+                            edges.entry(function).or_default().extend(local.iter().map(|&target| CallEdge {
+                                target: target.into(), kind, source, reads: None, location,
+                            }));
+                        }
+                    }
+                } else {
+                    row.evidence.writers_truncated |= !row.evidence.writers.is_empty();
+                    row.evidence.writers.clear();
+                }
+                rows.push(row);
+                continue;
+            }
             if reserve_targets(&mut written, jump.targets.len(), &mut profile, &mut row) {
                 row.targets.extend(jump.targets.iter().copied().map(Pc::from));
                 if jump.closed {
@@ -680,102 +1094,23 @@ pub(super) fn join(
                 Some(Origin::Slot { offset, access, vptr }) => {
                     profile.table_run += 1;
                     profile.slots += 1;
-                    row.evidence.slot = Some(DispatchSlot { offset: *offset, vptr: *vptr });
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                    let mut targets = BTreeSet::new();
-                    let width = i64::from(access.width.bits() / 8);
-                    // The slot's index among the table's words, when it names one.
-                    let index = (*offset >= 0 && width > 0 && offset % width == 0).then(|| (offset / width) as u64);
-                    // A candidate is a word of a stored table whose code prefix reaches
-                    // it. Trampoline decoding spends a shared budget, so only a site whose
-                    // transfer fixes the context can check that prefix; a negative or
-                    // unaligned offset names no word. Either way the slot corroborates nothing.
-                    let checkable = index.filter(|_| matches!(site.transfer, Some(Transfer::Context(_))));
-                    // A vtable the object holds at `vptr` was stored there. (A pointer
-                    // already adjusted to a base subobject reads at another displacement
-                    // than the constructor's store: that slot stays without targets.)
-                    let tables = match vptr {
-                        Some(vptr) => tables_at.get(vptr).unwrap_or(&no_tables),
-                        None => &stored_tables,
-                    };
-                    if let Some(image) = image && let Some(index) = checkable {
-                        for (&table, writer) in tables {
-                            slot_reads += 1;
-                            if slot_reads > MAX_FIELD_COMPARISONS {
-                                row.evidence.writers_truncated = true;
-                                break;
-                            }
-                            {
-                                // Every word from the table's base through the slot is a
-                                // code pointer (or null): the slot lies inside this table,
-                                // not past its end in whatever data follows.
-                                let big = access.endian == ir_core::ast::Endian::Big;
-                                let key = (table, site.transfer, site.extension, access.width.bits(), big);
-                                let extent = match extents.get(&key) {
-                                    Some(&extent) => extent,
-                                    None => {
-                                        // Each probe, the terminating one included, spends the
-                                        // slot-read budget first; a scan it cuts short is not an extent.
-                                        let word = ir_core::ast::Access { align: width as u16, ..*access };
-                                        let mut extent = 0;
-                                        let mut complete = true;
-                                        while extent < MAX_DISPATCH_WORDS {
-                                            slot_reads += 1;
-                                            if slot_reads > MAX_FIELD_COMPARISONS {
-                                                complete = false;
-                                                break;
-                                            }
-                                            let at = table.wrapping_add(extent * width as u64);
-                                            if !image.read(at, word).is_some_and(|w| w.low_u64() == 0 || decode(site, w.low_u64()).is_some()) {
-                                                break;
-                                            }
-                                            extent += 1;
-                                        }
-                                        if !complete {
-                                            row.evidence.writers_truncated = true;
-                                            break;
-                                        }
-                                        extents.insert(key, extent);
-                                        extent
-                                    }
-                                };
-                                if extent <= index {
-                                    continue;
-                                }
-                            }
-                            let slot = table.wrapping_add_signed(*offset);
-                            let Some(target) = image.read(slot, *access).and_then(|word| decode(site, word.low_u64())) else { continue };
-                            targets.insert(target);
-                            join_conditions(&mut row.evidence.conditions, writer.premises);
-                            let Site::Inst(block, instruction) = writer.site else { continue };
-                            if row.evidence.writers.len() < cap {
-                                row.evidence.writers.push(FieldWriter {
-                                    function: writer.function, source: writer.source, block: block.0, instruction, target: target.into(),
-                                    base: slot, stride: 0, count: Some(1), parameter: None,
-                                    conditions: writer.premises,
-                                });
-                            } else {
-                                row.evidence.writers_truncated = true;
-                            }
-                        }
+                    let (targets, budget_empty, abi) = join_slot(site, *offset, *access, *vptr, cap, row);
+                    conditional |= abi;
+                    if budget_empty {
+                        profile.join_limited += 1;
+                    } else {
+                        profile.uncorroborated += usize::from(targets.is_empty());
                     }
-                    profile.uncorroborated += usize::from(targets.is_empty());
                     targets_seen.extend(targets.iter().copied());
-                    row.reason = Some(match (checkable, vptr, targets.is_empty()) {
-                        (None, ..) => "slot_extent_not_checkable",
-                        (Some(_), Some(_), true) => "no_table_stored_at_the_vptr_offset_reaches_the_slot",
-                        (Some(_), Some(_), false) => "slot_of_readonly_tables_stored_at_the_vptr_offset",
-                        (Some(_), None, true) => "no_stored_table_holds_a_target_at_the_slot",
-                        (Some(_), None, false) => "slot_of_stored_readonly_tables",
-                    }.into());
-                    (Some(EdgeKind::IndirectTableRun), Some(Rc::new(targets)))
+                    (if budget_empty { None } else { Some(EdgeKind::IndirectTableRun) }, Some(targets))
                 }
                 None => {
                     profile.unclassified += 1;
                     (None, None)
                 }
             };
-            let kind = if conditional { kind.map(|_| EdgeKind::IndirectAbi) } else { kind };
+            let mut kind = if conditional { kind.map(|_| EdgeKind::IndirectAbi) } else { kind };
             let local = targets.as_deref().unwrap_or(&no_targets);
             let discovered = if row.kind == SiteKind::ComputedCall {
                 item.discovery.calls.get(&site.block).unwrap_or(&no_discovery)
@@ -803,6 +1138,16 @@ pub(super) fn join(
                 && count == local.len();
             let discovery_complete = count == discovered.len() && discovered.values().all(|&proved| proved);
             if local_complete || discovery_complete {
+                if discovery_complete && !local_complete {
+                    written_writers -= row.evidence.writers.len();
+                    row.origin = SiteOrigin::Unclassified;
+                    row.location = None;
+                    row.evidence = IndirectEvidence {
+                        conditions: premises(function),
+                        ..IndirectEvidence::default()
+                    };
+                    kind = None;
+                }
                 row.completeness = Completeness::Exhaustive;
                 row.reason = None;
             } else {
@@ -987,6 +1332,86 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn metadata_headed_fat_pointer_vtables_and_virtual_tail_jumps_corroborate_cleanly() -> Result<(), String> {
+        let at = |pc: u64| Address { context: ContextId(0), pc };
+        let words: [u32; 22] = [
+            // 0x1000: ZST fat-pointer vtable (drop=0, size=0, align=1, methods=[0x2000, 0x2010])
+            0, 0, 1, 0x2000, 0x2010,
+            // 0x1014: adjacent ZST fat-pointer vtable (drop=0, size=0, align=1, method=[0x2020])
+            // Must NOT bleed into 0x1000 at slot +0x14 (index 5)!
+            0, 0, 1, 0x2020,
+            // 0x1024: non-ZST fat-pointer vtable (drop=0x2030, size=24, align=8, method=[0x2040])
+            0x2030, 24, 8, 0x2040,
+            // 0x1034: invalid header (align=3 not power of two) -> rejected at slot +0x0c
+            0, 6, 3, 0x2050,
+            // 0x1044: invalid header (size=12 not multiple of align=8) -> rejected at slot +0x0c
+            0, 12, 8, 0x2060,
+            // 0x1054: direct C++ vtable at vptr=0 for tail jump test
+            0x3000,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spans = [(0x1000u64, bytes.as_slice())];
+        let image = ir_passes::ReadOnlyImage::new(&spans)?;
+        let code = [0x2000, 0x2010, 0x2020, 0x2030, 0x2040, 0x2050, 0x2060, 0x3000];
+        let entry = |a: Address| code.contains(&a.pc);
+        let access = ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
+        let slot = |n: u32, offset, vptr| IndirectSite {
+            block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
+            origin: Some(Origin::Slot { offset, access, vptr }), extension: None, conditions: Default::default(),
+        };
+        // Stored into an unrolled fat-pointer array at offsets +4, +12, +20, +28, +36; C++ table at +0.
+        let stores = [
+            (0, 0x1000, 4),
+            (1, 0x1014, 12),
+            (2, 0x1024, 20),
+            (3, 0x1034, 28),
+            (4, 0x1044, 36),
+            (5, 0x1054, 0),
+        ];
+        let sites = vec![
+            slot(0, 12, Some(8)),  // method 0 (+0x0c) via container fat-ptr at +8 -> 0x2000, 0x2020, 0x2040 (NOT 0x2050/0x2060)
+            slot(1, 16, Some(8)),  // method 1 (+0x10) -> only 0x1000 reaches index 4 -> 0x2010
+            slot(2, 20, Some(8)),  // method 2 (+0x14) -> 0x1000 stops before 0x1014's null drop! -> empty
+            slot(3, 0, Some(16)),  // drop_in_place (+0x00) via fat-ptr at +16 -> 0x2030 (NOT C++ 0x3000 at vptr=0!)
+            slot(4, 8, Some(4)),   // header word 2 (`align`) -> not code -> empty
+        ];
+        let tail_sites = vec![slot(5, 0, Some(0))];
+        let discovery = Discovered {
+            jumps: vec![DiscoveredJump {
+                block: Some(BlockId(5)), residual: Some(BlockId(5)), source: Some(Pc::from(at(0x180))),
+                constant: false, closed: false, targets: BTreeSet::new(),
+            }],
+            ..Discovered::default()
+        };
+        let facts = Facts {
+            sites,
+            tail_sites,
+            table_stores: stores.iter().map(|&(n, table, _)| (Site::Inst(BlockId(9), n), table)).collect(),
+            table_store_offsets: stores.iter().map(|&(n, _, k)| (Site::Inst(BlockId(9), n), k)).collect(),
+            ..Facts::default()
+        };
+        let sources = (0..6).map(|n| (BlockId(n), Pc::from(at(0x100 + 4 * u64::from(n))))).collect();
+        let collected = BTreeMap::from([(at(0x100), Collected { facts, sources, writer_sources: BTreeMap::new(), discovery })]);
+        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &entry, Some(&image), &|_| Default::default());
+        let rows = &joined.records[&at(0x100)];
+        let by_block = |b: u32| rows.iter().find(|r| r.block == Some(b)).expect("row");
+        let pcs = |b: u32| by_block(b).targets.iter().map(|&pc| Address::from(pc).pc).collect::<Vec<_>>();
+        assert_eq!(pcs(0), [0x2000, 0x2020, 0x2040]);
+        assert_eq!(by_block(0).reason.as_deref(), Some("slot_of_stored_readonly_tables"));
+        assert_eq!(pcs(1), [0x2010]);
+        assert_eq!(pcs(2), Vec::<u64>::new(), "adjacent ZST vtable must not bleed into preceding vtable");
+        assert_eq!(pcs(3), [0x2030], "fat-pointer drop_in_place matches without pulling in vptr=0 C++ tables");
+        assert_eq!(pcs(4), Vec::<u64>::new());
+        // Virtual tail jump (`IndirectJump` at block 5) gets full dispatch-slot corroboration and call edge.
+        assert_eq!((by_block(5).kind, by_block(5).origin, by_block(5).completeness),
+            (SiteKind::IndirectJump, SiteOrigin::TableRun, Completeness::Corroborated));
+        assert_eq!(by_block(5).evidence.slot, Some(DispatchSlot { offset: 0, vptr: Some(0) }));
+        assert_eq!(pcs(5), [0x3000]);
+        assert!(joined.edges[&at(0x100)].iter().any(|e| Address::from(e.target).pc == 0x3000 && e.kind == EdgeKind::IndirectTableRun));
+        Ok(())
+    }
+
     /// Seeded differential for dispatch slots against a direct reading of the
     /// rule (tables stored at the vptr offset, in read-only memory, whose code
     /// prefix reaches the slot), with mutant controls: a join that ignored the
@@ -1011,19 +1436,42 @@ mod tests {
         let is_code = |w: u64| (0x2000..0x2400).contains(&w) && w.is_multiple_of(0x10);
         const WRITABLE: u64 = 0x9000;
         #[derive(Clone, Copy)]
-        enum Mutant { Exact, AnyVptr, NoExtent, Writable }
-        let (mut killed, cases) = ([false; 3], env("IR_FUZZ_CASES", 256));
+        enum Mutant { Exact, AnyVptr, NoExtent, Writable, BadHeader }
+        let (mut killed, cases) = ([false; 4], env("IR_FUZZ_CASES", 256));
         for case in 0..cases {
-            // Tables back to back in read-only memory, some ended by a data word,
-            // and a few in memory the image does not hold read-only.
+            // Tables back to back in read-only memory (both direct C++ prefix tables
+            // and metadata-headed fat-pointer tables, plus malformed header near-misses),
+            // some ended by a data word, and a few in memory the image does not hold read-only.
             let mut words: Vec<u32> = Vec::new();
             let mut writable: Vec<u32> = Vec::new();
             let mut tables = Vec::new();
             for _ in 0..1 + next(5) {
                 let (list, base) = if next(6) == 0 { (&mut writable, WRITABLE) } else { (&mut words, 0x1000) };
                 tables.push(base + 4 * list.len() as u64);
-                for _ in 0..1 + next(5) {
-                    list.push(if next(5) == 0 { 0 } else { 0x2000 + 0x10 * next(64) as u32 });
+                match next(5) {
+                    // Valid metadata-headed fat-pointer vtable: [drop_or_0, size, align, methods...]
+                    0 => {
+                        let align = 1u32 << next(4);
+                        let size = align * next(5) as u32;
+                        list.push(if next(2) == 0 { 0 } else { 0x2000 + 0x10 * next(64) as u32 });
+                        list.push(size);
+                        list.push(align);
+                        for _ in 0..1 + next(4) {
+                            list.push(0x2000 + 0x10 * next(64) as u32);
+                        }
+                    }
+                    // Near-miss invalid metadata header: non-power-of-two align or unaligned size.
+                    1 => {
+                        list.push(0);
+                        list.push(7);
+                        list.push(3);
+                        list.push(0x2000 + 0x10 * next(64) as u32);
+                    }
+                    _ => {
+                        for _ in 0..1 + next(5) {
+                            list.push(if next(5) == 0 { 0 } else { 0x2000 + 0x10 * next(64) as u32 });
+                        }
+                    }
                 }
                 if next(3) != 0 {
                     list.push(0x5555);
@@ -1079,13 +1527,58 @@ mod tests {
                 if offset < 0 || offset % 4 != 0 || trampoline {
                     return out;
                 }
-                let stored = stores.iter().filter(|&&(_, k)| matches!(mutant, Mutant::AnyVptr) || vptr.is_none_or(|v| v == k));
-                for table in stored.map(|&(table, _)| table).collect::<BTreeSet<_>>() {
+                let index = (offset / 4) as u64;
+                let all_tables: BTreeSet<u64> = stores.iter().map(|&(table, _)| table).collect();
+                let boundary = |mutant: Mutant, at: u64| !matches!(mutant, Mutant::NoExtent) && all_tables.contains(&at);
+                let layout = |table: u64| -> (u64, u64) {
+                    let prefix = (0..MAX_DISPATCH_WORDS)
+                        .take_while(|&k| {
+                            (k == 0 || !boundary(mutant, table + 4 * k))
+                                && word(mutant, table + 4 * k).is_some_and(|w| w == 0 || is_code(w))
+                        })
+                        .count() as u64;
+                    let mut fat = 0u64;
+                    if (prefix == 1 || prefix == 2)
+                        && !boundary(mutant, table + 4)
+                        && !boundary(mutant, table + 8)
+                        && !boundary(mutant, table + 12)
+                    {
+                        let (w1, w2, w3) = (word(mutant, table + 4), word(mutant, table + 8), word(mutant, table + 12));
+                        let ok = match (w1, w2, w3) {
+                            (Some(w1), Some(w2), Some(w3)) if matches!(mutant, Mutant::BadHeader) => {
+                                !is_code(w1) && !is_code(w2) && w3 != 0 && is_code(w3)
+                            }
+                            (Some(w1), Some(w2), Some(w3)) => {
+                                w1 <= 0x7fff_ffff && !is_code(w1)
+                                    && w2.is_power_of_two() && w2 <= 0x8000_0000 && w1.is_multiple_of(w2) && !is_code(w2)
+                                    && w3 != 0 && is_code(w3)
+                            }
+                            _ => false,
+                        };
+                        if ok {
+                            fat = 4 + (4..MAX_DISPATCH_WORDS)
+                                .take_while(|&k| {
+                                    !boundary(mutant, table + 4 * k)
+                                        && word(mutant, table + 4 * k).is_some_and(|w| w != 0 && is_code(w))
+                                })
+                                .count() as u64;
+                        }
+                    }
+                    (prefix, fat)
+                };
+                for &table in &all_tables {
+                    let at_vptr = matches!(mutant, Mutant::AnyVptr)
+                        || vptr.is_none_or(|v| stores.iter().any(|&(t, k)| t == table && k == v));
+                    let (prefix, fat) = layout(table);
+                    let reaches_fat = fat > index && (index == 0 || index >= 3);
+                    let cross_fat = fat > index && (index >= 3 || (index == 0 && vptr != Some(0)));
                     if !matches!(mutant, Mutant::NoExtent) {
-                        let extent = (0..).take_while(|&k| word(mutant, table + 4 * k).is_some_and(|w| w == 0 || is_code(w))).count() as i64;
-                        if extent <= offset / 4 {
+                        let reaches = if at_vptr { prefix > index || reaches_fat } else { cross_fat };
+                        if !reaches {
                             continue;
                         }
+                    } else if !at_vptr && !cross_fat {
+                        continue;
                     }
                     out.extend(word(mutant, table.wrapping_add_signed(offset)).filter(|&w| is_code(w)));
                 }
@@ -1103,12 +1596,12 @@ mod tests {
                 assert_eq!(row.evidence.slot, Some(DispatchSlot { offset, vptr }));
                 let uncheckable = offset < 0 || offset % 4 != 0 || trampoline;
                 assert_eq!(row.reason.as_deref() == Some("slot_extent_not_checkable"), uncheckable, "case {case} site {n}: {:?}", row.reason);
-                for (kill, mutant) in killed.iter_mut().zip([Mutant::AnyVptr, Mutant::NoExtent, Mutant::Writable]) {
+                for (kill, mutant) in killed.iter_mut().zip([Mutant::AnyVptr, Mutant::NoExtent, Mutant::Writable, Mutant::BadHeader]) {
                     *kill |= rule(mutant, offset, vptr, trampoline) != got;
                 }
             }
         }
-        assert_eq!(killed, [true; 3], "mutants (any vptr, no extent, writable table) survived {cases} cases");
+        assert_eq!(killed, [true; 4], "mutants (any vptr, no extent, writable table, bad header) survived {cases} cases");
         Ok(())
     }
 
@@ -1233,5 +1726,64 @@ mod tests {
         assert_eq!(row.evidence.writers.len(), MAX_WRITERS_PER_SITE);
         assert!(row.evidence.writers_truncated);
         assert_eq!(joined.profile.writer_limited, 1);
+    }
+
+    #[test]
+    fn argument_passed_fat_vtables_negative_vptr_drops_and_discovery_closed_slots() -> Result<(), String> {
+        let at = |pc: u64| Address { context: ContextId(0), pc };
+        let words: [u32; 7] = [
+            // 0x1000: register-passed fat-pointer vtable (never stored via `table_stores`)
+            0x2000, 16, 8, 0x2010,
+            // 0x1010: arbitrary non-vtable read-only argument data
+            0, 7,
+            // 0x1018: direct C++ vtable stored at vptr=0
+            0x3000,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spans = [(0x1000u64, bytes.as_slice())];
+        let image = ir_passes::ReadOnlyImage::new(&spans)?;
+        let code = [0x2000, 0x2010, 0x3000, 0x4000];
+        let entry = |a: Address| code.contains(&a.pc);
+        let access = ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
+        let slot = |n: u32, offset, vptr| IndirectSite {
+            block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
+            origin: Some(Origin::Slot { offset, access, vptr }), extension: None, conditions: Default::default(),
+        };
+        let discovery = Discovered {
+            calls: BTreeMap::from([(BlockId(2), BTreeMap::from([(at(0x3000), true)]))]),
+            ..Discovered::default()
+        };
+        let facts = Facts {
+            sites: vec![
+                slot(0, 12, None),      // trait method (+0x0c) from register-passed fat-ptr vtable 0x1000
+                slot(1, 0, Some(-8)),   // reverse-cursor Vec<Box<dyn Trait>>::drop at vptr=-8 -> 0x2000 only
+                slot(2, 0, Some(0)),    // slot independently proved exhaustive by discovery -> Constant, no slot metadata
+            ],
+            table_stores: vec![(Site::Inst(BlockId(9), 0), 0x1018)],
+            table_store_offsets: vec![(Site::Inst(BlockId(9), 0), 0)],
+            table_arguments: vec![
+                (at(0x500), RegId(1), 0x1000),
+                (at(0x500), RegId(1), 0x1010),
+                (at(0x500), RegId(1), 0x2000), // code address must not be misread as a fat-pointer table
+            ],
+            ..Facts::default()
+        };
+        let sources = (0..3).map(|n| (BlockId(n), Pc::from(at(0x100 + 4 * u64::from(n))))).collect();
+        let collected = BTreeMap::from([(at(0x100), Collected { facts, sources, writer_sources: BTreeMap::new(), discovery })]);
+        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &entry, Some(&image),
+            &|fn_addr| CodePtrConditions { declared_body: fn_addr == at(0x100), ..Default::default() });
+        let rows = &joined.records[&at(0x100)];
+        assert_eq!(rows[0].targets, [Pc::from(at(0x2010))]);
+        assert!(rows[0].evidence.writers.is_empty(), "argument-passed vtable has no memory-store FieldWriter");
+        assert!(rows[0].evidence.conditions.declared_body);
+        assert_eq!(rows[1].targets, [Pc::from(at(0x2000))], "vptr=-8 matches fat-pointer drop without vptr=0 C++ table");
+        assert_eq!(rows[2].completeness, Completeness::Exhaustive);
+        assert_eq!(rows[2].origin, SiteOrigin::Unclassified);
+        assert_eq!(rows[2].evidence.slot, None, "discovery-closed row must not carry unproved slot metadata");
+        assert!(rows[2].evidence.writers.is_empty());
+        assert_eq!(rows[2].targets, [Pc::from(at(0x3000))]);
+        assert!(!joined.edges.get(&at(0x100)).into_iter().flatten().any(|e| e.source == Pc::from(at(0x108))),
+            "discovery-proved target must not receive a duplicate indirect edge");
+        Ok(())
     }
 }
