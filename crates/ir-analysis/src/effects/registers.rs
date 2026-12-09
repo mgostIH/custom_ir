@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, ops::Range};
 
 use ir_core::{ast::*, memory::{MemoryContract, RegisterEffect}};
 
-use super::{Effects, Work};
+use super::{Effects, summarize::Work};
 use crate::{frame::Frame, module::components::callee_first, value::ValueAnalysis};
 
 const MAX_WORK: usize = 2_000_000;

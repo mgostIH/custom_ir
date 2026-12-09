@@ -1,0 +1,489 @@
+//! Interprocedural effect transfer and convergence.
+
+use super::address::MemoryRegion;
+use super::coalesce::{insert_bounded, insert_region};
+use super::local::{Call, Callee, Imports, local};
+use super::registers;
+use super::summary::{Effects, PROPAGATED_REGIONS, Transfers, UnknownCause, UnknownCauses};
+use arch_common::Abi;
+use crate::Analysis;
+use crate::module::components::callee_first;
+use ir_core::ast::{BlockId, Function, RegId};
+use ir_core::memory::MemoryContract;
+use ir_core::provenance::{Address, Provenance};
+use std::collections::{BTreeMap, VecDeque};
+
+pub(super) const MAX_WORK: usize = 2_000_000;
+
+pub struct Budget(pub(super) usize);
+
+impl Budget {
+    pub fn spend(&mut self, work: usize) -> Result<(), String> {
+        self.0 = self
+            .0
+            .checked_sub(work)
+            .ok_or("effect summary work budget exceeded")?;
+        Ok(())
+    }
+}
+
+pub(super) struct Work {
+    pending: VecDeque<usize>,
+    queued: Vec<bool>,
+}
+
+impl Work {
+    pub(super) fn new(size: usize) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            queued: vec![false; size],
+        }
+    }
+
+    pub(super) fn push(&mut self, id: usize) {
+        if !std::mem::replace(&mut self.queued[id], true) {
+            self.pending.push_back(id);
+        }
+    }
+
+    pub(super) fn pop(&mut self) -> Option<usize> {
+        let id = self.pending.pop_front()?;
+        self.queued[id] = false;
+        Some(id)
+    }
+}
+
+fn add_flag(current: &mut bool, incoming: bool) -> bool {
+    incoming && !std::mem::replace(current, true)
+}
+
+#[derive(Clone, Copy)]
+struct TransferPolicy {
+    keep_origins: bool,
+    legacy_register_inputs: bool,
+}
+
+/// SP and the ABI callee-saved registers: what frame recovery keeps across every call.
+#[derive(Clone, Copy)]
+struct Kept<'a> {
+    stack: RegId,
+    callee_saved: &'a [RegId],
+}
+
+impl Kept<'_> {
+    fn contains(self, reg: RegId) -> bool {
+        reg == self.stack || self.callee_saved.contains(&reg)
+    }
+}
+
+/// Import `from`, the summary of the callee at `call`, into `into`. With
+/// `merge` (a callee outside this function's component, whose summary is
+/// final), a region past the caller's limit merges into a nearby one.
+#[allow(clippy::too_many_arguments)]
+fn transfer(
+    into: &mut Effects,
+    from: &Effects,
+    call: &Call<'_>,
+    kept: Kept<'_>,
+    limits: (usize, usize),
+    merge: bool,
+    policy: TransferPolicy,
+    budget: &mut Budget,
+) -> Result<bool, String> {
+    let stack = kept.stack;
+    let TransferPolicy { keep_origins, legacy_register_inputs } = policy;
+    budget.spend(
+        1 + (if legacy_register_inputs { from.register_inputs.len() } else { 0 })
+            + from.register_outputs.len()
+            + from.memory_reads.len()
+            + from.memory_writes.len()
+            + from.stateful_callees.len()
+            + if keep_origins {
+                from.transitive_callees.len() + from.immutable_reads.len()
+            } else {
+                0
+            },
+    )?;
+    let before = (
+        into.register_inputs.len(),
+        into.register_outputs.len(),
+        into.nested_clobbers.len(),
+        into.transitive_callees.len(),
+        into.immutable_reads.len(),
+        into.stateful_callees.len(),
+    );
+    if legacy_register_inputs {
+        into.register_inputs.extend(
+            from.register_inputs.iter().filter(|&r| !call.overwritten.contains(r)),
+        );
+    }
+    into.register_outputs.extend(&from.register_outputs);
+    for &reg in from.register_outputs.iter().filter(|&&r| !call.preserves(from, r)) {
+        if into.nested_clobbers.insert(reg) && kept.contains(reg) {
+            into.nested_saved_clobber = true;
+        }
+    }
+    into.stateful_callees.extend(&from.stateful_callees);
+    if keep_origins {
+        into.transitive_callees.extend(&from.transitive_callees);
+        into.immutable_reads.extend(&from.immutable_reads);
+    }
+    let mut changed = before
+        != (
+            into.register_inputs.len(),
+            into.register_outputs.len(),
+            into.nested_clobbers.len(),
+            into.transitive_callees.len(),
+            into.immutable_reads.len(),
+            into.stateful_callees.len(),
+        );
+    let (indirect, unknown_read, unknown_write) = from.coverage_for(call.token);
+    changed |= add_flag(&mut into.unresolved_indirect, indirect);
+    changed |= add_flag(&mut into.device_read, from.device_read);
+    changed |= add_flag(&mut into.device_write, from.device_write);
+    changed |= add_flag(&mut into.trap, from.trap);
+    changed |= add_flag(&mut into.barrier, from.barrier);
+    changed |= add_flag(&mut into.trap_resumes, from.trap_resumes);
+    changed |= add_flag(&mut into.read_input, from.read_input);
+    changed |= add_flag(&mut into.register_observer, from.register_observer);
+    changed |= add_flag(&mut into.unknown_call, from.unknown_call);
+    changed |= add_flag(&mut into.unknown_memory_read, unknown_read);
+    changed |= add_flag(&mut into.unknown_memory_write, unknown_write);
+    // What arises at this call, noted at its terminator as well.
+    let mut arose = UnknownCauses::default();
+    if !from.mode_matches(call.token) {
+        arose.both(UnknownCause::LinkMode);
+    } else if matches!(call.callee, Callee::Stateful(_)) {
+        if unknown_read { arose.read.insert(UnknownCause::StatefulReceipt); }
+        if unknown_write { arose.write.insert(UnknownCause::StatefulReceipt); }
+    }
+    changed |= add_flag(&mut into.guarded, from.guarded);
+    changed |= add_flag(&mut into.range_specialized, from.range_specialized);
+    changed |= add_flag(&mut into.declared, from.declared);
+    changed |= add_flag(&mut into.proved_receipt, from.proved_receipt);
+    changed |= add_flag(&mut into.linked, from.linked);
+    for &read in &from.memory_reads {
+        call.rebase(read, stack, |region| {
+            changed |= insert_bounded(&mut into.memory_reads, &mut into.unknown_memory_read, &mut arose.read,
+                region, (limits.0, merge), UnknownCause::CalleeRebase);
+        });
+    }
+    for &write in &from.memory_writes {
+        call.rebase(write, stack, |region| {
+            changed |= insert_bounded(&mut into.memory_writes, &mut into.unknown_memory_write, &mut arose.write,
+                region, (limits.1, merge), UnknownCause::CalleeRebase);
+        });
+    }
+    into.note_at_call(call.block, arose);
+    Ok(changed)
+}
+
+/// A trampoline call with proved targets: the trampoline's register writes,
+/// then each target's summary entered with the call's registers, but for those
+/// the trampoline writes (a region based on one gets no place).
+fn transfer_through(
+    effects: &mut [Effects],
+    (caller, call): (usize, &Call<'_>),
+    imports: Option<Imports<'_>>,
+    (kept, limits, component): (Kept<'_>, (usize, usize), &[usize]),
+    policy: TransferPolicy,
+    budget: &mut Budget,
+) -> Result<bool, String> {
+    let summary = |effects: &[Effects], callee: &Callee<'_>| -> Result<Effects, String> {
+        Ok(match *callee {
+            Callee::Resident(i) => effects[i].clone(),
+            Callee::Imported(addr, key) => imports.and_then(|m| m.get(addr, key)).ok_or("missing callee effects")?.clone(),
+            Callee::Stateful(from) => from.clone(),
+        })
+    };
+    let trampoline = summary(effects, &call.callee)?;
+    budget.spend(1 + trampoline.register_outputs.len())?;
+    let written = &trampoline.register_outputs;
+    let into = &mut effects[caller];
+    let before = (into.register_outputs.len(), into.nested_clobbers.len());
+    into.register_outputs.extend(written);
+    for &reg in written.iter().filter(|&&r| !call.preserves(&trampoline, r)) {
+        if into.nested_clobbers.insert(reg) && kept.contains(reg) {
+            into.nested_saved_clobber = true;
+        }
+    }
+    let mut changed = before != (into.register_outputs.len(), into.nested_clobbers.len());
+    let entered = Call {
+        regs: call.regs.iter().filter(|(reg, _)| !written.contains(reg)).map(|(&reg, &loc)| (reg, loc)).collect(),
+        elements: call.elements.iter().filter(|(reg, _)| !written.contains(reg)).map(|(&reg, &element)| (reg, element)).collect(),
+        alternatives: call.alternatives.iter().filter(|(reg, _)| !written.contains(reg)).map(|(&reg, &places)| (reg, places)).collect(),
+        overwritten: call.overwritten.clone(),
+        through: Vec::new(),
+        ..*call
+    };
+    for (_, callee) in &call.through {
+        let from = summary(effects, callee)?;
+        let merge = match *callee {
+            Callee::Resident(i) => component[caller] != component[i],
+            Callee::Imported(..) | Callee::Stateful(_) => true,
+        };
+        changed |= transfer(&mut effects[caller], &from, &entered, kept, limits, merge, policy, budget)?;
+    }
+    Ok(changed)
+}
+
+fn transfer_self(
+    into: &mut Effects,
+    call: &Call<'_>,
+    kept: Kept<'_>,
+    limits: (usize, usize),
+    scratch: &mut Vec<Option<MemoryRegion>>,
+    budget: &mut Budget,
+) -> Result<bool, String> {
+    // All non-memory information from a self-edge is already included. Stage only
+    // the rebased regions so a single edge observes the previous iteration's set.
+    // The nested activation writes what this one may write and, by induction on
+    // the recursion depth, restores what this one proves it restores.
+    budget.spend(into.register_outputs.len())?;
+    let unrestored: Vec<_> = into.register_outputs.iter().copied().filter(|&r| !call.preserves(into, r)).collect();
+    let before = into.nested_clobbers.len();
+    for reg in unrestored {
+        if into.nested_clobbers.insert(reg) && kept.contains(reg) {
+            into.nested_saved_clobber = true;
+        }
+    }
+    let mut changed = into.nested_clobbers.len() != before;
+    let mut arose = UnknownCauses::default();
+    if !into.mode_matches(call.token) {
+        changed |= add_flag(&mut into.unresolved_indirect, true);
+        changed |= add_flag(&mut into.unknown_memory_read, true);
+        changed |= add_flag(&mut into.unknown_memory_write, true);
+        arose.both(UnknownCause::LinkMode);
+    }
+    for (regions, unknown, causes, limit) in [
+        (
+            &mut into.memory_reads,
+            &mut into.unknown_memory_read,
+            &mut arose.read,
+            limits.0,
+        ),
+        (
+            &mut into.memory_writes,
+            &mut into.unknown_memory_write,
+            &mut arose.write,
+            limits.1,
+        ),
+    ] {
+        budget.spend(1 + regions.len())?;
+        for &region in regions.iter() {
+            call.rebase(region, kept.stack, |placed| scratch.push(placed));
+        }
+        for region in scratch.drain(..) {
+            changed |= insert_region(regions, unknown, causes, region, limit, UnknownCause::CalleeRebase);
+        }
+    }
+    into.note_at_call(call.block, arose);
+    Ok(changed)
+}
+
+/// Summarize the exact verified functions and ABI used for `analysis`. Unmodeled
+/// addresses, missing callees, and widened regions are explicitly unknown.
+/// An admitted bound footprint contributes conditional byte envelopes and
+/// register may-effects; a rejected call stays unknown.
+/// Register values across calls follow the ABI's callee-saved and stack-return conventions.
+pub fn summarize(
+    functions: &BTreeMap<Address, Function>,
+    analysis: &Analysis,
+    abi: &Abi<'_>,
+) -> Result<BTreeMap<Address, Effects>, String> {
+    summarize_with_memory(functions, analysis, abi, MemoryContract::Normal)
+}
+
+/// As [`summarize`], with an explicit fault-register observation contract.
+pub fn summarize_with_memory(
+    functions: &BTreeMap<Address, Function>,
+    analysis: &Analysis,
+    abi: &Abi<'_>,
+    memory: MemoryContract,
+) -> Result<BTreeMap<Address, Effects>, String> {
+    summarize_impl(functions, analysis, abi, None, &Transfers::default(), None, memory)
+        .map(|run| run.effects)
+}
+
+pub(super) struct Run<'a> {
+    pub(super) effects: BTreeMap<Address, Effects>,
+    pub(super) calls: Vec<Vec<Call<'a>>>,
+    pub(super) components: Vec<Vec<usize>>,
+    pub(super) component: Vec<usize>,
+}
+
+pub(super) fn summarize_impl<'a>(
+    functions: &BTreeMap<Address, Function>,
+    analysis: &'a Analysis,
+    abi: &Abi<'_>,
+    imports: Option<Imports<'_>>,
+    transfers: &Transfers,
+    sources: Option<&BTreeMap<Address, Provenance>>,
+    memory: MemoryContract,
+) -> Result<Run<'a>, String> {
+    let keep_origins = imports.is_none();
+    if abi.pointer_width.bits() > 64 {
+        return Err("effect summary pointer width exceeds 64 bits".into());
+    }
+    let indices: BTreeMap<_, _> = functions.keys().copied().zip(0..).collect();
+    let mut budget = Budget(MAX_WORK);
+    for (&key, f) in functions {
+        ir_core::verify::verify(f).map_err(|e| format!("{key:?}: {e}"))?;
+    }
+    // Callees before their callers along static calls, so a walk reads what
+    // a finished resident callee returns. Any order is sound: a callee not
+    // walked yet gives no return origin. This one only adds precision.
+    let static_edges: Vec<Vec<usize>> = functions.values().map(|f| f.blocks.iter()
+        .filter_map(|b| crate::extract::destination(&b.term).and_then(|target| indices.get(&target).copied()))
+        .collect()).collect();
+    let bodies: Vec<_> = functions.iter().collect();
+    let mut done: Vec<Option<(Effects, Vec<Call<'a>>)>> = (0..functions.len()).map(|_| None).collect();
+    for n in callee_first(&static_edges).into_iter().flatten() {
+        let (&key, f) = bodies[n];
+        let resident = |target: Address| done[indices[&target]].as_ref().map(|(e, _)| e);
+        let walked = local((key, f), analysis, abi, &indices, imports, &resident, sources, &mut budget, transfers)?;
+        let mut walked = walked;
+        walked.0.proved_receipt = transfers.proved_receipts.contains(&key);
+        done[n] = Some(walked);
+    }
+    let (mut effects, calls): (Vec<_>, Vec<_>) = done.into_iter().map(|walked| walked.expect("every function walked")).unzip();
+    let mut register_graph = registers::Graph::default();
+    for ((&key, f), sites) in functions.iter().zip(&calls) {
+        let mut sites = sites.iter().peekable();
+        let dead = |block: BlockId| transfers.dead.contains(&(key, block));
+        let exits = registers::Exits { incomplete: transfers.incomplete.contains(&key), dead: &dead };
+        register_graph.add(f, Some(&analysis.ranges[&key]), Some(&analysis.frames[&key]), memory, exits, |block| {
+                match sites.next_if(|call| call.block == block) {
+                    // Several targets: no one callee's register facts.
+                    Some(call) if !call.through.is_empty() => registers::Target::Unknown,
+                    Some(call) => match call.callee {
+                        Callee::Resident(i) => registers::Target::Resident(i),
+                        Callee::Imported(a, key) => registers::Target::Imported(imports.expect("imported call").of(a, key)),
+                        Callee::Stateful(e) => registers::Target::Footprint(e),
+                    },
+                    None => registers::Target::Unknown,
+                }
+            });
+    }
+    let register_facts = register_graph.solve(false);
+    let policy = TransferPolicy { keep_origins, legacy_register_inputs: register_facts.is_none() };
+    if let Some(facts) = register_facts {
+        for (e, facts) in effects.iter_mut().zip(facts) {
+            e.register_inputs = facts.inputs;
+            e.raw_register_inputs = facts.raw_inputs;
+            e.must_write_regs = facts.kills;
+            e.can_return = facts.can_return;
+            e.register_observer |= facts.opaque;
+        }
+    } else {
+        // Keep the original local-write-only may-input propagation, but do
+        // not let any streamed consumer apply a register transfer proof.
+        for e in &mut effects {
+            e.can_return = true;
+            e.register_observer = true;
+        }
+    }
+    let limits: Vec<_> = effects
+        .iter()
+        .map(|e| {
+            (
+                e.memory_reads.len() + PROPAGATED_REGIONS,
+                e.memory_writes.len() + PROPAGATED_REGIONS,
+            )
+        })
+        .collect();
+    let edges: Vec<Vec<_>> = calls
+        .iter()
+        .map(|sites| sites.iter().flat_map(|site| std::iter::once(&site.callee).chain(site.through.iter().map(|(_, callee)| callee)))
+            .filter_map(|callee| match callee {
+                Callee::Resident(i) => Some(*i),
+                Callee::Imported(..) | Callee::Stateful(_) => None,
+            }).collect())
+        .collect();
+    let components = callee_first(&edges);
+    let mut component = vec![0; effects.len()];
+    for (id, members) in components.iter().enumerate() {
+        for &member in members {
+            component[member] = id;
+        }
+    }
+    let mut callers = vec![Vec::new(); effects.len()];
+    for (caller, callees) in edges.into_iter().enumerate() {
+        for callee in callees {
+            if component[caller] == component[callee] {
+                callers[callee].push(caller);
+            }
+        }
+    }
+    let mut work = Work::new(effects.len());
+    let mut scratch = Vec::new();
+    let kept = Kept { stack: abi.stack_pointer, callee_saved: abi.callee_saved };
+    for members in &components {
+        for &caller in members {
+            work.push(caller);
+        }
+        while let Some(caller) = work.pop() {
+            let mut changed = false;
+            for call in &calls[caller] {
+                if !call.through.is_empty() {
+                    changed |= transfer_through(&mut effects, (caller, call), imports, (kept, limits[caller], &component),
+                        policy, &mut budget)?;
+                    continue;
+                }
+                match call.callee {
+                    Callee::Imported(addr, key) => {
+                        let from = imports.and_then(|m| m.get(addr, key)).ok_or("missing callee effects")?;
+                        changed |= transfer(
+                            &mut effects[caller], from, call, kept,
+                            limits[caller], true, policy, &mut budget,
+                        )?;
+                    }
+                    Callee::Stateful(from) => {
+                        changed |= transfer(
+                            &mut effects[caller], from, call, kept,
+                            limits[caller], true, policy, &mut budget,
+                        )?;
+                    }
+                    Callee::Resident(callee) if caller != callee => {
+                        let [into, from] = effects.get_disjoint_mut([caller, callee])
+                            .expect("distinct resident function indices");
+                        changed |= transfer(
+                            into, from, call, kept,
+                            limits[caller], component[caller] != component[callee], policy, &mut budget,
+                        )?;
+                    }
+                    Callee::Resident(_) => {
+                        changed |= transfer_self(
+                            &mut effects[caller], call, kept,
+                            limits[caller], &mut scratch, &mut budget,
+                        )?;
+                    }
+                }
+                let e = &mut effects[caller];
+                if e.nested_saved_clobber && !e.restored_outputs.is_empty() {
+                    // The frame proof that made these writes restorations no longer holds.
+                    let restored = std::mem::take(&mut e.restored_outputs);
+                    e.register_outputs.extend(restored);
+                    changed = true;
+                }
+            }
+            if changed {
+                for &parent in &callers[caller] {
+                    work.push(parent);
+                }
+            }
+        }
+    }
+    for e in &mut effects {
+        if !e.out_write_safe(e.out_write_mode()) { e.out_writes.clear(); }
+        if !e.register_transfer_safe() { e.must_write_regs.clear(); }
+        if let Some(fixed) = &mut e.fixed_return {
+            fixed.bounded = Some((e.unresolved_indirect, e.unknown_memory_read, e.unknown_memory_write));
+            e.unresolved_indirect = true;
+            e.unknown_memory_read = true;
+            e.unknown_memory_write = true;
+            e.unknown_causes.both(UnknownCause::ModeFixedReturn);
+        }
+    }
+    Ok(Run { effects: functions.keys().copied().zip(effects).collect(), calls, components, component })
+}

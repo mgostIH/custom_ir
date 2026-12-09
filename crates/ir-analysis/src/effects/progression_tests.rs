@@ -2,7 +2,10 @@
 //! operation on a [`Location`] and every rebase of a region must keep each
 //! concrete value its operands can hold. Widths of at most eight bits make
 //! the check exhaustive over base values, indexes and wrap at each boundary.
-use super::*;
+use super::origin::{Element, Location, mask, signed};
+use super::{MemoryRegion, RegionBase, Stride};
+use crate::stride::AddressArithmetic;
+use ir_core::ast::{RegId, Width};
 
 const ROOT: u16 = 8;
 

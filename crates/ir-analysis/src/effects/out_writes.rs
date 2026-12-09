@@ -1,4 +1,9 @@
-use super::*;
+use super::flow::State;
+use super::origin::{Location, Origins, mask};
+use super::{Effects, MemoryRegion, RegionBase};
+use crate::{fx::FxHashMap, stride::AddressArithmetic, value::AbsVal};
+use arch_common::Abi;
+use ir_core::ast::{Access, BlockId, RegId, Width};
 
 /// Maximum number of fields kept on any edge or in a published summary.
 pub const MAX_OUT_WRITES: usize = 8;
@@ -226,8 +231,10 @@ pub(super) fn lend(frame: &crate::frame::Frame, block: BlockId, abi: &Abi<'_>, s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::effects::summarize;
     use arch_gba::AAPCS;
-    use ir_core::text::parse;
+    use ir_core::{ast::ContextId, provenance::Address, text::parse};
+    use std::collections::BTreeMap;
 
     fn out_on_paths(other: &str) -> Result<Vec<OutWrite>, String> {
         let entry = Address { context: ContextId(0), pc: 0 };

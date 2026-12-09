@@ -5,8 +5,8 @@
 //! the exporting image's own addresses move to a window of their own
 //! ([`Placement`]), a value that may be one of them is dropped, and a region
 //! that may reach into the image without being based in it is not placed.
-use super::{CellKey, Effects, FixedReturnCoverage, Link, MemoryRegion, OutWrite, RegionBase, Slot, SlotBase, Stride, UnknownCause, UnknownCauses, MAX_LOAD_DEPTH};
-use crate::{extract::Interface, module::Scheme, stride::AddressArithmetic, value::{AbsVal, RemainderClaim, RemainderTransport, ReturnValues}};
+use super::{Effects, FixedReturnCoverage, Link, MemoryRegion, OutWrite, RegionBase, Slot, SlotBase, Stride, UnknownCause, UnknownCauses, MAX_LOAD_DEPTH};
+use crate::{extract::Interface, globals::CellKey, module::Scheme, stride::AddressArithmetic, value::{AbsVal, RemainderClaim, RemainderTransport, ReturnValues}};
 use ir_core::ast::{Access, Endian, RegId, Width};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

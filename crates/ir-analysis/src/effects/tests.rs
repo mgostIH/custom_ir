@@ -1,0 +1,412 @@
+use super::address::{Link, MAX_LOAD_DEPTH, MemoryRegion, RegionBase, Slot, SlotBase, Stride};
+use super::coalesce::{absorb, coalesce, extent, insert_bounded, insert_region};
+use super::origin::{Location, MAX_BOUNDED_SPAN, Origins, mask};
+use super::summary::{
+    CauseSet, Effects, FixedReturnCoverage, LeafAccess, ParameterAccess,
+    PROPAGATED_PARAMETER_ACCESSES, PROPAGATED_REGIONS, UnknownCause,
+};
+use crate::globals::CellKey;
+use crate::stride::AddressArithmetic;
+use crate::value::AbsVal;
+use ir_core::ast::{ContextId, RegId, Width};
+use ir_core::provenance::Address;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[test]
+fn bounded_sum_keeps_the_native_congruence_and_hull() {
+    let anchor = Location::new(RegionBase::Register(RegId(0)), Width::B32).shift(-32);
+    let rows = Location { step: 12, bounds: Some((1, 3)), ..anchor };
+    let cols = Location { step: 8, bounds: Some((2, 4)), ..Location::new(RegionBase::Global(4), Width::B32) };
+    let expected = Location { step: 4, bounds: Some((0, 10)), ..anchor.shift(32) };
+    assert_eq!(rows.sum(cols), Some(expected));
+    assert_eq!(cols.sum(rows), Some(expected));
+    assert_eq!(anchor.sum(cols), Some(Location { base: anchor.base, offset: -28, ..cols }));
+    assert_eq!(rows.sum(Location { bounds: None, ..cols }).map(|loc| loc.bounds), Some(None));
+    // Scaling by -1 flips the step's direction; its discarded bounds
+    // must not be reconstructed by summing it with a bounded term.
+    let reversed = cols.scale(u64::MAX).expect("native scaling");
+    assert_eq!(rows.sum(reversed).map(|loc| loc.bounds), Some(None));
+
+    let before_wrap = Location { step: 8, bounds: Some((0, 2)), ..Location::new(RegionBase::Global(0xf0), Width::B8) };
+    let delta = Location { step: 4, bounds: Some((0, 1)), ..Location::new(RegionBase::Global(0), Width::B8) };
+    assert_eq!(before_wrap.sum(delta).map(|loc| loc.bounds), Some(None));
+    assert_eq!(before_wrap.shift(-8).sum(delta).map(|loc| loc.bounds), Some(Some((0, 5))));
+    let carry = Location { step: 4, bounds: Some((0, MAX_BOUNDED_SPAN)), ..Location::new(RegionBase::Global(0), Width::B32) };
+    assert_eq!(rows.sum(carry).map(|loc| loc.bounds), Some(None));
+    let extended = before_wrap.sign_extend(Width::B32).expect("wider word");
+    assert!(extended.sum(cols).is_none());
+    assert!(extended.sum(Location::new(RegionBase::Global(1), Width::B32)).is_some());
+}
+
+#[test]
+fn bounded_range_handles_subtraction_without_crossing_the_word() {
+    let base = Location::new(RegionBase::Global(128), Width::B8);
+    let rows = Location { step: 12, bounds: Some((1, 3)), ..base };
+    let constant = |n| AbsVal::constant(Width::B8, n);
+    let cols = constant(8).join(constant(24));
+    assert_eq!(rows.plus_range(cols, false), Some(Location { step: 4, bounds: Some((0, 10)), ..base.shift(20) }));
+    assert_eq!(rows.plus_range(cols, true), Some(Location { step: 4, bounds: Some((0, 10)), ..base.shift(-12) }));
+    let signed = constant(248).join(constant(8));
+    assert_eq!(base.plus_range(signed, false), Some(Location { step: 8, bounds: Some((0, 2)), ..base.shift(-8) }));
+    assert!(base.shift(120).plus_range(constant(0).join(constant(8)), false).is_none());
+    assert!(base.shift(-120).plus_range(constant(4).join(constant(12)), true).is_none());
+    assert!(Location { bounds: None, ..rows }.plus_range(cols, false).is_none());
+    assert!(base.plus_range(AbsVal::top(Width::B8), false).is_none());
+    let extended = rows.sign_extend(Width::B32).expect("wider word");
+    assert!(extended.plus_range(AbsVal::constant(Width::B32, 4), false).is_none());
+}
+
+#[test]
+fn origin_overflow_keeps_nearby_relative_offsets_bounded() {
+    let base = Location::new(RegionBase::Register(RegId(0)), Width::B32);
+    let null = Location::new(RegionBase::Global(0), Width::B32);
+    let fields = [base.shift(16), base.shift(28), base.shift(40), base.shift(52)];
+    for choices in [[null, fields[0], fields[1], fields[2], fields[3]],
+        [fields[3], fields[2], fields[1], fields[0], null]]
+    {
+        let joined = Origins::collect(choices.into_iter().map(Ok)).expect("same base fits one hull");
+        let hull = Location { step: 12, bounds: Some((0, 3)), ..fields[0] };
+        assert_eq!(joined, Origins::collect([Ok(null), Ok(hull)].into_iter()).expect("two distinct origins"));
+    }
+    let unbounded = Location { step: 12, ..base };
+    assert!(base.finite_relative_hull(unbounded).is_none());
+    assert!(base.finite_relative_hull(base.shift(MAX_BOUNDED_SPAN as i64 + 1)).is_none());
+    assert!(null.finite_relative_hull(null.shift(4)).is_none());
+    let narrow = Location::new(base.base, Width::B8);
+    assert!(narrow.shift(-128).finite_relative_hull(narrow.shift(127)).is_none());
+}
+
+#[test]
+fn identical_loads_stay_exact_until_a_loop_join_or_the_depth_limit() {
+    let root = RegionBase::Register(RegId(0));
+    let location = |base| Location::new(base, Width::B32);
+    let load = |base, offset| RegionBase::loaded_at(location(base).shift(offset).access(Width::B32));
+    // A table of tables read straight through: two loads, not one or more.
+    let once = load(root, 4).expect("one load");
+    let twice = load(once, 4).expect("two loads");
+    let RegionBase::LoadedFrom(chain) = twice else { panic!("{twice:?}") };
+    assert_eq!(chain.loads(), 2);
+    assert!(chain.links().iter().all(|link| !link.repeated), "{chain:?}");
+
+    // Past the depth limit the same displacement again becomes a + link
+    // rather than no place at all; another one ends the chain.
+    let thrice = load(twice, 4).expect("three loads");
+    let step = location(thrice).shift(4).access(Width::B32);
+    assert!(!RegionBase::past_depth(step));
+    let repeated = RegionBase::loaded_at(step).expect("same link at cap");
+    let RegionBase::LoadedFrom(slot) = repeated else { panic!("{repeated:?}") };
+    assert!(slot.last().repeated);
+    assert_eq!(slot.loads(), MAX_LOAD_DEPTH);
+    assert_eq!(RegionBase::loaded_at(MemoryRegion { base: repeated, ..step }), Some(repeated));
+    // Another displacement makes room by giving up the run's count.
+    let Some(RegionBase::LoadedFrom(compressed)) = RegionBase::loaded_at(MemoryRegion { offset: 8, ..step }) else {
+        panic!("room after compressing the run")
+    };
+    assert_eq!(compressed.links().iter().map(|link| (link.offset, link.repeated)).collect::<Vec<_>>(), [(4, true), (8, false)]);
+    // A chain of distinct links has no run to give up.
+    let mut distinct = root;
+    for n in 1..=MAX_LOAD_DEPTH {
+        distinct = load(distinct, 4 * n as i64).expect("within cap");
+    }
+    let step = location(distinct).shift(4 * MAX_LOAD_DEPTH as i64).access(Width::B32);
+    assert!(!RegionBase::past_depth(step));
+    for different in [
+        MemoryRegion { offset: 0, ..step },
+        MemoryRegion { width: Width::B16, ..step },
+        MemoryRegion { address_width: Width::B64, ..step },
+        MemoryRegion { arithmetic: AddressArithmetic::SignExtended { word: Width::B16, outer_offset: 0 }, ..step },
+        MemoryRegion { stride: Some(Stride { step: 4, index_bounds: None }), ..step },
+    ] {
+        assert!(RegionBase::past_depth(different));
+        assert_eq!(RegionBase::loaded_at(different), None);
+    }
+
+    // Where a loop comes back, the run it took once more becomes a +,
+    // which then holds every fixed count; without a loop they stay apart.
+    let RegionBase::LoadedFrom(one) = once else { panic!("{once:?}") };
+    let plus = RegionBase::LoadedFrom(Slot::new(one.base, &[Link { repeated: true, ..one.last() }]).expect("one + link"));
+    let head = Origins::from(location(root)).with(location(once), true).expect("two distinct origins");
+    let widened = head.with(location(twice), true).expect("the + holds both");
+    assert_eq!(widened.as_slice(), &[location(root), location(plus)]);
+    for held in [once, twice, thrice, repeated] {
+        assert_eq!(widened.with(location(held), false), Ok(widened), "{held:?}");
+    }
+    assert_eq!(head.with(location(twice), false).map(|set| set.len), Ok(3));
+}
+
+#[test]
+fn chains_hold_and_widen_by_runs_of_one_operation() {
+    let x = Link { offset: 4, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0, repeated: false };
+    let y = Link { offset: 8, ..x };
+    let plus = Link { repeated: true, ..x };
+    let chain = |links: &[Link]| Slot::new(SlotBase::Register(RegId(0)), links).expect("bounded chain");
+    assert!(chain(&[plus]).contains(chain(&[x, x])));
+    assert!(chain(&[x, plus]).contains(chain(&[x, x, x])));
+    assert!(chain(&[x, plus]).contains(chain(&[plus, x])), "both spell two or more");
+    assert!(!chain(&[x, plus]).contains(chain(&[x])));
+    assert!(!chain(&[x, x]).contains(chain(&[plus])));
+    assert!(!chain(&[plus]).contains(chain(&[x, y])));
+    assert!(!chain(&[plus, y]).contains(chain(&[y, x])));
+
+    assert_eq!(chain(&[y, x]).widen(chain(&[y, x, x])), Some(chain(&[y, plus])));
+    assert_eq!(chain(&[x, y]).widen(chain(&[x, x, y])), Some(chain(&[plus, y])));
+    assert_eq!(chain(&[x, x]).widen(chain(&[x, x, plus])), Some(chain(&[x, plus])));
+    assert_eq!(chain(&[x, x]).widen(chain(&[x, x])), Some(chain(&[x, x])));
+    assert_eq!(chain(&[x]).widen(chain(&[y])), None);
+    assert_eq!(chain(&[x]).widen(chain(&[x, y])), None);
+    let other_root = Slot::new(SlotBase::Register(RegId(1)), &[x, x]).expect("bounded chain");
+    assert_eq!(chain(&[x]).widen(other_root), None);
+
+    // Out of room, runs give up their counts before the chain ends.
+    let z = Link { offset: 12, ..x };
+    assert_eq!(chain(&[x, x, y]).append(z), Some(chain(&[plus, y, z])));
+    assert_eq!(chain(&[x, x, y]).append(y), Some(chain(&[x, x, Link { repeated: true, ..y }])));
+    assert_eq!(chain(&[x, y, z]).append(x), None);
+    assert_eq!(chain(&[x, x]).append(y), Some(chain(&[x, x, y])), "room left: exact");
+}
+
+#[test]
+fn rebasing_only_the_first_load_keeps_the_plus_or_fails_closed() {
+    let reg = SlotBase::Register(RegId(0));
+    let location = |base| Location::new(base, Width::B32);
+    let link = Link { offset: 4, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0, repeated: true };
+    let chain = |base, links: &[Link]| RegionBase::LoadedFrom(Slot::new(base, links).expect("bounded slot"));
+    let region = location(chain(reg, &[link])).shift(12).access(Width::B16);
+    let global = location(RegionBase::Global(0x1000));
+    assert_eq!(region.at(global), Some(MemoryRegion { base: chain(SlotBase::Global(0x1000), &[link]), ..region }));
+    let forwarded = location(RegionBase::Register(RegId(1)));
+    assert_eq!(region.at(forwarded), Some(MemoryRegion { base: chain(SlotBase::Register(RegId(1)), &[link]), ..region }));
+    assert_eq!(region.at(forwarded.shift(8)), None);
+    assert_eq!(region.at(global.shift(1)), None, "do not collapse an unaligned first load into a raw cell");
+    let root_cell = CellKey { address: 0x2000, width: Width::B32 };
+    assert_eq!(region.at(location(RegionBase::Loaded(root_cell))),
+        Some(MemoryRegion { base: chain(SlotBase::Cell(root_cell), &[link]), ..region }));
+
+    // An unbounded strided link is unchanged by a congruent displacement.
+    let stride = Link { step: 4, ..link };
+    let strided = MemoryRegion { base: chain(reg, &[stride]), ..region };
+    assert_eq!(strided.at(forwarded.shift(8)),
+        Some(MemoryRegion { base: chain(SlotBase::Register(RegId(1)), &[stride]), ..strided }));
+    assert_eq!(strided.at(forwarded.shift(2)), None);
+
+    // A non-repeated first link can move without moving a later + link.
+    let prefix = Link { offset: 8, repeated: false, ..link };
+    let after_prefix = MemoryRegion { base: chain(reg, &[prefix, link]), ..region };
+    let cell = SlotBase::Cell(CellKey { address: 0x1008, width: Width::B32 });
+    assert_eq!(after_prefix.at(global), Some(MemoryRegion { base: chain(cell, &[link]), ..region }));
+    // Composing two one-load summaries is exact, not a local backedge widening.
+    let once = Link { repeated: false, ..link };
+    let inner = location(chain(reg, &[once]));
+    assert_eq!(inner.access(Width::B32).at(inner).map(|placed| placed.base), Some(chain(reg, &[once, once])));
+}
+
+fn access(n: u64) -> ParameterAccess {
+    ParameterAccess {
+        region: Location::new(RegionBase::Register(RegId(0)), Width::B32)
+            .shift(i64::try_from(n).expect("small offset")).region(Width::B32, None),
+        leaf: LeafAccess {
+            function: Address { context: ContextId(0), pc: 0x1000 },
+            site: (0, 0),
+            source: None,
+            width: Width::B32,
+            write: false,
+        },
+    }
+}
+
+#[test]
+fn imported_parameter_accesses_are_capped_by_distance_then_order() {
+    let total = PROPAGATED_PARAMETER_ACCESSES as u64 + 40;
+    // Distances descend with the key, so key order alone would keep the farthest.
+    let accesses: BTreeMap<_, _> = (0..total)
+        .map(|n| (access(n), u8::try_from((total - 1 - n) % 8).expect("bounded distance")))
+        .collect();
+    let effects = Effects { parameter_accesses: accesses.clone(), ..Effects::default() };
+    let imported = effects.for_import();
+    assert_eq!(imported.parameter_accesses.len(), PROPAGATED_PARAMETER_ACCESSES);
+    assert!(!imported.unknown_memory_read && !imported.unknown_memory_write);
+    assert!(imported.parameter_accesses_truncated, "the export cap omits witnesses");
+    let worst_kept = imported.parameter_accesses.values().max().copied().expect("nonempty");
+    for (access, distance) in &accesses {
+        if *distance < worst_kept {
+            assert_eq!(imported.parameter_accesses.get(access), Some(distance), "closer witness dropped");
+        }
+    }
+    // Deterministic and idempotent on an already bounded summary.
+    let again = Effects { parameter_accesses: accesses, ..Effects::default() }.for_import();
+    assert_eq!(again.parameter_accesses, imported.parameter_accesses);
+    let small: BTreeMap<_, _> = (0..4).map(|n| (access(n), 3)).collect();
+    let kept = Effects { parameter_accesses: small.clone(), ..Effects::default() }.for_import();
+    assert_eq!(kept.parameter_accesses, small);
+    assert!(!kept.parameter_accesses_truncated);
+}
+
+/// Every address a region may touch, for a small one: each byte of
+/// each element, modulo the address width.
+fn bytes(region: &MemoryRegion) -> BTreeSet<(Option<RegionBase>, u64)> {
+    let modulus = mask(region.address_width);
+    let (key, anchor) = match region.base {
+        RegionBase::Global(address) => (None, address.wrapping_add(region.offset as u64)),
+        base @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_)) =>
+            (Some(base), region.offset as u64),
+    };
+    let indexes: Vec<i64> = match region.stride {
+        None => vec![0],
+        Some(Stride { step, index_bounds: Some((low, high)) }) => (low..=high).map(|i| step * i as i64).collect(),
+        Some(Stride { index_bounds: None, .. }) => panic!("unbounded region"),
+    };
+    let width = u64::from(region.width.bits().div_ceil(8));
+    indexes.into_iter().flat_map(|at| (0..width).map(move |byte| (key, anchor.wrapping_add(at as u64).wrapping_add(byte) & modulus)))
+        .collect()
+}
+
+fn covered(regions: &BTreeSet<MemoryRegion>) -> BTreeSet<(Option<RegionBase>, u64)> {
+    regions.iter().flat_map(bytes).collect()
+}
+
+/// Each element's start (modulo the address width) and width in bytes:
+/// an access is held by an element at its start at least as wide, even
+/// where its bytes pass the top of the address space.
+fn elements(region: &MemoryRegion) -> Vec<(Option<RegionBase>, u64, u64)> {
+    let width = u64::from(region.width.bits().div_ceil(8));
+    let single = MemoryRegion { width: Width::B8, ..*region };
+    // A one-byte region's bytes are its element starts.
+    bytes(&single).into_iter().map(|(key, start)| (key, start, width)).collect()
+}
+
+/// Whether `regions` hold every element of each of `of`.
+fn holds_elements<'a>(regions: &BTreeSet<MemoryRegion>, of: impl IntoIterator<Item = &'a MemoryRegion>) -> bool {
+    let mut held = BTreeMap::new();
+    for (key, start, width) in regions.iter().flat_map(elements) {
+        let widest = held.entry((key, start)).or_insert(width);
+        *widest = (*widest).max(width);
+    }
+    of.into_iter().flat_map(elements).all(|(key, start, width)| held.get(&(key, start)).is_some_and(|&w| w >= width))
+}
+
+/// Round 16: merged hulls hold every byte of what they replace, fit the
+/// limit, and never merge across the top of a global address space;
+/// absorbing a covered region changes nothing.
+#[test]
+fn coalesced_hulls_hold_every_byte_they_replace() {
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut next = |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+    let widths = [Width::B8, Width::B16, Width::B32, Width::B64];
+    let mut merged_rounds = 0;
+    for round in 0..64 {
+        let address_width = if round % 2 == 0 { Width::B32 } else { Width::B64 };
+        let mut regions = BTreeSet::new();
+        for _ in 0..(40 + next(80)) {
+            let base = match next(3) {
+                0 => RegionBase::Global(0x0200_0000 + next(0x3000)),
+                1 => RegionBase::Register(RegId(next(2) as u16)),
+                _ => RegionBase::Global(mask(address_width) - next(6)),
+            };
+            let stride = (next(3) == 0).then(|| {
+                let step = [1, -2, 4, 12][next(4) as usize];
+                let low = next(4);
+                Stride { step, index_bounds: Some((low, low + next(6))) }
+            });
+            regions.insert(MemoryRegion {
+                base, offset: next(64) as i64 - 32, arithmetic: AddressArithmetic::Native,
+                address_width, width: widths[next(4) as usize], stride,
+            });
+        }
+        let limit = 8 + next(24) as usize;
+        let before = covered(&regions);
+        if let Some(merged) = coalesce(&regions, limit) {
+            merged_rounds += 1;
+            assert!(merged.len() <= limit, "round {round}: {} regions over {limit}", merged.len());
+            assert!(before.is_subset(&covered(&merged)), "round {round}: a hull lost a byte");
+            assert!(holds_elements(&merged, &regions), "round {round}: a hull lost an element");
+            for region in &merged {
+                if let RegionBase::Global(address) = region.base && region.stride.is_some() && !regions.contains(region) {
+                    // A hull never wraps past the top of the address space.
+                    let last = region.stride.and_then(|s| s.index_bounds).map_or(0, |(_, high)| high);
+                    assert!(address.checked_add(last).is_some_and(|end| end <= mask(address_width)), "round {round}: wrapped hull");
+                }
+            }
+        }
+        let mut absorbed = regions.clone();
+        for region in regions.iter().copied().take(12) {
+            assert_eq!(absorb(&mut absorbed, region), extent(&region).map(|_| false), "round {round}: a held region changed the set");
+        }
+        // A new region past the limit is held, merged, or the effect is unknown.
+        for &region in regions.iter().take(6) {
+            let shifted = MemoryRegion { offset: region.offset.wrapping_add(1 + next(5) as i64), ..region };
+            let (mut full, mut unknown, mut causes) = (regions.clone(), false, CauseSet::default());
+            let limit = full.len();
+            insert_bounded(&mut full, &mut unknown, &mut causes, Some(shifted), (limit, true), UnknownCause::CalleeRebase);
+            let after = covered(&full);
+            assert!(full.len() <= limit && before.is_subset(&after), "round {round}: absorbing lost a byte");
+            assert!(unknown || bytes(&shifted).is_subset(&after) && holds_elements(&full, [&shifted]), "round {round}: {shifted:?} neither held nor unknown");
+            assert!(holds_elements(&full, &regions), "round {round}: absorbing lost an element");
+        }
+    }
+    assert!(merged_rounds >= 16, "only {merged_rounds} rounds merged");
+    // A region that would wrap has no extent and merges with nothing.
+    let top = MemoryRegion { base: RegionBase::Global(0xffff_fffe), offset: 0, arithmetic: AddressArithmetic::Native,
+        address_width: Width::B32, width: Width::B32, stride: None };
+    assert!(extent(&top).is_none());
+}
+
+/// The link-mode coverage a caller imports includes an export cut.
+#[test]
+fn link_mode_coverage_counts_the_export_cut() {
+    let write = |n: u64| MemoryRegion { base: RegionBase::Global(0x0200_0000 + n * 0x2_0000), offset: 0,
+        arithmetic: AddressArithmetic::Native, address_width: Width::B32, width: Width::B8, stride: None };
+    let fixed = Some(FixedReturnCoverage { bit: true, bounded: Some((false, false, false)) });
+    let near = Effects { fixed_return: fixed, memory_writes: (0..4).map(write).collect(), ..Effects::default() };
+    assert_eq!(near.link_mode_coverage(), Some((true, (false, false, false))));
+    let far = Effects { fixed_return: fixed, memory_writes: (0..=PROPAGATED_REGIONS as u64).map(write).collect(), ..Effects::default() };
+    assert_eq!(far.link_mode_coverage(), Some((true, (false, false, true))));
+    assert_eq!(far.clone().for_import().link_mode_coverage(), far.link_mode_coverage());
+}
+
+/// An overflowing import merges into its nearest region instead of
+/// making the effect unknown; a far one still overflows.
+#[test]
+fn an_overflowing_region_merges_into_its_neighbor() {
+    let at = |address: u64| MemoryRegion { base: RegionBase::Global(address), offset: 0, arithmetic: AddressArithmetic::Native,
+        address_width: Width::B32, width: Width::B16, stride: None };
+    let mut regions = BTreeSet::from([at(0x0200_0000), at(0x0300_0000)]);
+    let (mut unknown, mut causes) = (false, CauseSet::default());
+    assert!(insert_bounded(&mut regions, &mut unknown, &mut causes, Some(at(0x0200_0010)), (2, true), UnknownCause::CalleeRebase));
+    assert!(!unknown && regions.len() == 2);
+    assert!(covered(&regions).is_superset(&bytes(&at(0x0200_0010))) && covered(&regions).is_superset(&bytes(&at(0x0200_0000))));
+    // Held already: nothing changes.
+    assert!(!insert_bounded(&mut regions, &mut unknown, &mut causes, Some(at(0x0200_0008)), (2, true), UnknownCause::CalleeRebase));
+    // Past the span cap of every neighbor: unknown, as before.
+    assert!(insert_bounded(&mut regions, &mut unknown, &mut causes, Some(at(0x0400_0000)), (2, true), UnknownCause::CalleeRebase));
+    assert!(unknown && causes.contains(UnknownCause::RegionLimit));
+    // A hull keeps its widest member's width: a word near the top of the
+    // address space keeps its bytes past the top once rebased there.
+    let word = |offset| MemoryRegion { base: RegionBase::Register(RegId(0)), offset, arithmetic: AddressArithmetic::Native,
+        address_width: Width::B32, width: Width::B32, stride: None };
+    let merged = coalesce(&BTreeSet::from([word(0), word(8)]), 1).expect("one hull");
+    assert_eq!(merged.iter().map(|r| (r.width, r.stride)).collect::<Vec<_>>(),
+        [(Width::B32, Some(Stride { step: 1, index_bounds: Some((0, 8)) }))]);
+    // A sparse element sequence does not hold the bytes between its elements.
+    let sparse = MemoryRegion { width: Width::B8, stride: Some(Stride { step: 4, index_bounds: Some((0, 1)) }), ..at(0x0500_0000) };
+    let mut gapped = BTreeSet::from([sparse, at(0x0300_0000)]);
+    let (mut unknown, mut causes) = (false, CauseSet::default());
+    let between = MemoryRegion { width: Width::B8, ..at(0x0500_0002) };
+    assert!(insert_bounded(&mut gapped, &mut unknown, &mut causes, Some(between), (2, true), UnknownCause::CalleeRebase));
+    assert!(unknown || covered(&gapped).is_superset(&bytes(&between)));
+    // Bounded indices spanning more than a hull may are left as they are, without overflow.
+    let wide = |step| MemoryRegion { base: RegionBase::Register(RegId(0)), offset: 0, arithmetic: AddressArithmetic::Native,
+        address_width: Width::B64, width: Width::B8, stride: Some(Stride { step, index_bounds: Some((1 << 63, u64::MAX)) }) };
+    assert!(extent(&wide(i64::MIN)).is_none() && extent(&wide(1 << 62)).is_none());
+    // Two one-element regions far apart on one base compare without overflow.
+    let far = |step| MemoryRegion { stride: Some(Stride { step, index_bounds: Some((u64::MAX, u64::MAX)) }), ..wide(step) };
+    let mut apart = BTreeSet::from([far(i64::MIN)]);
+    assert_eq!(absorb(&mut apart, far(1 << 62)), None);
+    let mut huge = BTreeSet::from([wide(i64::MIN), wide(1 << 62)]);
+    assert_eq!(absorb(&mut huge, wide(3)), None);
+    assert_eq!(coalesce(&huge, 1), None);
+    // Without merging, the limit makes the effect unknown at once.
+    let (mut unknown, mut causes) = (false, CauseSet::default());
+    let mut strict = BTreeSet::from([at(0x0200_0000), at(0x0300_0000)]);
+    assert!(insert_region(&mut strict, &mut unknown, &mut causes, Some(at(0x0200_0010)), 2, UnknownCause::CalleeRebase));
+    assert!(unknown);
+}
