@@ -207,6 +207,18 @@ mod tests {
     }
 
     #[test]
+    fn rust_v0_impl_headers_accept_non_null_patterns_and_constant_aliases() {
+        for tag in ['N', 'u'] {
+            let symbol = format!("_RNvXC4demoWPh{tag}NtC4demo5Trait3run");
+            assert_eq!(qualified(&symbol), path(&["demo", "Trait", "run"]), "{symbol}");
+        }
+        // The alias path and the back-reference to the impl's crate do not
+        // become components of the projected self type.
+        let symbol = "_RNvMC4demoINtC4demo5ThingKNvC5other5VALUEKB2_E3run";
+        assert_eq!(qualified(symbol), path(&["demo", "Thing", "run"]), "{symbol}");
+    }
+
+    #[test]
     fn rust_v0_generic_types_consts_backrefs_and_instantiating_crates() {
         for symbol in [
             "_RINvCs7qp2U7fqm6G_7mycrate7exampleNtB2_7ExampleBw_EB2_",

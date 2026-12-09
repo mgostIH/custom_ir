@@ -126,6 +126,30 @@ fn scorecard_counts_fixture_evidence_and_is_identical_across_build_jobs() {
     std::fs::remove_dir_all(dir).expect("remove temporary directory");
 }
 
+#[cfg(unix)]
+#[test]
+fn scorecard_rejects_output_aliases_without_modifying_index() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let dir = std::env::temp_dir().join(format!("custom-ir-scorecard-alias-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temporary directory");
+    let index = dir.join("input.index");
+    let input = index.to_str().expect("UTF-8 path");
+    let run = custom_ir(&["inspect", "--fixture", "thumb", "--index-all", "--index-out", input]);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    let original = fs::read(&index).expect("index bytes");
+    let symbolic = dir.join("symbolic.index");
+    let hard = dir.join("hard.index");
+    symlink(&index, &symbolic).expect("symbolic link");
+    fs::hard_link(&index, &hard).expect("hard link");
+    for path in [&index, &symbolic, &hard] {
+        let run = custom_ir(&["scorecard", input, "--output", path.to_str().expect("UTF-8 path")]);
+        assert!(!run.status.success() && text(&run.stderr).contains("aliases input index"), "{}", text(&run.stderr));
+        assert_eq!(fs::read(&index).expect("preserved index"), original);
+    }
+    fs::remove_dir_all(dir).expect("remove temporary directory");
+}
+
 #[test]
 fn lookup_queries_and_brief_modes_report_exit_status() {
     let dir = std::env::temp_dir().join(format!("custom-ir-lookup-{}", std::process::id()));

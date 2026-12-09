@@ -1248,7 +1248,7 @@ impl ExportTable {
                 return Err(format!("export {:?}/{:?}: needs a name or ordinal, and at most one function or forwarder", export.name, export.ordinal));
             }
             if let Some(summary) = &export.summary {
-                summary.validate_remainder_claims(true)?;
+                summary.validate_remainder_claims()?;
             }
         }
         Ok(())
@@ -1674,6 +1674,9 @@ impl Index {
                     }
                     if records.trailing()? {
                         return Err("unexpected bytes after index trailer".into());
+                    }
+                    for row in &mut index.functions {
+                        row.delegation_truncated |= row.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED));
                     }
                     index.validate()?;
                     return Ok(index);

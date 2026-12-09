@@ -112,6 +112,7 @@ impl Index {
         let (mut closed, mut corroborated, mut open) = (0, 0, 0);
         let mut unresolved = Vec::new();
         let mut unsupported = Vec::new();
+        let mut discovery_unsupported = Vec::new();
         let mut uninventoried = 0;
         for &(pc, f, _) in &tree.order {
             for edge in &f.calls {
@@ -133,7 +134,11 @@ impl Index {
                 None => uninventoried += 1,
             }
             if f.local_unresolved { unresolved.push(pc); }
-            if f.unmodeled_here { unsupported.push(pc); }
+            if f.unmodeled_here {
+                unsupported.push(pc);
+            } else if !f.unmodeled && f.diagnostics.iter().any(|d| d.starts_with("UnsupportedInstruction at ")) {
+                discovery_unsupported.push(pc);
+            }
         }
         let list = |out: &mut dyn Write, items: &[Pc]| -> io::Result<()> {
             for (n, &pc) in items.iter().take(limit).enumerate() {
@@ -157,6 +162,11 @@ impl Index {
             write!(out, "  an instruction the lifter does not model is in the body of {} (its effects, and execution past it, are not described):",
                 Count(unsupported.len(), "function"))?;
             list(out, &unsupported)?;
+        }
+        if !discovery_unsupported.is_empty() {
+            write!(out, "  discovery reported an unsupported instruction outside the analyzed body of {}:",
+                Count(discovery_unsupported.len(), "function"))?;
+            list(out, &discovery_unsupported)?;
         }
 
         let summary: Vec<_> = flags(root).collect();

@@ -1133,6 +1133,11 @@ fn delegation_truncation_is_typed_and_counted() -> Result<(), String> {
     let cold = Index::read(Cursor::new(&bytes))?;
     assert!(cold.functions[0].delegation_truncated && !cold.functions[1].delegation_truncated);
     assert!(query(&cold, "--stats", None)?.contains("delegation-truncated functions: 1"));
+    let mut notes_only = delegation_fixture();
+    notes_only.functions[1].diagnostics.push(format!("{VIA_CALL_TRUNCATED}: walk budget"));
+    let notes_only = Index::read(wire(&notes_only).as_slice())?;
+    assert!(!notes_only.functions[0].delegation_truncated && notes_only.functions[1].delegation_truncated);
+    assert!(query(&notes_only, "--stats", None)?.contains("delegation-truncated functions: 1"));
     assert!(query(&delegation_fixture(), "--stats", None)?.contains("delegation-truncated functions: 0"));
     Ok(())
 }
@@ -1481,6 +1486,19 @@ fn transitive_effects_separate_the_proved_summary_from_subtree_observations() ->
     assert!(shallow.contains("subtree: 2 functions reachable below it") && shallow.contains("depth limit 1: 1 further callee not followed"), "{shallow}");
     let leaf = reach(&index, "--transitive-effects", "Leaf", Some(4), None)?;
     assert!(leaf.contains("subtree: 0 functions reachable below it") && leaf.contains("depth limit 4 not reached"), "{leaf}");
+    Ok(())
+}
+
+#[test]
+fn transitive_effects_warn_about_discovery_only_unsupported_instructions() -> Result<(), String> {
+    let mut index = call_graph();
+    let leaf = &mut index.functions[2];
+    leaf.local_unresolved = true;
+    leaf.diagnostics.push("UnsupportedInstruction at 0x3008/ctx1 -> 0x3100/ctx1".into());
+    let index = Index::read(wire(&index).as_slice())?;
+    let report = reach(&index, "--transitive-effects", "Top", None, None)?;
+    assert!(report.contains("discovery reported an unsupported instruction outside the analyzed body of 1 function: Leaf@0x3000/ctx1\n"), "{report}");
+    assert!(!report.contains("an instruction the lifter does not model is in the body"), "{report}");
     Ok(())
 }
 

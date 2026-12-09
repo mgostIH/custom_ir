@@ -480,9 +480,9 @@ impl ExportSummary {
     }
 
     /// Validate the scoped part of an export without binding it into an image.
-    pub fn validate_remainder_claims(&self, scoped_schema: bool) -> Result<(), String> {
+    pub fn validate_remainder_claims(&self) -> Result<(), String> {
         let returns = &self.returns;
-        if !returns.remainder_claims.is_empty() && (!scoped_schema || returns.never || self.interface.unmodeled
+        if !returns.remainder_claims.is_empty() && (returns.never || self.interface.unmodeled
             || !returns.remainder_claims.is_sorted_by(|a, b| a.register < b.register)
             || returns.remainder_claims.iter().any(|claim| claim.scoped.width().is_none()
                 || claim.scoped.scope.link_mode != returns.mode
@@ -579,7 +579,7 @@ impl ExportSummary {
             if image_sha1.len() != 40 || !image_sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err("scoped return claim requires a linked image SHA-1".into());
             }
-            self.validate_remainder_claims(true)?;
+            self.validate_remainder_claims()?;
             let transport = RemainderTransport::Linked { image_sha1: image_sha1.into() };
             claims.clone_from(&returns.remainder_claims);
             for claim in &mut claims {

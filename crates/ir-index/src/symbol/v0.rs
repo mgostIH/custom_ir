@@ -244,7 +244,7 @@ impl<'a> Parser<'a> {
         self.nested(|p| match p.next()? {
             b'R' => { p.constant()?; p.constant() }
             b'O' => { p.pattern()?; p.list(Self::pattern) }
-            b'N' => Some(()),
+            b'N' | b'u' => Some(()),
             _ => None,
         })
     }
@@ -260,6 +260,9 @@ impl<'a> Parser<'a> {
     fn constant(&mut self) -> Option<()> {
         self.nested(|p| {
             let start = p.pos;
+            if matches!(p.peek()?, b'C' | b'M' | b'X' | b'Y' | b'N' | b'I') {
+                return p.path(None);
+            }
             match p.next()? {
                 b'B' => return p.backref(start, Self::constant),
                 b'p' => {}
