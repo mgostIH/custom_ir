@@ -70,7 +70,7 @@ pub(super) fn write(
             let sites = |sites: &[Site]| sites.iter().map(|&site| analyzed_site(input, function, site)).collect::<Vec<_>>();
             for web in &frame.scoped {
                 let node = input.analysis.scoped_nodes.get(&(function, web.web_id)).copied();
-                write_row(out, &json!({
+                let mut row = json!({
                     "kind": "stack_web",
                     "function": address(function),
                     "web_id": web.web_id,
@@ -82,7 +82,11 @@ pub(super) fn write(
                     "live_blocks": web.live_blocks.iter().map(|block| block.0).collect::<Vec<_>>(),
                     "reads": sites(&web.reads),
                     "writes": sites(&web.writes),
-                }))?;
+                });
+                if let Some(anchor) = web.realigned {
+                    row["realigned"] = json!({"entry_offset": anchor.entry_offset, "alignment": anchor.alignment});
+                }
+                write_row(out, &row)?;
             }
         }
         if let Some(ranges) = input.analysis.ranges.get(&function) {

@@ -535,7 +535,7 @@ impl<'a> Layout<'a> {
                 check(node)?;
                 scoped.push(Local { slot, node });
             }
-            scoped.sort_unstable_by_key(|s| (s.slot.offset, s.slot.width, s.slot.web_id));
+            scoped.sort_unstable_by_key(|s| (s.slot.realigned, s.slot.offset, s.slot.width, s.slot.web_id));
             locals.insert(function, scoped);
         }
         Ok(Self {

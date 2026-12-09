@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     iter::{once, successors},
 };
 
@@ -8,13 +8,15 @@ use ir_core::{
     provenance::Site,
 };
 
-use super::{Slot, SlotLifetime};
+use super::{Frame, RealignedAnchor, Slot, SlotLifetime};
 
 /// One connected set of byte accesses to a non-escaping stack slot.
 /// A read in either byte order consumes the same stored bytes, but does not
 /// necessarily represent the same scalar value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScopedSlot {
+    /// `None` denotes entry SP; `Some` denotes a distinct aligned local anchor.
+    pub realigned: Option<RealignedAnchor>,
     pub offset: i64,
     pub width: Width,
     /// Index in the containing frame's scoped slots.
@@ -25,6 +27,12 @@ pub struct ScopedSlot {
     pub has_entry: bool,
     /// Access blocks and blocks on a CFG path from a reaching store (or entry) to a load.
     pub live_blocks: BTreeSet<BlockId>,
+}
+
+impl ScopedSlot {
+    pub(crate) fn alignment(&self, entry_alignment: u16) -> u64 {
+        self.realigned.map_or(u64::from(entry_alignment), |anchor| anchor.alignment)
+    }
 }
 
 // A wide join or a loop can have quadratically many (block, definition) pairs.
@@ -130,11 +138,13 @@ fn web_for<'a>(
     result: &'a mut Vec<ScopedSlot>,
     ids: &mut [Option<usize>],
     slot: &Slot,
+    realigned: Option<RealignedAnchor>,
     root: usize,
 ) -> &'a mut ScopedSlot {
     let id = *ids[root].get_or_insert_with(|| {
         let id = result.len();
         result.push(ScopedSlot {
+            realigned,
             offset: slot.offset,
             width: slot.width,
             web_id: id,
@@ -152,6 +162,7 @@ fn split_slot(
     f: &Function,
     pred: &Predecessors,
     slot: &Slot,
+    realigned: Option<RealignedAnchor>,
     result: &mut Vec<ScopedSlot>,
     budget: &mut Budget,
 ) -> Result<(), String> {
@@ -238,7 +249,7 @@ fn split_slot(
     // of traversal order or which definition happened to become the union-find root.
     let mut ids = vec![None; slot.writes.len() + 1];
     for (index, &write) in slot.writes.iter().enumerate() {
-        let web = web_for(result, &mut ids, slot, components.root(index + 1));
+        let web = web_for(result, &mut ids, slot, realigned, components.root(index + 1));
         web.writes.push(write);
         web.live_blocks.insert(block_of(write));
     }
@@ -251,7 +262,7 @@ fn split_slot(
         } else {
             return Err("stack read has no reaching definition".into());
         };
-        let web = web_for(result, &mut ids, slot, components.root(def));
+        let web = web_for(result, &mut ids, slot, realigned, components.root(def));
         web.has_entry |= components.root(def) == components.root(0);
         web.reads.push(read);
         if local.is_some() {
@@ -267,7 +278,7 @@ fn split_slot(
             continue;
         };
         let block = BlockId(block as u32);
-        let web = web_for(result, &mut ids, slot, components.root(def));
+        let web = web_for(result, &mut ids, slot, realigned, components.root(def));
         if web.live_blocks.insert(block) || state.last_write.is_some() {
             pending.push(block);
         }
@@ -285,19 +296,19 @@ fn split_slot(
 
 pub(super) fn split(
     f: &Function,
-    slots: &BTreeMap<(i64, Width), Slot>,
+    frame: &Frame,
 ) -> Result<Vec<ScopedSlot>, String> {
-    let mut slots = slots
-        .values()
-        .filter(|slot| slot.lifetime == SlotLifetime::NonEscaping)
+    let mut slots = frame.slots.values().map(|slot| (None, slot))
+        .chain(frame.realigned_slots.values().map(|slot| (frame.realigned_anchor(), slot)))
+        .filter(|(_, slot)| slot.lifetime == SlotLifetime::NonEscaping)
         .peekable();
     let mut result = Vec::new();
     if slots.peek().is_some() {
         // The input has already been verified, including structural reachability.
         let mut budget = Budget(MAX_WORK);
         let pred = Predecessors::new(f, &mut budget)?;
-        for slot in slots {
-            split_slot(f, &pred, slot, &mut result, &mut budget)?;
+        for (realigned, slot) in slots {
+            split_slot(f, &pred, slot, realigned, &mut result, &mut budget)?;
         }
     }
     Ok(result)

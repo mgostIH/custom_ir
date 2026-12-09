@@ -141,6 +141,30 @@ fn x86_executable(entry: u64, code: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn x86_inspect_reports_realigned_locals_without_an_unresolved_return() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new();
+    let path = dir.0.join("frame.elf");
+    let entry = 0x401000;
+    let body = [
+        0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xe4, 0xe0, 0x48, 0x83, 0xec, 0x40,
+        0x48, 0xc7, 0x44, 0x24, 0x38, 42, 0, 0, 0, // movq $42, 0x38(%rsp)
+        0x48, 0x8b, 0x44, 0x24, 0x38, 0xc9, 0xc3, // mov 0x38(%rsp),%rax; leave; ret
+    ];
+    fs::write(&path, x86_executable(entry, &body))?;
+    let path = path.to_str().ok_or("non-UTF8 ELF path")?;
+    let brief = String::from_utf8(run(&["--elf", path, "--entry", "0x401000", "--format", "brief"])?)?;
+    assert!(brief.contains("realigned-SP-8:bv64"), "{brief}");
+    let index = dir.0.join("frame.index");
+    let out = index.to_str().ok_or("non-UTF8 index path")?;
+    run(&["--elf", path, "--entry", "0x401000", "--index-all", "--index-out", out, "--jobs", "1"])?;
+    let index = ir_index::Index::read(fs::read(index)?.as_slice())?;
+    let row = index.functions.iter().find(|row| row.entry.1 == entry).ok_or("missing frame row")?;
+    assert_eq!(row.machine_returns, 1, "{row:?}");
+    assert!(!row.local_unresolved && !row.inputs.contains(&5), "{row:?}");
+    Ok(())
+}
+
+#[test]
 fn an_unused_guarded_receipt_does_not_remove_library_exports() -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::{BTreeMap, BTreeSet};
 

@@ -72,7 +72,7 @@ fn promote_bounded(
         return Ok(source.clone());
     }
     let mut candidates = frame.scoped.iter().filter(|web| {
-        let slot = &frame.slots[&(web.offset, web.width)];
+        let slot = frame.slot_for_web(web);
         slot.kind == SlotKind::Local && slot.lifetime == SlotLifetime::NonEscaping
             && !web.has_entry && !web.reads.is_empty() && !web.writes.is_empty()
             && eligible(f, web, abi.stack_alignment)
@@ -110,7 +110,7 @@ fn eligible(f: &Function, web: &ScopedSlot, sp_align: u16) -> bool {
         };
         access.width == web.width
             && access.endian == *endian.get_or_insert(access.endian)
-            && access.align <= sp_align
+            && u64::from(access.align) <= web.alignment(sp_align)
             && web.offset.rem_euclid(i64::from(access.align)) == 0
     })
 }

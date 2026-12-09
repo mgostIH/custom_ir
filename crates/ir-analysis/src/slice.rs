@@ -836,9 +836,9 @@ fn exact_slots(
 ) -> Result<HashMap<Site, usize>, String> {
     let mut exact = HashMap::new();
     let Some(frame) = frame else { return Ok(exact) };
-    budget.spend(frame.slots.len())?;
+    budget.spend(frame.slots.len().saturating_add(frame.realigned_slots.len()))?;
     let mut stores = HashSet::new();
-    for (index, slot) in frame.slots.values().enumerate() {
+    for (index, slot) in frame.slots.values().chain(frame.realigned_slots.values()).enumerate() {
         budget.spend(slot.writes.len())?;
         stores.extend(slot.writes.iter().copied());
         if slot.lifetime == SlotLifetime::NonEscaping {

@@ -217,6 +217,19 @@ pub(super) fn local<'a, 'r>(
         // necessarily native-width affine expressions in L1.
         BTreeMap::new()
     };
+    let aligned_stack: BTreeMap<_, _> = frame.realigned_anchor().into_iter().flat_map(|anchor| {
+        frame.realigned_slots.values().flat_map(move |slot| {
+            let (low, high) = anchor.entry_offsets(slot.offset, abi.stack_alignment).expect("checked realigned slot");
+            let step = i64::from(abi.stack_alignment);
+            let starts = low.abs_diff(high) / u64::from(abi.stack_alignment);
+            let region = MemoryRegion {
+                base: RegionBase::Stack, offset: low, arithmetic: AddressArithmetic::Native,
+                address_width: abi.pointer_width, width: slot.width,
+                stride: Some(Stride { step, index_bounds: Some((0, starts)) }),
+            };
+            slot.reads.iter().chain(&slot.writes).map(move |&site| (site, region))
+        })
+    }).collect();
     let stride_sites = analysis
         .strided
         .range((key, Site::Inst(BlockId(0), 0))..=(key, Site::Term(BlockId(u32::MAX))));
@@ -402,7 +415,8 @@ pub(super) fn local<'a, 'r>(
             };
             let mut places = [None; MAX_ORIGINS];
             let mut count = 1;
-            places[0] = addr.map(|loc| loc.region(access.width, None))
+            places[0] = aligned_stack.get(&site).copied().filter(|_| !adrift[n])
+                .or_else(|| addr.map(|loc| loc.region(access.width, None)))
                 .or_else(|| indexed(bases?.single()?))
                 .or_else(|| confined(input, access.width))
                 .or_else(|| one.filter(|loc| !loc.residue()).map(|loc| loc.access(access.width)));

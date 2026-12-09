@@ -383,7 +383,8 @@ fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
     }
     if let Some(frame) = input.analysis.frames.get(&function) {
         for web in &frame.scoped {
-            write!(out, "  local#{} entry-SP{:+}:{}", web.web_id, web.offset, web.width)?;
+            let anchor = if web.realigned.is_some() { "realigned-SP" } else { "entry-SP" };
+            write!(out, "  local#{} {anchor}{:+}:{}", web.web_id, web.offset, web.width)?;
             if let Some(&node) = input.analysis.scoped_nodes.get(&(function, web.web_id)) {
                 write!(out, " {}", objects::node(layout, node))?;
             }

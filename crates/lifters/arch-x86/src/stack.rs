@@ -32,6 +32,10 @@ fn push(b: &mut Builder, value: Val, call_target: Option<Val>) {
 
 fn pop(b: &mut Builder, width: Width, discard: u16) -> (Val, Val) {
     let sp = b.read(RSP, Width::B64);
+    pop_at(b, sp, width, discard)
+}
+
+fn pop_at(b: &mut Builder, sp: Val, width: Width, discard: u16) -> (Val, Val) {
     let access = stack_access(b, sp, width);
     let value = b.emit(Op::ReadMem(access), width, &[sp]);
     let amount = u64::from(width.bits() / 8) + u64::from(discard);
@@ -81,6 +85,11 @@ pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
             }
             b.store(i, 0, value)?;
         }
+    } else if code == Code::Leaveq {
+        let frame = b.gpr(Register::RBP)?;
+        let (value, next) = pop_at(b, frame, Width::B64, 0);
+        b.write(RSP, next);
+        b.write(RegId(Register::RBP.number() as u16), value);
     } else if matches!(code, Code::Call_rel32_64 | Code::Call_rm64) {
         let target = if i.code() == Code::Call_rel32_64 {
             lit(Width::B64, i.near_branch_target())

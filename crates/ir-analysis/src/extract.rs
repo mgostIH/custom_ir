@@ -1418,7 +1418,7 @@ pub(crate) fn extract(
     }
     enum Content {
         Web(Option<Node>),
-        Stack(i64),
+        Stack { offset: i64, realigned: bool },
     }
     let mut slots = BTreeMap::new();
     let scoped_nodes = frame
@@ -1441,14 +1441,13 @@ pub(crate) fn extract(
             n
         })
         .collect();
-    let mut stack = [None; 2];
-    for (&(offset, _), slot) in frame
-        .slots
-        .iter()
+    let mut stack = [[None; 2]; 2];
+    for (realigned, slot) in frame.slots.values().map(|slot| (false, slot))
+        .chain(frame.realigned_slots.values().map(|slot| (true, slot)))
         .filter(|(_, slot)| slot.lifetime == crate::frame::SlotLifetime::Escaping)
     {
         for &site in slot.reads.iter().chain(&slot.writes) {
-            slots.insert(site, Content::Stack(offset));
+            slots.insert(site, Content::Stack { offset: slot.offset, realigned });
         }
     }
     let indexed: BTreeMap<_, _> = indexed.into_iter().map(|a| (a.access.site, a)).collect();
@@ -1496,13 +1495,13 @@ pub(crate) fn extract(
                     }
                 }
             }
-            Some(Content::Stack(off)) => {
+            Some(Content::Stack { offset, realigned }) => {
                 x.require(addr, Tag::Pointer, Strong, &origins);
-                field.offset = *off;
+                field.offset = *offset;
                 // A shared field base would let closure synthesize a store-to-load
                 // copy even across different byte orders. Keep the two views disjoint.
                 let order = usize::from(stack_order(f, site) == Endian::Big);
-                let base = *stack[order].get_or_insert_with(|| x.typed(abi.pointer_width));
+                let base = *stack[usize::from(*realigned)][order].get_or_insert_with(|| x.typed(abi.pointer_width));
                 x.field(base, field, val, &origins);
             }
             None => x.field(addr, field, val, &origins),

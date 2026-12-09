@@ -176,7 +176,7 @@ pub(crate) enum SpillFacts { Origins, GuardValues }
 /// A non-escaping local written once and read back: a spill slot.
 fn private_spill(frame: &crate::frame::Frame, web: &crate::frame::ScopedSlot) -> bool {
     use crate::frame::{SlotKind, SlotLifetime};
-    let slot = &frame.slots[&(web.offset, web.width)];
+    let slot = frame.slot_for_web(web);
     slot.kind == SlotKind::Local && slot.lifetime == SlotLifetime::NonEscaping
         && !web.has_entry && web.writes.len() == 1 && !web.reads.is_empty()
 }
@@ -236,7 +236,7 @@ pub(crate) fn analyze_frame_registers(
         }
         let aligned = |align: u16| {
             let required = bytes.max(align);
-            abi.stack_alignment >= required && web.offset.rem_euclid(i64::from(required)) == 0
+            web.alignment(abi.stack_alignment) >= u64::from(required) && web.offset.rem_euclid(i64::from(required)) == 0
         };
         if !aligned(stored.align) { continue; }
         let value = if spills == SpillFacts::GuardValues {

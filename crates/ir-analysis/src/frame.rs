@@ -117,6 +117,9 @@ pub enum FrameContract {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Frame {
     pub slots: BTreeMap<(i64, Width), Slot>,
+    /// Local accesses relative to [`Self::realigned_anchor`], never entry SP.
+    pub realigned_slots: BTreeMap<(i64, Width), Slot>,
+    realigned_anchor: Option<RealignedAnchor>,
     /// Def-use webs for slots that can be tracked without ambiguous aliases.
     pub scoped: Vec<ScopedSlot>,
     /// Proofs for indirect terminators, without rewriting the executable IR.
@@ -155,6 +158,14 @@ struct EntryStack {
 }
 
 impl Frame {
+    /// The anchor of `realigned_slots`, when realignment and restoration were proved.
+    pub fn realigned_anchor(&self) -> Option<RealignedAnchor> { self.realigned_anchor }
+
+    pub(crate) fn slot_for_web(&self, web: &ScopedSlot) -> &Slot {
+        let slots = if web.realigned.is_some() { &self.realigned_slots } else { &self.slots };
+        &slots[&(web.offset, web.width)]
+    }
+
     /// Alias and ABI assumptions used to recover this function's frame.
     pub fn contract(&self) -> FrameContract {
         self.contract
@@ -210,13 +221,32 @@ pub enum SlotLifetime {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Slot {
-    /// Signed byte displacement from the function's entry stack pointer.
+    /// Signed byte displacement from the owning slot map's SP anchor.
     pub offset: i64,
     pub width: Width,
     pub kind: SlotKind,
     pub lifetime: SlotLifetime,
     pub reads: Vec<Site>,
     pub writes: Vec<Site>,
+}
+
+/// `align_down(entry SP + entry_offset, alignment)` in a native-width frame.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct RealignedAnchor {
+    pub entry_offset: i64,
+    pub alignment: u64,
+}
+
+impl RealignedAnchor {
+    /// Inclusive possible start offsets in entry-SP coordinates. Starts
+    /// between these endpoints occur at the ABI's entry alignment.
+    pub(crate) fn entry_offsets(self, offset: i64, entry_alignment: u16) -> Option<(i64, i64)> {
+        let entry_alignment = i64::from(entry_alignment);
+        let min_pad = self.entry_offset.rem_euclid(entry_alignment);
+        let max_pad = i64::try_from(self.alignment).ok()? - entry_alignment + min_pad;
+        let unaligned = self.entry_offset.checked_add(offset)?;
+        Some((unaligned.checked_sub(max_pad)?, unaligned.checked_sub(min_pad)?))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -227,6 +257,8 @@ enum StackForm {
     Word,
     /// Sign-extend a Word and then add this full-width displacement.
     Extended(i64),
+    /// Native displacement from a dynamic, downward alignment of an entry-based address.
+    Realigned(RealignedAnchor),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -249,7 +281,7 @@ impl StackAddress {
     fn width(self, abi: &Abi<'_>) -> Width {
         match self.form {
             StackForm::Word => abi.pointer_displacement.word_width(abi.pointer_width),
-            StackForm::Native | StackForm::Extended(_) => abi.pointer_width,
+            StackForm::Native | StackForm::Extended(_) | StackForm::Realigned(_) => abi.pointer_width,
         }
     }
 
@@ -260,7 +292,7 @@ impl StackAddress {
                 form: StackForm::Extended(add(tail)),
                 ..self
             },
-            StackForm::Native | StackForm::Word => Self {
+            StackForm::Native | StackForm::Word | StackForm::Realigned(_) => Self {
                 offset: add(self.offset),
                 ..self
             },
@@ -271,6 +303,7 @@ impl StackAddress {
         let tail = match self.form {
             StackForm::Extended(tail) => tail,
             StackForm::Word | StackForm::Native => 0,
+            StackForm::Realigned(_) => unreachable!("realigned frames use native pointers"),
         };
         Self {
             offset: signed(word, self.offset.wrapping_add(tail) as u64),
@@ -290,7 +323,14 @@ impl StackAddress {
     fn low_offset(self) -> u64 {
         match self.form {
             StackForm::Extended(tail) => self.offset.wrapping_add(tail) as u64,
-            StackForm::Native | StackForm::Word => self.offset as u64,
+            StackForm::Native | StackForm::Word | StackForm::Realigned(_) => self.offset as u64,
+        }
+    }
+
+    fn realigned(self) -> Option<RealignedAnchor> {
+        match self.form {
+            StackForm::Realigned(realigned) => Some(realigned),
+            StackForm::Native | StackForm::Word | StackForm::Extended(_) => None,
         }
     }
 
@@ -306,7 +346,7 @@ impl StackAddress {
                 }
                 self.offset.checked_add(tail)?
             }
-            StackForm::Extended(_) | StackForm::Word => return None,
+            StackForm::Extended(_) | StackForm::Word | StackForm::Realigned(_) => return None,
         };
         let width = if contract == FrameContract::AbiPrivateLocals {
             word
@@ -480,13 +520,17 @@ fn binary(
             (StackForm::Extended(x), StackForm::Extended(y)) if a.offset == b.offset => {
                 constant(sub(x as u64, y as u64))
             }
+            (StackForm::Realigned(x), StackForm::Realigned(y)) if x == y => {
+                constant(sub(a.offset as u64, b.offset as u64))
+            }
             _ => return None,
         },
         (Binary::And, Stack(address), Const(bits)) | (Binary::And, Const(bits), Stack(address)) => {
             let cleared = !bits & mask;
-            // These bits of (entry SP + offset) are known from alignment alone.
+            // These bits of the anchor are known from alignment alone.
             let low = address.low_offset();
-            let aligned_bits = (entry_alignment - 1) & mask;
+            let alignment = address.realigned().map_or(entry_alignment, |anchor| anchor.alignment);
+            let aligned_bits = (alignment - 1) & mask;
             if bits & !aligned_bits == 0 {
                 return Some(constant(low & bits));
             }
@@ -523,6 +567,9 @@ fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
     };
     let slice = |lo| match arg(0)? {
         Const(bits) => Some(Const(bits.checked_shr(u32::from(lo))? & mask)),
+        Stack(address) if address.realigned().is_some_and(|anchor| {
+            u32::from(lo) + u32::from(width.bits()) <= anchor.alignment.trailing_zeros()
+        }) => Some(Const((address.low_offset() >> lo) & mask)),
         Stack(address) if lo == 0 && address.width(abi) == width => Some(Stack(address)),
         Stack(address) if lo == 0 => match abi.pointer_displacement {
             PointerDisplacement::SignExtended(word)
@@ -619,14 +666,38 @@ struct PrologueCanary {
     key: StackAddress,
 }
 
+fn realigned_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
+    if inst.op != Op::Binary(Binary::And) || inst.results[0].width != abi.pointer_width {
+        return None;
+    }
+    let (ptr, mask) = match (operand(values, &inst.args[0]), operand(values, &inst.args[1])) {
+        (Fact::Stack(ptr), Fact::Const(mask)) | (Fact::Const(mask), Fact::Stack(ptr)) => (ptr, mask),
+        _ => return None,
+    };
+    let alignment = mask.wrapping_neg();
+    if !alignment.is_power_of_two() || alignment <= u64::from(abi.stack_alignment)
+        || alignment > i64::MAX as u64 || ptr.form != StackForm::Native || ptr.offset >= 0
+    {
+        return None;
+    }
+    let anchor = RealignedAnchor { entry_offset: ptr.offset, alignment };
+    Some(Fact::Stack(StackAddress { offset: 0, form: StackForm::Realigned(anchor) }))
+}
+
+#[derive(Clone, Copy)]
+struct RecoveryMode<'a> {
+    contract: FrameContract,
+    canary: Option<&'a PrologueCanary>,
+    realign: bool,
+}
+
 fn result(
     inst: &Inst,
     site: Site,
     values: &Values,
     regs: &Registers,
     abi: &Abi<'_>,
-    contract: FrameContract,
-    canary: Option<&PrologueCanary>,
+    RecoveryMode { contract, canary, realign }: RecoveryMode<'_>,
 ) -> Fact {
     if let Op::ReadReg(reg, width) = inst.op {
         let fact = regs.get(&reg).copied().unwrap_or(Fact::Unknown);
@@ -669,7 +740,9 @@ fn result(
             _ => exact_result(inst, values, abi).unwrap_or_else(|| stack_taint(inst, values)),
         }
     } else if inst.op.is_pure() {
-        exact_result(inst, values, abi).unwrap_or_else(|| stack_taint(inst, values))
+        exact_result(inst, values, abi)
+            .or_else(|| if realign { realigned_result(inst, values, abi) } else { None })
+            .unwrap_or_else(|| stack_taint(inst, values))
     } else if let Op::ReadMem(access) = inst.op
         && let Some(canary) = canary
         && access.width == canary.slot.1
@@ -734,7 +807,7 @@ fn mark_overlaps(slots: &mut BTreeMap<(i64, Width), Slot>, pointer_width: Width)
     let mut spans = Vec::with_capacity(slots.len());
     for &key @ (offset, width) in slots.keys() {
         let start = u128::from(offset as u64) % modulus;
-        let bytes = u128::from(width.bits() / 8);
+        let bytes = u128::from(width.bits().div_ceil(8));
         if bytes >= modulus {
             spans.push((0, modulus, key));
         } else {
@@ -782,6 +855,10 @@ struct Exposure {
     floor: Option<i64>,
     // Exact entry-SP offsets published only as ABI call arguments (ABI-private only).
     arguments: Vec<i64>,
+    // Calls made in entry coordinates are compared against every possible
+    // realigned placement. Calls on the same aligned anchor have an exact floor.
+    realigned_entry_floor: Option<i64>,
+    realigned_floor: Option<i64>,
 }
 
 fn owned_home_slot(abi: &Abi<'_>, contract: FrameContract, offset: i64, width: Width) -> bool {
@@ -981,7 +1058,7 @@ pub(crate) fn stack_read_residues<'a>(
     let values = if mask == 0 {
         Values::new()
     } else {
-        affine(f, abi, FrameContract::StrictFlatMemory, None, &mut Registers::new(), None)?.values
+        affine(f, abi, FrameContract::StrictFlatMemory, None, &mut Registers::new(), None, false)?.values
     };
     let reads = f.blocks.iter().flat_map(|b| &b.insts).filter_map(move |inst| {
         if mask != 0 && inst.op == read && let Fact::Stack(address) = values[&inst.results[0].id].fact {
@@ -996,10 +1073,11 @@ pub(crate) fn stack_read_residues<'a>(
 struct Affine {
     values: Values,
     inputs: Vec<Option<Inputs>>,
+    has_realigned_value: bool,
 }
 
-/// Recover accesses whose address is a single constant displacement from entry SP on all paths,
-/// using [`FrameContract::AbiPrivateLocals`].
+/// Recover stack slots using [`FrameContract::AbiPrivateLocals`], including
+/// separately anchored locals in a proved dynamically realigned frame.
 pub fn recover(f: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
     recover_with_contract(f, abi, FrameContract::default())
 }
@@ -1042,8 +1120,10 @@ fn affine(
     canary: Option<&PrologueCanary>,
     regs: &mut Registers,
     preserves: Option<&crate::value::Preserves<'_>>,
+    realign: bool,
 ) -> Result<Affine, String> {
     let mut values = definitions(f);
+    let mut has_realigned_value = false;
     let mut inputs: Vec<Option<Inputs>> = f.blocks.iter().map(|_| None).collect();
     // Entry has an implicit predecessor even when an IR edge branches back to it.
     inputs[0] = Some(Inputs {
@@ -1095,7 +1175,8 @@ fn affine(
                 regs.clear();
             } else if let Some(binding) = inst.results.first() {
                 let site = Site::Inst(BlockId(index as u32), inst_index);
-                let fact = result(inst, site, &values, regs, abi, contract, canary);
+                let fact = result(inst, site, &values, regs, abi, RecoveryMode { contract, canary, realign });
+                has_realigned_value |= matches!(fact, Fact::Stack(address) if address.realigned().is_some());
                 work.define(&mut values, binding.id, fact);
                 if inst.results.len() > 1 {
                     let taint = stack_taint(inst, &values);
@@ -1156,7 +1237,7 @@ fn affine(
             }
         }
     }
-    Ok(Affine { values, inputs })
+    Ok(Affine { values, inputs, has_realigned_value })
 }
 
 pub(crate) fn recover_verified(
@@ -1212,23 +1293,58 @@ fn recover_inner(
     f: &Function, abi: &Abi<'_>, contract: FrameContract, context: Option<ContextId>,
     preserves: Option<&crate::value::Preserves<'_>>,
 ) -> Result<Frame, String> {
+    let realign = contract == FrameContract::AbiPrivateLocals
+        && abi.pointer_displacement == PointerDisplacement::Native && has_stack_return(abi);
+    if realign && let Some(frame) = recover_pass(f, abi, contract, context, preserves, true)? {
+        return Ok(frame);
+    }
+    recover_pass(f, abi, contract, context, preserves, false)?
+        .ok_or_else(|| "stack frame recovery failed without realignment".into())
+}
+
+fn recover_pass(
+    f: &Function, abi: &Abi<'_>, contract: FrameContract, context: Option<ContextId>,
+    preserves: Option<&crate::value::Preserves<'_>>, realign: bool,
+) -> Result<Option<Frame>, String> {
     let word = stack_word_width(abi)?;
     let mut regs = Registers::new();
-    let mut aff = affine(f, abi, contract, None, &mut regs, preserves)?;
+    let mut aff = affine(f, abi, contract, None, &mut regs, preserves, realign)?;
     let mut active_canary = detect_prologue_canary(f, abi, contract, &aff.values);
     if let Some(canary) = active_canary.as_ref() {
-        let refined = affine(f, abi, contract, Some(canary), &mut regs, preserves)?;
+        let refined = affine(f, abi, contract, Some(canary), &mut regs, preserves, realign)?;
         if detect_prologue_canary(f, abi, contract, &refined.values) == active_canary {
             aff = refined;
         } else {
             active_canary = None;
         }
     }
-    let Affine { values, inputs } = aff;
+    let Affine { values, inputs, has_realigned_value } = aff;
+    let mut realigned = None;
+    if has_realigned_value {
+        for def in values.values() {
+            if let Fact::Stack(address) = def.fact
+                && let Some(anchor) = address.realigned()
+                && realigned.replace(anchor).is_some_and(|prior| prior != anchor)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let frame_pointer = if let Some(anchor) = realigned {
+        let Some(reg) = frame_pointer_save(f, abi, &values, anchor) else { return Ok(None); };
+        Some((reg, Fact::Stack(StackAddress { offset: anchor.entry_offset, form: StackForm::Native })))
+    } else {
+        None
+    };
+    let lost_frame_pointer = |regs: &Registers| frame_pointer.is_some_and(|(reg, addr)| {
+        matches!(regs.get(&abi.stack_pointer), Some(Fact::Stack(sp)) if sp.realigned().is_some())
+            && regs.get(&reg) != Some(&addr)
+    });
 
     // Emit only fixed-point facts, not provisional offsets seen on the first pass through a loop.
     let mut frame = Frame {
         contract,
+        realigned_anchor: realigned,
         entry_stack: Some(EntryStack {
             reg: abi.stack_pointer,
             alignment: abi.stack_alignment,
@@ -1256,6 +1372,9 @@ fn recover_inner(
                 Op::WriteMem(access) => (access, true),
                 Op::WriteReg(reg, width) => {
                     write_reg(&mut regs, reg, width, operand(&values, &inst.args[0]), abi);
+                    if frame_pointer.is_some_and(|(owner, _)| owner == reg) && lost_frame_pointer(&regs) {
+                        return Ok(None);
+                    }
                     continue;
                 }
                 Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
@@ -1289,12 +1408,24 @@ fn recover_inner(
                 }
                 Op::ReadReg(..) | Op::ReadInput(..) | Op::Havoc(_) => continue,
             };
+            // Lifted register flushes can commit SP before the frame pointer.
+            // Require complementary anchors before any observable access.
+            if lost_frame_pointer(&regs) { return Ok(None); }
             let address = operand(&values, &inst.args[0]);
             // There are no recovered object bounds, so a published or unbounded stack
             // address may alias anything. Non-stack reads do not kill reaching stores.
             let canary_store = active_canary.is_some_and(|canary| canary.store == site);
             exposure.all |= matches!(address, Fact::StackUnknown | Fact::CanaryXor(_))
                 || (write && !canary_store && publishes(&inst.args[1]));
+            if let Fact::Stack(address) = address && let Some(realigned) = address.realigned() {
+                let end = address.offset.checked_add(i64::from(access.width.bits().div_ceil(8)));
+                if end.is_none_or(|end| end > 0) || realigned.entry_offsets(address.offset, abi.stack_alignment).is_none()
+                {
+                    return Ok(None);
+                }
+                record_slot(&mut frame.realigned_slots, address.offset, access.width, site, write);
+                continue;
+            }
             let offset = if let Fact::Stack(address) = address {
                 let offset = address.displacement(abi, contract);
                 exposure.all |= offset.is_none();
@@ -1313,26 +1444,15 @@ fn recover_inner(
                 }
                 continue;
             };
-            let width = access.width;
-            let slot = frame.slots.entry((offset, width)).or_insert_with(|| Slot {
-                offset,
-                width,
-                kind: if offset < 0 {
-                    SlotKind::Local
-                } else {
-                    SlotKind::Incoming
-                },
-                lifetime: SlotLifetime::NonEscaping,
-                reads: Vec::new(),
-                writes: Vec::new(),
-            });
-            let sites = if write {
-                &mut slot.writes
-            } else {
-                &mut slot.reads
-            };
-            sites.push(site);
+            if let Some(realigned) = realigned
+                && (offset < realigned.entry_offset
+                    || offset.checked_add(i64::from(access.width.bits().div_ceil(8))).is_none())
+            {
+                return Ok(None);
+            }
+            record_slot(&mut frame.slots, offset, access.width, site, write);
         }
+        if lost_frame_pointer(&regs) { return Ok(None); }
         if let Some(Fact::Stack(address)) = regs.get(&abi.stack_pointer) {
             stack_at_exit[block] = address.displacement(abi, contract);
         }
@@ -1364,7 +1484,23 @@ fn recover_inner(
                 // frame is read after it returns, so its frame covering these
                 // slots does not matter. What it is passed still escapes.
                 if !is_tail_call(f, &body.term) {
-                    exposure.alias_unowned(contract, call_stack_floor(&regs, abi, contract));
+                    let floor = call_stack_floor(&regs, abi, contract);
+                    if let Some(realigned) = realigned {
+                        if let Some(floor) = floor {
+                            exposure.realigned_entry_floor = Some(exposure.realigned_entry_floor.map_or(floor, |old| old.max(floor)));
+                        } else if let Some(Fact::Stack(sp)) = regs.get(&abi.stack_pointer)
+                            && sp.realigned() == Some(realigned)
+                            && let Some(aligned_floor) = sp.offset.checked_add(i64::from(abi.call_return_stack_adjust) + i64::from(abi.call_stack_home))
+                            && let Some((_, entry_floor)) = realigned.entry_offsets(aligned_floor, abi.stack_alignment)
+                        {
+                            exposure.realigned_floor = Some(exposure.realigned_floor.map_or(aligned_floor, |old| old.max(aligned_floor)));
+                            exposure.alias_unowned(contract, Some(entry_floor));
+                            continue;
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    exposure.alias_unowned(contract, floor);
                 }
             }
             Term::Return(args) => {
@@ -1390,6 +1526,11 @@ fn recover_inner(
             }
             Term::Jump(_) | Term::TrapExit(_) => (),
         }
+    }
+    // Ambiguous or published aligned pointers fall back to the original
+    // entry-only analysis. It sees dynamic addresses as tainted, not disjoint.
+    if realigned.is_some() && (exposure.all || !exposure.arguments.is_empty()) {
+        return Ok(None);
     }
     // Published arguments taint every slot except proved prologue spills
     // strictly above all of them; otherwise every slot escapes. Where the
@@ -1470,6 +1611,17 @@ fn recover_inner(
             slot.lifetime = SlotLifetime::Escaping;
         }
     }
+    if let Some(realigned) = realigned {
+        for slot in frame.realigned_slots.values_mut() {
+            let (low, _) = realigned.entry_offsets(slot.offset, abi.stack_alignment).expect("checked realigned slot");
+            if exposure.realigned_floor.is_some_and(|floor| slot.offset < floor)
+                || exposure.realigned_entry_floor.is_some_and(|floor| low < floor)
+            {
+                slot.lifetime = SlotLifetime::Escaping;
+            }
+        }
+        mark_overlaps(&mut frame.realigned_slots, abi.pointer_width);
+    }
     if !exposure.all {
         let width = if contract == FrameContract::AbiPrivateLocals {
             word
@@ -1478,7 +1630,7 @@ fn recover_inner(
         };
         mark_overlaps(&mut frame.slots, width);
     }
-    frame.scoped = webs::split(f, &frame.slots)?;
+    frame.scoped = webs::split(f, &frame)?;
     // The callee of a tail call returns through the entry return slot: nothing
     // this frame wrote, published or let a callee's frame cover may be there,
     // whether or not this frame ever touched it itself.
@@ -1486,14 +1638,59 @@ fn recover_inner(
         offset >= pointer || offset.saturating_add(i64::from(width.bits().div_ceil(8))) <= 0
             || slot.writes.is_empty() && slot.lifetime == SlotLifetime::NonEscaping
     });
-    let return_slot_intact = frame.return_slot_intact;
-    returns::classify(f, abi, context, &stack_at_exit, &mut frame, preserves, return_slot_intact);
+    let reachable = |n: usize| realigned.is_none() || inputs[n].is_some();
+    returns::classify(f, abi, context, &stack_at_exit, &mut frame, preserves, reachable);
     let mut exits = f.blocks.iter().enumerate().filter(|&(n, b)| {
         let block = BlockId(n as u32);
         matches!(b.term, Term::Return(_)) || frame.machine_returns.contains_key(&block) || frame.fixed_returns.contains_key(&block)
     }).map(|(n, _)| stack_at_exit[n]);
     frame.exit_sp = exits.next().flatten().filter(|&first| exits.all(|sp| sp == Some(first)));
-    Ok(frame)
+    // No realigned facts escape recovery unless every reachable return
+    // comes back through the entry slot, with the original frame register.
+    if let Some((reg, _)) = frame_pointer
+        && (frame.exit_sp != Some(i64::from(abi.call_return_stack_adjust))
+            || !frame.preserved_registers.contains(&reg)
+            || f.blocks.iter().enumerate().any(|(n, block)| {
+                inputs[n].is_some() && matches!(block.term, Term::Return(_) | Term::IndirectJump { .. })
+                    && !frame.machine_returns.contains_key(&BlockId(n as u32))
+            }))
+    {
+        return Ok(None);
+    }
+    Ok(Some(frame))
+}
+
+/// Canonicalization can keep the pre-alignment SP entirely in SSA, eliding
+/// the physical frame-pointer assignment and its later read. Identify that
+/// register by the native-width prologue save at the alignment boundary.
+fn frame_pointer_save(f: &Function, abi: &Abi<'_>, values: &Values, anchor: RealignedAnchor) -> Option<RegId> {
+    if f.blocks.iter().flat_map(|b| b.term.edges()).any(|edge| edge.block == BlockId(0)) {
+        return None;
+    }
+    let body = &f.blocks[0].insts;
+    let address = Fact::Stack(StackAddress { offset: anchor.entry_offset, form: StackForm::Native });
+    let (index, store) = body.iter().take_while(|inst| MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Clobber)
+        .enumerate().find(|(_, inst)| {
+            matches!(inst.op, Op::WriteMem(access) if access.width == abi.pointer_width)
+                && operand(values, &inst.args[0]) == address
+        })?;
+    let Operand::Value(saved) = store.args[1] else { return None; };
+    let entry = &body[..index];
+    let (index, reg) = entry.iter().enumerate().find_map(|(i, inst)| {
+        let Op::ReadReg(reg, width) = inst.op else { return None; };
+        (inst.results[0].id == saved && width == abi.pointer_width).then_some((i, reg))
+    })?;
+    (reg != abi.stack_pointer && abi.callee_saved.contains(&reg)
+        && !entry[..index].iter().any(|inst| matches!(inst.op, Op::WriteReg(dst, _) if dst == reg)))
+        .then_some(reg)
+}
+
+fn record_slot(slots: &mut BTreeMap<(i64, Width), Slot>, offset: i64, width: Width, site: Site, write: bool) {
+    let slot = slots.entry((offset, width)).or_insert_with(|| Slot {
+        offset, width, kind: if offset < 0 { SlotKind::Local } else { SlotKind::Incoming },
+        lifetime: SlotLifetime::NonEscaping, reads: Vec::new(), writes: Vec::new(),
+    });
+    if write { &mut slot.writes } else { &mut slot.reads }.push(site);
 }
 
 /// A call whose continuation only returns from the function: the callee of a
@@ -1501,4 +1698,22 @@ fn recover_inner(
 pub(crate) fn is_tail_call(f: &Function, term: &Term) -> bool {
     matches!(term, Term::Call { continuation, .. } if f.blocks.get(continuation.block.0 as usize)
         .is_some_and(|resume| resume.insts.is_empty() && matches!(resume.term, Term::Return(ref values) if values.is_empty())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn realigned_slot_bounds_cover_each_entry_residue_without_crossing_the_partition() {
+        for entry_offset in [-16, -13, -8] {
+            let anchor = RealignedAnchor { entry_offset, alignment: 32 };
+            let starts = (0..32i64).step_by(8).map(|sp| ((sp + entry_offset) & -32) - 8 - sp);
+            let (low, high) = anchor.entry_offsets(-8, 8).expect("bounded slot");
+            let exact = starts.collect::<BTreeSet<_>>();
+            assert_eq!(exact, (low..=high).step_by(8).collect());
+            assert!(high + 8 <= entry_offset);
+            assert_eq!(anchor.entry_offsets(i64::MIN, 8), None);
+        }
+    }
 }

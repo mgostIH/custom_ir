@@ -424,3 +424,92 @@ fn canary_reload_requires_a_prior_store_with_the_same_byte_order() -> Result<(),
     }
     Ok(())
 }
+
+const REALIGNED_START: &str = "55 48 89 e5 ";
+const REALIGNED_ALLOC: &str = "48 83 e4 e0 48 83 ec 40 ";
+const REALIGNED_BODY: &str = concat!(
+    "48 89 5c 24 30 ",        // save rbx at aligned SP - 16
+    "bb 01 00 00 00 ",       // clobber rbx
+    "48 c7 44 24 38 2a 00 00 00 ", // local at aligned SP - 8
+    "48 8b 44 24 38 ",        // read local into rax
+    "48 8b 5c 24 30 ",        // restore rbx
+);
+const REALIGNED_EXIT: &str = "48 89 ec 5d c3";
+const RBP: RegId = RegId(5);
+
+#[test]
+fn x86_realigned_locals_and_entry_spills_stay_disjoint() -> Result<(), String> {
+    use ir_analysis::effects::{RegionBase, Stride};
+    use ir_analysis::frame::RealignedAnchor;
+    for (abi, exit, home) in [
+        (&WIN64, REALIGNED_EXIT, "48 89 75 10 be 01 00 00 00 48 8b 75 10 "),
+        (&arch_x86::SYSV, "c9 c3", ""), // leave; ret
+    ] {
+        // Aligned SSE store/load occupy their own 16-byte slot at aligned SP - 32.
+        let hex = format!("{REALIGNED_START}{home}{REALIGNED_ALLOC}0f 29 44 24 20 0f 28 44 24 20 {REALIGNED_BODY}{exit}");
+        let f = lift(assume_canonical_memory_and_control_targets(), CALLEE, &hex)?;
+        let fs = BTreeMap::from([(CALLEE, f)]);
+        let analysis = analyze(&fs, abi)?;
+        let frame = &analysis.frames[&CALLEE];
+        let anchor = RealignedAnchor { entry_offset: -8, alignment: 32 };
+        assert_eq!(frame.realigned_anchor(), Some(anchor), "{}: {}", abi.name, fs[&CALLEE]);
+        assert_eq!(frame.machine_returns.len(), 1);
+        let key = (-8, Width::B64);
+        assert_eq!(frame.slots[&key].lifetime, SlotLifetime::NonEscaping);
+        assert_eq!(frame.realigned_slots[&key].lifetime, SlotLifetime::NonEscaping);
+        assert_eq!(frame.realigned_slots[&(-32, XMM_WIDTH)].lifetime, SlotLifetime::NonEscaping);
+        assert!(frame.scoped.iter().any(|web| web.offset == key.0 && web.realigned == Some(anchor)
+            && !web.has_entry && web.reads.len() == 1 && web.writes.len() == 1));
+        let effects = summarize(&fs, &analysis, abi)?;
+        let effects = &effects[&CALLEE];
+        for reg in [RBP, RBX].into_iter().chain((abi.call_stack_home != 0).then_some(RSI)) {
+            assert!(analysis.preserves_at_call(CALLEE, reg), "{reg:?}: {}", fs[&CALLEE]);
+            assert!(!effects.register_inputs.contains(&reg), "save-only register counted as input: {reg:?}");
+        }
+        assert!(!effects.unresolved_indirect && !effects.unknown_memory_read && !effects.unknown_memory_write, "{effects:?}");
+        assert!(effects.memory_writes.iter().any(|region| region.base == RegionBase::Stack && region.offset == -40
+            && region.stride == Some(Stride { step: 8, index_bounds: Some((0, 3)) })), "{effects:?}");
+        let strict = recover_with_contract(&fs[&CALLEE], abi, FrameContract::StrictFlatMemory)?;
+        assert!(strict.realigned_slots.is_empty() && strict.machine_returns.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn x86_realigned_locals_fail_closed_on_unproved_frames() -> Result<(), String> {
+    for (label, alloc, body_end, exit) in [
+        ("clobbered frame pointer", REALIGNED_ALLOC, "31 ed ", REALIGNED_EXIT),
+        ("no stack restore", REALIGNED_ALLOC, "", "5d c3"),
+        ("nonconstant mask", "48 21 cc 48 83 ec 40 ", "", REALIGNED_EXIT),
+        ("non-power-of-two mask", "48 83 e4 d0 48 83 ec 40 ", "", REALIGNED_EXIT),
+        ("leaked realigned pointer", REALIGNED_ALLOC, "48 8d 44 24 38 ", REALIGNED_EXIT),
+        ("realigned slot crosses zero", REALIGNED_ALLOC, "48 89 44 24 3c ", REALIGNED_EXIT),
+        ("entry-relative access below the partition", REALIGNED_ALLOC, "48 89 45 f8 ", REALIGNED_EXIT),
+    ] {
+        let hex = format!("{REALIGNED_START}{alloc}{REALIGNED_BODY}{body_end}{exit}");
+        let f = lift(assume_canonical_memory_and_control_targets(), CALLEE, &hex)?;
+        for abi in [&WIN64, &arch_x86::SYSV] {
+            let frame = recover_with_contract(&f, abi, FrameContract::AbiPrivateLocals)?;
+            assert!(frame.realigned_anchor().is_none() && frame.realigned_slots.is_empty()
+                && frame.machine_returns.is_empty() && !frame.preserved_registers.contains(&RBP),
+                "{label} under {}: {frame:?}", abi.name);
+            assert!(frame.scoped.iter().all(|web| web.realigned.is_none()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn x86_realigned_call_home_space_is_not_a_private_local() -> Result<(), String> {
+    let hex = format!("{REALIGNED_START}{REALIGNED_ALLOC}\
+        48 89 44 24 18 48 89 44 24 38 e8 00 10 00 00 \
+        48 8b 44 24 18 48 03 44 24 38 {REALIGNED_EXIT}");
+    let f = lift(assume_canonical_memory_and_control_targets(), CALLEE, &hex)?;
+    for (abi, low) in [(&WIN64, SlotLifetime::Escaping), (&arch_x86::SYSV, SlotLifetime::NonEscaping)] {
+        let frame = recover_with_contract(&f, abi, FrameContract::AbiPrivateLocals)?;
+        assert_eq!(frame.machine_returns.len(), 1, "{}: {f}", abi.name);
+        assert_eq!(frame.realigned_slots[&(-40, Width::B64)].lifetime, low, "{}", abi.name);
+        assert_eq!(frame.realigned_slots[&(-8, Width::B64)].lifetime, SlotLifetime::NonEscaping, "{}", abi.name);
+    }
+    Ok(())
+}

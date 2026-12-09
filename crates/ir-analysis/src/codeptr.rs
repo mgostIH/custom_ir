@@ -898,7 +898,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     fn is_frame_site(&self, site: Site) -> bool {
         self.frame_sites.get_or_init(|| {
             self.cx.frame.into_iter()
-                .flat_map(|frame| frame.slots.values())
+                .flat_map(|frame| frame.slots.values().chain(frame.realigned_slots.values()))
                 .flat_map(|slot| slot.reads.iter().chain(&slot.writes).copied())
                 .collect()
         }).contains(&site)
@@ -989,7 +989,8 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             for slot in frame.slots.values().filter(|slot| slot.kind == SlotKind::Incoming) {
                 reads.extend(slot.reads.iter().map(|&read| (read, Reload::Incoming(slot))));
             }
-            for web in frame.scoped.iter().filter(|web| !web.has_entry) {
+            // This witness names an entry-SP displacement, never a dynamic anchor.
+            for web in frame.scoped.iter().filter(|web| !web.has_entry && web.realigned.is_none()) {
                 if let &[write] = web.writes.as_slice() {
                     reads.extend(web.reads.iter().map(|&read| (read, Reload::Scoped(write, web.offset))));
                 }

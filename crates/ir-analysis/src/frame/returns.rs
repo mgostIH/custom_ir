@@ -252,7 +252,7 @@ pub(super) fn classify(
     stack_at_exit: &[Option<i64>],
     frame: &mut Frame,
     preserves: Option<&crate::value::Preserves<'_>>,
-    return_slot_intact: bool,
+    reachable: impl Fn(usize) -> bool,
 ) {
     let link = match abi.return_address {
         ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => Some(reg),
@@ -305,6 +305,7 @@ pub(super) fn classify(
             let endian = read_endian(at(f, read));
             let id = if web.has_entry {
                 if web.writes.is_empty() && web.offset == 0 && web.width == abi.pointer_width
+                    && web.realigned.is_none()
                     && matches!(abi.return_address, ReturnAddress::Stack { endian: e, .. } if e == endian)
                 {
                     flow.push(Rule::Entry(Entry::ReturnSlot))
@@ -318,7 +319,7 @@ pub(super) fn classify(
             };
             memory.insert(read, id);
         }
-        let in_home = abi.call_stack_home > 0
+        let in_home = web.realigned.is_none() && abi.call_stack_home > 0
             && web.offset >= i64::from(abi.call_return_stack_adjust)
             && web.offset.saturating_add(i64::from(web.width.bits() / 8))
                 <= i64::from(abi.call_return_stack_adjust) + i64::from(abi.call_stack_home);
@@ -509,7 +510,7 @@ pub(super) fn classify(
         }
         let intact = match abi.return_address {
             ReturnAddress::None => false,
-            ReturnAddress::Stack { .. } => return_slot_intact,
+            ReturnAddress::Stack { .. } => frame.return_slot_intact,
             ReturnAddress::Link { reg, .. } | ReturnAddress::Interwork { reg } => fact_at_exit(n, reg).is(Entry::Register(reg)),
         };
         if intact {
@@ -548,13 +549,14 @@ pub(super) fn classify(
     }
     // A real payload use of any load in a save web walks back to its stores. As
     // a result, a save may also be a real entry-register input on the same path.
-    let terminal_host = f.blocks.iter().any(|b| matches!(b.term, Term::TrapExit(_))
-        && b.insts.iter().any(|i| matches!(i.op, Op::Trap(_))));
+    let terminal_host = f.blocks.iter().enumerate().any(|(n, b)| reachable(n)
+        && matches!(b.term, Term::TrapExit(_)) && b.insts.iter().any(|i| matches!(i.op, Op::Trap(_))));
     let save_only = |site| !terminal_host && stores.get(&site).is_some_and(|&id| {
         matches!(facts[id], Fact::Exact { entry: Entry::Register(reg), .. } if frame.preserved_registers.contains(&reg))
     });
     let mut bookkeeping = Vec::new();
     for (n, b) in f.blocks.iter().enumerate() {
+        if !reachable(n) { continue; }
         for (i, inst) in b.insts.iter().enumerate() {
             let site = Site::Inst(BlockId(n as u32), i);
             if let Some(&(_, value)) = restoring.get(&site) {
