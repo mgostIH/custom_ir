@@ -613,7 +613,7 @@ impl IndirectEvidence {
 
 /// A call through `*(*(object + vptr) + offset)`: the slot's byte offset in
 /// its table, and the table pointer's offset in the object when a constant.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispatchSlot {
     pub offset: i64,
@@ -1704,6 +1704,11 @@ impl Index {
     /// only the row ([`Access::guarded`]).
     pub fn carries_guarded_accesses(&self) -> bool {
         self.version == 0 || self.version >= GUARDED_ACCESSES
+    }
+
+    /// Whether this snapshot records indirect-site dispatch slots (`evidence.slot`, V16).
+    pub fn carries_dispatch_slots(&self) -> bool {
+        self.version == 0 || self.version >= DISPATCH_SLOTS
     }
 
     /// Whether the snapshot's schema can record the [`FunctionSummary::flags`]

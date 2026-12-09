@@ -564,3 +564,67 @@ fn v13_compares_out_writes_only_when_both_schemas_carry_them() {
     let raw = report(&left, &right);
     assert_eq!(raw["changed_functions"][0]["out_writes"]["added"][0]["offset"], json!(8));
 }
+
+#[test]
+fn v16_dispatch_slots_compare_only_when_both_schemas_carry_them() {
+    let mut old = Index { version: 15, ..image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]) };
+    old.functions[0].indirect_sites.as_mut().expect("inventory")[0].origin = SiteOrigin::TableRun;
+    let mut new = Index { version: 16, ..old.clone() };
+    new.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.slot =
+        Some(DispatchSlot { offset: 0x18, vptr: None });
+    let raw = report(&old, &new);
+    assert_eq!(raw["changed_functions"], json!([]));
+    assert_eq!(raw["dispatch_slots_available"], json!({"before": false, "after": true}));
+    let diff = compare(&old, &new).expect("compatible snapshots");
+    let mut out = Vec::new();
+    diff.text(&mut out).expect("text");
+    assert!(String::from_utf8(out).expect("UTF-8")
+        .contains("Indirect-site dispatch slots: not compared (in the snapshot's schema: false -> true)"));
+    let mut summary_text = Vec::new();
+    Summary::new(&diff, &old, &new, 0).text(&mut summary_text).expect("summary text");
+    assert!(String::from_utf8(summary_text).expect("UTF-8")
+        .contains("Indirect-site dispatch slots: not compared (in the snapshot's schema: false -> true)"));
+
+    old.version = 16;
+    old.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.slot =
+        Some(DispatchSlot { offset: 0x18, vptr: Some(-0x40) });
+    let raw = report(&old, &new);
+    assert!(raw.get("dispatch_slots_available").is_none());
+    let changed = &raw["changed_functions"][0]["indirect_sites"]["changed"][0];
+    assert_eq!(changed["before"]["slot"], json!({"offset": 0x18, "vptr": -0x40}));
+    assert_eq!(changed["after"]["slot"], json!({"offset": 0x18}));
+    let mut text = Vec::new();
+    compare(&old, &new).expect("compatible snapshots").text(&mut text).expect("text");
+    let text = String::from_utf8(text).expect("UTF-8");
+    assert!(text.contains("slot=+0x18 vptr=-0x40") && text.contains("slot=+0x18 vptr=?"), "{text}");
+}
+
+#[test]
+fn type_signature_changes_are_totaled_without_inflating_changed_functions() {
+    let left = image('a', vec![function("alpha", 1, 0x10), function("beta", 1, 0x20), function("failed", 1, 0x30)]);
+    let mut right = left.clone();
+    right.functions[0].shapes = vec!["S0 { +0 bv32 R }".into()];
+    right.functions[0].input_types.insert(0, "ptr -> S0".into());
+    right.functions[1].shapes = vec!["S0 { +4 bv64 W }".into()];
+    right.functions[1].output_types.insert(0, "ptr -> S0".into());
+    right.functions[2].shapes = vec!["ignored".into()];
+    let mut left_with_fail = left;
+    left_with_fail.functions[2].failure = Some("budget".into());
+    right.functions[2].failure = Some("budget".into());
+
+    let diff = compare(&left_with_fail, &right).expect("compatible snapshots");
+    let raw = serde_json::to_value(&diff).expect("json");
+    assert_eq!(raw["changed_functions"], json!([]));
+    assert_eq!(raw["type_signatures"], json!({"functions": 2, "input_types": 1, "output_types": 1, "shapes": 2}));
+    let summary = Summary::new(&diff, &left_with_fail, &right, 5);
+    let summary_json = serde_json::to_value(&summary).expect("summary json");
+    assert_eq!(summary_json["changed_functions"], 0);
+    assert_eq!(summary_json["type_signatures"], json!({"functions": 2, "input_types": 1, "output_types": 1, "shapes": 2}));
+    let expected = "Structural type signatures (not counted in changed functions): 2 matched rows (1 input_types, 1 output_types, 2 shapes)";
+    let mut diff_text = Vec::new();
+    diff.text(&mut diff_text).expect("diff text");
+    assert!(String::from_utf8(diff_text).expect("UTF-8").contains(expected));
+    let mut summary_text = Vec::new();
+    summary.text(&mut summary_text).expect("summary text");
+    assert!(String::from_utf8(summary_text).expect("UTF-8").contains(expected));
+}

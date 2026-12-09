@@ -11,8 +11,9 @@ use std::{
 
 use ir_analysis::Pc;
 use ir_index::{
-    Access, CallerArgument, CodePtrConditions, FLAGS, FunctionSummary, Header, Index, IndirectRecord, LinkModeEffects, ObjectName,
-    OriginKind, OutWrite, PlaceRoot, RegisterFact, RelativePlaces, RemainderUse, ReturnPlace, ReturnRemainder, UnknownCause, UnknownCauses,
+    Access, CallerArgument, CodePtrConditions, DispatchSlot, FLAGS, FunctionSummary, Header, Index, IndirectRecord,
+    LinkModeEffects, ObjectName, OriginKind, OutWrite, PlaceRoot, RegisterFact, RelativePlaces, RemainderUse,
+    ReturnPlace, ReturnRemainder, UnknownCause, UnknownCauses,
 };
 use serde::Serialize;
 
@@ -25,13 +26,16 @@ unique symbol names first; use exact entries for remaining equal names or when
 at least one label is synthetic. No fuzzy matching of relocated stripped code.
 Compare touch geometry rather than witness PCs, normalizing shared object names
 across images. Indirect sites pair by position relative to the function, then by
-kind only when unique among remaining sites. Indexed targets use function matches;
+kind only when unique among remaining sites, comparing targets, provenance
+conditions and dispatch slots. Indexed targets use function matches;
 other targets keep their raw PCs. Effect flags and local unknown memory causes
 compare per row. Proved return values compare per register, with the link mode
 they are conditional on; return
 origins compare per register as the set of places. Known-caller argument evidence
 compares per register: its constants and origin bases are named like touches, its
-bounds are the raw values of each image. Deltas are structural evidence, not
+bounds are the raw values of each image. Rendered structural type signatures
+(input_types, output_types, shapes) are totaled across matched rows without
+counting toward changed_functions. Deltas are structural evidence, not
 equivalence.
   --summary   Totals only: per flag the rows that have it in each snapshot and the
               matched rows that gained or lost it, per kind of fact the changed rows
@@ -253,6 +257,7 @@ struct Site<'a> {
     record: &'a IndirectRecord,
     position: Position,
     location: Option<Location<'a>>,
+    slot: Option<DispatchSlot>,
     targets: BTreeMap<TargetKey, Target<'a>>,
     conditions: CodePtrConditions,
 }
@@ -265,6 +270,8 @@ struct SiteReport<'a> {
     origin: ir_index::SiteOrigin,
     completeness: ir_index::Completeness,
     location: Option<Location<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot: Option<DispatchSlot>,
     reason: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stack_frame: bool,
@@ -283,7 +290,7 @@ struct SiteReport<'a> {
 }
 
 impl<'a> Site<'a> {
-    fn new(record: &'a IndirectRecord, entry: Pc, side: &Side<'a>, compared: CodePtrConditions) -> Self {
+    fn new(record: &'a IndirectRecord, entry: Pc, side: &Side<'a>, compared: CodePtrConditions, dispatch_slots: bool) -> Self {
         let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library } = record.evidence.conditions;
         Self {
             record,
@@ -293,6 +300,7 @@ impl<'a> Site<'a> {
                 (None, None) => Position::Unknown,
             },
             location: record.location.map(|base| locate(&side.objects, base)),
+            slot: dispatch_slots.then_some(record.evidence.slot).flatten(),
             targets: record.targets.iter().map(|&entry| {
                 let key = side.target_keys.get(&entry).copied().map_or(TargetKey::Raw(entry), TargetKey::Matched);
                 (key, Target { entry, name: side.entries.get(&entry).and_then(|f| symbol(f)) })
@@ -311,7 +319,8 @@ impl<'a> Site<'a> {
         let key = |site: &Self| {
             let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library } = site.conditions;
             (site.position, site.record.kind as u8, site.record.origin as u8, site.record.completeness as u8,
-                site.location, site.record.reason.as_deref(), stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library)
+                site.location, site.slot, site.record.reason.as_deref(), stack_frame, open_call_preservation,
+                declared_body, proved_receipt, linked_library)
         };
         key(self).cmp(&key(other)).then_with(|| self.targets.keys().cmp(other.targets.keys()))
     }
@@ -322,7 +331,8 @@ impl<'a> Site<'a> {
         targets.sort_unstable_by_key(|t| t.entry);
         let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library } = self.conditions;
         SiteReport { source: r.source, block: r.block, kind: r.kind, origin: r.origin, completeness: r.completeness,
-            location: self.location, reason: r.reason.as_deref(), stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, targets }
+            location: self.location, slot: self.slot, reason: r.reason.as_deref(), stack_frame, open_call_preservation,
+            declared_body, proved_receipt, linked_library, targets }
     }
 }
 
@@ -332,6 +342,7 @@ impl fmt::Display for SiteReport<'_> {
         if let Some(source) = self.source { write!(out, " at {source}")?; }
         if let Some(block) = self.block { write!(out, " bb{block}")?; }
         if let Some(location) = self.location { write!(out, " from {location}")?; }
+        if let Some(slot) = self.slot { write!(out, " {slot}")?; }
         if let Some(reason) = self.reason { write!(out, " ({reason})")?; }
         if self.stack_frame { write!(out, " stack-frame")?; }
         if self.open_call_preservation { write!(out, " open-call-preservation")?; }
@@ -380,13 +391,16 @@ fn pair_sites<'a, K: Ord>(
     }
 }
 
-fn sites<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, left: &Side<'a>, right: &Side<'a>, compared: CodePtrConditions) -> Sites<'a> {
+fn sites<'a>(
+    a: &'a FunctionSummary, b: &'a FunctionSummary, left: &Side<'a>, right: &Side<'a>,
+    compared: CodePtrConditions, dispatch_slots: bool,
+) -> Sites<'a> {
     let mut diff = Sites { available: changed(a.indirect_sites.is_some(), b.indirect_sites.is_some()),
         sites: Delta { removed: Vec::new(), added: Vec::new() }, changed: Vec::new() };
     // Missing inventories are unknown, not empty.
     let (Some(a_sites), Some(b_sites)) = (&a.indirect_sites, &b.indirect_sites) else { return diff };
-    let mut l: Vec<_> = a_sites.iter().map(|s| Site::new(s, a.entry, left, compared)).collect();
-    let mut r: Vec<_> = b_sites.iter().map(|s| Site::new(s, b.entry, right, compared)).collect();
+    let mut l: Vec<_> = a_sites.iter().map(|s| Site::new(s, a.entry, left, compared, dispatch_slots)).collect();
+    let mut r: Vec<_> = b_sites.iter().map(|s| Site::new(s, b.entry, right, compared, dispatch_slots)).collect();
     l.sort_unstable_by(Site::cmp);
     r.sort_unstable_by(Site::cmp);
     let (mut li, mut ri) = (l.into_iter().peekable(), r.into_iter().peekable());
@@ -705,6 +719,7 @@ struct Compared {
     link_mode_cause_split: bool,
     repeated_links: bool,
     scoped_remainders: bool,
+    dispatch_slots: bool,
     flags: [bool; FLAGS],
     site_conditions: CodePtrConditions,
 }
@@ -791,7 +806,7 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         caller_arguments: delta(l_arguments, r_arguments),
         caller_arguments_incomplete: valued.then(|| changed(a.caller_arguments_incomplete, b.caller_arguments_incomplete)).flatten(),
         touches: Delta { removed: l.difference(&r).copied().collect(), added: r.difference(&l).copied().collect() },
-        indirect_sites: sites(a, b, left, right, compared.site_conditions),
+        indirect_sites: sites(a, b, left, right, compared.site_conditions, compared.dispatch_slots),
     };
     (diff.blocks.is_some() || diff.ops.is_some() || diff.failure.is_some() || diff.inputs.is_some()
         || diff.outputs.is_some() || diff.preserved.is_some() || diff.unmodeled.is_some()
@@ -815,17 +830,48 @@ struct SiteSchemaChanges {
     declared_site_condition_available: Option<Change<bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     proved_receipts_available: Option<Change<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch_slots_available: Option<Change<bool>>,
 }
 
 impl SiteSchemaChanges {
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
         for (what, available) in [("Indirect-site ABI conditions", &self.abi_site_conditions_available),
             ("Indirect-site declared bodies", &self.declared_site_condition_available),
-            ("Proved-receipt provenance (rows and indirect sites)", &self.proved_receipts_available)]
+            ("Proved-receipt provenance (rows and indirect sites)", &self.proved_receipts_available),
+            ("Indirect-site dispatch slots", &self.dispatch_slots_available)]
         {
             if let Some(available) = available {
                 writeln!(out, "{what}: not compared (in the snapshot's schema: {} -> {})", available.before, available.after)?;
             }
+        }
+        Ok(())
+    }
+}
+
+/// Matched rows whose rendered structural type signatures (`input_types`,
+/// `output_types`, `shapes`) differ; reported as summary totals rather than
+/// counted in `changed_functions`.
+#[derive(Clone, Copy, Default, Eq, PartialEq, Serialize)]
+struct TypeSignatureChanges {
+    functions: usize,
+    input_types: usize,
+    output_types: usize,
+    shapes: usize,
+}
+
+impl TypeSignatureChanges {
+    fn is_empty(&self) -> bool {
+        self.functions == 0
+    }
+
+    fn text(&self, out: &mut impl Write) -> io::Result<()> {
+        if !self.is_empty() {
+            writeln!(
+                out,
+                "Structural type signatures (not counted in changed functions): {} matched rows ({} input_types, {} output_types, {} shapes)",
+                self.functions, self.input_types, self.output_types, self.shapes,
+            )?;
         }
         Ok(())
     }
@@ -894,6 +940,8 @@ struct Diff<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     flags_not_compared: Vec<&'static str>,
     matched_functions: usize,
+    #[serde(skip_serializing_if = "TypeSignatureChanges::is_empty")]
+    type_signatures: TypeSignatureChanges,
     removed_functions: Vec<FunctionId<'a>>,
     added_functions: Vec<FunctionId<'a>>,
     changed_functions: Vec<FunctionChange<'a>>,
@@ -954,12 +1002,31 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
         link_mode_cause_split: effects_mode_available.is_some(),
         repeated_links: before.carries_repeated_links() && after.carries_repeated_links(),
         scoped_remainders: before.carries_scoped_remainders() && after.carries_scoped_remainders(),
+        dispatch_slots: before.carries_dispatch_slots() && after.carries_dispatch_slots(),
         flags: FunctionSummary::default().flags().map(|(name, _)| before.carries_flag(name) && after.carries_flag(name)),
         site_conditions: CodePtrConditions { stack_frame: site_abi, open_call_preservation: site_abi,
             declared_body: carries_site_declared(before) && carries_site_declared(after),
             proved_receipt: before.carries_proved_receipts() && after.carries_proved_receipts(),
             linked_library: before.carries_flag("linked-library") && after.carries_flag("linked-library") },
     };
+    let mut type_signatures = TypeSignatureChanges::default();
+    for (&a, &(b, _)) in &pairs {
+        let (fa, fb) = (left.entries[&a], right.entries[&b]);
+        if fa.failure.is_some() || fb.failure.is_some() {
+            continue;
+        }
+        let (in_changed, out_changed, shapes_changed) = (
+            fa.input_types != fb.input_types,
+            fa.output_types != fb.output_types,
+            fa.shapes != fb.shapes,
+        );
+        if in_changed || out_changed || shapes_changed {
+            type_signatures.functions += 1;
+            type_signatures.input_types += usize::from(in_changed);
+            type_signatures.output_types += usize::from(out_changed);
+            type_signatures.shapes += usize::from(shapes_changed);
+        }
+    }
     Ok(Diff {
         format: "custom-ir-index-diff-v3", before: &before.header, after: &after.header,
         register_values_available: changed(before.carries_register_values(), after.carries_register_values()),
@@ -970,6 +1037,7 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
             abi_site_conditions_available: changed(carries_site_abi(before), carries_site_abi(after)),
             declared_site_condition_available: changed(carries_site_declared(before), carries_site_declared(after)),
             proved_receipts_available: changed(before.carries_proved_receipts(), after.carries_proved_receipts()),
+            dispatch_slots_available: changed(before.carries_dispatch_slots(), after.carries_dispatch_slots()),
         },
         memory_schema_changes: MemorySchemaChanges {
             access_places_available: access_places(),
@@ -983,6 +1051,7 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
         },
         flags_not_compared: FunctionSummary::default().flags().iter().zip(compared.flags).filter(|(_, both)| !both).map(|((name, _), _)| *name).collect(),
         matched_functions: pairs.len(),
+        type_signatures,
         removed_functions: left.entries.iter().filter(|(entry, _)| !pairs.contains_key(*entry)).map(|(_, &f)| f.into()).collect(),
         added_functions: right.entries.iter().filter(|(entry, _)| !paired_right.contains(*entry)).map(|(_, &f)| f.into()).collect(),
         changed_functions: pairs.into_iter().filter_map(|(a, (b, method))| {
@@ -1019,6 +1088,7 @@ impl Diff<'_> {
         }
         writeln!(out, "Functions: {} matched, {} added, {} removed, {} changed", self.matched_functions,
             self.added_functions.len(), self.removed_functions.len(), self.changed_functions.len())?;
+        self.type_signatures.text(out)?;
         for f in &self.removed_functions { writeln!(out, "- {f}")?; }
         for f in &self.added_functions { writeln!(out, "+ {f}")?; }
         for f in &self.changed_functions {
@@ -1148,6 +1218,8 @@ struct Summary<'a> {
     added_functions: usize,
     removed_functions: usize,
     changed_functions: usize,
+    #[serde(skip_serializing_if = "TypeSignatureChanges::is_empty")]
+    type_signatures: TypeSignatureChanges,
     #[serde(skip_serializing_if = "Option::is_none")]
     register_values_available: &'a Option<Change<bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1235,6 +1307,7 @@ impl<'a> Summary<'a> {
             format: "custom-ir-index-diff-summary-v1", before: diff.before, after: diff.after,
             matched_functions: diff.matched_functions, added_functions: diff.added_functions.len(),
             removed_functions: diff.removed_functions.len(), changed_functions: diff.changed_functions.len(),
+            type_signatures: diff.type_signatures,
             register_values_available: &diff.register_values_available,
             return_places_available: &diff.return_places_available,
             unknown_causes_available: &diff.unknown_causes_available,
@@ -1259,6 +1332,7 @@ impl<'a> Summary<'a> {
         self.memory_schema_changes.text(out)?;
         writeln!(out, "Functions: {} matched, {} added, {} removed, {} changed", self.matched_functions,
             self.added_functions, self.removed_functions, self.changed_functions)?;
+        self.type_signatures.text(out)?;
         writeln!(out, "Flags (rows of each snapshot with the flag; matched rows that gained / lost it):")?;
         for flag in self.flags.iter().filter(|flag| flag.before + flag.after + flag.gained + flag.lost != 0) {
             if flag.compared {
