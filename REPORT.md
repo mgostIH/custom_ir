@@ -9,6 +9,136 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 22: Win64 frames & canaries, fat-pointer vtables, virtual tail jumps, projection & slot speedups — freeze `638e3a5f80`
+
+Rust freeze `638e3a5f802f86cb2aa37971ab387352213d25c4`; the release CLI's SHA-256
+is `43e0d8ca6a2d7b76fe7898fdbb6310ff58d7ee02457c0ffc8025b1fa8ed31337`. Workspace
+Clippy (`--all-targets -D warnings`) passed. Unfiltered `cargo test --locked
+--workspace`: **1,508 passed, 0 failed, 30 ignored**. Scaling, determinism,
+uncontended A/B and reuse measurements are in
+[PROFILE §24](PROFILE.md#24-round-22-win64-frame-recovery-projection-speedups-and-bounded-dispatch).
+No guest C, asm or headers were read. No `unsafe` and no Lean proof escape
+were added, and no target, game or symbol literal was added outside
+`#[cfg(test)]`.
+
+| Track | What changed | What it does not establish |
+|---|---|---|
+| Win64 / O32 frames & `/GS` canaries (`6e9a001`) | Protects ABI callee-owned parameter home space (`[+8, +40)` on Win64; `[0, +16)` on MIPS O32) across unclassified stores and sub-calls, and preserves prologue callee-saved register spills in Win64 `[+8, +40)` home space across lower-local loans (`save_reads`/`restore_writes`); protects `[0, pointer)` return slots when published arguments grow upward above the return slot; cancels `/GS` stack-cookie XORs (`(v ^ Stack(k)) ^ Stack(k)`) under `AbiPrivateLocals` while keeping the cookie slot `Escaping` so `mem2reg` never erases runtime security checks; marks frame-verified computed `IndirectJump` blocks `tail_ready`. | Functions whose stack pointer is dynamically realigned (`and rsp, -align`) without a recovered frame pointer, or that pass home-space slot addresses to callees, still treat affected slots as escaping. |
+| Cyclic affine projection (`0a265fa`) | Output-isomorphic speedups in `solve.rs`: replaces per-DFS-frame heap-allocated `BTreeSet<usize>` cycle blockers with inline `Blockers` (`u128` + overflow `Vec`), uses dense `Vec` hub lookup with a hub-free fast path in `AddressGraph::next_step`, and accumulates rows in reusable `FxHashMap` scratch maps materialized into `BTreeMap`s only on `Ok`. Uncontended `sqlite3.dll` serial `affine_projection_us` dropped **140.72 s → 73.52 s** (**−47.8%**) and wall time **264.18 s → 182.19 s** (**1.45×**). | Does not skip doomed exact `Cycle::General` attempts (`widened_region_retries` on `sqlite3.dll` is 389 vs 416); see the non-monotonicity proof below. |
+| Scheduler permits & dispatch window (`10693e0`) | Closes R21 open findings 1 and 2: deletes `whole.rs`'s separate `Busy` counter, unifies main worker and SCC-fallback helper threads under `schedule::Permits` (`active <= --jobs` invariant), and bounds unmerged out-of-order topological dispatch to `max(128 * jobs, 1024)` components (`GeometryDash.exe` at 12 jobs: **30.89 s**, 3,200 MiB RSS). | Bounds unmerged component count rather than exact byte footprint of finished `SccRecord`s. |
+| Stack-aware `vptr`, Rust `dyn` vtables, virtual tail jumps & memoized slot joins (`76201c3`) | Closes R21 audit findings 1–2, open finding 3 and ideas 2–3: filters stack/frame-derived bases out of `displacement()` (`vptr = None` instead of negative frame offsets, keeping `0` on non-stack dynamic virtual-base sums); recognizes 3-word metadata-headed fat-pointer vtables `[drop_or_null, size, align, method_0, ...]` (stored or passed in `table_arguments`, including `vptr != Some(0)` `drop_in_place`) and stops extents at `stored_tables` starts; joins `tail_ready` `IndirectJump` slot/field sites (`IndirectProfile::tail_jumps`); memoizes `SlotAnswer` per `(vptr, slot, format)` with honest `"join_budget_capped"` attribution; clears unproved join/slot metadata on rows closed by `discovery`'s own proof. Killed 4/4 mutants across 4,096- and 16,384-case differentials. | Unexported Win64 leaf virtual methods without `.pdata` still terminate `GeometryDash.exe` vtable prefixes early (27,997 / 31,570 call slots and 502 / 564 tail slots remain open). Cross-DLL `.rdata` vtables remain invisible without a V17 table export. |
+| V16 slot & type-signature diffing (`638e3a5`) | `custom-ir diff` compares V16 `evidence.slot` when both snapshots carry dispatch slots (`dispatch_slots_available` otherwise), and summarizes matched-row structural type-signature changes (`input_types`, `output_types`, `shapes`) in `diff` and `diff --summary` without altering `changed_functions`. Also fixed the two R21 doc notes (`Classic Emerald` label in `PROFILE.md` §23 and `custom-ir diff` type-signature scope). | Structural type-signature deltas are reported as image-wide counts; per-row `S0`/`S1` graph isomorphism is not computed by `diff`. |
+
+### Live reverse-engineering & real-binary observations (in the evidence archive)
+
+* **Rust `dyn Trait` recovery (`rust_hard`).** Corroborated call slot sites rose
+  from **0 / 65** in R21 to **64 / 65** (2,339 targets, exceeding R19's 63 / 65
+  while rejecting uncorroborated data words); the sole 0-target site reads the
+  non-code `size` word at `slot=+0x8`. In
+  `core::fmt::Formatter::debug_tuple_field1_finish`, stack-spilled fat pointers
+  that R21 misclassified as `vptr=-0x40` now report `slot=+0x18 vptr=?` and
+  corroborate alongside `+0x8` container sites; across `rust_hard`, negative
+  `vptr`s dropped **20 → 1**, where the single remaining `-0x8` is the genuine
+  reverse-cursor `*(ptr - 8)` fat-pointer walk in
+  `Vec<Box<dyn OpHandler>>::drop`, which corroborates `drop_in_place` without
+  pulling in `vptr=0` C++ tables. Admitting validated fat-pointer vtables from
+  `table_arguments` also corroborated closures under `std::panicking::default_hook`,
+  and virtual tail jumps gained **8** corroborated sites. (Ergonomic observation:
+  `rust_hard` uses Rust v0 symbol mangling `_R...`, which `symbol.rs`'s scoped
+  tier does not yet decode; substring and `PC/context` selectors still resolve
+  every symbol.)
+* **Win64 frames, `/GS` cookies & virtual tail jumps (`libcocos2d.dll`).** Most
+  of R21's 1,135 open residual indirect jumps were ordinary `ret` instructions
+  in functions with MSVC `/GS` `cookie ^ rsp` checks or Win64 `[rsp+0x08..0x20]`
+  callee-saved home-space spills. Recovering those frames gave **474** functions
+  machine returns, **1,131** functions more preserved registers, **1,962**
+  functions fewer bogus callee-saved register inputs, **75** newly closed
+  `unknown-write` rows (such as `CCAtlasNode`, `CCLayerColor` and `CCMenuItem`
+  copy constructors and `operator=`), **107** new `return_origins` rows, and
+  **662** new proved `out_writes` across 88 rows. Virtual tail-jump corroboration resolved **214**
+  jump sites (cutting open residual jumps **1,135 → 347**), including
+  `CCSprite::init@0x18008eca0`'s `jmp [rax+0x380]` (`slot=+0x380 vptr=+0x0`, 18
+  targets including `CCSprite::initWithTexture`), while cutting serial index
+  time **47.61 s → 26.40 s** (`1.80×`) and peak RSS **1,555 → 923 MiB**.
+* **`GeometryDash.exe` slot join memoization & frame gains.** R21's 986 / 31,570
+  slot coverage was throttled not only by missing leaf `.pdata` entries, but
+  also because unmemoized `SlotQuery` scans over ~1,300 `vptr=+0x0` tables
+  exhausted `MAX_FIELD_COMPARISONS` (`writer_limited: 24,003`) roughly a quarter
+  of the way through the image and mislabeled budget-empty sites
+  `no_table_stored_at_the_vptr_offset_reaches_the_slot`. Memoizing `SlotAnswer`
+  cut `writer_limited` **24,003 → 57**, raised corroborated slot call sites
+  **986 → 3,573** (`20,568` targets, **5.76 targets/site**), corroborated **62**
+  virtual tail jumps, gave **1,543** functions machine returns and **1,768**
+  functions more preserved registers (while **2,682** shed bogus inputs), and
+  reduced `unresolved-indirect` rows by **1,027** (`6,162 → 5,135`) and open
+  residual jumps **4,399 → 2,645**.
+* **Cross-ISA bonus on N64 SM64 & `cpp_hard`.** Because MIPS O32 also defines a
+  16-byte caller-allocated argument home space (`[sp+0..16)`), protecting ABI
+  home space recovered stack-spilled callback parameters in SM64's
+  `jal_80268f78` and `jal_8029a2f8` (`jal_80268f78` now corroborates
+  `jal_802530a0` as `ComputedCall Param Corroborated stack-frame`). On
+  `cpp_hard`, `SceneRegistry::eval_all` keeps its exact 3 virtual-base targets
+  at `slot=+0x10 vptr=+0x0`, and one cold cleanup helper loses
+  `unresolved-local`. Classic Emerald is byte-identical to R21, and `custom-ir
+  diff --summary` against R19 now directly reports `960 matched rows (71
+  input_types, 65 output_types, 936 shapes)`.
+
+### Research literature evaluated
+
+* **Activation records & stack cookies — *WYSINWYX* (Balakrishnan & Reps, TOPLAS
+  2010) vs *Howard* (Slowinska et al., NDSS 2011):** Adopted static ABI-region
+  partitioning of activation records (separating return address, callee-owned
+  parameter home space and local spills, plus algebraic canary XOR cancellation)
+  to keep frame recovery offline, sound under `AbiPrivateLocals` and
+  deterministic; rejected *Howard*'s dynamic execution-trace excavation.
+* **Vtable layouts & leaf roots — *MARX* (Pawlowski et al., NDSS 2017),
+  *vfGuard* (Prakash et al., NDSS 2015), *ShrinkWrap* (Haller et al., ACSAC
+  2015), *OOAnalyzer* (Schwartz et al., 2018):** Adopted ABI-structural vtable
+  header validation distinguishing embedded C++ prefix vtables from Rust's
+  Itanium-like 3-word fat-pointer metadata header `[drop, size, align,
+  methods...]` and table-start boundary stopping; rejected unfiltered `.reloc`
+  executable-address prefix admission without constructor/subobject receiver
+  filtering because *ShrinkWrap* / R21's experiment show cross-hierarchy
+  `vptr=+0x0` merging inflates fanout ~10× (~60 vs 5.8 targets/site).
+* **Cyclic field projection — *Retypd* (Noonan, Loginov & Cok, PLDI 2016):**
+  Adopted output-isomorphic data-structure acceleration of cyclic affine demand
+  walks (`solve.rs`). Evaluated and rejected subgraph-monotonicity predictors
+  for skipping doomed exact `Cycle::General` attempts (R21 Idea 4) via an exact
+  counterexample: adding an edge into an embedded `Scheme` subgraph can allow an
+  unblocked walk to cache a `Scope::Global` memo instead of `Scope::Under`,
+  *decreasing* total demands below `MAX_DEMANDS`, so failure on a pruned
+  subgraph does not soundly imply failure of the full exact walk.
+
+### Verification, exceptions and next ideas
+
+* All certification gates passed on `638e3a5f80`:
+  * Workspace Clippy (`--all-targets -D warnings`) and `cargo test --locked
+    --workspace` (**1,508 passed, 0 failed, 30 ignored**).
+  * Lean 4 proofs: **16 / 16**.
+  * Native x86 differential: **248,200 cases, 0 mismatches**.
+  * Oracle fuzz (256 cases, seed `0xdee95eed`): **44 / 44 passed**, mutant
+    controls **13 / 13 killed**.
+  * Dispatch-slot differential (`slot_join`, now 4 mutants including malformed
+    fat-pointer headers): **4 / 4 killed** at 4,096 cases (`0xdee95eed`) and
+    16,384 cases (`0x1`, `0x5eed2121`).
+  * `x86_benchmarks` + `emerald_receipt` (**3 / 3**) and ELF/PE `link` (**7 / 7**).
+  * Whole-image determinism: **39 / 39** (`jobs 1 == 4 == 8 == 12` across 13
+    builds over 10 images) and **7 / 7** reusable cold/warm and parallel
+    comparisons.
+* `../sat_solver` remains untouched at one docs-only commit ahead of
+  `sat_solver.rev` (`ee0e68e` vs `d92dd79`, `docs/experiments/`).
+* Next high-signal directions:
+  1. **Receiver-filtered `.reloc` vtable root seeding** on stripped Win64 PEs:
+     pair DIR64-relocated `.rdata` code words (to admit leaf virtual overrides
+     without `.pdata` in `GeometryDash.exe`) with constructor/subobject shape
+     clustering so `vptr=+0x0` does not merge unrelated class hierarchies.
+  2. **Schema V17 cross-DLL `.rdata` vtables & guarded receipt claims:** export
+     compact read-only dispatch-table summaries plus relocated library-window
+     `WireOutWrite` addresses across `--link`, and support preconditioned
+     proved-receipt claims (`r1 >= 4 => r0 < r1` for `agbcc` `__umodsi3`).
+  3. **Rust v0 symbol demangling (`_R...`) in `ir-index/src/symbol.rs`:** extend
+     the scoped lookup tier alongside MSVC, Itanium `_ZN...` and legacy Rust.
+
 ## Round 21: parallel index builds, vtable slots, receipt reuse — freeze `55576c0c18`
 
 Rust freeze `55576c0c188ca61480d2c21a4332f05674c436d5`; the release CLI's SHA-256
@@ -86,8 +216,12 @@ were added. The new image-specific names in `crates/*/src` sit in
     (two seeds), every mutant killed.
   * x86 benchmarks and the two Emerald tests (receipt and declared contract): 3/3.
   * ELF link tests: 7/7.
-* Compared with the R19 baselines, Emerald (15,913 rows) and SM64 (2,301)
-  are unchanged except for the contract text. `cpp_hard` changes 11 rows,
+* Compared with the R19 baselines, R21's `custom-ir diff` reported zero changed
+  rows for Emerald (15,913 rows) and SM64 (2,301) and a changed contract text.
+  In R21, `diff` compared registers, effects, return and caller facts, touch
+  geometry and indirect sites, not `shapes`, `input_types` or `output_types`. A
+  post-freeze audit found 936, 71 and 65 Emerald rows changed in those three
+  fields, and 137, 13 and 8 SM64 rows. `cpp_hard` changes 11 rows,
   all in indirect-site slot evidence and candidate sets. `rust_hard` changes
   29 rows: 28 with indirect-site changes and 2 with scope changes, one row
   having both.

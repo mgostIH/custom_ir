@@ -2034,15 +2034,15 @@ One build per row and job count, run one after another on a shared Ryzen 9
 9950X workstation (32 threads; other users' processes kept running), no
 CPU pinning or cache control; `/usr/bin/time` wall seconds and peak RSS of the
 jobs 1 and jobs 12 runs. PE libraries are built with `--index-exports`;
-linked builds take the jobs 1 library indexes. Emerald uses the modern
-ELF/GBA pair with `--index-private-stack-values`; SM64 the archived R19
+linked builds take the jobs 1 library indexes. Emerald is the classic
+`pokeemerald` ELF/GBA pair (SHA-1 `f3ae0881…`) with `--index-private-stack-values`; SM64 the archived R19
 `sm64-default` project; `cpp_hard` and `rust_hard` are the x86-64 benchmark
 executables.
 
 | Build | Records | Index bytes | jobs 1 s | jobs 4 s | jobs 8 s | jobs 12 s | ×12 | RSS 1 MiB | RSS 12 MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | SM64 (`sm64-default`) | 2,301 | 594,534 | 30.37 | 9.26 | 6.04 | 4.89 | 6.2 | 412 | 1,457 |
-| Modern Emerald | 15,913 | 4,127,822 | 75.95 | 21.23 | 11.90 | 8.86 | 8.6 | 654 | 1,743 |
+| Classic Emerald | 15,913 | 4,127,822 | 75.95 | 21.23 | 11.90 | 8.86 | 8.6 | 654 | 1,743 |
 | `cpp_hard` | 102 | 18,667 | 0.16 | 0.08 | 0.07 | 0.07 | 2.3 | 35 | 55 |
 | `rust_hard` | 621 | 214,690 | 31.87 | 12.86 | 10.55 | 9.97 | 3.2 | 340 | 1,292 |
 | zlib1.dll | 185 | 230,351 | 7.63 | 2.19 | 1.86 | 1.89 | 4.0 | 242 | 602 |
@@ -2097,8 +2097,9 @@ attempt that will fail was found.
 (and clones it otherwise), then merges the smaller ones into it. Emerald's
 `sketch_record` time is 2.31 s at the freeze. No before/after pair of that
 change alone is retained. An R20 profile of the same build (10.14 s) was
-taken alongside a `perf` recording and is not comparable. Emerald's rows
-equal R19's except for the contract text.
+taken alongside a `perf` recording and is not comparable. `custom-ir diff`
+reported zero changed Emerald rows against R19 and a changed contract text;
+in R21 it did not compare shapes or input/output types.
 
 ### Reproduction
 
@@ -2123,3 +2124,99 @@ review records. It does not hold input images, executables or the PE
 indexes. `built-indexes.sha256` lists the SHA-256 of every index built,
 shipped or not. Verify after extraction with
 `sha256sum --quiet -c contents.sha256`.
+
+## 24. Round 22: Win64 frame recovery, projection speedups and bounded dispatch
+
+Frozen Rust commit `638e3a5f80`; release CLI SHA-256 `43e0d8ca6a2d7b76…`.
+Every build ran sequentially one after another under a `systemd-run --user
+--scope -p MemoryMax=32G -p MemorySwapMax=0` cap on the same shared 32-thread
+Ryzen 9 9950X workstation, with no CPU pinning or cache control; `/usr/bin/time`
+records wall seconds and peak RSS. Inputs and flags match §23.
+
+### Uncontended Round 21 (`55576c0c18`) vs Round 22 (`638e3a5f80`) A/B
+
+Measured back to back on the same machine under the same 32 GiB cap (`ab-base`
+followed by `alone`):
+
+| Build | Jobs | R21 wall s | R22 wall s | Speedup | R21 RSS MiB | R22 RSS MiB | R21 `affine_projection` s | R22 `affine_projection` s | R21 `retypd` s | R22 `retypd` s | R21 `writer_limited` | R22 `writer_limited` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sqlite3.dll` | 1 | 264.18 | **182.19** | **1.45×** | 561 | 555 | 140.72 | **73.52** | 229.46 | **147.61** | 0 | 0 |
+| `sqlite3.dll` | 12 | 30.56 | **23.75** | **1.29×** | 2,736 | 3,127 | 148.33 | **78.65** | 233.53 | **154.07** | 0 | 0 |
+| `libcocos2d.dll` | 1 | 47.61 | **26.40** | **1.80×** | 1,555 | **923** | 2.97 | **1.60** | 27.04 | **11.83** | 1,659 | 1,830 |
+| `libcocos2d.dll` | 12 | 6.83 | **3.93** | **1.74×** | 2,214 | **1,405** | 3.46 | **1.82** | 35.49 | **14.34** | 1,659 | 1,830 |
+| `GeometryDash.exe` | 12 | 35.16 | **30.89** | **1.14×** | 3,308 | **3,200** | 26.66 | **18.35** | 182.19 | **136.06** | 24,003 | **57** |
+
+Three effects account for these gains:
+1. **Output-isomorphic cyclic affine projection (`solve.rs`).** Inline `Blockers`
+   bitsets (`u128` + overflow `Vec`), dense `Vec` hub lookup with a hub-free
+   fast path in `AddressGraph::next_step`, and reusable `FxHashMap` row
+   accumulators materialized into `BTreeMap`s only on `Ok` cut `sqlite3.dll`'s
+   serial `affine_projection_us` from **140.72 s to 73.52 s** (**−47.8%**,
+   `1.91×`, **−67.20 s**); together with smaller frame-recovered constraint
+   graphs (`widened_region_retries: 416 → 389`), serial `retypd_us` dropped by
+   **81.85 s** (`229.46 → 147.61 s`), accounting for **81.85 s** of the
+   **81.99 s** serial wall-time reduction.
+2. **Win64 callee home-space spills and `/GS` canary XOR cancellation (`frame.rs`).**
+   Preserving callee-saved registers spilled into `[+8, +40)` and cancelling
+   stack-cookie XORs shed bogus callee-saved register inputs on **1,962**
+   functions in `libcocos2d.dll` (and **2,682** in `GeometryDash.exe`, **894**
+   in `sqlite3.dll`), shrinking constraint graphs enough to cut `libcocos2d.dll`
+   serial `retypd_us` from **27.04 s to 11.83 s** and serial peak RSS by
+   **40.6%**.
+3. **Memoized `SlotAnswer` queries and `max(128 * jobs, 1024)` topological
+   dispatch window (`whole/codeptr.rs`, `whole/schedule.rs`).** Caching `(vptr, slot,
+   format)` queries eliminated `GeometryDash.exe`'s premature `slot_reads`
+   exhaustion (`writer_limited: 24,003 → 57`), while a 1,536-component window at
+   12 jobs (`96` throttled `GeometryDash.exe` to 53.3 s in an experiment) kept
+   workers fed without inflating peak RSS (`3,308 → 3,200 MiB`).
+
+### 13-build parallel scaling & determinism (`638e3a5f80`)
+
+| Build | Records | Index bytes | jobs 1 s | jobs 4 s | jobs 8 s | jobs 12 s | ×12 | RSS 1 MiB | RSS 12 MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SM64 (`sm64-default`) | 2,301 | 594,540 | 26.26 | 7.89 | 5.20 | 4.16 | 6.3 | 385 | 1,231 |
+| Classic Emerald | 15,913 | 4,127,822 | 73.77 | 21.32 | 14.52 | 11.79 | 6.3 | 669 | 1,625 |
+| `cpp_hard` | 103 | 18,740 | 0.17 | 0.07 | 0.06 | 0.06 | 2.8 | 36 | 53 |
+| `rust_hard` | 621 | 243,798 | 27.69 | 10.44 | 8.43 | 8.19 | 3.4 | 359 | 1,317 |
+| zlib1.dll | 185 | 204,903 | 6.00 | 1.89 | 1.46 | 1.46 | 4.1 | 216 | 628 |
+| libExtensions.dll | 846 | 774,621 | 1.67 | 0.52 | 0.37 | 0.32 | 5.2 | 77 | 176 |
+| libExtensions.dll, linked | 846 | 1,737,404 | 2.52 | 1.13 | 0.97 | 0.90 | 2.8 | 291 | 376 |
+| libcocos2d.dll | 5,359 | 10,863,063 | 26.40 | 7.88 | 5.06 | 3.93 | 6.7 | 923 | 1,405 |
+| libcocos2d.dll, linked | 5,359 | 10,915,749 | 26.56 | 7.99 | 4.95 | 4.00 | 6.6 | 931 | 1,469 |
+| sqlite3.dll | 1,611 | 1,421,715 | 182.19 | 49.93 | 32.86 | 23.75 | 7.7 | 555 | 3,127 |
+| fmod.dll | 3,857 | 4,651,961 | 231.61 | 64.59 | 36.03 | 26.67 | 8.7 | 1,716 | 3,360 |
+| GeometryDash.exe | 15,713 | 5,969,473 | 229.80 | 67.12 | 40.23 | 30.89 | 7.4 | 1,019 | 3,200 |
+| GeometryDash.exe, linked | 15,713 | 6,203,214 | 316.22 | 89.72 | 51.52 | 39.41 | 8.0 | 1,346 | 3,317 |
+
+All **39** multi-job indexes (`jobs 4`, `8`, `12` across all 13 builds) are
+`cmp`-identical to the corresponding `jobs 1` index. Classic Emerald (`SHA-256
+4832b97d68585451…`) is also byte-for-byte identical to Round 21's archived
+index. Linked `GeometryDash.exe` dropped from **419.80 s → 316.22 s** at 1 job
+and **51.44 s → 39.41 s** at 12 jobs.
+
+### Incremental `--index-reusable` / `--reuse-index`
+
+| Build | Cold s | Warm s | Replayed / analyzed components | Cold = warm bytes |
+|---|---:|---:|---|---|
+| SM64, jobs 1 | 25.99 | 4.78 | 2,300 / 0 | yes |
+| SM64, jobs 12 | 4.22 | 0.99 | 2,300 / 0 | yes |
+| GeometryDash.exe linked, jobs 1 | 300.74 | 55.10 | 15,690 / 0 | yes |
+| GeometryDash.exe linked, jobs 12 | 42.10 | 12.80 | 15,690 / 0 | yes |
+| Emerald with the R19 `__umodsi3` receipt over a default build, jobs 12 | 12.25 | 12.00 | 9,680 / 6,223 | yes |
+
+All **7** reusable comparisons (4 cold-vs-warm pairs, 2 `jobs 1 == jobs 12`
+reusable pairs, and the Emerald receipt replay over a default build) are
+`cmp`-identical, with `reuse_fallback: false` on every run.
+
+### Reproduction
+
+Run each stage of `cert.sh` (in the evidence archive) from the repository root:
+`release`, `clippy`, `workspace`, `gates`, `ab-base`, `alone`, `linked`,
+`determinism`, `reuse`, `diffs`, followed by `python3 re_harvest.py`.
+
+Evidence: `~/.cache/custom_ir-round22-638e3a5f80-evidence.tar.gz` (SHA-256
+`92afecf3f9cf68e772feacb611f33da0b291d52dd044b27c38945a191ab12d27`, 287 files)
+holds the scripts, logs, scaling and A/B tables, profiles, non-PE `jobs 1`
+indexes, diffs and RE query transcripts, and omits all input images, executables
+and PE indexes (`built-indexes.sha256` records every built index's SHA-256).
+Verify after extraction with `sha256sum --quiet -c contents.sha256`.

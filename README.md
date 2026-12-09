@@ -123,21 +123,27 @@ evidence in a brief annotates live machine sites; it is not a proof premise.
 `--verbose` includes index assumptions. See [PROFILE §10](PROFILE.md#10-round-8-bounded-comparisons)
 for a measured example of choosing a narrower contract.
 
-Since schema V16 a computed call through a dispatch slot, `*(*(obj + vptr) +
-slot)`, records the slot displacement and, when known, the `vptr`
-displacement, printed as `slot=+0x30 vptr=+0x0` (`vptr=?` when unknown). Its
+Since schema V16 a computed call or frame-verified virtual tail jump
+(`IndirectJump` leaving at the entry stack pointer with the return address in
+place) through a dispatch slot, `*(*(obj + vptr) + slot)`, records the slot
+displacement and, when known, the non-stack `vptr` displacement, printed as
+`slot=+0x30 vptr=+0x0` (`vptr=?` when unknown or loaded from a stack slot). Its
 candidates are the slot words that decode to a known entry, read from
 read-only tables stored at that `vptr` displacement (at any displacement when
-it is unknown) whose prefix of known entries or zeros reaches the slot.
-Retained witnesses, capped per site, name the table, the storing function and
-the slot address. A negative or unaligned slot, or a transfer without a fixed
-context, corroborates nothing (`slot_extent_not_checkable`, unless discovery
-resolves the site on its own). The join's candidates are never exhaustive.
-A class whose constructor the index does not contain can add targets. So
-can a pointer already adjusted to a base subobject, which reads at another
-displacement than the constructor's store. A table whose prefix runs through
-code the catalog never admitted, such as a leaf method without unwind data,
-stops at that word.
+it is unknown) whose prefix of known entries or zeros reaches the slot, or from
+metadata-headed fat-pointer trait vtables (`[drop_or_null, size, align,
+method_0, ...]`, stored or passed as read-only table arguments, matching
+method slots `>= 3` and `drop` slot `0` when `vptr != +0x0`); table scans
+stop at recorded table starts. Retained witnesses, capped per site, name the
+table, the storing function and the slot address. A negative or unaligned slot,
+or a transfer without a fixed context, corroborates nothing
+(`slot_extent_not_checkable`). When discovery's own proof closes a call site,
+the row is `Exhaustive` and carries no unproved slot or writer metadata. The
+join's own candidates are never exhaustive. A class whose constructor the index
+does not contain can add targets. So can a pointer already adjusted to a base
+subobject, which reads at another displacement than the constructor's store. A
+table whose prefix runs through code the catalog never admitted, such as a leaf
+method without unwind data, stops at that word.
 
 `query INDEX --function NAME` prints two kinds of register facts under
 separate headings. *Return values* are proved at every modeled return of the
@@ -184,8 +190,11 @@ Under `--index-private-stack-values`, a caller that lends a private frame slot
 to such a callee may read the field back; rows doing so are
 `guarded-effects`, and (V14) of their local accesses only those whose address
 may rest on such a reload carry the private-stack caveat. `custom-ir diff A.index B.index --summary` totals what
-changed between two snapshots: rows gaining or losing each flag, facts, and
-`via_call` witnesses, with the most changed functions.
+changed between two snapshots: rows gaining or losing each flag, facts (including
+V16 indirect-site dispatch slots when both snapshots carry them), `via_call`
+witnesses, matched-row structural type-signature totals (`input_types`,
+`output_types`, `shapes`, summarized without counting toward
+`changed_functions`), and the most changed functions.
 
 Discovery takes a constant jump to another root, or to an address the
 decoder refuses, as a tail call when it leaves with the entry stack pointer
