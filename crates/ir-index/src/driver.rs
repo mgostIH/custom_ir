@@ -11,8 +11,47 @@ use std::{
     fs::{self, File},
     io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError, atomic::{AtomicUsize, Ordering}},
     time::Instant,
 };
+
+/// Uncompressed bytes per gzip member. The index is a sequence of members,
+/// each compressed on its own (at once, when threads allow): the stream is
+/// the same whatever the thread count, and any gzip reader takes it whole.
+const GZIP_MEMBER_BYTES: usize = 4 << 20;
+
+/// `data` as a sequence of gzip members, compressed on up to `jobs` threads.
+fn gzip_members(data: &[u8], jobs: usize, out: &mut impl Write) -> Result<(), String> {
+    let compress = |chunk: &[u8]| {
+        let mut encoder = GzEncoder::new(Vec::with_capacity(chunk.len() / 4), Compression::default());
+        encoder.write_all(chunk).and_then(|()| encoder.finish()).map_err(|e| e.to_string())
+    };
+    let chunks: Vec<&[u8]> = if data.is_empty() { vec![data] } else { data.chunks(GZIP_MEMBER_BYTES).collect() };
+    let done: Vec<Mutex<Option<_>>> = chunks.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let work = || loop {
+        let k = next.fetch_add(1, Ordering::Relaxed);
+        let Some(chunk) = chunks.get(k) else { break };
+        let member = compress(chunk);
+        *done[k].lock().unwrap_or_else(PoisonError::into_inner) = Some(member);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..jobs.min(chunks.len()) {
+            if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    for (chunk, slot) in chunks.iter().zip(done) {
+        let member = match slot.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            Some(member) => member,
+            None => compress(chunk),
+        }?;
+        out.write_all(&member).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
 
 /// Query flags shared by `--query-index FILE` and `custom-ir query INDEX`.
 macro_rules! query_usage {
@@ -520,11 +559,10 @@ impl IndexOptions {
             if path.extension().is_some_and(|ext| ext == "jsonl") {
                 return index.write(out);
             }
-            // A standard reproducible gzip stream; no CLI compressor or C library.
-            let mut writer = GzEncoder::new(out, Compression::default());
-            index.write(&mut writer)?;
-            writer.finish().map_err(|e| e.to_string())?;
-            Ok(())
+            // Reproducible gzip members; no CLI compressor or C library.
+            let mut records = Vec::new();
+            index.write(&mut records)?;
+            gzip_members(&records, self.jobs(), out)
         })?;
         let serialization_us = start.elapsed().as_micros();
         #[derive(Serialize)]
@@ -609,4 +647,29 @@ fn atomic_write(
         let _ = fs::remove_file(tmp);
     }
     result.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    /// Several members, whatever the thread count, read back whole by the
+    /// index reader's decoder.
+    #[test]
+    fn gzip_members_are_thread_independent_and_read_whole() -> Result<(), String> {
+        let data: Vec<u8> = (0..super::GZIP_MEMBER_BYTES * 2 + 12345).map(|i| (i % 251) as u8 ^ (i / 4093) as u8).collect();
+        let (mut one, mut four) = (Vec::new(), Vec::new());
+        super::gzip_members(&data, 1, &mut one)?;
+        super::gzip_members(&data, 4, &mut four)?;
+        assert_eq!(one, four);
+        let mut back = Vec::new();
+        flate2::bufread::MultiGzDecoder::new(one.as_slice()).read_to_end(&mut back).map_err(|e| e.to_string())?;
+        assert!(back == data, "round trip of {} bytes", data.len());
+        let mut empty = Vec::new();
+        super::gzip_members(&[], 4, &mut empty)?;
+        back.clear();
+        flate2::bufread::MultiGzDecoder::new(empty.as_slice()).read_to_end(&mut back).map_err(|e| e.to_string())?;
+        assert!(back.is_empty());
+        Ok(())
+    }
 }
