@@ -53,3 +53,26 @@ fn benchmark_executables_index_with_named_tables_stubs_and_unwind_roots() {
     // import's own address, whose body the image does not hold.
     assert!(stub.contains("direct external (proved target, unavailable body) -> strlen@"), "{stub}");
 }
+
+#[test]
+#[ignore = "requires the held-out x86-64 benchmark executables in IR_BENCHMARKS_DIR"]
+fn rust_hard_v0_inherent_and_trait_impl_methods_resolve_at_the_scoped_tier() {
+    let scratch = Scratch(env::temp_dir().join(format!("custom-ir-v0-{}", std::process::id())));
+    fs::create_dir_all(&scratch.0).expect("scratch directory");
+    let executable = bin("rust_hard.elf");
+    let snapshots = scratch.0.join("rust.index");
+    let snapshot = snapshots.to_str().expect("UTF-8 path");
+    custom_ir(&["elf", executable.to_str().expect("UTF-8 path"), "--index-all", "--max-functions", "16",
+        "--symbol", "Formatter25debug_tuple_field1_finish", "--symbol",
+        "_RNvXCslLo6bhQmdae_9rust_hardNtB2_11PushConstOpNtB2_9OpHandler4exec", "--index-out", snapshot]);
+    for (scope, prefix, suffix) in [
+        ("Formatter::debug_tuple_field1_finish", "_RNvM", "Formatter25debug_tuple_field1_finish"),
+        ("PushConstOp::exec", "_RNvX", "9OpHandler4exec"),
+    ] {
+        let text = custom_ir(&["query", snapshot, "--function", scope, "--format", "json"]);
+        let value: serde_json::Value = serde_json::from_str(&text).expect("function row");
+        let name = value["function"]["name"].as_str().expect("raw symbol");
+        assert!(name.starts_with(prefix) && name.ends_with(suffix), "{name}");
+        assert!(value["function"].get("failure").is_none(), "{value}");
+    }
+}

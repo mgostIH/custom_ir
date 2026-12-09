@@ -1,13 +1,15 @@
-//! Qualified names of mangled C++ (and legacy Rust) symbols, for lookups such as
-//! `Class::method`. Only the scope and function name are decoded, never the
-//! signature: a name this does not fully understand (templates, operators other
-//! than constructors and destructors, back-references, local entities,
-//! substitutions) has no qualified form, and lookups fall back to substrings.
+//! Qualified scopes of mangled C++ and Rust symbols, for lookups such as
+//! `Class::method`. This matches whole name components, not signatures or
+//! Rust generic arguments. Unsupported encodings fall back to substrings.
+
+mod v0;
 
 /// Scope components, outermost first, ending with the function's own name.
 pub fn qualified(symbol: &str) -> Option<Vec<String>> {
     if let Some(rest) = symbol.strip_prefix('?') {
         msvc(rest)
+    } else if let Some(rest) = symbol.strip_prefix("_R").or_else(|| symbol.strip_prefix("__R")) {
+        v0::qualified(rest)
     } else {
         itanium(symbol.strip_prefix("_Z").or_else(|| symbol.strip_prefix("__Z"))?)
     }
@@ -167,5 +169,107 @@ mod tests {
         assert!(!matches("?setPosition@CCNode@@UEAAXXZ", &query_path("cocos2d::CCNode::setPosition").expect("scoped")));
         assert_eq!(query_path("setPosition"), None);
         assert_eq!(query_path("::setPosition"), None);
+    }
+
+    #[test]
+    fn rust_v0_roots_nested_names_and_vendor_suffixes() {
+        for (symbol, scope) in [
+            ("_RCs_4demo", &["demo"][..]),
+            ("_RNvNtC4demo5Scope6method", &["demo", "Scope", "method"]),
+            ("__RNsC4demo3run$tlv$init", &["demo", "run"]),
+            ("_RNvC4demo5__name.llvm.9", &["demo", "_name"]),
+            ("_RNCNvC4demo3runs_0", &["demo", "run", "{closure}"]),
+            ("_RNSNvC4demo3run0", &["demo", "run", "{shim}"]),
+        ] {
+            assert_eq!(qualified(symbol), path(scope), "{symbol}");
+        }
+        assert!(!matches("_RNCNvC4demo3run0", &["demo", "run"]));
+        assert!(matches("_RNCNvC4demo3run0", &["run", "{closure}"]));
+    }
+
+    #[test]
+    fn rust_v0_projected_self_types_include_real_rustc_impl_symbols() {
+        for (symbol, scope) in [
+            ("_RNvMs_Cs4Cv8Wi1oAIB_7mycrateNtB4_7Example3foo", &["mycrate", "Example", "foo"][..]),
+            ("_RNvMsa_NtCs8uuN1nrGffB_4core3fmtNtB5_9Formatter25debug_tuple_field1_finish",
+                &["core", "fmt", "Formatter", "debug_tuple_field1_finish"]),
+            ("_RNvXCslLo6bhQmdae_9rust_hardNtB2_11PushConstOpNtB2_9OpHandler4exec",
+                &["rust_hard", "PushConstOp", "exec"]),
+            ("_RNvYNtCs15kBYyAo9fc_7mycrate7ExampleNtB4_5Trait7exampleB4_",
+                &["mycrate", "Example", "example"]),
+            ("_RNvXC4demoRhNtC4demo5Trait3run", &["demo", "Trait", "run"]),
+            ("_RNvMC4demoDNtC4demo5Traitp4ItemmEL_4call", &["demo", "Trait", "call"]),
+            ("_RNvMC4demoINtC4demo5ThingL_mE3run", &["demo", "Thing", "run"]),
+        ] {
+            assert_eq!(qualified(symbol), path(scope), "{symbol}");
+            assert!(matches(symbol, &scope[scope.len() - 2..]), "{symbol}");
+        }
+    }
+
+    #[test]
+    fn rust_v0_generic_types_consts_backrefs_and_instantiating_crates() {
+        for symbol in [
+            "_RINvCs7qp2U7fqm6G_7mycrate7exampleNtB2_7ExampleBw_EB2_",
+            "_RINvCsgStHSCytQ6I_7mycrate7examplelKj1_EB2_",
+            "_RINvC7mycrate7exampleFG0_UKCRL0_hEuAtj8_E",
+            "_RINvC7mycrate7exampleKAh0_h1_EEC4demo",
+        ] {
+            assert_eq!(qualified(symbol), path(&["mycrate", "example"]), "{symbol}");
+        }
+    }
+
+    #[test]
+    fn rust_v0_projects_punycode_and_raw_utf8_names() {
+        for (symbol, scope) in [
+            ("_RNvNtNtCsgOH4LzxkuMq_7mycrateu8gdel_5qa6escher4bach", &["mycrate", "gödel", "escher", "bach"][..]),
+            ("_RNvC6gödelu6_2xaedc", &["gödel", "ρυστ"]),
+            ("_RNvC4demou7___ylb7e", &["demo", "α_ω"]),
+            ("_RNvCu6n84amf3run", &["铁锈", "run"]),
+        ] {
+            assert_eq!(qualified(symbol), path(scope), "{symbol}");
+        }
+    }
+
+    #[test]
+    fn rust_v0_malformed_names_have_no_qualified_path() {
+        let valid = "_RNvNtC4demo5Scope6method";
+        for end in 0..valid.len() {
+            assert_eq!(qualified(&valid[..end]), None, "{:?}", &valid[..end]);
+        }
+        for symbol in [
+            "_R0C4demo", "_RC0", "_RN1C4demo1f", "_RNvC4demo8bad:name", "_RNvC5gödel4bach",
+            "_RCu5gdel_", "_RCu4zzzz", "_RC999999999999999999999999x", "_RCsZZZZZZZZZZZZZZZZZZZZ_1x",
+            "_RNvC4demo3run!", "_RNvC4demo3runC", "_RNvC4demo3runC4testC4more",
+            "_RB_","_RNvB_1f", "_RNvC4demo3runBZZ_", "_RINvC4demo3runZ", "_RINvC4demo3runKb2_E",
+        ] {
+            assert_eq!(qualified(symbol), None, "{symbol}");
+        }
+    }
+
+    #[test]
+    fn rust_v0_bounds_depth_and_compressed_expansion() {
+        let deep = format!("_R{}C4demo{}", "Nv".repeat(512), "1x".repeat(512));
+        assert_eq!(qualified(&deep), None);
+
+        // Each tuple repeats its predecessor twice via backrefs. The encoded
+        // path is short and shallow but the expanded work is not.
+        use std::fmt::Write as _;
+        let digits = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let mut encoded = "INvC4demo1f".to_owned();
+        let mut previous = encoded.len();
+        encoded.push_str("TlE");
+        for _ in 0..16 {
+            let here = encoded.len();
+            let value = previous - 1;
+            encoded.push('T');
+            for _ in 0..2 {
+                encoded.push('B');
+                if value >= 62 { encoded.push(char::from(digits[value / 62])); }
+                write!(encoded, "{}_", char::from(digits[value % 62])).expect("write to string");
+            }
+            encoded.push('E');
+            previous = here;
+        }
+        assert_eq!(qualified(&format!("_R{encoded}E")), None);
     }
 }

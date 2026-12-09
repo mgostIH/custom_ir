@@ -346,6 +346,24 @@ fn scoped_cxx_names_select_mangled_functions_by_whole_components() -> Result<(),
 }
 
 #[test]
+fn scoped_rust_v0_names_win_over_substring_matches() -> Result<(), String> {
+    let mut index = make_index();
+    let name = "_RNvMsa_NtCs8uuN1nrGffB_4core3fmtNtB5_9Formatter25debug_tuple_field1_finish";
+    let scope = "Formatter::debug_tuple_field1_finish";
+    index.functions = vec![
+        function(Pc(0, 0x100), name, vec![]),
+        function(Pc(0, 0x200), &format!("foreign text containing {scope}"), vec![]),
+    ];
+    let cold = Index::read(wire(&index).as_slice())?;
+    let result = query_json(&cold, "--function", scope, WitnessOptions::default())?;
+    assert_eq!(result["function"]["name"], name);
+    assert_eq!(result["function"]["entry"], serde_json::json!([0, 0x100]));
+    assert_eq!(query_json(&cold, "--function", "ormatter::debug_tuple_field1_finish", WitnessOptions::default())?["function"]["entry"],
+        serde_json::json!([0, 0x200]), "a partial scope only matches the literal substring");
+    Ok(())
+}
+
+#[test]
 fn annotation_labels_do_not_turn_conflicts_or_missing_fields_into_facts() -> Result<(), String> {
     let mut index = make_index();
     index.functions.push(function(Pc(0, 0x100), "ElfName", vec![access(0x800, 4, 16, true, None)]));
