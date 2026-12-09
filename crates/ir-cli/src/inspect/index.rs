@@ -405,9 +405,7 @@ pub(super) fn build(
             }
         }
         functions.extend(rows);
-        profile.analyzed_functions += leaf_profile.analyzed_functions;
-        profile.failed_functions += leaf_profile.failed_functions;
-        profile.functions.extend(leaf_profile.functions);
+        profile.absorb_leaf_pass(leaf_profile);
     }
     for f in &mut profile.functions {
         if let Some(name) = roots

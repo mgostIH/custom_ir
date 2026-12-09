@@ -517,12 +517,12 @@ impl Trampoline {
 
 /// Collects the code-pointer facts of `f` (see the module docs).
 pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
-    collect_impl::<false>(f, ranges, cx, false)
+    collect_impl::<false>(f, ranges, cx, None)
 }
 
 /// Like [`collect`], also trace the first ABI argument at computed dispatches.
-pub fn collect_dispatch(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
-    collect_impl::<false>(f, ranges, cx, true)
+pub fn collect_dispatch(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, source: &ir_core::provenance::Provenance) -> Facts {
+    collect_impl::<false>(f, ranges, cx, Some(source))
 }
 
 /// Local pre-catalog analysis for opt-in parameter-table entry seeding. It sees
@@ -545,7 +545,7 @@ pub fn catalog_parameter_facts(
         entry: &|_| false, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
         dispatch_loads: None,
     };
-    let mut facts = collect_impl::<true>(f, &ranges, &cx, false);
+    let mut facts = collect_impl::<true>(f, &ranges, &cx, None);
     facts.sites.retain(|site| matches!(site.origin, Some(Origin::ParameterTable(_))));
     Ok(facts)
 }
@@ -571,7 +571,7 @@ pub fn catalog_trampoline_targets(
         entry: known, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
         dispatch_loads: None,
     };
-    Ok(collect_impl::<true>(f, &ranges, &cx, false).sites.into_iter().filter_map(|site| {
+    Ok(collect_impl::<true>(f, &ranges, &cx, None).sites.into_iter().filter_map(|site| {
         let targets = match site.origin? {
             Origin::Constant(target) => vec![target],
             Origin::Table { targets, exhaustive: true, .. } => targets,
@@ -584,7 +584,8 @@ pub fn catalog_trampoline_targets(
 }
 
 /// With `SITES_ONLY`, no stores or passed code pointers: sites and table arguments.
-fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, dispatch: bool) -> Facts {
+fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, source: Option<&ir_core::provenance::Provenance>) -> Facts {
+    let dispatch = source.is_some();
     let defs = definitions(f);
     let pred = predecessors(f);
     let trace = Trace::new(f, ranges, cx, &defs, &pred);
@@ -619,7 +620,7 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                         let mut conditions = Conditions::default();
                         if dispatch && let Some(&receiver) = cx.abi.args.first()
                             && let Some(pointer) = trace.receiver_pointer(Root::Value(address, id), &mut conditions)
-                            && pointer.base == PointerBase::Register(receiver)
+                            && pointer.base == PointerBase::Register(receiver) && pointer.offset == 0
                         {
                             facts.receiver_table_stores.push((site, conditions));
                         }
@@ -678,7 +679,7 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     facts.sites.push(site);
                 }
                 None => {
-                    if dispatch && (cx.entry)(callee) && let Some(conditions) = trace.forwarded_receiver(id) {
+                    if let Some(source) = source && (cx.entry)(callee) && let Some(conditions) = trace.forwarded_receiver(id, source) {
                         facts.receiver_arguments.push((callee, id, conditions));
                     }
                     for &reg in cx.abi.args {
@@ -1253,8 +1254,8 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     /// alias it even when the receiver register itself survives. As with the
     /// register walk, revisit the initial block in full if reached by a back edge.
     fn reaching_vptr(
-        &self, mut block: BlockId, mut end: usize, vptr: Pointer, this: RegId, store_endian: Option<Endian>,
-        conditions: &mut Conditions,
+        &self, (mut block, mut end): (BlockId, usize), vptr: Pointer, this: RegId, store_endian: Option<Endian>,
+        return_push: Option<Site>, conditions: &mut Conditions,
     ) -> Option<DispatchReceiver> {
         let entry_base = vptr.base == PointerBase::Register(this);
         let write_width = self.cx.abi.pointer_width;
@@ -1267,7 +1268,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             for (index, inst) in body.insts[..end].iter().enumerate().rev() {
                 if let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) {
                     let site = Site::Inst(block, index);
-                    if entry_base && self.is_private_write(site) {
+                    if entry_base && (return_push == Some(site) || self.is_private_write(site)) {
                         conditions.stack_frame = true;
                         continue;
                     }
@@ -1313,14 +1314,40 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         }
     }
 
-    fn forwarded_receiver(&self, block: BlockId) -> Option<Conditions> {
+    /// The call's one return-address store, not an arbitrary store in its block.
+    fn return_push(&self, block: BlockId, source: &ir_core::provenance::Provenance) -> Option<Site> {
+        let frame = self.cx.frame?;
+        let abi = self.cx.abi;
+        if frame.contract() != FrameContract::AbiPrivateLocals || !frame::has_stack_return(abi) { return None; }
+        let arch_common::ReturnAddress::Stack { endian, .. } = abi.return_address else { return None };
+        let [call] = source.get(&Site::Term(block))?.as_ref() else { return None };
+        let fallthrough = call.address.pc.checked_add(call.bytes.len() as u64)?;
+        let body = &self.f.blocks[block.0 as usize];
+        let (sp_write, sp) = body.insts.iter().enumerate().rev().find(|(_, inst)| {
+            matches!(inst.op, Op::WriteReg(reg, _) if reg == abi.stack_pointer)
+        })?;
+        let [sp] = sp.args.as_slice() else { return None };
+        let (index, store) = body.insts[..sp_write].iter().enumerate().rfind(|(_, inst)| matches!(inst.op, Op::WriteMem(_)))?;
+        let (Op::WriteMem(access), [address, value]) = (&store.op, store.args.as_slice()) else { return None };
+        let site = Site::Inst(block, index);
+        if address != sp || access.width != abi.pointer_width || access.endian != endian
+            || self.constant(block, value) != Some(fallthrough)
+            || source.get(&site)?.as_ref() != std::slice::from_ref(call)
+        {
+            return None;
+        }
+        frame.slots.values().any(|slot| slot.kind == SlotKind::Local && slot.writes.binary_search(&site).is_ok())
+            .then_some(site)
+    }
+
+    fn forwarded_receiver(&self, block: BlockId, source: &ir_core::provenance::Provenance) -> Option<Conditions> {
         let &this = self.cx.abi.args.first()?;
         let mut conditions = Conditions::default();
         let end = self.f.blocks[block.0 as usize].insts.len();
         let arg = self.receiver_register(block, end, this, &mut conditions);
         let entry = Pointer { base: PointerBase::Register(this), offset: 0 };
         if self.receiver_pointer(arg, &mut conditions)? != entry { return None; }
-        self.reaching_vptr(block, end, entry, this, None, &mut conditions)?;
+        self.reaching_vptr((block, end), entry, this, None, self.return_push(block, source), &mut conditions)?;
         Some(conditions)
     }
 
@@ -1330,7 +1357,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         let vptr = self.receiver_pointer(Root::Value(load.address, load.block), &mut conditions)?;
         let arg = self.receiver_register(block, self.f.blocks[block.0 as usize].insts.len(), this, &mut conditions);
         if self.receiver_pointer(arg, &mut conditions)? != vptr { return None; }
-        let receiver = self.reaching_vptr(load.block, load.index, vptr, this, Some(load.access.endian), &mut conditions)?;
+        let receiver = self.reaching_vptr((load.block, load.index), vptr, this, Some(load.access.endian), None, &mut conditions)?;
         Some((receiver, conditions))
     }
 

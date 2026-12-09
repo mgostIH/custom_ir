@@ -264,8 +264,12 @@ pub(super) fn collect(
         constant: &constant,
         dispatch_loads: (!dispatch_loads.is_empty()).then_some(dispatch_loads),
     };
-    let collect = if shared.dispatch { codeptr::collect_dispatch } else { codeptr::collect };
-    let facts = collect(f, &analysis.ranges[&entry], &cx);
+    let ranges = &analysis.ranges[&entry];
+    let facts = if shared.dispatch && let Some(source) = sources.get(&entry) {
+        codeptr::collect_dispatch(f, ranges, &cx, source)
+    } else {
+        codeptr::collect(f, ranges, &cx)
+    };
     // The transfer's first machine address: a Thumb `bl` is a bundle of two halfwords,
     // which `record`'s single-instruction witness rule would reject.
     let first = |block: BlockId| -> Option<Pc> {

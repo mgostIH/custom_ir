@@ -248,6 +248,21 @@ pub struct RunProfile {
 }
 
 impl RunProfile {
+    /// The separate PE leaf pass analyzes new bodies without changing the catalog's roots or joins.
+    pub fn absorb_leaf_pass(&mut self, mut other: Self) {
+        self.discovery_lift_us += other.discovery_lift_us;
+        self.abstract_analysis_us += other.abstract_analysis_us;
+        self.retypd_us += other.retypd_us;
+        self.aggregation_us += other.aggregation_us;
+        self.scalar_evidence_us += other.scalar_evidence_us;
+        self.specialization_kernel_us += other.specialization_kernel_us;
+        self.rss_sampling_us += other.rss_sampling_us;
+        self.analyzed_functions += other.analyzed_functions;
+        self.failed_functions += other.failed_functions;
+        self.functions.append(&mut other.functions);
+        self.absorb(other);
+    }
+
     /// Add one component's counters and samples, in the callee-first order.
     fn absorb(&mut self, other: Self) {
         self.reused_sccs += other.reused_sccs;

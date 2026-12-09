@@ -327,7 +327,7 @@ impl Executable {
                 let unit = self.decode(address, rva.and_then(|rva| self.ranges.range(rva..).next())
                     .map(|(&start, _)| self.base + u64::from(start)), lifter)?;
                 if let (Some(decoded), Some(unit), Some(start)) = (&self.decoded_code, &unit, rva)
-                    && self.roots.contains(&root) && unit.len != 0
+                    && unit.len != 0
                 {
                     // The decoder consumes bytes from this mapped section, smaller than MAX_IMAGE.
                     decoded.lock().expect("decoded code ranges").insert(start, start + unit.len as u32);
@@ -366,7 +366,6 @@ impl Executable {
         self.table_fixups.binary_search(&rva).ok()?;
         let target = self.rva(self.immutable_word(rva)?)?;
         self.backed_code(target)?;
-        if self.function_range(target).is_some_and(|(_, owner)| target != owner) { return None; }
         Some(at(self.base, target))
     }
 
@@ -1131,17 +1130,19 @@ mod tests {
         // and lands on `xor eax,eax; ret` in the known instruction's immediate.
         text[0x10..0x1c].copy_from_slice(&[0xe9, 0x48, 0xb8, 0, 0, 0x31, 0xc0, 0xc3, 0, 0, 0, 0xc3]);
         // The apparent leaf starts outside the known body, but its first
-        // instruction overlaps a movabs reached by the second export's jump.
+        // instruction overlaps a movabs reached as an unexported catalog root.
+        // The metadata roots do not include this direct callee.
         text[0x20..0x2c].copy_from_slice(&[0xb8, 0x48, 0xb8, 0, 0, 0xc3, 0, 0, 0, 0, 0, 0xc3]);
-        text[0x40..0x42].copy_from_slice(&[0xeb, 0xdf]); // jmp to +0x21
+        text[0x40..0x46].copy_from_slice(&[0xe8, 0xdc, 0xff, 0xff, 0xff, 0xc3]); // call +0x21
         builder.section(".text", ENTRY_RVA, text.len() as u32, CODE, text);
         let mut image = Executable::load(&builder.build(), None)?;
         image.track_leaf_boundaries();
         let site = |offset| at(image.base, ENTRY_RVA + offset);
         let decode = |root, addr| image.decode_scoped(root, addr, &analysis_lifter(false));
         assert_eq!(decode(site(0x11), site(0x11))?.expect("first export").len, 10);
-        assert_eq!(decode(site(0x40), site(0x40))?.expect("second export").len, 2);
-        assert_eq!(decode(site(0x40), site(0x21))?.expect("export successor").len, 10);
+        assert_eq!(decode(site(0x40), site(0x40))?.expect("second export").len, 5);
+        assert!(!image.roots.contains(&site(0x21)));
+        assert_eq!(decode(site(0x21), site(0x21))?.expect("direct callee").len, 10);
         assert_eq!(image.leaf_end(site(0)), Some(site(3).pc));
         assert_eq!(image.leaf_end(site(0x15)), None);
         assert_eq!(image.leaf_end(site(0x20)), None);
