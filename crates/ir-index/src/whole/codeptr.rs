@@ -712,13 +712,27 @@ pub(super) fn join(
                                 let extent = match extents.get(&key) {
                                     Some(&extent) => extent,
                                     None => {
+                                        // Each probe, the terminating one included, spends the
+                                        // slot-read budget first; a scan it cuts short is not an extent.
                                         let word = ir_core::ast::Access { align: width as u16, ..*access };
-                                        let extent = (0..MAX_DISPATCH_WORDS).take_while(|&k| {
-                                            let at = table.wrapping_add(k * width as u64);
-                                            image.read(at, word).is_some_and(|w| w.low_u64() == 0 || decode(site, w.low_u64()).is_some())
-                                        }).count() as u64;
-                                        // The prefix's reads spend the same budget.
-                                        slot_reads = slot_reads.saturating_add(extent as usize);
+                                        let mut extent = 0;
+                                        let mut complete = true;
+                                        while extent < MAX_DISPATCH_WORDS {
+                                            slot_reads += 1;
+                                            if slot_reads > MAX_FIELD_COMPARISONS {
+                                                complete = false;
+                                                break;
+                                            }
+                                            let at = table.wrapping_add(extent * width as u64);
+                                            if !image.read(at, word).is_some_and(|w| w.low_u64() == 0 || decode(site, w.low_u64()).is_some()) {
+                                                break;
+                                            }
+                                            extent += 1;
+                                        }
+                                        if !complete {
+                                            row.evidence.writers_truncated = true;
+                                            break;
+                                        }
                                         extents.insert(key, extent);
                                         extent
                                     }

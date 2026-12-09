@@ -537,11 +537,15 @@ impl Index {
             if is_call(edge) {
                 write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
             }
-            // A dispatch slot names where in its table the target was read.
-            if let Some(slot) = f.indirect_sites.iter().flatten()
-                .find(|site| super::is_indirect(edge) && site.source == Some(edge.source))
-                .and_then(|site| site.evidence.slot) {
-                write!(out, " {slot}")?;
+            // A dispatch slot names where in its table the target was read: the
+            // slot rows at this PC that resolved this target, when they agree.
+            if super::is_indirect(edge) {
+                let mut slots = f.indirect_sites.iter().flatten()
+                    .filter(|site| site.source == Some(edge.source) && site.targets.contains(&edge.target))
+                    .filter_map(|site| site.evidence.slot);
+                if let Some(slot) = slots.next() && slots.all(|other| other == slot) {
+                    write!(out, " {slot}")?;
+                }
             }
             // A declared row says so once, above; an edge only its site qualifies says so here.
             if !f.declared && super::edge_declared(f, edge) {

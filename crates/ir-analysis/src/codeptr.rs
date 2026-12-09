@@ -651,19 +651,21 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
 type Definitions = BTreeMap<ValueId, (BlockId, usize)>;
 
 /// The constant displacement of an address from the value it adds it to
-/// (`base + k`, `k + base`, `base - k`, signed at the immediate's width),
-/// else 0 from the address value itself.
+/// (`base + k`, `k + base`, `base - k`, modulo and signed at the immediate's
+/// width), else 0 from the address value itself.
 fn displacement(f: &Function, defs: &Definitions, address: &Operand) -> Option<i64> {
     let Operand::Value(id) = address else { return None };
     let Some(&(at, index)) = defs.get(id) else { return Some(0) };
-    let signed = |k: &ir_core::bits::Bits| {
+    // `negate` first wraps at the immediate's width: `- 0x80000000:bv32` is `+ 0x80000000:bv32`.
+    let signed = |k: &ir_core::bits::Bits, negate: bool| {
         let shift = 64 - u32::from(k.width().bits()).clamp(1, 64);
-        ((k.low_u64() << shift) as i64) >> shift
+        let raw = if negate { k.low_u64().wrapping_neg() } else { k.low_u64() };
+        ((raw << shift) as i64) >> shift
     };
     let inst = &f.blocks[at.0 as usize].insts[index];
     Some(match (&inst.op, inst.args.as_slice()) {
-        (Op::Binary(Binary::Add), [Operand::Value(_), Operand::Imm(k)] | [Operand::Imm(k), Operand::Value(_)]) => signed(k),
-        (Op::Binary(Binary::Sub), [Operand::Value(_), Operand::Imm(k)]) => signed(k).wrapping_neg(),
+        (Op::Binary(Binary::Add), [Operand::Value(_), Operand::Imm(k)] | [Operand::Imm(k), Operand::Value(_)]) => signed(k, false),
+        (Op::Binary(Binary::Sub), [Operand::Value(_), Operand::Imm(k)]) => signed(k, true),
         _ => 0,
     })
 }

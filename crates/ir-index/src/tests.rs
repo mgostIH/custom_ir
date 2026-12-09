@@ -447,7 +447,7 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
     let bytes = wire(&index);
     let as_text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
     for (old, new, error) in [
-        ("\"version\":15", "\"version\":1", "version"),
+        ("\"version\":16", "\"version\":1", "version"),
         ("\"functions\":1", "\"functions\":2", "trailer counts"),
         ("\"width\":16", "\"width\":0", "invalid address or access width"),
         ("\"address_bits\":32", "\"address_bits\":65", "invalid address or access width"),
@@ -498,7 +498,7 @@ fn export_tables_round_trip_and_reject_malformed_records() {
     for (old, new, error) in [
         ("\"symbols\":2", "\"symbols\":3", "trailer counts"),
         ("\"symbols\":2", "\"symbols\":1", "more export records"),
-        ("\"version\":15", "\"version\":13", "cannot carry an export table"),
+        ("\"version\":16", "\"version\":13", "cannot carry an export table"),
         ("\"image\":[4096,8192]", "\"image\":[8192,8192]", "image range is empty"),
         ("\"forward\":\"other.b\"", "\"forward\":\"other.b\",\"entry\":[0,4352]", "one function or forwarder"),
         ("\"name\":\"a\",", "", "not sorted"),
@@ -1289,6 +1289,34 @@ fn field_writer_witnesses_round_trip_and_render_without_inventing_a_source() -> 
     Ok(())
 }
 
+/// A slot site keeps its dispatch slot across a round trip, renders it with
+/// each writer's table, and a snapshot older than V16 may not carry one.
+#[test]
+fn dispatch_slots_round_trip_render_and_are_version_gated() -> Result<(), String> {
+    let mut index = make_index();
+    let mut caller = function(Pc(1, 0x100), "dispatch", vec![]);
+    let writer = FieldWriter {
+        function: Pc(1, 0x200), source: None, block: 1, instruction: 0, base: 0x3030, stride: 0,
+        count: Some(1), target: Pc(1, 0x300), parameter: None, conditions: CodePtrConditions::default(),
+    };
+    caller.indirect_sites = Some(vec![IndirectRecord {
+        block: Some(0), source: Some(caller.entry), kind: SiteKind::ComputedCall, origin: SiteOrigin::TableRun,
+        completeness: Completeness::Corroborated, location: None, reason: None, targets: vec![writer.target],
+        evidence: IndirectEvidence { writers: vec![writer], slot: Some(DispatchSlot { offset: 0x30, vptr: Some(-8) }), ..Default::default() },
+    }]);
+    index.functions.push(caller);
+    let bytes = wire(&index);
+    let cold = Index::read(bytes.as_slice())?;
+    assert_eq!(cold.functions, index.functions);
+    let sites = query(&cold, "--indirect-sites", Some("dispatch"))?;
+    assert!(sites.contains("TableRun Corroborated targets=1 slot=+0x30 vptr=-0x8"), "{sites}");
+    assert!(sites.contains("writing 0x3030 in table 0x3000"), "{sites}");
+    let text = std::str::from_utf8(&bytes).expect("UTF-8 index records").replacen("\"version\":16", "\"version\":15", 1);
+    let error = Index::read(Cursor::new(text)).expect_err("a V15 snapshot with a dispatch slot");
+    assert!(error.contains("dispatch-slot evidence"), "{error}");
+    Ok(())
+}
+
 #[test]
 fn unsourced_v5_call_sites_are_queryable_without_a_synthetic_pc() -> Result<(), String> {
     let caller_pc = Pc(0, 0x100);
@@ -1834,7 +1862,7 @@ fn unknown_cause_sites_are_validated_shown_and_version_gated() -> Result<(), Str
     let function = query(&read, "--function", Some("Sited"))?;
     assert!(function.contains("sites: non_affine_address block 0 op 2 @0x104/ctx1; callee_rebase block 1 call/transfer @0x110/ctx1;"), "{function}");
     for (from, to, why) in [
-        ("\"version\":15", "\"version\":13", "cannot carry unknown cause sites"),
+        ("\"version\":16", "\"version\":13", "cannot carry unknown cause sites"),
         ("\"cause\":\"callee_rebase\"", "\"cause\":\"region_limit\"", "names a cause or site the row lacks"),
         ("\"block\":1", "\"block\":3", "names a cause or site the row lacks"),
         ("\"block\":0,\"op\":2", "\"block\":2,\"op\":2", "out of order"),

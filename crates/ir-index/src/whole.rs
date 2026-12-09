@@ -110,12 +110,13 @@ impl<'e> Attempt<'e> {
         }
     }
 
-    /// A fresh attempt on member `i` alone, from the callees' effects; it takes
-    /// the member's catalog entry until [`Self::absorb`] returns it.
+    /// A fresh attempt on member `i` alone; it takes the member's catalog entry
+    /// until [`Self::absorb`] returns it. Its callee effects are filled in only
+    /// while it runs (see `alone` in the build).
     fn split(&mut self, i: usize, evaluations: ir_analysis::codeptr::Evaluations<'e>) -> Self {
         let at = self.catalog.0.iter().position(|(id, _)| *id == i).expect("a member of the component");
         let entry = self.catalog.0.swap_remove(at);
-        Self::new(Members(vec![entry]), self.imports.clone(), evaluations)
+        Self::new(Members(vec![entry]), BTreeMap::new(), evaluations)
     }
 
     /// Take back a split attempt's catalog entries and what it gives the component.
@@ -135,6 +136,46 @@ impl<'e> Attempt<'e> {
         self.audited.extend(other.audited);
         self.scc_nodes += other.scc_nodes;
         self.scc_lookups += other.scc_lookups;
+    }
+}
+
+/// Threads counted in a shared tally of analysis threads at work, until dropped.
+struct Busy<'a>(&'a AtomicUsize, usize);
+
+impl<'a> Busy<'a> {
+    fn enter(tally: &'a AtomicUsize) -> Self {
+        tally.fetch_add(1, Ordering::AcqRel);
+        Self(tally, 1)
+    }
+
+    fn none(tally: &'a AtomicUsize) -> Self {
+        Self(tally, 0)
+    }
+
+    /// Up to `want` more threads, as far as the tally stays within `limit`;
+    /// never waits for capacity.
+    fn enlist(tally: &'a AtomicUsize, want: usize, limit: usize) -> Self {
+        let mut current = tally.load(Ordering::Acquire);
+        loop {
+            let count = want.min(limit.saturating_sub(current));
+            if count == 0 {
+                return Self::none(tally);
+            }
+            match tally.compare_exchange_weak(current, current + count, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Self(tally, count),
+                Err(now) => current = now,
+            }
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.1
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::AcqRel);
     }
 }
 
@@ -1578,9 +1619,13 @@ fn build_once(
     let slots: Vec<Mutex<Option<CatalogEntry>>> = catalog.into_iter().map(|item| Mutex::new(Some(item))).collect();
     let cache = Mutex::new(cache);
     let peaks = Mutex::new(peaks);
+    // Analysis threads at work: component workers, and fallback helpers that
+    // only take capacity no worker is using.
+    let busy = AtomicUsize::new(0);
     // One component, analyzed from its members' bodies and the summaries its
     // callees published (or replayed from an earlier build's record).
     let task = |id: usize, reloader: &schedule::Reloader| -> Result<ComponentOutput, String> {
+        let _working = Busy::enter(&busy);
         let mut catalog = Members::take(&slots, &components[id]);
         let mut members = components[id].clone();
         members.retain(|&i| catalog[i].wire.failure.is_none());
@@ -1894,28 +1939,40 @@ fn build_once(
                 result
             };
             // Members retried alone: no attempt reads another's results (each
-            // starts from the callees' summaries), so they may run at once.
-            let alone = |attempts: &mut [Alone<'_>]| -> Vec<Option<String>> {
+            // starts from the callees' summaries), so idle capacity may help. An
+            // attempt holds its copy of those summaries and its body only while it runs.
+            let alone = |imports: &BTreeMap<Address, Effects>, attempts: &mut [Alone<'_>]| -> Vec<Option<String>> {
                 let run = |(i, resident, attempt): &mut Alone<'_>| {
-                    analyze(attempt, std::slice::from_ref(i), Ok(resident.as_ref()), true).err()
+                    attempt.imports = imports.clone();
+                    let resident = resident.take();
+                    let error = analyze(attempt, std::slice::from_ref(i), Ok(resident.as_ref()), true).err();
+                    attempt.imports = BTreeMap::new();
+                    error
                 };
-                if jobs <= 1 || attempts.len() <= 1 {
+                let helpers = if jobs > 1 { Busy::enlist(&busy, attempts.len().saturating_sub(1), jobs) } else { Busy::none(&busy) };
+                if helpers.count() == 0 {
                     return attempts.iter_mut().map(run).collect();
                 }
                 let next = AtomicUsize::new(0);
                 let slots: Vec<Mutex<(&mut Alone<'_>, Option<String>)>> =
                     attempts.iter_mut().map(|attempt| Mutex::new((attempt, None))).collect();
+                let work = || loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(slot) = slots.get(k) else { break };
+                    let mut slot = schedule::lock(slot);
+                    let (attempt, error) = &mut *slot;
+                    *error = run(attempt);
+                };
                 std::thread::scope(|scope| {
-                    for _ in 0..jobs.min(slots.len()) {
-                        scope.spawn(|| loop {
-                            let k = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(slot) = slots.get(k) else { break };
-                            let mut slot = schedule::lock(slot);
-                            let (attempt, error) = &mut *slot;
-                            *error = run(attempt);
-                        });
+                    for _ in 0..helpers.count() {
+                        // A thread the system refuses leaves its share to the others.
+                        if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                            break;
+                        }
                     }
+                    work();
                 });
+                drop(helpers);
                 slots.into_iter().map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).1).collect()
             };
             // `Ok(Some(..))`: the joint attempt failed; each member goes alone,
@@ -1943,7 +2000,7 @@ fn build_once(
                 Ok(Some((error, residents))) => {
                     let mut attempts: Vec<_> = residents.into_iter()
                         .map(|(i, resident)| (i, resident, st.split(i, evaluations.view()))).collect();
-                    let errors = alone(&mut attempts);
+                    let errors = alone(&st.imports, &mut attempts);
                     // Merged in member order, as one attempt after another would have.
                     for ((i, _, attempt), alone_error) in attempts.into_iter().zip(errors) {
                         st.absorb(attempt);

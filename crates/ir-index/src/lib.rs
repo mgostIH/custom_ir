@@ -1183,7 +1183,8 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // V14 adds the sites of a row's own unknown causes (`unknown_sites`) and the
 // guarded mark of each local access an out-write reload places.
 // V15 adds scoped remainder claims and discharge at their call sites.
-const VERSION: u32 = 15;
+// V16 adds the dispatch slot (`evidence.slot`) of a table-run indirect site.
+const VERSION: u32 = 16;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
 const GENERAL_DELEGATION: u32 = 6;
@@ -1201,6 +1202,7 @@ const CAUSE_SITES: u32 = 14;
 const GUARDED_ACCESSES: u32 = 14;
 const LINKED_LIBRARIES: u32 = 14;
 const SCOPED_REMAINDERS: u32 = 15;
+const DISPATCH_SLOTS: u32 = 16;
 /// Places one local operation's address may be at, at most: the effect
 /// analysis keeps no more origins per value.
 const MAX_ACCESS_PLACES: u8 = 4;
@@ -1938,6 +1940,9 @@ impl Index {
                 && (version < LINKED_LIBRARIES || !header.contracts.iter().any(|c| whole::is_linked_library_contract(c)))
             {
                 return Err(format!("linked-library mark on {} in index version {version} or without the linked-library contract", function.entry));
+            }
+            if version < DISPATCH_SLOTS && function.indirect_sites.iter().flatten().any(|site| site.evidence.slot.is_some()) {
+                return Err(format!("dispatch-slot evidence on {} in index version {version}", function.entry));
             }
             if function.proved_receipt_here && !function.proved_receipt {
                 return Err(format!("proved-receipt mark on {} is inconsistent", function.entry));

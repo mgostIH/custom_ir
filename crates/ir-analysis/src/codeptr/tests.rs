@@ -728,3 +728,22 @@ fn a_slot_of_a_loaded_pointer_and_stored_readonly_tables() -> Result<(), String>
     assert_eq!(facts(&register, &[])?.sites[0].origin, None);
     Ok(())
 }
+
+/// Review regression: `base - k` and `base + (-k)` name one displacement at the
+/// immediate's width, including its signed minimum.
+#[test]
+fn displacements_negate_and_sign_extend_at_the_immediates_width() -> Result<(), String> {
+    let f = parse("fn @shifted(%base: bv32) -> () {
+  entry:
+    %a: bv32 = sub %base, 0x80000000:bv32
+    %b: bv32 = add %base, 0x80000000:bv32
+    %c: bv32 = sub %base, 8:bv32
+    %d: bv32 = add 0xfffffff8:bv32, %base
+    ret
+}")?;
+    let defs = definitions(&f);
+    let at = |n: usize| displacement(&f, &defs, &Operand::Value(f.blocks[0].insts[n].results[0].id));
+    assert_eq!((at(0), at(1)), (Some(-0x8000_0000), Some(-0x8000_0000)));
+    assert_eq!((at(2), at(3)), (Some(-8), Some(-8)));
+    Ok(())
+}
