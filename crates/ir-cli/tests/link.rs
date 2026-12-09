@@ -417,3 +417,61 @@ fn a_library_reached_twice_takes_one_window_and_an_image_never_links_itself() ->
     refused(&["pe", &exe, "--link", &format!("fill.dll={own}"), "--index-all", "--index-out", &scratch.path("x.index")], "is this image");
     Ok(())
 }
+
+/// A shared object's constructor installs a read-only ops table in its
+/// object's first word (`shape.c`): inside the library its dispatcher's slot
+/// is corroborated by that table alone; across the link the host's callers of
+/// its exports take their structural parameters, the constructor's field
+/// writes and the dispatcher's observed callback slot. Builds are
+/// byte-identical across `--jobs` and against a warm `--reuse-index` build.
+#[test]
+fn elf_ops_table_library_lends_slots_structure_and_out_writes() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let (library, host) = (fixture("libshape.so"), fixture("shape_host.elf"));
+    let lib_index = scratch.path("libshape.index");
+    custom_ir(&["elf", &library, "--index-all", "--index-exports", "--index-out", &lib_index]);
+    let lib = read(&lib_index)?;
+    let exports = lib.exports.as_ref().expect("export table");
+    let names: Vec<_> = exports.symbols.iter().map(|export| (export.name.as_deref(), export.summary.is_some())).collect();
+    assert_eq!(names, [(Some("shape_area"), true), (Some("shape_height"), true), (Some("shape_init"), true)]);
+    // `*(*(s + 0) + 0)`: the one table stored at `[s + 0]` corroborates its first entry.
+    let rect_area = row(&lib, "rect_area").entry;
+    let sites = row(&lib, "shape_area").indirect_sites.as_ref().expect("indirect sites");
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    assert_eq!(sites[0].targets, [rect_area], "{sites:?}");
+    assert_eq!(sites[0].completeness, ir_index::Completeness::Corroborated);
+    assert_eq!(sites[0].reason.as_deref(), Some("slot_of_readonly_tables_stored_at_the_vptr_offset"));
+    let rdi = arch_x86::SYSV.args[0].0;
+    let init = row(&lib, "shape_init");
+    let ops = init.out_writes.iter().find(|write| write.register == rdi && write.offset == 0).expect("ops out-write");
+    assert_eq!(ops.bits, 64);
+    assert!(ops.value.is_some(), "{ops:?}");
+
+    let alone = scratch.path("alone.index");
+    custom_ir(&["elf", &host, "--index-all", "--index-out", &alone]);
+    let alone = read(&alone)?;
+    let link = format!("libshape.so={lib_index}");
+    let linked_path = scratch.path("linked.index");
+    custom_ir(&["elf", &host, "--link", &link, "--index-all", "--jobs", "3", "--index-reusable", "--index-out", &linked_path]);
+    let serial = scratch.path("serial.index");
+    custom_ir(&["elf", &host, "--link", &link, "--index-all", "--jobs", "1", "--index-reusable", "--index-out", &serial]);
+    assert_eq!(fs::read(&linked_path)?, fs::read(&serial)?, "--jobs must not change the index");
+    let warm = scratch.path("warm.index");
+    custom_ir(&["elf", &host, "--link", &link, "--index-all", "--reuse-index", &linked_path, "--index-out", &warm]);
+    assert_eq!(fs::read(&linked_path)?, fs::read(&warm)?, "a warm build must equal the cold one");
+    let linked = read(&linked_path)?;
+    // The host bodies only pass the pointer on: its shape comes from the library's scheme.
+    for (name, field) in [("host_height", "+12 bv32 R"), ("host_make", "+8 bv32 W")] {
+        assert!(!alone.functions.iter().find(|f| f.name == name).expect("alone row").input_types.get(&rdi).is_some_and(|ty| ty.starts_with("ptr")));
+        let row = row(&linked, name);
+        assert!(row.linked_library && row.input_types.get(&rdi).is_some_and(|ty| ty.starts_with("ptr")), "{name}: {row:?}");
+        assert!(row.shapes.iter().any(|shape| shape.contains(field)), "{name}: {:?}", row.shapes);
+    }
+    // The constructor's writes reach the host caller's object.
+    let make = row(&linked, "host_make");
+    assert!(!unknown(make), "{make:?}");
+    // The dispatcher's callback slot shows through: a code pointer at +0 of the ops table at +0.
+    let area = row(&linked, "host_area");
+    assert!(area.shapes.iter().any(|shape| shape.contains("+0 bv64 R:code") && shape.contains("linked(")), "{:?}", area.shapes);
+    Ok(())
+}
