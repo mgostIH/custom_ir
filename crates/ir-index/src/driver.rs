@@ -20,37 +20,78 @@ use std::{
 /// the same whatever the thread count, and any gzip reader takes it whole.
 const GZIP_MEMBER_BYTES: usize = 4 << 20;
 
-/// `data` as a sequence of gzip members, compressed on up to `jobs` threads.
-fn gzip_members(data: &[u8], jobs: usize, out: &mut impl Write) -> Result<(), String> {
-    let compress = |chunk: &[u8]| {
-        let mut encoder = GzEncoder::new(Vec::with_capacity(chunk.len() / 4), Compression::default());
-        encoder.write_all(chunk).and_then(|()| encoder.finish()).map_err(|e| e.to_string())
-    };
-    let chunks: Vec<&[u8]> = if data.is_empty() { vec![data] } else { data.chunks(GZIP_MEMBER_BYTES).collect() };
-    let done: Vec<Mutex<Option<_>>> = chunks.iter().map(|_| Mutex::new(None)).collect();
-    let next = AtomicUsize::new(0);
-    let work = || loop {
-        let k = next.fetch_add(1, Ordering::Relaxed);
-        let Some(chunk) = chunks.get(k) else { break };
-        let member = compress(chunk);
-        *done[k].lock().unwrap_or_else(PoisonError::into_inner) = Some(member);
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..jobs.min(chunks.len()) {
-            if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
-                break;
-            }
-        }
-        work();
-    });
-    for (chunk, slot) in chunks.iter().zip(done) {
-        let member = match slot.into_inner().unwrap_or_else(PoisonError::into_inner) {
-            Some(member) => member,
-            None => compress(chunk),
-        }?;
-        out.write_all(&member).map_err(|e| e.to_string())?;
+/// Writes what it is given to `out` as gzip members of [`GZIP_MEMBER_BYTES`]
+/// each (the last one shorter), holding at most `jobs` members' input at once
+/// and compressing them on up to `jobs` threads. [`Self::finish`] writes the rest.
+struct GzipMembers<'w, W: Write> {
+    out: &'w mut W,
+    jobs: usize,
+    pending: Vec<u8>,
+    written: bool,
+}
+
+impl<'w, W: Write> GzipMembers<'w, W> {
+    fn new(out: &'w mut W, jobs: usize) -> Self {
+        Self { out, jobs: jobs.max(1), pending: Vec::new(), written: false }
     }
-    Ok(())
+
+    /// Compress and write the pending whole members, or with `last` all of
+    /// it (an empty stream still gets one member).
+    fn drain(&mut self, last: bool) -> std::io::Result<()> {
+        let whole = if last { self.pending.len() } else { self.pending.len() / GZIP_MEMBER_BYTES * GZIP_MEMBER_BYTES };
+        if whole == 0 && (!last || self.written) {
+            return Ok(());
+        }
+        let compress = |chunk: &[u8]| {
+            let mut encoder = GzEncoder::new(Vec::with_capacity(chunk.len() / 4), Compression::default());
+            encoder.write_all(chunk).and_then(|()| encoder.finish())
+        };
+        let chunks: Vec<&[u8]> = if whole == 0 { vec![&[]] } else { self.pending[..whole].chunks(GZIP_MEMBER_BYTES).collect() };
+        let done: Vec<Mutex<Option<_>>> = chunks.iter().map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let work = || loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some(chunk) = chunks.get(k) else { break };
+            let member = compress(chunk);
+            *done[k].lock().unwrap_or_else(PoisonError::into_inner) = Some(member);
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..self.jobs.min(chunks.len()) {
+                if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                    break;
+                }
+            }
+            work();
+        });
+        for (chunk, slot) in chunks.iter().zip(done) {
+            let member = match slot.into_inner().unwrap_or_else(PoisonError::into_inner) {
+                Some(member) => member,
+                None => compress(chunk),
+            }?;
+            self.out.write_all(&member)?;
+        }
+        self.written = true;
+        self.pending.drain(..whole);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        self.drain(true).map_err(|e| e.to_string())
+    }
+}
+
+impl<W: Write> Write for GzipMembers<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() >= self.jobs * GZIP_MEMBER_BYTES {
+            self.drain(false)?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Query flags shared by `--query-index FILE` and `custom-ir query INDEX`.
@@ -564,9 +605,9 @@ impl IndexOptions {
                 return index.write(out);
             }
             // Reproducible gzip members; no CLI compressor or C library.
-            let mut records = Vec::new();
-            index.write(&mut records)?;
-            gzip_members(&records, self.jobs(), out)
+            let mut members = GzipMembers::new(out, self.jobs());
+            index.write(&mut members)?;
+            members.finish()
         })?;
         let serialization_us = start.elapsed().as_micros();
         #[derive(Serialize)]
@@ -655,22 +696,31 @@ fn atomic_write(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::io::{Read, Write};
 
-    /// Several members, whatever the thread count, read back whole by the
-    /// index reader's decoder.
+    fn members(data: &[u8], jobs: usize, piece: usize) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let mut members = super::GzipMembers::new(&mut out, jobs);
+        for part in data.chunks(piece.max(1)) {
+            members.write_all(part).map_err(|e| e.to_string())?;
+        }
+        members.finish()?;
+        Ok(out)
+    }
+
+    /// Several members, whatever the thread count and however the stream is
+    /// cut into writes, read back whole by the index reader's decoder.
     #[test]
     fn gzip_members_are_thread_independent_and_read_whole() -> Result<(), String> {
-        let data: Vec<u8> = (0..super::GZIP_MEMBER_BYTES * 2 + 12345).map(|i| (i % 251) as u8 ^ (i / 4093) as u8).collect();
-        let (mut one, mut four) = (Vec::new(), Vec::new());
-        super::gzip_members(&data, 1, &mut one)?;
-        super::gzip_members(&data, 4, &mut four)?;
-        assert_eq!(one, four);
+        let data: Vec<u8> = (0..super::GZIP_MEMBER_BYTES * 5 + 12345).map(|i| (i % 251) as u8 ^ (i / 4093) as u8).collect();
+        let one = members(&data, 1, 1 << 20)?;
+        assert_eq!(members(&data, 4, 3 << 19)?, one);
+        assert_eq!(members(&data, 2, data.len())?, one);
         let mut back = Vec::new();
         flate2::bufread::MultiGzDecoder::new(one.as_slice()).read_to_end(&mut back).map_err(|e| e.to_string())?;
         assert!(back == data, "round trip of {} bytes", data.len());
-        let mut empty = Vec::new();
-        super::gzip_members(&[], 4, &mut empty)?;
+        let empty = members(&[], 4, 1)?;
+        assert!(!empty.is_empty());
         back.clear();
         flate2::bufread::MultiGzDecoder::new(empty.as_slice()).read_to_end(&mut back).map_err(|e| e.to_string())?;
         assert!(back.is_empty());
