@@ -200,3 +200,144 @@ fn pe_check_and_inspect_share_the_loader_and_reject_mismatched_index_contracts()
     }
     Ok(())
 }
+
+#[test]
+fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() -> Result<(), Box<dyn Error>> {
+    use ir_index::Completeness;
+    use pe_fixture::{CODE, PeBuilder, READ_ONLY, RELOCATED_POINTER_RVA, RuntimeFunction, Unwind};
+
+    const TABLE: u32 = RELOCATED_POINTER_RVA;
+    const MEMBERS: [u32; 4] = [0x1100, 0x1120, 0x1140, 0x1160];
+    const OTHER_MEMBER: u32 = 0x1180;
+    const LOCAL: u32 = 0x11a0;
+    const FORWARDER: u32 = 0x11d0;
+    const HELPER: u32 = 0x11e0;
+    const ZERO: u32 = 0x1200;
+    const GETTER: u32 = 0x1220;
+    const TAIL: u32 = 0x1240;
+    const OTHER: u32 = 0x1260;
+    const UNSTORED: u32 = 0x1280;
+    const MID: u32 = 0x12a2;
+    const BAD: u32 = 0x12c0;
+    const STACK: u32 = 0x12e0;
+    const NONVOLATILE: u32 = 0x1300;
+    const BEYOND_BAD: u32 = 0x1320;
+    const DATA: u32 = TABLE + 0x300;
+    let va = |rva| IMAGE_BASE + u64::from(rva);
+    let mut image = PeBuilder::new(false);
+    image.entry = ENTRY_RVA;
+    let mut text = vec![0xcc; 0x400];
+    let mut put = |at: u32, body: &[u8]| {
+        let start = (at - ENTRY_RVA) as usize;
+        text[start..start + body.len()].copy_from_slice(body);
+        at + body.len() as u32
+    };
+    let mut data = vec![0; 0x400];
+    let mut table = |n, words: &[u32], relocated| {
+        let base = TABLE + n * 0x40;
+        for (i, &word) in words.iter().enumerate() {
+            let rva = base + 8 * i as u32;
+            let start = (rva - TABLE) as usize;
+            data[start..start + 8].copy_from_slice(&va(word).to_le_bytes());
+            if relocated { image.dir64.push(rva); }
+        }
+        base
+    };
+    let main = table(0, &[MEMBERS[0], MEMBERS[1], MEMBERS[2], ZERO, GETTER, TAIL, FORWARDER], true);
+    let other = table(1, &[OTHER_MEMBER, MEMBERS[3], OTHER_MEMBER, OTHER], true);
+    let conflicting = table(2, &[OTHER_MEMBER, MEMBERS[3], MEMBERS[1], ZERO], true);
+    table(3, &[OTHER_MEMBER, UNSTORED], true);
+    let invalid = [DATA, MID, BAD, STACK, NONVOLATILE].map(|rva| [OTHER_MEMBER, rva, BEYOND_BAD]);
+    let invalid = invalid.iter().enumerate().map(|(i, words)| table(4 + i as u32, words, true)).collect::<Vec<_>>();
+    let no_relocations = table(9, &[OTHER_MEMBER, UNSTORED], false);
+    data[(DATA - TABLE) as usize..(DATA - TABLE) as usize + 3].copy_from_slice(&[0x33, 0xc0, 0xc3]);
+    let store = |at: u32, destination: u32, displacement: u8| {
+        let offset = (i64::from(destination) - i64::from(at + 7)) as i32;
+        let mut body = vec![0x48, 0x8d, 0x05]; // lea rax,[rip+table]
+        body.extend(offset.to_le_bytes());
+        body.extend([0x48, 0x89, 0x41, displacement]); // mov [rcx+disp],rax
+        body
+    };
+    let mut pdata = |start, end, unwind| image.runtime_functions.push(RuntimeFunction { code: start..end, unwind: Unwind::Info(unwind) });
+    for (n, base) in [main, other, conflicting, no_relocations].into_iter().chain(invalid).enumerate() {
+        let at = ENTRY_RVA + 16 * n as u32;
+        let mut body = store(at, base, 0);
+        body.push(0xc3);
+        pdata(at, put(at, &body), &[1, 0, 0, 0]);
+    }
+    let dispatch = |offset| [0x48, 0x8b, 0x01, 0xff, 0x50, offset]; // mov rax,[rcx]; call [rax+slot]
+    for (&at, offset) in MEMBERS.iter().zip([24, 32, 40, 24]) {
+        let mut body = vec![0x48, 0x83, 0xec, 0x28];
+        if at == MEMBERS[1] {
+            // Both paths retain the incoming receiver; distinct register
+            // writes keep the join present in the canonical body.
+            body.extend([0x85, 0xd2, 0x74, 5, 0x41, 0xff, 0xc0, 0xeb, 3, 0x41, 0xff, 0xc1]);
+        }
+        body.extend(dispatch(offset));
+        body.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        pdata(at, put(at, &body), &[1, 4, 1, 0, 4, 0x42, 0, 0]);
+    }
+    // This function is not itself a member; it calls through the vptr just
+    // installed at the adjusted subobject receiver.
+    let mut body = vec![0x48, 0x83, 0xec, 0x28];
+    body.extend(store(LOCAL + 4, main, 8));
+    body.extend([0x48, 0x83, 0xc1, 8]);
+    body.extend(dispatch(24));
+    body.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    pdata(LOCAL, put(LOCAL, &body), &[1, 4, 1, 0, 4, 0x42, 0, 0]);
+    pdata(OTHER_MEMBER, put(OTHER_MEMBER, &[0xc3]), &[1, 0, 0, 0]);
+    let mut forwarder = vec![0xe9];
+    forwarder.extend(((i64::from(HELPER) - i64::from(FORWARDER + 5)) as i32).to_le_bytes());
+    pdata(FORWARDER, put(FORWARDER, &forwarder), &[1, 0, 0, 0]);
+    let mut helper = vec![0x48, 0x83, 0xec, 0x28];
+    helper.extend(dispatch(24));
+    helper.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    pdata(HELPER, put(HELPER, &helper), &[1, 4, 1, 0, 4, 0x42, 0, 0]);
+    put(ZERO, &[0x33, 0xc0, 0xc3]);
+    put(GETTER, &[0x8b, 0x41, 8, 0xc3]);
+    let mut tail = vec![0xe9];
+    tail.extend(((i64::from(OTHER_MEMBER) - i64::from(TAIL + 5)) as i32).to_le_bytes());
+    put(TAIL, &tail);
+    for rva in [OTHER, UNSTORED, BEYOND_BAD] { put(rva, &[0xb0, 1, 0xc3]); }
+    put(MID - 2, &[0xb8, 0, 0x33, 0xc0, 0xc3, 0xc3]); // interior decodes as xor eax,eax; ret
+    put(BAD, &[0x0f, 0x0b]); // UD2
+    put(STACK, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    put(NONVOLATILE, &[0x31, 0xdb, 0xc3]); // xor ebx,ebx; ret
+    image.section(".text", ENTRY_RVA, text.len() as u32, CODE, text);
+    image.section(".vtbl", TABLE, data.len() as u32, READ_ONLY, data);
+
+    let scratch = Scratch::new()?;
+    let exe = scratch.0.join("leaf.exe");
+    fs::write(&exe, image.build())?;
+    let run = |jobs| {
+        let output = scratch.0.join(format!("j{jobs}.index"));
+        custom_ir(&["pe", path_arg(&exe), "--index-all", "--index-out", path_arg(&output), "--jobs", jobs]);
+        fs::read(output)
+    };
+    let bytes = run("1")?;
+    for jobs in ["4", "8", "12"] { assert_eq!(bytes, run(jobs)?, "index j1 != j{jobs}"); }
+    let index = Index::read(bytes.as_slice())?;
+    let row = |rva| index.functions.iter().find(|f| f.entry.1 == va(rva));
+    for (rva, extent) in [(ZERO, 3), (GETTER, 4), (TAIL, 5), (OTHER, 3)] {
+        let leaf = row(rva).expect("recovered independent leaf row");
+        assert!(leaf.failure.is_none() && !leaf.unmodeled, "{leaf:?}");
+        assert!(leaf.diagnostics.iter().any(|d| d.starts_with("pe-leaf-vtable:") && d.ends_with(&format!("body-end={:#x}", va(rva + extent)))));
+    }
+    for rva in [UNSTORED, DATA, MID, BAD, STACK, NONVOLATILE, BEYOND_BAD] {
+        assert!(row(rva).is_none(), "must not admit {rva:#x}");
+    }
+    for (owner, target, slot) in [(MEMBERS[0], ZERO, 24), (MEMBERS[1], GETTER, 32), (MEMBERS[2], TAIL, 40), (LOCAL, ZERO, 24), (HELPER, ZERO, 24)] {
+        let caller = row(owner).expect("pdata caller");
+        assert!(!caller.diagnostics.iter().any(|d| d.starts_with("pe-leaf-vtable:")));
+        let dispatch = caller.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("dispatch site");
+        assert_eq!(dispatch.completeness, Completeness::Corroborated, "{dispatch:?}");
+        assert_eq!(dispatch.targets.iter().map(|pc| pc.1).collect::<Vec<_>>(), [va(target)]);
+        assert_eq!(dispatch.evidence.writers[0].base, va(main + slot));
+    }
+    assert!(row(HELPER).expect("direct helper").diagnostics.iter().any(|d| d.starts_with("pe-vtable-receiver-forward:")
+        && d.ends_with(&format!("member={:#x} call={:#x}", va(FORWARDER), va(FORWARDER)))));
+    let ambiguous = row(MEMBERS[3]).expect("shared caller");
+    let site = ambiguous.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("dispatch site");
+    assert_eq!(site.completeness, Completeness::Open, "{site:?}");
+    Ok(())
+}

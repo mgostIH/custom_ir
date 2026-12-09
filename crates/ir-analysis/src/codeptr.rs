@@ -251,6 +251,13 @@ impl Extension {
     }
 }
 
+/// An exact data-flow link between the loaded vptr and the outgoing receiver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum DispatchReceiver {
+    Entry,
+    Store(Site),
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Facts {
     pub sites: Vec<IndirectSite>,
@@ -268,6 +275,12 @@ pub struct Facts {
     /// value (`[object + k] = table`, as a constructor installs a vtable).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_store_offsets: Vec<(Site, i64)>,
+    /// Receiver evidence for a slot, kept separate from the generic offset join.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_receivers: Vec<(BlockId, DispatchReceiver, Conditions)>,
+    /// Direct calls forwarding the unchanged first entry argument.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receiver_arguments: Vec<(Address, BlockId, Conditions)>,
     /// Stores fed by entry registers, with the exact scalar conversion and its assumptions.
     pub parameter_stores: Vec<ParameterStore>,
     /// Raw code-pointer values passed as constants in argument registers:
@@ -501,7 +514,12 @@ impl Trampoline {
 
 /// Collects the code-pointer facts of `f` (see the module docs).
 pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
-    collect_impl::<false>(f, ranges, cx)
+    collect_impl::<false>(f, ranges, cx, false)
+}
+
+/// Like [`collect`], also trace the first ABI argument at computed dispatches.
+pub fn collect_dispatch(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
+    collect_impl::<false>(f, ranges, cx, true)
 }
 
 /// Local pre-catalog analysis for opt-in parameter-table entry seeding. It sees
@@ -524,7 +542,7 @@ pub fn catalog_parameter_facts(
         entry: &|_| false, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
         dispatch_loads: None,
     };
-    let mut facts = collect_impl::<true>(f, &ranges, &cx);
+    let mut facts = collect_impl::<true>(f, &ranges, &cx, false);
     facts.sites.retain(|site| matches!(site.origin, Some(Origin::ParameterTable(_))));
     Ok(facts)
 }
@@ -550,7 +568,7 @@ pub fn catalog_trampoline_targets(
         entry: known, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
         dispatch_loads: None,
     };
-    Ok(collect_impl::<true>(f, &ranges, &cx).sites.into_iter().filter_map(|site| {
+    Ok(collect_impl::<true>(f, &ranges, &cx, false).sites.into_iter().filter_map(|site| {
         let targets = match site.origin? {
             Origin::Constant(target) => vec![target],
             Origin::Table { targets, exhaustive: true, .. } => targets,
@@ -563,7 +581,7 @@ pub fn catalog_trampoline_targets(
 }
 
 /// With `SITES_ONLY`, no stores or passed code pointers: sites and table arguments.
-fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
+fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, dispatch: bool) -> Facts {
     let defs = definitions(f);
     let pred = predecessors(f);
     let trace = Trace::new(f, ranges, cx, &defs, &pred);
@@ -626,10 +644,11 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                 conditions: Conditions::default(),
             };
             let decode = |pc: u64| Some(Address { context, pc }).filter(|&a| (cx.entry)(a));
-            trace.classify(&mut site, Root::Value(target, id), &decode);
+            let mut receiver = trace.classify(&mut site, Root::Value(target, id), &decode, dispatch);
             if site.origin.is_none() && let Some(fallback) = fallback() {
-                fallback.classify(&mut site, Root::Value(target, id), &decode);
+                receiver = fallback.classify(&mut site, Root::Value(target, id), &decode, dispatch);
             }
+            if let Some((receiver, conditions)) = receiver { facts.dispatch_receivers.push((id, receiver, conditions)); }
             if matches!(site.origin, Some(Origin::Slot { .. } | Origin::Field(_))) {
                 facts.tail_sites.push(site);
             }
@@ -642,13 +661,16 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     let decode = |value: u64| cx.trampolines.target(callee, value).filter(|&a| (cx.entry)(a));
                     let mut site = IndirectSite { block: id, transfer: Some(Transfer::Trampoline(callee)),
                         origin: None, extension: None, conditions: Conditions::default() };
-                    trace.classify(&mut site, trace.reaching(id, block.insts.len(), trampoline.register, Some(trampoline.width)), &decode);
+                    trace.classify(&mut site, trace.reaching(id, block.insts.len(), trampoline.register, Some(trampoline.width)), &decode, false);
                     if site.origin.is_none() && let Some(fallback) = fallback() {
-                        fallback.classify(&mut site, fallback.reaching(id, block.insts.len(), trampoline.register, Some(trampoline.width)), &decode);
+                        fallback.classify(&mut site, fallback.reaching(id, block.insts.len(), trampoline.register, Some(trampoline.width)), &decode, false);
                     }
                     facts.sites.push(site);
                 }
                 None => {
+                    if dispatch && (cx.entry)(callee) && let Some(conditions) = trace.forwarded_receiver(id) {
+                        facts.receiver_arguments.push((callee, id, conditions));
+                    }
                     for &reg in cx.abi.args {
                         let raw = ranges.register_constant(id, reg).map(|(_, raw)| raw).or_else(||
                             match trace.reaching(id, block.insts.len(), reg, None) {
@@ -671,10 +693,11 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     origin: None, extension: None, conditions: Conditions::default() };
                 if let Some(context) = context {
                     let decode = |pc: u64| Some(Address { context, pc }).filter(|&a| (cx.entry)(a));
-                    trace.classify(&mut site, Root::Value(target, id), &decode);
+                    let mut receiver = trace.classify(&mut site, Root::Value(target, id), &decode, dispatch);
                     if site.origin.is_none() && let Some(fallback) = fallback() {
-                        fallback.classify(&mut site, Root::Value(target, id), &decode);
+                        receiver = fallback.classify(&mut site, Root::Value(target, id), &decode, dispatch);
                     }
+                    if let Some((receiver, conditions)) = receiver { facts.dispatch_receivers.push((id, receiver, conditions)); }
                 }
                 facts.sites.push(site);
             }
@@ -870,6 +893,19 @@ struct Read<'f> {
     index: usize,
     access: Access,
     address: &'f Operand,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PointerBase {
+    Register(RegId),
+    Load(BlockId, usize),
+    Value(ValueId),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Pointer {
+    base: PointerBase,
+    offset: u64,
 }
 
 enum Reload<'f> {
@@ -1089,9 +1125,166 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         (Root::Unknown, extension, conditions)
     }
 
+    /// Find a single reaching receiver definition across a bounded slice of
+    /// the CFG. Writes stop each path; a loop with no write only visits each
+    /// full predecessor once. A disagreement or a clobber fails closed.
+    fn receiver_register(&self, mut block: BlockId, mut end: usize, reg: RegId, conditions: &mut Conditions) -> Root<'f> {
+        let mut pending = [BlockId(0); MAX_TRACE_STEPS];
+        let (mut cursor, mut queued) = (0, 0);
+        let mut result = None;
+        loop {
+            let body = &self.f.blocks[block.0 as usize];
+            let mut reaching = None;
+            for inst in body.insts[..end].iter().rev() {
+                if let Op::WriteReg(written, width) = inst.op && written == reg {
+                    if width != self.cx.abi.pointer_width { return Root::Unknown; }
+                    reaching = Some(Root::Value(&inst.args[0], block));
+                    break;
+                }
+                if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return Root::Unknown; }
+            }
+            if reaching.is_none() && block == BlockId(0) {
+                if !self.pred[0].is_empty() { return Root::Unknown; }
+                reaching = Some(Root::Register(reg));
+            }
+            if let Some(reaching) = reaching {
+                match (&result, &reaching) {
+                    (None, _) => result = Some(reaching),
+                    (Some(Root::Value(a, _)), Root::Value(b, _)) if a == b => {}
+                    (Some(Root::Register(a)), Root::Register(b)) if a == b => {}
+                    _ => return Root::Unknown,
+                }
+            } else {
+                for &previous in &self.pred[block.0 as usize] {
+                    if !self.ranges.reachable(previous) { continue; }
+                    let term = &self.f.blocks[previous.0 as usize].term;
+                    if matches!(term, Term::Call { .. }) {
+                        if self.closed(term).is_some() {
+                            if !self.preserved(term, reg) { return Root::Unknown; }
+                        } else {
+                            if reg == self.cx.abi.stack_pointer || !self.cx.abi.callee_saved.contains(&reg) { return Root::Unknown; }
+                            conditions.open_call_preservation = true;
+                        }
+                    }
+                    if !pending[..queued].contains(&previous) {
+                        if queued == pending.len() { return Root::Unknown; }
+                        pending[queued] = previous;
+                        queued += 1;
+                    }
+                }
+            }
+            if cursor == queued { return result.unwrap_or(Root::Unknown); }
+            block = pending[cursor];
+            end = self.f.blocks[block.0 as usize].insts.len();
+            cursor += 1;
+        }
+    }
+
+    fn receiver_pointer<'s>(&'s self, mut root: Root<'s>, conditions: &mut Conditions) -> Option<Pointer> {
+        let mut offset = 0u64;
+        for _ in 0..MAX_TRACE_STEPS {
+            let base = match root {
+                Root::Register(reg) if reg != self.cx.abi.stack_pointer => PointerBase::Register(reg),
+                Root::Load(read) => PointerBase::Load(read.block, read.index),
+                Root::Value(original @ Operand::Value(id), _) => {
+                    let &(block, index) = self.defs.get(id)?;
+                    let inst = &self.f.blocks[block.0 as usize].insts[index];
+                    match (&inst.op, inst.args.as_slice()) {
+                        (Op::ReadReg(reg, width), []) if *width == self.cx.abi.pointer_width => {
+                            root = self.receiver_register(block, index, *reg, conditions);
+                            continue;
+                        }
+                        (Op::ReadMem(access), _) if access.width == self.cx.abi.pointer_width => {
+                            // `root` traces proven frame reloads, not arbitrary vptr writes.
+                            let (source, extension, reload) = self.root(block, original);
+                            if extension.is_some() { return None; }
+                            conditions.stack_frame |= reload.stack_frame;
+                            root = source;
+                            if matches!(root, Root::Value(Operand::Value(value), _) if value == id) { return None; }
+                            continue;
+                        }
+                        (Op::Binary(Binary::Add | Binary::Sub) | Op::Adc | Op::Sbb,
+                            [base @ Operand::Value(_), Operand::Imm(k), carry @ ..])
+                        | (Op::Binary(Binary::Add) | Op::Adc, [Operand::Imm(k), base @ Operand::Value(_), carry @ ..])
+                            if k.width() == self.cx.abi.pointer_width && inst.results[0].id == *id
+                                && (carry.is_empty() || matches!(carry, [Operand::Imm(c)] if c.low_u64() == 0)) =>
+                        {
+                            let delta = if matches!(inst.op, Op::Binary(Binary::Sub) | Op::Sbb) {
+                                k.low_u64().wrapping_neg()
+                            } else {
+                                k.low_u64()
+                            };
+                            offset = offset.wrapping_add(delta);
+                            root = Root::Value(base, block);
+                            continue;
+                        }
+                        _ => PointerBase::Value(*id),
+                    }
+                }
+                Root::Register(_) | Root::Value(Operand::Imm(_), _) | Root::Unknown => return None,
+            };
+            return Some(Pointer { base, offset });
+        }
+        None
+    }
+
+    fn forwarded_receiver(&self, block: BlockId) -> Option<Conditions> {
+        let &this = self.cx.abi.args.first()?;
+        let mut conditions = Conditions::default();
+        let arg = self.receiver_register(block, self.f.blocks[block.0 as usize].insts.len(), this, &mut conditions);
+        (self.receiver_pointer(arg, &mut conditions)? == Pointer { base: PointerBase::Register(this), offset: 0 })
+            .then_some(conditions)
+    }
+
+    fn dispatch_receiver(&self, block: BlockId, load: &Read<'_>) -> Option<(DispatchReceiver, Conditions)> {
+        let &this = self.cx.abi.args.first()?;
+        let mut conditions = Conditions::default();
+        let vptr = self.receiver_pointer(Root::Value(load.address, load.block), &mut conditions)?;
+        let arg = self.receiver_register(block, self.f.blocks[block.0 as usize].insts.len(), this, &mut conditions);
+        if self.receiver_pointer(arg, &mut conditions)? != vptr { return None; }
+
+        // A straight-line local store to the same receiver does not need
+        // method membership. Do not follow it across calls or unknown writes.
+        let local = || {
+            let mut conditions = conditions;
+            let (mut cursor, mut end) = (load.block, load.index);
+            for _ in 0..MAX_TRACE_STEPS {
+                let body = &self.f.blocks[cursor.0 as usize];
+                for (index, inst) in body.insts[..end].iter().enumerate().rev() {
+                    if let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) {
+                        let store = self.receiver_pointer(Root::Value(address, cursor), &mut conditions)?;
+                        if store.base != vptr.base { return None; }
+                        if store == vptr {
+                            let table = self.constant(cursor, value)?;
+                            self.cx.image?.read(table, *access)?;
+                            return (access.width == self.cx.abi.pointer_width)
+                                .then_some((DispatchReceiver::Store(Site::Inst(cursor, index)), conditions));
+                        }
+                        let distance = store.offset.wrapping_sub(vptr.offset) as i64;
+                        if distance > -i64::from(access.width.bits().div_ceil(8))
+                            && distance < i64::from(self.cx.abi.pointer_width.bits() / 8)
+                        {
+                            return None;
+                        }
+                    }
+                    if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return None; }
+                }
+                let &[previous] = self.pred[cursor.0 as usize].as_slice() else { return None };
+                let body = &self.f.blocks[previous.0 as usize];
+                if matches!(body.term, Term::Call { .. }) { return None; }
+                (cursor, end) = (previous, body.insts.len());
+            }
+            None
+        };
+        local().or_else(|| (vptr == Pointer { base: PointerBase::Register(this), offset: 0 })
+            .then_some((DispatchReceiver::Entry, conditions)))
+    }
+
     /// A pointer-width load at a constant offset from a pointer itself loaded
     /// from memory: [`Origin::Slot`].
-    fn slot(&self, block: BlockId, address: &Operand, access: Access, conditions: &mut Conditions) -> Option<Origin> {
+    fn slot<'s>(&'s self, block: BlockId, address: &'s Operand, access: Access,
+        conditions: &mut Conditions,
+    ) -> Option<(Origin, Read<'s>)> {
         if access.width != self.cx.abi.pointer_width {
             return None;
         }
@@ -1126,7 +1319,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                 conditions.stack_frame |= stack_frame;
                 table
             });
-        Some(Origin::Slot { offset, access, vptr, linked_table })
+        Some((Origin::Slot { offset, access, vptr, linked_table }, pointer))
     }
 
     fn indexed(&self, site: Site) -> Option<&IndexedObservation> {
@@ -1135,7 +1328,10 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             .1.into_iter().map(|obs| (obs.access.site, obs)).collect()).get(&site)
     }
 
-    fn classify(&self, site: &mut IndirectSite, start: Root<'f>, decode: &dyn Fn(u64) -> Option<Address>) {
+    fn classify(&self, site: &mut IndirectSite, start: Root<'f>, decode: &dyn Fn(u64) -> Option<Address>,
+        dispatch: bool,
+    ) -> Option<(DispatchReceiver, Conditions)> {
+        let mut receiver = None;
         let (root, extension, mut conditions) = match start {
             Root::Value(value, block) => self.root(block, value),
             root @ (Root::Register(_) | Root::Load(_) | Root::Unknown) =>
@@ -1177,7 +1373,11 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                         access, address_width: width?, bounds: obs.access.count_bound,
                         arithmetic: obs.access.arithmetic,
                     }))
-                }).or_else(|| self.slot(block, address, access, &mut conditions))
+                }).or_else(|| {
+                    let (origin, pointer) = self.slot(block, address, access, &mut conditions)?;
+                    if dispatch { receiver = self.dispatch_receiver(site.block, &pointer); }
+                    Some(origin)
+                })
             }
             Root::Unknown => None,
         };
@@ -1189,6 +1389,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             site.extension = extension;
             site.conditions = conditions;
         }
+        receiver
     }
 }
 

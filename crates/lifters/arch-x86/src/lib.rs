@@ -8,11 +8,14 @@ mod build;
 mod float;
 mod integer;
 mod packed;
+mod leaf;
 mod scalar;
 mod shift;
 mod simd;
 mod stack;
 mod strings;
+
+pub use leaf::{LeafExit, win64_leaf};
 
 /// Lossless x86-64 lifter. Use this to retain the original L0 and byte provenance.
 pub struct X86;

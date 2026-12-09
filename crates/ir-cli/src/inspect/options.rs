@@ -15,7 +15,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 each strong import bound to an address of its own above the image
   --pe PATH                     A Windows x86-64 PE32+ EXE or DLL (also: custom-ir pe PATH ...):
                                 roots from the exception table, entry, exports and callbacks;
-                                imports bound to distinct external addresses in immutable IAT slots
+                                imports bound to distinct external addresses in immutable IAT slots;
+                                unrestricted whole-image indexes also report corroborated leaf-vtable entries
   --base HEX                    Load base of a position-independent ELF (default 0x555555554000)
                                 or a relocatable PE (default: its preferred image base)
   --assume-default-mxcsr         ELF/PE only: assume exception masks set, DAZ/FTZ off and reserved MXCSR

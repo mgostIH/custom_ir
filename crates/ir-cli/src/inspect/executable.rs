@@ -219,6 +219,7 @@ struct Loaded<'a> {
     extent: (u64, u64),
     exports: Vec<ir_index::Export>,
     import_refs: Vec<ImportRef>,
+    leaf_loader: Option<&'a pe::Executable>,
 }
 
 pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
@@ -250,7 +251,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
-                extent: image.image(), exports, import_refs,
+                extent: image.image(), exports, import_refs, leaf_loader: None,
             }, |root, at| {
                 if indexing { elf_decode(&image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
@@ -294,7 +295,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
-                extent: image.image(), exports, import_refs,
+                extent: image.image(), exports, import_refs, leaf_loader: Some(&image),
             }, |root, at| decoder.decode(root, at))
         }
     }
@@ -304,7 +305,7 @@ fn run_loaded(
     out: &mut impl Write, options: &Options, loaded: Loaded<'_>,
     decode: impl Fn(Address, Address) -> Result<Option<Lifted>, String> + Sync,
 ) -> Result<(), String> {
-    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs } = loaded;
+    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, leaf_loader } = loaded;
     let target = kind.target();
     let abi = target.abi();
     let mut names: BTreeMap<Address, String> = functions.iter().map(|(&at, (name, _))| (at, name.clone())).collect();
@@ -314,8 +315,14 @@ fn run_loaded(
     if options.index.index_out.is_some() {
         let label = |&at: &Address| (at, names.get(&at).cloned().unwrap_or_else(|| format!("{:#x}", at.pc)));
         let roots = if selected.is_empty() { starts.iter().map(label).collect() } else { selected.iter().map(label).collect() };
+        // A selected, capped or manifest-restricted build does not see every
+        // constructor/member and cannot use agreement across the image's runs.
+        let leaf_loader = leaf_loader.filter(|_| selected.is_empty() && !options.index.max_functions_explicit && options.project.is_none());
+        let word = |slot| leaf_loader?.table_word(slot);
+        let leaf_end = |entry| leaf_loader?.leaf_end(entry);
+        let leaf_vtables = leaf_loader.map(|_| ir_index::whole::LeafVtables { word: &word, leaf_end: &leaf_end });
         return super::index::build(out, options, super::index::Input {
-            target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs,
+            target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs, leaf_vtables,
         }, true, decode);
     }
     if selected.is_empty() {

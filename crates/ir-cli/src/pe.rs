@@ -94,6 +94,8 @@ pub struct Executable {
     /// All pdata ranges, indexed by start: (end, owning primary start).
     ranges: BTreeMap<u32, (u32, u32)>,
     relocations: usize,
+    /// File-backed, aligned DIR64 words in immutable non-executable sections.
+    table_fixups: Vec<u32>,
     config_slots: usize,
 }
 
@@ -203,7 +205,7 @@ impl Executable {
             digest: crate::inspect::target::hex_digest(image_sha1(bytes)), base, entry: None,
             functions: BTreeMap::new(), roots: BTreeSet::new(), imports: BTreeMap::new(), import_table: Vec::new(),
             import_counts: BTreeMap::new(), exports: Vec::new(), delay_imports: 0, sections,
-            readonly: Vec::new(), ranges: BTreeMap::new(), relocations: 0, config_slots: 0,
+            readonly: Vec::new(), ranges: BTreeMap::new(), relocations: 0, table_fixups: Vec::new(), config_slots: 0,
         };
         let directory_count = u32_at(opt, 108) as usize;
         if directory_count > 16 || directory_count > (opt.len() - 112) / 8 {
@@ -308,6 +310,56 @@ impl Executable {
             let section = self.section(start).expect("immutable spans lie in a section");
             (self.base + u64::from(start), &section.bytes[(start - section.start) as usize..(end - section.start) as usize])
         }).collect()
+    }
+
+    fn immutable_word(&self, rva: u32) -> Option<u64> {
+        let i = self.readonly.partition_point(|&(start, _)| start <= rva).checked_sub(1)?;
+        (rva.checked_add(8)? <= self.readonly[i].1).then_some(())?;
+        Some(u64_at(self.backed(rva, 8)?, 0))
+    }
+
+    fn backed_code(&self, rva: u32) -> Option<&Section> {
+        self.section(rva).filter(|s| s.flags & (EXECUTE | WRITE) == EXECUTE && rva - s.start < s.backed)
+    }
+
+    pub(crate) fn table_word(&self, pc: u64) -> Option<Address> {
+        let rva = self.rva(pc)?;
+        self.table_fixups.binary_search(&rva).ok()?;
+        let target = self.rva(self.immutable_word(rva)?)?;
+        self.backed_code(target)?;
+        if self.function_range(target).is_some_and(|(_, owner)| target != owner) { return None; }
+        Some(at(self.base, target))
+    }
+
+    pub(crate) fn leaf_end(&self, entry: Address) -> Option<u64> {
+        use arch_x86::LeafExit;
+        if entry.context != LONG || self.roots.contains(&entry) { return None; }
+        let mut pc = entry.pc;
+        let mut entry_end = None;
+        // A tail does not make its destination a vtable root. Validate a
+        // bounded chain only until an ABI return, an image root or an eager IAT.
+        for _ in 0..4 {
+            let rva = self.rva(pc)?;
+            let section = self.backed_code(rva)?;
+            if self.roots.contains(&at(self.base, rva)) { return entry_end; }
+            if self.function_range(rva).is_some() { return None; }
+            let boundary = self.ranges.range(..rva).next_back().map_or(section.start, |(_, &(end, _))| end.max(section.start));
+            if rva - boundary > 4096 { return None; }
+            let limit = self.ranges.range(rva..).next().map_or(section.start + section.backed, |(&start, _)| {
+                start.min(section.start + section.backed)
+            });
+            let (end, exit) = arch_x86::win64_leaf(self.backed(boundary, limit - boundary)?, self.base + u64::from(boundary), pc)?;
+            entry_end.get_or_insert(end);
+            match exit {
+                LeafExit::Return => return entry_end,
+                LeafExit::Tail(target) => pc = target,
+                LeafExit::ImportSlot(slot) => {
+                    let binding = self.immutable_word(self.rva(slot)?)?;
+                    return self.imports.contains_key(&binding).then_some(entry_end?);
+                }
+            }
+        }
+        None
     }
 
     /// The loaded image's own addresses: its headers and every section.
@@ -439,6 +491,11 @@ impl Executable {
         self.delay_imports = delayed;
         self.config_slots = config_slots;
         self.ranges = ranges;
+        self.table_fixups = fixups.into_keys().filter(|&rva| {
+            rva.is_multiple_of(8) && !touches(&protected, (rva, rva + 8))
+                && self.section(rva).is_some_and(|s| s.flags & (EXECUTE | WRITE) == 0)
+                && self.immutable_word(rva).is_some()
+        }).collect();
         self.entry = (entry != 0).then(|| at(self.base, entry));
         self.roots.extend(self.ranges.iter().filter(|&(&start, &(_, owner))| start == owner).map(|(&start, _)| at(self.base, start)));
         for export in exports.iter().filter(|e| e.name.is_some()).chain(exports.iter().filter(|e| e.name.is_none())) {

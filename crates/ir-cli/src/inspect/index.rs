@@ -40,6 +40,7 @@ pub(super) struct Input<'a> {
     pub exports: Vec<Export>,
     /// Its imports (`--link`).
     pub imports: Vec<ImportRef>,
+    pub leaf_vtables: Option<whole::LeafVtables<'a>>,
 }
 
 /// One import: the address its calls are bound to, the library that must
@@ -235,6 +236,7 @@ pub(super) fn build(
         extent,
         exports,
         imports,
+        leaf_vtables,
     } = input;
     let sha1 = image.digest.ok_or("index requires an image digest")?;
     let (isa, abi_name) = target.identity();
@@ -265,6 +267,9 @@ pub(super) fn build(
         "tail calls: a constant transfer to another root or to an address the decoder refuses, with the entry stack pointer and return address in place (the same frame contract), is a call whose continuation returns".into(),
         "canonical L1 outside explicitly listed body replacements; no egglog packs, entry-SP specialization or private-stack promotion; indirect closure only where statically established".into(),
         ir_index::CALL_FACT_SCOPE.into()];
+    if leaf_vtables.is_some() {
+        contracts.push("PE leaf-vtable rows: bounded Win64 bodies at constructor-corroborated relocated entries; structural roots are analyzed separately and receiver matches are not exhaustive".into());
+    }
     if options.index_sat_indirect {
         contracts.push("sat_local: bounded exhaustive SAT projection of unresolved local transfers; targets may overapproximate execution".into());
     }
@@ -308,6 +313,7 @@ pub(super) fn build(
     build.linked = (!linking.imports.is_empty()).then_some(&linking.imports);
     build.linked_sources = Some(&linking.sources);
     build.linked_tables = Some(&linking.tables);
+    build.leaf_vtables = leaf_vtables;
     let exported_entries: BTreeSet<Address> = exports.iter().filter_map(|export| export.entry.map(Address::from)).collect();
     if options.index_exports {
         build.exports = Some(&exported_entries);
@@ -327,8 +333,11 @@ pub(super) fn build(
     // One root's canonical discovery. Every call is independent (the SAT
     // resolver keeps no state between resolutions), so threads may share it.
     let (sat_indirect, proved_bodies) = (options.index_sat_indirect, &options.proved.bodies);
-    let discover = |root: Address| {
-        let mut decoder = |scope, at| {
+    let discover_scoped_root = |root: Address, leaf_end: Option<u64>| {
+        let mut decoder = |scope, at: Address| {
+            if leaf_end.is_some_and(|end| at.context != root.context || !(root.pc..end).contains(&at.pc)) {
+                return Ok(None);
+            }
             let start = Instant::now();
             let unit = lift(scope, at);
             decode_time.fetch_add(nanos(start.elapsed()), Ordering::Relaxed);
@@ -346,6 +355,7 @@ pub(super) fn build(
         canonical_time.fetch_add(nanos(d.canonical_time), Ordering::Relaxed);
         Ok(d)
     };
+    let discover = |root| discover_scoped_root(root, None);
     build.discover = concurrent.then_some(whole::Discoverer(&discover));
     let (mut functions, mut profile, products) = whole::build_exporting(&roots, abi, readonly, limits, build, &discover)?;
     for f in &mut functions {
@@ -355,6 +365,30 @@ pub(super) fn build(
         {
             f.name.clone_from(name);
         }
+    }
+    if !products.leaf_vtables.is_empty() {
+        let leaves = &products.leaf_vtables;
+        let entries = leaves.keys().map(|&at| (at, format!("{:#x}", at.pc))).collect::<BTreeMap<_, _>>();
+        let discover = |root| discover_scoped_root(root, Some(leaves[&root].end));
+        // These roots are not fed back into the original catalog, effect
+        // summaries, immutable loads or export table. Their window is validated
+        // independently and their rows state why the entry was analyzed.
+        let options = whole::BuildOptions {
+            frame_contract: frame,
+            jobs: build.jobs,
+            discover: concurrent.then_some(whole::Discoverer(&discover)),
+            ..Default::default()
+        };
+        let leaf_limits = Limits { max_functions: entries.len(), ..limits };
+        let (mut rows, leaf_profile) = whole::build_with_options(&entries, abi, readonly, leaf_limits, options, &discover)?;
+        for row in &mut rows {
+            let leaf = &leaves[&Address::from(row.entry)];
+            let writer = leaf.writer.source.expect("structural entry has a sourced vptr store");
+            row.diagnostics.push(format!("pe-leaf-vtable: table={:#x} slot={:#x} vptr-store={:#x} body-end={:#x}",
+                leaf.table, leaf.writer.base, writer.1, leaf.end));
+        }
+        functions.extend(rows);
+        profile.functions.extend(leaf_profile.functions);
     }
     for f in &mut profile.functions {
         if let Some(name) = roots

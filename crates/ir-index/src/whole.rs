@@ -31,6 +31,7 @@ const MAX_REGION_ITEMS: usize = 200_000;
 
 mod memory;
 pub use cache::{CacheLimits, CacheProfile};
+pub use codeptr::leaf::{LeafVtableEntry, LeafVtables};
 pub use memory::HighWater;
 
 /// What finished components published for their callers: generic type schemes
@@ -1243,6 +1244,9 @@ pub struct BuildOptions<'a> {
     /// entries when `jobs` exceeds 1. It must give what the build's own
     /// callback gives; otherwise discovery stays on one thread.
     pub discover: Option<Discoverer<'a>>,
+    /// Recover structural leaf vtables after executable analysis, never as
+    /// semantic callees in the catalog.
+    pub leaf_vtables: Option<LeafVtables<'a>>,
 }
 
 /// A [`Discover`] callback in [`BuildOptions`].
@@ -1279,6 +1283,8 @@ pub struct Products {
     /// receipt body).
     pub exports: ExportSummaries,
     pub dispatch_tables: Vec<crate::DispatchTable>,
+    /// Independently bounded entries recovered only from stored vtables.
+    pub leaf_vtables: BTreeMap<Address, LeafVtableEntry>,
     /// What each component left behind, callees first, with
     /// `options.reusable` or `options.reuse`.
     pub components: Vec<SccRecord>,
@@ -1425,7 +1431,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, proved_return_bounds, linked, linked_sources, linked_tables, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, proved_return_bounds, linked, linked_sources, linked_tables, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
     let empty_tables = BTreeMap::new();
     let linked_tables = linked_tables.unwrap_or(&empty_tables);
     let mut cache = cache;
@@ -2001,7 +2007,8 @@ fn build_once(
                             summary.local_unresolved = item.wire.local_unresolved;
                             summary.diagnostics.append(&mut item.wire.diagnostics);
                             item.wire = summary;
-                            let shared = codeptr::Shared { abi, image, entry: &known_entry, entry_pc: &known_entry_pc, trampolines: &*evaluations };
+                            let shared = codeptr::Shared { abi, image, entry: &known_entry, entry_pc: &known_entry_pc,
+                                trampolines: &*evaluations, dispatch: leaf_vtables.is_some() };
                             evaluations.watch();
                             item.code = Some(codeptr::collect(a, &fs[&a], &analysis, sources, &shared,
                                 std::mem::take(&mut item.code_discovery), &effect.dispatch_loads));
@@ -2372,7 +2379,7 @@ fn build_once(
             ..Default::default()
         }
     };
-    let joined = codeptr::join(&collected, &evaluations, &known_entry, image, &marked, linked_tables);
+    let joined = codeptr::join(&collected, &evaluations, &known_entry, image, &marked, linked_tables, leaf_vtables);
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without
     // a refusal in a build without the records, the order changes nothing.
@@ -2393,6 +2400,7 @@ fn build_once(
     }
     if let Some(products) = products {
         products.evaluations_refused = refused;
+        products.leaf_vtables = joined.leaf_vtables;
     }
     // Continuation reads are not analyzed at indirect call sites: caller-dead
     // conclusions for their targets would not cover these callers, written or not.
@@ -2403,6 +2411,7 @@ fn build_once(
         catalog[indices[&a]].wire.calls.extend(edges);
     }
     for (a, sites) in joined.records { catalog[indices[&a]].wire.indirect_sites = Some(sites); }
+    for (a, witnesses) in joined.leaf_relays { catalog[indices[&a]].wire.diagnostics.extend(witnesses); }
     profile.indirect = joined.profile;
     profile.indirect.parameter_seeded = seeded;
     profile.sat_dead_transfers = catalog.iter().map(|item| item.dead.len()).sum();
