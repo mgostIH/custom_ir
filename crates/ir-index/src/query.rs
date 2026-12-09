@@ -183,28 +183,33 @@ impl Index {
     fn select_function(&self, names: &Names<'_>, value: &str, functions: &BTreeMap<Pc, &FunctionSummary>) -> Result<Pc, String> {
         let aliases = || self.exports.iter().flat_map(|table| &table.symbols)
             .filter_map(|symbol| Some((symbol.entry?, symbol.name.as_deref()?)));
-        // `Class::method` also matches mangled C++ names by whole trailing scope
-        // components; exact and substring matching of the raw names remain.
-        let matches_name = |name: &str, substring: bool| {
+        // Tiers: a literal name, else whole trailing scope components of a
+        // mangled C++ name (`Class::method`), else (below) a raw substring.
+        #[derive(Clone, Copy)]
+        enum Tier { Exact, Scoped, Substring }
+        let matches_name = |name: &str, tier: Tier| {
             let scoped = symbol::query_path(name);
-            let hit = |s: &str| {
-                (if substring { s.contains(name) } else { s == name })
-                    || scoped.as_ref().is_some_and(|path| symbol::matches(s, path))
+            let hit = |s: &str| match tier {
+                Tier::Exact => s == name,
+                Tier::Scoped => scoped.as_ref().is_some_and(|path| symbol::matches(s, path)),
+                Tier::Substring => s.contains(name),
             };
             functions.values().filter(|f| hit(&f.name)).map(|f| f.entry)
                 .chain(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)))
                 .chain(aliases().filter_map(|(pc, alias)| hit(alias).then_some(pc)))
                 .collect::<BTreeSet<_>>()
         };
+        let named = |name: &str| Some(matches_name(name, Tier::Exact)).filter(|set| !set.is_empty())
+            .unwrap_or_else(|| matches_name(name, Tier::Scoped));
         let (qualifier, coordinate) = value.rsplit_once('@').map_or((None, value), |(name, coord)| (Some(name), coord));
         let (raw, context) = coordinate.split_once("/ctx").map_or((coordinate, None), |(raw, ctx)| (raw, Some(ctx)));
-        let exact = matches_name(value, false);
+        let exact = named(value);
         let literal = value.starts_with("0x") || value.starts_with("0X") || value.starts_with(|c: char| c.is_ascii_digit());
         let matches: Vec<_> = if !literal && !exact.is_empty() {
             exact.into_iter().collect()
         } else if let Some(addr) = self.address(raw) {
             let context = context.map(str::parse::<u32>).transpose().map_err(|_| format!("invalid context in {value:?}"))?;
-            let qualified = qualifier.map(|name| matches_name(name, false));
+            let qualified = qualifier.map(named);
             let mut available: BTreeSet<_> = functions.keys().copied().collect();
             available.extend(self.functions.iter().flat_map(|f| f.calls.iter().filter(|edge| is_call(edge) || is_indirect(edge)).map(|edge| edge.target)));
             available.extend(self.functions.iter().flat_map(unsourced_calls).flat_map(|site| site.targets.iter().copied()));
@@ -215,7 +220,7 @@ impl Index {
                     && qualified.as_ref().is_none_or(|names| names.contains(&pc))
             }).collect()
         } else {
-            matches_name(value, true).into_iter().collect()
+            matches_name(value, Tier::Substring).into_iter().collect()
         };
         match matches.as_slice() {
             &[entry] => Ok(entry),

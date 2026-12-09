@@ -57,8 +57,9 @@ fn msvc(rest: &str) -> Option<Vec<String>> {
 }
 
 /// `_Z[St]<len><id>` or `_ZN[qualifiers][St]<len><id>...E`, with `C1`-`C3` and
-/// `D0`-`D2` for constructors and destructors; a trailing legacy Rust hash
-/// component (`h` and 16 hex digits) is dropped.
+/// `D0`-`D2` for constructors and destructors. A legacy Rust symbol (a nested
+/// name with nothing after its `E`) drops its trailing hash component (`h` and
+/// 16 hex digits); a C++ name always continues with its parameter types.
 fn itanium(rest: &str) -> Option<Vec<String>> {
     let bytes = rest.as_bytes();
     let mut parts: Vec<String> = Vec::new();
@@ -80,7 +81,8 @@ fn itanium(rest: &str) -> Option<Vec<String>> {
     if bytes.first() != Some(&b'N') {
         std(&mut at, &mut parts);
         source_name(&mut at, &mut parts)?;
-        return Some(parts);
+        // A template argument list follows an unscoped template name.
+        return (bytes.get(at) != Some(&b'I')).then_some(parts);
     }
     at = 1;
     while matches!(bytes.get(at), Some(b'r' | b'V' | b'K' | b'R' | b'O')) {
@@ -102,7 +104,7 @@ fn itanium(rest: &str) -> Option<Vec<String>> {
             _ => return None,
         }
     }
-    if parts.len() > 1
+    if parts.len() > 1 && at + 1 == bytes.len()
         && let Some(hash) = parts.last().and_then(|last| last.strip_prefix('h'))
         && hash.len() == 16
         && hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -146,6 +148,9 @@ mod tests {
         assert_eq!(qualified("_ZSt4swapRiS_"), path(&["std", "swap"]));
         assert_eq!(qualified("_Z3fooi"), path(&["foo"]));
         assert_eq!(qualified("_ZN4core3ptr13drop_in_place17h0123456789abcdefE"), path(&["core", "ptr", "drop_in_place"]));
+        // A C++ member that looks like a Rust hash keeps it; unscoped templates are refused.
+        assert_eq!(qualified("_ZN2ns6Widget17h0123456789abcdefEv"), path(&["ns", "Widget", "h0123456789abcdef"]));
+        assert_eq!(qualified("_ZSt3fooIiEvv"), None);
         assert_eq!(qualified("_ZN6WidgetIiE4sizeEv"), None);
         assert_eq!(qualified("_ZN3foo99barE"), None);
         assert_eq!(qualified("_ZTV6Widget"), None);

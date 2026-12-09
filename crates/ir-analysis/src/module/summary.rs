@@ -413,8 +413,15 @@ fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<N
     // in that new cycle. A caller adds edges only at interface ports and at
     // field targets (the closure pairs targets, never bases), so such a cycle
     // leaves the summary at one of those nodes and re-enters at one. Pin the
-    // endpoints of affine edges on a directed path between them; an acyclic
-    // field-offset chain hanging off a port stays shareable.
+    // endpoints of affine edges on a directed path between them, and an affine
+    // endpoint that itself lies on a directed path between interface ports;
+    // an acyclic field-offset chain hanging off a port stays shareable.
+    //
+    // Known limit (as before): the exact walk is a simple path per cycle, so
+    // merging two equivalent copy nodes or field targets on a cycle that a
+    // caller closes with its own shifting edges can widen that walk sooner.
+    // That only omits rows. Pinning every such node (every field target)
+    // would keep exponentially many witnesses in call-graph diamonds.
     if !g.affines.is_empty() {
         let mut reverse = vec![Vec::new(); g.count];
         for (a, successors) in values.iter().enumerate() {
@@ -425,10 +432,15 @@ fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<N
         let attached = || roots.iter().map(|n| n.0).chain(g.fields.iter().map(|&(_, _, t)| t.0));
         let entered = reachable(&values, attached());
         let leaves = reachable(&reverse, attached());
+        let from_port = reachable(&values, roots.iter().map(|n| n.0));
+        let to_port = reachable(&reverse, roots.iter().map(|n| n.0));
+        let between_ports = |n: Node| from_port[n.0] && to_port[n.0];
         for affine in &g.affines {
-            if entered[affine.base.0] && leaves[affine.result.0] {
-                pins[affine.base.0] = Some(affine.base);
-                pins[affine.result.0] = Some(affine.result);
+            let on_path = entered[affine.base.0] && leaves[affine.result.0];
+            for n in [affine.base, affine.result] {
+                if on_path || between_ports(n) {
+                    pins[n.0] = Some(n);
+                }
             }
         }
     }
@@ -606,5 +618,31 @@ mod tests {
             assert!(solve::solve(graph)?[loaded.0].tags.contains(&Tag::Signed));
         }
         Ok(())
+    }
+
+    #[test]
+    fn shares_dead_end_offsets_but_not_affine_states_between_ports() {
+        let affine = |base, result, delta| crate::model::Affine { base, result, delta, width: Width::B32, kind: AffineKind::Exact };
+        // Ports B, D -> x, y -> A, C, where x and y are equal displacements of an
+        // internal p: a caller joining A to B and C to D puts x and y on one cycle.
+        let mut g = Graph::default();
+        let [b, d, a, c, p, x, y] = std::array::from_fn(|_| g.fresh());
+        for (from, to) in [(b, x), (d, x), (b, y), (d, y), (x, a), (x, c), (y, a), (y, c)] {
+            g.flow(from, to);
+        }
+        g.affine(affine(p, x, 16));
+        g.affine(affine(p, y, 16));
+        // Two equal field-offset chains hanging off port B end in loads: no
+        // caller edge can leave their displaced bases, so they may share.
+        let load = Field { access: AccessKind::Load, offset: 0, width: Width::B8, big_endian: false };
+        let [u, v, ut, vt] = std::array::from_fn(|_| g.fresh());
+        g.affine(affine(b, u, 8));
+        g.affine(affine(b, v, 8));
+        g.field(u, load, ut);
+        g.field(v, load, vt);
+        let widths = vec![Some(Width::B32); g.count];
+        let colors = share_witnesses(&g, &[b, d, a, c], &widths);
+        assert_ne!(colors[x.0], colors[y.0]);
+        assert_eq!(colors[u.0], colors[v.0]);
     }
 }

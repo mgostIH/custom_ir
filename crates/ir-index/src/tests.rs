@@ -349,6 +349,9 @@ fn scoped_cxx_names_select_mangled_functions_by_whole_components() -> Result<(),
     // Raw substrings of the mangled names still work, and a scope must match whole components.
     assert!(query(&index, "--function", Some("offsetPosition@Node"))?.contains("0x200"));
     assert!(query(&index, "--function", Some("ode::setPosition")).is_err());
+    // A literal name takes precedence over decoded scope matches.
+    index.functions.push(function(Pc(0, 0x600), "Node::update", vec![]));
+    assert!(query(&index, "--function", Some("Node::update"))?.contains("0x600"));
     Ok(())
 }
 
