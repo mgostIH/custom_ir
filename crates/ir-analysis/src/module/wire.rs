@@ -121,6 +121,7 @@ impl Structure {
         scheme.constraints = std::sync::Arc::new(Summary {
             graph: g.into(), signature: Signature { inputs, outputs, ..Default::default() },
             widths, reduced: s.reduced, widened: s.widened,
+            proved_receipt: false,
         });
         scheme.withheld = false;
         Ok(())

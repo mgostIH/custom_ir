@@ -146,3 +146,44 @@ fn cache_output_cannot_replace_the_archive_or_an_existing_artifact() {
     }
     assert_eq!(fs::read(source).expect("unchanged archive"), bytes);
 }
+
+#[test]
+fn v17_scoped_receipts_round_trip_through_archive_and_seekable_queries() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_analysis::value::{RemainderBasis, RemainderClaim, RemainderEvidence, RemainderExit,
+        RemainderObligations, RemainderScope, RemainderTransport, RemainderTrust, ScopedRemainder};
+
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("archive");
+    let cache = dir.path().join("archive.qidx");
+    let mut index = fixture();
+    index.header.contracts.push(crate::whole::PROVED_RECEIPT_CONTRACT.into());
+    let caller = index.functions.iter_mut().find(|row| row.name == "entry").expect("fixture caller");
+    caller.proved_receipt = true;
+    for (block, evidence) in [RemainderEvidence::Drat, RemainderEvidence::Exact].into_iter().enumerate() {
+        caller.remainder_uses.push(crate::RemainderUse {
+            block: block as u32, callee: Pc(1, 0x2000), divisor_value: None,
+            claim: RemainderClaim { register: 0, divisor: 1, scoped: ScopedRemainder {
+                bits: 64, scope: RemainderScope { exits: RemainderExit::NormalReturn, link_mode: None },
+                basis: RemainderBasis { trust: RemainderTrust::ProvedReceipt, evidence,
+                    transport: RemainderTransport::Local, depends_on_declarations: false },
+                obligations: RemainderObligations::EntryDivisorAtLeast { min: 4 },
+            }},
+        });
+    }
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    let archive = Index::read(bytes.as_slice())?;
+    assert_eq!(archive.version, 17);
+    fs::write(&source, &bytes)?;
+    WorkspaceSession::write_query_cache(&source, &cache)?;
+    let mut cached = WorkspaceSession::open_with_cache(&source, &cache)?;
+    let mut full = Vec::new();
+    archive.query("--function", Some("entry"), &mut full)?;
+    let mut seekable = Vec::new();
+    cached.query("--function", Some("entry"), &mut seekable)?;
+    assert_eq!(seekable, full);
+    let rendered = String::from_utf8(seekable)?;
+    assert!(rendered.contains("DRAT") && rendered.contains("exact SAT proof")
+        && rendered.contains("entry divisor must be at least 4"), "{rendered}");
+    Ok(())
+}

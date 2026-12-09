@@ -108,6 +108,8 @@ pub struct Analysis {
     /// Ordered reads with exact addresses and successful values in the caller's image.
     pub immutable_literals: BTreeMap<(Address, Site), ImmutableLiteral>,
     pub ranges: BTreeMap<Address, value::ValueAnalysis>,
+    /// Members whose type constraints depend on a receipt, including imported variants.
+    pub receipt_types: std::collections::BTreeSet<Address>,
     pub inductions: BTreeMap<Address, Vec<stride::Induction>>,
     pub strided: BTreeMap<(Address, Site), StridedAccess>,
     /// Argument registers that hold an element address of a strided sequence at

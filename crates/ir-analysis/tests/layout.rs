@@ -70,6 +70,7 @@ fn from_graph(graph: Graph) -> Result<Analysis, String> {
         constant_accesses: BTreeMap::new(),
         immutable_literals: BTreeMap::new(),
         ranges: BTreeMap::new(),
+        receipt_types: Default::default(),
         inductions: BTreeMap::new(),
         strided: BTreeMap::new(),
         strided_arguments: BTreeMap::new(),

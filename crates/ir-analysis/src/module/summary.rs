@@ -18,6 +18,8 @@ pub(super) struct Summary {
     pub reduced: bool,
     /// Analysis or an import widened shifting affine walks.
     pub widened: bool,
+    /// Whether this projection rests on a proved-receipt bound.
+    pub proved_receipt: bool,
 }
 
 type FieldRow = (Node, Field, Node);
@@ -220,7 +222,7 @@ pub(super) fn project(
     let widths = colors.into_iter().zip(port_widths)
         .filter_map(|(node, width)| Some((node, width?)))
         .collect();
-    Ok(Summary { graph: graph.into(), signature, widths, reduced: false, widened: false })
+    Ok(Summary { graph: graph.into(), signature, widths, ..Summary::default() })
 }
 
 fn claim_bit(c: Claim) -> u32 {

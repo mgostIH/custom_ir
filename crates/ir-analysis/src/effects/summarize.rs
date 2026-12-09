@@ -344,10 +344,9 @@ pub(super) fn summarize_impl<'a>(
         let walked = local((key, f), analysis, abi, &indices, imports, &resident, sources, &mut budget, transfers)?;
         let mut walked = walked;
         walked.0.proved_receipt = transfers.proved_receipts.contains(&key);
-        // A guarded receipt leaves the executable body in place. Only a
-        // caller whose value analysis discharged it depends on its proof.
-        walked.0.proved_receipt |= analysis.ranges[&key].remainder_uses().iter()
-            .any(|site| site.claim.scoped.basis.trust == crate::value::RemainderTrust::ProvedReceipt);
+        // A guarded receipt leaves the body in place. Record reliance on its
+        // bound, whether discharged here or inherited through instantiated types.
+        walked.0.proved_receipt |= analysis.receipt_types.contains(&key);
         done[n] = Some(walked);
     }
     let (mut effects, calls): (Vec<_>, Vec<_>) = done.into_iter().map(|walked| walked.expect("every function walked")).unzip();

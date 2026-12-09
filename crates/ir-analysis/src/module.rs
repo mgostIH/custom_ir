@@ -297,6 +297,7 @@ struct Instance {
     start: usize,
     nodes: usize,
     reduced: bool,
+    proved_receipt: bool,
 }
 
 /// Positions in the region's instance list of omitted callee instances, ascending.
@@ -632,6 +633,7 @@ fn analyze_impl(
         immutable_literals: BTreeMap::new(),
         ranges: BTreeMap::new(),
         inductions: BTreeMap::new(),
+        receipt_types: BTreeSet::new(),
         strided: BTreeMap::new(),
         strided_arguments: BTreeMap::new(),
         return_values: imported_returns,
@@ -853,7 +855,7 @@ fn analyze_impl(
                                         .map(|(&n, &w)| (rebase(n, base + fresh), w)));
                                     skipped |= scheme.reduced;
                                     imported_widened |= scheme.widened;
-                                    instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced });
+                                    instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced, proved_receipt: scheme.proved_receipt });
                                 }
                                 Err(error) if !fallbacks => return Err(error),
                                 Err(_) => skipped = true,
@@ -891,7 +893,7 @@ fn analyze_impl(
                                 if let Some((key, _)) = specialized {
                                     selections.push((instances.len(), addr, block, target, key));
                                 }
-                                instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced });
+                                instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced, proved_receipt: scheme.proved_receipt });
                             }
                             Err(error) if !fallbacks => return Err(error),
                             Err(_) => skipped = true,
@@ -913,7 +915,7 @@ fn analyze_impl(
                     connect(&mut region, &site, &scheme.signature, fresh);
                     result.widths.extend(scheme.widths.iter()
                         .map(|(&n, &w)| (rebase(n, base + fresh), w)));
-                    instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced });
+                    instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced, proved_receipt: false });
                     for (actuals, formals) in [
                         (&site.inputs, &scheme.signature.inputs),
                         (&site.outputs, &scheme.signature.outputs),
@@ -1014,6 +1016,12 @@ fn analyze_impl(
                 }
             }
         }
+        let proved_receipt = members.iter().any(|&i| result.ranges[&addresses[i]].remainder_uses().iter()
+            .any(|site| site.claim.scoped.basis.trust == crate::value::RemainderTrust::ProvedReceipt))
+            || instances.iter().enumerate().any(|(i, instance)| instance.proved_receipt && omitted.binary_search(&i).is_err());
+        if proved_receipt {
+            result.receipt_types.extend(members.iter().map(|&i| addresses[i]));
+        }
         let graph = reduced_graph.as_ref().unwrap_or(&region);
         if let Some((_, _, partials, widenings)) = lists.as_mut() {
             for (flag, list) in [(partial, partials), (widened, widenings)] {
@@ -1034,13 +1042,14 @@ fn analyze_impl(
                 Ok(mut projected) if !fallbacks || projected.graph.count <= MAX_SUMMARY_NODES => {
                     projected.reduced |= partial;
                     projected.widened |= widened;
+                    projected.proved_receipt = proved_receipt;
                     Some(projected)
                 }
                 Err(error) if !fallbacks || !error.contains("budget") => return Err(error),
                 // Oversized, or over a projection budget: without oversized callee instances.
                 Ok(_) | Err(_) => {
                     let smaller = reduced_summary(graph, &instances, &interface, width, limit, MAX_SUMMARY_NODES, &omitted)
-                        .map(|mut summary| { summary.widened |= widened; summary });
+                        .map(|mut summary| { summary.widened |= widened; summary.proved_receipt = proved_receipt; summary });
                     if let Some((reduced, withheld, _, _)) = lists.as_mut() {
                         if smaller.is_some() { reduced } else { withheld }.push(addresses[i]);
                     }
@@ -1220,7 +1229,9 @@ mod tests {
             if with_guard {
                 let scheme = imports.get_mut(&callee).expect("callee");
                 scheme.candidate = true;
-                scheme.guarded.insert(Key::constant(RegId(0), Width::B32, 1), Arc::default());
+                let mut variant = Scheme::linked(Interface::default(), Default::default());
+                variant.constraints = Arc::new(summary::Summary { proved_receipt: true, ..Default::default() });
+                scheme.install(Key::constant(RegId(0), Width::B32, 1), variant);
             }
             let mut counts = Counts::default();
             let analysis = analyze_region(&fs, abi, 1000, &sources, None, Region {
@@ -1229,10 +1240,12 @@ mod tests {
                 guard: None, counts: &mut counts, code: None, footprint_only: false,
             })?;
             assert_eq!(counts.used, usize::from(with_guard));
-            let summary = effects::summarize_region(&fs, &analysis, abi,
+            let mut summary = effects::summarize_region(&fs, &analysis, abi,
                 &BTreeMap::from([(callee, Arc::new(Effects { can_return: true, ..Effects::default() }))]),
                 &Transfers::default(), &sources, DelegationLimits::default())?.effects;
             assert!(summary[&caller].memory_writes.is_empty());
+            assert_eq!(summary[&caller].proved_receipt, with_guard);
+            summary.get_mut(&caller).expect("caller").proved_receipt = false;
             if let Some(previous) = &previous { assert_eq!(previous, &summary); }
             previous = Some(summary);
         }
@@ -1263,8 +1276,8 @@ mod tests {
         let target = g.fresh();
         g.field(formal, load(200), target);
         let instances = vec![
-            Instance { start: large, nodes: small - large, reduced: false },
-            Instance { start: small, nodes: g.count - small, reduced: false },
+            Instance { start: large, nodes: small - large, reduced: false, proved_receipt: false },
+            Instance { start: small, nodes: g.count - small, reduced: false, proved_receipt: false },
         ];
         let interface = Signature { inputs: BTreeMap::from([(RegId(0), port)]), ..Signature::default() };
         (g, instances, interface)

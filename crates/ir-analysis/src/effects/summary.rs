@@ -629,6 +629,7 @@ impl Effects {
             parameter_accesses_truncated: self.parameter_accesses_truncated,
             guarded: true,
             range_specialized: self.range_specialized || generic.range_specialized,
+            proved_receipt: self.proved_receipt || generic.proved_receipt,
             fixed_return,
             ..generic.clone()
         }
@@ -650,6 +651,14 @@ impl Effects {
     pub fn export_omits(&self) -> usize {
         self.parameter_accesses.len().saturating_sub(PROPAGATED_PARAMETER_ACCESSES)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn guarded_memory_overlay_preserves_receipt_provenance_from_either_summary() {
+    let receipt = || Effects { proved_receipt: true, ..Effects::default() };
+    assert!(receipt().memory_over(&Effects::default()).for_import().proved_receipt);
+    assert!(Effects::default().memory_over(&receipt()).for_import().proved_receipt);
 }
 
 /// Whether [`exported`] cuts `regions`.
