@@ -174,20 +174,43 @@ fn variants_stay_resident_for_direct_callers_the_planner_did_not_scan() -> Resul
 }
 
 /// Review regression: a replayed member row is gated like a published one,
-/// so a snapshot older than V16 cannot smuggle dispatch-slot evidence in.
+/// so a snapshot older than V16 cannot smuggle dispatch-slot evidence in,
+/// while the same component without it still reads under V15.
 #[test]
-fn component_records_gate_dispatch_slots_by_version() {
-    let site = crate::IndirectRecord {
-        block: Some(0), source: None, kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
-        completeness: crate::Completeness::Open, location: None, reason: None, targets: Vec::new(),
-        evidence: crate::IndirectEvidence { slot: Some(crate::DispatchSlot { offset: 8, vptr: Some(0) }), ..Default::default() },
+fn component_records_gate_dispatch_slots_by_version() -> Result<(), String> {
+    let snapshot = |slot: Option<crate::DispatchSlot>| -> Result<String, String> {
+        let site = crate::IndirectRecord {
+            block: Some(0), source: None, kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
+            completeness: crate::Completeness::Open, location: None, reason: None, targets: Vec::new(),
+            evidence: crate::IndirectEvidence { slot, ..Default::default() },
+        };
+        let row = FunctionSummary { entry: CALLER.into(), indirect_sites: Some(vec![site]), ..Default::default() };
+        let record = SccRecord {
+            digest: "0".repeat(40),
+            members: vec![reuse::MemberRecord { row, edges: Vec::new(), code: None, export: None }],
+            uses: BTreeMap::new(), passed: Vec::new(), variant_nodes: 0, trampoline_lookups: 0,
+        };
+        let index = crate::Index {
+            header: crate::Header {
+                sha1: "0123456789abcdef0123456789abcdef01234567".into(), isa: "gba".into(), abi: "aapcs".into(),
+                view: "canonical".into(), contracts: vec!["abi-v1".into()],
+            },
+            reuse: Some(crate::ReuseTable {
+                fingerprint: "f".into(), schedule: "1".repeat(40), evicted: false, evaluations_refused: false,
+                components: vec![record],
+            }),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        index.write(&mut bytes)?;
+        String::from_utf8(bytes).map_err(|error| error.to_string())
     };
-    let row = FunctionSummary { entry: CALLER.into(), indirect_sites: Some(vec![site]), ..Default::default() };
-    let record = SccRecord {
-        digest: "0".repeat(40),
-        members: vec![reuse::MemberRecord { row, edges: Vec::new(), code: None, export: None }],
-        uses: BTreeMap::new(), passed: Vec::new(), variant_nodes: 0, trampoline_lookups: 0,
-    };
-    assert!(record.validate(true).is_ok());
-    assert!(record.validate(false).is_err_and(|error| error.contains("dispatch-slot evidence")));
+    let downgrade = |text: &str| text.replacen("\"version\":16", "\"version\":15", 1);
+    let slotted = snapshot(Some(crate::DispatchSlot { offset: 8, vptr: Some(0) }))?;
+    let read = crate::Index::read(std::io::Cursor::new(slotted.clone()))?;
+    assert_eq!(read.reuse.as_ref().map(|table| table.components.len()), Some(1));
+    let error = crate::Index::read(std::io::Cursor::new(downgrade(&slotted))).expect_err("a V15 component with a dispatch slot");
+    assert!(error.contains("dispatch-slot evidence"), "{error}");
+    crate::Index::read(std::io::Cursor::new(downgrade(&snapshot(None)?)))?;
+    Ok(())
 }

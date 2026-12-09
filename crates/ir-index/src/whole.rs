@@ -643,13 +643,16 @@ fn catalog_entry(
 /// Discovery on worker threads ahead of the in-order catalog loop: the loop
 /// hands over each entry it queues, in its order, and takes each result in
 /// its own order. Workers run at most [`DISCOVERY_AHEAD`] results (and
-/// [`DISCOVERY_AHEAD_BYTES`] of artifacts) ahead, except for the entry the
-/// loop waits on.
+/// [`DISCOVERY_AHEAD_BYTES`] of artifacts, a running discovery counted at the
+/// largest artifact it may encode) ahead, except for the entry the loop
+/// waits on.
 struct Prefetcher<'a> {
     state: Mutex<Ahead>,
     work: std::sync::Condvar,
     ready: std::sync::Condvar,
     run: &'a (dyn Fn(Address) -> Prefetched + Sync),
+    /// The largest artifact one discovery may encode.
+    reserve: usize,
 }
 
 #[derive(Default)]
@@ -667,8 +670,8 @@ struct Ahead {
 }
 
 impl<'a> Prefetcher<'a> {
-    fn new(run: &'a (dyn Fn(Address) -> Prefetched + Sync)) -> Self {
-        Self { state: Mutex::new(Ahead::default()), work: std::sync::Condvar::new(), ready: std::sync::Condvar::new(), run }
+    fn new(run: &'a (dyn Fn(Address) -> Prefetched + Sync), reserve: usize) -> Self {
+        Self { state: Mutex::new(Ahead::default()), work: std::sync::Condvar::new(), ready: std::sync::Condvar::new(), run, reserve }
     }
 
     fn submit(&self, entries: impl IntoIterator<Item = Address>) {
@@ -728,7 +731,8 @@ impl<'a> Prefetcher<'a> {
             if state.closed || state.panicked {
                 return;
             }
-            let room = state.running.len() + state.done.len() < DISCOVERY_AHEAD && state.bytes < DISCOVERY_AHEAD_BYTES;
+            let room = state.running.len() + state.done.len() < DISCOVERY_AHEAD
+                && state.bytes + (state.running.len() + 1) * self.reserve < DISCOVERY_AHEAD_BYTES;
             if let Some(&entry) = state.queue.front() && (room || state.wanted == Some(entry)) {
                 state.queue.pop_front();
                 state.running.insert(entry);
@@ -769,7 +773,7 @@ fn collect_catalog(
     };
     let encode = cache.enabled().then(|| cache.ahead_limit());
     let run = |a: Address| catalog_entry(a, entry_name(entries, a), &mut |a| discover(a), limits, guarded.abi, digests, encode);
-    let pool = Prefetcher::new(&run);
+    let pool = Prefetcher::new(&run, encode.unwrap_or(0));
     std::thread::scope(|scope| {
         struct Closing<'p, 'a>(&'p Prefetcher<'a>);
         impl Drop for Closing<'_, '_> {

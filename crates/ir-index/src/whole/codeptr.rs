@@ -1041,13 +1041,20 @@ mod tests {
                     }
                 }
             }
-            let sites: Vec<(i64, Option<i64>)> = (0..6).map(|_| {
-                let offset = 4 * next(8) as i64 + if next(10) == 0 { 2 } else { 0 };
-                (offset, [Some(0), Some(8), Some(16), Some(24), None][next(5) as usize])
+            // A few sites read below the table or between its words, or reach
+            // the target through a trampoline: no prefix can be checked there.
+            let sites: Vec<(i64, Option<i64>, bool)> = (0..6).map(|_| {
+                let offset = match next(10) {
+                    0 => 2 + 4 * next(8) as i64,
+                    1 => -4 * (1 + next(4) as i64),
+                    _ => 4 * next(8) as i64,
+                };
+                (offset, [Some(0), Some(8), Some(16), Some(24), None][next(5) as usize], next(10) == 0)
             }).collect();
             let facts = Facts {
-                sites: sites.iter().enumerate().map(|(n, &(offset, vptr))| IndirectSite {
-                    block: BlockId(n as u32), transfer: Some(Transfer::Context(ContextId(0))),
+                sites: sites.iter().enumerate().map(|(n, &(offset, vptr, trampoline))| IndirectSite {
+                    block: BlockId(n as u32),
+                    transfer: Some(if trampoline { Transfer::Trampoline(at(0x500)) } else { Transfer::Context(ContextId(0)) }),
                     origin: Some(Origin::Slot { offset, access, vptr }), extension: None, conditions: Default::default(),
                 }).collect(),
                 table_stores: stores.iter().enumerate().map(|(n, &(table, _))| (Site::Inst(BlockId(99), n), table)).collect(),
@@ -1065,10 +1072,11 @@ mod tests {
                 }
                 image.read(address, access).map(|w| w.low_u64())
             };
-            let rule = |mutant: Mutant, offset: i64, vptr: Option<i64>| -> BTreeSet<u64> {
+            let rule = |mutant: Mutant, offset: i64, vptr: Option<i64>, trampoline: bool| -> BTreeSet<u64> {
                 let mut out = BTreeSet::new();
-                // A negative or unaligned offset names no word of any table.
-                if offset < 0 || offset % 4 != 0 {
+                // A negative or unaligned offset names no word of any table, and a
+                // trampoline's transfer is not checked against a table's prefix.
+                if offset < 0 || offset % 4 != 0 || trampoline {
                     return out;
                 }
                 let stored = stores.iter().filter(|&&(_, k)| matches!(mutant, Mutant::AnyVptr) || vptr.is_none_or(|v| v == k));
@@ -1083,18 +1091,20 @@ mod tests {
                 }
                 out
             };
-            for (n, &(offset, vptr)) in sites.iter().enumerate() {
+            for (n, &(offset, vptr, trampoline)) in sites.iter().enumerate() {
                 let row = &joined.records[&at(0x100)][n];
                 let got: BTreeSet<u64> = row.targets.iter().map(|&pc| Address::from(pc).pc).collect();
-                if got != rule(Mutant::Exact, offset, vptr) {
-                    return Err(format!("case {case} site {n} (slot {offset:+} vptr {vptr:?}): got {got:x?}, rule {:x?}",
-                        rule(Mutant::Exact, offset, vptr)));
+                let expected = rule(Mutant::Exact, offset, vptr, trampoline);
+                if got != expected {
+                    return Err(format!("case {case} site {n} (slot {offset:+} vptr {vptr:?} trampoline {trampoline}): got {got:x?}, rule {expected:x?}"));
                 }
                 // Observed tables never close the target set.
                 assert_ne!(row.completeness, Completeness::Exhaustive, "case {case} site {n}");
                 assert_eq!(row.evidence.slot, Some(DispatchSlot { offset, vptr }));
+                let uncheckable = offset < 0 || offset % 4 != 0 || trampoline;
+                assert_eq!(row.reason.as_deref() == Some("slot_extent_not_checkable"), uncheckable, "case {case} site {n}: {:?}", row.reason);
                 for (kill, mutant) in killed.iter_mut().zip([Mutant::AnyVptr, Mutant::NoExtent, Mutant::Writable]) {
-                    *kill |= rule(mutant, offset, vptr) != got;
+                    *kill |= rule(mutant, offset, vptr, trampoline) != got;
                 }
             }
         }

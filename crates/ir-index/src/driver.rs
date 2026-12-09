@@ -82,12 +82,16 @@ impl<'w, W: Write> GzipMembers<'w, W> {
 }
 
 impl<W: Write> Write for GzipMembers<'_, W> {
+    /// Takes only what fits the batch, so at most `jobs` members' input is
+    /// held at once however large one write is.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.pending.extend_from_slice(bytes);
-        if self.pending.len() >= self.jobs * GZIP_MEMBER_BYTES {
+        let batch = self.jobs * GZIP_MEMBER_BYTES;
+        let take = bytes.len().min(batch - self.pending.len());
+        self.pending.extend_from_slice(&bytes[..take]);
+        if self.pending.len() == batch {
             self.drain(false)?;
         }
-        Ok(bytes.len())
+        Ok(take)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -720,6 +724,15 @@ mod tests {
         let mut back = Vec::new();
         flate2::bufread::MultiGzDecoder::new(one.as_slice()).read_to_end(&mut back).map_err(|e| e.to_string())?;
         assert!(back == data, "round trip of {} bytes", data.len());
+        // One write longer than a batch is taken one batch at a time.
+        let mut out = Vec::new();
+        let mut batch = super::GzipMembers::new(&mut out, 2);
+        assert_eq!(batch.write(&data).map_err(|e| e.to_string())?, 2 * super::GZIP_MEMBER_BYTES);
+        assert!(batch.pending.is_empty());
+        batch.write_all(&data[2 * super::GZIP_MEMBER_BYTES..]).map_err(|e| e.to_string())?;
+        assert!(batch.pending.len() < 2 * super::GZIP_MEMBER_BYTES);
+        batch.finish()?;
+        assert!(out == one);
         let empty = members(&[], 4, 1)?;
         assert!(!empty.is_empty());
         back.clear();
