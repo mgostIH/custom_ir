@@ -1430,12 +1430,56 @@ fn build_once(
     let mut hints: Vec<_> = catalog.iter_mut().map(|item| std::mem::take(&mut item.guarded)).collect();
     let exact_before = planning.exact;
     let mut plan_reads = Duration::ZERO;
+    // With workers to spare, every body planning may scan is scanned at once,
+    // beforehand: the keys a call passes do not depend on the lanes its callees
+    // will ask for. `Some(None)`: the cache read failed, and planning rediscovers.
+    let mut prescans: Vec<Option<Option<(specialization::Prescan, Duration)>>> = (0..catalog.len()).map(|_| None).collect();
+    if jobs > 1 {
+        let wanted: Vec<usize> = (0..catalog.len()).filter(|&i| catalog[i].canonical.is_some() && hints[i].may_resolve()).collect();
+        let shared = Mutex::new(&mut cache);
+        let next = AtomicUsize::new(0);
+        type Scanned = (Option<(specialization::Prescan, Duration)>, Duration);
+        let done: Vec<Mutex<Option<Scanned>>> = wanted.iter().map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..jobs.min(wanted.len()) {
+                scope.spawn(|| loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&i) = wanted.get(k) else { break };
+                    let start = Instant::now();
+                    let body = catalog[i].canonical.as_ref().and_then(|stored| schedule::lock(&shared).body(stored));
+                    let read = start.elapsed();
+                    let scanned = body.map(|f| {
+                        let start = Instant::now();
+                        let prescan = hints[i].prescan(&f, guarded);
+                        (prescan, start.elapsed())
+                    });
+                    *schedule::lock(&done[k]) = Some((scanned, read));
+                });
+            }
+        });
+        for (&i, slot) in wanted.iter().zip(done) {
+            let Some((scanned, read)) = slot.into_inner().unwrap_or_else(PoisonError::into_inner) else { continue };
+            plan_reads += read;
+            catalog[i].times.lift += read;
+            if let Some((_, elapsed)) = &scanned {
+                catalog[i].times.abstract_analysis += *elapsed;
+            }
+            prescans[i] = Some(scanned);
+        }
+    }
     let demands = specialization::plan(&mut hints, &indices, &components, &component, abi,
         |i, hints, masks, lanes| {
             let item = &mut catalog[i];
             let Some(stored) = item.canonical.as_ref() else { return; };
+            let prescanned = prescans[i].take();
+            if let Some(Some((prescan, elapsed))) = &prescanned {
+                hints.resolve_prescanned(prescan, masks);
+                planning.scan(lanes, *elapsed);
+                return;
+            }
             let start = Instant::now();
-            let body = match cache.body(stored) {
+            let read = if prescanned.is_some() { None } else { cache.body(stored) };
+            let body = match read {
                 Some(f) => Some(f),
                 None => {
                     // Rediscover instead of planning without the body, so call-site demand

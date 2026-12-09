@@ -270,6 +270,13 @@ fn mark_possible_constants(f: &Function, abi: &Abi<'_>, calls: &mut [Call]) -> b
     may_prove_later
 }
 
+/// What a body's calls pass in the lanes they may pass constants in (see
+/// [`Catalog::prescan`]), read before planning knows which lanes it wants.
+pub struct Prescan {
+    analyzed: bool,
+    keys: Vec<(usize, usize, Key)>,
+}
+
 #[derive(Default)]
 pub struct Catalog {
     branches: Mask,
@@ -385,6 +392,37 @@ impl Catalog {
     pub fn resolve(&mut self, f: &Function, context: RegisterContext<'_, '_>, masks: &[Mask]) {
         let sites = self.calls.iter_mut().zip(masks.iter().copied()).enumerate().map(|(i, (call, mask))| (i, call, mask));
         self.planned = Self::scan(f, context, sites, &mut self.seeds);
+    }
+
+    /// Whether planning may scan this body: some call may pass a constant the
+    /// pre-scan has not already captured.
+    pub fn may_resolve(&self) -> bool {
+        !self.captured && self.calls.iter().any(|call| call.possible_constants != 0)
+    }
+
+    /// What [`Self::resolve`] reads from `f` under any request: the key each
+    /// call passes in every lane it may pass a constant in. Reads only `self`.
+    pub fn prescan(&self, f: &Function, context: RegisterContext<'_, '_>) -> Prescan {
+        let Ok(ranges) = context.analyze(f, None, None) else { return Prescan { analyzed: false, keys: Vec::new() } };
+        let keys = self.calls.iter().enumerate().flat_map(|(i, call)| {
+            let ranges = &ranges;
+            lanes(call.possible_constants).filter_map(move |n| Key::at(ranges, call.block, context.abi.args[n]).map(|key| (i, n, key)))
+        }).collect();
+        Prescan { analyzed: true, keys }
+    }
+
+    /// [`Self::resolve`] from a [`Self::prescan`] of the same body: the
+    /// requested lanes' keys, in site and lane order.
+    pub fn resolve_prescanned(&mut self, prescan: &Prescan, masks: &[Mask]) {
+        self.planned = prescan.analyzed;
+        for &(i, n, key) in &prescan.keys {
+            if masks.get(i).is_some_and(|&mask| mask & (1 << n) != 0) {
+                if !key.is_range() {
+                    self.calls[i].forwarded[n] = 0;
+                }
+                self.seeds.push((i, key));
+            }
+        }
     }
 
     /// False if the caller may still discover a key in the region pass, either
