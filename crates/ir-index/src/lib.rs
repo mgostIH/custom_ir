@@ -62,6 +62,8 @@ pub struct Index {
     /// What this image exports to others, with summaries for linking (V14,
     /// `--index-exports`).
     pub exports: Option<ExportTable>,
+    /// Validated dependency layouts used by this index's re-exports or dispatch sites.
+    pub linked_dispatch: Vec<DispatchTable>,
     /// What each component of the build left behind, for a later build to
     /// replay (V14, `--index-reusable`, `--reuse-index`).
     pub reuse: Option<ReuseTable>,
@@ -1170,6 +1172,7 @@ enum Record<H, A, O, F, E, C, D> {
     Function { data: F },
     /// Image range and immutable dispatch table prefixes, followed by its symbols.
     Exports { image: (u64, u64), symbols: usize, tables: D },
+    LinkedDispatch { tables: D },
     /// One exported symbol (V14), after the `exports` head.
     Export { data: E },
     /// Reuse records (V14), after the export table: the fingerprint they
@@ -1249,7 +1252,7 @@ fn is_sha1(text: &str) -> bool {
 }
 
 impl ExportTable {
-    fn validate(&self, entries: &BTreeMap<Pc, &FunctionSummary>, window: impl Fn(u64) -> Option<(u64, u64)>) -> Result<(), String> {
+    fn validate(&self, entries: &BTreeMap<Pc, &FunctionSummary>, linked: &[DispatchTable]) -> Result<(), String> {
         let (start, end) = self.image;
         if start >= end {
             return Err("an export table's image range is empty".into());
@@ -1262,11 +1265,15 @@ impl ExportTable {
         for table in &self.tables {
             let (base, end) = table.geometry().ok_or("malformed exported dispatch table")?;
             let own = (start..self.image.1).contains(&base);
-            let range = if own { Some(self.image) } else { window(base) };
-            if !range.is_some_and(|(lo, hi)| end <= hi && table.targets.iter().all(|target| {
-                (lo..hi).contains(&target.1) && !(base..end).contains(&target.1)
-                    && (!own || entries.get(target).is_some_and(|row| row.failure.is_none()))
-            })) {
+            let valid = if own {
+                end <= self.image.1 && table.targets.iter().all(|target| {
+                    (start..self.image.1).contains(&target.1) && !(base..end).contains(&target.1)
+                        && entries.get(target).is_some_and(|row| row.failure.is_none())
+                })
+            } else {
+                dispatch::layout(linked, base) == Some(table)
+            };
+            if !valid {
                 return Err("exported dispatch layout names an out-of-range table or target".into());
             }
         }
@@ -1525,6 +1532,7 @@ impl Index {
             annotations: self.annotations.clone(),
             version: self.version,
             exports: self.exports.clone(),
+            linked_dispatch: self.linked_dispatch.clone(),
             reuse: self.reuse.clone(),
         })
     }
@@ -1546,7 +1554,8 @@ impl Index {
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {
         let exports = self.exports.as_ref().map_or(0, |table| table.symbols.len() + 1);
         let components = self.reuse.as_ref().map_or(0, |table| table.components.len() + 1);
-        if self.functions.len().saturating_add(self.objects.len()).saturating_add(exports).saturating_add(components) > MAX_INDEX_RECORDS - 2 {
+        let linked = usize::from(!self.linked_dispatch.is_empty());
+        if self.functions.len().saturating_add(self.objects.len()).saturating_add(exports).saturating_add(components).saturating_add(linked) > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());
         }
         self.validate()?;
@@ -1569,6 +1578,9 @@ impl Index {
                 trailer.push(data.entry);
             }
             record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &data })?;
+        }
+        if !self.linked_dispatch.is_empty() {
+            record(&mut out, &mut buffer, &mut remaining, Record::LinkedDispatch { tables: &self.linked_dispatch })?;
         }
         if let Some(table) = &self.exports {
             record(&mut out, &mut buffer, &mut remaining, Record::Exports { image: table.image, symbols: table.symbols.len(), tables: &table.tables })?;
@@ -1659,6 +1671,13 @@ impl Index {
                     }
                     exports = symbols;
                     index.exports = Some(ExportTable { image, symbols: Vec::new(), tables });
+                }
+                Record::LinkedDispatch { tables } => {
+                    within_rows(remaining)?;
+                    if tables.is_empty() || !index.linked_dispatch.is_empty() {
+                        return Err("empty or duplicate linked dispatch record".into());
+                    }
+                    index.linked_dispatch = tables;
                 }
                 Record::Export { data } => {
                     within_rows(remaining)?;
@@ -1832,8 +1851,21 @@ impl Index {
         }
         let window = |address| windows.range(..=address).next_back().filter(|&(_, end)| address < *end)
             .map(|(&start, &end)| (start, end));
+        if self.linked_dispatch.len() > dispatch::MAX_TABLES
+            || !self.linked_dispatch.is_sorted_by(|a, b| {
+                a.geometry().zip(b.geometry()).is_some_and(|((_, end), (start, _))| end <= start)
+            })
+            || self.linked_dispatch.iter().any(|table| {
+                !table.geometry().and_then(|(base, end)| Some((base, end, window(base)?)))
+                    .is_some_and(|(base, end, (lo, hi))| end <= hi && table.targets.iter().all(|target| {
+                        (lo..hi).contains(&target.1) && !(base..end).contains(&target.1)
+                    }))
+            })
+        {
+            return Err("invalid linked dispatch layout".into());
+        }
         if let Some(exports) = &self.exports {
-            exports.validate(&entries, window)?;
+            exports.validate(&entries, &self.linked_dispatch)?;
         }
         if linked.is_empty() == header.contracts.iter().any(|c| whole::is_linked_library_contract(c)) {
             return Err("linked-library header lines and the linked-library contract must come together".into());
@@ -1842,8 +1874,11 @@ impl Index {
             let valid_initializer = |initializer: &ir_analysis::effects::LinkedInitializer| {
                 initializer.block < function.blocks && window(initializer.table).is_some()
             };
+            let field = |initializer: &ir_analysis::effects::LinkedInitializer| (initializer.block, initializer.register, initializer.offset);
+            let too_many = function.linked_initializers.chunk_by(|a, b| a.block == b.block)
+                .any(|block| block.len() > ir_analysis::effects::MAX_OUT_WRITES);
             if !function.linked_initializers.is_empty() && (!function.linked_library || function.failure.is_some()
-                || !function.linked_initializers.is_sorted_by(|a, b| a < b)
+                || too_many || !function.linked_initializers.is_sorted_by(|a, b| field(a) < field(b))
                 || !function.linked_initializers.iter().all(valid_initializer))
                 || function.out_writes.iter().any(|field| field.dispatch_table.is_some_and(|table| window(table).is_none()))
             {
@@ -1851,9 +1886,10 @@ impl Index {
             }
             for site in function.indirect_sites.iter().flatten() {
                 if let Some(table) = site.evidence.linked_table {
-                    let valid = window(table).is_some_and(|range| site.evidence.slot.is_some_and(|slot| {
-                        slot.offset >= 0 && table.checked_add_signed(slot.offset).is_some_and(|word| word < range.1)
-                    }) && site.targets.len() == 1 && (range.0..range.1).contains(&site.targets[0].1));
+                    let valid = dispatch::layout(&self.linked_dispatch, table).is_some_and(|layout| {
+                        site.evidence.slot.and_then(|slot| layout.slot(slot.offset))
+                            .is_some_and(|target| site.targets.as_slice() == [target])
+                    });
                     if !valid || !site.evidence.conditions.linked_library || site.origin != SiteOrigin::TableRun
                         || site.completeness != Completeness::Corroborated || !site.evidence.writers.is_empty()
                     {

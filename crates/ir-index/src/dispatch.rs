@@ -42,13 +42,21 @@ impl DispatchTable {
 
     pub(crate) fn target(&self, offset: i64, access: Access, site: &IndirectSite) -> Option<Address> {
         if site.extension.is_some() || !self.matches(access.width.bits(), access.endian == Endian::Big) { return None; }
-        let offset = usize::try_from(offset).ok()?;
-        let step = usize::from(self.bits / 8);
-        if !offset.is_multiple_of(step) { return None; }
-        let target = Address::from(*self.targets.get(offset / step)?);
-        if access.align != 0 && !self.base.checked_add(offset as u64)?.is_multiple_of(u64::from(access.align)) { return None; }
+        let target = Address::from(self.slot(offset)?);
+        if access.align != 0 && !self.base.checked_add_signed(offset)?.is_multiple_of(u64::from(access.align)) { return None; }
         (site.transfer == Some(Transfer::Context(target.context))).then_some(target)
     }
+
+    pub(crate) fn slot(&self, offset: i64) -> Option<Pc> {
+        let offset = usize::try_from(offset).ok()?;
+        let step = usize::from(self.bits / 8);
+        if step == 0 || !offset.is_multiple_of(step) { return None; }
+        self.targets.get(offset / step).copied()
+    }
+}
+
+pub(crate) fn layout(tables: &[DispatchTable], base: u64) -> Option<&DispatchTable> {
+    tables.binary_search_by_key(&base, |table| table.base).ok().map(|i| &tables[i])
 }
 
 /// Tables referenced by final out-writes only. Stop at another known base or
@@ -57,46 +65,49 @@ impl DispatchTable {
 pub(crate) fn export(
     summaries: &mut BTreeMap<Address, ir_analysis::effects::ExportSummary>,
     image: Option<&ir_passes::ReadOnlyImage<'_>>,
+    data: &[(u64, u64)],
     abi: &arch_common::Abi<'_>,
     entries: &dyn Fn(Address) -> bool,
     linked: &BTreeMap<u64, DispatchTable>,
     seen: impl Iterator<Item = u64>,
 ) -> Vec<DispatchTable> {
-    let candidates: BTreeMap<u64, Option<(u16, bool)>> = {
-        let mut candidates = BTreeMap::new();
-        for (base, bits, endian) in summaries.values().flat_map(|summary| summary.dispatch_candidates()) {
-            if bits != abi.pointer_width.bits() || !matches!(bits, 32 | 64) { continue; }
-            let format = (bits, endian);
-            let slot = candidates.entry(base).or_insert(Some(format));
-            if *slot != Some(format) { *slot = None; }
-        }
-        candidates
-    };
+    let mut candidates = BTreeMap::new();
+    for (base, bits, endian, relocated) in summaries.values().flat_map(|summary| summary.dispatch_candidates()) {
+        if bits != abi.pointer_width.bits() || !matches!(bits, 32 | 64) { continue; }
+        let format = (bits, endian);
+        let slot = candidates.entry((base, relocated)).or_insert(Some(format));
+        if *slot != Some(format) { *slot = None; }
+    }
     if candidates.is_empty() { return Vec::new(); }
-    let boundaries: BTreeSet<_> = seen.chain(candidates.keys().copied()).collect();
+    let boundaries: BTreeSet<_> = seen.chain(candidates.keys().filter_map(|&(base, relocated)| (!relocated).then_some(base))).collect();
     let mut tables = BTreeMap::new();
-    for (&base, &format) in &candidates {
-        if tables.len() == MAX_TABLES { break; }
+    for (&(base, relocated), &format) in &candidates {
+        if tables.len() == MAX_TABLES && !tables.contains_key(&base) { break; }
         let Some((bits, big_endian)) = format else { continue };
-        if let Some(table) = linked.get(&base) {
-            if table.matches(bits, big_endian) { tables.insert(base, table.clone()); }
+        if relocated {
+            if let Some(table) = linked.get(&base).filter(|table| table.matches(bits, big_endian)) {
+                tables.insert(base, (table.clone(), true));
+            }
             continue;
         }
         let Some(image) = image else { continue; };
         let step = u64::from(bits / 8);
         if !base.is_multiple_of(step) { continue; }
-        let next = boundaries.range((std::ops::Bound::Excluded(base), std::ops::Bound::Unbounded)).next().copied();
+        let Some(end) = data.iter().find_map(|&(start, end)| (start..end).contains(&base).then_some(end)) else { continue };
+        let end = boundaries.range((std::ops::Bound::Excluded(base), std::ops::Bound::Unbounded)).next()
+            .map_or(end, |&next| end.min(next));
         let access = Access { width: Width::new(bits).expect("pointer width"), endian: if big_endian { Endian::Big } else { Endian::Little }, align: bits / 8 };
         let targets: Vec<_> = (0..MAX_WORDS).map_while(|i| {
             let address = base.checked_add(i as u64 * step)?;
-            if next.is_some_and(|next| address.checked_add(step).is_none_or(|end| end > next)) { return None; }
+            if address.checked_add(step)? > end { return None; }
             let raw = image.read(address, access)?.low_u64();
             (abi.code_pointer)(raw).filter(|&target| target.pc == raw && entries(target)).map(Pc::from)
         }).collect();
-        if !targets.is_empty() { tables.insert(base, DispatchTable { base, bits, big_endian, targets }); }
+        if !targets.is_empty() { tables.insert(base, (DispatchTable { base, bits, big_endian, targets }, false)); }
     }
     for summary in summaries.values_mut() {
-        summary.bind_dispatch_tables(|base, bits, big_endian| tables.get(&base).is_some_and(|table| table.matches(bits, big_endian)));
+        summary.bind_dispatch_tables(|base, bits, big_endian, relocated| tables.get(&base)
+            .is_some_and(|(table, linked)| relocated == *linked && table.matches(bits, big_endian)));
     }
-    tables.into_values().collect()
+    tables.into_values().map(|(table, _)| table).collect()
 }

@@ -70,6 +70,7 @@ struct Section {
     offset: u32,
     backed: u32,
     flags: u32,
+    rdata: bool,
     bytes: Vec<u8>,
 }
 
@@ -193,7 +194,7 @@ impl Executable {
         }
         let mut raw = BTreeMap::from([(0, headers)]);
         let mut virtual_spans = raw.clone();
-        let mut sections = vec![Section { start: 0, offset: 0, backed: headers, flags: 0, bytes: bytes[..headers as usize].to_vec() }];
+        let mut sections = vec![Section { start: 0, offset: 0, backed: headers, flags: 0, rdata: false, bytes: bytes[..headers as usize].to_vec() }];
         for record in bytes[optional_end..section_end].as_chunks::<40>().0 {
             let size = u32_at(record, 8);
             let start = u32_at(record, 12);
@@ -218,7 +219,8 @@ impl Executable {
             let backed = size.min(raw_size);
             let mut mapped = vec![0; size as usize];
             mapped[..backed as usize].copy_from_slice(&data[..backed as usize]);
-            sections.push(Section { start, offset, backed, bytes: mapped, flags });
+            let rdata = &record[..8] == b".rdata\0\0" && flags & (EXECUTE | WRITE) == 0;
+            sections.push(Section { start, offset, backed, bytes: mapped, flags, rdata });
         }
         sections.sort_unstable_by_key(|section| section.start);
         let mut image = Self {
@@ -340,6 +342,12 @@ impl Executable {
         self.readonly.iter().map(|&(start, end)| {
             let section = self.section(start).expect("immutable spans lie in a section");
             (self.base + u64::from(start), &section.bytes[(start - section.start) as usize..(end - section.start) as usize])
+        }).collect()
+    }
+
+    pub(crate) fn dispatch_data(&self) -> Vec<(u64, u64)> {
+        self.sections.iter().filter(|section| section.rdata).map(|section| {
+            (self.base + u64::from(section.start), self.base + u64::from(section.end()))
         }).collect()
     }
 

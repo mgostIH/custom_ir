@@ -219,6 +219,7 @@ struct Loaded<'a> {
     extent: (u64, u64),
     exports: Vec<ir_index::Export>,
     import_refs: Vec<ImportRef>,
+    dispatch_data: Vec<(u64, u64)>,
     leaf_loader: Option<&'a pe::Executable>,
 }
 
@@ -234,6 +235,10 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let lifter = elf::analysis_lifter(assume_mxcsr);
             let readonly = image.readonly();
             let mappings = image.mappings();
+            let dispatch_data = readonly.iter().filter_map(|&(base, bytes)| {
+                let end = base.checked_add(bytes.len() as u64)?;
+                (!mappings.iter().any(|m| m.guest.pc < end && base < m.guest.pc + m.len)).then_some((base, end))
+            }).collect();
             bind_receipts(options, kind.target(), &bytes, |entry, len| elf_body_bytes(&image, &bytes, &mappings, entry, len))?;
             let origin = image.origin(assume_mxcsr);
             let selected = select(options, |name| elf_symbol(&image, name), |pc| image.code_end(pc))?;
@@ -251,7 +256,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
-                extent: image.image(), exports, import_refs, leaf_loader: None,
+                extent: image.image(), exports, import_refs, dispatch_data, leaf_loader: None,
             }, |root, at| {
                 if indexing { elf_decode(&image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
@@ -298,7 +303,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
-                extent: image.image(), exports, import_refs, leaf_loader: leaf_enabled.then_some(&image),
+                extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), leaf_loader: leaf_enabled.then_some(&image),
             }, |root, at| decoder.decode(root, at))
         }
     }
@@ -308,7 +313,7 @@ fn run_loaded(
     out: &mut impl Write, options: &Options, loaded: Loaded<'_>,
     decode: impl Fn(Address, Address) -> Result<Option<Lifted>, String> + Sync,
 ) -> Result<(), String> {
-    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, leaf_loader } = loaded;
+    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, leaf_loader } = loaded;
     let target = kind.target();
     let abi = target.abi();
     let mut names: BTreeMap<Address, String> = functions.iter().map(|(&at, (name, _))| (at, name.clone())).collect();
@@ -322,7 +327,7 @@ fn run_loaded(
         let leaf_end = |entry| leaf_loader?.leaf_end(entry);
         let leaf_vtables = leaf_loader.map(|_| ir_index::whole::LeafVtables { word: &word, leaf_end: &leaf_end });
         return super::index::build(out, options, super::index::Input {
-            target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs, leaf_vtables,
+            target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs, dispatch_data: &dispatch_data, leaf_vtables,
         }, true, decode);
     }
     if selected.is_empty() {

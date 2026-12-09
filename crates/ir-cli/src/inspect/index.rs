@@ -40,6 +40,7 @@ pub(super) struct Input<'a> {
     pub exports: Vec<Export>,
     /// Its imports (`--link`).
     pub imports: Vec<ImportRef>,
+    pub dispatch_data: &'a [(u64, u64)],
     pub leaf_vtables: Option<whole::LeafVtables<'a>>,
 }
 
@@ -236,6 +237,7 @@ pub(super) fn build(
         extent,
         exports,
         imports,
+        dispatch_data,
         leaf_vtables,
     } = input;
     let sha1 = image.digest.ok_or("index requires an image digest")?;
@@ -313,6 +315,7 @@ pub(super) fn build(
     build.linked = (!linking.imports.is_empty()).then_some(&linking.imports);
     build.linked_sources = Some(&linking.sources);
     build.linked_tables = Some(&linking.tables);
+    build.dispatch_data = dispatch_data;
     build.leaf_vtables = leaf_vtables;
     let exported_entries: BTreeSet<Address> = exports.iter().filter_map(|export| export.entry.map(Address::from)).collect();
     if options.index_exports {
@@ -422,6 +425,11 @@ pub(super) fn build(
         symbols.dedup_by(|a, b| (&a.name, a.ordinal) == (&b.name, b.ordinal));
         ExportTable { image: extent, symbols, tables: products.dispatch_tables }
     });
+    let linked_bases: BTreeSet<_> = functions.iter().flat_map(|row| row.indirect_sites.iter().flatten())
+        .filter_map(|site| site.evidence.linked_table)
+        .chain(exports.iter().flat_map(|exports| exports.tables.iter()).map(|table| table.base))
+        .collect();
+    let linked_dispatch = linking.tables.into_values().filter(|table| linked_bases.contains(&table.base)).collect();
     let index = Index {
         header,
         functions,
@@ -429,6 +437,7 @@ pub(super) fn build(
         annotations: ir_index::driver::annotations(project),
         version: 0,
         exports,
+        linked_dispatch,
         reuse: reuse.fingerprint.map(|fingerprint| ReuseTable { fingerprint, schedule: products.schedule, evicted: products.evicted, evaluations_refused: products.evaluations_refused, components: products.components }),
     };
     options.index.publish(

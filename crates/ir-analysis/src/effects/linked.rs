@@ -155,13 +155,19 @@ struct WireOutWrite {
 }
 
 impl WireOutWrite {
-    fn table_candidate(&self) -> Option<(u64, u16, bool)> {
+    fn table_candidate(&self) -> Option<(u64, u16, bool, bool)> {
         let address = self.dispatch_table.or_else(|| {
             let value = self.value?;
             let (lo, hi) = value.unsigned;
             (value.bits == self.bits && lo == hi).then_some(lo)
         })?;
-        Some((address, self.bits, self.big_endian))
+        Some((address, self.bits, self.big_endian, self.dispatch_table.is_some()))
+    }
+
+    fn covered_by(&self, write: &WireRegion) -> bool {
+        write.base == WireBase::Register(self.register) && write.arithmetic == WireArithmetic::Native
+            && write.address_bits == self.bits && write.offset == self.offset && write.bits == self.bits
+            && write.stride.is_none()
     }
 }
 
@@ -406,16 +412,21 @@ impl WireInterface {
 impl ExportSummary {
     /// Exact pointer-shaped payloads for the index builder to check against
     /// its own immutable image and the dispatch tables of its dependencies.
-    pub fn dispatch_candidates(&self) -> impl Iterator<Item = (u64, u16, bool)> + '_ {
+    pub fn dispatch_candidates(&self) -> impl Iterator<Item = (u64, u16, bool, bool)> + '_ {
         let allowed = self.can_relocate_dispatch();
-        self.effects.out_writes.iter().filter(move |_| allowed).filter_map(WireOutWrite::table_candidate)
+        self.effects.out_writes.iter().filter(move |field| {
+            allowed && self.effects.memory_writes.iter().any(|write| field.covered_by(write))
+        }).filter_map(WireOutWrite::table_candidate)
     }
 
     /// Tag only payloads backed by a published immutable dispatch layout.
-    pub fn bind_dispatch_tables(&mut self, mut has_table: impl FnMut(u64, u16, bool) -> bool) {
+    pub fn bind_dispatch_tables(&mut self, mut has_table: impl FnMut(u64, u16, bool, bool) -> bool) {
         let allowed = self.can_relocate_dispatch();
         self.effects.out_writes.retain_mut(|field| {
-            if let Some((table, _, _)) = field.table_candidate().filter(|&(table, bits, big)| allowed && has_table(table, bits, big)) {
+            if let Some((table, ..)) = field.table_candidate().filter(|&(table, bits, big, relocated)| {
+                allowed && self.effects.memory_writes.iter().any(|write| field.covered_by(write))
+                    && has_table(table, bits, big, relocated)
+            }) {
                 field.dispatch_table = Some(table);
                 field.value = None;
                 field.origins.clear();
@@ -447,6 +458,7 @@ impl ExportSummary {
             || wire.out_writes.iter().any(|field| field.dispatch_table.is_some_and(|table| {
                 field.value.is_some() || !field.origins.is_empty() || field.align == 0
                     || !field.align.is_power_of_two() || !has_table(table, field.bits, field.big_endian)
+                    || !wire.memory_writes.iter().any(|write| field.covered_by(write))
             }))
         {
             return Err("invalid relocated dispatch out-write in linked summary".into());
@@ -573,7 +585,7 @@ impl ExportSummary {
     /// exporting image. As with other machine summaries the caller must use
     /// the exporter's ABI and analysis contracts.
     pub fn import_with_source(&self, placements: &[Placement], image_sha1: Option<&str>) -> Result<(Effects, Scheme), String> {
-        self.validate_remainder_claims(true)?;
+        self.validate_remainder_claims()?;
         let placement = Places(placements);
         let wire = &self.effects;
         let mut effects = Effects {

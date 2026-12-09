@@ -357,6 +357,7 @@ fn join_conditions(into: &mut CodePtrConditions, from: CodePtrConditions) {
 
 /// The `indirect:*` edges of every function, and the profile counts.
 /// `premises` supplies each row's declaration and receipt provenance for joins.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn join(
     collected: &BTreeMap<Address, Collected>,
     trampolines: &Evaluations<'_>,
@@ -1208,6 +1209,7 @@ pub(super) fn join(
                 && !local.is_empty()
             {
                 profile.edges += local.len();
+                let kind = if row.evidence.linked_table.is_some() { EdgeKind::IndirectLinked } else { kind };
                 edges.entry(function).or_default().extend(local.iter().map(|&target| CallEdge {
                     target: target.into(), kind, source, reads: None, location,
                 }));
@@ -1277,8 +1279,9 @@ mod tests {
     fn join(
         collected: &BTreeMap<Address, Collected>, trampolines: &Evaluations<'_>, entry: &dyn Fn(Address) -> bool,
         image: Option<&ir_passes::ReadOnlyImage<'_>>, premises: &dyn Fn(Address) -> CodePtrConditions,
+        leaf_vtables: Option<leaf::LeafVtables<'_>>,
     ) -> Joined {
-        super::join(collected, trampolines, entry, image, premises, &BTreeMap::new())
+        super::join(collected, trampolines, entry, image, premises, &BTreeMap::new(), leaf_vtables)
     }
 
     /// Review regression: a function's indirect edges are bounded, and a complete

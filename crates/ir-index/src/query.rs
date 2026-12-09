@@ -835,6 +835,7 @@ fn edge_label(edge: &CallEdge) -> &str {
         EdgeKind::IndirectTable => "indirect:table (proved: every entry the bounded index selects in a read-only table)",
         EdgeKind::IndirectTableRun => "indirect:table_run (corroborated: read-only table entries, target set incomplete)",
         EdgeKind::IndirectField => "indirect:field (corroborated: code pointers stored to the loaded location)",
+        EdgeKind::IndirectLinked => "indirect:linked_library (linked-library corroboration, target set incomplete)",
         EdgeKind::IndirectParam => "indirect:param (corroborated: code pointers known callers pass)",
     }
 }

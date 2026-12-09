@@ -482,7 +482,9 @@ fn dispatch_dll() -> Vec<u8> {
     image.base = LIBRARY_BASE;
     image.module_name = "dispatch.dll";
     let mut code = vec![0xcc; 0x80];
-    for (n, name, table) in [(0, "init", 0x4000), (1, "init_other", 0x4010), (2, "init_mutable", 0x5000)] {
+    for (n, name, table) in [(0, "init", 0x4000), (1, "init_other", 0x4010), (2, "init_mutable", 0x6000),
+        (3, "init_boundary", 0x4ff8), (4, "init_code", 0x5008)]
+    {
         let rva = 0x1000 + n * 0x10;
         image.exports.push(Export { name: Some(name), ordinal: n + 1, target: ExportTarget::Code(rva) });
         let at = (rva - 0x1000) as usize;
@@ -499,9 +501,12 @@ fn dispatch_dll() -> Vec<u8> {
     for pc in [LIBRARY_BASE + 0x1060, 0, LIBRARY_BASE + 0x1070, 0] {
         tables.extend(pc.to_le_bytes());
     }
+    tables.resize(0x1000 - 8, 0);
+    tables.extend((LIBRARY_BASE + 0x1060).to_le_bytes());
     image.section(".text", 0x1000, 0x200, CODE, code);
-    image.section(".rodata", 0x4000, 0x100, READ_ONLY, tables);
-    image.section(".data", 0x5000, 0x100, READ_WRITE, (LIBRARY_BASE + 0x1060).to_le_bytes().to_vec());
+    image.section(".rdata", 0x4000, 0x1000, READ_ONLY, tables);
+    image.section(".text2", 0x5000, 0x100, CODE, (LIBRARY_BASE + 0x1070).to_le_bytes().repeat(2));
+    image.section(".data", 0x6000, 0x100, READ_WRITE, (LIBRARY_BASE + 0x1060).to_le_bytes().to_vec());
     image.build()
 }
 
@@ -515,15 +520,18 @@ fn dispatch_host() -> Vec<u8> {
     image.imports = vec![ImportModule { name: "dispatch.dll", symbols: &[
         ImportSymbol::Name("init"), ImportSymbol::Name("init_other"), ImportSymbol::Name("init_mutable"),
     ] }];
-    let mut text = vec![0xcc; 0x160];
+    let mut text = vec![0xcc; 0x1c0];
     for (n, name, init, slot) in [(0, "virtual_call", 0x2100, 0), (1, "out_of_bounds", 0x2100, 8),
-        (2, "mutable", 0x2110, 0), (3, "conflict", 0x2100, 0), (4, "overwritten", 0x2100, 0)]
+        (2, "mutable", 0x2110, 0), (3, "conflict", 0x2100, 0), (4, "overwritten", 0x2100, 0),
+        (5, "reload", 0x2100, 0)]
     {
         let start = 0x1000 + n * 0x40;
         image.exports.push(Export { name: Some(name), ordinal: n as u32 + 1, target: ExportTarget::Code(start as u32) });
         let frame: &[u8] = &[1, 4, 1, 0, 4, 0x42, 0, 0];
         let mut code = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp,40
-        rip(&mut code, start, &[0x48, 0x8d, 0x0d], 0x3000); // lea rcx,[object]
+        // Reloaded pointer-cell origins are not receiver identities.
+        let address = if name == "reload" { 0x8b } else { 0x8d };
+        rip(&mut code, start, &[0x48, address, 0x0d], 0x3000);
         if name == "conflict" {
             code.extend([0x85, 0xd2, 0x74, 0x08]); // test edx,edx; jz other
         }
@@ -532,7 +540,7 @@ fn dispatch_host() -> Vec<u8> {
             code.extend([0xeb, 0x06]); // jmp join
             rip(&mut code, start, &[0xff, 0x15], 0x2108);
         }
-        rip(&mut code, start, &[0x48, 0x8d, 0x0d], 0x3000);
+        rip(&mut code, start, &[0x48, address, 0x0d], 0x3000);
         if name == "overwritten" {
             code.extend([0xc6, 0x01, 0]); // mov byte [rcx],0
         }
@@ -542,6 +550,10 @@ fn dispatch_host() -> Vec<u8> {
         let offset = (start - 0x1000) as usize;
         text[offset..offset + code.len()].copy_from_slice(&code);
     }
+    image.exports.push(Export { name: Some("numeric_collision"), ordinal: 7, target: ExportTarget::Code(0x1180) });
+    let code = [0x48, 0xb8].into_iter().chain(0x7e00_0000_4000u64.to_le_bytes())
+        .chain([0x48, 0x89, 0x01, 0xc3]).collect::<Vec<_>>();
+    text[0x180..0x180 + code.len()].copy_from_slice(&code);
     image.section(".text", 0x1000, 0x200, CODE, text);
     image.section(".data", 0x3000, 0x100, READ_WRITE, vec![0; 8]);
     image.build()
@@ -559,7 +571,8 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     let tables = &lib.exports.as_ref().expect("exports").tables;
     let method = row(&lib, "method").entry;
     assert_eq!(tables.iter().map(|t| (t.base, t.targets.as_slice())).collect::<Vec<_>>(),
-        [(LIBRARY_BASE + 0x4000, [method].as_slice()), (LIBRARY_BASE + 0x4010, [row(&lib, "other_method").entry].as_slice())]);
+        [(LIBRARY_BASE + 0x4000, [method].as_slice()), (LIBRARY_BASE + 0x4010, [row(&lib, "other_method").entry].as_slice()),
+            (LIBRARY_BASE + 0x4ff8, [method].as_slice())]);
     let mut wire = Vec::new();
     lib.write(&mut wire)?;
     let wire = String::from_utf8(wire)?;
@@ -567,16 +580,29 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     let tampered = wire.replacen(&table, "\"dispatch_table\":0", 1);
     assert_ne!(tampered, wire, "constructor did not export a relocated out-write");
     assert!(Index::read(tampered.as_bytes()).expect_err("dangling table pointer").contains("invalid relocated dispatch out-write"));
+    let mut omitted_footprint = lib.clone();
+    let init = omitted_footprint.exports.as_mut().expect("exports").symbols.iter_mut()
+        .find(|symbol| symbol.name.as_deref() == Some("init")).expect("constructor export");
+    let mut summary = serde_json::to_value(init.summary.as_ref().expect("constructor summary"))?;
+    summary["effects"]["memory_writes"] = serde_json::json!([]);
+    init.summary = Some(serde_json::from_value(summary)?);
+    assert!(omitted_footprint.write(Vec::new()).expect_err("missing dispatch footprint").contains("invalid relocated dispatch out-write"));
     let binding = format!("dispatch.dll={lib_index}");
     let serial = scratch.path("serial.index");
     let parallel = scratch.path("parallel.index");
     for (jobs, path) in [("1", &serial), ("4", &parallel)] {
-        custom_ir(&["pe", &host, "--index-all", "--link", &binding, "--jobs", jobs, "--index-out", path]);
+        custom_ir(&["pe", &host, "--index-all", "--index-exports", "--link", &binding, "--jobs", jobs, "--index-out", path]);
     }
     assert_eq!(fs::read(&serial)?, fs::read(&parallel)?);
     let linked = read(&serial)?;
     let dependency = ir_index::whole::LinkedLibrary::parse(linked_lines(&linked)[0])?;
     let relocate = |address| dependency.placement.window + (address - dependency.placement.start);
+    assert_eq!(relocate(tables[0].base), 0x7e00_0000_4000);
+    let exports = linked.exports.as_ref().expect("host exports");
+    let numeric = exports.symbols.iter().find(|symbol| symbol.name.as_deref() == Some("numeric_collision"))
+        .and_then(|symbol| symbol.summary.as_ref()).expect("numeric store export");
+    assert!(numeric.dispatch_candidates().any(|(address, _, _, relocated)| address == relocate(tables[0].base) && !relocated));
+    assert!(exports.tables.iter().all(|table| table.base != relocate(tables[0].base)));
     let virtual_site = |caller: &FunctionSummary| {
         let sites: Vec<_> = caller.indirect_sites.iter().flatten().filter(|site| site.evidence.slot.is_some()).cloned().collect();
         let [site]: [_; 1] = sites.try_into().unwrap_or_else(|sites| panic!("{}: {sites:?}", caller.name));
@@ -592,11 +618,48 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
     assert!(site.evidence.conditions.linked_library && !site.evidence.conditions.proved_receipt);
     assert!(caller.effects.unknown_call, "a structural candidate must not discharge an unknown call");
-    for name in ["mutable", "out_of_bounds", "conflict", "overwritten"] {
+    let incoming = format!("{:#x}", site.targets[0].1);
+    for (flag, selector) in [("--callees", "virtual_call"), ("--callers", incoming.as_str())] {
+        let mut output = Vec::new();
+        linked.query(flag, Some(selector), &mut output)?;
+        assert!(String::from_utf8(output)?.contains("linked-library corroboration"));
+    }
+
+    let mut reexport = linked.clone();
+    reexport.exports.as_mut().expect("exports").tables.clone_from(&reexport.linked_dispatch);
+    reexport.write(Vec::new())?;
+    reexport.exports.as_mut().expect("exports").tables[0].targets[0].1 += 1;
+    assert!(reexport.write(Vec::new()).expect_err("unknown dependency code entry").contains("exported dispatch layout"));
+    let linked_site = |index: &mut Index| {
+        let row = index.functions.iter_mut().find(|row| row.name == "virtual_call").expect("virtual caller");
+        row.indirect_sites.iter_mut().flatten().position(|site| site.evidence.linked_table.is_some()).expect("linked slot")
+    };
+    for (offset, wrong_target) in [(1, false), (128 * 8, false), (0, true)] {
+        let mut invalid = linked.clone();
+        let site = linked_site(&mut invalid);
+        let caller = invalid.functions.iter_mut().find(|row| row.name == "virtual_call").expect("virtual caller");
+        let site = &mut caller.indirect_sites.as_mut().expect("sites")[site];
+        site.evidence.slot.as_mut().expect("slot").offset = offset;
+        if wrong_target { site.targets[0].1 += 1; }
+        assert!(invalid.write(Vec::new()).expect_err("incorrect linked slot").contains("invalid linked dispatch evidence"));
+    }
+    for over_cap in [false, true] {
+        let mut invalid = linked.clone();
+        let caller = invalid.functions.iter_mut().find(|row| row.name == "virtual_call").expect("virtual caller");
+        if over_cap {
+            caller.linked_initializers.extend((1..=ir_analysis::effects::MAX_OUT_WRITES as i64)
+                .map(|offset| ir_analysis::effects::LinkedInitializer { offset, ..*init }));
+        } else {
+            caller.linked_initializers.insert(0, ir_analysis::effects::LinkedInitializer { placed: false, ..*init });
+        }
+        assert!(invalid.write(Vec::new()).expect_err("incorrect initializers").contains("invalid linked object initializer"));
+    }
+    for name in ["mutable", "out_of_bounds", "conflict", "overwritten", "reload"] {
         let caller = row(&linked, name);
         let site = virtual_site(caller);
         assert_eq!(site.completeness, ir_index::Completeness::Open, "{name}: {site:?}");
         assert!(site.targets.is_empty() && site.evidence.linked_table.is_none(), "{name}: {site:?}");
     }
+    assert!(!row(&linked, "reload").linked_initializers[0].placed);
     Ok(())
 }

@@ -1226,6 +1226,8 @@ pub struct BuildOptions<'a> {
     pub linked_sources: Option<&'a BTreeMap<Address, String>>,
     /// Validated immutable dispatch layouts placed in the same windows.
     pub linked_tables: Option<&'a BTreeMap<u64, crate::DispatchTable>>,
+    /// Immutable data section extents eligible to publish local dispatch tables.
+    pub dispatch_data: &'a [(u64, u64)],
     /// Functions other images may call ([`build_exporting`]): their
     /// summaries are kept to the end of the build.
     pub exports: Option<&'a BTreeSet<Address>>,
@@ -1431,7 +1433,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, proved_return_bounds, linked, linked_sources, linked_tables, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
     let empty_tables = BTreeMap::new();
     let linked_tables = linked_tables.unwrap_or(&empty_tables);
     let mut cache = cache;
@@ -2366,7 +2368,7 @@ fn build_once(
     let collected: BTreeMap<Address, codeptr::Collected> = addresses.iter().zip(catalog.iter_mut())
         .filter_map(|(&a, item)| Some((a, item.code.take()?))).collect();
     if let Some(products) = products.as_deref_mut() && exports.is_some() {
-        products.dispatch_tables = crate::dispatch::export(&mut products.exports, image, abi,
+        products.dispatch_tables = crate::dispatch::export(&mut products.exports, image, dispatch_data, abi,
             &|entry| indices.get(&entry).is_some_and(|&i| catalog[i].wire.failure.is_none()),
             linked_tables, collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)));
     }

@@ -293,7 +293,7 @@ mod tests {
         let access = Access { width: Width::B64, endian: Endian::Little, align: 8 };
         let site = IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
             extension: None, conditions: Default::default(),
-            origin: Some(Origin::Slot { offset: (index * 8) as i64, vptr: Some(0), access }),
+            origin: Some(Origin::Slot { offset: (index * 8) as i64, vptr: Some(0), access, linked_table: None }),
         };
         runs.answer(owner, item, &site, index, access, Default::default()).map(|answer| answer.target)
     }

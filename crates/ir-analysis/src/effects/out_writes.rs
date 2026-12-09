@@ -168,7 +168,8 @@ impl Fields {
     pub(super) fn dispatch_destination(loc: Location, out: &OutWrite, abi: &Abi<'_>, frame: &crate::frame::Frame, block: BlockId) -> Option<MemoryRegion> {
         out.dispatch_table?;
         if loc.width != abi.pointer_width || loc.step != 0 || loc.residue() || loc.arithmetic != AddressArithmetic::Native
-            || matches!(loc.base, RegionBase::Parameter(_))
+            // A loaded origin identifies a pointer cell, not a particular load.
+            || !matches!(loc.base, RegionBase::Stack | RegionBase::Global(_) | RegionBase::Register(_))
         {
             return None;
         }

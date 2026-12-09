@@ -2941,7 +2941,7 @@ fn linked_scoped_remainder_eliminates_a_symbolic_bounds_failure() -> Result<(), 
     invalid["returns"]["remainder_claims"][0]["scoped"]["obligations"] =
         serde_json::json!({"entry_divisor_at_least": {"min": 4}});
     let invalid: ExportSummary = serde_json::from_value(invalid).map_err(|error| error.to_string())?;
-    assert!(matches!(invalid.validate_remainder_claims(true), Err(error) if error.contains("invalid scoped return claims")));
+    assert!(matches!(invalid.validate_remainder_claims(), Err(error) if error.contains("invalid scoped return claims")));
     assert!(matches!(invalid.import_with_source(&[], Some(&hash)), Err(error) if error.contains("invalid scoped return claims")));
     let placement = Placement { start: CALLEE, end: CALLEE + 4, window: 0x0200_0000 };
     for (export, source, sharp) in [(exported.clone(), Some(&sources), true), (exported, None, false), (legacy, Some(&sources), false)] {
