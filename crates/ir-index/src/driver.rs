@@ -259,10 +259,12 @@ impl IndexOptions {
     /// The fingerprint reuse records hold under: this executable file (its
     /// path, length, modification time and file identity: a rebuilt tool is
     /// another one), the header's ISA, ABI and view, and its contracts other
-    /// than the image's `origin` line and the lines naming per-function
+    /// than the image's `origin` line, the lines naming per-function
     /// declarations, receipts or linked libraries, whose content the
-    /// component digests cover. The earlier index's records, if any, come
-    /// with it.
+    /// component digests cover, and the wordings that only say some such line
+    /// exists. A project that gains a receipt reuses every component the
+    /// receipt's function does not reach. The earlier index's records, if
+    /// any, come with it.
     pub fn reuse(&self, header: &crate::Header, origin: &str) -> Result<Reuse, String> {
         let contracts = &header.contracts;
         if !self.reusable && self.reuse_index.is_none() {
@@ -277,7 +279,9 @@ impl IndexOptions {
         let file = ();
         let mut text = format!("{} {} {modified:?} {file:?}\n{} {} {}", exe.display(), meta.len(), header.isa, header.abi, header.view);
         let per_function = [crate::whole::DECLARED_BODY_PREFIX, crate::whole::PROVED_RECEIPT_PREFIX, crate::whole::LINKED_LIBRARY_PREFIX];
-        for contract in contracts.iter().filter(|line| *line != origin && !per_function.iter().any(|prefix| line.starts_with(prefix))) {
+        let presence = |line: &str| line == crate::whole::DECLARED_BODY_CONTRACT || line == crate::whole::PROVED_RECEIPT_CONTRACT
+            || crate::whole::is_linked_library_contract(line);
+        for contract in contracts.iter().filter(|line| *line != origin && !presence(line) && !per_function.iter().any(|prefix| line.starts_with(prefix))) {
             text.push('\n');
             text.push_str(contract);
         }
@@ -670,6 +674,27 @@ mod tests {
         back.clear();
         flate2::bufread::MultiGzDecoder::new(empty.as_slice()).read_to_end(&mut back).map_err(|e| e.to_string())?;
         assert!(back.is_empty());
+        Ok(())
+    }
+
+    /// A project gaining receipts, declarations or links keeps the fingerprint:
+    /// the component digests decide what such a line touches. Any other
+    /// header contract still changes it.
+    #[test]
+    fn presence_lines_leave_the_reuse_fingerprint_alone() -> Result<(), String> {
+        use crate::whole;
+        let options = super::IndexOptions { reusable: true, ..Default::default() };
+        let header = |extra: &[&str]| crate::Header {
+            sha1: "0".repeat(40), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(),
+            contracts: ["origin", "abi-v1"].iter().chain(extra).map(|line| (*line).to_owned()).collect(),
+        };
+        let fingerprint = |extra: &[&str]| options.reuse(&header(extra), "origin").map(|reuse| reuse.fingerprint);
+        let plain = fingerprint(&[])?;
+        let receipt = format!("{}0x100/ctx0: SHA-1 {}", whole::PROVED_RECEIPT_PREFIX, "1".repeat(40));
+        let declared = format!("{}0x200/ctx0: test", whole::DECLARED_BODY_PREFIX);
+        assert_eq!(fingerprint(&[whole::PROVED_RECEIPT_CONTRACT, &receipt])?, plain);
+        assert_eq!(fingerprint(&[whole::DECLARED_BODY_CONTRACT, &declared, whole::LINKED_LIBRARY_CONTRACT])?, plain);
+        assert_ne!(fingerprint(&["another contract"])?, plain);
         Ok(())
     }
 }
