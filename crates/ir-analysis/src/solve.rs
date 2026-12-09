@@ -464,6 +464,54 @@ struct Demand {
     widened: bool,
 }
 
+#[derive(Default)]
+struct Blockers {
+    lo: u128,
+    hi: Vec<usize>,
+}
+
+impl Blockers {
+    fn insert(&mut self, depth: usize) {
+        if depth < 128 {
+            self.lo |= 1u128 << depth;
+        } else if let Err(pos) = self.hi.binary_search(&depth) {
+            self.hi.insert(pos, depth);
+        }
+    }
+
+    fn remove(&mut self, depth: usize) {
+        if depth < 128 {
+            self.lo &= !(1u128 << depth);
+        } else if let Ok(pos) = self.hi.binary_search(&depth) {
+            self.hi.remove(pos);
+        }
+    }
+
+    fn last(&self) -> Option<usize> {
+        if let Some(&depth) = self.hi.last() {
+            Some(depth)
+        } else if self.lo != 0 {
+            Some(127 - self.lo.leading_zeros() as usize)
+        } else {
+            None
+        }
+    }
+
+    fn inherit(&mut self, mut child: Self) {
+        self.lo |= child.lo;
+        if !child.hi.is_empty() {
+            if self.hi.len() < child.hi.len() {
+                std::mem::swap(&mut self.hi, &mut child.hi);
+            }
+            for depth in child.hi {
+                if let Err(pos) = self.hi.binary_search(&depth) {
+                    self.hi.insert(pos, depth);
+                }
+            }
+        }
+    }
+}
+
 struct Frame {
     demand: Demand,
     cursor: usize,
@@ -471,7 +519,7 @@ struct Frame {
     via_hub: usize,
     visit: usize,
     // Ancestor cuts encountered in this subtree, including hits on scoped memo entries.
-    blockers: BTreeSet<usize>,
+    blockers: Blockers,
 }
 
 impl Frame {
@@ -481,19 +529,12 @@ impl Frame {
             cursor: 0,
             via_hub: 0,
             visit,
-            blockers: BTreeSet::new(),
+            blockers: Blockers::default(),
         }
     }
 
-    fn inherit(&mut self, mut child: BTreeSet<usize>) {
-        // Move the larger tree; only reinsert the smaller side. A backedge
-        // records one depth at the tip, not one update per intervening frame.
-        if self.blockers.len() < child.len() {
-            std::mem::swap(&mut self.blockers, &mut child);
-        }
-        for depth in child {
-            self.blockers.insert(depth);
-        }
+    fn inherit(&mut self, child: Blockers) {
+        self.blockers.inherit(child);
     }
 }
 
@@ -545,7 +586,10 @@ struct ProjectionScratch {
     on_path: Vec<Option<usize>>,
     /// Per graph node: the graph nodes reaching it through closure hubs only,
     /// sorted and without duplicates. Valid for one projection pass.
-    hub_preds: FxHashMap<usize, Vec<Node>>,
+    hub_preds: Vec<Option<Vec<Node>>>,
+    direct: FxHashMap<Observation, Witnesses>,
+    inherited: FxHashMap<Observation, Witnesses>,
+    sketches: FxHashMap<Observation, Witnesses>,
 }
 
 impl<'a> AddressGraph<'a> {
@@ -728,7 +772,6 @@ impl<'a> AddressGraph<'a> {
         // explicitly on such inputs rather than conflating independent paths.
         const MAX_DEMANDS: usize = 1_000_000;
         let mut remaining = MAX_DEMANDS;
-        let mut out = Projected::default();
         let mut rows = 0;
         // A completed demand covers another visit with additional blocked paths:
         // widening only removes transitions. It does NOT cover a visit that can
@@ -739,8 +782,26 @@ impl<'a> AddressGraph<'a> {
         // (adjacent in field order) share one traversal and emit their own rows.
         let mut group: Vec<(Field, Node, Option<&Witnesses>)> = Vec::new();
         let mut observations = observations.peekable();
-        let ProjectionScratch { pending, on_path, hub_preds } = scratch;
-        hub_preds.clear();
+        let ProjectionScratch {
+            pending,
+            on_path,
+            hub_preds,
+            direct: out_direct,
+            inherited: out_inherited,
+            sketches: out_sketches,
+        } = scratch;
+        pending.clear();
+        out_direct.clear();
+        out_inherited.clear();
+        out_sketches.clear();
+        if self.edges.len() > self.original {
+            for slot in hub_preds.iter_mut() {
+                *slot = None;
+            }
+            if hub_preds.len() < self.original {
+                hub_preds.resize_with(self.original, || None);
+            }
+        }
         while let Some(&(at, field, target)) = observations.next() {
             group.clear();
             group.push((field, target, g.field_origins.get(&(at, field, target))));
@@ -786,16 +847,16 @@ impl<'a> AddressGraph<'a> {
                     };
                     if step.affine.is_some() {
                         let dest = match kind {
-                            ProjectionKind::Direct => &mut out.direct,
-                            ProjectionKind::Inherited => &mut out.inherited,
-                            ProjectionKind::Aligned | ProjectionKind::Logical => &mut out.sketches,
+                            ProjectionKind::Direct => &mut *out_direct,
+                            ProjectionKind::Inherited => &mut *out_inherited,
+                            ProjectionKind::Aligned | ProjectionKind::Logical => &mut *out_sketches,
                         };
                         // The walk is shared; each observation's row attempt is not.
                         work.charge(group.len(), AFFINE_STAGE)?;
                         for &(field, target, origins) in &group {
                             let witness = match dest.entry((step.to, Field { offset, ..field }, target)) {
-                                Entry::Occupied(slot) => slot.into_mut(),
-                                Entry::Vacant(slot) => {
+                                std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(slot) => {
                                     rows += 1;
                                     projection_space(rows, limits.projection_rows)?;
                                     slot.insert(Witnesses::default())
@@ -858,10 +919,10 @@ impl<'a> AddressGraph<'a> {
                         on_path[d.at.0] = None;
                         // This traversal recreates its own cut; only strict
                         // ancestors constrain reuse by another branch.
-                        blockers.remove(&pending.len());
+                        blockers.remove(pending.len());
                         let scope = blockers
                             .last()
-                            .map_or(Scope::Global, |&depth| Scope::Under {
+                            .map_or(Scope::Global, |depth| Scope::Under {
                                 depth,
                                 visit: pending[depth].visit,
                             });
@@ -873,7 +934,11 @@ impl<'a> AddressGraph<'a> {
                 }
             }
         }
-        Ok(out)
+        Ok(Projected {
+            direct: out_direct.drain().collect(),
+            inherited: out_inherited.drain().collect(),
+            sketches: out_sketches.drain().collect(),
+        })
     }
 
     /// The frame's next backward step to a graph node, in the order an explicit
@@ -885,13 +950,21 @@ impl<'a> AddressGraph<'a> {
     fn next_step(
         &self,
         frame: &mut Frame,
-        hub_preds: &mut FxHashMap<usize, Vec<Node>>,
+        hub_preds: &mut [Option<Vec<Node>>],
         work: &mut FieldWork,
     ) -> Result<Option<Step<'a>>, String> {
         let at = frame.demand.at.0;
-        let preds = match hub_preds.entry(at) {
-            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
-            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(self.through_hubs(at, work)?),
+        let direct = &self.edges[at].backward;
+        if self.edges.len() <= self.original {
+            let step = direct.get(frame.cursor).copied();
+            if step.is_some() {
+                frame.cursor += 1;
+            }
+            return Ok(step);
+        }
+        let preds = match &mut hub_preds[at] {
+            Some(preds) => &*preds,
+            slot @ None => &*slot.insert(self.through_hubs(at, work)?),
         };
         if frame.cursor == 0 && frame.via_hub == 0 {
             // A frame's push charged its direct steps; these are charged here.
