@@ -19,15 +19,14 @@ const MAX_RANGE_KEYS: usize = 4;
 const MAX_RANGE_CANDIDATES: usize = 4 * MAX_RANGE_KEYS;
 const MAX_BLOCKS: usize = 768;
 const MAX_OPS: usize = 12_000;
-/// Resident guarded-variant nodes across all retained schemes. Variants of one
-/// function are built within this bound; the caller of [`build`] then evicts
-/// least recently used variants until the resident total fits it again.
+/// Guarded-variant nodes one function's variants may hold: [`build`] stays
+/// within it. Callers keep every built variant as long as the generic scheme.
 pub const MAX_HELD_NODES: usize = 128_000;
 const MAX_SOLVE_NODES: usize = 12_000;
 const MAX_WITNESSES: usize = 128;
 /// Requester entries the planner records across all callees. Past it a callee's
-/// requesters are no longer tracked: its variants are then released only with its
-/// generic scheme (or evicted), never early, so the bound costs no precision.
+/// requesters are no longer tracked; variants live as long as their generic
+/// scheme either way, so the bound costs no precision.
 const MAX_REQUESTERS: usize = 1 << 22;
 
 #[derive(Clone, Copy)]

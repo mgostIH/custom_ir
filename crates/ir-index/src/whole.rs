@@ -11,7 +11,7 @@ mod schedule;
 #[cfg(test)]
 mod tests;
 
-use ir_analysis::{discover::{Diagnostic, DiagnosticKind, Discovery, EdgeEvidence, Limits, ObservedTargetKind}, effects::{self, Effects}, extract::destination, frame::FrameContract, module::{self, AnalysisTimes, Scheme, components::callee_first}, project::{TargetKind, TargetOrigin}, specialization::{self, Key, MAX_HELD_NODES}};
+use ir_analysis::{discover::{Diagnostic, DiagnosticKind, Discovery, EdgeEvidence, Limits, ObservedTargetKind}, effects::{self, Effects}, extract::destination, frame::FrameContract, module::{self, AnalysisTimes, Scheme, components::callee_first}, project::{TargetKind, TargetOrigin}, specialization::{self, Key}};
 use crate::{CallEdge, EdgeKind, FunctionSummary};
 use ir_analysis::Pc;
 use arch_common::Abi;
@@ -38,7 +38,7 @@ pub use memory::HighWater;
 /// footprint variants. A callee's entries go once its last calling component
 /// has finished (exports stay to the end), so every caller sees all of its
 /// variants: which variants a call finds cannot depend on the schedule. One
-/// function's own variants are bounded by [`MAX_HELD_NODES`] when it builds them.
+/// function's own variants are bounded by [`specialization::MAX_HELD_NODES`] when it builds them.
 #[derive(Default)]
 struct Published {
     schemes: BTreeMap<Address, Arc<Scheme>>,
@@ -62,7 +62,6 @@ struct ComponentOutput {
     shared: Times,
     counts: specialization::Counts,
     audited: Vec<(Address, Effects)>,
-    evicted: usize,
 }
 
 /// One component's catalog entries, out of the shared slots while it is analyzed.
@@ -140,9 +139,9 @@ pub struct RunProfile {
     /// Region nodes presented to guarded solves, including failed solves.
     pub specialization_solver_nodes: usize,
     pub specialization_peak_held_nodes: usize,
-    /// Variants dropped least recently used first to stay within the resident bound.
+    /// Always 0: variants are no longer evicted by residency (kept for profile readers).
     pub specialization_evicted: usize,
-    /// Variants dropped because every caller that requested them was analyzed.
+    /// Variants dropped with their generic scheme once its last caller was analyzed.
     pub specialization_released: usize,
     /// Functions whose exported type summary exceeded the summary node limit and
     /// was re-derived without oversized callee summaries, or withheld.
@@ -211,6 +210,7 @@ impl RunProfile {
         self.widened_regions += other.widened_regions;
         self.scc_fallback_functions += other.scc_fallback_functions;
         self.range_effect_uses.extend(other.range_effect_uses);
+        self.range_effect_uses.truncate(effects::MAX_RANGE_USES);
         self.shared_components.extend(other.shared_components);
         self.largest_nodes = self.largest_nodes.max(other.largest_nodes);
         self.largest_scc = self.largest_scc.max(other.largest_scc);
@@ -1206,7 +1206,7 @@ fn build_once(
     options: BuildOptions<'_>,
     cache: cache::Cache,
     seed_code: Option<&dyn Fn(Address) -> bool>,
-    mut audit: Option<&mut Audit<'_>>,
+    audit: Option<&mut Audit<'_>>,
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
@@ -1529,7 +1529,6 @@ fn build_once(
         let mut profile = RunProfile { largest_scc: members.len(), ..Default::default() };
         let mut shared = Times::default();
         let mut specialization = specialization::Counts::default();
-        let mut evicted = 0;
         let mut audited = Vec::new();
         let mut cached_exports = Vec::new();
         for &i in &members {
@@ -1560,8 +1559,6 @@ fn build_once(
         let mut effect_exports = BTreeMap::new();
         let mut footprint_exports = Vec::new();
         let mut passed = Vec::new();
-        let mut staged_variants = VecDeque::new();
-        let mut staged_nodes = 0;
         let mut scc_uses = BTreeMap::<Address, CallerUse>::new();
         let mut scc_nodes = 0;
         let mut scc_lookups = 0usize;
@@ -1744,42 +1741,14 @@ fn build_once(
                     for &i in members {
                         let addr = addresses[i];
                         if let Some(export) = attempt_exports.get_mut(&addr) {
+                            // `build` keeps one function's variants within `MAX_HELD_NODES`.
                             let installed = specialization::build(specialization::Build {
                                 addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
                                 context: guarded, frame: &frames[&addr], private_stack_values,
                                 demand: &demands[i], imports: &schemes, code: Some(&code_facts),
                             }, export, &mut analysis_times, &mut specialization);
                             specialization.uses.clear();
-                            let mut own_variants = Vec::new();
-                            let mut own_nodes = 0;
-                            for (key, nodes) in installed {
-                                scc_nodes += nodes;
-                                if fallback {
-                                    staged_variants.push_back((addr, key, nodes));
-                                    staged_nodes += nodes;
-                                } else {
-                                    own_variants.push((key, nodes));
-                                    own_nodes += nodes;
-                                }
-                            }
-                            // Bound what one function's variants hold, from its own
-                            // variants alone: no other component's progress decides it.
-                            while own_nodes > MAX_HELD_NODES && let Some((key, nodes)) = own_variants.pop() {
-                                export.evict(key);
-                                own_nodes -= nodes;
-                                evicted += 1;
-                            }
-                            if fallback {
-                                // Keep earlier imports fixed across singleton attempts.
-                                // Only staged variants may make room for a new one.
-                                while staged_nodes > MAX_HELD_NODES {
-                                    let (callee, key, nodes) = staged_variants.pop_front().expect("over staged budget");
-                                    let scheme = attempt_exports.get_mut(&callee).or_else(|| exports.get_mut(&callee));
-                                    scheme.expect("staged scheme").evict(key);
-                                    staged_nodes -= nodes;
-                                    evicted += 1;
-                                }
-                            }
+                            scc_nodes += installed.iter().map(|&(_, nodes)| nodes).sum::<usize>();
                         }
                         // Effect variants live exactly as long as their generic summary
                         // and take no part in the type variants' resident bound.
@@ -1980,17 +1949,14 @@ fn build_once(
             }
         }
         Ok(ComponentOutput {
-            record, uses: scc_uses, passed, cached_exports, profile, shared, counts: specialization, audited, evicted,
+            record, uses: scc_uses, passed, cached_exports, profile, shared, counts: specialization, audited,
         })
     };
-    let outputs = schedule::run(jobs, &component_callees, &task, &mut load)?;
-    let mut catalog: Vec<CatalogEntry> = slots.into_iter()
-        .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).ok_or_else(|| "a catalog entry was not returned".to_owned()))
-        .collect::<Result<_, _>>()?;
-    // Merge in the callee-first order, as one serial pass would have.
+    // Merge in the callee-first order, as one serial pass would have, as soon
+    // as every earlier component has merged.
     let mut specialization = specialization::Counts::default();
-    let mut evicted = 0;
-    for out in outputs {
+    let mut audited = Vec::new();
+    schedule::run(jobs, &component_callees, &task, &mut |out: ComponentOutput| {
         for (callee, uses) in &out.uses {
             caller_use.entry(*callee).or_default().merge(uses);
         }
@@ -2002,14 +1968,11 @@ fn build_once(
         shared.include(&out.shared);
         profile.absorb(out.profile);
         specialization.absorb(out.counts);
-        evicted += out.evicted;
-        if let Some(audit) = audit.as_deref_mut() {
-            for (a, summary) in &out.audited {
-                audit(*a, summary);
-            }
-        }
-    }
-    profile.range_effect_uses.truncate(effects::MAX_RANGE_USES);
+        audited.extend(out.audited);
+    }, &mut load)?;
+    let mut catalog: Vec<CatalogEntry> = slots.into_iter()
+        .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).ok_or_else(|| "a catalog entry was not returned".to_owned()))
+        .collect::<Result<_, _>>()?;
     let mut published = published.into_inner().unwrap_or_else(PoisonError::into_inner);
     let peaks = peaks.into_inner().unwrap_or_else(PoisonError::into_inner);
     let cache = cache.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -2046,7 +2009,7 @@ fn build_once(
     profile.specialization_fallback = specialization.fallback;
     profile.specialization_solver_nodes = specialization.solver_nodes;
     profile.specialization_peak_held_nodes = published.peak;
-    profile.specialization_evicted = evicted;
+    profile.specialization_evicted = 0;
     profile.specialization_released = published.released;
     profile.specialization_kernel_us = us(specialization.kernel_solve);
     profile.specialization_witnesses = specialization.witnesses.into_iter().map(|w| SpecializationWitness {
@@ -2081,6 +2044,12 @@ fn build_once(
     // Which lookups a parallel build refused depends on its schedule.
     if jobs > 1 && refused {
         return Err(SERIAL_RERUN.into());
+    }
+    // Only the build whose rows these are shows its effect summaries.
+    if let Some(audit) = audit {
+        for (a, summary) in &audited {
+            audit(*a, summary);
+        }
     }
     if let Some(products) = products {
         products.evaluations_refused = refused;

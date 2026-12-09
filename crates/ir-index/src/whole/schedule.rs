@@ -8,7 +8,7 @@ use ir_analysis::discover::Discovery;
 use ir_core::provenance::Address;
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, BinaryHeap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
     sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc},
 };
 
@@ -49,16 +49,22 @@ impl Drop for Unwinding<'_> {
     }
 }
 
-/// Run `task` once per component on `jobs` threads (at least one), each
+/// Run `task` once per component on up to `jobs` threads (at least one), each
 /// after every component of `callees[id]`, while this thread answers the
-/// workers' rediscovery requests with `load`. The first error stops the run.
+/// workers' rediscovery requests with `load`. `merge` takes the results in
+/// component order as soon as each earlier one has merged, so at most the
+/// out-of-order window waits. The first error stops the run.
 pub(super) fn run<T: Send>(
     jobs: usize,
     callees: &[BTreeSet<usize>],
     task: &(dyn Fn(usize, &Reloader) -> Result<T, String> + Sync),
+    merge: &mut (dyn FnMut(T) + Send),
     load: &mut dyn FnMut(Address) -> Result<Discovery, String>,
-) -> Result<Vec<T>, String> {
+) -> Result<(), String> {
     let n = callees.len();
+    if n == 0 {
+        return Ok(());
+    }
     let mut users = vec![Vec::new(); n];
     for (id, set) in callees.iter().enumerate() {
         for &callee in set {
@@ -72,13 +78,14 @@ pub(super) fn run<T: Send>(
         error: None,
     });
     let wake = Condvar::new();
-    let results: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    // The next component to merge, and finished results waiting for it.
+    let merged = Mutex::new((0usize, BTreeMap::<usize, T>::new(), merge));
     let (requests, served) = mpsc::channel::<Request>();
     std::thread::scope(|scope| {
-        for _ in 0..jobs.max(1) {
+        for _ in 0..jobs.clamp(1, n) {
             let reloader = Reloader(requests.clone());
-            let (state, wake, results, users) = (&state, &wake, &results, &users);
-            scope.spawn(move || {
+            let (state, wake, merged, users) = (&state, &wake, &merged, &users);
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
                 let _unwinding = Unwinding(state, wake);
                 loop {
                     let id = {
@@ -94,26 +101,40 @@ pub(super) fn run<T: Send>(
                         }
                     };
                     let result = task(id, &reloader);
-                    let mut s = lock(state);
+                    let ok = result.is_ok();
                     match result {
                         Ok(value) => {
-                            *lock(&results[id]) = Some(value);
-                            s.finished += 1;
-                            for &user in &users[id] {
-                                s.remaining[user] -= 1;
-                                if s.remaining[user] == 0 {
-                                    s.ready.push(Reverse(user));
-                                }
+                            let mut m = lock(merged);
+                            let (next, pending, merge) = &mut *m;
+                            pending.insert(id, value);
+                            while let Some(value) = pending.remove(next) {
+                                merge(value);
+                                *next += 1;
                             }
                         }
                         Err(error) => {
-                            s.error.get_or_insert(error);
+                            lock(state).error.get_or_insert(error);
+                        }
+                    }
+                    let mut s = lock(state);
+                    if ok {
+                        s.finished += 1;
+                        for &user in &users[id] {
+                            s.remaining[user] -= 1;
+                            if s.remaining[user] == 0 {
+                                s.ready.push(Reverse(user));
+                            }
                         }
                     }
                     drop(s);
                     wake.notify_all();
                 }
             });
+            if let Err(error) = spawned {
+                lock(state).error.get_or_insert_with(|| format!("starting a component worker: {error}"));
+                wake.notify_all();
+                break;
+            }
         }
         drop(requests);
         for (entry, reply) in served {
@@ -122,12 +143,11 @@ pub(super) fn run<T: Send>(
         }
     });
     let state = state.into_inner().unwrap_or_else(PoisonError::into_inner);
-    if let Some(error) = state.error {
-        return Err(error);
+    match state.error {
+        Some(error) => Err(error),
+        None if state.finished == n => Ok(()),
+        None => Err("a component was never analyzed".into()),
     }
-    results.into_iter()
-        .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).ok_or_else(|| "a component was never analyzed".to_owned()))
-        .collect()
 }
 
 #[cfg(test)]
@@ -152,14 +172,19 @@ mod tests {
                 super::lock(&finished).insert(id);
                 Ok(id * 10)
             };
-            let out = run(jobs, &callees, &task, &mut |_| Err("no rediscovery".into()))?;
+            let mut out = Vec::new();
+            run(jobs, &callees, &task, &mut |value| out.push(value), &mut |_| Err("no rediscovery".into()))?;
+            // Results merge in component order whatever order they finish in.
             assert_eq!(out, [0, 10, 20, 30, 40]);
             if jobs == 1 {
                 assert_eq!(*super::lock(&started), [0, 1, 2, 3, 4]);
             }
         }
         let failing = |id: usize, _: &super::Reloader| if id == 2 { Err("boom".to_owned()) } else { Ok(()) };
-        assert_eq!(run(4, &callees, &failing, &mut |_| Err("none".into())), Err("boom".into()));
+        assert_eq!(run(4, &callees, &failing, &mut |()| {}, &mut |_| Err("none".into())), Err("boom".into()));
+        // More threads than components, and no components, both run.
+        assert_eq!(run(1 << 20, &callees[..1], &failing, &mut |()| {}, &mut |_| Err("none".into())), Ok(()));
+        assert_eq!(run(8, &[], &failing, &mut |()| {}, &mut |_| Err("none".into())), Ok(()));
         Ok(())
     }
 
@@ -169,7 +194,8 @@ mod tests {
         let mut served = 0;
         let task = |_: usize, reloader: &super::Reloader| reloader.load(ir_core::provenance::Address { context: ir_core::ast::ContextId(0), pc: 4 })
             .map(|found| found.functions.len());
-        let out = run(2, &callees, &task, &mut |_| { served += 1; Ok(Default::default()) })?;
+        let mut out = Vec::new();
+        run(2, &callees, &task, &mut |value| out.push(value), &mut |_| { served += 1; Ok(Default::default()) })?;
         assert_eq!((out, served), (vec![0; 4], 4));
         Ok(())
     }
