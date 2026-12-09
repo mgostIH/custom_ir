@@ -141,6 +141,160 @@ fn x86_executable(entry: u64, code: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_analysis::{discover::{Limits, discover}, frame::FrameContract, project::{Project, Verification}, view::{self, IrView}};
+    use ir_core::ast::{Bits, RegId, Width};
+    use ir_sat::spec::{BinaryExit, Byte, Contract, ExactLimits, Output, Region, RegionKind, Source, Verdict, WordInit, exact};
+    use serde_json::json;
+
+    let dir = TestDir::new();
+    let asm = dir.0.join("return.s");
+    let path = dir.0.join("return.elf");
+    fs::write(&asm, "
+        .text
+        .globl receipt_caller
+        .type receipt_caller,@function
+    receipt_caller:
+        push %rdi
+        call receipt_leaf
+        pop %rdi
+        add %rdi,%rax
+        ret
+        .size receipt_caller,.-receipt_caller
+        .type receipt_leaf,@function
+    receipt_leaf:
+        push %rbx
+        mov %rdi,%rbx
+        lea 5(%rbx),%rax
+        pop %rbx
+        ret
+        .size receipt_leaf,.-receipt_leaf
+        .type bad_slot,@function
+    bad_slot:
+        movq $0,(%rsp)
+        ret
+        .size bad_slot,.-bad_slot
+        .type bad_sp,@function
+    bad_sp:
+        ret $8
+        .size bad_sp,.-bad_sp
+    ")?;
+    let assembled = Command::new("cc")
+        .args(["-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none,-e,receipt_caller", "-o"])
+        .arg(&path).arg(&asm).output()?;
+    assert!(assembled.status.success(), "{}", String::from_utf8_lossy(&assembled.stderr));
+    let elf_path = path.to_str().ok_or("non-UTF8 ELF path")?;
+    let spec = dir.0.join("receipt.ir");
+    let contract = dir.0.join("receipt.json");
+    let receipts = dir.0.join("receipts");
+    fs::write(&spec, "fn @leaf(%x: bv64) -> bv64 {
+        entry: %result: bv64 = add %x, 5:bv64
+        ret %result
+    }")?;
+    fs::write(&contract, serde_json::to_vec(&json!({
+        "registers": ([3,7].map(|id| json!({"id":id, "init":{"range":{"width":64,"lo":0,"hi":"0xffffffffffffffff"}}}))),
+        "preserved": [2], "binary_args": [], "spec_args": [{"register":7}],
+        "outputs": [{"binary":{"register":0},"spec":{"return":0}}],
+        "binary_exit":"return", "binary_bus":"flat", "spec_bus":"flat"
+    }))?)?;
+    let verify = |symbol| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+            .args(["verify", "--require", "exact-total", "--elf", elf_path, "--symbol", symbol, "--spec"])
+            .arg(&spec).arg("--contract").arg(&contract).arg("--export-summary").arg(&receipts)
+            .output()?)
+    };
+    for (symbol, reason) in [("bad_slot", "return-address slot is not proved intact"), ("bad_sp", "SP = entry SP + 8")] {
+        let out = verify(symbol)?;
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(reason), "{out:?}");
+        assert!(!receipts.exists(), "rejected receipt left a project");
+        println!("{symbol} rejected: {reason}");
+    }
+    let proof = verify("receipt_leaf")?;
+    assert!(proof.status.success(), "{}\n{}", String::from_utf8_lossy(&proof.stdout), String::from_utf8_lossy(&proof.stderr));
+    let proof = String::from_utf8(proof.stdout)?;
+    assert!(proof.contains("exit SP = entry SP + 8") && proof.contains("DRAT refutation (independently checked)"), "{proof}");
+    println!("{proof}");
+
+    let project_path = receipts.to_str().ok_or("non-UTF8 receipt path")?;
+    let live = String::from_utf8(run(&["--elf", elf_path, "--symbol", "receipt_caller", "--project", project_path,
+        "--use-summaries", "--format", "brief"])?)?;
+    assert!(live.contains("1 scalar inlines; 0 stateful interfaces; 0 retained call sites")
+        && live.contains("strict frame proof of SP + 8 and return-slot integrity"), "{live}");
+    let index = dir.0.join("proved.index");
+    let index_path = index.to_str().ok_or("non-UTF8 index path")?;
+    run(&["--elf", elf_path, "--project", project_path, "--index-all", "--index-out", index_path, "--jobs", "1"])?;
+    let serial = fs::read(&index)?;
+    for jobs in ["4", "8", "12"] {
+        let parallel = dir.0.join(format!("proved-{jobs}.index"));
+        run(&["--elf", elf_path, "--project", project_path, "--index-all",
+            "--index-out", parallel.to_str().ok_or("non-UTF8 index path")?, "--jobs", jobs])?;
+        assert_eq!(serial, fs::read(parallel)?, "jobs={jobs}");
+    }
+    let index = ir_index::Index::read(serial.as_slice())?;
+    assert!(index.functions.iter().any(|row| row.name == "receipt_leaf" && row.proved_receipt_here));
+    let caller = index.functions.iter().find(|row| row.name == "receipt_caller").ok_or("missing caller row")?;
+    assert!(caller.proved_receipt && caller.machine_returns != 0, "{caller:?}");
+
+    let project = Project::load(&receipts)?;
+    let [receipt] = project.summaries.as_slice() else { return Err("missing sealed stack return".into()); };
+    assert_eq!(receipt.stack_return_adjust(), Some(8));
+    let Verification::ExactSatDrat { cnf_sha1, drat_sha1 } = &receipt.verification else { return Err("missing DRAT".into()); };
+    let proof_path = receipts.join(format!("facts/proofs/{drat_sha1}.drat"));
+    let drat = fs::read_to_string(&proof_path)?;
+    let dimacs = fs::read(receipts.join(format!("facts/proofs/{cnf_sha1}.cnf")))?;
+    let cnf = sat_types::dimacs::parse_dimacs(&dimacs, sat_types::dimacs::ParseOptions { relaxed: false })
+        .map_err(|error| format!("{error:?}"))?.cnf;
+    sat_testkit::rup::check_drat(&cnf, &drat)?;
+    let raw = fs::read(&path)?;
+    let image = ir_cli::elf::Executable::load(&raw, None)?;
+    let mappings = image.mappings();
+    let abi = &arch_x86::SYSV;
+    let bound = project.bind_summaries(&raw, "x86", "sysv", abi, |at, len| {
+        mappings.iter().find_map(|m| {
+            let delta = at.pc.checked_sub(m.guest.pc)?;
+            if delta.checked_add(len)? > m.len { return None; }
+            let start = usize::try_from(m.file_offset + delta).ok()?;
+            raw.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+        }).ok_or_else(|| "missing code bytes".into())
+    })?;
+    let lift = arch_x86::assume_canonical_memory_and_control_targets();
+    let entry = image.entry;
+    let end = entry.pc + image.extent(entry).ok_or("missing fixture caller extent")?;
+    let found = discover(&[entry], abi, &[], Limits { max_functions: 1, ..Limits::default() }, |at| {
+        if at.pc < entry.pc { return Ok(None); }
+        image.decode(at, Some(end), &lift)
+    }, None)?;
+    let caller = view::prepare_module(&found, abi, FrameContract::AbiPrivateLocals, IrView::Canonical, Some(&bound), Default::default())?;
+    assert_eq!(caller.summary.as_ref().ok_or("omitted L3")?.applied.len(), 1);
+    let caller = &caller.functions[&entry];
+    let expected = ir_core::text::parse("fn @caller(%x: bv64) -> (bv64, bv64) {
+        entry: %double: bv64 = add %x, %x
+        %res: bv64 = add %double, 5:bv64
+        ret %res, 0x1008:bv64
+    }")?;
+    let mut stack = vec![Byte::ANY; 0x28];
+    let token = 0x42_0000u64;
+    for (byte, value) in stack[0x20..].iter_mut().zip(token.to_le_bytes()) { *byte = Byte::fixed(value); }
+    let observations = Contract {
+        registers: [
+            (RegId(7), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
+            (arch_x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, 0x1000))),
+        ].into(),
+        regions: vec![Region { base: 0xfe0, bytes: stack, kind: RegionKind::Ram }],
+        spec_args: vec![Source::Register(RegId(7))],
+        outputs: vec![(Output::Register(RegId(0)), Output::Return(0)), (Output::Register(arch_x86::RSP), Output::Return(1))],
+        binary_exit: BinaryExit::Indirect(ir_core::provenance::Address { context: arch_x86::LONG, pc: token }),
+        ..Contract::default()
+    };
+    let verdict = exact(caller, &expected, &observations, ExactLimits { drat: true, ..Default::default() })?;
+    assert!(matches!(verdict, Verdict::ProvedEquivalent { certificate: ir_sat::spec::Certificate::Drat(_) }), "{verdict:?}");
+    println!("L3 caller: exact lifted return to entry token; saved local contributes to rax; exit rsp=entry rsp+8");
+    fs::write(proof_path, drat.strip_suffix("0\n").ok_or("missing empty clause")?)?;
+    assert!(Project::load(&receipts).expect_err("mutant proof was admitted").contains("proof SHA-1 mismatch"));
+    Ok(())
+}
+
+#[test]
 fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<(), String> {
     let dir = TestDir::new();
     let image = dir.0.join("fp.elf");

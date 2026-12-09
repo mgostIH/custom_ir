@@ -11,7 +11,7 @@ fn next_block(f: &Function) -> Result<BlockId, String> {
 fn edge(block: BlockId) -> Edge { Edge { block, args: vec![] } }
 
 pub(super) fn materialize(
-    f: &mut Function, provenance: &mut Provenance, call: BlockId, fresh: &mut Fresh, plan: &Plan<'_>,
+    f: &mut Function, provenance: &mut Provenance, call: BlockId, fresh: &mut Fresh, plan: &Plan<'_>, abi: &arch_common::Abi<'_>,
 ) -> Result<Option<BlockId>, String> {
     let n = call.0 as usize;
     let Term::Call { context, target, continuation } = f.blocks[n].term.clone() else {
@@ -60,6 +60,21 @@ pub(super) fn materialize(
                 insts.push(Inst {
                     results: vec![], op: Op::WriteReg(RegId(register.register), width), args: vec![replace(val)],
                 });
+            }
+            if let Some(adjust) = plan.summary.record.stack_return_adjust() {
+                // The lifted CALL has already written its slot and decremented SP.
+                // Only the substituted edge performs the matching pop here.
+                let width = abi.pointer_width;
+                let sp = abi.stack_pointer;
+                let current = fresh.emit(&mut insts, width, Op::ReadReg(sp, width), vec![])?;
+                let arch_common::ReturnAddress::Stack { endian, .. } = abi.return_address else {
+                    return Err("stack-return projection requires a stack-based return ABI".into());
+                };
+                fresh.emit(&mut insts, width, Op::ReadMem(Access { width, endian, align: 1 }), vec![current.clone()])?;
+                let next = fresh.emit(&mut insts, width, Op::Binary(Binary::Add), vec![
+                    current, Operand::Imm(Bits::from_u64(width, adjust.into())),
+                ])?;
+                insts.push(Inst { op: Op::WriteReg(sp, width), args: vec![next], results: vec![] });
             }
             Term::Jump(continuation.clone())
         } else {

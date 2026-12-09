@@ -182,6 +182,11 @@ pub const WIN64: arch_common::Abi<'static> = arch_common::Abi {
 fn long_mode_code_pointer(value: u64) -> Option<ir_core::provenance::Address> {
     canonical(value).then_some(ir_core::provenance::Address { context: LONG, pc: value })
 }
+/// Full long-mode physical register bank used by receipt body models.
+pub fn registers() -> impl Iterator<Item = (RegId, Width)> {
+    (0..=47).map(RegId).filter_map(|reg| Some((reg, X86.register(reg)?.width)))
+}
+
 impl Lifter for X86 {
     fn register(&self, id: RegId) -> Option<RegDesc> {
         const NAMES: [&str; 24] = [

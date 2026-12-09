@@ -146,6 +146,9 @@ pub fn substitute_with_inputs(
             let callee = callee.ok_or("call target or execution context is not direct")?;
             let summary = summaries.get(&callee).ok_or("no bound summary for this target and execution context")?;
             validated.entry(callee).or_insert_with(|| validate(summary, abi, projection)).as_ref().map_err(Clone::clone)?;
+            if summary.record.stack_return_adjust().is_some() && crate::frame::is_tail_call(f, &block.term) {
+                return Err("stack-return receipt requires a call with a machine continuation".into());
+            }
             let contract = &summary.record.contract;
             for binding in contract.parameters.iter().chain(&contract.results) {
                 if register_widths.get(&RegId(binding.register)).is_some_and(|w: &Width| w.bits() != binding.width) {
@@ -204,13 +207,17 @@ pub fn substitute_with_inputs(
             let mut fresh = Fresh::new(&view);
             for (n, plan) in plans.into_iter().enumerate().filter_map(|(n, plan)| Some((n, plan?))) {
                 let site = Site::Term(BlockId(n as u32));
-                let fallback = inline::materialize(&mut view, &mut provenance, BlockId(n as u32), &mut fresh, &plan)?;
+                let fallback = inline::materialize(&mut view, &mut provenance, BlockId(n as u32), &mut fresh, &plan, abi)?;
                 let record = &plan.summary.record;
                 let mode = ApplicationMode::from(&record.verification);
+                let reason = match record.stack_return_adjust() {
+                    Some(adjust) => format!("{}; normal stack return pops {adjust} bytes from the intact call slot", plan.reason),
+                    None => plan.reason,
+                };
                 if let Some(fallback) = fallback { fallbacks.push((applied.len(), fallback)); }
                 applied.push(Application {
                     callee: plan.callee, site, pc: pc(site), mode, projection, guarded: false,
-                    contract: record.contract.clone(), reason: plan.reason,
+                    contract: record.contract.clone(), reason,
                 });
             }
         }
@@ -272,7 +279,7 @@ fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Re
     if record.guarded_return.is_some() {
         return Err("guarded postcondition is not an executable result model".into());
     }
-    crate::frame::bare_return(abi)?;
+    record.check_call_return(abi)?;
     if !matches!(c.stack, SummaryStack::None) && projection != Projection::AbiPrivate {
         return Err("callee needs the ABI-private stack projection".into());
     }
@@ -290,8 +297,11 @@ fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Re
     {
         return Err("spec and typed ABI register bindings disagree".into());
     }
-    if abi.callee_saved.iter().copied().chain([abi.stack_pointer]).any(|r| !c.preserved.contains(&r.0)) {
-        return Err("receipt does not preserve all ABI callee-saved registers and SP".into());
+    let stack_return = record.stack_return_adjust().is_some();
+    if abi.callee_saved.iter().any(|r| (!stack_return || *r != abi.stack_pointer) && !c.preserved.contains(&r.0))
+        || (!stack_return && !c.preserved.contains(&abi.stack_pointer.0))
+    {
+        return Err("receipt does not preserve all ABI callee-saved registers and does not model the required SP behavior".into());
     }
     if c.preconditions.iter().any(|g| !c.parameters.iter().any(|p| p.register == g.register && p.width == g.width)) {
         return Err("guard does not bind a typed spec parameter".into());

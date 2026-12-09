@@ -117,6 +117,14 @@ pub(super) fn invalidate(dir: &Path) -> Result<DirLock, String> {
     Ok(DirLock { _file: file })
 }
 
+pub(super) fn check(name: &str, proof: &Proof) -> Result<sat_testkit::rup::DrupStats, String> {
+    let formula = parse_dimacs(&proof.dimacs, ParseOptions { relaxed: false })
+        .map_err(|error| format!("{name}: CNF does not parse: {error:?}"))?;
+    let text = std::str::from_utf8(&proof.drat).map_err(|_| format!("{name}: DRAT proof is not text"))?;
+    sat_testkit::rup::check_drat_bounded(&formula.cnf, text, CHECK_WORK)
+        .map_err(|error| format!("{name}: DRAT refutation not certified: {error}"))
+}
+
 impl<'a> Proofs<'a> {
     /// Starts a certified run in `dir`, removing an earlier run's manifest.
     pub(super) fn begin(dir: &'a Path) -> Result<Self, String> {
@@ -133,11 +141,7 @@ impl<'a> Proofs<'a> {
         let (cnf, drat) = (self.dir.join(format!("{name}.cnf")), self.dir.join(format!("{name}.drat")));
         publish(&cnf, &proof.dimacs)?;
         publish(&drat, &proof.drat)?;
-        let formula = parse_dimacs(&proof.dimacs, ParseOptions { relaxed: false })
-            .map_err(|error| format!("{name}: CNF does not parse: {error:?}"))?;
-        let text = std::str::from_utf8(&proof.drat).map_err(|_| format!("{name}: DRAT proof is not text"))?;
-        let stats = sat_testkit::rup::check_drat_bounded(&formula.cnf, text, CHECK_WORK)
-            .map_err(|error| format!("{name}: DRAT refutation not certified: {error}"))?;
+        let stats = check(name, proof)?;
         self.refutations.push(Refutation {
             name: name.to_owned(),
             cnf: format!("{name}.cnf"), cnf_sha1: digest(&proof.dimacs),

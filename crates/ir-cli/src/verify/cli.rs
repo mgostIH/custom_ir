@@ -15,6 +15,7 @@ Choose one source:\n\
   --guest-ir GUEST.ir                      already lifted mnemonic IR\n\
   --elf GAME.elf --rom GAME.gba (--symbol NAME | --entry ADDRESS) [--mode arm|thumb]\n\
                                            independently checked ELF/ROM pair\n\
+  --elf FILE --symbol NAME                 x86-64 ELF leaf receipt; requires --export-summary\n\
   --rom GAME.gba --entry ADDRESS --mode arm|thumb\n\
                                            raw GBA ROM, absolute Game Pak address\n\
   --fixture                                built-in Thumb adds r0,#1; bx lr\n\
@@ -83,6 +84,7 @@ Real checksum example: --demo CalculateChecksum --real --fuzz";
 pub(super) enum Guest<'a> {
     Ir(&'a Path),
     Elf { elf: &'a Path, rom: &'a Path, entry: ElfEntry<'a>, mode: Option<ContextId> },
+    StackElf { elf: &'a Path, symbol: &'a str },
     Raw { rom: &'a Path, entry: u64, mode: ContextId },
     Fixture,
 }
@@ -229,6 +231,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
                 Guest::Elf { elf, rom, entry: ElfEntry::Symbol(name), mode },
             (None, Some(elf), Some(rom), Some(addr), None, mode, false) =>
                 Guest::Elf { elf, rom, entry: ElfEntry::Address(addr), mode },
+            (None, Some(elf), None, None, Some(symbol), None, false) => Guest::StackElf { elf, symbol },
             (None, None, Some(rom), Some(entry), None, Some(mode), false) => Guest::Raw { rom, entry, mode },
             (None, None, None, None, None, None, true) => Guest::Fixture,
             _ => return Err("choose --guest-ir, --elf with --rom and exactly one --symbol/--entry, raw --rom with --entry and --mode, or --fixture".into()),
@@ -266,11 +269,19 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     if (houdini || trace_obligations) && !matches!(check, Check::Exact { .. }) {
         return Err("--houdini and --trace-obligations require --sat".into());
     }
+    let stack_elf = matches!(input, Input::Files { guest: Guest::StackElf { .. }, .. });
+    if stack_elf && (export_summary.is_none() || !matches!(check, Check::Exact { .. })
+        || aligned || houdini || trace_obligations || counterexample.is_some()
+        || callee_summary.is_some())
+    {
+        return Err("x86-64 ELF verification needs exact --export-summary without alternate views or replay".into());
+    }
     if export_summary.is_some() {
         if aligned { return Err("--export-summary requires the lossless GBA lift".into()); }
         let (demo_name, entry_range) = match &input {
             Input::Demo { name, real: Some(_), mutant: false, entry_range, .. } => (Some(*name), *entry_range),
             Input::Files { guest: Guest::Elf { entry: ElfEntry::Symbol(_), .. }, .. } => (None, None),
+            Input::Files { guest: Guest::StackElf { .. }, .. } => (None, None),
             Input::Demo { .. } | Input::Files { .. } => {
                 return Err("--export-summary requires a real, non-mutated --demo, or --elf and --rom with --symbol".into());
             }
@@ -278,6 +289,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         match check {
             // An exact receipt records a narrowed entry range as a precondition.
             Check::Exact { proof_dir: None, .. } => {}
+            Check::Exact { proof_dir: Some(_), .. } if stack_elf => {}
             Check::Exact { proof_dir: Some(_), .. } => {
                 return Err("--export-summary records sat-smt certificates; DRAT proofs (--proof-dir) are not exported".into());
             }
@@ -298,7 +310,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         let supported = match &input {
             Input::Demo { real, inductive, .. } => real.is_some() && !inductive,
             Input::Files { guest: Guest::Elf { entry, .. }, .. } => matches!(entry, ElfEntry::Symbol(_)),
-            Input::Files { guest: Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture, .. } => false,
+            Input::Files { guest: Guest::StackElf { .. } | Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture, .. } => false,
         };
         if seen.contains("--mode") || seen.contains("--lift-budget") {
             return Err("--callee-summary composes the canonical discovery L1 itself; --mode and --lift-budget do not apply".into());

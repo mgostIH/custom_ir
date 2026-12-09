@@ -8,7 +8,7 @@ use ir_analysis::project::Project;
 use ir_core::provenance::Address;
 use ir_index::ObjectName;
 use ir_passes::ReadOnlyImage;
-use ir_report::dossier::Image;
+use ir_report::dossier::{Image, ImageMapping};
 
 use super::{Inspection, index::ImportRef, options::Options, target::Target};
 use crate::{elf, pe};
@@ -100,6 +100,52 @@ pub(crate) fn elf_decode(
     image.decode(at, end, lifter)
 }
 
+fn file_body<'a>(raw: &'a [u8], mappings: &[ImageMapping], entry: Address, len: u64, loaded: &[u8]) -> Result<&'a [u8], String> {
+    let body = mappings.iter().find_map(|mapping| {
+        let offset = entry.pc.checked_sub(mapping.guest.pc)?;
+        if entry.context != mapping.guest.context || offset.checked_add(len)? > mapping.len { return None; }
+        let begin = usize::try_from(mapping.file_offset.checked_add(offset)?).ok()?;
+        raw.get(begin..begin.checked_add(usize::try_from(len).ok()?)?)
+    }).ok_or_else(|| format!("receipt extent is not file-backed executable code at {entry:?}"))?;
+    if len == 0 || body != loaded {
+        return Err(format!("receipt code does not match the loaded bytes at {entry:?}"));
+    }
+    Ok(body)
+}
+
+pub(crate) fn elf_body_bytes<'a>(image: &elf::Executable, raw: &'a [u8], mappings: &[ImageMapping], entry: Address, len: u64) -> Result<&'a [u8], String> {
+    if image.extent(entry) != Some(len) { return Err(format!("receipt extent differs from the ELF function at {entry:?}")); }
+    let actual = image.bytes(entry.pc).and_then(|bytes| bytes.get(..usize::try_from(len).ok()?))
+        .ok_or_else(|| format!("receipt extent is not mapped at {entry:?}"))?;
+    file_body(raw, mappings, entry, len, actual)
+}
+
+fn bind_receipts<'a>(options: &mut Options, target: Target, raw: &'a [u8],
+    fetch: impl Fn(Address, u64) -> Result<&'a [u8], String>,
+) -> Result<(), String> {
+    let Some(project) = options.project.as_ref().filter(|p| options.export_ir.is_none() && !p.summaries.is_empty()) else {
+        return Ok(());
+    };
+    if options.assume_default_mxcsr {
+        return Err("stack-return receipts require the default executable lift, without --assume-default-mxcsr".into());
+    }
+    let (isa, name) = target.identity();
+    let abi = target.abi();
+    let fetch = |entry, len| {
+        if !project.manifest.code.is_empty() && !project.admits_code(entry, len) {
+            return Err(format!("receipt extent excluded by project code ranges at {entry:?}"));
+        }
+        fetch(entry, len)
+    };
+    if options.use_summaries {
+        options.bound = Some(project.bind_summaries(raw, isa, name, abi, fetch)?);
+    } else {
+        let frame = super::index::project_contract(project, FrameContract::AbiPrivateLocals)?;
+        options.proved = ir_index::driver::proved_bodies(Some(project), raw, (isa, name), abi, frame, arch_x86::registers(), &[], fetch)?;
+    }
+    Ok(())
+}
+
 pub(crate) struct PeDecoder<'a> {
     image: &'a pe::Executable,
     readonly: ReadOnlyImage<'a>,
@@ -175,7 +221,7 @@ struct Loaded<'a> {
     import_refs: Vec<ImportRef>,
 }
 
-pub(super) fn run(kind: Kind, path: &Path, options: &Options, out: &mut impl Write) -> Result<(), String> {
+pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let assume_mxcsr = options.assume_default_mxcsr;
@@ -187,6 +233,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &Options, out: &mut impl Wri
             let lifter = elf::analysis_lifter(assume_mxcsr);
             let readonly = image.readonly();
             let mappings = image.mappings();
+            bind_receipts(options, kind.target(), &bytes, |entry, len| elf_body_bytes(&image, &bytes, &mappings, entry, len))?;
             let origin = image.origin(assume_mxcsr);
             let selected = select(options, |name| elf_symbol(&image, name), |pc| image.code_end(pc))?;
             let starts = image.functions.keys().copied()
@@ -214,6 +261,13 @@ pub(super) fn run(kind: Kind, path: &Path, options: &Options, out: &mut impl Wri
             let lifter = pe::analysis_lifter(assume_mxcsr);
             let readonly = image.readonly();
             let mappings = image.mappings();
+            bind_receipts(options, kind.target(), &bytes, |entry, len| {
+                if image.functions.get(&entry).is_none_or(|&(_, size)| size != len) {
+                    return Err(format!("receipt extent differs from the PE function at {entry:?}"));
+                }
+                let actual = image.code_bytes(entry, len).ok_or_else(|| format!("receipt extent is not executable at {entry:?}"))?;
+                file_body(&bytes, &mappings, entry, len, actual)
+            })?;
             let origin = image.origin(assume_mxcsr);
             let selected = select(options, |name| pe_symbol(&image, name), |pc| image.code_end(pc))?;
             let project = options.project.as_ref();

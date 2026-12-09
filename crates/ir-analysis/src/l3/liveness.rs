@@ -242,7 +242,8 @@ pub(super) fn reject(
             let live = &ins[continuation.block.0 as usize];
             let c = &candidate.summary.record.contract;
             let unmodeled = live.regs.iter().filter(|r| {
-                !c.preserved.contains(&r.0) && !c.results.iter().any(|p| p.register == r.0)
+                !(c.preserved.contains(&r.0) || c.results.iter().any(|p| p.register == r.0)
+                    || **r == calls.abi.stack_pointer && candidate.summary.record.stack_return_adjust().is_some())
             }).map(|r| format!("r{}", r.0)).collect::<Vec<_>>();
             let reason = if !unmodeled.is_empty() {
                 format!("continuation may observe unmodeled register outputs: {}", unmodeled.join(", "))

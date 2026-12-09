@@ -57,6 +57,7 @@ pub(super) fn guest(source: Guest<'_>, aligned: bool, budget: usize) -> Result<F
         }
         Guest::Raw { rom, entry, mode } => raw_guest(&read_rom(rom)?, entry, mode, aligned, budget),
         Guest::Fixture => raw_guest(&FIXTURE_ROM, FIXTURE_ENTRY, THUMB, aligned, budget),
+        Guest::StackElf { .. } => Err("x86-64 ELF leaf receipt requires the stack-return verifier".into()),
     }
 }
 

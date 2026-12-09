@@ -386,7 +386,7 @@ impl Executable {
     }
 
     /// The bytes loaded at `at` to the end of their segment.
-    fn bytes(&self, at: u64) -> Option<&[u8]> {
+    pub(crate) fn bytes(&self, at: u64) -> Option<&[u8]> {
         let (start, data) = self.memory.iter().rev().find(|(start, _)| *start <= at)?;
         data.get(usize::try_from(at - start).ok()?..).filter(|rest| !rest.is_empty())
     }

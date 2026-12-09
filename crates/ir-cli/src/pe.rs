@@ -269,6 +269,14 @@ impl Executable {
         Some(self.base + u64::from(self.code_rva_end(self.rva(pc)?)?))
     }
 
+    pub(crate) fn code_bytes(&self, address: Address, len: u64) -> Option<&[u8]> {
+        if address.context != LONG { return None; }
+        let rva = self.rva(address.pc)?;
+        let section = self.section(rva).filter(|s| s.flags & EXECUTE != 0)?;
+        let start = (rva - section.start) as usize;
+        section.bytes.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+    }
+
     pub fn decode(&self, address: Address, limit: Option<u64>, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
         if address.context != LONG { return Ok(None); }
         let Some(rva) = self.rva(address.pc) else { return Ok(None) };

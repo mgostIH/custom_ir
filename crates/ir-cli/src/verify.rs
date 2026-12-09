@@ -18,6 +18,7 @@ mod parametric;
 mod proofs;
 mod evidence;
 mod scaffold;
+mod stack_return;
 
 use cli::{Check, Guest, Input};
 
@@ -85,6 +86,10 @@ pub(crate) fn write_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, reaso
 
 fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<serde_json::Value>,
     decision: &mut evidence::Decision) -> Result<Outcome> {
+    if let Input::Files { guest: Guest::StackElf { elf, symbol }, spec, contract } = &options.input {
+        let task = stack_return::Input { elf, symbol, spec, contract };
+        return stack_return::run(task, &options, out, record, decision);
+    }
     let view = if options.aligned {
         "assume-aligned-loads (dynamic specialized word/halfword CPU addresses must be naturally aligned)"
     } else {
@@ -132,7 +137,7 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                         writeln!(out, "View: {layer}{view}")?;
                         Some(load::elf_guest(&cartridge, entry, mode, aligned, options.lift_budget)?)
                     }
-                    (_, _, Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture) => return Err("paired images without an ELF guest".into()),
+                    (_, _, Guest::StackElf { .. } | Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture) => return Err("paired images without a GBA ELF guest".into()),
                 };
                 (contract, binary)
             } else {

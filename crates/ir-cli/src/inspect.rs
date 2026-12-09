@@ -303,7 +303,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         }),
         Source::Real => real::run(&gba_image::checkout(options.checkout.clone())?, &mut options, out),
         Source::Rom(path) => rom::run(&path, &mut options, out),
-        Source::Executable(kind, path) => executable::run(kind, &path, &options, out),
+        Source::Executable(kind, path) => executable::run(kind, &path, &mut options, out),
         Source::Hardware { traces } => {
             hybrid::run(&gba_image::checkout(options.checkout.clone())?, traces, &mut options, out)
         }

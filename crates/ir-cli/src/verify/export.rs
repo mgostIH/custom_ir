@@ -99,7 +99,7 @@ impl Source {
             Some(claim) => VerifiedSummary::seal_guarded(bound, claim)?,
             None => bound,
         };
-        append(dir, &bound.record, &spec_text, |project| {
+        append(dir, crate::inspect::target::Target::Gba.identity(), &bound.record, &spec_text, None, |project| {
             project.bind_summaries_with_readonly(&rom, "gba", "aapcs", &AAPCS, &ranges, fetch).map(|_| ())
         })?;
         Ok(bound)
@@ -403,9 +403,12 @@ pub(super) fn substitution(bound: &BoundSummary) -> String {
     }
 }
 
-fn append(dir: &Path, record: &VerifiedSummary, text: &str, check: impl FnOnce(&Project) -> Result<(), String>) -> Result<(), String> {
+pub(super) fn append(
+    dir: &Path, identity: (&str, &str), record: &VerifiedSummary, text: &str, proof: Option<&ir_sat::spec::Proof>,
+    check: impl FnOnce(&Project) -> Result<(), String>,
+) -> Result<(), String> {
     let contents = Manifest {
-        version: 1, sha1: record.image_sha1.clone(), isa: "gba".into(), abi: "aapcs".into(),
+        version: 1, sha1: record.image_sha1.clone(), isa: identity.0.into(), abi: identity.1.into(),
         contracts: Vec::new(), rule_packs: Vec::new(), code: Vec::new(), memory: Vec::new(), linked_libraries: Vec::new(),
     };
     // Refuse what the project loader would reject before anything is written.
@@ -447,6 +450,22 @@ fn append(dir: &Path, record: &VerifiedSummary, text: &str, check: impl FnOnce(&
     if let Some(prior) = records.iter().find(|prior| prior.entry == record.entry) {
         if prior == record { return Ok(()); }
         return Err(format!("summary {} already exists with different spec, evidence, or projection", record.entry));
+    }
+    if let Some(proof) = proof {
+        let Verification::ExactSatDrat { cnf_sha1, drat_sha1 } = &record.verification else {
+            return Err("proof artifacts require DRAT receipt evidence".into());
+        };
+        let proofs = facts.join("proofs");
+        directory(&proofs)?;
+        for (digest, ext, data) in [(cnf_sha1, "cnf", &proof.dimacs), (drat_sha1, "drat", &proof.drat)] {
+            let path = proofs.join(format!("{digest}.{ext}"));
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && ir_core::io::read_file(&path, data.len()).map_err(|error| path_error(&path, error))? == *data => {}
+                Ok(_) => return Err(format!("{}: conflicting proof artifact", path.display())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => write_new(&path, data)?,
+                Err(error) => return Err(path_error(&path, error)),
+            }
+        }
     }
     let specs = facts.join("specs");
     directory(&specs)?;

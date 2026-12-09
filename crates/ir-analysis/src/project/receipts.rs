@@ -1,7 +1,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 use arch_common::{Abi, image_sha1};
-use ir_core::{ast::{Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width}, provenance::Address};
+use ir_core::{ast::{Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width}, provenance::Address};
 use serde::{Deserialize, Serialize};
 
 use super::{Manifest, label};
@@ -29,6 +29,9 @@ pub struct VerifiedSummary {
     /// Guarded relational proof, not an executable result model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guarded_return: Option<GuardedReturnBound>,
+    /// Checked near return through the intact entry stack slot, advancing SP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stack_return: Option<u16>,
     pub receipt_sha1: String,
 }
 
@@ -259,6 +262,7 @@ impl BoundSummary {
         prologue.append(&mut body.blocks[0].insts);
         body.blocks[0].insts = prologue;
         let havoc: Vec<_> = widths.iter().filter(|&(&reg, _)| Some(reg) != abi.program_counter
+            && !(self.record.stack_return.is_some() && reg == abi.stack_pointer)
             && !contract.preserved.contains(&reg.0) && !contract.results.iter().any(|b| b.register == reg.0)).collect();
         // Omission from `preserved` is no proof of an overwrite either: such a
         // register may keep its entry value. A havoc branch either clobbers
@@ -272,6 +276,23 @@ impl BoundSummary {
             let Term::Return(values) = &mut block.term else { continue };
             for (value, (binding, &width)) in std::mem::take(values).into_iter().zip(contract.results.iter().zip(&body.returns)) {
                 block.insts.push(Inst { op: Op::WriteReg(RegId(binding.register), width), args: vec![value], results: vec![] });
+            }
+            if let Some(adjust) = self.record.stack_return {
+                let width = abi.pointer_width;
+                let reg = abi.stack_pointer;
+                let entry = fresh(width)?;
+                let token = fresh(width)?;
+                let arch_common::ReturnAddress::Stack { endian, .. } = abi.return_address else {
+                    return Err("stack-return model requires a stack-based return ABI".into());
+                };
+                let exit = fresh(width)?;
+                block.insts.extend([
+                    Inst { op: Op::ReadReg(reg, width), args: vec![], results: vec![entry] },
+                    Inst { op: Op::ReadMem(Access { width, endian, align: 1 }), args: vec![Operand::Value(entry.id)], results: vec![token] },
+                    Inst { op: Op::Binary(Binary::Add),
+                        args: vec![Operand::Value(entry.id), Operand::Imm(Bits::from_u64(width, adjust.into()))], results: vec![exit] },
+                    Inst { op: Op::WriteReg(reg, width), args: vec![Operand::Value(exit.id)], results: vec![] },
+                ]);
             }
             block.term = match exits {
                 Some((clobber, keep)) => {
@@ -517,11 +538,31 @@ impl VerifiedSummary {
         contract: SummaryContract, verification: Verification, footprint: SummaryFootprint,
         abi: &Abi<'_>, readonly: &ir_passes::ReadOnlyImage<'_>,
     ) -> Result<BoundSummary, String> {
+        Self::seal_inner(entry, image, body, spec, spec_text, contract, verification, footprint, abi, readonly, None)
+    }
+
+    /// Issue a receipt after checking the actual stack return and proving the
+    /// normalized computation. No absolute data-memory effects are projected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_stack_return(
+        entry: Pc, image: &[u8], body: &[u8], spec: String, spec_text: &str,
+        contract: SummaryContract, verification: Verification, footprint: SummaryFootprint, abi: &Abi<'_>,
+    ) -> Result<BoundSummary, String> {
+        Self::seal_inner(entry, image, body, spec, spec_text, contract, verification, footprint, abi,
+            &ir_passes::ReadOnlyImage::new(&[])?, Some(abi.call_return_stack_adjust))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seal_inner(
+        entry: Pc, image: &[u8], body: &[u8], spec: String, spec_text: &str,
+        contract: SummaryContract, verification: Verification, footprint: SummaryFootprint,
+        abi: &Abi<'_>, readonly: &ir_passes::ReadOnlyImage<'_>, stack_return: Option<u16>,
+    ) -> Result<BoundSummary, String> {
         if !is_backed_by(image, body) { return Err("summary target is not a slice of the verified image".into()); }
         let mut receipt = Self {
             entry, image_sha1: sha1(image), body_len: body.len() as u64, body_sha1: sha1(body),
             spec, spec_sha1: sha1(spec_text.as_bytes()), contract, verification, footprint, immutable_read_offsets: Vec::new(),
-            guarded_return: None, receipt_sha1: String::new(),
+            guarded_return: None, stack_return, receipt_sha1: String::new(),
         };
         receipt.validate_fields()?;
         receipt.validate_abi(abi)?;
@@ -545,6 +586,19 @@ impl VerifiedSummary {
         Ok(bound)
     }
 
+    pub fn stack_return_adjust(&self) -> Option<u16> { self.stack_return }
+
+    pub(crate) fn check_call_return(&self, abi: &Abi<'_>) -> Result<(), String> {
+        if let Some(adjust) = self.stack_return {
+            if !crate::frame::has_stack_return(abi) || adjust != abi.call_return_stack_adjust {
+                return Err("stack-return receipt and ABI disagree".into());
+            }
+            Ok(())
+        } else {
+            crate::frame::bare_return(abi)
+        }
+    }
+
     fn computed_seal(&self) -> Result<String, String> {
         // Serialize the typed record in field order, independent of JSON input
         // order/whitespace. The tag defines this seal's format and domain.
@@ -553,6 +607,10 @@ impl VerifiedSummary {
             &self.body_sha1, &self.spec, &self.spec_sha1, &self.contract, &self.verification,
             &self.footprint,
         );
+        if let Some(adjust) = self.stack_return {
+            let bound = ("ir-analysis-summary-stack-return-v1", fields, &self.immutable_read_offsets, adjust);
+            return serde_json::to_vec(&bound).map(|bytes| sha1(&bytes)).map_err(|error| error.to_string());
+        }
         if let Some(claim) = self.guarded_return {
             let bound = ("ir-analysis-summary-guarded-return-v1", fields, &self.immutable_read_offsets, claim);
             return serde_json::to_vec(&bound).map(|bytes| sha1(&bytes)).map_err(|error| error.to_string());
@@ -617,11 +675,24 @@ impl VerifiedSummary {
         {
             return Err("guarded return needs an exact proof and one matching lower-bounded parameter guard".into());
         }
+        if self.stack_return.is_some() && (self.guarded_return.is_some() || !self.contract.preconditions.is_empty()
+            || !matches!(self.verification, Verification::ExactSatDrat { .. }) || self.contract.bus != SummaryBus::OrdinaryMemory)
+        {
+            return Err("stack-return receipt needs ordinary memory, no value precondition, and exact DRAT evidence".into());
+        }
         self.contract.validate(&self.footprint)
     }
 
     pub(super) fn validate_abi(&self, abi: &Abi<'_>) -> Result<(), String> {
         let c = &self.contract;
+        if self.stack_return.is_some() {
+            self.check_call_return(abi)?;
+            if c.preserved.contains(&abi.stack_pointer.0)
+                || abi.callee_saved.iter().any(|reg| *reg != abi.stack_pointer && !c.preserved.contains(&reg.0))
+            {
+                return Err("stack-return receipt advances SP and must preserve all ABI callee-saved registers".into());
+            }
+        }
         // Parameters are ABI arguments. A result is an ABI result or argument register:
         // caller-saved and of the pointer width under every supported ABI.
         let result = |reg: RegId| abi.results.contains(&reg) || abi.args.contains(&reg);
@@ -646,7 +717,8 @@ impl VerifiedSummary {
             }
         }
         if let SummaryStack::AbiPrivate { below_sp } = c.stack
-            && (!c.preserved.contains(&abi.stack_pointer.0) || below_sp > max_unsigned(abi.pointer_width.bits()))
+            && ((!c.preserved.contains(&abi.stack_pointer.0) && self.stack_return.is_none())
+                || below_sp > max_unsigned(abi.pointer_width.bits()))
         {
             return Err("summary private stack requires a valid byte extent and a preserved stack pointer".into());
         }

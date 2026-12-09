@@ -36,6 +36,7 @@ pub(super) fn header(options: &Options<'_>) -> Value {
                 Guest::Ir(path) => (json!({"ir":path}), "supplied_ir"),
                 Guest::Fixture => (json!({"fixture":true,"entry":super::load::FIXTURE_ENTRY}), "l0"),
                 Guest::Raw { rom, entry, mode } => (json!({"rom":rom,"entry":entry,"context":mode.0}), "l0"),
+                Guest::StackElf { elf, symbol } => (json!({"elf":elf,"entry":symbol}), "stack_return_receipt"),
                 Guest::Elf { elf, rom, entry, mode } => (json!({"elf":elf,"rom":rom,"entry":match entry {
                     ElfEntry::Symbol(name) => json!(name), ElfEntry::Address(addr) => json!(addr),
                 },"context":mode.map(|c| c.0)}), "l0"),

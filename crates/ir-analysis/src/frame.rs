@@ -31,6 +31,33 @@ pub fn bare_return(abi: &Abi<'_>) -> Result<(), String> {
     }
 }
 
+/// Supported machine return that advances SP rather than preserving it.
+pub fn has_stack_return(abi: &Abi<'_>) -> bool {
+    abi.pointer_width == Width::B64 && abi.call_return_stack_adjust == 8
+        && matches!(abi.return_address, ReturnAddress::Stack { .. })
+}
+
+/// A leaf receipt must return through the intact entry slot on every exit and
+/// advance SP by precisely its ABI return adjustment. Do not rely on the
+/// private-frame no-alias assumption to establish either property.
+pub fn check_stack_return(body: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
+    if !has_stack_return(abi) {
+        return Err("unsupported stack-return ABI".into());
+    }
+    let frame = recover_with_contract(body, abi, FrameContract::StrictFlatMemory)?;
+    if !frame.return_slot_intact {
+        return Err("return-address slot is not proved intact".into());
+    }
+    if body.blocks.iter().enumerate().any(|(i, b)| match b.term {
+        Term::Jump(_) | Term::BranchIf { .. } => false,
+        Term::IndirectJump { .. } => !frame.machine_returns.contains_key(&BlockId(i as u32)),
+        Term::Return(_) | Term::Call { .. } | Term::TrapExit(_) => true,
+    }) || frame.exit_sp != Some(i64::from(abi.call_return_stack_adjust)) {
+        return Err(format!("not every exit returns through the entry slot with SP = entry SP + {}", abi.call_return_stack_adjust));
+    }
+    Ok(frame)
+}
+
 /// Check that a replacement has the stack effect of the machine return,
 /// without using assumptions about the returns of other functions.
 pub fn check_replacement_return(body: &Function, abi: &Abi<'_>) -> Result<(), String> {
@@ -106,6 +133,7 @@ pub struct Frame {
     /// exit (proved and mode-fixed machine returns, IR returns), when there is
     /// one and every exit agrees: what a call of this function advances it by.
     pub(crate) exit_sp: Option<i64>,
+    return_slot_intact: bool,
     /// Touched callee-saved registers proved to carry their entry value at all normal exits.
     pub preserved_registers: BTreeSet<RegId>,
     pub(crate) save_reads: BTreeSet<Site>,
@@ -1454,10 +1482,11 @@ fn recover_inner(
     // The callee of a tail call returns through the entry return slot: nothing
     // this frame wrote, published or let a callee's frame cover may be there,
     // whether or not this frame ever touched it itself.
-    let return_slot_intact = !exposure.all && exposure.floor.is_none_or(|floor| floor <= 0) && frame.slots.iter().all(|(&(offset, width), slot)| {
-        offset >= pointer || offset + i64::from(width.bits().div_ceil(8)) <= 0
+    frame.return_slot_intact = stack_return && !exposure.all && exposure.floor.is_none_or(|floor| floor <= 0) && frame.slots.iter().all(|(&(offset, width), slot)| {
+        offset >= pointer || offset.saturating_add(i64::from(width.bits().div_ceil(8))) <= 0
             || slot.writes.is_empty() && slot.lifetime == SlotLifetime::NonEscaping
     });
+    let return_slot_intact = frame.return_slot_intact;
     returns::classify(f, abi, context, &stack_at_exit, &mut frame, preserves, return_slot_intact);
     let mut exits = f.blocks.iter().enumerate().filter(|&(n, b)| {
         let block = BlockId(n as u32);

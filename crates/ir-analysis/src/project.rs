@@ -479,17 +479,16 @@ impl Project {
         view.bound.check_proof_image(image, &ir_passes::ReadOnlyImage::new(&view.ranges)?)?;
         let mut admitted = ProvedBodies::default();
         if view.bound.is_empty() { return Ok(admitted); }
-        crate::frame::bare_return(abi).map_err(|error| format!("proved receipts: {error}"))?;
-        // Export checks a proof parametric in the entry link only for the
-        // interworking ABI: a proof under one fixed link says nothing of
-        // another caller's elsewhere.
-        if !matches!(abi.return_address, arch_common::ReturnAddress::Interwork { .. }) {
-            return Err("proved receipts: only an interworking-ABI proof is checked parametric in its entry link".into());
-        }
         let registers: BTreeMap<_, _> = registers.into_iter().collect();
         for (&entry, summary) in view.bound.iter() {
             let result = (|| {
                 if !summary.record.verification.is_exact() { return Err("requires exact verification".into()); }
+                summary.record.check_call_return(abi)?;
+                if summary.record.stack_return_adjust().is_none()
+                    && !matches!(abi.return_address, arch_common::ReturnAddress::Interwork { .. })
+                {
+                    return Err("proved receipts: only an interworking-ABI proof is checked parametric without a stack-return receipt".into());
+                }
                 if summary.record.guarded_return.is_none() && !summary.record.contract.preconditions.is_empty() {
                     return Err("requires empty preconditions for a body substitution".into());
                 }
