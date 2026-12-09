@@ -52,7 +52,7 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     pub(super) fn open(source: &Path, cache: &Path) -> Result<Self, String> {
-        let archive = File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
+        let archive = regular_archive(source)?;
         let cache_file = File::open(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
         Self::read(archive, cache_file).map_err(|e| format!("{}: {e}", cache.display()))
     }
@@ -101,7 +101,7 @@ impl Snapshot {
 
     pub(super) fn write(source: &Path, output: &Path) -> Result<(), String> {
         if output.symlink_metadata().is_ok() { return Err(format!("{}: output already exists", output.display())); }
-        let mut file = File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
+        let mut file = regular_archive(source)?;
         let (index, fingerprint) = read_archive(&mut file).map_err(|e| format!("{}: {e}", source.display()))?;
         let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let write = || -> io::Result<()> {
@@ -146,6 +146,7 @@ impl Snapshot {
                         if (body.name.as_str(), body.entry) != self.selectors.body(slot) {
                             return Err(invalid("query body identity does not match directory"));
                         }
+                        body.validate_row(&self.index.header).map_err(invalid)?;
                         Ok(body)
                     };
                     row.insert(read().map_err(|e| format!("{entry}: {e}"))?)
@@ -196,6 +197,17 @@ fn write_snapshot(index: Index, fingerprint: [u8; 32], out: &mut (impl Write + S
     out.write_all(&digest_parts([fingerprint.as_slice(), &buffer]))
 }
 
+fn regular_archive(path: &Path) -> Result<File, String> {
+    let open = || -> io::Result<File> {
+        let not_regular = || invalid("query cache source must be a regular file");
+        if !path.metadata()?.is_file() { return Err(not_regular()); }
+        let file = File::open(path)?;
+        if !file.metadata()?.is_file() { return Err(not_regular()); }
+        Ok(file)
+    };
+    open().map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn read_archive(file: &mut File) -> Result<(Index, [u8; 32]), String> {
     file.rewind().map_err(|e| e.to_string())?;
     let mut reader = DigestReader::new(file);
@@ -211,4 +223,45 @@ fn read_array<const N: usize>(file: &mut File) -> io::Result<[u8; N]> {
     let mut array = [0; N];
     file.read_exact(&mut array)?;
     Ok(array)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WorkspaceSession;
+
+    #[test]
+    fn matching_digests_do_not_make_an_invalid_row_valid() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("archive");
+        let cache = dir.path().join("cache");
+        let mut index = Index {
+            header: Header { sha1: "a".repeat(40), isa: "x86".into(), abi: "win64".into(), view: "canonical".into(), contracts: vec![] },
+            functions: vec![FunctionSummary { entry: ir_analysis::Pc(0, 0x1000), name: "entry".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let mut archive = Vec::new();
+        index.write(&mut archive)?;
+        std::fs::write(&source, &archive)?;
+        index.functions[0].proved_receipt_here = true;
+        let mut cache_file = File::create(&cache)?;
+        write_snapshot(index, digest(&archive), &mut cache_file)?;
+        drop(cache_file);
+        let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+        let mut out = Vec::new();
+        let error = session.query("--function", Some("entry"), &mut out).expect_err("invalid cached row");
+        assert!(error.contains("proved-receipt mark") && out.is_empty(), "{error}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_session_rejects_non_regular_archives_before_hashing() {
+        let source = Path::new("/dev/null");
+        let placeholder = Path::new("/dev/null/unused");
+        let error = WorkspaceSession::open_with_cache(source, placeholder).err().expect("device opened");
+        assert!(error.contains("regular file"), "{error}");
+        let error = WorkspaceSession::write_query_cache(source, placeholder).expect_err("device cached");
+        assert!(error.contains("regular file"), "{error}");
+    }
 }

@@ -351,6 +351,7 @@ impl IndexOptions {
         let mut result = Self::default();
         let mut rest = Vec::new();
         let mut build = false;
+        let mut symbols = Vec::new();
         let mut args = args.into_iter().peekable();
         while let Some(arg) = args.next() {
             let flag = arg.to_str().unwrap_or("");
@@ -420,9 +421,13 @@ impl IndexOptions {
                         return Err(format!("repeated {flag}"));
                     }
                 }
+                "--symbol" => {
+                    let name = value()?;
+                    symbols.push((rest.len(), result.queries.len()));
+                    rest.extend([arg, name]);
+                }
                 "--who-touches" | "--global-struct" | "--callers" | "--callees"
-                | "--top-globals" | "--find" | "--function" | "--address" | "--symbol" | "--transitive-effects" | "--explain-unknown"
-                    if flag != "--symbol" || result.query_index.is_some() => {
+                | "--top-globals" | "--find" | "--function" | "--address" | "--transitive-effects" | "--explain-unknown" => {
                     let query = value()?
                         .into_string()
                         .map_err(|_| format!("{flag} requires UTF-8"))?;
@@ -489,6 +494,11 @@ impl IndexOptions {
             return Err("--jobs requires --index-all".into());
         }
         if result.query_index.is_some() {
+            for (at, query) in symbols.into_iter().rev() {
+                let name = rest.remove(at + 1).into_string().map_err(|_| "--symbol requires UTF-8")?;
+                rest.remove(at);
+                result.queries.insert(query, ("--symbol".into(), Some(name)));
+            }
             // An index query has one display option of its own: the format.
             if let Some(at) = rest.iter().position(|arg| arg == "--format") {
                 let format = rest.get(at + 1).and_then(|value| value.to_str()).ok_or("--format requires text or json")?;
@@ -726,6 +736,20 @@ fn atomic_write(
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
+
+    #[test]
+    fn symbol_alias_keeps_query_order_without_consuming_the_lifting_selector() -> Result<(), String> {
+        use super::IndexOptions;
+        let args = ["--symbol", "entry", "--stats", "--query-index", "stored.index", "--symbol", "second"];
+        let (options, rest) = IndexOptions::peel_os(args.map(Into::into))?;
+        assert!(rest.is_empty());
+        assert_eq!(options.queries, [("--symbol".into(), Some("entry".into())), ("--stats".into(), None),
+            ("--symbol".into(), Some("second".into()))]);
+        let (options, rest) = IndexOptions::peel_os(["--symbol", "entry"].map(Into::into))?;
+        assert!(options.queries.is_empty());
+        assert_eq!(rest, ["--symbol", "entry"]);
+        Ok(())
+    }
 
     fn members(data: &[u8], jobs: usize, piece: usize) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();

@@ -1742,6 +1742,92 @@ impl Index {
         }
         unreachable!()
     }
+}
+
+impl FunctionSummary {
+    /// Validate facts that need only this row and the archive header.
+    fn validate_row(&self, header: &Header) -> Result<(), String> {
+        let function = self;
+        if function.failure.is_some() && function.calls.iter().any(|e| e.reads.is_some()) {
+            return Err(format!("failed caller {} cannot certify continuation reads", function.entry));
+        }
+        for access in &function.accesses {
+            globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;
+            if access.places > MAX_ACCESS_PLACES {
+                return Err(format!("access in {}: invalid placed access", function.entry));
+            }
+            if access.guarded && !function.effects.guarded {
+                return Err(format!("access in {}: a guarded access in an unguarded row", function.entry));
+            }
+        }
+        // Publishing a return fixed to one link mode makes every caller's view unknown.
+        let unconditional = function.effects.unresolved_indirect && function.effects.unknown_read && function.effects.unknown_write;
+        if function.effects_mode.is_some() && (function.failure.is_some() || !unconditional) {
+            return Err(format!("link-mode effects of {} in a failed row or a row with known effects", function.entry));
+        }
+        // A delegated witness is a callee's site, never a place of this row.
+        if function.delegated_accesses.iter().any(|delegated| delegated.access.places != 0) {
+            return Err(format!("delegated access of {} carries a placed-access count", function.entry));
+        }
+        if !function.unlisted.is_empty() && function.failure.is_some() {
+            return Err(format!("unlisted places of {} in a failed row", function.entry));
+        }
+        function.validate_values()?;
+        if !function.unknown_causes.is_empty() {
+            for (causes, unknown) in [(function.unknown_causes.read, function.effects.unknown_read),
+                (function.unknown_causes.write, function.effects.unknown_write)]
+            {
+                if function.failure.is_some() || !unknown && causes.iter().any(|cause| cause != UnknownCause::ExportTruncation) {
+                    return Err(format!("unknown memory causes of {} without a corresponding effect", function.entry));
+                }
+            }
+        }
+        if function.effects.guarded && !header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT) {
+            return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
+        }
+        if !function.unknown_sites.is_empty() {
+            function.unknown_sites.validate(function)?;
+        }
+        let declared_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.declared_body
+            || site.evidence.writers.iter().any(|writer| writer.conditions.declared_body));
+        if (function.declared || function.declared_callers || declared_evidence)
+            && !header.contracts.iter().any(|c| c == whole::DECLARED_BODY_CONTRACT)
+        {
+            return Err(format!("declared-body mark on {} without the declared-body contract", function.entry));
+        }
+        let receipt_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.proved_receipt
+            || site.evidence.writers.iter().any(|writer| writer.conditions.proved_receipt));
+        let linked_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.linked_library
+            || site.evidence.writers.iter().any(|writer| writer.conditions.linked_library));
+        if (function.linked_library || linked_evidence)
+            && !header.contracts.iter().any(|c| whole::is_linked_library_contract(c))
+        {
+            return Err(format!("linked-library mark on {} without the linked-library contract", function.entry));
+        }
+        if function.proved_receipt_here && !function.proved_receipt {
+            return Err(format!("proved-receipt mark on {} is inconsistent", function.entry));
+        }
+        // A receipt mark is the header's claim: its contract, and for a
+        // row analyzed as a receipt body, that entry's receipt evidence.
+        if (function.proved_receipt || function.proved_receipt_callers || receipt_evidence)
+            && !header.contracts.iter().any(|c| c == whole::PROVED_RECEIPT_CONTRACT)
+        {
+            return Err(format!("proved-receipt mark on {} without the proved-receipt contract", function.entry));
+        }
+        if function.proved_receipt_here {
+            let evidence = format!("{}{}: SHA-1 ", whole::PROVED_RECEIPT_PREFIX, function.entry);
+            // The whole digest token, before any `; frame=...` note.
+            if !header.contracts.iter().filter_map(|line| line.strip_prefix(&evidence))
+                .filter_map(|rest| rest.split(';').next()).any(|digest| is_sha1(digest.trim_end()))
+            {
+                return Err(format!("proved-receipt body {} without its receipt in the header", function.entry));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Index {
 
     fn validate(&self) -> Result<(), String> {
         let header = &self.header;
@@ -1757,80 +1843,7 @@ impl Index {
             if entries.insert(function.entry, function).is_some() {
                 return Err(format!("duplicate index function entry {}", function.entry));
             }
-            if function.failure.is_some() && function.calls.iter().any(|e| e.reads.is_some()) {
-                return Err(format!("failed caller {} cannot certify continuation reads", function.entry));
-            }
-            for access in &function.accesses {
-                globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;
-                if access.places > MAX_ACCESS_PLACES {
-                    return Err(format!("access in {}: invalid placed access", function.entry));
-                }
-                if access.guarded && !function.effects.guarded {
-                    return Err(format!("access in {}: a guarded access in an unguarded row", function.entry));
-                }
-            }
-            // Publishing a return fixed to one link mode makes every caller's view unknown.
-            let unconditional = function.effects.unresolved_indirect && function.effects.unknown_read && function.effects.unknown_write;
-            if function.effects_mode.is_some() && (function.failure.is_some() || !unconditional) {
-                return Err(format!("link-mode effects of {} in a failed row or a row with known effects", function.entry));
-            }
-            // A delegated witness is a callee's site, never a place of this row.
-            if function.delegated_accesses.iter().any(|delegated| delegated.access.places != 0) {
-                return Err(format!("delegated access of {} carries a placed-access count", function.entry));
-            }
-            if !function.unlisted.is_empty() && function.failure.is_some() {
-                return Err(format!("unlisted places of {} in a failed row", function.entry));
-            }
-            function.validate_values()?;
-            if !function.unknown_causes.is_empty() {
-                for (causes, unknown) in [(function.unknown_causes.read, function.effects.unknown_read),
-                    (function.unknown_causes.write, function.effects.unknown_write)]
-                {
-                    if function.failure.is_some() || !unknown && causes.iter().any(|cause| cause != UnknownCause::ExportTruncation) {
-                        return Err(format!("unknown memory causes of {} without a corresponding effect", function.entry));
-                    }
-                }
-            }
-            if function.effects.guarded && !header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT) {
-                return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
-            }
-            if !function.unknown_sites.is_empty() {
-                function.unknown_sites.validate(function)?;
-            }
-            let declared_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.declared_body
-                || site.evidence.writers.iter().any(|writer| writer.conditions.declared_body));
-            if (function.declared || function.declared_callers || declared_evidence)
-                && !header.contracts.iter().any(|c| c == whole::DECLARED_BODY_CONTRACT)
-            {
-                return Err(format!("declared-body mark on {} without the declared-body contract", function.entry));
-            }
-            let receipt_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.proved_receipt
-                || site.evidence.writers.iter().any(|writer| writer.conditions.proved_receipt));
-            let linked_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.linked_library
-                || site.evidence.writers.iter().any(|writer| writer.conditions.linked_library));
-            if (function.linked_library || linked_evidence)
-                && !header.contracts.iter().any(|c| whole::is_linked_library_contract(c))
-            {
-                return Err(format!("linked-library mark on {} without the linked-library contract", function.entry));
-            }
-            if function.proved_receipt_here && !function.proved_receipt {
-                return Err(format!("proved-receipt mark on {} is inconsistent", function.entry));
-            }
-            // A receipt mark is the header's claim: its contract, and for a
-            // row analyzed as a receipt body, that entry's receipt evidence.
-            if (function.proved_receipt || function.proved_receipt_callers || receipt_evidence)
-                && !header.contracts.iter().any(|c| c == whole::PROVED_RECEIPT_CONTRACT)
-            {
-                return Err(format!("proved-receipt mark on {} without the proved-receipt contract", function.entry));
-            }
-            let evidence = format!("{}{}: SHA-1 ", whole::PROVED_RECEIPT_PREFIX, function.entry);
-            // The whole digest token, before any `; frame=...` note.
-            let names_receipt = |line: &String| line.strip_prefix(&evidence)
-                .and_then(|rest| rest.split(';').next()).map(str::trim_end)
-                .is_some_and(|digest| digest.len() == 40 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
-            if function.proved_receipt_here && !header.contracts.iter().any(names_receipt) {
-                return Err(format!("proved-receipt body {} without its receipt in the header", function.entry));
-            }
+            function.validate_row(header)?;
         }
         // Each linked library names its digest, its bound imports and where
         // its addresses went; the contract comes with them, and only then.
