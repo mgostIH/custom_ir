@@ -141,6 +141,68 @@ fn x86_executable(entry: u64, code: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn an_unused_guarded_receipt_does_not_remove_library_exports() -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use arch_gba::{AAPCS, THUMB};
+    use ir_analysis::{discover::{Discovery, Limits}, frame::FrameContract, project::*};
+    use ir_core::provenance::Address;
+    use ir_index::whole::{self, BuildOptions};
+
+    let dir = TestDir::new();
+    let root = &dir.0;
+    fs::create_dir_all(root.join("facts/specs"))?;
+    let entry = |pc| Address { context: THUMB, pc };
+    let (caller, callee) = (entry(0x0800_0100), entry(0x0800_0200));
+    let bytes = [0x00, 0x20, 0x70, 0x47];
+    let spec = "fn @bound(%d: bv32) -> bv32 { entry: ret 1:bv32 }";
+    let bound = VerifiedSummary::seal_with_readonly(callee.into(), &bytes, &bytes, "specs/bound.ir".into(), spec,
+        SummaryContract {
+            domain: "guarded result".into(), test_domain: "fixture".into(),
+            parameters: vec![RegisterBinding { register: 1, width: 32 }],
+            results: vec![RegisterBinding { register: 0, width: 32 }],
+            preserved: vec![], clobbers: vec![],
+            preconditions: vec![ValuePrecondition { register: 1, width: 32,
+                constraint: ValueConstraint::UnsignedRange { min: 4, max: u32::MAX.into() } }],
+            stack: SummaryStack::None, bus: SummaryBus::Gba,
+        }, Verification::ExactSmtUnsat,
+        SummaryFootprint { register_reads: vec![1], register_writes: vec![0], ..Default::default() }, &AAPCS, &ir_passes::ReadOnlyImage::new(&[])?)?;
+    let receipt = VerifiedSummary::seal_guarded(bound, GuardedReturnBound { result: 0, divisor: 1, min: 4 })?.record;
+    fs::write(root.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": AAPCS.name
+    }))?)?;
+    fs::write(root.join("facts/specs/bound.ir"), spec)?;
+    fs::write(root.join("facts/summaries.jsonl"), serde_json::to_vec(&receipt)?)?;
+    let project = Project::load(root)?;
+    let proved = project.proved_bodies(&bytes, "gba", AAPCS.name, &AAPCS, FrameContract::AbiPrivateLocals,
+        [], &[], |_, _| Ok(&bytes))?;
+    let entries = BTreeMap::from([(caller, "caller".into()), (callee, "callee".into())]);
+    let exports = BTreeSet::from([caller, callee]);
+    let leaf = ir_core::text::parse("fn @callee() -> () { entry:\n write_reg[0, bv32] 0:bv32\n ret }")?;
+    for divisor in [0, 4] {
+        let body = ir_core::text::parse(&format!("fn @caller() -> () {{
+            entry:
+                write_reg[14, bv32] 1:bv32
+                write_reg[1, bv32] {divisor}:bv32
+                call 1:bv32, {}:bv32, done
+            done: ret
+        }}", callee.pc))?;
+        let options = BuildOptions { exports: Some(&exports), proved_return_bounds: Some(&proved.return_bounds), ..Default::default() };
+        let (rows, _, products) = whole::build_exporting(&entries, &AAPCS, &[], Limits::default(), options, |addr| {
+            let mut found = Discovery::default();
+            found.functions.insert(addr, if addr == caller { body.clone() } else { leaf.clone() });
+            Ok(found)
+        })?;
+        let row = rows.iter().find(|row| row.entry == caller.into()).ok_or("missing caller")?;
+        assert_eq!(row.remainder_uses.len(), usize::from(divisor == 4));
+        assert_eq!(row.proved_receipt, divisor == 4);
+        assert_eq!(products.exports.contains_key(&caller), divisor == 0);
+        assert!(products.exports.contains_key(&callee));
+    }
+    Ok(())
+}
+
+#[test]
 fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits() -> Result<(), Box<dyn std::error::Error>> {
     use ir_analysis::{discover::{Limits, discover}, frame::FrameContract, project::{Project, Verification}, view::{self, IrView}};
     use ir_core::ast::{Bits, RegId, Width};
@@ -209,6 +271,14 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
         assert!(!receipts.exists(), "rejected receipt left a project");
         println!("{symbol} rejected: {reason}");
     }
+    let original = fs::read(&contract)?;
+    let mut invalid: serde_json::Value = serde_json::from_slice(&original)?;
+    invalid["preserved"] = json!([65535]);
+    fs::write(&contract, serde_json::to_vec(&invalid)?)?;
+    let out = verify("receipt_leaf")?;
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("unknown register RegId(65535)"), "{out:?}");
+    assert!(!receipts.exists(), "an unknown untouched register left a project");
+    fs::write(&contract, original)?;
     let proof = verify("receipt_leaf")?;
     assert!(proof.status.success(), "{}\n{}", String::from_utf8_lossy(&proof.stdout), String::from_utf8_lossy(&proof.stderr));
     let proof = String::from_utf8(proof.stdout)?;

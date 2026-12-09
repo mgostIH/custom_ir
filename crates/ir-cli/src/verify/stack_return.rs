@@ -65,7 +65,7 @@ pub(super) fn run(input: Input<'_>, options: &Options<'_>, out: &mut impl Write,
     ir_analysis::l3::substitutable(&bound, abi)?;
     if let Some(mut proofs) = proof_log {
         proofs.record("miter", &proof)?;
-        let path = proofs.finish(&binary, &spec, &contract, &[])?;
+        let path = proofs.finish(&binary, &spec, &contract, &[(bound.record.entry, bound.record.receipt_sha1.clone())])?;
         if let Some(record) = record { record["artifacts"]["proof_manifest"] = serde_json::json!(path); }
     } else {
         proofs::check("miter", &proof)?;
@@ -138,6 +138,9 @@ fn normalize(f: &mut Function, spec: &Function, contract: &mut Contract, target:
     }).collect();
     if contract.preserved.contains(&abi.stack_pointer) || abi.program_counter.is_some_and(|pc| contract.preserved.contains(&pc)) {
         return Err("a stack return does not preserve SP or the program counter".into());
+    }
+    for &reg in &contract.preserved {
+        width_of(reg)?;
     }
     let preserved: BTreeSet<_> = abi.callee_saved.iter().copied().chain(contract.preserved.iter().copied())
         .filter(|&reg| reg != abi.stack_pointer).collect();

@@ -128,12 +128,12 @@ struct KnownReturns<'a> {
 
 impl crate::value::Returns for KnownReturns<'_> {
     fn at(&self, term: &Term) -> Option<&crate::value::ReturnValues> {
-        let address = destination(term)?;
-        let token = self.tokens.bit(term);
-        self.receipt_bounds.and_then(|bounds| bounds.get(&address))
-            .filter(|claim| claim.applies(token))
-            .or_else(|| self.values.get(&address).filter(|values| values.applies(token)))
-            .map(Arc::as_ref)
+        self.values.get(&destination(term)?).filter(|values| values.applies(self.tokens.bit(term))).map(Arc::as_ref)
+    }
+
+    fn guarded_at(&self, term: &Term) -> Option<&crate::value::ReturnValues> {
+        self.receipt_bounds?.get(&destination(term)?)
+            .filter(|claim| claim.applies(self.tokens.bit(term))).map(Arc::as_ref)
     }
 }
 
@@ -726,11 +726,6 @@ fn analyze_impl(
                     result.return_values.insert(addr, Arc::new(exported));
                 }
             }
-            if guard.is_none() && !known[&addr].unmodeled
-                && let Some(bound) = code.and_then(|c| c.return_bounds?.get(&addr))
-            {
-                result.return_values.entry(addr).or_insert_with(|| Arc::clone(bound));
-            }
             // A loader thunk has a direct call followed by an empty return.
             // Its callee may be opaque: forwarding one scoped bound requires
             // neither a closed clobber list nor a register-preservation claim.
@@ -1115,6 +1110,40 @@ mod tests {
     use super::*;
     use crate::model::{AccessKind, Field};
     use ir_core::ast::RegId;
+
+    #[test]
+    fn body_return_survives_an_undischarged_receipt() -> Result<(), String> {
+        use crate::value::*;
+        let callee = Address { context: arch_gba::THUMB, pc: 8192 };
+        let values = BTreeMap::from([(callee, Arc::new(ReturnValues::from_parts(
+            None, vec![(RegId(0), AbsVal::constant(Width::B32, 0))], vec![], false,
+        )))]);
+        let receipt_bounds = BTreeMap::from([(callee, Arc::new(ReturnValues::from_parts(
+            Some(true), vec![], vec![RemainderClaim { register: 0, divisor: 1, scoped: ScopedRemainder {
+                bits: 32, scope: RemainderScope { exits: RemainderExit::NormalReturn, link_mode: Some(true) },
+                basis: RemainderBasis { trust: RemainderTrust::ProvedReceipt, evidence: RemainderEvidence::Exact,
+                    transport: RemainderTransport::Local, depends_on_declarations: false },
+                obligations: RemainderObligations::EntryDivisorAtLeast { min: 4 },
+            } }], false,
+        )))]);
+        for divisor in [0, 4] {
+            let f = ir_core::text::parse(&format!("fn @caller() -> bv32 {{
+                entry:
+                    write_reg[14, bv32] 1:bv32
+                    write_reg[1, bv32] {divisor}:bv32
+                    call 1:bv32, 8192:bv32, done
+                done:
+                    %result: bv32 = read_reg[0, bv32]
+                    ret %result
+            }}"))?;
+            let tokens = crate::extract::CallTokens::collect(&f, &arch_gba::AAPCS);
+            let returns = KnownReturns { values: &values, tokens: &tokens, receipt_bounds: Some(&receipt_bounds) };
+            let ranges = analyze_registers(&f, None, None, CallFacts { returns: Some(&returns), preserves: None })?;
+            assert_eq!(ranges.register(BlockId(1), RegId(0)).and_then(AbsVal::unsigned), Some((0, 0)));
+            assert_eq!(ranges.remainder_uses().len(), usize::from(divisor == 4));
+        }
+        Ok(())
+    }
 
     #[test]
     fn reduced_and_widened_imports_taint_the_caller_and_its_export() -> Result<(), String> {

@@ -404,7 +404,8 @@ impl Project {
     /// into a read-only, owned spec. The trusted caller must independently map
     /// the exact entry/context and body extent, returning a slice of `image`
     /// (not copied, reconstructed, or inferred from discovered instructions).
-    /// This does not admit new code, apply a summary, or replay verification.
+    /// Stack-return receipts replay the strict frame judgment at this boundary;
+    /// the scalar proof artifacts were hash-checked on load, not replayed here.
     pub fn bind_summaries<'a>(
         &self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>,
         fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
@@ -452,11 +453,12 @@ impl Project {
                 // Exact image identity does not make Flat proof addresses agree
                 // with the GBA bus, even for accesses to an erased private frame.
                 let bus = if isa == "gba" { SummaryBus::Gba } else { SummaryBus::OrdinaryMemory };
-                let entry = if summary.contract.bus != bus {
+                let mut entry = if summary.contract.bus != bus {
                     BoundSummary::without_image(summary.clone(), spec)
                 } else {
                     BoundSummary::with_image(summary.clone(), spec, image, &readonly)
                 };
+                entry.replay_stack_return(address, bytes, abi)?;
                 if bound.0.insert(address, entry).is_some() { return Err("duplicate summary entry".into()); }
                 Ok(())
             })();

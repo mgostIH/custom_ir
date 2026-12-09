@@ -312,6 +312,7 @@ fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Re
 /// Check the total scalar computation and the effects it projects away.
 /// A consumer that preserves physical registers must check those separately.
 pub(crate) fn validate_scalar_projection(summary: &BoundSummary) -> Result<(), String> {
+    summary.require_stack_return_replay()?;
     let footprint = &summary.record.footprint;
     summary.bus_admits()?;
     if !footprint.memory_reads.is_empty() && !summary.immutable_reads {

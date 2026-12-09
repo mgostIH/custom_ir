@@ -552,7 +552,7 @@ impl ExportSummary {
         let returns = &self.returns;
         if !returns.remainder_claims.is_empty() && (returns.never || self.interface.unmodeled
             || !returns.remainder_claims.is_sorted_by(|a, b| a.register < b.register)
-            || returns.remainder_claims.iter().any(|claim| claim.scoped.width().is_none()
+            || returns.remainder_claims.iter().any(|claim| !claim.scoped.valid()
                 || claim.scoped.basis.trust == crate::value::RemainderTrust::ProvedReceipt
                 || claim.scoped.scope.link_mode != returns.mode
                 || claim.scoped.basis.transport != RemainderTransport::Local))
@@ -573,6 +573,7 @@ impl ExportSummary {
     /// exporting image. As with other machine summaries the caller must use
     /// the exporter's ABI and analysis contracts.
     pub fn import_with_source(&self, placements: &[Placement], image_sha1: Option<&str>) -> Result<(Effects, Scheme), String> {
+        self.validate_remainder_claims(true)?;
         let placement = Places(placements);
         let wire = &self.effects;
         let mut effects = Effects {
@@ -650,7 +651,6 @@ impl ExportSummary {
             if image_sha1.len() != 40 || !image_sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err("scoped return claim requires a linked image SHA-1".into());
             }
-            self.validate_remainder_claims()?;
             let transport = RemainderTransport::Linked { image_sha1: image_sha1.into() };
             claims.clone_from(&returns.remainder_claims);
             for claim in &mut claims {

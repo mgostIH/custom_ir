@@ -792,3 +792,28 @@ fn guarded_return_proof_observes_entry_divisor_and_rejects_mutants() -> Result<(
     assert!(run(3, 1, contract(4)).is_err());
     Ok(())
 }
+
+#[test]
+fn guarded_return_rejects_reentry_after_divisor_changes() -> Result<(), String> {
+    let mut body = parse("fn @reentered() -> () {
+        entry:
+            %divisor: bv8 = read_reg[1, bv8]
+            %first: bv1 = ult %divisor, 8:bv8
+            br_if %first, increase, exit
+        increase:
+            write_reg[1, bv8] 8:bv8
+            jump entry
+        exit:
+            write_reg[0, bv8] 7:bv8
+            ret
+    }")?;
+    let contract = Contract {
+        registers: [(RegId(1), WordInit::Range { width: Width::B8, lo: 4, hi: 255 })].into(),
+        outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+        ..Contract::default()
+    };
+    let bound = ir_analysis::project::GuardedReturnBound { result: 0, divisor: 1, min: 4 };
+    let error = ir_sat::spec::observe_guarded_return(&mut body, &contract, bound).expect_err("entry capture is not one-shot");
+    assert!(error.contains("bb0 has a predecessor"), "{error}");
+    Ok(())
+}

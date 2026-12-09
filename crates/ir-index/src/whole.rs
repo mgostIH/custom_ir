@@ -1911,8 +1911,7 @@ fn build_once(
                             let a = addresses[i];
                             catalog[i].dead.iter().map(move |&b| (a, b))
                         }).collect(),
-                        proved_receipts: members.iter().map(|&i| addresses[i]).filter(|a| proved_body(a).is_some()
-                            || proved_return_bounds.is_some_and(|bounds| bounds.contains_key(a))).collect(),
+                        proved_receipts: members.iter().map(|&i| addresses[i]).filter(|a| proved_body(a).is_some()).collect(),
                         trampolines: members.iter().flat_map(|&i| {
                             let a = addresses[i];
                             through[i].iter().map(move |(block, targets)| ((a, *block), targets.clone()))

@@ -298,6 +298,54 @@ fn tampered_proof_artifact_prevents_loading_a_receipt_project() -> Result<(), St
 }
 
 #[test]
+fn stack_return_admission_replays_the_original_frame_even_after_resealing() -> Result<(), String> {
+    let abi = &arch_x86::SYSV;
+    let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+    // ret; followed by a separate function that overwrites its return address.
+    let image = [0xc3, 0x48, 0xc7, 0x04, 0x24, 0, 0, 0, 0, 0xc3];
+    let spec_text = "fn @empty() -> () { entry: ret }";
+    let cnf_sha1 = "aa".repeat(20);
+    let drat_sha1 = "bb".repeat(20);
+    let bound = VerifiedSummary::seal_stack_return(entry.into(), &image, &image[..1], "specs/empty.ir".into(), spec_text,
+        SummaryContract {
+            domain: "ordinary stack".into(), test_domain: "strict frame".into(), parameters: vec![], results: vec![],
+            preserved: abi.callee_saved.iter().filter(|&&reg| reg != abi.stack_pointer).map(|reg| reg.0).collect(),
+            clobbers: vec![], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::OrdinaryMemory,
+        }, Verification::ExactSatDrat { cnf_sha1: cnf_sha1.clone(), drat_sha1: drat_sha1.clone() },
+        SummaryFootprint::default(), abi)?;
+    let manifest = Manifest {
+        version: 1, sha1: bound.record.image_sha1.clone(), isa: "x86".into(), abi: abi.name.into(),
+        contracts: vec![], rule_packs: vec![], code: vec![], memory: vec![], linked_libraries: vec![],
+    };
+    let admit = |mut record: VerifiedSummary, bytes, abi: &Abi<'_>| {
+        record.receipt_sha1 = record.computed_seal()?;
+        let project = super::super::Project { manifest: manifest.clone(), entries: BTreeMap::new(), targets: vec![],
+            annotations: Default::default(), specs: BTreeMap::from([(record.spec.clone(), spec_text.into())]),
+            summaries: vec![record], contracts: BTreeMap::new(), linked_libraries: vec![],
+            proof_artifacts: BTreeSet::from([format!("facts/proofs/{cnf_sha1}.cnf"), format!("facts/proofs/{drat_sha1}.drat")]),
+        };
+        project.bind_summaries(&image, "x86", manifest.abi.as_str(), abi, |_, _| Ok(bytes)).map(|_| ())
+    };
+    admit(bound.record.clone(), &image[..1], abi)?;
+    let unbound = BoundSummary::without_image(bound.record.clone(), bound.spec);
+    assert!(l3::substitutable(&unbound, abi).is_err_and(|e| e.contains("has not been replayed")));
+    let changed_abi = Abi { stack_alignment: 16, ..*abi };
+    assert!(admit(bound.record.clone(), &image[..1], &changed_abi).is_err_and(|e| e.contains("ABI disagree")));
+    let mut moved = bound.record.clone();
+    moved.entry = crate::Pc(entry.context.0, entry.pc + 0x100);
+    assert!(admit(moved, &image[..1], abi).is_err_and(|e| e.contains("frame judgment differs")));
+    let mut changed_frame = bound.record.clone();
+    changed_frame.stack_return.as_mut().ok_or("missing frame certificate")?.frame_sha1 = "cd".repeat(20);
+    assert!(admit(changed_frame, &image[..1], abi).is_err_and(|e| e.contains("frame judgment differs")));
+    let mut bypassed = bound.record;
+    bypassed.entry = crate::Pc(entry.context.0, entry.pc + 1);
+    bypassed.body_len = (image.len() - 1) as u64;
+    bypassed.body_sha1 = sha1(&image[1..]);
+    assert!(admit(bypassed, &image[1..], abi).is_err_and(|e| e.contains("return-address slot is not proved intact")));
+    Ok(())
+}
+
+#[test]
 fn receipt_effects_cover_the_proved_link_mode_only() -> Result<(), String> {
     use crate::{effects::{self, UnknownCause}, frame::FrameContract::AbiPrivateLocals};
     let project = project_with_receipt(Verification::ExactSmtUnsat, |_| ())?;

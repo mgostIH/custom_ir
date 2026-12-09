@@ -26,6 +26,8 @@ pub(crate) type Preserves<'a> = dyn Fn(&Term, RegId) -> bool + 'a;
 pub(crate) trait Returns {
     /// The callee's [`ReturnValues`] that hold at this call's continuation, if any.
     fn at(&self, term: &Term) -> Option<&ReturnValues>;
+    /// An independent guarded postcondition whose value obligation is checked at the call.
+    fn guarded_at(&self, _term: &Term) -> Option<&ReturnValues> { None }
 }
 
 /// Proved callee facts a direct call's continuation may use. Without either,
@@ -34,6 +36,12 @@ pub(crate) trait Returns {
 pub(crate) struct CallFacts<'a> {
     pub preserves: Option<&'a Preserves<'a>>,
     pub returns: Option<&'a dyn Returns>,
+}
+
+impl<'a> CallFacts<'a> {
+    pub(super) fn summaries(self, term: &Term) -> [Option<&'a ReturnValues>; 2] {
+        self.returns.map_or([None; 2], |returns| [returns.at(term), returns.guarded_at(term)])
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -62,9 +70,8 @@ impl<'a> Assumptions<'a, '_> {
         Some((term, self.call_registers?))
     }
 
-    pub(super) fn returned_at(self, f: &Function, block: usize) -> Option<&'a ReturnValues> {
-        let (term, facts) = self.after_call(f, block)?;
-        facts.returns?.at(term)
+    pub(super) fn returned_at(self, f: &Function, block: usize) -> [Option<&'a ReturnValues>; 2] {
+        self.after_call(f, block).map_or([None; 2], |(term, facts)| facts.summaries(term))
     }
 }
 

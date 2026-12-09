@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use super::{Manifest, label};
 use crate::Pc;
 
+mod stack;
+use stack::StackReturnEvidence;
+
 /// A verification claim tied to a particular image, entry extent, spec and
 /// projection. The seal detects drift, not forgery. Only issue a receipt after
 /// verifying the claimed projection; applying an untrusted receipt is unsafe.
@@ -31,7 +34,7 @@ pub struct VerifiedSummary {
     pub guarded_return: Option<GuardedReturnBound>,
     /// Checked near return through the intact entry stack slot, advancing SP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    stack_return: Option<u16>,
+    stack_return: Option<StackReturnEvidence>,
     pub receipt_sha1: String,
 }
 
@@ -162,12 +165,13 @@ pub struct BoundSummary {
     pub(crate) bus_matches: bool,
     pub(crate) immutable_reads: bool,
     folded_spec: Result<Option<Function>, String>,
+    stack_return_replayed: bool,
 }
 
 impl BoundSummary {
     /// Inspect a receipt without granting any bus or immutable memory assumption.
     pub fn without_image(record: VerifiedSummary, spec: Function) -> Self {
-        Self { record, spec, bus_matches: false, immutable_reads: false, folded_spec: Ok(None) }
+        Self { record, spec, bus_matches: false, immutable_reads: false, folded_spec: Ok(None), stack_return_replayed: false }
     }
 
     pub(super) fn with_image(record: VerifiedSummary, spec: Function, image: &[u8], readonly: &ir_passes::ReadOnlyImage<'_>) -> Self {
@@ -184,7 +188,23 @@ impl BoundSummary {
         } else {
             Ok(None)
         };
-        Self { record, spec, bus_matches: true, immutable_reads, folded_spec }
+        Self { record, spec, bus_matches: true, immutable_reads, folded_spec, stack_return_replayed: false }
+    }
+
+    pub(super) fn replay_stack_return(&mut self, entry: Address, bytes: &[u8], abi: &Abi<'_>) -> Result<(), String> {
+        if let Some(expected) = &self.record.stack_return {
+            let checked = StackReturnEvidence::replay(entry, bytes, abi, self.record.contract.stack)?;
+            if &checked != expected { return Err("stack-return frame judgment differs from the original body".into()); }
+            self.stack_return_replayed = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_stack_return_replay(&self) -> Result<(), String> {
+        if self.record.stack_return.is_some() && !self.stack_return_replayed {
+            return Err("stack-return frame judgment has not been replayed against the original image".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn scalar_spec(&self) -> Result<&Function, String> {
@@ -277,7 +297,7 @@ impl BoundSummary {
             for (value, (binding, &width)) in std::mem::take(values).into_iter().zip(contract.results.iter().zip(&body.returns)) {
                 block.insts.push(Inst { op: Op::WriteReg(RegId(binding.register), width), args: vec![value], results: vec![] });
             }
-            if let Some(adjust) = self.record.stack_return {
+            if let Some(adjust) = self.record.stack_return_adjust() {
                 let width = abi.pointer_width;
                 let reg = abi.stack_pointer;
                 let entry = fresh(width)?;
@@ -548,15 +568,18 @@ impl VerifiedSummary {
         entry: Pc, image: &[u8], body: &[u8], spec: String, spec_text: &str,
         contract: SummaryContract, verification: Verification, footprint: SummaryFootprint, abi: &Abi<'_>,
     ) -> Result<BoundSummary, String> {
-        Self::seal_inner(entry, image, body, spec, spec_text, contract, verification, footprint, abi,
-            &ir_passes::ReadOnlyImage::new(&[])?, Some(abi.call_return_stack_adjust))
+        let stack_return = StackReturnEvidence::replay(entry.into(), body, abi, contract.stack)?;
+        let mut bound = Self::seal_inner(entry, image, body, spec, spec_text, contract, verification, footprint, abi,
+            &ir_passes::ReadOnlyImage::new(&[])?, Some(stack_return))?;
+        bound.stack_return_replayed = true;
+        Ok(bound)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn seal_inner(
         entry: Pc, image: &[u8], body: &[u8], spec: String, spec_text: &str,
         contract: SummaryContract, verification: Verification, footprint: SummaryFootprint,
-        abi: &Abi<'_>, readonly: &ir_passes::ReadOnlyImage<'_>, stack_return: Option<u16>,
+        abi: &Abi<'_>, readonly: &ir_passes::ReadOnlyImage<'_>, stack_return: Option<StackReturnEvidence>,
     ) -> Result<BoundSummary, String> {
         if !is_backed_by(image, body) { return Err("summary target is not a slice of the verified image".into()); }
         let mut receipt = Self {
@@ -586,11 +609,13 @@ impl VerifiedSummary {
         Ok(bound)
     }
 
-    pub fn stack_return_adjust(&self) -> Option<u16> { self.stack_return }
+    pub fn stack_return_adjust(&self) -> Option<u16> { self.stack_return.as_ref().map(|frame| frame.adjust) }
 
     pub(crate) fn check_call_return(&self, abi: &Abi<'_>) -> Result<(), String> {
-        if let Some(adjust) = self.stack_return {
-            if !crate::frame::has_stack_return(abi) || adjust != abi.call_return_stack_adjust {
+        if let Some(frame) = &self.stack_return {
+            if !crate::frame::has_stack_return(abi) || frame.adjust != abi.call_return_stack_adjust
+                || frame.abi_sha1 != StackReturnEvidence::abi_digest(abi)?
+            {
                 return Err("stack-return receipt and ABI disagree".into());
             }
             Ok(())
@@ -607,8 +632,8 @@ impl VerifiedSummary {
             &self.body_sha1, &self.spec, &self.spec_sha1, &self.contract, &self.verification,
             &self.footprint,
         );
-        if let Some(adjust) = self.stack_return {
-            let bound = ("ir-analysis-summary-stack-return-v1", fields, &self.immutable_read_offsets, adjust);
+        if let Some(frame) = &self.stack_return {
+            let bound = ("ir-analysis-summary-stack-return-v2", fields, &self.immutable_read_offsets, frame);
             return serde_json::to_vec(&bound).map(|bytes| sha1(&bytes)).map_err(|error| error.to_string());
         }
         if let Some(claim) = self.guarded_return {
@@ -679,6 +704,10 @@ impl VerifiedSummary {
             || !matches!(self.verification, Verification::ExactSatDrat { .. }) || self.contract.bus != SummaryBus::OrdinaryMemory)
         {
             return Err("stack-return receipt needs ordinary memory, no value precondition, and exact DRAT evidence".into());
+        }
+        if let Some(frame) = &self.stack_return {
+            check_digest(&frame.abi_sha1)?;
+            check_digest(&frame.frame_sha1)?;
         }
         self.contract.validate(&self.footprint)
     }

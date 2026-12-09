@@ -1,5 +1,5 @@
 use ir_analysis::project::GuardedReturnBound;
-use ir_core::ast::{Binary, Binding, Function, Inst, Op, Operand, RegId, Term, ValueId, Width};
+use ir_core::ast::{Binary, Binding, BlockId, Function, Inst, Op, Operand, RegId, Term, ValueId, Width};
 
 use super::{Contract, Output, WordInit};
 
@@ -8,6 +8,9 @@ use super::{Contract, Output, WordInit};
 /// execution coverage and cut-point obligations are checked as usual.
 pub fn observe_guarded_return(f: &mut Function, contract: &Contract, bound: GuardedReturnBound) -> Result<(), String> {
     ir_core::verify::verify(f)?;
+    if f.blocks.iter().flat_map(|b| b.term.edges()).any(|edge| edge.block == BlockId(0)) {
+        return Err("guarded return cannot capture the original entry divisor when bb0 has a predecessor".into());
+    }
     let (result, divisor) = (RegId(bound.result), RegId(bound.divisor));
     let Some(WordInit::Range { width, lo, hi }) = contract.registers.get(&divisor) else {
         return Err("the guarded return divisor needs an unsigned entry range".into());
