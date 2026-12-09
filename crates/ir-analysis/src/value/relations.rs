@@ -1,6 +1,6 @@
 use ir_core::ast::{Binary, Binding, Inst, Op, Operand, ValueId};
 
-use super::{AbsVal, is_top, singleton};
+use super::{AbsVal, analysis::is_top, branches::singleton};
 
 /// An ordering or equality between equally sized SSA bitvectors.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

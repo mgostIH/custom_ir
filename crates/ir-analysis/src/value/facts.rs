@@ -1,5 +1,5 @@
 //! The point at which a path-sensitive analysis may safely specialize *all* uses of SSA.
-use super::{ValueAnalysis, analyze, analyze_verified_with_abi_stack};
+use super::{ValueAnalysis, analyze, inputs::analyze_verified_with_abi_stack};
 use crate::frame::FrameContract;
 use arch_common::Abi;
 use ir_core::{ast::{Function, ValueId}, provenance::Provenance, verify::verify};

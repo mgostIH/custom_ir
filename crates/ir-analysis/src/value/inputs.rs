@@ -1,0 +1,287 @@
+//! Analysis entry points and conditional input facts.
+
+use super::AbsVal;
+use super::analysis::{Env, RegisterValue, State, ValueAnalysis};
+use super::driver::analyze_verified_with;
+use super::returns::ReturnValues;
+use arch_common::Abi;
+use crate::fx::FxHashMap;
+use ir_core::ast::{Access, Function, Op, Operand, RegId, Term, Width};
+use ir_core::verify::verify;
+use ir_passes::ReadOnlyImage;
+
+/// This bitvector is available only while the register still holds its entry value.
+pub(super) struct EntryStackPointer {
+    pub(super) reg: RegId,
+    pub(super) value: AbsVal,
+}
+
+/// Whether the callee of a call keeps a register. For the stack pointer under
+/// an ABI whose return pops (`call_return_stack_adjust != 0`), frame recovery
+/// reads a proof as: the callee's returns advance it by exactly that
+/// adjustment; the value analysis reads every proof as an unchanged version,
+/// so no proof it receives claims such a stack pointer.
+pub(crate) type Preserves<'a> = dyn Fn(&Term, RegId) -> bool + 'a;
+/// Callee return summaries by direct call site.
+pub(crate) trait Returns {
+    /// The callee's [`ReturnValues`] that hold at this call's continuation, if any.
+    fn at(&self, term: &Term) -> Option<&ReturnValues>;
+}
+
+/// Proved callee facts a direct call's continuation may use. Without either,
+/// no register version crosses a call.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CallFacts<'a> {
+    pub preserves: Option<&'a Preserves<'a>>,
+    pub returns: Option<&'a dyn Returns>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Assumptions<'a, 'image> {
+    pub(super) image: Option<&'a ReadOnlyImage<'image>>,
+    pub(super) entry_sp: Option<&'a EntryStackPointer>,
+    pub(super) stack_reads: Option<&'a Env>,
+    pub(super) stack_loads: Option<&'a Env>,
+    pub(super) call_registers: Option<CallFacts<'a>>,
+    pub(super) entry_arg: Option<(RegId, AbsVal)>,
+    pub(super) cell: Option<&'a PlainRamCell<'a>>,
+}
+
+impl<'a> Assumptions<'a, '_> {
+    pub(super) fn entry(self) -> State {
+        let mut state = State { preserves_entry_sp: self.entry_sp.is_some(), ..State::default() };
+        if let Some((reg, value)) = self.entry_arg {
+            state.registers.insert(reg, RegisterValue { value, alias: None, below: None });
+        }
+        state
+    }
+
+    pub(super) fn after_call(self, f: &Function, block: usize) -> Option<(&Term, CallFacts<'a>)> {
+        let term = &f.blocks[block].term;
+        if !matches!(term, Term::Call { .. }) { return None; }
+        Some((term, self.call_registers?))
+    }
+
+    pub(super) fn returned_at(self, f: &Function, block: usize) -> Option<&'a ReturnValues> {
+        let (term, facts) = self.after_call(f, block)?;
+        facts.returns?.at(term)
+    }
+}
+
+/// Propagate abstract values through the CFG, widening repeated backedge updates
+/// and then recovering facts in bounded descending passes.
+/// A budget failure reports an error, not a partially converged result.
+pub fn analyze(f: &Function) -> Result<ValueAnalysis, String> {
+    verify(f)?;
+    analyze_verified(f)
+}
+
+/// An explicit conditional premise: one naturally aligned, live cell in
+/// ordinary byte-addressed RAM, without mirrors, concurrent writes or
+/// side-effecting reads. The address is constant or a function entry parameter.
+/// A listed direct call preserves both the bytes and this storage lifetime
+/// on every normal return. A may-write summary alone does not establish that.
+pub struct PlainRamCell<'a> {
+    pub address: &'a Operand,
+    pub pointer: Width,
+    pub access: Access,
+    pub preserving_calls: &'a std::collections::BTreeSet<ir_core::provenance::Address>,
+}
+
+impl PlainRamCell<'_> {
+    pub(super) fn matches(&self, address: &Operand, access: Access) -> bool {
+        address == self.address && access.width == self.access.width && access.endian == self.access.endian
+            && access.align <= self.access.align
+    }
+
+    pub(super) fn clear_of(&self, address: &Operand, width: Width) -> bool {
+        let (Operand::Imm(a), Operand::Imm(b)) = (self.address, address) else { return false };
+        a.width() == b.width() && crate::effects::clear_of_field(self.pointer, a.low_u64() as i64,
+            self.access.width, b.low_u64() as i64, width)
+    }
+}
+
+/// Numeric facts conditional on `cell`; never exported as unconditional return
+/// or memory effects. A fresh reload has its previous value only until a kill.
+pub fn analyze_with_plain_ram_cell(f: &Function, cell: &PlainRamCell<'_>) -> Result<ValueAnalysis, String> {
+    verify(f)?;
+    let bits = cell.access.width.bits();
+    let natural = bits / 8;
+    if bits > 64 || !bits.is_multiple_of(8) || !natural.is_power_of_two()
+        || !cell.access.align.is_power_of_two() || cell.access.align < natural || cell.pointer.bits() > 64 {
+        return Err("invalid plain RAM cell width or alignment".into());
+    }
+    let valid = match cell.address {
+        Operand::Imm(a) => a.width() == cell.pointer && a.low_u64().is_multiple_of(u64::from(cell.access.align)),
+        Operand::Value(id) => f.params.iter().any(|v| v.id == *id && v.width == cell.pointer),
+    };
+    if !valid { return Err("cell address is not an aligned constant or entry parameter of pointer width".into()); }
+    analyze_verified_with(f, Assumptions { cell: Some(cell), ..Default::default() })
+}
+
+/// Analyze with the explicit assumption that the ABI's architectural stack
+/// pointer is aligned at external function entry. This assumption does not
+/// constrain function parameters, replacement register values, or calls.
+/// Results, including definition known bits, are conditional on this contract.
+pub fn analyze_with_entry_stack_alignment(f: &Function, abi: &Abi<'_>) -> Result<ValueAnalysis, String> {
+    verify(f)?;
+    if abi.pointer_width.bits() > 64 {
+        return Err("stack pointer width exceeds 64 bits".into());
+    }
+    if !abi.stack_alignment.is_power_of_two() {
+        return Err("entry stack alignment must be a power of two".into());
+    }
+    let entry_sp = (abi.stack_alignment > 1).then(|| EntryStackPointer {
+        reg: abi.stack_pointer,
+        value: AbsVal::top(abi.pointer_width)
+            .restrict_known_bits(u64::from(abi.stack_alignment - 1), 0)
+            .expect("an aligned pointer always has a witness"),
+    });
+    analyze_verified_with(f, Assumptions { entry_sp: entry_sp.as_ref(), ..Assumptions::default() })
+}
+
+/// Analyze a function already checked by the IR verifier.
+pub(crate) fn analyze_verified(f: &Function) -> Result<ValueAnalysis, String> {
+    analyze_verified_with_image(f, None)
+}
+
+pub(crate) fn analyze_verified_with_image(
+    f: &Function,
+    image: Option<&ReadOnlyImage<'_>>,
+) -> Result<ValueAnalysis, String> {
+    analyze_verified_with(f, Assumptions { image, ..Assumptions::default() })
+}
+
+pub(crate) fn analyze_registers(
+    f: &Function,
+    image: Option<&ReadOnlyImage<'_>>,
+    entry_arg: Option<(RegId, AbsVal)>,
+    calls: CallFacts<'_>,
+) -> Result<ValueAnalysis, String> {
+    analyze_verified_with(f, Assumptions { image, call_registers: Some(calls), entry_arg, ..Assumptions::default() })
+}
+
+/// Scalar origins are witnesses under frame isolation; using private bytes
+/// to constrain control-flow decisions is a separate, opt-in guard contract.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpillFacts { Origins, GuardValues }
+
+/// A non-escaping local written once and read back: a spill slot.
+fn private_spill(frame: &crate::frame::Frame, web: &crate::frame::ScopedSlot) -> bool {
+    use crate::frame::{SlotKind, SlotLifetime};
+    let slot = &frame.slots[&(web.offset, web.width)];
+    slot.kind == SlotKind::Local && slot.lifetime == SlotLifetime::NonEscaping
+        && !web.has_entry && web.writes.len() == 1 && !web.reads.is_empty()
+}
+
+/// Whether [`analyze_frame_registers`] has a spill to follow in `f`: without
+/// one it is the plain register analysis. Frame addresses can be held in SP
+/// or in an ABI-saved register across calls; a proof-only guard cannot assume
+/// those frame coordinates survived a call that does not prove it keeps them.
+pub(crate) fn has_private_spills(f: &Function, abi: &Abi<'_>, frame: &crate::frame::Frame, preserves: Option<&Preserves<'_>>) -> bool {
+    frame.contract() == crate::frame::FrameContract::AbiPrivateLocals
+        && frame.scoped.iter().any(|web| private_spill(frame, web))
+        && !f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })
+            && (abi.call_return_stack_adjust != 0 || abi.callee_saved.iter().copied().chain([abi.stack_pointer])
+                .any(|reg| !preserves.is_some_and(|proof| proof(&b.term, reg)))))
+}
+
+/// The loads [`analyze_frame_registers`] may give the value stored in a spill
+/// slot of `f`; none where it has no spill to follow.
+pub(crate) fn private_reloads(
+    f: &Function, abi: &Abi<'_>, frame: &crate::frame::Frame, preserves: Option<&Preserves<'_>>,
+) -> std::collections::BTreeSet<ir_core::provenance::Site> {
+    if !super::has_private_spills(f, abi, frame, preserves) {
+        return Default::default();
+    }
+    frame.scoped.iter().filter(|web| private_spill(frame, web)).flat_map(|web| web.reads.iter().copied()).collect()
+}
+
+pub(crate) fn analyze_frame_registers(
+    f: &Function,
+    image: Option<&ReadOnlyImage<'_>>,
+    abi: &Abi<'_>,
+    entry_arg: Option<(RegId, AbsVal)>,
+    frame: &crate::frame::Frame,
+    calls: CallFacts<'_>,
+    spills: SpillFacts,
+) -> Result<ValueAnalysis, String> {
+    use ir_core::provenance::Site;
+    let assumptions = Assumptions { image, call_registers: Some(calls), entry_arg, ..Assumptions::default() };
+    if !super::has_private_spills(f, abi, frame, calls.preserves) {
+        return analyze_verified_with(f, assumptions);
+    }
+    let webs = frame.scoped.iter().filter(|web| private_spill(frame, web));
+    let stack_reads = (spills == SpillFacts::GuardValues).then(|| stack_read_facts(f, abi)).transpose()?;
+    let assumptions = Assumptions { stack_reads: stack_reads.as_ref(), ..assumptions };
+    let base = analyze_verified_with(f, assumptions)?;
+    let mut stack_loads = Env::default();
+    let mut spill_copies = FxHashMap::default();
+    for web in webs {
+        let Site::Inst(block, idx) = web.writes[0] else { continue };
+        let write = &f.blocks[block.0 as usize].insts[idx];
+        let Op::WriteMem(stored) = write.op else { continue };
+        let bytes = stored.width.bits() / 8;
+        if !stored.width.bits().is_multiple_of(8) || !bytes.is_power_of_two()
+            || web.offset > -i64::from(bytes)
+        {
+            continue;
+        }
+        let aligned = |align: u16| {
+            let required = bytes.max(align);
+            abi.stack_alignment >= required && web.offset.rem_euclid(i64::from(required)) == 0
+        };
+        if !aligned(stored.align) { continue; }
+        let value = if spills == SpillFacts::GuardValues {
+            base.operand(block, &write.args[1]).filter(|v| *v != AbsVal::top(stored.width))
+        } else { None };
+        for &read in &web.reads {
+            let Site::Inst(read_block, read_idx) = read else { continue };
+            if !base.dominates(block.0 as usize, read_block.0 as usize)
+                || block == read_block && idx >= read_idx
+            {
+                continue;
+            }
+            let inst = &f.blocks[read_block.0 as usize].insts[read_idx];
+            if let Op::ReadMem(access) = inst.op
+                && access.width == stored.width && access.endian == stored.endian && aligned(access.align)
+            {
+                let loaded = inst.results[0].id;
+                if let Some(value) = value {
+                    stack_loads.insert(loaded, value);
+                }
+                if let Operand::Value(source) = write.args[1] {
+                    spill_copies.insert(loaded, source);
+                }
+            }
+        }
+    }
+    let mut analyzed = if stack_loads.is_empty() {
+        base
+    } else {
+        drop(base);
+        analyze_verified_with(f, Assumptions { stack_loads: Some(&stack_loads), ..assumptions })?
+    };
+    analyzed.spill_copies = spill_copies;
+    Ok(analyzed)
+}
+
+/// Verified ABI-private input only: unlike entry-only alignment, the affine frame
+/// facts rely on ABI-preserved calls. They constrain the SSA result at the specific
+/// SP read, not the register itself at other sites or the values passed to a call.
+pub(super) fn analyze_verified_with_abi_stack(f: &Function, abi: &Abi<'_>) -> Result<ValueAnalysis, String> {
+    let stack_reads = stack_read_facts(f, abi)?;
+    analyze_verified_with(f, Assumptions { stack_reads: Some(&stack_reads), ..Assumptions::default() })
+}
+
+fn stack_read_facts(f: &Function, abi: &Abi<'_>) -> Result<Env, String> {
+    let (mask, reads) = crate::frame::stack_read_residues(f, abi)?;
+    if mask == 0 { return Ok(Env::default()); }
+    let top = AbsVal::top(abi.pointer_width);
+    Ok(reads
+        .map(|(id, low)| {
+            let known = top.restrict_known_bits(mask ^ low, low).expect("a residue always fits its pointer");
+            (id, known)
+        })
+        .collect())
+}
