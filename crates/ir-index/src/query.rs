@@ -252,13 +252,20 @@ impl Index {
                 for target in site.targets.iter().take(opts.limit()) { write!(out, " {target}")?; }
                 writeln!(out)?;
                 for writer in site.evidence.writers.iter().take(opts.limit()) {
-                    write!(out, "  store candidate {} by {} bb{}.{} at {} writing {}",
-                        writer.target, FnName(names, names.indexed_functions().get(&writer.function).copied(), writer.function),
-                        writer.block, writer.instruction, writer.source.map_or_else(|| "no_pc".to_owned(), |pc| pc.to_string()),
-                        names.object_labels().address(writer.base))?;
-                    if writer.stride != 0 { write!(out, " stride={}B", writer.stride)?; }
-                    if let Some(slot) = &site.evidence.slot { write!(out, " in table {}", names.object_labels().address(slot.table(writer.base)))?; }
-                    if let Some(reg) = writer.parameter { write!(out, " from caller-supplied {}", names.register(reg))?; }
+                    let writer_name = FnName(names, names.indexed_functions().get(&writer.function).copied(), writer.function);
+                    let at = writer.source.map_or_else(|| "no_pc".to_owned(), |pc| pc.to_string());
+                    // A slot witness's store put the table's address in an object; the
+                    // candidate was read from the slot, not written there.
+                    if let Some(slot) = &site.evidence.slot {
+                        write!(out, "  slot candidate {} from table {} stored by {writer_name} bb{}.{} at {at}; read at slot {}",
+                            writer.target, names.object_labels().address(slot.table(writer.base)), writer.block, writer.instruction,
+                            names.object_labels().address(writer.base))?;
+                    } else {
+                        write!(out, "  store candidate {} by {writer_name} bb{}.{} at {at} writing {}",
+                            writer.target, writer.block, writer.instruction, names.object_labels().address(writer.base))?;
+                        if writer.stride != 0 { write!(out, " stride={}B", writer.stride)?; }
+                        if let Some(reg) = writer.parameter { write!(out, " from caller-supplied {}", names.register(reg))?; }
+                    }
                     if !writer.conditions.is_empty() { write!(out, " {}", writer.conditions)?; }
                     writeln!(out)?;
                 }

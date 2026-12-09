@@ -139,43 +139,40 @@ impl<'e> Attempt<'e> {
     }
 }
 
-/// Threads counted in a shared tally of analysis threads at work, until dropped.
-struct Busy<'a>(&'a AtomicUsize, usize);
+/// One thread counted in a shared tally of analysis threads at work, until dropped.
+struct Busy<'a>(&'a AtomicUsize);
 
 impl<'a> Busy<'a> {
     fn enter(tally: &'a AtomicUsize) -> Self {
         tally.fetch_add(1, Ordering::AcqRel);
-        Self(tally, 1)
-    }
-
-    fn none(tally: &'a AtomicUsize) -> Self {
-        Self(tally, 0)
+        Self(tally)
     }
 
     /// Up to `want` more threads, as far as the tally stays within `limit`;
     /// never waits for capacity.
-    fn enlist(tally: &'a AtomicUsize, want: usize, limit: usize) -> Self {
+    fn enlist(tally: &'a AtomicUsize, want: usize, limit: usize) -> Vec<Self> {
         let mut current = tally.load(Ordering::Acquire);
         loop {
             let count = want.min(limit.saturating_sub(current));
             if count == 0 {
-                return Self::none(tally);
+                return Vec::new();
             }
             match tally.compare_exchange_weak(current, current + count, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Self(tally, count),
+                Ok(_) => return (0..count).map(|_| Self(tally)).collect(),
                 Err(now) => current = now,
             }
         }
     }
 
-    fn count(&self) -> usize {
-        self.1
+    /// More threads are at work than `limit`: a component started meanwhile.
+    fn over(&self, limit: usize) -> bool {
+        self.0.load(Ordering::Acquire) > limit
     }
 }
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(self.1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -2139,14 +2136,19 @@ fn build_once(
                     attempt.imports = BTreeMap::new();
                     error
                 };
-                let helpers = if jobs > 1 { Busy::enlist(&busy, attempts.len().saturating_sub(1), jobs) } else { Busy::none(&busy) };
-                if helpers.count() == 0 {
+                let helpers = if jobs > 1 { Busy::enlist(&busy, attempts.len().saturating_sub(1), jobs) } else { Vec::new() };
+                if helpers.is_empty() {
                     return attempts.iter_mut().map(run).collect();
                 }
                 let next = AtomicUsize::new(0);
                 let slots: Vec<Mutex<(&mut Alone<'_>, Option<String>)>> =
                     attempts.iter_mut().map(|attempt| Mutex::new((attempt, None))).collect();
-                let work = || loop {
+                // A helper stops taking attempts once a component started beside it
+                // would put more than `jobs` threads to work; this worker finishes them.
+                let work = |permit: Option<&Busy<'_>>| loop {
+                    if permit.is_some_and(|permit| permit.over(jobs)) {
+                        break;
+                    }
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(slot) = slots.get(k) else { break };
                     let mut slot = schedule::lock(slot);
@@ -2154,15 +2156,14 @@ fn build_once(
                     *error = run(attempt);
                 };
                 std::thread::scope(|scope| {
-                    for _ in 0..helpers.count() {
+                    for permit in helpers {
                         // A thread the system refuses leaves its share to the others.
-                        if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                        if std::thread::Builder::new().spawn_scoped(scope, move || work(Some(&permit))).is_err() {
                             break;
                         }
                     }
-                    work();
+                    work(None);
                 });
-                drop(helpers);
                 slots.into_iter().map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).1).collect()
             };
             // `Ok(Some(..))`: the joint attempt failed; each member goes alone,

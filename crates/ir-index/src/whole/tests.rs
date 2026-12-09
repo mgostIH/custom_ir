@@ -172,3 +172,22 @@ fn variants_stay_resident_for_direct_callers_the_planner_did_not_scan() -> Resul
     assert_eq!(profile.specialization_released, 1);
     Ok(())
 }
+
+/// Review regression: a replayed member row is gated like a published one,
+/// so a snapshot older than V16 cannot smuggle dispatch-slot evidence in.
+#[test]
+fn component_records_gate_dispatch_slots_by_version() {
+    let site = crate::IndirectRecord {
+        block: Some(0), source: None, kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
+        completeness: crate::Completeness::Open, location: None, reason: None, targets: Vec::new(),
+        evidence: crate::IndirectEvidence { slot: Some(crate::DispatchSlot { offset: 8, vptr: Some(0) }), ..Default::default() },
+    };
+    let row = FunctionSummary { entry: CALLER.into(), indirect_sites: Some(vec![site]), ..Default::default() };
+    let record = SccRecord {
+        digest: "0".repeat(40),
+        members: vec![reuse::MemberRecord { row, edges: Vec::new(), code: None, export: None }],
+        uses: BTreeMap::new(), passed: Vec::new(), variant_nodes: 0, trampoline_lookups: 0,
+    };
+    assert!(record.validate(true).is_ok());
+    assert!(record.validate(false).is_err_and(|error| error.contains("dispatch-slot evidence")));
+}

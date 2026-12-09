@@ -1794,7 +1794,7 @@ impl Index {
                     if table.components.len() == components {
                         return Err("more component records than the table's head announces".into());
                     }
-                    data.validate()?;
+                    data.validate(version >= DISPATCH_SLOTS)?;
                     if !reused_digests.insert(data.digest.clone()) {
                         return Err(format!("two component records share the digest {}", data.digest));
                     }

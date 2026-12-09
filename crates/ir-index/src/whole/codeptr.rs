@@ -686,9 +686,11 @@ pub(super) fn join(
                     let width = i64::from(access.width.bits() / 8);
                     // The slot's index among the table's words, when it names one.
                     let index = (*offset >= 0 && width > 0 && offset % width == 0).then(|| (offset / width) as u64);
-                    // Trampoline decoding spends a shared budget: only a site whose
-                    // transfer fixes the context checks the table's extent.
-                    let contextual = matches!(site.transfer, Some(Transfer::Context(_)));
+                    // A candidate is a word of a stored table whose code prefix reaches
+                    // it. Trampoline decoding spends a shared budget, so only a site whose
+                    // transfer fixes the context can check that prefix; a negative or
+                    // unaligned offset names no word. Either way the slot corroborates nothing.
+                    let checkable = index.filter(|_| matches!(site.transfer, Some(Transfer::Context(_))));
                     // A vtable the object holds at `vptr` was stored there. (A pointer
                     // already adjusted to a base subobject reads at another displacement
                     // than the constructor's store: that slot stays without targets.)
@@ -696,14 +698,14 @@ pub(super) fn join(
                         Some(vptr) => tables_at.get(vptr).unwrap_or(&no_tables),
                         None => &stored_tables,
                     };
-                    if let Some(image) = image {
+                    if let Some(image) = image && let Some(index) = checkable {
                         for (&table, writer) in tables {
                             slot_reads += 1;
                             if slot_reads > MAX_FIELD_COMPARISONS {
                                 row.evidence.writers_truncated = true;
                                 break;
                             }
-                            if contextual && let Some(index) = index {
+                            {
                                 // Every word from the table's base through the slot is a
                                 // code pointer (or null): the slot lies inside this table,
                                 // not past its end in whatever data follows.
@@ -759,11 +761,12 @@ pub(super) fn join(
                     }
                     profile.uncorroborated += usize::from(targets.is_empty());
                     targets_seen.extend(targets.iter().copied());
-                    row.reason = Some(match (vptr, targets.is_empty()) {
-                        (Some(_), true) => "no_table_stored_at_the_vptr_offset_reaches_the_slot",
-                        (Some(_), false) => "slot_of_readonly_tables_stored_at_the_vptr_offset",
-                        (None, true) => "no_stored_table_holds_a_target_at_the_slot",
-                        (None, false) => "slot_of_stored_readonly_tables",
+                    row.reason = Some(match (checkable, vptr, targets.is_empty()) {
+                        (None, ..) => "slot_extent_not_checkable",
+                        (Some(_), Some(_), true) => "no_table_stored_at_the_vptr_offset_reaches_the_slot",
+                        (Some(_), Some(_), false) => "slot_of_readonly_tables_stored_at_the_vptr_offset",
+                        (Some(_), None, true) => "no_stored_table_holds_a_target_at_the_slot",
+                        (Some(_), None, false) => "slot_of_stored_readonly_tables",
                     }.into());
                     (Some(EdgeKind::IndirectTableRun), Some(Rc::new(targets)))
                 }
@@ -1064,9 +1067,13 @@ mod tests {
             };
             let rule = |mutant: Mutant, offset: i64, vptr: Option<i64>| -> BTreeSet<u64> {
                 let mut out = BTreeSet::new();
+                // A negative or unaligned offset names no word of any table.
+                if offset < 0 || offset % 4 != 0 {
+                    return out;
+                }
                 let stored = stores.iter().filter(|&&(_, k)| matches!(mutant, Mutant::AnyVptr) || vptr.is_none_or(|v| v == k));
                 for table in stored.map(|&(table, _)| table).collect::<BTreeSet<_>>() {
-                    if offset % 4 == 0 && !matches!(mutant, Mutant::NoExtent) {
+                    if !matches!(mutant, Mutant::NoExtent) {
                         let extent = (0..).take_while(|&k| word(mutant, table + 4 * k).is_some_and(|w| w == 0 || is_code(w))).count() as i64;
                         if extent <= offset / 4 {
                             continue;

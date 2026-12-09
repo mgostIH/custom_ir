@@ -21,8 +21,9 @@ use std::{
 const GZIP_MEMBER_BYTES: usize = 4 << 20;
 
 /// Writes what it is given to `out` as gzip members of [`GZIP_MEMBER_BYTES`]
-/// each (the last one shorter), holding at most `jobs` members' input at once
-/// and compressing them on up to `jobs` threads. [`Self::finish`] writes the rest.
+/// each (the last one shorter), holding at most `jobs` (at most 16) members'
+/// input at once and compressing them on that many threads. [`Self::finish`]
+/// writes the rest.
 struct GzipMembers<'w, W: Write> {
     out: &'w mut W,
     jobs: usize,
@@ -32,7 +33,7 @@ struct GzipMembers<'w, W: Write> {
 
 impl<'w, W: Write> GzipMembers<'w, W> {
     fn new(out: &'w mut W, jobs: usize) -> Self {
-        Self { out, jobs: jobs.max(1), pending: Vec::new(), written: false }
+        Self { out, jobs: jobs.clamp(1, 16), pending: Vec::new(), written: false }
     }
 
     /// Compress and write the pending whole members, or with `last` all of

@@ -1310,7 +1310,7 @@ fn dispatch_slots_round_trip_render_and_are_version_gated() -> Result<(), String
     assert_eq!(cold.functions, index.functions);
     let sites = query(&cold, "--indirect-sites", Some("dispatch"))?;
     assert!(sites.contains("TableRun Corroborated targets=1 slot=+0x30 vptr=-0x8"), "{sites}");
-    assert!(sites.contains("writing 0x3030 in table 0x3000"), "{sites}");
+    assert!(sites.contains("slot candidate 0x300/ctx1 from table 0x3000 stored by") && sites.contains("read at slot 0x3030"), "{sites}");
     let text = std::str::from_utf8(&bytes).expect("UTF-8 index records").replacen("\"version\":16", "\"version\":15", 1);
     let error = Index::read(Cursor::new(text)).expect_err("a V15 snapshot with a dispatch slot");
     assert!(error.contains("dispatch-slot evidence"), "{error}");
