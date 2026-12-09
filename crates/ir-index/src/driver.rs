@@ -192,6 +192,9 @@ pub fn proved_bodies<'a>(
 pub fn proved_receipt_contracts(proved: &ProvedBodies, contracts: &mut Vec<String>) {
     if proved.receipts.is_empty() { return; }
     contracts.push(crate::whole::PROVED_RECEIPT_CONTRACT.to_owned());
+    if !proved.return_bounds.is_empty() {
+        contracts.push("Guarded proved receipts leave the lifted body in place; only a normal-return value bound is used after caller-side discharge, under the receipt's normal-memory, ABI, and frame assumptions".into());
+    }
     contracts.extend(proved.receipts.iter().map(|(&entry, digest)| {
         let stack = proved.private_stack.get(&entry).map_or_else(String::new, |bytes| {
             format!("; frame=AbiPrivateLocals ({bytes} bytes below entry SP)")

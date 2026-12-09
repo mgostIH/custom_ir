@@ -304,6 +304,7 @@ pub(super) fn build(
     build.reuse = reuse.old.as_ref();
     build.declared = (!declared.is_empty()).then_some(&declared);
     build.proved = (!options.proved.bodies.is_empty()).then_some(&options.proved.bodies);
+    build.proved_return_bounds = (!options.proved.return_bounds.is_empty()).then_some(&options.proved.return_bounds);
     build.linked = (!linking.imports.is_empty()).then_some(&linking.imports);
     build.linked_sources = Some(&linking.sources);
     build.linked_tables = Some(&linking.tables);

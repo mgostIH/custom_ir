@@ -67,6 +67,9 @@ Options:\n\
                                            SP/LR must be fixed and are checked parametric), or a real helper's\n\
                                            passing differential test (>=10000 cases); prints whether\n\
                                            check/verify --callee-summary can substitute it\n\
+  --guarded-return rOUT:rIN:MIN            export a proved bound: on normal exit, rOUT < entry(rIN)\n\
+                                           under entry(rIN) >= MIN. Supply a true (1) spec, matching\n\
+                                           unsigned domain and register result observation.\n\
   --counterexample FILE                    save a mismatch as replayable JSON\n\
   --replay FILE                            run that concrete case, not a proof\n\
   --block-budget N                         differential/replay fuel (default 8192)\n\
@@ -110,6 +113,7 @@ pub(super) struct Options<'a> {
     pub lift_budget: usize,
     pub counterexample: Option<&'a Path>,
     pub export_summary: Option<&'a Path>,
+    pub guarded_return: Option<ir_analysis::project::GuardedReturnBound>,
     /// `--max-bytes`: the contract's region bytes, for every check.
     pub max_bytes: usize,
     pub houdini: bool,
@@ -130,6 +134,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let (mut entry, mut symbol, mut mode, mut demo, mut checkout) = (None, None, None, None, None);
     let (mut proof_dir, mut counterexample, mut replay, mut engine) = (None, None, None, None);
     let (mut export_summary, mut entry_range, mut invariant, mut callee_summary) = (None, None, None, None);
+    let mut guarded_return = None;
     let mut exact = ExactLimits::default();
     let mut diff = DifferentialOptions::default();
     let mut lift_budget = DEFAULT_LIFT_BUDGET;
@@ -173,6 +178,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             "--proof-dir" => proof_dir = Some(Path::new(value()?)),
             "--counterexample" => counterexample = Some(Path::new(value()?)),
             "--export-summary" => export_summary = Some(Path::new(value()?)),
+            "--guarded-return" => guarded_return = Some(parse_guarded_return(value()?)?),
             "--callee-summary" => callee_summary = Some(Path::new(value()?)),
             "--replay" => replay = Some(Path::new(value()?)),
             "--seed" => diff.seed = integer(value()?, flag)?,
@@ -282,6 +288,12 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         }
         if let Some(name) = demo_name { super::demo::check_export(name)?; }
     }
+    if guarded_return.is_some() && (export_summary.is_none()
+        || !matches!(input, Input::Files { guest: Guest::Elf { .. }, .. })
+        || !matches!(check, Check::Exact { .. }))
+    {
+        return Err("--guarded-return requires an exact ELF proof and --export-summary".into());
+    }
     if callee_summary.is_some() {
         let supported = match &input {
             Input::Demo { real, inductive, .. } => real.is_some() && !inductive,
@@ -300,8 +312,19 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     Ok(Some(Options {
         input, check, aligned, lift_budget, counterexample, export_summary, max_bytes: exact.max_bytes, houdini, trace_obligations,
         callee_summary,
+        guarded_return,
         json, exact_total: seen.contains("--require"),
     }))
+}
+
+fn parse_guarded_return(text: &str) -> Result<ir_analysis::project::GuardedReturnBound, String> {
+    let bad = || format!("--guarded-return expects rOUT:rIN:MIN, got {text:?}");
+    let (result, tail) = text.split_once(':').ok_or_else(bad)?;
+    let (divisor, min) = tail.split_once(':').ok_or_else(bad)?;
+    let reg = |name: &str| name.strip_prefix('r').and_then(|index| index.parse::<u16>().ok()).ok_or_else(bad);
+    Ok(ir_analysis::project::GuardedReturnBound {
+        result: reg(result)?, divisor: reg(divisor)?, min: positive(min, "--guarded-return")?,
+    })
 }
 
 /// `--entry-range rN=LO:HI`: one demo entry register narrowed to an inclusive range.

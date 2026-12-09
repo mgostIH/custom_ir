@@ -195,7 +195,7 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
         }
     };
     let (mut fallbacks, mut windows, mut receipts) = (BTreeMap::new(), Vec::new(), Vec::new());
-    let binary = match (binary, options.callee_summary.zip(composed.as_ref())) {
+    let mut binary = match (binary, options.callee_summary.zip(composed.as_ref())) {
         (Some(_) | None, Some((dir, (elf, rom, symbol, demo)))) => {
             let composition = compose(dir, (elf, rom), symbol, &spec, &mut contract, *demo, out)?;
             (fallbacks, windows, receipts) = (composition.fallbacks, composition.windows, composition.receipts);
@@ -204,6 +204,9 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
         (Some(binary), None) => binary,
         (None, None) => return Err("no guest to verify".into()),
     };
+    if let Some(claim) = options.guarded_return {
+        ir_sat::spec::observe_guarded_return(&mut binary, &contract, claim)?;
+    }
     if let Some(record) = record {
         record["contract"] = evidence::contract(&contract);
         record["contract_sha1"] = evidence::contract_sha1(&record["contract"]).into();
@@ -352,7 +355,7 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                         return Ok(Outcome::NotProved);
                     }
                 };
-                let bound = source.exact(narrowed, &kind, &fixed)?.write(dir, evidence)?;
+                let bound = source.exact(narrowed, &kind, &fixed)?.write_guarded(dir, evidence, options.guarded_return)?;
                 let receipt = &bound.record;
                 if let Some(record) = record {
                     record["artifacts"]["receipt"] = serde_json::json!({"file":dir.join("facts/summaries.jsonl"), "sha1":receipt.receipt_sha1, "entry":receipt.entry});
@@ -360,6 +363,10 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                 writeln!(out, "Summary receipt: {}/facts/summaries.jsonl entry={} sha1={} (exact: {kind})\nSpec artifact: {}/facts/{} sha1={}",
                     dir.display(), receipt.entry, receipt.receipt_sha1, dir.display(), receipt.spec, receipt.spec_sha1)?;
                 writeln!(out, "Projection: {}", receipt.contract.domain)?;
+                if let Some(claim) = receipt.guarded_return {
+                    writeln!(out, "Guarded postcondition: entry(r{}) >= {} => exit(r{}) < entry(r{}) (unsigned; normal return only)",
+                        claim.divisor, claim.min, claim.result, claim.divisor)?;
+                }
                 writeln!(out, "{}", export::substitution(&bound))?;
             }
             *decision = evidence::Decision::Total(cert_kind);

@@ -168,3 +168,154 @@ fn emerald_remainder_contract_sharpens_the_nature_call_without_relabeling_checks
     assert!(checksum.failure.is_none() && checksum.return_remainders.is_empty(), "{checksum:?}");
     Ok(())
 }
+
+/// Cut-point annotations for the reference ROM's lifted alignment and reduction
+/// loops. The solver checks each annotation against the actual instructions.
+fn remainder_cuts() -> Vec<Value> {
+    let common = "
+      %nonzero: bv1 = ne %bit, 0:bv32
+      %mask: bv32 = sub %bit, 1:bv32
+      %excess: bv32 = and %bit, %mask
+      %single: bv1 = eq %excess, 0:bv32
+      %power: bv1 = and %nonzero, %single
+      %k: bv32 = ctz %bit
+      %fits: bv1 = ule %k, 29:bv32
+      %want: bv32 = shl %d, %k
+      %reverse: bv32 = lshr %scaled, %k
+      %scale_eq: bv1 = eq %scaled, %want
+      %scale_fits: bv1 = eq %reverse, %d
+      %frame: bv32 = sub %esp, 4:bv32
+      %stack_ok: bv1 = eq %sp, %frame
+      %a: bv1 = and %power, %fits
+      %b: bv1 = and %scale_eq, %scale_fits
+      %c: bv1 = and %a, %b
+      %common: bv1 = and %c, %stack_ok
+    ";
+    let align = "
+      %dividend: bv1 = eq %r, %n
+      %at_least: bv1 = ule %d, %n
+      %input: bv1 = and %dividend, %at_least
+    ";
+    let phase_one = format!("{align}
+      %low: bv32 = and %k, 3:bv32
+      %aligned: bv1 = eq %low, 0:bv32
+      %limit_ok: bv1 = eq %limit, 0x10000000:bv32
+      %configuration: bv1 = and %aligned, %limit_ok
+      %phase: bv1 = and %input, %configuration
+    ");
+    let phase_two = format!("{align}
+      %limit_ok: bv1 = eq %limit, 0x80000000:bv32
+      %phase: bv1 = and %input, %limit_ok
+    ");
+    // At a reduction head, at most one subtraction of %scaled is needed.
+    // Widen before doubling to include scaled divisors with bit 31 set.
+    let reduce = "
+      %wide_r: bv33 = zext[bv33] %r
+      %wide_scaled: bv33 = zext[bv33] %scaled
+      %twice: bv33 = shl %wide_scaled, 1:bv33
+      %phase: bv1 = ult %wide_r, %twice
+    ";
+    [(26, 2, phase_one.as_str()), (35, 1, phase_two.as_str()), (42, 0, reduce)].into_iter().map(|(header, rank, phase)| {
+        let next = if rank == 0 { "%bit".to_owned() } else { "%v".to_owned() };
+        let decreasing = if rank == 0 { "" } else { "%v: bv32 = not %bit" };
+        json!({
+            "header": header,
+            "invariant": {
+                "args": [{"entry":0}, {"entry":1}, {"entry":13}, {"register":0}, {"register":1},
+                         {"register":3}, {"register":4}, {"register":13}],
+                "ir": format!("fn @cut(%n: bv32, %d: bv32, %esp: bv32, %r: bv32, %scaled: bv32,
+                    %bit: bv32, %limit: bv32, %sp: bv32) -> bv1 {{
+                    entry: {common} {phase} %ok: bv1 = and %common, %phase
+                    ret %ok }}"),
+            },
+            "variant": {
+                "args": [{"register":3}],
+                "ir": format!("fn @rank(%bit: bv32) -> bv34 {{
+                    entry: {decreasing}
+                    %rank: bv34 = concat {rank}:bv2, {next}
+                    ret %rank }}")
+            },
+            "split": {"value":{"register":3}, "cases": (0..30).map(|k| 1u32 << k).collect::<Vec<_>>()},
+        })
+    }).collect()
+}
+
+#[test]
+#[ignore = "requires the reference paired ELF and ROM in POKEEMERALD_DIR"]
+fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<()> {
+    use ir_analysis::value::{RemainderEvidence, RemainderObligations, RemainderTrust};
+    let checkout = PathBuf::from(std::env::var("POKEEMERALD_DIR")?);
+    let (elf_path, rom) = (checkout.join("pokeemerald.elf"), checkout.join("pokeemerald.gba"));
+    let bytes = fs::read(&elf_path)?;
+    let elf = gba_image::parse_elf(&bytes)?;
+    let helper = elf.symbol_by_name("__umodsi3").ok_or("missing remainder helper")?;
+    let entry = ir_analysis::Pc(arch_gba::THUMB.0, helper.address() & !1);
+    let root = Scratch(std::env::temp_dir().join(format!("emerald-guarded-receipt-{}", std::process::id())));
+    fs::create_dir(&root.0)?;
+    let spec = root.0.join("bound.ir");
+    let contract = root.0.join("contract.json");
+    let receipts = root.0.join("receipts");
+    fs::write(&spec, "fn @bound(%n: bv32, %d: bv32) -> bv32 { entry: ret 1:bv32 }")?;
+    let registers: Vec<_> = (0..=arch_gba::T.0).map(|id| {
+        let init = match ir_core::ast::RegId(id) {
+            arch_gba::SP => json!({"fixed":"0x03007f00:bv32"}),
+            arch_gba::LR => json!({"fixed":"0x03007e01:bv32"}),
+            arch_gba::PC => json!({"fixed":format!("{:#x}:bv32", entry.1)}),
+            arch_gba::T => json!({"fixed":"1:bv1"}),
+            _ if id >= arch_gba::N.0 => json!({"range":{"width":1,"lo":0,"hi":1}}),
+            _ => json!({"range":{"width":32,"lo":if id == 1 {4} else {0},"hi":"0xffffffff"}}),
+        };
+        json!({"id":id, "init":init})
+    }).collect();
+    fs::write(&contract, serde_json::to_vec(&json!({
+        "registers": registers,
+        "regions": [symbolic_ram(0x03007efc, 4, 255)],
+        "preserved": [4,5,6,7,8,9,10,11,13], "binary_args": [],
+        "spec_args": [{"register":0},{"register":1}],
+        "outputs": [{"binary":{"register":0},"spec":{"return":0}}],
+        "binary_exit": {"indirect":{"address":"0x03007e00","mode":"thumb"}},
+        "binary_bus":"gba", "spec_bus":"flat", "loops": remainder_cuts(),
+    }))?)?;
+    let proof = verify(&["--elf", path(&elf_path), "--rom", path(&rom), "--symbol", "__umodsi3",
+        "--spec", path(&spec), "--contract", path(&contract), "--guarded-return", "r0:r1:4",
+        "--export-summary", path(&receipts)])?;
+    assert!(proof.contains("termination proved") && proof.contains("Guarded postcondition"), "{proof}");
+    println!("{proof}");
+
+    let inspect = |out: &Path, project: Option<&Path>, jobs: &str| -> Result<()> {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_custom-ir"));
+        cmd.args(["inspect", "--real", "--checkout", path(&checkout), "--symbol", "GetNatureFromPersonality",
+            "--symbol", "ScrCmd_random", "--max-functions", "64", "--jobs", jobs, "--index-all", "--index-out", path(out)]);
+        if let Some(project) = project { cmd.args(["--project", path(project)]); }
+        let run = cmd.output()?;
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        Ok(())
+    };
+    let baseline = root.0.join("baseline.index");
+    let after = root.0.join("guarded.index");
+    inspect(&baseline, None, "1")?;
+    inspect(&after, Some(&receipts), "1")?;
+    let bytes = fs::read(&after)?;
+    for jobs in ["4", "8", "12"] {
+        let parallel = root.0.join(format!("guarded-{jobs}.index"));
+        inspect(&parallel, Some(&receipts), jobs)?;
+        assert_eq!(fs::read(parallel)?, bytes, "jobs={jobs}");
+    }
+    let before = ir_index::Index::read(fs::read(baseline)?.as_slice())?;
+    let after = ir_index::Index::read(bytes.as_slice())?;
+    let nature = |index: &ir_index::Index| -> Result<_> {
+        let row = index.functions.iter().find(|row| row.name == "GetNatureFromPersonality").ok_or("missing nature caller")?;
+        Ok((row.returns.iter().find(|fact| fact.register == 0).ok_or("no r0 interval")?.unsigned, row.remainder_uses.clone()))
+    };
+    let (old, _) = nature(&before)?;
+    let (new, uses) = nature(&after)?;
+    assert_eq!((old, new), ((0, 255), (0, 24)));
+    let use_ = uses.iter().find(|site| site.callee == entry).ok_or("no discharged receipt at nature call")?;
+    assert_eq!(use_.claim.scoped.obligations, RemainderObligations::EntryDivisorAtLeast { min: 4 });
+    assert_eq!(use_.claim.scoped.basis.trust, RemainderTrust::ProvedReceipt);
+    assert_eq!(use_.claim.scoped.basis.evidence, RemainderEvidence::Exact);
+    let random = after.functions.iter().find(|row| row.name == "ScrCmd_random").ok_or("missing variable-divisor caller")?;
+    assert!(random.failure.is_none() && random.remainder_uses.iter().all(|site| site.callee != entry), "{random:?}");
+    println!("GetNatureFromPersonality r0: {old:?} -> {new:?}; ScrCmd_random: divisor may be zero, no guarded conclusion");
+    Ok(())
+}

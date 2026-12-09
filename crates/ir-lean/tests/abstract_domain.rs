@@ -44,6 +44,26 @@ fn foundational_axioms(_: &str, axioms: &[&str]) -> bool {
         .all(|axiom| matches!(*axiom, "propext" | "Classical.choice" | "Quot.sound"))
 }
 
+#[test]
+#[ignore = "requires Lean 4"]
+fn lean_checks_guarded_return_discharge() {
+    check_audited(
+        include_str!("../src/abstract_domain.lean"),
+        r#"
+open IRAbstract
+example {result : BitVec 32} (post : 4 ≤ (25 : BitVec 32).toNat →
+    result.toNat < (25 : BitVec 32).toNat) : result.toNat ≤ 24 :=
+  guarded_return_bound post (by decide) (by decide : (25 : BitVec 32).toNat ≤ 25)
+
+example : (4 ≤ (0 : BitVec 32).toNat → (255 : BitVec 32).toNat < (0 : BitVec 32).toNat) ∧
+    ¬ ((255 : BitVec 32).toNat ≤ 24) := by decide
+"#,
+        "IRAbstract",
+        &["guarded_return_bound"],
+        foundational_axioms,
+    );
+}
+
 /// Opt-in: `cargo test -p ir-lean --test abstract_domain -- --ignored`.
 #[test]
 #[ignore = "requires Lean 4"]

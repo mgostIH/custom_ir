@@ -269,6 +269,9 @@ pub fn substitutable(summary: &BoundSummary, abi: &Abi<'_>) -> Result<(), String
 fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Result<(), String> {
     let record = &summary.record;
     let c = &record.contract;
+    if record.guarded_return.is_some() {
+        return Err("guarded postcondition is not an executable result model".into());
+    }
     crate::frame::bare_return(abi)?;
     if !matches!(c.stack, SummaryStack::None) && projection != Projection::AbiPrivate {
         return Err("callee needs the ABI-private stack projection".into());

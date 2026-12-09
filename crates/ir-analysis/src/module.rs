@@ -123,12 +123,17 @@ fn merge_transfers(target: &mut crate::model::TransferSites, source: &crate::mod
 struct KnownReturns<'a> {
     values: &'a BTreeMap<Address, Arc<crate::value::ReturnValues>>,
     tokens: &'a crate::extract::CallTokens,
+    receipt_bounds: Option<&'a BTreeMap<Address, Arc<crate::value::ReturnValues>>>,
 }
 
 impl crate::value::Returns for KnownReturns<'_> {
     fn at(&self, term: &Term) -> Option<&crate::value::ReturnValues> {
-        let values = self.values.get(&destination(term)?)?;
-        values.applies(self.tokens.bit(term)).then_some(&**values)
+        let address = destination(term)?;
+        let token = self.tokens.bit(term);
+        self.receipt_bounds.and_then(|bounds| bounds.get(&address))
+            .filter(|claim| claim.applies(token))
+            .or_else(|| self.values.get(&address).filter(|values| values.applies(token)))
+            .map(Arc::as_ref)
     }
 }
 
@@ -662,7 +667,9 @@ fn analyze_impl(
             }));
             let preserves = |term: &Term, reg| destination(term).and_then(|a| known.get(&a))
                 .is_some_and(|callee| callee.preserves(tokens[&addr].bit(term), reg));
-            let returns = KnownReturns { values: &result.return_values, tokens: &tokens[&addr] };
+            let returns = KnownReturns {
+                values: &result.return_values, tokens: &tokens[&addr], receipt_bounds: code.and_then(|c| c.return_bounds),
+            };
             let calls = crate::value::CallFacts { preserves: Some(&preserves), returns: Some(&returns) };
             let ranges = if let Some(g) = guard {
                 let entry = Some(g.key.entry());
@@ -718,6 +725,11 @@ fn analyze_impl(
                 if !exported.is_empty() {
                     result.return_values.insert(addr, Arc::new(exported));
                 }
+            }
+            if guard.is_none() && !known[&addr].unmodeled
+                && let Some(bound) = code.and_then(|c| c.return_bounds?.get(&addr))
+            {
+                result.return_values.entry(addr).or_insert_with(|| Arc::clone(bound));
             }
             // A loader thunk has a direct call followed by an empty return.
             // Its callee may be opaque: forwarding one scoped bound requires

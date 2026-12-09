@@ -14,15 +14,16 @@ pub(crate) use receipts::is_backed_by;
 pub use contracts::{Allocation, CalleeContract};
 
 pub use receipts::{
-    BoundSummaries, BoundSummary, ByteRange, RegisterBinding, RelativeRange, SummaryBus,
+    BoundSummaries, BoundSummary, ByteRange, GuardedReturnBound, RegisterBinding, RelativeRange, SummaryBus,
     SummaryContract, SummaryFootprint, SummaryStack, ValueConstraint, ValuePrecondition,
     Verification, VerifiedSummary,
 };
 
-/// Body substitutions tied to exact, unconditional receipts, not declarations.
+/// Body substitutions and guarded postconditions tied to exact receipts, not declarations.
 #[derive(Default)]
 pub struct ProvedBodies {
     pub bodies: BTreeMap<Address, ir_core::ast::Function>,
+    pub return_bounds: BTreeMap<Address, std::sync::Arc<crate::value::ReturnValues>>,
     pub receipts: BTreeMap<Address, String>,
     /// Nonempty projected-out intervals, in bytes below each entry's SP.
     pub private_stack: BTreeMap<Address, u64>,
@@ -489,7 +490,9 @@ impl Project {
         for (&entry, summary) in view.bound.iter() {
             let result = (|| {
                 if !summary.record.verification.is_exact() { return Err("requires exact verification".into()); }
-                if !summary.record.contract.preconditions.is_empty() { return Err("requires empty preconditions".into()); }
+                if summary.record.guarded_return.is_none() && !summary.record.contract.preconditions.is_empty() {
+                    return Err("requires empty preconditions for a body substitution".into());
+                }
                 crate::l3::validate_scalar_projection(summary)?;
                 if let SummaryStack::AbiPrivate { below_sp } = summary.record.contract.stack {
                     if frame != FrameContract::AbiPrivateLocals {
@@ -497,7 +500,16 @@ impl Project {
                     }
                     admitted.private_stack.insert(entry, below_sp);
                 }
-                admitted.bodies.insert(entry, summary.model_body(entry, abi, &registers)?);
+                if let Some(claim) = summary.record.scoped_bound(Some(true)) {
+                    if (abi.code_pointer)(1).is_none_or(|a| a.context != entry.context) {
+                        return Err("guarded receipt requires the proof's same-mode entry".into());
+                    }
+                    admitted.return_bounds.insert(entry, std::sync::Arc::new(crate::value::ReturnValues::from_parts(
+                        claim.scoped.scope.link_mode, Vec::new(), vec![claim], false,
+                    )));
+                } else {
+                    admitted.bodies.insert(entry, summary.model_body(entry, abi, &registers)?);
+                }
                 admitted.receipts.insert(entry, summary.record.receipt_sha1.clone());
                 Ok(())
             })();

@@ -26,6 +26,9 @@ pub struct VerifiedSummary {
     /// this exact receipt. A receipt without these cannot erase public reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     immutable_read_offsets: Vec<u64>,
+    /// Guarded relational proof, not an executable result model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guarded_return: Option<GuardedReturnBound>,
     pub receipt_sha1: String,
 }
 
@@ -88,6 +91,23 @@ pub struct ValuePrecondition {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ValueConstraint { NonZero, UnsignedRange { min: u64, max: u64 } }
+
+/// On normal return, `exit(result) <u entry(divisor)` if `entry(divisor) >=u min`.
+/// The register width and all machine premises are inherited from the receipt.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardedReturnBound { pub result: u16, pub divisor: u16, pub min: u64 }
+
+impl GuardedReturnBound {
+    fn width(self, contract: &SummaryContract) -> Option<Width> {
+        let [result] = contract.results.as_slice() else { return None };
+        let [guard] = contract.preconditions.as_slice() else { return None };
+        let ValueConstraint::UnsignedRange { min, max } = guard.constraint else { return None };
+        (self.result == result.register && self.divisor == guard.register && result.width == guard.width
+            && self.min == min && min != 0 && max == max_unsigned(result.width))
+            .then(|| Width::new(result.width)).flatten()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -501,7 +521,7 @@ impl VerifiedSummary {
         let mut receipt = Self {
             entry, image_sha1: sha1(image), body_len: body.len() as u64, body_sha1: sha1(body),
             spec, spec_sha1: sha1(spec_text.as_bytes()), contract, verification, footprint, immutable_read_offsets: Vec::new(),
-            receipt_sha1: String::new(),
+            guarded_return: None, receipt_sha1: String::new(),
         };
         receipt.validate_fields()?;
         receipt.validate_abi(abi)?;
@@ -515,6 +535,16 @@ impl VerifiedSummary {
         Ok(BoundSummary::with_checked_reads(receipt, spec, immutable_reads, readonly))
     }
 
+    /// Seal a successful exact check of the Boolean bound observation, not an
+    /// equivalence against a callable scalar model.
+    pub fn seal_guarded(mut bound: BoundSummary, claim: GuardedReturnBound) -> Result<BoundSummary, String> {
+        bound.record.guarded_return = Some(claim);
+        bound.record.validate_fields()?;
+        check_bound_spec(&bound.spec)?;
+        bound.record.receipt_sha1 = bound.record.computed_seal()?;
+        Ok(bound)
+    }
+
     fn computed_seal(&self) -> Result<String, String> {
         // Serialize the typed record in field order, independent of JSON input
         // order/whitespace. The tag defines this seal's format and domain.
@@ -523,6 +553,10 @@ impl VerifiedSummary {
             &self.body_sha1, &self.spec, &self.spec_sha1, &self.contract, &self.verification,
             &self.footprint,
         );
+        if let Some(claim) = self.guarded_return {
+            let bound = ("ir-analysis-summary-guarded-return-v1", fields, &self.immutable_read_offsets, claim);
+            return serde_json::to_vec(&bound).map(|bytes| sha1(&bytes)).map_err(|error| error.to_string());
+        }
         if !self.immutable_read_offsets.is_empty() {
             let bound = ("ir-analysis-summary-immutable-v1", fields, &self.immutable_read_offsets);
             return serde_json::to_vec(&bound).map(|bytes| sha1(&bytes)).map_err(|error| error.to_string());
@@ -578,6 +612,11 @@ impl VerifiedSummary {
             Verification::ExactSmtUnsat | Verification::ExactExhaustive { .. } | Verification::ExactInductive { .. }
             | Verification::CraneliftDifferential { .. } => {}
         }
+        if let Some(claim) = self.guarded_return
+            && (!self.verification.is_exact() || claim.width(&self.contract).is_none())
+        {
+            return Err("guarded return needs an exact proof and one matching lower-bounded parameter guard".into());
+        }
         self.contract.validate(&self.footprint)
     }
 
@@ -623,6 +662,9 @@ impl VerifiedSummary {
         {
             return Err("summary spec signature does not match the ordered parameter/result bindings".into());
         }
+        if self.guarded_return.is_some() {
+            check_bound_spec(&spec)?;
+        }
         let f = &self.footprint;
         let reads = f.unknown_memory_read || !f.memory_reads.is_empty() || !f.relative_reads.is_empty();
         let writes = f.unknown_memory_write || !f.memory_writes.is_empty() || !f.relative_writes.is_empty();
@@ -646,6 +688,25 @@ impl VerifiedSummary {
         Ok(spec)
     }
 
+    pub(super) fn scoped_bound(&self, link_mode: Option<bool>) -> Option<crate::value::RemainderClaim> {
+        use crate::value::*;
+        let claim = self.guarded_return?;
+        Some(RemainderClaim {
+            register: claim.result, divisor: claim.divisor,
+            scoped: ScopedRemainder {
+                bits: claim.width(&self.contract)?.bits(),
+                scope: RemainderScope { exits: RemainderExit::NormalReturn, link_mode },
+                basis: RemainderBasis {
+                    trust: RemainderTrust::ProvedReceipt,
+                    evidence: if matches!(self.verification, Verification::ExactSatDrat { .. }) { RemainderEvidence::Drat }
+                        else { RemainderEvidence::Exact },
+                    transport: RemainderTransport::Local, depends_on_declarations: false,
+                },
+                obligations: RemainderObligations::EntryDivisorAtLeast { min: claim.min },
+            },
+        })
+    }
+
     pub(super) fn check_body(&self, image: &[u8], body: &[u8]) -> Result<(), String> {
         if body.len() as u64 != self.body_len {
             return Err(format!("summary target length mismatch: expected {}, got {}", self.body_len, body.len()));
@@ -661,6 +722,19 @@ impl VerifiedSummary {
             Verification::ExactSmtUnsat | Verification::ExactExhaustive { .. } | Verification::ExactInductive { .. }
             | Verification::CraneliftDifferential { .. } => None,
         }
+    }
+}
+
+fn check_bound_spec(spec: &Function) -> Result<(), String> {
+    if let [block] = spec.blocks.as_slice()
+        && block.insts.is_empty()
+        && let Term::Return(values) = &block.term
+        && let [Operand::Imm(one)] = values.as_slice()
+        && one.low_u64() == 1
+    {
+        Ok(())
+    } else {
+        Err("guarded return proof specification must return the true observation".into())
     }
 }
 

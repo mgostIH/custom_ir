@@ -509,6 +509,7 @@ impl ExportSummary {
                 remainders: Vec::new(),
                 remainder_claims: returns.remainder_claims()
                     .filter(|claim| claim.scoped.basis.transport == RemainderTransport::Local)
+                    .filter(|claim| claim.scoped.basis.trust != crate::value::RemainderTrust::ProvedReceipt)
                     .cloned().collect(),
                 never: returns.never(),
             },
@@ -520,7 +521,8 @@ impl ExportSummary {
     pub fn declared_remainders(scheme: &Scheme, abi: &arch_common::Abi<'_>) -> Option<Self> {
         let returns = scheme.return_values();
         let remainder_claims: Vec<_> = returns.remainder_claims()
-            .filter(|claim| claim.scoped.basis.transport == RemainderTransport::Local).cloned().collect();
+            .filter(|claim| claim.scoped.basis.transport == RemainderTransport::Local
+                && claim.scoped.basis.trust != crate::value::RemainderTrust::ProvedReceipt).cloned().collect();
         if remainder_claims.is_empty() {
             return None;
         }
@@ -551,6 +553,7 @@ impl ExportSummary {
         if !returns.remainder_claims.is_empty() && (returns.never || self.interface.unmodeled
             || !returns.remainder_claims.is_sorted_by(|a, b| a.register < b.register)
             || returns.remainder_claims.iter().any(|claim| claim.scoped.width().is_none()
+                || claim.scoped.basis.trust == crate::value::RemainderTrust::ProvedReceipt
                 || claim.scoped.scope.link_mode != returns.mode
                 || claim.scoped.basis.transport != RemainderTransport::Local))
         {

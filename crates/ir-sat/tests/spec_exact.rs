@@ -758,3 +758,37 @@ fn refutation<W>(reach: Reach<W>) -> Option<Proof> {
         Reach::Reached(_) => None,
     }
 }
+
+#[test]
+fn guarded_return_proof_observes_entry_divisor_and_rejects_mutants() -> Result<(), String> {
+    use ir_analysis::project::GuardedReturnBound;
+    use ir_sat::spec::observe_guarded_return;
+    let contract = |lo| Contract {
+        registers: [(RegId(1), WordInit::Range { width: Width::B8, lo, hi: 255 })].into(),
+        outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+        ..Contract::default()
+    };
+    let spec = parse("fn @spec() -> bv8 { entry: ret 1:bv8 }")?;
+    let run = |value, min, contract: Contract| {
+        let mut f = parse(&format!("fn @f() -> () {{
+            entry:
+                write_reg[0, bv8] {value}:bv8
+                write_reg[1, bv8] 0:bv8
+                ret
+        }}"))?;
+        observe_guarded_return(&mut f, &contract, GuardedReturnBound { result: 0, divisor: 1, min })?;
+        exact(&f, &spec, &contract, ExactLimits { drat: true, ..Default::default() })
+    };
+    let Verdict::ProvedEquivalent { certificate: Certificate::Drat(proof) } = run(3, 4, contract(4))? else {
+        return Err("guarded bound did not prove".into());
+    };
+    let cnf = sat_types::dimacs::parse_dimacs(&proof.dimacs, sat_types::dimacs::ParseOptions { relaxed: false })
+        .map_err(|error| format!("{error:?}"))?.cnf;
+    let drat = std::str::from_utf8(&proof.drat).map_err(|error| error.to_string())?;
+    sat_testkit::rup::check_drat(&cnf, drat)?;
+    assert!(sat_testkit::rup::check_drat(&cnf, drat.strip_suffix("0\n").ok_or("missing empty clause")?).is_err());
+    assert!(matches!(run(4, 4, contract(4))?, Verdict::Counterexample(_)));
+    assert!(matches!(run(3, 1, contract(1))?, Verdict::Counterexample(_)));
+    assert!(run(3, 1, contract(4)).is_err());
+    Ok(())
+}

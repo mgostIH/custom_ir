@@ -130,7 +130,7 @@ fn inspect_static(
     } else {
         discover_scoped(roots, abi, image.readonly, options.limits, &mut decode, resolver, tails)?
     };
-    discovered.mark_proved_receipts(options.proved.receipts.keys().copied());
+    discovered.mark_proved_receipts(options.proved.bodies.keys().copied());
     report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, aligned)
 }
 

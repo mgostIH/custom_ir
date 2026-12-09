@@ -1212,6 +1212,8 @@ pub struct BuildOptions<'a> {
     /// Bodies admitted from exact proof receipts. Declared bodies take precedence.
     /// The caller records their evidence via [`PROVED_RECEIPT_CONTRACT`].
     pub proved: Option<&'a BTreeMap<Address, Function>>,
+    /// Scoped return claims that don't replace machine bodies.
+    pub proved_return_bounds: Option<&'a BTreeMap<Address, std::sync::Arc<ir_analysis::value::ReturnValues>>>,
     /// Functions of other images at the addresses this one's imports are
     /// bound to: the summary each one's index exports, and where that
     /// image's own addresses go. Rows calling one directly or below are
@@ -1423,7 +1425,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, linked, linked_sources, linked_tables, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, proved_return_bounds, linked, linked_sources, linked_tables, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover } = options;
     let empty_tables = BTreeMap::new();
     let linked_tables = linked_tables.unwrap_or(&empty_tables);
     let mut cache = cache;
@@ -1664,6 +1666,9 @@ fn build_once(
                 global.extend(serde_json::to_vec(linked_tables).map_err(|e| e.to_string())?);
             }
             global.extend(format!("{addresses:?}\n{rejected_seeds:?} {seeded}\n{trampolines:?}\n{dead_transfers:?}\n").into_bytes());
+            if let Some(bounds) = proved_return_bounds {
+                global.extend(format!("{bounds:?}\n").into_bytes());
+            }
             let global = reuse::hex_sha1(&global);
             let mut digests: Vec<String> = Vec::with_capacity(components.len());
             for (id, members) in components.iter().enumerate() {
@@ -1869,6 +1874,7 @@ fn build_once(
                 } = st;
                 let code_facts = ir_analysis::extract::CodeFacts {
                     value: &code_value, dead: &dead, declared_body: &is_declared, depends_on_declarations: &depends_on_declarations,
+                    return_bounds: proved_return_bounds,
                 };
                 let reloaded;
                 let resident = match resident {
@@ -1905,7 +1911,8 @@ fn build_once(
                             let a = addresses[i];
                             catalog[i].dead.iter().map(move |&b| (a, b))
                         }).collect(),
-                        proved_receipts: members.iter().map(|&i| addresses[i]).filter(|a| proved_body(a).is_some()).collect(),
+                        proved_receipts: members.iter().map(|&i| addresses[i]).filter(|a| proved_body(a).is_some()
+                            || proved_return_bounds.is_some_and(|bounds| bounds.contains_key(a))).collect(),
                         trampolines: members.iter().flat_map(|&i| {
                             let a = addresses[i];
                             through[i].iter().map(move |(block, targets)| ((a, *block), targets.clone()))

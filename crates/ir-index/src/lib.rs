@@ -831,7 +831,7 @@ impl FunctionSummary {
         use ir_analysis::value::RemainderTransport;
         if !self.remainder_uses.is_empty() && (self.failure.is_some() || self.unmodeled
             || !self.remainder_uses.is_sorted_by(|a, b| (a.block, a.claim.register) < (b.block, b.claim.register))
-            || self.remainder_uses.iter().any(|site| site.block >= self.blocks || site.claim.scoped.width().is_none()
+            || self.remainder_uses.iter().any(|site| site.block >= self.blocks || !site.claim.scoped.valid()
                 || matches!(&site.claim.scoped.basis.transport, RemainderTransport::Linked { image_sha1 } if !is_sha1(image_sha1))))
         {
             return Err(format!("invalid scoped remainder uses of {}", self.entry));
@@ -863,7 +863,7 @@ impl FunctionSummary {
             return Err(invalid("not one entry per register"));
         }
         if self.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref()).any(|scoped| {
-            scoped.width().is_none()
+            !scoped.valid()
                 || matches!(&scoped.basis.transport, RemainderTransport::Linked { image_sha1 } if !self.linked_library || !is_sha1(image_sha1))
         }) {
             return Err(invalid("invalid scoped return remainder"));

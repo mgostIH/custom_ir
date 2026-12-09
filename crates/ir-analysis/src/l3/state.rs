@@ -86,6 +86,7 @@ pub fn analyze(
 pub(crate) type Sites = BTreeMap<Address, BTreeMap<BlockId, StatefulCall>>;
 
 fn is_stateful(record: &VerifiedSummary) -> bool {
+    if record.guarded_return.is_some() { return false; }
     let e = &record.footprint;
     e.unknown_memory_read || e.unknown_memory_write
         || !e.memory_reads.is_empty() || !e.memory_writes.is_empty()

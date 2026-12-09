@@ -37,20 +37,42 @@ impl ScopedRemainder {
     }
 }
 
+impl ScopedRemainder {
+    /// Validate the scope without inferring proof evidence from its transport.
+    pub fn valid(&self) -> bool {
+        let Some(width) = self.width() else { return false };
+        match (self.basis.trust, self.basis.evidence, self.obligations) {
+            (RemainderTrust::DerivedFromBody | RemainderTrust::DeclaredContract,
+                RemainderEvidence::AbstractInterpretation, RemainderObligations::NonzeroEntryDivisor) => true,
+            (RemainderTrust::ProvedReceipt, RemainderEvidence::Drat | RemainderEvidence::Exact,
+                RemainderObligations::EntryDivisorAtLeast { min }) => {
+                self.basis.transport == RemainderTransport::Local && !self.basis.depends_on_declarations
+                    && min != 0 && min <= u64::MAX >> (64 - width.bits())
+            }
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Display for ScopedRemainder {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(out, "bv{}; normal return only; entry divisor must be nonzero", self.bits)?;
+        write!(out, "bv{}; normal return only; {}", self.bits, self.obligations)?;
         if let Some(bit) = self.scope.link_mode {
             write!(out, "; requires link mode {}", u8::from(bit))?;
         }
         let trust = match self.basis.trust {
             RemainderTrust::DerivedFromBody => "derived-from-body",
             RemainderTrust::DeclaredContract => "declared-contract",
+            RemainderTrust::ProvedReceipt => "proved-receipt",
         };
         if self.basis.depends_on_declarations && self.basis.trust == RemainderTrust::DerivedFromBody {
             out.write_str("; assumes declared callees")?;
         }
-        write!(out, "; {trust}, abstract interpretation, ")?;
+        write!(out, "; {trust}, {}, ", match self.basis.evidence {
+            RemainderEvidence::AbstractInterpretation => "abstract interpretation",
+            RemainderEvidence::Drat => "DRAT",
+            RemainderEvidence::Exact => "exact SAT proof",
+        })?;
         match &self.basis.transport {
             RemainderTransport::Local => out.write_str("local"),
             RemainderTransport::Linked { image_sha1 } => write!(out, "linked SHA-1 {image_sha1}"),
@@ -88,12 +110,15 @@ pub struct RemainderBasis {
 pub enum RemainderTrust {
     DerivedFromBody,
     DeclaredContract,
+    ProvedReceipt,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemainderEvidence {
     AbstractInterpretation,
+    Drat,
+    Exact,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -107,6 +132,17 @@ pub enum RemainderTransport {
 #[serde(rename_all = "snake_case")]
 pub enum RemainderObligations {
     NonzeroEntryDivisor,
+    /// Valid only when the caller proves `entry(divisor) >= min`.
+    EntryDivisorAtLeast { min: u64 },
+}
+
+impl std::fmt::Display for RemainderObligations {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::NonzeroEntryDivisor => out.write_str("entry divisor must be nonzero"),
+            Self::EntryDivisorAtLeast { min } => write!(out, "entry divisor must be at least {min}"),
+        }
+    }
 }
 
 /// A call established the claim's obligations. The signedness and width belong

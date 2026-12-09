@@ -61,6 +61,8 @@ pub struct CodeFacts<'a> {
     pub declared_body: &'a dyn Fn(Address) -> bool,
     /// Analysis of this body may rely on a declared callee, directly or below.
     pub depends_on_declarations: &'a dyn Fn(Address) -> bool,
+    /// Validated local postconditions; never a source of machine structure.
+    pub return_bounds: Option<&'a BTreeMap<Address, std::sync::Arc<crate::value::ReturnValues>>>,
 }
 
 type Regs = BTreeSet<RegId>;

@@ -75,6 +75,12 @@ impl Source {
 
     /// Seals and appends the receipt with `verification` as its evidence.
     pub(super) fn write(self, dir: &Path, verification: Verification) -> Result<BoundSummary, String> {
+        self.write_guarded(dir, verification, None)
+    }
+
+    pub(super) fn write_guarded(
+        self, dir: &Path, verification: Verification, claim: Option<ir_analysis::project::GuardedReturnBound>,
+    ) -> Result<BoundSummary, String> {
         let Self { name, entry, body_len, rom, catalog, readonly, spec_text, projection, footprint } = self;
         let fetch = |entry: Address, len: u64| {
             if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
@@ -89,6 +95,10 @@ impl Source {
             entry.into(), &rom, fetch(entry, body_len)?, format!("specs/{name}.ir"), &spec_text,
             projection, verification, footprint, &AAPCS, &image,
         )?;
+        let bound = match claim {
+            Some(claim) => VerifiedSummary::seal_guarded(bound, claim)?,
+            None => bound,
+        };
         append(dir, &bound.record, &spec_text, |project| {
             project.bind_summaries_with_readonly(&rom, "gba", "aapcs", &AAPCS, &ranges, fetch).map(|_| ())
         })?;

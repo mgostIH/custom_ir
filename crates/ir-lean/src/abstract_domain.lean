@@ -695,4 +695,14 @@ theorem narrow_preserves {cfg : CFG Block State} {old entries next : Block → S
     | step hp he hr => exact heval _ _ _ (hmerge _ _ (.inr ⟨_, _, hold _ _ hp, he⟩)) hr
   · exact fun _ _ h => h.1
 
+/-- The projected scalar interval is a consequence of a scoped return claim,
+not of its precondition alone. The caller needs facts about the actual entry
+divisor; this does not constrain a post-call divisor register. -/
+theorem guarded_return_bound {w : Nat} {result divisor : BitVec w} {min max : Nat}
+    (post : min ≤ divisor.toNat → result.toNat < divisor.toNat)
+    (guard : min ≤ divisor.toNat) (upper : divisor.toNat ≤ max) :
+    result.toNat ≤ max - 1 := by
+  have lt := post guard
+  omega
+
 end IRAbstract

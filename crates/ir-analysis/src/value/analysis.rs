@@ -165,7 +165,7 @@ impl ValueAnalysis {
             .unwrap_or(reg.value)
     }
 
-    /// Call edges on which the nonzero, width and link-mode obligations held.
+    /// Call edges on which the value, width and link-mode obligations held.
     /// This does not claim that the result register was subsequently read.
     pub fn remainder_uses(&self) -> &[RemainderUse] {
         &self.remainder_uses
@@ -178,11 +178,19 @@ impl ValueAnalysis {
             return None;
         }
         let divisor = self.register_value(&state.values, held, &NO_FACTS);
-        if divisor.contains(0)
-            && !held.alias.is_some_and(|id| state.relations.differs_from(id, |other| {
-                state.values.get(&other).is_some_and(|&value| singleton(value) == Some(0))
-            }))
-        {
+        let min = match claim.scoped.obligations {
+            super::RemainderObligations::NonzeroEntryDivisor => 1,
+            super::RemainderObligations::EntryDivisorAtLeast { min } => min,
+        };
+        if min == 1 {
+            if divisor.contains(0)
+                && !held.alias.is_some_and(|id| state.relations.differs_from(id, |other| {
+                    state.values.get(&other).is_some_and(|&value| singleton(value) == Some(0))
+                }))
+            {
+                return None;
+            }
+        } else if divisor.unsigned()?.0 < min {
             return None;
         }
         let high = divisor.unsigned()?.1.checked_sub(1)?;
