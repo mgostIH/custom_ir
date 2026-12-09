@@ -280,7 +280,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                 let roots = fixture.roots.iter().map(|&pc| (pc,fixture.names[&pc].clone())).collect();
                 return index::build(out, &options, index::Input {target:fixture.target,abi:fixture.abi,
                     image,roots,names:&fixture.names,objects:Vec::new(),start:std::time::Instant::now(),extent:(0,0),exports:Vec::new(),imports:Vec::new()},
-                    |_, a| fixture.decode(a, lifter));
+                    true, |_, a| fixture.decode(a, lifter));
             }
             let callee_index = load_index(&options, fixture.target, image.digest)?;
             inspect(out, &options, Inspection {

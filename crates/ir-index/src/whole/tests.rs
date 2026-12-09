@@ -3,7 +3,7 @@ use super::*;
 use arch_common::Lifted;
 use arch_gba::{AAPCS, ARM};
 use ir_analysis::discover::discover;
-use ir_core::{ast::RegId, provenance::SourceInst, text::parse};
+use ir_core::{provenance::SourceInst, text::parse};
 use std::sync::Arc;
 
 const GETTER: Address = Address { context: ARM, pc: 0x1000 };
@@ -141,32 +141,6 @@ fn planner_failure_without_rediscovery_keeps_generic_demand_and_the_scc() -> Res
         assert_eq!((generic.entry, &generic.effects, &generic.calls), (clean.entry, &clean.effects, &clean.calls));
     }
     Ok(())
-}
-
-#[test]
-fn variant_cache_releases_on_last_requester_and_evicts_least_recently_used() {
-    let at = |pc| Address { context: ARM, pc };
-    let key = |value| Key::constant(RegId(1), ir_core::ast::Width::B32, value);
-    let mut cache = VariantCache::default();
-    let third = MAX_HELD_NODES / 3 + 1;
-    cache.install(at(0x10), key(1), third, 2);
-    cache.install(at(0x20), key(2), third, 1);
-    cache.touch(at(0x10), key(1));
-    cache.install(at(0x30), key(3), third, 1);
-    cache.fit(&mut []);
-    // Over the bound: the least recently used variant (0x20) goes, not the
-    // older but recently selected 0x10.
-    assert_eq!((cache.evicted, cache.held), (1, 2 * third));
-    assert!(cache.resident.contains_key(&(at(0x10), key(1))) && !cache.resident.contains_key(&(at(0x20), key(2))));
-    assert!(cache.peak <= MAX_HELD_NODES);
-    // Two requesters: the first finishing caller keeps it resident, the second releases it.
-    let request = [(at(0x10), key(1))];
-    cache.finished(&mut [], &request);
-    assert_eq!(cache.released, 0);
-    cache.finished(&mut [], &request);
-    assert_eq!((cache.released, cache.held), (1, third));
-    // Releasing with the generic scheme forgets the rest.
-    assert!(cache.forget(at(0x30), key(3)) && cache.held == 0);
 }
 
 #[test]

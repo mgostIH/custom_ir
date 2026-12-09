@@ -46,7 +46,8 @@ pub struct RegDesc {
     pub width: Width,
     pub name: &'static str,
 }
-pub trait Lifter {
+/// Lifters are stateless decoders: index builds share one between threads.
+pub trait Lifter: Sync {
     fn register(&self, id: RegId) -> Option<RegDesc>;
     fn lift(&self, window: Window<'_>) -> Result<Lifted, String>;
 }

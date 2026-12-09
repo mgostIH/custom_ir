@@ -158,6 +158,18 @@ impl Counts {
             self.witnesses.push(Applied { caller, callee, source, key });
         }
     }
+
+    /// Add another run's counts (in its order: witnesses stay a bounded prefix).
+    pub fn absorb(&mut self, other: Counts) {
+        self.built += other.built;
+        self.used += other.used;
+        self.fallback += other.fallback;
+        self.solver_nodes += other.solver_nodes;
+        self.peak_held_nodes = self.peak_held_nodes.max(other.peak_held_nodes);
+        self.kernel_solve += other.kernel_solve;
+        let room = MAX_WITNESSES.saturating_sub(self.witnesses.len());
+        self.witnesses.extend(other.witnesses.into_iter().take(room));
+    }
 }
 
 // Schedule at most the first 16 ABI argument lanes. Dependency information

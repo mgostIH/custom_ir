@@ -1,10 +1,13 @@
-//! Image-wide analysis: retain the call catalog, but only one SCC's bodies and solver state.
+//! Image-wide analysis: retain the call catalog, but only one SCC's bodies and solver state
+//! per worker. Components run callee-first (see `schedule`): each reads only what its
+//! callees published, so `--jobs` changes neither rows nor records.
 mod cache;
 mod codeptr;
 pub use codeptr::IndirectProfile;
 mod record;
 mod reuse;
 pub use reuse::SccRecord;
+mod schedule;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +20,8 @@ use ir_passes::ReadOnlyImage;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::{Index, IndexMut},
+    sync::{Arc, Mutex, PoisonError, atomic::{AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -28,97 +33,64 @@ mod memory;
 pub use cache::{CacheLimits, CacheProfile};
 pub use memory::HighWater;
 
-/// Resident guarded variants. A variant is released once every caller the planner
-/// expects to select it has been analyzed: those that requested its key, and
-/// direct callers whose call sites the planner never scanned. It also goes with its
-/// generic scheme. A caller can still select a released variant's key when its
-/// analysis finds a constant the planner's register analysis did not, or when its
-/// own variant transforms a forwarded key (forwarding assumes the key unchanged);
-/// such a site uses the generic scheme. When one function's new variants overflow
-/// [`MAX_HELD_NODES`], the least recently used variants are evicted first; their
-/// later call sites use the generic scheme.
+/// What finished components published for their callers: generic type schemes
+/// with every type variant built for them, generic effect summaries and
+/// footprint variants. A callee's entries go once its last calling component
+/// has finished (exports stay to the end), so every caller sees all of its
+/// variants: which variants a call finds cannot depend on the schedule. One
+/// function's own variants are bounded by [`MAX_HELD_NODES`] when it builds them.
 #[derive(Default)]
-struct VariantCache {
+struct Published {
+    schemes: BTreeMap<Address, Arc<Scheme>>,
+    imports: BTreeMap<Address, Arc<Effects>>,
+    footprints: BTreeMap<Address, Arc<BTreeMap<Key, Effects>>>,
+    /// Variant nodes of the published schemes, and their high-water mark.
     held: usize,
     peak: usize,
-    tick: u64,
-    order: BTreeSet<(u64, Address, Key)>,
-    /// Recency stamp, nodes, and selecting callers not yet analyzed.
-    resident: BTreeMap<(Address, Key), (u64, usize, usize)>,
-    /// The resident keys of each callee.
-    keys: BTreeMap<Address, BTreeSet<Key>>,
-    evicted: usize,
+    /// Variants dropped with their generic scheme.
     released: usize,
 }
 
-impl VariantCache {
-    fn install(&mut self, callee: Address, key: Key, nodes: usize, requesters: usize) {
-        self.tick += 1;
-        self.order.insert((self.tick, callee, key));
-        self.resident.insert((callee, key), (self.tick, nodes, requesters));
-        self.keys.entry(callee).or_default().insert(key);
-        self.held += nodes;
+/// What one component gives the run, merged in the callee-first order.
+#[derive(Default)]
+struct ComponentOutput {
+    record: Option<SccRecord>,
+    uses: BTreeMap<Address, CallerUse>,
+    passed: Vec<(Address, u16, Option<ir_analysis::value::AbsVal>, Option<effects::Place>)>,
+    cached_exports: Vec<(Address, Option<effects::ExportSummary>)>,
+    profile: RunProfile,
+    shared: Times,
+    counts: specialization::Counts,
+    audited: Vec<(Address, Effects)>,
+    evicted: usize,
+}
+
+/// One component's catalog entries, out of the shared slots while it is analyzed.
+struct Members(Vec<(usize, CatalogEntry)>);
+
+impl Members {
+    fn take(slots: &[Mutex<Option<CatalogEntry>>], ids: &[usize]) -> Self {
+        Self(ids.iter().map(|&i| (i, schedule::lock(&slots[i]).take().expect("a catalog entry is analyzed once"))).collect())
     }
 
-    fn touch(&mut self, callee: Address, key: Key) {
-        if let Some(entry) = self.resident.get_mut(&(callee, key)) {
-            self.order.remove(&(entry.0, callee, key));
-            self.tick += 1;
-            entry.0 = self.tick;
-            self.order.insert((self.tick, callee, key));
+    fn restore(self, slots: &[Mutex<Option<CatalogEntry>>]) {
+        for (i, item) in self.0 {
+            *schedule::lock(&slots[i]) = Some(item);
         }
     }
+}
 
-    fn forget(&mut self, callee: Address, key: Key) -> bool {
-        let Some((tick, nodes, _)) = self.resident.remove(&(callee, key)) else { return false };
-        self.order.remove(&(tick, callee, key));
-        if let Some(keys) = self.keys.get_mut(&callee) {
-            keys.remove(&key);
-            if keys.is_empty() {
-                self.keys.remove(&callee);
-            }
-        }
-        self.held -= nodes;
-        true
+impl Index<usize> for Members {
+    type Output = CatalogEntry;
+
+    fn index(&self, i: usize) -> &CatalogEntry {
+        &self.0.iter().find(|(id, _)| *id == i).expect("a member of the component").1
     }
+}
 
-    fn drop_variant(&mut self, schemes: &mut [&mut BTreeMap<Address, Scheme>], callee: Address, key: Key) {
-        if self.forget(callee, key)
-            && let Some(scheme) = schemes.iter_mut().find_map(|map| map.get_mut(&callee))
-        {
-            scheme.evict(key);
-        }
-    }
-
-    /// Evict least recently used variants until the resident total fits.
-    fn fit(&mut self, schemes: &mut [&mut BTreeMap<Address, Scheme>]) {
-        while self.held > MAX_HELD_NODES && let Some(&(_, callee, key)) = self.order.first() {
-            self.drop_variant(schemes, callee, key);
-            self.evicted += 1;
-        }
-        self.peak = self.peak.max(self.held);
-    }
-
-    /// A selecting caller was analyzed; release variants no other caller can select.
-    fn finished(&mut self, schemes: &mut [&mut BTreeMap<Address, Scheme>], requests: &[(Address, Key)]) {
-        for &(callee, key) in requests {
-            if let Some(entry) = self.resident.get_mut(&(callee, key)) {
-                entry.2 -= 1;
-                if entry.2 == 0 {
-                    self.drop_variant(schemes, callee, key);
-                    self.released += 1;
-                }
-            }
-        }
-    }
-
-    /// An unscanned direct caller was analyzed: it was a possible selector of every
-    /// resident key of each callee it calls.
-    fn finished_callees(&mut self, schemes: &mut [&mut BTreeMap<Address, Scheme>], callees: &[Address]) {
-        for &callee in callees {
-            let keys: Vec<_> = self.keys.get(&callee).into_iter().flatten().map(|&key| (callee, key)).collect();
-            self.finished(schemes, &keys);
-        }
+impl IndexMut<usize> for Members {
+    fn index_mut(&mut self, i: usize) -> &mut CatalogEntry {
+        &mut self.0.iter_mut().find(|(id, _)| *id == i).expect("a member of the component").1
     }
 }
 
@@ -135,6 +107,13 @@ pub struct RunProfile {
     /// build evicted type variants or ran out of trampoline evaluations, or
     /// this one might have.
     pub reuse_fallback: bool,
+    /// Worker threads that analyzed components (`--jobs`); not part of the index.
+    pub jobs: usize,
+    /// A parallel build ran out of trampoline evaluations, so which lookups it
+    /// refused depended on its schedule: this profile is of the serial build
+    /// that replaced it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub parallel_fallback: bool,
     pub discovery_lift_us: u64,
     pub abstract_analysis_us: u64,
     pub retypd_us: u64,
@@ -206,6 +185,36 @@ pub struct RunProfile {
     pub scc_fallback_functions: usize,
     pub largest_nodes: usize,
     pub largest_scc: usize,
+}
+
+impl RunProfile {
+    /// Add one component's counters and samples, in the callee-first order.
+    fn absorb(&mut self, other: Self) {
+        self.reused_sccs += other.reused_sccs;
+        self.reanalyzed_sccs += other.reanalyzed_sccs;
+        self.kernel_solve_us += other.kernel_solve_us;
+        self.rule_setup_us += other.rule_setup_us;
+        self.variance_closure_us += other.variance_closure_us;
+        self.affine_projection_us += other.affine_projection_us;
+        self.sketch_record_us += other.sketch_record_us;
+        self.scalar_evidence_us += other.scalar_evidence_us;
+        self.scheme_projection_us += other.scheme_projection_us;
+        self.exact_region_attempts += other.exact_region_attempts;
+        self.widened_region_retries += other.widened_region_retries;
+        self.successful_omission_recoveries += other.successful_omission_recoveries;
+        self.inherited_widening_without_retry += other.inherited_widening_without_retry;
+        self.specialization_footprints += other.specialization_footprints;
+        self.specialization_range_footprints += other.specialization_range_footprints;
+        self.reduced_summaries += other.reduced_summaries;
+        self.withheld_summaries += other.withheld_summaries;
+        self.partial_regions += other.partial_regions;
+        self.widened_regions += other.widened_regions;
+        self.scc_fallback_functions += other.scc_fallback_functions;
+        self.range_effect_uses.extend(other.range_effect_uses);
+        self.shared_components.extend(other.shared_components);
+        self.largest_nodes = self.largest_nodes.max(other.largest_nodes);
+        self.largest_scc = self.largest_scc.max(other.largest_scc);
+    }
 }
 
 #[derive(Serialize)]
@@ -494,12 +503,58 @@ fn informative(kind: &DiagnosticKind) -> bool {
     matches!(kind, DiagnosticKind::MachineReturn | DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry)
 }
 
+/// Entries one parallel discovery wave takes from the front of the queue.
+const DISCOVERY_WAVE: usize = 512;
+
+/// A discovery callback threads may call at once ([`BuildOptions::discover`]).
+pub type Discover<'a> = dyn Fn(Address) -> Result<Discovery, String> + Sync + 'a;
+
+/// One entry's discovery and the catalog record it gives, before the
+/// in-order steps (cache, admission) take it.
+struct Prefetched {
+    found: Result<Discovery, String>,
+    item: CatalogEntry,
+    elapsed: Duration,
+}
+
+fn catalog_entry(
+    entry: Address, name: String, load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+    limits: Limits, abi: &Abi<'_>, digests: bool,
+) -> Prefetched {
+    let mut item = CatalogEntry::new(entry, name);
+    let start = Instant::now();
+    let found = load(entry);
+    if let Ok(found) = &found {
+        item.catalog(entry, found, limits.max_blocks_per_function, abi);
+        if digests && item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+            item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}", found.provenance.get(&entry)).as_bytes()));
+        }
+    }
+    Prefetched { found, item, elapsed: start.elapsed() }
+}
+
+/// `work` for every entry of `wave` on up to `jobs` threads.
+fn prefetch(wave: &[Address], jobs: usize, work: impl Fn(Address) -> Prefetched + Sync) -> Vec<(Address, Prefetched)> {
+    let next = AtomicUsize::new(0);
+    let done: Vec<Mutex<Option<Prefetched>>> = wave.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.clamp(1, wave.len().max(1)) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&entry) = wave.get(i) else { break };
+                *schedule::lock(&done[i]) = Some(work(entry));
+            });
+        }
+    });
+    wave.iter().zip(done).filter_map(|(&entry, slot)| Some((entry, slot.into_inner().unwrap_or_else(PoisonError::into_inner)?))).collect()
+}
 
 #[allow(clippy::too_many_arguments)]
 fn collect_catalog(
     entries: &BTreeMap<Address, String>,
     limits: Limits,
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+    parallel: Option<(&Discover<'_>, usize)>,
     peaks: &mut memory::Tracker,
     cache: &mut cache::Cache,
     guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
@@ -507,6 +562,7 @@ fn collect_catalog(
     seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
     digests: bool,
 ) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
+    let mut ready = std::collections::HashMap::<Address, Prefetched>::new();
     let mut admitted: BTreeSet<_> = entries.keys().take(limits.max_functions).copied().collect();
     let mut pending: VecDeque<_> = admitted.iter().copied().collect();
     let mut catalog = BTreeMap::new();
@@ -548,10 +604,25 @@ fn collect_catalog(
             }
             continue;
         };
-        let name = entries.get(&entry).cloned().unwrap_or_else(|| format!("sub_{}_{:x}", entry.context.0, entry.pc));
-        let mut item = CatalogEntry::new(entry, name);
+        let prefetched = match ready.remove(&entry) {
+            Some(prefetched) => prefetched,
+            None => {
+                if let Some((discover, jobs)) = parallel {
+                    // The entries this loop takes next, in its order: later
+                    // admissions only queue behind them.
+                    let wave: Vec<Address> = std::iter::once(entry).chain(pending.iter().copied()).take(DISCOVERY_WAVE).collect();
+                    let name = |a: &Address| entries.get(a).cloned().unwrap_or_else(|| format!("sub_{}_{:x}", a.context.0, a.pc));
+                    ready.extend(prefetch(&wave, jobs, |a| catalog_entry(a, name(&a), &mut |a| discover(a), limits, guarded.abi, digests)));
+                    ready.remove(&entry).expect("the wave starts with this entry")
+                } else {
+                    let name = entries.get(&entry).cloned().unwrap_or_else(|| format!("sub_{}_{:x}", entry.context.0, entry.pc));
+                    catalog_entry(entry, name, load, limits, guarded.abi, digests)
+                }
+            }
+        };
+        let Prefetched { found, mut item, elapsed } = prefetched;
         let start = Instant::now();
-        match load(entry) {
+        match found {
             // A callee the image holds no bytes for (an import bound outside it, a
             // constant that is no code address) is an external target of its
             // callers' edges, not a function whose analysis failed.
@@ -567,11 +638,7 @@ fn collect_catalog(
                 continue;
             }
             Ok(found) => {
-                item.catalog(entry, &found, limits.max_blocks_per_function, guarded.abi);
                 if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
-                    if digests {
-                        item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}", found.provenance.get(&entry)).as_bytes()));
-                    }
                     item.canonical = cache.store(f, found.provenance.get(&entry));
                     if item.canonical.is_none() {
                         let start = Instant::now();
@@ -587,7 +654,7 @@ fn collect_catalog(
             }
             Err(err) => item.failed(format!("discovery: {err}")),
         }
-        item.times.lift += start.elapsed().saturating_sub(item.times.abstract_analysis);
+        item.times.lift += (elapsed + start.elapsed()).saturating_sub(item.times.abstract_analysis);
         if let Some(witness) = seeds.remove(&entry) {
             if item.wire.failure.is_some() {
                 rejected_seeds.insert(entry);
@@ -666,10 +733,10 @@ type Resident = (BTreeMap<Address, Function>, BTreeMap<Address, Provenance>);
 fn reload(
     members: &[usize],
     addresses: &[Address],
-    catalog: &mut [CatalogEntry],
+    catalog: &mut impl IndexMut<usize, Output = CatalogEntry>,
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
-    peaks: &mut memory::Tracker,
-    cache: &mut cache::Cache,
+    peaks: &Mutex<memory::Tracker>,
+    cache: &Mutex<cache::Cache>,
 ) -> Result<Resident, String> {
     let size = members.iter().fold(0usize, |n, &i| n.saturating_add(catalog[i].size.items));
     if size > MAX_REGION_ITEMS {
@@ -680,15 +747,15 @@ fn reload(
     for &i in members {
         let entry = addresses[i];
         let start = Instant::now();
-        let cached = catalog[i].canonical.take().and_then(|record| cache.take(record));
+        let cached = catalog[i].canonical.take().and_then(|record| schedule::lock(cache).take(record));
         let (phase, artifact) = if let Some(artifact) = cached {
             ("cache_read", Ok(artifact))
         } else {
-            cache.profile.reloads += 1;
+            schedule::lock(cache).profile.reloads += 1;
             ("reload", reload_uncached(entry, &mut catalog[i], load))
         };
         catalog[i].times.lift += start.elapsed();
-        peaks.sample(phase, Some(entry), members.len());
+        schedule::lock(peaks).sample(phase, Some(entry), members.len());
         let (f, source) = artifact?;
         fs.insert(entry, f);
         if let Some(source) = source {
@@ -955,6 +1022,23 @@ pub struct BuildOptions<'a> {
     /// An earlier build's records: a component whose digest one holds is not
     /// analyzed again (see `reuse`). Implies recording under its fingerprint.
     pub reuse: Option<&'a crate::ReuseTable>,
+    /// Worker threads for component analysis; 0 or 1 analyzes them on one.
+    /// The rows, records and exports do not depend on it.
+    pub jobs: usize,
+    /// Discovery that threads may run at once, for the catalog's waves of
+    /// entries when `jobs` exceeds 1. It must give what the build's own
+    /// callback gives; otherwise discovery stays on one thread.
+    pub discover: Option<Discoverer<'a>>,
+}
+
+/// A [`Discover`] callback in [`BuildOptions`].
+#[derive(Clone, Copy)]
+pub struct Discoverer<'a>(pub &'a Discover<'a>);
+
+impl std::fmt::Debug for Discoverer<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Discoverer")
+    }
 }
 
 /// Analyze immutable canonical inputs. An admitted body may be served from
@@ -999,6 +1083,10 @@ pub struct Products {
 /// Set when a build with an earlier build's records cannot rule out that a
 /// build without them would evict a type variant, so would differ.
 const REUSE_FALLBACK: &str = "reuse: a build without the records might evict type variants";
+
+/// Set when a parallel build refused trampoline evaluations: which ones
+/// depended on its schedule, so the serial build replaces it.
+const SERIAL_RERUN: &str = "parallel build exhausted the trampoline evaluation budget";
 
 /// [`build_with_options`], also giving its [`Products`].
 pub fn build_exporting(
@@ -1080,6 +1168,8 @@ pub fn build_with_parameter_table_seeds(
     build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), Some(in_code), None, None, load)
 }
 
+/// [`build_once`], replaced by the serial build where a parallel build's
+/// result could have depended on its schedule.
 #[allow(clippy::too_many_arguments)]
 fn build_cached(
     entries: &BTreeMap<Address, String>,
@@ -1087,13 +1177,41 @@ fn build_cached(
     readonly: &[(u64, &[u8])],
     limits: Limits,
     options: BuildOptions<'_>,
-    mut cache: cache::Cache,
+    cache: cache::Cache,
     seed_code: Option<&dyn Fn(Address) -> bool>,
     mut audit: Option<&mut Audit<'_>>,
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, linked, linked_sources, exports, max_region_nodes, reusable, reuse, cache: _ } = options;
+    match build_once(entries, abi, readonly, limits, options, cache, seed_code, audit.as_deref_mut(), products.as_deref_mut(), &mut load) {
+        Err(error) if error == SERIAL_RERUN => {
+            if let Some(products) = products.as_deref_mut() {
+                *products = Products::default();
+            }
+            let serial = BuildOptions { jobs: 1, ..options };
+            let (rows, mut profile) = build_once(entries, abi, readonly, limits, serial, cache::Cache::new(options.cache), seed_code, audit, products, &mut load)?;
+            profile.parallel_fallback = true;
+            Ok((rows, profile))
+        }
+        built => built,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_once(
+    entries: &BTreeMap<Address, String>,
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    options: BuildOptions<'_>,
+    cache: cache::Cache,
+    seed_code: Option<&dyn Fn(Address) -> bool>,
+    mut audit: Option<&mut Audit<'_>>,
+    mut products: Option<&mut Products>,
+    mut load: impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, linked, linked_sources, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover } = options;
+    let mut cache = cache;
     let linked_source = |entry: Address| linked_sources.and_then(|sources| sources.get(&entry)).map(String::as_str);
     // Records of what each component leaves behind, under this fingerprint.
     let fingerprint = reusable.or(reuse.map(|table| table.fingerprint.as_str()));
@@ -1109,6 +1227,15 @@ fn build_cached(
         }
         None => load(entry),
     };
+    let replaced = discover.map(|Discoverer(discover)| move |entry: Address| match declared_body(&entry).or_else(|| proved_body(&entry)) {
+        Some(body) => {
+            let mut found = Discovery::default();
+            found.functions.insert(entry, body.clone());
+            Ok(found)
+        }
+        None => discover(entry),
+    });
+    let parallel = replaced.as_ref().filter(|_| jobs > 1).map(|discover| (discover as &Discover<'_>, jobs));
     if private_stack_values && frame_contract != FrameContract::AbiPrivateLocals {
         return Err("guarded private stack values require the ABI-private frame contract".into());
     }
@@ -1126,7 +1253,7 @@ fn build_cached(
     let mut planning = Planning::default();
     let seed_code = seed_code.map(|in_code| (frame_contract, in_code));
     let (catalog, rejected_seeds, seeded) =
-        collect_catalog(entries, limits, &mut load, &mut peaks, &mut cache, guarded, &mut planning, seed_code, fingerprint.is_some());
+        collect_catalog(entries, limits, &mut load, parallel, &mut peaks, &mut cache, guarded, &mut planning, seed_code, fingerprint.is_some());
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
@@ -1231,49 +1358,7 @@ fn build_cached(
             item.times.abstract_analysis += elapsed;
             planning.scan(lanes, elapsed);
         });
-    let unplanned: Vec<bool> = hints.iter().map(|hints| !hints.planned()).collect();
     drop(hints);
-    // Requests by callers that will be analyzed: only they can finish one. A caller
-    // the planner did not scan may select any key of a callee it calls directly; it is
-    // recorded once per call edge, not once per key, so this metadata stays linear in
-    // the call graph plus the planner's own requests.
-    let mut unscanned = vec![Vec::new(); addresses.len()];
-    let mut unscanned_callers = vec![0usize; addresses.len()];
-    // The last component among each callee's unscanned callers.
-    let mut last_unscanned = vec![None::<usize>; addresses.len()];
-    for (i, callees) in edges.iter().enumerate() {
-        if unplanned[i] && catalog[i].wire.failure.is_none() {
-            for &j in callees.iter().filter(|&&j| component[j] != component[i]) {
-                unscanned[i].push(addresses[j]);
-                unscanned_callers[j] += 1;
-                last_unscanned[j] = last_unscanned[j].max(Some(component[i]));
-            }
-        }
-    }
-    let mut requests = vec![Vec::new(); addresses.len()];
-    let mut requesters = BTreeMap::<(Address, Key), usize>::new();
-    // The last component whose analysis a variant waits for: it is released
-    // once that one finishes (`None`: it stays while its generic scheme does).
-    let mut released_after = BTreeMap::<(Address, Key), Option<usize>>::new();
-    for (j, demand) in demands.iter().enumerate() {
-        for key in demand.keys() {
-            // Untracked requesters: no caller can finish the variant early; it goes
-            // with its generic scheme or by eviction.
-            if demand.untracked() || key.is_range() {
-                requesters.insert((addresses[j], key), usize::MAX);
-                released_after.insert((addresses[j], key), None);
-                continue;
-            }
-            let planned: BTreeSet<_> = demand.requesters(key)
-                .filter(|&i| !unplanned[i] && catalog[i].wire.failure.is_none())
-                .collect();
-            for &i in &planned {
-                requests[i].push((addresses[j], key));
-            }
-            requesters.insert((addresses[j], key), planned.len() + unscanned_callers[j]);
-            released_after.insert((addresses[j], key), planned.iter().map(|&i| component[i]).max().max(last_unscanned[j]));
-        }
-    }
     // Content digests of the components, callees first (see `reuse`).
     let component_callees: Vec<BTreeSet<usize>> = components.iter().enumerate().map(|(id, members)| {
         members.iter().flat_map(|&i| &edges[i]).map(|&j| component[j]).filter(|&c| c != id).collect()
@@ -1294,13 +1379,12 @@ fn build_cached(
     }
     let depends_on_declarations = |entry| indices.get(&entry)
         .and_then(|&i| declared_dependencies.get(component[i])).copied().unwrap_or(false);
-    let code_facts = ir_analysis::extract::CodeFacts {
-        value: &code_value, dead: &dead, declared_body: &is_declared, depends_on_declarations: &depends_on_declarations,
-    };
     let digests = match fingerprint {
         Some(fingerprint) => {
             use std::fmt::Write as _;
-            let mut global = format!("{fingerprint}\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n").into_bytes();
+            // Variants live as long as their generic scheme: a caller finds every
+            // variant its callee built, whatever else ran before it.
+            let mut global = format!("{fingerprint}\nvariants: scheme lifetime\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n").into_bytes();
             // The calling convention, beyond what the fingerprint names.
             global.extend(format!("{:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?}\n", abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement, abi.return_address,
@@ -1342,13 +1426,10 @@ fn build_cached(
                 for &callee in &component_callees[id] {
                     let _ = writeln!(text, "callee {}", digests[callee]);
                 }
-                // Which of its callees' variants stay resident while it is
-                // analyzed: other callers' plans decide when they go.
+                // The variants its callees built stay resident while it is analyzed.
                 let callees: BTreeSet<usize> = sorted.iter().flat_map(|&i| &edges[i]).copied().filter(|&j| component[j] != id).collect();
                 for j in callees {
-                    let resident: Vec<Key> = demands[j].keys()
-                        .filter(|&key| released_after.get(&(addresses[j], key)).is_some_and(|last| last.is_none_or(|last| last >= id)))
-                        .collect();
+                    let resident: Vec<Key> = demands[j].keys().collect();
                     if !resident.is_empty() {
                         let _ = writeln!(text, "resident {:?} {resident:?}", addresses[j]);
                     }
@@ -1385,9 +1466,6 @@ fn build_cached(
         replaying = false;
         replayed.clear();
     }
-    // Variant nodes the replayed components installed: a build without the
-    // records holds them too, so they count against its eviction budget.
-    let replayed_nodes = replayed.iter().fold(0usize, |sum, record| sum.saturating_add(record.variant_nodes));
     let replayed_lookups = replayed.iter().fold(0usize, |sum, record| sum.saturating_add(record.trampoline_lookups));
     let mut records: Vec<SccRecord> = Vec::new();
     let mut cached_exports = BTreeMap::<Address, Option<effects::ExportSummary>>::new();
@@ -1396,6 +1474,7 @@ fn build_cached(
         ..Default::default()
     };
     let mut profile = RunProfile {
+        jobs: jobs.max(1),
         requested_roots: entries.len(),
         specialization_plan_exact_functions: planning.functions,
         specialization_plan_exact_lanes: planning.lanes,
@@ -1403,22 +1482,16 @@ fn build_cached(
         specialization_plan_exact_us: us(planning.exact),
         ..Default::default()
     };
-    let mut schemes = BTreeMap::<Address, Scheme>::new();
-    let mut specialization = specialization::Counts::default();
-    let mut variants = VariantCache::default();
-    let mut imports = BTreeMap::<Address, Effects>::new();
+    let mut published = Published::default();
     // Calls bound to another image's exports take the summaries its index exports.
     for (&at, (summary, placement)) in linked.into_iter().flatten() {
         if indices.contains_key(&at) {
             return Err(format!("linked import {at:?} is also a function of this image"));
         }
         let (effects, scheme) = summary.import_with_source(placement, linked_source(at))?;
-        imports.insert(at, effects);
-        schemes.insert(at, scheme);
+        published.imports.insert(at, Arc::new(effects));
+        published.schemes.insert(at, Arc::new(scheme));
     }
-    // Summaries of imported callees with proved entry intervals; see
-    // `specialization::footprints`.
-    let mut footprint_variants = effects::Variants::new();
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
     let mut caller_arguments = BTreeMap::<Address, BTreeMap<u16, record::ArgumentUse>>::new();
     for item in &catalog {
@@ -1436,16 +1509,53 @@ fn build_cached(
         }
     }
     let export_set = exports;
-    for (id, mut members) in components.into_iter().enumerate() {
+    let auditing = audit.is_some();
+    let published = Mutex::new(published);
+    let needed: Vec<AtomicUsize> = needed.into_iter().map(AtomicUsize::new).collect();
+    let slots: Vec<Mutex<Option<CatalogEntry>>> = catalog.into_iter().map(|item| Mutex::new(Some(item))).collect();
+    let cache = Mutex::new(cache);
+    let peaks = Mutex::new(peaks);
+    // One component, analyzed from its members' bodies and the summaries its
+    // callees published (or replayed from an earlier build's record).
+    let task = |id: usize, reloader: &schedule::Reloader| -> Result<ComponentOutput, String> {
+        let mut catalog = Members::take(&slots, &components[id]);
+        let mut members = components[id].clone();
         members.retain(|&i| catalog[i].wire.failure.is_none());
         if members.is_empty() {
-            continue;
+            catalog.restore(&slots);
+            return Ok(ComponentOutput::default());
         }
         members.sort_unstable();
-        profile.largest_scc = profile.largest_scc.max(members.len());
+        let mut profile = RunProfile { largest_scc: members.len(), ..Default::default() };
+        let mut shared = Times::default();
+        let mut specialization = specialization::Counts::default();
+        let mut evicted = 0;
+        let mut audited = Vec::new();
+        let mut cached_exports = Vec::new();
         for &i in &members {
             catalog[i].scc_members = members.len();
         }
+        let evaluations = evaluations.view();
+        let code_facts = ir_analysis::extract::CodeFacts {
+            value: &code_value, dead: &dead, declared_body: &is_declared, depends_on_declarations: &depends_on_declarations,
+        };
+        let mut load = |entry| reloader.load(entry);
+        // What the members' calls may bind: their callees' published summaries.
+        let own: BTreeSet<Address> = members.iter().map(|&i| addresses[i]).collect();
+        let callees: BTreeSet<Address> = members.iter()
+            .flat_map(|&i| edges[i].iter().map(|&j| addresses[j]).chain(catalog[i].direct.iter().map(|&(_, a)| a)))
+            .filter(|a| !own.contains(a))
+            .collect();
+        fn published_for<V>(map: &BTreeMap<Address, Arc<V>>, wanted: &BTreeSet<Address>) -> Vec<(Address, Arc<V>)> {
+            wanted.iter().filter_map(|a| Some((*a, Arc::clone(map.get(a)?)))).collect()
+        }
+        let (schemes, imports, footprint_variants) = {
+            let p = schedule::lock(&published);
+            (published_for(&p.schemes, &callees), published_for(&p.imports, &callees), published_for(&p.footprints, &callees))
+        };
+        let schemes: BTreeMap<Address, Scheme> = schemes.into_iter().map(|(a, s)| (a, Scheme::clone(&s))).collect();
+        let mut imports: BTreeMap<Address, Effects> = imports.into_iter().map(|(a, e)| (a, Effects::clone(&e))).collect();
+        let footprint_variants: effects::Variants = footprint_variants.into_iter().map(|(a, v)| (a, BTreeMap::clone(&v))).collect();
         let mut exports = BTreeMap::<Address, Scheme>::new();
         let mut effect_exports = BTreeMap::new();
         let mut footprint_exports = Vec::new();
@@ -1468,26 +1578,26 @@ fn build_cached(
                 item.edges = member.edges.iter().map(|(site, wire)| LocatedEdge { site: *site, wire: wire.clone() }).collect();
                 item.code = member.code.clone();
                 if export_set.is_some_and(|set| set.contains(&addresses[i])) {
-                    cached_exports.insert(addresses[i], member.export.clone());
+                    cached_exports.push((addresses[i], member.export.clone()));
                 }
             }
             scc_uses.clone_from(&record.uses);
             passed = record.passed.iter().map(|p| (p.callee, p.register, p.value, p.place)).collect();
         } else {
             profile.reanalyzed_sccs += 1;
-            let resident = reload(&members, &addresses, &mut catalog, &mut load, &mut peaks, &mut cache);
+            let resident = reload(&members, &addresses, &mut catalog, &mut load, &peaks, &cache);
             // `Ok(None)`: the members' own bodies, reloaded for this attempt.
             let mut analyze = |members: &[usize], resident: Result<Option<&Resident>, String>, fallback: bool| {
                 let reloaded;
                 let resident = match resident {
                     Ok(Some(resident)) => Ok(resident),
                     Ok(None) => {
-                        reloaded = reload(members, &addresses, &mut catalog, &mut load, &mut peaks, &mut cache);
+                        reloaded = reload(members, &addresses, &mut catalog, &mut load, &peaks, &cache);
                         reloaded.as_ref().map_err(String::clone)
                     }
                     Err(error) => Err(error),
                 };
-                let wanted = members.iter().filter(|&&i| needed[i] != 0).map(|&i| addresses[i]).collect();
+                let wanted = members.iter().filter(|&&i| needed[i].load(Ordering::Relaxed) != 0).map(|&i| addresses[i]).collect();
                 let mut attempt_exports = BTreeMap::new();
                 let mut analysis_times = AnalysisTimes::default();
                 let mut joint = Times::default();
@@ -1500,10 +1610,8 @@ fn build_cached(
                             imports: &schemes, wanted: &wanted, exports: &mut attempt_exports, times: &mut analysis_times,
                             frame_contract, guard: None, counts: &mut specialization, code: Some(&code_facts), footprint_only: false,
                         });
-                    for (callee, key) in specialization.uses.drain(..) {
-                        variants.touch(callee, key);
-                    }
-                    peaks.sample("type_region", Some(addresses[members[0]]), members.len());
+                    specialization.uses.clear();
+                    schedule::lock(&peaks).sample("type_region", Some(addresses[members[0]]), members.len());
                     let mut analysis = analysis?;
                     profile.largest_nodes = profile.largest_nodes.max(analysis.constraints.count);
                     region_nodes = Some(analysis.constraints.count);
@@ -1609,13 +1717,11 @@ fn build_cached(
                             scc_lookups = scc_lookups.saturating_add(evaluations.watched());
                             item.times.aggregation += start.elapsed();
                         }
-                        if let Some(audit) = audit.as_deref_mut() {
-                            for (a, summary) in effects.iter() {
-                                audit(*a, summary);
-                            }
+                        if auditing {
+                            audited.extend(effects.iter().map(|(a, summary)| (*a, summary.clone())));
                         }
                         // Footprint refinement needs this attempt's own generic effects.
-                        // Give it a scratch map with only those and the earlier components.
+                        // Give it a scratch map with only those and the callees'.
                         let mut scratch = fallback.then(|| std::mem::take(&mut imports));
                         let visible = scratch.as_mut().unwrap_or(&mut imports);
                         for a in &wanted {
@@ -1643,32 +1749,36 @@ fn build_cached(
                                 context: guarded, frame: &frames[&addr], private_stack_values,
                                 demand: &demands[i], imports: &schemes, code: Some(&code_facts),
                             }, export, &mut analysis_times, &mut specialization);
-                            for (callee, key) in specialization.uses.drain(..) {
-                                variants.touch(callee, key);
-                            }
+                            specialization.uses.clear();
+                            let mut own_variants = Vec::new();
+                            let mut own_nodes = 0;
                             for (key, nodes) in installed {
                                 scc_nodes += nodes;
-                                let requesters = requesters.get(&(addr, key)).copied().unwrap_or(0);
                                 if fallback {
-                                    staged_variants.push_back((addr, key, nodes, requesters));
+                                    staged_variants.push_back((addr, key, nodes));
                                     staged_nodes += nodes;
                                 } else {
-                                    variants.install(addr, key, nodes, requesters);
+                                    own_variants.push((key, nodes));
+                                    own_nodes += nodes;
                                 }
+                            }
+                            // Bound what one function's variants hold, from its own
+                            // variants alone: no other component's progress decides it.
+                            while own_nodes > MAX_HELD_NODES && let Some((key, nodes)) = own_variants.pop() {
+                                export.evict(key);
+                                own_nodes -= nodes;
+                                evicted += 1;
                             }
                             if fallback {
                                 // Keep earlier imports fixed across singleton attempts.
                                 // Only staged variants may make room for a new one.
-                                while variants.held + staged_nodes > MAX_HELD_NODES {
-                                    let (callee, key, nodes, _) = staged_variants.pop_front().expect("over staged budget");
+                                while staged_nodes > MAX_HELD_NODES {
+                                    let (callee, key, nodes) = staged_variants.pop_front().expect("over staged budget");
                                     let scheme = attempt_exports.get_mut(&callee).or_else(|| exports.get_mut(&callee));
                                     scheme.expect("staged scheme").evict(key);
                                     staged_nodes -= nodes;
-                                    variants.evicted += 1;
+                                    evicted += 1;
                                 }
-                                variants.peak = variants.peak.max(variants.held + staged_nodes);
-                            } else {
-                                variants.fit(&mut [&mut schemes, &mut attempt_exports]);
                             }
                         }
                         // Effect variants live exactly as long as their generic summary
@@ -1695,7 +1805,7 @@ fn build_cached(
                     }
                     Ok(())
                 })();
-                peaks.sample("record_region", Some(addresses[members[0]]), members.len());
+                schedule::lock(&peaks).sample("record_region", Some(addresses[members[0]]), members.len());
                 joint.abstract_analysis = analysis_times.shared.abstract_analysis;
                 joint.retypd = analysis_times.shared.retypd;
                 profile.kernel_solve_us += us(analysis_times.kernel_solve);
@@ -1754,11 +1864,6 @@ fn build_cached(
                     (specialization.used, specialization.fallback, _) = selection_counts;
                     specialization.witnesses.truncate(selection_counts.2);
                     specialization.uses.clear();
-                    for (&addr, scheme) in &attempt_exports {
-                        for key in scheme.variant_keys() {
-                            variants.forget(addr, key);
-                        }
-                    }
                 }
                 result
             };
@@ -1817,6 +1922,12 @@ fn build_cached(
                     scc_uses.entry(target).or_default().incomplete = true;
                 }
             }
+            // Members' effects a non-fallback attempt left with the callees'.
+            for a in &own {
+                if let Some(effects) = imports.remove(a) {
+                    effect_exports.insert(*a, effects);
+                }
+            }
         }
         // What this component leaves behind, as a later build replays it.
         let record = fingerprint.is_some().then(|| match replayed {
@@ -1835,56 +1946,78 @@ fn build_cached(
                 trampoline_lookups: scc_lookups,
             },
         });
-        for (callee, uses) in &scc_uses {
-            caller_use.entry(*callee).or_default().merge(uses);
-        }
-        for (addr, key, nodes, requesters) in staged_variants {
-            variants.install(addr, key, nodes, requesters);
-        }
-        schemes.append(&mut exports);
-        imports.extend(effect_exports);
-        footprint_variants.extend(footprint_exports);
-        for (callee, reg, value, place) in passed {
-            caller_arguments.entry(callee).or_default().entry(reg).or_default().observe(value, place);
-        }
         for &i in &members {
-            variants.finished(&mut [&mut schemes], &requests[i]);
-            variants.finished_callees(&mut [&mut schemes], &unscanned[i]);
-        }
-        for i in members {
             // Failed or oversized SCCs may leave artifacts that were never materialized.
             catalog[i].canonical = None;
+        }
+        catalog.restore(&slots);
+        {
+            let mut p = schedule::lock(&published);
+            for (addr, scheme) in exports {
+                p.held += scheme.variant_nodes();
+                p.schemes.insert(addr, Arc::new(scheme));
+            }
+            p.peak = p.peak.max(p.held);
+            for (addr, effects) in effect_exports {
+                p.imports.insert(addr, Arc::new(effects));
+            }
+            for (addr, built) in footprint_exports {
+                p.footprints.insert(addr, Arc::new(built));
+            }
+        }
+        // A callee's summaries go once its last caller here has finished.
+        for &i in &members {
             for &j in &edges[i] {
-                if component[j] != id {
-                    needed[j] -= 1;
-                    if needed[j] == 0 {
-                        if let Some(scheme) = schemes.remove(&addresses[j]) {
-                            for key in scheme.variant_keys() {
-                                variants.forget(addresses[j], key);
-                            }
-                        }
-                        imports.remove(&addresses[j]);
-                        footprint_variants.remove(&addresses[j]);
+                if component[j] != id && needed[j].fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let mut p = schedule::lock(&published);
+                    if let Some(scheme) = p.schemes.remove(&addresses[j]) {
+                        p.held -= scheme.variant_nodes();
+                        p.released += scheme.variant_keys().count();
                     }
+                    p.imports.remove(&addresses[j]);
+                    p.footprints.remove(&addresses[j]);
                 }
             }
         }
-        records.extend(record);
-        // Without the records, a build would also hold the variants the
-        // replayed components installed: it may not evict where this one did
-        // not. (Where every record replays, this is the build that wrote them.)
-        if replaying && !same_build && (variants.evicted > 0 || variants.peak.saturating_add(replayed_nodes) > MAX_HELD_NODES) {
-            return Err(REUSE_FALLBACK.into());
+        Ok(ComponentOutput {
+            record, uses: scc_uses, passed, cached_exports, profile, shared, counts: specialization, audited, evicted,
+        })
+    };
+    let outputs = schedule::run(jobs, &component_callees, &task, &mut load)?;
+    let mut catalog: Vec<CatalogEntry> = slots.into_iter()
+        .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).ok_or_else(|| "a catalog entry was not returned".to_owned()))
+        .collect::<Result<_, _>>()?;
+    // Merge in the callee-first order, as one serial pass would have.
+    let mut specialization = specialization::Counts::default();
+    let mut evicted = 0;
+    for out in outputs {
+        for (callee, uses) in &out.uses {
+            caller_use.entry(*callee).or_default().merge(uses);
+        }
+        for (callee, reg, value, place) in out.passed {
+            caller_arguments.entry(callee).or_default().entry(reg).or_default().observe(value, place);
+        }
+        records.extend(out.record);
+        cached_exports.extend(out.cached_exports);
+        shared.include(&out.shared);
+        profile.absorb(out.profile);
+        specialization.absorb(out.counts);
+        evicted += out.evicted;
+        if let Some(audit) = audit.as_deref_mut() {
+            for (a, summary) in &out.audited {
+                audit(*a, summary);
+            }
         }
     }
+    profile.range_effect_uses.truncate(effects::MAX_RANGE_USES);
+    let mut published = published.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let peaks = peaks.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let cache = cache.into_inner().unwrap_or_else(PoisonError::into_inner);
     profile.reuse_fallback = declined;
     let mut export_summaries = BTreeMap::new();
     for export in exports.into_iter().flatten() {
-        let scheme = schemes.remove(export);
-        for key in scheme.iter().flat_map(|scheme| scheme.variant_keys().collect::<Vec<_>>()) {
-            variants.forget(*export, key);
-        }
-        let summary = imports.get(export).filter(|e| !e.proved_receipt).zip(scheme.as_ref())
+        let scheme = published.schemes.remove(export);
+        let summary = published.imports.get(export).filter(|e| !e.proved_receipt).zip(scheme.as_deref())
             .and_then(|(effects, scheme)| {
                 if effects.declared || scheme.return_values().remainder_claims().any(|claim| claim.scoped.basis.depends_on_declarations) {
                     effects::ExportSummary::declared_remainders(scheme, abi)
@@ -1902,19 +2035,19 @@ fn build_cached(
     }
     if let Some(products) = products.as_deref_mut() {
         products.exports = export_summaries.into_iter().filter_map(|(export, summary)| Some((export, summary?))).collect();
-        // Replayed rows rest on the evictions of the build that recorded them.
-        products.evicted = variants.evicted > 0 || (replaying && reuse.is_some_and(|table| table.evicted));
+        // Replayed rows rest on the evictions of an earlier build that evicted by
+        // residency; this one's evictions follow from each function's own variants.
+        products.evicted = replaying && reuse.is_some_and(|table| table.evicted);
         products.components = records;
         products.schedule = schedule.unwrap_or_default();
     }
-    debug_assert_eq!(variants.held, 0);
     profile.specialization_built = specialization.built;
     profile.specialization_used = specialization.used;
     profile.specialization_fallback = specialization.fallback;
     profile.specialization_solver_nodes = specialization.solver_nodes;
-    profile.specialization_peak_held_nodes = variants.peak;
-    profile.specialization_evicted = variants.evicted;
-    profile.specialization_released = variants.released;
+    profile.specialization_peak_held_nodes = published.peak;
+    profile.specialization_evicted = evicted;
+    profile.specialization_released = published.released;
     profile.specialization_kernel_us = us(specialization.kernel_solve);
     profile.specialization_witnesses = specialization.witnesses.into_iter().map(|w| SpecializationWitness {
         caller: w.caller.into(), callee: w.callee.into(), source: w.source.into(),
@@ -1944,6 +2077,10 @@ fn build_cached(
     let refused = evaluations.counts().1 > 0;
     if replaying && (refused || !same_build && evaluations.spent().saturating_add(replayed_lookups) > codeptr::MAX_TRAMPOLINE_EVALUATIONS) {
         return Err(REUSE_FALLBACK.into());
+    }
+    // Which lookups a parallel build refused depends on its schedule.
+    if jobs > 1 && refused {
+        return Err(SERIAL_RERUN.into());
     }
     if let Some(products) = products {
         products.evaluations_refused = refused;

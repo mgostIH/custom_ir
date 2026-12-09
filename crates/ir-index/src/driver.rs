@@ -59,6 +59,8 @@ pub const USAGE: &str = concat!(
     --index-reusable              Also record what each SCC's analysis left behind, for --reuse-index\n  \
     --reuse-index FILE            Replay FILE's records for SCCs whose inputs digest the same (records too);\n                                \
     the index is the one the same build without FILE writes\n  \
+    --jobs N                      Analyze independent call-graph components on N threads (default 1; 0: one per\n                                \
+    available CPU); the index is byte-identical for every N\n  \
     --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n",
     query_usage!(),
 );
@@ -165,6 +167,8 @@ pub struct IndexOptions {
     reusable: bool,
     /// `--reuse-index FILE`: an earlier build's records to replay.
     reuse_index: Option<PathBuf>,
+    /// `--jobs N`: worker threads for an index build (0: available parallelism).
+    jobs: Option<usize>,
 }
 
 /// The records a build writes and the earlier ones it may replay.
@@ -199,8 +203,18 @@ impl IndexOptions {
         }
         Ok(crate::whole::BuildOptions {
             frame_contract: frame, sample_memory: self.profile_out.is_some(), private_stack_values: self.private_stack_values,
+            jobs: self.jobs(),
             ..Default::default()
         })
+    }
+
+    /// Worker threads the build uses: `--jobs`, 0 meaning one per available CPU.
+    pub fn jobs(&self) -> usize {
+        match self.jobs {
+            None => 1,
+            Some(0) => std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+            Some(n) => n,
+        }
     }
 
     /// The fingerprint reuse records hold under: this executable file (its
@@ -271,6 +285,14 @@ impl IndexOptions {
                 "--index-reusable" => {
                     if std::mem::replace(&mut result.reusable, true) {
                         return Err("repeated --index-reusable".into());
+                    }
+                }
+                "--jobs" => {
+                    let text = value()?;
+                    let jobs = text.to_str().and_then(|text| text.parse::<usize>().ok())
+                        .ok_or_else(|| format!("--jobs expects a nonnegative decimal thread count, not {text:?}"))?;
+                    if result.jobs.replace(jobs).is_some() {
+                        return Err("repeated --jobs".into());
                     }
                 }
                 "--project" | "--index-out" | "--profile-out" | "--query-index" | "--reuse-index" => {
@@ -368,6 +390,9 @@ impl IndexOptions {
         }
         if !build && (result.reusable || result.reuse_index.is_some()) {
             return Err("--index-reusable and --reuse-index require --index-all".into());
+        }
+        if !build && result.jobs.is_some() {
+            return Err("--jobs requires --index-all".into());
         }
         if result.query_index.is_some() {
             // An index query has one display option of its own: the format.

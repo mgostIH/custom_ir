@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -178,11 +179,14 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
     Ok(linking)
 }
 
+/// `concurrent`: whether discoveries of different roots may run at once
+/// (`lift` keeps no per-root state).
 pub(super) fn build(
     out: &mut impl Write,
     options: &Options,
     input: Input<'_>,
-    mut lift: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+    concurrent: bool,
+    lift: impl Fn(Address, Address) -> Result<Option<Lifted>, String> + Sync,
 ) -> Result<(), String> {
     let Input {
         target,
@@ -271,35 +275,41 @@ pub(super) fn build(
         build.exports = Some(&exported_entries);
     }
     let load_us = start.elapsed().as_micros() as u64;
-    let mut decode_time = Duration::ZERO;
-    let mut canonical_time = Duration::ZERO;
-    let mut resolver = PathSatResolver::new(path::Limits {
+    let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+    let decode_time = AtomicU64::new(0);
+    let canonical_time = AtomicU64::new(0);
+    let sat_limits = path::Limits {
         max_blocks: 48,
         max_ops: 384,
         max_gates: 25_000,
         max_calls: 160,
         max_ticks: 2_000_000,
         max_table_cells: 4096,
-    }).with_discovery_projection();
-    let starts = |at: Address| roots.contains_key(&at);
-    let tails = ir_analysis::discover::Tails { starts: &starts, contract: frame };
-    let (mut functions, mut profile, products) =
-        whole::build_exporting(&roots, abi, readonly, limits, build, |root| {
-            let mut decoder = |scope, at| {
-                let start = Instant::now();
-                let unit = lift(scope, at);
-                decode_time += start.elapsed();
-                unit
-            };
-            let resolver = options.index_sat_indirect.then_some(&mut resolver as &mut dyn IndirectResolver);
-            let d = if let Some(p) = project {
-                p.discover_with_declared(&[root], abi, readonly, one, &mut decoder, resolver, &options.proved.bodies, tails)?
-            } else {
-                discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver, tails)?
-            };
-            canonical_time += d.canonical_time;
-            Ok(d)
-        })?;
+    };
+    // One root's canonical discovery. Every call is independent (the SAT
+    // resolver keeps no state between resolutions), so threads may share it.
+    let (sat_indirect, proved_bodies) = (options.index_sat_indirect, &options.proved.bodies);
+    let discover = |root: Address| {
+        let mut decoder = |scope, at| {
+            let start = Instant::now();
+            let unit = lift(scope, at);
+            decode_time.fetch_add(nanos(start.elapsed()), Ordering::Relaxed);
+            unit
+        };
+        let mut resolver = sat_indirect.then(|| PathSatResolver::new(sat_limits).with_discovery_projection());
+        let resolver = resolver.as_mut().map(|resolver| resolver as &mut dyn IndirectResolver);
+        let starts = |at: Address| roots.contains_key(&at);
+        let tails = ir_analysis::discover::Tails { starts: &starts, contract: frame };
+        let d = if let Some(p) = project {
+            p.discover_with_declared(&[root], abi, readonly, one, &mut decoder, resolver, proved_bodies, tails)?
+        } else {
+            discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver, tails)?
+        };
+        canonical_time.fetch_add(nanos(d.canonical_time), Ordering::Relaxed);
+        Ok(d)
+    };
+    build.discover = concurrent.then_some(whole::Discoverer(&discover));
+    let (mut functions, mut profile, products) = whole::build_exporting(&roots, abi, readonly, limits, build, &discover)?;
     for f in &mut functions {
         if let Some(name) = roots
             .get(&f.entry.into())
@@ -338,8 +348,8 @@ pub(super) fn build(
         &profile,
         DriverTiming {
             load_us,
-            decode_us: decode_time.as_micros() as u64,
-            canonical_us: canonical_time.as_micros() as u64,
+            decode_us: decode_time.load(Ordering::Relaxed) / 1000,
+            canonical_us: canonical_time.load(Ordering::Relaxed) / 1000,
         },
         out,
     )

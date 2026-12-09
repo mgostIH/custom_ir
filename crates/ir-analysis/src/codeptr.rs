@@ -19,7 +19,7 @@
 //! table base identifies where to look. Words admitted as immutable at bases passed
 //! by known callers still only corroborate code-pointer candidates.
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap},
 };
 
@@ -309,35 +309,51 @@ impl value::Returns for SiteReturns<'_, '_> {
 
 /// Trampoline exit evaluations of a run, memoized per (trampoline, value) and metered:
 /// past `budget` distinct evaluations a value decodes to nothing, which can only
-/// weaken evidence (a table with an undecoded word is not exhaustive).
+/// weaken evidence (a table with an undecoded word is not exhaustive). Shared
+/// by threads: every [`Self::view`] uses the same memo and budget, and each
+/// distinct pair is charged once, whichever thread evaluates it first.
 pub struct Evaluations<'t> {
     trampolines: &'t BTreeMap<Address, Trampoline>,
-    memo: RefCell<HashMap<(Address, u64), Option<Address>>>,
+    shared: std::sync::Arc<Metered>,
+    /// The distinct pairs looked up since [`Self::watch`] through this view.
+    watched: std::sync::Mutex<Option<std::collections::HashSet<(Address, u64)>>>,
+}
+
+struct Metered {
     initial: usize,
-    budget: Cell<usize>,
-    refused: Cell<usize>,
-    /// The distinct pairs looked up since [`Self::watch`], memoized or not.
-    watched: RefCell<Option<std::collections::HashSet<(Address, u64)>>>,
+    /// Memo and the budget left; held while one evaluation runs.
+    memo: std::sync::Mutex<(HashMap<(Address, u64), Option<Address>>, usize)>,
+    refused: std::sync::atomic::AtomicUsize,
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl<'t> Evaluations<'t> {
     pub fn new(trampolines: &'t BTreeMap<Address, Trampoline>, budget: usize) -> Self {
-        Self { trampolines, memo: RefCell::default(), initial: budget, budget: Cell::new(budget), refused: Cell::new(0), watched: RefCell::default() }
+        let shared = Metered { initial: budget, memo: std::sync::Mutex::new((HashMap::new(), budget)), refused: Default::default() };
+        Self { trampolines, shared: std::sync::Arc::new(shared), watched: Default::default() }
+    }
+
+    /// Another handle on the same memo and budget, with its own watch.
+    pub fn view(&self) -> Self {
+        Self { trampolines: self.trampolines, shared: std::sync::Arc::clone(&self.shared), watched: Default::default() }
     }
 
     /// Start counting the distinct pairs looked up, whether or not they were memoized.
     pub fn watch(&self) {
-        *self.watched.borrow_mut() = Some(Default::default());
+        *lock(&self.watched) = Some(Default::default());
     }
 
     /// Stop counting: the distinct pairs looked up since [`Self::watch`].
     pub fn watched(&self) -> usize {
-        self.watched.borrow_mut().take().map_or(0, |pairs| pairs.len())
+        lock(&self.watched).take().map_or(0, |pairs| pairs.len())
     }
 
     /// The budget spent so far: one per evaluation performed.
     pub fn spent(&self) -> usize {
-        self.initial - self.budget.get()
+        self.shared.initial - lock(&self.shared.memo).1
     }
 
     pub fn get(&self, at: &Address) -> Option<&'t Trampoline> {
@@ -346,25 +362,26 @@ impl<'t> Evaluations<'t> {
 
     /// Where the trampoline at `at` transfers when its register holds `value`.
     pub fn target(&self, at: Address, value: u64) -> Option<Address> {
-        if let Some(pairs) = self.watched.borrow_mut().as_mut() {
+        if let Some(pairs) = lock(&self.watched).as_mut() {
             pairs.insert((at, value));
         }
-        if let Some(&known) = self.memo.borrow().get(&(at, value)) {
+        let mut memo = lock(&self.shared.memo);
+        if let Some(&known) = memo.0.get(&(at, value)) {
             return known;
         }
-        let Some(left) = self.budget.get().checked_sub(1) else {
-            self.refused.set(self.refused.get() + 1);
+        let Some(left) = memo.1.checked_sub(1) else {
+            self.shared.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return None;
         };
-        self.budget.set(left);
+        memo.1 = left;
         let target = self.trampolines.get(&at)?.target(value);
-        self.memo.borrow_mut().insert((at, value), target);
+        memo.0.insert((at, value), target);
         target
     }
 
     /// Distinct evaluations performed, and lookups refused past the budget.
     pub fn counts(&self) -> (usize, usize) {
-        (self.memo.borrow().len(), self.refused.get())
+        (lock(&self.shared.memo).0.len(), self.shared.refused.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 

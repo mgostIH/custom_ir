@@ -124,7 +124,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             } else {catalog_names.clone()};
             let image = Image {origin:"pokeemerald ELF typed executable ROM symbols and ARM/Thumb mapping symbols; symbol extents when nonzero; readonly ELF/ROM agreement excludes cartridge header and GPIO",digest:Some(&digest),mappings:&mappings,readonly:cartridge.readonly()};
             return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
-                image,roots,names:&catalog_names,objects:object_names(cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new()},|root, at| {
+                image,roots,names:&catalog_names,objects:object_names(cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new()},true,|root, at| {
                 let extent=catalog.get(&root).map(|(_,size)|*size).filter(|&size|size!=0);
                 if extent.is_some_and(|size|at.pc.wrapping_sub(root.pc)>=size) {return Ok(None);}
                 let unit=cartridge.decode(at,lifter)?;

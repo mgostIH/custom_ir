@@ -151,11 +151,13 @@ fn connect(g: &mut Graph, site: &Signature, callee: &Signature, offset: usize) {
 }
 
 /// An ABI interface and its projected, freshenable constraints; no SSA metadata.
+/// Cloning shares the summaries.
+#[derive(Clone)]
 pub struct Scheme {
     interface: Interface,
-    constraints: summary::Summary,
+    constraints: Arc<summary::Summary>,
     candidate: bool,
-    guarded: BTreeMap<Key, summary::Summary>,
+    guarded: BTreeMap<Key, Arc<summary::Summary>>,
     /// The type summary was withheld (too large even without oversized callee
     /// instances): callers keep the known interface and instantiate no constraints.
     withheld: bool,
@@ -178,7 +180,7 @@ impl Scheme {
     /// withheld (callers instantiate none).
     pub(crate) fn linked(interface: Interface, returns: crate::value::ReturnValues) -> Self {
         Self {
-            interface, constraints: summary::Summary::default(), candidate: false,
+            interface, constraints: Arc::default(), candidate: false,
             guarded: BTreeMap::new(), withheld: true, returns: Arc::new(returns),
         }
     }
@@ -199,6 +201,11 @@ impl Scheme {
         self.guarded.keys().copied()
     }
 
+    /// Type constraint nodes its installed variants hold.
+    pub fn variant_nodes(&self) -> usize {
+        self.guarded.values().map(|variant| variant.graph.count).sum()
+    }
+
     pub fn guard<'a>(&'a self, key: Key, canonical_blocks: &'a [BlockId], private_stack_values: bool) -> Guard<'a> {
         Guard { key, canonical_blocks, interface: &self.interface, private_stack_values }
     }
@@ -216,7 +223,7 @@ impl Scheme {
 
     fn select<'a>(&'a self, values: &crate::value::ValueAnalysis, block: BlockId) -> Option<(Key, &'a summary::Summary)> {
         let key = Key::select(&self.guarded, values, block)?;
-        Some((key, &self.guarded[&key]))
+        Some((key, &*self.guarded[&key]))
     }
 
     pub fn applies(&self, values: &crate::value::ValueAnalysis, block: BlockId) -> bool {
@@ -860,7 +867,7 @@ fn analyze_impl(
                         if specialized.is_none() && let Some(counts) = counts.as_deref_mut() {
                             counts.fallback += usize::from(import.candidate);
                         }
-                        let scheme = specialized.map_or(&import.constraints, |(_, s)| s);
+                        let scheme = specialized.map_or(&*import.constraints, |(_, s)| s);
                         match append(&mut region, &scheme.graph, remaining) {
                             Ok(fresh) => {
                                 connect(&mut region, &site, &scheme.signature, fresh);
@@ -1032,7 +1039,7 @@ fn analyze_impl(
                 Some(projected) => if let Some((_, out)) = &mut exports {
                     out.insert(addresses[i], Scheme {
                         interface: known[&addresses[i]].clone(),
-                        constraints: projected,
+                        constraints: Arc::new(projected),
                         candidate: false,
                         guarded: BTreeMap::new(),
                         withheld: false,
@@ -1045,7 +1052,7 @@ fn analyze_impl(
                     if wanted(i) && let Some((_, out)) = &mut exports {
                         out.insert(addresses[i], Scheme {
                             interface: known[&addresses[i]].clone(),
-                            constraints: summary::Summary::default(),
+                            constraints: Arc::default(),
                             candidate: false,
                             guarded: BTreeMap::new(),
                             withheld: true,
@@ -1101,7 +1108,7 @@ mod tests {
         }")?)]);
         let imports = BTreeMap::from([(callee, Scheme {
             interface: Interface::default(),
-            constraints: summary::Summary { reduced: true, widened: true, ..Default::default() },
+            constraints: Arc::new(summary::Summary { reduced: true, widened: true, ..Default::default() }),
             candidate: false,
             guarded: BTreeMap::new(),
             withheld: false,
@@ -1155,7 +1162,7 @@ mod tests {
         let sources = BTreeMap::new();
         let mut imports = BTreeMap::from([(callee, Scheme {
             interface: Interface::default(),
-            constraints: summary::Summary::default(),
+            constraints: Arc::default(),
             candidate: false,
             guarded: BTreeMap::new(),
             withheld: false,
@@ -1166,7 +1173,7 @@ mod tests {
             if with_guard {
                 let scheme = imports.get_mut(&callee).expect("callee");
                 scheme.candidate = true;
-                scheme.guarded.insert(Key::constant(RegId(0), Width::B32, 1), summary::Summary::default());
+                scheme.guarded.insert(Key::constant(RegId(0), Width::B32, 1), Arc::default());
             }
             let mut counts = Counts::default();
             let analysis = analyze_region(&fs, abi, 1000, &sources, None, Region {

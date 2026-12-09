@@ -248,7 +248,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &Options, out: &mut impl Wri
 
 fn run_loaded(
     out: &mut impl Write, options: &Options, loaded: Loaded<'_>,
-    decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+    decode: impl Fn(Address, Address) -> Result<Option<Lifted>, String> + Sync,
 ) -> Result<(), String> {
     let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs } = loaded;
     let target = kind.target();
@@ -262,7 +262,7 @@ fn run_loaded(
         let roots = if selected.is_empty() { starts.iter().map(label).collect() } else { selected.iter().map(label).collect() };
         return super::index::build(out, options, super::index::Input {
             target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs,
-        }, decode);
+        }, true, decode);
     }
     if selected.is_empty() {
         selected.push(entry.ok_or("PE image has no entry point; select a function with --symbol or --entry")?);

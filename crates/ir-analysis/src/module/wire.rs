@@ -118,10 +118,10 @@ impl Structure {
             if !matches!(t,Tag::Signed | Tag::Unsigned) { return Err("invalid structural extension".into()); }
             g.extensions.insert((a,b,t));
         }
-        scheme.constraints = Summary {
+        scheme.constraints = std::sync::Arc::new(Summary {
             graph: g, signature: Signature { inputs, outputs, ..Default::default() },
             widths, reduced: s.reduced, widened: s.widened,
-        };
+        });
         scheme.withheld = false;
         Ok(())
     }
@@ -147,7 +147,7 @@ mod tests {
         let interface = Interface { outputs: [RegId(0), RegId(1)].into(), ..Default::default() };
         let mut local = Scheme::linked(interface.clone(), Default::default());
         local.withheld = false;
-        local.constraints = Summary { graph: g, signature: Signature { outputs: [(RegId(0),a),(RegId(1),b)].into(), ..Default::default() }, ..Default::default() };
+        local.constraints = std::sync::Arc::new(Summary { graph: g, signature: Signature { outputs: [(RegId(0),a),(RegId(1),b)].into(), ..Default::default() }, ..Default::default() });
         let export = ExportSummary::new(&Effects::default(), &local);
         let json = serde_json::to_string(&export).map_err(|e| e.to_string())?;
         let received: ExportSummary = serde_json::from_str(&json).map_err(|e| e.to_string())?;
