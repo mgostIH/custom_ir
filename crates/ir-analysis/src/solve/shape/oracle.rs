@@ -463,6 +463,57 @@ fn distinct_slots(types: &[Inferred]) -> (usize, usize) {
 }
 
 #[test]
+fn required_merge_charges_only_retained_targets_and_witnesses() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [base, relay, shared, left, right, target, extra, spare] = std::array::from_fn(|_| g.fresh());
+    let subtypes = Subtypes::from([
+        (base, left),
+        (relay, shared),
+        (base, right),
+        (relay, base),
+        (shared, base),
+        (shared, relay),
+    ]);
+    let field = load(0);
+    let distinct = load(4);
+    observe(&mut g, left, field, target, &[5, 6, 7, 8]);
+    observe(&mut g, left, field, extra, &[]);
+    observe(&mut g, left, field, spare, &[]);
+    observe(&mut g, right, field, target, &[0, 1, 2]);
+    observe(&mut g, base, distinct, extra, &[3]);
+    let mut projected = Projected::default();
+    projected.inherited.insert((base, field, target), Witnesses::default());
+    let run = |limit| {
+        let mut types = vec![Inferred::default(); g.count];
+        record(&g, &subtypes, &projected, &mut types, limit, super::FieldView::Required)?;
+        Ok::<_, String>(types)
+    };
+
+    // Seed slots: 8 left, 5 right, 4 base (including an empty projected seed).
+    // Cloning the largest source starts with a full witness set: the smaller
+    // witnesses evict older ones without charging more. The relay and shared
+    // nodes add no charge.
+    let slots = 8 + 5 + 4 + 6 + 2 + 3;
+    let types = run(slots)?;
+    let merged = &types[base.0];
+    assert_eq!(merged.field(&field), Some(&BTreeSet::from([target, extra, spare])));
+    assert_eq!(field_origins(merged, field, target), Some([0, 1, 2, 5].map(origin).to_vec()));
+    assert!(merged.field_origins(field, extra).is_none());
+    assert_eq!(field_origins(merged, distinct, extra), Some(vec![origin(3)]));
+    for node in [relay, shared] {
+        assert_eq!(types[node.0].inheritance_key(), merged.inheritance_key());
+    }
+    assert_eq!(
+        run(slots - 1).expect_err("union is one slot over budget"),
+        format!(
+            "field sketch materialization exceeds analysis shape budget ({} target and provenance slots)",
+            slots - 1,
+        ),
+    );
+    Ok(())
+}
+
+#[test]
 fn get_mon_data_shape_fanout_is_charged_once_for_all_missing_recipients() -> Result<(), String> {
     const FIELDS: usize = 60;
     const CALLS: usize = 35;

@@ -1,6 +1,13 @@
 use super::{FieldView, Projected, Subtypes};
-use crate::model::{Field, Graph, Inferred, Node, SketchFields, Tag, Witnesses};
-use std::{collections::BTreeMap, sync::Arc};
+use crate::{
+    model::{Field, Graph, Inferred, Node, SketchFields, Tag, Witnesses},
+    module::components::{Adjacency, try_for_each_callee_first},
+};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    sync::Arc,
+};
 
 #[cfg(test)]
 mod oracle;
@@ -28,29 +35,21 @@ impl ShapeBudget {
         target: Node,
         origins: Option<&Witnesses>,
     ) -> Result<(), String> {
-        let target_missing = fields
-            .targets
-            .get(&field)
-            .is_none_or(|targets| !targets.contains(&target));
-        let target_slots = usize::from(target_missing);
+        let target_slots = usize::from(fields.targets.entry(field).or_default().insert(target));
         if let Some(origins) = origins.filter(|set| !set.is_empty()) {
-            match fields.origins.get_mut(&(field, target)) {
-                Some(stored) => {
+            match fields.origins.entry((field, target)) {
+                Entry::Occupied(mut slot) => {
+                    let stored = slot.get_mut();
                     self.charge(target_slots + stored.added_origins(origins))?;
                     stored.merge(origins);
                 }
-                None => {
+                Entry::Vacant(slot) => {
                     self.charge(target_slots + 1 + origins.iter().len())?;
-                    let mut stored = Witnesses::default();
-                    stored.merge(origins);
-                    fields.origins.insert((field, target), stored);
+                    slot.insert(origins.clone());
                 }
             }
         } else {
             self.charge(target_slots)?;
-        }
-        if target_missing {
-            fields.targets.entry(field).or_default().insert(target);
         }
         Ok(())
     }
@@ -69,20 +68,38 @@ pub(super) fn record(
         remaining: limit,
     };
     let direct = || {
-        g.fields
-            .iter()
-            .map(|observation| (observation, g.field_origins.get(observation)))
-            .chain(
-                projected
-                    .direct
-                    .iter()
-                    .map(|(observation, origins)| (observation, Some(origins))),
-            )
+        let mut origins = g.field_origins.iter();
+        let mut next_origin = origins.next();
+        let raw = g.fields.iter().map(move |observation| {
+            // Both collections are in observation order. Advance once instead
+            // of searching the provenance tree separately for each field.
+            while let Some((key, witnesses)) = next_origin {
+                match key.cmp(observation) {
+                    Ordering::Less => next_origin = origins.next(),
+                    Ordering::Equal => {
+                        next_origin = origins.next();
+                        return (observation, Some(witnesses));
+                    }
+                    Ordering::Greater => break,
+                }
+            }
+            (observation, None)
+        });
+        raw.chain(
+            projected
+                .direct
+                .iter()
+                .map(|(observation, origins)| (observation, Some(origins))),
+        )
     };
+    let mut last_base = None;
     for (&(base, field, target), origins) in direct() {
         let ty = &mut types[base.0];
         budget.record(ty.own_fields_mut(), field, target, origins)?;
-        ty.tags.insert(Tag::Pointer);
+        if last_base != Some(base) {
+            last_base = Some(base);
+            ty.tags.insert(Tag::Pointer);
+        }
     }
     if view == FieldView::Observed {
         return Ok(());
@@ -164,40 +181,108 @@ pub(super) fn record(
 /// final before it is visited. A transit node with one contributing successor
 /// shares that successor's set instead of copying it at every step of a chain.
 fn required(subtypes: &Subtypes, types: &mut [Inferred], budget: &mut ShapeBudget) -> Result<(), String> {
-    for ty in &mut *types { ty.additive_fields = true; }
-    if subtypes.is_empty() { return Ok(()); }
-    let mut supers = vec![Vec::new(); types.len()];
-    for &(sub, sup) in subtypes { supers[sub.0].push(sup.0); }
-    for members in crate::module::components::callee_first(&supers) {
+    for ty in &mut *types {
+        ty.additive_fields = true;
+    }
+    if subtypes.is_empty() {
+        return Ok(());
+    }
+    let supers = Adjacency::from_sorted(types.len(), subtypes.iter().map(|&(sub, sup)| (sub.0, sup.0)));
+    let mut inherited_slots = vec![0; types.len()];
+    let mut sources = Vec::new();
+    try_for_each_callee_first(types.len(), |node| supers.of(node), |members| {
         // A component's internal edges have no published map yet.
-        let mut sources = Vec::new();
-        for &member in &members {
-            sources.extend(supers[member].iter().filter_map(|&to| types[to].inherited_fields().cloned()));
-        }
-        sources.sort_unstable_by_key(Arc::as_ptr);
-        sources.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        for &member in &members {
+        for &member in members {
+            sources.extend(
+                supers.of(member).iter().filter_map(|&to| {
+                    Some((types[to].inherited_fields()?.clone(), inherited_slots[to]))
+                }),
+            );
             let own = types[member].own_fields_mut();
-            if !own.targets.is_empty() { sources.push(Arc::new(std::mem::take(own))); }
+            if !own.targets.is_empty() {
+                let slots = sketch_slots(own);
+                sources.push((Arc::new(std::mem::take(own)), slots));
+            }
         }
-        let result = match sources.len() {
-            0 => continue,
+        sources.sort_unstable_by_key(|(fields, _)| Arc::as_ptr(fields));
+        sources.dedup_by(|(a, _), (b, _)| Arc::ptr_eq(a, b));
+        let (result, slots) = match sources.len() {
+            0 => return Ok(()),
             1 => sources.pop().expect("one set"),
             _ => {
-                let mut fields = SketchFields::default();
-                for source in sources {
-                    for (&field, targets) in &source.targets {
-                        for &target in targets {
-                            budget.record(&mut fields, field, target, source.origins.get(&(field, target)))?;
+                let before = budget.remaining;
+                let fields = merge_required(&mut sources, budget)?;
+                (Arc::new(fields), before - budget.remaining)
+            }
+        };
+        let (&last, rest) = members.split_last().expect("nonempty component");
+        for &member in rest {
+            *types[member].inherited_fields_mut() = Some(result.clone());
+            inherited_slots[member] = slots;
+        }
+        *types[last].inherited_fields_mut() = Some(result);
+        inherited_slots[last] = slots;
+        Ok(())
+    })
+}
+
+fn sketch_slots(fields: &SketchFields) -> usize {
+    let targets = fields.targets.values().map(BTreeSet::len).sum::<usize>();
+    let origins = fields.origins.values().map(|w| 1 + w.iter().len()).sum::<usize>();
+    targets + origins
+}
+
+fn merge_required(
+    sources: &mut Vec<(Arc<SketchFields>, usize)>,
+    budget: &mut ShapeBudget,
+) -> Result<SketchFields, String> {
+    // Clone the largest tree directly rather than reinserting every entry.
+    let (largest, _) = sources
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, (_, slots))| *slots)
+        .expect("at least two sources");
+    let (largest, slots) = sources.swap_remove(largest);
+
+    // Starting from an empty map charges for the retained target, provenance
+    // entry and witnesses exactly once. Replacing a witness at the cap is free.
+    // Shape recording stores provenance entries only for nonempty witness sets.
+    budget.charge(slots)?;
+    let mut fields = Arc::unwrap_or_clone(largest);
+    for (source, _) in sources.drain(..) {
+        for (&field, targets) in &source.targets {
+            match fields.targets.entry(field) {
+                Entry::Vacant(slot) => {
+                    budget.charge(targets.len())?;
+                    slot.insert(targets.clone());
+                }
+                Entry::Occupied(mut slot) => {
+                    let stored = slot.get_mut();
+                    for &target in targets {
+                        if stored.insert(target) {
+                            budget.charge(1)?;
                         }
                     }
                 }
-                Arc::new(fields)
             }
-        };
-        for member in members { *types[member].inherited_fields_mut() = Some(result.clone()); }
+        }
+        for (&pair, origins) in &source.origins {
+            match fields.origins.entry(pair) {
+                Entry::Vacant(slot) => {
+                    budget.charge(1 + origins.iter().len())?;
+                    slot.insert(origins.clone());
+                }
+                Entry::Occupied(mut slot) => {
+                    let stored = slot.get_mut();
+                    let before = stored.iter().len();
+                    if stored.merge(origins) {
+                        budget.charge(stored.iter().len() - before)?;
+                    }
+                }
+            }
+        }
     }
-    Ok(())
+    Ok(fields)
 }
 
 /// Union-find over `0..count` with path halving and union by size.
