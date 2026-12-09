@@ -1110,8 +1110,6 @@ pub fn build_profiled(
 pub const PRIVATE_STACK_VALUE_CONTRACT: &str =
     "guarded ABI schemes, and the memory effects and out-writes of rows marked guarded, assume ABI entry stack alignment and \
      value-preserving plain RAM for proved private frame spills and callee out-write reloads";
-pub(crate) const LEGACY_PRIVATE_STACK_VALUE_CONTRACT: &str =
-    "guarded ABI schemes, and the memory effects of rows marked guarded, assume ABI entry stack alignment and value-preserving plain RAM for proven private frame spills";
 
 /// The header contract of an index built with declared bodies.
 pub const DECLARED_BODY_CONTRACT: &str =

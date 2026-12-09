@@ -1,5 +1,5 @@
 use super::*;
-use ir_index::{Completeness, SiteKind, SiteOrigin};
+use ir_index::{Completeness, SiteKind, SiteOrigin, UnknownCause};
 use serde_json::{Value, json};
 
 fn function(name: &str, context: u32, entry: u64) -> FunctionSummary {
@@ -111,7 +111,7 @@ fn touch_and_target_matches_ignore_relocation_but_keep_structural_deltas() {
 
 #[test]
 fn indirect_site_abi_conditions_are_reported_as_changes() {
-    let old = Index { version: 5, ..image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]) };
+    let old = image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]);
     for (field, token, stack) in [("stack_frame", "stack-frame", true), ("open_call_preservation", "open-call-preservation", false)] {
         let mut new = old.clone();
         let conditions = &mut new.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.conditions;
@@ -127,41 +127,25 @@ fn indirect_site_abi_conditions_are_reported_as_changes() {
 }
 
 #[test]
-fn indirect_site_declared_body_requires_both_schemas_to_carry_it() {
-    let old = Index { version: 7, ..image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]) };
-    let mut new = Index { version: 8, ..old.clone() };
+fn indirect_site_declared_body_is_reported_as_a_change() {
+    let old = image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]);
+    let mut new = old.clone();
     new.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.conditions.declared_body = true;
     let raw = report(&old, &new);
-    assert_eq!(raw["changed_functions"], json!([]), "a V7 schema cannot signal absence of a declared body");
-    assert_eq!(raw["declared_site_condition_available"], json!({"before": false, "after": true}));
-    let diff = compare(&old, &new).expect("compatible snapshots");
-    let mut text = Vec::new();
-    diff.text(&mut text).expect("text");
-    let mut summary = Vec::new();
-    Summary::new(&diff, &old, &new, 0).text(&mut summary).expect("summary text");
-    for rendered in [text, summary] {
-        let rendered = String::from_utf8(rendered).expect("UTF-8");
-        assert!(rendered.contains("Indirect-site declared bodies: not compared (in the snapshot's schema: false -> true)"), "{rendered}");
-    }
-    let old = Index { version: 8, ..old };
-    let raw = report(&old, &new);
     assert_eq!(raw["changed_functions"][0]["indirect_sites"]["changed"][0]["after"]["declared_body"], true);
-    assert!(raw.get("declared_site_condition_available").is_none());
+    let mut text = Vec::new();
+    compare(&old, &new).expect("compatible snapshots").text(&mut text).expect("text");
+    assert!(String::from_utf8(text).expect("UTF-8").lines().any(|line| line.starts_with("  ~ indirect ") && line.contains("declared-contract")));
 }
 
 #[test]
-fn local_unknown_cause_changes_require_v9_on_both_sides() {
-    let mut old = Index { version: 8, ..image('a', vec![function("writer", 1, 0x10)]) };
+fn local_unknown_cause_changes_are_reported() {
+    let mut old = image('a', vec![function("writer", 1, 0x10)]);
     old.functions[0].effects.unknown_write = true;
-    let mut new = Index { version: 9, ..old.clone() };
+    let mut new = old.clone();
     new.functions[0].unknown_causes.write.insert(ir_index::UnknownCause::NonAffineAddress);
     let raw = report(&old, &new);
-    assert_eq!(raw["changed_functions"], json!([]));
-    assert_eq!(raw["unknown_causes_available"], json!({"before": false, "after": true}));
-    old.version = 9;
-    let raw = report(&old, &new);
     assert_eq!(raw["changed_functions"][0]["unknown_causes"], json!({"before": {}, "after": {"write": ["non_affine_address"]}}));
-    assert!(raw.get("unknown_causes_available").is_none());
     old.functions[0].unknown_causes.read.insert(UnknownCause::ExportTruncation);
     old.functions[0].unknown_causes.write.insert(UnknownCause::RegionLimit);
     let mut text = Vec::new();
@@ -171,35 +155,19 @@ fn local_unknown_cause_changes_require_v9_on_both_sides() {
 }
 
 #[test]
-fn placed_accesses_unlisted_counts_and_link_mode_effects_follow_schema() {
-    let old = Index { version: 9, ..image('a', vec![dispatch(0x10, 0x80, vec![])]) };
-    let mut new = Index { version: 11, ..old.clone() };
+fn placed_accesses_unlisted_counts_and_link_mode_effects_are_compared() {
+    let old = image('a', vec![dispatch(0x10, 0x80, vec![])]);
+    let mut new = old.clone();
     new.functions[0].accesses[0].places = 2;
     new.functions[0].unlisted.entry = [2, 1];
     new.functions[0].effects_mode = Some(LinkModeEffects { bit: true, unknown_read: true, ..Default::default() });
 
-    let diff = compare(&old, &new).expect("compatible snapshots");
-    assert!(diff.changed_functions.is_empty());
-    let mut text = Vec::new();
-    diff.text(&mut text).expect("text");
-    let mut summary = Vec::new();
-    Summary::new(&diff, &old, &new, 0).text(&mut summary).expect("summary text");
-    for rendered in [text, summary] {
-        let rendered = String::from_utf8(rendered).expect("UTF-8");
-        for field in ["Local access places", "Unlisted places", "Link-mode effects"] {
-            assert!(rendered.contains(&format!("{field}: not compared (in the snapshot's schema: false -> true)")), "{rendered}");
-        }
-    }
-
-    let old = Index { version: 10, ..old };
     let raw = report(&old, &new);
     let row = &raw["changed_functions"][0];
     assert_eq!(row["touches"]["added"][0]["places"], 2);
     assert_eq!(row["unlisted"]["after"]["entry"], json!([2, 1]));
-    assert!(row.get("effects_mode").is_none());
-    assert!(raw.get("access_places_available").is_none());
+    assert_eq!(row["effects_mode"]["after"]["unknown_read"], true);
 
-    let old = Index { version: 0, ..old };
     let diff = compare(&old, &new).expect("compatible snapshots");
     let mut text = Vec::new();
     diff.text(&mut text).expect("text");
@@ -215,31 +183,16 @@ fn placed_accesses_unlisted_counts_and_link_mode_effects_follow_schema() {
 }
 
 #[test]
-fn link_mode_cause_relabel_is_not_a_change_across_v11() {
-    let mut old = Index { version: 10, ..image('a', vec![function("conditional", 1, 0x10)]) };
+fn link_mode_and_mode_fixed_return_are_distinct_causes() {
+    let mut old = image('a', vec![function("conditional", 1, 0x10)]);
     old.functions[0].effects.unknown_read = true;
     old.functions[0].unknown_causes.read.insert(UnknownCause::LinkMode);
-    let mut new = Index { version: 11, ..old.clone() };
+    let mut new = old.clone();
     let read = &mut new.functions[0].unknown_causes.read;
     read.remove(UnknownCause::LinkMode);
     read.insert(UnknownCause::ModeFixedReturn);
 
-    for (before, after) in [(&old, &new), (&new, &old)] {
-        let diff = compare(before, after).expect("compatible snapshots");
-        assert!(diff.changed_functions.is_empty());
-        let mut text = Vec::new();
-        diff.text(&mut text).expect("text");
-        let mut summary = Vec::new();
-        Summary::new(&diff, before, after, 0).text(&mut summary).expect("summary text");
-        for rendered in [text, summary] {
-            let rendered = String::from_utf8(rendered).expect("UTF-8");
-            assert_eq!(rendered.matches("V11 split link_mode into link_mode + mode_fixed_return").count(), 1, "{rendered}");
-        }
-    }
-
-    old.version = 11;
     let raw = report(&old, &new);
-    assert!(raw.get("link_mode_cause_split").is_none());
     assert_eq!(raw["changed_functions"][0]["unknown_causes"],
         json!({"before": {"read": ["link_mode"]}, "after": {"read": ["mode_fixed_return"]}}));
 }
@@ -345,22 +298,11 @@ fn known_caller_arguments_compare_by_named_objects_across_images() {
 }
 
 #[test]
-fn facts_an_older_snapshot_cannot_hold_are_not_reported_as_added() {
-    let old = Index { version: 5, ..image('a', vec![function("f", 1, 0x10)]) };
+fn gained_register_values_are_reported() {
+    let old = image('a', vec![function("f", 1, 0x10)]);
     let mut new = image('a', vec![function("f", 1, 0x10)]);
     new.functions[0].returns = vec![fact(0, 0xff)];
-    assert!(!old.carries_register_values() && new.carries_register_values());
     let raw = report(&old, &new);
-    assert_eq!(raw["register_values_available"], json!({"before": false, "after": true}));
-    assert_eq!(raw["changed_functions"], json!([]));
-    let mut text = Vec::new();
-    compare(&old, &new).expect("compatible snapshots").text(&mut text).expect("text");
-    let text = String::from_utf8(text).expect("UTF-8");
-    assert!(text.contains("Return values and known-caller arguments: not compared (in the snapshot's schema: false -> true)"), "{text}");
-    // Two snapshots that both have them compare them, and say nothing of availability.
-    let current = Index { version: 6, ..image('a', vec![function("f", 1, 0x10)]) };
-    let raw = report(&current, &new);
-    assert!(raw.get("register_values_available").is_none(), "{raw}");
     assert_eq!(raw["changed_functions"][0]["returns"]["added"][0]["register"], 0);
 }
 
@@ -387,16 +329,10 @@ fn return_origins_compare_as_place_sets_and_remainders_per_register() {
     for line in ["  - return origin r0 at 0x3000000\n", "  + return origin r0 at null | 0x3000000\n", "  + return remainder r0 by entry r1\n"] {
         assert!(text.contains(line), "missing {line:?} in\n{text}");
     }
-    // A V7 snapshot cannot hold them: nothing is reported as gained.
-    let mut old = Index { version: 7, ..left };
-    old.functions[0].return_origins.clear();
-    let raw = report(&old, &right);
-    assert_eq!(raw["return_places_available"], json!({"before": false, "after": true}));
-    assert_eq!(raw["changed_functions"], json!([]));
 }
 
 #[test]
-fn scoped_remainder_basis_changes_and_legacy_absence_are_distinct() {
+fn scoped_remainder_basis_changes_are_reported() {
     use ir_analysis::value::{
         RemainderBasis, RemainderClaim, RemainderEvidence, RemainderExit, RemainderObligations,
         RemainderScope, RemainderTransport, RemainderTrust, ScopedRemainder,
@@ -424,11 +360,6 @@ fn scoped_remainder_basis_changes_and_legacy_absence_are_distinct() {
     assert_eq!(delta["removed"][0]["claim"]["scoped"]["basis"]["trust"], "derived_from_body");
     assert_eq!(delta["added"][0]["claim"]["scoped"]["basis"]["trust"], "declared_contract");
     assert_eq!(delta["added"][0]["claim"]["scoped"]["basis"]["transport"]["linked"]["image_sha1"], "ff".repeat(20));
-    left.version = 14;
-    left.functions[0].remainder_uses.clear();
-    let legacy = report(&left, &right);
-    assert_eq!(legacy["scoped_remainders_available"], json!({"before": false, "after": true}));
-    assert_eq!(legacy["changed_functions"], json!([]));
 }
 
 #[test]
@@ -474,21 +405,18 @@ fn the_summary_totals_flags_and_facts_and_ranks_the_most_changed_rows() {
 }
 
 #[test]
-fn flags_and_scopes_an_older_schema_cannot_hold_are_not_counted_as_changes() {
-    let mut new = image('a', vec![function("host", 1, 0x10), function("getter", 1, 0x20)]);
+fn flags_and_scope_only_changes_are_counted() {
+    let old = image('a', vec![function("host", 1, 0x10), function("getter", 1, 0x20)]);
+    let mut new = old.clone();
     new.functions[0].unmodeled = true;
     new.functions[0].effects.guarded = true;
-    let old = Index { version: 5, ..image('a', vec![function("host", 1, 0x10), function("getter", 1, 0x20)]) };
     let raw = report(&old, &new);
-    assert_eq!(raw["flags_not_compared"], json!(["guarded-effects", "range-specialized-effects", "declared-contract", "proved-receipt", "unmodeled-instruction", "linked-library"]));
-    assert_eq!(raw["changed_functions"], json!([]));
+    assert_eq!(raw["changed_functions"][0]["unmodeled"], json!({"before":false,"after":true}));
+    assert_eq!(raw["changed_functions"][0]["flags"]["added"], json!(["guarded-effects"]));
     let diff = compare(&old, &new).expect("compatible snapshots");
     let summary = serde_json::to_value(Summary::new(&diff, &old, &new, 5)).expect("serializable summary");
     let unmodeled = summary["flags"].as_array().expect("flags").iter().find(|f| f["flag"] == "unmodeled-instruction").cloned();
-    assert_eq!(unmodeled, Some(json!({"flag": "unmodeled-instruction", "before": 0, "after": 1, "compared": false, "lost": 0, "gained": 0})));
-    let mut text = Vec::new();
-    Summary::new(&diff, &old, &new, 5).text(&mut text).expect("rendered summary");
-    assert!(String::from_utf8(text).expect("UTF-8").contains("not compared (one snapshot's schema cannot record it)"));
+    assert_eq!(unmodeled, Some(json!({"flag": "unmodeled-instruction", "before": 0, "after": 1, "compared": true, "lost": 0, "gained": 1})));
 
     // Facts that only change scope still count, and rank the row.
     let mut left = image('a', vec![function("getter", 1, 0x20)]);
@@ -503,7 +431,7 @@ fn flags_and_scopes_an_older_schema_cannot_hold_are_not_counted_as_changes() {
 }
 
 #[test]
-fn v12_diff_compares_proved_receipt_marks_separately() {
+fn proved_receipt_marks_are_compared_separately() {
     let left = image('a', vec![function("callee", 1, 0x10)]);
     let mut right = left.clone();
     let row = &mut right.functions[0];
@@ -515,81 +443,52 @@ fn v12_diff_compares_proved_receipt_marks_separately() {
     assert_eq!(delta["flags"]["added"], json!(["proved-receipt"]));
     assert_eq!(delta["proved_receipt_here"], json!({"before":false,"after":true}));
     assert_eq!(delta["proved_receipt_callers"], json!({"before":false,"after":true}));
-    let old = Index { version: 11, ..left };
-    let raw = report(&old, &right);
-    assert_eq!(raw["flags_not_compared"], json!(["range-specialized-effects", "proved-receipt", "linked-library"]));
-    assert_eq!(raw["changed_functions"], json!([]));
 }
 
 #[test]
-fn v13_diff_compares_range_specialization_only_when_available() {
-    let left = Index { version: 13, ..image('a', vec![function("caller", 1, 0x10)]) };
+fn range_specialization_is_compared() {
+    let left = image('a', vec![function("caller", 1, 0x10)]);
     let mut right = left.clone();
     right.functions[0].effects.range_specialized = true;
     let raw = report(&left, &right);
     assert_eq!(raw["changed_functions"][0]["flags"]["added"], json!(["range-specialized-effects"]));
-    let old = Index { version: 12, ..left };
-    let raw = report(&old, &right);
-    assert_eq!(raw["flags_not_compared"], json!(["range-specialized-effects", "linked-library"]));
-    assert_eq!(raw["changed_functions"], json!([]));
 }
 
 #[test]
-fn v13_diff_skips_regular_return_places_only_when_the_other_schema_cannot_record_them() {
-    let mut before = Index { version: 12, ..image('a', vec![function("walk", 1, 0x10)]) };
+fn repeated_links_in_return_places_are_compared() {
+    let mut before = image('a', vec![function("walk", 1, 0x10)]);
     let mut first = place(PlaceRoot::LoadedThrough, 0, 0);
     first.through = Some(ir_index::PlaceCell { root: PlaceRoot::EntryRegister, base: 0, register: 0, offset: 4, step: 0,
         bits: 32, word: 0, loaded_bits: 0, repeated: false });
     before.functions[0].return_origins = vec![ir_index::ReturnOrigin { register: 0, places: vec![first] }];
-    let mut after = Index { version: 13, ..before.clone() };
+    let mut after = before.clone();
     after.functions[0].return_origins[0].places[0].through.as_mut().expect("one link").repeated = true;
-    let raw = report(&before, &after);
-    assert_eq!(raw["repeated_links_available"], json!({"before": false, "after": true}));
-    assert_eq!(raw["changed_functions"], json!([]));
-    before.version = 13;
     let raw = report(&before, &after);
     assert_eq!(raw["changed_functions"][0]["return_origins"]["added"][0]["places"][0]["through"]["repeated"], true);
 }
 
 #[test]
-fn v13_compares_out_writes_only_when_both_schemas_carry_them() {
-    let mut left = Index { version: 12, ..image('a', vec![function("callee", 1, 0x10)]) };
-    let mut right = Index { version: 13, ..left.clone() };
+fn out_writes_are_compared() {
+    let left = image('a', vec![function("callee", 1, 0x10)]);
+    let mut right = left.clone();
     right.functions[0].out_writes = vec![OutWrite { register: 0, offset: 8, bits: 32, big_endian: false,
         value: Some(fact(0, 7)), places: Vec::new() }];
-    let raw = report(&left, &right);
-    assert_eq!(raw["out_writes_available"], json!({"before": false, "after": true}));
-    assert_eq!(raw["changed_functions"], json!([]));
-    left.version = 13;
     let raw = report(&left, &right);
     assert_eq!(raw["changed_functions"][0]["out_writes"]["added"][0]["offset"], json!(8));
 }
 
 #[test]
-fn v16_dispatch_slots_compare_only_when_both_schemas_carry_them() {
-    let mut old = Index { version: 15, ..image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]) };
+fn dispatch_slot_and_vptr_are_compared() {
+    let mut old = image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]);
     old.functions[0].indirect_sites.as_mut().expect("inventory")[0].origin = SiteOrigin::TableRun;
-    let mut new = Index { version: 16, ..old.clone() };
+    let mut new = old.clone();
     new.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.slot =
         Some(DispatchSlot { offset: 0x18, vptr: None });
     let raw = report(&old, &new);
-    assert_eq!(raw["changed_functions"], json!([]));
-    assert_eq!(raw["dispatch_slots_available"], json!({"before": false, "after": true}));
-    let diff = compare(&old, &new).expect("compatible snapshots");
-    let mut out = Vec::new();
-    diff.text(&mut out).expect("text");
-    assert!(String::from_utf8(out).expect("UTF-8")
-        .contains("Indirect-site dispatch slots: not compared (in the snapshot's schema: false -> true)"));
-    let mut summary_text = Vec::new();
-    Summary::new(&diff, &old, &new, 0).text(&mut summary_text).expect("summary text");
-    assert!(String::from_utf8(summary_text).expect("UTF-8")
-        .contains("Indirect-site dispatch slots: not compared (in the snapshot's schema: false -> true)"));
-
-    old.version = 16;
+    assert_eq!(raw["changed_functions"][0]["indirect_sites"]["changed"][0]["after"]["slot"], json!({"offset": 0x18}));
     old.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.slot =
         Some(DispatchSlot { offset: 0x18, vptr: Some(-0x40) });
     let raw = report(&old, &new);
-    assert!(raw.get("dispatch_slots_available").is_none());
     let changed = &raw["changed_functions"][0]["indirect_sites"]["changed"][0];
     assert_eq!(changed["before"]["slot"], json!({"offset": 0x18, "vptr": -0x40}));
     assert_eq!(changed["after"]["slot"], json!({"offset": 0x18}));
@@ -597,6 +496,19 @@ fn v16_dispatch_slots_compare_only_when_both_schemas_carry_them() {
     compare(&old, &new).expect("compatible snapshots").text(&mut text).expect("text");
     let text = String::from_utf8(text).expect("UTF-8");
     assert!(text.contains("slot=+0x18 vptr=-0x40") && text.contains("slot=+0x18 vptr=?"), "{text}");
+}
+
+#[test]
+fn diff_rejects_an_old_index() {
+    let path = std::env::temp_dir().join(format!("custom-ir-diff-old-{}.index", std::process::id()));
+    let mut bytes = Vec::new();
+    image('a', Vec::new()).write(&mut bytes).expect("current snapshot");
+    let current = String::from_utf8(bytes).expect("NDJSON");
+    std::fs::write(&path, current.replacen("\"version\":16", "\"version\":15", 1)).expect("fixture");
+    let args = [path.clone().into_os_string(), path.clone().into_os_string()];
+    let result = run(&args, Vec::new());
+    std::fs::remove_file(path).expect("remove fixture");
+    assert!(result.expect_err("old snapshot").contains("unsupported index version 15 (expected 16)"));
 }
 
 #[test]

@@ -144,14 +144,7 @@ fn unknown_causes_rank_an_inherited_write_once_per_consumer() -> Result<(), Stri
     assert!(effects.contains("unknown writes enter through local causes in the subtree:")
         && effects.contains("non_affine_address in 1 function: writer@0x2000/ctx0"), "{effects}");
     let old_wire = wire.replacen("\"version\":16", "\"version\":8", 1);
-    assert!(Index::read(old_wire.as_bytes()).expect_err("V9 evidence in V8").contains("cannot carry unknown memory causes"));
-    let sites = serde_json::to_string(&summary(&cold.functions, CALLEE).unknown_sites).expect("cause sites");
-    let old_wire = old_wire.replace(",\"unknown_causes\":{\"write\":[\"non_affine_address\"]}", "")
-        .replace(&format!(",\"unknown_sites\":{sites}"), "");
-    let old = Index::read(old_wire.as_bytes())?;
-    let mut report = Vec::new();
-    old.query("--unknown-causes", None, &mut report)?;
-    assert!(String::from_utf8(report).expect("text").contains("snapshot cannot attribute unknown memory causes"));
+    assert_eq!(Index::read(old_wire.as_bytes()).expect_err("V8 index"), "unsupported index version 8 (expected 16)");
     Ok(())
 }
 
@@ -243,8 +236,8 @@ fn a_store_through_a_two_place_return_is_recorded_and_shown() -> Result<(), Stri
     let (index, bytes) = snapshot(functions)?;
     let cold = Index::read(bytes.as_slice())?;
     assert_eq!(cold.functions, index.functions);
-    let old = String::from_utf8(bytes).expect("NDJSON").replacen("\"version\":16", "\"version\":9", 1);
-    assert!(Index::read(old.as_bytes()).expect_err("V10 evidence in V9").contains("invalid placed access"));
+    let invalid = String::from_utf8(bytes).expect("NDJSON").replacen("\"places\":2", "\"places\":5", 1);
+    assert!(Index::read(invalid.as_bytes()).expect_err("invalid placed count").contains("invalid placed access"));
     let mut function = Vec::new();
     cold.query("--function", Some("store"), &mut function)?;
     let function = String::from_utf8(function).expect("text");
@@ -332,9 +325,6 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         // delegated witness with a placed-access count, is refused.
         let (mut cold, bytes) = snapshot(index.clone())?;
         assert_eq!(Index::read(bytes.as_slice())?.functions, cold.functions);
-        // V10 snapshots never carried it: its `link_mode` also meant the publication.
-        let v10 = String::from_utf8(bytes.clone()).expect("NDJSON").replacen("\"version\":16", "\"version\":10", 1);
-        assert!(Index::read(v10.as_bytes()).expect_err("V11 evidence in V10").contains("index version 10"));
         let row = cold.functions.iter_mut().find(|f| f.entry == at(CALLEE).into()).expect("callee row");
         row.effects.unknown_read = false;
         let refused = |index: &Index| {
@@ -2940,7 +2930,6 @@ fn linked_scoped_remainder_eliminates_a_symbolic_bounds_failure() -> Result<(), 
     let (_, _, mut summaries) = whole::build_exporting(&BTreeMap::from([named(CALLEE, "remainder")]), &AAPCS, &[],
         Limits::default(), options, |entry| root(entry, &[(CALLEE, body)]))?;
     let exported = summaries.exports.remove(&at(CALLEE)).ok_or("no export summary")?;
-    assert!(exported.validate_remainder_claims(false).is_err(), "V14 has no scoped wire claims");
     let mut old = serde_json::to_value(&exported).map_err(|error| error.to_string())?;
     let returns = old["returns"].as_object_mut().ok_or("no wire returns")?;
     returns.remove("remainder_claims");

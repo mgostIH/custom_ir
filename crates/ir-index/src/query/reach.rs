@@ -13,8 +13,6 @@ use std::{
 
 /// Default hop bound of `--call-paths`.
 pub(super) const CALL_PATH_DEPTH: usize = 8;
-/// How discovery spells an instruction it could not lift, in a row's diagnostics.
-const UNSUPPORTED: &str = "UnsupportedInstruction";
 type Functions<'a> = BTreeMap<Pc, &'a FunctionSummary>;
 
 /// A row whose analysis succeeded: the only kind the walks enter or leave.
@@ -114,7 +112,6 @@ impl Index {
         let (mut closed, mut corroborated, mut open) = (0, 0, 0);
         let mut unresolved = Vec::new();
         let mut unsupported = Vec::new();
-        let mut legacy = Vec::new();
         let mut uninventoried = 0;
         for &(pc, f, _) in &tree.order {
             for edge in &f.calls {
@@ -137,8 +134,6 @@ impl Index {
             }
             if f.local_unresolved { unresolved.push(pc); }
             if f.unmodeled_here { unsupported.push(pc); }
-            // A snapshot from before the typed mark has only discovery's note.
-            if !f.unmodeled && f.diagnostics.iter().any(|d| d.starts_with(UNSUPPORTED)) { legacy.push(pc); }
         }
         let list = |out: &mut dyn Write, items: &[Pc]| -> io::Result<()> {
             for (n, &pc) in items.iter().take(limit).enumerate() {
@@ -162,11 +157,6 @@ impl Index {
             write!(out, "  an instruction the lifter does not model is in the body of {} (its effects, and execution past it, are not described):",
                 Count(unsupported.len(), "function"))?;
             list(out, &unsupported)?;
-        }
-        if !legacy.is_empty() {
-            write!(out, "  unsupported-instruction diagnostics without the typed mark (discovery evidence of an older snapshot) in {}:",
-                Count(legacy.len(), "function"))?;
-            list(out, &legacy)?;
         }
 
         let summary: Vec<_> = flags(root).collect();
@@ -197,29 +187,27 @@ impl Index {
                 R{} W{} (callers place a callee's as via_call witnesses); in a frame R{} W{}; through a chain of cells R{} W{}",
                 unlisted.entry[0], unlisted.entry[1], unlisted.frame[0], unlisted.frame[1], unlisted.other[0], unlisted.other[1])?;
         }
-        if self.carries_unknown_causes() {
-            for (direction, unknown, pick) in [
-                ("reads", root.effects.unknown_read, (|f: &FunctionSummary| f.unknown_causes.read) as fn(&FunctionSummary) -> CauseSet),
-                ("writes", root.effects.unknown_write, |f| f.unknown_causes.write),
-            ] {
-                if !unknown { continue; }
-                // Where the unknown effect enters: functions of the subtree that record a local cause.
-                // A call that does not establish a callee's link mode records `link_mode` itself.
-                let mut by_cause = BTreeMap::<UnknownCause, Vec<Pc>>::new();
-                for &(pc, f, _) in &tree.order {
-                    for cause in pick(f).iter().filter(|&cause| pc == root.entry
-                        || cause != UnknownCause::ExportTruncation && cause != UnknownCause::ModeFixedReturn)
-                    {
-                        by_cause.entry(cause).or_default().push(pc);
-                    }
+        for (direction, unknown, pick) in [
+            ("reads", root.effects.unknown_read, (|f: &FunctionSummary| f.unknown_causes.read) as fn(&FunctionSummary) -> CauseSet),
+            ("writes", root.effects.unknown_write, |f| f.unknown_causes.write),
+        ] {
+            if !unknown { continue; }
+            // Where the unknown effect enters: functions of the subtree that record a local cause.
+            // A call that does not establish a callee's link mode records `link_mode` itself.
+            let mut by_cause = BTreeMap::<UnknownCause, Vec<Pc>>::new();
+            for &(pc, f, _) in &tree.order {
+                for cause in pick(f).iter().filter(|&cause| pc == root.entry
+                    || cause != UnknownCause::ExportTruncation && cause != UnknownCause::ModeFixedReturn)
+                {
+                    by_cause.entry(cause).or_default().push(pc);
                 }
-                let mut ranked: Vec<_> = by_cause.into_iter().collect();
-                ranked.sort_by(|(a, x), (b, y)| y.len().cmp(&x.len()).then(a.cmp(b)));
-                writeln!(out, "    unknown {direction} enter through local causes in the subtree{}", if ranked.is_empty() { ": none recorded" } else { ":" })?;
-                for (cause, functions) in &ranked {
-                    write!(out, "      {} in {}:", cause.as_str(), Count(functions.len(), "function"))?;
-                    list(out, functions)?;
-                }
+            }
+            let mut ranked: Vec<_> = by_cause.into_iter().collect();
+            ranked.sort_by(|(a, x), (b, y)| y.len().cmp(&x.len()).then(a.cmp(b)));
+            writeln!(out, "    unknown {direction} enter through local causes in the subtree{}", if ranked.is_empty() { ": none recorded" } else { ":" })?;
+            for (cause, functions) in &ranked {
+                write!(out, "      {} in {}:", cause.as_str(), Count(functions.len(), "function"))?;
+                list(out, functions)?;
             }
         }
 

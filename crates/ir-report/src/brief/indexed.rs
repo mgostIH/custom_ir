@@ -243,7 +243,7 @@ pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
 /// merged into its local accesses, and shown only when recorded or truncated.
 fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabels<Vec<ObjectName>>, summary: &FunctionSummary) -> io::Result<()> {
     let notes = || summary.diagnostics.iter().filter(|d| d.starts_with(VIA_CALL_TRUNCATED));
-    if summary.delegated_accesses.is_empty() && !summary.via_call_truncated() {
+    if summary.delegated_accesses.is_empty() && !summary.delegation_truncated {
         return Ok(());
     }
     let mut totals = [0; 2];

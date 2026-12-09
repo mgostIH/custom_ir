@@ -130,7 +130,7 @@ fn explain_unknown_keeps_local_causes_and_follows_only_unknown_direct_rows() -> 
 }
 
 #[test]
-fn explain_unknown_bounds_paths_and_separates_legacy_unavailable_evidence() -> Result<(), String> {
+fn explain_unknown_bounds_paths_and_handles_no_local_cause() -> Result<(), String> {
     let mut index = make_index();
     for i in 0..21 {
         let mut row = function(Pc(0, 0x100 + i * 0x10), &format!("f{i}"), vec![]);
@@ -150,15 +150,11 @@ fn explain_unknown_bounds_paths_and_separates_legacy_unavailable_evidence() -> R
     assert_eq!(path[15]["callee"], serde_json::json!([0, 0x200]));
 
     index.functions[20].unknown_causes = Default::default();
-    let mut old = String::from_utf8(wire(&index)).expect("UTF-8");
-    let version = old.find("\"version\":").expect("version field") + "\"version\":".len();
-    let delimiter = old[version..].find(',').expect("version field delimiter");
-    old.replace_range(version..version + delimiter, "8");
-    let legacy = Index::read(Cursor::new(old))?;
-    let legacy = query_json(&legacy, "--explain-unknown", "f0", WitnessOptions::default())?;
-    assert!(legacy["writes"]["local_causes"].is_null());
-    assert_eq!(legacy["writes"]["direct_callees"][0]["unknown"], true);
-    assert_eq!(legacy["writes"]["transitive_roots"], serde_json::json!([]));
+    let cold = Index::read(wire(&index).as_slice())?;
+    let json = query_json(&cold, "--explain-unknown", "f0", WitnessOptions::default())?;
+    assert_eq!(json["writes"]["local_causes"], serde_json::json!([]));
+    assert_eq!(json["writes"]["direct_callees"][0]["unknown"], true);
+    assert_eq!(json["writes"]["transitive_roots"], serde_json::json!([]));
     Ok(())
 }
 
@@ -212,12 +208,6 @@ fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
     assert_eq!(expanded["writes"]["transitive_roots"][0]["causes"], serde_json::json!(["unresolved_transfer", "link_mode"]));
     let stats = query(&index, "--stats", None)?;
     assert!(stats.contains("of them returning in one link mode only: 2 (1 with no unresolved transfer"), "{stats}");
-    // A V9 snapshot's `link_mode` may be either cause: it is read, never rewritten as V11.
-    let mut legacy = make_index();
-    legacy.functions = vec![index.functions[2].clone()];
-    let old = String::from_utf8(wire(&legacy)).expect("UTF-8").replacen(&format!("\"version\":{VERSION}"), "\"version\":9", 1);
-    let read = Index::read(Cursor::new(old.as_bytes()))?;
-    assert!(read.write(Vec::new()).expect_err("V9 link_mode rewritten").contains("rebuild it"));
     Ok(())
 }
 
@@ -447,7 +437,6 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
     let bytes = wire(&index);
     let as_text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
     for (old, new, error) in [
-        ("\"version\":16", "\"version\":1", "version"),
         ("\"functions\":1", "\"functions\":2", "trailer counts"),
         ("\"width\":16", "\"width\":0", "invalid address or access width"),
         ("\"address_bits\":32", "\"address_bits\":65", "invalid address or access width"),
@@ -498,7 +487,6 @@ fn export_tables_round_trip_and_reject_malformed_records() {
     for (old, new, error) in [
         ("\"symbols\":2", "\"symbols\":3", "trailer counts"),
         ("\"symbols\":2", "\"symbols\":1", "more export records"),
-        ("\"version\":16", "\"version\":13", "cannot carry an export table"),
         ("\"image\":[4096,8192]", "\"image\":[8192,8192]", "image range is empty"),
         ("\"forward\":\"other.b\"", "\"forward\":\"other.b\",\"entry\":[0,4352]", "one function or forwarder"),
         ("\"name\":\"a\",", "", "not sorted"),
@@ -518,7 +506,7 @@ fn the_header_preflight_agrees_with_the_writer() {
     let mut index = make_index();
     index.header.contracts.push(String::new());
     let written = {
-        let row: BorrowedRecord<'_> = Record::Header { version: VERSION, header: &index.header, annotations: &index.annotations };
+        let row: BorrowedRecord<'_> = Record::Header { version: CURRENT_SCHEMA_VERSION, header: &index.header, annotations: &index.annotations };
         serde_json::to_vec(&row).expect("serializable header").len()
     };
     *index.header.contracts.last_mut().expect("padding") = "x".repeat(MAX_RECORD_BYTES - 1 - written);
@@ -749,44 +737,50 @@ fn selector_breakdown_keeps_abi_arguments_and_ranks_scalar_selectors_first() -> 
 }
 
 #[test]
-fn legacy_v2_without_delegation_still_decodes_and_queries() -> Result<(), String> {
-    let mut legacy = delegation_fixture();
-    legacy.functions[0].delegated_accesses.clear();
-    let current = wire(&legacy);
+fn only_the_current_schema_reads() -> Result<(), String> {
+    let current = wire(&make_index());
     let text = std::str::from_utf8(&current).expect("UTF-8 index records");
-    assert!(text.contains(&format!("\"version\":{VERSION}")) && !text.contains("delegated_accesses"), "{text}");
-    let bytes = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":2", 1);
-    let cold = Index::read(Cursor::new(&bytes))?;
+    let version = format!("\"version\":{CURRENT_SCHEMA_VERSION}");
+    for rejected in (0..CURRENT_SCHEMA_VERSION).chain([CURRENT_SCHEMA_VERSION + 1, u32::MAX]) {
+        let bytes = text.replacen(&version, &format!("\"version\":{rejected}"), 1);
+        assert_eq!(Index::read(bytes.as_bytes()).expect_err("wrong schema"),
+            format!("unsupported index version {rejected} (expected {CURRENT_SCHEMA_VERSION})"));
+    }
+    let foreign = r#"{"kind":"header","version":17,"new_header":{"anything":true}}"#;
+    assert_eq!(Index::read(format!("{foreign}\n").as_bytes()).expect_err("foreign header"),
+        "unsupported index version 17 (expected 16)");
+    let read = Index::read(current.as_slice())?;
+    assert_eq!(read.version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(wire(&read), current);
+    Ok(())
+}
+
+#[test]
+fn v16_without_delegation_decodes_and_queries() -> Result<(), String> {
+    let mut index = delegation_fixture();
+    index.functions[0].delegated_accesses.clear();
+    let current = wire(&index);
+    let text = std::str::from_utf8(&current).expect("UTF-8 index records");
+    assert!(!text.contains("delegated_accesses"), "{text}");
+    let cold = Index::read(current.as_slice())?;
     assert!(cold.functions.iter().all(|f| f.delegated_accesses.is_empty()));
     assert_eq!(wire(&cold), current);
-    // A V2 snapshot cannot carry the typed marker that V3 introduced.
-    let marked = bytes.replacen("\"blocks\":", "\"delegation_truncated\":true,\"blocks\":", 1);
-    assert!(Index::read(Cursor::new(&marked)).expect_err("typed marker in V2").contains("version 2"));
     let output = query(&cold, "--who-touches", Some("Pointer"))?;
     assert!(output.contains("field +0x2 bv16 R1 W0") && !output.contains("via_call"), "{output}");
     Ok(())
 }
 
-/// Review regression: V3 readers deny unknown edge fields, so a snapshot carrying
-/// indirect-call locations is V4; a V3 snapshot without them still reads.
 #[test]
-fn indirect_call_locations_need_version_4() -> Result<(), String> {
+fn indirect_call_locations_round_trip() -> Result<(), String> {
     let mut index = delegation_fixture();
-    index.functions[0].delegated_accesses.clear();
-    let plain = wire(&index);
-    let text = std::str::from_utf8(&plain).expect("UTF-8 index records");
-    let v3 = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":3", 1);
-    assert_eq!(wire(&Index::read(Cursor::new(&v3))?), plain);
     let source = index.functions[0].entry;
     index.functions[0].calls.push(CallEdge {
         target: source, kind: EdgeKind::IndirectTable, source, reads: None, location: Some(0x0800_0100),
     });
     let located = wire(&index);
     let text = std::str::from_utf8(&located).expect("UTF-8 index records");
-    assert!(text.contains(&format!("\"version\":{VERSION}")) && text.contains("\"location\":134217984"), "{text}");
+    assert!(text.contains("\"location\":134217984"), "{text}");
     assert_eq!(Index::read(Cursor::new(&located))?.functions[0].calls, index.functions[0].calls);
-    let old = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":3", 1);
-    assert!(Index::read(Cursor::new(&old)).expect_err("a location in V3").contains("indirect-call locations"));
     Ok(())
 }
 
@@ -807,8 +801,7 @@ fn malformed_delegation_is_rejected_on_write_and_read() {
         let result = Index::read(Cursor::new(invalid)).expect_err("malformed delegation");
         assert!(result.contains(error), "{result}");
     }
-    // Strided and global-based witnesses are V6 geometry: a V5 snapshot
-    // carries native pointer-cell fields only.
+    // Both strided and global-based delegation are valid geometry.
     let strided = |access: &mut Access| access.stride = 1;
     let global = |access: &mut Access| (access.cell, access.cell_width) = (false, None);
     for change in [&strided as &dyn Fn(&mut Access), &global] {
@@ -817,8 +810,6 @@ fn malformed_delegation_is_rejected_on_write_and_read() {
         let bytes = wire(&general);
         let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
         assert_eq!(Index::read(Cursor::new(text)).expect("general delegated geometry").functions, general.functions);
-        let result = Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":5", 1))).expect_err("general geometry in V5");
-        assert!(result.contains("expected a native, fixed pointer-cell field"), "{result}");
     }
     let mut duplicate = valid;
     let record = duplicate.functions[0].delegated_accesses[0].clone();
@@ -1093,7 +1084,7 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
     let padding = MAX_RECORD_BYTES - 1 - bytes(&witnesses[..4], &[&note]);
     let row = published(FunctionSummary { name: "n".repeat(padding), ..base.clone() })?;
     assert_eq!((row.delegated_accesses.as_slice(), row.diagnostics.as_slice()), (&witnesses[..4], &[note][..]));
-    assert!(row.delegation_truncated && row.via_call_truncated());
+    assert!(row.delegation_truncated);
     // Padded so that not even the note fits once every witness is gone: the bare marker remains.
     let padding = MAX_RECORD_BYTES - 1 - bytes(&[], &[VIA_CALL_TRUNCATED]);
     let row = published(FunctionSummary { name: "n".repeat(padding), ..base.clone() })?;
@@ -1109,15 +1100,14 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
     assert!(end.contains("\"delegation_truncated\":[[0,8192]]"), "{end}");
     let row = published(summary)?;
     assert!(row.delegated_accesses.is_empty() && row.diagnostics.is_empty());
-    assert!(row.delegation_truncated && row.via_call_truncated());
+    assert!(row.delegation_truncated);
     // A row that fits is published unchanged.
     assert_eq!(published(base.clone())?, base);
-    assert!(!base.via_call_truncated());
     Ok(())
 }
 
 #[test]
-fn delegation_truncation_is_typed_and_counted_with_a_legacy_fallback() -> Result<(), String> {
+fn delegation_truncation_is_typed_and_counted() -> Result<(), String> {
     let mut index = delegation_fixture();
     index.functions[0].delegation_truncated = true;
     let bytes = wire(&index);
@@ -1125,12 +1115,6 @@ fn delegation_truncation_is_typed_and_counted_with_a_legacy_fallback() -> Result
     let cold = Index::read(Cursor::new(&bytes))?;
     assert!(cold.functions[0].delegation_truncated && !cold.functions[1].delegation_truncated);
     assert!(query(&cold, "--stats", None)?.contains("delegation-truncated functions: 1"));
-    // A snapshot written before the field existed only carries the diagnostic.
-    let mut legacy = delegation_fixture();
-    legacy.functions[1].diagnostics.push(format!("{VIA_CALL_TRUNCATED}: walk budget"));
-    let legacy = Index::read(Cursor::new(&wire(&legacy)))?;
-    assert!(!legacy.functions[1].delegation_truncated && legacy.functions[1].via_call_truncated());
-    assert!(query(&legacy, "--stats", None)?.contains("delegation-truncated functions: 1"));
     assert!(query(&delegation_fixture(), "--stats", None)?.contains("delegation-truncated functions: 0"));
     Ok(())
 }
@@ -1224,21 +1208,21 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
 }
 
 #[test]
-fn site_inventory_stats_prefer_v5_rows_and_fall_back_for_uninventoried_functions() -> Result<(), String> {
+fn site_inventory_stats_fall_back_to_edges_for_uninventoried_functions() -> Result<(), String> {
     let mut index = make_index();
-    let mut legacy = function(Pc(0, 0x200), "legacy", vec![]);
-    legacy.calls = vec![CallEdge {
+    let mut uninventoried = function(Pc(0, 0x200), "uninventoried", vec![]);
+    uninventoried.calls = vec![CallEdge {
         target: Pc(0, 0x300), source: Pc(0, 0x204), kind: EdgeKind::IndirectField,
         location: Some(0x3020), reads: None,
     }];
-    index.functions.push(legacy.clone());
-    let v4 = String::from_utf8(wire(&index)).expect("UTF-8").replacen(&format!("\"version\":{VERSION}"), "\"version\":4", 1);
-    let old = Index::read(v4.as_bytes())?;
-    assert_eq!(old.functions[0], legacy);
-    let old_stats = query(&old, "--stats", None)?;
-    assert!(old_stats.contains("indirect call edges (sites):") && old_stats.contains("field 1 (1)"), "{old_stats}");
-    let bad = v4.replace("indirect:field", "third_party_kind");
-    let error = Index::read(bad.as_bytes()).expect_err("unknown V4 kind should fail closed");
+    index.functions.push(uninventoried.clone());
+    let text = String::from_utf8(wire(&index)).expect("UTF-8");
+    let cold = Index::read(text.as_bytes())?;
+    assert_eq!(cold.functions[0], uninventoried);
+    let stats = query(&cold, "--stats", None)?;
+    assert!(stats.contains("indirect call edges (sites):") && stats.contains("field 1 (1)"), "{stats}");
+    let bad = text.replace("indirect:field", "third_party_kind");
+    let error = Index::read(bad.as_bytes()).expect_err("unknown edge kind should fail closed");
     assert!(error.contains("index line 2") && error.contains("unknown variant `third_party_kind`"), "{error}");
 
     let mut caller = function(Pc(0, 0x100), "caller", vec![]);
@@ -1290,9 +1274,9 @@ fn field_writer_witnesses_round_trip_and_render_without_inventing_a_source() -> 
 }
 
 /// A slot site keeps its dispatch slot across a round trip, renders it with
-/// each writer's table, and a snapshot older than V16 may not carry one.
+/// each writer's table.
 #[test]
-fn dispatch_slots_round_trip_render_and_are_version_gated() -> Result<(), String> {
+fn dispatch_slots_round_trip_and_render() -> Result<(), String> {
     let mut index = make_index();
     let mut caller = function(Pc(1, 0x100), "dispatch", vec![]);
     let writer = FieldWriter {
@@ -1311,14 +1295,11 @@ fn dispatch_slots_round_trip_render_and_are_version_gated() -> Result<(), String
     let sites = query(&cold, "--indirect-sites", Some("dispatch"))?;
     assert!(sites.contains("TableRun Corroborated targets=1 slot=+0x30 vptr=-0x8"), "{sites}");
     assert!(sites.contains("slot candidate 0x300/ctx1 from table 0x3000 stored by") && sites.contains("read at slot 0x3030"), "{sites}");
-    let text = std::str::from_utf8(&bytes).expect("UTF-8 index records").replacen("\"version\":16", "\"version\":15", 1);
-    let error = Index::read(Cursor::new(text)).expect_err("a V15 snapshot with a dispatch slot");
-    assert!(error.contains("dispatch-slot evidence"), "{error}");
     Ok(())
 }
 
 #[test]
-fn unsourced_v5_call_sites_are_queryable_without_a_synthetic_pc() -> Result<(), String> {
+fn unsourced_call_sites_are_queryable_without_a_synthetic_pc() -> Result<(), String> {
     let caller_pc = Pc(0, 0x100);
     let target = Pc(0, 0x200);
     let trampoline = Pc(1, 0x200);
@@ -1530,8 +1511,6 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
     ] {
         assert!(report.contains(line), "missing {line:?}: {report}");
     }
-    let old = Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":5", 1))).expect_err("register values in V5");
-    assert!(old.contains("cannot carry interprocedural register values"), "{old}");
 
     let rejected = |change: &dyn Fn(&mut FunctionSummary), error: &str| {
         let mut bad = index.clone();
@@ -1685,9 +1664,6 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     // Leaf holds an unmodeled instruction; Deep carries the mark only because it calls Leaf.
     (index.functions[2].unmodeled, index.functions[3].unmodeled, index.functions[0].unmodeled) = (true, true, true);
     index.functions[2].unmodeled_here = true;
-    // Hidden is outside the walk; an older snapshot's note there is not the typed mark.
-    index.functions[3].diagnostics = vec!["UnsupportedInstruction at 1:0x4004".into()];
-    index.functions[3].unmodeled = false;
     index.functions[0].calls.push(CallEdge { target: pc(4), kind: EdgeKind::Direct, source: Pc(1, 0x1024), reads: None, location: None });
     index.objects.push(object(4, 4, "gLow"));
     let index = Index::read(wire(&index).as_slice())?;
@@ -1699,7 +1675,6 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     assert!(!report.contains("Mid"), "{report}");
     assert!(report.contains("[below] 0x4 (gLow+0x0) R0 W1 in 1 function (nearest at depth 1)"), "{report}");
     assert!(report.contains("an instruction the lifter does not model is in the body of 1 function (its effects, and execution past it, are not described): Leaf@0x3000/ctx1\n"), "{report}");
-    assert!(report.contains("unsupported-instruction diagnostics without the typed mark (discovery evidence of an older snapshot) in 1 function: Deep@0x4000/ctx1\n"), "{report}");
     assert!(report.contains("reads beyond recorded regions: none among modeled instructions; the code below holds an unmodeled instruction; \
         writes beyond recorded regions: none among modeled instructions; the code below holds an unmodeled instruction"), "{report}");
     let described = query(&index, "--function", Some("Leaf"))?;
@@ -1707,7 +1682,7 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     let above = query(&index, "--function", Some("Top"))?;
     assert!(above.contains("  a body this one calls, directly or below, holds an instruction the lifter does not model"), "{above}");
     let stats = query(&index, "--stats", None)?;
-    assert!(stats.contains("functions holding an instruction the lifter does not model: 1 in their own body, 2 counting the bodies they call"), "{stats}");
+    assert!(stats.contains("functions holding an instruction the lifter does not model: 1 in their own body, 3 counting the bodies they call"), "{stats}");
     // The local mark implies the transitive one, and a marked row lists nothing preserved.
     let mut lone = index.clone();
     lone.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").unmodeled = false;
@@ -1715,9 +1690,7 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     let mut kept = index.clone();
     kept.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").preserved = vec![4];
     assert!(kept.write(Vec::new()).expect_err("preserved on a marked row").contains("an unmodeled instruction is marked inconsistently"));
-    // The mark is a V6 fact, and a row that carries it exports no return value.
-    let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
-    assert!(Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":5", 1))).expect_err("mark in V5").contains("cannot carry interprocedural register values"));
+    // A row that carries the mark exports no return value.
     let mut claimed = index.clone();
     claimed.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").returns =
         vec![RegisterFact { register: 0, bits: 32, unsigned: (0, 1), signed: (0, 1), known_zero: 0xffff_fffe, known_one: 0 }];
@@ -1771,7 +1744,7 @@ fn a_depth_limit_counts_each_unvisited_callee_once_and_a_saturated_path_count_is
 }
 
 #[test]
-fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String> {
+fn guarded_effects_need_their_contract() -> Result<(), String> {
     let mut index = make_index();
     index.functions = vec![function(Pc(1, 0x100), "Caller", Vec::new()), function(Pc(1, 0x200), "Plain", Vec::new())];
     index.functions[0].effects.guarded = true;
@@ -1779,15 +1752,7 @@ fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String>
     index.header.contracts.push(whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned());
     let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
     let read = Index::read(Cursor::new(text.as_bytes()))?;
-    assert_eq!((&read.functions, read.version, index.version), (&index.functions, VERSION, 0));
-    assert!(read.carries_register_values() && index.carries_register_values());
-    // A snapshot of a schema without those facts says so once read.
-    let mut plain = make_index();
-    plain.functions = vec![function(Pc(1, 0x100), "Caller", Vec::new())];
-    let legacy = String::from_utf8(wire(&plain)).expect("UTF-8 index records").replacen(&format!("\"version\":{VERSION}"), "\"version\":5", 1);
-    let old = Index::read(Cursor::new(legacy.as_bytes()))?;
-    assert_eq!((old.version, old.carries_register_values()), (5, false));
-    assert!(Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":6", 1))).expect_err("mark in V6").contains("index version 6 cannot carry guarded effects"));
+    assert_eq!((&read.functions, read.version, index.version), (&index.functions, CURRENT_SCHEMA_VERSION, 0));
     // The mark is a row tag, and the row says what it qualifies.
     let found = query(&index, "--find", Some("a"))?;
     assert!(found.contains("Caller@0x100/ctx1 [analyzed, guarded-effects]") && found.contains("Plain@0x200/ctx1 [analyzed]"), "{found}");
@@ -1817,32 +1782,18 @@ fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String>
         assert!(marked.lines().any(|line| line.contains("witness=0x104/ctx0")
             && line.contains("[guarded-effects: under the private-stack value contract]")), "{marked}");
     }
-    // V14 marks each local access; an older snapshot cannot, and marks only the row.
+    // An unmarked local access of a guarded row is not labeled.
     let text = String::from_utf8(wire(&delegated)).expect("UTF-8");
-    assert!(Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":13", 1))).expect_err("mark in V13").contains("guarded access"));
-    // An unmarked local access of a guarded row is not labeled; in a V13
-    // snapshot every local access of the row is.
+    let no_contract = text.replace(whole::PRIVATE_STACK_VALUE_CONTRACT, "other contract");
+    assert!(Index::read(no_contract.as_bytes()).expect_err("guarded row without contract").contains("private-stack value contract"));
     delegated.functions.iter_mut().find(|f| f.name == "Caller").expect("caller").accesses[0].guarded = false;
     let unmarked = witnesses(&delegated, "--who-touches", "Pointer", WitnessOptions { all: true, ..Default::default() })?;
     assert!(unmarked.lines().any(|line| line.contains("witness=0x104/ctx0") && !line.contains("[guarded-effects")), "{unmarked}");
-    let v13 = Index::read(Cursor::new(String::from_utf8(wire(&delegated)).expect("UTF-8").replacen(&format!("\"version\":{VERSION}"), "\"version\":13", 1)))?;
-    let row_level = witnesses(&v13, "--who-touches", "Pointer", WitnessOptions { all: true, ..Default::default() })?;
-    assert!(row_level.lines().any(|line| line.contains("witness=0x104/ctx0") && line.contains("[guarded-effects")), "{row_level}");
-    // An older snapshot states the older contract wording: it still reads,
-    // a V13 snapshot cannot claim it, and a rewrite states the current one.
-    delegated.header.contracts.retain(|c| c != whole::PRIVATE_STACK_VALUE_CONTRACT);
-    delegated.header.contracts.push(whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT.to_owned());
-    let rewritten = String::from_utf8(wire(&delegated)).expect("UTF-8 index records");
-    assert!(rewritten.contains(whole::PRIVATE_STACK_VALUE_CONTRACT) && !rewritten.contains(whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT));
-    let legacy = rewritten.replacen(whole::PRIVATE_STACK_VALUE_CONTRACT, whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT, 1);
-    assert!(Index::read(Cursor::new(legacy.as_bytes())).expect_err("V13 with the older wording").contains("private-stack value contract"));
-    let old = Index::read(Cursor::new(legacy.replacen(&format!("\"version\":{VERSION}"), "\"version\":12", 1).as_bytes()))?;
-    assert_eq!(old.version, 12);
     Ok(())
 }
 
 #[test]
-fn unknown_cause_sites_are_validated_shown_and_version_gated() -> Result<(), String> {
+fn unknown_cause_sites_are_validated_and_shown() -> Result<(), String> {
     let mut index = make_index();
     let mut row = function(Pc(1, 0x100), "Sited", Vec::new());
     (row.blocks, row.ops) = (3, 8);
@@ -1862,7 +1813,6 @@ fn unknown_cause_sites_are_validated_shown_and_version_gated() -> Result<(), Str
     let function = query(&read, "--function", Some("Sited"))?;
     assert!(function.contains("sites: non_affine_address block 0 op 2 @0x104/ctx1; callee_rebase block 1 call/transfer @0x110/ctx1;"), "{function}");
     for (from, to, why) in [
-        ("\"version\":16", "\"version\":13", "cannot carry unknown cause sites"),
         ("\"cause\":\"callee_rebase\"", "\"cause\":\"region_limit\"", "names a cause or site the row lacks"),
         ("\"block\":1", "\"block\":3", "names a cause or site the row lacks"),
         ("\"block\":0,\"op\":2", "\"block\":2,\"op\":2", "out of order"),
@@ -1874,7 +1824,7 @@ fn unknown_cause_sites_are_validated_shown_and_version_gated() -> Result<(), Str
 }
 
 #[test]
-fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> Result<(), String> {
+fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), String> {
     let constant = |base| ReturnPlace {
         root: PlaceRoot::Constant, base, register: 0, offset: 0, stride: 0, word: 0, loaded_bits: 0, through: None, inner: Vec::new(), bounds: None,
     };
@@ -1916,9 +1866,6 @@ fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> R
     let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
     let read = Index::read(Cursor::new(text.as_bytes()))?;
     assert_eq!(read.functions, index.functions);
-    assert!(read.carries_return_places());
-    let old = Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":7", 1))).expect_err("places in V7");
-    assert!(old.contains("index version 7 cannot carry return origins or declared-body marks"), "{old}");
 
     let shown = query(&index, "--function", Some("Getter"))?;
     for line in ["    r0 points at one of:\n      null\n      the bv16 word loaded from 0x500 +0x8\n      the word loaded through [entry r0 +0x8]:bv32 +0x4\n",
@@ -1958,15 +1905,11 @@ fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> R
 }
 
 #[test]
-fn v12_distinguishes_proof_receipt_provenance_from_declarations() -> Result<(), String> {
+fn proof_receipt_provenance_is_distinct_from_declarations() -> Result<(), String> {
     let mut index = make_index();
     index.functions.push(function(Pc(1, 0x100), "leaf", vec![]));
-    let downgrade = |index: &Index| String::from_utf8(wire(index)).expect("UTF-8")
-        .replacen(&format!("\"version\":{VERSION}"), "\"version\":11", 1);
-    let old = Index::read(downgrade(&index).as_bytes())?;
-    assert_eq!(old.version, 11);
-    assert!(!old.carries_proved_receipts());
-    let f = &old.functions[0];
+    let plain = Index::read(wire(&index).as_slice())?;
+    let f = &plain.functions[0];
     assert!(!f.proved_receipt && !f.proved_receipt_here && !f.proved_receipt_callers);
 
     let leaf = &mut index.functions[0];
@@ -1986,36 +1929,29 @@ fn v12_distinguishes_proof_receipt_provenance_from_declarations() -> Result<(), 
     }
     index.header.contracts.push(format!("{}{}: SHA-1 {}", whole::PROVED_RECEIPT_PREFIX, Pc(1, 0x100), "ab".repeat(20)));
     let current = Index::read(wire(&index).as_slice())?;
-    assert_eq!(current.version, VERSION);
-    assert!(current.carries_proved_receipts());
+    assert_eq!(current.version, CURRENT_SCHEMA_VERSION);
     assert_eq!(current.functions, index.functions);
     assert!(!current.functions[0].declared);
-    let err = Index::read(downgrade(&index).as_bytes()).expect_err("V11 cannot carry receipt marks");
-    assert!(err.contains("index version 11 cannot carry proved-receipt marks"), "{err}");
     Ok(())
 }
 
 #[test]
-fn v13_range_specialization_marks_only_call_site_evidence() -> Result<(), String> {
+fn range_specialization_marks_only_call_site_evidence() -> Result<(), String> {
     let mut index = make_index();
     index.functions = vec![function(Pc(1, 0x100), "Caller", Vec::new())];
-    let downgrade = |index: &Index| String::from_utf8(wire(index)).expect("UTF-8 index")
-        .replacen(&format!("\"version\":{VERSION}"), "\"version\":12", 1);
-    let old = Index::read(downgrade(&index).as_bytes())?;
-    assert!(!old.carries_flag("range-specialized-effects") && !old.functions[0].effects.range_specialized);
+    let plain = Index::read(wire(&index).as_slice())?;
+    assert!(!plain.functions[0].effects.range_specialized);
 
     index.functions[0].effects.range_specialized = true;
     let current = Index::read(wire(&index).as_slice())?;
-    assert!(current.carries_flag("range-specialized-effects") && current.functions[0].effects.range_specialized);
+    assert!(current.functions[0].effects.range_specialized);
     let text = query(&index, "--function", Some("Caller"))?;
     assert!(text.contains(RANGE_SPECIALIZED_SCOPE), "{text}");
-    let error = Index::read(downgrade(&index).as_bytes()).expect_err("V12 cannot carry range specialization");
-    assert!(error.contains("index version 12 cannot carry range-specialized effects"), "{error}");
     Ok(())
 }
 
 #[test]
-fn v13_regular_paths_round_trip_and_render_without_inventing_fixed_fields() -> Result<(), String> {
+fn regular_paths_round_trip_and_render_without_inventing_fixed_fields() -> Result<(), String> {
     let mut index = make_index();
     index.objects.push(object(0x500, 32, "ListHead"));
     let mut f = function(Pc(1, 0x100), "Walker", Vec::new());
@@ -2029,10 +1965,7 @@ fn v13_regular_paths_round_trip_and_render_without_inventing_fixed_fields() -> R
     f.regular_accesses.push(RegularAccess { write: true, bits: 16, place });
     index.functions.push(f);
     let current = String::from_utf8(wire(&index)).expect("UTF-8");
-    let v12 = |text: &str| text.replacen(&format!("\"version\":{VERSION}"), "\"version\":12", 1);
-    assert!(Index::read(v12(&current).as_bytes()).expect_err("V12 cannot carry regular accesses").contains("regular-path accesses"));
     let round_trip = Index::read(current.as_bytes())?;
-    assert!(round_trip.carries_repeated_links());
     assert_eq!(index.functions, round_trip.functions);
     for (option, target) in [("--function", "Walker"), ("--transitive-effects", "Walker"), ("--global-struct", "ListHead")] {
         let shown = query(&round_trip, option, Some(target))?;
@@ -2049,32 +1982,27 @@ fn v13_regular_paths_round_trip_and_render_without_inventing_fixed_fields() -> R
 
     index.functions[0].regular_accesses.clear();
     let returns_only = String::from_utf8(wire(&index)).expect("UTF-8");
-    assert!(Index::read(v12(&returns_only).as_bytes()).expect_err("V12 cannot carry repeated links").contains("inconsistent return origin"));
-    let old = Index::read(v12(&returns_only.replace(",\"repeated\":true", "")).as_bytes())?;
-    assert!(!old.carries_repeated_links());
-    assert!(!old.functions[0].return_origins[0].places[0].cells().next().expect("old single link").repeated);
+    let repeated = Index::read(returns_only.as_bytes())?;
+    assert!(repeated.functions[0].return_origins[0].places[0].cells().next().expect("repeated link").repeated);
+    let single = Index::read(returns_only.replace(",\"repeated\":true", "").as_bytes())?;
+    assert!(!single.functions[0].return_origins[0].places[0].cells().next().expect("single link").repeated);
     Ok(())
 }
 
 #[test]
-fn out_writes_require_v13_and_a_valid_postcondition() -> Result<(), String> {
+fn out_writes_require_a_valid_postcondition() -> Result<(), String> {
     use ir_analysis::value::AbsVal;
     use ir_core::ast::Width;
 
     let mut index = make_index();
     index.functions.push(function(Pc(1, 0x100), "fill", vec![]));
-    let old = |index: &Index| String::from_utf8(wire(index)).expect("UTF-8")
-        .replacen(&format!("\"version\":{VERSION}"), "\"version\":12", 1);
-    let v12 = Index::read(old(&index).as_bytes())?;
-    assert!(!v12.carries_out_writes());
-    assert!(v12.functions[0].out_writes.is_empty());
+    let plain = Index::read(wire(&index).as_slice())?;
+    assert!(plain.functions[0].out_writes.is_empty());
     let field = OutWrite { register: 0, offset: 4, bits: 32, big_endian: false,
         value: RegisterFact::new(0, AbsVal::constant(Width::B32, 7)), places: Vec::new() };
     index.functions[0].out_writes.push(field.clone());
-    let v13 = Index::read(wire(&index).as_slice())?;
-    assert!(v13.carries_out_writes());
-    assert_eq!(v13.functions[0].out_writes.as_slice(), std::slice::from_ref(&field));
-    assert!(Index::read(old(&index).as_bytes()).expect_err("out-writes in V12").contains("cannot carry out-writes"));
+    let cold = Index::read(wire(&index).as_slice())?;
+    assert_eq!(cold.functions[0].out_writes.as_slice(), std::slice::from_ref(&field));
     let shown = query(&index, "--function", Some("fill"))?;
     assert!(shown.contains("out-writes (proved at every modeled return, for any caller; each where its address is a multiple \
         of its size in plain RAM, one address per byte keeping what is written):\n    [entry r0 +0x4]:bv32 le = 0x7"), "{shown}");

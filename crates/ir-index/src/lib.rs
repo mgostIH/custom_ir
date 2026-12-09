@@ -13,7 +13,6 @@ pub mod whole;
 
 use ir_analysis::{Pc, project::Annotations};
 pub use ir_analysis::effects::{RelativePlaces, UnknownCause, UnknownCauses};
-use ir_analysis::effects::CauseSet;
 use ir_core::ast::Width;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -52,11 +51,8 @@ pub struct Index {
     pub functions: Vec<FunctionSummary>,
     pub objects: Vec<ObjectName>,
     pub annotations: Annotations,
-    /// The schema version of the snapshot this was read from; zero for one
-    /// built in memory, which has every field of the current schema. Writing
-    /// always produces the current schema: a snapshot read back from that
-    /// copy no longer tells which facts its original could not hold. One read
-    /// from before V11 that records `link_mode` is not written at all.
+    /// Schema of a read snapshot, or zero for an in-memory build. Writing
+    /// always uses [`CURRENT_SCHEMA_VERSION`].
     pub version: u32,
     /// What this image exports to others, with summaries for linking (V14,
     /// `--index-exports`).
@@ -108,7 +104,7 @@ pub struct FunctionSummary {
     pub machine_return_sites: Vec<Pc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<CallEdge>,
-    /// None means the site inventory was not collected (old snapshot or failed analysis).
+    /// None means no site inventory was collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indirect_sites: Option<Vec<IndirectRecord>>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -134,7 +130,7 @@ pub struct FunctionSummary {
     pub effects_mode: Option<LinkModeEffects>,
     /// `delegated_accesses` is a subset: a dedicated walk budget, an incomplete
     /// callee export, an export or per-function witness cap, or record fitting cut
-    /// it. The reasons stay in `diagnostics`; older snapshots have only those notes.
+    /// it. The reasons stay in `diagnostics`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub delegation_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -194,8 +190,8 @@ pub struct FunctionSummary {
     /// a field at a fixed global coordinate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regular_accesses: Vec<RegularAccess>,
-    /// Partial normal-return claims. Old rows lack scope and basis metadata
-    /// and do not supply a transferable scoped claim.
+    /// Partial normal-return claims. Claims without scope and basis metadata
+    /// are not transferable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub return_remainders: Vec<ReturnRemainder>,
     /// Scope obligations discharged at reachable direct calls in this body.
@@ -324,7 +320,7 @@ impl ReturnPlace {
         self.inner.iter().chain(&self.through)
     }
 
-    fn valid(&self, version: u32) -> bool {
+    fn valid(&self) -> bool {
         let rooted = |root, base: u64, register: u16, through: bool, loaded: u16| match root {
             PlaceRoot::Constant => register == 0 && !through && loaded == 0,
             PlaceRoot::LoadedWord => register == 0 && !through && (1..=64).contains(&loaded),
@@ -335,10 +331,9 @@ impl ReturnPlace {
             + usize::from(self.cells().next().is_some_and(|cell| cell.root == PlaceRoot::LoadedWord));
         self.word < 64 && loads <= MAX_PLACE_LOADS
             && rooted(self.root, self.base, self.register, self.through.is_some(), self.loaded_bits)
-            && (self.inner.is_empty() || self.through.is_some() && version >= PLACE_CHAINS)
-            && self.bounds.is_none_or(|(low, high)| version >= PLACE_CHAINS && self.stride != 0 && low <= high)
+            && (self.inner.is_empty() || self.through.is_some())
+            && self.bounds.is_none_or(|(low, high)| self.stride != 0 && low <= high)
             && self.cells().enumerate().all(|(i, cell)| cell.word < 64 && (1..=64).contains(&cell.bits)
-                && (version >= REPEATED_LINKS || !cell.repeated)
                 && rooted(cell.root, cell.base, cell.register, i != 0, cell.loaded_bits))
     }
 }
@@ -756,18 +751,14 @@ mod ports {
 }
 
 impl FunctionSummary {
-    /// Return values and caller argument evidence are well formed, and only a
-    /// snapshot new enough to define them, of an analyzed function, has any.
-    fn validate_values(&self, version: u32) -> Result<(), String> {
+    /// Return values and caller argument evidence of an analyzed function.
+    fn validate_values(&self) -> Result<(), String> {
         let facts = !self.returns.is_empty() || self.returns_mode.is_some()
             || !self.caller_arguments.is_empty() || self.caller_arguments_incomplete;
-        self.validate_places(version)?;
-        self.validate_out_writes(version)?;
+        self.validate_places()?;
+        self.validate_out_writes()?;
         if !facts && !self.unmodeled && !self.unmodeled_here {
             return Ok(());
-        }
-        if version < GENERAL_DELEGATION {
-            return Err(format!("index version {version} cannot carry interprocedural register values"));
         }
         let invalid = |what: &str| format!("register values of {}: {what}", self.entry);
         if facts && self.failure.is_some() {
@@ -820,30 +811,26 @@ impl FunctionSummary {
         Ok(())
     }
 
-    /// Return origins, remainders and declared-body marks are well formed,
-    /// and only a snapshot new enough to define them has any.
-    fn validate_places(&self, version: u32) -> Result<(), String> {
+    /// Validate return origins, remainders and declared-body marks.
+    fn validate_places(&self) -> Result<(), String> {
         use ir_analysis::value::RemainderTransport;
-        if !self.remainder_uses.is_empty() && (version < SCOPED_REMAINDERS || self.failure.is_some() || self.unmodeled
+        if !self.remainder_uses.is_empty() && (self.failure.is_some() || self.unmodeled
             || !self.remainder_uses.is_sorted_by(|a, b| (a.block, a.claim.register) < (b.block, b.claim.register))
             || self.remainder_uses.iter().any(|site| site.block >= self.blocks || site.claim.scoped.width().is_none()
                 || matches!(&site.claim.scoped.basis.transport, RemainderTransport::Linked { image_sha1 } if !is_sha1(image_sha1))))
         {
-            return Err(format!("invalid scoped remainder uses of {} in index version {version}", self.entry));
+            return Err(format!("invalid scoped remainder uses of {}", self.entry));
         }
-        if !self.regular_accesses.is_empty() && (version < REPEATED_LINKS || self.failure.is_some()
+        if !self.regular_accesses.is_empty() && (self.failure.is_some()
             || !self.regular_accesses.is_sorted_by(|a, b| a < b)
             || self.regular_accesses.iter().any(|access| access.bits == 0
-                || !access.place.valid(version) || !access.place.cells().any(|cell| cell.repeated)))
+                || !access.place.valid() || !access.place.cells().any(|cell| cell.repeated)))
         {
-            return Err(format!("invalid regular-path accesses of {} in index version {version}", self.entry));
+            return Err(format!("invalid regular-path accesses of {}", self.entry));
         }
         let marked = self.declared || self.declared_here || self.declared_callers;
         if self.return_origins.is_empty() && self.return_remainders.is_empty() && !marked {
             return Ok(());
-        }
-        if version < RETURN_PLACES {
-            return Err(format!("index version {version} cannot carry return origins or declared-body marks"));
         }
         let invalid = |what: &str| format!("return places of {}: {what}", self.entry);
         if self.failure.is_some() && (!self.return_origins.is_empty() || !self.return_remainders.is_empty()) {
@@ -861,29 +848,26 @@ impl FunctionSummary {
             return Err(invalid("not one entry per register"));
         }
         if self.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref()).any(|scoped| {
-            version < SCOPED_REMAINDERS || scoped.width().is_none()
+            scoped.width().is_none()
                 || matches!(&scoped.basis.transport, RemainderTransport::Linked { image_sha1 } if !self.linked_library || !is_sha1(image_sha1))
         }) {
             return Err(invalid("invalid scoped return remainder"));
         }
         for origin in &self.return_origins {
-            if !Self::valid_return_places(version, &origin.places) {
+            if !Self::valid_return_places(&origin.places) {
                 return Err(invalid("inconsistent return origin"));
             }
         }
         Ok(())
     }
 
-    fn valid_return_places(version: u32, places: &[ReturnPlace]) -> bool {
+    fn valid_return_places(places: &[ReturnPlace]) -> bool {
         !places.is_empty() && places.len() <= MAX_RETURN_PLACES && places.is_sorted_by(|a, b| a < b)
-            && places.iter().all(|place| place.valid(version))
+            && places.iter().all(ReturnPlace::valid)
     }
 
-    fn validate_out_writes(&self, version: u32) -> Result<(), String> {
+    fn validate_out_writes(&self) -> Result<(), String> {
         if self.out_writes.is_empty() { return Ok(()); }
-        if version < OUT_WRITES {
-            return Err(format!("index version {version} cannot carry out-writes"));
-        }
         let invalid = |what: &str| format!("out-writes of {}: {what}", self.entry);
         if self.failure.is_some() || self.unmodeled || self.effects.unknown_call
             || self.effects_mode.map_or(self.effects.unknown_write || self.effects.unresolved_indirect,
@@ -900,7 +884,7 @@ impl FunctionSummary {
         for field in &self.out_writes {
             if field.bits == 0 || field.bits > 64 || !field.bits.is_multiple_of(8) || !(field.bits / 8).is_power_of_two()
                 || field.places.is_empty() && field.value.is_none()
-                || !field.places.is_empty() && !Self::valid_return_places(version, &field.places)
+                || !field.places.is_empty() && !Self::valid_return_places(&field.places)
             {
                 return Err(invalid("inconsistent field"));
             }
@@ -912,12 +896,6 @@ impl FunctionSummary {
             }
         }
         Ok(())
-    }
-
-    /// Whether `via_call` evidence is a subset, from the typed field or, for a
-    /// snapshot written before it existed, a [`VIA_CALL_TRUNCATED`] diagnostic.
-    pub fn via_call_truncated(&self) -> bool {
-        self.delegation_truncated || self.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED))
     }
 
     /// Every effect and completeness flag of a row, by its display name, with
@@ -940,7 +918,7 @@ impl FunctionSummary {
             ("declared-contract", self.declared),
             ("proved-receipt", self.proved_receipt),
             ("unmodeled-instruction", self.unmodeled),
-            ("via_call-truncated", self.via_call_truncated()),
+            ("via_call-truncated", self.delegation_truncated),
             ("linked-library", self.linked_library),
         ]
     }
@@ -1080,16 +1058,6 @@ pub struct DelegatedAccess {
     pub leaf_source: Option<Pc>,
 }
 
-impl DelegatedAccess {
-    fn validate_geometry(&self, version: u32) -> Result<(), &'static str> {
-        let form = globals::Form::validate(&self.access)?;
-        if version < GENERAL_DELEGATION && (form != globals::Form::Native || !self.access.cell || self.access.stride != 0) {
-            return Err("expected a native, fixed pointer-cell field");
-        }
-        Ok(())
-    }
-}
-
 pub use ir_analysis::effects::MAX_CAUSE_SITES;
 
 /// One place in a body where a local unknown cause arose: an operation, or
@@ -1157,52 +1125,16 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
-// V1 omitted both unknown and proved-empty continuation reads. Do not silently upgrade.
-// V3 adds the typed `delegation_truncated` marker, on the row or in the trailer;
-// a V2 snapshot has neither and still reads (its notes are the only marker).
-// V4 adds `CallEdge::location` (indirect-call evidence); older snapshots have none.
-// V5 adds the per-function indirect-transfer inventory.
-// V6 admits delegated accesses based at global addresses, with strides or
-// sign-extended word arithmetic, and adds the interprocedural value evidence
-// (`returns`, `caller_arguments`). Older snapshots carry none of them.
-// V7 adds the `guarded` effect flag: memory effects that hold under the
-// private-stack value contract only.
-// V8 adds what a returned address points at (`return_origins`), remainder
-// returns, and the marks of rows that rest on a declared function body.
-// V9 adds local causes of unknown memory effects, return places read
-// through up to three loads, and bounded indexes of return places.
-// V10 adds local accesses the effect analysis placed (`Access::places`) and
-// the counts of local places no row coordinate lists (`unlisted`).
-// V11 adds the coverage of a row returning in one link mode (`effects_mode`)
-// and its own cause, `mode_fixed_return`; `link_mode` keeps only calls that
-// did not establish their callee's mode.
-// V12 adds provenance for receipts proved against lifted code.
-// V13 adds repeated pointer-path segments to places and regular-path access
-// summaries, store postconditions through entry registers (`out_writes`), and
-// the range-specialized effect mark, scoped to proved call sites.
-// V14 adds the sites of a row's own unknown causes (`unknown_sites`) and the
-// guarded mark of each local access an out-write reload places.
-// V15 adds scoped remainder claims and discharge at their call sites.
-// V16 adds the dispatch slot (`evidence.slot`) of a table-run indirect site.
-const VERSION: u32 = 16;
-const OLDEST_READABLE: u32 = 2;
-const TYPED_DELEGATION_MARKER: u32 = 3;
-const GENERAL_DELEGATION: u32 = 6;
-const GUARDED_EFFECTS: u32 = 7;
-const RETURN_PLACES: u32 = 8;
-const UNKNOWN_CAUSES: u32 = 9;
-const PLACE_CHAINS: u32 = 9;
-const PLACED_ACCESSES: u32 = 10;
-const LINK_MODE_COVERAGE: u32 = 11;
-const PROVED_RECEIPTS: u32 = 12;
-const RANGE_SPECIALIZATION: u32 = 13;
-const REPEATED_LINKS: u32 = 13;
-const OUT_WRITES: u32 = 13;
-const CAUSE_SITES: u32 = 14;
-const GUARDED_ACCESSES: u32 = 14;
-const LINKED_LIBRARIES: u32 = 14;
-const SCOPED_REMAINDERS: u32 = 15;
-const DISPATCH_SLOTS: u32 = 16;
+/// The only supported snapshot wire version.
+pub const CURRENT_SCHEMA_VERSION: u32 = 16;
+
+fn check_schema_version(version: u32) -> Result<(), String> {
+    if version != CURRENT_SCHEMA_VERSION {
+        return Err(format!("unsupported index version {version} (expected {CURRENT_SCHEMA_VERSION})"));
+    }
+    Ok(())
+}
+
 /// Places one local operation's address may be at, at most: the effect
 /// analysis keeps no more origins per value.
 const MAX_ACCESS_PLACES: u8 = 4;
@@ -1299,13 +1231,13 @@ fn is_sha1(text: &str) -> bool {
 }
 
 impl ExportTable {
-    fn validate(&self, scoped_schema: bool) -> Result<(), String> {
+    fn validate(&self) -> Result<(), String> {
         let (start, end) = self.image;
         if start >= end {
             return Err("an export table's image range is empty".into());
         }
-        let key = |export: &Export| (export.name.clone(), export.ordinal);
-        if self.symbols.windows(2).any(|pair| key(&pair[0]) >= key(&pair[1])) {
+        let out_of_order = |a: &Export, b: &Export| (&a.name, a.ordinal) >= (&b.name, b.ordinal);
+        if self.symbols.windows(2).any(|pair| out_of_order(&pair[0], &pair[1])) {
             return Err("export symbols are not sorted by name and ordinal, or repeat".into());
         }
         for export in &self.symbols {
@@ -1315,7 +1247,7 @@ impl ExportTable {
                 return Err(format!("export {:?}/{:?}: needs a name or ordinal, and at most one function or forwarder", export.name, export.ordinal));
             }
             if let Some(summary) = &export.summary {
-                summary.validate_remainder_claims(scoped_schema)?;
+                summary.validate_remainder_claims(true)?;
             }
         }
         Ok(())
@@ -1492,9 +1424,9 @@ impl<R: BufRead> Records<R> {
                             if newline.is_none() { continue; }
                             lines.push((start..bytes.len(), self.line, left));
                             self.line += 1;
-                            // Nothing may follow the trailer: leave whatever does unread,
-                            // as the reader that parsed one line at a time did.
-                            if bytes[start..].starts_with(br#"{"kind":"end""#) { break 'batch; }
+                            // Validate the header before framing rows. Leave bytes
+                            // following the trailer unread for the trailing check.
+                            if self.line == 2 || bytes[start..].starts_with(br#"{"kind":"end""#) { break 'batch; }
                             break;
                         } else {
                             Stop::Frame("index exceeds total byte limit".into())
@@ -1506,7 +1438,19 @@ impl<R: BufRead> Records<R> {
             }
         }
         let parse = |(range, line, _): &(Range<usize>, usize, usize)| {
-            serde_json::from_slice::<OwnedRecord>(&bytes[range.clone()]).map_err(|e| format!("index line {line}: {e}"))
+            let bytes = &bytes[range.clone()];
+            serde_json::from_slice::<OwnedRecord>(bytes).or_else(|error| {
+                if *line == 1 {
+                    // Report the wire version even when a foreign schema's header
+                    // cannot be decoded into this version's header fields.
+                    #[derive(Deserialize)]
+                    struct Envelope<'a> { kind: &'a str, version: u32 }
+                    if let Ok(Envelope { kind: "header", version }) = serde_json::from_slice(bytes) {
+                        check_schema_version(version)?;
+                    }
+                }
+                Err(format!("index line {line}: {error}"))
+            })
         };
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(lines.len() / 64 + 1);
         let parsed: Vec<_> = if threads == 1 {
@@ -1552,7 +1496,7 @@ impl Index {
     /// whose index could not be written. The header's identity fields may
     /// still grow by `slack` bytes (an image digest, a view name).
     pub fn header_fits(header: &Header, annotations: &Annotations, slack: usize) -> Result<(), String> {
-        let row: BorrowedRecord<'_> = Record::Header { version: VERSION, header, annotations };
+        let row: BorrowedRecord<'_> = Record::Header { version: CURRENT_SCHEMA_VERSION, header, annotations };
         let bytes = serde_json::to_vec(&row).map_err(|e| e.to_string())?.len().saturating_add(slack);
         if bytes >= MAX_RECORD_BYTES {
             return Err(format!("the index header, with the project's annotations and declarations, takes {bytes} bytes: \
@@ -1567,30 +1511,16 @@ impl Index {
         if self.functions.len().saturating_add(self.objects.len()).saturating_add(exports).saturating_add(components) > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());
         }
-        if self.header.contracts.iter().any(|c| c == whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT) {
-            // A rewrite states the current wording, whose assumptions include
-            // the ones an older snapshot's guarded rows rest on.
-            let mut migrated = self.clone();
-            migrated.header.contracts.retain(|c| c != whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT);
-            if !migrated.header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT) {
-                migrated.header.contracts.push(whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned());
-            }
-            return migrated.write(out);
-        }
-        self.validate(VERSION)?;
-        // Before V11, `link_mode` also stood for a row's own return in one mode.
-        let link_mode = |f: &FunctionSummary| [f.unknown_causes.read, f.unknown_causes.write].iter().any(|c| c.contains(UnknownCause::LinkMode));
-        if self.version != 0 && self.version < LINK_MODE_COVERAGE && self.functions.iter().any(link_mode) {
-            return Err(format!("a snapshot of index version {} records `link_mode` where version {VERSION} tells two causes apart; rebuild it",
-                self.version));
-        }
+        self.validate()?;
         let mut functions: Vec<_> = self.functions.iter().collect();
         functions.sort_unstable_by_key(|f| f.entry);
         let mut objects: Vec<_> = self.objects.iter().collect();
         objects.sort_unstable();
         let mut buffer = Vec::new();
         let mut remaining = MAX_INDEX_BYTES;
-        record(&mut out, &mut buffer, &mut remaining, Record::Header { version: VERSION, header: &self.header, annotations: &self.annotations })?;
+        record(&mut out, &mut buffer, &mut remaining, Record::Header {
+            version: CURRENT_SCHEMA_VERSION, header: &self.header, annotations: &self.annotations,
+        })?;
         for data in objects {
             record(&mut out, &mut buffer, &mut remaining, Record::Object { data })?;
         }
@@ -1647,86 +1577,6 @@ impl Index {
         out.flush().map_err(|e| e.to_string())
     }
 
-    /// Whether the snapshot's schema has return values and known-caller
-    /// argument evidence. An older one reads as having none of either, which
-    /// says nothing about the code.
-    pub fn carries_register_values(&self) -> bool {
-        self.version == 0 || self.version >= GENERAL_DELEGATION
-    }
-
-    /// Whether the snapshot's schema has return origins. An older one reads
-    /// as having none, which says nothing about the code.
-    pub fn carries_return_places(&self) -> bool {
-        self.version == 0 || self.version >= RETURN_PLACES
-    }
-
-    /// Whether this schema records normal-return scopes, proof basis and call-site discharge.
-    pub fn carries_scoped_remainders(&self) -> bool {
-        self.version == 0 || self.version >= SCOPED_REMAINDERS
-    }
-
-    /// Whether this schema records must-write payloads, not just may-effects.
-    pub fn carries_out_writes(&self) -> bool {
-        self.version == 0 || self.version >= OUT_WRITES
-    }
-
-    /// Older snapshots have no per-direction memory cause evidence.
-    pub fn carries_unknown_causes(&self) -> bool {
-        self.version == 0 || self.version >= UNKNOWN_CAUSES
-    }
-
-    /// Whether local access multiplicities and unlisted place counts are recorded.
-    pub fn carries_access_places(&self) -> bool {
-        self.version == 0 || self.version >= PLACED_ACCESSES
-    }
-
-    /// Whether link-mode-specific effects and the split memory causes are recorded.
-    pub fn carries_effects_mode(&self) -> bool {
-        self.version == 0 || self.version >= LINK_MODE_COVERAGE
-    }
-
-    /// Whether this snapshot can record provenance for proved receipts.
-    pub fn carries_proved_receipts(&self) -> bool {
-        self.version == 0 || self.version >= PROVED_RECEIPTS
-    }
-
-    /// Whether this snapshot can record one-or-more links in loaded paths.
-    pub fn carries_repeated_links(&self) -> bool {
-        self.version == 0 || self.version >= REPEATED_LINKS
-    }
-
-    /// Whether this snapshot can record where a row's unknown causes arose.
-    pub fn carries_cause_sites(&self) -> bool {
-        self.version == 0 || self.version >= CAUSE_SITES
-    }
-
-    /// Whether this snapshot marks each guarded local access, rather than
-    /// only the row ([`Access::guarded`]).
-    pub fn carries_guarded_accesses(&self) -> bool {
-        self.version == 0 || self.version >= GUARDED_ACCESSES
-    }
-
-    /// Whether this snapshot records indirect-site dispatch slots (`evidence.slot`, V16).
-    pub fn carries_dispatch_slots(&self) -> bool {
-        self.version == 0 || self.version >= DISPATCH_SLOTS
-    }
-
-    /// Whether the snapshot's schema can record the [`FunctionSummary::flags`]
-    /// entry `name`. An older one reads it as unset, which says nothing about
-    /// the code.
-    pub fn carries_flag(&self, name: &str) -> bool {
-        let since = match name {
-            "unmodeled-instruction" => GENERAL_DELEGATION,
-            "guarded-effects" => GUARDED_EFFECTS,
-            "range-specialized-effects" => RANGE_SPECIALIZATION,
-            "declared-contract" => RETURN_PLACES,
-            "proved-receipt" => PROVED_RECEIPTS,
-            "linked-library" => LINKED_LIBRARIES,
-            _ => OLDEST_READABLE,
-        };
-        self.version == 0 || self.version >= since
-    }
-
     pub fn read(mut input: impl BufRead) -> Result<Self, String> {
         // Even a one-byte BufRead window suffices: 0x1f cannot begin JSON.
         // Check the decoded trailer and gzip CRC before accepting the index.
@@ -1746,9 +1596,7 @@ impl Index {
             return Err("missing index header".into());
         };
         within_rows(remaining)?;
-        if !(OLDEST_READABLE..=VERSION).contains(&version) {
-            return Err(format!("unsupported index version {version} (expected {OLDEST_READABLE} to {VERSION})"));
-        }
+        check_schema_version(version)?;
         let mut index = Self { header, annotations, version, ..Self::default() };
         // How many export and component records the heads announce.
         let (mut exports, mut components) = (0, 0);
@@ -1768,8 +1616,8 @@ impl Index {
                 }
                 Record::Exports { image, symbols } => {
                     within_rows(remaining)?;
-                    if version < LINKED_LIBRARIES || index.exports.is_some() {
-                        return Err(format!("index version {version} cannot carry an export table, or carries two"));
+                    if index.exports.is_some() {
+                        return Err("index carries two export tables".into());
                     }
                     exports = symbols;
                     index.exports = Some(ExportTable { image, symbols: Vec::new() });
@@ -1784,8 +1632,8 @@ impl Index {
                 }
                 Record::Reuse { fingerprint, schedule, evicted, evaluations_refused, components: announced } => {
                     within_rows(remaining)?;
-                    if version < LINKED_LIBRARIES || index.reuse.is_some() {
-                        return Err(format!("index version {version} cannot carry reuse records, or carries two tables"));
+                    if index.reuse.is_some() {
+                        return Err("index carries two reuse tables".into());
                     }
                     if !is_sha1(&schedule) {
                         return Err("a reuse table's schedule digest is no SHA-1".into());
@@ -1799,7 +1647,7 @@ impl Index {
                     if table.components.len() == components {
                         return Err("more component records than the table's head announces".into());
                     }
-                    data.validate(version >= DISPATCH_SLOTS)?;
+                    data.validate()?;
                     if !reused_digests.insert(data.digest.clone()) {
                         return Err(format!("two component records share the digest {}", data.digest));
                     }
@@ -1811,17 +1659,6 @@ impl Index {
                         || index.reuse.as_ref().is_some_and(|table| table.components.len() != components)
                     {
                         return Err("index trailer counts do not match records".into());
-                    }
-                    if version < TYPED_DELEGATION_MARKER
-                        && (!delegation_truncated.is_empty() || index.functions.iter().any(|f| f.delegation_truncated))
-                    {
-                        return Err(format!("index version {version} cannot carry a typed delegation marker"));
-                    }
-                    if version < 5 && index.functions.iter().any(|f| f.indirect_sites.is_some()) {
-                        return Err(format!("index version {version} cannot carry indirect sites"));
-                    }
-                    if version < 4 && index.functions.iter().flat_map(|f| &f.calls).any(|edge| edge.location.is_some()) {
-                        return Err(format!("index version {version} cannot carry indirect-call locations"));
                     }
                     if !delegation_truncated.is_empty() {
                         let rows: BTreeMap<Pc, usize> =
@@ -1837,7 +1674,7 @@ impl Index {
                     if records.trailing()? {
                         return Err("unexpected bytes after index trailer".into());
                     }
-                    index.validate(version)?;
+                    index.validate()?;
                     return Ok(index);
                 }
                 Record::Header { .. } => return Err(format!("unexpected index header at line {line}")),
@@ -1846,7 +1683,7 @@ impl Index {
         unreachable!()
     }
 
-    fn validate(&self, version: u32) -> Result<(), String> {
+    fn validate(&self) -> Result<(), String> {
         let header = &self.header;
         if header.sha1.len() != 40 || !header.sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid index image SHA-1".into());
@@ -1865,34 +1702,27 @@ impl Index {
             }
             for access in &function.accesses {
                 globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;
-                if access.places != 0 && (version < PLACED_ACCESSES || access.places > MAX_ACCESS_PLACES) {
+                if access.places > MAX_ACCESS_PLACES {
                     return Err(format!("access in {}: invalid placed access", function.entry));
                 }
-                if access.guarded && (version < GUARDED_ACCESSES || !function.effects.guarded) {
-                    return Err(format!("access in {}: a guarded access in index version {version} or an unguarded row", function.entry));
+                if access.guarded && !function.effects.guarded {
+                    return Err(format!("access in {}: a guarded access in an unguarded row", function.entry));
                 }
             }
             // Publishing a return fixed to one link mode makes every caller's view unknown.
             let unconditional = function.effects.unresolved_indirect && function.effects.unknown_read && function.effects.unknown_write;
-            if function.effects_mode.is_some() && (version < LINK_MODE_COVERAGE || function.failure.is_some() || !unconditional) {
-                return Err(format!("link-mode effects of {} in index version {version}, a failed row, or a row with known effects", function.entry));
+            if function.effects_mode.is_some() && (function.failure.is_some() || !unconditional) {
+                return Err(format!("link-mode effects of {} in a failed row or a row with known effects", function.entry));
             }
             // A delegated witness is a callee's site, never a place of this row.
             if function.delegated_accesses.iter().any(|delegated| delegated.access.places != 0) {
                 return Err(format!("delegated access of {} carries a placed-access count", function.entry));
             }
-            if !function.unlisted.is_empty() && (version < PLACED_ACCESSES || function.failure.is_some()) {
-                return Err(format!("unlisted places of {} in index version {version} or a failed row", function.entry));
+            if !function.unlisted.is_empty() && function.failure.is_some() {
+                return Err(format!("unlisted places of {} in a failed row", function.entry));
             }
-            function.validate_values(version)?;
+            function.validate_values()?;
             if !function.unknown_causes.is_empty() {
-                if version < UNKNOWN_CAUSES {
-                    return Err(format!("index version {version} cannot carry unknown memory causes"));
-                }
-                let fixed = |causes: CauseSet| causes.contains(UnknownCause::ModeFixedReturn);
-                if version < LINK_MODE_COVERAGE && (fixed(function.unknown_causes.read) || fixed(function.unknown_causes.write)) {
-                    return Err(format!("index version {version} cannot carry the mode_fixed_return cause"));
-                }
                 for (causes, unknown) in [(function.unknown_causes.read, function.effects.unknown_read),
                     (function.unknown_causes.write, function.effects.unknown_write)]
                 {
@@ -1901,32 +1731,14 @@ impl Index {
                     }
                 }
             }
-            if function.effects.guarded {
-                if version < GUARDED_EFFECTS {
-                    return Err(format!("index version {version} cannot carry guarded effects"));
-                }
-                // From V13 a guarded row may rest on a callee out-write reload,
-                // which only the current contract wording covers.
-                let contract = |c: &String| c == whole::PRIVATE_STACK_VALUE_CONTRACT
-                    || (version < OUT_WRITES && c == whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT);
-                if !header.contracts.iter().any(contract) {
-                    return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
-                }
-            }
-            if function.effects.range_specialized && version < RANGE_SPECIALIZATION {
-                return Err(format!("index version {version} cannot carry range-specialized effects"));
+            if function.effects.guarded && !header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT) {
+                return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
             }
             if !function.unknown_sites.is_empty() {
-                if version < CAUSE_SITES {
-                    return Err(format!("index version {version} cannot carry unknown cause sites"));
-                }
                 function.unknown_sites.validate(function)?;
             }
             let declared_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.declared_body
                 || site.evidence.writers.iter().any(|writer| writer.conditions.declared_body));
-            if declared_evidence && version < RETURN_PLACES {
-                return Err(format!("index version {version} cannot carry return origins or declared-body marks"));
-            }
             if (function.declared || function.declared_callers || declared_evidence)
                 && !header.contracts.iter().any(|c| c == whole::DECLARED_BODY_CONTRACT)
             {
@@ -1934,20 +1746,12 @@ impl Index {
             }
             let receipt_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.proved_receipt
                 || site.evidence.writers.iter().any(|writer| writer.conditions.proved_receipt));
-            if version < PROVED_RECEIPTS
-                && (function.proved_receipt || function.proved_receipt_here || function.proved_receipt_callers || receipt_evidence)
-            {
-                return Err(format!("index version {version} cannot carry proved-receipt marks"));
-            }
             let linked_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.linked_library
                 || site.evidence.writers.iter().any(|writer| writer.conditions.linked_library));
             if (function.linked_library || linked_evidence)
-                && (version < LINKED_LIBRARIES || !header.contracts.iter().any(|c| whole::is_linked_library_contract(c)))
+                && !header.contracts.iter().any(|c| whole::is_linked_library_contract(c))
             {
-                return Err(format!("linked-library mark on {} in index version {version} or without the linked-library contract", function.entry));
-            }
-            if version < DISPATCH_SLOTS && function.indirect_sites.iter().flatten().any(|site| site.evidence.slot.is_some()) {
-                return Err(format!("dispatch-slot evidence on {} in index version {version}", function.entry));
+                return Err(format!("linked-library mark on {} without the linked-library contract", function.entry));
             }
             if function.proved_receipt_here && !function.proved_receipt {
                 return Err(format!("proved-receipt mark on {} is inconsistent", function.entry));
@@ -1969,7 +1773,7 @@ impl Index {
             }
         }
         if let Some(exports) = &self.exports {
-            exports.validate(version >= SCOPED_REMAINDERS)?;
+            exports.validate()?;
         }
         // Each linked library names its digest, its bound imports and where
         // its addresses went; the contract comes with them, and only then.
@@ -1998,7 +1802,7 @@ impl Index {
             let mut seen = BTreeSet::new();
             for delegated in &caller.delegated_accesses {
                 let invalid = |e| format!("delegated access in {}: {e}", caller.entry);
-                delegated.validate_geometry(version).map_err(invalid)?;
+                globals::Form::validate(&delegated.access).map_err(invalid)?;
                 if caller.failure.is_some() || delegated.block >= caller.blocks {
                     return Err(invalid("invalid caller block"));
                 }

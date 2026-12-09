@@ -79,9 +79,8 @@ fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> i
     Ok(())
 }
 
-/// What a row says of why its memory effects are unknown, where the
-/// snapshot records causes, and of the local places it lists no coordinate for.
-fn write_causes(out: &mut impl Write, f: &FunctionSummary, causes_recorded: bool) -> io::Result<()> {
+/// Local causes of unknown memory effects and places without coordinates.
+fn write_causes(out: &mut impl Write, f: &FunctionSummary) -> io::Result<()> {
     if let Some(mode) = f.effects_mode {
         let open: Vec<_> = [(mode.unresolved_indirect, "unresolved-indirect"), (mode.unknown_read, "unknown-read"),
             (mode.unknown_write, "unknown-write")].into_iter().filter(|&(open, _)| open).map(|(_, name)| name).collect();
@@ -92,7 +91,6 @@ fn write_causes(out: &mut impl Write, f: &FunctionSummary, causes_recorded: bool
         ("reads", f.effects.unknown_read, f.unknown_causes.read, (&f.unknown_sites.read, f.unknown_sites.read_truncated)),
         ("writes", f.effects.unknown_write, f.unknown_causes.write, (&f.unknown_sites.write, f.unknown_sites.write_truncated)),
     ] {
-        if !causes_recorded { break; }
         let named: Vec<_> = causes.iter().map(|cause| cause.as_str()).collect();
         match (unknown, named.is_empty()) {
             (true, false) => writeln!(out, "  unknown {direction}: local causes {}", named.join(", "))?,
@@ -473,7 +471,7 @@ impl Index {
         }
         let effects: Vec<_> = flags(f).collect();
         writeln!(out, "  effects: {}", if effects.is_empty() { "none flagged".into() } else { effects.join(", ") })?;
-        write_causes(out, f, self.carries_unknown_causes())?;
+        write_causes(out, f)?;
         write_regular_accesses(out, names, f, usize::MAX)?;
         if f.effects.guarded {
             writeln!(out, "    guarded-effects: the memory effects use a callee summary for a proved call-site interval \
@@ -490,13 +488,9 @@ impl Index {
             }
         }
         let marked = f.accesses.iter().filter(|access| access.guarded).count();
-        if names.guarded_accesses && marked != 0 {
+        if marked != 0 {
             writeln!(out, "  local accesses ({}; {marked} marked [guarded] rest on a callee out-write reloaded from a private \
                 frame slot and hold under the private-stack value contract):", f.accesses.len())?;
-        } else if !names.guarded_accesses && f.effects.guarded && !f.accesses.is_empty() {
-            // An older snapshot marks only the row: any access may rest on such a reload.
-            writeln!(out, "  local accesses ({}; they hold under the private-stack value contract, as guarded-effects):",
-                f.accesses.len())?;
         } else {
             writeln!(out, "  local accesses ({}):", f.accesses.len())?;
         }
@@ -504,7 +498,7 @@ impl Index {
             write_access(out, names, access)?;
         }
         writeln!(out, "  delegated accesses (via_call; callee sites, not local operations) ({}){}:",
-            f.delegated_accesses.len(), if f.via_call_truncated() { " [truncated subset]" } else { "" })?;
+            f.delegated_accesses.len(), if f.delegation_truncated { " [truncated subset]" } else { "" })?;
         for d in &f.delegated_accesses {
             let a = &d.access;
             let via = fmt::from_fn(|out| write!(out, " via {} leaf {}",

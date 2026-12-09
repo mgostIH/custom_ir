@@ -173,11 +173,8 @@ fn variants_stay_resident_for_direct_callers_the_planner_did_not_scan() -> Resul
     Ok(())
 }
 
-/// Review regression: a replayed member row is gated like a published one,
-/// so a snapshot older than V16 cannot smuggle dispatch-slot evidence in,
-/// while the same component without it still reads under V15.
 #[test]
-fn component_records_gate_dispatch_slots_by_version() -> Result<(), String> {
+fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
     let snapshot = |slot: Option<crate::DispatchSlot>| -> Result<String, String> {
         let site = crate::IndirectRecord {
             block: Some(0), source: None, kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
@@ -205,12 +202,18 @@ fn component_records_gate_dispatch_slots_by_version() -> Result<(), String> {
         index.write(&mut bytes)?;
         String::from_utf8(bytes).map_err(|error| error.to_string())
     };
-    let downgrade = |text: &str| text.replacen("\"version\":16", "\"version\":15", 1);
-    let slotted = snapshot(Some(crate::DispatchSlot { offset: 8, vptr: Some(0) }))?;
-    let read = crate::Index::read(std::io::Cursor::new(slotted.clone()))?;
-    assert_eq!(read.reuse.as_ref().map(|table| table.components.len()), Some(1));
-    let error = crate::Index::read(std::io::Cursor::new(downgrade(&slotted))).expect_err("a V15 component with a dispatch slot");
-    assert!(error.contains("dispatch-slot evidence"), "{error}");
-    crate::Index::read(std::io::Cursor::new(downgrade(&snapshot(None)?)))?;
+    for slot in [Some(crate::DispatchSlot { offset: 8, vptr: Some(0) }), None] {
+        let text = snapshot(slot)?;
+        let read = crate::Index::read(text.as_bytes())?;
+        let mut rewritten = Vec::new();
+        read.write(&mut rewritten)?;
+        assert_eq!(rewritten, text.as_bytes());
+        let table = read.reuse.expect("reuse table");
+        let row = &table.components[0].members[0].row;
+        assert_eq!(row.indirect_sites.as_ref().expect("inventory")[0].evidence.slot, slot);
+        let old = text.replacen("\"version\":16", "\"version\":15", 1);
+        assert_eq!(crate::Index::read(old.as_bytes()).expect_err("V15 component index"),
+            "unsupported index version 15 (expected 16)");
+    }
     Ok(())
 }

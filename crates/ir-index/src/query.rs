@@ -99,7 +99,6 @@ impl Index {
             functions: &self.functions,
             lifter: register_model(&self.header).map(|(lifter, _)| lifter),
             abi: register_model(&self.header).map(|(_, abi)| abi),
-            guarded_accesses: self.carries_guarded_accesses(),
             objects: &self.objects,
             labels: OnceCell::new(),
             exact_labels: OnceCell::new(),
@@ -138,7 +137,7 @@ impl Index {
                 let functions = names.indexed_functions();
                 let target = self.select_function(&names, required()?, functions)?;
                 let focus = functions.get(&target).ok_or_else(|| format!("no indexed body for {target}"))?;
-                unknown::explain(self, &names, focus, options.json, &mut out)
+                unknown::explain(&names, focus, options.json, &mut out)
             }
             "--indirect-sites" => {
                 let focus = arg.map(|s| self.select_function(&names, s, names.indexed_functions())).transpose()?;
@@ -475,7 +474,7 @@ impl Index {
         let (mut computed, mut trampolines, mut jumps) = (0, 0, 0);
         let mut without_pc = 0;
         for function in &self.functions {
-            truncated += usize::from(function.via_call_truncated());
+            truncated += usize::from(function.delegation_truncated);
             blocks += u64::from(function.blocks);
             ops += u64::from(function.ops);
             returns += u64::from(function.machine_returns);
@@ -824,8 +823,6 @@ struct Names<'a> {
     /// The ABI of the image, when the header names one this build knows.
     abi: Option<&'static Abi<'static>>,
     objects: &'a [ObjectName],
-    /// The snapshot marks each guarded local access (V14), not only its row.
-    guarded_accesses: bool,
     labels: OnceCell<ObjectLabels<&'a [ObjectName]>>,
     exact_labels: OnceCell<BTreeMap<u64, &'a str>>,
     indexed: OnceCell<BTreeMap<Pc, &'a FunctionSummary>>,
@@ -1095,11 +1092,9 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
             1 => " [placed by the effect analysis]".into(),
             n => format!(" [placed by the effect analysis: one of {n} places, may touch]"),
         };
-        // A local access rests on a callee out-write reloaded from the frame
-        // where the snapshot marks it (V14); an older one marks only the row.
-        let guarded = if names.guarded_accesses { a.guarded } else { function.effects.guarded };
+        // Only the marked local access rests on a callee out-write reload.
         writeln!(out, " in {caller} witness={}{placed}{}{}{}", Source(a.source),
-            if guarded { " [guarded-effects: under the private-stack value contract]" } else { "" },
+            if a.guarded { " [guarded-effects: under the private-stack value contract]" } else { "" },
             if function.declared { DECLARED_MARK } else { "" }, if function.proved_receipt { PROVED_RECEIPT_MARK } else { "" })
     }
 }

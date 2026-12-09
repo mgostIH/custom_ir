@@ -71,20 +71,14 @@ pub struct SccRecord {
 }
 
 impl SccRecord {
-    /// A record a reader can replay: a digest, members in ascending order,
-    /// code-pointer locations with cells, and no dispatch-slot evidence unless
-    /// the snapshot's version defines it.
-    pub fn validate(&self, dispatch_slots: bool) -> Result<(), String> {
+    /// A replayable record has a digest, members in ascending order, and
+    /// valid code-pointer locations.
+    pub fn validate(&self) -> Result<(), String> {
         if self.digest.len() != 40 || !self.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("a component record's digest is no SHA-1".into());
         }
         if self.members.is_empty() || self.members.windows(2).any(|pair| pair[0].row.entry >= pair[1].row.entry) {
             return Err(format!("component record {} lists no members, or not in order", self.digest));
-        }
-        if !dispatch_slots && self.members.iter().flat_map(|member| member.row.indirect_sites.iter().flatten())
-            .any(|site| site.evidence.slot.is_some())
-        {
-            return Err(format!("component record {} carries dispatch-slot evidence its version lacks", self.digest));
         }
         for code in self.members.iter().filter_map(|member| member.code.as_ref()) {
             code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
