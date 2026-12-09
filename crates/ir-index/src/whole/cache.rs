@@ -83,21 +83,41 @@ impl Cache {
         }
     }
 
+    /// Whether any store can keep an artifact.
+    pub fn enabled(&self) -> bool {
+        self.limits.memory_bytes != 0 || self.limits.spool_bytes != 0
+    }
+
     pub fn store(&mut self, f: &Function, source: Option<&Provenance>) -> Option<Stored> {
-        if self.limits.memory_bytes == 0 && self.limits.spool_bytes == 0 {
+        if !self.enabled() {
+            return None;
+        }
+        self.store_encoded(Encoded::new(f, source))
+    }
+
+    /// Keep an artifact encoded ahead of time, within what the budgets have
+    /// left now. It fits exactly when encoding against that limit would have.
+    pub fn store_encoded(&mut self, encoded: Encoded) -> Option<Stored> {
+        if !self.enabled() {
             return None;
         }
         let memory_left = self.limits.memory_bytes - self.profile.memory_bytes;
         let spool_left = if self.spool_writable { self.limits.spool_bytes - self.profile.spool_bytes } else { 0 };
         let limit = MAX_ARTIFACT_BYTES.min(memory_left.max(spool_left));
-        self.scratch.clear();
-        if let Err(err) = encode(&mut self.scratch, limit, f, source) {
-            if matches!(err.kind(), io::ErrorKind::FileTooLarge | io::ErrorKind::OutOfMemory) {
+        match encoded.0 {
+            Ok(bytes) if bytes.len() <= limit => self.scratch = bytes,
+            Ok(_) => {
                 self.profile.capacity_rejections += 1;
-            } else {
-                self.profile.codec_rejections += 1;
+                return None;
             }
-            return None;
+            Err(err) => {
+                if matches!(err.kind(), io::ErrorKind::FileTooLarge | io::ErrorKind::OutOfMemory) {
+                    self.profile.capacity_rejections += 1;
+                } else {
+                    self.profile.codec_rejections += 1;
+                }
+                return None;
+            }
         }
         let len = self.scratch.len();
         if len <= memory_left {
@@ -191,6 +211,17 @@ fn checksum(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     hasher.write(bytes);
     hasher.finish()
+}
+
+/// An artifact encoded before its in-order store (see [`Cache::store_encoded`]),
+/// against the largest artifact any budget takes.
+pub(super) struct Encoded(io::Result<Vec<u8>>);
+
+impl Encoded {
+    pub fn new(f: &Function, source: Option<&Provenance>) -> Self {
+        let mut bytes = Vec::new();
+        Self(encode(&mut bytes, MAX_ARTIFACT_BYTES, f, source).map(|()| bytes))
+    }
 }
 
 struct Capped<'a> {

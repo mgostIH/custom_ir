@@ -603,8 +603,8 @@ fn informative(kind: &DiagnosticKind) -> bool {
     matches!(kind, DiagnosticKind::MachineReturn | DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry)
 }
 
-/// Entries one parallel discovery wave takes from the front of the queue.
-const DISCOVERY_WAVE: usize = 512;
+/// Results the discovery workers may hold ahead of the in-order catalog loop.
+const DISCOVERY_AHEAD: usize = 512;
 
 /// A discovery callback threads may call at once ([`BuildOptions::discover`]).
 pub type Discover<'a> = dyn Fn(Address) -> Result<Discovery, String> + Sync + 'a;
@@ -614,39 +614,135 @@ pub type Discover<'a> = dyn Fn(Address) -> Result<Discovery, String> + Sync + 'a
 struct Prefetched {
     found: Result<Discovery, String>,
     item: CatalogEntry,
+    /// The body's cache artifact, encoded off the in-order loop.
+    encoded: Option<cache::Encoded>,
     elapsed: Duration,
 }
 
 fn catalog_entry(
     entry: Address, name: String, load: &mut impl FnMut(Address) -> Result<Discovery, String>,
-    limits: Limits, abi: &Abi<'_>, digests: bool,
+    limits: Limits, abi: &Abi<'_>, digests: bool, encode: bool,
 ) -> Prefetched {
     let mut item = CatalogEntry::new(entry, name);
     let start = Instant::now();
     let found = load(entry);
+    let mut encoded = None;
     if let Ok(found) = &found {
         item.catalog(entry, found, limits.max_blocks_per_function, abi);
-        if digests && item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
-            item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}", found.provenance.get(&entry)).as_bytes()));
+        if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+            if digests {
+                item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}", found.provenance.get(&entry)).as_bytes()));
+            }
+            if encode {
+                encoded = Some(cache::Encoded::new(f, found.provenance.get(&entry)));
+            }
         }
     }
-    Prefetched { found, item, elapsed: start.elapsed() }
+    Prefetched { found, item, encoded, elapsed: start.elapsed() }
 }
 
-/// `work` for every entry of `wave` on up to `jobs` threads.
-fn prefetch(wave: &[Address], jobs: usize, work: impl Fn(Address) -> Prefetched + Sync) -> Vec<(Address, Prefetched)> {
-    let next = AtomicUsize::new(0);
-    let done: Vec<Mutex<Option<Prefetched>>> = wave.iter().map(|_| Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..jobs.clamp(1, wave.len().max(1)) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&entry) = wave.get(i) else { break };
-                *schedule::lock(&done[i]) = Some(work(entry));
-            });
+/// Discovery on worker threads ahead of the in-order catalog loop: the loop
+/// hands over each entry it queues, in its order, and takes each result in
+/// its own order. Workers run at most [`DISCOVERY_AHEAD`] results ahead,
+/// except for the entry the loop waits on.
+struct Prefetcher<'a> {
+    state: Mutex<Ahead>,
+    work: std::sync::Condvar,
+    ready: std::sync::Condvar,
+    run: &'a (dyn Fn(Address) -> Prefetched + Sync),
+}
+
+#[derive(Default)]
+struct Ahead {
+    queue: VecDeque<Address>,
+    /// Queued, running or done, and not yet taken.
+    submitted: std::collections::HashSet<Address>,
+    running: std::collections::HashSet<Address>,
+    done: std::collections::HashMap<Address, Prefetched>,
+    wanted: Option<Address>,
+    closed: bool,
+    panicked: bool,
+}
+
+impl<'a> Prefetcher<'a> {
+    fn new(run: &'a (dyn Fn(Address) -> Prefetched + Sync)) -> Self {
+        Self { state: Mutex::new(Ahead::default()), work: std::sync::Condvar::new(), ready: std::sync::Condvar::new(), run }
+    }
+
+    fn submit(&self, entries: impl IntoIterator<Item = Address>) {
+        let mut state = schedule::lock(&self.state);
+        for entry in entries {
+            if state.submitted.insert(entry) {
+                state.queue.push_back(entry);
+            }
         }
-    });
-    wave.iter().zip(done).filter_map(|(&entry, slot)| Some((entry, slot.into_inner().unwrap_or_else(PoisonError::into_inner)?))).collect()
+        self.work.notify_all();
+    }
+
+    fn take(&self, entry: Address) -> Prefetched {
+        let mut state = schedule::lock(&self.state);
+        if !state.done.contains_key(&entry) && !state.running.contains(&entry) {
+            if state.submitted.insert(entry) {
+                state.queue.push_front(entry);
+            } else if state.queue.front() != Some(&entry) && let Some(at) = state.queue.iter().position(|&a| a == entry) {
+                state.queue.remove(at);
+                state.queue.push_front(entry);
+            }
+        }
+        state.wanted = Some(entry);
+        self.work.notify_all();
+        loop {
+            if let Some(found) = state.done.remove(&entry) {
+                state.submitted.remove(&entry);
+                state.wanted = None;
+                self.work.notify_all();
+                return found;
+            }
+            if state.panicked {
+                drop(state);
+                self.close();
+                panic!("a discovery worker panicked");
+            }
+            state = self.ready.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn worker(&self) {
+        // A panicking worker wakes the loop instead of leaving it waiting.
+        struct Signal<'s>(&'s Mutex<Ahead>, &'s std::sync::Condvar);
+        impl Drop for Signal<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    schedule::lock(self.0).panicked = true;
+                    self.1.notify_all();
+                }
+            }
+        }
+        let _signal = Signal(&self.state, &self.ready);
+        let mut state = schedule::lock(&self.state);
+        loop {
+            let held = state.running.len() + state.done.len();
+            if let Some(&entry) = state.queue.front() && (held < DISCOVERY_AHEAD || state.wanted == Some(entry)) {
+                state.queue.pop_front();
+                state.running.insert(entry);
+                drop(state);
+                let found = (self.run)(entry);
+                state = schedule::lock(&self.state);
+                state.running.remove(&entry);
+                state.done.insert(entry, found);
+                self.ready.notify_all();
+            } else if state.closed {
+                return;
+            } else {
+                state = self.work.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    fn close(&self) {
+        schedule::lock(&self.state).closed = true;
+        self.work.notify_all();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -662,9 +758,52 @@ fn collect_catalog(
     seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
     digests: bool,
 ) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
-    let mut ready = std::collections::HashMap::<Address, Prefetched>::new();
+    let Some((discover, jobs)) = parallel else {
+        return catalog_loop(entries, limits, load, None, peaks, cache, guarded, planning, seed_code, digests);
+    };
+    let encode = cache.enabled();
+    let run = |a: Address| catalog_entry(a, entry_name(entries, a), &mut |a| discover(a), limits, guarded.abi, digests, encode);
+    let pool = Prefetcher::new(&run);
+    std::thread::scope(|scope| {
+        struct Closing<'p, 'a>(&'p Prefetcher<'a>);
+        impl Drop for Closing<'_, '_> {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let closing = Closing(&pool);
+        let workers = (0..jobs).take_while(|_| std::thread::Builder::new().spawn_scoped(scope, || pool.worker()).is_ok()).count();
+        let pool = (workers != 0).then_some(closing.0);
+        catalog_loop(entries, limits, load, pool, peaks, cache, guarded, planning, seed_code, digests)
+    })
+}
+
+fn entry_name(entries: &BTreeMap<Address, String>, a: Address) -> String {
+    entries.get(&a).cloned().unwrap_or_else(|| format!("sub_{}_{:x}", a.context.0, a.pc))
+}
+
+/// The catalog in admission order; `pool` discovers queued entries ahead.
+#[allow(clippy::too_many_arguments)]
+fn catalog_loop(
+    entries: &BTreeMap<Address, String>,
+    limits: Limits,
+    load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+    pool: Option<&Prefetcher<'_>>,
+    peaks: &mut memory::Tracker,
+    cache: &mut cache::Cache,
+    guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
+    planning: &mut Planning,
+    seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
+    digests: bool,
+) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
+    let submit = |queued: &mut dyn Iterator<Item = Address>| {
+        if let Some(pool) = pool {
+            pool.submit(queued);
+        }
+    };
     let mut admitted: BTreeSet<_> = entries.keys().take(limits.max_functions).copied().collect();
     let mut pending: VecDeque<_> = admitted.iter().copied().collect();
+    submit(&mut pending.iter().copied());
     let mut catalog = BTreeMap::new();
     let mut seed_code = seed_code;
     let mut seeds = BTreeMap::new();
@@ -701,26 +840,15 @@ fn collect_catalog(
                 seeds = facts.targets(image, &evaluations, in_code, &admitted, free);
                 admitted.extend(seeds.keys().copied());
                 pending.extend(seeds.keys().copied());
+                submit(&mut seeds.keys().copied());
             }
             continue;
         };
-        let prefetched = match ready.remove(&entry) {
-            Some(prefetched) => prefetched,
-            None => {
-                if let Some((discover, jobs)) = parallel {
-                    // The entries this loop takes next, in its order: later
-                    // admissions only queue behind them.
-                    let wave: Vec<Address> = std::iter::once(entry).chain(pending.iter().copied()).take(DISCOVERY_WAVE).collect();
-                    let name = |a: &Address| entries.get(a).cloned().unwrap_or_else(|| format!("sub_{}_{:x}", a.context.0, a.pc));
-                    ready.extend(prefetch(&wave, jobs, |a| catalog_entry(a, name(&a), &mut |a| discover(a), limits, guarded.abi, digests)));
-                    ready.remove(&entry).expect("the wave starts with this entry")
-                } else {
-                    let name = entries.get(&entry).cloned().unwrap_or_else(|| format!("sub_{}_{:x}", entry.context.0, entry.pc));
-                    catalog_entry(entry, name, load, limits, guarded.abi, digests)
-                }
-            }
+        let prefetched = match pool {
+            Some(pool) => pool.take(entry),
+            None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded.abi, digests, false),
         };
-        let Prefetched { found, mut item, elapsed } = prefetched;
+        let Prefetched { found, mut item, encoded, elapsed } = prefetched;
         let start = Instant::now();
         match found {
             // A callee the image holds no bytes for (an import bound outside it, a
@@ -733,13 +861,17 @@ fn collect_catalog(
                 while admitted.len() - external < limits.max_functions && let Some(callee) = refused.pop_front() {
                     if admitted.insert(callee) {
                         pending.push_back(callee);
+                        submit(&mut std::iter::once(callee));
                     }
                 }
                 continue;
             }
             Ok(found) => {
                 if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
-                    item.canonical = cache.store(f, found.provenance.get(&entry));
+                    item.canonical = match encoded {
+                        Some(encoded) => cache.store_encoded(encoded),
+                        None => cache.store(f, found.provenance.get(&entry)),
+                    };
                     if item.canonical.is_none() {
                         let start = Instant::now();
                         let lanes = item.guarded.capture_uncached(f, guarded);
@@ -776,6 +908,7 @@ fn collect_catalog(
                 if !admitted.contains(&callee) { refused.push_back(callee); }
             } else if admitted.insert(callee) {
                 pending.push_back(callee);
+                submit(&mut std::iter::once(callee));
             }
         }
         catalog.insert(entry, item);
