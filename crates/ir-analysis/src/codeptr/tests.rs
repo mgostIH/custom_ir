@@ -710,8 +710,17 @@ fn a_slot_of_a_loaded_pointer_and_stored_readonly_tables() -> Result<(), String>
 }}");
     let found = facts(&caller, &[0x0800_0201, 0x0800_0301])?;
     assert_eq!(found.table_stores.iter().map(|&(_, table)| table).collect::<Vec<_>>(), [TABLE]);
+    // The table went to `[object + 0]`, and the slot's pointer came from there.
+    assert_eq!(found.table_store_offsets.iter().map(|&(_, k)| k).collect::<Vec<_>>(), [0]);
     let access = Access { width: Width::B32, endian: Endian::Little, align: 4 };
-    assert_eq!(found.sites.iter().map(|s| s.origin.clone()).collect::<Vec<_>>(), [Some(Origin::Slot { offset: 4, access })]);
+    assert_eq!(found.sites.iter().map(|s| s.origin.clone()).collect::<Vec<_>>(), [Some(Origin::Slot { offset: 4, access, vptr: Some(0) })]);
+    // A secondary vptr: the table stored at `[object + 8]` and loaded from there.
+    let secondary = caller.replace(&format!("write_mem[bv32, le, align=4] %object, {TABLE}:bv32"),
+        &format!("%field: bv32 = add %object, 8:bv32\n    write_mem[bv32, le, align=4] %field, {TABLE}:bv32"))
+        .replace("%table: bv32 = read_mem[bv32, le, align=4] %object", "%vfield: bv32 = add %object, 8:bv32\n    %table: bv32 = read_mem[bv32, le, align=4] %vfield");
+    let found = facts(&secondary, &[0x0800_0201, 0x0800_0301])?;
+    assert_eq!(found.table_store_offsets.iter().map(|&(_, k)| k).collect::<Vec<_>>(), [8]);
+    assert_eq!(found.sites[0].origin, Some(Origin::Slot { offset: 4, access, vptr: Some(8) }));
     // A halfword at the slot, or a slot of an entry register rather than of a loaded pointer, is not one.
     let narrow = caller.replace("%target: bv32 = read_mem[bv32, le, align=4] %slot", "%half: bv16 = read_mem[bv16, le, align=2] %slot\n    %target: bv32 = zext[bv32] %half");
     assert_eq!(facts(&narrow, &[])?.sites[0].origin, None);

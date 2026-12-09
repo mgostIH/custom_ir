@@ -52,6 +52,8 @@ const MAX_PARAMETER_SEED_WORDS: usize = 1 << 16;
 const MAX_PARAMETER_SEED_ROOTS: usize = 1024;
 
 const MAX_WRITERS_PER_SITE: usize = 32;
+/// Leading words of a read-only table examined for its dispatch extent.
+const MAX_DISPATCH_WORDS: u64 = 1024;
 const MAX_WRITERS_PER_FUNCTION: usize = 4096;
 
 type TableBases = BTreeMap<(Address, RegId), BTreeMap<u64, Address>>;
@@ -411,16 +413,23 @@ pub(super) fn join(
             patterns.entry((key.0, key.1, location.stride)).or_default().push((location, writers));
         }
     }
-    // Stored read-only table addresses, each with its first writer.
-    let mut stored_tables: BTreeMap<u64, Writer<'_>> = BTreeMap::new();
+    // Stored read-only table addresses, each with its first writer and the
+    // constant displacements from an object it was stored at (a constructor
+    // installs a vtable at `[this + k]`).
+    let mut stored_tables: BTreeMap<u64, (Writer<'_>, BTreeSet<i64>)> = BTreeMap::new();
     for (&function, item) in collected {
+        let offsets: BTreeMap<Site, i64> = item.facts.table_store_offsets.iter().copied().collect();
         for &(site, table) in &item.facts.table_stores {
-            stored_tables.entry(table).or_insert_with(|| Writer {
+            let (_, at) = stored_tables.entry(table).or_insert_with(|| (Writer {
                 owner: function, function: function.into(), site, source: item.writer_sources.get(&site).copied(),
                 value: Value::Constant(table), premises: premises(function),
-            });
+            }, BTreeSet::new()));
+            at.extend(offsets.get(&site));
         }
     }
+    // Leading words of a table that are null or decode (as a site's transfer
+    // does) to a known entry: how far its dispatch slots reach.
+    let mut extents: BTreeMap<(u64, Option<Transfer>, Option<Extension>), u64> = BTreeMap::new();
     let mut slot_reads = 0usize;
     let mut comparisons = 0usize;
     // Decode raw values through this consumer. A writer witness names the store
@@ -659,17 +668,41 @@ pub(super) fn join(
                         else { "immutable_table_from_known_callers_only" }.into());
                     (Some(EdgeKind::IndirectParam), Some(Rc::new(targets)))
                 }
-                Some(Origin::Slot { offset, access }) => {
+                Some(Origin::Slot { offset, access, vptr }) => {
                     profile.table_run += 1;
                     profile.slots += 1;
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
                     let mut targets = BTreeSet::new();
+                    let width = i64::from(access.width.bits() / 8);
+                    // The slot's index among the table's words, when it names one.
+                    let index = (*offset >= 0 && offset % width == 0).then(|| (offset / width) as u64);
+                    // Trampoline decoding spends a shared budget: only a site whose
+                    // transfer fixes the context checks the table's extent.
+                    let contextual = matches!(site.transfer, Some(Transfer::Context(_)));
                     if let Some(image) = image {
-                        for (&table, writer) in &stored_tables {
+                        for (&table, (writer, stored_at)) in &stored_tables {
+                            // A vtable the object holds at `vptr` was stored there.
+                            if vptr.is_some_and(|vptr| !stored_at.contains(&vptr)) {
+                                continue;
+                            }
                             slot_reads += 1;
                             if slot_reads > MAX_FIELD_COMPARISONS {
                                 row.evidence.writers_truncated = true;
                                 break;
+                            }
+                            if contextual && let Some(index) = index {
+                                // Every word from the table's base through the slot is a
+                                // code pointer (or null): the slot lies inside this table,
+                                // not past its end in whatever data follows.
+                                let extent = *extents.entry((table, site.transfer, site.extension)).or_insert_with(|| {
+                                    (0..MAX_DISPATCH_WORDS).take_while(|&k| {
+                                        let word = table.wrapping_add(k * width as u64);
+                                        image.read(word, *access).is_some_and(|w| w.low_u64() == 0 || decode(site, w.low_u64()).is_some())
+                                    }).count() as u64
+                                });
+                                if extent <= index {
+                                    continue;
+                                }
                             }
                             let slot = table.wrapping_add_signed(*offset);
                             let Some(target) = image.read(slot, *access).and_then(|word| decode(site, word.low_u64())) else { continue };
@@ -689,8 +722,12 @@ pub(super) fn join(
                     }
                     profile.uncorroborated += usize::from(targets.is_empty());
                     targets_seen.extend(targets.iter().copied());
-                    row.reason = Some(if targets.is_empty() { "no_stored_table_holds_a_target_at_the_slot" }
-                        else { "slot_of_stored_readonly_tables" }.into());
+                    row.reason = Some(match (vptr, targets.is_empty()) {
+                        (Some(_), true) => "no_table_stored_at_the_vptr_offset_reaches_the_slot",
+                        (Some(_), false) => "slot_of_readonly_tables_stored_at_the_vptr_offset",
+                        (None, true) => "no_stored_table_holds_a_target_at_the_slot",
+                        (None, false) => "slot_of_stored_readonly_tables",
+                    }.into());
                     (Some(EdgeKind::IndirectTableRun), Some(Rc::new(targets)))
                 }
                 None => {
@@ -858,6 +895,56 @@ mod tests {
             writer_sources: BTreeMap::new(), discovery: Discovered::default() })]);
         let Joined { profile, .. } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None, &|_| Default::default());
         assert!(profile.join_limited > 0 && profile.join_limited < 3000, "{profile:?}");
+    }
+
+    /// A dispatch slot `*(*(object + vptr) + offset)` takes only tables stored at
+    /// that object displacement, and only where every word from the table's base
+    /// through the slot is code (or null): a slot past a table's end reads the
+    /// next table or unrelated data, which corroborates nothing.
+    #[test]
+    fn vtable_slots_match_the_vptr_offset_and_stay_inside_the_table() -> Result<(), String> {
+        let at = |pc: u64| Address { context: ContextId(0), pc };
+        let words: [u32; 12] = [
+            0x2000, 0x2010, 0x2020, 0x5555, // table A, stored at [object + 0], then data
+            0x3000, 0x3010, 0, 0x5555,      // table B, stored at [object + 0]
+            0x4000, 0x4010, 0x4020, 0x4030, // table C, stored at [object + 8]
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spans = [(0x1000u64, bytes.as_slice())];
+        let image = ir_passes::ReadOnlyImage::new(&spans)?;
+        let code = [0x2000, 0x2010, 0x2020, 0x3000, 0x3010, 0x4000, 0x4010, 0x4020, 0x4030];
+        let entry = |a: Address| code.contains(&a.pc);
+        let access = ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
+        let slot = |n: u32, offset, vptr| IndirectSite {
+            block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
+            origin: Some(Origin::Slot { offset, access, vptr }), extension: None, conditions: Default::default(),
+        };
+        let sites = vec![slot(0, 8, Some(0)), slot(1, 0x10, Some(0)), slot(2, 4, Some(8)), slot(3, 4, None), slot(4, 4, Some(16))];
+        let stores = [(0, 0x1000, 0), (1, 0x1010, 0), (2, 0x1020, 8)];
+        let facts = Facts {
+            sites,
+            table_stores: stores.iter().map(|&(n, table, _)| (Site::Inst(BlockId(9), n), table)).collect(),
+            table_store_offsets: stores.iter().map(|&(n, _, k)| (Site::Inst(BlockId(9), n), k)).collect(),
+            ..Facts::default()
+        };
+        let sources = (0..5).map(|n| (BlockId(n), Pc::from(at(0x100 + 4 * u64::from(n))))).collect();
+        let collected = BTreeMap::from([(at(0x100), Collected { facts, sources, writer_sources: BTreeMap::new(), discovery: Discovered::default() })]);
+        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &entry, Some(&image), &|_| Default::default());
+        let targets = |n: usize| joined.records[&at(0x100)][n].targets.iter().map(|&pc| Address::from(pc).pc).collect::<Vec<_>>();
+        // Slot 2 of the tables at offset 0: A's third entry; B holds null there; C is at offset 8.
+        assert_eq!(targets(0), [0x2020]);
+        // Slot 4 lies past A (its fourth word is data) and past B: neither the next
+        // table's entries nor anything else corroborate it.
+        assert_eq!(targets(1), Vec::<u64>::new());
+        assert_eq!(joined.records[&at(0x100)][1].reason.as_deref(), Some("no_table_stored_at_the_vptr_offset_reaches_the_slot"));
+        // The secondary vptr at offset 8 takes C alone.
+        assert_eq!(targets(2), [0x4010]);
+        assert_eq!(joined.records[&at(0x100)][2].completeness, Completeness::Corroborated);
+        // Without a known vptr offset, every stored table whose extent reaches the slot.
+        assert_eq!(targets(3), [0x2010, 0x3010, 0x4010]);
+        // A displacement no constructor stored a table at corroborates nothing.
+        assert_eq!(targets(4), Vec::<u64>::new());
+        Ok(())
     }
 
     /// ADD4: a stored O32 word (`0x80001000`) loaded by `lw` decodes sign-extended to

@@ -129,8 +129,15 @@ pub enum Origin {
     /// The word at `offset` from a pointer the function loaded from memory (a
     /// dispatch-table slot, `*(*object + offset)`). Its candidates are the words
     /// at that offset from the read-only addresses the image stores
-    /// ([`Facts::table_stores`]): corroborated, never a complete set.
-    Slot { offset: i64, access: Access },
+    /// ([`Facts::table_stores`]): corroborated, never a complete set. `vptr` is
+    /// the constant displacement of that pointer's load from its base value
+    /// (`*(object + vptr)`), where the address has that form.
+    Slot {
+        offset: i64,
+        access: Access,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vptr: Option<i64>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -248,6 +255,10 @@ pub struct Facts {
     /// Aligned read-only image addresses stored as pointer-width constants,
     /// through any address: the tables a [`Origin::Slot`] may load from.
     pub table_stores: Vec<(Site, u64)>,
+    /// The constant displacement of each such store's address from its base
+    /// value (`[object + k] = table`, as a constructor installs a vtable).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_store_offsets: Vec<(Site, i64)>,
     /// Stores fed by entry registers, with the exact scalar conversion and its assumptions.
     pub parameter_stores: Vec<ParameterStore>,
     /// Raw code-pointer values passed as constants in argument registers:
@@ -319,10 +330,13 @@ pub struct Evaluations<'t> {
     watched: std::sync::Mutex<Option<std::collections::HashSet<(Address, u64)>>>,
 }
 
+/// Evaluated (trampoline, value) pairs and the budget left.
+type Memo = (HashMap<(Address, u64), Option<Address>>, usize);
+
 struct Metered {
     initial: usize,
-    /// Memo and the budget left; held while one evaluation runs.
-    memo: std::sync::Mutex<(HashMap<(Address, u64), Option<Address>>, usize)>,
+    /// Held while one evaluation runs.
+    memo: std::sync::Mutex<Memo>,
     refused: std::sync::atomic::AtomicUsize,
 }
 
@@ -566,6 +580,9 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     && !code(raw) && image.read(raw, *access).is_some()
                 {
                     facts.table_stores.push((Site::Inst(id, index), raw));
+                    if let Some(k) = displacement(f, &defs, address, u32::from(access.width.bits())) {
+                        facts.table_store_offsets.push((Site::Inst(id, index), k));
+                    }
                 }
                 let Some(location) = location(Site::Inst(id, index), *access, address, id, ranges, cx) else { continue };
                 if let Some(raw) = trace.constant(id, value).filter(|&raw| {
@@ -632,6 +649,20 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
 }
 
 type Definitions = BTreeMap<ValueId, (BlockId, usize)>;
+
+/// The constant displacement of an address from the value it adds it to
+/// (`base + k`, `base - k`), else 0 from the address value itself.
+fn displacement(f: &Function, defs: &Definitions, address: &Operand, width: u32) -> Option<i64> {
+    let Operand::Value(id) = address else { return None };
+    let Some(&(at, index)) = defs.get(id) else { return Some(0) };
+    let signed = |k: u64| ((k << (64 - width)) as i64) >> (64 - width);
+    let inst = &f.blocks[at.0 as usize].insts[index];
+    Some(match (&inst.op, inst.args.as_slice()) {
+        (Op::Binary(Binary::Add), [Operand::Value(_), Operand::Imm(k)] | [Operand::Imm(k), Operand::Value(_)]) => signed(k.low_u64()),
+        (Op::Binary(Binary::Sub), [Operand::Value(_), Operand::Imm(k)]) => signed(k.low_u64().wrapping_neg()),
+        _ => 0,
+    })
+}
 
 fn definitions(f: &Function) -> Definitions {
     let mut defs = BTreeMap::new();
@@ -999,7 +1030,8 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             return None;
         }
         conditions.stack_frame |= base_conditions.stack_frame;
-        Some(Origin::Slot { offset, access })
+        let vptr = displacement(self.f, self.defs, pointer.address, width);
+        Some(Origin::Slot { offset, access, vptr })
     }
 
     fn indexed(&self, site: Site) -> Option<&IndexedObservation> {
