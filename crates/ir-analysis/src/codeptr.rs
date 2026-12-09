@@ -580,7 +580,7 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     && !code(raw) && image.read(raw, *access).is_some()
                 {
                     facts.table_stores.push((Site::Inst(id, index), raw));
-                    if let Some(k) = displacement(f, &defs, address, u32::from(access.width.bits())) {
+                    if let Some(k) = displacement(f, &defs, address) {
                         facts.table_store_offsets.push((Site::Inst(id, index), k));
                     }
                 }
@@ -651,15 +651,19 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
 type Definitions = BTreeMap<ValueId, (BlockId, usize)>;
 
 /// The constant displacement of an address from the value it adds it to
-/// (`base + k`, `base - k`), else 0 from the address value itself.
-fn displacement(f: &Function, defs: &Definitions, address: &Operand, width: u32) -> Option<i64> {
+/// (`base + k`, `k + base`, `base - k`, signed at the immediate's width),
+/// else 0 from the address value itself.
+fn displacement(f: &Function, defs: &Definitions, address: &Operand) -> Option<i64> {
     let Operand::Value(id) = address else { return None };
     let Some(&(at, index)) = defs.get(id) else { return Some(0) };
-    let signed = |k: u64| ((k << (64 - width)) as i64) >> (64 - width);
+    let signed = |k: &ir_core::bits::Bits| {
+        let shift = 64 - u32::from(k.width().bits()).clamp(1, 64);
+        ((k.low_u64() << shift) as i64) >> shift
+    };
     let inst = &f.blocks[at.0 as usize].insts[index];
     Some(match (&inst.op, inst.args.as_slice()) {
-        (Op::Binary(Binary::Add), [Operand::Value(_), Operand::Imm(k)] | [Operand::Imm(k), Operand::Value(_)]) => signed(k.low_u64()),
-        (Op::Binary(Binary::Sub), [Operand::Value(_), Operand::Imm(k)]) => signed(k.low_u64().wrapping_neg()),
+        (Op::Binary(Binary::Add), [Operand::Value(_), Operand::Imm(k)] | [Operand::Imm(k), Operand::Value(_)]) => signed(k),
+        (Op::Binary(Binary::Sub), [Operand::Value(_), Operand::Imm(k)]) => signed(k).wrapping_neg(),
         _ => 0,
     })
 }
@@ -1030,7 +1034,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             return None;
         }
         conditions.stack_frame |= base_conditions.stack_frame;
-        let vptr = displacement(self.f, self.defs, pointer.address, width);
+        let vptr = displacement(self.f, self.defs, pointer.address);
         Some(Origin::Slot { offset, access, vptr })
     }
 

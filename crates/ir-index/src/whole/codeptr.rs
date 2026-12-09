@@ -373,10 +373,12 @@ pub(super) fn join(
             if !marked.is_empty() { join_conditions(value_premises.entry((callee, reg, value)).or_default(), marked); }
         }
     }
+    #[derive(Clone, Copy)]
     enum Value<'s> {
         Constant(u64),
         Parameter(codeptr::ParameterStore, &'s BTreeSet<u64>),
     }
+    #[derive(Clone, Copy)]
     struct Writer<'s> {
         owner: Address,
         function: Pc,
@@ -413,23 +415,30 @@ pub(super) fn join(
             patterns.entry((key.0, key.1, location.stride)).or_default().push((location, writers));
         }
     }
-    // Stored read-only table addresses, each with its first writer and the
-    // constant displacements from an object it was stored at (a constructor
-    // installs a vtable at `[this + k]`).
-    let mut stored_tables: BTreeMap<u64, (Writer<'_>, BTreeSet<i64>)> = BTreeMap::new();
+    // Stored read-only table addresses with their first writer, and by each
+    // constant displacement from an object one was stored at (a constructor
+    // installs a vtable at `[this + k]`), the first writer there.
+    let mut stored_tables: BTreeMap<u64, Writer<'_>> = BTreeMap::new();
+    let mut tables_at: BTreeMap<i64, BTreeMap<u64, Writer<'_>>> = BTreeMap::new();
     for (&function, item) in collected {
         let offsets: BTreeMap<Site, i64> = item.facts.table_store_offsets.iter().copied().collect();
         for &(site, table) in &item.facts.table_stores {
-            let (_, at) = stored_tables.entry(table).or_insert_with(|| (Writer {
+            let writer = Writer {
                 owner: function, function: function.into(), site, source: item.writer_sources.get(&site).copied(),
                 value: Value::Constant(table), premises: premises(function),
-            }, BTreeSet::new()));
-            at.extend(offsets.get(&site));
+            };
+            if let Some(&k) = offsets.get(&site) {
+                tables_at.entry(k).or_default().entry(table).or_insert(writer);
+            }
+            stored_tables.entry(table).or_insert(writer);
         }
     }
+    let no_tables = BTreeMap::new();
     // Leading words of a table that are null or decode (as a site's transfer
-    // does) to a known entry: how far its dispatch slots reach.
-    let mut extents: BTreeMap<(u64, Option<Transfer>, Option<Extension>), u64> = BTreeMap::new();
+    // does) to a known entry: how far its dispatch slots reach, by the words'
+    // width (bits) and byte order (big-endian).
+    type Extent = (u64, Option<Transfer>, Option<Extension>, u16, bool);
+    let mut extents: BTreeMap<Extent, u64> = BTreeMap::new();
     let mut slot_reads = 0usize;
     let mut comparisons = 0usize;
     // Decode raw values through this consumer. A writer witness names the store
@@ -675,16 +684,19 @@ pub(super) fn join(
                     let mut targets = BTreeSet::new();
                     let width = i64::from(access.width.bits() / 8);
                     // The slot's index among the table's words, when it names one.
-                    let index = (*offset >= 0 && offset % width == 0).then(|| (offset / width) as u64);
+                    let index = (*offset >= 0 && width > 0 && offset % width == 0).then(|| (offset / width) as u64);
                     // Trampoline decoding spends a shared budget: only a site whose
                     // transfer fixes the context checks the table's extent.
                     let contextual = matches!(site.transfer, Some(Transfer::Context(_)));
+                    // A vtable the object holds at `vptr` was stored there. (A pointer
+                    // already adjusted to a base subobject reads at another displacement
+                    // than the constructor's store: that slot stays without targets.)
+                    let tables = match vptr {
+                        Some(vptr) => tables_at.get(vptr).unwrap_or(&no_tables),
+                        None => &stored_tables,
+                    };
                     if let Some(image) = image {
-                        for (&table, (writer, stored_at)) in &stored_tables {
-                            // A vtable the object holds at `vptr` was stored there.
-                            if vptr.is_some_and(|vptr| !stored_at.contains(&vptr)) {
-                                continue;
-                            }
+                        for (&table, writer) in tables {
                             slot_reads += 1;
                             if slot_reads > MAX_FIELD_COMPARISONS {
                                 row.evidence.writers_truncated = true;
@@ -694,12 +706,22 @@ pub(super) fn join(
                                 // Every word from the table's base through the slot is a
                                 // code pointer (or null): the slot lies inside this table,
                                 // not past its end in whatever data follows.
-                                let extent = *extents.entry((table, site.transfer, site.extension)).or_insert_with(|| {
-                                    (0..MAX_DISPATCH_WORDS).take_while(|&k| {
-                                        let word = table.wrapping_add(k * width as u64);
-                                        image.read(word, *access).is_some_and(|w| w.low_u64() == 0 || decode(site, w.low_u64()).is_some())
-                                    }).count() as u64
-                                });
+                                let big = access.endian == ir_core::ast::Endian::Big;
+                                let key = (table, site.transfer, site.extension, access.width.bits(), big);
+                                let extent = match extents.get(&key) {
+                                    Some(&extent) => extent,
+                                    None => {
+                                        let word = ir_core::ast::Access { align: width as u16, ..*access };
+                                        let extent = (0..MAX_DISPATCH_WORDS).take_while(|&k| {
+                                            let at = table.wrapping_add(k * width as u64);
+                                            image.read(at, word).is_some_and(|w| w.low_u64() == 0 || decode(site, w.low_u64()).is_some())
+                                        }).count() as u64;
+                                        // The prefix's reads spend the same budget.
+                                        slot_reads = slot_reads.saturating_add(extent as usize);
+                                        extents.insert(key, extent);
+                                        extent
+                                    }
+                                };
                                 if extent <= index {
                                     continue;
                                 }
