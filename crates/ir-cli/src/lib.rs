@@ -20,6 +20,7 @@ mod learn;
 pub mod n64;
 pub mod output;
 pub mod pe;
+mod scorecard;
 pub mod verify;
 
 use output::CliOutput;
@@ -36,6 +37,7 @@ Commands:
   query    Query an index without lifting: custom-ir query INDEX --who-touches SELECTOR ...
            (the same as custom-ir inspect --query-index INDEX ...)
   diff     Compare two whole-image index snapshots without lifting
+  scorecard  Extract deterministic evaluation metrics from an index
   verify   Prove or test an explicit interface between a lifted guest and an IR spec
   check    Decide reachability, bounds and assertions at block terminators of one function
   n64      Inspect the big-endian N64 boot payload (VR4300, O32)
@@ -84,6 +86,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             help(Some(&OsString::from("diff")))
         }
         Some((Some("diff"), _)) => finish("diff", stdout(|out| diff::run(&rest, out))),
+        Some((Some("scorecard"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("scorecard"), _)) => finish("scorecard", stdout(|out| scorecard::run(&rest, out))),
         Some((Some("n64"), _)) => finish("n64", stdout(|out| {
             n64::run(rest, out, &mut io::stderr().lock()).map_err(|error| error.to_string())
         })),
@@ -131,6 +135,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
             }));
         }
         Some((Some("diff"), _)) => diff::USAGE,
+        Some((Some("scorecard"), _)) => scorecard::USAGE,
         Some((Some("verify"), _)) => {
             let mut sink = Vec::new();
             return match verify::run_to(&["--help"], &mut sink) {

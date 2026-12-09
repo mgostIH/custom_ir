@@ -79,6 +79,54 @@ fn query_is_inspect_query_index_without_lifting() {
 }
 
 #[test]
+fn scorecard_counts_fixture_evidence_and_is_identical_across_build_jobs() {
+    let dir = std::env::temp_dir().join(format!("custom-ir-scorecard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let serial = dir.join("serial.index");
+    let parallel = dir.join("parallel.index");
+    let serial = serial.to_str().expect("UTF-8 path");
+    let parallel = parallel.to_str().expect("UTF-8 path");
+    for (jobs, path) in [("1", serial), ("2", parallel)] {
+        let out = custom_ir(&["inspect", "--fixture", "thumb", "--index-all", "--jobs", jobs, "--index-out", path]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+
+    let score = |path, args: &[&str]| {
+        let out = custom_ir(&[&["scorecard", path][..], args].concat());
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        out.stdout
+    };
+    let detailed = score(serial, &["--per-function"]);
+    assert_eq!(detailed, score(serial, &["--per-function"]));
+    assert_eq!(detailed, score(parallel, &["--per-function"]));
+    let card: serde_json::Value = serde_json::from_slice(&detailed).expect("scorecard JSON");
+    assert_eq!(card["scorecard_version"], 1);
+    assert_eq!(card["index"]["schema_version"], ir_index::CURRENT_SCHEMA_VERSION);
+    assert_eq!(card["index"]["function_count"], 6);
+    assert_eq!(card["totals"], serde_json::json!({
+        "resolved_calls": 5, "closed_indirect": 1, "partial_indirect": 0, "open_indirect": 0,
+        "corroborated_slots": 0, "unknown_call": 0, "unknown_read": 0, "unknown_write": 0, "unresolved_local": 0,
+        "out_writes": 0, "return_origins": 3, "type_ports": 57, "failures": 0,
+    }));
+    let functions = card["functions"].as_array().expect("functions");
+    let key = |row: &serde_json::Value| (row["entry"][1].as_u64(), row["entry"][0].as_u64());
+    assert_eq!(functions.len(), 6);
+    assert!(functions.is_sorted_by(|l, r| key(l) < key(r)));
+    let dispatch = functions.iter().find(|row| row["name"] == "dispatch").expect("indirect jump owner");
+    assert_eq!(dispatch["metrics"]["closed_indirect"], 1);
+    assert_eq!(dispatch["metrics"]["resolved_calls"], 0);
+
+    let simple = score(serial, &[]);
+    let simple: serde_json::Value = serde_json::from_slice(&simple).expect("totals JSON");
+    assert!(simple.get("functions").is_none());
+    assert_eq!(simple["totals"], card["totals"]);
+    let output = dir.join("score.json");
+    assert!(score(parallel, &["--per-function", "--output", output.to_str().expect("UTF-8 path")]).is_empty());
+    assert_eq!(std::fs::read(output).expect("scorecard file"), detailed);
+    std::fs::remove_dir_all(dir).expect("remove temporary directory");
+}
+
+#[test]
 fn lookup_queries_and_brief_modes_report_exit_status() {
     let dir = std::env::temp_dir().join(format!("custom-ir-lookup-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temporary directory");
@@ -221,13 +269,14 @@ fn json_verdict_commands_envelope_non_utf8_arguments() {
 
 #[test]
 fn every_help_spelling_prints_the_same_command_specific_usage() {
-    let expected: [(&str, &[&str], &[&str]); 6] = [
+    let expected: [(&str, &[&str], &[&str]); 7] = [
         ("inspect", &["--fixture", "--index-all --index-out FILE", "--query-index FILE"], &[]),
         ("query", &["Usage: custom-ir query INDEX QUERY...", "--who-touches SELECTOR", "--callers TARGET",
             "--witness-limit N", "--find PATTERN", "--function TARGET", "--failures", "--indirect-tables [SELECTOR]",
             "--explain-unknown TARGET", "--selector-breakdown"],
             &["--fixture", "--index-all", "--project DIR"]),
         ("diff", &["Usage: custom-ir diff A.index B.index", "--format text|json", "--summary", "--top N"], &["--who-touches"]),
+        ("scorecard", &["Usage: custom-ir scorecard INDEX", "--per-function", "--output PATH"], &["--who-touches"]),
         ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE",
             "--export-summary DIR", "an exact proof (--sat)", "--symbol NAME (lossless GBA lift; no --proof-dir)"], &["--who-touches"]),
         ("check", &["Usage: custom-ir check", "--reach bbN", "--assert bbN:%V[OP RHS]",

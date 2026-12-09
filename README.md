@@ -519,6 +519,25 @@ though not in every step; see
 custom-ir pe Game.exe --index-all --jobs 12 --index-out game.index
 ```
 
+### Index scorecards
+
+`custom-ir scorecard INDEX [--per-function] [--output PATH]` extracts JSON
+metrics without loading the image. `scorecard_version` versions the metric
+definitions independently of the snapshot's wire schema. `index` identifies
+the image and its schema, view, ABI, and row counts; `totals` is the sum of
+per-function metrics. `--per-function` adds `functions`, sorted by address
+then context, with `[context, pc]` entries, names, and the same metric keys.
+
+`resolved_calls` counts direct call records (including external targets)
+and exhaustive indirect call sites not already recorded as direct at the
+same PC. The three indirect counts include both calls and jumps with a
+recorded inventory entry. `corroborated_slots` counts partially evidenced
+sites with a recorded dispatch slot, not unique offsets. Unknown effects,
+unresolved local transfers, and failures count flagged functions. Out-writes
+and return origins count records; type ports count typed input and output
+registers separately. These are counts of recorded evidence, not estimates
+of missing evidence.
+
 ### Formal and oracle checks (CI tier 2)
 
 These need Lean 4 (elan, or `LEAN_BIN`), the `z3` CLI and `uv`; no ROM. The

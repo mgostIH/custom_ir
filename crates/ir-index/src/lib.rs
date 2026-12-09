@@ -8,6 +8,7 @@ pub use edge::EdgeKind;
 pub mod driver;
 mod globals;
 mod query;
+pub mod scorecard;
 pub mod symbol;
 pub mod whole;
 
