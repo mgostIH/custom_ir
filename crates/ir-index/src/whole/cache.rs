@@ -88,39 +88,66 @@ impl Cache {
         self.limits.memory_bytes != 0 || self.limits.spool_bytes != 0
     }
 
+    /// The largest artifact any store can still keep.
+    fn limit(&self) -> usize {
+        let memory_left = self.limits.memory_bytes - self.profile.memory_bytes;
+        let spool_left = if self.spool_writable { self.limits.spool_bytes - self.profile.spool_bytes } else { 0 };
+        MAX_ARTIFACT_BYTES.min(memory_left.max(spool_left))
+    }
+
+    /// The largest artifact any store could ever keep: what encoding ahead of
+    /// the in-order store may produce.
+    pub fn ahead_limit(&self) -> usize {
+        MAX_ARTIFACT_BYTES.min(self.limits.memory_bytes.max(self.limits.spool_bytes))
+    }
+
     pub fn store(&mut self, f: &Function, source: Option<&Provenance>) -> Option<Stored> {
         if !self.enabled() {
             return None;
         }
-        self.store_encoded(Encoded::new(f, source))
+        let limit = self.limit();
+        self.scratch.clear();
+        if let Err(err) = encode(&mut self.scratch, limit, f, source) {
+            self.reject(&err);
+            return None;
+        }
+        self.keep()
     }
 
-    /// Keep an artifact encoded ahead of time, within what the budgets have
-    /// left now. It fits exactly when encoding against that limit would have.
+    /// Keep an artifact encoded ahead against [`Self::ahead_limit`], within what
+    /// the budgets have left now: it fits exactly when encoding against that
+    /// limit would have (every provenance site costs at least nine bytes, and
+    /// a capped write fails only past the cap).
     pub fn store_encoded(&mut self, encoded: Encoded) -> Option<Stored> {
         if !self.enabled() {
             return None;
         }
-        let memory_left = self.limits.memory_bytes - self.profile.memory_bytes;
-        let spool_left = if self.spool_writable { self.limits.spool_bytes - self.profile.spool_bytes } else { 0 };
-        let limit = MAX_ARTIFACT_BYTES.min(memory_left.max(spool_left));
         match encoded.0 {
-            Ok(bytes) if bytes.len() <= limit => self.scratch = bytes,
+            Ok(bytes) if bytes.len() <= self.limit() => self.scratch = bytes,
             Ok(_) => {
                 self.profile.capacity_rejections += 1;
                 return None;
             }
             Err(err) => {
-                if matches!(err.kind(), io::ErrorKind::FileTooLarge | io::ErrorKind::OutOfMemory) {
-                    self.profile.capacity_rejections += 1;
-                } else {
-                    self.profile.codec_rejections += 1;
-                }
+                self.reject(&err);
                 return None;
             }
         }
+        self.keep()
+    }
+
+    fn reject(&mut self, err: &io::Error) {
+        if matches!(err.kind(), io::ErrorKind::FileTooLarge | io::ErrorKind::OutOfMemory) {
+            self.profile.capacity_rejections += 1;
+        } else {
+            self.profile.codec_rejections += 1;
+        }
+    }
+
+    /// Keep the encoded artifact in `scratch`, in memory if it fits there.
+    fn keep(&mut self) -> Option<Stored> {
         let len = self.scratch.len();
-        if len <= memory_left {
+        if len <= self.limits.memory_bytes - self.profile.memory_bytes {
             self.profile.memory_bytes += len;
             return Some(Stored::Memory(std::mem::take(&mut self.scratch).into_boxed_slice()));
         }
@@ -148,6 +175,31 @@ impl Cache {
         file.seek(SeekFrom::Start(offset))?;
         file.write_all(&self.scratch)?;
         Ok(Stored::Spool { offset, len: self.scratch.len(), checksum: checksum(&self.scratch) })
+    }
+
+    /// A planner read that leaves no trace when it fails: the planner's own
+    /// read of the same body (see [`Self::body`]) then decides and reports.
+    pub fn body_ahead(&mut self, stored: &Stored) -> Option<Function> {
+        // Injected faults belong to the planner's own reads.
+        #[cfg(test)]
+        if self.planner_faults != 0 {
+            return None;
+        }
+        let mut bytes = match stored {
+            Stored::Memory(bytes) => &bytes[..],
+            Stored::Spool { offset, len, checksum: expected } => {
+                if self.read(*offset, *len).is_err() || checksum(&self.scratch) != *expected {
+                    return None;
+                }
+                &self.scratch[..]
+            }
+        };
+        let body = body_text(&mut bytes).and_then(|text| text::parse(text).ok())?;
+        match stored {
+            Stored::Memory(_) => self.profile.planner_memory_hits += 1,
+            Stored::Spool { .. } => self.profile.planner_spool_hits += 1,
+        }
+        Some(body)
     }
 
     pub fn body(&mut self, stored: &Stored) -> Option<Function> {
@@ -214,13 +266,18 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 /// An artifact encoded before its in-order store (see [`Cache::store_encoded`]),
-/// against the largest artifact any budget takes.
+/// against [`Cache::ahead_limit`].
 pub(super) struct Encoded(io::Result<Vec<u8>>);
 
 impl Encoded {
-    pub fn new(f: &Function, source: Option<&Provenance>) -> Self {
+    pub fn new(f: &Function, source: Option<&Provenance>, limit: usize) -> Self {
         let mut bytes = Vec::new();
-        Self(encode(&mut bytes, MAX_ARTIFACT_BYTES, f, source).map(|()| bytes))
+        Self(encode(&mut bytes, limit, f, source).map(|()| bytes))
+    }
+
+    /// Bytes it holds until stored.
+    pub fn bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, Vec::len)
     }
 }
 

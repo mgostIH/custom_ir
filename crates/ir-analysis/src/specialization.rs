@@ -400,8 +400,9 @@ impl Catalog {
         !self.captured && self.calls.iter().any(|call| call.possible_constants != 0)
     }
 
-    /// What [`Self::resolve`] reads from `f` under any request: the key each
-    /// call passes in every lane it may pass a constant in. Reads only `self`.
+    /// What [`Self::resolve`] reads from `f` for a request within each call's
+    /// possible constants (all `plan` asks for): the key each call passes in
+    /// every such lane. Reads only `self`.
     pub fn prescan(&self, f: &Function, context: RegisterContext<'_, '_>) -> Prescan {
         let Ok(ranges) = context.analyze(f, None, None) else { return Prescan { analyzed: false, keys: Vec::new() } };
         let keys = self.calls.iter().enumerate().flat_map(|(i, call)| {
@@ -412,8 +413,12 @@ impl Catalog {
     }
 
     /// [`Self::resolve`] from a [`Self::prescan`] of the same body: the
-    /// requested lanes' keys, in site and lane order.
-    pub fn resolve_prescanned(&mut self, prescan: &Prescan, masks: &[Mask]) {
+    /// requested lanes' keys, in site and lane order. False, changing
+    /// nothing, if a mask asks for a lane the prescan did not cover.
+    pub fn resolve_prescanned(&mut self, prescan: &Prescan, masks: &[Mask]) -> bool {
+        if self.calls.iter().zip(masks).any(|(call, &mask)| mask & !call.possible_constants != 0) {
+            return false;
+        }
         self.planned = prescan.analyzed;
         for &(i, n, key) in &prescan.keys {
             if masks.get(i).is_some_and(|&mask| mask & (1 << n) != 0) {
@@ -423,6 +428,7 @@ impl Catalog {
                 self.seeds.push((i, key));
             }
         }
+        true
     }
 
     /// False if the caller may still discover a key in the region pass, either

@@ -69,10 +69,27 @@ fn root(entry: Address) -> Result<Discovery, String> {
 
 /// Build with a default cache whose next `faults` planner reads fail.
 fn build(faults: usize, load: impl FnMut(Address) -> Result<Discovery, String>) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+    build_jobs(faults, 1, load)
+}
+
+fn build_jobs(faults: usize, jobs: usize, load: impl FnMut(Address) -> Result<Discovery, String>) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
     let mut cache = cache::Cache::new(CacheLimits::default());
     cache.planner_faults = faults;
     let entries = BTreeMap::from([(CALLER, "caller".to_owned())]);
-    build_cached(&entries, &AAPCS, &[], Limits::default(), BuildOptions::default(), cache, None, None, None, load)
+    build_cached(&entries, &AAPCS, &[], Limits::default(), BuildOptions { jobs, ..BuildOptions::default() }, cache, None, None, None, load)
+}
+
+/// Planning scans bodies ahead on workers when it has them, but a planner
+/// read that fails still fails for the function that asked, as one worker sees it.
+#[test]
+fn planner_faults_land_on_the_same_reads_with_workers() -> Result<(), String> {
+    for faults in [0, 1] {
+        let serial = build_jobs(faults, 1, root)?;
+        let parallel = build_jobs(faults, 4, root)?;
+        assert_eq!(serial.0, parallel.0, "faults {faults}");
+        assert_eq!(serial.1.canonical_cache.planner_read_errors, parallel.1.canonical_cache.planner_read_errors);
+    }
+    Ok(())
 }
 
 fn without(diagnostic: &str, mut functions: Vec<FunctionSummary>) -> Vec<FunctionSummary> {

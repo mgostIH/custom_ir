@@ -603,8 +603,10 @@ fn informative(kind: &DiagnosticKind) -> bool {
     matches!(kind, DiagnosticKind::MachineReturn | DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry)
 }
 
-/// Results the discovery workers may hold ahead of the in-order catalog loop.
+/// Results the discovery workers may hold ahead of the in-order catalog loop,
+/// and the encoded cache artifacts among them, at most.
 const DISCOVERY_AHEAD: usize = 512;
+const DISCOVERY_AHEAD_BYTES: usize = 256 << 20;
 
 /// A discovery callback threads may call at once ([`BuildOptions::discover`]).
 pub type Discover<'a> = dyn Fn(Address) -> Result<Discovery, String> + Sync + 'a;
@@ -621,7 +623,7 @@ struct Prefetched {
 
 fn catalog_entry(
     entry: Address, name: String, load: &mut impl FnMut(Address) -> Result<Discovery, String>,
-    limits: Limits, abi: &Abi<'_>, digests: bool, encode: bool,
+    limits: Limits, abi: &Abi<'_>, digests: bool, encode: Option<usize>,
 ) -> Prefetched {
     let mut item = CatalogEntry::new(entry, name);
     let start = Instant::now();
@@ -633,8 +635,8 @@ fn catalog_entry(
             if digests {
                 item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}", found.provenance.get(&entry)).as_bytes()));
             }
-            if encode {
-                encoded = Some(cache::Encoded::new(f, found.provenance.get(&entry)));
+            if let Some(limit) = encode {
+                encoded = Some(cache::Encoded::new(f, found.provenance.get(&entry), limit));
             }
         }
     }
@@ -643,8 +645,9 @@ fn catalog_entry(
 
 /// Discovery on worker threads ahead of the in-order catalog loop: the loop
 /// hands over each entry it queues, in its order, and takes each result in
-/// its own order. Workers run at most [`DISCOVERY_AHEAD`] results ahead,
-/// except for the entry the loop waits on.
+/// its own order. Workers run at most [`DISCOVERY_AHEAD`] results (and
+/// [`DISCOVERY_AHEAD_BYTES`] of artifacts) ahead, except for the entry the
+/// loop waits on.
 struct Prefetcher<'a> {
     state: Mutex<Ahead>,
     work: std::sync::Condvar,
@@ -659,6 +662,8 @@ struct Ahead {
     submitted: std::collections::HashSet<Address>,
     running: std::collections::HashSet<Address>,
     done: std::collections::HashMap<Address, Prefetched>,
+    /// Encoded artifact bytes in `done`.
+    bytes: usize,
     wanted: Option<Address>,
     closed: bool,
     panicked: bool,
@@ -693,6 +698,7 @@ impl<'a> Prefetcher<'a> {
         self.work.notify_all();
         loop {
             if let Some(found) = state.done.remove(&entry) {
+                state.bytes -= found.encoded.as_ref().map_or(0, cache::Encoded::bytes);
                 state.submitted.remove(&entry);
                 state.wanted = None;
                 self.work.notify_all();
@@ -708,31 +714,34 @@ impl<'a> Prefetcher<'a> {
     }
 
     fn worker(&self) {
-        // A panicking worker wakes the loop instead of leaving it waiting.
-        struct Signal<'s>(&'s Mutex<Ahead>, &'s std::sync::Condvar);
-        impl Drop for Signal<'_> {
+        // A panicking worker wakes the loop and the other workers.
+        struct Signal<'s, 'a>(&'s Prefetcher<'a>);
+        impl Drop for Signal<'_, '_> {
             fn drop(&mut self) {
                 if std::thread::panicking() {
-                    schedule::lock(self.0).panicked = true;
-                    self.1.notify_all();
+                    schedule::lock(&self.0.state).panicked = true;
+                    self.0.ready.notify_all();
+                    self.0.work.notify_all();
                 }
             }
         }
-        let _signal = Signal(&self.state, &self.ready);
+        let _signal = Signal(self);
         let mut state = schedule::lock(&self.state);
         loop {
-            let held = state.running.len() + state.done.len();
-            if let Some(&entry) = state.queue.front() && (held < DISCOVERY_AHEAD || state.wanted == Some(entry)) {
+            if state.closed || state.panicked {
+                return;
+            }
+            let room = state.running.len() + state.done.len() < DISCOVERY_AHEAD && state.bytes < DISCOVERY_AHEAD_BYTES;
+            if let Some(&entry) = state.queue.front() && (room || state.wanted == Some(entry)) {
                 state.queue.pop_front();
                 state.running.insert(entry);
                 drop(state);
                 let found = (self.run)(entry);
                 state = schedule::lock(&self.state);
                 state.running.remove(&entry);
+                state.bytes += found.encoded.as_ref().map_or(0, cache::Encoded::bytes);
                 state.done.insert(entry, found);
                 self.ready.notify_all();
-            } else if state.closed {
-                return;
             } else {
                 state = self.work.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
@@ -758,10 +767,10 @@ fn collect_catalog(
     seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
     digests: bool,
 ) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
-    let Some((discover, jobs)) = parallel else {
+    let Some((discover, jobs)) = parallel.filter(|_| !entries.is_empty()) else {
         return catalog_loop(entries, limits, load, None, peaks, cache, guarded, planning, seed_code, digests);
     };
-    let encode = cache.enabled();
+    let encode = cache.enabled().then(|| cache.ahead_limit());
     let run = |a: Address| catalog_entry(a, entry_name(entries, a), &mut |a| discover(a), limits, guarded.abi, digests, encode);
     let pool = Prefetcher::new(&run);
     std::thread::scope(|scope| {
@@ -772,7 +781,8 @@ fn collect_catalog(
             }
         }
         let closing = Closing(&pool);
-        let workers = (0..jobs).take_while(|_| std::thread::Builder::new().spawn_scoped(scope, || pool.worker()).is_ok()).count();
+        let workers = (0..jobs.min(DISCOVERY_AHEAD))
+            .take_while(|_| std::thread::Builder::new().spawn_scoped(scope, || pool.worker()).is_ok()).count();
         let pool = (workers != 0).then_some(closing.0);
         catalog_loop(entries, limits, load, pool, peaks, cache, guarded, planning, seed_code, digests)
     })
@@ -846,7 +856,7 @@ fn catalog_loop(
         };
         let prefetched = match pool {
             Some(pool) => pool.take(entry),
-            None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded.abi, digests, false),
+            None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded.abi, digests, None),
         };
         let Prefetched { found, mut item, encoded, elapsed } = prefetched;
         let start = Instant::now();
@@ -1565,29 +1575,34 @@ fn build_once(
     let mut plan_reads = Duration::ZERO;
     // With workers to spare, every body planning may scan is scanned at once,
     // beforehand: the keys a call passes do not depend on the lanes its callees
-    // will ask for. `Some(None)`: the cache read failed, and planning rediscovers.
-    let mut prescans: Vec<Option<Option<(specialization::Prescan, Duration)>>> = (0..catalog.len()).map(|_| None).collect();
+    // will ask for. A body the prescan could not read is read (and any failure
+    // reported) by planning itself, only if planning asks for it.
+    let mut prescans: Vec<Option<(specialization::Prescan, Duration)>> = (0..catalog.len()).map(|_| None).collect();
     if jobs > 1 {
         let wanted: Vec<usize> = (0..catalog.len()).filter(|&i| catalog[i].canonical.is_some() && hints[i].may_resolve()).collect();
         let shared = Mutex::new(&mut cache);
         let next = AtomicUsize::new(0);
         type Scanned = (Option<(specialization::Prescan, Duration)>, Duration);
         let done: Vec<Mutex<Option<Scanned>>> = wanted.iter().map(|_| Mutex::new(None)).collect();
+        let work = || loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&i) = wanted.get(k) else { break };
+            let start = Instant::now();
+            let body = catalog[i].canonical.as_ref().and_then(|stored| schedule::lock(&shared).body_ahead(stored));
+            let read = start.elapsed();
+            let scanned = body.map(|f| {
+                let start = Instant::now();
+                let prescan = hints[i].prescan(&f, guarded);
+                (prescan, start.elapsed())
+            });
+            *schedule::lock(&done[k]) = Some((scanned, read));
+        };
+        // Bodies no worker took stay unscanned: planning reads them itself.
         std::thread::scope(|scope| {
             for _ in 0..jobs.min(wanted.len()) {
-                scope.spawn(|| loop {
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&i) = wanted.get(k) else { break };
-                    let start = Instant::now();
-                    let body = catalog[i].canonical.as_ref().and_then(|stored| schedule::lock(&shared).body(stored));
-                    let read = start.elapsed();
-                    let scanned = body.map(|f| {
-                        let start = Instant::now();
-                        let prescan = hints[i].prescan(&f, guarded);
-                        (prescan, start.elapsed())
-                    });
-                    *schedule::lock(&done[k]) = Some((scanned, read));
-                });
+                if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                    break;
+                }
             }
         });
         for (&i, slot) in wanted.iter().zip(done) {
@@ -1597,21 +1612,19 @@ fn build_once(
             if let Some((_, elapsed)) = &scanned {
                 catalog[i].times.abstract_analysis += *elapsed;
             }
-            prescans[i] = Some(scanned);
+            prescans[i] = scanned;
         }
     }
     let demands = specialization::plan(&mut hints, &indices, &components, &component, abi,
         |i, hints, masks, lanes| {
             let item = &mut catalog[i];
             let Some(stored) = item.canonical.as_ref() else { return; };
-            let prescanned = prescans[i].take();
-            if let Some(Some((prescan, elapsed))) = &prescanned {
-                hints.resolve_prescanned(prescan, masks);
-                planning.scan(lanes, *elapsed);
+            if let Some((prescan, elapsed)) = prescans[i].take() && hints.resolve_prescanned(&prescan, masks) {
+                planning.scan(lanes, elapsed);
                 return;
             }
             let start = Instant::now();
-            let read = if prescanned.is_some() { None } else { cache.body(stored) };
+            let read = cache.body(stored);
             let body = match read {
                 Some(f) => Some(f),
                 None => {
