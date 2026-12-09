@@ -2234,3 +2234,95 @@ holds the scripts, logs, scaling and A/B tables, profiles, non-PE `jobs 1`
 indexes, diffs and RE query transcripts, and omits all input images, executables
 and PE indexes (`built-indexes.sha256` records every built index's SHA-256).
 Verify after extraction with `sha256sum --quiet -c contents.sha256`.
+
+## 25. Round 23: exact Retypd work and seekable queries
+
+Frozen Rust commit `3742ce84dc58`; release CLI SHA-256
+`9e63cb278e425f034999caacf4471d23391d6f5185f222563d31278a0b5ebcb8`.
+Wall times are seconds and peak RSS is in KiB as recorded. Scaling records
+are decoded record lines, not function counts.
+
+### Uncontended baseline (`6cd9ea13cac6`) vs Round 23 (`3742ce84dc58`) A/B
+
+Measured serially; arrows show baseline → freeze. Retypd phase counters are
+accumulated microseconds, not elapsed wall time.
+
+| Build | Jobs | Wall s | Speedup | Peak RSS KiB | `retypd_us` | `affine_projection_us` | `scheme_projection_us` | `widened_region_retries` |
+|---|---:|---|---:|---|---|---|---|---|
+| `sqlite3.alone` | 1 | 183.04 → 155.64 | 1.176× | 593276 → 474436 | 148899811 → 123756299 | 75003767 → 61664467 | 17374805 → 13347131 | 389 → 389 |
+| `sqlite3.alone` | 12 | 23.87 → 21.55 | 1.108× | 3212848 → 2883756 | 154931582 → 131996395 | 79504314 → 66083174 | 18095095 → 14325337 | 389 → 389 |
+| `fmod.alone` | 1 | 234.08 → 195.78 | 1.196× | 1758580 → 1302180 | 152969439 → 122173143 | 20184105 → 16641762 | 42180004 → 29914617 | 48 → 48 |
+| `fmod.alone` | 12 | 25.91 → 22.28 | 1.163× | 3551200 → 3060000 | 177957475 → 147786620 | 22204776 → 19051812 | 49656583 → 35322556 | 48 → 48 |
+| `GeometryDash.alone` | 1 | 233.0 → 209.66 | 1.111× | 1021128 → 882660 | 103427597 → 87280003 | 14393111 → 11855914 | 22030815 → 16487720 | 27 → 27 |
+| `GeometryDash.alone` | 12 | 30.28 → 27.04 | 1.120× | 3158956 → 2874828 | 133591471 → 115571038 | 17965293 → 15405510 | 27560191 → 21464279 | 27 → 27 |
+| `GeometryDash.linked` | 1 | 310.63 → 277.44 | 1.120× | 1398208 → 1182124 | 157258613 → 132199033 | 24719528 → 20490139 | 33717422 → 24549982 | 42 → 42 |
+| `GeometryDash.linked` | 12 | 39.21 → 34.97 | 1.121× | 3251812 → 2945296 | 204412875 → 175915542 | 31136132 → 26779076 | 42820504 → 32520013 | 42 → 42 |
+| `libcocos2d.alone` | 1 | 25.93 → 23.24 | 1.116× | 945980 → 794472 | 11552420 → 9536599 | 1562948 → 1191611 | 2961857 → 2068885 | 2 → 2 |
+| `libcocos2d.alone` | 12 | 3.87 → 3.31 | 1.169× | 1451184 → 1262088 | 14418445 → 12244493 | 1830334 → 1491103 | 3441488 → 2512757 | 2 → 2 |
+| Classic Emerald | 1 | 78.28 → 68.49 | 1.143× | 666604 → 615732 | 28435701 → 22886893 | 4304109 → 3606959 | 4042255 → 2806334 | 12 → 12 |
+| Classic Emerald | 12 | 9.13 → 8.14 | 1.122× | 1822740 → 1644968 | 34408893 → 29847590 | 5154177 → 4585158 | 4988422 → 3635144 | 12 → 12 |
+
+Both projection counters fell in each measured pair while widened retries
+were unchanged. The pairs compare complete freeze builds to the audit
+baseline, not Retypd in isolation.
+
+### 13-build parallel scaling & determinism (`3742ce84dc58`)
+
+| Build | Records | Index bytes | jobs 1 s | jobs 4 s | jobs 8 s | jobs 12 s | ×12 | RSS 1 KiB | RSS 12 KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SM64 (`sm64-default`) | 2303 | 594540 | 22.71 | 7.00 | 4.35 | 3.56 | 6.38 | 370612 | 1301748 |
+| Classic Emerald | 40551 | 4127822 | 68.49 | 19.17 | 10.61 | 8.14 | 8.41 | 615732 | 1644968 |
+| `cpp_hard` | 165 | 18740 | 0.17 | 0.08 | 0.07 | 0.07 | 2.43 | 37696 | 54076 |
+| `rust_hard` | 734 | 243800 | 26.18 | 10.12 | 8.25 | 7.91 | 3.31 | 309988 | 1281348 |
+| `zlib1.alone` | 316 | 204995 | 5.27 | 1.79 | 1.40 | 1.37 | 3.85 | 194088 | 547284 |
+| `libExtensions.alone` | 2322 | 783686 | 1.67 | 0.51 | 0.36 | 0.31 | 5.39 | 81672 | 188640 |
+| `libExtensions.linked` | 2325 | 1744612 | 2.57 | 1.13 | 0.93 | 0.89 | 2.89 | 299572 | 375852 |
+| `libcocos2d.alone` | 11823 | 10856068 | 23.24 | 7.14 | 4.29 | 3.31 | 7.02 | 794472 | 1262088 |
+| `libcocos2d.linked` | 11824 | 10909943 | 23.47 | 7.13 | 4.20 | 3.31 | 7.09 | 800520 | 1301504 |
+| `sqlite3.alone` | 2007 | 1421835 | 155.64 | 43.44 | 29.78 | 21.55 | 7.22 | 474436 | 2883756 |
+| `fmod.alone` | 5119 | 4653713 | 195.78 | 53.73 | 29.52 | 22.28 | 8.79 | 1302180 | 3060000 |
+| `GeometryDash.alone` | 17047 | 5983761 | 209.66 | 61.09 | 34.53 | 27.04 | 7.75 | 882660 | 2874828 |
+| `GeometryDash.linked` | 17052 | 6216665 | 277.44 | 82.51 | 48.52 | 34.97 | 7.93 | 1182124 | 2945296 |
+
+All **39 / 39** multi-job comparisons are byte-identical to their `jobs 1`
+index (`jobs 4`, `8` and `12` for each build).
+
+### Incremental `--index-reusable` / `--reuse-index`
+
+| Build | Cold s | Warm s | Replayed / analyzed components | Cold = warm bytes |
+|---|---:|---:|---|---|
+| SM64, jobs 1 | 22.81 | 4.82 | 2300 / 0 | yes |
+| SM64, jobs 12 | 3.59 | 0.92 | 2300 / 0 | yes |
+| `GeometryDash.linked`, jobs 1 | 267.53 | 56.06 | 15690 / 185 | yes |
+| `GeometryDash.linked`, jobs 12 | 37.67 | 12.15 | 15690 / 185 | yes |
+| Proved Emerald over a default build, jobs 12 | 11.17 | 11.02 | 9680 / 6223 | yes |
+
+All **7 / 7** comparisons are byte-identical, including the two cold
+`jobs 1 == jobs 12` comparisons; all 11 profiles report `reuse_fallback: false`.
+The Emerald comparison is against the proved cold index; its warm build
+reuses the default index, which took 11.16 s to build.
+
+### Track 4: `WorkspaceSession` / QIDX v2 query latency
+
+Cold timings are medians of five fresh-process runs per path; the OS page
+cache was not dropped. Warm timings are medians of 50 request/response round
+trips after the first response in one cached `--batch` process.
+
+| Standalone archive | Selector | Cold archive ms | Cold `.qidx` ms | Warm batch ms | Cache build ms | Cache bytes | Stdout byte-identical |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `libcocos2d.dll` | `CCNode::update` | 437.573 | 31.960 | 1.073 | 566.887 | 29693251 | yes |
+| `GeometryDash.exe` | `0x140001040` | 217.247 | 22.604 | 0.053 | 568.014 | 80248406 | yes |
+| `sqlite3.dll` | `sqlite3_open` | 71.757 | 5.698 | 0.151 | 118.548 | 11722644 | yes |
+
+### Reproduction
+
+Use the archived `cert.sh` from the repository root with its recorded input
+paths and frozen CLI; see the archived `SUMMARY.md` for the gate matrix,
+commands' results, index hashes and query-output digests. The scaling,
+baseline A/B and reusable runs have separate stages; `re/` contains the
+selected function-query transcripts.
+
+Evidence: `~/.cache/custom_ir-round23-3742ce84dc-evidence.tar.gz` (SHA-256
+`ecf002d8c9feca0f2557e1e4e645ed04da2ba75bf1e1b452ca2c991c156ca596`,
+331 files verified). Verify after extraction with
+`sha256sum --quiet -c contents.sha256`.

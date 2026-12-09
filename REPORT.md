@@ -9,6 +9,77 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 23: linked dispatch, scoped receipts, realigned frames & seekable queries — freeze `3742ce84dc58`
+
+Rust freeze `3742ce84dc583bb70e47915dede1d4325e8e421b`; baseline
+`6cd9ea13cac6`; release CLI SHA-256
+`9e63cb278e425f034999caacf4471d23391d6f5185f222563d31278a0b5ebcb8`.
+The verified evidence archive is `~/.cache/custom_ir-round23-3742ce84dc-evidence.tar.gz`
+(SHA-256 `ecf002d8c9feca0f2557e1e4e645ed04da2ba75bf1e1b452ca2c991c156ca596`,
+331 files verified). A/B, scaling, determinism, reuse and query latency are in
+[PROFILE §25](PROFILE.md#25-round-23-exact-retypd-work-and-seekable-queries).
+
+| Track | What changed | What it does not establish |
+|---|---|---|
+| 1 — index and analysis (`42c1880`, `b6c06a5`, `571ef4b`, `7ccb582`) | Adds deterministic `custom-ir scorecard`, scoped Rust v0 name lookup, and separate modules behind the value and effects analysis facades. The freeze archive schema is V17. | A scorecard measures recorded evidence, not missing coverage. Scoped lookup is not a general-purpose symbol demangler. |
+| 2 — exact Retypd work (`270cdfb`) | Compacts scheme relations and sketch tags, indexes live copy transit, affine demand states and original field observations, shares imported effects, and moves cache checksums and decoding out of the spool mutex. | Does not change the projection budget, constraint order, published precision or SCC worker admission. The freeze A/B measures the whole change set, not any one optimization. |
+| 3A — linked dispatch (`6bbeed5`, `fe8a26a`, `06524b1`, `3742ce8`) | V17 transports bounded immutable dispatch prefixes and explicit table relocations. Exact receiver-linked initializer writes can corroborate an indirect site while preserving the library, table and slot provenance. | A foreign table coordinate is not a machine value, and a linked candidate does not close a site. In linked `GeometryDash.exe`, initializer writes were observed but none placed; the harvested index has no linked tables, entries or slots. |
+| 3B — unwind-free Win64 virtual methods (`9b4d721`, `9e65cd0`, `d43e9f6`) | Recovers strict leaf roots in stored immutable DIR64 pointer runs only with a corroborating receiver-linked store and dispatch witness. Matching entry-vptr displacement and proved receiver relays keep unrelated hierarchies out of the leaf join. Linked `GeometryDash.exe` records 185 roots and 18 leaf-backed sites. | Not a blanket relocation-based root rule or exhaustive dispatch. Ambiguous receivers and incomparable tables or relays do not authorize leaf targets; the counts do not measure missed overrides. |
+| 3C — scoped receipts (`28938c2`, `0195e4b`, `ad06cd6`, `213b047`) | Proves the Emerald helper's `entry(r1) >= 4 => exit(r0) <u entry(r1)` bound, discharged only from caller facts; sharpens `GetNatureFromPersonality` from `[0, 255]` to `[0, 24]`. The x86-64 `RET+8` projection uses independently checked DRAT and a strict frame check bound to the bytes and ABI and replayed on admission. | Guarded observations are not executable L3 assumptions or canonical discovery inputs. An unproved divisor guard gives no bound; a damaged return slot or wrong exit SP gives no stack-return receipt. |
+| 3D — realigned frames (`5737ed7`) | Separates entry-anchored spills, home space and return slot from locals below the dynamically aligned SP; checks alignment, restoration and ABI call floors. | Does not infer a frame when the two regions cannot be shown disjoint. Banked FP/vector ABI lanes remain out of scope: recovering stack addresses does not establish argument, result or preservation rules for a separate register bank. |
+| 4 — indexed queries (`fd23290`, `398ae1d`, `06524b1`) | `WorkspaceSession` retains query state, and QIDX v2 seeks validated rows from a cache bound to the exact archive bytes and schema. Archive, cache and JSON-lines batch paths share selection and rendering. | QIDX is not a replacement archive or interchangeable across different archive bytes. The latency sweep is measured, not a bound for arbitrary queries. |
+
+### Live reverse-engineering & real-binary observations (in the evidence archive)
+
+* **`GeometryDash.exe`: local evidence vs linked evidence.** The linked
+  scorecard records 3,651 corroborated slots; these are not linked-library
+  slots. `re/GeometryDash-linked-metrics.json` records 14 initializer-write
+  rows in 14 functions, none placed, and zero linked tables, entries or
+  slots. The initializer at `0x140040830/ctx0` is an example of a recorded
+  write, not proof of a class-wide initializer or stable vptr.
+  The harvested outputs do not independently identify a derived-vptr
+  overwrite or include standalone real-table probe transcripts.
+* **`GeometryDash.exe`: strict leaf evidence.**
+  `re/GeometryDash-leaf-vtable-root.txt` records root `0x14004beb0/ctx0`
+  with table `0x140754668`, slot address `0x140754a00` and vptr store
+  `0x1402089a4`. `re/GeometryDash-leaf-vtable-site.txt` shows the
+  `0x140046310/ctx0` row also retains open sites; leaf corroboration is
+  not closure of the function's indirect transfers.
+* **Rust v0 scoped lookup (`rust_hard`).** The archived queries resolve
+  `Formatter::debug_tuple_field1_finish` to `0x5555555a71d0/ctx0` and
+  `PushConstOp::exec` to `0x55555556f120/ctx0`, keeping the original `_R...`
+  names in the output.
+* **Receipt controls.** `re/emerald-proved-ScrCmd_random.txt` and the receipt
+  gate report no guarded conclusion when the divisor may be zero.
+  `re/x86-ret8.txt` reports an independently checked DRAT refutation for
+  normal return with an intact slot and `exit SP = entry SP + 8`; `bad_slot`
+  and `bad_sp` are rejected.
+
+### Verification, exceptions and next ideas
+
+* Release, freeze IR/index (**180 / 180**), workspace Clippy
+  (`-D warnings`, **zero Clippy warnings**), and workspace tests
+  (**1,562 passed, 0 failed, 33 ignored**) passed. Sibling Cargo manifest
+  warnings are not Clippy diagnostics.
+* Lean: **17 / 17**; tracked Lean source scan: **zero proof escapes**.
+  Native x86 differential: **248,200 native cases, zero mismatches**;
+  the log separately reports unsupported cases.
+* Fuzz: **44 passed, 0 failed, 2 ignored**, **13 / 13** mutant controls
+  killed. Slot join: **4 / 4** mutants killed per seed over three seeds
+  (4,096 cases at `0xdee95eed`, 16,384 each at `0x1` and `0x5eed2121`).
+* x86 benchmarks plus Emerald receipts: **5 / 5 combined**. ELF/PE link:
+  **8 / 8**. x86-64 `RET+8`: **1 / 1**.
+* Determinism: **39 / 39** byte-identical across the parallel scaling
+  sweep, and **7 / 7** reusable comparisons byte-identical, with no reuse
+  fallback.
+* Next high-signal directions:
+  1. **Fresh-object and allocator contracts** under explicit
+     `ValidHeapLifetime`; do not infer freshness from an observed write.
+  2. **Retypd shape-indexed field points-to** to distinguish receivers and
+     subobjects without merging unrelated hierarchies by vptr offset alone.
+  3. **Banked FP/vector ABI lanes:** model their argument, return and
+     preservation rules independently of stack-frame recovery.
+
 ## Round 22: Win64 frames & canaries, fat-pointer vtables, virtual tail jumps, projection & slot speedups — freeze `638e3a5f80`
 
 Rust freeze `638e3a5f802f86cb2aa37971ab387352213d25c4`; the release CLI's SHA-256

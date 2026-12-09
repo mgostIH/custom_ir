@@ -123,7 +123,7 @@ evidence in a brief annotates live machine sites; it is not a proof premise.
 `--verbose` includes index assumptions. See [PROFILE §10](PROFILE.md#10-round-8-bounded-comparisons)
 for a measured example of choosing a narrower contract.
 
-Since schema V16 a computed call or frame-verified virtual tail jump
+In the current index schema (V17), a computed call or frame-verified virtual tail jump
 (`IndirectJump` leaving at the entry stack pointer with the return address in
 place) through a dispatch slot, `*(*(obj + vptr) + slot)`, records the slot
 displacement and, when known, the non-stack `vptr` displacement, printed as
@@ -152,7 +152,9 @@ at a specific indirect site. The resulting `linked-library` candidate names
 the library's table and slot; it does not close the site or prove it executes.
 An unresolved slot or conflicting initializer is not a linked target.
 
-`query INDEX --function NAME` prints two kinds of register facts under
+`query INDEX --function NAME` accepts scoped Rust v0 (`_R...`) selectors.
+Decoded paths include inherent and trait methods, while the output retains
+the original symbol. The query prints two kinds of register facts under
 separate headings. *Return values* are proved at every modeled return of the
 function, for any caller (or only for calls that establish a stated link
 mode). *Known-caller arguments* describe what known direct call sites hold in
@@ -198,7 +200,7 @@ to such a callee may read the field back; rows doing so are
 `guarded-effects`, and (V14) of their local accesses only those whose address
 may rest on such a reload carry the private-stack caveat. `custom-ir diff A.index B.index --summary` totals what
 changed between two snapshots: rows gaining or losing each flag, facts (including
-V16 indirect-site dispatch slots when both snapshots carry them), `via_call`
+indirect-site dispatch slots when both snapshots carry them), `via_call`
 witnesses, matched-row structural type-signature totals (`input_types`,
 `output_types`, `shapes`, summarized without counting toward
 `changed_functions`), and the most changed functions.
@@ -526,6 +528,15 @@ though not in every step; see
 custom-ir pe Game.exe --index-all --jobs 12 --index-out game.index
 ```
 
+### Seekable index queries
+
+`custom-ir query INDEX --write-query-cache PATH` builds a QIDX v2 sidecar
+bound to the archive's exact bytes and schema; it does not rewrite the
+archive. Use `custom-ir query INDEX --cache PATH --function NAME` for a
+targeted lookup or `custom-ir query INDEX --cache PATH --batch` for a
+JSON-lines session. `WorkspaceSession` retains query state between requests;
+archive, cached and batch queries share selection and rendering.
+
 ### Index scorecards
 
 `custom-ir scorecard INDEX [--per-function] [--output PATH]` extracts JSON
@@ -544,6 +555,10 @@ unresolved local transfers, and failures count flagged functions. Out-writes
 and return origins count records; type ports count typed input and output
 registers separately. These are counts of recorded evidence, not estimates
 of missing evidence.
+
+Round 23 certification includes scorecards for the scaling sweep. Compare
+recorded counts under the same evidence scope; a partially corroborated
+dispatch slot is not a closed site.
 
 ### Formal and oracle checks (CI tier 2)
 
@@ -629,7 +644,7 @@ their regeneration commands.
 
 ## Further reading
 
-- [`REPORT.md`](REPORT.md): current state and the latest verification results
+- [Round 23 report](REPORT.md#round-23-linked-dispatch-scoped-receipts-realigned-frames--seekable-queries--freeze-3742ce84dc58): V17 linked dispatch evidence, strict Win64 leaf roots, scoped receipts, dynamically realigned frames and seekable queries
 - [`PLAN.md`](PLAN.md): the original plan with a status map
-- [`PROFILE.md`](PROFILE.md): whole-ROM performance profiles
+- [Round 23 measurements](PROFILE.md#25-round-23-exact-retypd-work-and-seekable-queries): baseline A/B, parallel scaling, incremental reuse and QIDX query latency
 - [`docs/HISTORY.md`](docs/HISTORY.md): milestone-by-milestone history and metrics
