@@ -237,6 +237,9 @@ impl Index {
                         write!(out, "  slot candidate {} from table {} stored by {writer_name} bb{}.{} at {at}; read at slot {}",
                             writer.target, names.object_labels().address(slot.table(writer.base)), writer.block, writer.instruction,
                             names.object_labels().address(writer.base))?;
+                    } else if site.reason.as_deref() == Some("shape_scoped_callback_field") {
+                        write!(out, "  store candidate {} by {writer_name} bb{}.{} at {at} writing shape field {:+#x}",
+                            writer.target, writer.block, writer.instruction, writer.base as i64)?;
                     } else {
                         write!(out, "  store candidate {} by {writer_name} bb{}.{} at {at} writing {}",
                             writer.target, writer.block, writer.instruction, names.object_labels().address(writer.base))?;

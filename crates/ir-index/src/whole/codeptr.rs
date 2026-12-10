@@ -139,7 +139,7 @@ impl Collected {
         if locations.any(|location| !(1..=8).contains(&location.bytes) || location.stride != 0 && location.count == Some(0)) {
             return Err("a code-pointer location names no cell".into());
         }
-        Ok(())
+        self.callbacks.validate()
     }
 }
 

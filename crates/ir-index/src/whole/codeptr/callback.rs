@@ -1,6 +1,6 @@
 //! Bounded candidate joins by exact cell, or by an observed structural field.
 //! Shape matches are not heap aliases or statements about when a store ran.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{cell::Cell, collections::{BTreeMap, BTreeSet}};
 
 use ir_analysis::{Analysis, codeptr::{IndirectSite, Location, Origin}, model::{Strength, Tag}};
 use ir_core::{ast::{Binary, BlockId, Endian, Function, Op, Operand, ValueId, Width}, provenance::{Address, Site}};
@@ -12,6 +12,7 @@ use crate::{CodePtrConditions, FieldWriter, Pc};
 const MAX_SHAPE_FIELDS: usize = 32;
 const MAX_ALTERNATIVES: usize = 16;
 const MAX_SHAPE_BUCKET: usize = 128;
+const JOIN_WORK: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 struct Field {
@@ -35,6 +36,24 @@ pub(super) struct Facts {
 impl Facts {
     pub(super) fn is_empty(&self) -> bool { self.stores.is_empty() && self.loads.is_empty() }
 
+    pub(super) fn validate(&self) -> Result<(), String> {
+        let valid = |key: &Key| match key {
+            Key::Cell(loc) => (1..=8).contains(&loc.bytes) && (loc.stride == 0 || loc.count != Some(0)),
+            Key::Shape { field, features } => {
+                !features.is_empty() && features.len() <= MAX_SHAPE_FIELDS
+                    && features.is_sorted_by(|a, b| a.0 < b.0)
+                    && features.iter().all(|&(other, tag)| tag < 16 && !overlaps(*field, other))
+            }
+        };
+        if !self.loads.is_sorted_by(|a, b| a.0 < b.0)
+            || self.loads.iter().any(|(_, key)| !valid(key))
+            || self.stores.iter().any(|(site, key, ..)| !matches!(site, Site::Inst(..)) || !valid(key))
+        {
+            return Err("invalid callback join evidence".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn collect(owner: Address, f: &Function, a: &Analysis, facts: &ir_analysis::codeptr::Facts) -> Self {
         if facts.callback_stores.is_empty() && facts.callback_loads.is_empty() { return Self::default(); }
         let defs: BTreeMap<_, _> = f.blocks.iter().flat_map(|b| b.insts.iter())
@@ -49,6 +68,7 @@ impl Facts {
         let key = |at: Site| {
             let inst = site(at)?;
             let (Op::ReadMem(access) | Op::WriteMem(access), Some(addr)) = (&inst.op, inst.args.first()) else { return None };
+            if !(8..=64).contains(&access.width.bits()) || !access.width.bits().is_multiple_of(8) { return None; }
             let big = access.endian == Endian::Big;
             if frame_sites.contains(&at) || a.strided.contains_key(&(owner, at)) { return None; }
             let address = match addr {
@@ -113,16 +133,21 @@ fn split(op: &Operand, defs: &BTreeMap<ValueId, &ir_core::ast::Inst>) -> Option<
 }
 
 fn compatible(reader: &[(Field, u8)], writer: &[(Field, u8)]) -> bool {
-    // Compare shared observed fields. Missing observations alone are not a
-    // contradiction, but do not use a shape unless one non-callback field
-    // independently corroborates the match. Reject competing layouts rather
-    // than unioning unrelated structs which happen to use the same offset.
+    // Missing observations are not proof of incompatibility. Require an
+    // independent exact coordinate; wider block copies can overlap a scalar
+    // field without implying a different layout.
     let mut matched = false;
     for &(from, kinds) in reader {
-        for &(to, stored) in writer {
-            if !overlaps(from, to) { continue; }
-            if from != to || kinds != 0 && stored != 0 && kinds & stored == 0 { return false; }
+        let exact = writer.binary_search_by_key(&from, |&(f, _)| f).ok();
+        if let Some(i) = exact {
+            let stored = writer[i].1;
+            if kinds != 0 && stored != 0 && kinds & stored == 0 { return false; }
             matched = true;
+        }
+        if exact.is_none() && from.width.bits() <= 64 && writer.iter().any(|&(to, _)| {
+            to.width.bits() <= 64 && overlaps(from, to) && reader.binary_search_by_key(&to, |&(f, _)| f).is_err()
+        }) {
+            return false;
         }
     }
     matched
@@ -138,10 +163,13 @@ struct Writer {
     conditions: CodePtrConditions,
 }
 
+type ShapeWriters<'a> = BTreeMap<&'a [(Field, u8)], Vec<Writer>>;
+
 #[derive(Default)]
 pub(super) struct Index<'a> {
     cells: BTreeMap<Location, Vec<Writer>>,
-    shapes: BTreeMap<Field, BTreeMap<&'a [(Field, u8)], Vec<Writer>>>,
+    shapes: BTreeMap<Field, ShapeWriters<'a>>,
+    spent: Cell<usize>,
 }
 
 pub(super) struct Answer {
@@ -186,8 +214,14 @@ impl<'a> Index<'a> {
             (Key::Shape { .. }, Some(_)) => "shape_scoped_callback_table_slot",
             (Key::Shape { .. }, None) => "shape_scoped_callback_field",
         };
+        let charge = |steps: usize| {
+            let consumed = self.spent.get().saturating_add(steps);
+            self.spent.set(consumed);
+            (consumed <= JOIN_WORK).then_some(())
+        };
         let mut answer = Answer { targets: BTreeSet::new(), writers: Vec::new(), conditions: CodePtrConditions::default(), truncated: false, reason };
         let mut add = |writer: &Writer| -> Option<()> {
+            charge(1)?;
             let (base, raw) = match slot {
                 Some((offset, access)) if writer.table && offset >= 0 => {
                     let width = u64::from(access.width.bits() / 8);
@@ -196,6 +230,7 @@ impl<'a> Index<'a> {
                     let Some(image) = image else { return Some(()) };
                     let word = ir_core::ast::Access { align: width as u16, ..access };
                     for i in 0..offset.unsigned_abs() / width {
+                        charge(1)?;
                         let at = writer.value + i * width;
                         if !image.read(at, word).is_some_and(|bits| {
                             let raw = bits.low_u64();
@@ -205,7 +240,10 @@ impl<'a> Index<'a> {
                     let Some(raw) = image.read(base, access) else { return Some(()) };
                     (base, raw.low_u64())
                 }
-                None if !writer.table => (0, writer.value),
+                None if !writer.table => {
+                    let Key::Shape { field, .. } = key else { return Some(()) };
+                    (field.offset as u64, writer.value)
+                }
                 _ => return Some(()),
             };
             let Some(target) = decode(raw) else { return Some(()) };
@@ -233,6 +271,7 @@ impl<'a> Index<'a> {
                 let shapes = self.shapes.get(field)?;
                 if shapes.len() > MAX_SHAPE_BUCKET { return None; }
                 for (other, writers) in shapes {
+                    charge(features.len() * other.len())?;
                     if compatible(features, other) {
                         if writers.len() > MAX_SHAPE_BUCKET { return None; }
                         for writer in writers { add(writer)?; }
@@ -267,11 +306,15 @@ mod tests {
             vptr: Some(24), linked_table: None,
         }), ..direct(n) };
         let write = Site::Inst(BlockId(7), 3);
+        let wider_view = Key::Shape {
+            field: field(24, Width::B64),
+            features: vec![(field(8, Width::try_from(128)?), 0), (field(16, Width::B32), 1)],
+        };
         let stores = vec![
             (write, shape(24, 1), 0x100, false),
             (write, shape(24, 4), 0x108, false),
             (write, shape(32, 1), 0x110, false),
-            (write, shape(24, 1), 0x200, true),
+            (write, wider_view, 0x200, true),
             (write, cell(0x500), 0x200, true),
         ];
         let mut collected = BTreeMap::from([

@@ -875,3 +875,60 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn copied_callbacks_replay_and_parallelize_without_closing_mutable_cells() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let guest = scratch.path("callback.exe");
+    let mut image = PeBuilder::new(false);
+    let base = image.base;
+    image.entry = 0x1000;
+    let mut text = vec![0xcc; 0x100];
+    let rip = |start: i32, body: &mut Vec<u8>, opcode: &[u8], destination: i32| {
+        body.extend(opcode);
+        body.extend((destination - start - body.len() as i32 - 4).to_le_bytes());
+    };
+    let mut copy = Vec::new();
+    rip(0x1000, &mut copy, &[0x0f, 0x10, 0x05], 0x7000); // movups xmm0,[source]
+    rip(0x1000, &mut copy, &[0x0f, 0x11, 0x05], 0x6000); // movups [dest],xmm0
+    copy.push(0xc3);
+    text[..copy.len()].copy_from_slice(&copy);
+    for (i, start, name) in [(0, 0x1040, "use_first"), (1, 0x1060, "use_second"), (2, 0x1080, "use_adjacent")] {
+        let mut caller = vec![0x48, 0x83, 0xec, 0x28];
+        rip(start, &mut caller, &[0xff, 0x15], 0x6000 + 8 * i);
+        caller.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        let at = (start - 0x1000) as usize;
+        text[at..at + caller.len()].copy_from_slice(&caller);
+        image.exports.push(Export { name: Some(name), ordinal: i as u32 + 1, target: ExportTarget::Code(start as u32) });
+        image.runtime_functions.push(RuntimeFunction {
+            code: start as u32..start as u32 + caller.len() as u32, unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x42, 0, 0]),
+        });
+    }
+    for (i, (at, name)) in [(0x10a0, "first_callback"), (0x10b0, "second_callback")].into_iter().enumerate() {
+        text[(at - 0x1000) as usize] = 0xc3;
+        image.exports.push(Export { name: Some(name), ordinal: i as u32 + 4, target: ExportTarget::Code(at) });
+    }
+    image.section(".text", 0x1000, 0x100, CODE, text);
+    image.section(".data", 0x6000, 0x100, READ_WRITE, vec![0; 24]);
+    image.section(".const", 0x7000, 0x100, READ_ONLY, [0x10a0, 0x10b0].into_iter()
+        .flat_map(|at| (base + at).to_le_bytes()).collect());
+    fs::write(&guest, image.build())?;
+
+    let (serial, parallel, replay) = (scratch.path("serial.index"), scratch.path("parallel.index"), scratch.path("replay.index"));
+    custom_ir(&["pe", &guest, "--index-all", "--jobs", "1", "--index-reusable", "--index-out", &serial]);
+    custom_ir(&["pe", &guest, "--index-all", "--jobs", "12", "--index-reusable", "--index-out", &parallel]);
+    custom_ir(&["pe", &guest, "--index-all", "--jobs", "12", "--reuse-index", &serial, "--index-out", &replay]);
+    let expected = fs::read(&serial)?;
+    assert_eq!(fs::read(&parallel)?, expected);
+    assert_eq!(fs::read(&replay)?, expected);
+    let index = read(&serial)?;
+    for (caller, target) in [("use_first", "first_callback"), ("use_second", "second_callback")] {
+        let [site] = row(&index, caller).indirect_sites.as_deref().unwrap_or(&[]) else { panic!("expected one site in {caller}") };
+        assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
+        assert_eq!(site.targets, [row(&index, target).entry]);
+        assert_eq!(site.evidence.writers[0].source, Some(ir_analysis::Pc(0, base + 0x1007)));
+    }
+    let adjacent = row(&index, "use_adjacent").indirect_sites.as_deref().unwrap_or(&[]);
+    assert_eq!(adjacent[0].completeness, ir_index::Completeness::Open);
+    Ok(())
+}
