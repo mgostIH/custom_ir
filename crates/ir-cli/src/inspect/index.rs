@@ -297,6 +297,7 @@ pub(super) fn build(
     }
     let mut build = options.index.build_options(frame, &mut contracts)?;
     let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
+    let allocators = ir_index::driver::declared_allocators(project);
     ir_index::driver::proved_receipt_contracts(&options.proved, &mut contracts);
     let links: Vec<_> = options.links.iter().chain(project.iter().flat_map(|p| &p.linked_libraries)).cloned().collect();
     // The addresses imports are bound to are this image's own too: a value
@@ -322,6 +323,7 @@ pub(super) fn build(
     build.reusable = reuse.fingerprint.as_deref();
     build.reuse = reuse.old.as_ref();
     build.declared = (!declared.is_empty()).then_some(&declared);
+    build.declared_allocators = (!allocators.is_empty()).then_some(&allocators);
     build.proved = (!options.proved.bodies.is_empty()).then_some(&options.proved.bodies);
     build.proved_return_bounds = (!options.proved.return_bounds.is_empty()).then_some(&options.proved.return_bounds);
     build.linked = (!linking.imports.is_empty()).then_some(&linking.imports);

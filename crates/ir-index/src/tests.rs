@@ -788,9 +788,9 @@ fn only_the_current_schema_reads() -> Result<(), String> {
         assert_eq!(Index::read(bytes.as_bytes()).expect_err("wrong schema"),
             format!("unsupported index version {rejected} (expected {CURRENT_SCHEMA_VERSION})"));
     }
-    let foreign = r#"{"kind":"header","version":18,"new_header":{"anything":true}}"#;
+    let foreign = r#"{"kind":"header","version":19,"new_header":{"anything":true}}"#;
     assert_eq!(Index::read(format!("{foreign}\n").as_bytes()).expect_err("foreign header"),
-        "unsupported index version 18 (expected 17)");
+        "unsupported index version 19 (expected 18)");
     let read = Index::read(current.as_slice())?;
     assert_eq!(read.version, CURRENT_SCHEMA_VERSION);
     assert_eq!(wire(&read), current);
@@ -2164,6 +2164,7 @@ fn out_writes_require_a_valid_postcondition() -> Result<(), String> {
     let plain = Index::read(wire(&index).as_slice())?;
     assert!(plain.functions[0].out_writes.is_empty());
     let field = OutWrite { register: 0, offset: 4, bits: 32, big_endian: false,
+        return_min_bytes: None,
         value: RegisterFact::new(0, AbsVal::constant(Width::B32, 7)), places: Vec::new(), dispatch_table: None };
     index.functions[0].out_writes.push(field.clone());
     let cold = Index::read(wire(&index).as_slice())?;

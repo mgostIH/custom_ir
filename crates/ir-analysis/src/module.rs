@@ -589,6 +589,7 @@ fn analyze_impl(
         imported_interfaces,
         &stateful,
         dead,
+        |addr| code.is_some_and(|facts| (facts.declared_body)(addr)),
     );
     if let Some(g) = guard {
         // A guarded arm may preserve a register written by another arm.
@@ -635,12 +636,16 @@ fn analyze_impl(
         inductions: BTreeMap::new(),
         receipt_types: BTreeSet::new(),
         strided: BTreeMap::new(),
+        declared_noreturn: known.iter().filter(|(_, interface)| interface.declared_noreturn).map(|(&a, _)| a).collect(),
         strided_arguments: BTreeMap::new(),
         return_values: imported_returns,
         unmodeled: BTreeSet::new(),
         unmodeled_calls: BTreeSet::new(),
         constraints: Graph::default(),
     };
+    for &a in &result.declared_noreturn {
+        result.return_values.insert(a, Arc::new(crate::value::ReturnValues::from_parts(None, Vec::new(), Vec::new(), true)));
+    }
     let mut local_offsets = vec![0; addresses.len()];
     let mut local_positions = vec![0; addresses.len()];
     drop(graph_timer);

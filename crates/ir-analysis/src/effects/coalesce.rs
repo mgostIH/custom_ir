@@ -46,7 +46,7 @@ pub(super) fn extent(region: &MemoryRegion) -> Option<Span> {
     let bytes = i128::from(region.width.bits().div_ceil(8));
     let (group, anchor) = match region.base {
         RegionBase::Global(address) => (Group { base: None, width: region.address_width }, i128::from(address) + i128::from(region.offset)),
-        base @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_)) =>
+        base @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_)) =>
             (Group { base: Some(base), width: region.address_width }, i128::from(region.offset)),
     };
     let (first, last, contiguous) = match region.stride {

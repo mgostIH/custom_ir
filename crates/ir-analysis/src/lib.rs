@@ -119,6 +119,8 @@ pub struct Analysis {
     /// imported direct callees. Use [`Analysis::returns_at`] at a call site: a
     /// mode-fixed summary holds only where the link write establishes its bit.
     pub return_values: BTreeMap<Address, std::sync::Arc<value::ReturnValues>>,
+    /// Analyzed or imported callees with no normal continuation under a declaration.
+    pub declared_noreturn: std::collections::BTreeSet<Address>,
     /// Analyzed functions whose body, or a body they call, holds an instruction
     /// the lifter did not model. The IR stops there; the machine does not, so
     /// their calls are open: no register is proved kept across them and they

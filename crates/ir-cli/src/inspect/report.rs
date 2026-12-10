@@ -805,6 +805,7 @@ fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions
     let kind = |base| match base {
         RegionBase::Global(_) => "absolute/global",
         RegionBase::Stack => "stack-relative",
+        RegionBase::Fresh(_) => "declared-fresh allocation",
         RegionBase::Register(_) => "register-relative",
         RegionBase::Parameter(_) => "parameter-relative",
         RegionBase::Loaded(_) => "loaded-pointer-relative (pointee of a pointer cell; address not fixed)",
@@ -826,6 +827,7 @@ fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions
                         RegionBase::Register(r) => format!("entry {}", reg(target, r)),
                         RegionBase::Parameter(i) => format!("param#{i}"),
                         RegionBase::Stack => "entry SP".into(),
+                        RegionBase::Fresh(site) => format!("allocation at bb{}", site.block),
                         RegionBase::Loaded(cell) => format!("*{:#x}", cell.address),
                         RegionBase::LoadedFrom(slot) => {
                             let (root, last) = (region_base(slot.cell().base, target), slot.last());

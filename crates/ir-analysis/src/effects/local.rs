@@ -7,7 +7,7 @@ use super::flow::{
     singleton, stack_operand,
 };
 use super::origin::{ADDRESS_SIZED, Element, Location, MAX_ORIGINS, Origins, mask};
-use super::out_writes::Fields;
+use super::out_writes::{Fields, FreshExit};
 use super::summarize::Budget;
 use super::summary::{
     CauseSet, Effects, FixedReturnCoverage, LeafAccess, ParameterAccess, PlacedAccess, Transfers,
@@ -124,6 +124,7 @@ impl Call<'_> {
             RegionBase::Stack => stack,
             // A Term::Call carries a destination and continuation, not SSA arguments.
             RegionBase::Parameter(_) => return each(None),
+            RegionBase::Fresh(_) => return,
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => {
                 // The callee's activation, and so each of its loads, is part of the caller's.
                 let Some(reg) = effect.base.register() else { return each(Some(effect)) };
@@ -142,6 +143,52 @@ impl Call<'_> {
         let region = self.place(access.region.base.register()?, access.region)?;
         region.base.register().map(|_| ParameterAccess { region, ..access })
     }
+}
+
+/// An opt-in sink has no normal continuation. Retain the pre-sink effects
+/// when there is no modeled return, and keep every path to a return or an
+/// independently unresolved exit when there is one.
+fn normal_scope(f: &Function, key: Address, analysis: &Analysis, transfers: &Transfers) -> Option<(Vec<bool>, bool)> {
+    let ranges = &analysis.ranges[&key];
+    let sink = |block: BlockId, term: &Term| ranges.ends(block)
+        && crate::extract::destination(term).is_some_and(|a| analysis.declared_noreturn.contains(&a));
+    if analysis.declared_noreturn.is_empty() || !f.blocks.iter().enumerate()
+        .any(|(n, b)| sink(BlockId(n as u32), &b.term) && ranges.reachable(BlockId(n as u32)))
+    {
+        return None;
+    }
+    let frame = &analysis.frames[&key];
+    let mut preds = vec![Vec::new(); f.blocks.len()];
+    let mut pending = Vec::new();
+    let mut returning = false;
+    let mut keep = vec![false; f.blocks.len()];
+    for (n, b) in f.blocks.iter().enumerate() {
+        let id = BlockId(n as u32);
+        if !ranges.reachable(id) { continue; }
+        returning |= matches!(b.term, Term::Return(_)) || frame.machine_returns.contains_key(&id)
+            || frame.fixed_returns.contains_key(&id);
+        if !sink(id, &b.term) && (matches!(b.term, Term::Return(_) | Term::TrapExit(_))
+            || matches!(b.term, Term::IndirectJump { .. }) && !transfers.dead.contains(&(key, id))
+            || b.insts.iter().any(|i| matches!(i.op, Op::Trap(ir_core::ast::TrapReason::Unimplemented))))
+        {
+            keep[n] = true;
+            pending.push(n);
+        }
+        for (i, edge) in b.term.edges().enumerate() {
+            if ranges.reachable_edge(f, id, i) { preds[edge.block.0 as usize].push(n); }
+        }
+    }
+    let mixed = returning;
+    if mixed {
+        while let Some(n) = pending.pop() {
+            for &p in &preds[n] {
+                if !std::mem::replace(&mut keep[p], true) { pending.push(p); }
+            }
+        }
+    } else {
+        keep.fill(true);
+    }
+    Some((keep, mixed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -187,16 +234,18 @@ pub(super) fn local<'a, 'r>(
         } else {
             imports?.generic.get(&target)?
         };
-        // Do not mix the epistemic scope of a generic out-write and a
-        // specialized footprint, or of a replacement and a lifted body.
-        (!summary.guarded && !summary.declared && !summary.proved_receipt).then_some(summary)
+        (!summary.guarded && !summary.proved_receipt).then_some(summary)
     };
     let lend = transfers.private_stack_values && !frame.out_loans.is_empty();
-    let dispatch = f.blocks.iter().enumerate().any(|(n, body)| {
-        matches!(body.term, Term::Call { .. }) && callee(BlockId(n as u32))
-            .is_some_and(|callee| callee.out_writes.iter().any(|field| field.dispatch_table.is_some()))
-    });
-    let out = OutPaths { frame, closed, lend, dispatch, callee: &callee };
+    let mut dispatch = false;
+    let mut heap = false;
+    for (n, b) in f.blocks.iter().enumerate() {
+        if matches!(b.term, Term::Call { .. }) && let Some(e) = callee(BlockId(n as u32)) {
+            dispatch |= e.out_writes.iter().any(|field| field.dispatch_table.is_some());
+            heap |= e.allocator.is_some() || !e.fresh_results.is_empty();
+        }
+    }
+    let out = OutPaths { frame, closed, lend, dispatch, heap, callee: &callee };
     let mut dispatch_loads = BTreeMap::new();
     let (values, entries) = origins(key, f, analysis, ranges, abi, &returned, out, budget, &mut dispatch_loads)?;
     let guarded_values = if lend { reload_dependents(f, &values, ranges) } else { BTreeSet::new() };
@@ -247,15 +296,22 @@ pub(super) fn local<'a, 'r>(
             .filter_map(|(&(_, id), &node)| Some((node, values.get(&id)?.current?)))
             .collect()
     };
+    let scope = normal_scope(f, key, analysis, transfers);
+    let allocator = transfers.allocators.get(&key).copied();
     let mut effects = Effects {
         returning_writes: analysis.closed_writes.get(&key).cloned(),
         returning_preserved: analysis.returning_preserved.get(&key).cloned().unwrap_or_default(),
         fixed_return: analysis.fixed_writes.get(&key)
             .map(|&(bit, _)| FixedReturnCoverage { bit, bounded: None }),
         dispatch_loads,
+        declared: scope.is_some() || analysis.declared_noreturn.contains(&key) || allocator.is_some(),
+        allocator,
+        may_retire: matches!(allocator, Some(crate::project::contracts::Allocation::Release { .. } | crate::project::contracts::Allocation::Resize { .. })),
+        normal_return_only: scope.as_ref().is_some_and(|(_, mixed)| *mixed),
         ..Effects::default()
     };
     effects.preserved_registers.clone_from(&frame.preserved_registers);
+    if analysis.declared_noreturn.contains(&key) { effects.preserved_registers.clear(); }
     // An unmodeled instruction below a call may come back with another stack
     // pointer: in the blocks past such a call, the offset frame recovery
     // recorded for a slot access places nothing.
@@ -279,16 +335,31 @@ pub(super) fn local<'a, 'r>(
     let mut unjoined = false;
     let mut out_results: Option<Fields> = None;
     let mut out_unjoined = false;
+    let mut fresh_results: Option<Vec<FreshExit>> = None;
     for (n, (body, entry)) in f.blocks.iter().zip(entries).enumerate() {
-        let Some(Entry { mut state, returned_fields, .. }) = entry else {
+        let Some(Entry { mut state, returned_fields, returned_fresh, .. }) = entry else {
             continue;
         };
         let block = BlockId(n as u32);
+        if scope.as_ref().is_some_and(|(active, mixed)| *mixed && !active[n]) {
+            if let Some(target) = crate::extract::destination(&body.term) {
+                effects.direct_callees.insert(target);
+                effects.linked |= imports.and_then(|m| m.generic.get(&target)).is_some_and(|e| e.linked);
+            }
+            continue;
+        }
         if closed.is_some() && matches!(body.term, Term::Return(_) | Term::IndirectJump { .. }) {
             let fixed = frame.fixed_returns.get(&block);
             if matches!(body.term, Term::Return(_)) || frame.machine_returns.contains_key(&block)
                 || fixed.is_some_and(|&bit| closed == Some(Some(bit)))
             {
+                if heap {
+                    if let Some(prior) = &mut fresh_results {
+                        for (a, b) in prior.iter_mut().zip(returned_fresh) { a.join(b); }
+                    } else {
+                        fresh_results = Some(returned_fresh);
+                    }
+                }
                 if let Some(prior) = &mut out_results {
                     prior.join(&returned_fields, false);
                 } else {
@@ -434,6 +505,13 @@ pub(super) fn local<'a, 'r>(
                     }
                 }
             }
+            for place in &mut places[..count] {
+                if place.is_some_and(|r| matches!(r.base, RegionBase::Fresh(site)
+                    if !state.fresh.contains(&site) || !r.within_fresh()))
+                {
+                    *place = None;
+                }
+            }
             let mut arose = CauseSet::default();
             for &region in &places[..count] {
                 if region.is_none() {
@@ -521,6 +599,7 @@ pub(super) fn local<'a, 'r>(
                     && analysis.calls.get(&(key, block)).is_some_and(|call| summary.out_write_safe(call.return_token_bit))
                 {
                     for field in &summary.out_writes {
+                        if field.return_min_bytes.is_some() { continue; }
                         if let Some(table) = field.dispatch_table {
                             let placed = state.regs.get(&field.register).and_then(|set| set.single())
                                 .is_some_and(|loc| Fields::dispatch_destination(loc, field, abi, frame, block).is_some());
@@ -662,13 +741,21 @@ pub(super) fn local<'a, 'r>(
         effects.return_origins = abi.results.iter().zip(results.unwrap_or_default())
             .filter_map(|(&reg, places)| {
                 let places = places?;
-                places.iter().all(|loc| loc.base != RegionBase::Stack && !loc.residue())
+                places.iter().all(|loc| !matches!(loc.base, RegionBase::Stack | RegionBase::Fresh(_)) && !loc.residue())
                     .then(|| (reg, places.iter().map(|loc| loc.access(Width::B8)).collect()))
             })
             .collect();
     }
     if !out_unjoined && effects.out_write_safe(closed.flatten()) {
         effects.out_writes = out_results.map_or_else(Vec::new, |fields| fields.exported());
+        for (&reg, result) in abi.results.iter().zip(fresh_results.unwrap_or_default()) {
+            if let FreshExit::Object(bytes, mut fields) = result {
+                effects.fresh_results.insert(reg, bytes);
+                fields.truncate(super::MAX_OUT_WRITES - effects.out_writes.len());
+                effects.out_writes.extend(fields);
+            }
+        }
+        effects.out_writes.sort_unstable_by_key(|field| (field.return_min_bytes.is_some(), field.register, field.offset, field.access.width));
     }
     effects.transitive_callees.extend(&effects.direct_callees);
     effects.exact_values = values

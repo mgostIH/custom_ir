@@ -417,10 +417,10 @@ impl Delegation<'_, '_> {
                 (RegionBase::Global(_), None) => first.elements.get(&reg).and_then(|element| match element.base {
                     RegionBase::Global(base) => Some(base),
                     RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_)
-                    | RegionBase::LoadedFrom(_) => None,
+                    | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_) => None,
                 }),
                 (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_)
-                    | RegionBase::LoadedFrom(_), _) => None,
+                    | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_), _) => None,
             };
             self.concrete.insert(GroundedAccess { region, anchor, block: first.block, callee: first.target, leaf: access.leaf });
         }

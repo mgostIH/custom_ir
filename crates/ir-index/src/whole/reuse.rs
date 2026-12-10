@@ -83,6 +83,15 @@ impl SccRecord {
         for code in self.members.iter().filter_map(|member| member.code.as_ref()) {
             code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
         }
+        for member in &self.members {
+            member.row.validate_out_writes()?;
+            if let Some(export) = &member.export {
+                export.validate_remainder_claims()?;
+                // Dispatch windows are checked again after rebuilding the
+                // export table; here validate the field's scope and shape.
+                export.validate_dispatch_tables(|_, _, _| true)?;
+            }
+        }
         Ok(())
     }
 

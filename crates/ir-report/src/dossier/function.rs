@@ -220,6 +220,7 @@ fn region_base(base: RegionBase) -> Value {
         RegionBase::Register(reg) => json!({"kind": "entry_register", "reg": reg.0}),
         RegionBase::Parameter(index) => json!({"kind": "ir_parameter", "index": index}),
         RegionBase::Stack => json!({"kind": "entry_stack_pointer"}),
+        RegionBase::Fresh(site) => json!({"kind": "fresh_allocation", "block": site.block, "register": site.register.0, "min_bytes": site.min_bytes}),
         // A word some load read from the cell during the activation: not the
         // cell's bytes and not a fixed address.
         RegionBase::Loaded(cell) => json!({"kind": "loaded_pointer", "cell": hex(cell.address), "cell_width_bits": cell.width.bits()}),

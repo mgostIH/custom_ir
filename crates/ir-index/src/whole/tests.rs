@@ -219,9 +219,86 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
         let table = read.reuse.expect("reuse table");
         let row = &table.components[0].members[0].row;
         assert_eq!(row.indirect_sites.as_ref().expect("inventory")[0].evidence.slot, slot);
-        let old = text.replacen("\"version\":17", "\"version\":16", 1);
-        assert_eq!(crate::Index::read(old.as_bytes()).expect_err("V16 component index"),
-            "unsupported index version 16 (expected 17)");
+        let current = crate::CURRENT_SCHEMA_VERSION;
+        let old = text.replacen(&format!("\"version\":{current}"), &format!("\"version\":{}", current - 1), 1);
+        assert_eq!(crate::Index::read(old.as_bytes()).expect_err("previous component index"),
+            format!("unsupported index version {} (expected {current})", current - 1));
     }
+    Ok(())
+}
+
+#[test]
+fn declared_sink_excludes_only_its_cold_normal_return_paths() -> Result<(), String> {
+    use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory};
+    use ir_core::ast::Width;
+    let addresses: BTreeMap<_, _> = [(0x1000, "sink"), (0x2000, "mixed"), (0x3000, "only_sink"),
+        (0x4000, "wrapper"), (0x5000, "normal_unknown")].into_iter()
+        .map(|(pc, name)| (Address { context: ARM, pc }, name.to_owned())).collect();
+    let bodies = BTreeMap::from([
+        (0x1000, parse("fn @sink() -> () {\nentry:\nret\n}")?),
+        (0x2000, parse("fn @mixed() -> () {
+            entry:
+                %choose: bv1 = havoc[bv1]
+                br_if %choose, cold, good
+            cold:
+                call 0:bv32, 4096:bv32, unreachable
+            unreachable:
+                call 0:bv32, 32768:bv32, good
+            good:
+                write_reg[0, bv32] 7:bv32
+                ret
+        }")?),
+        (0x3000, parse("fn @only_sink() -> () {
+            entry:
+                call 0:bv32, 4096:bv32, unreachable
+            unreachable:
+                write_reg[0, bv32] 8:bv32
+                ret
+        }")?),
+        (0x4000, parse("fn @wrapper() -> () {
+            entry:
+                call 0:bv32, 8192:bv32, done
+            done:
+                ret
+        }")?),
+        (0x5000, parse("fn @normal_unknown() -> () {
+            entry:
+                %choose: bv1 = havoc[bv1]
+                br_if %choose, cold, normal
+            cold:
+                call 0:bv32, 4096:bv32, done
+            normal:
+                call 0:bv32, 32768:bv32, done
+            done:
+                ret
+        }")?),
+    ]);
+    let sink = Address { context: ARM, pc: 0x1000 };
+    let declared = BTreeMap::from([(sink, CalleeContract {
+        address: sink.into(), evidence: "synthetic termination".into(),
+        reads: vec![], writes: vec![], must_write: vec![], returns: vec![],
+        memory_reads: DeclaredMemory::Unknown, memory_writes: DeclaredMemory::Unknown, allocator: None, noreturn: true,
+    }.model(Width::B32, &|_| Some(Width::B32))?)]);
+    let build = |declared| build_with_options(&addresses, &AAPCS, &[], Limits::default(), BuildOptions {
+        declared, ..Default::default()
+    }, |entry| {
+        let mut d = Discovery::default();
+        if let Some(body) = bodies.get(&entry.pc) {
+            d.functions.insert(entry, body.clone());
+        }
+        Ok(d)
+    }).map(|(rows, _)| rows.into_iter().map(|f| (f.entry.1, f)).collect::<BTreeMap<_, _>>());
+    let plain = build(None)?;
+    let declared = build(Some(&declared))?;
+    assert!(plain[&0x2000].effects.unknown_call && !plain[&0x2000].declared);
+    for pc in [0x2000, 0x4000] {
+        let f = &declared[&pc];
+        assert!(f.declared && !f.effects.unknown_call && !f.effects.unknown_read && !f.effects.unknown_write, "{f:?}");
+        assert!(f.returns.iter().any(|ret| ret.register == 0 && ret.unsigned == (7, 7)), "{f:?}");
+    }
+    let only = &declared[&0x3000];
+    assert!(only.declared && only.returns.is_empty() && only.effects.unknown_read && only.effects.unknown_write, "{only:?}");
+    let unknown = &declared[&0x5000];
+    assert!(unknown.declared && unknown.effects.unknown_call && unknown.effects.unknown_read && unknown.effects.unknown_write, "{unknown:?}");
     Ok(())
 }

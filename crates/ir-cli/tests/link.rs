@@ -20,7 +20,7 @@ impl Scratch {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("custom-ir-link-{}-{id}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("r24-t2-link-{}-{id}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
@@ -696,5 +696,121 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
         assert!(site.targets.is_empty() && site.evidence.linked_table.is_none(), "{name}: {site:?}");
     }
     assert!(!row(&linked, "reload").linked_initializers[0].placed);
+    Ok(())
+}
+
+fn factory_dll() -> Vec<u8> {
+    let mut image = PeBuilder::new(true);
+    image.base = LIBRARY_BASE;
+    image.module_name = "factory.dll";
+    image.imports = vec![ImportModule { name: "heap.dll", symbols: &[ImportSymbol::Name("alloc"), ImportSymbol::Name("release")] }];
+    image.exports = vec![
+        Export { name: Some("make"), ordinal: 1, target: ExportTarget::Code(0x1000) },
+        Export { name: Some("method"), ordinal: 2, target: ExportTarget::Code(0x1070) },
+    ];
+    let mut code = vec![0x53, 0x48, 0x83, 0xec, 0x20]; // push rbx; sub rsp,32
+    let relative = |code: &mut Vec<u8>, opcode: &[u8], target: i32| {
+        code.extend(opcode);
+        code.extend((target - (0x1000 + code.len() as i32 + 4)).to_le_bytes());
+    };
+    code.extend([0xb9, 16, 0, 0, 0]); // mov ecx,16
+    relative(&mut code, &[0xff, 0x15], 0x2100); // call [alloc]
+    code.extend([0x48, 0x85, 0xc0, 0x74, 0]); // test rax,rax; jz null
+    let null_edge = code.len() - 1;
+    code.extend([0x48, 0x89, 0xc3, 0x48, 0x89, 0xc1]); // mov rbx,rax; mov rcx,rax
+    relative(&mut code, &[0xe8], 0x1060); // call ctor
+    code.extend([0x85, 0xf6, 0x74, 0x09]); // test esi,esi; jz release
+    code.extend([0x48, 0x89, 0xd8, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]); // return rbx
+    code.extend([0x48, 0x89, 0xd9]); // mov rcx,rbx
+    relative(&mut code, &[0xff, 0x15], 0x2108); // call [release]
+    code[null_edge] = (code.len() - null_edge - 1) as u8;
+    code.extend([0x31, 0xc0, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]); // return null
+    image.runtime_functions = vec![
+        RuntimeFunction { code: 0x1000..0x1000 + code.len() as u32, unwind: Unwind::Info(&[1, 5, 2, 0, 5, 0x32, 1, 0x30]) },
+        RuntimeFunction { code: 0x1060..0x106b, unwind: Unwind::Info(&[1, 0, 0, 0]) },
+    ];
+    code.resize(0x60, 0xcc);
+    relative(&mut code, &[0x48, 0x8d, 0x05], 0x6000); // lea rax,[table]
+    code.extend([0x48, 0x89, 0x01, 0xc3]); // mov [rcx],rax; ret
+    code.resize(0x70, 0xcc);
+    code.extend([0xb8, 42, 0, 0, 0, 0xc3]); // method
+    image.section(".text", 0x1000, 0x200, CODE, code);
+    image.section(".rdata", 0x6000, 0x100, READ_ONLY, (LIBRARY_BASE + 0x1070).to_le_bytes().to_vec());
+    image.build()
+}
+
+fn factory_host(overwrite: bool) -> Vec<u8> {
+    let mut image = PeBuilder::new(false);
+    image.entry = 0x1000;
+    image.imports = vec![ImportModule { name: "factory.dll", symbols: &[ImportSymbol::Name("make")] }];
+    image.exports = vec![Export { name: Some("use_object"), ordinal: 1, target: ExportTarget::Code(0x1000) }];
+    let mut code = vec![0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 0xf6, 0x10, 0, 0]; // call [factory]
+    code.extend([0x48, 0x85, 0xc0, 0x74, if overwrite { 12 } else { 9 }]); // test rax,rax; jz done
+    if overwrite { code.extend([0xc6, 0x00, 0]); } // partial overwrite [rax]
+    code.extend([0x48, 0x89, 0xc1, 0x48, 0x8b, 0x00, 0xff, 0x50, 0]); // mov rcx,rax; mov rax,[rax]; call [rax+0]
+    code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    image.runtime_functions.push(RuntimeFunction {
+        code: 0x1000..0x1000 + code.len() as u32, unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x42, 0, 0]),
+    });
+    image.section(".text", 0x1000, 0x200, CODE, code);
+    image.build()
+}
+
+#[test]
+fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
+    use ir_analysis::project::contracts::{Allocation, CalleeContract, DECLARED_CALLEE_CONTRACTS, DeclaredMemory, DeclaredRange, DeclaredWalk};
+    let scratch = Scratch::new()?;
+    let (library, host, bare_path, index, reused) = (scratch.path("factory.dll"), scratch.path("host.exe"),
+        scratch.path("bare.index"), scratch.path("factory.index"), scratch.path("reuse.index"));
+    fs::write(&library, factory_dll())?;
+    custom_ir(&["pe", &library, "--index-all", "--index-exports", "--index-out", &bare_path]);
+    let bare = read(&bare_path)?;
+    assert!(row(&bare, "make").out_writes.is_empty() && !row(&bare, "make").declared);
+    let project = scratch.0.join("project");
+    fs::create_dir_all(project.join("facts"))?;
+    fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+        "version":1,"isa":"x86","abi":"win64","sha1":bare.header.sha1,"contracts":[DECLARED_CALLEE_CONTRACTS]
+    }))?)?;
+    let arg = arch_x86::WIN64.args[0].0;
+    let reg = arch_x86::WIN64.results[0].0;
+    let walk = DeclaredMemory::Ranges(vec![DeclaredRange::Walk(DeclaredWalk { walk: arg })]);
+    let mut facts = String::new();
+    for (name, allocator, mem, allocates) in [
+        ("heap.dll!alloc", Allocation::Allocate { bytes: arg, count: None, result: reg, nullable: true, zeroed: false }, DeclaredMemory::None, true),
+        ("heap.dll!release", Allocation::Release { pointer: arg, null_noop: true }, walk, false),
+    ] {
+        let address = bare.objects.iter().find(|object| object.name == name).expect("bound import").base;
+        facts.push_str(&serde_json::to_string(&CalleeContract {
+            address: ir_analysis::Pc(0, address), evidence: "synthetic allocator".into(), reads: vec![arg], writes: vec![reg],
+            must_write: if allocates { vec![reg] } else { vec![] }, returns: vec![], allocator: Some(allocator),
+            noreturn: false, memory_reads: mem.clone(), memory_writes: mem,
+        })?);
+        facts.push('\n');
+    }
+    fs::write(project.join("facts/contracts.jsonl"), facts)?;
+    let p = project.to_str().expect("UTF-8 path");
+    custom_ir(&["pe", &library, "--project", p, "--index-all", "--index-exports", "--index-reusable", "--jobs", "1", "--index-out", &index]);
+    custom_ir(&["pe", &library, "--project", p, "--index-all", "--index-exports", "--reuse-index", &index, "--jobs", "12", "--index-out", &reused]);
+    assert_eq!(fs::read(&index)?, fs::read(&reused)?);
+    let made = read(&index)?;
+    let factory = row(&made, "make");
+    assert!(factory.declared && factory.out_writes.iter().any(|f| f.register == reg && f.offset == 0
+        && f.return_min_bytes == Some(16)), "{factory:?}");
+    let exports = made.exports.as_ref().expect("exports");
+    assert_eq!(exports.tables.iter().map(|t| t.base).collect::<Vec<_>>(), [LIBRARY_BASE + 0x6000]);
+    for overwrite in [false, true] {
+        fs::write(&host, factory_host(overwrite))?;
+        let linked = scratch.path(if overwrite { "overwrite.index" } else { "linked.index" });
+        custom_ir(&["pe", &host, "--index-all", "--link", &format!("factory.dll={index}"), "--index-out", &linked]);
+        let linked = read(&linked)?;
+        let f = row(&linked, "use_object");
+        assert!(f.declared && f.linked_library);
+        let dispatched = f.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("virtual slot");
+        assert_eq!(dispatched.evidence.linked_table.is_some(), !overwrite, "{dispatched:?}");
+        if !overwrite {
+            assert_eq!(dispatched.completeness, ir_index::Completeness::Corroborated);
+            assert!(dispatched.evidence.conditions.declared_body && dispatched.evidence.conditions.linked_library);
+        }
+    }
     Ok(())
 }

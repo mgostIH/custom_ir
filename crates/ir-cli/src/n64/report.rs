@@ -35,6 +35,7 @@ fn regions(out: &mut impl Write, label: &str, regions: &BTreeSet<MemoryRegion>, 
             match base {
                 RegionBase::Global(a) => format!("{a:#x}"),
                 RegionBase::Stack => "entry $sp".into(),
+                RegionBase::Fresh(site) => format!("allocation at bb{}", site.block),
                 RegionBase::Register(r) => format!("entry {}", reg(r)),
                 RegionBase::Parameter(i) => format!("param[{i}]"),
                 RegionBase::Loaded(cell) => format!("pointer loaded from {:#x}", cell.address),

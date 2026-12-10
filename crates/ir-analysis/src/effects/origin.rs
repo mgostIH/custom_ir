@@ -102,7 +102,8 @@ impl Origins {
     /// Zero and an address-sized constant: never widened into one progression.
     fn apart(a: Location, b: Location) -> bool {
         let null = |loc: Location| loc.constant() == Some(0);
-        let address = |loc: Location| matches!(loc.base, RegionBase::Global(at) if at >= ADDRESS_SIZED);
+        let address = |loc: Location| matches!(loc.base, RegionBase::Global(at) if at >= ADDRESS_SIZED)
+            || matches!(loc.base, RegionBase::Fresh(_));
         (null(a) && address(b)) || (null(b) && address(a))
     }
 
@@ -207,8 +208,26 @@ impl Origins {
         if value.width() != self.width() {
             return Some(self);
         }
-        Self::collect(self.iter().filter(|loc| loc.constant().is_none_or(|constant| value.contains(constant))).map(Ok)).ok()
+        Self::collect(self.iter().filter(|loc| {
+            loc.constant().is_none_or(|constant| value.contains(constant))
+                && !(matches!(loc.base, RegionBase::Fresh(_)) && loc.offset == 0 && loc.step == 0
+                    && value.unsigned() == Some((0, 0)))
+        }).map(Ok)).ok()
     }
+}
+
+/// One fresh base, optionally or zero. Distinct births never collapse to
+/// one location, even when their extents or payloads are equal.
+pub(super) fn fresh_origin(origins: Origins) -> Option<(Location, bool)> {
+    let mut fresh = None;
+    let mut nullable = false;
+    for at in origins.iter() {
+        if at.constant() == Some(0) { nullable = true; }
+        else if at.step == 0 && at.arithmetic == AddressArithmetic::Native
+            && matches!(at.base, RegionBase::Fresh(_)) && fresh.is_none() { fresh = Some(at); }
+        else { return None; }
+    }
+    Some((fresh?, nullable))
 }
 
 /// Keep explicit provenance for a lost origin; an ordinary unsupported
@@ -270,7 +289,7 @@ impl Location {
         match self.base {
             RegionBase::Global(address) if self.step == 0 => Some(address),
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
-            | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => None,
+            | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_) => None,
         }
     }
 
@@ -339,7 +358,7 @@ impl Location {
         let room = match loc.base {
             RegionBase::Global(address) => word_mask - address,
             RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_)
-            | RegionBase::LoadedFrom(_) => (word_mask >> 1).wrapping_sub(loc.offset as u64),
+            | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_) => (word_mask >> 1).wrapping_sub(loc.offset as u64),
         };
         // A step at the sign bit would be exported as a negative stride.
         if span > room || step > word_mask >> 1 {
@@ -355,7 +374,7 @@ impl Location {
         let absolute = |loc: Self| match loc.base {
             RegionBase::Global(address) if loc.arithmetic == AddressArithmetic::Native => Some(address),
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
-            | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => None,
+            | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_) => None,
         };
         let (pointer, amount, added) = match (absolute(other), absolute(self)) {
             (Some(amount), _) => (self, amount, other),
@@ -451,7 +470,7 @@ impl Location {
             (RegionBase::Global(a), RegionBase::Global(b)) => (i128::from(inner(a)), i128::from(inner(b))),
             (a, b) if a == b => (i128::from(self.offset), i128::from(other.offset)),
             (RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
-                | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_), _) => return None,
+                | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_), _) => return None,
         };
         if bounded && (self.bounds.is_some() || other.bounds.is_some())
             && let Some(hull) = self.hull(other, anchor, other_anchor)
@@ -489,7 +508,7 @@ impl Location {
         let base = match self.base {
             RegionBase::Global(_) => RegionBase::Global(low as u64 & mask(self.width)),
             base @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_)
-                | RegionBase::LoadedFrom(_)) => base,
+                | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_)) => base,
         };
         let offset = if matches!(base, RegionBase::Global(_)) { self.offset } else { signed(self.width, low as u64) };
         Some(Self { base, offset, step, bounds: Some((0, count)), ..self })
@@ -499,7 +518,7 @@ impl Location {
         if width == self.width {
             return Some(self);
         }
-        if width > self.width {
+        if width > self.width || matches!(self.base, RegionBase::Fresh(_)) {
             return None;
         }
         let step = step_in(width, self.step);
@@ -570,7 +589,7 @@ impl Location {
         let word = match self.base {
             RegionBase::Loaded(cell) => Some(cell.width),
             RegionBase::LoadedFrom(slot) => Some(slot.last().width),
-            RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack => None,
+            RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Fresh(_) => None,
         };
         if word == Some(self.width) && self.offset == 0 && self.step == 0
             && self.arithmetic == AddressArithmetic::Native
@@ -661,7 +680,7 @@ impl Location {
             (RegionBase::Global(address), AddressArithmetic::Native) => address < self.step,
             (RegionBase::Global(address), AddressArithmetic::SignExtended { word, .. }) => address & mask(word) < self.step,
             (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_)
-                | RegionBase::LoadedFrom(_), _) => false,
+                | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_), _) => false,
         }
     }
 }

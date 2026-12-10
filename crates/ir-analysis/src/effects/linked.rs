@@ -142,6 +142,8 @@ enum WireArithmetic {
 #[serde(deny_unknown_fields)]
 struct WireOutWrite {
     register: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_min_bytes: Option<u64>,
     offset: i64,
     bits: u16,
     big_endian: bool,
@@ -169,6 +171,25 @@ impl WireOutWrite {
             && write.address_bits == self.bits && write.offset == self.offset && write.bits == self.bits
             && write.stride.is_none()
     }
+
+    fn valid_return_extent(&self) -> bool {
+        self.return_min_bytes.is_some_and(|bytes| bytes > 0
+            && self.bits.is_multiple_of(8) && (self.bits / 8).is_power_of_two() && self.bits <= 64
+            && u64::try_from(self.offset).ok().and_then(|offset| offset.checked_add(u64::from(self.bits / 8)))
+                .is_some_and(|end| end <= bytes))
+    }
+
+    fn available(&self, declared: bool, writes: &[WireRegion]) -> bool {
+        if self.return_min_bytes.is_some() {
+            declared && self.valid_return_extent()
+        } else {
+            !declared && writes.iter().any(|write| self.covered_by(write))
+        }
+    }
+
+    fn key(&self) -> (bool, u16, i64, u16) {
+        (self.return_min_bytes.is_some(), self.register, self.offset, self.bits)
+    }
 }
 
 /// An abstract value: its unsigned and signed ranges and known bits.
@@ -192,6 +213,8 @@ struct WireInterface {
     fixed_writes: Option<(bool, Vec<u16>)>,
     opaque: bool,
     unmodeled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    declared_noreturn: bool,
     sp_exit: Option<i64>,
 }
 
@@ -208,18 +231,22 @@ struct WireReturns {
     never: bool,
 }
 
-const FLAGS: [&str; 17] = [
+const FLAGS: [&str; 19] = [
     "unresolved_indirect", "device_read", "device_write", "trap", "barrier", "read_input", "trap_resumes",
     "unknown_call", "unknown_memory_read", "unknown_memory_write", "register_observer", "can_return",
     "nested_saved_clobber", "guarded", "range_specialized", "declared", "proved_receipt",
+    "normal_return_only",
+    "may_retire",
 ];
 
-fn flags(e: &mut Effects) -> [&mut bool; 17] {
+fn flags(e: &mut Effects) -> [&mut bool; 19] {
     [
         &mut e.unresolved_indirect, &mut e.device_read, &mut e.device_write, &mut e.trap, &mut e.barrier,
         &mut e.read_input, &mut e.trap_resumes, &mut e.unknown_call, &mut e.unknown_memory_read,
         &mut e.unknown_memory_write, &mut e.register_observer, &mut e.can_return, &mut e.nested_saved_clobber,
         &mut e.guarded, &mut e.range_specialized, &mut e.declared, &mut e.proved_receipt,
+        &mut e.normal_return_only,
+        &mut e.may_retire,
     ]
 }
 
@@ -287,6 +314,7 @@ impl WireRegion {
                 },
                 links: slot.links().iter().map(link).collect(),
             },
+            RegionBase::Fresh(_) => unreachable!("fresh sites are local, not wire addresses"),
         };
         Self {
             base, offset: region.offset, arithmetic: WireArithmetic::new(region.arithmetic),
@@ -396,6 +424,7 @@ impl WireInterface {
             clobbers: regs(&interface.clobbers), returning_preserved: regs(&interface.returning_preserved),
             fixed_writes: interface.fixed_writes.as_ref().map(|(bit, writes)| (*bit, regs(writes))),
             opaque: interface.opaque, unmodeled: interface.unmodeled, sp_exit: interface.sp_exit,
+            declared_noreturn: interface.declared_noreturn,
         }
     }
 
@@ -405,6 +434,7 @@ impl WireInterface {
             clobbers: reg_set(&self.clobbers), returning_preserved: reg_set(&self.returning_preserved),
             fixed_writes: self.fixed_writes.as_ref().map(|(bit, writes)| (*bit, reg_set(writes))),
             opaque: self.opaque, unmodeled: self.unmodeled, sp_exit: self.sp_exit,
+            declared_noreturn: self.declared_noreturn,
         }
     }
 }
@@ -414,17 +444,20 @@ impl ExportSummary {
     /// its own immutable image and the dispatch tables of its dependencies.
     pub fn dispatch_candidates(&self) -> impl Iterator<Item = (u64, u16, bool, bool)> + '_ {
         let allowed = self.can_relocate_dispatch();
+        let declared = self.uses_declared_contract();
         self.effects.out_writes.iter().filter(move |field| {
-            allowed && self.effects.memory_writes.iter().any(|write| field.covered_by(write))
+            allowed && field.available(declared, &self.effects.memory_writes)
         }).filter_map(WireOutWrite::table_candidate)
     }
 
     /// Tag only payloads backed by a published immutable dispatch layout.
     pub fn bind_dispatch_tables(&mut self, mut has_table: impl FnMut(u64, u16, bool, bool) -> bool) {
         let allowed = self.can_relocate_dispatch();
+        let declared = self.uses_declared_contract();
+        let writes = &self.effects.memory_writes;
         self.effects.out_writes.retain_mut(|field| {
             if let Some((table, ..)) = field.table_candidate().filter(|&(table, bits, big, relocated)| {
-                allowed && self.effects.memory_writes.iter().any(|write| field.covered_by(write))
+                allowed && field.available(declared, writes)
                     && has_table(table, bits, big, relocated)
             }) {
                 field.dispatch_table = Some(table);
@@ -445,20 +478,25 @@ impl ExportSummary {
         }, |(_, bounded)| bounded.is_some_and(|[indirect, _, write]| !indirect && !write));
         closed && !self.interface.unmodeled && !self.returns.never
             && !wire.flags.iter().any(|flag| matches!(flag.as_str(),
-                "unknown_call" | "trap_resumes" | "device_read" | "device_write" | "barrier" | "guarded" | "declared" | "proved_receipt"))
+                "unknown_call" | "trap_resumes" | "device_read" | "device_write" | "barrier" | "guarded" | "proved_receipt"))
     }
 
     /// Reject dangling pointers and writes that mix a relocation with machine values.
     pub fn validate_dispatch_tables(&self, mut has_table: impl FnMut(u64, u16, bool) -> bool) -> Result<(), String> {
         let wire = &self.effects;
-        if !wire.out_writes.iter().any(|field| field.dispatch_table.is_some()) { return Ok(()); }
+        let declared = self.uses_declared_contract();
+        if !wire.out_writes.iter().any(|f| f.dispatch_table.is_some() || f.return_min_bytes.is_some()) { return Ok(()); }
         if !self.can_relocate_dispatch()
             || wire.out_writes.len() > super::MAX_OUT_WRITES
-            || !wire.out_writes.is_sorted_by(|a, b| (a.register, a.offset, a.bits) < (b.register, b.offset, b.bits))
+            || !wire.out_writes.is_sorted_by(|a, b| a.key() < b.key())
+            || wire.out_writes.iter().any(|f| f.return_min_bytes.is_some() && (!f.available(declared, &wire.memory_writes)
+                || !self.interface.outputs.contains(&f.register) || f.align == 0 || !f.align.is_power_of_two()
+                || f.value.is_none() && f.origins.is_empty() && f.dispatch_table.is_none()
+                || f.value.is_some_and(|v| v.bits != f.bits)))
             || wire.out_writes.iter().any(|field| field.dispatch_table.is_some_and(|table| {
                 field.value.is_some() || !field.origins.is_empty() || field.align == 0
                     || !field.align.is_power_of_two() || !has_table(table, field.bits, field.big_endian)
-                    || !wire.memory_writes.iter().any(|write| field.covered_by(write))
+                    || !field.available(declared, &wire.memory_writes)
             }))
         {
             return Err("invalid relocated dispatch out-write in linked summary".into());
@@ -486,7 +524,8 @@ impl ExportSummary {
     pub fn new(effects: &Effects, scheme: &Scheme) -> Self {
         let mut copy = effects.clone();
         let set: Vec<String> = FLAGS.iter().zip(flags(&mut copy)).filter(|(_, flag)| **flag).map(|(name, _)| (*name).to_owned()).collect();
-        let regions = |regions: &BTreeSet<MemoryRegion>| regions.iter().map(WireRegion::new).collect();
+        let regions = |regions: &BTreeSet<MemoryRegion>| regions.iter()
+            .filter(|r| !matches!(r.base, RegionBase::Fresh(_))).map(WireRegion::new).collect();
         let returns = scheme.return_values();
         Self {
             effects: WireEffects {
@@ -508,6 +547,7 @@ impl ExportSummary {
                     .map(|(reg, places)| (reg.0, places.iter().map(WireRegion::new).collect())).collect(),
                 out_writes: effects.out_writes.iter().map(|field| WireOutWrite {
                     register: field.register.0, offset: field.offset, bits: field.access.width.bits(),
+                    return_min_bytes: field.return_min_bytes,
                     big_endian: field.access.endian == Endian::Big, align: field.access.align,
                     value: field.value.and_then(WireValue::new), origins: field.origins.iter().map(WireRegion::new).collect(),
                     dispatch_table: field.dispatch_table,
@@ -570,6 +610,9 @@ impl ExportSummary {
                 || claim.scoped.basis.transport != RemainderTransport::Local))
         {
             return Err("invalid scoped return claims in linked summary".into());
+        }
+        if self.interface.declared_noreturn && (!self.returns.never || !self.uses_declared_contract()) {
+            return Err("unscoped declared non-returning export".into());
         }
         Ok(())
     }
@@ -645,8 +688,15 @@ impl ExportSummary {
             let dispatch_table = field.dispatch_table.filter(|_| image_sha1.is_some() && effects.out_write_safe(effects.out_write_mode()))
                 .and_then(|table| { let range = placement.holding(table)?; range.window.checked_add(table - range.start) });
             if value.is_none() && origins.is_empty() && dispatch_table.is_none() { continue; }
+            if let Some(bytes) = field.return_min_bytes {
+                if image_sha1.is_none() || !field.available(effects.declared, &wire.memory_writes)
+                    || !self.interface.outputs.contains(&field.register)
+                    || !effects.out_write_safe(effects.out_write_mode()) { continue; }
+                effects.fresh_results.entry(RegId(field.register)).and_modify(|b| *b = (*b).min(bytes)).or_insert(bytes);
+            }
             effects.out_writes.push(OutWrite {
                 register: RegId(field.register), offset: field.offset,
+                return_min_bytes: field.return_min_bytes,
                 access: Access { width: width(field.bits)?, endian: if field.big_endian { Endian::Big } else { Endian::Little }, align: field.align },
                 value, origins, dispatch_table,
             });

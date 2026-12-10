@@ -2246,7 +2246,7 @@ fn a_returned_pointer_keeps_its_origin_in_the_caller() -> Result<(), String> {
             match region.base {
                 RegionBase::Global(base) => ("at", base, region.offset, region.width.bits()),
                 RegionBase::Loaded(cell) => ("through", cell.address, region.offset, region.width.bits()),
-                other @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::LoadedFrom(_)) => {
+                other @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_)) => {
                     panic!("unexpected base {other:?}")
                 }
             }

@@ -990,6 +990,7 @@ fn kind(region: &MemoryRegion) -> &'static str {
         (RegionBase::Global(_), false) => "a global",
         (RegionBase::Global(_), true) => "a global element",
         (RegionBase::Stack, _) => "the frame",
+        (RegionBase::Fresh(_), _) => "a fresh allocation",
         (RegionBase::Register(_) | RegionBase::Parameter(_), false) => "an entry register",
         (RegionBase::Register(_) | RegionBase::Parameter(_), true) => "an entry register element",
     }

@@ -186,6 +186,7 @@ mod tests {
             },
             FunctionSummary {
                 entry: Pc(2, 0x80), out_writes: vec![OutWrite { register: 0, offset: 4, bits: 32, big_endian: false,
+                    return_min_bytes: None,
                     value: None, places: vec![place(0)], dispatch_table: None }],
                 effects: EffectFlags { unknown_read: true, ..Default::default() }, ..Default::default()
             },

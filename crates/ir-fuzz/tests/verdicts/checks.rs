@@ -511,6 +511,7 @@ fn covers(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[L
         RegionBase::Parameter(i) => match entry.args.get(i) { Some(bits) => bits.low_u64(), None => return false },
         RegionBase::Register(reg) => entry.regs.get(&reg).map_or(0, Bits::low_u64),
         RegionBase::Stack => entry.regs.get(&stack_pointer).map_or(0, Bits::low_u64),
+        RegionBase::Fresh(_) => return false, // These executions do not opt in to allocator contracts.
         // Any word an earlier load read from the cell, sign-extended to the address width.
         RegionBase::Loaded(cell) => return loads.iter().any(|load| {
             load.address == cell.address && load.width == cell.width && covers_from(region, pointer(region, load.width, load.raw), address)

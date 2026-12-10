@@ -300,8 +300,10 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
         writeln!(out, "  out-writes (proved at every modeled return, {scope}{contract}; each where its address is a multiple \
                        of its size in plain RAM, one address per byte keeping what is written):")?;
         for field in &f.out_writes {
-            write!(out, "    [entry {} {}]:bv{} {}", names.register(field.register), Offset(i128::from(field.offset)),
+            let base = if field.return_min_bytes.is_some() { "return" } else { "entry" };
+            write!(out, "    [{base} {} {}]:bv{} {}", names.register(field.register), Offset(i128::from(field.offset)),
                 field.bits, if field.big_endian { "be" } else { "le" })?;
+            if field.return_min_bytes.is_some() { write!(out, " (non-null result only)")?; }
             if let Some(value) = &field.value { write_bound(out, value)?; }
             if let Some(table) = field.dispatch_table {
                 write!(out, " = linked-library table {}", names.object_labels().address(table))?;

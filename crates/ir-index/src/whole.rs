@@ -1224,6 +1224,8 @@ pub struct BuildOptions<'a> {
     /// Their rows, and every row that calls one directly or below, are marked
     /// `declared`; the caller must put [`DECLARED_BODY_CONTRACT`] in the header.
     pub declared: Option<&'a BTreeMap<Address, Function>>,
+    /// Validated allocator operations of the declared bodies, if any.
+    pub declared_allocators: Option<&'a BTreeMap<Address, ir_analysis::project::contracts::Allocation>>,
     /// Bodies admitted from exact proof receipts. Declared bodies take precedence.
     /// The caller records their evidence via [`PROVED_RECEIPT_CONTRACT`].
     pub proved: Option<&'a BTreeMap<Address, Function>>,
@@ -1447,7 +1449,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
     let empty_tables = BTreeMap::new();
     let linked_tables = linked_tables.unwrap_or(&empty_tables);
     let mut cache = cache;
@@ -1709,6 +1711,9 @@ fn build_once(
                     let _ = writeln!(text, "member {a:?} {:?} {wire} {located:?} {:?} {:?} {:?} {:?} {:?} {admitted:?} {} {} {} {}",
                         item.content, item.direct, item.dead, through[i], item.trampoline, item.code_discovery, needed[i] != 0,
                         exports.is_some_and(|set| set.contains(&a)), declared_body(&a).is_some(), proved_body(&a).is_some());
+                    if let Some(op) = declared_allocators.and_then(|m| m.get(&a)) {
+                        let _ = writeln!(text, "declared lifetime operation: {op:?}");
+                    }
                     for &(_, target) in item.direct.iter().filter(|(_, target)| !indices.contains_key(target)) {
                         let _ = match linked.and_then(|bound| bound.get(&target)) {
                             Some((summary, places)) => {
@@ -1934,6 +1939,9 @@ fn build_once(
                             catalog[i].dead.iter().map(move |&b| (a, b))
                         }).collect(),
                         proved_receipts: members.iter().map(|&i| addresses[i]).filter(|a| proved_body(a).is_some()).collect(),
+                        allocators: fs.keys().filter(|a| is_declared(**a)).filter_map(|&a| {
+                            Some((a, *declared_allocators?.get(&a)?))
+                        }).collect(),
                         trampolines: members.iter().flat_map(|&i| {
                             let a = addresses[i];
                             through[i].iter().map(move |(block, targets)| ((a, *block), targets.clone()))
@@ -2340,7 +2348,9 @@ fn build_once(
         let scheme = published.schemes.remove(export);
         let summary = published.imports.get(export).filter(|e| !e.proved_receipt).zip(scheme.as_deref())
             .and_then(|(effects, scheme)| {
-                if effects.declared || scheme.return_values().remainder_claims().any(|claim| claim.scoped.basis.depends_on_declarations) {
+                if !effects.has_returned_out_writes()
+                    && (effects.declared || scheme.return_values().remainder_claims().any(|claim| claim.scoped.basis.depends_on_declarations))
+                {
                     effects::ExportSummary::declared_remainders(scheme, abi)
                 } else {
                     Some(effects::ExportSummary::new(effects, scheme))

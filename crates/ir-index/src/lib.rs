@@ -409,6 +409,10 @@ pub struct RemainderUse {
 #[serde(deny_unknown_fields)]
 pub struct OutWrite {
     pub register: u16,
+    /// When present, `register` is a result: the write holds only when the
+    /// result is nonzero and then within this many fresh bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_min_bytes: Option<u64>,
     pub offset: i64,
     pub bits: u16,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -894,7 +898,7 @@ impl FunctionSummary {
         {
             return Err(invalid("requires a closed write footprint"));
         }
-        let key = |w: &OutWrite| (w.register, w.offset, w.bits);
+        let key = |w: &OutWrite| (w.return_min_bytes.is_some(), w.register, w.offset, w.bits);
         if self.out_writes.len() > ir_analysis::effects::MAX_OUT_WRITES
             || !self.out_writes.is_sorted_by(|a, b| key(a) < key(b))
         {
@@ -905,6 +909,9 @@ impl FunctionSummary {
                 || field.places.is_empty() && field.value.is_none() && field.dispatch_table.is_none()
                 || field.dispatch_table.is_some() && (!self.linked_library || field.value.is_some() || !field.places.is_empty())
                 || !field.places.is_empty() && !Self::valid_return_places(&field.places)
+                || field.return_min_bytes.is_some_and(|bytes| !self.declared || !self.outputs.contains(&field.register)
+                    || u64::try_from(field.offset).ok().and_then(|offset| offset.checked_add(u64::from(field.bits / 8)))
+                        .is_none_or(|end| end > bytes))
             {
                 return Err(invalid("inconsistent field"));
             }
@@ -1146,7 +1153,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 17;
+pub const CURRENT_SCHEMA_VERSION: u32 = 18;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {

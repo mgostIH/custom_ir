@@ -140,7 +140,7 @@ fn origin(place: Place) -> Option<(ArgumentOrigin, Option<(u64, u64)>)> {
         (RegionBase::Register(reg), None) => key(OriginKind::CallerParameter, 0, reg.0),
         (RegionBase::Stack, None) => ArgumentOrigin { offset: 0, word: 0, ..key(OriginKind::CallerFrame, 0, 0) },
         (RegionBase::Global(_), None) | (RegionBase::Register(_) | RegionBase::Stack, Some(_))
-        | (RegionBase::Parameter(_) | RegionBase::LoadedFrom(_), _) => return None,
+        | (RegionBase::Parameter(_) | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_), _) => return None,
     }, bounds))
 }
 
@@ -268,7 +268,7 @@ fn region_geometry(region: &MemoryRegion, anchor: Option<u64>, width: Width, wri
             let sum = address.wrapping_add(region.offset as u64);
             Some(Access { base, offset: signed_offset(inner.bits(), sum.wrapping_sub(base)), ..access })
         }
-        RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::LoadedFrom(_) => None,
+        RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_) => None,
     }
 }
 
@@ -535,7 +535,7 @@ fn return_place(region: &MemoryRegion, pointer: Width) -> Option<ReturnPlace> {
             let inner = prefix.iter().enumerate().map(|(i, link)| cell(i, link)).collect::<Option<Vec<_>>>()?;
             place(PlaceRoot::LoadedThrough, 0, 0, 0, through, inner)
         }
-        RegionBase::Parameter(_) | RegionBase::Stack => return None,
+        RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Fresh(_) => return None,
     };
     Some(ReturnPlace { word: word(region.arithmetic)?, ..place })
 }
@@ -552,6 +552,7 @@ impl crate::OutWrite {
         }
         (value.is_some() || !places.is_empty() || field.dispatch_table.is_some()).then_some(Self {
             register: field.register.0, offset: field.offset, bits: field.access.width.bits(),
+            return_min_bytes: field.return_min_bytes,
             big_endian: field.access.endian == ir_core::ast::Endian::Big, value, places, dispatch_table: field.dispatch_table,
         })
     }

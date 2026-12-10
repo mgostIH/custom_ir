@@ -247,7 +247,7 @@ fn bytes(region: &MemoryRegion) -> BTreeSet<(Option<RegionBase>, u64)> {
     let modulus = mask(region.address_width);
     let (key, anchor) = match region.base {
         RegionBase::Global(address) => (None, address.wrapping_add(region.offset as u64)),
-        base @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_)) =>
+        base @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_)) =>
             (Some(base), region.offset as u64),
     };
     let indexes: Vec<i64> = match region.stride {

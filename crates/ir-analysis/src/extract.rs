@@ -85,6 +85,8 @@ pub(crate) struct Interface {
     /// still say which registers may flow through a call, but prove no
     /// register kept across one and no value at a return.
     pub unmodeled: bool,
+    /// There is no normal continuation under a declared callee contract.
+    pub declared_noreturn: bool,
     /// The stack pointer's displacement from its entry value at every
     /// modeled return, proved under this interface's own calls (see
     /// [`Frame`]'s `exit_sp`); `None` where it is not one proved value.
@@ -244,6 +246,7 @@ pub(crate) fn fallback_interface(abi: &Abi<'_>) -> Interface {
         fixed_writes: None,
         opaque: true,
         unmodeled: false,
+        declared_noreturn: false,
         sp_exit: None,
     }
 }
@@ -298,6 +301,7 @@ fn liveness(
             if matches!(b.term, Term::Call { .. }) {
                 let id = BlockId(n as u32);
                 let callee = calls.interface(id, &b.term);
+                if callee.declared_noreturn { live.clear(); }
                 let bit = calls.tokens.bit(&b.term);
                 live.retain(|&r, _| callee.preserves(bit, r) || callee.forwards(abi, r));
                 live.extend(callee.inputs.iter().map(|&r| (r, u64::MAX)));
@@ -366,6 +370,7 @@ fn returned(
         }
         if matches!(b.term, Term::Call { .. }) {
             let callee = calls.interface(block, &b.term);
+            if callee.declared_noreturn { continue; }
             let bit = calls.tokens.bit(&b.term);
             if definite.is_some() {
                 state.extend(callee.definite.iter().filter(|&&r| !callee.preserves(bit, r)));
@@ -426,11 +431,14 @@ struct ReturnPaths {
 }
 
 impl ReturnPaths {
-    fn new(f: &Function, frame: &Frame, dead: impl Fn(BlockId) -> bool) -> Self {
+    fn new(f: &Function, frame: &Frame, dead: impl Fn(BlockId) -> bool, stops: impl Fn(&Term) -> bool) -> Self {
+        let reached = reached_before_sinks(f, &stops);
         let mut predecessors = vec![Vec::new(); f.blocks.len()];
         let mut pending = Vec::new();
         let mut returns = vec![false; f.blocks.len()];
         for (n, b) in f.blocks.iter().enumerate() {
+            if reached.as_ref().is_some_and(|(active, _)| !active[n]) { continue; }
+            if stops(&b.term) { continue; }
             for edge in b.term.edges() {
                 predecessors[edge.block.0 as usize].push(n);
             }
@@ -483,6 +491,28 @@ impl ReturnPaths {
     }
 }
 
+/// Entry reachability with only declared non-returning calls cut. `None`
+/// leaves default analysis unchanged and avoids allocating a worklist.
+fn reached_before_sinks(f: &Function, stops: &impl Fn(&Term) -> bool) -> Option<(Vec<bool>, bool)> {
+    if !f.blocks.iter().any(|b| stops(&b.term)) { return None; }
+    let mut reached = vec![false; f.blocks.len()];
+    let mut pending = vec![0];
+    let mut saw_sink = false;
+    reached[0] = true;
+    while let Some(n) = pending.pop() {
+        let term = &f.blocks[n].term;
+        if stops(term) {
+            saw_sink = true;
+            continue;
+        }
+        for edge in term.edges() {
+            let next = edge.block.0 as usize;
+            if !std::mem::replace(&mut reached[next], true) { pending.push(next); }
+        }
+    }
+    Some((reached, saw_sink))
+}
+
 /// Recompute only the resident functions; imported interfaces are fixed callee facts.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn interfaces(
@@ -494,6 +524,7 @@ pub(crate) fn interfaces(
     mut known: BTreeMap<Address, Interface>,
     stateful: &Sites,
     dead: impl Fn(Address, BlockId) -> bool,
+    declared: impl Fn(Address) -> bool,
 ) -> BTreeMap<Address, Interface> {
     known.extend(fs.keys().map(|&a| (a, Interface::default())));
     let fallback = fallback_interface(abi);
@@ -501,8 +532,37 @@ pub(crate) fn interfaces(
         let members: Vec<_> = members.into_iter().collect();
         let recursive = members.len() > 1 || fs[&members[0]].blocks.iter()
             .any(|b| destination(&b.term) == Some(members[0]));
+        // The modeled contract has an explicit machine return or a halt.
+        // Lifted non-returning functions alone do not enable this projection.
+        for &a in &members {
+            if declared(a) && !fs[&a].blocks.iter().any(|b| ordinary_exit(&b.term)) {
+                known.get_mut(&a).expect("resident interface").declared_noreturn = true;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for &a in &members {
+                if known[&a].declared_noreturn { continue; }
+                let f = &fs[&a];
+                let stops = |term: &Term| destination(term).is_some_and(|callee| {
+                    known.get(&callee).is_some_and(|i| i.declared_noreturn)
+                });
+                if reached_before_sinks(f, &stops).is_some_and(|(active, saw_sink)| {
+                    saw_sink && f.blocks.iter().zip(active).enumerate().all(|(n, (b, active))| !active
+                        || (!unmodeled(b) && !matches!(b.term, Term::TrapExit(_))
+                            && (!ordinary_exit(&b.term) || dead(a, BlockId(n as u32)))))
+                }) {
+                    known.get_mut(&a).expect("resident interface").declared_noreturn = true;
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+        let stops = |term: &Term| destination(term).is_some_and(|callee| {
+            known.get(&callee).is_some_and(|i| i.declared_noreturn)
+        });
         let mut paths: Vec<_> = members.iter().map(|&a|
-            ReturnPaths::new(&fs[&a], &frames[&a], |b| dead(a, b))).collect();
+            ReturnPaths::new(&fs[&a], &frames[&a], |b| dead(a, b), stops)).collect();
         let rechecked = if !recursive {
             let a = members[0];
             let f = &fs[&a];
@@ -530,7 +590,7 @@ pub(crate) fn interfaces(
             None
         };
         if let Some(frame) = &rechecked {
-            paths[0] = ReturnPaths::new(&fs[&members[0]], frame, |b| dead(members[0], b));
+            paths[0] = ReturnPaths::new(&fs[&members[0]], frame, |b| dead(members[0], b), stops);
         }
         loop {
             let mut changed = false;

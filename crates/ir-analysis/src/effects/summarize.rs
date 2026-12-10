@@ -151,6 +151,14 @@ fn transfer(
     changed |= add_flag(&mut into.unknown_memory_write, unknown_write);
     // What arises at this call, noted at its terminator as well.
     let mut arose = UnknownCauses::default();
+    if from.normal_return_only && !into.can_return {
+        changed |= add_flag(&mut into.unknown_call, true);
+        changed |= add_flag(&mut into.unknown_memory_read, true);
+        changed |= add_flag(&mut into.unknown_memory_write, true);
+        arose.both(UnknownCause::UnknownCall);
+    }
+    changed |= add_flag(&mut into.normal_return_only, from.normal_return_only);
+    changed |= add_flag(&mut into.may_retire, from.may_retire);
     if !from.mode_matches(call.token) {
         arose.both(UnknownCause::LinkMode);
     } else if matches!(call.callee, Callee::Stateful(_)) {
@@ -162,14 +170,27 @@ fn transfer(
     changed |= add_flag(&mut into.declared, from.declared);
     changed |= add_flag(&mut into.proved_receipt, from.proved_receipt);
     changed |= add_flag(&mut into.linked, from.linked);
+    let retires = match from.allocator {
+        Some(crate::project::contracts::Allocation::Release { pointer, null_noop }) => Some((RegId(pointer), null_noop)),
+        Some(crate::project::contracts::Allocation::Resize { old, .. }) => Some((RegId(old), false)),
+        Some(crate::project::contracts::Allocation::Allocate { .. } | crate::project::contracts::Allocation::AlignedOut { .. }) | None => None,
+    };
+    let retired = |source: MemoryRegion, at: Option<MemoryRegion>| retires.is_some_and(|(reg, null_noop)| {
+        source.base.register() == Some(reg) && at.is_some_and(|r| matches!(r.base, super::RegionBase::Fresh(_))
+            || null_noop && r.base == super::RegionBase::Global(0) && r.offset == 0)
+    });
     for &read in &from.memory_reads {
         call.rebase(read, stack, |region| {
+            if retired(read, region) { return; }
+            let region = region.filter(|r| r.within_fresh());
             changed |= insert_bounded(&mut into.memory_reads, &mut into.unknown_memory_read, &mut arose.read,
                 region, (limits.0, merge), UnknownCause::CalleeRebase);
         });
     }
     for &write in &from.memory_writes {
         call.rebase(write, stack, |region| {
+            if retired(write, region) { return; }
+            let region = region.filter(|r| r.within_fresh());
             changed |= insert_bounded(&mut into.memory_writes, &mut into.unknown_memory_write, &mut arose.write,
                 region, (limits.1, merge), UnknownCause::CalleeRebase);
         });

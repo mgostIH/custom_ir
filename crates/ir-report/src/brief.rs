@@ -441,6 +441,7 @@ fn region_base(out: &mut impl Write, input: &Input<'_>, base: RegionBase) -> io:
         RegionBase::Register(reg) => write!(out, "entry {}", Reg(input.supplements.reg_names, reg)),
         RegionBase::Parameter(index) => write!(out, "arg#{index}"),
         RegionBase::Stack => write!(out, "entry SP"),
+        RegionBase::Fresh(site) => write!(out, "allocation at bb{}", site.block),
         RegionBase::Loaded(cell) => write!(out, "pointer loaded from {:#x}:{}", cell.address, cell.width),
         // The cell's own base may be a pointer read through cells before it.
         RegionBase::LoadedFrom(slot) => {

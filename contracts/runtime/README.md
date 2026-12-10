@@ -16,8 +16,16 @@ For PE, use `custom-ir pe` and `win64.jsonl`. Keep the same loader
 `--base` (and analysis flags) on both runs: the project is bound to the
 image SHA-1 and records addresses for that placement. The generator needs
 Python 3 only, creates a new project directory, and reports the number of
-matched bindings. It does not declare unbound imports, local symbols, PE
-delay-load slots or ordinals without an explicit match.
+matched bindings. By default it does not declare local symbols, unbound
+imports, PE delay-load slots or ordinals without an explicit match.
+
+Add `--include-local-symbols` to bind statically linked runtime functions from
+the index's function table as well. This is a separate opt-in assumption about
+the implementation of each name, not a byte-level check. Local matches use
+exact raw symbols or exact demangled Rust/Itanium C++ names (`llvm-cxxfilt`
+required for mangled candidates). Ambiguous matches are errors. Optional
+`local_symbols` replaces a row's default local match with explicit aliases;
+it does not affect import matching.
 
 The first JSONL object is `{"version":1,"isa":"x86","abi":"sysv"}` or
 its `win64` counterpart. Each following object is a project
@@ -37,3 +45,13 @@ and unpublished fresh storage, but account for accesses through existing
 allocation pointers. Returning Win64 entries include reads and writes to
 the 32-byte caller-allocated home area. `noreturn` excludes only the normal
 continuation; throwing and termination helpers leave memory effects unknown.
+In a caller with a modeled normal return, code exclusive to a declared
+non-returning path is not part of its normal-return footprint.
+
+Allocator declarations also opt in to valid heap lifetimes: nonempty live
+allocations are disjoint from one another and from stack storage. Only
+in-bounds accesses through valid pointers can use that premise; stale or
+forged pointers are not covered. A field with `return_min_bytes` is relative
+to the result register **only when that result is nonzero**. It does not
+describe memory at address zero. A linked pointer payload is structural
+dispatch corroboration, not a proof that the indirect transfer is closed.

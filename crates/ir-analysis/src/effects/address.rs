@@ -28,6 +28,16 @@ pub enum RegionBase {
     /// read, not which read or what the cell holds: two such regions are
     /// neither known equal nor known disjoint.
     LoadedFrom(Slot),
+    /// A nonempty live allocation made at a non-repeating call site in the
+    /// current activation, under the declared allocator's lifetime premise.
+    Fresh(FreshSite),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub struct FreshSite {
+    pub block: u32,
+    pub register: RegId,
+    pub min_bytes: u64,
 }
 
 /// What the address of a pointer cell is relative to.
@@ -291,7 +301,7 @@ impl RegionBase {
             Self::Register(reg) => slot(SlotBase::Register(reg)),
             Self::Loaded(key) => slot(SlotBase::Cell(key)),
             Self::LoadedFrom(chain) => chain.append(link).map(Self::LoadedFrom),
-            Self::Stack | Self::Parameter(_) => None,
+            Self::Stack | Self::Parameter(_) | Self::Fresh(_) => None,
         }
     }
 
@@ -320,7 +330,7 @@ impl RegionBase {
     pub(super) fn register(self) -> Option<RegId> {
         match self {
             Self::Register(reg) | Self::LoadedFrom(Slot { base: SlotBase::Register(reg), .. }) => Some(reg),
-            Self::Global(_) | Self::Parameter(_) | Self::Stack | Self::Loaded(_)
+            Self::Global(_) | Self::Parameter(_) | Self::Stack | Self::Loaded(_) | Self::Fresh(_)
             | Self::LoadedFrom(Slot { base: SlotBase::Global(_) | SlotBase::Cell(_), .. }) => None,
         }
     }
@@ -345,6 +355,23 @@ pub struct MemoryRegion {
 }
 
 impl MemoryRegion {
+    /// Whether this access is within the guaranteed extent of its fresh base.
+    pub(super) fn within_fresh(self) -> bool {
+        let RegionBase::Fresh(site) = self.base else { return true; };
+        if self.arithmetic != AddressArithmetic::Native { return false; }
+        let first = i128::from(self.offset);
+        let (low, high) = match self.stride {
+            None => (first, first),
+            Some(Stride { step, index_bounds: Some((lo, hi)) }) => {
+                let at = |i| i128::from(step).checked_mul(i128::from(i)).and_then(|d| first.checked_add(d));
+                let (Some(a), Some(b)) = (at(lo), at(hi)) else { return false };
+                (a.min(b), a.max(b))
+            }
+            Some(Stride { index_bounds: None, .. }) => return false,
+        };
+        low >= 0 && high <= i128::from(site.min_bytes) - i128::from(self.width.bits().div_ceil(8))
+    }
+
     /// This access of a callee, relative to one of its entry registers, where
     /// that register holds `base`. A pointer the callee read through cells it
     /// addressed from the register stays the root: its first cell is what
@@ -362,7 +389,7 @@ impl MemoryRegion {
                 SlotBase::Global(_) | SlotBase::Cell(_) => Some(self),
             },
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
-            | RegionBase::Loaded(_) => self.based(base),
+            | RegionBase::Loaded(_) | RegionBase::Fresh(_) => self.based(base),
         }
     }
 
@@ -374,7 +401,7 @@ impl MemoryRegion {
                 SlotBase::Global(_) | SlotBase::Cell(_) => Some(self),
             },
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
-            | RegionBase::Loaded(_) => self.among(element),
+            | RegionBase::Loaded(_) | RegionBase::Fresh(_) => self.among(element),
         }
     }
 
@@ -404,7 +431,7 @@ impl MemoryRegion {
                         base: match base.base {
                             RegionBase::Global(_) => base.sign_extend(self.address_width)?.base,
                             root @ (RegionBase::Stack | RegionBase::Parameter(_) | RegionBase::Register(_)
-                                | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_)) => root,
+                                | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_)) => root,
                         },
                         offset: base.offset,
                         ..self
@@ -490,7 +517,7 @@ impl MemoryRegion {
         match self.base {
             RegionBase::Loaded(cell) => Some(cell),
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
-            | RegionBase::LoadedFrom(_) => None,
+            | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_) => None,
         }
     }
 }

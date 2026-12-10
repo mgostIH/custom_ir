@@ -174,6 +174,14 @@ pub fn declared_bodies(
     Ok(bodies)
 }
 
+/// Heap lifetime premises attached to explicitly admitted project declarations.
+pub fn declared_allocators(project: Option<&Project>) -> std::collections::BTreeMap<
+    ir_core::provenance::Address, ir_analysis::project::contracts::Allocation,
+> {
+    project.into_iter().flat_map(|project| &project.contracts)
+        .filter_map(|(&address, contract)| Some((address, contract.allocator?))).collect()
+}
+
 /// Bind exact receipts through the target loader's independently admitted
 /// image, executable extents and immutable mappings. A rejected receipt is an
 /// error, not a silently omitted body.

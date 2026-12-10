@@ -472,6 +472,7 @@ fn out_writes_are_compared() {
     let left = image('a', vec![function("callee", 1, 0x10)]);
     let mut right = left.clone();
     right.functions[0].out_writes = vec![OutWrite { register: 0, offset: 8, bits: 32, big_endian: false,
+        return_min_bytes: None,
         value: Some(fact(0, 7)), places: Vec::new(), dispatch_table: None }];
     let raw = report(&left, &right);
     assert_eq!(raw["changed_functions"][0]["out_writes"]["added"][0]["offset"], json!(8));

@@ -19,6 +19,9 @@ pub const MAX_OUT_WRITES: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutWrite {
     pub register: RegId,
+    /// Minimum allocation extent when the base is the *non-null* value of
+    /// the result register. `None` instead denotes an entry register base.
+    pub return_min_bytes: Option<u64>,
     pub offset: i64,
     pub access: Access,
     pub value: Option<AbsVal>,
@@ -68,6 +71,12 @@ pub(crate) fn clear_of_field(pointer: Width, field: i64, field_width: Width, off
 }
 
 fn distinct(field: MemoryRegion, access: MemoryRegion) -> bool {
+    if matches!((field.base, access.base), (RegionBase::Fresh(_), RegionBase::Stack) | (RegionBase::Stack, RegionBase::Fresh(_))) {
+        return field.within_fresh() && access.within_fresh();
+    }
+    if let (RegionBase::Fresh(a), RegionBase::Fresh(b)) = (field.base, access.base) && a != b {
+        return field.within_fresh() && access.within_fresh();
+    }
     field.base == access.base && field.address_width == access.address_width
         && field.arithmetic == AddressArithmetic::Native && access.arithmetic == field.arithmetic
         && field.stride.is_none() && access.stride.is_none()
@@ -93,6 +102,10 @@ impl Fields {
     pub(super) fn copy_from(&mut self, other: &Self) { self.0.clone_from(&other.0); }
 
     pub(super) fn clear(&mut self) { self.0.clear(); }
+    pub(super) fn retain_live(&mut self, live: &std::collections::BTreeSet<super::FreshSite>) {
+        self.0.retain(|field| !matches!(field.region.base, RegionBase::Fresh(site) if !live.contains(&site)));
+    }
+
 
     pub(super) fn join(&mut self, next: &Self, widen: bool) -> bool {
         let count = self.len();
@@ -140,6 +153,9 @@ impl Fields {
             let reg = match write.base {
                 RegionBase::Stack => Some(stack),
                 RegionBase::Parameter(_) => { self.clear(); break; }
+                // This allocation was made in the *callee*, not at the
+                // similarly numbered caller block.
+                RegionBase::Fresh(_) => continue,
                 RegionBase::Register(_) | RegionBase::Global(_) | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => write.base.register(),
             };
             if let Some(reg) = reg {
@@ -155,11 +171,12 @@ impl Fields {
     /// exact forwarding of one of this function's own entry registers.
     pub(super) fn forward(&mut self, loc: Location, out: &OutWrite, origins: Option<Origins>, pointer: Width) {
         if loc.width == pointer && loc.step == 0 && loc.arithmetic == AddressArithmetic::Native
-            && matches!(loc.base, RegionBase::Register(_))
+            && matches!(loc.base, RegionBase::Register(_) | RegionBase::Fresh(_))
         {
             let region = loc.shift(out.offset).access(out.access.width);
+            if !region.within_fresh() { return; }
             let origins = origins.filter(|set| set.width() == out.access.width && set.iter().all(|loc| {
-                !matches!(loc.base, RegionBase::Stack | RegionBase::Parameter(_)) && !loc.residue()
+                !matches!(loc.base, RegionBase::Stack | RegionBase::Parameter(_) | RegionBase::Fresh(_)) && !loc.residue()
             }));
             self.insert(Field { region, access: out.access, value: out.value, origins, dispatch_table: None });
         }
@@ -169,7 +186,7 @@ impl Fields {
         out.dispatch_table?;
         if loc.width != abi.pointer_width || loc.step != 0 || loc.residue() || loc.arithmetic != AddressArithmetic::Native
             // A loaded origin identifies a pointer cell, not a particular load.
-            || !matches!(loc.base, RegionBase::Stack | RegionBase::Global(_) | RegionBase::Register(_))
+            || !matches!(loc.base, RegionBase::Stack | RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Fresh(_))
         {
             return None;
         }
@@ -177,6 +194,7 @@ impl Fields {
         let alignment = (out.access.width.bits() / 8).max(out.access.align);
         if at.constant().is_some_and(|address| !address.is_multiple_of(u64::from(alignment))) { return None; }
         let region = at.access(out.access.width);
+        if !region.within_fresh() { return None; }
         if loc.base == RegionBase::Stack && (!aligned(abi, region.offset, alignment)
             || !frame.private_out_slot(block, region.offset, region.width, abi.pointer_width))
         {
@@ -190,7 +208,9 @@ impl Fields {
     }
 
     pub(super) fn read_dispatch(&self, address: Option<Origins>, access: Access) -> Option<(u64, bool)> {
-        let at = address?.single().filter(|loc| loc.step == 0 && !loc.residue() && loc.arithmetic == AddressArithmetic::Native)?;
+        let set = address?;
+        let at = set.single().or_else(|| super::origin::fresh_origin(set).map(|(loc, _)| loc))
+            .filter(|loc| loc.step == 0 && !loc.residue() && loc.arithmetic == AddressArithmetic::Native)?;
         let region = at.access(access.width);
         let field = self.0.iter().find(|field| field.region == region && field.access.endian == access.endian
             && access.align <= field.access.align.max(access.width.bits() / 8))?;
@@ -203,12 +223,15 @@ impl Fields {
         self.0.retain(|field| dst.is_some_and(|places| places.iter().all(|loc| distinct(field.region, loc.access(access.width)))));
         // A field's claim assumes its address is a multiple of its size.
         let bits = access.width.bits();
-        if !summarize || bits > 64 || !bits.is_multiple_of(8) || !(bits / 8).is_power_of_two() { return; }
-        let Some(loc) = dst.and_then(Origins::single).filter(|loc| loc.width == pointer && loc.step == 0
-            && loc.arithmetic == AddressArithmetic::Native && matches!(loc.base, RegionBase::Register(_))) else { return };
+        if bits > 64 || !bits.is_multiple_of(8) || !(bits / 8).is_power_of_two() { return; }
+        let Some(loc) = dst.and_then(|set| set.single().or_else(|| super::origin::fresh_origin(set).map(|(loc, _)| loc)))
+            .filter(|loc| loc.width == pointer && loc.step == 0 && loc.arithmetic == AddressArithmetic::Native
+                && (matches!(loc.base, RegionBase::Fresh(_)) || summarize && matches!(loc.base, RegionBase::Register(_))))
+        else { return; };
+        if !loc.access(access.width).within_fresh() { return; }
         let value = value.filter(|v| v.width() == access.width && *v != AbsVal::top(access.width));
         let origins = origins.filter(|set| set.width() == access.width && set.iter().all(|loc| {
-            !matches!(loc.base, RegionBase::Stack | RegionBase::Parameter(_)) && !loc.residue()
+            !matches!(loc.base, RegionBase::Stack | RegionBase::Parameter(_) | RegionBase::Fresh(_)) && !loc.residue()
         }));
         self.insert(Field { region: loc.access(access.width), access, value, origins, dispatch_table: None });
     }
@@ -227,12 +250,55 @@ impl Fields {
     pub(super) fn exported(&self) -> Vec<OutWrite> {
         let mut fields: Vec<_> = self.0.iter().filter_map(|field| {
             let RegionBase::Register(register) = field.region.base else { return None };
-            Some(OutWrite { register, offset: field.region.offset, access: field.access, value: field.value,
-                origins: field.origins.map_or_else(Vec::new, |set| set.iter().map(|loc| loc.access(Width::B8)).collect()),
-                dispatch_table: field.dispatch_table })
+            Some(field.export(register, None))
         }).collect();
         fields.sort_unstable_by_key(|field| (field.register, field.offset, field.access.width));
         fields
+    }
+
+    pub(super) fn returned(&self, base: RegionBase, register: RegId, bytes: u64) -> Vec<OutWrite> {
+        self.0.iter().filter(|field| field.region.base == base)
+            .map(|field| field.export(register, Some(bytes))).collect()
+    }
+}
+
+pub(super) enum FreshExit {
+    Unknown,
+    Null,
+    Object(u64, Vec<OutWrite>),
+}
+
+impl FreshExit {
+    pub(super) fn new(state: &State, reg: RegId, set: Origins) -> Self {
+        if set.constant() == Some(0) { return Self::Null; }
+        let Some((at, _)) = super::origin::fresh_origin(set) else { return Self::Unknown; };
+        let RegionBase::Fresh(site) = at.base else { return Self::Unknown; };
+        if at.offset != 0 || !state.fresh.contains(&site) { return Self::Unknown; }
+        Self::Object(site.min_bytes, state.fields.returned(at.base, reg, site.min_bytes))
+    }
+
+    pub(super) fn join(&mut self, next: Self) {
+        match (&mut *self, next) {
+            (_, Self::Null) | (Self::Unknown, _) => {}
+            (Self::Null, next) => *self = next,
+            (_, Self::Unknown) => *self = Self::Unknown,
+            (Self::Object(bytes, fields), Self::Object(other_bytes, mut other)) => {
+                *bytes = (*bytes).min(other_bytes);
+                for field in &mut other { field.return_min_bytes = Some(*bytes); }
+                fields.retain_mut(|f| {
+                    f.return_min_bytes = Some(*bytes);
+                    other.contains(f)
+                });
+            }
+        }
+    }
+}
+
+impl Field {
+    fn export(self, register: RegId, return_min_bytes: Option<u64>) -> OutWrite {
+        OutWrite { register, return_min_bytes, offset: self.region.offset, access: self.access, value: self.value,
+            origins: self.origins.map_or_else(Vec::new, |set| set.iter().map(|loc| loc.access(Width::B8)).collect()),
+            dispatch_table: self.dispatch_table }
     }
 }
 
@@ -252,6 +318,7 @@ pub(super) fn lend(frame: &crate::frame::Frame, block: BlockId, abi: &Abi<'_>, s
             && loc.arithmetic == AddressArithmetic::Native
     });
     for out in &callee.out_writes {
+        if out.return_min_bytes.is_some() { continue; }
         let Some(base) = exact(out.register) else { continue };
         let region = base.shift(out.offset).access(out.access.width);
         let bytes = out.access.width.bits() / 8;
@@ -265,7 +332,7 @@ pub(super) fn lend(frame: &crate::frame::Frame, block: BlockId, abi: &Abi<'_>, s
             let (reg, stack) = match write.base {
                 RegionBase::Register(reg) => (reg, false),
                 RegionBase::Stack => (abi.stack_pointer, true),
-                RegionBase::Global(_) | RegionBase::Parameter(_) | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => return false,
+                RegionBase::Global(_) | RegionBase::Parameter(_) | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_) => return false,
             };
             let Some(at) = exact(reg) else { return false };
             let Some(placed) = write.at(at) else { return false };
@@ -331,7 +398,7 @@ mod tests {
         let fields = |table| {
             let mut fields = Fields::default();
             fields.forward_dispatch(loc.access(Width::B32), &OutWrite {
-                register: RegId(0), offset: 0, access, value: None, origins: Vec::new(), dispatch_table: Some(table),
+                register: RegId(0), return_min_bytes: None, offset: 0, access, value: None, origins: Vec::new(), dispatch_table: Some(table),
             });
             fields
         };
@@ -381,5 +448,24 @@ mod tests {
         let effects = summarize(&functions, &crate::analyze(&functions, &AAPCS)?, &AAPCS)?;
         assert!(effects[&entry].out_writes.iter().all(|field| field.offset != 0), "{:?}", effects[&entry].out_writes);
         Ok(())
+    }
+
+    #[test]
+    fn fresh_field_survives_only_disjoint_known_stores() {
+        let reg = RegId(0);
+        let loc = |block| Location::new(RegionBase::Fresh(super::super::FreshSite { block, register: reg, min_bytes: 8 }), Width::B32);
+        let (a, b) = (loc(1), loc(2));
+        let access = Access { width: Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
+        let mut fields = Fields::default();
+        let value = |n| Some(AbsVal::constant(Width::B32, n));
+        fields.store(Some(a.into()), access, value(1), None, Width::B32, false);
+        fields.store(Some(b.into()), access, value(2), None, Width::B32, false);
+        assert_eq!(fields.returned(a.base, reg, 8)[0].value, value(1));
+        assert_eq!(fields.returned(b.base, reg, 8)[0].value, value(2));
+        fields.store(Some(a.into()), access, None, None, Width::B32, false);
+        assert!(fields.returned(a.base, reg, 8).is_empty());
+        assert_eq!(fields.returned(b.base, reg, 8)[0].value, value(2));
+        fields.store(None, access, value(3), None, Width::B32, false);
+        assert!(fields.returned(b.base, reg, 8).is_empty());
     }
 }

@@ -1,7 +1,7 @@
 //! Intraprocedural origin propagation through SSA, registers, and out-writes.
 
 use super::address::{MemoryRegion, RegionBase};
-use super::origin::{Location, Origins, mask, note_loss};
+use super::origin::{Location, Origins, fresh_origin, mask, note_loss};
 use super::out_writes::{self, Fields};
 use super::summarize::{Budget, Work};
 use super::summary::{CauseSet, Effects, UnknownCause};
@@ -15,6 +15,8 @@ use ir_core::ast::{
     TrapReason, ValueId, Width,
 };
 use ir_core::memory::{MemoryContract, RegisterEffect};
+use super::FreshSite;
+use crate::project::contracts::Allocation;
 use ir_core::provenance::Address;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,7 +28,8 @@ pub(super) struct State {
     // Registers definitely overwritten locally before this point. Calls preserve this
     // property, but a callee's *may*-writes cannot establish it.
     pub(super) overwritten: BTreeSet<RegId>,
-    fields: Fields,
+    pub(super) fields: Fields,
+    pub(super) fresh: BTreeSet<FreshSite>,
 }
 
 impl State {
@@ -35,6 +38,7 @@ impl State {
         self.losses.clone_from(&other.losses);
         self.overwritten.clone_from(&other.overwritten);
         self.fields.copy_from(&other.fields);
+        self.fresh.clone_from(&other.fresh);
     }
 
     pub(super) fn apply(&mut self, inst: &Inst, values: &Values) {
@@ -57,6 +61,7 @@ impl State {
             }
             self.regs.clear();
             self.fields.clear();
+            self.fresh.clear();
         }
     }
 
@@ -73,7 +78,7 @@ impl State {
         };
         for &origin in origins {
             match origin.base {
-                RegionBase::Stack | RegionBase::Parameter(_) => return None,
+                RegionBase::Stack | RegionBase::Parameter(_) | RegionBase::Fresh(_) => return None,
                 RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => {}
             }
             match origin.base.register() {
@@ -103,6 +108,27 @@ impl State {
             self.losses.clear();
         }
     }
+    fn retire(&mut self, callee: Option<&Effects>, block: BlockId, ranges: &ValueAnalysis) {
+        if self.fresh.is_empty() { return; }
+        let port = match callee.map(|e| (e.allocator, e.may_retire)) {
+            Some((Some(Allocation::Release { pointer, null_noop }), _)) => Some((RegId(pointer), null_noop)),
+            Some((Some(Allocation::Resize { old, .. }), _)) => Some((RegId(old), false)),
+            Some((_, false)) => return,
+            Some((_, true)) | None => None,
+        };
+        if let Some((reg, null_noop)) = port {
+            let origin = self.regs.get(&reg).copied().and_then(|set| narrowed(set, || ranges.register(block, reg)));
+            if null_noop && origin.and_then(Origins::constant) == Some(0) { return; }
+            if let Some((at, _)) = origin.and_then(fresh_origin) && at.offset == 0
+                && let RegionBase::Fresh(site) = at.base && self.fresh.remove(&site)
+            {
+                self.fields.retain_live(&self.fresh);
+                return;
+            }
+        }
+        self.fresh.clear();
+        self.fields.retain_live(&self.fresh);
+    }
 }
 
 /// Changes one block parameter or register may go through at one block entry
@@ -119,11 +145,13 @@ pub(super) struct Entry {
     refined: (Vec<u8>, FxHashMap<RegId, u8>),
     /// The fields after all instructions of a normal-return block.
     pub(super) returned_fields: Fields,
+    pub(super) returned_fresh: Vec<super::out_writes::FreshExit>,
 }
 
 impl Entry {
     fn new(state: State, params: Vec<(Option<Origins>, CauseSet)>) -> Self {
-        Self { refined: (vec![0; params.len()], FxHashMap::default()), state, params, returned_fields: Fields::default() }
+        Self { refined: (vec![0; params.len()], FxHashMap::default()), state, params,
+            returned_fields: Fields::default(), returned_fresh: Vec::new() }
     }
 
     /// `widen` on an edge back into a loop: there the places one progression
@@ -135,6 +163,10 @@ impl Entry {
         // progression, whichever edge it came by. Do not recover it from an
         // arbitrary reaching definition or a reversed type-sketch edge.
         let mut changed = self.state.fields.join(&state.fields, widen);
+        let live = self.state.fresh.len();
+        self.state.fresh.retain(|site| state.fresh.contains(site));
+        changed |= self.state.fresh.len() != live;
+        if self.state.fresh.len() != live { self.state.fields.retain_live(&self.state.fresh); }
         let (param_counts, register_counts) = &mut self.refined;
         for (&reg, &loss) in &state.losses {
             self.state.losses.entry(reg).or_default().union(loss);
@@ -574,6 +606,7 @@ pub(super) struct OutPaths<'a, 'r> {
     pub(super) lend: bool,
     pub(super) callee: &'a dyn Fn(BlockId) -> Option<&'r Effects>,
     pub(super) dispatch: bool,
+    pub(super) heap: bool,
 }
 
 impl OutPaths<'_, '_> {
@@ -585,6 +618,28 @@ impl OutPaths<'_, '_> {
             Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } | Term::TrapExit(_) => false,
         }
     }
+}
+
+/// Refuse site identities for calls that can execute twice in one activation.
+fn repeated_calls(f: &Function) -> BTreeSet<BlockId> {
+    let edges: Vec<Vec<_>> = f.blocks.iter().map(|b| b.term.edges().map(|e| e.block.0 as usize).collect()).collect();
+    crate::module::components::callee_first(&edges).into_iter()
+        .filter(|scc| scc.len() > 1 || edges[scc[0]].contains(&scc[0]))
+        .flatten().filter(|&n| matches!(f.blocks[n].term, Term::Call { .. })).map(|n| BlockId(n as u32)).collect()
+}
+
+fn direct_birth(callee: &Effects, state: &State, ranges: &ValueAnalysis, id: BlockId) -> Option<(RegId, u64, bool)> {
+    let Allocation::Allocate { bytes, count, result, nullable, .. } = callee.allocator? else { return None; };
+    let bounds = |r: u16| {
+        let reg = RegId(r);
+        state.regs.get(&reg).and_then(|set| set.constant()).map(|n| (n, n))
+            .or_else(|| ranges.register(id, reg)?.unsigned())
+    };
+    let (low, high) = bounds(bytes)?;
+    let (first, last) = match count { Some(r) => bounds(r)?, None => (1, 1) };
+    high.checked_mul(last)?;
+    let size = low.checked_mul(first)?;
+    (size != 0).then_some((RegId(result), size, nullable))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -706,6 +761,7 @@ pub(super) fn origins<'a>(
     entries[0] = Some(Entry::new(state, Vec::new()));
     let mut state = State::default();
     let mut scratch = Vec::new();
+    let repeated = out.heap.then(|| repeated_calls(f));
     while let Some(block) = work.pop() {
         let Some(entry) = &entries[block] else {
             continue;
@@ -721,19 +777,21 @@ pub(super) fn origins<'a>(
         }
         for inst in &body.insts {
             let known = |arg: &Operand| stack_operand(&values, arg).or_else(|| ranges.operand(id, arg));
-            if let Op::WriteMem(access) = inst.op && (out.closed.is_some() || !state.fields.is_empty()) {
+            if let Op::WriteMem(access) = inst.op && (out.closed.is_some() || !state.fields.is_empty() || !state.fresh.is_empty()) {
                 let address = &inst.args[0];
                 let dst = known(address).and_then(singleton).map(Origins::from)
                     .or_else(|| narrowed(operand(&values, address)?, || known(address)));
                 let source = &inst.args[1];
                 state.fields.store(dst, access, known(source).and_then(crate::value::stored_value),
                     operand(&values, source), width, out.closed.is_some());
+                if out.heap { state.fields.retain_live(&state.fresh); }
             }
             if let Some(p) = inst.results.first() {
                 let mut loss = CauseSet::default();
                 let loc = if let Op::ReadMem(access) = inst.op {
                     if out.dispatch && access.width == width {
-                        if let Some(table) = state.fields.read_dispatch(operand(&values, &inst.args[0]), access) {
+                        let address = &inst.args[0];
+                        if let Some(table) = state.fields.read_dispatch(operand(&values, address).and_then(|set| narrowed(set, || known(address))), access) {
                             dispatch_loads.insert(p.id, table);
                         } else if !dispatch_loads.is_empty() {
                             dispatch_loads.remove(&p.id);
@@ -781,6 +839,15 @@ pub(super) fn origins<'a>(
         }
         if out.returning(id, &body.term) {
             entries[block].as_mut().expect("reachable return").returned_fields.copy_from(&state.fields);
+            if out.heap {
+                entries[block].as_mut().expect("reachable return").returned_fresh = abi.results.iter().map(|&reg| {
+                    if ranges.register(id, reg).and_then(AbsVal::unsigned) == Some((0, 0)) {
+                        return super::out_writes::FreshExit::Null;
+                    }
+                    let Some(set) = state.regs.get(&reg).copied() else { return super::out_writes::FreshExit::Unknown; };
+                    super::out_writes::FreshExit::new(&state, reg, set)
+                }).collect();
+            }
         }
         let taken = match &body.term {
             Term::Call { .. } => {
@@ -789,8 +856,12 @@ pub(super) fn origins<'a>(
                     .filter_map(|(&reg, origins)| Some((reg, state.returned(origins)?))).collect();
                 budget.spend(arrived.len())?;
                 let call = analysis.calls.get(&(key, id));
-                let callee = if out.closed.is_some() || out.lend || out.dispatch {
+                let callee = if out.closed.is_some() || out.lend || out.dispatch || out.heap {
                     call.and_then(|call| (out.callee)(id).filter(|e| e.out_write_safe(call.return_token_bit)))
+                } else { None };
+                state.retire(callee, id, ranges);
+                let birth = if repeated.as_ref().is_some_and(|set| !set.contains(&id)) {
+                    callee.and_then(|callee| direct_birth(callee, &state, ranges, id))
                 } else { None };
                 if !state.fields.is_empty() {
                     budget.spend(callee.map_or(1, |e| e.memory_writes.len()))?;
@@ -804,12 +875,17 @@ pub(super) fn origins<'a>(
                         state.fields.extend(lent);
                     }
                     for field in &callee.out_writes {
-                        let Some(loc) = state.regs.get(&field.register).and_then(|set| set.single()) else { continue };
+                        if field.return_min_bytes.is_some() { continue; }
+                        let Some(places) = state.regs.get(&field.register).and_then(|set| {
+                            narrowed(*set, || ranges.register(id, field.register))
+                        }) else { continue; };
+                        let Some(loc) = places.single().or_else(|| fresh_origin(places).map(|(loc, _)| loc)) else { continue; };
+                        if matches!(loc.base, RegionBase::Fresh(site) if !state.fresh.contains(&site)) { continue; }
                         if field.dispatch_table.is_some() {
                             if let Some(region) = Fields::dispatch_destination(loc, field, abi, out.frame, id) {
                                 state.fields.forward_dispatch(region, field);
                             }
-                        } else if out.closed.is_some() && !callee.linked {
+                        } else if (out.closed.is_some() || matches!(loc.base, RegionBase::Fresh(_))) && !callee.linked {
                             let origins = state.returned(&field.origins);
                             state.fields.forward(loc, field, origins, width);
                         }
@@ -823,6 +899,30 @@ pub(super) fn origins<'a>(
                 state.after_call(analysis, key, id, crate::extract::destination(&body.term));
                 for (reg, _) in &arrived { state.losses.remove(reg); }
                 state.regs.extend(arrived);
+                if let Some(callee) = callee.filter(|_| repeated.as_ref().is_some_and(|set| !set.contains(&id))) {
+                    for (reg, bytes, nullable) in birth.into_iter().chain(callee.fresh_results.iter().map(|(&reg, &bytes)| (reg, bytes, true))) {
+                        if state.fresh.len() >= super::MAX_OUT_WRITES { break; }
+                        let site = FreshSite { block: id.0, register: reg, min_bytes: bytes };
+                        let loc = Location::new(RegionBase::Fresh(site), width);
+                        let mut places = Origins::from(loc);
+                        if nullable {
+                            places = places.with(Location::new(RegionBase::Global(0), width), false).expect("two distinct pointer origins");
+                        }
+                        state.fresh.insert(site);
+                        state.regs.insert(reg, places);
+                        state.losses.remove(&reg);
+                        for field in callee.out_writes.iter().filter(|f| f.register == reg && f.return_min_bytes.is_some()) {
+                            if field.dispatch_table.is_some() {
+                                if let Some(region) = Fields::dispatch_destination(loc, field, abi, out.frame, id) {
+                                    state.fields.forward_dispatch(region, field);
+                                }
+                            } else if !callee.linked && field.origins.iter().all(|r| r.base.register().is_none()) {
+                                let origins = state.returned(&field.origins);
+                                state.fields.forward(loc, field, origins, width);
+                            }
+                        }
+                    }
+                }
                 if let Some(sp) = sp { state.regs.insert(abi.stack_pointer, sp); }
                 None
             }

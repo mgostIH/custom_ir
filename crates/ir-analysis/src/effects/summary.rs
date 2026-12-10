@@ -89,7 +89,7 @@ impl RelativePlaces {
         let slot = match base {
             RegionBase::Register(_) | RegionBase::Parameter(_) => &mut self.entry,
             RegionBase::Stack => &mut self.frame,
-            RegionBase::LoadedFrom(_) => &mut self.other,
+            RegionBase::LoadedFrom(_) | RegionBase::Fresh(_) => &mut self.other,
             RegionBase::Global(_) | RegionBase::Loaded(_) => return,
         };
         Self::add(slot, write);
@@ -111,6 +111,8 @@ pub struct Transfers {
     pub dead: BTreeSet<(Address, BlockId)>,
     /// Resident bodies replaced by image-bound exact receipts.
     pub proved_receipts: BTreeSet<Address>,
+    /// Allocator premises on resident declared bodies, never inferred from names.
+    pub allocators: BTreeMap<Address, crate::project::contracts::Allocation>,
     /// Proved targets of trampoline calls, by calling function and block
     /// ([`crate::codeptr::catalog_trampoline_targets`]): such a call imports
     /// every target's summary in place of the trampoline's transfer, when each
@@ -427,6 +429,8 @@ pub struct Effects {
     pub raw_register_inputs: BTreeSet<RegId>,
     /// There is a finite modeled normal-return path (or the proof was budgeted out).
     pub can_return: bool,
+    /// Cold effects were omitted under a declared non-returning contract.
+    pub normal_return_only: bool,
     /// Additional exact SSA constants from local register/SSA propagation.
     /// Not populated from transitive effects or inferred pointee types.
     pub exact_values: BTreeMap<ValueId, u64>,
@@ -444,9 +448,16 @@ pub struct Effects {
     /// and never an address in its own frame. A caller's origins for the
     /// register after the call, not an effect.
     pub return_origins: BTreeMap<RegId, Vec<MemoryRegion>>,
-    /// Proved final payloads of exact entry-register-relative stores.
+    /// Proved final payloads of exact entry-register or fresh-result fields.
     /// When [`Self::out_write_mode`] is set, only that link mode is covered.
     pub out_writes: Vec<OutWrite>,
+    /// Allocator operations only on the entry that declares the contract.
+    pub allocator: Option<crate::project::contracts::Allocation>,
+    /// A called allocator may retire memory; nested releases conservatively
+    /// invalidate live-object facts if their pointer is not transported.
+    pub may_retire: bool,
+    /// Returned allocation extent under the declared heap-lifetime premise.
+    pub fresh_results: BTreeMap<RegId, u64>,
     /// Structural vptr loads only; never substituted in the value analysis.
     pub dispatch_loads: BTreeMap<ValueId, (u64, bool)>,
     /// Object fields supplied by linked callees, by exact call/argument.
@@ -536,6 +547,11 @@ impl Effects {
         self.fixed_return.map(|fixed| fixed.bit)
     }
 
+    /// Whether a cross-image export can carry a returned allocation's fields.
+    pub fn has_returned_out_writes(&self) -> bool {
+        self.out_writes.iter().any(|field| field.return_min_bytes.is_some())
+    }
+
     pub(super) fn out_write_safe(&self, token: Option<bool>) -> bool {
         (self.returning_writes.is_some() || self.fixed_return.is_some()) && self.mode_matches(token)
             && {
@@ -565,6 +581,8 @@ impl Effects {
             mut fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
+            normal_return_only,
+            allocator, may_retire, fresh_results,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
             mut unknown_causes,
@@ -590,6 +608,8 @@ impl Effects {
             fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
+            normal_return_only,
+            allocator, may_retire, fresh_results,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read: unknown_memory_read || cut_reads,
             unknown_memory_write: unknown_memory_write || cut_writes,

@@ -173,7 +173,7 @@ fn v17_scoped_receipts_round_trip_through_archive_and_seekable_queries() -> Resu
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
     let archive = Index::read(bytes.as_slice())?;
-    assert_eq!(archive.version, 17);
+    assert_eq!(archive.version, crate::CURRENT_SCHEMA_VERSION);
     fs::write(&source, &bytes)?;
     WorkspaceSession::write_query_cache(&source, &cache)?;
     let mut cached = WorkspaceSession::open_with_cache(&source, &cache)?;
