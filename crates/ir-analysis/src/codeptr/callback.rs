@@ -87,7 +87,10 @@ impl Trace<'_, '_, '_> {
                 (Op::ReadMem(access), [addr]) if shift + width.bits() <= access.width.bits() => {
                     self.callback_values(at, addr, 0, self.cx.abi.pointer_width, budget, &mut |addr| {
                         let Some(image) = self.cx.image else { return };
-                        if access.align > 1 && !addr.is_multiple_of(u64::from(access.align)) { return; }
+                        let bytes = u64::from(access.width.bits() / 8);
+                        if bytes == 0 || !addr.is_multiple_of(bytes) || !addr.is_multiple_of(u64::from(access.align)) {
+                            return;
+                        }
                         let lane_shift = match access.endian {
                             Endian::Little => shift,
                             Endian::Big => access.width.bits() - width.bits() - shift,

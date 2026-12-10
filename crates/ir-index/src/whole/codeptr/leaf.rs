@@ -198,8 +198,7 @@ impl Runs {
             return None;
         }
         let facts = &item.facts;
-        let found = facts.dispatch_receivers.binary_search_by_key(&site.block, |&(block, ..)| block).ok()?;
-        let (_, receiver, receiver_conditions) = facts.dispatch_receivers[found];
+        let (receiver, receiver_conditions) = super::receiver::at(item, site.block)?;
         let index = usize::try_from(index).ok()?;
         let (table, target, writer, from) = match receiver {
             DispatchReceiver::EntryShape => return None,

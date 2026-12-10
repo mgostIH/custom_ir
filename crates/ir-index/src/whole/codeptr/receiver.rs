@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ir_analysis::codeptr::{Conditions, DispatchReceiver};
-use ir_core::{ast::{Access, Endian, Width}, provenance::Address};
+use ir_core::{ast::{Access, BlockId, Endian, Width}, provenance::Address};
 use ir_passes::ReadOnlyImage;
 
 use super::{Collected, MAX_DISPATCH_WORDS, leaf::LeafVtables};
@@ -17,6 +17,12 @@ const MAX_MEMBERSHIP_READS: usize = 1 << 20;
 pub(super) enum Scope {
     Store(u64),
     Family(u64),
+}
+
+pub(super) fn at(item: &Collected, block: BlockId) -> Option<(DispatchReceiver, Conditions)> {
+    let index = item.facts.dispatch_receivers.binary_search_by_key(&block, |&(at, ..)| at).ok()?;
+    let (_, receiver, conditions) = item.facts.dispatch_receivers[index];
+    Some((receiver, conditions))
 }
 
 #[derive(Default)]
@@ -112,7 +118,7 @@ impl Scopes {
             ..Self::default()
         };
         let mut owners: BTreeMap<_, Vec<_>> = collected.iter().filter(|(_, item)| {
-            item.facts.dispatch_receivers.iter().any(|&(_, receiver, _)| matches!(receiver, DispatchReceiver::Entry | DispatchReceiver::EntryShape))
+            item.facts.dispatch_receivers.iter().any(|&(_, receiver, _)| receiver == DispatchReceiver::Entry)
         }).map(|(&owner, _)| (owner, Vec::new())).collect();
         if owners.is_empty() { return out; }
         let mut by_pc = BTreeMap::<u64, Vec<Address>>::new();
@@ -220,14 +226,12 @@ impl Scopes {
         &self.families[id as usize]
     }
 
-    pub(super) fn at(&self, owner: Address, item: &Collected, block: ir_core::ast::BlockId) -> Option<(Scope, Conditions)> {
-        let index = item.facts.dispatch_receivers.binary_search_by_key(&block, |&(at, ..)| at).ok()?;
-        let (_, receiver, conditions) = item.facts.dispatch_receivers[index];
-        let scope = match receiver {
-            DispatchReceiver::Entry | DispatchReceiver::EntryShape => self.entry.get(&owner).copied().map(Scope::Family),
+    pub(super) fn scope(&self, owner: Address, item: &Collected, receiver: DispatchReceiver) -> Option<Scope> {
+        match receiver {
+            DispatchReceiver::Entry => self.entry.get(&owner).copied().map(Scope::Family),
+            DispatchReceiver::EntryShape => None,
             DispatchReceiver::Store(site) => item.facts.table_stores.iter().find_map(|&(at, table)| (at == site).then_some(Scope::Store(table))),
-        }?;
-        Some((scope, conditions))
+        }
     }
 }
 
@@ -316,7 +320,7 @@ mod tests {
         let loader = LeafVtables { word: &|slot| (slot == table + 8).then_some(owner), leaf_end: &|_| None };
         let scopes = Scopes::recover(Some(loader), Some(&image), &collected, [table].into_iter(),
             &|slot| slot == table, &|pc| pc == owner.pc);
-        assert_eq!(scopes.at(owner, &collected[&owner], block).map(|(scope, _)| scope), Some(Scope::Family(0)));
+        assert_eq!(scopes.scope(owner, &collected[&owner], DispatchReceiver::Entry), Some(Scope::Family(0)));
         assert_eq!(scopes.family(0), &BTreeSet::from([0x1060]));
         Ok(())
     }
@@ -380,6 +384,93 @@ mod tests {
         let row = &joined.records[&owner][0];
         assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot"));
         assert_eq!(row.targets, [owner.into(), at(0x4040).into()]);
+        Ok(())
+    }
+
+    #[test]
+    fn possibly_aliasing_frame_write_keeps_the_installed_table_in_the_join() -> Result<(), String> {
+        use ir_analysis::{
+            codeptr::{Context, Evaluations, collect_dispatch},
+            frame::{FrameContract::{AbiPrivateLocals, StrictFlatMemory}, recover_with_contract},
+            value::analyze,
+        };
+        use ir_core::{ast::ContextId, provenance::Site, text::parse};
+
+        let at = |pc| Address { context: ContextId(0), pc };
+        let owner = at(0x4000);
+        let installed = at(0x4010);
+        let table = 0x1080u64;
+        let other_table = 0x1180u64;
+        let mut bytes = [0; 0x200];
+        for (rva, ty, method) in [(0, 0x600, owner), (0x100, 0x620, installed)] {
+            // Disjoint primary MSVC hierarchies. Only the first lists `owner`.
+            for (off, value) in [(0x10, 1), (0x1c, ty), (0x20, rva + 0x30), (0x24, rva + 0x10),
+                (0x38, 1), (0x3c, rva + 0x40), (0x40, rva + 0x50), (0x50, ty),
+                (0x78, 0x1010 + rva), (0x80, method.pc as u32)] {
+                let i = (rva + off) as usize;
+                bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let spans = [(0x1000, bytes.as_slice())];
+        let image = ReadOnlyImage::new(&spans)?;
+        let entry = |address| address == owner || address == installed;
+        let entry_pc = |pc| entry(at(pc));
+        let word = |slot| integer(&image, slot, Width::B64).map(at).filter(|&address| entry(address));
+        let loader = LeafVtables { word: &word, leaf_end: &|_| None };
+        let veneers = BTreeMap::new();
+        let trampolines = Evaluations::new(&veneers, 0);
+        let abi = &arch_x86::WIN64;
+        let block = BlockId(0);
+        for (contract, save, scoped) in [
+            (AbiPrivateLocals, "add %sp, 16:bv64", false),
+            (StrictFlatMemory, "sub %sp, 8:bv64", false),
+            (AbiPrivateLocals, "sub %sp, 8:bv64", true),
+        ] {
+            let body = parse(&format!("fn @dispatch() -> () {{
+              entry:
+                %sp: bv64 = read_reg[4, bv64]
+                %local: bv64 = sub %sp, 64:bv64
+                write_reg[4, bv64] %local
+                %save: bv64 = {save}
+                write_mem[bv64, le, align=8] %save, {other_table}:bv64
+                %this: bv64 = read_reg[1, bv64]
+                %table: bv64 = read_mem[bv64, le, align=8] %this
+                %target: bv64 = read_mem[bv64, le, align=8] %table
+                call 0:bv32, %target, done
+              done:
+                ret
+            }}"))?;
+            let frame = recover_with_contract(&body, abi, contract)?;
+            let ranges = analyze(&body)?;
+            let cx = Context {
+                abi, image: Some(&image), entry: &entry, entry_pc: &entry_pc, frame: Some(&frame),
+                trampolines: &trampolines, closed_writes: &BTreeMap::new(), returns: &|_| None,
+                indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+            };
+            let mut facts = collect_dispatch(&body, &ranges, &cx, &BTreeMap::new());
+            // The first table has a separate, ordinary constructor store. The
+            // frame store is the only evidence for the unrelated table.
+            let constructor = Site::Inst(BlockId(1), 0);
+            facts.table_stores.push((constructor, table));
+            facts.table_store_offsets.push((constructor, 0));
+            let collected = BTreeMap::from([(owner, Collected {
+                facts, sources: BTreeMap::from([(block, owner.into())]), writer_sources: BTreeMap::new(),
+                discovery: Default::default(), callbacks: Default::default(),
+            })]);
+            let joined = super::super::join(&collected, &trampolines, &entry, &entry_pc, Some(&image),
+                &|_| Default::default(), &BTreeMap::new(), Some(loader));
+            let row = &joined.records[&owner][0];
+            let reason = if scoped { "receiver_scoped_readonly_dispatch_slot" } else { "slot_of_stored_readonly_tables" };
+            assert_eq!(row.reason.as_deref(), Some(reason), "{contract:?}: {save}");
+            assert_eq!(row.evidence.conditions.stack_frame, scoped);
+            let expected = [owner, installed].map(ir_analysis::Pc::from);
+            assert_eq!(row.targets, expected[..if scoped { 1 } else { 2 }]);
+            if !scoped {
+                assert!(row.evidence.writers.iter().any(|writer| {
+                    writer.base == other_table && writer.target == installed.into() && writer.instruction == 4
+                }));
+            }
+        }
         Ok(())
     }
 }

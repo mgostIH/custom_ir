@@ -923,6 +923,9 @@ pub(super) fn join(
         row: &mut IndirectRecord,
     | -> (Rc<BTreeSet<Address>>, bool, bool) {
         row.evidence.slot = Some(DispatchSlot { offset, vptr });
+        let receiver = receiver::at(owner.1, site.block);
+        // A possibly aliasing frame store is not indexed by object-relative displacement.
+        let vptr = if matches!(receiver, Some((codeptr::DispatchReceiver::EntryShape, _))) { None } else { vptr };
         if let Some(base) = linked_table {
             if let Some(target) = linked.get(&base).and_then(|table| table.target(offset, access, site)) {
                 row.evidence.linked_table = Some(base);
@@ -957,10 +960,12 @@ pub(super) fn join(
         let (mut budget_empty, mut fat_outside, mut abi) = (false, false, false);
         let mut scoped = false;
         let targets = if let Some(image) = image && let Some(index) = checkable {
-            let scope = receiver_scopes.at(owner.0, owner.1, site.block).filter(|(scope, _)| {
-                matches!(scope, receiver::Scope::Store(_))
+            let scope = receiver.and_then(|(receiver, conditions)| {
+                let scope = receiver_scopes.scope(owner.0, owner.1, receiver)?;
+                (matches!(scope, receiver::Scope::Store(_))
                     || access.width == ir_core::ast::Width::B64
-                        && access.endian == ir_core::ast::Endian::Little && site.extension.is_none()
+                        && access.endian == ir_core::ast::Endian::Little && site.extension.is_none())
+                    .then_some((scope, conditions))
             });
             let mut answer = query_slot(site, offset, access, vptr, scope.map(|(scope, _)| scope), index, image);
             if let Some((_, conditions)) = scope {
@@ -1077,7 +1082,7 @@ pub(super) fn join(
                 evidence: IndirectEvidence::default(),
             };
             if !jump.closed && let Some(&site) = jump.residual.and_then(|b| tail_sites.get(&b))
-                && (jump.targets.is_empty() || matches!(site.origin, Some(Origin::ParameterTable(_))))
+                && (jump.targets.is_empty() || matches!(site.origin, None | Some(Origin::Slot { .. } | Origin::ParameterTable(_))))
             {
                 row.source = row.source.or_else(|| item.sources.get(&site.block).copied());
                 row.evidence.conditions = site.conditions.into();
@@ -1113,7 +1118,7 @@ pub(super) fn join(
                         if budget_empty {
                             profile.join_limited += 1;
                         } else {
-                            profile.uncorroborated += usize::from(targets.is_empty());
+                            profile.uncorroborated += usize::from(targets.is_empty() && jump.targets.is_empty());
                         }
                         targets_seen.extend(targets.iter().copied());
                         (if budget_empty { None } else { Some(EdgeKind::IndirectTableRun) }, Some(targets), None)

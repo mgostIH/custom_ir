@@ -258,8 +258,8 @@ impl Extension {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DispatchReceiver {
     Entry,
-    /// The entry receiver itself is unchanged, but frame stores before the
-    /// vptr load were not proved disjoint. Only typological corroboration may use it.
+    /// An entry receiver whose vptr a frame write may have clobbered.
+    /// Use the generic table join without a receiver family or vptr displacement filter.
     EntryShape,
     Store(Site),
 }
@@ -1279,8 +1279,6 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     }
 
     /// Follow the reaching entry vptr or local table store on all paths.
-    /// A frame alias without a private-slot proof can support an entry shape,
-    /// not an intact vptr or a particular reaching table store.
     fn reaching_vptr(
         &self, (mut block, mut end): (BlockId, usize), vptr: Pointer, this: RegId, store_endian: Option<Endian>,
         return_push: Option<Site>, conditions: &mut Conditions,
@@ -1290,7 +1288,6 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         let mut pending = [BlockId(0); MAX_TRACE_STEPS];
         let (mut cursor, mut queued) = (0, 0);
         let mut result = None;
-        let mut frame_alias = false;
         loop {
             let body = &self.f.blocks[block.0 as usize];
             let mut reaching = None;
@@ -1301,12 +1298,10 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                         conditions.stack_frame = true;
                         continue;
                     }
-                    if entry_base && vptr.offset == 0 && store_endian.is_some()
-                        && self.cx.frame.is_some_and(|frame| frame.contract() == FrameContract::AbiPrivateLocals)
-                        && self.is_frame_site(site)
-                    {
-                        frame_alias = true;
-                        continue;
+                    if entry_base && vptr.offset == 0 && store_endian.is_some() && self.is_frame_site(site) {
+                        // The store may install a different table, and a frame
+                        // store has no object-relative displacement of its own.
+                        return Some(DispatchReceiver::EntryShape);
                     }
                     let store = self.receiver_pointer(Root::Value(address, block), conditions)?;
                     if store.base != vptr.base { return None; }
@@ -1343,13 +1338,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                     }
                 }
             }
-            if cursor == queued {
-                return if frame_alias {
-                    if result != Some(DispatchReceiver::Entry) { return None; }
-                    conditions.stack_frame = true;
-                    Some(DispatchReceiver::EntryShape)
-                } else { result };
-            }
+            if cursor == queued { return result; }
             block = pending[cursor];
             end = self.f.blocks[block.0 as usize].insts.len();
             cursor += 1;

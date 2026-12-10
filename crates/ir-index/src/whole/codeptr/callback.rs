@@ -368,11 +368,12 @@ mod tests {
         let write = Site::Inst(BlockId(7), 3);
         let table_write = Site::Inst(BlockId(7), 4);
         let site = |n, origin| IndirectSite { block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
-            origin: Some(origin), extension: None, conditions: Default::default() };
+            origin, extension: None, conditions: Default::default() };
         let parameter = || Origin::ParameterTable(ParameterTable {
             register: RegId(0), offset: 0, stride: 0, base_extension: None, arithmetic: AddressArithmetic::Native,
             access, address_width: Width::B64, bounds: None,
         });
+        let slot = || Origin::Slot { offset: 8, access, vptr: Some(24), linked_table: None };
         let collected = BTreeMap::from([
             (at(0xa0), Collected {
                 callbacks: Facts { stores: vec![(write, shape(Width::B32), 0x108, false), (write, cell.clone(), 0x200, true)],
@@ -385,19 +386,21 @@ mod tests {
             }),
             (at(0xc0), Collected {
                 callbacks: Facts { stores: Vec::new(), loads: vec![
-                    (BlockId(0), cell), (BlockId(1), shape(Width::B8)), (BlockId(2), shape(Width::B8)),
+                    (BlockId(0), cell.clone()), (BlockId(1), shape(Width::B8)), (BlockId(2), shape(Width::B8)),
+                    (BlockId(3), cell), (BlockId(4), shape(Width::B8)),
                 ] },
                 facts: ir_analysis::codeptr::Facts {
-                    sites: vec![site(0, Origin::Slot { offset: 8, access, vptr: Some(24), linked_table: None }),
-                        site(1, parameter())],
-                    tail_sites: vec![site(2, parameter())], ..Default::default()
+                    sites: vec![site(0, Some(slot())), site(1, Some(parameter()))],
+                    tail_sites: vec![site(2, Some(parameter())), site(3, Some(slot())), site(4, None)],
+                    ..Default::default()
                 },
-                sources: (0..3).map(|i| (BlockId(i), at(0xc0 + u64::from(i)).into())).collect(),
+                sources: (0..5).map(|i| (BlockId(i), at(0xc0 + u64::from(i)).into())).collect(),
                 writer_sources: BTreeMap::new(),
-                discovery: Discovered { jumps: vec![DiscoveredJump {
-                    block: Some(BlockId(2)), residual: Some(BlockId(2)), source: Some(at(0xc2).into()),
-                    constant: false, closed: false, targets: BTreeSet::from([at(0x110), at(0x118)]),
-                }], ..Default::default() },
+                discovery: Discovered { jumps: (2..5).map(|block| DiscoveredJump {
+                    block: Some(BlockId(block)), residual: Some(BlockId(block)), source: Some(at(0xc0 + u64::from(block)).into()),
+                    constant: false, closed: false,
+                    targets: BTreeSet::from([at(if block == 2 { 0x110 } else { 0x100 }), at(0x118)]),
+                }).collect(), ..Default::default() },
             }),
         ]);
         let callback = [0u64, 0x110].map(u64::to_le_bytes).concat();
@@ -416,16 +419,22 @@ mod tests {
         assert!(row(1).evidence.parameter_table.is_some());
         assert_eq!(row(2).targets, [at(0x108).into(), at(0x110).into(), at(0x118).into()]);
         assert_eq!(row(2).evidence.writers[0].target, at(0x108).into());
-        let tail_edges: Vec<_> = joined.edges[&at(0xc0)].iter().filter(|e| e.source == Pc::from(at(0xc2)))
-            .map(|e| e.target).collect();
-        assert_eq!(tail_edges, [at(0x108).into()]);
-        assert_eq!((joined.profile.sites, joined.profile.parameter, joined.profile.parameter_tables, joined.profile.tail_jumps),
-            (2, 1, 1, 1));
+        assert_eq!(row(3).targets, [at(0x100).into(), at(0x110).into(), at(0x118).into()]);
+        assert!(row(3).evidence.writers.iter().any(|w| w.target == at(0x110).into() && w.base == 0x208));
+        assert_eq!(row(4).targets, [at(0x100).into(), at(0x108).into(), at(0x118).into()]);
+        assert_eq!(row(4).evidence.writers[0].target, at(0x108).into());
+        for (source, target) in [(0xc2, 0x108), (0xc3, 0x110), (0xc4, 0x108)] {
+            let tail_edges: Vec<_> = joined.edges[&at(0xc0)].iter().filter(|e| e.source == Pc::from(at(source)))
+                .map(|e| e.target).collect();
+            assert_eq!(tail_edges, [at(target).into()]);
+        }
+        assert_eq!((joined.profile.sites, joined.profile.parameter, joined.profile.parameter_tables,
+            joined.profile.slots, joined.profile.field, joined.profile.tail_jumps), (2, 1, 1, 1, 0, 2));
         assert!(rows.iter().all(|r| r.completeness == Completeness::Corroborated));
 
         let index = crate::Index {
             functions: vec![crate::FunctionSummary {
-                entry: at(0xc0).into(), name: "mixed_reader".into(), blocks: 3,
+                entry: at(0xc0).into(), name: "mixed_reader".into(), blocks: 5,
                 indirect_sites: Some(rows.clone()), ..Default::default()
             }],
             ..Default::default()
@@ -434,7 +443,7 @@ mod tests {
         index.query("--indirect-sites", Some("mixed_reader"), &mut rendered)?;
         let rendered = String::from_utf8(rendered).map_err(|e| e.to_string())?;
         assert!(rendered.contains("immutable_table_from_known_callers_only"), "{rendered}");
-        assert_eq!(rendered.matches("writing shape field +0x18").count(), 2, "{rendered}");
+        assert_eq!(rendered.matches("writing shape field +0x18").count(), 3, "{rendered}");
         assert!(!rendered.contains("writing 0x18"), "{rendered}");
         Ok(())
     }

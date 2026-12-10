@@ -131,7 +131,7 @@ fn receiver_forwarding_requires_the_entire_return_push_below_entry_sp() -> Resul
 }
 
 #[test]
-fn entry_receiver_shape_does_not_prove_a_reaching_table() -> Result<(), String> {
+fn entry_receiver_shape_does_not_assume_frame_disjointness() -> Result<(), String> {
     let abi = &arch_x86::WIN64;
     for (write, expected) in [
         ("write_mem[bv64, le, align=1] %save, %saved", Some(DispatchReceiver::EntryShape)),
@@ -164,6 +164,7 @@ fn entry_receiver_shape_does_not_prove_a_reaching_table() -> Result<(), String> 
         };
         let facts = collect_dispatch(&body, &ranges, &cx, &BTreeMap::new());
         assert_eq!(facts.dispatch_receivers.first().map(|&(_, receiver, _)| receiver), expected);
+        assert!(facts.dispatch_receivers.iter().all(|&(_, _, conditions)| conditions.is_empty()));
     }
     Ok(())
 }
@@ -257,14 +258,16 @@ fn callback_phi_budget_counts_infeasible_edges() -> Result<(), String> {
 
 #[test]
 fn wide_callback_copy_rejects_misaligned_source() -> Result<(), String> {
-    let output = facts("fn @install() -> () {
-      entry:
-        %pair: bv64 = read_mem[bv64, le, align=8] 0x08001004:bv32
-        write_mem[bv64, le, align=8] 0x02000000:bv32, %pair
-        ret
-    }", &[0, 0x08000401, 0x08000501])?;
-    assert!(output.callback_stores.is_empty());
-    assert!(output.stores.is_empty());
+    for align in [4, 8] {
+        let output = facts(&format!("fn @install() -> () {{
+          entry:
+            %pair: bv64 = read_mem[bv64, le, align={align}] 0x08001004:bv32
+            write_mem[bv64, le, align=8] 0x02000000:bv32, %pair
+            ret
+        }}"), &[0, 0x08000401, 0x08000501])?;
+        assert!(output.callback_stores.is_empty(), "align={align}");
+        assert!(output.stores.is_empty(), "align={align}");
+    }
     Ok(())
 }
 
