@@ -869,15 +869,15 @@ fn cartridge_fixture(dir: &Path) -> Vec<u8> {
 
 fn cartridge_fixture_with_callee(dir: &Path, callee: [u8; 4]) -> Vec<u8> {
     let caller = [0x00, 0xb5, 0x00, 0xf0, 0x03, 0xf8, 0x00, 0xbd]; // push {lr}; bl LOAD; pop {pc}
-    cartridge_fixture_with_code(dir, &caller, callee)
+    cartridge_fixture_with_code(dir, &caller, &callee)
 }
 
-fn cartridge_fixture_with_code(dir: &Path, caller: &[u8], callee: [u8; 4]) -> Vec<u8> {
+fn cartridge_fixture_with_code(dir: &Path, caller: &[u8], callee: &[u8]) -> Vec<u8> {
     let pool = ROOT + caller.len() as u32;
     let load = pool + 4;
     let mut text_bytes = caller.to_vec();
     text_bytes.extend([0x30, 0x01, 0x00, 0x04]); // $d literal
-    text_bytes.extend(callee);
+    text_bytes.extend_from_slice(callee);
     let strings = b"\0$t\0$d\0$t.2\0arbitrary_root\0odd_load\0pool_name\0";
     let section_names = b"\0.text\0.strtab\0.symtab\0.shstrtab\0";
     let offset = |buf: &[u8], name: &str| buf.split_inclusive(|&byte| byte == 0)
@@ -908,7 +908,7 @@ fn cartridge_fixture_with_code(dir: &Path, caller: &[u8], callee: [u8; 4]) -> Ve
         ("$d", pool, 0, 0),
         ("$t.2", load, 0, 0),
         ("arbitrary_root", ROOT | 1, caller.len() as u32, 0x12),
-        ("odd_load", load | 1, 4, 0x12),
+        ("odd_load", load | 1, callee.len() as u32, 0x12),
         ("pool_name", pool, 4, 0x11),
     ] {
         let mut sym = [0; 16];
@@ -948,7 +948,7 @@ fn cartridge_fixture_with_code(dir: &Path, caller: &[u8], callee: [u8; 4]) -> Ve
 fn check_project_preserves_non_abi_return_register_writes() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TestDir::new();
     // Thumb-1 low-register move (lsls r0,r2,#0); movs r2,#5; bx lr.
-    let rom = cartridge_fixture_with_code(&dir.0, &[0x10, 0x00, 0x05, 0x22, 0x70, 0x47], [0x70, 0x47, 0, 0]);
+    let rom = cartridge_fixture_with_code(&dir.0, &[0x10, 0x00, 0x05, 0x22, 0x70, 0x47], &[0x70, 0x47, 0, 0]);
     fs::write(dir.0.join("manifest.json"), serde_json::json!({
         "version": 1, "sha1": arch_common::image_sha1(&rom).iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "isa": "gba", "abi": "aapcs",
@@ -965,13 +965,67 @@ fn check_project_preserves_non_abi_return_register_writes() -> Result<(), Box<dy
 }
 
 #[test]
+fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<(), Box<dyn std::error::Error>> {
+    use arch_gba::AAPCS;
+    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
+    use serde_json::json;
+
+    let dir = TestDir::new();
+    // mov r4,lr; movs r2,#9; movs r3,#7; bl odd_load; bx r4
+    let caller = [0x74, 0x46, 0x09, 0x22, 0x07, 0x23, 0x00, 0xf0, 0x03, 0xf8, 0x20, 0x47];
+    // lsls r0,r2,#0; movs r2,#5; bx lr
+    let callee = [0x10, 0x00, 0x05, 0x22, 0x70, 0x47];
+    let rom = cartridge_fixture_with_code(&dir.0, &caller, &callee);
+    let offset = 0x104 + caller.len();
+    let entry = ir_analysis::Pc(arch_gba::THUMB.0, 0x0800_0000 + offset as u64);
+    let spec = "fn @copy(%x: bv32) -> bv32 { entry: ret %x }";
+    let receipt = VerifiedSummary::seal(entry, &rom, &rom[offset..], "specs/copy.ir".into(), spec, SummaryContract {
+        domain: "r0 result".into(), test_domain: "fixture".into(),
+        parameters: vec![RegisterBinding { register: 2, width: 32 }],
+        results: vec![RegisterBinding { register: 0, width: 32 }],
+        preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).chain([1]).collect(),
+        clobbers: vec![2, 16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
+    }, Verification::ExactSmtUnsat, SummaryFootprint { register_reads: vec![2], register_writes: vec![0, 2, 16, 17],
+        ..Default::default() }, &AAPCS)?;
+    fs::create_dir_all(dir.0.join("facts/specs"))?;
+    fs::write(dir.0.join("manifest.json"), serde_json::to_vec(&json!({
+        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": AAPCS.name,
+    }))?)?;
+    fs::write(dir.0.join("facts/specs/copy.ir"), spec)?;
+    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_vec(&receipt)?)?;
+
+    let base = ["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root", "--format", "json"];
+    for mode in [
+        &["--project", dir.path()][..],
+        &["--callee-summary", dir.path(), "--private-stack"],
+        &["--callee-summary", dir.path(), "--ram"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode)
+            .args(["--assert", "return:r2 == 9", "--assert", "return:r0 == 9"]).output()?;
+        assert_eq!(out.status.code(), Some(1), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let result: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(result["receipt_applications"][0]["entry"], serde_json::to_value(entry)?, "{result}");
+        assert_eq!(result["observations"][0]["verdict"], "refuted", "{result}");
+        assert_eq!(result["observations"][0]["witness"]["values"], json!(["0x5"]), "{result}");
+        assert_eq!(result["observations"][1]["verdict"], "proved", "{result}");
+
+        let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode)
+            .args(["--assert", "return:r3 == 7"]).output()?;
+        assert_eq!(out.status.code(), Some(2), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let result: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(result["observations"][0]["verdict"], "unknown", "{result}");
+    }
+    Ok(())
+}
+
+#[test]
 fn check_project_validates_and_applies_receipts_at_declared_entries() -> Result<(), Box<dyn std::error::Error>> {
     use arch_gba::AAPCS;
     use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
 
     let dir = TestDir::new();
     let caller = [0x00, 0xf0, 0x04, 0xf8, 0xfe, 0xe7, 0xc0, 0x46]; // bl LOAD; b .; nop
-    let rom = cartridge_fixture_with_code(&dir.0, &caller, [0x05, 0x20, 0x70, 0x47]); // movs r0,#5; bx lr
+    let rom = cartridge_fixture_with_code(&dir.0, &caller, &[0x05, 0x20, 0x70, 0x47]); // movs r0,#5; bx lr
     let entry = ir_analysis::Pc(1, u64::from(LOAD));
     let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
     let seal = |body: &[u8]| VerifiedSummary::seal(entry, &rom, body, "specs/constant.ir".into(), spec, SummaryContract {
@@ -1000,6 +1054,10 @@ fn check_project_validates_and_applies_receipts_at_declared_entries() -> Result<
     let applications = result["receipt_applications"].as_array().ok_or("missing receipt applications")?;
     assert_eq!(applications.len(), 1, "{result}");
     assert_eq!(applications[0]["entry"], serde_json::to_value(entry)?);
+    assert_eq!(result["view"], "summary_l1", "{result}");
+    assert_eq!(result["contract"]["callee_summary"], dir.path(), "{result}");
+    let text = String::from_utf8(custom_ir(&args)?)?;
+    assert!(text.contains("callee summaries: 1 applied, 0 calls kept") && !text.contains("calls stay calls"), "{text}");
 
     // Keep the correct image hash and extent, but seal against a different range.
     fs::write(receipts, serde_json::to_string(&seal(&rom[0x108..0x10c])?)?)?;
@@ -1215,7 +1273,6 @@ fn live_fixture_index_enriches_multiple_functions_and_rejects_ignored_uses() -> 
     assert!(output.contains("2 analyzed / 2 discovered functions"), "{output}");
     assert!(output.matches("    indexed callee ").count() >= 2, "{output}");
     let root = String::from_utf8(run(&[&args[..], &["--root-only"]].concat())?).map_err(|e| e.to_string())?;
-    assert!(!root.contains("Discovery (observed"), "{root}");
     assert_eq!(root.lines().filter(|line| line.starts_with("L1 @")).count(), 1, "{root}");
     assert!(root.contains("indexed callee "), "{root}");
 
@@ -1250,7 +1307,7 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
     };
     for (divisor, mismatched) in [(Some(25), false), (Some(3), false), (None, false), (Some(25), true)] {
         let caller = body(divisor);
-        let rom = cartridge_fixture_with_code(&dir.0, &caller, callee);
+        let rom = cartridge_fixture_with_code(&dir.0, &caller, &callee);
         let at = usize::try_from(ROOT - 0x0800_0000)? + caller.len() + 4;
         let bytes = if mismatched { &rom[at - 4..at] } else { &rom[at..] };
         let bound = VerifiedSummary::seal_with_readonly(
@@ -1283,6 +1340,10 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
         } else {
             assert!(outcome.status.success(), "{report}");
             assert_eq!(report["guarded_receipt_calls"].as_array().ok_or("missing guarded calls")?.len(), 1, "{report}");
+            assert_eq!(report["view"], "summary_l1", "{report}");
+            assert_eq!(report["contract"]["callee_summary"], json!(project), "{report}");
+            let header = report["report"].as_str().ok_or("missing text report")?;
+            assert!(header.contains("guarded receipt postconditions: 1") && !header.contains("calls stay calls"), "{header}");
             let upper = report["observations"][0]["outer"]["unsigned"][1].as_u64().ok_or("missing bound")?;
             if divisor == Some(25) { assert_eq!(upper, 48, "{report}"); }
             else { assert!(upper > 48, "{report}"); }

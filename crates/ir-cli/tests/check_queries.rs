@@ -124,6 +124,26 @@ done:
 }
 
 #[test]
+fn unread_input_independence_requires_reaching_the_observation() {
+    let fixture = Fixture::new("unread-input", "fn @empty(%x: bv4) -> bv4 {
+        entry:
+            %square: bv4 = mul %x, %x
+            %low: bv4 = and %square, 3:bv4
+            %impossible: bv1 = eq %low, 2:bv4
+            br_if %impossible, dead, live
+        dead:
+            ret %x
+        live:
+            ret %x
+    }");
+    for (site, code, verdict) in [("bb1", 1, "unreachable"), ("bb2", 0, "independent")] {
+        let out = fixture.check(&["--depends-on", &format!("{site}:%x:reg42"), "--format", "json"], code);
+        let result: serde_json::Value = serde_json::from_str(&out).expect("JSON verdict");
+        assert_eq!(result["observations"][0]["verdict"], verdict, "{out}");
+    }
+}
+
+#[test]
 fn device_write_gets_exact_unsigned_bounds() {
     let fixture = Fixture::new("mmio", "fn @mmio(%x: bv8) -> () {
 entry:

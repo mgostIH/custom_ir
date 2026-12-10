@@ -109,7 +109,13 @@ pub fn analyze_with_register_width(
                 (None, None) => (0, 1),
             };
             if !scope.facts().reachable(at) { return Ok(Verdict::Unreachable); }
-            if !may_read { return Ok(Verdict::UnreadRegister); }
+            if !may_read {
+                return Ok(match check::reach(scope, at)? {
+                    check::Verdict::Proved => Verdict::Unreachable,
+                    check::Verdict::Witnessed(_) => Verdict::UnreadRegister,
+                    check::Verdict::Unknown(why) => Verdict::Unknown(why),
+                });
+            }
             Selected::Register(reg, selection)
         }
         Input::Parameter(id, bits) => {

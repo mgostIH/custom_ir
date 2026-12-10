@@ -215,7 +215,7 @@ pub(crate) fn substitute_observing_writes(
             let mut fresh = Fresh::new(&view);
             for (n, plan) in plans.into_iter().enumerate().filter_map(|(n, plan)| Some((n, plan?))) {
                 let site = Site::Term(BlockId(n as u32));
-                let fallback = inline::materialize(&mut view, &mut provenance, BlockId(n as u32), &mut fresh, &plan, abi)?;
+                let fallback = inline::materialize(&mut view, &mut provenance, BlockId(n as u32), &mut fresh, &plan, abi, inputs)?;
                 let record = &plan.summary.record;
                 let mode = ApplicationMode::from(&record.verification);
                 let reason = match record.stack_return_adjust() {

@@ -39,6 +39,12 @@ pub enum Event<'a> {
 /// fault under `PreciseFaults`.
 pub trait MachineEnv {
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String>;
+
+    /// Supply a placeholder for an abstract value whose uses cannot affect an
+    /// already sliced observation. Ordinary execution cannot evaluate havoc.
+    fn havoc(&mut self, _width: Width) -> Result<Bits, String> {
+        Err("havoc has no execution: it stands for any value, and only analyses assume it".into())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -297,6 +303,10 @@ fn dispatch(
             (Some(w), Some(v)) if w == v.width() => return Ok(ControlFlow::Continue(Some(v))),
             _ => return Err("host supplied wrong result for architectural event".into()),
         }
+    } else if let Op::Havoc(width) = *op {
+        let value = env.havoc(width)?;
+        if value.width() != width { return Err("host supplied wrong width for havoc".into()); }
+        return Ok(ControlFlow::Continue(Some(value)));
     } else {
         match pure::eval_pure(op, args, out) {
             Ok(()) => {}

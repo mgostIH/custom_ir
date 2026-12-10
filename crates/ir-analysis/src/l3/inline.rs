@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use ir_core::{ast::*, provenance::{Provenance, Site}};
 
-use super::{Fresh, Plan, guards};
+use super::{CalleeInputs, Fresh, Plan, guards};
 
 fn next_block(f: &Function) -> Result<BlockId, String> {
     Ok(BlockId(u32::try_from(f.blocks.len()).map_err(|_| "block identifier space exhausted")?))
@@ -12,6 +12,7 @@ fn edge(block: BlockId) -> Edge { Edge { block, args: vec![] } }
 
 pub(super) fn materialize(
     f: &mut Function, provenance: &mut Provenance, call: BlockId, fresh: &mut Fresh, plan: &Plan<'_>, abi: &arch_common::Abi<'_>,
+    register_facts: &CalleeInputs,
 ) -> Result<Option<BlockId>, String> {
     let n = call.0 as usize;
     let Term::Call { context, target, continuation } = f.blocks[n].term.clone() else {
@@ -60,6 +61,20 @@ pub(super) fn materialize(
                 insts.push(Inst {
                     results: vec![], op: Op::WriteReg(RegId(register.register), width), args: vec![replace(val)],
                 });
+            }
+            // An omitted output is not preserved. Reuse a known machine value
+            // if one was recovered from the bound callee, else forget the input.
+            for (reg, width, constant) in register_facts.outputs(plan.callee) {
+                if contract.preserved.contains(&reg.0) || contract.results.iter().any(|b| b.register == reg.0)
+                    || reg == abi.stack_pointer && plan.summary.record.stack_return_adjust().is_some()
+                {
+                    continue;
+                }
+                let value = match constant {
+                    Some(value) => Operand::Imm(Bits::from_u64(width, value)),
+                    None => fresh.emit(&mut insts, width, Op::Havoc(width), vec![])?,
+                };
+                insts.push(Inst { results: vec![], op: Op::WriteReg(reg, width), args: vec![value] });
             }
             if let Some(adjust) = plan.summary.record.stack_return_adjust() {
                 // The lifted CALL has already written its slot and decremented SP.

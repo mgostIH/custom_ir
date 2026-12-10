@@ -1360,6 +1360,28 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
 }
 
 #[test]
+fn mips_find_ids_round_trip_to_exact_indexed_addresses() -> Result<(), String> {
+    let mut index = make_index();
+    index.header.isa = "mips".into();
+    index.header.abi = "o32".into();
+    let short = function(Pc(0, 0x8000_0000), "mips_short", vec![]);
+    let canonical = function(Pc(0, 0xffff_ffff_8000_0000), "mips_canonical", vec![]);
+    index.functions.extend([short.clone(), canonical.clone()]);
+    let cold = Index::read(wire(&index).as_slice())?;
+    let found = query_json(&cold, "--find", "mips_", WitnessOptions::default())?;
+    let rows = found["functions"].as_array().ok_or("missing find functions")?;
+    assert_eq!(rows.len(), 2, "{found}");
+    for (row, expected) in rows.iter().zip([short, canonical]) {
+        let id = row["id"].as_str().ok_or("missing find ID")?;
+        let entry = query_json(&cold, "--function", id, WitnessOptions::default())?;
+        assert_eq!(entry["function"], serde_json::to_value(expected).map_err(|e| e.to_string())?, "{id}");
+    }
+    let canonical = query(&cold, "--function", Some("mips_canonical@0x80000000/ctx0"))?;
+    assert!(canonical.contains("mips_canonical@0xffffffff80000000/ctx0"), "{canonical}");
+    Ok(())
+}
+
+#[test]
 fn site_inventory_stats_fall_back_to_edges_for_uninventoried_functions() -> Result<(), String> {
     let mut index = make_index();
     let mut uninventoried = function(Pc(0, 0x200), "uninventoried", vec![]);

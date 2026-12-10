@@ -92,18 +92,22 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             | EdgeEvidence::ProjectHint { kind: TargetKind::Call | TargetKind::Entry, .. });
         target.record(edge.function, edge.source, Evidence::Transfer(edge.evidence));
     }
-    // Observed diagnostics already have their own edge witnesses.
     let mut diagnostics: Vec<_> = discovery.diagnostics.iter().filter(|diag| {
-        !matches!(diag.kind, DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry | DiagnosticKind::MxcsrControlGuard)
-            && roots.is_none_or(|roots| roots.contains(&diag.function)
-                && diag.target == Some(diag.function) && !discovery.functions.contains_key(&diag.function))
+        if let Some(roots) = roots {
+            roots.contains(&diag.function) || diag.target.is_some_and(|target| {
+                roots.contains(&target) && !discovery.functions.contains_key(&target)
+            })
+        } else {
+            // These diagnostics already have their own edge witnesses.
+            !matches!(diag.kind, DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry | DiagnosticKind::MxcsrControlGuard)
+        }
     }).collect();
     diagnostics.sort_unstable();
     diagnostics.dedup();
     for diag in &diagnostics {
         if let Some(address) = diag.target {
             let target = targets.entry(address).or_default();
-            target.entry_requested |= roots.is_some() || diag.kind == DiagnosticKind::FunctionLimit;
+            target.entry_requested |= roots.map_or(diag.kind == DiagnosticKind::FunctionLimit, |roots| roots.contains(&address));
             target.record(diag.function, diag.source, Evidence::Diagnostic(&diag.kind));
         }
     }

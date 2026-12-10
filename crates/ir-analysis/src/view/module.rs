@@ -7,7 +7,7 @@ use crate::{
     value::{self, ValueAnalysis},
     view::IrView,
 };
-use arch_common::{Abi, Lifted};
+use arch_common::{Abi, Lifted, RegDesc};
 use ir_core::{
     ast::Function,
     provenance::{Address, Provenance},
@@ -56,7 +56,18 @@ pub fn support_inputs(
     bound: Option<&BoundSummaries>,
     scan: impl FnOnce(&[Address], Limits) -> Result<Discovery, String>,
 ) -> SupportInputs {
-    let Some(bound) = bound.filter(|b| !b.is_empty() && frame == FrameContract::AbiPrivateLocals)
+    support_inputs_with_outputs(d, abi, frame, bound, &[], scan)
+}
+
+fn support_inputs_with_outputs(
+    d: &Discovery,
+    abi: &Abi<'_>,
+    frame: FrameContract,
+    bound: Option<&BoundSummaries>,
+    registers: &[RegDesc],
+    scan: impl FnOnce(&[Address], Limits) -> Result<Discovery, String>,
+) -> SupportInputs {
+    let Some(bound) = bound.filter(|b| !b.is_empty() && (frame == FrameContract::AbiPrivateLocals || !registers.is_empty()))
     else {
         return SupportInputs::default();
     };
@@ -84,7 +95,7 @@ pub fn support_inputs(
     let result = scan(&roots, SUPPORT_LIMITS)
     .and_then(|d| {
         let scanned = d.functions.len();
-        let inputs = l3::CalleeInputs::recover(&d, abi)?;
+        let inputs = l3::CalleeInputs::recover_with_outputs(&d, abi, frame, (!registers.is_empty()).then_some(bound))?;
         let direct = roots
             .iter()
             .filter_map(|at| Some((*at, inputs.get(at)?.iter().map(|r| r.0).collect())))
@@ -97,11 +108,13 @@ pub fn support_inputs(
             diagnostic: None,
         })
     });
-    result.unwrap_or_else(|e| SupportInputs {
+    let mut support = result.unwrap_or_else(|e| SupportInputs {
         limits: Some(SUPPORT_LIMITS),
         diagnostic: Some(e),
         ..SupportInputs::default()
-    })
+    });
+    support.inputs.output_widths.extend(registers.iter().map(|reg| (reg.id, reg.width)));
+    support
 }
 
 /// An immutable proof subject. Its facts and optional frame can only be derived
@@ -148,7 +161,14 @@ pub struct CheckDiscovery<'a, 'i> {
     abi: &'a Abi<'a>,
 }
 
-type PrivateProof<'m,'a,'i> = (PreparedFunction<'a,'i>, Provenance, Option<SummaryLog<'m>>);
+type DiscoveredProof<'m,'a,'i> = (PreparedFunction<'a,'i>, Provenance, Option<SummaryLog<'m>>);
+
+pub struct CheckContract<'a> {
+    pub frame: FrameContract,
+    pub ordinary_ram: bool,
+    /// Empty for proofs that can only observe the ABI register projection.
+    pub registers: &'a [RegDesc],
+}
 
 impl<'a, 'i> CheckDiscovery<'a, 'i> {
     pub fn new(entry: Address, abi: &'a Abi<'a>, image: &'a ReadOnlyImage<'i>, bytes: &'i [u8], limits: Limits,
@@ -162,18 +182,26 @@ impl<'a, 'i> CheckDiscovery<'a, 'i> {
 
     pub fn discovery(&self) -> &Discovery { &self.body }
 
-    pub fn private_function<'m>(&'m self, entry: Address, limit: usize,
-        bound: Option<&'m BoundSummaries>, mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>)
-        -> Result<PrivateProof<'m,'a,'i>, String> {
+    /// With a register bank, replace every output not established by a receipt
+    /// with a known machine value or havoc. An empty bank keeps the ABI projection.
+    pub fn proof_function<'m>(&'m self, entry: Address, limit: usize,
+        bound: Option<&'m BoundSummaries>, contract: CheckContract<'_>, mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>)
+        -> Result<DiscoveredProof<'m,'a,'i>, String> {
+        let CheckContract { frame, ordinary_ram, registers } = contract;
         let abi = self.abi;
         if let Some(set) = bound { set.check_proof_image(self.bytes, self.image)?; }
-        let frame = FrameContract::AbiPrivateLocals;
-        let support = support_inputs(&self.body, abi, frame, bound, |roots, limits|
+        let support = support_inputs_with_outputs(&self.body, abi, frame, bound, registers, |roots, limits|
             discover(roots, abi, self.image.ranges(), limits, &mut decode, None));
         // Check can observe registers outside the ABI result set, at any block.
         let module = prepare_module_with_observation(&self.body, abi, frame, IrView::Canonical, bound, support, true)?;
         let source = module.provenance.get(&entry).cloned().ok_or("missing proof provenance")?;
-        let (proof, log) = module.into_check_function(entry, abi, limit, self.image)?;
+        let (proof, log) = if frame == FrameContract::AbiPrivateLocals {
+            module.into_check_function(entry, abi, limit, self.image)?
+        } else {
+            let mut functions = module.functions.into_owned();
+            let function = functions.remove(&entry).ok_or("prepared module lost the function")?;
+            (PreparedFunction::new(Cow::Owned(function), self.image, None, ordinary_ram)?, module.summary)
+        };
         Ok((proof, source, log))
     }
 }
@@ -237,20 +265,13 @@ fn prepare_module_with_observation<'a>(
             super::prepare(canonical, canonical_source, abi, frame, view)
                 .map_err(|e| format!("prepare {view:?} at {entry:?}: {e}"))?;
         if let Some(log) = &mut summary {
-            let decisions = match frame {
-                FrameContract::AbiPrivateLocals => l3::substitute_observing_writes(
-                    &mut body,
-                    &source,
-                    abi,
-                    log.bound,
-                    l3::Projection::AbiPrivate,
-                    &log.support.inputs,
-                    preserve_writes,
-                ),
-                FrameContract::StrictFlatMemory => {
-                    l3::substitute(&mut body, &source, abi, log.bound)
-                }
-            }
+            let projection = match frame {
+                FrameContract::AbiPrivateLocals => l3::Projection::AbiPrivate,
+                FrameContract::StrictFlatMemory => l3::Projection::NoPrivateStack,
+            };
+            let decisions = l3::substitute_observing_writes(
+                &mut body, &source, abi, log.bound, projection, &log.support.inputs, preserve_writes,
+            )
             .map_err(|e| format!("summary projection at {entry:?}: {e}"))?;
             source = decisions.provenance;
             log.applied

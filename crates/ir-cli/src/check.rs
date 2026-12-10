@@ -15,11 +15,11 @@ use ir_analysis::{
     codeptr::Trampoline,
     discover,
     extract::destination,
-    frame::{Frame, SlotLifetime},
-    l3::{self, Application, RetainedCall},
+    frame::{Frame, FrameContract, SlotLifetime},
+    l3::{Application, RetainedCall},
     project::{BoundSummaries, Project, SummaryStack},
     value::AbsVal,
-    view::{CheckDiscovery, PreparedFunction},
+    view::{CheckContract, CheckDiscovery, PreparedFunction},
 };
 use ir_core::{
     ast::{Binary, Binding, BlockId, Bits, ContextId, Function, Inst, Op, Operand, RegId, Term, ValueId},
@@ -193,13 +193,19 @@ pub(crate) struct Subject<'a, 'i> {
     trampolines: BTreeMap<BlockId, (RegId, String)>,
     /// Callees inlined into `function`, in inlining order.
     inlined: Vec<String>,
-    /// Callee summaries applied (`--callee-summary`), and calls kept.
+    /// Scalar receipt applications and calls kept.
     pub(crate) summarized: Vec<SummaryCall>,
     pub(crate) retained: Vec<KeptCall>,
     /// Entry-SP offset ranges the erased calls of applied summaries may write (their
     /// private windows below SP at each call).
     pub(crate) windows: Vec<Range<i64>>,
     guarded_calls: BTreeMap<BlockId, GuardedCall>,
+}
+
+impl Subject<'_, '_> {
+    fn uses_receipts(&self) -> bool {
+        !self.summarized.is_empty() || !self.guarded_calls.is_empty()
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -342,7 +348,8 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
             let image = ReadOnlyImage::new(bound.as_ref().map_or_else(|| cartridge.readonly(), |view| view.ranges.as_ref()))?;
             let memory = Memory { readonly: &image, private_stack: options.private_stack, ordinary_ram: options.ordinary_ram };
             let subject = lift_with_receipts(&cartridge, *root, memory, options.inline_depth,
-                bound.as_ref().map(|view| &view.bound), indirect, project.is_some())?;
+                bound.as_ref().map(|view| &view.bound), indirect,
+                if project.is_some() { ReceiptUse::Project } else { ReceiptUse::Check })?;
             report(out, options, &subject)
         }
     }
@@ -421,8 +428,11 @@ pub(crate) fn lift<'a, 'i>(
     summaries: Option<&BoundSummaries>,
     trampolines: bool,
 ) -> Result<Subject<'a, 'i>, String> {
-    lift_with_receipts(cartridge, selector, memory, inline_depth, summaries, trampolines, false)
+    lift_with_receipts(cartridge, selector, memory, inline_depth, summaries, trampolines, ReceiptUse::AbiComposition)
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptUse { AbiComposition, Check, Project }
 
 fn lift_with_receipts<'a, 'i>(
     cartridge: &ExecutableRom<'_, 'i>,
@@ -431,7 +441,7 @@ fn lift_with_receipts<'a, 'i>(
     inline_depth: usize,
     summaries: Option<&BoundSummaries>,
     trampolines: bool,
-    project_receipts: bool,
+    receipt_use: ReceiptUse,
 ) -> Result<Subject<'a, 'i>, String> {
     let Memory { readonly, private_stack, ordinary_ram } = memory;
     let selection = match selector {
@@ -480,7 +490,7 @@ fn lift_with_receipts<'a, 'i>(
     }
     let mode = if root.context == THUMB { "thumb" } else { "arm" };
     let label = if let Some(bound) = summaries {
-        format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, {} bound callee summaries)", root.pc, bound.len())
+        format!("{symbol} @ {:#010x} ({mode}; from canonical discovery L1, {} bound callee summaries)", root.pc, bound.len())
     } else if inline_depth == 0 {
         format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, callees not inlined)", root.pc)
     } else {
@@ -490,14 +500,17 @@ fn lift_with_receipts<'a, 'i>(
     let (mut summarized, mut retained, mut windows) = (Vec::new(), over_budget, Vec::new());
     let mut guarded_calls = BTreeMap::new();
     let prepared = if let Some(bound) = summaries {
-        let (proof, source, applied, kept) = if private_stack {
-            // The callee's private frame lies below the caller's stack pointer at the call.
-            // The other callees' argument reads (from their discovered bodies) refine
-            // which clobbered registers a later call may observe.
-            let (proof, source, log) = discovered.private_function(root, 100_000, Some(bound), |at| cartridge.decode(at, &Gba))?;
-            let log = log.ok_or("summary projection kept no log")?;
-            let applied: Vec<Application> = log.applied.into_iter().map(|(_, application)| application).collect();
-            let kept = log.retained.into_iter().map(|(_, call)| call).collect();
+        let frame = if private_stack { FrameContract::AbiPrivateLocals } else { FrameContract::StrictFlatMemory };
+        // GBA's physical register identifiers are dense. Verify composition
+        // separately enforces an ABI-only observation contract.
+        let registers: Vec<_> = if receipt_use == ReceiptUse::AbiComposition { Vec::new() }
+            else { (0..).map_while(|id| Gba.register(RegId(id))).collect() };
+        let contract = CheckContract { frame, ordinary_ram, registers: &registers };
+        let (proof, source, log) = discovered.proof_function(root, 100_000, Some(bound), contract, |at| cartridge.decode(at, &Gba))?;
+        let log = log.ok_or("summary projection kept no log")?;
+        let applied: Vec<Application> = log.applied.into_iter().map(|(_, application)| application).collect();
+        let kept = log.retained.into_iter().map(|(_, call)| call);
+        if private_stack {
             // An erased call may write its private window below the caller's SP at the
             // call: no slot there may become private once the call is gone.
             let before = discovered.discovery().functions.get(&root).ok_or("the canonical function is missing")?;
@@ -510,13 +523,7 @@ fn lift_with_receipts<'a, 'i>(
                      write them (they lie in its window below SP at the call); rerun without --callee-summary"
                 ));
             }
-            (proof, source, applied, kept)
-        } else {
-            bound.check_proof_image(cartridge.image_bytes(), readonly)?;
-            let substitution = l3::substitute(&mut function, &provenance, &AAPCS, bound)?;
-            let proof = PreparedFunction::new(Cow::Owned(function), readonly, None, ordinary_ram)?;
-            (proof, substitution.provenance, substitution.applied, substitution.retained)
-        };
+        }
         let catalog = cartridge.function_catalog();
         let name = |at: Address| catalog.get(&at).map_or_else(|| format!("{:#010x}", at.pc), |(name, _)| name.clone());
         for application in &applied {
@@ -532,14 +539,12 @@ fn lift_with_receipts<'a, 'i>(
             }
         }
         summarized = applied.iter().map(|a| summary_call(a, proof.function(), &source, &name(a.callee))).collect();
-        retained = kept.into_iter().map(|call: RetainedCall| KeptCall {
+        retained = kept.map(|call: RetainedCall| KeptCall {
             entry: call.callee.map(Into::into), pc: call.pc.map(Into::into), reason: call.reason,
             name: call.callee.map_or_else(|| "an indirect target".to_owned(), name),
         }).collect();
-        if project_receipts {
-            let contract = if private_stack { ir_analysis::frame::FrameContract::AbiPrivateLocals }
-                else { ir_analysis::frame::FrameContract::StrictFlatMemory };
-            let claims = bound.guarded_calls(proof.function(), &source, &AAPCS, contract)?;
+        if receipt_use == ReceiptUse::Project {
+            let claims = bound.guarded_calls(proof.function(), &source, &AAPCS, frame)?;
             if claims.is_empty() {
                 proof
             } else {
@@ -566,7 +571,8 @@ fn lift_with_receipts<'a, 'i>(
         }
     } else if private_stack && inlined.is_empty() {
         // Under the frame contract the facts may also use values of proved private spills.
-        discovered.private_function(root, 100_000, None, |at| cartridge.decode(at, &Gba))?.0
+        let contract = CheckContract { frame: FrameContract::AbiPrivateLocals, ordinary_ram, registers: &[] };
+        discovered.proof_function(root, 100_000, None, contract, |at| cartridge.decode(at, &Gba))?.0
     } else {
         // Without in-module analysis the projection handles immutable loads and
         // any private stack recovered from the final, possibly inlined, body.
@@ -783,13 +789,21 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
             (source, match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, kind.target().identity().0)
         }
     };
+    let view = if subject.uses_receipts() { "summary_l1" }
+        else if !subject.inlined.is_empty() { "inlined_l1" }
+        else if matches!(options.source, Source::Ir(_)) { "supplied_ir" }
+        else { "canonical_l1" };
+    let callee_summary = match &options.source {
+        Source::Real { project: Some(project), .. } if subject.uses_receipts() => Some(*project),
+        Source::Real { .. } | Source::Ir(_) | Source::N64 { .. } | Source::Executable { .. } => options.summaries,
+    };
     let record = json!({"format":"custom-ir-check-v2","subject":{"source":source,"label":subject.label,"entry":entry,"isa":isa},
-        "view":if options.summaries.is_some() {"summary_l1"} else if options.inline_depth!=0 {"inlined_l1"} else if matches!(options.source,Source::Ir(_)) {"supplied_ir"} else {"canonical_l1"},
+        "view":view,
         "contract":{"bus":"ir_byte_addresses","readonly_tables":!subject.prepared.readonly().is_empty(),"private_stack":subject.prepared.frame().is_some(),
             "ordinary_ram":subject.prepared.ordinary_ram() || subject.prepared.frame().is_some(),
             "aligned_loads":matches!(options.source,Source::N64{aligned:true,..}),
             "assume_default_mxcsr":matches!(options.source,Source::Executable{assume_default_mxcsr:true,..}),
-            "callee_summary":options.summaries},
+            "callee_summary":callee_summary},
         "receipt_applications":subject.summarized.iter().map(|c| json!({"name":c.callee, "entry":ir_analysis::Pc::from(c.entry),
             "pc":c.pc, "guarded":c.guarded, "fallback_blocks":c.fallbacks.iter().map(|b| b.0).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "guarded_receipt_calls":subject.guarded_calls.keys().map(|site|site.0).collect::<Vec<_>>(),
@@ -806,6 +820,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     mut guards: Option<&mut Vec<Value>>) -> Result<Outcome, String> {
     let Subject { label, prepared, names, inlined, summarized, retained, trampolines, .. } = subject;
     let scope = Scope::new(prepared, options.limits).with_guarded_calls(&subject.guarded_calls);
+    let scope = if summarized.is_empty() { scope } else { scope.with_receipt_projection() };
     let scope = if options.ordinary_ram { scope } else { scope.without_ram_values() };
     let (function, facts, readonly, frame) = (scope.function(), scope.facts(), scope.readonly(), scope.frame());
     let names = names.as_ref();
@@ -813,8 +828,12 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     writeln!(out, "Function: {label}, {} blocks", function.blocks.len()).map_err(w)?;
     let image = if readonly.is_empty() { "no immutable bytes" } else { "immutable bytes as ROM tables" };
     let stack = if frame.is_some() { "proved private frame (AbiPrivateLocals)" } else { "no private frame contract" };
-    let calls = if options.summaries.is_some() {
-        format!("callee summaries: {} applied, {} calls kept", summarized.len(), retained.len())
+    let calls = if subject.uses_receipts() || options.summaries.is_some() {
+        let mut calls = format!("callee summaries: {} applied, {} calls kept", summarized.len(), retained.len());
+        if !subject.guarded_calls.is_empty() {
+            calls.push_str(&format!("; guarded receipt postconditions: {}", subject.guarded_calls.len()));
+        }
+        calls
     } else if inlined.is_empty() {
         "calls stay calls".to_owned()
     } else {

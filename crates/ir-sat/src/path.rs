@@ -281,6 +281,7 @@ struct Inputs<'a, 'i> {
     frame: Option<&'a Frame>,
     ordinary_ram: bool,
     check_completion: bool,
+    receipt_projection: bool,
 }
 
 /// Use the same path encoder at a concrete instruction (before its effect), or
@@ -304,6 +305,7 @@ pub(crate) fn encode_site(
         function: scope.function(), facts: scope.facts(), readonly: scope.readonly(),
         frame: scope.frame(), ordinary_ram: scope.ordinary_ram() && (coupled_ram || scope.model_ram_values), check_completion: true,
         guarded_calls: scope.guarded_calls,
+        receipt_projection: scope.receipt_projection,
     };
     encode_target(inputs, Target { block, before, outputs }, options, resume)
 }
@@ -321,7 +323,8 @@ pub(crate) fn encode(
     options: impl Into<EncodeOptions>,
 ) -> Result<Encode, String> {
     let options = options.into();
-    let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, guarded_calls: None };
+    let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, guarded_calls: None,
+        receipt_projection: false };
     encode_target(inputs, Target { block: at, before: None, outputs }, options, None)
 }
 
@@ -356,7 +359,7 @@ fn build(
     options: EncodeOptions,
     resume: Option<(Solver, QueryBudget)>,
 ) -> ResultOf<Projection> {
-    let Inputs { function: f, facts, readonly, frame, ordinary_ram, check_completion, guarded_calls } = inputs;
+    let Inputs { function: f, facts, readonly, frame, ordinary_ram, check_completion, guarded_calls, receipt_projection } = inputs;
     let EncodeOptions { limits, discovery, coupled_ram } = options;
     let mut memory = memory::Memory::new(readonly, frame, limits);
     let at = target.block;
@@ -419,6 +422,7 @@ fn build(
         regs: BTreeMap::new(),
         stack: frame.and_then(Stack::new),
         check_completion,
+        receipt_projection,
         derived: HashMap::new(),
         memory,
         lost,
@@ -696,6 +700,7 @@ struct Encoder<'a, 'i> {
     regs: BTreeMap<RegId, (usize, Width)>,
     stack: Option<Stack>,
     check_completion: bool,
+    receipt_projection: bool,
     /// Whether a term depends on the free part of the entry stack pointer.
     derived: HashMap<Expr, bool>,
     memory: memory::Memory<'a, 'i>,
@@ -1256,8 +1261,9 @@ impl Encoder<'_, '_> {
                     state.regs[index] = self.operand(&inst.args[0])?;
                 }
             }
-            // Any value, run by no executor: a projection through it could be
-            // neither replayed nor witnessed, selected or not.
+            // Never fabricate a witnessed value for a receipt's unknown output.
+            // An unused clobber cannot affect the sliced observation.
+            Op::Havoc(_) if self.receipt_projection && !selected => {}
             Op::Havoc(_) => return Err(Stop::Unsupported),
             Op::ReadInput(source, _) => {
                 // An input callback may write RAM.

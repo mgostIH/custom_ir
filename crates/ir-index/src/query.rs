@@ -685,13 +685,20 @@ impl Index {
 }
 
 fn address(header: &Header, value: &str) -> Option<u64> {
+    hex_address(value).map(|addr| canonical_address(header, addr))
+}
+
+fn hex_address(value: &str) -> Option<u64> {
     let digits = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
-    let addr = u64::from_str_radix(digits, 16).ok()?;
-    Some(if header.isa == "mips" && (0x8000_0000..=0xffff_ffff).contains(&addr) {
+    u64::from_str_radix(digits, 16).ok()
+}
+
+fn canonical_address(header: &Header, addr: u64) -> u64 {
+    if header.isa == "mips" && (0x8000_0000..=0xffff_ffff).contains(&addr) {
         (addr as i32 as i64) as u64
     } else {
         addr
-    })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -701,7 +708,7 @@ fn select_entry(
     header: &Header,
     value: &str,
     by_name: impl Fn(&str, NameTier) -> BTreeSet<Pc>,
-    by_address: impl FnOnce(u64) -> BTreeSet<Pc>,
+    by_address: impl Fn(u64) -> BTreeSet<Pc>,
     label: impl Fn(Pc) -> String,
 ) -> Result<Pc, String> {
     let named = |name| {
@@ -714,13 +721,18 @@ fn select_entry(
     let exact = if literal { BTreeSet::new() } else { named(value) };
     let matches = if !exact.is_empty() {
         exact
-    } else if let Some(addr) = address(header, raw) {
+    } else if let Some(addr) = hex_address(raw) {
         let context = context.map(str::parse::<u32>).transpose().map_err(|_| format!("invalid context in {value:?}"))?;
         let qualified = qualifier.map(named);
-        let mut available = by_address(addr);
-        available.retain(|pc| context.is_none_or(|context| pc.0 == context)
-            && qualified.as_ref().is_none_or(|names| names.contains(pc)));
-        available
+        let matches_at = |addr| {
+            let mut available = by_address(addr);
+            available.retain(|pc| context.is_none_or(|context| pc.0 == context)
+                && qualified.as_ref().is_none_or(|names| names.contains(pc)));
+            available
+        };
+        let exact = matches_at(addr);
+        let canonical = canonical_address(header, addr);
+        if exact.is_empty() && canonical != addr { matches_at(canonical) } else { exact }
     } else {
         by_name(value, NameTier::Substring)
     };

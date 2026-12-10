@@ -341,13 +341,20 @@ fn reduced_summary(
     limit: usize,
     max: usize,
     already_omitted: &[usize],
-) -> Option<summary::Summary> {
-    omission_levels(region, instances, max, already_omitted).find_map(|(graph, _)| {
-        let solved = solve::saturate(&graph).ok()?;
-        let mut summary = summary::project(&graph, &solved, interface, &width, limit).ok()?;
-        summary.reduced = true;
-        (summary.graph.count <= max).then_some(summary)
-    })
+) -> Result<Option<summary::Summary>, String> {
+    for (graph, _) in omission_levels(region, instances, max, already_omitted) {
+        let Some(solved) = field_budget_retry(solve::saturate(&graph))? else { continue; };
+        let mut summary = match summary::project(&graph, &solved, interface, &width, limit) {
+            Ok(summary) => summary,
+            Err(error) if is_summary_budget(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        if summary.graph.count <= max {
+            summary.reduced = true;
+            return Ok(Some(summary));
+        }
+    }
+    Ok(None)
 }
 
 fn is_field_budget(error: &str) -> bool {
@@ -356,6 +363,11 @@ fn is_field_budget(error: &str) -> bool {
         || error.starts_with("affine field projection exceeds analysis observation budget (")
         || error == "affine field projection exceeds analysis state budget"
         || error.starts_with("field sketch materialization exceeds analysis shape budget (")
+}
+
+fn is_summary_budget(error: &str) -> bool {
+    is_field_budget(error) || matches!(error,
+        "type summary projection exceeds analysis work budget" | "type summary exceeds analysis node budget")
 }
 
 fn field_budget_retry<T>(result: Result<T, String>) -> Result<Option<T>, String> {
@@ -1100,10 +1112,10 @@ fn analyze_impl(
                     projected.proved_receipt = proved_receipt;
                     Some(projected)
                 }
-                Err(error) if !fallbacks || !error.contains("budget") => return Err(error),
+                Err(error) if !fallbacks || !is_summary_budget(&error) => return Err(error),
                 // Oversized, or over a projection budget: without oversized callee instances.
                 Ok(_) | Err(_) => {
-                    let smaller = reduced_summary(graph, &instances, &interface, width, limit, MAX_SUMMARY_NODES, &omitted)
+                    let smaller = reduced_summary(graph, &instances, &interface, width, limit, MAX_SUMMARY_NODES, &omitted)?
                         .map(|mut summary| { summary.widened |= widened; summary.proved_receipt = proved_receipt; summary });
                     if let Some((reduced, withheld, _, _)) = lists.as_mut() {
                         if smaller.is_some() { reduced } else { withheld }.push(addresses[i]);
@@ -1419,16 +1431,26 @@ mod tests {
         // of the limit) goes, the small one and the member's own field stay.
         let max = full.graph.count - 1;
         assert!(instances[0].nodes > max / 4 && instances[1].nodes <= max / 4);
-        let reduced = reduced_summary(&g, &instances, &interface, |_| None, 1_000, max, &[]).ok_or("no reduced summary")?;
+        let reduced = reduced_summary(&g, &instances, &interface, |_| None, 1_000, max, &[])?.ok_or("no reduced summary")?;
         assert!(reduced.reduced && reduced.graph.count <= max);
         assert_eq!(offsets(&reduced), BTreeSet::from([100, 200]));
         // Instances of reduced callee summaries go first, whatever their size.
         let marked = [instances[0], Instance { reduced: true, ..instances[1] }];
-        let first = reduced_summary(&g, &marked, &interface, |_| None, 1_000, full.graph.count + 1, &[]).ok_or("no summary")?;
+        let first = reduced_summary(&g, &marked, &interface, |_| None, 1_000, full.graph.count + 1, &[])?.ok_or("no summary")?;
         assert_eq!(offsets(&first), BTreeSet::from([0, 4, 8, 12, 100]));
         // Nothing fits: the summary is withheld.
-        assert!(reduced_summary(&g, &instances, &interface, |_| None, 1_000, 1, &[]).is_none());
+        assert!(reduced_summary(&g, &instances, &interface, |_| None, 1_000, 1, &[])?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn reduced_summary_propagates_non_budget_solve_errors() {
+        let (mut g, instances, interface) = region();
+        g.affine(Affine { base: Node(0), result: Node(1), delta: 1,
+            width: Width::B32, kind: crate::model::AffineKind::Alignment });
+        let error = reduced_summary(&g, &instances, &interface, |_| None, 1_000, 4, &[])
+            .err().expect("invalid local affine must propagate");
+        assert!(error.starts_with("invalid affine displacement"), "{error}");
     }
 
     #[test]

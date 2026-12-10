@@ -151,17 +151,25 @@ pub struct Scope<'a, 'i> {
     limits: Limits,
     pub(crate) model_ram_values: bool,
     pub(crate) guarded_calls: Option<&'a BTreeMap<BlockId, GuardedCall>>,
+    pub(crate) receipt_projection: bool,
 }
 
 impl<'a, 'i> Scope<'a, 'i> {
     pub fn new(prepared: &'a PreparedFunction<'a, 'i>, limits: Limits) -> Self {
-        Self { prepared, limits, model_ram_values: prepared.ordinary_ram(), guarded_calls: None }
+        Self { prepared, limits, model_ram_values: prepared.ordinary_ram(), guarded_calls: None, receipt_projection: false }
     }
 
     /// Use validated, image-bound call relations for proofs only. A relation
     /// must describe this exact terminator and use its actual entry operand.
     pub fn with_guarded_calls(mut self, calls: &'a BTreeMap<BlockId, GuardedCall>) -> Self {
         self.guarded_calls = (!calls.is_empty()).then_some(calls);
+        self
+    }
+
+    /// The subject contains receipt clobbers. Only clobbers outside the
+    /// observation's slice may be ignored and replayed with arbitrary values.
+    pub fn with_receipt_projection(mut self) -> Self {
+        self.receipt_projection = true;
         self
     }
 

@@ -8,6 +8,8 @@ use crate::{
     effects::registers::{Graph, Target},
     extract::destination,
     frame::{self, FrameContract},
+    project::BoundSummaries,
+    value::{self, RemainderBasis, RemainderEvidence, RemainderTransport, RemainderTrust},
 };
 
 /// Entry reads of ABI arguments and internally tracked definite overwrites from
@@ -19,6 +21,8 @@ pub struct CalleeInputs {
     abi: Option<AbiKey>,
     narrowed: BTreeMap<Address, BTreeSet<RegId>>,
     kills: BTreeMap<Address, BTreeSet<RegId>>,
+    pub(crate) output_widths: BTreeMap<RegId, Width>,
+    output_constants: BTreeMap<Address, BTreeMap<RegId, (Width, u64)>>,
 }
 
 impl CalleeInputs {
@@ -36,9 +40,23 @@ impl CalleeInputs {
         }
     }
 
+    pub(super) fn outputs(&self, address: Address) -> impl Iterator<Item = (RegId, Width, Option<u64>)> + '_ {
+        let constants = self.output_constants.get(&address);
+        self.output_widths.iter().map(move |(&reg, &width)| {
+            let constant = constants.and_then(|values| values.get(&reg)).filter(|&&(w, _)| w == width);
+            (reg, width, constant.map(|&(_, value)| value))
+        })
+    }
+
     /// Only verified whole bodies can narrow inputs or prove a kill. Missing
     /// callees and unresolved transfers are opaque at their actual sites.
     pub fn recover(discovery: &Discovery, abi: &Abi<'_>) -> Result<Self, String> {
+        Self::recover_with_outputs(discovery, abi, FrameContract::AbiPrivateLocals, None)
+    }
+
+    pub(crate) fn recover_with_outputs(
+        discovery: &Discovery, abi: &Abi<'_>, frame_contract: FrameContract, bound: Option<&BoundSummaries>,
+    ) -> Result<Self, String> {
         let direct_calls: BTreeSet<_> = discovery.edges().iter().filter(|e| e.evidence == EdgeEvidence::Direct)
             .map(|e| (e.function, e.source, e.target)).collect();
         let mut incomplete: BTreeSet<_> = discovery.diagnostics.iter().filter(|d| {
@@ -66,11 +84,30 @@ impl CalleeInputs {
         let indices: BTreeMap<_, _> = complete.iter().enumerate().map(|(i, (a, _))| (**a, i)).collect();
         let mut graph = Graph::default();
         graph.track(abi.args);
+        let mut result = Self { abi: Some(AbiKey::new(abi)), ..Self::default() };
         for (&address, f) in complete.iter().copied() {
             verify(f)?;
             let recovered = if f.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. })) {
-                Some(frame::recover_verified(f, abi, FrameContract::AbiPrivateLocals, Some(address.context))?)
+                Some(frame::recover_verified(f, abi, frame_contract, Some(address.context))?)
             } else { None };
+            if bound.is_some_and(|set| set.get(&address).is_some())
+                // An auxiliary discovery must close without relying on child-call
+                // semantics or any evidence other than the admitted bytes.
+                && !f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }))
+                && let Ok(ranges) = value::analyze_registers(f, None, None, value::CallFacts::default())
+            {
+                let basis = RemainderBasis {
+                    trust: RemainderTrust::DerivedFromBody, evidence: RemainderEvidence::AbstractInterpretation,
+                    transport: RemainderTransport::Local, depends_on_declarations: false,
+                };
+                let empty = frame::Frame::default();
+                let returns = value::return_values(f, &ranges, recovered.as_ref().unwrap_or(&empty), abi, None, basis, |_| false);
+                let constants: BTreeMap<_, _> = returns.iter().filter_map(|(reg, value)| {
+                    let (lo, hi) = value.unsigned()?;
+                    (lo == hi).then_some((reg, (value.width(), lo)))
+                }).collect();
+                if !constants.is_empty() { result.output_constants.insert(address, constants); }
+            }
             let exits = crate::effects::registers::Exits { incomplete: false, dead: &|_| false };
             graph.add(f, None, recovered.as_ref(), MemoryContract::Normal, exits, |block| {
                 destination(&f.blocks[block.0 as usize].term)
@@ -78,7 +115,6 @@ impl CalleeInputs {
             });
         }
         let facts = graph.solve(true).ok_or("L3 callee input recovery exhausted the register-transfer work budget")?;
-        let mut result = Self { abi: Some(AbiKey::new(abi)), ..Self::default() };
         for ((&address, _), mut facts) in complete.into_iter().zip(facts) {
             facts.inputs.retain(|r| abi.args.contains(r));
             if abi.args.iter().any(|r| !facts.inputs.contains(r)) {
