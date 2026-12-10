@@ -7,7 +7,7 @@ use ir_core::{ast::{Access, Binary, BlockId, Endian, Function, Op, Operand, Valu
 use ir_passes::ReadOnlyImage;
 
 use super::Collected;
-use crate::{CodePtrConditions, FieldWriter, Pc};
+use crate::{CodePtrConditions, DispatchSlot, FieldWriter, Pc};
 
 const MAX_SHAPE_FIELDS: usize = 32;
 const MAX_ALTERNATIVES: usize = 16;
@@ -216,7 +216,9 @@ pub(super) struct Index<'a> {
 pub(super) struct Answer {
     pub(super) targets: BTreeSet<Address>,
     pub(super) initial: BTreeSet<Address>,
+    pub(super) abi_targets: BTreeSet<Address>,
     pub(super) writers: Vec<FieldWriter>,
+    pub(super) slot: Option<DispatchSlot>,
     pub(super) conditions: CodePtrConditions,
     pub(super) truncated: bool,
     pub(super) reason: &'static str,
@@ -224,16 +226,18 @@ pub(super) struct Answer {
 
 impl Answer {
     fn new(reason: &'static str) -> Self {
-        Self { targets: BTreeSet::new(), initial: BTreeSet::new(), writers: Vec::new(),
+        Self { targets: BTreeSet::new(), initial: BTreeSet::new(), writers: Vec::new(), slot: None,
+            abi_targets: BTreeSet::new(),
             conditions: CodePtrConditions::default(), truncated: false, reason }
     }
 
-    fn record_writer(&mut self, writer: &Writer, target: Address, base: u64, cap: usize) {
+    fn record_writer(&mut self, writer: &Writer, target: Address, base: u64, cap: usize, mut conditions: CodePtrConditions) {
         super::join_conditions(&mut self.conditions, writer.conditions);
+        super::join_conditions(&mut conditions, writer.conditions);
         let Site::Inst(block, instruction) = writer.site else { return };
         let witness = FieldWriter {
             function: writer.function.into(), source: writer.source, block: block.0, instruction, target: target.into(),
-            base, stride: 0, count: Some(1), parameter: None, conditions: writer.conditions,
+            base, stride: 0, count: Some(1), parameter: None, conditions,
         };
         if self.writers.contains(&witness) { return; }
         if self.writers.len() < cap {
@@ -291,10 +295,13 @@ impl<'a> Index<'a> {
         cap: usize, decode: &dyn Fn(u64) -> Option<Address>,
     ) -> Option<Answer> {
         let mut answer = Answer::new("runtime_head_callback_table_slot");
+        let mut strict_targets = BTreeSet::new();
         let mut remaining = MAX_INITIAL_NODES;
         let mut seen = BTreeSet::new();
         let mut pending = VecDeque::new();
-        for head in &path.heads {
+        let [conditional_heads, conditional_links] = path.open_call_paths.unwrap_or([0; 2]);
+        let [frame_heads, frame_links] = path.stack_frame_paths.unwrap_or([0; 2]);
+        for (i, head) in path.heads.iter().enumerate() {
             let access = cell_access(head.cell, head.align)?;
             if !head.cell.base.is_multiple_of(u64::from(access.align)) {
                 continue;
@@ -306,45 +313,63 @@ impl<'a> Index<'a> {
                 if !self.charge(1) { return None; }
                 if base == 0 { continue; }
                 seen.clear();
-                pending.push_back((head.node, base, 0, writer.is_none()));
-                while let Some((node, base, depth, writable)) = pending.pop_front() {
+                let conditional = conditional_heads & (1 << i) != 0
+                    || path.open_call_paths.is_none() && path.conditions.open_call_preservation;
+                let stack_frame = frame_heads & (1 << i) != 0
+                    || path.stack_frame_paths.is_none() && path.conditions.stack_frame;
+                pending.push_back((head.node, base, 0, writer.is_none(), conditional, stack_frame));
+                while let Some((node, base, depth, writable, conditional, stack_frame)) = pending.pop_front() {
                     if !self.charge(1) { return None; }
-                    if !seen.insert((node, base, writable)) { continue; }
+                    if !seen.insert((node, base, writable, conditional, stack_frame)) { continue; }
                     remaining = remaining.checked_sub(1)?;
                     if node == 0
                         && let Some((raw, from_data)) = initialized_word(images, base, path.target)
                         && let Some(target) = decode(raw)
                     {
                         answer.targets.insert(target);
+                        answer.conditions.open_call_preservation |= conditional;
+                        answer.conditions.stack_frame |= stack_frame;
+                        if conditional || stack_frame || writer.is_some_and(|writer| writer.conditions.abi()) {
+                            answer.abi_targets.insert(target);
+                        } else {
+                            strict_targets.insert(target);
+                        }
                         if writable || from_data { answer.initial.insert(target); }
                         if answer.targets.len() > MAX_ALTERNATIVES { return None; }
                         if let Some(writer) = writer {
                             let at = base.checked_add_signed(path.target.offset)?;
-                            answer.record_writer(writer, target, at, cap);
+                            answer.record_writer(writer, target, at, cap, CodePtrConditions {
+                                open_call_preservation: conditional, stack_frame, ..Default::default()
+                            });
                         }
                     }
                     if !self.charge(path.links.len()) { return None; }
-                    for link in path.links.iter().filter(|link| link.from == node) {
+                    for (i, link) in path.links.iter().enumerate().filter(|(_, link)| link.from == node) {
+                        let conditional = conditional || conditional_links & (1 << i) != 0;
+                        let stack_frame = stack_frame || frame_links & (1 << i) != 0;
                         if let Some(read) = link.read {
                             if depth < MAX_INITIAL_DEPTH
                                 && let Some((next, from_data)) = initialized_word(images, base, read)
                                 && next != 0
                             {
-                                pending.push_back((link.to, next, depth + 1, writable || from_data));
+                                pending.push_back((link.to, next, depth + 1, writable || from_data, conditional, stack_frame));
                             }
                         } else {
-                            pending.push_front((link.to, base, depth, writable));
+                            pending.push_front((link.to, base, depth, writable, conditional, stack_frame));
                         }
                     }
                 }
             }
         }
         if answer.targets.is_empty() { return None; }
+        answer.abi_targets.retain(|target| !strict_targets.contains(target));
+        if path.links.iter().all(|link| link.read.is_none()) {
+            answer.slot = Some(DispatchSlot { offset: path.target.offset, vptr: None });
+        }
         if !answer.initial.is_empty() {
             answer.conditions.initial_data_section = true;
             answer.reason = "initial_data_callback_table_slot";
         }
-        super::join_conditions(&mut answer.conditions, path.conditions.into());
         Some(answer)
     }
 
@@ -358,7 +383,15 @@ impl<'a> Index<'a> {
         let shape = self.query_keys(item, site, (image, initial_data), cap, decode);
         match (initialized, shape) {
             (Some(mut answer), Some(shape)) => {
+                if !self.charge(shape.targets.len()) { return None; }
+                answer.abi_targets.retain(|target| !shape.targets.contains(target) || shape.abi_targets.contains(target));
+                for &target in &shape.abi_targets {
+                    if !answer.targets.contains(&target) { answer.abi_targets.insert(target); }
+                }
                 answer.targets.extend(shape.targets);
+                if answer.targets.len() > MAX_ALTERNATIVES { return None; }
+                // A shape-only field witness does not name a table address.
+                if site.origin.is_none() { answer.slot = None; }
                 answer.initial.extend(shape.initial);
                 for writer in shape.writers {
                     if answer.writers.contains(&writer) { continue; }
@@ -459,7 +492,7 @@ impl<'a> Index<'a> {
                 answer.reason = "initial_data_callback_table_slot";
             }
             if answer.targets.len() > MAX_ALTERNATIVES { return None; }
-            answer.record_writer(writer, target, base, cap);
+            answer.record_writer(writer, target, base, cap, CodePtrConditions::default());
             Some(())
         };
         match key {
@@ -481,6 +514,7 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        if answer.conditions.abi() { answer.abi_targets.extend(answer.targets.iter().copied()); }
         (!answer.targets.is_empty()).then_some(answer)
     }
 }
@@ -505,6 +539,8 @@ mod tests {
             heads: vec![InitialHead { node: 0, cell, align: 8 }],
             links: vec![InitialLink { from: 0, to: 1, read }, InitialLink { from: 1, to: 0, read }],
             conditions: Default::default(),
+            open_call_paths: None,
+            stack_frame_paths: None,
         };
         let index = Index { cells: BTreeMap::from([(cell, (0..2).map(|i| Writer {
             function: at(0x500), site: Site::Inst(BlockId(0), i), source: None,
@@ -557,6 +593,8 @@ mod tests {
                 sites: vec![site], initial_dispatches: vec![(BlockId(0), InitialDispatch {
                     target: InitialRead { offset: 0x70, access: word }, heads: vec![InitialHead { node: 0, cell, align: 1 }],
                     links: Vec::new(), conditions: Default::default(),
+                    open_call_paths: None,
+                    stack_frame_paths: None,
                 })], ..Default::default() },
                 callbacks: Default::default(), sources: BTreeMap::from([(BlockId(0), owner.into())]),
                 writer_sources: BTreeMap::new(), discovery: Default::default() }),
@@ -565,6 +603,48 @@ mod tests {
         bytes[0x70..].copy_from_slice(&target.pc.to_be_bytes());
         let spans = [(0x800, bytes.as_slice())];
         let image = ReadOnlyImage::new(&spans)?;
+        let mut mixed_premises = collected.clone();
+        let reader = mixed_premises.get_mut(&owner).ok_or("missing reader")?;
+        reader.facts.sites[0].conditions = Default::default();
+        let path = &mut reader.facts.initial_dispatches[0].1;
+        path.heads.push(InitialHead { node: 0, cell: Location::cell(0xa00, 8, true), align: 8 });
+        path.conditions.open_call_preservation = true;
+        path.open_call_paths = Some([2, 0]);
+        path.conditions.stack_frame = true;
+        path.stack_frame_paths = Some([2, 0]);
+        let null = [0; 8];
+        let null_span = [(0xa00, null.as_slice())];
+        let null_data = ReadOnlyImage::new(&null_span)?;
+        let strict = super::super::join(&mixed_premises, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry == target, &|pc| pc == target.pc, Some(&image),
+            &|_| Default::default(), &BTreeMap::new(), None, Some(&null_data));
+        assert_eq!(strict.edges[&owner][0].kind, EdgeKind::IndirectTableRun);
+        assert!(!strict.records[&owner][0].evidence.conditions.open_call_preservation);
+        assert!(!strict.records[&owner][0].evidence.conditions.stack_frame);
+        let other = at(0x600);
+        let mut other_bytes = bytes;
+        other_bytes[0x70..].copy_from_slice(&other.pc.to_be_bytes());
+        let spans = [(0x800, bytes.as_slice()), (0x900, other_bytes.as_slice())];
+        let image_both = ReadOnlyImage::new(&spans)?;
+        mixed_premises.get_mut(&writer).ok_or("missing writer")?.callbacks.stores
+            .push((write, Key::Cell(Location::cell(0xa00, 8, true)), 0x900, true));
+        let mixed = super::super::join(&mixed_premises, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry == target || entry == other, &|pc| pc == target.pc || pc == other.pc,
+            Some(&image_both), &|_| Default::default(), &BTreeMap::new(), None, None);
+        let calls = &mixed.edges[&owner];
+        assert!(calls.iter().any(|e| e.target == target.into() && e.kind == EdgeKind::IndirectTableRun));
+        assert!(calls.iter().any(|e| e.target == other.into() && e.kind == EdgeKind::IndirectAbi));
+        let index = crate::Index { functions: vec![crate::FunctionSummary {
+            entry: owner.into(), name: "mixed_reader".into(), calls: calls.clone(),
+            indirect_sites: Some(mixed.records[&owner].clone()), ..Default::default()
+        }], ..Default::default() };
+        for (addr, conditional) in [("0x500", false), ("0x600", true)] {
+            let mut out = Vec::new();
+            index.query("--xrefs", Some(addr), &mut out)?;
+            let text = String::from_utf8_lossy(&out);
+            assert_eq!(text.contains("open-call preservation"), conditional);
+            assert_eq!(text.contains("stack frame"), conditional);
+        }
         let run = |collected: &BTreeMap<Address, Collected>| super::super::join(collected, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target, &|pc| pc == target.pc, Some(&image),
             &|addr| CodePtrConditions { declared_body: addr == writer, ..Default::default() },
@@ -582,11 +662,52 @@ mod tests {
         let mut text = Vec::new();
         index.query("--indirect-sites", Some("reader"), &mut text)?;
         assert!(!String::from_utf8_lossy(&text).contains("writable"));
-        let writable = super::super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
+        let mut unclassified = collected.clone();
+        unclassified.get_mut(&owner).ok_or("missing reader")?.facts.sites[0].origin = None;
+        unclassified.get_mut(&writer).ok_or("missing writer")?.writer_sources.insert(write, at(0x410).into());
+        let writable = super::super::join(&unclassified, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target, &|pc| pc == target.pc, None, &|_| Default::default(),
             &BTreeMap::new(), None, Some(&image));
         assert_eq!(writable.edges[&owner][0].kind, EdgeKind::IndirectInitialData);
-        assert!(writable.records[&owner][0].evidence.conditions.initial_data_section);
+        let row_writable = &writable.records[&owner][0];
+        assert_eq!(row_writable.completeness, Completeness::Corroborated);
+        assert!(row_writable.evidence.conditions.initial_data_section);
+        let slot = row_writable.evidence.slot.ok_or("missing initializer slot")?;
+        assert_eq!(slot.offset, 0x70);
+        let witness = &row_writable.evidence.writers[0];
+        assert_eq!((witness.function, witness.source), (writer.into(), Some(at(0x410).into())));
+        assert_eq!((witness.base, slot.table(witness.base)), (0x870, 0x800));
+
+        // A generic slot result can mask initializer provenance in the row's
+        // reason, but neither result may replace a closed discovery proof.
+        let mut protected = collected.clone();
+        protected.get_mut(&owner).ok_or("missing reader")?.discovery.calls
+            .insert(BlockId(0), BTreeMap::from([(owner, true)]));
+        protected.get_mut(&writer).ok_or("missing writer")?.facts.table_stores.push((write, 0x900));
+        let prefix = [target.pc; 15].map(u64::to_be_bytes).concat();
+        let spans = [(0x800, bytes.as_slice()), (0x900, prefix.as_slice())];
+        let image_with_prefix = ReadOnlyImage::new(&spans)?;
+        let proved = super::super::join(&protected, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry == target || entry == owner, &|pc| pc == target.pc || pc == owner.pc,
+            Some(&image_with_prefix), &|_| Default::default(), &BTreeMap::new(), None, None);
+        let proved_row = &proved.records[&owner][0];
+        assert_eq!(proved_row.completeness, Completeness::Exhaustive);
+        assert_eq!(proved_row.targets, [owner.into()]);
+        assert!(proved_row.evidence.is_empty());
+        assert!(!proved.edges.contains_key(&owner));
+
+        let reader = unclassified.get_mut(&owner).ok_or("missing reader")?;
+        let mut tail = reader.facts.sites.pop().ok_or("missing site")?;
+        tail.conditions = Default::default();
+        reader.facts.tail_sites.push(tail);
+        reader.discovery.jumps.push(super::super::DiscoveredJump {
+            block: Some(BlockId(0)), residual: Some(BlockId(0)), source: Some(owner.into()),
+            constant: false, closed: false, targets: BTreeSet::new(),
+        });
+        let tail = run(&unclassified);
+        assert_eq!(tail.records[&owner][0].completeness, Completeness::Corroborated);
+        assert_eq!(tail.records[&owner][0].origin, crate::SiteOrigin::TableRun);
+        assert_eq!(tail.edges[&owner][0].kind, EdgeKind::IndirectTableRun);
         let mut crowded = collected.clone();
         let reader = crowded.get_mut(&owner).ok_or("missing reader")?;
         let targets: Vec<_> = (0x1000..0x1400).map(at).collect();

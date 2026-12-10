@@ -3269,6 +3269,14 @@ fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), Str
     assert_eq!((again, replayed), (rows.clone(), records.clone()));
     assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (5, 0, false));
 
+    // An older analysis can have the same reuse fingerprint but different
+    // component digests. Never replay its collected facts under the new key.
+    let mut stale = table(&records);
+    for component in &mut stale.components { component.digest = "0".repeat(40); }
+    let (fresh, profile, rebuilt) = reuse_build(&host, &v1, None, Some(&stale))?;
+    assert_eq!((fresh, rebuilt), (rows.clone(), records.clone()));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (0, 5, false));
+
     // A library export changes: the chain calling it is analyzed again.
     let swapped = reuse_build(&host, &v2, None, None)?;
     assert_ne!(swapped.0, rows, "the swapped export must show in the rows");

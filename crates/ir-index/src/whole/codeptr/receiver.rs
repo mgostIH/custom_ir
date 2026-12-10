@@ -128,7 +128,10 @@ impl Scopes {
             ..Self::default()
         };
         let mut owners: BTreeMap<_, Vec<_>> = collected.iter().filter(|(_, item)| {
-            item.facts.dispatch_receivers.iter().any(|&(_, receiver, _)| receiver == DispatchReceiver::Entry)
+            item.facts.dispatch_receivers.iter().any(|&(block, receiver, conditions)| {
+                receiver == DispatchReceiver::Entry && (!conditions.open_call_preservation
+                    || item.facts.register_only_receivers.binary_search(&block).is_ok())
+            })
         }).map(|(&owner, _)| (owner, Vec::new())).collect();
         if owners.is_empty() { return out; }
         let mut by_pc = BTreeMap::<u64, Vec<Address>>::new();
@@ -378,7 +381,9 @@ mod tests {
                 offset: 8, access, vptr: None, linked_table: None,
             }) };
         let facts = ir_analysis::codeptr::Facts {
-            sites: vec![site], dispatch_receivers: vec![(block, DispatchReceiver::Entry, Default::default())],
+            sites: vec![site], dispatch_receivers: vec![(block, DispatchReceiver::Entry,
+                Conditions { open_call_preservation: true, ..Default::default() })],
+            register_only_receivers: vec![block],
             table_stores: layouts.into_iter().enumerate().map(|(i, (rva, ..))| {
                 (Site::Inst(block, i), table(rva))
             }).collect(), ..Default::default()
@@ -395,6 +400,7 @@ mod tests {
         let row = &joined.records[&owner][0];
         assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot"));
         assert_eq!(row.targets, [owner.into(), at(0x4040).into()]);
+        assert!(row.evidence.conditions.open_call_preservation);
         Ok(())
     }
 
@@ -513,6 +519,7 @@ mod tests {
             (AbiPrivateLocals, "%home", 8, "", "0x5000:bv64", false, true),
             (AbiPrivateLocals, "%home", 36, "", "0x5000:bv64", false, false),
             (AbiPrivateLocals, "%this", 8, "", "0x5000:bv64", false, false),
+            (AbiPrivateLocals, "%this", 0, "", "0x5000:bv64", false, false),
             (StrictFlatMemory, "%home", 8, "", "0x5000:bv64", false, false),
             (AbiPrivateLocals, "%home", 8, "write_reg[3, bv64] 0:bv64", "0x5000:bv64", false, false),
             (AbiPrivateLocals, "%home", 8, "", "0x6000:bv64", false, false),

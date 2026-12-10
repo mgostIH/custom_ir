@@ -257,6 +257,8 @@ impl Extension {
 /// An exact data-flow link between the loaded vptr and the outgoing receiver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DispatchReceiver {
+    /// With `open_call_preservation`, using the entry table is only a candidate:
+    /// a prior call may have replaced the vptr.
     Entry,
     /// An entry receiver whose vptr a frame write may have clobbered.
     /// Use the generic table join without a receiver family or vptr displacement filter.
@@ -293,6 +295,9 @@ pub struct Facts {
     /// Table stores whose destination is based on the incoming first argument.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receiver_table_stores: Vec<(Site, Conditions)>,
+    /// Entry dispatches whose open-call premise concerns only receiver registers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub register_only_receivers: Vec<BlockId>,
     /// Receiver evidence for a slot, kept separate from the generic offset join.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dispatch_receivers: Vec<(BlockId, DispatchReceiver, Conditions)>,
@@ -645,20 +650,27 @@ fn collect_impl<const SITES_ONLY: bool>(
                 fallback.reaching(site.block, f.blocks[site.block.0 as usize].insts.len(), reg, Some(width))
             });
             let mut fallback_load = None;
+            let prior_conditions = site.conditions;
             receiver = fallback.classify(site, start, decode, dispatch, &mut fallback_load);
+            if site.origin.is_none() && load.is_some() && load == fallback_load {
+                site.conditions = prior_conditions;
+            }
             if fallback_load.is_some() || site.origin.is_some() {
                 load = fallback_load;
             }
         }
-        if let Some((receiver, conditions)) = receiver { facts.dispatch_receivers.push((site.block, receiver, conditions)); }
+        if let Some((receiver, conditions, crossed)) = receiver {
+            facts.dispatch_receivers.push((site.block, receiver, conditions));
+            if receiver == DispatchReceiver::Entry && conditions.open_call_preservation && !crossed {
+                facts.register_only_receivers.push(site.block);
+            }
+        }
         if !SITES_ONLY && (initial_data.is_some() || cx.image.is_some_and(|image| !image.is_empty()))
             && let Some((target, _)) = load
             && matches!(site.origin, None | Some(Origin::Slot { linked_table: None, .. }))
+            && let Some(path) = trace.initial_dispatch(target, fallback)
         {
-            let traced = if site.conditions.open_call_preservation { fallback().unwrap_or(&trace) } else { &trace };
-            if let Some(path) = traced.initial_dispatch(target) {
-                facts.initial_dispatches.push((site.block, path));
-            }
+            facts.initial_dispatches.push((site.block, path));
         }
         if let Some((target, table)) = load { facts.callback_loads.push((site.block, target, table)); }
         load.is_some()
@@ -1317,19 +1329,32 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         None
     }
 
+    /// An earlier computed call used the same entry receiver and loaded its
+    /// target through that object's primary vptr. This is not a write proof.
+    fn calls_through_entry_vptr(&self, block: BlockId, target: &Operand, entry: Pointer, this: RegId) -> bool {
+        let (Root::Load(target), None, mut conditions) = self.root(block, target) else { return false };
+        let Some((_, vptr)) = self.slot(target.block, target.address, target.access, &mut conditions) else { return false };
+        let arg = self.receiver_register(block, self.f.blocks[block.0 as usize].insts.len(), this, &mut conditions);
+        self.receiver_pointer(arg, &mut conditions) == Some(entry)
+            && self.receiver_pointer(Root::Value(vptr.address, vptr.block), &mut conditions) == Some(entry)
+    }
+
     /// Follow the reaching entry vptr or local table store on all paths.
     fn reaching_vptr(
         &self, (mut block, mut end): (BlockId, usize), vptr: Pointer, this: RegId, store_endian: Option<Endian>,
         mut return_push: Option<Site>, conditions: &mut Conditions,
-    ) -> Option<DispatchReceiver> {
+    ) -> Option<(DispatchReceiver, bool)> {
         let entry_base = vptr.base == PointerBase::Register(this) && vptr.offset == 0;
         let write_width = self.cx.abi.pointer_width;
         let mut pending = [BlockId(0); MAX_TRACE_STEPS];
         let (mut cursor, mut queued) = (0, 0);
         let mut result = None;
+        let mut crossed_open_call = false;
+        let mut unknown_store = false;
         loop {
             let body = &self.f.blocks[block.0 as usize];
             let mut reaching = None;
+            let mut blocked = false;
             for (index, inst) in body.insts[..end].iter().enumerate().rev() {
                 if let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) {
                     let site = Site::Inst(block, index);
@@ -1340,7 +1365,8 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                     if entry_base && store_endian.is_some() && self.is_frame_site(site) {
                         // The store may install a different table, and a frame
                         // store has no object-relative displacement of its own.
-                        return Some(DispatchReceiver::EntryShape);
+                        reaching = Some(DispatchReceiver::EntryShape);
+                        break;
                     }
                     let store = self.receiver_pointer(Root::Value(address, block), conditions)?;
                     if store.base != vptr.base { return None; }
@@ -1350,32 +1376,48 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                     {
                         continue;
                     }
-                    if distance != 0 || access.width != write_width || store_endian != Some(access.endian) {
-                        return None;
+                    if distance == 0 && access.width == write_width && store_endian == Some(access.endian)
+                        && self.constant(block, value).and_then(|table| self.cx.image?.read(table, *access)).is_some()
+                    {
+                        reaching = Some(DispatchReceiver::Store(site));
+                    } else {
+                        // This arm cannot anchor a table. Keep walking siblings
+                        // for the generic fallback triggered by a frame store.
+                        unknown_store = true;
                     }
-                    let table = self.constant(block, value)?;
-                    self.cx.image?.read(table, *access)?;
-                    reaching = Some(DispatchReceiver::Store(site));
+                    blocked = true;
                     break;
                 }
                 if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return None; }
             }
-            if reaching.is_none() && block == BlockId(0) {
+            if !blocked && reaching.is_none() && block == BlockId(0) {
                 if !entry_base || !self.pred[0].is_empty() { return None; }
                 reaching = Some(DispatchReceiver::Entry);
             }
             if let Some(reaching) = reaching {
-                if result.replace(reaching).is_some_and(|prior| prior != reaching) { return None; }
-            } else {
+                result = Some(match (result, reaching) {
+                    (None, next) => next,
+                    (Some(prior), next) if prior == next => next,
+                    (Some(DispatchReceiver::EntryShape), _) | (Some(_), DispatchReceiver::EntryShape) => DispatchReceiver::EntryShape,
+                    _ => return None,
+                });
+            } else if !blocked {
                 for &previous in &self.pred[block.0 as usize] {
                     if !self.ranges.reachable(previous) { continue; }
                     let body = &self.f.blocks[previous.0 as usize];
-                    if matches!(body.term, Term::Call { .. }) {
-                        if !entry_base || destination(&body.term).is_none()
-                            || self.cx.frame.is_none_or(|frame| frame.contract() != FrameContract::AbiPrivateLocals)
-                            || !self.dispatch.is_some_and(|d| (d.preserves_entry_vptr)(previous))
-                        {
+                    if let Term::Call { target, .. } = &body.term {
+                        if !entry_base || self.cx.frame.is_none_or(|frame| frame.contract() != FrameContract::AbiPrivateLocals) {
                             return None;
+                        }
+                        let dispatch = self.dispatch?;
+                        if destination(&body.term).is_some() {
+                            if !(dispatch.preserves_entry_vptr)(previous) { return None; }
+                        } else {
+                            if store_endian.is_none() || !self.calls_through_entry_vptr(previous, target, vptr, this) {
+                                return None;
+                            }
+                            crossed_open_call = true;
+                            conditions.open_call_preservation = true;
                         }
                         conditions.stack_frame = true;
                     }
@@ -1385,7 +1427,14 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                     }
                 }
             }
-            if cursor == queued { return result; }
+            if cursor == queued {
+                return result.filter(|&receiver| match (crossed_open_call, unknown_store) {
+                    (true, _) => !unknown_store && receiver == DispatchReceiver::Entry,
+                    (false, true) => receiver == DispatchReceiver::EntryShape,
+                    (false, false) => true,
+                })
+                    .map(|receiver| (receiver, crossed_open_call));
+            }
             block = pending[cursor];
             return_push = self.dispatch.and_then(|dispatch| {
                 matches!(self.f.blocks[block.0 as usize].term, Term::Call { .. })
@@ -1439,14 +1488,14 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         Some(conditions)
     }
 
-    fn dispatch_receiver(&self, block: BlockId, load: &Read<'_>) -> Option<(DispatchReceiver, Conditions)> {
+    fn dispatch_receiver(&self, block: BlockId, load: &Read<'_>) -> Option<(DispatchReceiver, Conditions, bool)> {
         let &this = self.cx.abi.args.first()?;
         let mut conditions = Conditions::default();
         let vptr = self.receiver_pointer(Root::Value(load.address, load.block), &mut conditions)?;
         let arg = self.receiver_register(block, self.f.blocks[block.0 as usize].insts.len(), this, &mut conditions);
         if self.receiver_pointer(arg, &mut conditions)? != vptr { return None; }
-        let receiver = self.reaching_vptr((load.block, load.index), vptr, this, Some(load.access.endian), None, &mut conditions)?;
-        Some((receiver, conditions))
+        let (receiver, crossed) = self.reaching_vptr((load.block, load.index), vptr, this, Some(load.access.endian), None, &mut conditions)?;
+        Some((receiver, conditions, crossed))
     }
 
     /// A pointer-width load at a constant offset from a pointer itself loaded
@@ -1499,7 +1548,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
 
     fn classify(&self, site: &mut IndirectSite, start: Root<'f>, decode: &dyn Fn(u64) -> Option<Address>,
         dispatch: bool, load: &mut Option<(Site, Option<Site>)>,
-    ) -> Option<(DispatchReceiver, Conditions)> {
+    ) -> Option<(DispatchReceiver, Conditions, bool)> {
         let mut receiver = None;
         let (root, extension, mut conditions) = match start {
             Root::Value(value, block) => self.root(block, value),

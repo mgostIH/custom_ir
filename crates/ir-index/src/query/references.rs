@@ -83,8 +83,10 @@ impl Reference {
             let mut merged = crate::CodePtrConditions { initial_data_section: edge.kind == EdgeKind::IndirectInitialData, ..Default::default() };
             for site in super::edge_sites(owner, edge) {
                 let c = site.evidence.conditions;
-                merged.open_call_preservation |= c.open_call_preservation;
-                merged.stack_frame |= c.stack_frame;
+                if matches!(edge.kind, EdgeKind::IndirectAbi | EdgeKind::IndirectLinked | EdgeKind::IndirectInitialData) {
+                    merged.open_call_preservation |= c.open_call_preservation;
+                    merged.stack_frame |= c.stack_frame;
+                }
                 merged.linked_library |= c.linked_library;
                 merged.declared_body |= c.declared_body;
                 merged.proved_receipt |= c.proved_receipt;
@@ -418,6 +420,52 @@ mod tests {
 
     fn call(target: u64, source: u64, kind: EdgeKind) -> CallEdge {
         CallEdge { target: Pc(0, target), source: Pc(0, source), kind, reads: None, location: None, args: Vec::new() }
+    }
+
+    #[test]
+    fn xrefs_scope_abi_conditions_by_edge_kind() {
+        let generic = 0x2000;
+        let conditional = 0x3000;
+        let linked = 0x4000;
+        let initialized = 0x5000;
+        let entry = Pc(0, 0x1000);
+        let conditions = crate::CodePtrConditions { open_call_preservation: true, stack_frame: true, ..Default::default() };
+        let site = |source, targets, evidence| IndirectRecord {
+            block: None, source: Some(Pc(0, source)), kind: SiteKind::ComputedCall, origin: SiteOrigin::TableRun,
+            completeness: Completeness::Corroborated, location: None, reason: None, targets, evidence,
+        };
+        let writer = |target, instruction, conditions| crate::FieldWriter {
+            function: entry, source: None, block: 1, instruction, target: Pc(0, target),
+            base: 0x8000, stride: 0, count: Some(1), parameter: None, conditions,
+        };
+        let index = Index { functions: vec![FunctionSummary {
+            entry, calls: vec![
+                call(generic, 0x1010, EdgeKind::IndirectTableRun),
+                call(conditional, 0x1010, EdgeKind::IndirectAbi),
+                call(linked, 0x1020, EdgeKind::IndirectLinked),
+                call(initialized, 0x1030, EdgeKind::IndirectInitialData),
+            ],
+            indirect_sites: Some(vec![
+                site(0x1010, vec![Pc(0, generic), Pc(0, conditional)], crate::IndirectEvidence {
+                    conditions, writers: vec![writer(generic, 0, Default::default()), writer(generic, 1, conditions)],
+                    ..Default::default()
+                }),
+                site(0x1020, vec![Pc(0, linked)], crate::IndirectEvidence {
+                    conditions: crate::CodePtrConditions { linked_library: true, ..conditions },
+                    linked_table: Some(0x6000), ..Default::default()
+                }),
+                site(0x1030, vec![Pc(0, initialized)], crate::IndirectEvidence {
+                    conditions: crate::CodePtrConditions { initial_data_section: true, ..conditions },
+                    writers: vec![writer(initialized, 2, Default::default())], ..Default::default()
+                }),
+            ]), ..Default::default()
+        }], ..Default::default() };
+        for (target, abi) in [(generic, false), (conditional, true), (linked, true), (initialized, true)] {
+            let result = xrefs(&index, &format!("{target:#x}"));
+            let conditions = &result["references"][0]["conditions"];
+            assert_eq!(conditions["open_call_preservation"] == true, abi, "{result}");
+            assert_eq!(conditions["stack_frame"] == true, abi, "{result}");
+        }
     }
 
     #[test]

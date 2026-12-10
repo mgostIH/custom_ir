@@ -28,6 +28,7 @@ pub struct LeafVtableEntry {
 }
 
 pub(super) const REASON: &str = "receiver_corroborated_leaf_vtable";
+pub(super) const CONDITIONAL_REASON: &str = "receiver_corroborated_leaf_vtable_assuming_vptr_unchanged";
 const MAX_WORDS: usize = 1 << 18;
 const MAX_LEAVES: usize = 4096;
 const MAX_RELAYS: usize = 32;
@@ -64,6 +65,7 @@ pub(super) struct Answer {
     pub target: Address,
     pub writer: FieldWriter,
     pub conditions: CodePtrConditions,
+    pub(super) reason: &'static str,
     pub relay: Option<Relay>,
 }
 
@@ -83,8 +85,10 @@ impl Runs {
                 super::join_conditions(&mut marked, conditions.into());
                 match receiver {
                     DispatchReceiver::Store(site) => { local.entry(site).or_insert(marked); }
-                    DispatchReceiver::Entry => { dispatches.entry(owner).or_insert(marked); }
-                    DispatchReceiver::EntryShape => {}
+                    DispatchReceiver::Entry if !conditions.open_call_preservation
+                        || item.facts.register_only_receivers.binary_search(&block).is_ok() =>
+                    { dispatches.entry(owner).or_insert(marked); }
+                    DispatchReceiver::EntryShape | DispatchReceiver::Entry => {}
                 }
             }
             for &(site, table) in &item.facts.table_stores {
@@ -237,9 +241,15 @@ impl Runs {
             }
         };
         let slot = table + index as u64 * 8;
+        if !slot.is_multiple_of(u64::from(access.align)) { return None; }
         let mut conditions = receiver_conditions.into();
         if let Some(relay) = from { super::join_conditions(&mut conditions, relay.conditions); }
-        Some(Answer { target, writer: witness(writer, slot, target), conditions, relay: from })
+        let reason = if receiver == DispatchReceiver::Entry && receiver_conditions.open_call_preservation
+            && facts.register_only_receivers.binary_search(&site.block).is_err()
+        {
+            CONDITIONAL_REASON
+        } else { REASON };
+        Some(Answer { target, writer: witness(writer, slot, target), conditions, reason, relay: from })
     }
 }
 
@@ -322,6 +332,142 @@ mod tests {
             assert_eq!(run(&[good]), Some(leaf));
             assert_eq!(run(&[good, competing]), None);
         }
+    }
+
+    #[test]
+    fn captured_entry_pointer_can_anchor_a_leaf_run_with_register_only_preservation() {
+        let (owner, leaf) = (at(0x110), at(0x120));
+        let mut writer = installer(&[0x1000]);
+        writer.facts.dispatch_receivers.clear();
+        writer.facts.receiver_table_stores.push((Site::Inst(BlockId(0), 0), Default::default()));
+        for register_only in [false, true] {
+            let mut reader = dispatcher(owner);
+            reader.facts.dispatch_receivers[0].2.open_call_preservation = true;
+            if register_only { reader.facts.register_only_receivers.push(BlockId(0)); }
+            let items = BTreeMap::from([(at(0x100), writer.clone()), (owner, reader)]);
+            let loader = LeafVtables {
+                word: &|slot| match slot { 0x1000 => Some(owner), 0x1008 => Some(leaf), _ => None },
+                leaf_end: &|a| (a == leaf).then_some(a.pc + 1),
+            };
+            let runs = Runs::recover(loader, &items, &|a| a == owner, &|_| Default::default());
+            assert_eq!(answer(runs, owner, &items[&owner], 1), register_only.then_some(leaf));
+        }
+    }
+
+    #[test]
+    fn cross_call_leaf_candidates_require_a_preserved_receiver_and_disclose_vptr_assumption() -> Result<(), String> {
+        use crate::{Completeness, EdgeKind};
+        use ir_analysis::{codeptr::{Context, DispatchContext, Evaluations, collect_dispatch}, frame, value};
+        use ir_core::text::parse;
+
+        let (owner, leaf, unsupported) = (at(0x110), at(0x120), at(0x130));
+        let table = 0x1000;
+        let abi = &arch_x86::WIN64;
+        let empty = BTreeMap::new();
+        let evaluations = Evaluations::new(&empty, 0);
+        let other_table = 0x2000;
+        let other = at(0x140);
+        for (reg, before, write, truncated, align, competing, expected) in [
+            (3, "", "", false, 1, false, true),
+            (2, "", "", false, 1, false, false),
+            (3, "", "write_mem[bv64, le, align=1] %saved, 0:bv64", false, 1, false, false),
+            (3, "", "", true, 1, false, false),
+            (3, "", "", false, 16, false, false),
+            (3, "", "", false, 1, true, true),
+            (3, "%sp: bv64 = read_reg[4, bv64]\n%slot_home: bv64 = add %sp, 40:bv64\nwrite_mem[bv64, le, align=1] %slot_home, %this",
+                "", false, 1, false, false),
+        ] {
+            let f = parse(&format!("fn @dispatch() -> () {{
+                entry:
+                    %this: bv64 = read_reg[1, bv64]
+                    {before}
+                    write_reg[{reg}, bv64] %this
+                    %vptr: bv64 = read_mem[bv64, le, align=1] %this
+                    %slot: bv64 = add %vptr, 8:bv64
+                    %first: bv64 = read_mem[bv64, le, align=1] %slot
+                    call 0:bv32, %first, next
+                next:
+                    %saved: bv64 = read_reg[{reg}, bv64]
+                    {write}
+                    %again: bv64 = read_mem[bv64, le, align=1] %saved
+                    %later: bv64 = add %again, 24:bv64
+                    %second: bv64 = read_mem[bv64, le, align={align}] %later
+                    write_reg[1, bv64] %saved
+                    call 0:bv32, %second, done
+                done:
+                    ret
+            }}"))?;
+            let frame = frame::recover(&f, abi)?;
+            let ranges = value::analyze(&f)?;
+            let cx = Context {
+                abi, image: None, entry: &|a| a == owner, entry_pc: &|pc| pc == owner.pc,
+                trampolines: &evaluations, frame: Some(&frame), closed_writes: &BTreeMap::new(),
+                returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+            };
+            let facts = collect_dispatch(&f, &ranges, &cx,
+                DispatchContext { source: &BTreeMap::new(), preserves_entry_vptr: &|_| false });
+            let expected_receiver = (reg == 3 && before.is_empty() && write.is_empty()).then_some((DispatchReceiver::Entry, true));
+            let receiver = facts.dispatch_receivers.iter().find(|&&(block, ..)| block == BlockId(1));
+            assert_eq!(receiver.map(|&(_, receiver, conditions)| (receiver, conditions.open_call_preservation)), expected_receiver);
+            if let Some(receiver) = receiver {
+                let wire = serde_json::to_value(receiver).map_err(|e| e.to_string())?;
+                assert_eq!(wire[1], "Entry");
+                assert_eq!(wire[2]["open_call_preservation"], true);
+            }
+            let reader = collected(owner, facts);
+            let tables = [table, other_table];
+            let items = BTreeMap::from([(at(0x100), installer(&tables[..if competing { 2 } else { 1 }])), (owner, reader)]);
+            let words = [owner, leaf, if truncated { unsupported } else { owner }, leaf];
+            let loader = LeafVtables {
+                word: &|slot| words.get(((slot - table) / 8) as usize).copied(),
+                leaf_end: &|a| (a == leaf).then_some(a.pc + 1),
+            };
+            let bytes = [other.pc; 4].map(u64::to_le_bytes).concat();
+            let spans = [(other_table, bytes.as_slice())];
+            let image = ir_passes::ReadOnlyImage::new(&spans)?;
+            let joined = super::super::join(&items, &evaluations, &|a| a == owner || a == other,
+                &|pc| pc == owner.pc || pc == other.pc, competing.then_some(&image),
+                &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
+            let [first, second] = joined.records[&owner].as_slice() else { return Err("expected two calls".into()) };
+            if before.is_empty() {
+                assert_eq!(first.targets, [leaf.into()]);
+                assert_eq!(first.reason.as_deref(), Some(REASON));
+            } else {
+                assert_eq!(first.completeness, Completeness::Open);
+            }
+            if expected {
+                let targets = [leaf.into(), other.into()];
+                assert_eq!(second.targets, &targets[..if competing { 2 } else { 1 }]);
+                if competing {
+                    use ir_analysis::codeptr::Location;
+                    use super::super::MAX_FUNCTION_EDGES;
+                    let edges = &joined.edges[&owner];
+                    assert!(edges.iter().any(|e| e.target == other.into() && e.kind == EdgeKind::IndirectTableRun));
+                    assert!(edges.iter().any(|e| e.target == leaf.into() && e.kind == EdgeKind::IndirectAbi));
+                    let mut crowded = items.clone();
+                    crowded.get_mut(&owner).ok_or("missing reader")?.facts.sites.push(IndirectSite {
+                        block: BlockId(3), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
+                        extension: None, origin: Some(Origin::Table {
+                            location: Location::cell(0x8000, 8, false), exhaustive: true,
+                            targets: (0..MAX_FUNCTION_EDGES as u64 - 2).map(|i| at(0x10000 + i)).collect(),
+                        }),
+                    });
+                    let capped = super::super::join(&crowded, &evaluations, &|a| a == owner || a == other,
+                        &|pc| pc == owner.pc || pc == other.pc, Some(&image),
+                        &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
+                    assert_eq!(capped.records[&owner][1].targets, [other.into()]);
+                    assert!(!capped.records[&owner][1].evidence.conditions.open_call_preservation);
+                }
+                assert_eq!(second.completeness, Completeness::Corroborated);
+                assert_eq!(second.reason.as_deref(), Some(CONDITIONAL_REASON));
+                assert!(second.evidence.conditions.open_call_preservation && second.evidence.conditions.stack_frame);
+                assert!(joined.edges[&owner].iter().any(|edge| edge.kind == EdgeKind::IndirectAbi));
+            } else {
+                assert_eq!(second.completeness, Completeness::Open);
+                assert!(second.targets.is_empty());
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use super::*;
 
 const MAX_WALK: usize = 32;
+const MAX_REGISTER_SCAN: usize = 128;
 const MAX_LANES: u16 = 8;
 
 /// One native pointer-sized lane stored by an instruction. Wider copies are
@@ -43,6 +44,12 @@ pub struct InitialDispatch {
     pub target: InitialRead,
     pub heads: Vec<InitialHead>,
     pub links: Vec<InitialLink>,
+    /// Per-head and per-link ABI premises; older readers use the aggregate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_call_paths: Option<[u32; 2]>,
+    /// Per-head and per-link spill/reload premises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_frame_paths: Option<[u32; 2]>,
     pub conditions: Conditions,
 }
 
@@ -53,6 +60,10 @@ impl InitialDispatch {
         let access = |a: Access| a.width == width && a.align.is_power_of_two();
         matches!(width.bits(), 32 | 64) && access(self.target.access)
             && !self.heads.is_empty() && self.heads.len() + self.links.len() <= MAX_WALK
+            && [self.open_call_paths, self.stack_frame_paths].into_iter().flatten().all(|[heads, links]| {
+                u64::from(heads) < 1u64 << self.heads.len()
+                    && u64::from(links) < 1u64 << self.links.len()
+            })
             && self.heads.iter().all(|head| node(head.node) && head.cell.stride == 0
                 && u16::from(head.cell.bytes) * 8 == width.bits() && head.align.is_power_of_two())
             && self.links.iter().all(|link| node(link.from) && node(link.to)
@@ -82,7 +93,68 @@ impl Trace<'_, '_, '_> {
         pointer_operand(address, definition)
     }
 
-    pub(super) fn initial_dispatch(&self, target: Site) -> Option<InitialDispatch> {
+    /// Candidate-only reaching definitions. Unlike the scalar trace, a join
+    /// keeps each observed definition and drops paths clobbered by a call.
+    fn initial_register_sources(
+        &self, mut block: BlockId, mut end: usize, reg: RegId, budget: &mut usize,
+        scan: &mut usize, mut emit: impl FnMut(&Operand, BlockId, bool) -> Option<()>,
+    ) -> Option<()> {
+        let mut pending = [(BlockId(0), false); MAX_WALK];
+        let mut conditional = false;
+        let (mut cursor, mut queued) = (0, 0);
+        loop {
+            *budget = budget.checked_sub(1)?;
+            let body = &self.f.blocks[block.0 as usize];
+            let mut stop = false;
+            for inst in body.insts[..end].iter().rev() {
+                *scan = scan.checked_sub(1)?;
+                if let Op::WriteReg(written, width) = inst.op && written == reg {
+                    if width == self.cx.abi.pointer_width { emit(&inst.args[0], block, conditional)?; }
+                    stop = true;
+                    break;
+                }
+                if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+                    stop = true;
+                    break;
+                }
+            }
+            if !stop && block != BlockId(0) {
+                for &previous in &self.pred[block.0 as usize] {
+                    let term = &self.f.blocks[previous.0 as usize].term;
+                    let mut reachable = false;
+                    for (n, edge) in term.edges().enumerate() {
+                        *budget = budget.checked_sub(1)?;
+                        if edge.block == block { *budget = budget.checked_sub(edge.args.len())?; }
+                        if edge.block == block && self.ranges.reachable_edge_metered(self.f, previous, n, budget)? {
+                            reachable = true;
+                            break;
+                        }
+                    }
+                    if !reachable { continue; }
+                    let mut conditional = conditional;
+                    if matches!(term, Term::Call { .. }) {
+                        if self.closed(term).is_some() {
+                            if !self.preserved(term, reg) { continue; }
+                        } else {
+                            if reg == self.cx.abi.stack_pointer || !self.cx.abi.callee_saved.contains(&reg) { continue; }
+                            conditional = true;
+                        }
+                    }
+                    let state = (previous, conditional);
+                    if !pending[..queued].contains(&state) {
+                        *pending.get_mut(queued)? = state;
+                        queued += 1;
+                    }
+                }
+            }
+            if cursor == queued { return Some(()); }
+            (block, conditional) = pending[cursor];
+            end = self.f.blocks[block.0 as usize].insts.len();
+            cursor += 1;
+        }
+    }
+
+    pub(super) fn initial_dispatch<'s>(&'s self, target: Site, fallback: impl Fn() -> Option<&'s Self>) -> Option<InitialDispatch> {
         let width = self.cx.abi.pointer_width;
         if !matches!(width.bits(), 32 | 64) || self.is_frame_site(target) { return None; }
         let Site::Inst(block, n) = target else { return None };
@@ -96,17 +168,23 @@ impl Trace<'_, '_, '_> {
         let (access, addr) = load(block, n)?;
         let (Operand::Value(base), offset) = self.split_pointer_operand(addr) else { return None };
         let mut path = InitialDispatch { target: InitialRead { offset, access },
-            heads: Vec::new(), links: Vec::new(), conditions: Conditions::default() };
+            heads: Vec::new(), links: Vec::new(), conditions: Conditions::default(),
+            open_call_paths: None, stack_frame_paths: None };
         let mut nodes = [(*base, block); MAX_WALK];
         let mut size = 1;
         let mut budget = MAX_WALK;
+        let mut scan = MAX_REGISTER_SCAN;
+        let mut conditional_links = 0u32;
+        let mut conditional_heads = 0u32;
+        let mut frame_links = 0u32;
+        let mut frame_heads = 0u32;
         let mut next = 0;
         while next < size {
             budget = budget.checked_sub(1)?;
             let (id, block) = nodes[next];
             let node = next as u8;
             next += 1;
-            let mut add_parent = |base: &Operand, block, read| -> Option<()> {
+            let mut add_parent = |base: &Operand, block, read, conditions: Conditions| -> Option<()> {
                 let Operand::Value(base) = base else { return Some(()) };
                 let from = if let Some(i) = nodes[..size].iter().position(|&(id, _)| id == *base) {
                     i
@@ -115,25 +193,54 @@ impl Trace<'_, '_, '_> {
                     size += 1;
                     size - 1
                 };
-                path.links.push(InitialLink { from: from as u8, to: node, read });
+                let link = InitialLink { from: from as u8, to: node, read };
+                if let Some(i) = path.links.iter().position(|&old| old == link) {
+                    if !conditions.open_call_preservation { conditional_links &= !(1 << i); }
+                    if !conditions.stack_frame { frame_links &= !(1 << i); }
+                } else {
+                    if path.links.len() == MAX_WALK { return None; }
+                    if conditions.open_call_preservation { conditional_links |= 1 << path.links.len(); }
+                    if conditions.stack_frame { frame_links |= 1 << path.links.len(); }
+                    path.links.push(link);
+                }
                 Some(())
             };
-            if self.defs.contains_key(&id) {
+            if let Some(&(defined, index)) = self.defs.get(&id) {
+                if let Op::ReadReg(reg, word) = self.f.blocks[defined.0 as usize].insts[index].op {
+                    if word == width {
+                        self.initial_register_sources(defined, index, reg, &mut budget, &mut scan,
+                            |base, from, open_call_preservation| add_parent(base, from, None,
+                                Conditions { open_call_preservation, stack_frame: false }))?;
+                    }
+                    continue;
+                }
                 let operand = Operand::Value(id);
                 let (root, extension, conditions) = self.root(block, &operand);
-                path.conditions.stack_frame |= conditions.stack_frame;
-                path.conditions.open_call_preservation |= conditions.open_call_preservation;
+                let (root, extension, conditions) = if matches!(root, Root::Load(_)) {
+                    (root, extension, conditions)
+                } else if let Some(fallback) = fallback() {
+                    fallback.root(block, &operand)
+                } else { continue };
                 let Root::Load(read) = root else { continue };
                 if extension.is_some() || self.is_frame_site(Site::Inst(read.block, read.index)) { continue; }
                 let Some((access, addr)) = load(read.block, read.index) else { continue };
-                if let Some(base) = (self.cx.constant)(Site::Inst(read.block, read.index))
-                    .or_else(|| self.constant(read.block, addr))
-                {
+                let base = (self.cx.constant)(Site::Inst(read.block, read.index))
+                    .or_else(|| self.constant(read.block, addr));
+                let fallback_base = if base.is_none() {
+                    fallback().and_then(|fallback| fallback.constant(read.block, addr))
+                } else { None };
+                if let Some(base) = base.or(fallback_base) {
                     let cell = Location::of(base, 0, Some(1), access)?;
+                    if path.heads.len() == MAX_WALK { return None; }
+                    if conditions.open_call_preservation || fallback_base.is_some() {
+                        conditional_heads |= 1 << path.heads.len();
+                    }
+                    if conditions.stack_frame { frame_heads |= 1 << path.heads.len(); }
                     path.heads.push(InitialHead { node, cell, align: access.align });
-                } else {
+                }
+                if base.is_none() {
                     let (base, offset) = self.split_pointer_operand(addr);
-                    add_parent(base, read.block, Some(InitialRead { offset, access }))?;
+                    add_parent(base, read.block, Some(InitialRead { offset, access }), conditions)?;
                 }
             } else {
                 let params = self.params.get_or_init(|| self.f.blocks.iter().enumerate().flat_map(|(n, body)| {
@@ -143,14 +250,50 @@ impl Trace<'_, '_, '_> {
                 for &pred in &self.pred[at.0 as usize] {
                     for (n, edge) in self.f.blocks[pred.0 as usize].term.edges().enumerate() {
                         budget = budget.checked_sub(1)?;
-                        if edge.block == at && self.ranges.reachable_edge(self.f, pred, n) {
-                            add_parent(&edge.args[i], pred, None)?;
+                        if edge.block == at { budget = budget.checked_sub(edge.args.len())?; }
+                        if edge.block == at && self.ranges.reachable_edge_metered(self.f, pred, n, &mut budget)? {
+                            add_parent(&edge.args[i], pred, None, Conditions::default())?;
                         }
                     }
                 }
             }
         }
-        path.valid().then_some(path)
+        if !path.valid() { return None; }
+        // A clobbered/dead arm has no path from any head. Do not mark the
+        // site's other witnesses for a premise used only by that arm.
+        let mut reached = path.heads.iter().fold(0u32, |bits, head| bits | 1 << head.node);
+        let mut used_links = 0u32;
+        loop {
+            let previous = reached;
+            for (i, link) in path.links.iter().enumerate() {
+                if reached & (1 << link.from) == 0 { continue; }
+                used_links |= 1 << i;
+                reached |= 1 << link.to;
+            }
+            if reached == previous { break; }
+        }
+        let mut next = 0;
+        let mut retained_calls = 0;
+        let mut retained_frames = 0;
+        let mut kept = 0;
+        path.links.retain(|_| {
+            let bit = 1 << next;
+            next += 1;
+            if used_links & bit == 0 { return false; }
+            if conditional_links & bit != 0 { retained_calls |= 1 << kept; }
+            if frame_links & bit != 0 { retained_frames |= 1 << kept; }
+            kept += 1;
+            true
+        });
+        if conditional_heads | retained_calls != 0 {
+            path.conditions.open_call_preservation = true;
+            path.open_call_paths = Some([conditional_heads, retained_calls]);
+        }
+        if frame_heads | retained_frames != 0 {
+            path.conditions.stack_frame = true;
+            path.stack_frame_paths = Some([frame_heads, retained_frames]);
+        }
+        Some(path)
     }
 }
 impl Trace<'_, '_, '_> {

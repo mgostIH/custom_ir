@@ -80,9 +80,26 @@ impl ValueAnalysis {
     fn branch(&self, f: &Function, from: usize, env: &State, cond: &Operand, truth: bool, args: &[Operand]) -> Option<Guard> {
         let mut guard = self.tested(f, env, cond, truth)?;
         if guard.values.iter().any(Option::is_some) {
-            self.derive(f, from, &env.values, &mut guard.values, args)?;
+            self.derive(f, from, &env.values, &mut guard.values, args, None)?;
         }
         Some(guard)
+    }
+
+    /// Like the ordinary reachability check, but charge each use-list visit.
+    /// Exhaustion is distinct from an infeasible edge.
+    pub(crate) fn reachable_edge_metered(
+        &self, f: &Function, from: ir_core::ast::BlockId, index: usize, steps: &mut usize,
+    ) -> Option<bool> {
+        let from = from.0 as usize;
+        if self.ended[from] { return Some(false); }
+        let Some(env) = &self.exits[from] else { return Some(false) };
+        let term = &f.blocks[from].term;
+        let edge = term.edges().nth(index)?;
+        let Term::BranchIf { cond, .. } = term else { return Some(true) };
+        let Some(mut guard) = self.tested(f, env, cond, index == 0) else { return Some(false) };
+        let reachable = !guard.values.iter().any(Option::is_some)
+            || self.derive(f, from, &env.values, &mut guard.values, &edge.args, Some(steps)).is_some();
+        (*steps != 0).then_some(reachable)
     }
 
     /// Facts implied by an edge's tested facts. A masked, extended or
@@ -94,7 +111,9 @@ impl ValueAnalysis {
     /// edge, so an empty intersection with the source state proves the edge
     /// infeasible: `None`. Facts are visited once in order; a later
     /// tightening of a visited one is kept but not propagated again.
-    fn derive(&self, f: &Function, from: usize, env: &Env, facts: &mut Refinements, edge: &[Operand]) -> Option<()> {
+    fn derive(&self, f: &Function, from: usize, env: &Env, facts: &mut Refinements, edge: &[Operand],
+        mut scan: Option<&mut usize>,
+    ) -> Option<()> {
         let current = |facts: &Refinements, arg: &Operand| self.refined(env, arg, facts);
         // Tested facts can leave holes; new facts fill the first free slot, after every visited one.
         facts.sort_unstable_by_key(Option::is_none);
@@ -140,6 +159,7 @@ impl ValueAnalysis {
                 if steps == 0 {
                     break 'facts;
                 }
+                if let Some(scan) = scan.as_deref_mut() { *scan = scan.checked_sub(1)?; }
                 if !self.dominates(block, from) {
                     continue;
                 }

@@ -597,7 +597,9 @@ pub(super) fn join(
                             primary: Option<&Rc<BTreeSet<Address>>>, row: &mut IndirectRecord| {
         let answer = callback_index.query(item, site, image, cap, &|raw| decode(site, raw), initial_data)?;
         let initial = answer.initial;
+        let mut abi_targets = answer.abi_targets;
         let targets = if let Some(primary) = primary {
+            abi_targets.retain(|target| !primary.contains(target));
             let Some(targets) = union_targets(primary, answer.targets, |work| callback_index.charge(work)) else {
                 row.evidence.writers_truncated = true;
                 return None;
@@ -609,10 +611,11 @@ pub(super) fn join(
         if matches!(row.reason.as_deref(), None | Some("residual_indirect_jump")) {
             row.reason = Some(answer.reason.into());
         }
+        row.evidence.slot = row.evidence.slot.or(answer.slot);
         row.evidence.writers.extend(answer.writers);
         row.evidence.writers_truncated |= answer.truncated;
         join_conditions(&mut row.evidence.conditions, answer.conditions);
-        Some((targets, initial))
+        Some((targets, initial, abi_targets))
     };
     let table_layout = |
         table: u64,
@@ -946,6 +949,8 @@ pub(super) fn join(
         cap: usize,
         row: &mut IndirectRecord,
         initial_only: &mut BTreeSet<Address>,
+        abi_only: &mut BTreeSet<Address>,
+        fits: &dyn Fn(&BTreeSet<Address>, Address) -> bool,
     | -> (Rc<BTreeSet<Address>>, bool, bool) {
         row.evidence.slot = Some(DispatchSlot { offset, vptr });
         let receiver = receiver::at(owner.1, site.block);
@@ -969,26 +974,16 @@ pub(super) fn join(
         // transfer fixes the context can check that prefix; a negative or
         // unaligned offset names no word. Either way the slot corroborates nothing.
         let checkable = index.filter(|_| matches!(site.transfer, Some(Transfer::Context(_))));
-        if let Some(leaf::Answer { target, writer, conditions, relay }) = checkable
-            .and_then(|index| leaf_runs.answer(owner.0, owner.1, site, index, access, premises(owner.0)))
-        {
-            row.reason = Some(leaf::REASON.into());
-            if let Some(relay) = relay { leaf_relays.entry(owner.0).or_default().push((site.block, relay)); }
-            row.evidence.writers_truncated |= cap == 0;
-            if cap > 0 { row.evidence.writers.push(writer); }
-            join_conditions(&mut row.evidence.conditions, writer.conditions);
-            join_conditions(&mut row.evidence.conditions, conditions);
-            let targets = Rc::new(BTreeSet::from([target]));
-            let targets = if let Some((merged, initial)) = callback_targets(owner.1, site, cap.saturating_sub(1), Some(&targets), row) {
-                initial_only.extend(initial);
-                merged
-            } else { targets };
-            return (targets, false, row.evidence.conditions.abi());
-        }
+        let leaf = checkable.and_then(|index| leaf_runs.answer(owner.0, owner.1, site, index, access, premises(owner.0)));
         let (mut budget_empty, mut fat_outside, mut abi) = (false, false, false);
         let mut scoped = false;
-        let targets = if let Some(image) = image && let Some(index) = checkable {
+        let mut targets = if leaf.as_ref().is_none_or(|answer| answer.reason == leaf::CONDITIONAL_REASON)
+            && let Some(image) = image && let Some(index) = checkable
+        {
             let scope = receiver.and_then(|(receiver, conditions)| {
+                if receiver == codeptr::DispatchReceiver::Entry && conditions.open_call_preservation
+                    && owner.1.facts.register_only_receivers.binary_search(&site.block).is_err()
+                { return None; }
                 let scope = receiver_scopes.scope(owner.0, owner.1, receiver)?;
                 (matches!(scope, receiver::Scope::Store(_))
                     || access.width == ir_core::ast::Width::B64
@@ -1028,13 +1023,47 @@ pub(super) fn join(
                 (Some(_), None, true, _) => "no_stored_table_holds_a_target_at_the_slot",
             }
         };
-        if !targets.is_empty() { row.reason = Some(generic_reason.into()); }
-        let callback_cap = cap.saturating_sub(row.evidence.writers.len());
-        if let Some((merged, initial)) = callback_targets(owner.1, site, callback_cap, Some(&targets), row) {
-            initial_only.extend(initial);
-            return (merged, false, row.evidence.conditions.abi());
+        let conditional_leaf = leaf.as_ref().is_some_and(|answer| answer.reason == leaf::CONDITIONAL_REASON);
+        if conditional_leaf {
+            if !targets.is_empty() { row.reason = Some(generic_reason.into()); }
+            let cap = cap.saturating_sub(row.evidence.writers.len());
+            if let Some((merged, initial, abi_targets)) = callback_targets(owner.1, site, cap, Some(&targets), row) {
+                abi_only.extend(abi_targets);
+                initial_only.extend(initial);
+                targets = merged;
+                budget_empty = false;
+            }
         }
-        row.reason = Some(generic_reason.into());
+        if let Some(leaf::Answer { target, writer, conditions, reason, relay }) = leaf
+            && !budget_empty
+            && (reason != leaf::CONDITIONAL_REASON || fits(&targets, target))
+            && let Some(merged) = union_targets(&targets, BTreeSet::from([target]), |work| callback_index.charge(work))
+        {
+            row.reason = Some(reason.into());
+            if let Some(relay) = relay { leaf_relays.entry(owner.0).or_default().push((site.block, relay)); }
+            if row.evidence.writers.len() < cap { row.evidence.writers.push(writer); }
+            else { row.evidence.writers_truncated = true; }
+            join_conditions(&mut row.evidence.conditions, writer.conditions);
+            join_conditions(&mut row.evidence.conditions, conditions);
+            if reason == leaf::CONDITIONAL_REASON {
+                if !targets.contains(&target) { abi_only.insert(target); }
+            } else {
+                abi = row.evidence.conditions.abi();
+            }
+            targets = merged;
+        }
+        if !targets.is_empty() && row.reason.is_none() { row.reason = Some(generic_reason.into()); }
+        if conditional_leaf {
+            row.reason.get_or_insert_with(|| generic_reason.into());
+            return (targets, budget_empty, abi);
+        }
+        let callback_cap = cap.saturating_sub(row.evidence.writers.len());
+        if let Some((merged, initial, abi_targets)) = callback_targets(owner.1, site, callback_cap, Some(&targets), row) {
+            abi_only.extend(abi_targets);
+            initial_only.extend(initial);
+            return (merged, false, abi);
+        }
+        row.reason.get_or_insert_with(|| generic_reason.into());
         (targets, budget_empty, abi)
     };
     let join_parameter_table = |
@@ -1071,7 +1100,7 @@ pub(super) fn join(
             row.reason = Some("immutable_table_from_known_callers_only".into());
         }
         let targets = Rc::new(targets);
-        if let Some((matches, _)) = callback_targets(item, site, cap, Some(&targets), row) {
+        if let Some((matches, _, _)) = callback_targets(item, site, cap, Some(&targets), row) {
             if targets.is_empty() {
                 row.origin = SiteOrigin::Field;
                 row.evidence.parameter_table = None;
@@ -1137,6 +1166,7 @@ pub(super) fn join(
                 let mut conditional = !site.conditions.is_empty();
                 let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
                 let mut initial_only = BTreeSet::new();
+                let mut abi_only = BTreeSet::new();
                 profile.tail_jumps += usize::from(matches!(site.origin,
                     Some(Origin::Field(_) | Origin::Slot { .. } | Origin::ParameterTable(_))));
                 let (kind, targets, location) = match &site.origin {
@@ -1166,7 +1196,12 @@ pub(super) fn join(
                     }
                     Some(Origin::Slot { offset, access, vptr, linked_table }) => {
                         row.origin = SiteOrigin::TableRun;
-                        let (targets, budget_empty, abi) = join_slot((function, item), site, *offset, *access, *linked_table, *vptr, cap, &mut row, &mut initial_only);
+                        let (targets, budget_empty, abi) = join_slot((function, item), site, *offset, *access, *linked_table, *vptr, cap,
+                            &mut row, &mut initial_only, &mut abi_only, &|targets, leaf| {
+                                let count = jump.targets.len() + targets.iter().filter(|a| !jump.targets.contains(a)).count()
+                                    + usize::from(!targets.contains(&leaf) && !jump.targets.contains(&leaf));
+                                count <= MAX_FUNCTION_EDGES.saturating_sub(written).saturating_sub(reserved)
+                            });
                         conditional |= abi;
                         if budget_empty {
                             profile.join_limited += 1;
@@ -1184,12 +1219,13 @@ pub(super) fn join(
                         (Some(kind), Some(targets), None)
                     }
                     None => {
-                        if let Some((targets, initial)) = callback_targets(item, site, cap, None, &mut row) {
+                        if let Some((targets, initial, abi_targets)) = callback_targets(item, site, cap, None, &mut row) {
+                            abi_only = abi_targets;
                             initial_only = initial;
-                            row.origin = SiteOrigin::Field;
-                            conditional |= row.evidence.conditions.abi();
+                            row.origin = if row.evidence.slot.is_some() { SiteOrigin::TableRun } else { SiteOrigin::Field };
                             targets_seen.extend(targets.iter().copied());
-                            (Some(EdgeKind::IndirectField), Some(targets), None)
+                            let kind = if row.evidence.slot.is_some() { EdgeKind::IndirectTableRun } else { EdgeKind::IndirectField };
+                            (Some(kind), Some(targets), None)
                         } else {
                             (None, None, None)
                         }
@@ -1225,7 +1261,8 @@ pub(super) fn join(
                             profile.edges += added_edges;
                             edges.entry(function).or_default().extend(new_targets().copied().chain(overlap).map(|target| CallEdge {
                                 target: target.into(), source, reads: None, location, args: Vec::new(),
-                                kind: joined_edge_kind(kind, initial_only.contains(&target), Some(target) == linked_target),
+                                kind: joined_edge_kind(if abi_only.contains(&target) { EdgeKind::IndirectAbi } else { kind },
+                                    initial_only.contains(&target), Some(target) == linked_target),
                             }));
                         }
                     }
@@ -1283,6 +1320,25 @@ pub(super) fn join(
                 Some(Origin::Field(location) | Origin::Table { location, .. }) => Some(location.base),
                 Some(Origin::Constant(_) | Origin::Parameter(_) | Origin::ParameterTable(_) | Origin::Slot { .. }) | None => None,
             };
+            // Corroboration cannot change a proved discovery target set. Keep
+            // independent local proofs on their normal path, but skip joins.
+            if (!matches!(origin, SiteOrigin::Constant | SiteOrigin::Table) || !site.conditions.is_empty())
+                && !matches!(site.transfer, Some(Transfer::Trampoline(_)))
+                && let Some(proved) = item.discovery.calls.get(&site.block)
+                && !proved.is_empty() && proved.values().all(|&proved| proved)
+            {
+                let mut row = IndirectRecord { block: Some(site.block.0), source: item.sources.get(&site.block).copied(),
+                    kind: SiteKind::ComputedCall, origin: SiteOrigin::Unclassified, completeness: Completeness::Open,
+                    location: None, targets: Vec::new(), reason: None,
+                    evidence: IndirectEvidence { conditions: premises(function), ..Default::default() } };
+                profile.unsourced += usize::from(row.source.is_none());
+                if reserve_with_pending(&mut written, 0, proved.len(), &mut profile, &mut row) {
+                    row.completeness = Completeness::Exhaustive;
+                    row.targets.extend(proved.keys().copied().map(Pc::from));
+                }
+                rows.push(row);
+                continue;
+            }
             let row = rows.push_mut(IndirectRecord { block: Some(site.block.0), source: item.sources.get(&site.block).copied(),
                 kind: if matches!(site.transfer, Some(Transfer::Trampoline(_))) {SiteKind::TrampolineCall} else {SiteKind::ComputedCall},
                 origin, completeness: Completeness::Open, location, targets: Vec::new(), reason: None,
@@ -1296,6 +1352,7 @@ pub(super) fn join(
                 } });
             let mut conditional = !site.conditions.is_empty();
             let mut initial_only = BTreeSet::new();
+            let mut abi_only = BTreeSet::new();
             let (kind, targets) = match &site.origin {
                 Some(Origin::Constant(target)) => {
                     profile.constant += 1;
@@ -1381,7 +1438,13 @@ pub(super) fn join(
                     let (targets, budget_empty, abi) = if linked_table.is_some() && item.discovery.calls.contains_key(&site.block) {
                         (Rc::new(BTreeSet::new()), false, false)
                     } else {
-                        join_slot((function, item), site, *offset, *access, *linked_table, *vptr, cap, row, &mut initial_only)
+                        let discovered = item.discovery.calls.get(&site.block).unwrap_or(&no_discovery);
+                        join_slot((function, item), site, *offset, *access, *linked_table, *vptr, cap, row, &mut initial_only,
+                            &mut abi_only, &|targets, leaf| {
+                                let count = discovered.len() + targets.iter().filter(|a| !discovered.contains_key(a)).count()
+                                    + usize::from(!targets.contains(&leaf) && !discovered.contains_key(&leaf));
+                                count <= MAX_FUNCTION_EDGES.saturating_sub(written).saturating_sub(reserved)
+                            })
                     };
                     conditional |= abi;
                     if budget_empty {
@@ -1394,13 +1457,20 @@ pub(super) fn join(
                 }
                 None => {
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                    if let Some((targets, initial)) = callback_targets(item, site, cap, None, row) {
+                    if let Some((targets, initial, abi_targets)) = callback_targets(item, site, cap, None, row) {
+                        abi_only = abi_targets;
                         initial_only = initial;
-                        row.origin = SiteOrigin::Field;
-                        profile.field += 1;
-                        conditional |= row.evidence.conditions.abi();
+                        if row.evidence.slot.is_some() {
+                            row.origin = SiteOrigin::TableRun;
+                            profile.table_run += 1;
+                            profile.slots += 1;
+                        } else {
+                            row.origin = SiteOrigin::Field;
+                            profile.field += 1;
+                        }
                         targets_seen.extend(targets.iter().copied());
-                        (Some(EdgeKind::IndirectField), Some(targets))
+                        let kind = if row.evidence.slot.is_some() { EdgeKind::IndirectTableRun } else { EdgeKind::IndirectField };
+                        (Some(kind), Some(targets))
                     } else {
                         profile.unclassified += 1;
                         (None, None)
@@ -1408,21 +1478,12 @@ pub(super) fn join(
                 }
             };
             let mut kind = if conditional { kind.map(|_| EdgeKind::IndirectAbi) } else { kind };
-            let mut local = targets.as_deref().unwrap_or(&no_targets);
+            let local = targets.as_deref().unwrap_or(&no_targets);
             let discovered = if row.kind == SiteKind::ComputedCall {
                 item.discovery.calls.get(&site.block).unwrap_or(&no_discovery)
             } else {
                 &no_discovery
             };
-            // Runtime initializer candidates cannot contradict a separately
-            // established exhaustive transfer. Do not spend the site's target
-            // allowance on those candidates or attach their premises to the proof.
-            if (row.evidence.conditions.initial_data_section || row.reason.as_deref() == Some("runtime_head_callback_table_slot"))
-                && !discovered.is_empty()
-                && discovered.values().all(|&proved| proved)
-            {
-                local = &no_targets;
-            }
             let count = local.len() + discovered.keys().filter(|&t| !local.contains(t)).count();
             profile.unsourced += usize::from(row.source.is_none());
             let local_complete = !conditional && matches!(origin, SiteOrigin::Constant | SiteOrigin::Table)
@@ -1474,14 +1535,15 @@ pub(super) fn join(
             {
                 profile.edges += local.len();
                 edges.entry(function).or_default().extend(local.iter().map(|&target| CallEdge {
-                    target: target.into(), kind: joined_edge_kind(kind, initial_only.contains(&target), row.evidence.linked_table.is_some()),
+                    target: target.into(), kind: joined_edge_kind(if abi_only.contains(&target) { EdgeKind::IndirectAbi } else { kind },
+                        initial_only.contains(&target), row.evidence.linked_table.is_some()),
                     source, reads: None, location, args: Vec::new(),
                 }));
             }
         }
         rows.sort_unstable_by_key(|r| r.block);
         for row in rows.iter() {
-            profile.leaf_vtable_sites += usize::from(row.reason.as_deref() == Some(leaf::REASON));
+            profile.leaf_vtable_sites += usize::from(matches!(row.reason.as_deref(), Some(leaf::REASON | leaf::CONDITIONAL_REASON)));
             profile.abi_conditional += usize::from(row.evidence.conditions.abi());
             profile.writer_witnesses += row.evidence.writers.len();
             profile.writer_limited += usize::from(row.evidence.writers_truncated);
@@ -1502,7 +1564,7 @@ pub(super) fn join(
             let key = Some(block.0);
             let start = rows.partition_point(|row| row.block < key);
             if !rows[start..].iter().take_while(|row| row.block == key)
-                .any(|row| row.reason.as_deref() == Some(leaf::REASON))
+                .any(|row| matches!(row.reason.as_deref(), Some(leaf::REASON | leaf::CONDITIONAL_REASON)))
             {
                 return None;
             }

@@ -227,6 +227,176 @@ fn win64_entry_receiver_dispatch_uses_owned_home_even_when_a_slot_escapes() -> R
     Ok(())
 }
 
+#[test]
+fn entry_shape_joins_and_captured_vptr_needs_only_register_preservation() -> Result<(), String> {
+    let abi = &arch_x86::WIN64;
+    let bytes = [0; 8];
+    let spans = [(0x2000, bytes.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?;
+    let alias = "%sp: bv64 = read_reg[4, bv64]\n%home: bv64 = add %sp, 40:bv64\nwrite_mem[bv64, le, align=1] %home, %this";
+    for (before, alternate, after, expected, register_only) in [
+        (alias, "", "jump invoke", DispatchReceiver::EntryShape, false),
+        (alias, "write_mem[bv64, le, align=1] %this, 0x2000:bv64", "jump invoke", DispatchReceiver::EntryShape, false),
+        (alias, "%unknown: bv64 = read_input[1, bv64]\nwrite_mem[bv64, le, align=1] %this, %unknown",
+            "jump invoke", DispatchReceiver::EntryShape, false),
+        (alias, "write_mem[bv32, le, align=1] %this, 0x2000:bv32", "jump invoke", DispatchReceiver::EntryShape, false),
+        ("", "", "%unknown: bv64 = read_input[1, bv64]\ncall 0:bv32, %unknown, invoke", DispatchReceiver::Entry, true),
+    ] {
+        let body = parse(&format!("fn @reader() -> () {{
+            entry:
+                %this: bv64 = read_reg[1, bv64]
+                write_reg[3, bv64] %this
+                %flag: bv1 = read_input[0, bv1]
+                br_if %flag, left, right
+            left:
+                {before}
+                jump capture
+            right:
+                {alternate}
+                jump capture
+            capture:
+                %table: bv64 = read_mem[bv64, le, align=1] %this
+                %slot: bv64 = add %table, 8:bv64
+                %method: bv64 = read_mem[bv64, le, align=1] %slot
+                {after}
+            invoke:
+                %saved: bv64 = read_reg[3, bv64]
+                write_reg[1, bv64] %saved
+                call 0:bv32, %method, done
+            done: ret
+        }}"))?;
+        let frame = frame::recover(&body, abi)?;
+        let ranges = analyze_verified_with_image(&body, None)?;
+        let empty = BTreeMap::new();
+        let trampolines = Evaluations::new(&empty, 0);
+        let cx = Context {
+            abi, image: Some(&image), entry: &|_| false, entry_pc: &|_| false, trampolines: &trampolines,
+            frame: Some(&frame), closed_writes: &BTreeMap::new(), returns: &|_| None,
+            indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+        };
+        let found = collect_dispatch(&body, &ranges, &cx, DispatchContext {
+            source: &BTreeMap::new(), preserves_entry_vptr: &|_| false,
+        });
+        assert_eq!(found.dispatch_receivers.iter().map(|&(b, r, c)| (b, r, c.open_call_preservation)).collect::<Vec<_>>(),
+            [(BlockId(4), expected, register_only)]);
+        assert_eq!(found.register_only_receivers.as_slice(), &[BlockId(4)][..usize::from(register_only)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn callback_initializer_rejects_an_overwide_conditional_edge() -> Result<(), String> {
+    let tail = ", 0:bv64".repeat(32);
+    let params = (0..32).map(|i| format!(", %p{i}: bv64")).collect::<String>();
+    let run = |tail: &str, params: &str| facts(&format!("fn @reader() -> () {{
+        entry:
+            %flag: bv1 = read_input[0, bv1]
+            %head: bv32 = read_mem[bv32, le, align=4] 0x02001000:bv32
+            br_if %flag, invoke(%head{tail}), done
+        invoke(%base: bv32{params}):
+            %slot: bv32 = add %base, 4:bv32
+            %target: bv32 = read_mem[bv32, le, align=4] %slot
+            call 1:bv32, %target, done
+        done: ret
+    }}"), &[0]);
+    assert_eq!(run("", "")?.initial_dispatches.len(), 1);
+    assert!(run(&tail, &params)?.initial_dispatches.is_empty());
+    Ok(())
+}
+
+#[test]
+fn callback_initializer_meters_non_dominating_use_lists() -> Result<(), String> {
+    let users = (0..64).map(|i| format!("%user{i}: bv1 = not %flag\n")).collect::<String>();
+    let run = |users: &str| facts(&format!("fn @reader() -> () {{
+        entry:
+            %flag: bv1 = read_input[0, bv1]
+            %head: bv32 = read_mem[bv32, le, align=4] 0x02001000:bv32
+            br_if %flag, invoke(%head), done
+        invoke(%base: bv32):
+            {users}
+            %slot: bv32 = add %base, 4:bv32
+            %target: bv32 = read_mem[bv32, le, align=4] %slot
+            call 1:bv32, %target, done
+        done: ret
+    }}"), &[0]);
+    assert_eq!(run("")?.initial_dispatches.len(), 1);
+    assert!(run(&users)?.initial_dispatches.is_empty());
+    Ok(())
+}
+
+#[test]
+fn callback_initializer_marks_only_the_spilled_head() -> Result<(), String> {
+    let body = parse("fn @reader() -> () {
+        entry:
+            %branch: bv1 = read_input[0, bv1]
+            br_if %branch, direct, spilled
+        direct:
+            %plain: bv64 = read_mem[bv64, le, align=8] 0x2000:bv64
+            jump joined(%plain)
+        spilled:
+            %head: bv64 = read_mem[bv64, le, align=8] 0x2008:bv64
+            %sp: bv64 = read_reg[4, bv64]
+            %home: bv64 = add %sp, 16:bv64
+            write_mem[bv64, le, align=8] %home, %head
+            %restored: bv64 = read_mem[bv64, le, align=8] %home
+            jump joined(%restored)
+        joined(%table: bv64):
+            %slot: bv64 = add %table, 8:bv64
+            %target: bv64 = read_mem[bv64, le, align=8] %slot
+            call 0:bv32, %target, done
+        done: ret
+    }")?;
+    let abi = &arch_x86::WIN64;
+    let ranges = analyze_verified_with_image(&body, None)?;
+    let frame = frame::recover(&body, abi)?;
+    let empty = BTreeMap::new();
+    let trampolines = Evaluations::new(&empty, 0);
+    let cx = Context {
+        abi, image: None, entry: &|_| false, entry_pc: &|_| false,
+        trampolines: &trampolines, frame: Some(&frame), closed_writes: &BTreeMap::new(), returns: &|_| None,
+        indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+    };
+    let found = collect_initialized(&body, &ranges, &cx, None, &ReadOnlyImage::new(&[])?);
+    let [(_, path)] = found.initial_dispatches.as_slice() else { return Err("missing initializer paths".into()) };
+    assert_eq!(path.heads.iter().map(|head| head.cell.base).collect::<Vec<_>>(), [0x2000, 0x2008]);
+    assert_eq!(path.stack_frame_paths, Some([2, 0]));
+    Ok(())
+}
+
+#[test]
+fn callback_initializer_keeps_baseline_indirection_with_an_abi_exact_head() -> Result<(), String> {
+    let body = parse("fn @reader() -> () {
+        entry:
+            write_reg[3, bv64] 0x2000:bv64
+            %unknown: bv64 = read_input[1, bv64]
+            call 0:bv32, %unknown, resume
+        resume:
+            %cell: bv64 = read_reg[3, bv64]
+            %pointer: bv64 = read_mem[bv64, le, align=8] %cell
+            %base: bv64 = read_mem[bv64, le, align=8] %pointer
+            %slot: bv64 = add %base, 8:bv64
+            %target: bv64 = read_mem[bv64, le, align=8] %slot
+            call 0:bv32, %target, done
+        done: ret
+    }")?;
+    let bytes = 0x3000u64.to_le_bytes();
+    let spans = [(0x2000, bytes.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?;
+    let ranges = analyze_verified_with_image(&body, Some(&image))?;
+    let empty = BTreeMap::new();
+    let trampolines = Evaluations::new(&empty, 0);
+    let cx = Context {
+        abi: &arch_x86::WIN64, image: Some(&image), entry: &|_| false, entry_pc: &|_| false,
+        trampolines: &trampolines, frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None,
+        indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+    };
+    let found = collect(&body, &ranges, &cx);
+    let [(_, path)] = found.initial_dispatches.as_slice() else { return Err("missing initializer paths".into()) };
+    assert_eq!(path.heads.iter().map(|head| head.cell.base).collect::<Vec<_>>(), [0x3000, 0x2000]);
+    assert_eq!(path.links.iter().filter(|link| link.read.is_some()).count(), 1);
+    Ok(())
+}
+
 fn facts(text: &str, words: &[u32]) -> Result<Facts, String> {
     facts_with(text, Setup { words, ..Setup::default() })
 }
@@ -280,6 +450,105 @@ fn callback_join_ignores_infeasible_edge_from_reachable_predecessor() -> Result<
     }", &[])?;
     let actual: Vec<_> = output.stores.iter().map(|(_, dest, raw)| (dest.base, *raw)).collect();
     assert_eq!(actual, [(0x02000000, 0x08000301), (0x02000000, 0x08000401)]);
+    Ok(())
+}
+
+#[test]
+fn callback_initializer_follows_distinct_register_definitions_at_a_join() -> Result<(), String> {
+    let abi = &arch_x86::WIN64;
+    let padding = "write_reg[0, bv64] 0:bv64\n".repeat(128);
+    for (reg, suffix, expected, conditional) in [
+        (3, "", Some(&[0x2000, 0x2008][..]), true),
+        (2, "", Some(&[0x2000][..]), false),
+        (3, "barrier[fence]", Some(&[0x2000][..]), false),
+        (3, padding.as_str(), None, false),
+    ] {
+        let body = parse(&format!("fn @reader() -> () {{
+            entry:
+                %condition: bv1 = read_input[0, bv1]
+                br_if %condition, direct, through_call
+            direct:
+                %head1: bv64 = read_mem[bv64, le, align=1] 0x2000:bv64
+                write_reg[{reg}, bv64] %head1
+                jump joined
+            through_call:
+                %head2: bv64 = read_mem[bv64, le, align=1] 0x2008:bv64
+                write_reg[{reg}, bv64] %head2
+                {suffix}
+                %unknown: bv64 = read_input[1, bv64]
+                call 0:bv32, %unknown, joined
+            joined:
+                %head: bv64 = read_reg[{reg}, bv64]
+                %slot: bv64 = add %head, 0x70:bv64
+                %callback: bv64 = read_mem[bv64, le, align=1] %slot
+                call 0:bv32, %callback, done
+            done:
+                ret
+        }}"))?;
+        let ranges = analyze_verified_with_image(&body, None)?;
+        let empty = BTreeMap::new();
+        let trampolines = Evaluations::new(&empty, 0);
+        let cx = Context {
+            abi, image: None, entry: &|_| false, entry_pc: &|_| false, trampolines: &trampolines,
+            frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None,
+            indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+        };
+        let found = collect_initialized(&body, &ranges, &cx, None, &ReadOnlyImage::new(&[])?);
+        let Some(expected) = expected else {
+            assert!(found.initial_dispatches.is_empty(), "instruction cap must bound all scans");
+            continue;
+        };
+        let [(BlockId(3), path)] = found.initial_dispatches.as_slice() else {
+            return Err(format!("expected the joined callback path, got {:?}", found.initial_dispatches));
+        };
+        assert_eq!(path.target.offset, 0x70);
+        assert_eq!(path.heads.iter().map(|head| head.cell.base).collect::<Vec<_>>(), expected);
+        assert_eq!(path.conditions.open_call_preservation, conditional);
+    }
+    Ok(())
+}
+
+#[test]
+fn callback_initializer_fallback_augments_a_partial_phi() -> Result<(), String> {
+    let body = parse("fn @reader() -> () {
+        entry:
+            %branch: bv1 = read_input[0, bv1]
+            br_if %branch, direct, through_call
+        direct:
+            %head0: bv64 = read_mem[bv64, le, align=1] 0x2000:bv64
+            jump joined(%head0)
+        through_call:
+            write_reg[3, bv64] 0x2008:bv64
+            %unknown: bv64 = read_input[1, bv64]
+            call 0:bv32, %unknown, resume
+        resume:
+            %addr: bv64 = read_reg[3, bv64]
+            %head1: bv64 = read_mem[bv64, le, align=1] %addr
+            jump joined(%head1)
+        joined(%head: bv64):
+            %slot: bv64 = add %head, 0x70:bv64
+            %callback: bv64 = read_mem[bv64, le, align=1] %slot
+            call 0:bv32, %callback, done
+        done: ret
+    }")?;
+    let ranges = analyze_verified_with_image(&body, None)?;
+    let empty = BTreeMap::new();
+    let trampolines = Evaluations::new(&empty, 0);
+    let cx = Context {
+        abi: &arch_x86::WIN64, image: None, entry: &|_| false, entry_pc: &|_| false, trampolines: &trampolines,
+        frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None,
+        indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+    };
+    let found = collect_initialized(&body, &ranges, &cx, None, &ReadOnlyImage::new(&[])?);
+    let [(BlockId(4), path)] = found.initial_dispatches.as_slice() else { return Err("missing phi path".into()) };
+    assert_eq!(path.heads.iter().map(|head| head.cell.base).collect::<Vec<_>>(), [0x2000, 0x2008]);
+    assert!(path.conditions.open_call_preservation);
+    assert!(path.links.iter().all(|link| link.read.is_none()));
+    assert_eq!(path.open_call_paths, Some([2, 0]));
+    let exact = Context { constant: &|site| (site == Site::Inst(BlockId(3), 1)).then_some(0x2008), ..cx };
+    let found = collect_initialized(&body, &ranges, &exact, None, &ReadOnlyImage::new(&[])?);
+    assert_eq!(found.initial_dispatches[0].1.heads, path.heads);
+    assert!(!found.initial_dispatches[0].1.conditions.open_call_preservation);
     Ok(())
 }
 
