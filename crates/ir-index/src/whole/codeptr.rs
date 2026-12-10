@@ -1170,7 +1170,7 @@ pub(super) fn join(
                         if let (Some(kind), Some(source)) = (kind, row.source) && added_edges != 0 {
                             profile.edges += added_edges;
                             edges.entry(function).or_default().extend(new_targets().copied().chain(overlap).map(|target| CallEdge {
-                                target: target.into(), source, reads: None, location,
+                                target: target.into(), source, reads: None, location, args: Vec::new(),
                                 kind: if Some(target) == linked_target { EdgeKind::IndirectLinked } else { kind },
                             }));
                         }
@@ -1399,7 +1399,7 @@ pub(super) fn join(
                 profile.edges += local.len();
                 let kind = linked_edge_kind(kind, &row.evidence);
                 edges.entry(function).or_default().extend(local.iter().map(|&target| CallEdge {
-                    target: target.into(), kind, source, reads: None, location,
+                    target: target.into(), kind, source, reads: None, location, args: Vec::new(),
                 }));
             }
         }
@@ -1539,7 +1539,7 @@ mod tests {
             &|target| target == discovered, &|pc| pc == discovered.pc, None, &|_| Default::default(),
             &BTreeMap::from([(table.base, table.clone())]), None);
         let mut calls = vec![CallEdge {
-            source: owner.into(), target: discovered.into(), kind: EdgeKind::StaticLocal, reads: None, location: None,
+            source: owner.into(), target: discovered.into(), kind: EdgeKind::StaticLocal, reads: None, location: None, args: Vec::new(),
         }];
         calls.extend(joined.edges.remove(&owner).ok_or("missing joined tail edge")?);
         let index = crate::Index {

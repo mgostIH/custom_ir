@@ -53,8 +53,17 @@ fn cartridge_mappings(cartridge: &ExecutableRom<'_, '_>) -> Vec<ImageMapping> {
 /// ELF data symbols as index names for observations, not bounds or types.
 fn object_names(cartridge: &ExecutableRom<'_, '_>) -> Vec<ir_index::ObjectName> {
     cartridge.data_objects()
-        .map(|object| ir_index::ObjectName { base: object.base, size: object.size, name: object.name.into() })
+        .map(|object| ir_index::ObjectName { base: object.base, size: object.size, name: object.name.into(), provenance: Some(ir_index::ObjectProvenance::Elf) })
         .collect()
+}
+
+fn runtime_data(flags: object::SectionFlags, file_backed: bool) -> bool {
+    let object::SectionFlags::Elf { sh_flags, .. } = flags else { return false };
+    // The cartridge can initialize ROM data; the RAM sections are writable
+    // even if uninitialized. Read-only NOBITS sections can describe layout
+    // offsets rather than allocating any storage in the guest.
+    allocated(flags) && sh_flags & object::elf::SHF_EXECINSTR != object::elf::SHF_EXECINSTR
+        && (file_backed || sh_flags & object::elf::SHF_WRITE == object::elf::SHF_WRITE)
 }
 
 pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
@@ -123,8 +132,21 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 s.roots.iter().map(|&at|(at, s.names.get(&at).cloned().unwrap_or_default())).collect()
             } else {catalog_names.clone()};
             let image = Image {origin:"pokeemerald ELF typed executable ROM symbols and ARM/Thumb mapping symbols; symbol extents when nonzero; readonly ELF/ROM agreement excludes cartridge header and GPIO",digest:Some(&digest),mappings:&mappings,readonly:cartridge.readonly()};
+            let mut data_ranges: Vec<_> = elf.sections().filter_map(|s| {
+                let start = s.address();
+                let file_backed = s.file_range().is_some_and(|(_, len)| len != 0);
+                if s.size() == 0 || !runtime_data(s.flags(), file_backed) { return None; }
+                Some((start, start.checked_add(s.size())?))
+            }).collect();
+            data_ranges.sort_unstable();
+            // Allocated sections need not be disjoint.
+            let mut spans: Vec<(u64, u64)> = Vec::new();
+            for (start, end) in data_ranges {
+                if let Some(last) = spans.last_mut().filter(|last| start <= last.1) { last.1 = last.1.max(end); }
+                else { spans.push((start, end)); }
+            }
             return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
-                image,roots,names:&catalog_names,objects:object_names(cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],leaf_vtables:None},true,|root, at| {
+                image,roots,names:&catalog_names,objects:object_names(cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&spans,leaf_vtables:None,rtti_truncated:false},true,|root, at| {
                 let extent=catalog.get(&root).map(|(_,size)|*size).filter(|&size|size!=0);
                 if extent.is_some_and(|size|at.pc.wrapping_sub(root.pc)>=size) {return Ok(None);}
                 let unit=cartridge.decode(at,lifter)?;
@@ -414,6 +436,17 @@ impl<'a> Program<'a> {
 mod tests {
     use super::*;
     use arch_gba::Gba;
+
+    #[test]
+    fn cartridge_data_requires_initialized_bytes_or_writable_storage() {
+        use object::elf::{SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_PROGBITS, SectionFlags};
+        let flags = |sh_flags| object::SectionFlags::Elf { sh_flags, sh_type: SHT_PROGBITS };
+        assert!(!runtime_data(flags(SHF_ALLOC), false)); // Layout-only NOBITS.
+        assert!(runtime_data(flags(SHF_ALLOC | SHF_WRITE), false)); // RAM.
+        assert!(runtime_data(flags(SHF_ALLOC), true)); // ROM data.
+        assert!(!runtime_data(flags(SHF_ALLOC | SHF_EXECINSTR), true));
+        assert!(!runtime_data(flags(SectionFlags(0)), true));
+    }
 
     #[test]
     fn decode_does_not_read_into_a_literal_pool() -> Result<(), String> {

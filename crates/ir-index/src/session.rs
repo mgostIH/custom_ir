@@ -75,7 +75,7 @@ impl WorkspaceSession {
 
     pub(crate) fn query_with_options(
         &mut self, option: &str, arg: Option<&str>, mut out: impl Write,
-        project: Option<&Project>, hardware: Option<HardwareNames<'_>>, options: QueryOptions,
+        project: Option<&Project>, hardware: Option<HardwareNames<'_>>, options: QueryOptions<'_>,
     ) -> Result<(), String> {
         if options.json && !supports_json(option, options.witnesses) {
             return Err(format!("{option} does not support JSON with the supplied query options"));

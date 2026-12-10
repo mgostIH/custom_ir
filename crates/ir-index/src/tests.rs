@@ -49,7 +49,7 @@ fn function(entry: Pc, name: &str, accesses: Vec<Access>) -> FunctionSummary {
 }
 
 fn object(base: u64, size: u64, name: &str) -> ObjectName {
-    ObjectName { base, size, name: name.into() }
+    ObjectName { base, size, name: name.into(), provenance: Some(crate::ObjectProvenance::Elf) }
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn unknown_causes_deduplicate_cycles_diamonds_and_overlapping_roots() -> Result<
         (0, 2, 8, EdgeKind::Direct), (1, 2, 0, EdgeKind::Direct), (2, 1, 0, EdgeKind::Direct),
         (3, 1, 0, EdgeKind::TraceCall)]
     {
-        index.functions[from].calls.push(CallEdge { target: pcs[to], source: Pc(0, pcs[from].1 + site), kind, reads: None, location: None });
+        index.functions[from].calls.push(CallEdge { target: pcs[to], source: Pc(0, pcs[from].1 + site), kind, reads: None, location: None, args: Vec::new() });
     }
     let site = |complete, reason: &str| IndirectRecord { block: None, source: None, kind: SiteKind::ComputedCall,
         origin: SiteOrigin::Unclassified, completeness: complete, location: None, reason: Some(reason.into()),
@@ -103,7 +103,7 @@ fn explain_unknown_keeps_local_causes_and_follows_only_unknown_direct_rows() -> 
         (0, 3, 6, EdgeKind::Direct), (0, 5, 8, EdgeKind::IndirectConstant), (1, 4, 2, EdgeKind::DirectExternal),
         (2, 4, 2, EdgeKind::Direct), (2, 0, 4, EdgeKind::Direct), (3, 6, 2, EdgeKind::Direct)]
     {
-        index.functions[from].calls.push(CallEdge { target: pc(to), source: Pc(0, pc(from).1 + off), kind, reads: None, location: None });
+        index.functions[from].calls.push(CallEdge { target: pc(to), source: Pc(0, pc(from).1 + off), kind, reads: None, location: None, args: Vec::new() });
     }
     let text = query(&index, "--explain-unknown", Some("focus"))?;
     assert!(text.contains("Local causes: load_depth_limit") && text.contains("with their first 4 sites in this body"), "{text}");
@@ -136,7 +136,7 @@ fn explain_unknown_bounds_paths_and_handles_no_local_cause() -> Result<(), Strin
         let mut row = function(Pc(0, 0x100 + i * 0x10), &format!("f{i}"), vec![]);
         row.effects.unknown_write = true;
         if i < 20 {
-            row.calls.push(CallEdge { target: Pc(0, row.entry.1 + 0x10), source: row.entry, kind: EdgeKind::Direct, reads: None, location: None });
+            row.calls.push(CallEdge { target: Pc(0, row.entry.1 + 0x10), source: row.entry, kind: EdgeKind::Direct, reads: None, location: None, args: Vec::new() });
         } else {
             row.unknown_causes.write.insert(UnknownCause::OriginSetLimit);
         }
@@ -187,7 +187,7 @@ fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
         index.functions[4].unknown_causes.write.insert(cause);
     }
     for (from, to) in [(1, 0), (2, 0), (3, 2), (1, 4)] {
-        index.functions[from].calls.push(CallEdge { target: pcs[to], source: Pc(1, pcs[from].1 + 4), kind: EdgeKind::Direct, reads: None, location: None });
+        index.functions[from].calls.push(CallEdge { target: pcs[to], source: Pc(1, pcs[from].1 + 4), kind: EdgeKind::Direct, reads: None, location: None, args: Vec::new() });
     }
     let report = query(&index, "--unknown-causes", None)?;
     // `leaky` stays unknown at a call that establishes its mode: its nested
@@ -286,7 +286,7 @@ fn overlap_and_ambiguous_names_are_not_resolved_by_order() -> Result<(), String>
     index.objects = vec![object(0x200, 8, "shared"), object(0x204, 2, "nested"), object(0x300, 8, "shared")];
     let mut caller = function(Pc(1, 0x100), "same", vec![access(0x204, 0, 16, false, None)]);
     caller.calls = [EdgeKind::Direct, EdgeKind::StaticLocal, EdgeKind::HumanCall, EdgeKind::TraceProjectCall].into_iter().enumerate().map(|(i, kind)| CallEdge {
-        target: Pc(0, 0x100), kind, source: Pc(1, 0x108 + 2 * i as u64), reads: Some(vec![1]), location: None,
+        target: Pc(0, 0x100), kind, source: Pc(1, 0x108 + 2 * i as u64), reads: Some(vec![1]), location: None, args: Vec::new(),
     }).collect();
     let mut target = function(Pc(0, 0x100), "same", vec![]);
     target.unknown_callers = true;
@@ -788,13 +788,94 @@ fn only_the_current_schema_reads() -> Result<(), String> {
         assert_eq!(Index::read(bytes.as_bytes()).expect_err("wrong schema"),
             format!("unsupported index version {rejected} (expected {CURRENT_SCHEMA_VERSION})"));
     }
-    let foreign = r#"{"kind":"header","version":19,"new_header":{"anything":true}}"#;
+    let foreign = r#"{"kind":"header","version":18,"new_header":{"anything":true}}"#;
     assert_eq!(Index::read(format!("{foreign}\n").as_bytes()).expect_err("foreign header"),
-        "unsupported index version 19 (expected 18)");
+        "unsupported index version 18 (expected 19)");
     let read = Index::read(current.as_slice())?;
     assert_eq!(read.version, CURRENT_SCHEMA_VERSION);
     assert_eq!(wire(&read), current);
     Ok(())
+}
+
+#[test]
+fn v19_round_trip_preserves_provenance_fields_and_rejects_malformed_evidence() -> Result<(), String> {
+    let mut index = make_index();
+    let entry = Pc(0, 0x100);
+    let mut row = function(entry, "init", vec![access(0x4000, 0, 32, true, Some(Pc(0, 0x104)))]);
+    row.partial_types = true;
+    row.data_refs = vec![
+        DataRef { addr: 0x4000, source: Some(entry) },
+        DataRef { addr: 0x4008, source: Some(Pc(1, u64::MAX - 4)) },
+        DataRef { addr: 0x4008, source: Some(Pc(2, 0x80)) },
+        DataRef { addr: 0x4010, source: None },
+    ];
+    row.calls = vec![CallEdge {
+        target: Pc(0, 0x200), source: Pc(0, 0x110), kind: EdgeKind::DirectExternal, reads: None, location: None,
+        args: vec![CallSiteArg { register: 0, value: CallArgValue::Const { v: 0x4000 } },
+            CallSiteArg { register: 1, value: CallArgValue::Frame { off: -12 } },
+            CallSiteArg { register: 2, value: CallArgValue::GlobalWord { base: 0x5000, off: 0 } },
+            CallSiteArg { register: 3, value: CallArgValue::Param { reg: 3, off: 0 } }],
+    }];
+    index.functions.push(row);
+    index.objects = vec![object(0x4000, 0, "Type"), ObjectName { provenance: Some(ObjectProvenance::Rtti), ..object(0x4000, 0, "Type") }];
+    let encoded = wire(&index);
+    let decoded = Index::read(encoded.as_slice())?;
+    assert_eq!(decoded.objects, index.objects);
+    assert_eq!(decoded.functions, index.functions);
+    assert!(decoded.functions[0].flags().contains(&("partial-types", true)));
+    let conditions = CodePtrConditions { initial_data_section: true, ..Default::default() };
+    assert!(!conditions.is_empty());
+    assert_eq!(conditions.to_string(), "initial_data_section_not_exhaustive (candidate from writable initial data section)");
+    let refs = query_json(&decoded, "--xrefs", "Type", WitnessOptions::default())?;
+    assert_eq!(refs["address"], 0x4000);
+    let kinds: BTreeSet<_> = refs["references"].as_array().expect("references").iter().filter_map(|row| row["kind"].as_str()).collect();
+    assert_eq!(kinds, BTreeSet::from(["write", "operand", "call_argument_value"]));
+    let encoded = std::str::from_utf8(&encoded).expect("index NDJSON");
+    let original: Vec<serde_json::Value> = encoded.lines().map(|line| serde_json::from_str(line).expect("valid record")).collect();
+    let reject = |i: usize, edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut rows = original.clone();
+        edit(&mut rows[i]["data"]);
+        let text = rows.into_iter().map(|row| format!("{row}\n")).collect::<String>();
+        Index::read(text.as_bytes()).expect_err("malformed evidence")
+    };
+    for bad in [serde_json::json!([[2],[0]]), serde_json::json!([[2,null,1]]),
+        serde_json::json!((0..=MAX_DATA_REFS).map(|_| [1]).collect::<Vec<_>>())] {
+        assert!(reject(3, &|row| row["data_refs"] = bad.clone()).contains("invalid exact data references"));
+    }
+    assert!(reject(3, &|row| {
+        row["failure"] = serde_json::json!("unavailable");
+        row.as_object_mut().expect("function row").remove("data_refs");
+    }).contains("cannot have partial types"));
+    for (field, invalid) in [
+        (2, serde_json::json!("static_local")),
+        (2, serde_json::json!(2)), // unknown compact edge kind
+        (5, serde_json::json!([[0,1],[0,2]])), // duplicate r0
+        (5, serde_json::json!([[53,-8]])), // frame value assigned to non-argument SP
+        (5, serde_json::json!([[0,4294967296u64]])), // constant too wide for r0
+        (5, serde_json::json!([[0,1,2]])), // extra operand on a constant
+    ] {
+        assert!(reject(3, &|row| row["calls"][0][field] = invalid.clone()).contains("call-site"));
+    }
+    reject(2, &|row| row["provenance"] = serde_json::json!("typo"));
+    reject(2, &|row| row["size"] = serde_json::json!(8));
+    Ok(())
+}
+
+#[test]
+fn ambiguous_import_selectors_list_raw_ids_and_addresses() {
+    let mut index = make_index();
+    index.header.isa = "x86".into();
+    index.header.abi = "win64".into();
+    for (base, name) in [(0x2000, "first.dll!?create@Widget@@YAXXZ"), (0x3000, "second.dll!?create@Widget@@YAXXZ")] {
+        index.objects.push(ObjectName { provenance: Some(ObjectProvenance::PeImport), ..object(base, 0, name) });
+    }
+    for flag in ["--callers", "--who-touches", "--xrefs", "--call-sites"] {
+        let error = query(&index, flag, Some("Widget::create")).expect_err("two imports with the same demangled name");
+        assert!(error.contains("ambiguous"), "{error}");
+        for object in &index.objects {
+            assert!(error.contains(&object.name) && error.contains(&format!("{:#x}", object.base)), "{error}");
+        }
+    }
 }
 
 #[test]
@@ -817,11 +898,9 @@ fn indirect_call_locations_round_trip() -> Result<(), String> {
     let mut index = delegation_fixture();
     let source = index.functions[0].entry;
     index.functions[0].calls.push(CallEdge {
-        target: source, kind: EdgeKind::IndirectTable, source, reads: None, location: Some(0x0800_0100),
+        target: source, kind: EdgeKind::IndirectTable, source, reads: None, location: Some(0x0800_0100), args: Vec::new(),
     });
     let located = wire(&index);
-    let text = std::str::from_utf8(&located).expect("UTF-8 index records");
-    assert!(text.contains("\"location\":134217984"), "{text}");
     assert_eq!(Index::read(Cursor::new(&located))?.functions[0].calls, index.functions[0].calls);
     Ok(())
 }
@@ -1012,7 +1091,7 @@ fn indirect_tables_show_labeled_locations_owning_callers_and_witness_limits() ->
         let mut caller = function(entry, &format!("Dispatcher{i}"), vec![]);
         caller.calls = (0..10).map(|target| CallEdge {
             target: Pc(1, 0x200 + target * 2), kind: EdgeKind::IndirectTable, source: Pc(1, entry.1 + 4),
-            location: Some(0x10c0), reads: None,
+            location: Some(0x10c0), reads: None, args: Vec::new(),
         }).collect();
         caller.calls.push(CallEdge {
             kind: EdgeKind::IndirectField, location: Some(0x2000), source: Pc(1, entry.1 + 6),
@@ -1064,7 +1143,7 @@ fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
         entry, name: "RegisterNames".into(), inputs: vec![4, 5, 6, 13],
         outputs: vec![2, 15, 16, 17, 18, 19, 20], preserved: vec![13],
         must_write_regs: vec![15, 17], input_types: BTreeMap::from([(13, "ptr".into())]),
-        calls: vec![CallEdge { target: entry, kind: EdgeKind::Direct, source: entry, reads: Some(vec![2, 15]), location: None }],
+        calls: vec![CallEdge { target: entry, kind: EdgeKind::Direct, source: entry, reads: Some(vec![2, 15]), location: None, args: Vec::new() }],
         ..FunctionSummary::default()
     });
     let gba = query(&index, "--function", Some("RegisterNames"))?;
@@ -1120,7 +1199,7 @@ fn driver_only_expands_non_call_transfers_for_callees() -> Result<(), String> {
     let mut index = make_index();
     let target = Pc(0, 0x300);
     assert!(serde_json::from_str::<EdgeKind>("\"future_kind\"").is_err());
-    let edge = |source, kind| CallEdge { target, source: Pc(0, source), kind, reads: None, location: None };
+    let edge = |source, kind| CallEdge { target, source: Pc(0, source), kind, reads: None, location: None, args: Vec::new() };
     let mut root = function(Pc(0, 0x100), "Root", vec![]);
     root.calls.extend(calls.into_iter().zip(0x100..).map(|(kind, source)| edge(source, kind)));
     root.calls.extend(non_calls.into_iter().zip(0x180..).map(|(kind, source)| edge(source, kind)));
@@ -1267,6 +1346,38 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
 }
 
 #[test]
+fn capped_call_arguments_remain_marked_after_index_round_trip() -> Result<(), String> {
+    let mut index = make_index();
+    let target = Pc(0, 0x200);
+    let mut caller = function(Pc(0, 0x100), "caller", vec![]);
+    let mut edge = CallEdge { target, source: caller.entry, kind: EdgeKind::Direct, location: None, reads: None, args: Vec::new() };
+    caller.calls.push(edge.clone());
+    caller.call_args_truncated = true;
+    caller.diagnostics.push(String::new());
+    let bare = record_bytes(&caller).expect("serializable row");
+    caller.diagnostics[0] = "x".repeat(MAX_RECORD_BYTES - 1 - bare);
+    caller.call_args_truncated = false;
+    edge.args = (0..4).map(|register| CallSiteArg { register, value: CallArgValue::Const { v: 0xffff_ffff } }).collect();
+    caller.calls[0] = edge;
+    index.functions = vec![caller, function(target, "destination", vec![])];
+    let decoded = Index::read(wire(&index).as_slice())?;
+    assert!(decoded.functions[0].call_args_truncated && decoded.functions[0].calls[0].args.is_empty());
+    let found = query_json(&decoded, "--call-sites", "destination", WitnessOptions::default())?;
+    assert_eq!(found["call_args_truncated"], true);
+    assert_eq!(found["call_sites"][0]["call_args_truncated"], true);
+    assert!(query(&decoded, "--call-sites", Some("destination"))?.contains("call arguments truncated in caller"));
+    assert_eq!(query_json(&decoded, "--xrefs", "destination", WitnessOptions::default())?["call_args_truncated_functions"], 1);
+    assert!(query(&decoded, "--xrefs", Some("destination"))?.contains("functions omitted call arguments"));
+
+    let mut invalid = make_index();
+    invalid.functions.push(FunctionSummary { name: "no-call".into(), ..Default::default() });
+    let text = String::from_utf8(wire(&invalid)).expect("UTF-8");
+    let bad = text.replacen("\"name\":\"no-call\"", "\"name\":\"no-call\",\"call_args_truncated\":true", 1);
+    assert!(Index::read(bad.as_bytes()).expect_err("no direct calls").contains("argument truncation"));
+    Ok(())
+}
+
+#[test]
 fn delegation_truncation_is_typed_and_counted() -> Result<(), String> {
     let mut index = delegation_fixture();
     index.functions[0].delegation_truncated = true;
@@ -1335,7 +1446,7 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
     index.functions[0].input_types = BTreeMap::from([(0, "ptr(Shape#0)".into())]);
     index.functions[0].preserved = vec![4];
     index.functions[0].effects.unknown_write = true;
-    index.functions[0].calls = vec![CallEdge { target: Pc(0, 0x200), kind: EdgeKind::Direct, source: Pc(0, 0x10c), reads: Some(vec![0]), location: None }];
+    index.functions[0].calls = vec![CallEdge { target: Pc(0, 0x200), kind: EdgeKind::Direct, source: Pc(0, 0x10c), reads: Some(vec![0]), location: None, args: Vec::new() }];
     index.functions[0].accesses.push(access(0x900, 2, 16, false, None));
     index.objects.push(object(0x900, 8, "sRelayState"));
     let cold = Index::read(Cursor::new(&wire(&index)))?;
@@ -1400,7 +1511,7 @@ fn site_inventory_stats_fall_back_to_edges_for_uninventoried_functions() -> Resu
     let mut uninventoried = function(Pc(0, 0x200), "uninventoried", vec![]);
     uninventoried.calls = vec![CallEdge {
         target: Pc(0, 0x300), source: Pc(0, 0x204), kind: EdgeKind::IndirectField,
-        location: Some(0x3020), reads: None,
+        location: Some(0x3020), reads: None, args: Vec::new(),
     }];
     index.functions.push(uninventoried.clone());
     let text = String::from_utf8(wire(&index)).expect("UTF-8");
@@ -1496,7 +1607,7 @@ fn unsourced_call_sites_are_queryable_without_a_synthetic_pc() -> Result<(), Str
         block: Some(block), source, kind, origin, completeness, targets: vec![target],
         location: None, reason: None, evidence: IndirectEvidence {
             conditions: CodePtrConditions {
-                open_call_preservation: target == trampoline, ..Default::default()
+                open_call_preservation: target == trampoline, initial_data_section: target == trampoline, ..Default::default()
             },
             ..Default::default()
         },
@@ -1505,7 +1616,7 @@ fn unsourced_call_sites_are_queryable_without_a_synthetic_pc() -> Result<(), Str
     index.functions.push(FunctionSummary {
         entry: caller_pc, name: "Caller".into(), blocks: 4,
         calls: vec![CallEdge {
-            target, source, kind: EdgeKind::IndirectConstant, reads: None, location: None,
+            target, source, kind: EdgeKind::IndirectConstant, reads: None, location: None, args: Vec::new(),
         }],
         indirect_sites: Some(vec![
             row(0, None, SiteKind::ComputedCall, SiteOrigin::Constant, Completeness::Exhaustive, target),
@@ -1520,14 +1631,92 @@ fn unsourced_call_sites_are_queryable_without_a_synthetic_pc() -> Result<(), Str
     assert_eq!(incoming.matches("via ").count(), 2, "{incoming}");
     assert!(incoming.contains("ComputedCall Constant Exhaustive at no_pc bb0"), "{incoming}");
     let trampoline = query(&cold, "--callers", Some("0x200/ctx1"))?;
-    assert!(trampoline.contains("TrampolineCall Param Corroborated ABI-conditional at no_pc bb2"), "{trampoline}");
+    assert!(trampoline.contains("TrampolineCall Param Corroborated ABI-conditional initial_data_section_not_exhaustive"), "{trampoline}");
+    assert!(trampoline.contains("at no_pc bb2"), "{trampoline}");
     assert!(!trampoline.contains("no recorded callers"), "{trampoline}");
     let outgoing = query(&cold, "--callees", Some("Caller"))?;
     assert_eq!(outgoing.matches(" -> ").count(), 3, "{outgoing}");
     assert!(outgoing.contains("ComputedCall Constant Exhaustive -> 0x200/ctx0 at no_pc bb0"), "{outgoing}");
-    assert!(outgoing.contains("TrampolineCall Param Corroborated ABI-conditional -> 0x200/ctx1 at no_pc bb2"), "{outgoing}");
+    assert!(outgoing.contains("initial_data_section_not_exhaustive (candidate from writable initial data section) -> 0x200/ctx1 at no_pc bb2"), "{outgoing}");
     assert!(!outgoing.contains("0x300"), "{outgoing}");
     assert!(query(&cold, "--callers", Some("0x300")).is_err());
+    let refs = query_json(&cold, "--xrefs", "0x200/ctx1", WitnessOptions::default())?;
+    let refs = refs["references"].as_array().expect("references");
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0]["kind"], "indirect_call_target");
+    assert!(refs[0]["source"].is_null());
+    Ok(())
+}
+
+#[test]
+fn xrefs_and_refs_from_preserve_strided_accesses_and_warn_about_truncation() -> Result<(), String> {
+    let mut index = make_index();
+    let mut row = function(Pc(0, 0x100), "tables", Vec::new());
+    row.accesses = vec![
+        Access { base: 0x4000, offset: 2, stride: 8, width: 16, address_bits: 32, bounds: Some((1, 3)),
+            arithmetic: "native".into(), source: Some(Pc(0, 0x104)), ..Default::default() },
+        Access { base: 0x5000, offset: 4, stride: -8, width: 8, address_bits: 32,
+            arithmetic: "native".into(), source: Some(Pc(0, 0x108)), ..Default::default() },
+        Access { base: 0xffff_fffe, stride: 4, width: 8, address_bits: 32, bounds: Some((0, 3)),
+            arithmetic: "native".into(), ..Default::default() },
+    ];
+    row.data_refs_truncated = true;
+    index.functions.push(row);
+    for (point, count) in [("0x4002", 0), ("0x400b", 1), ("0x400d", 0), ("0x401a", 1), ("0x5004", 1),
+        ("0x500c", 1), ("0x4ffc", 1), ("0x500d", 0),
+        ("0xfffffffe", 1), ("0x2", 1), ("0x6", 1), ("0x3", 0), ("0xe", 0)] {
+        let json = query_json(&index, "--xrefs", point, WitnessOptions::default())?;
+        assert_eq!(json["references"].as_array().expect("references").len(), count, "{point}");
+        assert_eq!(json["truncated_functions"], 1);
+    }
+    let refs = query_json(&index, "--refs-from", "tables", WitnessOptions::default())?;
+    assert_eq!(refs["references"][0]["address"], 0x4002);
+    assert_eq!(refs["references"][0]["references"][0]["stride"], 8);
+    assert_eq!(refs["references"][0]["references"][0]["bounds"], serde_json::json!([1, 3]));
+    assert_eq!(refs["references"][1]["address"], 0x5004);
+    assert!(query(&index, "--xrefs", Some("0x400b"))?.contains("Incomplete: 1 functions"));
+    let text = query(&index, "--refs-from", Some("tables"))?;
+    assert!(text.contains("possible strided read (origin=0x4002, stride=8, index=1..=3)"), "{text}");
+    assert!(text.contains("stride=-8, index=unbounded"), "{text}");
+    assert!(query(&index, "--xrefs", Some("0x500c"))?.contains("possible strided read"));
+    Ok(())
+}
+
+#[test]
+fn xrefs_distinguish_direct_and_indirect_targets_from_numeric_argument_matches() -> Result<(), String> {
+    let caller = Pc(0, 0x100);
+    let target = Pc(0, 0x200);
+    let mut f = function(caller, "caller", vec![]);
+    let call = |kind, off, args| CallEdge { target, source: Pc(0, caller.1 + off), kind, args, reads: None, location: None };
+    let constant = || vec![CallSiteArg { register: 0, value: CallArgValue::Const { v: target.1 } }];
+    f.calls = vec![call(EdgeKind::Direct, 4, constant()), call(EdgeKind::IndirectConstant, 8, Vec::new()),
+        call(EdgeKind::Direct, 12, constant())];
+    f.data_refs.push(DataRef { addr: target.1, source: Some(Pc(0, caller.1 + 12)) });
+    let index = Index { functions: vec![f, function(target, "recipient", vec![])], ..make_index() };
+    let refs = query_json(&index, "--xrefs", "recipient", WitnessOptions::default())?;
+    let kinds: BTreeSet<_> = refs["references"].as_array().expect("references").iter().filter_map(|row| row["kind"].as_str()).collect();
+    assert_eq!(kinds, BTreeSet::from(["call_target", "indirect_call_target", "call_argument_value", "call_argument", "operand"]));
+    let refs = refs["references"].as_array().expect("references");
+    assert!(refs.iter().any(|r| r["kind"] == "call_argument_value" && r["source"] == serde_json::json!([0, caller.1 + 4])));
+    assert!(refs.iter().any(|r| r["kind"] == "call_argument" && r["source"] == serde_json::json!([0, caller.1 + 12])));
+    let mut unindexed = index;
+    unindexed.functions.pop();
+    for (n, kind) in [EdgeKind::DirectExternal, EdgeKind::HumanCall, EdgeKind::StaticCall].into_iter().enumerate() {
+        unindexed.functions[0].calls.push(call(kind, 16 + n as u64 * 4, vec![]));
+    }
+    let refs = query_json(&unindexed, "--xrefs", "0x200", WitnessOptions::default())?;
+    let kinds: BTreeSet<_> = refs["references"].as_array().expect("references").iter().filter_map(|row| row["kind"].as_str()).collect();
+    assert!(kinds.is_superset(&BTreeSet::from(["call_target", "human_call_hint", "static_call_candidate"])));
+    Ok(())
+}
+
+#[test]
+fn find_reports_incomplete_rtti_search_after_round_trip() -> Result<(), String> {
+    let mut index = make_index();
+    index.header.contracts.push(crate::whole::rtti::TRUNCATED_NOTE.into());
+    let index = Index::read(wire(&index).as_slice())?;
+    assert_eq!(query_json(&index, "--find", "missing", WitnessOptions::default())?["rtti_truncated"], true);
+    assert!(query(&index, "--find", Some("missing"))?.contains("RTTI search incomplete"));
     Ok(())
 }
 
@@ -1542,7 +1731,7 @@ fn reach(index: &Index, option: &str, arg: &str, max_depth: Option<usize>, limit
 /// field; Mid calls Leaf, Deep and itself; Deep calls Leaf.
 fn call_graph() -> Index {
     let pc = |n: u64| Pc(1, 0x1000 * n);
-    let edge = |from: u64, at: u64, kind, target| CallEdge { target, kind, source: Pc(1, 0x1000 * from + at), reads: None, location: None };
+    let edge = |from: u64, at: u64, kind, target| CallEdge { target, kind, source: Pc(1, 0x1000 * from + at), reads: None, location: None, args: Vec::new() };
     let site = |completeness| IndirectRecord {
         block: Some(0), source: None, kind: SiteKind::ComputedCall, origin: SiteOrigin::Field, completeness,
         targets: vec![pc(5)], location: None, reason: None, evidence: IndirectEvidence::default(),
@@ -1613,7 +1802,7 @@ fn shortest_call_paths_are_counted_exactly_and_listed_in_callee_order() -> Resul
     // Two layers of three functions between Start and End: nine shortest paths.
     let pc = |n: u64| Pc(0, 0x100 * n);
     let direct = |from: u64, targets: &[u64]| targets.iter().map(|&to| CallEdge {
-        target: pc(to), kind: EdgeKind::Direct, source: Pc(0, 0x100 * from + to), reads: None, location: None,
+        target: pc(to), kind: EdgeKind::Direct, source: Pc(0, 0x100 * from + to), reads: None, location: None, args: Vec::new(),
     }).collect::<Vec<_>>();
     let mut index = make_index();
     let node = |n: u64, targets: &[u64]| FunctionSummary { calls: direct(n, targets), ..function(pc(n), &format!("F{n}"), vec![]) };
@@ -1864,7 +2053,7 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     // Leaf holds an unmodeled instruction; Deep carries the mark only because it calls Leaf.
     (index.functions[2].unmodeled, index.functions[3].unmodeled, index.functions[0].unmodeled) = (true, true, true);
     index.functions[2].unmodeled_here = true;
-    index.functions[0].calls.push(CallEdge { target: pc(4), kind: EdgeKind::Direct, source: Pc(1, 0x1024), reads: None, location: None });
+    index.functions[0].calls.push(CallEdge { target: pc(4), kind: EdgeKind::Direct, source: Pc(1, 0x1024), reads: None, location: None, args: Vec::new() });
     index.objects.push(object(4, 4, "gLow"));
     let index = Index::read(wire(&index).as_slice())?;
 
@@ -1914,7 +2103,7 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
 fn a_depth_limit_counts_each_unvisited_callee_once_and_a_saturated_path_count_is_a_lower_bound() -> Result<(), String> {
     let pc = |n: u64| Pc(0, 0x100 * n);
     let node = |n: u64, targets: &[u64]| FunctionSummary {
-        calls: targets.iter().map(|&to| CallEdge { target: pc(to), kind: EdgeKind::Direct, source: Pc(0, 0x100 * n + to % 0x100), reads: None, location: None }).collect(),
+        calls: targets.iter().map(|&to| CallEdge { target: pc(to), kind: EdgeKind::Direct, source: Pc(0, 0x100 * n + to % 0x100), reads: None, location: None, args: Vec::new() }).collect(),
         ..function(pc(n), &format!("F{n}"), vec![])
     };
     // 1 -> {2, 3} -> 4: one callee beyond the limit, reached twice.
@@ -2013,9 +2202,9 @@ fn unknown_cause_sites_are_validated_and_shown() -> Result<(), String> {
     let function = query(&read, "--function", Some("Sited"))?;
     assert!(function.contains("sites: non_affine_address block 0 op 2 @0x104/ctx1; callee_rebase block 1 call/transfer @0x110/ctx1;"), "{function}");
     for (from, to, why) in [
-        ("\"cause\":\"callee_rebase\"", "\"cause\":\"region_limit\"", "names a cause or site the row lacks"),
-        ("\"block\":1", "\"block\":3", "names a cause or site the row lacks"),
-        ("\"block\":0,\"op\":2", "\"block\":2,\"op\":2", "out of order"),
+        ("[1,\"callee_rebase\"", "[1,\"region_limit\"", "names a cause or site the row lacks"),
+        ("[1,\"callee_rebase\"", "[3,\"callee_rebase\"", "names a cause or site the row lacks"),
+        ("[0,\"non_affine_address\",2", "[2,\"non_affine_address\",2", "out of order"),
     ] {
         let error = Index::read(Cursor::new(text.replacen(from, to, 1))).expect_err(why);
         assert!(error.contains(why), "{from} -> {to}: {error}");
@@ -2036,7 +2225,7 @@ fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), Stri
     getter.return_remainders = vec![ReturnRemainder { register: 1, divisor: 2, scoped: None }];
     getter.declared = true;
     getter.blocks = 2;
-    getter.calls = vec![CallEdge { target: Pc(1, 0x200), kind: EdgeKind::Direct, source: Pc(1, 0x104), reads: Some(vec![0]), location: None }];
+    getter.calls = vec![CallEdge { target: Pc(1, 0x200), kind: EdgeKind::Direct, source: Pc(1, 0x104), reads: Some(vec![0]), location: None, args: Vec::new() }];
     let mut stub = function(Pc(1, 0x200), "Stub", Vec::new());
     (stub.declared, stub.declared_here, stub.declared_callers) = (true, true, true);
     (stub.outputs, stub.caller_dead) = (vec![2], vec![2]);
@@ -2053,7 +2242,7 @@ fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), Stri
         targets: vec![Pc(1, 0x200)],
         evidence: IndirectEvidence { conditions: CodePtrConditions { declared_body: true, ..Default::default() }, ..Default::default() },
     }]);
-    reader.calls = vec![CallEdge { target: Pc(1, 0x200), kind: EdgeKind::IndirectField, source: Pc(1, 0x304), reads: None, location: Some(0x500) }];
+    reader.calls = vec![CallEdge { target: Pc(1, 0x200), kind: EdgeKind::IndirectField, source: Pc(1, 0x304), reads: None, location: Some(0x500), args: Vec::new() }];
     index.functions = vec![getter, stub, reader];
     let callers = query(&index, "--callers", Some("Stub"))?;
     assert!(callers.contains("continuation-reads=[r0] [declared-contract: rests on a function body the project declares]")

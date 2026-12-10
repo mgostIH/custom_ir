@@ -5,11 +5,14 @@ use ir_index::{Header, WorkspaceSession};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+use crate::image_bytes::{self, Image, Options as ImageOptions};
+
 pub(super) const USAGE: &str = "\
-Usage: custom-ir mcp [--index PATH [--cache PATH]] [--max-output-bytes N]
+Usage: custom-ir mcp [--index PATH [--cache PATH]] [(--pe|--elf|--real|--n64) PATH] [--max-output-bytes N]
 
 Serve one active, read-only index across MCP calls. Without --index, use
 open_index first. An explicit QIDX cache must match the source index.
+read_image_bytes reads only the guest image loaded at startup, if supplied.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
 newlines inside strings as JSON escapes. Blank lines are ignored; lines over
 1 MiB are rejected and drained before the next request.
@@ -25,12 +28,15 @@ const QUERY_OPTIONS: &[&str] = &[
     "--callers", "--callees", "--indirect-sites", "--indirect-tables", "--who-touches",
     "--global-struct", "--top-globals", "--address", "--symbol", "--call-paths",
     "--unknown-causes", "--explain-unknown", "--transitive-effects", "--failures",
+    "--xrefs", "--refs-from", "--call-sites",
 ];
 
 pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Write) -> Result<(), String> {
     let (mut index, mut cache, mut cap) = (None, None, None);
+    let mut image = ImageOptions::default();
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
+        if image.take(&flag, &mut args)? { continue; }
         let slot = match flag.as_str() {
             "--index" => &mut index,
             "--cache" => &mut cache,
@@ -48,6 +54,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     }
     let cap = cap.as_deref().map_or(Ok(DEFAULT_OUTPUT), str::parse::<usize>)
         .map_err(|_| "--max-output-bytes expects a nonnegative byte count")?.min(MAX_OUTPUT);
+    let image = image.load()?;
     let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
     let mut line = Vec::new();
     loop {
@@ -62,7 +69,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         } else if line.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(&line, &mut active, cap)
+            respond(&line, &mut active, image.as_ref(), cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
@@ -114,7 +121,7 @@ type InvalidParams = (i32, String);
 
 fn invalid(message: impl Into<String>) -> InvalidParams { (-32602, message.into()) }
 
-fn respond(line: &[u8], active: &mut Option<Active>, cap: usize) -> Option<Value> {
+fn respond(line: &[u8], active: &mut Option<Active>, image: Option<&Image>, cap: usize) -> Option<Value> {
     let mut request: Value = match serde_json::from_slice(line) {
         Ok(request) => request,
         Err(_) => return Some(rpc_error(Value::Null, -32700, "Parse error")),
@@ -139,7 +146,7 @@ fn respond(line: &[u8], active: &mut Option<Active>, cap: usize) -> Option<Value
         "ping" | "tools/list" if !params.is_object() => Err(invalid("params must be an object")),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tools()),
-        "tools/call" => call(params, active, cap),
+        "tools/call" => call(params, active, image, cap),
         _ => Err((-32601, "Method not found".into())),
     };
     Some(match result {
@@ -169,9 +176,14 @@ fn tools() -> Value {
             json!({"pattern": string, "json": {"type": "boolean"}}), &["pattern"]),
         tool("query_function", "Report a function's recorded signature, effects, accesses, returns and shapes.",
             json!({"selector": string, "format": format}), &["selector"]),
-        tool("query_index", "Run a read-only index query; --call-paths takes FROM and TO separated by a newline. JSON is available for --address, --symbol, and --explain-unknown.",
+        tool("query_index", "Run a read-only index query; --call-paths takes FROM and TO separated by a newline.",
             json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string, "format": format}), &["option"]),
         tool("index_scorecard", "Report deterministic index evaluation metrics as JSON.", json!({}), &[]),
+        tool("query_call_sites", "Report paired arguments at known direct call sites of an indexed target.",
+            json!({"target": string}), &["target"]),
+        tool("read_image_bytes", "Read initial bytes from the guest image bound at startup; never reads a request-supplied path.",
+            json!({"address": {"anyOf": [string, {"type": "integer", "minimum": 0}]},
+                "length": {"type": "integer", "minimum": 1, "maximum": image_bytes::MAX_LENGTH}}), &["address", "length"]),
     ]})
 }
 
@@ -205,6 +217,18 @@ struct Function { selector: String, #[serde(default)] format: Format }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CallSites { target: String }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadImageBytes { address: ImageAddress, length: usize }
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ImageAddress { Number(u64), Hex(String) }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Query {
     option: String,
     #[serde(default, deserialize_with = "present_string")]
@@ -226,7 +250,7 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
     serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
 }
 
-fn call(params: Value, active: &mut Option<Active>, cap: usize) -> Result<Value, InvalidParams> {
+fn call(params: Value, active: &mut Option<Active>, image: Option<&Image>, cap: usize) -> Result<Value, InvalidParams> {
     let ToolCall { name, arguments, .. } = parse(params)?;
     let mut out = Bounded::new(cap);
     let mut query = |option: &str, arg: Option<&str>, format: Format| {
@@ -248,12 +272,32 @@ fn call(params: Value, active: &mut Option<Active>, cap: usize) -> Result<Value,
             let Function { selector, format } = parse(arguments)?;
             query("--function", Some(&selector), format)
         }
+        "query_call_sites" => {
+            let CallSites { target } = parse(arguments)?;
+            if target.trim().is_empty() { return Err(invalid("target must not be empty")); }
+            query("--call-sites", Some(&target), Format::Json)
+        }
+        "read_image_bytes" => {
+            let ReadImageBytes { address, length } = parse(arguments)?;
+            let address = match address {
+                ImageAddress::Number(address) => address,
+                ImageAddress::Hex(text) => image_bytes::parse_address(&text).ok_or_else(|| invalid("invalid guest address"))?,
+            };
+            image_bytes::check_length(length).map_err(invalid)?;
+            if let Some(image) = image {
+                let preview = image.read(address, length).map_err(invalid)?;
+                image_bytes::write_preview(&mut out, &preview, true).map_err(|error| error.to_string())
+            } else {
+                Err("no guest image was bound at MCP startup".into())
+            }
+        }
         "query_index" => {
             let Query { option, arg, format } = parse(arguments)?;
             if !QUERY_OPTIONS.contains(&option.as_str()) {
                 return Err(invalid("query option is not allowlisted"));
             }
-            if format == Format::Json && !matches!(option.as_str(), "--address" | "--symbol" | "--explain-unknown") {
+            if format == Format::Json && !matches!(option.as_str(), "--address" | "--symbol" | "--explain-unknown"
+                | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct") {
                 return Err(invalid("query option does not support JSON"));
             }
             query(&option, arg.as_deref(), format)
@@ -266,7 +310,7 @@ fn call(params: Value, active: &mut Option<Active>, cap: usize) -> Result<Value,
         out = Bounded::new(cap);
         out.extend(message.as_bytes());
     }
-    let metadata = active.as_ref().map(|active| active.session.header());
+    let metadata = (name != "read_image_bytes").then(|| active.as_ref().map(|active| active.session.header())).flatten();
     let output = out.text();
     let text = serde_json::to_string(&ToolOutput {
         metadata, output, truncated: output.len() < out.original_bytes, original_bytes: out.original_bytes,

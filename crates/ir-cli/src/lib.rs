@@ -15,6 +15,7 @@ mod diff;
 pub mod elf;
 mod emit;
 pub mod format;
+mod image_bytes;
 pub mod inspect;
 mod learn;
 mod mcp;
@@ -38,6 +39,7 @@ Commands:
            (the same as custom-ir inspect --pe PATH ...)
   query    Query an index without lifting: custom-ir query INDEX --who-touches SELECTOR ...
            (the same as custom-ir inspect --query-index INDEX ...)
+  read-bytes  Read a bounded byte preview from a supplied guest image
   diff     Compare two whole-image index snapshots without lifting
   scorecard  Extract deterministic evaluation metrics from an index
   mcp      Serve read-only index tools over stdio JSON-RPC
@@ -56,6 +58,7 @@ pub const QUERY_USAGE: &str = "\
 Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
        custom-ir query INDEX [--cache FILE] --batch [--keep-going] [--batch-format text|jsonl]
        custom-ir query INDEX --write-query-cache OUTPUT
+       custom-ir query INDEX --global-struct SELECTOR (--pe|--elf|--real|--n64) PATH
 
 Query an existing snapshot without lifting. --cache reads an explicit,
 source-checked query cache. --write-query-cache creates a new file without
@@ -64,7 +67,7 @@ runs them in one session, and concatenates the normal query output. In text
 mode --keep-going prints line errors and continues. JSONL always continues and
 emits one object per input line: either {\"ok\":true,\"output\":\"...\"} or
 {\"ok\":false,\"error\":\"...\"}.
-Example batch line: [\"--function\", \"0x1234\", \"--format\", \"json\"]
+Example: printf '%s\\n' '[\"--function\", \"0x1234\", \"--format\", \"json\"]' | custom-ir query INDEX --batch --batch-format jsonl
 
 Queries and filters:";
 
@@ -88,6 +91,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some((Some("query"), _)) => {
             finish("query", strings(rest).and_then(|args| stdout(|out| query::run(args, io::stdin().lock(), out))))
         }
+        Some((Some("read-bytes"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("read-bytes"), _)) => finish("read-bytes", strings(rest).and_then(|args| stdout(|out| image_bytes::run(args, out)))),
         Some((Some("diff"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => {
             help(Some(&OsString::from("diff")))
         }
@@ -144,6 +149,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
                 writeln!(out, "{QUERY_USAGE}\n{}", ir_index::driver::QUERY_USAGE).map_err(|e| e.to_string())
             }));
         }
+        Some((Some("read-bytes"), _)) => image_bytes::USAGE,
         Some((Some("diff"), _)) => diff::USAGE,
         Some((Some("scorecard"), _)) => scorecard::USAGE,
         Some((Some("mcp"), _)) => mcp::USAGE,

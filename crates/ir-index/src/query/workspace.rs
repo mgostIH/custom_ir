@@ -23,6 +23,7 @@ impl Selectors {
         let mut names: Vec<_> = index.functions.iter().map(|f| (f.name.clone(), f.entry))
             .chain(index.annotations.functions.iter().map(|ann| (ann.name.clone(), ann.address)))
             .chain(index.exports.iter().flat_map(|table| &table.symbols).filter_map(|s| Some((s.name.clone()?, s.entry?))))
+            .chain(index.objects.iter().filter_map(|o| Some((o.name.clone(), o.import_entry()?))))
             .collect();
         names.sort_unstable();
         names.dedup();

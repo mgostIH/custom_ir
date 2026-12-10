@@ -203,7 +203,7 @@ fn scorecard_uses_the_archive_bound_at_open() {
     let replacement = dir.join("replacement.index");
     let header = symbol_index(&archive, 'a', &["original"]);
     symbol_index(&replacement, 'b', &["replacement", "extra"]);
-    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v3 cache");
+    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v4 cache");
 
     let mut archival = Client::start(&[]);
     let mut seekable = Client::start(&[]);
@@ -226,7 +226,7 @@ fn scorecard_rejects_changes_to_the_validated_qidx_source() {
     let archive = dir.join("source.index");
     let cache = dir.join("source.qidx");
     let header = symbol_index(&archive, 'a', &["original"]);
-    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v3 cache");
+    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v4 cache");
     let mut client = Client::start(&[]);
     client.tool("open_index", json!({"index_path":archive, "cache_path":cache}), false);
     symbol_index(&archive, 'b', &["changed in place"]);
@@ -313,6 +313,52 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
         .output().expect("start with mismatched cache");
     assert!(!failed.status.success());
     assert!(failed.stdout.is_empty());
+}
+
+#[test]
+fn startup_image_is_bound_and_call_site_query_is_allowlisted() {
+    let dir = TempDir::new();
+    let path = dir.join("initial.gba");
+    let mut bytes = vec![0; 0x200];
+    bytes[0x100..0x106].copy_from_slice(b"Bound\0");
+    fs::write(&path, bytes).expect("guest image");
+    let mut no_image = Client::start(&[]);
+    let read = json!({"address": "0x08000100", "length": 6});
+    let absent = no_image.tool("read_image_bytes", read.clone(), true);
+    assert!(output(&absent).contains("no guest image was bound at MCP startup"));
+    no_image.finish();
+    let archive = dir.join("calls.index");
+    let caller = Pc(0, 0x1000);
+    let callee = Pc(0, 0x2000);
+    let args = vec![ir_index::CallSiteArg { register: 1, value: ir_index::CallArgValue::Const { v: 17 } }];
+    let index = Index {
+        header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: "a".repeat(40), view: "canonical".into(), contracts: vec![] },
+        functions: vec![FunctionSummary { entry: caller, name: "caller".into(), calls: vec![ir_index::CallEdge {
+            source: Pc(0, 0x1020), target: callee, kind: ir_index::EdgeKind::Direct, args, reads: None, location: None,
+        }], ..Default::default() }, FunctionSummary { entry: callee, name: "callee".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    index.write(File::create(&archive).expect("archive")).expect("write fixture");
+    let mut client = Client::start(&["--real", path_text(&path), "--index", path_text(&archive)]);
+    client.initialize("2025-11-25");
+    fs::write(&path, vec![0x41; 0x200]).expect("replace backing file after image load");
+    let response: Value = serde_json::from_str(output(&client.tool("read_image_bytes", read, false))).expect("preview JSON");
+    assert_eq!(response["utf8"], "Bound");
+    assert_eq!(response["hex"], "426f756e6400");
+    assert_eq!(response["immutable"], true);
+    for args in [
+        json!({"address":0x0800_0100, "length":6, "path":path}), json!({"address":0x0800_0100}),
+        json!({"address":0x0800_0100, "length":4097}), json!({"address":-1, "length":6}),
+        json!({"address":"not an address", "length":6}), json!({"address":0x0800_0200, "length":1}),
+    ] {
+        assert_eq!(client.request("tools/call", json!({"name":"read_image_bytes", "arguments":args}))["error"]["code"], -32602);
+    }
+    let call_sites = client.tool("query_call_sites", json!({"target":"callee"}), false);
+    let rows: Value = serde_json::from_str(output(&call_sites)).expect("call sites JSON");
+    assert_eq!(rows["call_sites"][0]["call_pc"], json!([0, 0x1020]));
+    assert_eq!(rows["call_sites"][0]["args"], json!([{"register":1,"value":{"k":"const","v":17}}]));
+    assert_eq!(client.tool("query_index", json!({"option":"--call-sites", "arg":"callee", "format":"json"}), false), call_sites);
+    client.finish();
 }
 
 #[test]

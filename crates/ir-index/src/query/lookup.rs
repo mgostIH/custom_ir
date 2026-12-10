@@ -392,6 +392,7 @@ impl Index {
     /// and object labels. Only the raw name is used in the stable identifier.
     pub(super) fn find(&self, names: &Names<'_>, pattern: &str, json: bool, out: &mut impl Write) -> io::Result<()> {
         let needle = pattern.to_lowercase();
+        let rtti_truncated = self.header.contracts.iter().any(|note| note == crate::whole::rtti::TRUNCATED_NOTE);
         let hit = |name: &str| name.to_lowercase().contains(&needle);
         let functions = names.indexed_functions();
         let mut entries = BTreeMap::new();
@@ -415,8 +416,12 @@ impl Index {
             if matches { entries.insert(pc, (Some(name), alias)); }
         }
         let mut objects = BTreeSet::new();
-        for object in self.objects.iter().filter(|o| hit(&o.name)) {
-            objects.insert((object.base, object.size, object.name.as_str(), "ELF"));
+        for object in &self.objects {
+            let (matches, alias) = search(&object.name);
+            if matches {
+                let origin = object.provenance.map_or("image", crate::ObjectProvenance::label);
+                objects.insert((object.base, object.size, object.name.as_str(), origin, object.provenance, alias));
+            }
         }
         for annotations in names.overlay.into_iter().chain([names.stored]) {
             for (base, kind, name, what) in annotations.objects.iter().map(|o| (o.base, o.kind, &o.name, "object"))
@@ -429,7 +434,7 @@ impl Index {
                         (ObjectKind::Global, _) => "human struct",
                         (ObjectKind::Cell, _) => "human cell struct",
                     };
-                    objects.insert((base, 0, name.as_str(), label));
+                    objects.insert((base, 0, name.as_str(), label, None, None));
                 }
             }
         }
@@ -443,15 +448,17 @@ impl Index {
                     "demangled": alias, "indexed": f.is_some(),
                 })
             }).collect();
-            let objects: Vec<_> = objects.iter().map(|(base, size, name, origin)| {
-                serde_json::json!({"base": base, "size": size, "name": name, "origin": origin})
+            let objects: Vec<_> = objects.iter().map(|(base, size, name, origin, provenance, alias)| {
+                serde_json::json!({"base": base, "size": size, "id": name, "name": name, "origin": origin,
+                    "display": alias.as_deref().unwrap_or(name), "demangled": alias, "provenance": provenance})
             }).collect();
             serde_json::to_writer(&mut *out, &serde_json::json!({
-                "pattern": pattern, "functions": functions, "objects": objects,
+                "pattern": pattern, "functions": functions, "objects": objects, "rtti_truncated": rtti_truncated,
             })).map_err(io::Error::other)?;
             return writeln!(out);
         }
         writeln!(out, "Matches for {pattern:?} (case-insensitive): {} functions, {} objects", entries.len(), objects.len())?;
+        if rtti_truncated { writeln!(out, "  {}", crate::whole::rtti::TRUNCATED_NOTE)?; }
         for (pc, (name, alias)) in entries {
             let f = functions.get(&pc).copied();
             let indexed = f.map(|f| f.name.as_str());
@@ -465,12 +472,12 @@ impl Index {
                 None => writeln!(out, " [no indexed body]")?,
             }
         }
-        for (base, size, name, origin) in objects {
-            if size == 0 {
-                writeln!(out, "  object {base:#x} {name} [{origin}]")?;
-            } else {
-                writeln!(out, "  object {base:#x}+{size:#x} {name} [{origin}]")?;
-            }
+        for (base, size, name, origin, _, alias) in objects {
+            write!(out, "  object {base:#x}")?;
+            if size != 0 { write!(out, "+{size:#x}")?; }
+            write!(out, " {name}")?;
+            if let Some(alias) = alias { write!(out, " ({alias})")?; }
+            writeln!(out, " [{origin}]")?;
         }
         Ok(())
     }

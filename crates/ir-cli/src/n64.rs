@@ -624,6 +624,18 @@ pub fn run(
         };
         let single = Limits { max_functions: 1, ..limits };
         let mut build = index.build_options(frame, &mut contracts)?;
+        // The payload is mapped whether or not its bytes are immutable. The
+        // executable map, when more precise than the payload, separates data.
+        let mut data_ranges = Vec::new();
+        let mut start = mapping.guest.pc;
+        let end = start + mapping.len;
+        let data_partitions = declared_code.as_deref().unwrap_or(if fixture { &fixture_code } else { &[] });
+        for range in data_partitions {
+            if start < range.start { data_ranges.push((start, range.start.min(end))); }
+            start = start.max(range.end);
+        }
+        if start < end { data_ranges.push((start, end)); }
+        build.data_ranges = &data_ranges;
         let declared = driver::declared_bodies(project, &O32, &register_width, &mut contracts)?;
         driver::proved_receipt_contracts(&proved, &mut contracts);
         let header = Header { sha1: digest.clone().ok_or("missing index image digest")?, isa: "mips".to_owned(), abi: "o32".to_owned(),

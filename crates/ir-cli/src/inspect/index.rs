@@ -41,7 +41,9 @@ pub(super) struct Input<'a> {
     /// Its imports (`--link`).
     pub imports: Vec<ImportRef>,
     pub dispatch_data: &'a [(u64, u64)],
+    pub data_ranges: &'a [(u64, u64)],
     pub leaf_vtables: Option<whole::LeafVtables<'a>>,
+    pub rtti_truncated: bool,
 }
 
 /// One import: the address its calls are bound to, the library that must
@@ -250,7 +252,9 @@ pub(super) fn build(
         exports,
         imports,
         dispatch_data,
+        data_ranges,
         leaf_vtables,
+        rtti_truncated,
     } = input;
     let sha1 = image.digest.ok_or("index requires an image digest")?;
     let (isa, abi_name) = target.identity();
@@ -281,6 +285,9 @@ pub(super) fn build(
         "tail calls: a constant transfer to another root or to an address the decoder refuses, with the entry stack pointer and return address in place (the same frame contract), is a call whose continuation returns".into(),
         "canonical L1 outside explicitly listed body replacements; no egglog packs, entry-SP specialization or private-stack promotion; indirect closure only where statically established".into(),
         ir_index::CALL_FACT_SCOPE.into()];
+    if rtti_truncated {
+        contracts.push(whole::rtti::TRUNCATED_NOTE.into());
+    }
     if leaf_vtables.is_some() {
         contracts.push("PE leaf-vtable rows: bounded Win64 bodies at receiver-corroborated relocated entries; structural roots are analyzed separately and receiver matches are not exhaustive".into());
     }
@@ -315,6 +322,7 @@ pub(super) fn build(
         // A window's addresses read as the library's own, from its start.
         objects.extend(linking.libraries.iter().map(|library| ObjectName {
             base: library.placement.window, size: library.placement.end - library.placement.start, name: library.name.clone(),
+            provenance: Some(ir_index::ObjectProvenance::Export),
         }));
     }
     let header = Header { sha1: sha1.into(), isa: isa.into(), abi: abi_name.into(), view: "canonical".into(), contracts };
@@ -330,6 +338,14 @@ pub(super) fn build(
     build.linked_sources = Some(&linking.sources);
     build.linked_tables = Some(&linking.tables);
     build.dispatch_data = dispatch_data;
+    let object_bases: BTreeSet<_> = objects.iter().map(|o| o.base).filter(|&addr| {
+        // A cartridge ELF can name layout-only offsets. Preserve those names
+        // for inspection, but do not use them to promote integers to addresses.
+        !matches!(target, Target::Gba) || data_ranges.partition_point(|&(start, _)| start <= addr)
+            .checked_sub(1).is_some_and(|i| addr < data_ranges[i].1)
+    }).collect();
+    build.object_bases = Some(&object_bases);
+    build.data_ranges = data_ranges;
     build.leaf_vtables = leaf_vtables;
     let exported_entries: BTreeSet<Address> = exports.iter().filter_map(|export| export.entry.map(Address::from)).collect();
     if options.index_exports {
@@ -393,6 +409,8 @@ pub(super) fn build(
         let options = whole::BuildOptions {
             frame_contract: frame,
             jobs: build.jobs,
+            data_ranges,
+            object_bases: Some(&object_bases),
             discover: concurrent.then_some(whole::Discoverer(&discover)),
             ..Default::default()
         };

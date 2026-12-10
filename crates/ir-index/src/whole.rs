@@ -6,6 +6,7 @@ mod codeptr;
 pub use codeptr::IndirectProfile;
 mod record;
 mod reuse;
+pub mod rtti;
 pub use reuse::SccRecord;
 mod schedule;
 #[cfg(test)]
@@ -495,6 +496,10 @@ impl CatalogEntry {
         self.wire.return_remainders.clear();
         self.wire.remainder_uses.clear();
         self.wire.out_writes.clear();
+        self.wire.data_refs.clear();
+        self.wire.data_refs_truncated = false;
+        self.wire.call_args_truncated = false;
+        for edge in &mut self.edges { edge.wire.args.clear(); }
         self.wire.unlisted = crate::RelativePlaces::default();
         self.wire.effects_mode = None;
         (self.wire.unmodeled, self.wire.unmodeled_here) = (false, false);
@@ -554,7 +559,7 @@ impl CatalogEntry {
             };
             self.edges.push(LocatedEdge {
                 site: block,
-                wire: CallEdge { target: edge.target.into(), source: edge.source.into(), kind, reads: None, location: None },
+                wire: CallEdge { target: edge.target.into(), source: edge.source.into(), kind, reads: None, location: None, args: Vec::new() },
             });
         }
         // A canonical discovery provides a witnessed source for every direct call.
@@ -1063,6 +1068,7 @@ fn finalize(
                 } else {
                     first.reads = None; // An unknown observation dominates the union.
                 }
+                first.args.retain(|arg| later.args.binary_search(arg).is_ok());
             }
             same
         });
@@ -1246,6 +1252,10 @@ pub struct BuildOptions<'a> {
     pub linked_tables: Option<&'a BTreeMap<u64, crate::DispatchTable>>,
     /// Immutable data section extents eligible to publish local dispatch tables.
     pub dispatch_data: &'a [(u64, u64)],
+    /// Sorted, disjoint mapped non-executable byte extents `[start, end)`.
+    pub data_ranges: &'a [(u64, u64)],
+    /// Exact object labels, including import and vtable address points.
+    pub object_bases: Option<&'a BTreeSet<u64>>,
     /// Functions other images may call ([`build_exporting`]): their
     /// summaries are kept to the end of the build.
     pub exports: Option<&'a BTreeSet<Address>>,
@@ -1451,7 +1461,14 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, data_ranges, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
+    let mut arg_registers: Vec<_> = abi.all_arg_registers().collect();
+    arg_registers.sort_unstable();
+    arg_registers.dedup();
+    let data_address = |addr| object_bases.is_some_and(|bases| bases.contains(&addr))
+        || data_ranges.partition_point(|&(start, _)| start <= addr).checked_sub(1)
+            .is_some_and(|i| addr < data_ranges[i].1);
+    let collect_data_refs = !data_ranges.is_empty() || object_bases.is_some_and(|bases| !bases.is_empty());
     let empty_tables = BTreeMap::new();
     let linked_tables = linked_tables.unwrap_or(&empty_tables);
     let mut cache = cache;
@@ -1679,12 +1696,13 @@ fn build_once(
             // Variants live as long as their generic scheme: a caller finds every
             // variant its callee built, whatever else ran before it.
             let mut global = format!(
-                "{fingerprint}\nvariants: scheme lifetime\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
+                "{fingerprint}\nvariants: scheme lifetime\nreference witnesses: local operands only\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
                  {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.stack_pointer, abi.program_counter, abi.stack_alignment, abi.call_return_stack_adjust, abi.call_stack_home,
                 abi.pointer_width, abi.pointer_displacement, abi.return_address, abi.args, abi.results, abi.callee_saved,
                 abi.fp_args, abi.fp_results, abi.arg_banks,
             ).into_bytes();
+            global.extend(serde_json::to_vec(&(data_ranges, object_bases)).map_err(|e| e.to_string())?);
             for (base, data) in readonly {
                 global.extend(base.to_le_bytes());
                 global.extend((data.len() as u64).to_le_bytes());
@@ -2005,12 +2023,27 @@ fn build_once(
                                 }
                             }
                             for edge in &mut item.edges {
+                                if edge.wire.kind.is_direct()
+                                    && let Some(block) = edge.site.filter(|&b| ranges.reachable(b))
+                                {
+                                    let places = region.arguments.get(&(a, block)).map_or(&[][..], Vec::as_slice);
+                                    edge.wire.args = record::call_site_args(ranges, block, places, &arg_registers, abi);
+                                }
                                 if edge.wire.kind.is_call()
                                     && let Some(regs) = edge.site.and_then(|b| reads.get(&b)) {
                                     edge.wire.reads = Some(regs.clone());
                                 }
                             }
                             let mut summary = records.remove(&a).expect("checked coverage");
+                            if collect_data_refs && declared_body(&a).is_none() && proved_body(&a).is_none() {
+                                let mut accessed: Vec<_> = summary.accesses.iter()
+                                    .filter_map(|access| Some((access.direct_addr()?, access.source))).collect();
+                                accessed.sort_unstable();
+                                let additional = |addr, pc| data_address(addr) && accessed.binary_search(&(addr, pc)).is_err();
+                                (summary.data_refs, summary.data_refs_truncated) = record::data_refs(
+                                    &fs[&a], sources.get(&a), ranges, &additional,
+                                );
+                            }
                             // A Thumb BL has two provenance halfwords. Discovery knows
                             // which PC issued the call; a leaf-site bundle alone does not.
                             if summary.delegated_accesses.iter().any(|d| d.access.source.is_none()) {
@@ -2132,27 +2165,17 @@ fn build_once(
                     });
                     shared.include(&joint);
                 }
-                for (addr, times) in analysis_times.functions {
+                for (&addr, times) in &analysis_times.functions {
                     let item = &mut catalog[indices[&addr]];
                     item.times.abstract_analysis += times.abstract_analysis;
                     item.times.retypd += times.retypd;
                 }
                 if result.is_ok() {
-                    for (list, count, note) in [
-                        (&analysis_times.reduced_summaries, &mut profile.reduced_summaries,
-                            "type summary reduced: callers get it without its oversized callee summaries"),
-                        (&analysis_times.withheld_summaries, &mut profile.withheld_summaries,
-                            "type summary withheld: callers analyze calls to it without its type constraints"),
-                        (&analysis_times.partial_regions, &mut profile.partial_regions,
-                            "type analysis is partial: callee type constraints were withheld or reduced for a budget"),
-                        (&analysis_times.widened_regions, &mut profile.widened_regions,
-                            "type analysis is widened: the region or an import omitted offsets from repeated shifts in affine cycles"),
-                    ] {
-                        for addr in list.iter().collect::<BTreeSet<_>>() {
-                            *count += 1;
-                            catalog[indices[addr]].wire.diagnostics.push(note.into());
-                        }
-                    }
+                    publish_type_diagnostics(&analysis_times, profile, |addr, partial, note| {
+                        let row = &mut catalog[indices[&addr]].wire;
+                        row.diagnostics.push(note.into());
+                        row.partial_types |= partial;
+                    });
                     if fallback {
                         exports.extend(attempt_exports);
                     } else {
@@ -2469,4 +2492,19 @@ fn build_once(
         }
     }
     Ok(finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile))
+}
+
+fn publish_type_diagnostics(times: &AnalysisTimes, profile: &mut RunProfile, mut emit: impl FnMut(Address, bool, &str)) {
+    let notes = crate::compact::diagnostics::NOTES;
+    for (list, count, partial, note) in [
+        (&times.reduced_summaries, &mut profile.reduced_summaries, false, notes[2]),
+        (&times.withheld_summaries, &mut profile.withheld_summaries, false, notes[3]),
+        (&times.partial_regions, &mut profile.partial_regions, true, notes[1]),
+        (&times.widened_regions, &mut profile.widened_regions, true, notes[0]),
+    ] {
+        for &addr in list.iter().collect::<BTreeSet<_>>() {
+            *count += 1;
+            emit(addr, partial, note);
+        }
+    }
 }

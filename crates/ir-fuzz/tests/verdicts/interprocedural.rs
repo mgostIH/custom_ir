@@ -341,7 +341,12 @@ fn publish_replacements(code: &Module, abi: &Abi<'_>, private_stack_values: bool
         // The receipt evidence each proved body's row names in the header.
         contracts.extend(bodies.keys().map(|&entry| format!("{}{}: SHA-1 {}", whole::PROVED_RECEIPT_PREFIX, Pc::from(entry), "cd".repeat(20))));
     }
-    let header = Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts };
+    let isa = match abi.name {
+        "aapcs" => "gba",
+        "o32" => "mips",
+        other => return Err(format!("unhandled oracle ABI {other}")),
+    };
+    let header = Header { sha1: "ab".repeat(20), isa: isa.into(), abi: abi.name.into(), view: "canonical".into(), contracts };
     let index = Index { header, functions, ..Index::default() };
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;

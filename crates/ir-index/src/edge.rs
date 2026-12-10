@@ -46,6 +46,7 @@ edges! {
 }
 
 impl EdgeKind {
+    pub(crate) fn is_direct(self) -> bool { self.role() == Role::Direct }
     pub(crate) fn is_call(self) -> bool { matches!(self.role(), Role::Direct | Role::CallCandidate) }
     pub(crate) fn independent_target(self) -> bool { matches!(self.role(), Role::CallCandidate | Role::EntryCandidate) }
     pub fn indirect_confidence(self) -> Option<&'static str> {

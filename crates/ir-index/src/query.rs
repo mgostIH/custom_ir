@@ -9,6 +9,7 @@ use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, Binary
 mod lookup;
 mod reach;
 mod selector_evidence;
+mod references;
 use crate::symbol;
 mod unknown;
 pub(super) mod workspace;
@@ -62,19 +63,21 @@ impl WitnessOptions {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct QueryOptions {
+pub(super) struct QueryOptions<'a> {
     pub(super) witnesses: WitnessOptions,
     pub(super) include_local: bool,
     /// Call-depth bound of the call-graph queries.
     pub(super) max_depth: Option<usize>,
     /// Print structured query output instead of its text view.
     pub(super) json: bool,
+    pub(super) image: Option<&'a crate::display::ImageReader<'a>>,
 }
 
 pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
     match option {
-        "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown" => true,
-        "--who-touches" | "--global-struct" => witnesses.selector_breakdown,
+        "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown"
+        | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" => true,
+        "--who-touches" => witnesses.selector_breakdown,
         _ => false,
     }
 }
@@ -95,7 +98,7 @@ impl Index {
         mut out: impl Write,
         project: Option<&Project>,
         hardware: Option<HardwareNames<'_>>,
-        options: QueryOptions,
+        options: QueryOptions<'_>,
     ) -> Result<(), String> {
         if let Some(project) = project {
             project.check_image(&self.header.sha1, &self.header.isa, &self.header.abi)?;
@@ -110,9 +113,26 @@ impl Index {
                 let layouts = globals::synthesize(self)?;
                 let layout_query = option == "--global-struct";
                 let query = WitnessQuery::new(selector, options.witnesses, layout_query, &layouts);
-                if options.json { query.render_selector_json(&names, &layouts, value, &mut out) }
-                else { query.render(&names, &self.symbol_names(), &layouts, value, &mut out) }
+                let preview = if layout_query {
+                    options.image.and_then(|image| image(selector.start(), query.preview_length()))
+                } else { None };
+                if options.json { query.render_selector_json(&names, &layouts, value, preview.as_ref(), &mut out) }
+                else {
+                    query.render(&names, &self.symbol_names(), &layouts, value, &mut out).and_then(|()| {
+                        if let Some(preview) = preview { writeln!(out, "  {preview}")?; }
+                        else if layout_query && options.image.is_some() {
+                            writeln!(out, "  initial-image-bytes unavailable: selector starts outside the loaded image")?;
+                        }
+                        if !layout_query && options.witnesses.direction == Direction::Any && options.witnesses.offset.is_none() {
+                            self.render_address_witnesses(&names, query.range, options.witnesses.limit(), &mut out)?;
+                        }
+                        Ok(())
+                    })
+                }
             }
+            "--xrefs" => self.xrefs(&names, required()?, options.json, &mut out),
+            "--refs-from" => self.refs_from(&names, required()?, options.json, &mut out),
+            "--call-sites" => self.call_sites(&names, required()?, options.json, &mut out),
             "--top-globals" => {
                 let count = arg.map_or(Ok(20), str::parse::<usize>).map_err(|_| "--top-globals expects a nonnegative decimal limit")?;
                 let layouts = globals::synthesize(self)?;
@@ -186,6 +206,7 @@ impl Index {
     fn select_function(&self, names: &Names<'_>, value: &str, functions: &BTreeMap<Pc, &FunctionSummary>) -> Result<Pc, String> {
         let aliases = || self.exports.iter().flat_map(|table| &table.symbols)
             .filter_map(|symbol| Some((symbol.entry?, symbol.name.as_deref()?)));
+        let imports = || self.objects.iter().filter_map(|o| Some((o.import_entry()?, o.name.as_str())));
         let matches_name = |name: &str, tier: NameTier| {
             let scoped = symbol::query_path(name);
             let hit = |s: &str| match tier {
@@ -196,6 +217,7 @@ impl Index {
             functions.values().filter(|f| hit(&f.name)).map(|f| f.entry)
                 .chain(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)))
                 .chain(aliases().filter_map(|(pc, alias)| hit(alias).then_some(pc)))
+                .chain(imports().filter_map(|(pc, name)| hit(name).then_some(pc)))
                 .collect::<BTreeSet<_>>()
         };
         let addresses = |addr| {
@@ -204,6 +226,7 @@ impl Index {
                 .chain(self.functions.iter().flat_map(unsourced_calls).flat_map(|site| site.targets.iter().copied()))
                 .chain(names.function_entries())
                 .chain(aliases().map(|(pc, _)| pc))
+                .chain(imports().map(|(pc, _)| pc))
                 .filter(|pc| pc.1 == addr).collect()
         };
         select_entry(&self.header, value, matches_name, addresses, |pc| {
@@ -387,12 +410,12 @@ impl Index {
         Ok(())
     }
 
-    fn symbol_names(&self) -> BTreeMap<Extent, BTreeSet<&str>> {
-        let mut names = BTreeMap::<_, BTreeSet<_>>::new();
-        for object in &self.objects {
-            names.entry(Extent(object.base, object.size)).or_default().insert(object.name.as_str());
-        }
-        names
+    fn symbol_names(&self) -> Symbols<'_> {
+        self.objects.iter().fold(BTreeMap::new(), |mut names, object| {
+            names.entry(Extent(object.base, object.size)).or_default()
+                .insert((object.name.as_str(), object.provenance.map_or("image", crate::ObjectProvenance::label)));
+            names
+        })
     }
 
     fn select_global(&self, names: &Names<'_>, value: &str) -> Result<Selector, String> {
@@ -410,12 +433,20 @@ impl Index {
     }
 
     fn select_global_point(&self, names: &Names<'_>, value: &str) -> Result<Selector, String> {
-        let mut matches: BTreeSet<_> = self.objects.iter().filter(|o| o.name == value).map(|o| Selector::Symbol(Extent(o.base, o.size))).collect();
+        self.resolve_global_point(names, value)?.ok_or_else(|| format!("unknown global name or address {value:?}"))
+    }
+
+    fn resolve_global_point(&self, names: &Names<'_>, value: &str) -> Result<Option<Selector>, String> {
+        let mut objects: Vec<_> = self.objects.iter().filter(|o| o.name == value).collect();
+        if objects.is_empty() && let Some(path) = symbol::query_path(value) {
+            objects.extend(self.objects.iter().filter(|o| symbol::matches(&o.name, &path)));
+        }
+        let mut matches: BTreeSet<_> = objects.iter().map(|o| Selector::Symbol(Extent(o.base, o.size))).collect();
         for (base, kind) in names.object_coordinates(value) {
             if names.object(base, kind) == Some(value) || names.structure(base, kind) == Some(value) {
-                let mut elf = self.objects.iter().filter(|o| o.base == base && kind == ObjectKind::Global).map(|o| Extent(o.base, o.size));
-                let first = elf.next();
-                matches.insert(if let Some(first) = first && elf.all(|next| next == first) {
+                let mut extents = self.objects.iter().filter(|o| o.base == base && kind == ObjectKind::Global).map(|o| Extent(o.base, o.size));
+                let first = extents.next();
+                matches.insert(if let Some(first) = first && extents.all(|next| next == first) {
                     Selector::Symbol(first)
                 } else {
                     Selector::Human(base, kind)
@@ -429,12 +460,14 @@ impl Index {
             }
         }
         if matches.len() == 1 {
-            return Ok(matches.pop_first().expect("unique global selector"));
+            return Ok(matches.pop_first());
         }
         if !matches.is_empty() {
-            return Err(format!("ambiguous global {value:?}: {} (use a numeric address)", matches.iter().map(|s| format!("{s}")).collect::<Vec<_>>().join(", ")));
+            let mut candidates: BTreeSet<_> = objects.iter().map(|o| format!("{} at {:#x}", o.name, o.base)).collect();
+            if candidates.is_empty() { candidates.extend(matches.iter().map(ToString::to_string)); }
+            return Err(format!("ambiguous global {value:?}: {} (use a numeric address)", candidates.into_iter().collect::<Vec<_>>().join(", ")));
         }
-        address(&self.header, value).map(Selector::Address).ok_or_else(|| format!("unknown global name or address {value:?}"))
+        Ok(address(&self.header, value).map(Selector::Address))
     }
 
     fn stats(&self, layouts: &[Layout<'_>], out: &mut impl Write) -> io::Result<()> {
@@ -526,6 +559,8 @@ impl Index {
         }
         writeln!(out, "functions: {} (failed {failed}, unresolved {unresolved}); blocks: {blocks}; ops: {ops}", self.functions.len())?;
         writeln!(out, "unmodeled instructions: {unmodeled_functions} functions; MXCSR-control guards: {mxcsr_sites} sites in {mxcsr_functions} functions")?;
+        let partial_types = self.functions.iter().filter(|f| f.partial_types).count();
+        writeln!(out, "partial types: {partial_types} functions")?;
         if mxcsr_sites != 0 {
             writeln!(out, "  --assume-default-mxcsr omits these guards under the default-control precondition")?;
         }
@@ -756,7 +791,7 @@ fn select_entry(
 }
 
 /// The register names and ABI of the image an index was built for.
-fn register_model(header: &Header) -> Option<(&'static dyn Lifter, &'static Abi<'static>)> {
+pub(super) fn register_model(header: &Header) -> Option<(&'static dyn Lifter, &'static Abi<'static>)> {
     match (header.isa.as_str(), header.abi.as_str()) {
         ("gba", "aapcs") => Some((&arch_gba::Gba, &arch_gba::AAPCS)),
         ("mips", "o32") => Some((&arch_mips::Vr4300, &arch_mips::O32)),
@@ -825,6 +860,9 @@ impl fmt::Display for UnsourcedCall<'_> {
         }
         if site.evidence.conditions.linked_library {
             out.write_str(" linked-library")?;
+        }
+        if site.evidence.conditions.initial_data_section {
+            out.write_str(" initial_data_section_not_exhaustive (candidate from writable initial data section)")?;
         }
         Ok(())
     }
@@ -1051,7 +1089,7 @@ fn layout_kind(layout: &Layout<'_>) -> ObjectKind {
     if layout.cell.is_some() { ObjectKind::Cell } else { ObjectKind::Global }
 }
 
-type Symbols<'a> = BTreeMap<Extent, BTreeSet<&'a str>>;
+type Symbols<'a> = BTreeMap<Extent, BTreeSet<(&'a str, &'static str)>>;
 
 fn layout_title(
     names: &Names<'_>,
@@ -1070,8 +1108,8 @@ fn layout_title(
     }
     if let Some(extent) = layout.extent {
         if let Some(aliases) = symbols.get(&extent) {
-            for alias in aliases {
-                write!(out, " {alias} [ELF]")?;
+            for (alias, origin) in aliases {
+                write!(out, " {alias} [{origin}]")?;
             }
         }
         if extent.1 != 0 {
@@ -1303,21 +1341,33 @@ impl WitnessQuery {
         self.options.offset.is_none_or(|offset| field_offset(layout, field, self.selector.start()) == offset)
     }
 
-    fn render_selector_json(&self, names: &Names<'_>, layouts: &[Layout<'_>], value: &str, out: &mut impl Write) -> io::Result<()> {
+    fn preview_length(&self) -> usize {
+        match self.selector {
+            Selector::Symbol(Extent(_, size)) if size != 0 => size.min(64) as usize,
+            Selector::Range(lo, hi) => (hi - u128::from(lo)).min(64) as usize,
+            Selector::Address(_) | Selector::Symbol(_) | Selector::Hardware(_) | Selector::Human(..) => 64,
+        }
+    }
+
+    fn render_selector_json(&self, names: &Names<'_>, layouts: &[Layout<'_>], value: &str,
+        preview: Option<&crate::display::ImagePreview>, out: &mut impl Write) -> io::Result<()> {
         let fields = layouts.iter().flat_map(|layout| {
             let structural = self.structural(layout);
             layout.fields.iter().filter_map(move |(&field, sites)| {
                 if !self.includes_field(layout, field) { return None; }
                 let sites = sites.iter().filter(|site| self.classify(site, structural).is_some_and(|evidence| evidence.shown(self.options)));
-                let evidence = selector_evidence::Breakdown::new(names, sites);
-                (!evidence.is_empty()).then_some(selector_evidence::FieldBreakdown {
+                let hints = if self.layout_query { sites.clone().filter_map(|site| site.access.type_hint).collect() } else { BTreeSet::new() };
+                let evidence = self.options.selector_breakdown.then(|| selector_evidence::Breakdown::new(names, sites.clone()));
+                let show = if self.layout_query { sites.clone().next().is_some() }
+                    else { evidence.as_ref().is_some_and(|evidence| !evidence.is_empty()) };
+                show.then_some(selector_evidence::FieldBreakdown {
                     layout_base: layout.base, pointer_cell: layout.cell.is_some(),
                     offset: self.options.offset.unwrap_or(field.offset), width: field.width,
-                    stride: field.stride, table: field.table, evidence,
+                    stride: field.stride, table: field.table, hints, evidence,
                 })
             })
         }).collect();
-        selector_evidence::render_json(self.layout_query, value, fields, out)
+        selector_evidence::render_json(self.layout_query, value, fields, preview, out)
     }
 
     fn classify(&self, site: &Observation<'_>, structural: bool) -> Option<Evidence> {
@@ -1405,10 +1455,14 @@ impl WitnessQuery {
                     let classified = || sites.iter().filter_map(|site| self.classify(site, structural).map(|evidence| (site, evidence)));
                     let mut counts = Counts::default();
                     let mut delegated = Counts::default();
+                    let mut hints = BTreeSet::new();
                     for (site, evidence) in classified() {
                         if !evidence.shown(self.options) { hidden.add(site.access.write); }
-                        else if site.via_call.is_some() { delegated.add(site.access.write); }
-                        else { counts.add(site.access.write); }
+                        else {
+                            if site.via_call.is_some() { delegated.add(site.access.write); }
+                            else { counts.add(site.access.write); }
+                            if self.layout_query && let Some(hint) = site.access.type_hint { hints.insert(hint); }
+                        }
                     }
                     let total = counts.total() + delegated.total();
                     if total == 0 {
@@ -1423,7 +1477,7 @@ impl WitnessQuery {
                         titled = true;
                         found = true;
                     }
-                    self.render_field(names, layout, field, &counts, &delegated, out)?;
+                    self.render_field(names, layout, field, (counts, delegated, hints), out)?;
                     if self.options.selector_breakdown {
                         let sites = classified().filter(|(_, evidence)| evidence.shown(self.options)).map(|(site, _)| site);
                         selector_evidence::Breakdown::new(names, sites).render(out)?;
@@ -1489,7 +1543,8 @@ impl WitnessQuery {
     }
 
     fn render_field(
-        &self, names: &Names<'_>, layout: &Layout<'_>, field: Field, counts: &Counts, delegated: &Counts, out: &mut impl Write,
+        &self, names: &Names<'_>, layout: &Layout<'_>, field: Field,
+        (counts, delegated, hints): (Counts, Counts, BTreeSet<crate::FieldType>), out: &mut impl Write,
     ) -> io::Result<()> {
         let offset = self.options.offset.unwrap_or(field.offset);
         write!(out, "  field {} bv{} R{} W{}", Offset(offset), field.width, counts.reads, counts.writes)?;
@@ -1505,6 +1560,9 @@ impl WitnessQuery {
         }
         if delegated.total() > 0 {
             write!(out, "; via_call R{} W{}", delegated.reads, delegated.writes)?;
+        }
+        if !hints.is_empty() {
+            write!(out, " [Retypd: {}]", hints.into_iter().map(crate::FieldType::label).collect::<Vec<_>>().join("|"))?;
         }
         let kind = layout_kind(layout);
         for (base, hint) in field_hints(names, layout, kind) {

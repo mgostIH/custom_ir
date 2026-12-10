@@ -62,6 +62,7 @@ pub struct Metrics {
     pub return_origins: usize,
     /// Typed input and output registers, counted separately; not shapes.
     pub type_ports: usize,
+    pub partial_types: usize,
     pub failures: usize,
 }
 
@@ -77,6 +78,7 @@ impl Metrics {
             out_writes: row.out_writes.len(),
             return_origins: row.return_origins.len(),
             type_ports: row.input_types.len() + row.output_types.len(),
+            partial_types: usize::from(row.partial_types),
             failures: usize::from(row.failure.is_some()),
             ..Self::default()
         };
@@ -114,6 +116,7 @@ impl Metrics {
         self.out_writes += row.out_writes;
         self.return_origins += row.return_origins;
         self.type_ports += row.type_ports;
+        self.partial_types += row.partial_types;
         self.failures += row.failures;
     }
 }
@@ -153,7 +156,7 @@ mod tests {
 
     #[test]
     fn counts_evidence_units_exactly_and_keeps_version_out_of_the_projection() {
-        let edge = |source, kind, target| CallEdge { source: Pc(0, source), kind, target: Pc(0, target), reads: None, location: None };
+        let edge = |source, kind, target| CallEdge { source: Pc(0, source), kind, target: Pc(0, target), reads: None, location: None, args: Vec::new() };
         let site = |kind, completeness, source, slot| IndirectRecord {
             block: None, source, kind, origin: SiteOrigin::TableRun, completeness, location: None,
             reason: None, targets: vec![Pc(0, 0x300), Pc(0, 0x400)],
@@ -182,6 +185,7 @@ mod tests {
                 output_types: [(1, "bits32".into())].into(),
                 return_origins: vec![ReturnOrigin { register: 0, places: vec![place(0), place(4)] }],
                 shapes: vec!["not a port".into()],
+                partial_types: true,
                 ..Default::default()
             },
             FunctionSummary {
@@ -194,7 +198,7 @@ mod tests {
         let expected = Metrics {
             resolved_calls: 4, closed_indirect: 4, partial_indirect: 2, open_indirect: 1, corroborated_slots: 1,
             unknown_call: 1, unknown_read: 2, unknown_write: 1, unresolved_local: 1, out_writes: 1,
-            return_origins: 1, type_ports: 3, failures: 1,
+            return_origins: 1, type_ports: 3, partial_types: 1, failures: 1,
         };
         let report = Scorecard::from_index(&index, true);
         assert_eq!(report.index.schema_version, CURRENT_SCHEMA_VERSION);

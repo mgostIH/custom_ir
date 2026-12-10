@@ -286,6 +286,8 @@ struct SiteReport<'a> {
     /// The candidates rest on a linked library's summary (schema V14).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     linked_library: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    initial_data_section: bool,
     targets: Vec<Target<'a>>,
 }
 
@@ -310,10 +312,10 @@ impl<'a> Site<'a> {
 
     fn cmp(&self, other: &Self) -> Ordering {
         let key = |site: &Self| {
-            let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library } = site.conditions;
+            let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section } = site.conditions;
             (site.position, site.record.kind as u8, site.record.origin as u8, site.record.completeness as u8,
-                site.location, site.slot, site.record.reason.as_deref(), stack_frame, open_call_preservation,
-                declared_body, proved_receipt, linked_library)
+                site.location, site.slot, site.record.reason.as_deref(),
+                (stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section))
         };
         key(self).cmp(&key(other)).then_with(|| self.targets.keys().cmp(other.targets.keys()))
     }
@@ -322,10 +324,10 @@ impl<'a> Site<'a> {
         let r = self.record;
         let mut targets: Vec<_> = self.targets.values().copied().collect();
         targets.sort_unstable_by_key(|t| t.entry);
-        let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library } = self.conditions;
+        let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section } = self.conditions;
         SiteReport { source: r.source, block: r.block, kind: r.kind, origin: r.origin, completeness: r.completeness,
             location: self.location, slot: self.slot, reason: r.reason.as_deref(), stack_frame, open_call_preservation,
-            declared_body, proved_receipt, linked_library, targets }
+            declared_body, proved_receipt, linked_library, initial_data_section, targets }
     }
 }
 
@@ -342,6 +344,7 @@ impl fmt::Display for SiteReport<'_> {
         if self.declared_body { write!(out, " declared-contract")?; }
         if self.proved_receipt { write!(out, " proved-receipt")?; }
         if self.linked_library { write!(out, " linked-library")?; }
+        if self.initial_data_section { write!(out, " initial-data-section (not exhaustive)")?; }
         write!(out, " targets={}", self.targets.len())?;
         for target in &self.targets { write!(out, " {target}")?; }
         Ok(())

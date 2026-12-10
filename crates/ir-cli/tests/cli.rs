@@ -106,7 +106,7 @@ fn scorecard_counts_fixture_evidence_and_is_identical_across_build_jobs() {
     assert_eq!(card["totals"], serde_json::json!({
         "resolved_calls": 5, "closed_indirect": 1, "partial_indirect": 0, "open_indirect": 0,
         "corroborated_slots": 0, "unknown_call": 0, "unknown_read": 0, "unknown_write": 0, "unresolved_local": 0,
-        "out_writes": 0, "return_origins": 3, "type_ports": 57, "failures": 0,
+        "out_writes": 0, "return_origins": 3, "type_ports": 57, "partial_types": 0, "failures": 0,
     }));
     let functions = card["functions"].as_array().expect("functions");
     let key = |row: &serde_json::Value| (row["entry"][1].as_u64(), row["entry"][0].as_u64());

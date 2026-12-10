@@ -66,6 +66,7 @@ pub struct Export {
 }
 
 struct Section {
+    name: [u8; 8],
     start: u32,
     offset: u32,
     backed: u32,
@@ -194,7 +195,7 @@ impl Executable {
         }
         let mut raw = BTreeMap::from([(0, headers)]);
         let mut virtual_spans = raw.clone();
-        let mut sections = vec![Section { start: 0, offset: 0, backed: headers, flags: 0, rdata: false, bytes: bytes[..headers as usize].to_vec() }];
+        let mut sections = vec![Section { name: *b"headers\0", start: 0, offset: 0, backed: headers, flags: 0, rdata: false, bytes: bytes[..headers as usize].to_vec() }];
         for record in bytes[optional_end..section_end].as_chunks::<40>().0 {
             let size = u32_at(record, 8);
             let start = u32_at(record, 12);
@@ -220,7 +221,8 @@ impl Executable {
             let mut mapped = vec![0; size as usize];
             mapped[..backed as usize].copy_from_slice(&data[..backed as usize]);
             let rdata = &record[..8] == b".rdata\0\0" && flags & (EXECUTE | WRITE) == 0;
-            sections.push(Section { start, offset, backed, bytes: mapped, flags, rdata });
+            let name = *record.first_chunk::<8>().expect("section name");
+            sections.push(Section { name, start, offset, backed, bytes: mapped, flags, rdata });
         }
         sections.sort_unstable_by_key(|section| section.start);
         let mut image = Self {
@@ -349,6 +351,39 @@ impl Executable {
         self.sections.iter().filter(|section| section.rdata).map(|section| {
             (self.base + u64::from(section.start), self.base + u64::from(section.end()))
         }).collect()
+    }
+
+    pub(crate) fn data_ranges(&self) -> Vec<(u64, u64)> {
+        self.sections.iter().filter(|s| s.start != 0 && s.flags & EXECUTE == 0)
+            .map(|s| (self.base + u64::from(s.start), self.base + u64::from(s.end()))).collect()
+    }
+
+    pub(crate) fn initial_data(&self, address: u64) -> Option<&[u8]> {
+        let rva = self.rva(address)?;
+        let s = self.section(rva).filter(|s| s.start != 0 && s.flags & EXECUTE == 0)?;
+        let offset = rva - s.start;
+        s.bytes.get(offset as usize..s.backed as usize)
+    }
+
+    pub(crate) fn byte_span(&self, address: u64) -> Option<crate::image_bytes::Span<'_>> {
+        let rva = self.rva(address)?;
+        let s = self.section(rva)?;
+        let len = s.name.iter().position(|&b| b == 0).unwrap_or(s.name.len());
+        let name = std::str::from_utf8(&s.name[..len]).ok().filter(|name| {
+            !name.is_empty() && name.bytes().all(|b| matches!(b, b' '..=b'~'))
+        }).unwrap_or("PE section");
+        Some(crate::image_bytes::Span {
+            name, start: self.base + u64::from(s.start), end: self.base + u64::from(s.end()),
+            bytes: &s.bytes[(rva - s.start) as usize..],
+        })
+    }
+
+    pub(crate) fn immutable_bytes(&self, address: u64, len: usize) -> bool {
+        let Some(rva) = self.rva(address) else { return false; };
+        let Some(end) = u64::from(rva).checked_add(len as u64) else { return false };
+        if !self.section(rva).is_some_and(|s| s.flags & WRITE == 0 && end <= u64::from(s.end())) { return false; }
+        self.readonly.partition_point(|&(start, _)| start <= rva).checked_sub(1)
+            .is_some_and(|i| end <= u64::from(self.readonly[i].1))
     }
 
     fn immutable_word(&self, rva: u32) -> Option<u64> {
@@ -1042,6 +1077,7 @@ mod tests {
         let image = Executable::load(&bytes, None)?;
         assert!(image.readonly.iter().any(|&(start, end)| start == NAMED_IAT_RVA && end == start + 8));
         assert!(!image.readonly.iter().any(|&(start, end)| (start..end).contains(&(NAMED_IAT_RVA + 8))));
+        assert!(!image.immutable_bytes(IMAGE_BASE + u64::from(NAMED_IAT_RVA), 8));
         Ok(())
     }
 

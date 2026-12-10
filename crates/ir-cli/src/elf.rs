@@ -33,6 +33,12 @@ const IMPORT_STRIDE: u64 = 16;
 /// Largest loadable segment admitted, in bytes.
 const MAX_SEGMENT: u64 = 1 << 30;
 
+fn abi_typeinfo_vtable(name: &str) -> bool {
+    matches!(name.strip_prefix("_ZTVN10__cxxabiv1"), Some(
+        "17__class_type_infoE" | "20__si_class_type_infoE" | "21__vmi_class_type_infoE"
+    ))
+}
+
 /// Short form of the opt-in assumption in an ELF report header.
 pub(crate) const DEFAULT_MXCSR_NOTE: &str = " (assumes default MXCSR controls)";
 
@@ -51,6 +57,8 @@ pub struct Executable {
     pub entry: Address,
     /// Loaded segments: file bytes, then zeros to the memory size.
     memory: Vec<(u64, Vec<u8>)>,
+    data_ranges: Vec<(u64, u64)>,
+    sections: Vec<(u64, u64, String)>,
     /// Decodable spans `[start, end)` and their file offsets: the
     /// file-backed part of each executable segment.
     code: Vec<(u64, u64, u64)>,
@@ -64,6 +72,8 @@ pub struct Executable {
     pub constructors: BTreeSet<u64>,
     /// Imports by the address each is bound to.
     pub imports: BTreeMap<u64, String>,
+    /// Relocation slot and value for synthetic ABI RTTI vtable address points.
+    rtti_import_vptrs: BTreeMap<u64, u64>,
     /// Defined dynamic function symbols another object may bind to, by name
     /// (`None`: defined at several addresses, see `symbols`).
     pub exports: BTreeMap<String, Option<u64>>,
@@ -130,13 +140,19 @@ impl Executable {
                 _ => Err(format!("segment at {vaddr:#x} does not fit the canonical address space at base {base:#x}")),
             }
         };
+        let ph = file.elf_program_headers();
+        let ph_start = header.e_phoff(endian);
+        let ph_end = ph_start.checked_add(ph.len() as u64 * u64::from(header.e_phentsize(endian)))
+            .ok_or("ELF program header extent overflows")?;
+        let headers = [(0, u64::from(header.e_ehsize(endian))), (ph_start, ph_end)];
         let mut memory = Vec::new();
         let mut code = Vec::new();
+        let mut data_ranges = Vec::new();
         let mut readonly = Vec::new();
         let mut relro = None;
         let mut dynamic = None;
         let mut unwind_header = None;
-        for ph in file.elf_program_headers() {
+        for ph in ph {
             let (vaddr, memsz, filesz) = (ph.p_vaddr(endian), ph.p_memsz(endian), ph.p_filesz(endian));
             match ph.p_type(endian) {
                 elf::PT_LOAD if memsz != 0 => {
@@ -150,6 +166,18 @@ impl Executable {
                     if flags.0 & elf::PF_X.0 != 0 && filesz != 0 {
                         code.push((start, start + filesz, ph.p_offset(endian)));
                     }
+                    if flags.0 & elf::PF_X.0 == 0 {
+                        let offset = ph.p_offset(endian);
+                        let mut cursor = 0;
+                        for (lo, hi) in headers {
+                            let lo = lo.saturating_sub(offset).min(filesz);
+                            let hi = hi.saturating_sub(offset).min(filesz);
+                            if lo == hi { continue; }
+                            if cursor < lo { data_ranges.push((start + cursor, start + lo)); }
+                            cursor = cursor.max(hi);
+                        }
+                        if cursor < memsz { data_ranges.push((start + cursor, start + memsz)); }
+                    }
                     if flags.0 & elf::PF_R.0 != 0 && flags.0 & elf::PF_W.0 == 0 {
                         readonly.push((start, start + memsz));
                     }
@@ -162,15 +190,46 @@ impl Executable {
             }
         }
         memory.sort_unstable_by_key(|(start, _)| *start);
+        code.sort_unstable_by_key(|&(start, ..)| start);
         if memory.windows(2).any(|pair| pair[0].0 + pair[0].1.len() as u64 > pair[1].0) {
             return Err("loadable segments overlap".into());
+        }
+        data_ranges.sort_unstable();
+        let mut sections: Vec<_> = file.sections().filter_map(|s| {
+            let flags = s.elf_section_header().sh_flags(endian);
+            if flags & elf::SHF_ALLOC != elf::SHF_ALLOC || s.size() == 0 { return None; }
+            let name = s.name().ok()?.to_owned();
+            let start = base.checked_add(s.address())?;
+            Some((start, start.checked_add(s.size())?, name))
+        }).collect();
+        sections.sort_unstable();
+        if !sections.is_empty() {
+            data_ranges.clear();
+            for s in file.sections() {
+                let flags = s.elf_section_header().sh_flags(endian);
+                if flags & (elf::SHF_ALLOC | elf::SHF_EXECINSTR) != elf::SHF_ALLOC || s.size() == 0 { continue; }
+                let Ok(start) = place(s.address(), s.size()) else { continue };
+                let end = start + s.size();
+                let i = memory.partition_point(|(at, _)| *at <= start);
+                if i != 0 && end <= memory[i - 1].0 + memory[i - 1].1.len() as u64 {
+                    data_ranges.push((start, end));
+                }
+            }
+            data_ranges.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for (start, end) in data_ranges {
+                if let Some(last) = merged.last_mut().filter(|last| start <= last.1) { last.1 = last.1.max(end); }
+                else { merged.push((start, end)); }
+            }
+            data_ranges = merged;
         }
         let end = memory.last().map_or(base, |(start, data)| start + data.len() as u64);
         let mut image = Self {
             digest: crate::inspect::target::hex_digest(image_sha1(bytes)),
             base, pie, entry: Address { context: LONG, pc: base.wrapping_add(header.e_entry(endian)) },
-            memory, code, readonly: Vec::new(), functions: BTreeMap::new(), unwind: BTreeMap::new(),
+            memory, data_ranges, sections, code, readonly: Vec::new(), functions: BTreeMap::new(), unwind: BTreeMap::new(),
             constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
+            rtti_import_vptrs: BTreeMap::new(),
         };
         let (holes, slots) = image.relocate(dynamic, end)?;
         if let Some((start, len)) = relro {
@@ -305,6 +364,16 @@ impl Executable {
             if let (Some(_), Some(symbol), elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT) = (value, &r.symbol, r.kind) {
                 slots.insert(r.slot, (symbol.name.clone(), r.kind == elf::R_X86_64_JUMP_SLOT));
             }
+            // The address point is two words past the ABI vtable symbol.
+            // Its adjusted synthetic value may equal an adjacent import.
+            if let Some(value) = value
+                && r.kind == elf::R_X86_64_64 && r.addend == 16
+                && r.symbol.as_ref().is_some_and(|s| s.undefined && abi_typeinfo_vtable(&s.name))
+            {
+                self.rtti_import_vptrs.insert(r.slot, value);
+            } else if !self.rtti_import_vptrs.is_empty() {
+                self.rtti_import_vptrs.remove(&r.slot);
+            }
             match value {
                 Some(value) if self.write(r.slot, value) => self.relocated += 1,
                 Some(_) => return Err(format!("relocation slot {:#x} is outside the loaded image", r.slot)),
@@ -428,10 +497,14 @@ impl Executable {
                 }
             }
         }
-        self.objects = objects.into_iter().map(|((base, size), name)| ir_index::ObjectName { base, size, name })
-            .chain(self.imports.iter().map(|(&base, name)| ir_index::ObjectName { base, size: 0, name: name.clone() }))
+        self.objects = objects.into_iter().map(|((base, size), name)| ir_index::ObjectName { base, size, name, provenance: Some(ir_index::ObjectProvenance::Elf) })
+            .chain(self.imports.iter().map(|(&base, name)| ir_index::ObjectName { base, size: 0, name: name.clone(), provenance: Some(ir_index::ObjectProvenance::ElfImport) }))
             .collect();
         Ok(())
+    }
+
+    pub(crate) fn imported_typeinfo_vptr(&self, slot: u64, value: u64) -> bool {
+        self.rtti_import_vptrs.get(&slot) == Some(&value)
     }
 
     /// The loaded image's own addresses: from its first segment to the end of its last.
@@ -443,7 +516,9 @@ impl Executable {
 
     /// End of the decodable span holding `at`.
     pub fn code_end(&self, at: u64) -> Option<u64> {
-        self.code.iter().find(|&&(start, end, _)| (start..end).contains(&at)).map(|&(_, end, _)| end)
+        let i = self.code.partition_point(|&(start, ..)| start <= at).checked_sub(1)?;
+        let (_, end, _) = self.code[i];
+        (at < end).then_some(end)
     }
 
     /// Lift the instruction at `at`, no further than `limit` (exclusive) when given.
@@ -465,6 +540,27 @@ impl Executable {
             let (low, high) = (start.max(*at), end.min(at + data.len() as u64));
             (low < high).then(|| (low, &data[(low - at) as usize..(high - at) as usize]))
         })).collect()
+    }
+
+    pub(crate) fn data_ranges(&self) -> &[(u64, u64)] { &self.data_ranges }
+
+    pub(crate) fn byte_span(&self, address: u64) -> Option<crate::image_bytes::Span<'_>> {
+        let i = self.memory.partition_point(|(start, _)| *start <= address).checked_sub(1)?;
+        let (segment, bytes) = &self.memory[i];
+        let segment_end = *segment + bytes.len() as u64;
+        let bytes = bytes.get(usize::try_from(address - *segment).ok()?..).filter(|bytes| !bytes.is_empty())?;
+        let section = self.sections.iter().find(|(start, end, _)| *start <= address && address < *end);
+        let (start, end, name) = section.map_or_else(|| {
+            let next = self.sections.partition_point(|(start, _, _)| *start <= address);
+            let end = self.sections.get(next).map_or(segment_end, |s| s.0.min(segment_end));
+            (*segment, end, "PT_LOAD")
+        }, |(start, end, name)| ((*start).max(*segment), (*end).min(segment_end), name.as_str()));
+        Some(crate::image_bytes::Span { name, start, end, bytes: &bytes[..(end - address) as usize] })
+    }
+
+    pub(crate) fn immutable_bytes(&self, address: u64, len: usize) -> bool {
+        self.readonly.partition_point(|&(start, _)| start <= address).checked_sub(1)
+            .is_some_and(|i| address.checked_add(len as u64).is_some_and(|end| end <= self.readonly[i].1))
     }
 
     /// File offset and length of each decodable span.
@@ -679,10 +775,22 @@ mod tests {
         for &(at, raw) in bytes { data[at as usize..at as usize + raw.len()].copy_from_slice(raw); }
         Executable {
             digest: String::new(), base: BASE, pie: true, entry: Address { context: LONG, pc: BASE },
-            memory: vec![(BASE, data)], code: Vec::new(), readonly: Vec::new(), functions: BTreeMap::new(),
+            memory: vec![(BASE, data)], data_ranges: vec![(BASE, BASE + 0x1000)], sections: Vec::new(),
+            code: Vec::new(), readonly: Vec::new(), functions: BTreeMap::new(),
             unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(),
             relocated: 0, unresolved: 0,
+            rtti_import_vptrs: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn preview_padding_stops_before_the_next_section() {
+        let mut loaded = image(&[], &[]);
+        loaded.sections.push((BASE + 0x200, BASE + 0x220, ".rodata".into()));
+        let gap = loaded.byte_span(BASE + 0x1ff).expect("padding span");
+        assert_eq!((gap.name, gap.end, gap.bytes.len()), ("PT_LOAD", BASE + 0x200, 1));
+        let data = loaded.byte_span(BASE + 0x200).expect("section span");
+        assert_eq!((data.name, data.bytes.len()), (".rodata", 0x20));
     }
 
     fn tags(entries: &[(elf::DynamicTag, u64)]) -> Vec<(u64, u64)> {
@@ -729,6 +837,26 @@ mod tests {
         assert!(binary.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("not UTF-8").contains("not UTF-8"));
         let mut rel = image(&tags(&[(elf::DT_REL, 0x600), (elf::DT_RELSZ, 16)]), &[]);
         assert!(rel.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("REL").contains("REL relocation tables"));
+        Ok(())
+    }
+
+    #[test]
+    fn rtti_import_vptr_keeps_its_relocation_slot_identity() -> Result<(), String> {
+        let name = b"\0_ZTVN10__cxxabiv117__class_type_infoE\0";
+        let mut words = tags(&[(elf::DT_RELA, 0x600), (elf::DT_RELASZ, 24), (elf::DT_RELAENT, 24),
+            (elf::DT_SYMTAB, 0x400), (elf::DT_STRTAB, 0x480), (elf::DT_STRSZ, name.len() as u64), (elf::DT_SYMENT, 24)]);
+        words.extend([(0x600, 0x320), (0x608, (1 << 32) | u64::from(elf::R_X86_64_64.0)), (0x610, 16)]);
+        let mut symbol = [0; 24];
+        symbol[0] = 1;
+        symbol[4] = 0x11; // STB_GLOBAL | STT_OBJECT, undefined.
+        let mut loaded = image(&words, &[(0x418, &symbol), (0x480, name)]);
+        loaded.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000)?;
+        let (&synthetic, _) = loaded.imports.first_key_value().expect("ABI import");
+        let vptr = synthetic + 16;
+        assert_eq!(loaded.word(BASE + 0x320), Some(vptr));
+        assert!(loaded.imported_typeinfo_vptr(BASE + 0x320, vptr));
+        assert!(!loaded.imported_typeinfo_vptr(BASE + 0x328, vptr));
+        assert!(!loaded.imported_typeinfo_vptr(BASE + 0x320, synthetic));
         Ok(())
     }
 

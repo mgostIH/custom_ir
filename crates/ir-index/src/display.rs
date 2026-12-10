@@ -2,6 +2,9 @@ use std::fmt;
 
 use crate::ObjectName;
 
+mod image;
+pub use image::{ImagePreview, ImageReader};
+
 /// A signed hexadecimal byte offset, including an explicit sign at zero.
 pub struct Offset(pub i128);
 

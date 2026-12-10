@@ -74,8 +74,8 @@ fn touch_and_target_matches_ignore_relocation_but_keep_structural_deltas() {
         function("helper", 1, 0x40), function("alternate", 1, 0x50)]);
     let mut b = image('b', vec![dispatch(0x90, 0x200, vec![Pc(1, 0xc0), Pc(1, 0xd0)]),
         function("helper", 1, 0xc0), function("alternate", 1, 0xd0)]);
-    a.objects.push(ObjectName { base: 0x100, size: 4, name: "slot".into() });
-    b.objects.push(ObjectName { base: 0x200, size: 4, name: "slot".into() });
+    a.objects.push(ObjectName { base: 0x100, size: 4, name: "slot".into(), provenance: None });
+    b.objects.push(ObjectName { base: 0x200, size: 4, name: "slot".into(), provenance: None });
     b.functions[0].inputs.reverse();
     b.functions[0].indirect_sites.as_mut().expect("fixture has sites")[0].targets.reverse();
     assert_eq!(report(&a, &b)["changed_functions"], json!([]));
@@ -263,8 +263,8 @@ fn known_caller_arguments_compare_by_named_objects_across_images() {
     };
     let mut a = image('a', vec![function("callee", 1, 0x10)]);
     let mut b = image('b', vec![function("callee", 1, 0x90)]);
-    a.objects.push(ObjectName { base: 0x100, size: 16, name: "table".into() });
-    b.objects.push(ObjectName { base: 0x200, size: 16, name: "table".into() });
+    a.objects.push(ObjectName { base: 0x100, size: 16, name: "table".into(), provenance: None });
+    b.objects.push(ObjectName { base: 0x200, size: 16, name: "table".into(), provenance: None });
     a.functions[0].caller_arguments = vec![argument(0x100)];
     b.functions[0].caller_arguments = vec![argument(0x200)];
     // The same evidence about a relocated object is not a change.

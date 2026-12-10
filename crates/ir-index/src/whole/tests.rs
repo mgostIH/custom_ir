@@ -87,6 +87,24 @@ fn build_jobs(faults: usize, jobs: usize, load: impl FnMut(Address) -> Result<Di
     build_cached(&entries, &AAPCS, &[], Limits::default(), BuildOptions { jobs, ..BuildOptions::default() }, cache, None, None, None, load)
 }
 
+#[test]
+fn only_partial_or_widened_analyses_mark_local_types_incomplete() {
+    let types = AnalysisTimes {
+        reduced_summaries: vec![GETTER],
+        withheld_summaries: vec![GETTER],
+        partial_regions: vec![CALLER, CALLER],
+        widened_regions: vec![BIG],
+        ..Default::default()
+    };
+    let mut profile = RunProfile::default();
+    let mut partial = BTreeSet::new();
+    publish_type_diagnostics(&types, &mut profile, |entry, incomplete, _| {
+        if incomplete { partial.insert(entry); }
+    });
+    assert_eq!(partial, BTreeSet::from([CALLER, BIG]));
+    assert_eq!((profile.partial_regions, profile.widened_regions), (1, 1));
+}
+
 /// Planning scans bodies ahead on workers when it has them, but a planner
 /// read that fails still fails for the function that asked, as one worker sees it.
 #[test]

@@ -15,6 +15,9 @@ use ir_analysis::globals::Accesses;
 use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, RegisterFact, RegularAccess, ReturnOrigin, ReturnPlace, ReturnRemainder, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
 
+mod references;
+pub(super) use references::{call_site_args, data_refs};
+
 /// Whether the body itself holds a lifter placeholder for an instruction it
 /// does not model.
 pub(super) fn holds_unmodeled(f: &Function) -> bool {
@@ -226,6 +229,7 @@ fn indexed_access(
         source: None,
         places: 0,
         guarded: false,
+        type_hint: None,
     }
 }
 
@@ -281,6 +285,7 @@ fn record_globals(
     fs: &BTreeMap<Address, Function>,
     sources: &BTreeMap<Address, Provenance>,
     analysis: &Analysis,
+    layout: &Layout<'_>,
     region: &RegionEffects,
     records: &mut BTreeMap<Address, FunctionSummary>,
 ) {
@@ -292,6 +297,7 @@ fn record_globals(
         recorded.insert((owner, site));
         access.source = source(sources, owner, site);
         access.guarded = region.effects[&owner].guarded_sites.contains(&site);
+        access.type_hint = payload_hint(fs, analysis, layout, owner, site);
         records.get_mut(&owner).expect("witness in analyzed function").accesses.push(access);
     };
     for cluster in &globals.clusters {
@@ -365,12 +371,34 @@ fn record_globals(
                 match region_geometry(place, None, placed.width, placed.write) {
                     Some(access) => row.accesses.push(Access {
                         source: source(sources, owner, placed.site), places: placed.places,
-                        guarded: effects.guarded_sites.contains(&placed.site), ..access
+                        guarded: effects.guarded_sites.contains(&placed.site),
+                        type_hint: payload_hint(fs, analysis, layout, owner, placed.site), ..access
                     }),
                     None => RelativePlaces::add(&mut row.unlisted.other, placed.write),
                 }
             }
         }
+    }
+}
+
+fn payload_hint(
+    fs: &BTreeMap<Address, Function>, analysis: &Analysis, layout: &Layout<'_>, owner: Address, site: Site,
+) -> Option<crate::FieldType> {
+    use crate::FieldType;
+    let Site::Inst(block, i) = site else { return None };
+    let inst = fs.get(&owner)?.blocks.get(block.0 as usize)?.insts.get(i)?;
+    let id = match (&inst.op, inst.args.as_slice(), inst.results.as_slice()) {
+        (Op::ReadMem(_), _, [result]) => result.id,
+        (Op::WriteMem(_), [_, ir_core::ast::Operand::Value(id)], _) => *id,
+        _ => return None,
+    };
+    let kind = layout.scalar(*analysis.values.get(&(owner, id))?)?.kind;
+    match kind {
+        ScalarKind::Pointer => Some(FieldType::Ptr),
+        ScalarKind::CodePointer => Some(FieldType::Code),
+        ScalarKind::Float32 => Some(FieldType::F32),
+        ScalarKind::Float64 => Some(FieldType::F64),
+        ScalarKind::Unknown | ScalarKind::Integer | ScalarKind::Signed | ScalarKind::Unsigned | ScalarKind::Boolean | ScalarKind::Conflict => None,
     }
 }
 
@@ -616,8 +644,11 @@ pub(super) fn summarize(
         }
         let selected = kept.len();
         let delegated_accesses: Vec<_> = kept.into_iter().filter_map(|witness| {
+            let (block, op) = witness.leaf.site;
             Some(DelegatedAccess {
-                access: Access { source: source(sources, entry, Site::Term(witness.block)), ..delegated_geometry(witness)? },
+                access: Access { source: source(sources, entry, Site::Term(witness.block)),
+                    type_hint: payload_hint(fs, analysis, &layout, witness.leaf.function, Site::Inst(BlockId(block), op as usize)),
+                    ..delegated_geometry(witness)? },
                 block: witness.block.0,
                 callee: witness.callee.into(),
                 leaf: witness.leaf.function.into(),
@@ -715,7 +746,7 @@ pub(super) fn summarize(
             ..FunctionSummary::default()
         });
     }
-    record_globals(fs, sources, analysis, region, &mut records);
+    record_globals(fs, sources, analysis, &layout, region, &mut records);
     Ok(records)
 }
 

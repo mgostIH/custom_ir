@@ -214,12 +214,14 @@ struct Loaded<'a> {
     functions: &'a BTreeMap<Address, (String, u64)>,
     imports: &'a BTreeMap<u64, String>,
     objects: Vec<ObjectName>,
+    rtti_truncated: bool,
     started: std::time::Instant,
     /// The image's own addresses, its exports and its imports, for linking.
     extent: (u64, u64),
     exports: Vec<ir_index::Export>,
     import_refs: Vec<ImportRef>,
     dispatch_data: Vec<(u64, u64)>,
+    data_ranges: &'a [(u64, u64)],
     leaf_loader: Option<&'a pe::Executable>,
 }
 
@@ -231,7 +233,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
     match kind {
         Kind::Elf => {
             let mut image = elf::Executable::load(&bytes, options.base)?;
-            let objects = std::mem::take(&mut image.objects);
+            let mut objects = std::mem::take(&mut image.objects);
             let lifter = elf::analysis_lifter(assume_mxcsr);
             let readonly = image.readonly();
             let mappings = image.mappings();
@@ -239,6 +241,15 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 let end = base.checked_add(bytes.len() as u64)?;
                 (!mappings.iter().any(|m| m.guest.pc < end && base < m.guest.pc + m.len)).then_some((base, end))
             }).collect();
+            let data_ranges = image.data_ranges();
+            let rtti_truncated = if indexing {
+                let immutable = ReadOnlyImage::new(&readonly)?;
+                let rtti = ir_index::whole::rtti::itanium_objects(&immutable, data_ranges,
+                    |at| image.code_end(at).is_some() || image.imports.contains_key(&at),
+                    |slot, value| image.imported_typeinfo_vptr(slot, value));
+                objects.extend(rtti.objects);
+                rtti.truncated
+            } else { false };
             bind_receipts(options, kind.target(), &bytes, |entry, len| elf_body_bytes(&image, &bytes, &mappings, entry, len))?;
             let origin = image.origin(assume_mxcsr);
             let selected = select(options, |name| elf_symbol(&image, name), |pc| image.code_end(pc))?;
@@ -256,7 +267,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
-                extent: image.image(), exports, import_refs, dispatch_data, leaf_loader: None,
+                extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
             }, |root, at| {
                 if indexing { elf_decode(&image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
@@ -286,9 +297,15 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 restricted.as_slice()
             } else { &readonly };
             let decoder = PeDecoder::new(&image, thunk_readonly, &lifter, project)?;
-            let objects = if indexing {
-                image.imports.iter().map(|(&base, name)| ObjectName { base, size: 0, name: name.clone() }).collect()
-            } else { Vec::new() };
+            let mut objects = Vec::new();
+            let data_ranges = image.data_ranges();
+            let rtti_truncated = if indexing {
+                objects.extend(image.imports.iter().map(|(&base, name)| ObjectName { base, size: 0, name: name.clone(), provenance: Some(ir_index::ObjectProvenance::PeImport) }));
+                let rtti = ir_index::whole::rtti::msvc_objects(&decoder.readonly, &data_ranges, image.base,
+                    |at| image.code_end(at).is_some() || image.imports.contains_key(&at), |at| image.initial_data(at));
+                objects.extend(rtti.objects);
+                rtti.truncated
+            } else { false };
             let exports = image.exports.iter().map(|export| ir_index::Export {
                 name: export.name.clone(), ordinal: Some(export.ordinal),
                 entry: match export.target { pe::ExportTarget::Address(pc) => Some(Address { context: LONG, pc }.into()), pe::ExportTarget::Forwarder(_) => None },
@@ -303,7 +320,8 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
-                extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), leaf_loader: leaf_enabled.then_some(&image),
+                extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,
+                leaf_loader: leaf_enabled.then_some(&image), rtti_truncated,
             }, |root, at| decoder.decode(root, at))
         }
     }
@@ -313,7 +331,7 @@ fn run_loaded(
     out: &mut impl Write, options: &Options, loaded: Loaded<'_>,
     decode: impl Fn(Address, Address) -> Result<Option<Lifted>, String> + Sync,
 ) -> Result<(), String> {
-    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, leaf_loader } = loaded;
+    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, leaf_loader, rtti_truncated } = loaded;
     let target = kind.target();
     let abi = target.abi();
     let mut names: BTreeMap<Address, String> = functions.iter().map(|(&at, (name, _))| (at, name.clone())).collect();
@@ -327,7 +345,8 @@ fn run_loaded(
         let leaf_end = |entry| leaf_loader?.leaf_end(entry);
         let leaf_vtables = leaf_loader.map(|_| ir_index::whole::LeafVtables { word: &word, leaf_end: &leaf_end });
         return super::index::build(out, options, super::index::Input {
-            target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs, dispatch_data: &dispatch_data, leaf_vtables,
+            target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs,
+            dispatch_data: &dispatch_data, data_ranges, leaf_vtables, rtti_truncated,
         }, true, decode);
     }
     if selected.is_empty() {

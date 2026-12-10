@@ -6,6 +6,7 @@ mod v0;
 
 /// Scope components, outermost first, ending with the function's own name.
 pub fn qualified(symbol: &str) -> Option<Vec<String>> {
+    let symbol = symbol.split_once('!').map_or(symbol, |(_, symbol)| symbol);
     if let Some(rest) = symbol.strip_prefix('?') {
         msvc(rest)
     } else if let Some(rest) = symbol.strip_prefix("_R").or_else(|| symbol.strip_prefix("__R")) {
@@ -58,16 +59,119 @@ fn msvc(rest: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
+/// A bounded MSVC x64 TypeDescriptor name. Decode the class/struct scope and
+/// common template type arguments; unsupported encodings are not guessed.
+pub(crate) fn msvc_rtti(text: &str) -> Option<String> {
+    let mut input = text.strip_prefix(".?AV").or_else(|| text.strip_prefix(".?AU"))?;
+    let name = msvc_type_scope(&mut input, 0)?;
+    input.is_empty().then_some(name)
+}
+
+fn msvc_type_scope(input: &mut &str, depth: usize) -> Option<String> {
+    if depth >= 8 { return None; }
+    let mut parts = Vec::new();
+    loop {
+        if let Some(rest) = input.strip_prefix('@') {
+            *input = rest;
+            break;
+        }
+        let template = input.strip_prefix("?$");
+        let (name, rest) = template.unwrap_or(input).split_once('@')?;
+        if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit())
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+        {
+            return None;
+        }
+        *input = rest;
+        let mut name = name.to_owned();
+        if template.is_some() {
+            name.push('<');
+            name.push_str(&msvc_type_argument(input, depth + 1)?);
+            while !input.starts_with('@') {
+                name.push_str(", ");
+                name.push_str(&msvc_type_argument(input, depth + 1)?);
+            }
+            *input = input.strip_prefix('@')?;
+            name.push('>');
+        }
+        parts.push(name);
+    }
+    parts.reverse();
+    (!parts.is_empty()).then(|| parts.join("::"))
+}
+
+fn msvc_type_argument(input: &mut &str, depth: usize) -> Option<String> {
+    if depth >= 8 { return None; }
+    let code = input.as_bytes().first().copied()?;
+    *input = input.get(1..)?;
+    let name = match code {
+        b'U' | b'V' | b'T' => return msvc_type_scope(input, depth),
+        b'W' => {
+            *input = input.strip_prefix('4')?;
+            return msvc_type_scope(input, depth);
+        }
+        b'P' | b'Q' | b'R' | b'S' | b'A' => {
+            *input = input.strip_prefix('E').unwrap_or(input);
+            let qualifier = input.as_bytes().first().copied()?;
+            if !matches!(qualifier, b'A'..=b'D') { return None; }
+            *input = input.get(1..)?;
+            let mut ty = msvc_type_argument(input, depth + 1)?;
+            if matches!(qualifier, b'B' | b'D') { ty.push_str(" const"); }
+            if matches!(qualifier, b'C' | b'D') { ty.push_str(" volatile"); }
+            ty.push(if code == b'A' { '&' } else { '*' });
+            if matches!(code, b'Q' | b'S') { ty.push_str(" const"); }
+            if matches!(code, b'R' | b'S') { ty.push_str(" volatile"); }
+            return Some(ty);
+        }
+        b'X' => "void", b'D' => "char", b'C' => "signed char", b'E' => "unsigned char",
+        b'F' => "short", b'G' => "unsigned short", b'H' => "int", b'I' => "unsigned int",
+        b'J' => "long", b'K' => "unsigned long", b'M' => "float", b'N' => "double", b'O' => "long double",
+        b'_' => {
+            let c = input.as_bytes().first().copied()?;
+            *input = input.get(1..)?;
+            match c { b'N' => "bool", b'J' => "long long", b'K' => "unsigned long long", b'W' => "wchar_t", _ => return None }
+        }
+        _ => return None,
+    };
+    Some(name.into())
+}
+
+pub(crate) fn itanium_rtti(text: &str) -> Option<String> {
+    let text = text.strip_prefix("_ZTS").unwrap_or(text);
+    let (nested, mut text) = text.strip_prefix('N').map_or((false, text), |rest| (true, rest.strip_suffix('E').unwrap_or("")));
+    let mut parts = Vec::new();
+    if let Some(rest) = text.strip_prefix("St") { parts.push("std"); text = rest; }
+    loop {
+        if !matches!(text.as_bytes().first(), Some(b'1'..=b'9')) { return None; }
+        let n = text.bytes().take_while(u8::is_ascii_digit).count();
+        let len: usize = text[..n].parse().ok()?;
+        let part = text.get(n..n.checked_add(len)?)?;
+        if !part.bytes().enumerate().all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || i != 0 && b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(part);
+        text = &text[n + len..];
+        if text.is_empty() { break; }
+        if !nested { return None; }
+    }
+    Some(parts.join("::"))
+}
+
 /// `_Z[St]<len><id>` or `_ZN[qualifiers][St]<len><id>...E`, with `C1`-`C3` and
 /// `D0`-`D2` for constructors and destructors. A legacy Rust symbol (a nested
 /// name with nothing after its `E`) drops its trailing hash component (`h` and
 /// 16 hex digits); a C++ name always continues with its parameter types.
 fn itanium(rest: &str) -> Option<Vec<String>> {
+    itanium_parts(rest).map(|(parts, _)| parts)
+}
+
+fn itanium_parts(rest: &str) -> Option<(Vec<String>, usize)> {
     let bytes = rest.as_bytes();
     let mut parts: Vec<String> = Vec::new();
     let source_name = |at: &mut usize, parts: &mut Vec<String>| {
         let digits = bytes[*at..].iter().take_while(|b| b.is_ascii_digit()).count();
         let len: usize = rest.get(*at..*at + digits)?.parse().ok()?;
+        if len == 0 { return None; }
         let start = *at + digits;
         parts.push(rest.get(start..start.checked_add(len)?)?.to_owned());
         *at = start + len;
@@ -84,7 +188,7 @@ fn itanium(rest: &str) -> Option<Vec<String>> {
         std(&mut at, &mut parts);
         source_name(&mut at, &mut parts)?;
         // A template argument list follows an unscoped template name.
-        return (bytes.get(at) != Some(&b'I')).then_some(parts);
+        return (bytes.get(at) != Some(&b'I')).then_some((parts, at));
     }
     at = 1;
     while matches!(bytes.get(at), Some(b'r' | b'V' | b'K' | b'R' | b'O')) {
@@ -113,7 +217,7 @@ fn itanium(rest: &str) -> Option<Vec<String>> {
     {
         parts.pop();
     }
-    (!parts.is_empty()).then_some(parts)
+    (!parts.is_empty()).then_some((parts, at + 1))
 }
 
 #[cfg(test)]

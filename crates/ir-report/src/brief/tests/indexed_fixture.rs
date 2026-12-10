@@ -33,7 +33,7 @@ fn indexed_effect_labels_follow_matched_extents_and_keep_distinct_aliases() -> T
         base, offset, width: 16, address_bits: 32, arithmetic: "native".into(), ..Access::default()
     };
     let cell = |base| Access { cell: true, cell_width: Some(32), write: true, ..direct(base, 8) };
-    let object = |base, size, name: &str| ObjectName { base, size, name: name.into() };
+    let object = |base, size, name: &str| ObjectName { base, size, name: name.into(), provenance: Some(ir_index::ObjectProvenance::Elf) };
     let snapshot = Index {
         header: Header {
             sha1: project.manifest.sha1.clone(), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(),
@@ -142,7 +142,7 @@ fn live_index_labels_global_accesses_and_indirect_call_provenance() -> TestResul
         (0x14, ir_index::EdgeKind::IndirectConstant, None),
         (0x16, ir_index::EdgeKind::IndirectConstant, None), // Not the current listing's site.
     ].into_iter().map(|(pc, kind, location)| ir_index::CallEdge {
-        target: at(0x40).into(), kind, source: at(pc).into(), location, reads: None,
+        target: at(0x40).into(), kind, source: at(pc).into(), location, reads: None, args: Vec::new(),
     }).collect();
     let snapshot = Index {
         header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: digest.into(),
@@ -152,8 +152,8 @@ fn live_index_labels_global_accesses_and_indirect_call_provenance() -> TestResul
             FunctionSummary { entry: at(0x40).into(), name: "Callback".into(), ..Default::default() },
         ],
         objects: vec![
-            ObjectName { base: 0x300_22c0, size: 8, name: "gMain".into() },
-            ObjectName { base: 0x300_5d90, size: 0, name: "gSaveBlock2Ptr".into() },
+            ObjectName { base: 0x300_22c0, size: 8, name: "gMain".into(), provenance: Some(ir_index::ObjectProvenance::Elf) },
+            ObjectName { base: 0x300_5d90, size: 0, name: "gSaveBlock2Ptr".into(), provenance: Some(ir_index::ObjectProvenance::Elf) },
         ],
         ..Default::default()
     };
@@ -226,7 +226,7 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
             callee(relay, "Relay"),
             callee(leaf, "Leaf"),
         ],
-        objects: vec![ObjectName { base: CELL, size: 4, name: "gCellPtr".into() }],
+        objects: vec![ObjectName { base: CELL, size: 4, name: "gCellPtr".into(), provenance: Some(ir_index::ObjectProvenance::Elf) }],
         ..Index::default()
     };
     let mut wire = Vec::new();
@@ -341,7 +341,7 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
                 },
             ]),
             calls: vec![ir_index::CallEdge { kind: EdgeKind::IndirectField, target: at(0x44).into(),
-                source: at(0x10).into(), reads: None, location: Some(0x3020) }],
+                source: at(0x10).into(), reads: None, location: Some(0x3020), args: Vec::new() }],
             ..Default::default()
         }],
         ..Default::default()

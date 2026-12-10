@@ -79,6 +79,50 @@ impl Form {
             width: byte_width(access.width),
         })
     }
+
+    /// Test a strided access even when its coordinate wraps inside the bound.
+    pub(super) fn strided_hits(self, access: &Access, point: u64) -> bool {
+        if let Some(p) = self.progression(access) {
+            let point = u128::from(point);
+            return p.intersects(&(point..point + 1));
+        }
+        let (lo, hi) = access.bounds.unwrap_or((0, u64::MAX));
+        let word = match self { Self::Native => access.address_bits, Self::SignExtended { word, .. } => word };
+        let stride = access.stride as u64;
+        let zero_bits = stride.trailing_zeros().min(u32::from(word));
+        let period = 1u128 << (u32::from(word) - zero_bits);
+        let divisor = 1u64 << zero_bits.min(63);
+        // After removing the common powers of two, the stride is odd and has
+        // an inverse modulo the period. Newton doubles the correct low bits.
+        let odd = stride.checked_shr(zero_bits).unwrap_or(0);
+        let mut inverse = 1u64;
+        for _ in 0..6 { inverse = inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse))); }
+        let origin = access.base.wrapping_add_signed(access.offset);
+        let max_start = (1u128 << access.address_bits) - 1;
+        let word_mask = u64::MAX >> (64 - word);
+        for back in 0..u64::from(access.width).div_ceil(8) {
+            let Some(start) = point.checked_sub(back) else { break };
+            if u128::from(start) > max_start { continue; }
+            let target = match self {
+                Self::Native => start,
+                Self::SignExtended { outer, .. } => {
+                    let inner = i128::from(start) - i128::from(outer);
+                    if (signed(inner, word) + i128::from(outer)).rem_euclid(1i128 << access.address_bits) != i128::from(start) { continue; }
+                    inner as u64
+                }
+            };
+            let delta = target.wrapping_sub(origin) & word_mask;
+            if period == 1 {
+                if delta == 0 { return true; }
+                continue;
+            }
+            if !delta.is_multiple_of(divisor) { continue; }
+            let index = u128::from((delta / divisor).wrapping_mul(inverse));
+            let first = u128::from(lo) + ((index + period - u128::from(lo) % period) % period);
+            if first <= u128::from(hi) { return true; }
+        }
+        false
+    }
 }
 
 fn signed(value: i128, bits: u16) -> i128 {

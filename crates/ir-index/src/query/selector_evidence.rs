@@ -135,19 +135,25 @@ pub(super) struct FieldBreakdown<'a> {
     pub(super) width: u16,
     pub(super) stride: i64,
     pub(super) table: Option<u64>,
-    pub(super) evidence: Breakdown<'a>,
+    #[serde(rename = "type_hints", skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(super) hints: std::collections::BTreeSet<crate::FieldType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) evidence: Option<Breakdown<'a>>,
 }
 
-pub(super) fn render_json(layout: bool, selector: &str, fields: Vec<FieldBreakdown<'_>>, out: &mut impl Write) -> io::Result<()> {
+pub(super) fn render_json(layout: bool, selector: &str, fields: Vec<FieldBreakdown<'_>>,
+    preview: Option<&crate::display::ImagePreview>, out: &mut impl Write) -> io::Result<()> {
     #[derive(Serialize)]
     struct Report<'a, 'b> {
         query: &'static str,
         selector: &'a str,
         scope: &'static str,
         fields: Vec<FieldBreakdown<'b>>,
+        #[serde(rename = "initial-image-bytes", skip_serializing_if = "Option::is_none")]
+        preview: Option<&'a crate::display::ImagePreview>,
     }
     serde_json::to_writer(&mut *out, &Report {
-        query: if layout { "global-struct" } else { "who-touches" }, selector, scope: SCOPE, fields,
+        query: if layout { "global-struct" } else { "who-touches" }, selector, scope: SCOPE, fields, preview,
     })?;
     writeln!(out)
 }

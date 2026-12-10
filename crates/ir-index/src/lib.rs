@@ -2,6 +2,7 @@
 //! No lifted program or analysis graph is needed to query a written index.
 //! [`whole`] builds summaries one strongly connected region at a time; this
 //! module defines the gzipped NDJSON wire schema; [`driver`] is the CLI glue.
+mod compact;
 mod dispatch;
 pub use dispatch::DispatchTable;
 pub mod display;
@@ -78,9 +79,37 @@ pub struct ObjectName {
     /// A zero-size symbol is a label, not evidence of an extent.
     pub size: u64,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ObjectProvenance>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectProvenance {
+    Elf,
+    ElfImport,
+    PeImport,
+    Rtti,
+    Export,
+}
+
+impl ObjectProvenance {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Elf | Self::ElfImport => "ELF",
+            Self::PeImport => "PE",
+            Self::Rtti => "RTTI",
+            Self::Export => "export",
+        }
+    }
 }
 
 impl ObjectName {
+    pub(crate) fn import_entry(&self) -> Option<Pc> {
+        matches!(self.provenance, Some(ObjectProvenance::ElfImport | ObjectProvenance::PeImport))
+            .then_some(Pc(arch_x86::LONG.0, self.base))
+    }
+
     fn end(&self) -> u128 {
         u128::from(self.base) + u128::from(self.size)
     }
@@ -111,14 +140,14 @@ pub struct FunctionSummary {
     pub machine_returns: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub machine_return_sites: Vec<Pc>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::calls")]
     pub calls: Vec<CallEdge>,
     /// None means no site inventory was collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indirect_sites: Option<Vec<IndirectRecord>>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub local_unresolved: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::diagnostics")]
     pub diagnostics: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
@@ -245,6 +274,27 @@ pub struct FunctionSummary {
     /// library the process loads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub linked_library: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial_types: bool,
+    /// Exact address operands in this body, not necessarily memory accesses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::data_refs")]
+    pub data_refs: Vec<DataRef>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub data_refs_truncated: bool,
+    /// Omitted call argument tuples while fitting the archival row.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub call_args_truncated: bool,
+}
+
+pub const MAX_DATA_REFS: usize = 256;
+pub const MAX_CALL_SITE_ARGS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataRef {
+    pub addr: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Pc>,
 }
 
 /// What a returned address is measured from.
@@ -688,10 +738,14 @@ pub struct CodePtrConditions {
     /// exported summary (schema V14).
     #[serde(default, skip_serializing_if = "is_false")]
     pub linked_library: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub initial_data_section: bool,
 }
 
 impl CodePtrConditions {
-    pub fn is_empty(&self) -> bool { !self.abi() && !self.declared_body && !self.proved_receipt && !self.linked_library }
+    pub fn is_empty(&self) -> bool {
+        !self.abi() && !self.declared_body && !self.proved_receipt && !self.linked_library && !self.initial_data_section
+    }
 
     /// Conditional on the ABI: these make an edge `indirect:abi`.
     pub fn abi(&self) -> bool { self.open_call_preservation || self.stack_frame }
@@ -716,6 +770,10 @@ impl std::fmt::Display for CodePtrConditions {
         if self.linked_library {
             if self.abi() || self.declared_body || self.proved_receipt { out.write_str("; ")?; }
             out.write_str("linked-library (found in a row resting on a linked library's summary)")?;
+        }
+        if self.initial_data_section {
+            if self.abi() || self.declared_body || self.proved_receipt || self.linked_library { out.write_str("; ")?; }
+            out.write_str("initial_data_section_not_exhaustive (candidate from writable initial data section)")?;
         }
         Ok(())
     }
@@ -960,12 +1018,13 @@ impl FunctionSummary {
             ("unmodeled-instruction", self.unmodeled),
             ("via_call-truncated", self.delegation_truncated),
             ("linked-library", self.linked_library),
+            ("partial-types", self.partial_types),
         ]
     }
 }
 
 /// How many flags [`FunctionSummary::flags`] lists.
-pub const FLAGS: usize = 17;
+pub const FLAGS: usize = 18;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1034,6 +1093,42 @@ pub struct CallEdge {
     /// from, when it was a memory load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::call_args")]
+    pub args: Vec<CallSiteArg>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallSiteArg {
+    pub register: u16,
+    pub value: CallArgValue,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallArgValue {
+    Const { v: u64 },
+    Frame { off: i64 },
+    GlobalWord { base: u64, off: i64 },
+    Param { reg: u16, off: i64 },
+}
+
+impl CallEdge {
+    fn validate_args(&self, failed: bool, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>) -> bool {
+        self.args.is_empty() || !failed && self.kind.is_direct()
+            && self.args.len() <= MAX_CALL_SITE_ARGS
+            && self.args.is_sorted_by(|a, b| a.register < b.register)
+            && model.is_none_or(|(lifter, abi)| self.args.iter().all(|arg| {
+                let register = ir_core::ast::RegId(arg.register);
+                abi.is_arg_register(register)
+                    && match arg.value {
+                        CallArgValue::Param { reg, .. } => abi.is_arg_register(ir_core::ast::RegId(reg)),
+                        CallArgValue::Const { v } => lifter.register(register)
+                            .is_some_and(|desc| u128::from(v) >> desc.width.bits().min(64) == 0),
+                        CallArgValue::Frame { .. } | CallArgValue::GlobalWord { .. } => true,
+                    }
+            }))
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -1078,6 +1173,26 @@ pub struct Access {
     /// private-stack value contract (V14; earlier snapshots mark the row only).
     #[serde(default, skip_serializing_if = "is_false")]
     pub guarded: bool,
+    /// Retypd payload hint at this observed site, not a declaration of storage type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_hint: Option<FieldType>,
+}
+
+impl Access {
+    fn direct_addr(&self) -> Option<u64> {
+        if self.cell || self.stride != 0 { return None; }
+        Some(globals::Form::validate(self).ok()?.coordinate(self, self.offset))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldType { Code, Ptr, F32, F64 }
+
+impl FieldType {
+    fn label(self) -> &'static str {
+        match self { Self::Code => "code", Self::Ptr => "ptr", Self::F32 => "f32", Self::F64 => "f64" }
+    }
 }
 
 /// An access performed in a callee through an argument this function passes
@@ -1118,9 +1233,9 @@ pub struct CauseSite {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnknownSites {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::cause_sites")]
     pub read: Vec<CauseSite>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::cause_sites")]
     pub write: Vec<CauseSite>,
     /// More sites arose than the lists keep.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1166,7 +1281,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 18;
+pub const CURRENT_SCHEMA_VERSION: u32 = 19;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -1362,18 +1477,27 @@ fn fits_record(summary: &FunctionSummary) -> bool {
     record_bytes(summary).is_some_and(|bytes| bytes < MAX_RECORD_BYTES)
 }
 
-/// Optional `via_call` evidence never stops a row from publishing. Delegated
-/// witnesses go first, by per-field retention depth with a note saying how many;
-/// then every `via_call` note shrinks to the bare marker, which is itself dropped
-/// only if even it does not fit. The typed marker goes last: where it alone does
-/// not fit, the second result is true and [`Index::write`] lists the row in the
-/// trailer instead. Primary content is never changed: a row that is still too
-/// large fails [`Index::write`] as before.
+/// Optional evidence never stops a row from publishing. Drop exact address
+/// operands and call argument values before reducing delegated witnesses.
+/// Delegated witnesses shrink by per-field depth, then their notes shrink
+/// to the bare marker. If even the typed marker does not fit, the second
+/// result is true and [`Index::write`] puts the mark in the trailer.
+/// A row whose primary content is still too large fails to publish.
 fn fit_record(summary: &FunctionSummary) -> (Cow<'_, FunctionSummary>, bool) {
     if fits_record(summary) {
         return (Cow::Borrowed(summary), false);
     }
     let mut fitted = summary.clone();
+    if !fitted.data_refs.is_empty() {
+        fitted.data_refs.clear();
+        fitted.data_refs_truncated = true;
+        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+    }
+    if fitted.calls.iter().any(|edge| !edge.args.is_empty()) {
+        for edge in &mut fitted.calls { edge.args.clear(); }
+        fitted.call_args_truncated = true;
+        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+    }
     let all = std::mem::take(&mut fitted.delegated_accesses);
     // Every path below drops a witness or a truncation note.
     fitted.delegation_truncated = true;
@@ -1746,7 +1870,7 @@ impl Index {
                     if table.components.len() == components {
                         return Err("more component records than the table's head announces".into());
                     }
-                    data.validate()?;
+                    data.validate_with_model(query::register_model(&index.header))?;
                     if !reused_digests.insert(data.digest.clone()) {
                         return Err(format!("two component records share the digest {}", data.digest));
                     }
@@ -1787,9 +1911,31 @@ impl Index {
 }
 
 impl FunctionSummary {
+    fn validate_refs(&self) -> Result<(), String> {
+        if self.data_refs.len() > MAX_DATA_REFS || !self.data_refs.is_sorted_by(|a, b| a < b)
+            || self.failure.is_some() && (!self.data_refs.is_empty() || self.data_refs_truncated)
+        {
+            return Err(format!("invalid exact data references in {}", self.entry));
+        }
+        if self.failure.is_some() && self.partial_types {
+            return Err(format!("failed function {} cannot have partial types", self.entry));
+        }
+        if self.failure.is_some() && self.call_args_truncated {
+            return Err(format!("invalid call-site argument truncation in {}", self.entry));
+        }
+        Ok(())
+    }
+
     /// Validate facts that need only this row and the archive header.
     fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
+        function.validate_refs()?;
+        if function.call_args_truncated && !function.calls.iter().any(|edge| edge.kind.is_direct()) {
+            return Err(format!("invalid call-site argument truncation in {}", function.entry));
+        }
+        if function.calls.iter().any(|edge| !edge.validate_args(function.failure.is_some(), query::register_model(header))) {
+            return Err(format!("invalid direct call-site arguments in {}", function.entry));
+        }
         if function.failure.is_some() && function.calls.iter().any(|e| e.reads.is_some()) {
             return Err(format!("failed caller {} cannot certify continuation reads", function.entry));
         }
@@ -1996,7 +2142,9 @@ impl Index {
         }
         let mut symbols = BTreeSet::new();
         for object in &self.objects {
-            if object.name.trim().is_empty() || object.end() > 1u128 << 64 {
+            if object.name.trim().is_empty() || object.end() > 1u128 << 64
+                || (object.import_entry().is_some() || object.provenance == Some(ObjectProvenance::Rtti)) && object.size != 0
+            {
                 return Err(format!("invalid object label or extent at {:#x}", object.base));
             }
             if !symbols.insert(object) {

@@ -25,7 +25,7 @@ impl Fixture {
             header: Header { sha1: "a".repeat(40), isa: "x86".into(), abi: "sysv".into(), view: "canonical".into(), contracts: vec![] },
             functions: vec![
                 FunctionSummary { entry: from, name: "root with space".into(), blocks: 1, ops: 2,
-                    calls: vec![CallEdge { target: to, kind: EdgeKind::Direct, source: from, reads: Some(vec![]), location: None }], ..Default::default() },
+                    calls: vec![CallEdge { target: to, kind: EdgeKind::Direct, source: from, reads: Some(vec![]), location: None, args: Vec::new() }], ..Default::default() },
                 FunctionSummary { entry: to, name: "callee".into(), blocks: 1, ops: 1, ..Default::default() },
                 FunctionSummary { entry: Pc(0, 0x3000), name: "?create@CCSprite@cocos2d@@SAPEAV12@XZ".into(), blocks: 1, ..Default::default() },
                 FunctionSummary { entry: Pc(0, 0x4000), name: "_ZN2ns6Widget5buildEv".into(), blocks: 1, ..Default::default() },

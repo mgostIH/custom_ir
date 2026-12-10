@@ -10,17 +10,26 @@ fn fixture() -> Index {
     let caller = Pc(0, 0x1000);
     let callee = Pc(1, 0x2000);
     let import = Pc(0, 0x3000);
-    let edge = |target, kind| CallEdge { target, kind, source: caller, reads: Some(vec![]), location: None };
+    let elf_import = Pc(0, 0x4000);
+    let edge = |target, kind| CallEdge { target, kind, source: caller, reads: Some(vec![]), location: None,
+        args: vec![crate::CallSiteArg { register: arch_x86::WIN64.args[0].0, value: crate::CallArgValue::Const { v: 0x3000 } }] };
     let mut index = Index {
         header: Header { sha1: "a".repeat(40), isa: "x86".into(), abi: "win64".into(), view: "canonical".into(), contracts: vec![] },
         functions: vec![
             FunctionSummary { entry: callee, name: "?method@Scope@@YAXXZ".into(), blocks: 1, ops: 2, ..Default::default() },
             FunctionSummary { entry: caller, name: "entry".into(), blocks: 2, ops: 3,
                 diagnostics: vec![VIA_CALL_TRUNCATED.into()],
-                calls: vec![edge(callee, EdgeKind::Direct), edge(import, EdgeKind::DirectExternal)], ..Default::default() },
+                partial_types: true, data_refs: vec![crate::DataRef { addr: import.1, source: Some(caller) }],
+                calls: vec![edge(callee, EdgeKind::Direct), edge(import, EdgeKind::DirectExternal),
+                    edge(elf_import, EdgeKind::DirectExternal)], ..Default::default() },
             FunctionSummary { entry: Pc(0, 0x2000), name: "shadow".into(), ..Default::default() },
         ],
-        objects: vec![ObjectName { base: import.1, size: 0, name: "imported".into() }],
+        objects: vec![
+            ObjectName { base: import.1, size: 0, name: "fixture.dll!?draw@Widget@@YAXXZ".into(),
+                provenance: Some(crate::ObjectProvenance::PeImport) },
+            ObjectName { base: elf_import.1, size: 0, name: "_ZN5ElfNs6methodEv".into(),
+                provenance: Some(crate::ObjectProvenance::ElfImport) },
+        ],
         ..Default::default()
     };
     index.annotations.functions.push(FunctionAnnotation { address: callee, name: "human label".into() });
@@ -69,10 +78,24 @@ fn full_and_seekable_sessions_match_archival_queries_and_errors() {
         ("--symbol", Some("missing")),
         ("--callers", Some("Scope::method")),
         ("--callees", Some("entry")),
+        ("--xrefs", Some("Widget::draw")),
+        ("--xrefs", Some("ElfNs::method")),
+        ("--callers", Some("ElfNs::method")),
+        ("--call-sites", Some("ElfNs::method")),
+        ("--call-sites", Some("Widget::draw")),
+        ("--symbol", Some("Widget::draw")),
+        ("--symbol", Some("fixture.dll!?draw@Widget@@YAXXZ")),
+        ("--symbol", Some("ElfNs::method")),
+        ("--symbol", Some("_ZN5ElfNs6methodEv")),
+        ("--refs-from", Some("entry")),
+        ("--call-sites", Some("Scope::method")),
         ("--transitive-effects", Some("entry")),
         ("--function", Some("entry")),
     ] {
         let expected = result(|out| archive.query(flag, arg, out));
+        if matches!(arg, Some("Widget::draw" | "fixture.dll!?draw@Widget@@YAXXZ" | "ElfNs::method" | "_ZN5ElfNs6methodEv")) {
+            assert!(expected.0.is_ok(), "{flag} {arg:?}: {:?}", expected.0);
+        }
         assert_eq!(result(|out| memory.query(flag, arg, out)), expected, "archive session {flag} {arg:?}");
         assert_eq!(result(|out| seekable.query(flag, arg, out)), expected, "seekable session {flag} {arg:?}");
     }
@@ -101,8 +124,15 @@ fn session_json_rejects_text_only_queries() {
             ("--symbol", "Scope::method"),
             ("--find", "method"),
             ("--explain-unknown", "entry"),
+            ("--xrefs", "Widget::draw"),
+            ("--xrefs", "ElfNs::method"),
+            ("--refs-from", "entry"),
+            ("--call-sites", "Scope::method"),
         ] {
             let (status, out) = result(|out| session.query_json(flag, Some(arg), out));
+            let (archive_status, archived) = result(|out| WorkspaceSession::open(&source)?.query_json(flag, Some(arg), out));
+            assert_eq!(status, archive_status);
+            assert_eq!(out, archived);
             status.expect(flag);
             serde_json::from_slice::<serde_json::Value>(&out).expect(flag);
         }
@@ -125,8 +155,8 @@ fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
     reject("source SHA-256 mismatch");
     fs::write(&source, &bytes).expect("restore source");
     let mut previous_format = valid.clone();
-    assert_eq!(&previous_format[..8], b"IRQIDX\x03\0");
-    previous_format[6] = 2;
+    assert_eq!(&previous_format[..8], b"IRQIDX\x04\0");
+    previous_format[6] = 3;
     fs::write(&cache, previous_format).expect("write previous cache format");
     reject("not a supported query cache");
     let mut wrong_schema = valid.clone();

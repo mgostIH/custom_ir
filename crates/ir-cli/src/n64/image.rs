@@ -50,7 +50,7 @@ fn sign_extend(word: u32) -> u64 {
 }
 
 impl Image {
-    pub(super) fn read(path: &Path) -> Result<Self, String> {
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
         let bytes = ir_core::io::read_file(path, MAX_ROM_BYTES)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         Self::parse(bytes)

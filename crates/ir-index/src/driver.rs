@@ -102,13 +102,14 @@ impl<W: Write> Write for GzipMembers<'_, W> {
 /// Query flags shared by `--query-index FILE` and `custom-ir query INDEX`.
 macro_rules! query_usage {
     () => {
-        "    --who-touches SELECTOR | --global-struct SELECTOR | --top-globals N | --stats\n      \
+        "    --who-touches SELECTOR | --global-struct SELECTOR | --top-globals [N] | --stats\n      \
         SELECTOR: HEX | START..END (exclusive) | START..=END | NAME (ELF, human, or available hardware)\n      \
-        --top-globals N            N distinct objects; a pointer cell's storage and pointee share a row\n      \
+        --top-globals [N]          N distinct objects (default 20); a pointer cell's storage and pointee share a row\n      \
         --stats                    Totals, including the delegation-truncated function count\n    \
         --unknown-causes           Local memory causes by distinct blocked functions; open indirect-site reasons\n    \
         --explain-unknown TARGET   Local memory causes, unknown direct callees, and shortest paths to roots\n    \
         --callers TARGET | --callees TARGET | --function TARGET\n      \
+        --xrefs TARGET | --refs-from FUNC | --call-sites TARGET\n      \
         TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
         --function TARGET          One function's recorded signature, effects, accesses and failure\n      \
         --address TARGET | --symbol TARGET  Aliases for --function\n      \
@@ -434,8 +435,15 @@ impl IndexOptions {
                     symbols.push((rest.len(), result.queries.len()));
                     rest.extend([arg, name]);
                 }
+                "--top-globals" => {
+                    let count = if args.peek().is_some_and(|next| !next.to_string_lossy().starts_with('-')) {
+                        Some(args.next().expect("peeked limit").into_string().map_err(|_| "--top-globals requires a decimal limit")?)
+                    } else { None };
+                    result.queries.push((flag.into(), count));
+                }
                 "--who-touches" | "--global-struct" | "--callers" | "--callees"
-                | "--top-globals" | "--find" | "--function" | "--address" | "--transitive-effects" | "--explain-unknown" => {
+                | "--find" | "--function" | "--address" | "--transitive-effects" | "--explain-unknown"
+                | "--xrefs" | "--refs-from" | "--call-sites" => {
                     let query = value()?
                         .into_string()
                         .map_err(|_| format!("{flag} requires UTF-8"))?;
@@ -517,7 +525,8 @@ impl IndexOptions {
                 };
                 rest.drain(at..at + 2);
                 if result.json && (result.queries.is_empty() || !result.queries.iter().all(|(flag, _)| supports_json(flag, result.witnesses))) {
-                    return Err("--format json requires --function, --find, --explain-unknown, or a global query with --selector-breakdown".into());
+                    return Err("--format json requires --function, --find, --explain-unknown, --xrefs, --refs-from, \
+                        --call-sites, --global-struct, or --who-touches with --selector-breakdown".into());
                 }
             }
             if let Some(other) = build.then_some("--index-all").or_else(|| rest.first().map(|arg| arg.to_str().unwrap_or("a non-UTF-8 argument"))) {
@@ -599,19 +608,30 @@ impl IndexOptions {
     pub fn run_session_query(
         &self, session: &mut WorkspaceSession, out: &mut impl Write, hardware: Option<HardwareNames<'_>>,
     ) -> Result<(), String> {
+        self.run_session_query_with_image(session, out, hardware, None)
+    }
+
+    /// As [`Self::run_session_query`], with an optional reader for `--global-struct`.
+    pub fn run_session_query_with_image(
+        &self, session: &mut WorkspaceSession, out: &mut impl Write, hardware: Option<HardwareNames<'_>>,
+        image: Option<&crate::display::ImageReader<'_>>,
+    ) -> Result<(), String> {
+        if image.is_some() && !self.queries.iter().any(|(flag, _)| flag == "--global-struct") {
+            return Err("guest image flags require --global-struct".into());
+        }
         let project = self.project.as_deref().map(Project::load).transpose()?;
         if self.queries.is_empty() {
             return session.query_with_options("--stats", None, out, project.as_ref(), hardware, self.query_options());
         }
-        let options = self.query_options();
+        let options = QueryOptions { image, ..self.query_options() };
         for (flag, value) in &self.queries {
             session.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, options)?;
         }
         Ok(())
     }
 
-    fn query_options(&self) -> QueryOptions {
-        QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth, json: self.json }
+    fn query_options(&self) -> QueryOptions<'static> {
+        QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth, json: self.json, image: None }
     }
 
     pub fn publish(

@@ -410,3 +410,156 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     assert_eq!(run["functions"].as_array().expect("profile rows").len(), index.functions.len());
     Ok(())
 }
+
+#[test]
+fn v19_pe_names_references_previews_and_paired_calls_survive_parallel_and_reuse() -> Result<(), Box<dyn Error>> {
+    use pe_fixture::{CODE, Export, ExportTarget, ImportModule, ImportSymbol, NAMED_IAT_RVA, PeBuilder, READ_ONLY, READ_WRITE};
+
+    const DLL: &str = "synthetic.dll";
+    const MANGLED: &str = "?create@Sprite@Ui@@SAPEAV12@XZ";
+    const TABLE_PAGE: u32 = 0x6000;
+    const TABLE: u32 = TABLE_PAGE + 8;
+    const LOCATOR: u32 = TABLE_PAGE + 64;
+    const DATA: u32 = 0x3000;
+    let va = |rva| IMAGE_BASE + u64::from(rva);
+    let address = |rva| format!("{:#x}", va(rva));
+    let scratch = Scratch::new()?;
+    let source = scratch.0.join("client.exe");
+    let mut image = PeBuilder::new(false);
+    image.entry = ENTRY_RVA;
+    image.exports.push(Export { ordinal: 1, name: Some("constructor"), target: ExportTarget::Code(ENTRY_RVA) });
+    image.imports.push(ImportModule { name: DLL, symbols: &[ImportSymbol::Name(MANGLED)] });
+    image.dir64.extend([TABLE - 8, TABLE]);
+    let mut caller = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp, 40
+    let rip_op = |prefix: &[u8], target: u32, caller: &mut Vec<u8>| {
+        caller.extend_from_slice(prefix);
+        let next = ENTRY_RVA + caller.len() as u32 + 4;
+        caller.extend_from_slice(&target.wrapping_sub(next).to_le_bytes());
+    };
+    rip_op(&[0x48, 0x8d, 0x0d], TABLE, &mut caller); // lea rcx, [rip + table]
+    caller.extend_from_slice(&[0xba, 7, 0, 0, 0]); // mov edx, 7
+    rip_op(&[0xff, 0x15], NAMED_IAT_RVA, &mut caller);
+    rip_op(&[0x48, 0x8d, 0x0d], DATA + 0x20, &mut caller);
+    caller.extend_from_slice(&[0xba, 9, 0, 0, 0]);
+    rip_op(&[0xff, 0x15], NAMED_IAT_RVA, &mut caller);
+    rip_op(&[0xf3, 0x0f, 0x58, 0x05], DATA + 0x60, &mut caller); // addss xmm0, [rip + data]
+    rip_op(&[0x48, 0x8d, 0x05], DATA + 0x60, &mut caller); // distinct address materialization
+    caller.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]); // add rsp, 40; ret
+    image.section(".text", ENTRY_RVA, 0x200, CODE, caller);
+    let mut table = vec![0; 0x110];
+    table[..8].copy_from_slice(&va(LOCATOR).to_le_bytes());
+    table[8..16].copy_from_slice(&va(ENTRY_RVA).to_le_bytes());
+    table[64..68].copy_from_slice(&1u32.to_le_bytes());
+    table[76..80].copy_from_slice(&DATA.to_le_bytes());
+    table[80..84].copy_from_slice(&(TABLE_PAGE + 96).to_le_bytes());
+    table[84..88].copy_from_slice(&LOCATOR.to_le_bytes());
+    for (off, word) in [(104, 1u32), (108, TABLE_PAGE + 112), (112, TABLE_PAGE + 120), (120, DATA)] {
+        table[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    table[0x100..0x106].copy_from_slice(b"hello\0");
+    image.section(".vtbl", TABLE_PAGE, 0x200, READ_ONLY, table);
+    let mut data = vec![0; 0x64];
+    data[16..32].copy_from_slice(b".?AVPlayLayer@@\0");
+    data[0x20..0x26].copy_from_slice(&[b'H', 0, 0xe9, 0, 0, 0]);
+    data[0x60..0x64].copy_from_slice(&1.5f32.to_le_bytes());
+    image.section(".data", DATA, 0x200, READ_WRITE, data);
+    fs::write(&source, image.build())?;
+
+    let library = scratch.0.join(DLL);
+    let library_index = scratch.0.join("library.index");
+    let mut dll = PeBuilder::new(true);
+    dll.module_name = DLL;
+    dll.exports.push(Export { ordinal: 1, name: Some(MANGLED), target: ExportTarget::Code(ENTRY_RVA) });
+    dll.section(".text", ENTRY_RVA, 0x200, CODE, vec![0x48, 0x89, 0xc8, 0xc3]); // mov rax, rcx; ret
+    fs::write(&library, dll.build())?;
+    custom_ir(&["pe", path_arg(&library), "--index-all", "--index-exports", "--assume-default-mxcsr", "--index-out", path_arg(&library_index)]);
+    let link = format!("{DLL}={}", path_arg(&library_index));
+    let build = |path: &Path, extra: &[&str]| {
+        let args = ["pe", path_arg(&source), "--index-all", "--index-reusable", "--assume-default-mxcsr", "--index-out", path_arg(path)];
+        custom_ir(&[args.as_slice(), extra].concat());
+        fs::read(path).expect("index bytes")
+    };
+    let serial = scratch.0.join("serial.index");
+    let bytes = build(&serial, &["--jobs", "1"]);
+    for jobs in ["4", "8", "12"] {
+        assert_eq!(build(&scratch.0.join(format!("jobs-{jobs}.index")), &["--jobs", jobs]), bytes, "jobs {jobs}");
+    }
+    let reused = scratch.0.join("reused.index");
+    let profile = scratch.0.join("reused-profile.json");
+    assert_eq!(build(&reused, &["--reuse-index", path_arg(&serial), "--jobs", "8", "--profile-out", path_arg(&profile)]), bytes);
+    let replay: Value = serde_json::from_slice(&fs::read(profile)?)?;
+    assert!(replay["run"]["reused_sccs"].as_u64().is_some_and(|count| count > 0));
+    let linked = scratch.0.join("linked.index");
+    build(&linked, &["--link", &link]);
+
+    let raw = format!("{DLL}!{MANGLED}");
+    let read = Index::read(bytes.as_slice())?;
+    let row = read.functions.iter().find(|row| row.name == "constructor").expect("constructor row");
+    assert!(row.accesses.iter().any(|access| access.base.wrapping_add_signed(access.offset) == va(DATA + 0x60)));
+    let distinct: Vec<_> = row.data_refs.iter().filter(|reference| reference.addr == va(DATA + 0x60))
+        .map(|reference| reference.source.map(|pc| pc.1)).collect();
+    assert!(!distinct.is_empty() && !distinct.contains(&Some(va(ENTRY_RVA + 40))), "{distinct:x?}");
+    for index in [&serial, &linked] {
+        let index = path_arg(index);
+        let run = |args: &[&str]| custom_ir(&[&["query", index][..], args].concat());
+        let find = run(&["--find", "Sprite::create"]);
+        assert!(find.contains(&raw) && find.contains("[PE]") && !find.contains("[ELF]"), "{find}");
+        let found: Value = serde_json::from_str(&run(&["--find", "Sprite::create", "--format", "json"]))?;
+        assert_eq!(found["objects"][0]["id"], raw);
+        assert_eq!(found["objects"][0]["display"], "Ui::Sprite::create");
+        assert_eq!(found["objects"][0]["provenance"], "pe_import");
+        for flag in ["--callers", "--who-touches"] {
+            let demangled = run(&[flag, "Sprite::create"]);
+            assert_eq!(run(&[flag, &raw]), demangled);
+            assert!(demangled.contains("constructor"), "{demangled}");
+        }
+        let rtti: Value = serde_json::from_str(&run(&["--find", "PlayLayer", "--format", "json"]))?;
+        assert_eq!(rtti["objects"][0]["base"], va(TABLE));
+        assert_eq!(rtti["objects"][0]["provenance"], "rtti");
+        assert!(run(&["--find", "PlayLayer"]).contains("[RTTI]"));
+        assert!(run(&["--who-touches", "PlayLayer"]).contains("constructor"));
+        let refs: Value = serde_json::from_str(&run(&["--xrefs", "PlayLayer", "--format", "json"]))?;
+        assert!(refs["references"].as_array().expect("references").iter().any(|r| r["kind"] == "call_argument_value" && r["function_name"] == "constructor"));
+        let scalar: Value = serde_json::from_str(&run(&["--xrefs", "7", "--format", "json"]))?;
+        assert_eq!(scalar["references"], json!([]));
+        let witnesses: Value = serde_json::from_str(&run(&["--xrefs", &address(DATA + 0x60), "--format", "json"]))?;
+        let witnesses = witnesses["references"].as_array().expect("references");
+        assert!(witnesses.iter().any(|r| r["kind"] == "read" && r["source"] == json!([arch_x86::LONG.0, va(ENTRY_RVA + 40)])));
+        assert!(witnesses.iter().any(|r| r["kind"] == "operand" && r["source"] != json!([arch_x86::LONG.0, va(ENTRY_RVA + 40)])));
+        let from: Value = serde_json::from_str(&run(&["--refs-from", "constructor", "--format", "json"]))?;
+        let data = from["references"].as_array().expect("referenced data");
+        assert!(data.iter().any(|r| r["address"] == va(TABLE) && r["label"].as_str().is_some_and(|s| s.contains("PlayLayer"))));
+        assert!(!data.iter().any(|r| r["address"] == 7 || r["address"] == 9));
+        let calls: Value = serde_json::from_str(&run(&["--call-sites", "Sprite::create", "--format", "json"]))?;
+        let calls = calls["call_sites"].as_array().expect("call sites");
+        assert_eq!(calls.len(), 2);
+        for (row, (rva, arg, call_pc)) in calls.iter().zip([(TABLE, 7, 16), (DATA + 0x20, 9, 34)]) {
+            assert_eq!(row["call_pc"], json!([arch_x86::LONG.0, va(ENTRY_RVA + call_pc)]));
+            let args = row["args"].as_array().expect("call arguments");
+            let constant = |reg| args.iter().find(|arg| arg["register"] == reg).expect("argument register")["value"]["v"].clone();
+            assert_eq!(constant(arch_x86::WIN64.args[0].0), va(rva));
+            assert_eq!(constant(arch_x86::WIN64.args[1].0), arg);
+        }
+        let field = format!("{}..{}", address(DATA + 0x60), address(DATA + 0x64));
+        let layout: Value = serde_json::from_str(&run(&["--global-struct", &field, "--pe", path_arg(&source), "--format", "json"]))?;
+        assert_eq!(layout["initial-image-bytes"]["immutable"], false);
+        assert_eq!(layout["initial-image-bytes"]["section"], ".data");
+        assert_eq!(layout["initial-image-bytes"]["hex"], "0000c03f");
+        assert_eq!(layout["fields"][0]["type_hints"], json!(["f32"]));
+        assert_eq!(run(&["--top-globals"]), run(&["--top-globals", "20"]));
+    }
+    for (rva, length, section, encoding, content, immutable) in [
+        (TABLE_PAGE + 0x100, "6", ".vtbl", "utf8", "hello", true),
+        (DATA + 0x20, "6", ".data", "utf16le", "Hé", false),
+    ] {
+        let preview: Value = serde_json::from_str(&custom_ir(&["read-bytes", "--pe", path_arg(&source),
+            "--address", &address(rva), "--length", length, "--format", "json"]))?;
+        assert_eq!(preview["section"], section);
+        assert_eq!(preview[encoding], content);
+        assert_eq!(preview["immutable"], immutable);
+    }
+    for (rva, length) in [(0x8000, "64"), (TABLE_PAGE + 0x1ff, "2"), (DATA, "4097"), (DATA, "0")] {
+        assert!(!invoke(&["read-bytes", "--pe", path_arg(&source), "--address", &address(rva), "--length", length]).status.success());
+    }
+    Ok(())
+}

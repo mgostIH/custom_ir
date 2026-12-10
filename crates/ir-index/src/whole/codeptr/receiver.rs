@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ir_analysis::codeptr::{Conditions, DispatchReceiver};
-use ir_core::{ast::{Access, BlockId, Endian, Width}, provenance::Address};
+use ir_core::{ast::{BlockId, Width}, provenance::Address};
 use ir_passes::ReadOnlyImage;
 
 use super::{Collected, MAX_DISPATCH_WORDS, leaf::LeafVtables};
+use super::super::rtti::{integer, locator};
 
-const MAX_HIERARCHY: u32 = 256;
-const MAX_FAMILY_BASES: usize = MAX_HIERARCHY as usize;
+const MAX_FAMILY_BASES: usize = crate::whole::rtti::MAX_HIERARCHY as usize;
 const MAX_MEMBERSHIP_READS: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -37,37 +37,12 @@ struct Hierarchy {
     bases: BTreeSet<u64>,
 }
 
-fn integer(image: &ReadOnlyImage<'_>, at: u64, width: Width) -> Option<u64> {
-    image.read(at, Access { width, endian: Endian::Little, align: width.bits() / 8 }).map(|bits| bits.low_u64())
-}
-
-// MSVC x64 revision-1 complete-object locator. Its self RVA provides the
-// image base even after relocation; no type names or symbol exports are needed.
 fn hierarchy(image: &ReadOnlyImage<'_>, table: u64) -> Option<Hierarchy> {
-    let locator = integer(image, table.checked_sub(8)?, Width::B64)?;
-    let word = |at: u64, off: u64| u32::try_from(integer(image, at.checked_add(off)?, Width::B32)?).ok();
-    if word(locator, 0)? != 1 || word(locator, 8)? != 0 { return None; }
-    let primary = word(locator, 4)? == 0;
-    let base = locator.checked_sub(u64::from(word(locator, 20)?))?;
-    if !base.is_multiple_of(4096) { return None; }
-    let rva = |at, off| base.checked_add(u64::from(word(at, off)?));
-    let class = rva(locator, 12)?;
-    let desc = rva(locator, 16)?;
-    if word(desc, 0)? != 0 { return None; }
-    let count = word(desc, 8)?;
-    if !(1..=MAX_HIERARCHY).contains(&count) { return None; }
-    let array = rva(desc, 12)?;
+    let locator = locator(image, table)?;
+    if locator.constructor_offset != 0 { return None; }
     let mut bases = BTreeSet::new();
-    for i in 0..count {
-        let entry = rva(array, u64::from(i) * 4)?;
-        let member = rva(entry, 0)?;
-        let descendants = word(entry, 4)?;
-        if descendants >= count - i || i == 0 && (member != class || descendants != count - 1) {
-            return None;
-        }
-        bases.insert(member);
-    }
-    Some(Hierarchy { primary, bases })
+    crate::whole::rtti::visit_bases(image, &locator, 16, |base| { bases.insert(base); })?;
+    Some(Hierarchy { primary: locator.primary, bases })
 }
 
 #[derive(Default)]
@@ -238,6 +213,7 @@ impl Scopes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ir_core::ast::{Access, Endian};
 
     #[test]
     fn receiver_scope_preserves_sibling_overrides_and_unknown_tables() {
@@ -311,8 +287,8 @@ mod tests {
         let mut bytes = [0; 0x100];
         let mut put = |off: usize, value: u32| bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
         // Revision-1 locator at RVA 0x10, single base descriptor at RVA 0x50.
-        for (off, value) in [(0x10, 1), (0x1c, 0x60), (0x20, 0x30), (0x24, 0x10),
-            (0x38, 1), (0x3c, 0x40), (0x40, 0x50), (0x50, 0x60), (0x78, 0x1010), (0x88, 0x4000)] {
+        for (off, value) in [(0x10, 1), (0x1c, 0xa0), (0x20, 0x30), (0x24, 0x10),
+            (0x38, 1), (0x3c, 0x40), (0x40, 0x50), (0x50, 0xa0), (0x78, 0x1010), (0x88, 0x4000)] {
             put(off, value);
         }
         let spans = [(0x1000, bytes.as_slice())];
@@ -321,7 +297,7 @@ mod tests {
         let scopes = Scopes::recover(Some(loader), Some(&image), &collected, [table].into_iter(),
             &|slot| slot == table, &|pc| pc == owner.pc);
         assert_eq!(scopes.scope(owner, &collected[&owner], DispatchReceiver::Entry), Some(Scope::Family(0)));
-        assert_eq!(scopes.family(0), &BTreeSet::from([0x1060]));
+        assert_eq!(scopes.family(0), &BTreeSet::from([0x10a0]));
         Ok(())
     }
 
@@ -334,7 +310,7 @@ mod tests {
         let owner = at(0x4000);
         // ICF folds A::f and B::f to owner. D1 : A, X and D2 : B, X
         // list owner; D3 : A overrides f and calls A::f directly.
-        let table = |rva| 0x1000 + rva + 0x80;
+        let table = |rva| 0x1000 + rva + 0xc0;
         let layouts: [(u64, &[u32], u64, u64); 4] = [
             (0, &[0x600, 0x640, 0x660], 0x4010, owner.pc),
             (0x100, &[0x610, 0x650, 0x660], 0x4020, owner.pc),
@@ -350,13 +326,13 @@ mod tests {
             let r = rva as u32;
             let count = bases.len() as u32;
             for (off, value) in [(0x10, 1), (0x1c, bases[0]), (0x20, r + 0x30), (0x24, r + 0x10),
-                (0x38, count), (0x3c, r + 0x40), (0x54, count - 1), (0x78, 0x1010 + r),
-                (0x80, method as u32), (0x88, slot as u32)] {
+                (0x38, count), (0x3c, r + 0x40), (0x54, count - 1), (0xb8, 0x1010 + r),
+                (0xc0, method as u32), (0xc8, slot as u32)] {
                 put(off, value);
             }
             for (i, &base) in bases.iter().enumerate() {
-                put(0x40 + i * 4, r + 0x50 + i as u32 * 8);
-                put(0x50 + i * 8, base);
+                put(0x40 + i * 4, r + 0x50 + i as u32 * 0x20);
+                put(0x50 + i * 0x20, base);
             }
         }
         let spans = [(0x1000, bytes.as_slice())];
@@ -422,7 +398,8 @@ mod tests {
         let abi = &arch_x86::WIN64;
         let block = BlockId(0);
         for (contract, save, scoped) in [
-            (AbiPrivateLocals, "add %sp, 16:bv64", false),
+            (AbiPrivateLocals, "add %sp, 40:bv64", false), // Just beyond the incoming home.
+            (AbiPrivateLocals, "add %sp, 16:bv64", true), // Within the incoming home.
             (StrictFlatMemory, "sub %sp, 8:bv64", false),
             (AbiPrivateLocals, "sub %sp, 8:bv64", true),
         ] {

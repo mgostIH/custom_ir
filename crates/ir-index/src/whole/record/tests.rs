@@ -109,6 +109,93 @@ fn global_witnesses_stay_with_the_memory_operation_across_calls() -> Result<(), 
 }
 
 #[test]
+fn direct_site_arguments_keep_exact_frame_loaded_word_and_forwarded_register_origins() -> Result<(), String> {
+    use crate::{CallArgValue, CallSiteArg};
+    let (a, b) = (at(0x1000), at(0x1100));
+    let fs = BTreeMap::from([
+        (a, parse("fn @caller() -> () {
+            entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %entry: bv32 = read_reg[3, bv32]
+                %word: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+                %frame: bv32 = add %sp, 16:bv32
+                %global: bv32 = add %word, 8:bv32
+                %param: bv32 = add %entry, 4:bv32
+                write_reg[0, bv32] %frame
+                write_reg[1, bv32] %global
+                write_reg[2, bv32] %param
+                write_reg[3, bv32] 17:bv32
+                call 0:bv32, 4352:bv32, done
+            done:
+                ret
+        }")?),
+        (b, parse("fn @callee() -> () {
+            entry:
+                %a: bv32 = read_reg[0, bv32]
+                %b: bv32 = read_reg[1, bv32]
+                %c: bv32 = read_reg[2, bv32]
+                %d: bv32 = read_reg[3, bv32]
+                %byte: bv8 = trunc[bv8] %d
+                write_mem[bv8, le, align=1] %a, %byte
+                write_mem[bv8, le, align=1] %b, %byte
+                write_mem[bv8, le, align=1] %c, %byte
+                ret
+        }")?),
+    ]);
+    let analysis = analyze(&fs, &AAPCS)?;
+    let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(),
+        &BTreeMap::new(), Default::default())?;
+    let block = BlockId(0);
+    let args = call_site_args(&analysis.ranges[&a], block, &region.arguments[&(a, block)], AAPCS.args, &AAPCS);
+    assert_eq!(args, [
+        CallSiteArg { register: 0, value: CallArgValue::Frame { off: 16 } },
+        CallSiteArg { register: 1, value: CallArgValue::GlobalWord { base: 8192, off: 8 } },
+        CallSiteArg { register: 2, value: CallArgValue::Param { reg: 3, off: 4 } },
+        CallSiteArg { register: 3, value: CallArgValue::Const { v: 17 } },
+    ]);
+    Ok(())
+}
+
+#[test]
+fn exact_references_use_bounded_sorted_evidence_not_unmapped_constants() -> Result<(), String> {
+    let entry = at(0x1000);
+    let base = 0x4000;
+    let mut body = String::from("fn @many() -> () {\nentry:\n");
+    for i in (0..300).rev() {
+        writeln!(body, " write_mem[bv8, le, align=1] {}:bv32, 7:bv8", base + i).expect("append operation");
+    }
+    let fs = BTreeMap::from([(entry, parse(&(body + " ret\n}"))?)]);
+    let analysis = analyze(&fs, &AAPCS)?;
+    let source = Provenance::from([(inst(0, 299), [witness(at(0x1004))].into())]);
+    let (refs, truncated) = data_refs(&fs[&entry], Some(&source), &analysis.ranges[&entry], &|addr, _| (base..base + 300).contains(&addr));
+    assert!(truncated);
+    assert_eq!(refs, (0..crate::MAX_DATA_REFS).map(|i| crate::DataRef {
+        addr: base + i as u64, source: (i == 0).then_some(at(0x1004).into()),
+    }).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn address_operand_at_another_pc_survives_direct_access_deduplication() -> Result<(), String> {
+    let entry = at(0x1000);
+    let body = parse("fn @ref() -> () {
+        entry:
+            write_mem[bv8, le, align=1] 8192:bv32, 7:bv8
+            write_reg[0, bv32] 8192:bv32
+            ret
+    }")?;
+    let fs = BTreeMap::from([(entry, body)]);
+    let analysis = analyze(&fs, &AAPCS)?;
+    let first = at(0x1004);
+    let second = at(0x1008);
+    let provenance = Provenance::from([(inst(0, 0), [witness(first)].into()), (inst(0, 1), [witness(second)].into())]);
+    let (refs, _) = data_refs(&fs[&entry], Some(&provenance), &analysis.ranges[&entry],
+        &|addr, pc| addr == 8192 && pc != Some(first.into()));
+    assert_eq!(refs, [crate::DataRef { addr: 8192, source: Some(second.into()) }]);
+    Ok(())
+}
+
+#[test]
 fn sign_extension_and_logical_field_are_independent_wire_facts() -> Result<(), String> {
     let entry = Address { context: MIPS, pc: 4096 };
     let f = parse("fn @word_table(%index: bv32) -> () {

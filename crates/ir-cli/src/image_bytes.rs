@@ -1,0 +1,214 @@
+//! Inspect only mapped bytes in an explicitly supplied guest image.
+use std::{fs, io::{self, Write}, path::Path};
+
+use ir_index::{Header, display::ImagePreview};
+
+pub(crate) const DEFAULT_LENGTH: usize = 64;
+pub(crate) const MAX_LENGTH: usize = 4096;
+pub(crate) const USAGE: &str = "Usage: custom-ir read-bytes (--pe|--elf|--real|--n64) PATH --address ADDR \
+[--length N] [--format text|json] [--base HEX]\n\
+Read initial guest image bytes (default 64, maximum 4096). --real accepts a cartridge ROM or a matched image directory.";
+
+pub(crate) struct Span<'a> {
+    pub name: &'a str,
+    pub start: u64,
+    pub end: u64,
+    /// From the requested address, within this section (or load span).
+    pub bytes: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+enum Kind { Pe, Elf, Real, N64 }
+
+#[derive(Default)]
+pub(crate) struct Options {
+    image: Option<(Kind, String)>,
+    base: Option<u64>,
+}
+
+impl Options {
+    pub(crate) fn take(&mut self, flag: &str, args: &mut impl Iterator<Item = String>) -> Result<bool, String> {
+        let kind = match flag {
+            "--pe" => Kind::Pe, "--elf" => Kind::Elf, "--real" => Kind::Real, "--n64" => Kind::N64,
+            "--base" => {
+                let base = parse_address(&value(flag, args)?).ok_or("--base expects a hexadecimal load address")?;
+                if self.base.replace(base).is_some() { return Err("repeated --base".into()); }
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        let path = value(flag, args)?;
+        if self.image.replace((kind, path)).is_some() {
+            return Err("--pe, --elf, --real and --n64 are mutually exclusive".into());
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn is_set(&self) -> bool { self.image.is_some() || self.base.is_some() }
+
+    pub(crate) fn load(self) -> Result<Option<Image>, String> {
+        let Some((kind, path)) = self.image else {
+            return if self.base.is_some() { Err("--base requires --pe or --elf".into()) } else { Ok(None) };
+        };
+        if self.base.is_some() && !matches!(kind, Kind::Pe | Kind::Elf) { return Err("--base requires --pe or --elf".into()); }
+        let path = Path::new(&path);
+        let meta = fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if !meta.is_file() && !(matches!(kind, Kind::Real) && meta.is_dir()) {
+            return Err(format!("{}: expected a guest image file", path.display()));
+        }
+        let read = || fs::read(path).map_err(|error| format!("{}: {error}", path.display()));
+        let image = match kind {
+            Kind::Pe => Image::Pe(crate::pe::Executable::load(&read()?, self.base)?),
+            Kind::Elf => Image::Elf(crate::elf::Executable::load(&read()?, self.base)?),
+            Kind::Real => {
+                let bytes = if meta.is_dir() {
+                    let images = gba_image::read_images(path)?.ok_or("guest image directory lacks its cartridge ELF or ROM")?;
+                    let elf = gba_image::parse_elf(&images.elf)?;
+                    gba_image::verified_rom(&elf, &images.rom)?;
+                    images.rom
+                } else {
+                    ir_core::io::read_file(path, gba_image::MAX_ROM_BYTES).map_err(|e| format!("{}: {e}", path.display()))?
+                };
+                if bytes.is_empty() { return Err("empty cartridge ROM".into()); }
+                Image::Real { digest: digest(&bytes), bytes }
+            }
+            Kind::N64 => {
+                let image = crate::n64::image::Image::read(path)?;
+                let digest = crate::inspect::target::hex_digest(image.sha1);
+                Image::N64 { image, digest }
+            }
+        };
+        Ok(Some(image))
+    }
+}
+
+pub(crate) enum Image {
+    Pe(crate::pe::Executable),
+    Elf(crate::elf::Executable),
+    Real { bytes: Vec<u8>, digest: String },
+    N64 { image: crate::n64::image::Image, digest: String },
+}
+
+impl Image {
+    pub(crate) fn check_index(&self, header: &Header) -> Result<(), String> {
+        let (sha1, target, origin) = match self {
+            Self::Pe(image) => (&image.digest, crate::inspect::target::Target::Win64.identity(), Some(image.origin(false))),
+            Self::Elf(image) => (&image.digest, crate::inspect::target::Target::X86.identity(), Some(image.origin(false))),
+            Self::Real { digest, .. } => (digest, crate::inspect::target::Target::Gba.identity(), None),
+            Self::N64 { digest, .. } => (digest, ("mips", "o32"), None),
+        };
+        if !sha1.eq_ignore_ascii_case(&header.sha1) || target != (header.isa.as_str(), header.abi.as_str())
+            || origin.is_some_and(|origin| !header.contracts.first().is_some_and(|contract| contract.starts_with(&origin)))
+        {
+            return Err("guest image digest, target or load placement does not match the index".into());
+        }
+        Ok(())
+    }
+
+    fn locate(&self, address: u64) -> Option<(u64, Span<'_>)> {
+        let span = match self {
+            Self::Pe(image) => image.byte_span(address)?,
+            Self::Elf(image) => image.byte_span(address)?,
+            Self::Real { bytes, .. } => {
+                let start = gba_image::ROM;
+                let end = start + bytes.len() as u64;
+                let offset = usize::try_from(address.checked_sub(start)?).ok()?;
+                Span { name: "cartridge ROM", start, end, bytes: bytes.get(offset..).filter(|bytes| !bytes.is_empty())? }
+            }
+            Self::N64 { image, .. } => {
+                let address = u32::try_from(address).map_or(address, |word| i64::from(word as i32) as u64);
+                let range = image.kernel_range();
+                if !range.contains(&address) { return None; }
+                let start = crate::n64::image::BOOT_START + (address - range.start) as usize;
+                return Some((address, Span { name: "boot payload", start: range.start, end: range.end,
+                    bytes: &image.normalized[start..start + (range.end - address) as usize] }));
+            }
+        };
+        Some((address, span))
+    }
+
+    pub(crate) fn read(&self, address: u64, length: usize) -> Result<ImagePreview, String> {
+        check_length(length)?;
+        let (address, span) = self.locate(address).ok_or_else(|| format!("address {address:#x} is not mapped in the guest image"))?;
+        if length > span.bytes.len() {
+            return Err(format!("range at {address:#x} of {length} bytes crosses section {:?} ending at {:#x}", span.name, span.end));
+        }
+        Ok(self.preview(address, span, length))
+    }
+
+    pub(crate) fn preview_at(&self, address: u64, length: usize) -> Option<ImagePreview> {
+        let (address, span) = self.locate(address)?;
+        let length = length.min(span.bytes.len()).min(MAX_LENGTH);
+        Some(self.preview(address, span, length))
+    }
+
+    fn preview(&self, address: u64, span: Span<'_>, length: usize) -> ImagePreview {
+        let immutable = match self {
+            Self::Pe(image) => image.immutable_bytes(address, length),
+            Self::Elf(image) => image.immutable_bytes(address, length),
+            Self::Real { .. } => address >= gba_image::FOLDABLE_START,
+            Self::N64 { .. } => false,
+        };
+        let bytes = &span.bytes[..length];
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        let digits = b"0123456789abcdef";
+        for &byte in bytes {
+            hex.push(char::from(digits[usize::from(byte >> 4)]));
+            hex.push(char::from(digits[usize::from(byte & 15)]));
+        }
+        let valid = std::str::from_utf8(bytes).unwrap_or_else(|error| {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("UTF-8 validator's prefix")
+        });
+        let utf8 = valid.chars().take_while(|&ch| printable(ch)).collect();
+        let words = bytes.as_chunks::<2>().0.iter().map(|&word| u16::from_le_bytes(word));
+        let utf16le = char::decode_utf16(words).map_while(|ch| ch.ok().filter(|&ch| printable(ch))).collect();
+        let section = span.name.chars().map(|ch| if printable(ch) { ch } else { '\u{fffd}' }).collect();
+        ImagePreview { address, length, section, section_start: span.start, section_end: span.end, immutable, hex, utf8, utf16le }
+    }
+}
+
+fn printable(ch: char) -> bool {
+    !ch.is_control() && !matches!(ch, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+fn digest(bytes: &[u8]) -> String { crate::inspect::target::hex_digest(arch_common::image_sha1(bytes)) }
+
+pub(crate) fn parse_address(text: &str) -> Option<u64> {
+    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    u64::from_str_radix(digits, 16).ok()
+}
+
+pub(crate) fn check_length(length: usize) -> Result<(), String> {
+    if !(1..=MAX_LENGTH).contains(&length) { return Err(format!("length must be in 1..={MAX_LENGTH} bytes")); }
+    Ok(())
+}
+
+fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {
+    args.next().filter(|value| !value.is_empty() && !value.starts_with("--")).ok_or_else(|| format!("{flag} requires a value"))
+}
+
+pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) -> Result<(), String> {
+    let (mut options, mut address, mut length, mut json) = (Options::default(), None, None, None);
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        if options.take(&flag, &mut args)? { continue; }
+        match (flag.as_str(), value(&flag, &mut args)?) {
+            ("--address", text) if address.is_none() => address = Some(parse_address(&text).ok_or("--address expects a hexadecimal guest address")?),
+            ("--length", text) if length.is_none() => length = Some(text.parse().map_err(|_| "--length expects a decimal byte count")?),
+            ("--format", format) if json.is_none() => json = Some(match format.as_str() {
+                "text" => false, "json" => true, _ => return Err("--format expects text or json".into()),
+            }),
+            _ => return Err(format!("unknown or repeated {flag}\n{USAGE}")),
+        }
+    }
+    let address = address.ok_or("read-bytes requires --address ADDR")?;
+    let length = length.unwrap_or(DEFAULT_LENGTH);
+    check_length(length)?;
+    let image = options.load()?.ok_or("read-bytes requires --pe, --elf, --real or --n64")?;
+    write_preview(out, &image.read(address, length)?, json.unwrap_or(false)).map_err(|e| e.to_string())
+}
+
+pub(crate) fn write_preview(out: &mut impl Write, preview: &ImagePreview, json: bool) -> io::Result<()> {
+    if json { serde_json::to_writer(&mut *out, preview)?; writeln!(out) } else { writeln!(out, "{preview}") }
+}

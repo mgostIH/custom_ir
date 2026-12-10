@@ -74,6 +74,10 @@ impl SccRecord {
     /// A replayable record has a digest, members in ascending order, and
     /// valid code-pointer locations.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_model(None)
+    }
+
+    pub(crate) fn validate_with_model(&self, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>) -> Result<(), String> {
         if self.digest.len() != 40 || !self.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("a component record's digest is no SHA-1".into());
         }
@@ -85,6 +89,12 @@ impl SccRecord {
         }
         for member in &self.members {
             member.row.validate_out_writes()?;
+            member.row.validate_refs()?;
+            if member.row.calls.iter().chain(member.edges.iter().map(|(_, edge)| edge))
+                .any(|edge| !edge.validate_args(member.row.failure.is_some(), model))
+            {
+                return Err(format!("invalid direct call-site arguments in component {}", self.digest));
+            }
             if let Some(export) = &member.export {
                 export.validate_remainder_claims()?;
                 // Dispatch windows are checked again after rebuilding the
