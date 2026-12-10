@@ -9,6 +9,172 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 24: guarded checks, callback evidence and banked ABI — freeze `167ec0e621`
+
+Rust freeze `167ec0e621b64ee28e7c82ef3f6da7c397f72d41`; baseline
+`3742ce84dc583bb70e47915dede1d4325e8e421b`; release CLI SHA-256
+`dc4a6d1f20bda6aac6907fba0b9eea5f340e7715caceaf9c8ad71437fba40a17`.
+The archive `~/.cache/custom_ir-round24-167ec0e621-evidence.tar.gz` contains
+678 files; SHA-256 `8266af85198b4af11e26f53fce45ee148ce4372fcff0c81a85df5f76de35e12a`.
+Every extracted SHA-256 was verified; it holds exactly four approved non-PE
+indexes and no guest binaries. See [PROFILE §26](PROFILE.md#26-round-24-callback-evidence-and-retained-sessions).
+
+| Track | What changed and what was checked before freeze |
+|---|---|
+| 0 — baseline and freeze | Baseline `3742ce84dc`, freeze `167ec0e621`; separate serial A/B and scaling runs, byte comparisons across jobs and reuse. No separate Track 0 Rust commit is identified in the range. |
+| 1 — CLI and proofs (`1323228`, `055b973`, `c242e02`, `8cc63b2`, `4ac1f01`, `854ebe5`, `4ec14f5`, `f1e50c3`) | Demangled lookup, resilient batches, root-only reports, field-budget fallback and distinct MXCSR guards. Review fixes validate receipts independently of declarations, carry register state through joins and backedges to observed terminators, require reachability for unread-input independence, and preserve fatal errors, root diagnostics and qualified find IDs. |
+| 2 — runtime contracts and allocation effects (`8f81e5f`, `437411c`, `48c84b6`, `9defa40`, `8fe1fdb`) | V18 transports bounded allocation lifetimes and conditional result fields through direct and linked calls. Review fixes distinguish open exits from declared termination, cut sink proofs at ordinary calls and trapping FP, retain potential aliases, require live sites for field disjointness and reject conflicting ELF names at one address. |
+| 3 — dispatch and callbacks (`7febffa`, `80057b7`, `08fe271`, `14428f77`, `a114ffa`, `f0c7bb1`, `9489f27`, `3e00f38`) | RTTI narrows comparable receiver families and retains unknown tables. Stored values and independently read immutable copy lanes corroborate callbacks without closing sites. Review fixes bound joins and phi walks, handle overlapping ICF families, require source-width alignment and keep possible frame aliases out of receiver scopes. A merged linked tail keeps the linked condition without falsely retaining a singleton witness. |
+| 4 — retained sessions (`1c50232`, `ec3d982`, `768e2eb`, `4b14718`) | Read-only bounded MCP stdio tools serve the bound archive or QIDX v3 session. Review fixes reject explicit null tool arguments, bind scorecards to the session, keep values out of flag parsing and share supported JSON option validation with the CLI. |
+| 5 — banked ABI (`27810a5`, `215abc2`, `167ec0e`) | FP/vector lanes enter reuse identity without changing integer stack-return receipt digests. Review fixes distinguish may-clobbers from definite FP results, retain FP liveness across substitution and unsafe continuations, include O32 leading FP arguments and both even FP return cells, and retain linked provenance for overlapping tail targets. |
+
+### Certification matrix and hygiene
+
+| Gate | Exit | Passed | Failed | Ignored | Wall s | Peak RSS KiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| clippy | 0 |  |  |  | 0.14 | 55272 |
+| workspace | 0 | 1631 | 0 | 33 | 109.25 | 786284 |
+| lean | 0 | 17 | 0 | 0 | 24.56 | 8370340 |
+| x86-native | 0 | 1 | 0 | 0 | 9.49 | 243456 |
+| fuzz | 0 | 44 | 0 | 2 | 77.69 | 951592 |
+| slot-join-0xdee95eed | 0 | 1 | 0 | 0 | 31.42 | 1904068 |
+| slot-join-0x1 | 0 | 1 | 0 | 0 | 0.17 | 48324 |
+| slot-join-0x5eed2121 | 0 | 1 | 0 | 0 | 0.18 | 48304 |
+| codeptr-0xdee95eed | 0 | 23 | 0 | 0 | 0.08 | 48492 |
+| codeptr-0x1 | 0 | 23 | 0 | 0 | 0.17 | 47436 |
+| codeptr-0x5eed2121 | 0 | 23 | 0 | 0 | 0.18 | 47564 |
+| benchmarks-receipt | 0 | 5 | 0 | 0 | 30.5 | 1389588 |
+| link | 0 | 11 | 0 | 0 | 0.85 | 584460 |
+| mcp | 0 | 7 | 0 | 0 | 0.44 | 568684 |
+| runtime-project | 0 | 3 | 0 | 0 | 0.08 | 24012 |
+
+```text
+native x86 seed=0xa6c8d331921e6f05, stubs=3742, native cases=248200, matched model runs=239344, subnormal inputs compared=33714, FpSubnormal=0, legacy subnormal guard=0, FpRoundingMode=0, unsupported=11376, mismatches=0
+```
+
+- **39/39** scaling comparisons and **7/7** incremental comparisons were
+  byte-identical; **11/11** reuse profiles reported `reuse_fallback: false`.
+- Freeze checkout and sibling `sat_solver` were clean; `Cargo.lock` was unchanged
+  from `28360ce`; the release SHA-256 was verified. No added unsafe outside
+  `crates/ir-cranelift/`; Lean source scan clear and rule proof axiom allowlist
+  passed. Added target-specific literal matches were confined to Rust tests.
+- No Clippy diagnostic; Cargo emitted baseline `sat_solver` manifest
+  lint-inheritance notices. Emerald and SM64 checks used binary images and
+  project metadata, not guest C, assembly or headers.
+
+### Live reverse-engineering and real-binary observations
+
+| A/B metric | sqlite3.alone | libcocos2d.alone | GeometryDash.alone | GeometryDash.linked | rust_hard |
+| --- | --- | --- | --- | --- | --- |
+| partial_indirect | 6 → 885 (879) | 2153 → 2150 (-3) | 3686 → 3737 (51) | 3684 → 3735 (51) | 135 → 141 (6) |
+| open_indirect | 2479 → 1600 (-879) | 766 → 765 (-1) | 30985 → 30934 (-51) | 30968 → 30917 (-51) | 205 → 199 (-6) |
+| closed_indirect | 90 → 90 (0) | 2218 → 2218 (0) | 60846 → 60846 (0) | 60823 → 60823 (0) | 1620 → 1620 (0) |
+| corroborated_slots | 0 → 15 (15) | 2140 → 2136 (-4) | 3653 → 3704 (51) | 3651 → 3702 (51) | 72 → 72 (0) |
+| unresolved_local | 655 → 607 (-48) | 1744 → 1393 (-351) | 5747 → 5346 (-401) | 5747 → 5346 (-401) | 305 → 302 (-3) |
+
+**SQLite.** Corroborated callback sites rose from 6 to 885 and corroborated
+candidate targets from 243 to 1166; neither implies closure. Mutex and I/O
+sites, then the `sqlite3_initialize` fallback and banked ABI excerpts:
+
+```text
+sqlite3_sleep@0x1800026e0/ctx0 bb5 0x180002714/ctx0 ComputedCall Field Corroborated targets=1 from 0x1800ed0a0 reason=candidates_not_exhaustive 0x180011230/ctx0
+sqlite3_sleep@0x1800026e0/ctx0 bb12 0x180002725/ctx0 ComputedCall Field Corroborated targets=1 from 0x1800ed0b0 reason=candidates_not_exhaustive 0x1800016c0/ctx0
+sqlite3_sleep@0x1800026e0/ctx0 bb15 0x180002735/ctx0 ComputedCall Field Corroborated targets=1 from 0x1800ed0c0 reason=candidates_not_exhaustive 0x1800016c0/ctx0
+0x1800b32d0@0x1800b32d0/ctx0 bb13 0x1800b3346/ctx0 ComputedCall TableRun Corroborated targets=1 slot=+0x28 vptr=+0x0 reason=shape_scoped_callback_table_slot 0x180005640/ctx0
+0x1800b32d0@0x1800b32d0/ctx0 bb17 0x1800b33cc/ctx0 ComputedCall TableRun Corroborated targets=2 slot=+0x18 vptr=+0x0 reason=shape_scoped_callback_table_slot 0x1800046a0/ctx0 0x18000bee0/ctx0
+  Notice: type-analysis budget: partial types (25 functions in partial regions, 0 widened; 0 callee summaries reduced, 0 withheld). Lifted IR and effects are retained.
+  MXCSR-control guards: 115 sites in 6 functions (--assume-default-mxcsr under the default-control precondition)
+  inputs [rcx, rdx, r8, r9, xmm2] {rcx: ptr -> S0; rdx: bits64; r8: unknown; r9: unknown; xmm2: bits128}
+  outputs [rax, xmm0] {rax: bits64; xmm0: bits128}
+  preserved [rbx, rdi, xmm6]; must-write []
+  outputs [rax] {rax: bits64}
+  return values (proved at every modeled return, for any caller):
+    rax:bv64 = 0x2e6eba
+```
+
+**Cocos.** `CCNode::setPosition` has 4 find matches; the point overload at
+`0x180004e60/ctx0` has no matching computed target site in that probe. The
+float overload and `CCNode::update` retain partial candidates. The latter
+exposes an FP argument and preserved vector register; `getPositionX` has an
+XMM result. The following site excerpts list only the targets printed on the
+first line for each site.
+
+```text
+unmodeled instructions: 24 functions; MXCSR-control guards: 5622 sites in 615 functions
+Matches for "CCNode::setPosition" (case-insensitive): 4 functions, 0 objects
+?setPosition@CCNode@cocos2d@@UEAAXMM@Z@0x180004e80/ctx0 bb1 0x180004ea0/ctx0 ComputedCall TableRun Corroborated targets=4 slot=+0xb8 vptr=+0x0 reason=slot_of_stored_readonly_tables 0x180004e60/ctx0 0x18005f180/ctx0 0x18007dd40/ctx0
+?update@CCNode@cocos2d@@UEAAXM@Z@0x1800055d0/ctx0 bb5 0x180005601/ctx0 ComputedCall TableRun Corroborated targets=21 slot=+0x60 vptr=+0x0 reason=slot_of_readonly_tables_stored_at_the_vptr_offset 0x180001f70/ctx0 0x1800036a0/ctx0 0x1800036d0/ctx0
+?update@CCNode@cocos2d@@UEAAXM@Z@0x1800055d0/ctx0 bb13 0x180005626/ctx0 ComputedCall TableRun Corroborated targets=10 slot=+0x30 vptr=+0x0 reason=slot_of_readonly_tables_stored_at_the_vptr_offset 0x180001f70/ctx0 0x1800036d0/ctx0 0x1800037b0/ctx0
+  inputs [rcx, r8, r9, xmm1, xmm2] {rcx: ptr -> S0; r8: unknown; r9: unknown; xmm1: unknown; xmm2: unknown}
+  inputs [rcx, rdx, r8, r9, xmm1] {rcx: ptr -> S0; rdx: bits64; r8: unknown; r9: bits64; xmm1: bits128}
+  preserved [rbx, xmm6]; must-write []
+  ABI inputs (rcx:ptr<Shape#0>:bv64) -> ABI results (xmm0:?:bv128)
+Matches for "CCSprite::create" (case-insensitive): 7 functions, 0 objects
+Matches for "CCSprite::create" (case-insensitive): 0 functions, 0 objects
+```
+
+**Rust.** `--root-only` printed the requested `PushConstOp::exec` body while
+retaining indexed evidence. The dependence verdict is for a different method,
+`PushConstOp::opcode`.
+
+```text
+depends-on bb0 (return):%2 (rax):rdi: INDEPENDENT (input register rdi is unread)
+Matches for "PushConstOp::exec" (case-insensitive): 1 functions, 0 objects
+  function _RNvXCslLo6bhQmdae_9rust_hardNtB2_11PushConstOpNtB2_9OpHandler4exec@0x55555556f120/ctx0 (rust_hard::PushConstOp::exec) [analyzed, returns 1, calls 2, unresolved-indirect, unknown-call, unknown-read, unknown-write, trap, read-input]
+Brief "x86-64 ELF" — canonical discovery L1; 60 analyzed / 60 discovered functions
+Indexed evidence: matched image, ISA and ABI; snapshot view="canonical" (report only; --verbose for assumptions)
+  ABI inputs (rcx:?:bv64, rdx:ptr<Shape#193>:bv64, rdi:ptr<Shape#3>:bv64) -> ABI results (rax:?:bv64, rdx:?:bv64, xmm0:?:bv128, xmm1:?:bv128)
+```
+
+**Classic Emerald.** `check --project` on `GetNatureFromPersonality` uses the
+proved `__umodsi3` guarded postcondition without replacing the call. The
+bounds verdict is `complete_bounds`.
+
+```text
+Function: GetNatureFromPersonality @ 0x0806d088 (thumb; from canonical discovery L1, 1 bound callee summaries), 2 blocks
+Contracts: image: immutable bytes as ROM tables; private stack: proved private frame (AbiPrivateLocals); memory: ordinary byte RAM; callee summaries: 0 applied, 1 calls kept; guarded receipt postconditions: 1
+  proved-receipt at bb0: normal-return register r0 is below the entry divisor when the divisor is at least 4; no call witness
+  call to __umodsi3 at 0x0806d08c kept: guarded postcondition is not an executable result model
+bounds bb1 (return):%14 (r0): unsigned [0x0, 0x18], signed [0, 24], known zero 0xffffffe0 one 0x0; complete: optimal for the projection; 12 solver calls
+```
+
+**MCP stdio (QIDX v3).** Initialization, stats and find succeeded. The two tool
+replies were not truncated (`original_bytes` 4547 and 220).
+
+```text
+{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"custom-ir","version":"0.1.0"}}}
+```
+
+**Opt-in packs.** Counts below are default → pack (delta). Unknown counts are
+function rows and return-register additions count per-row occurrences. The
+packs declare behavior; they do not verify the linked runtime bytes. See
+PROFILE for all metrics, including closed/open sites and increased failures.
+
+| Metric | GeometryDash.alone | GeometryDash.linked | libcocos2d.alone | rust_hard |
+| --- | --- | --- | --- | --- |
+| unknown_call | 15626 → 8164 (-7462) | 15146 → 7669 (-7477) | 3464 → 2637 (-827) | 474 → 415 (-59) |
+| unknown_read | 15668 → 8536 (-7132) | 15340 → 8208 (-7132) | 3964 → 3681 (-283) | 545 → 510 (-35) |
+| unknown_write | 15673 → 8544 (-7129) | 15317 → 8188 (-7129) | 3722 → 3441 (-281) | 523 → 490 (-33) |
+| failures | 7 → 9 (2) | 7 → 9 (2) | 0 → 0 (0) | 0 → 0 (0) |
+| return_registers | 210077 → 312175 (102098) | 226206 → 329438 (103232) | 59462 → 79702 (20240) | 9136 → 13907 (4771) |
+
+### Verification limits and Round 25 directions
+
+- The real `CCSprite::create()` factory withholds the returned vptr across
+  cyclic allocation retry and unclosed virtual `init()`/`autorelease()`.
+  Prove the cycle, call closure and retained lifetime before publishing a vptr.
+- `CCNode::setPosition(float, float)` falls back to 4 corroborated targets:
+  the Win64 home-space spill at `entry_sp+0x10` is not proved private by
+  `frame.rs`. Prove slot ownership and interference bounds before using it
+  as intact-receiver evidence.
+- Optional Track 3C did not land. Prioritize a bounded cyclic factory summary
+  with lifetime and call-closure controls, then repeat the real Cocos probes.
+- `--find CCSprite::create` finds no functions in either GeometryDash index
+  and 7 in the Cocos DLL index. The certification transcript does not give a
+  causal explanation. The result is consistent with lookup over the bound
+  index's own function catalog rather than cross-library search; a zero match
+  does not establish factory absence.
+
 ## Round 23: linked dispatch, scoped receipts, realigned frames & seekable queries — freeze `3742ce84dc58`
 
 Rust freeze `3742ce84dc583bb70e47915dede1d4325e8e421b`; baseline

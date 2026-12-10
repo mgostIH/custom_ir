@@ -65,7 +65,7 @@ graph LR
 | `ir-cranelift` | Native JIT/AOT from verified IR; the only `unsafe` block in the workspace |
 | `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |
 | `ir-fuzz` | Seeded verified-IR generator and the five-oracle differential test |
-| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `verify`, `check`, `n64`, `elf` (Linux x86-64 executables) |
+| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `verify`, `check`, `mcp`, `n64`, `elf` (Linux x86-64 executables) |
 | `arch-*` | Lifters: `arch-gba` (ARMv4T plus GBA bus), `arch-mips` (VR4300), `arch-x86` (x86-64 subset) |
 | `gba-image` | Verified GBA cartridge images: ARM32 ELF admission, ROM/ELF byte agreement, executable ARM/Thumb ranges, `--checkout` resolution |
 | `gba-replay` | mGBA trace replay through L0, canonical and fact-guided L1, and native code |
@@ -110,6 +110,10 @@ reports path observations, not whole-function equivalence. Its `receipt_applicat
 when exits are ambiguous. For O32 use `check --n64 --rom ROM --entry ADDR`;
 quote operands such as `'return:$v0'` in the shell. Load checks keep their trap branches.
 
+`check --project DIR` admits proved receipts and uses guarded bounds only where
+the caller discharges the guard, without replacing the call. A reachable
+observation can report `INDEPENDENT` when the selected input register is unread.
+
 N64 boot memory is mutable by default. To assume only selected bytes immutable,
 use `--project DIR` with `"immutable-boot-ranges"` in the manifest's `contracts`
 and `"memory": [{"start": …, "end": …, "kind": "immutable"}]`. Supply integer
@@ -123,7 +127,7 @@ evidence in a brief annotates live machine sites; it is not a proof premise.
 `--verbose` includes index assumptions. See [PROFILE §10](PROFILE.md#10-round-8-bounded-comparisons)
 for a measured example of choosing a narrower contract.
 
-In the current index schema (V17), a computed call or frame-verified virtual tail jump
+In index schema V18, a computed call or frame-verified virtual tail jump
 (`IndirectJump` leaving at the entry stack pointer with the return address in
 place) through a dispatch slot, `*(*(obj + vptr) + slot)`, records the slot
 displacement and, when known, the non-stack `vptr` displacement, printed as
@@ -145,12 +149,27 @@ subobject, which reads at another displacement than the constructor's store. A
 table whose prefix runs through code the catalog never admitted, such as a leaf
 method without unwind data, stops at that word.
 
-Schema V17 library indexes (`--index-exports`) also carry bounded dispatch
+Library indexes (`--index-exports`) also carry bounded dispatch
 table prefixes for immutable table addresses written by exported routines.
 With `--link`, a caller's known object initializer can supply the table used
 at a specific indirect site. The resulting `linked-library` candidate names
 the library's table and slot; it does not close the site or prove it executes.
 An unresolved slot or conflicting initializer is not a linked target.
+
+V18 carries bounded fresh-object evidence. Runtime packs are opt-in declarations,
+not proofs of runtime bytes: `noreturn` ends the normal continuation and
+`FreshRegion` describes bounded allocation results. `make_project.py
+--include-local-symbols --elf ELF` opts into binding unambiguous local runtime
+symbols. ABI reports distinguish banked FP/vector lanes from other register
+effects; a possible clobber is not a definite result.
+
+`query --find` searches demangled names as well as indexed symbol spellings.
+`query INDEX --batch --keep-going --batch-format jsonl` keeps a session across
+request errors. `custom-ir mcp` exposes read-only stdio tools backed by a retained
+archive or QIDX v3 session. `inspect --root-only` limits printed bodies to the
+requested roots; field-budget fallback retains lifted IR and effects with partial
+types. MXCSR-control guards are separate from unmodeled instructions;
+`--assume-default-mxcsr` omits those guards under the default-control precondition.
 
 `query INDEX --function NAME` accepts scoped Rust v0 (`_R...`) selectors.
 Decoded paths include inherent and trait methods, while the output retains
@@ -647,6 +666,8 @@ their regeneration commands.
 ## Further reading
 
 - [Round 23 report](REPORT.md#round-23-linked-dispatch-scoped-receipts-realigned-frames--seekable-queries--freeze-3742ce84dc58): V17 linked dispatch evidence, strict Win64 leaf roots, scoped receipts, dynamically realigned frames and seekable queries
+- [Round 24 report](REPORT.md#round-24-guarded-checks-callback-evidence-and-banked-abi--freeze-167ec0e621): V18, QIDX v3, MCP and real-binary findings
+- [Round 24 measurements](PROFILE.md#26-round-24-callback-evidence-and-retained-sessions): A/B, scaling, reuse, latency and runtime packs
 - [`PLAN.md`](PLAN.md): the original plan with a status map
 - [Round 23 measurements](PROFILE.md#25-round-23-exact-retypd-work-and-seekable-queries): baseline A/B, parallel scaling, incremental reuse and QIDX query latency
 - [`docs/HISTORY.md`](docs/HISTORY.md): milestone-by-milestone history and metrics
