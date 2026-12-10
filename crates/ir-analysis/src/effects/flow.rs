@@ -785,9 +785,8 @@ pub(super) fn origins<'a>(
                 let dst = known(address).and_then(singleton).map(Origins::from)
                     .or_else(|| narrowed(operand(&values, address)?, || known(address)));
                 let source = &inst.args[1];
-                state.fields.store(dst, access, known(source).and_then(crate::value::stored_value),
-                    operand(&values, source), width, out.closed.is_some());
-                if out.heap { state.fields.retain_live(&state.fresh); }
+                state.fields.store(dst, access, (known(source).and_then(crate::value::stored_value), operand(&values, source)),
+                    width, out.closed.is_some(), &state.fresh);
             }
             if let Some(p) = inst.results.first() {
                 let mut loss = CauseSet::default();
@@ -868,7 +867,7 @@ pub(super) fn origins<'a>(
                 } else { None };
                 if !state.fields.is_empty() {
                     budget.spend(callee.map_or(1, |e| e.memory_writes.len()))?;
-                    state.fields.killed_by(callee, &state.regs, abi.stack_pointer);
+                    state.fields.killed_by(callee, &state.regs, abi.stack_pointer, &state.fresh);
                 }
                 if let Some(callee) = callee.filter(|e| !e.out_writes.is_empty()) {
                     budget.spend(callee.out_writes.len())?;

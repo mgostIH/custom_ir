@@ -10,7 +10,7 @@ from make_project import bind
 
 
 class LocalElfSymbols(unittest.TestCase):
-    def fixture(self, hidden_alias):
+    def fixture(self, hidden_alias=False, conflicting_contract=False):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         folder = Path(scratch.name)
@@ -18,6 +18,8 @@ class LocalElfSymbols(unittest.TestCase):
         # Two local definitions of the same symbol can survive in the ELF.
         # The second address still has a different primary function-row name.
         first = ".type runtime,@function\nruntime: ret\n"
+        if conflicting_contract:
+            first = ".type alias,@function\nalias:\n" + first
         second = ".globl other\n.type other,@function\nother:\n"
         second += ".type runtime,@function\nruntime:\n" if hidden_alias else ""
         second += "ret\n"
@@ -39,11 +41,19 @@ class LocalElfSymbols(unittest.TestCase):
             ]:
                 out.write(json.dumps(row) + "\n")
         pack.write_text(json.dumps({"version": 1, **identity}) + '\n{"symbol":"runtime","noreturn":true}\n', encoding="utf-8")
+        if conflicting_contract:
+            with pack.open("a", encoding="utf-8") as out:
+                out.write('{"symbol":"alias","noreturn":true}\n')
         return index, pack, elf, entry
 
     def test_rejects_an_elf_alias_hidden_by_another_function_row_name(self):
         index, pack, elf, _ = self.fixture(hidden_alias=True)
         with self.assertRaisesRegex(ValueError, "ambiguous local runtime contract for 'runtime'"):
+            bind(index, pack, True, elf=elf)
+
+    def test_rejects_different_contract_names_at_one_elf_address(self):
+        index, pack, elf, _ = self.fixture(conflicting_contract=True)
+        with self.assertRaisesRegex(ValueError, "ambiguous local runtime contracts 'alias' and 'runtime' at 0x401000"):
             bind(index, pack, True, elf=elf)
 
     def test_binds_an_unambiguous_name_only_with_its_original_elf(self):

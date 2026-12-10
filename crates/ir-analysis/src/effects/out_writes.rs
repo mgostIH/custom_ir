@@ -4,6 +4,7 @@ use super::{Effects, MemoryRegion, RegionBase};
 use crate::{fx::FxHashMap, stride::AddressArithmetic, value::AbsVal};
 use arch_common::Abi;
 use ir_core::ast::{Access, BlockId, RegId, Width};
+use std::collections::BTreeSet;
 
 /// Maximum number of fields kept on any edge or in a published summary.
 pub const MAX_OUT_WRITES: usize = 8;
@@ -70,7 +71,12 @@ pub(crate) fn clear_of_field(pointer: Width, field: i64, field_width: Width, off
     distance(field, start) >= field_bytes && distance(start, field) >= bytes + below
 }
 
-fn distinct(field: MemoryRegion, access: MemoryRegion) -> bool {
+fn distinct(field: MemoryRegion, access: MemoryRegion, live: &BTreeSet<super::FreshSite>) -> bool {
+    // A retired origin can still be held in SSA or a register, and a later
+    // allocation can reuse its address.
+    if [field.base, access.base].into_iter().any(|base| matches!(base, RegionBase::Fresh(site) if !live.contains(&site))) {
+        return false;
+    }
     if matches!((field.base, access.base), (RegionBase::Fresh(_), RegionBase::Stack) | (RegionBase::Stack, RegionBase::Fresh(_))) {
         return field.within_fresh() && access.within_fresh();
     }
@@ -105,7 +111,7 @@ impl Fields {
     pub(super) fn copy_from(&mut self, other: &Self) { self.0.clone_from(&other.0); }
 
     pub(super) fn clear(&mut self) { self.0.clear(); }
-    pub(super) fn retain_live(&mut self, live: &std::collections::BTreeSet<super::FreshSite>) {
+    pub(super) fn retain_live(&mut self, live: &BTreeSet<super::FreshSite>) {
         self.0.retain(|field| !matches!(field.region.base, RegionBase::Fresh(site) if !live.contains(&site)));
     }
 
@@ -149,7 +155,7 @@ impl Fields {
 
     /// A later call can preserve a field only if every one of its possible
     /// writes has a disjoint exact place, even when it also exports new facts.
-    pub(super) fn killed_by(&mut self, callee: Option<&Effects>, regs: &FxHashMap<RegId, Origins>, stack: RegId) {
+    pub(super) fn killed_by(&mut self, callee: Option<&Effects>, regs: &FxHashMap<RegId, Origins>, stack: RegId, live: &BTreeSet<super::FreshSite>) {
         let Some(callee) = callee else { self.clear(); return };
         for &write in &callee.memory_writes {
             if self.is_empty() { break; }
@@ -163,9 +169,9 @@ impl Fields {
             };
             if let Some(reg) = reg {
                 let Some(held) = regs.get(&reg) else { self.clear(); break };
-                self.0.retain(|field| held.iter().all(|loc| write.at(loc).is_some_and(|at| distinct(field.region, at))));
+                self.0.retain(|field| held.iter().all(|loc| write.at(loc).is_some_and(|at| distinct(field.region, at, live))));
             } else {
-                self.0.retain(|field| distinct(field.region, write));
+                self.0.retain(|field| distinct(field.region, write, live));
             }
         }
     }
@@ -221,14 +227,18 @@ impl Fields {
 
     /// Invalidate also for writes with no new fact (unknown payload, partial
     /// overlap, byte-order change, strided address, or unknown address).
-    pub(super) fn store(&mut self, dst: Option<Origins>, access: Access, value: Option<AbsVal>, origins: Option<Origins>, pointer: Width, summarize: bool) {
-        self.0.retain(|field| dst.is_some_and(|places| places.iter().all(|loc| distinct(field.region, loc.access(access.width)))));
+    pub(super) fn store(&mut self, dst: Option<Origins>, access: Access, payload: (Option<AbsVal>, Option<Origins>),
+        pointer: Width, summarize: bool, live: &BTreeSet<super::FreshSite>,
+    ) {
+        self.0.retain(|field| dst.is_some_and(|places| places.iter().all(|loc| distinct(field.region, loc.access(access.width), live))));
+        let (value, origins) = payload;
         // A field's claim assumes its address is a multiple of its size.
         let bits = access.width.bits();
         if bits > 64 || !bits.is_multiple_of(8) || !(bits / 8).is_power_of_two() { return; }
         let Some(loc) = dst.and_then(|set| set.single().or_else(|| super::origin::fresh_origin(set).map(|(loc, _)| loc)))
             .filter(|loc| loc.width == pointer && loc.step == 0 && loc.arithmetic == AddressArithmetic::Native
-                && (matches!(loc.base, RegionBase::Fresh(_)) || summarize && matches!(loc.base, RegionBase::Register(_))))
+                && (matches!(loc.base, RegionBase::Fresh(site) if live.contains(&site))
+                    || summarize && matches!(loc.base, RegionBase::Register(_))))
         else { return; };
         if !loc.access(access.width).within_fresh() { return; }
         let value = value.filter(|v| v.width() == access.width && *v != AbsVal::top(access.width));
@@ -341,7 +351,7 @@ pub(super) fn lend(frame: &crate::frame::Frame, block: BlockId, abi: &Abi<'_>, s
             let callee_local = stack && write.offset <= -i64::from(write.width.bits().div_ceil(8));
             if !callee_local && !fits(placed) { return false; }
             if !stack && reg == out.register && placed == region { return true; }
-            distinct(region, placed)
+            distinct(region, placed, &state.fresh)
         });
         if safe {
             fields.insert(Field { region, access: out.access, value: out.value, origins: state.returned(&out.origins), dispatch_table: None });
@@ -460,14 +470,17 @@ mod tests {
         let access = Access { width: Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
         let mut fields = Fields::default();
         let value = |n| Some(AbsVal::constant(Width::B32, n));
-        fields.store(Some(a.into()), access, value(1), None, Width::B32, false);
-        fields.store(Some(b.into()), access, value(2), None, Width::B32, false);
+        let live = [a.base, b.base].into_iter().filter_map(|base| {
+            if let RegionBase::Fresh(site) = base { Some(site) } else { None }
+        }).collect();
+        fields.store(Some(a.into()), access, (value(1), None), Width::B32, false, &live);
+        fields.store(Some(b.into()), access, (value(2), None), Width::B32, false, &live);
         assert_eq!(fields.returned(a.base, reg, 8)[0].value, value(1));
         assert_eq!(fields.returned(b.base, reg, 8)[0].value, value(2));
-        fields.store(Some(a.into()), access, None, None, Width::B32, false);
+        fields.store(Some(a.into()), access, (None, None), Width::B32, false, &live);
         assert!(fields.returned(a.base, reg, 8).is_empty());
         assert_eq!(fields.returned(b.base, reg, 8)[0].value, value(2));
-        fields.store(None, access, value(3), None, Width::B32, false);
+        fields.store(None, access, (value(3), None), Width::B32, false, &live);
         assert!(fields.returned(b.base, reg, 8).is_empty());
     }
 }

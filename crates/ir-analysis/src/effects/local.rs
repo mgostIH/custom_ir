@@ -182,7 +182,7 @@ fn normal_scope(f: &Function, key: Address, analysis: &Analysis) -> Scope {
     }
     let edge = |id, i| ranges.reachable_edge(f, id, i);
     let exit = |id, b: &ir_core::ast::Block| {
-        if !ranges.reachable(id) || b.insts.iter().any(|i| matches!(i.op, Op::Trap(_))) { Some(false) }
+        if !ranges.reachable(id) { Some(false) }
         else if sink(id, &b.term) { Some(true) }
         else { None }
     };
@@ -600,7 +600,7 @@ pub(super) fn local<'a, 'r>(
         }
         match &body.term {
             Term::Call {
-                context, target, ..
+                context, target, continuation,
             } => {
                 if dispatch && let Some(summary) = callee(block)
                     && analysis.calls.get(&(key, block)).is_some_and(|call| summary.out_write_safe(call.return_token_bit))
@@ -713,7 +713,13 @@ pub(super) fn local<'a, 'r>(
                         overwritten: state.overwritten,
                         token: analysis.calls[&(key, block)].return_token_bit,
                         returning_writes: analysis.returning_writes_at(key, block, target),
-                        returning_scope: scope.returning.as_ref().is_some_and(|returning| returning[n]),
+                        // This call is the one whose footprint is being projected.
+                        // Its return is conditional; later calls must not be crossed.
+                        returning_scope: scope.returning.as_ref().is_some_and(|returning| {
+                            !crate::extract::may_trap_before_term(body)
+                                && (returning[n] || (ranges.reachable_edge(f, block, 0)
+                                    && returning[continuation.block.0 as usize]))
+                        }),
                         through,
                     });
                 } else {

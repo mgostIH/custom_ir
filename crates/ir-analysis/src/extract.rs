@@ -511,8 +511,13 @@ fn reached_before_sinks(f: &Function, stops: &impl Fn(&Term) -> bool) -> Option<
     Some(reached)
 }
 
+pub(crate) fn may_trap_before_term(block: &Block) -> bool {
+    block.insts.iter().any(|i| matches!(i.op, Op::Trap(_) | Op::Fp(_)))
+}
+
 /// Least fixed point of blocks guaranteed to reach an accepted exit.
 /// Other leaves and any cycle without a cut edge stay out of the result.
+/// A call must itself be an accepted exit: it need not return to its continuation.
 pub(crate) fn must_reach(
     f: &Function,
     exit: impl Fn(BlockId, &Block) -> Option<bool>,
@@ -524,12 +529,14 @@ pub(crate) fn must_reach(
     let mut pending = Vec::new();
     for (n, block) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
+        if may_trap_before_term(block) { continue; }
         match exit(id, block) {
             Some(true) => {
                 reached[n] = true;
                 pending.push(n);
             }
             Some(false) => {}
+            None if matches!(block.term, Term::Call { .. }) => {}
             None => {
                 for (i, next) in block.term.edges().enumerate() {
                     if edge(id, i) {
@@ -578,24 +585,17 @@ pub(crate) fn interfaces(
                 known.get_mut(&a).expect("resident interface").declared_noreturn = true;
             }
         }
-        loop {
-            let mut changed = false;
-            for &a in &members {
-                if known[&a].declared_noreturn { continue; }
-                let f = &fs[&a];
-                let stops = |term: &Term| destination(term).is_some_and(|callee| {
-                    known.get(&callee).is_some_and(|i| i.declared_noreturn)
-                });
-                if f.blocks.iter().any(|b| stops(&b.term)) && must_reach(f, |_, b| {
-                    if b.insts.iter().any(|i| matches!(i.op, Op::Trap(_))) { Some(false) }
-                    else if stops(&b.term) { Some(true) }
-                    else { None }
-                }, |_, _| true)[0] {
-                    known.get_mut(&a).expect("resident interface").declared_noreturn = true;
-                    changed = true;
-                }
+        for &a in &members {
+            if known[&a].declared_noreturn { continue; }
+            let f = &fs[&a];
+            let stops = |term: &Term| destination(term).is_some_and(|callee| {
+                !members.contains(&callee) && known.get(&callee).is_some_and(|i| i.declared_noreturn)
+            });
+            if f.blocks.iter().any(|b| stops(&b.term)) && must_reach(f, |_, b| {
+                stops(&b.term).then_some(true)
+            }, |_, _| true)[0] {
+                known.get_mut(&a).expect("resident interface").declared_noreturn = true;
             }
-            if !changed { break; }
         }
         let stops = |term: &Term| destination(term).is_some_and(|callee| {
             known.get(&callee).is_some_and(|i| i.declared_noreturn)

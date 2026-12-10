@@ -105,6 +105,7 @@ def elf_function_names(path, sha1):
 
 def resolved_local_matches(names, by_symbol):
     matched = {}
+    by_address = {}
     for raw, alias in local_matches(names, by_symbol):
         if len(by_symbol[alias]) != 1 or len(names[raw]) != 1:
             raise ValueError(f"ambiguous local runtime contract for {alias!r}")
@@ -112,6 +113,9 @@ def resolved_local_matches(names, by_symbol):
         address = next(iter(names[raw]))
         if symbol in matched and matched[symbol] != address:
             raise ValueError(f"ambiguous local runtime symbol {alias!r}")
+        previous = by_address.setdefault(address, symbol)
+        if previous != symbol:
+            raise ValueError(f"ambiguous local runtime contracts {previous!r} and {symbol!r} at {address:#x}")
         matched[symbol] = address
         yield symbol, body, address
 

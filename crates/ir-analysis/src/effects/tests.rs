@@ -487,6 +487,58 @@ fn declared_sink_wrappers_must_reach_the_sink_instead_of_spinning() -> Result<()
 }
 
 #[test]
+fn ordinary_calls_before_declared_sinks_do_not_hide_writes() -> Result<(), String> {
+    let mixed = format!("fn @mixed(%return: bv1) -> () {{
+        entry: br_if %return, done, write
+        write:
+            write_mem[bv32, le, align=4] {SINK_STORE}:bv32, 7:bv32
+            call 0:bv32, 12288:bv32, sink
+        sink: call 0:bv32, 8192:bv32, done
+        done: ret
+    }}");
+    let effects = sink_fixture(&[(4096, &mixed), (12288, "fn @helper(%stop: bv1) -> () {
+        entry: br_if %stop, done, spin
+        spin: jump spin
+        done: ret
+    }")])?;
+    assert!(effects[&fixture_address(4096)].memory_writes.iter().any(|r| r.base == RegionBase::Global(SINK_STORE)));
+    Ok(())
+}
+
+#[test]
+fn recursive_call_before_declared_sink_does_not_make_a_declared_wrapper() -> Result<(), String> {
+    let effects = sink_fixture(&[(4096, "fn @recursive() -> () {
+        entry: call 0:bv32, 4096:bv32, sink
+        sink: call 0:bv32, 8192:bv32, sink
+    }")])?;
+    assert!(!effects[&fixture_address(4096)].declared_noreturn);
+    Ok(())
+}
+
+#[test]
+fn floating_point_before_declared_sink_blocks_pruning_and_promotion() -> Result<(), String> {
+    let body = format!("write_mem[bv32, le, align=4] {SINK_STORE}:bv32, 7:bv32
+        %r: bv32, %flags: bv5 = fadd[f32, ieee] 0:bv32, 0:bv32, %mode
+        call 0:bv32, 8192:bv32, done");
+    let mixed = format!("fn @mixed(%return: bv1, %mode: bv3) -> () {{
+        entry: br_if %return, done, sink
+        sink: {body}
+        done: ret
+    }}");
+    let wrapper = format!("fn @wrapper(%mode: bv3) -> () {{
+        entry: {body}
+        done: trap_exit[9]
+    }}");
+    let effects = sink_fixture(&[(4096, &mixed), (12288, &wrapper)])?;
+    for pc in [4096, 12288] {
+        let e = &effects[&fixture_address(pc)];
+        assert!(e.memory_writes.iter().any(|r| r.base == RegionBase::Global(SINK_STORE)));
+        assert!(!e.declared_noreturn);
+    }
+    Ok(())
+}
+
+#[test]
 fn caller_widens_a_pruned_callee_on_its_trapping_and_looping_paths() -> Result<(), String> {
     let mixed = format!("fn @mixed(%stop: bv1) -> () {{
         entry: br_if %stop, sink, done
@@ -501,12 +553,20 @@ fn caller_widens_a_pruned_callee_on_its_trapping_and_looping_paths() -> Result<(
         ("jump next", true),
         ("br_if %good, out, trap\n out: ret\n trap: trap_exit[9]", true),
         ("call 0:bv32, 16384:bv32, impossible\n impossible: ret", true),
+        ("call 0:bv32, 20480:bv32, out\n out: ret", true),
     ] {
         let caller = format!("fn @caller(%good: bv1) -> () {{
             entry: call 0:bv32, 4096:bv32, next
             next: {continuation}
         }}");
-        let effects = sink_fixture(&[(4096, &mixed), (12288, &caller), (16384, "fn @trap() -> () { entry: trap_exit[9] }")])?;
+        let effects = sink_fixture(&[
+            (4096, &mixed), (12288, &caller), (16384, "fn @trap() -> () { entry: trap_exit[9] }"),
+            (20480, "fn @helper(%stop: bv1) -> () {
+                entry: br_if %stop, done, spin
+                spin: jump spin
+                done: ret
+            }"),
+        ])?;
         let callee = &effects[&fixture_address(4096)];
         assert!(callee.normal_return_only && callee.memory_writes.is_empty() && !callee.unknown_memory_write);
         let caller = &effects[&fixture_address(12288)];
@@ -577,6 +637,68 @@ fn writing_through_a_second_factory_result_kills_the_first_results_field() -> Re
             assert_eq!(writes.len(), 1, "{writes:?}");
             assert!(writes.iter().any(|r| matches!(r.base, RegionBase::Fresh(site) if site.register == RegId(2))));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_write_after_reallocation_kills_dispatch_evidence() -> Result<(), String> {
+    use crate::project::contracts::Allocation;
+    use ir_core::text::parse;
+    use std::sync::Arc;
+    let (caller, alloc, release) = (fixture_address(4096), fixture_address(8192), fixture_address(12288));
+    let allocator = parse("fn @allocate() -> () {
+        entry:
+            %bytes: bv32 = read_reg[0, bv32]
+            %p: bv32 = havoc[bv32]
+            write_reg[0, bv32] %p
+            ret
+    }")?;
+    let releaser = parse("fn @release() -> () {
+        entry:
+            %p: bv32 = read_reg[0, bv32]
+            ret
+    }")?;
+    let transfers = super::Transfers { allocators: BTreeMap::from([
+        (alloc, Allocation::Allocate { bytes: 0, count: None, result: 0, nullable: false, zeroed: false }),
+        (release, Allocation::Release { pointer: 0, null_noop: true }),
+    ]), ..Default::default() };
+    let abi = &arch_gba::AAPCS;
+    let allocator_only = BTreeMap::from([(alloc, allocator)]);
+    let (analysis, schemes) = analyze_fixture(&allocator_only, abi, &BTreeMap::new(), None)?;
+    let mut effects = super::summarize_region(&allocator_only, &analysis, abi, &BTreeMap::new(), &transfers,
+        &BTreeMap::new(), Default::default())?.effects;
+    let mut allocator = effects.remove(&alloc).expect("analyzed allocator");
+    let table = 0x300_2000;
+    allocator.out_writes.push(super::OutWrite {
+        register: RegId(0), return_min_bytes: Some(8), offset: 0,
+        access: ir_core::ast::Access { width: Width::B32, endian: ir_core::ast::Endian::Little, align: 4 },
+        value: None, origins: Vec::new(), dispatch_table: Some(table),
+    });
+    let imports = BTreeMap::from([(alloc, Arc::new(allocator))]);
+    for (free, survives) in [("", true), ("call 0:bv32, 12288:bv32, birth\n birth:", false)] {
+        let f = parse(&format!("fn @caller() -> () {{
+            entry:
+                write_reg[0, bv32] 8:bv32
+                call 0:bv32, 8192:bv32, first
+            first:
+                %p: bv32 = read_reg[0, bv32]
+                {free}
+                write_reg[0, bv32] 8:bv32
+                call 0:bv32, 8192:bv32, second
+            second:
+                %q: bv32 = read_reg[0, bv32]
+                %before: bv32 = read_mem[bv32, le, align=4] %q
+                write_mem[bv32, le, align=4] %p, 99:bv32
+                %after: bv32 = read_mem[bv32, le, align=4] %q
+                ret
+        }}"))?;
+        let functions = BTreeMap::from([(caller, f), (release, releaser.clone())]);
+        let (analysis, _) = analyze_fixture(&functions, abi, &schemes, None)?;
+        let effects = super::summarize_region(&functions, &analysis, abi, &imports, &transfers,
+            &BTreeMap::new(), Default::default())?.effects;
+        let expected = vec![(table, false); 1 + usize::from(survives)];
+        assert_eq!(effects[&caller].dispatch_loads.values().copied().collect::<Vec<_>>(), expected);
     }
     Ok(())
 }
