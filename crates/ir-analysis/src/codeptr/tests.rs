@@ -123,7 +123,7 @@ fn receiver_forwarding_requires_the_entire_return_push_below_entry_sp() -> Resul
             closed_writes: &BTreeMap::new(), returns: &|_| None,
             indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
         };
-        let facts = collect_dispatch(&body, &ranges, &cx, &source);
+        let facts = collect_dispatch(&body, &ranges, &cx, DispatchContext { source: &source, preserves_entry_vptr: &|_| false });
         let expected = [(target, block, Conditions { stack_frame: true, ..Default::default() })];
         assert_eq!(facts.receiver_arguments, &expected[..usize::from(forwarded)]);
     }
@@ -162,7 +162,7 @@ fn entry_receiver_shape_does_not_assume_frame_disjointness() -> Result<(), Strin
             trampolines: &trampolines, frame: Some(&frame), closed_writes: &BTreeMap::new(),
             returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
         };
-        let facts = collect_dispatch(&body, &ranges, &cx, &BTreeMap::new());
+        let facts = collect_dispatch(&body, &ranges, &cx, DispatchContext { source: &BTreeMap::new(), preserves_entry_vptr: &|_| false });
         assert_eq!(facts.dispatch_receivers.first().map(|&(_, receiver, _)| receiver), expected);
         assert!(facts.dispatch_receivers.iter().all(|&(_, _, conditions)| conditions.is_empty()));
     }
@@ -170,13 +170,10 @@ fn entry_receiver_shape_does_not_assume_frame_disjointness() -> Result<(), Strin
 }
 
 #[test]
-fn win64_entry_receiver_dispatch_uses_only_unescaped_home_spills() -> Result<(), String> {
+fn win64_entry_receiver_dispatch_uses_owned_home_even_when_a_slot_escapes() -> Result<(), String> {
     let abi = &arch_x86::WIN64;
     let rbx = RegId(3);
-    for (publish, expected) in [
-        ("", DispatchReceiver::Entry),
-        ("write_reg[2, bv64] %save", DispatchReceiver::EntryShape),
-    ] {
+    for publish in ["", "write_reg[2, bv64] %save"] {
         let body = parse(&format!("fn @dispatch() -> () {{
           entry:
             %entry: bv64 = read_reg[4, bv64]
@@ -222,9 +219,9 @@ fn win64_entry_receiver_dispatch_uses_only_unescaped_home_spills() -> Result<(),
             trampolines: &trampolines, frame: Some(&frame), closed_writes: &BTreeMap::new(),
             returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
         };
-        let facts = collect_dispatch(&body, &ranges, &cx, &BTreeMap::new());
-        assert_eq!(facts.dispatch_receivers, [(BlockId(0), expected, Conditions {
-            stack_frame: publish.is_empty(), ..Default::default()
+        let facts = collect_dispatch(&body, &ranges, &cx, DispatchContext { source: &BTreeMap::new(), preserves_entry_vptr: &|_| false });
+        assert_eq!(facts.dispatch_receivers, [(BlockId(0), DispatchReceiver::Entry, Conditions {
+            stack_frame: true, ..Default::default()
         })]);
     }
     Ok(())

@@ -1252,6 +1252,10 @@ pub struct BuildOptions<'a> {
     pub linked_tables: Option<&'a BTreeMap<u64, crate::DispatchTable>>,
     /// Immutable data section extents eligible to publish local dispatch tables.
     pub dispatch_data: &'a [(u64, u64)],
+    /// Loader-provided, relocated initial bytes of mapped writable, non-executable
+    /// data. These ranges must be disjoint from `readonly`; they are only used
+    /// to corroborate observed callback loads, never as semantic memory.
+    pub initial_data: &'a [(u64, &'a [u8])],
     /// Sorted, disjoint mapped non-executable byte extents `[start, end)`.
     pub data_ranges: &'a [(u64, u64)],
     /// Exact object labels, including import and vtable address points.
@@ -1461,7 +1465,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, data_ranges, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, data_ranges, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
     let mut arg_registers: Vec<_> = abi.all_arg_registers().collect();
     arg_registers.sort_unstable();
     arg_registers.dedup();
@@ -1506,6 +1510,18 @@ fn build_once(
         }
     }
     let image = ReadOnlyImage::new(readonly)?;
+    let initial_data = ReadOnlyImage::new(initial_data)?;
+    if initial_data.ranges().iter().any(|&(base, bytes)| {
+        let last = base + (bytes.len() - 1) as u64;
+        image.ranges().partition_point(|&(start, _)| start <= last).checked_sub(1)
+            .is_some_and(|i| {
+                let (start, bytes) = image.ranges()[i];
+                start + (bytes.len() - 1) as u64 >= base
+            })
+    }) {
+        return Err("writable initial data overlaps immutable image bytes".into());
+    }
+    let initial_data = (!initial_data.is_empty()).then_some(&initial_data);
     let image = (!image.is_empty()).then_some(&image);
     let mut peaks=memory::Tracker::new(sample_memory);
     peaks.sample("image_loaded",None,0);
@@ -1707,6 +1723,16 @@ fn build_once(
                 global.extend(base.to_le_bytes());
                 global.extend((data.len() as u64).to_le_bytes());
                 global.extend_from_slice(data);
+            }
+            if let Some(data) = initial_data {
+                // Initializer joins can consume trampoline evaluations after
+                // components finish; do not replay a different join budget.
+                global.extend(b"\nwritable initializer ranges\n");
+                for &(base, bytes) in data.ranges() {
+                    global.extend(base.to_le_bytes());
+                    global.extend((bytes.len() as u64).to_le_bytes());
+                    global.extend(arch_common::image_sha1(bytes));
+                }
             }
             if !linked_tables.is_empty() {
                 global.extend(serde_json::to_vec(linked_tables).map_err(|e| e.to_string())?);
@@ -1939,14 +1965,39 @@ fn build_once(
                 let mut analysis_times = AnalysisTimes::default();
                 let mut joint = Times::default();
                 let mut region_nodes = None;
+                let mut type_budget = None;
                 let selection_counts = (specialization.used, specialization.fallback, specialization.witnesses.len());
                 let result: Result<(), String> = (|| {
                     let (fs, sources) = resident?;
-                    let analysis = module::analyze_region(fs, abi, max_region_nodes, sources, image,
-                        module::Region {
-                            imports: &schemes, wanted: &wanted, exports: &mut attempt_exports, times: &mut analysis_times,
-                            frame_contract, guard: None, counts: &mut *specialization, code: Some(&code_facts), footprint_only: false,
-                        });
+                    let analyze_types = |footprint_only, times: &mut AnalysisTimes, counts: &mut specialization::Counts, exports: &mut BTreeMap<Address, Scheme>| {
+                        module::analyze_region(fs, abi, max_region_nodes, sources, image,
+                            module::Region {
+                                imports: &schemes, wanted: &wanted, exports, times,
+                                frame_contract, guard: None, counts, code: Some(&code_facts), footprint_only,
+                            })
+                    };
+                    let analysis = analyze_types(false, &mut analysis_times, &mut *specialization, &mut attempt_exports);
+                    let analysis = match analysis {
+                        // Keep the existing singleton retries for combined node pressure:
+                        // they can recover complete types for individual SCC members.
+                        Err(error) if module::region_type_budget(&error)
+                            && (members.len() == 1 || error != "type constraints exceed analysis node budget") =>
+                        {
+                            (specialization.used, specialization.fallback, _) = selection_counts;
+                            specialization.witnesses.truncate(selection_counts.2);
+                            specialization.uses.clear();
+                            attempt_exports.clear();
+                            analysis_times.partial_regions.clear();
+                            analysis_times.widened_regions.clear();
+                            analysis_times.reduced_summaries.clear();
+                            analysis_times.withheld_summaries.clear();
+                            let analysis = analyze_types(true, &mut analysis_times, &mut *specialization, &mut attempt_exports)?;
+                            analysis_times.partial_regions.extend(fs.keys().copied());
+                            type_budget = Some(format!("partial types: {error}; type constraints omitted"));
+                            Ok(analysis)
+                        }
+                        other => other,
+                    };
                     specialization.uses.clear();
                     schedule::lock(&peaks).sample("type_region", Some(addresses[members[0]]), members.len());
                     let mut analysis = analysis?;
@@ -2068,8 +2119,19 @@ fn build_once(
                             summary.local_unresolved = item.wire.local_unresolved;
                             summary.diagnostics.append(&mut item.wire.diagnostics);
                             item.wire = summary;
+                            let preserves_entry_vptr = |block| {
+                                let Some(&target) = analysis.calls.get(&(a, block)).and_then(|call| call.target.as_ref()) else { return false };
+                                let Some(callee) = effects.get(&target).or_else(|| imports.get(&target).map(Arc::as_ref)) else { return false };
+                                // An admitted trampoline footprint may describe its targets, not
+                                // the trampoline's own register-computed body.
+                                if transfers.trampolines.contains_key(&(a, block)) { return false; }
+                                let args = region.arguments.get(&(a, block)).map_or(&[][..], Vec::as_slice);
+                                let modeled = (fs.contains_key(&target) || schemes.contains_key(&target))
+                                    && !analysis.unmodeled_calls.contains(&(a, block));
+                                codeptr::call_preserves_entry_vptr(callee, modeled, args, &analysis.frames[&a], abi)
+                            };
                             let shared = codeptr::Shared { abi, image, entry: &known_entry, entry_pc: &known_entry_pc,
-                                trampolines: &*evaluations, dispatch: leaf_vtables.is_some() };
+                                trampolines: &*evaluations, dispatch: leaf_vtables.is_some(), preserves_entry_vptr: &preserves_entry_vptr };
                             evaluations.watch();
                             item.code = Some(codeptr::collect(a, &fs[&a], &analysis, sources, &shared,
                                 std::mem::take(&mut item.code_discovery), &effect.dispatch_loads));
@@ -2173,7 +2235,7 @@ fn build_once(
                 if result.is_ok() {
                     publish_type_diagnostics(&analysis_times, profile, |addr, partial, note| {
                         let row = &mut catalog[indices[&addr]].wire;
-                        row.diagnostics.push(note.into());
+                        row.diagnostics.push(if partial { type_budget.as_deref().unwrap_or(note) } else { note }.into());
                         row.partial_types |= partial;
                     });
                     if fallback {
@@ -2432,7 +2494,7 @@ fn build_once(
             ..Default::default()
         }
     };
-    let joined = codeptr::join(&collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables);
+    let joined = codeptr::join(&collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables, initial_data);
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without
     // a refusal in a build without the records, the order changes nothing.

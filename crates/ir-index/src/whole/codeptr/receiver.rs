@@ -1,10 +1,18 @@
 //! Receiver scopes for image-local C++ dispatch. Observed method membership
 //! only anchors an entry receiver; a complete-object RTTI hierarchy decides
 //! whether another table is demonstrably outside that scope.
+//!
+//! A field-loaded receiver does not inherit the enclosing object's family.
+//! Only a proved reaching table store (or the separate linked out-write
+//! proof) identifies its table. Likewise, a metadata-headed Rust table has
+//! no method-count field; a recognizable prefix is corroboration, not a
+//! trait identity or a bound on the object behind a dynamic table pointer.
 use std::collections::{BTreeMap, BTreeSet};
 
-use ir_analysis::codeptr::{Conditions, DispatchReceiver};
-use ir_core::{ast::{BlockId, Width}, provenance::Address};
+use ir_analysis::{
+    codeptr::{Conditions, DispatchReceiver}, effects::{Effects, Place, RegionBase}, frame::Frame, stride::AddressArithmetic,
+};
+use ir_core::{ast::{BlockId, RegId, Width}, provenance::Address};
 use ir_passes::ReadOnlyImage;
 
 use super::{Collected, MAX_DISPATCH_WORDS, leaf::LeafVtables};
@@ -12,6 +20,33 @@ use super::super::rtti::{integer, locator};
 
 const MAX_FAMILY_BASES: usize = crate::whole::rtti::MAX_HIERARCHY as usize;
 const MAX_MEMBERSHIP_READS: usize = 1 << 20;
+const MAX_CALL_WRITES: usize = 64;
+
+/// Exact writes through call arguments within the caller's incoming ABI home
+/// cannot overwrite the vptr of its incoming object. All other write roots
+/// stay open here, even if they look like a nearby field or a global.
+pub(in crate::whole) fn call_preserves_entry_vptr(
+    callee: &Effects, modeled: bool, arguments: &[(RegId, Place)], frame: &Frame, abi: &arch_common::Abi<'_>,
+) -> bool {
+    modeled && !callee.unknown_call && !callee.unknown_memory_write && !callee.unresolved_indirect
+        && !callee.guarded && !callee.may_retire && !callee.trap_resumes && !callee.device_read && !callee.device_write
+        && !callee.barrier && callee.memory_writes.len() <= MAX_CALL_WRITES
+        && callee.memory_writes.iter().all(|write| {
+            let RegionBase::Register(reg) = write.base else { return false };
+            if write.address_width != abi.pointer_width || write.arithmetic != AddressArithmetic::Native
+                || write.stride.is_some()
+            {
+                return false;
+            }
+            let Ok(i) = arguments.binary_search_by_key(&reg, |&(reg, _)| reg) else { return false };
+            let place = arguments[i].1;
+            place.base == RegionBase::Stack && place.width == abi.pointer_width
+                && place.arithmetic == AddressArithmetic::Native && place.stride.is_none()
+                && place.offset.checked_add(write.offset).is_some_and(|offset| {
+                    frame.entry_receiver_disjoint_home(abi, offset, write.width)
+                })
+        })
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Scope {
@@ -356,7 +391,7 @@ mod tests {
         let word = |slot| integer(&image, slot, Width::B64).map(at).filter(|&address| entry(address));
         let loader = LeafVtables { word: &word, leaf_end: &|_| None };
         let joined = super::super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
-            &entry, &|pc| entry(at(pc)), Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader));
+            &entry, &|pc| entry(at(pc)), Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
         let row = &joined.records[&owner][0];
         assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot"));
         assert_eq!(row.targets, [owner.into(), at(0x4040).into()]);
@@ -366,7 +401,7 @@ mod tests {
     #[test]
     fn possibly_aliasing_frame_write_keeps_the_installed_table_in_the_join() -> Result<(), String> {
         use ir_analysis::{
-            codeptr::{Context, Evaluations, collect_dispatch},
+            codeptr::{Context, DispatchContext, Evaluations, collect_dispatch},
             frame::{FrameContract::{AbiPrivateLocals, StrictFlatMemory}, recover_with_contract},
             value::analyze,
         };
@@ -424,7 +459,9 @@ mod tests {
                 trampolines: &trampolines, closed_writes: &BTreeMap::new(), returns: &|_| None,
                 indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
             };
-            let mut facts = collect_dispatch(&body, &ranges, &cx, &BTreeMap::new());
+            let mut facts = collect_dispatch(&body, &ranges, &cx, DispatchContext {
+                source: &BTreeMap::new(), preserves_entry_vptr: &|_| false,
+            });
             // The first table has a separate, ordinary constructor store. The
             // frame store is the only evidence for the unrelated table.
             let constructor = Site::Inst(BlockId(1), 0);
@@ -435,7 +472,7 @@ mod tests {
                 discovery: Default::default(), callbacks: Default::default(),
             })]);
             let joined = super::super::join(&collected, &trampolines, &entry, &entry_pc, Some(&image),
-                &|_| Default::default(), &BTreeMap::new(), Some(loader));
+                &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
             let row = &joined.records[&owner][0];
             let reason = if scoped { "receiver_scoped_readonly_dispatch_slot" } else { "slot_of_stored_readonly_tables" };
             assert_eq!(row.reason.as_deref(), Some(reason), "{contract:?}: {save}");
@@ -448,6 +485,112 @@ mod tests {
                 }));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn receiver_walk_requires_closed_disjoint_writes_and_a_preserved_receiver() -> Result<(), String> {
+        use ir_analysis::{
+            analyze_with_options, codeptr::{Context, DispatchContext, Evaluations, collect_dispatch},
+            effects::{DelegationLimits, Transfers, summarize_region},
+            extract::destination, frame::FrameContract::{AbiPrivateLocals, StrictFlatMemory},
+        };
+        use ir_core::{ast::ContextId, provenance::{Site, SourceInst}, text::parse};
+
+        let abi = &arch_x86::WIN64;
+        let at = |pc| Address { context: ContextId(0), pc };
+        let (owner, helper) = (at(0x4000), at(0x5000));
+        let call_block = BlockId(0);
+        let event = [SourceInst { address: owner, bytes: Box::new([0xe8, 0xfb, 0x0f, 0, 0]) }].into();
+        let source = BTreeMap::from([(owner, BTreeMap::from([
+            (Site::Inst(call_block, 7), event),
+            (Site::Term(call_block), [SourceInst { address: owner, bytes: Box::new([0xe8, 0xfb, 0x0f, 0, 0]) }].into()),
+        ]))]);
+        let trampolines = BTreeMap::new();
+        let evaluations = Evaluations::new(&trampolines, 0);
+        let write = "write_mem[bv64, le, align=1] %where, 1:bv64";
+        for (contract, arg, offset, extra_effect, target, loaded_field, expected) in [
+            (AbiPrivateLocals, "%home", 8, "", "0x5000:bv64", false, true),
+            (AbiPrivateLocals, "%home", 36, "", "0x5000:bv64", false, false),
+            (AbiPrivateLocals, "%this", 8, "", "0x5000:bv64", false, false),
+            (StrictFlatMemory, "%home", 8, "", "0x5000:bv64", false, false),
+            (AbiPrivateLocals, "%home", 8, "write_reg[3, bv64] 0:bv64", "0x5000:bv64", false, false),
+            (AbiPrivateLocals, "%home", 8, "", "0x6000:bv64", false, false),
+            (AbiPrivateLocals, "%home", 8, "", "%indirect", false, false),
+            (AbiPrivateLocals, "%home", 8, "write_mem[bv64, le, align=1] %unknown, 1:bv64", "0x5000:bv64", false, false),
+            (AbiPrivateLocals, "%home", 8, "", "0x5000:bv64", true, false),
+        ] {
+            let recv = if loaded_field { "%field: bv64 = read_mem[bv64, le, align=1] %saved" }
+                else { "%field: bv64 = add %saved, 0:bv64" };
+            let body = parse(&format!("fn @dispatch() -> () {{
+              entry:
+                %sp: bv64 = read_reg[4, bv64]
+                %home: bv64 = add %sp, {offset}:bv64
+                %this: bv64 = read_reg[1, bv64]
+                write_reg[3, bv64] %this
+                write_mem[bv32, le, align=1] %home, 1:bv32
+                write_reg[1, bv64] {arg}
+                %push: bv64 = sub %sp, 48:bv64
+                write_mem[bv64, le, align=1] %push, 0x4005:bv64
+                write_reg[4, bv64] %push
+                %indirect: bv64 = read_reg[2, bv64]
+                call 0:bv32, {target}, resume
+              resume:
+                %saved: bv64 = read_reg[3, bv64]
+                {recv}
+                write_reg[1, bv64] %field
+                %table: bv64 = read_mem[bv64, le, align=1] %field
+                %method: bv64 = read_mem[bv64, le, align=1] %table
+                call 0:bv32, %method, done
+              done:
+                ret
+            }}"))?;
+            let callee = parse(&format!("fn @helper() -> () {{
+              entry:
+                %where: bv64 = read_reg[1, bv64]
+                %unknown: bv64 = read_input[1, bv64]
+                {write}
+                {extra_effect}
+                ret
+            }}"))?;
+            let fs = BTreeMap::from([(owner, body), (helper, callee)]);
+            let analysis = analyze_with_options(&fs, abi, 1000, &source, contract)?;
+            let region = summarize_region(&fs, &analysis, abi, &BTreeMap::new(), &Transfers::default(),
+                &source, DelegationLimits::default())?;
+            let frame = &analysis.frames[&owner];
+            let preserves = |block: BlockId| {
+                let Some(callee) = destination(&fs[&owner].blocks[block.0 as usize].term)
+                    .and_then(|callee| Some((callee, region.effects.get(&callee)?))) else { return false };
+                let args = region.arguments.get(&(owner, block)).map_or(&[][..], Vec::as_slice);
+                call_preserves_entry_vptr(callee.1, !analysis.unmodeled.contains(&callee.0), args, frame, abi)
+            };
+            let cx = Context {
+                abi, image: None, entry: &|a| a == helper, entry_pc: &|pc| pc == helper.pc,
+                frame: Some(frame), trampolines: &evaluations, closed_writes: &analysis.closed_writes,
+                returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+            };
+            let facts = collect_dispatch(&fs[&owner], &analysis.ranges[&owner], &cx, DispatchContext {
+                source: &source[&owner], preserves_entry_vptr: &preserves,
+            });
+            let expected_receivers = [(BlockId(1), DispatchReceiver::Entry, Conditions {
+                stack_frame: true, ..Default::default()
+            })];
+            assert_eq!(facts.dispatch_receivers, &expected_receivers[..usize::from(expected)],
+                "{contract:?} {arg} {offset} {target} {extra_effect}; field-loaded: {loaded_field}");
+        }
+        // An unimplemented terminator can leave the memory footprint empty
+        // and its unknown flags clear. That is not a modeled call.
+        let trap = parse("fn @helper() -> () { entry: trap_exit[unimplemented] }")?;
+        let wrapper = parse("fn @wrapper() -> () { entry: call 0:bv32, 0x5000:bv64, done\n done: ret }")?;
+        let fs = BTreeMap::from([(helper, trap), (owner, wrapper)]);
+        let analysis = analyze_with_options(&fs, abi, 1000, &BTreeMap::new(), AbiPrivateLocals)?;
+        let region = summarize_region(&fs, &analysis, abi, &BTreeMap::new(), &Transfers::default(),
+            &BTreeMap::new(), DelegationLimits::default())?;
+        assert!(analysis.unmodeled_calls.contains(&(owner, call_block)));
+        let footprint = &region.effects[&helper];
+        assert!(!footprint.unknown_memory_write && footprint.memory_writes.is_empty());
+        assert!(!call_preserves_entry_vptr(footprint, !analysis.unmodeled_calls.contains(&(owner, call_block)),
+            &[], &analysis.frames[&owner], abi));
         Ok(())
     }
 }

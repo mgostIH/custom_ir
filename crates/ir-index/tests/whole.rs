@@ -550,17 +550,18 @@ fn mutual_recursion_uses_one_resident_region() -> Result<(), String> {
     Ok(())
 }
 
-fn fallback_cycle(caller: &str) -> [(u64, String); 3] {
+fn input_nodes(count: usize) -> String {
     use std::fmt::Write as _;
+    let mut text = String::new();
+    for i in 0..count {
+        writeln!(text, "%input{i}: bv32 = read_input[1, bv32]").expect("writing to a string");
+    }
+    text
+}
+
+fn fallback_cycle(caller: &str) -> [(u64, String); 3] {
     // Opaque calls have more ports than resident ones. Give each body enough
     // local nodes that the joint solve is still bigger than either retry.
-    let input_nodes = |count| {
-        let mut text = String::new();
-        for i in 0..count {
-            writeln!(text, "%input{i}: bv32 = read_input[1, bv32]").expect("writing to a string");
-        }
-        text
-    };
     let a = format!("fn @a() -> () {{
         entry: {}
                call 0:bv32, 12288:bv32, done
@@ -661,7 +662,7 @@ fn scc_fallback_never_closes_a_write_in_the_opaque_cyclic_callee() -> Result<(),
 }
 
 #[test]
-fn scc_fallback_reports_both_errors_only_on_a_retry_that_fails() -> Result<(), String> {
+fn scc_fallback_retains_effects_when_the_singleton_type_budget_also_runs_out() -> Result<(), String> {
     let programs = fallback_cycle("fn @outside() -> () {
         entry: call 0:bv32, 8192:bv32, done
         done: ret
@@ -674,10 +675,13 @@ fn scc_fallback_reports_both_errors_only_on_a_retry_that_fails() -> Result<(), S
     assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 0));
     let a = profile.functions.iter().find(|f| f.entry == at(CALLEE).into()).ok_or("missing first member")?;
     let (functions, profile) = build(a.materialized_nodes.ok_or("missing singleton node count")?)?;
-    assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 1), "{functions:?}");
+    assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 0), "{functions:?}");
     let row = summary(&functions, OTHER);
-    assert_eq!(row.failure.as_deref(), Some("SCC analysis: type constraints exceed analysis node budget; \
-        singleton analysis: type constraints exceed analysis node budget"));
+    assert!(row.failure.is_none() && row.partial_types, "{row:?}");
+    assert!(row.diagnostics.iter().any(|d| d.starts_with("partial types:") && d.contains("node budget")));
+    assert!(row.input_types.is_empty() && row.output_types.is_empty() && row.shapes.is_empty());
+    assert!(row.blocks > 1 && row.calls.iter().any(|edge| edge.target == at(CALLEE).into()));
+    assert!(row.accesses.iter().any(|access| access.write && access.base == CELL));
     let a = summary(&functions, CALLEE);
     assert!(a.failure.is_none() && a.unknown_causes.write.contains(ir_index::UnknownCause::UnknownCall), "{a:?}");
     let outside = summary(&functions, MAIN);
@@ -685,9 +689,7 @@ fn scc_fallback_reports_both_errors_only_on_a_retry_that_fails() -> Result<(), S
     Ok(())
 }
 
-/// Members retried alone after a failed joint attempt may run on several
-/// threads; rows, failures and counts are those of one thread, whether every
-/// retry succeeds or one fails.
+/// Singleton type fallbacks do not depend on the worker schedule.
 #[test]
 fn scc_fallback_rows_do_not_depend_on_jobs() -> Result<(), String> {
     let programs = fallback_cycle("fn @outside() -> () {
@@ -702,13 +704,106 @@ fn scc_fallback_rows_do_not_depend_on_jobs() -> Result<(), String> {
     let (_, profile) = build(joint, 1)?;
     let alone = profile.functions.iter().find(|f| f.entry == at(CALLEE).into()).and_then(|f| f.materialized_nodes)
         .ok_or("missing singleton node count")?;
-    for (cap, failed) in [(joint, 0), (alone, 1)] {
+    for (cap, partial) in [(joint, false), (alone, true)] {
         let (serial, one) = build(cap, 1)?;
-        let (parallel, four) = build(cap, 4)?;
-        assert_eq!(serial, parallel, "cap {cap}");
-        assert_eq!((one.scc_fallback_functions, one.failed_functions), (2, failed));
-        assert_eq!((four.scc_fallback_functions, four.failed_functions), (2, failed));
+        for jobs in [4, 8, 12] {
+            let (parallel, profile) = build(cap, jobs)?;
+            assert_eq!(serial, parallel, "cap {cap}, jobs {jobs}");
+            assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 0));
+        }
+        assert_eq!((one.scc_fallback_functions, one.failed_functions), (2, 0));
+        assert_eq!(summary(&serial, OTHER).partial_types, partial);
     }
+    Ok(())
+}
+
+#[test]
+fn type_budget_fallback_rows_and_records_replay_byte_identically() -> Result<(), String> {
+    let body = format!("fn @wide() -> () {{
+        entry: {}
+               %pointer: bv32 = read_mem[bv32, le, align=4] {CELL}:bv32
+               %field: bv32 = add %pointer, 4:bv32
+               write_mem[bv8, le, align=1] %field, 7:bv8
+               write_mem[bv32, le, align=4] {CELL}:bv32, 1:bv32
+               call 0:bv32, {OTHER}:bv32, done
+        done: ret
+    }}", input_nodes(96));
+    let programs = [(CALLEE, body.as_str()), (OTHER, "fn @leaf() -> () {\nentry:\nret\n}")];
+    let entries = BTreeMap::from([named(CALLEE, "wide"), named(OTHER, "leaf")]);
+    let build = |jobs, reuse| whole::build_exporting(&entries, &AAPCS, &[], Limits::default(),
+        whole::BuildOptions { max_region_nodes: Some(12), jobs, reusable: Some("partial types test"), reuse,
+            ..Default::default() }, |entry| root(entry, &programs));
+    let encode = |rows, products: whole::Products| -> Result<Vec<u8>, String> {
+        let mut index = cause_index(rows);
+        index.reuse = Some(ir_index::ReuseTable {
+            fingerprint: "partial types test".into(), schedule: products.schedule, evicted: products.evicted,
+            evaluations_refused: products.evaluations_refused, components: products.components,
+        });
+        let mut out = Vec::new();
+        index.write(&mut out)?;
+        Ok(out)
+    };
+    let (rows, _, products) = build(1, None)?;
+    let wide = summary(&rows, CALLEE);
+    assert!(wide.failure.is_none() && wide.partial_types && !wide.effects.unknown_write, "{wide:?}");
+    assert!(wide.calls.iter().any(|edge| edge.target == at(OTHER).into()));
+    assert!(wide.accesses.iter().any(|access| access.write && access.base == CELL));
+    assert!(wide.accesses.iter().any(|access| !access.write && access.base == CELL));
+    let cold = encode(rows, products)?;
+    let prior = Index::read(cold.as_slice())?.reuse.ok_or("no reuse records")?;
+    for jobs in [1, 4, 8, 12] {
+        let (rows, profile, products) = build(jobs, Some(&prior))?;
+        assert_eq!(encode(rows, products)?, cold);
+        assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (2, 0, false));
+    }
+    Ok(())
+}
+
+#[test]
+fn writable_struct_initializers_corroborate_only_observed_callback_loads() -> Result<(), String> {
+    let body = "fn @callbacks() -> () {
+      entry:
+        %direct: bv32 = read_mem[bv32, le, align=4] 0x03000008:bv32
+        call 0:bv32, %direct, indirect
+      indirect:
+        %descriptor: bv32 = read_mem[bv32, le, align=4] 0x03000000:bv32
+        %field: bv32 = add %descriptor, 8:bv32
+        %method: bv32 = read_mem[bv32, le, align=4] %field
+        call 0:bv32, %method, rejected
+      rejected:
+        %not_code: bv32 = read_mem[bv32, le, align=4] 0x03000004:bv32
+        call 0:bv32, %not_code, done
+      done:
+        ret
+    }";
+    let leaf = "fn @method() -> () {\nentry:\nret\n}";
+    let programs = [(MAIN, body), (CALLEE, leaf), (OTHER, leaf)];
+    let entries = BTreeMap::from([named(MAIN, "callbacks"), named(CALLEE, "open"), named(OTHER, "close")]);
+    let bytes = [0x03000010u32, 0x4444, CALLEE as u32, MAIN as u32, 1, 2, OTHER as u32]
+        .map(u32::to_le_bytes).concat();
+    let spans = [(0x03000000, bytes.as_slice())];
+    let run = |readonly, initial_data| whole::build_with_options(&entries, &AAPCS, readonly, Limits::default(),
+        whole::BuildOptions { initial_data, ..Default::default() }, |entry| root(entry, &programs));
+    let baseline = run(&[], &[])?.0;
+    let rows = run(&[], &spans)?.0;
+    let row = summary(&rows, MAIN);
+    let sites = row.indirect_sites.as_ref().ok_or("missing computed calls")?;
+    assert_eq!(sites.len(), 3);
+    for (site, target) in sites[..2].iter().zip([at(CALLEE), at(OTHER)]) {
+        assert_eq!((site.completeness, site.targets.as_slice()), (Completeness::Corroborated, &[target.into()][..]));
+        assert!(site.evidence.conditions.initial_data_section && site.evidence.writers.is_empty());
+    }
+    assert!(sites[2].targets.is_empty() && !sites[2].evidence.conditions.initial_data_section);
+    assert!(sites.iter().all(|site| !site.targets.contains(&at(MAIN).into())), "unreferenced data word");
+    let without_data = summary(&baseline, MAIN);
+    assert_eq!(row.effects, without_data.effects, "initial bytes cannot change semantic effects");
+    assert!(without_data.indirect_sites.as_ref().is_some_and(|sites| sites.iter().all(|site| site.targets.is_empty())));
+    assert!(run(&spans, &spans).is_err(), "initial data must not overlap immutable ranges");
+    let mut wire = Vec::new();
+    cause_index(rows).write(&mut wire)?;
+    let decoded = Index::read(wire.as_slice())?;
+    assert!(summary(&decoded.functions, MAIN).indirect_sites.as_ref().ok_or("missing decoded sites")?[0]
+        .evidence.conditions.initial_data_section);
     Ok(())
 }
 

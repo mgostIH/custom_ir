@@ -594,12 +594,22 @@ pub(super) fn summarize(
     pointer: Width,
 ) -> Result<BTreeMap<Address, FunctionSummary>, String> {
     let mut roots = Vec::new();
-    for (&entry, f) in fs {
-        let sig = &analysis.signatures[&entry];
-        roots.extend(sig.inputs.values().chain(sig.outputs.values()).copied());
-        roots.extend(sig.outputs.keys().filter_map(|&r| analysis.values.get(&(entry, exit_payload(f, r)?)).copied()));
-    }
-    let layout = Layout::from_roots(analysis, &roots)?;
+    let (layout, layout_budget) = if analysis.types.is_empty() {
+        (Layout::without_types(analysis), None)
+    } else {
+        for (&entry, f) in fs {
+            let sig = &analysis.signatures[&entry];
+            roots.extend(sig.inputs.values().chain(sig.outputs.values()).copied());
+            roots.extend(sig.outputs.keys().filter_map(|&r| analysis.values.get(&(entry, exit_payload(f, r)?)).copied()));
+        }
+        match Layout::from_roots(analysis, &roots) {
+            Ok(layout) => (layout, None),
+            Err(error) if error.starts_with("inherited layout expansion exceeds the ") && error.ends_with(" row budget") => {
+                (Layout::without_types(analysis), Some(error))
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut records = BTreeMap::new();
     let no_witnesses = BTreeSet::new();
@@ -608,8 +618,9 @@ pub(super) fn summarize(
         let frame = &analysis.frames[&entry];
         let local = &region.effects[&entry];
         let mut schemas = Schemas { layout: &layout, names: BTreeMap::new(), pending: Vec::new() };
-        let input_types = sig.inputs.iter().map(|(r, &node)| (r.0, schemas.ty(node))).collect();
-        let output_types = sig.outputs.iter().map(|(r, &port)| {
+        let typed = !analysis.types.is_empty() && layout_budget.is_none();
+        let input_types = sig.inputs.iter().filter(|_| typed).map(|(r, &node)| (r.0, schemas.ty(node))).collect();
+        let output_types = sig.outputs.iter().filter(|_| typed).map(|(r, &port)| {
             let payload = layout.scalar(port).filter(|s| matches!(s.kind, ScalarKind::Unknown | ScalarKind::Integer))
                 .and_then(|_| exit_payload(f, *r))
                 .and_then(|id| analysis.values.get(&(entry,id)).copied())
@@ -660,6 +671,10 @@ pub(super) fn summarize(
             diagnostics.push(format!("{VIA_CALL_TRUNCATED}: omitted {} delegated witnesses whose coordinate has no index form \
                 (a word sum without a single field displacement)", selected - delegated_accesses.len()));
         }
+        let delegation_truncated = !diagnostics.is_empty();
+        if let Some(error) = &layout_budget {
+            diagnostics.push(format!("partial types: {error}; layouts omitted"));
+        }
         let mut regular_accesses: Vec<_> = [(false, &local.memory_reads), (true, &local.memory_writes)].into_iter()
             .flat_map(|(write, regions)| regions.iter().filter_map(move |r| {
                 if !matches!(r.base, RegionBase::LoadedFrom(slot) if slot.links().iter().any(|link| link.repeated)) {
@@ -686,8 +701,8 @@ pub(super) fn summarize(
             machine_returns: count(frame.machine_returns.len()),
             machine_return_sites,
             shapes: schemas.finish(),
-            // Every diagnostic recorded so far is a via_call truncation note.
-            delegation_truncated: !diagnostics.is_empty(),
+            delegation_truncated,
+            partial_types: layout_budget.is_some(),
             diagnostics,
             delegated_accesses,
             returns: returned.map_or_else(Vec::new, |values| {

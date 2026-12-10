@@ -202,6 +202,13 @@ impl Frame {
         self.entry_stack.and_then(|entry| entry.word_width)
     }
 
+    /// The ABI makes these bytes callee-owned at entry; the vptr cell rooted
+    /// at an incoming receiver cannot overlap them. Escape affects the slot's
+    /// contents, not its disjointness from that entry receiver.
+    pub fn entry_receiver_disjoint_home(&self, abi: &Abi<'_>, offset: i64, width: Width) -> bool {
+        abi.pointer_displacement == PointerDisplacement::Native && owned_home_slot(abi, self.contract, offset, width)
+    }
+
     /// Whether this function's ordinary store at `site` was proved disjoint
     /// from every non-escaping slot under the frame's recovery contract.
     pub fn is_disjoint_write(&self, site: Site) -> bool {

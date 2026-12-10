@@ -28,6 +28,7 @@ edges! {
     IndirectAbi => "indirect:abi_candidate", IndirectCorroborated;
     IndirectConstant => "indirect:constant", IndirectExhaustive;
     IndirectField => "indirect:field", IndirectCorroborated;
+    IndirectInitialData => "indirect:initial_data", IndirectCorroborated;
     IndirectLinked => "indirect:linked_library", IndirectCorroborated;
     IndirectParam => "indirect:param", IndirectCorroborated;
     IndirectTable => "indirect:table", IndirectExhaustive;

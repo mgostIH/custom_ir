@@ -190,10 +190,11 @@ impl Scheme {
     /// the register interface and return values, with its type constraints
     /// withheld (callers instantiate none).
     pub(crate) fn linked(interface: Interface, returns: crate::value::ReturnValues) -> Self {
-        Self {
-            interface, constraints: Arc::default(), candidate: false,
-            guarded: BTreeMap::new(), withheld: true, returns: Arc::new(returns),
-        }
+        Self::without_types(interface, Arc::new(returns))
+    }
+
+    fn without_types(interface: Interface, returns: Arc<crate::value::ReturnValues>) -> Self {
+        Self { interface, constraints: Arc::default(), candidate: false, guarded: BTreeMap::new(), withheld: true, returns }
     }
 
     pub(crate) fn interface(&self) -> &Interface {
@@ -370,6 +371,12 @@ fn is_summary_budget(error: &str) -> bool {
         "type summary projection exceeds analysis work budget" | "type summary exceeds analysis node budget")
 }
 
+/// Whether only the region's type constraints exhausted a budget. A caller
+/// may retry without solving types, but must not suppress other analysis errors.
+pub fn region_type_budget(error: &str) -> bool {
+    error == "type constraints exceed analysis node budget" || is_summary_budget(error)
+}
+
 fn field_budget_retry<T>(result: Result<T, String>) -> Result<Option<T>, String> {
     match result {
         Ok(solved) => Ok(Some(solved)),
@@ -538,9 +545,9 @@ pub struct Region<'a> {
     /// Values that are code pointers to known entries: their immutable literals get
     /// the `CodePointer` tag. `None` tags no literal.
     pub code: Option<&'a crate::extract::CodeFacts<'a>>,
-    /// Extract only what an effect summary reads (value ranges, frames, call
-    /// interfaces, indexed accesses): no callee constraints are instantiated
-    /// and no types are solved or exported. For one guarded function.
+    /// Extract only what effects read (value ranges, frames, call interfaces,
+    /// indexed accesses). Do not solve or instantiate type constraints. An
+    /// unguarded region can still export its interface and return facts.
     pub footprint_only: bool,
 }
 
@@ -724,7 +731,7 @@ fn analyze_impl(
         let mut imported_widened = false;
         let mut locals = Vec::with_capacity(members.len());
         let base = result.constraints.count;
-        let remaining = limit - base;
+        let remaining = limit.saturating_sub(base);
         for &i in &members {
             let addr = addresses[i];
             let f = &fs[&addr];
@@ -839,7 +846,21 @@ fn analyze_impl(
                 literals.into_iter().map(|(site, literal)| ((addr, site), literal)),
             );
             result.ranges.insert(addr, ranges);
-            let offset = if region.count == 0 {
+            let offset = if footprint_only {
+                // Cell grounding uses the original node namespace and exact
+                // generating flows, not solved or imported type constraints.
+                let limit = if guard.is_some() { remaining } else { usize::MAX - base };
+                let offset = reserve_nodes(&mut region, local.graph.count, limit)?;
+                result.constraints.subtypes.extend(local.graph.subtypes.into_iter().map(|(from, to)| {
+                    (rebase(from, base + offset), rebase(to, base + offset))
+                }));
+                result.constraints.affines.extend(local.graph.affines.into_iter().map(|affine| crate::model::Affine {
+                    base: rebase(affine.base, base + offset),
+                    result: rebase(affine.result, base + offset),
+                    ..affine
+                }));
+                offset
+            } else if region.count == 0 {
                 if local.graph.count > remaining {
                     return Err("type constraints exceed analysis node budget".into());
                 }
@@ -1008,6 +1029,15 @@ fn analyze_impl(
             }
         }
         if footprint_only {
+            result.constraints.count = base + region.count;
+            if let Some((wanted, out)) = &mut exports {
+                for &i in &members {
+                    let addr = addresses[i];
+                    if wanted.contains(&addr) {
+                        out.insert(addr, Scheme::without_types(known[&addr].clone(), exported_returns(&result, guard, addr)));
+                    }
+                }
+            }
             continue;
         }
         if guard.is_some() && let Some(counts) = counts.as_deref_mut() {
@@ -1144,14 +1174,8 @@ fn analyze_impl(
                     withheld[i] = true;
                     // Callers in later regions keep the callee's known interface.
                     if wanted(i) && let Some((_, out)) = &mut exports {
-                        out.insert(addresses[i], Scheme {
-                            interface: known[&addresses[i]].clone(),
-                            constraints: Arc::default(),
-                            candidate: false,
-                            guarded: BTreeMap::new(),
-                            withheld: true,
-                            returns: exported_returns(&result, guard, addresses[i]),
-                        });
+                        let addr = addresses[i];
+                        out.insert(addr, Scheme::without_types(known[&addr].clone(), exported_returns(&result, guard, addr)));
                     }
                 }
             }

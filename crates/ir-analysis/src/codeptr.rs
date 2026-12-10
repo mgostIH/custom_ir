@@ -532,9 +532,18 @@ pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Fa
     collect_impl::<false>(f, ranges, cx, None)
 }
 
+/// Evidence for the receiver walk, not for resolving any transfer semantically.
+#[derive(Clone, Copy)]
+pub struct DispatchContext<'a> {
+    pub source: &'a ir_core::provenance::Provenance,
+    /// True only for a modeled direct call whose entire may-write footprint
+    /// is disjoint from the vptr cell rooted at the incoming first ABI argument.
+    pub preserves_entry_vptr: &'a dyn Fn(BlockId) -> bool,
+}
+
 /// Like [`collect`], also trace the first ABI argument at computed dispatches.
-pub fn collect_dispatch(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, source: &ir_core::provenance::Provenance) -> Facts {
-    collect_impl::<false>(f, ranges, cx, Some(source))
+pub fn collect_dispatch(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, dispatch: DispatchContext<'_>) -> Facts {
+    collect_impl::<false>(f, ranges, cx, Some(dispatch))
 }
 
 /// Local pre-catalog analysis for opt-in parameter-table entry seeding. It sees
@@ -596,16 +605,16 @@ pub fn catalog_trampoline_targets(
 }
 
 /// With `SITES_ONLY`, no stores or passed code pointers: sites and table arguments.
-fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, source: Option<&ir_core::provenance::Provenance>) -> Facts {
-    let dispatch = source.is_some();
+fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, dispatch: Option<DispatchContext<'_>>) -> Facts {
+    let source = dispatch.map(|d| d.source);
     let defs = definitions(f);
     let pred = predecessors(f);
-    let trace = Trace::new(f, ranges, cx, &defs, &pred);
+    let trace = Trace::new(f, ranges, cx, &defs, &pred, dispatch);
     let conditional_ranges = OnceCell::new();
     let conditional = OnceCell::new();
     let fallback = || {
         conditional.get_or_init(|| conditional_ranges.get_or_init(|| trace.conditional()).as_ref()
-            .map(|fallback| Trace::new(f, fallback, cx, &defs, &pred).abi_conditional(ranges))).as_ref()
+            .map(|fallback| Trace::new(f, fallback, cx, &defs, &pred, dispatch).abi_conditional(ranges))).as_ref()
     };
     // Raw candidates: the value itself (as a zero-extending consumer sees it) or its ABI
     // decoding names an entry PC in some context; each consumer validates its own decoding.
@@ -646,7 +655,7 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     if !trace.is_frame_site(site) && let Some(k) = displacement(f, &defs, Some(cx.abi.stack_pointer), address) {
                         facts.table_store_offsets.push((site, k));
                         let mut conditions = Conditions::default();
-                        if dispatch && let Some(&receiver) = cx.abi.args.first()
+                        if dispatch.is_some() && let Some(&receiver) = cx.abi.args.first()
                             && let Some(pointer) = trace.receiver_pointer(Root::Value(address, id), &mut conditions)
                             && pointer.base == PointerBase::Register(receiver) && pointer.offset == 0
                         {
@@ -689,7 +698,7 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                 conditions: Conditions::default(),
             };
             let decode = |pc: u64| Some(Address { context, pc }).filter(|&a| (cx.entry)(a));
-            let load = classify(&mut site, Root::Value(target, id), None, &decode, dispatch, &mut facts);
+            let load = classify(&mut site, Root::Value(target, id), None, &decode, dispatch.is_some(), &mut facts);
             if load || matches!(site.origin, Some(Origin::Slot { .. } | Origin::Field(_))) {
                 facts.tail_sites.push(site);
             }
@@ -732,7 +741,7 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     origin: None, extension: None, conditions: Conditions::default() };
                 if let Some(context) = context {
                     let decode = |pc: u64| Some(Address { context, pc }).filter(|&a| (cx.entry)(a));
-                    classify(&mut site, Root::Value(target, id), None, &decode, dispatch, &mut facts);
+                    classify(&mut site, Root::Value(target, id), None, &decode, dispatch.is_some(), &mut facts);
                 }
                 facts.sites.push(site);
             }
@@ -962,11 +971,14 @@ struct Trace<'f, 'a, 'i> {
     frame_sites: OnceCell<BTreeSet<Site>>,
     private_writes: OnceCell<BTreeSet<Site>>,
     baseline: Option<&'f ValueAnalysis>,
+    dispatch: Option<DispatchContext<'f>>,
 }
 
 impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
-    fn new(f: &'f Function, ranges: &'f ValueAnalysis, cx: &'f Context<'a, 'i>, defs: &'f Definitions, pred: &'f [Vec<BlockId>]) -> Self {
-        Self { f, ranges, cx, defs, pred,
+    fn new(f: &'f Function, ranges: &'f ValueAnalysis, cx: &'f Context<'a, 'i>, defs: &'f Definitions, pred: &'f [Vec<BlockId>],
+        dispatch: Option<DispatchContext<'f>>,
+    ) -> Self {
+        Self { f, ranges, cx, defs, pred, dispatch,
             indexed: OnceCell::new(), params: OnceCell::new(), reloads: OnceCell::new(),
             frame_sites: OnceCell::new(), private_writes: OnceCell::new(), baseline: None }
     }
@@ -983,8 +995,9 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     fn is_private_write(&self, site: Site) -> bool {
         self.private_writes.get_or_init(|| self.cx.frame.into_iter()
             .filter(|frame| frame.contract() == FrameContract::AbiPrivateLocals)
-            .flat_map(|frame| frame.slots.values())
-            .filter(|slot| slot.is_private_local())
+            .flat_map(|frame| frame.slots.values().filter(move |slot| {
+                slot.is_private_local() || frame.entry_receiver_disjoint_home(self.cx.abi, slot.offset, slot.width)
+            }))
             .flat_map(|slot| slot.writes.iter().copied())
             .collect()).contains(&site)
     }
@@ -1279,9 +1292,9 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     /// Follow the reaching entry vptr or local table store on all paths.
     fn reaching_vptr(
         &self, (mut block, mut end): (BlockId, usize), vptr: Pointer, this: RegId, store_endian: Option<Endian>,
-        return_push: Option<Site>, conditions: &mut Conditions,
+        mut return_push: Option<Site>, conditions: &mut Conditions,
     ) -> Option<DispatchReceiver> {
-        let entry_base = vptr.base == PointerBase::Register(this);
+        let entry_base = vptr.base == PointerBase::Register(this) && vptr.offset == 0;
         let write_width = self.cx.abi.pointer_width;
         let mut pending = [BlockId(0); MAX_TRACE_STEPS];
         let (mut cursor, mut queued) = (0, 0);
@@ -1292,11 +1305,11 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             for (index, inst) in body.insts[..end].iter().enumerate().rev() {
                 if let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) {
                     let site = Site::Inst(block, index);
-                    if entry_base && (self.is_private_write(site) || vptr.offset == 0 && return_push == Some(site)) {
+                    if entry_base && (self.is_private_write(site) || return_push == Some(site)) {
                         conditions.stack_frame = true;
                         continue;
                     }
-                    if entry_base && vptr.offset == 0 && store_endian.is_some() && self.is_frame_site(site) {
+                    if entry_base && store_endian.is_some() && self.is_frame_site(site) {
                         // The store may install a different table, and a frame
                         // store has no object-relative displacement of its own.
                         return Some(DispatchReceiver::EntryShape);
@@ -1320,7 +1333,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                 if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return None; }
             }
             if reaching.is_none() && block == BlockId(0) {
-                if !entry_base || vptr.offset != 0 || !self.pred[0].is_empty() { return None; }
+                if !entry_base || !self.pred[0].is_empty() { return None; }
                 reaching = Some(DispatchReceiver::Entry);
             }
             if let Some(reaching) = reaching {
@@ -1329,7 +1342,15 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                 for &previous in &self.pred[block.0 as usize] {
                     if !self.ranges.reachable(previous) { continue; }
                     let body = &self.f.blocks[previous.0 as usize];
-                    if matches!(body.term, Term::Call { .. }) { return None; }
+                    if matches!(body.term, Term::Call { .. }) {
+                        if !entry_base || destination(&body.term).is_none()
+                            || self.cx.frame.is_none_or(|frame| frame.contract() != FrameContract::AbiPrivateLocals)
+                            || !self.dispatch.is_some_and(|d| (d.preserves_entry_vptr)(previous))
+                        {
+                            return None;
+                        }
+                        conditions.stack_frame = true;
+                    }
                     if !pending[..queued].contains(&previous) {
                         *pending.get_mut(queued)? = previous;
                         queued += 1;
@@ -1338,6 +1359,10 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             }
             if cursor == queued { return result; }
             block = pending[cursor];
+            return_push = self.dispatch.and_then(|dispatch| {
+                matches!(self.f.blocks[block.0 as usize].term, Term::Call { .. })
+                    .then(|| self.return_push(block, dispatch.source)).flatten()
+            });
             end = self.f.blocks[block.0 as usize].insts.len();
             cursor += 1;
         }

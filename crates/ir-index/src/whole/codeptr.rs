@@ -40,6 +40,7 @@ use crate::{CallEdge, CodePtrConditions, Completeness, DispatchSlot, EdgeKind, F
 mod callback;
 pub(super) mod leaf;
 mod receiver;
+pub(super) use receiver::call_preserves_entry_vptr;
 
 /// Total retained site targets in one function, including targets with no source PC.
 pub const MAX_FUNCTION_EDGES: usize = 4096;
@@ -214,6 +215,7 @@ pub(super) struct Shared<'a, 'i> {
     pub entry_pc: &'a dyn Fn(u64) -> bool,
     pub trampolines: &'a Evaluations<'a>,
     pub dispatch: bool,
+    pub preserves_entry_vptr: &'a dyn Fn(BlockId) -> bool,
 }
 
 pub(super) fn collect(
@@ -270,7 +272,7 @@ pub(super) fn collect(
     };
     let ranges = &analysis.ranges[&entry];
     let facts = if shared.dispatch && let Some(source) = sources.get(&entry) {
-        codeptr::collect_dispatch(f, ranges, &cx, source)
+        codeptr::collect_dispatch(f, ranges, &cx, codeptr::DispatchContext { source, preserves_entry_vptr: shared.preserves_entry_vptr })
     } else {
         codeptr::collect(f, ranges, &cx)
     };
@@ -363,10 +365,13 @@ fn join_conditions(into: &mut CodePtrConditions, from: CodePtrConditions) {
     into.declared_body |= from.declared_body;
     into.proved_receipt |= from.proved_receipt;
     into.linked_library |= from.linked_library;
+    into.initial_data_section |= from.initial_data_section;
 }
 
-fn linked_edge_kind(kind: EdgeKind, evidence: &IndirectEvidence) -> EdgeKind {
-    if evidence.linked_table.is_some() { EdgeKind::IndirectLinked } else { kind }
+fn joined_edge_kind(kind: EdgeKind, initial_only: bool, linked: bool) -> EdgeKind {
+    if initial_only { EdgeKind::IndirectInitialData }
+    else if linked { EdgeKind::IndirectLinked }
+    else { kind }
 }
 
 /// The `indirect:*` edges of every function, and the profile counts.
@@ -381,6 +386,7 @@ pub(super) fn join(
     premises: &dyn Fn(Address) -> CodePtrConditions,
     linked: &BTreeMap<u64, crate::DispatchTable>,
     leaf_vtables: Option<leaf::LeafVtables<'_>>,
+    initial_data: Option<&ir_passes::ReadOnlyImage<'_>>,
 ) -> Joined {
     let leaf_runs = leaf_vtables.map_or_else(leaf::Runs::default, |loader| leaf::Runs::recover(loader, collected, entry, premises));
     let callback_index = callback::Index::new(collected, premises);
@@ -512,7 +518,7 @@ pub(super) fn join(
     let mut comparisons = 0usize;
     // Decode raw values through this consumer. A writer witness names the store
     // and its specific decoded candidate; it is not an alias or reachability proof.
-    let mut stored = |location: &Location, decode: &dyn Fn(u64) -> Option<Address>, cap: usize| {
+    let mut stored = |location: &Location, align: Option<u16>, decode: &dyn Fn(u64) -> Option<Address>, cap: usize| {
         let (bytes, order) = (location.bytes, location.big_endian);
         let near = cells.get(&(bytes, order)).into_iter().flat_map(|cells| cells.range(location.base..=location.last()))
             .map(|(&base, &writers)| (Location::cell(base, bytes, order), writers));
@@ -567,12 +573,20 @@ pub(super) fn join(
                 }
             }
         }
-        Some((targets, witnesses, truncated, conditions))
+        let mut initial_only = BTreeSet::new();
+        if let Some(initial) = initial_data.zip(align).and_then(|(data, align)| callback_index.initial_field(*location, align, data, decode)) {
+            initial_only = initial;
+            initial_only.retain(|target| !targets.contains(target));
+            targets.extend(initial_only.iter().copied());
+            conditions.initial_data_section = true;
+        }
+        Some((targets, witnesses, truncated, conditions, initial_only))
     };
     let decode = |site: &IndirectSite, value: u64| site.decode(value, trampolines).filter(|&target| entry(target));
     let callback_targets = |item: &Collected, site: &IndirectSite, cap: usize,
                             primary: Option<&Rc<BTreeSet<Address>>>, row: &mut IndirectRecord| {
-        let answer = callback_index.query(item, site, image, cap, &|raw| decode(site, raw))?;
+        let answer = callback_index.query(item, site, image, cap, &|raw| decode(site, raw), initial_data)?;
+        let initial_only = answer.initial_only.filter(|target| primary.is_none_or(|targets| !targets.contains(target)));
         let targets = if let Some(primary) = primary {
             let Some(targets) = union_targets(primary, answer.targets, |work| callback_index.charge(work)) else {
                 row.evidence.writers_truncated = true;
@@ -588,7 +602,7 @@ pub(super) fn join(
         row.evidence.writers.extend(answer.writers);
         row.evidence.writers_truncated |= answer.truncated;
         join_conditions(&mut row.evidence.conditions, answer.conditions);
-        Some(targets)
+        Some((targets, initial_only))
     };
     let table_layout = |
         table: u64,
@@ -921,6 +935,7 @@ pub(super) fn join(
         vptr: Option<i64>,
         cap: usize,
         row: &mut IndirectRecord,
+        initial_only: &mut BTreeSet<Address>,
     | -> (Rc<BTreeSet<Address>>, bool, bool) {
         row.evidence.slot = Some(DispatchSlot { offset, vptr });
         let receiver = receiver::at(owner.1, site.block);
@@ -954,7 +969,10 @@ pub(super) fn join(
             join_conditions(&mut row.evidence.conditions, writer.conditions);
             join_conditions(&mut row.evidence.conditions, conditions);
             let targets = Rc::new(BTreeSet::from([target]));
-            let targets = callback_targets(owner.1, site, cap.saturating_sub(1), Some(&targets), row).unwrap_or(targets);
+            let targets = if let Some((merged, initial)) = callback_targets(owner.1, site, cap.saturating_sub(1), Some(&targets), row) {
+                initial_only.extend(initial);
+                merged
+            } else { targets };
             return (targets, false, row.evidence.conditions.abi());
         }
         let (mut budget_empty, mut fat_outside, mut abi) = (false, false, false);
@@ -1002,7 +1020,8 @@ pub(super) fn join(
         };
         if !targets.is_empty() { row.reason = Some(generic_reason.into()); }
         let callback_cap = cap.saturating_sub(row.evidence.writers.len());
-        if let Some(merged) = callback_targets(owner.1, site, callback_cap, Some(&targets), row) {
+        if let Some((merged, initial)) = callback_targets(owner.1, site, callback_cap, Some(&targets), row) {
+            initial_only.extend(initial);
             return (merged, false, row.evidence.conditions.abi());
         }
         row.reason = Some(generic_reason.into());
@@ -1042,7 +1061,7 @@ pub(super) fn join(
             row.reason = Some("immutable_table_from_known_callers_only".into());
         }
         let targets = Rc::new(targets);
-        if let Some(matches) = callback_targets(item, site, cap, Some(&targets), row) {
+        if let Some((matches, _)) = callback_targets(item, site, cap, Some(&targets), row) {
             if targets.is_empty() {
                 row.origin = SiteOrigin::Field;
                 row.evidence.parameter_table = None;
@@ -1089,6 +1108,7 @@ pub(super) fn join(
                 join_conditions(&mut row.evidence.conditions, premises(function));
                 let mut conditional = !site.conditions.is_empty();
                 let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
+                let mut initial_only = BTreeSet::new();
                 profile.tail_jumps += usize::from(matches!(site.origin,
                     Some(Origin::Field(_) | Origin::Slot { .. } | Origin::ParameterTable(_))));
                 let (kind, targets, location) = match &site.origin {
@@ -1096,12 +1116,17 @@ pub(super) fn join(
                         row.origin = SiteOrigin::Field;
                         row.location = Some(location.base);
                         locations.insert(*location);
-                        if let Some((targets, writers, truncated, conditions)) = stored(location, &|raw| decode(site, raw), cap) {
+                        if let Some((targets, writers, truncated, conditions, initial)) =
+                            stored(location, item.callbacks.initial_alignment(site.block), &|raw| decode(site, raw), cap)
+                        {
+                            initial_only = initial;
                             conditional |= conditions.abi();
                             join_conditions(&mut row.evidence.conditions, conditions);
                             row.evidence.writers = writers;
                             row.evidence.writers_truncated = truncated;
-                            row.reason = Some(if targets.is_empty() { "no_admitted_stored_code_pointers" } else { "candidates_not_exhaustive" }.into());
+                            row.reason = Some(if conditions.initial_data_section { "initial_data_callback_field" }
+                                else if targets.is_empty() { "no_admitted_stored_code_pointers" }
+                                else { "candidates_not_exhaustive" }.into());
                             profile.uncorroborated += usize::from(targets.is_empty());
                             targets_seen.extend(targets.iter().copied());
                             (Some(EdgeKind::IndirectField), Some(Rc::new(targets)), Some(location.base))
@@ -1113,7 +1138,7 @@ pub(super) fn join(
                     }
                     Some(Origin::Slot { offset, access, vptr, linked_table }) => {
                         row.origin = SiteOrigin::TableRun;
-                        let (targets, budget_empty, abi) = join_slot((function, item), site, *offset, *access, *linked_table, *vptr, cap, &mut row);
+                        let (targets, budget_empty, abi) = join_slot((function, item), site, *offset, *access, *linked_table, *vptr, cap, &mut row, &mut initial_only);
                         conditional |= abi;
                         if budget_empty {
                             profile.join_limited += 1;
@@ -1131,7 +1156,7 @@ pub(super) fn join(
                         (Some(kind), Some(targets), None)
                     }
                     None => {
-                        if let Some(targets) = callback_targets(item, site, cap, None, &mut row) {
+                        if let Some((targets, _)) = callback_targets(item, site, cap, None, &mut row) {
                             row.origin = SiteOrigin::Field;
                             conditional |= row.evidence.conditions.abi();
                             targets_seen.extend(targets.iter().copied());
@@ -1171,7 +1196,7 @@ pub(super) fn join(
                             profile.edges += added_edges;
                             edges.entry(function).or_default().extend(new_targets().copied().chain(overlap).map(|target| CallEdge {
                                 target: target.into(), source, reads: None, location, args: Vec::new(),
-                                kind: if Some(target) == linked_target { EdgeKind::IndirectLinked } else { kind },
+                                kind: joined_edge_kind(kind, initial_only.contains(&target), Some(target) == linked_target),
                             }));
                         }
                     }
@@ -1236,6 +1261,7 @@ pub(super) fn join(
                     }, ..Default::default()
                 } });
             let mut conditional = !site.conditions.is_empty();
+            let mut initial_only = BTreeSet::new();
             let (kind, targets) = match &site.origin {
                 Some(Origin::Constant(target)) => {
                     profile.constant += 1;
@@ -1253,11 +1279,15 @@ pub(super) fn join(
                     profile.field += 1;
                     locations.insert(*location);
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                    if let Some((targets, writers, truncated, conditions)) = stored(location, &|raw| decode(site, raw), cap) {
+                    if let Some((targets, writers, truncated, conditions, initial)) =
+                        stored(location, item.callbacks.initial_alignment(site.block), &|raw| decode(site, raw), cap)
+                    {
+                        initial_only = initial;
                         conditional |= conditions.abi();
                         join_conditions(&mut row.evidence.conditions, conditions);
                         row.evidence.writers = writers;
                         row.evidence.writers_truncated = truncated;
+                        if conditions.initial_data_section { row.reason = Some("initial_data_callback_field".into()); }
                         profile.uncorroborated += usize::from(targets.is_empty());
                         targets_seen.extend(targets.iter().copied());
                         (Some(EdgeKind::IndirectField), Some(Rc::new(targets)))
@@ -1317,7 +1347,7 @@ pub(super) fn join(
                     let (targets, budget_empty, abi) = if linked_table.is_some() && item.discovery.calls.contains_key(&site.block) {
                         (Rc::new(BTreeSet::new()), false, false)
                     } else {
-                        join_slot((function, item), site, *offset, *access, *linked_table, *vptr, cap, row)
+                        join_slot((function, item), site, *offset, *access, *linked_table, *vptr, cap, row, &mut initial_only)
                     };
                     conditional |= abi;
                     if budget_empty {
@@ -1330,7 +1360,7 @@ pub(super) fn join(
                 }
                 None => {
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                    if let Some(targets) = callback_targets(item, site, cap, None, row) {
+                    if let Some((targets, _)) = callback_targets(item, site, cap, None, row) {
                         row.origin = SiteOrigin::Field;
                         profile.field += 1;
                         conditional |= row.evidence.conditions.abi();
@@ -1371,8 +1401,8 @@ pub(super) fn join(
                 && count == local.len();
             let discovery_complete = row.reason.as_deref() != Some("receiver_scoped_readonly_dispatch_slot")
                 && count == discovered.len() && discovered.values().all(|&proved| proved);
-            if local_complete || discovery_complete {
-                if discovery_complete && !local_complete {
+            if discovery_complete || local_complete && !row.evidence.conditions.initial_data_section {
+                if discovery_complete && (!local_complete || row.evidence.conditions.initial_data_section) {
                     written_writers -= row.evidence.writers.len();
                     row.origin = SiteOrigin::Unclassified;
                     row.location = None;
@@ -1397,9 +1427,9 @@ pub(super) fn join(
                 && !local.is_empty()
             {
                 profile.edges += local.len();
-                let kind = linked_edge_kind(kind, &row.evidence);
                 edges.entry(function).or_default().extend(local.iter().map(|&target| CallEdge {
-                    target: target.into(), kind, source, reads: None, location, args: Vec::new(),
+                    target: target.into(), kind: joined_edge_kind(kind, initial_only.contains(&target), row.evidence.linked_table.is_some()),
+                    source, reads: None, location, args: Vec::new(),
                 }));
             }
         }
@@ -1491,7 +1521,7 @@ mod tests {
         leaf_vtables: Option<leaf::LeafVtables<'_>>,
     ) -> Joined {
         super::join(collected, trampolines, entry, &|pc| entry(Address { context: ContextId(0), pc }),
-            image, premises, &BTreeMap::new(), leaf_vtables)
+            image, premises, &BTreeMap::new(), leaf_vtables, None)
     }
 
     #[test]
@@ -1537,7 +1567,7 @@ mod tests {
         })]);
         let mut joined = super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
             &|target| target == discovered, &|pc| pc == discovered.pc, None, &|_| Default::default(),
-            &BTreeMap::from([(table.base, table.clone())]), None);
+            &BTreeMap::from([(table.base, table.clone())]), None, None);
         let mut calls = vec![CallEdge {
             source: owner.into(), target: discovered.into(), kind: EdgeKind::StaticLocal, reads: None, location: None, args: Vec::new(),
         }];

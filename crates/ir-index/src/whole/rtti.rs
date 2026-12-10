@@ -119,12 +119,21 @@ fn itanium_name(
     if !imported_vptr(typeinfo, vptr) {
         if !is_code(integer(image, vptr, Width::B64)?) { return None; }
         // A later slot in the same contiguous run is not another vtable.
-        if let Some(distance) = vptr.checked_sub(table)
-            && (0..=(distance / 8).min(MAX_LOCAL_VTABLE_WORDS as u64 - 1)).all(|i| {
-                integer(image, table + i * 8, Width::B64).is_some_and(|at| at == 0 || is_code(at))
-            })
-        {
-            return None;
+        // For a long run, also look immediately before the proposed address
+        // point: its metadata can separate it even beyond the prefix budget.
+        if let Some(distance) = vptr.checked_sub(table) {
+            let words = distance / 8;
+            let half = MAX_LOCAL_VTABLE_WORDS as u64 / 2;
+            let prefix = words.min(half);
+            let suffix = words.saturating_sub(half).max(prefix);
+            let mut separated = false;
+            for i in (0..prefix).chain(suffix..words) {
+                // A failed read (including a word straddling adjacent
+                // mappings) is not evidence that the run ended.
+                let at = integer(image, table + i * 8, Width::B64)?;
+                separated |= at != 0 && !is_code(at);
+            }
+            if !separated { return None; }
         }
     }
     symbol::itanium_rtti(text)
@@ -276,6 +285,10 @@ mod tests {
         let spans = [(base, &split[..24]), (base + 24, &split[24..])];
         assert!(itanium_objects(&ReadOnlyImage::new(&spans)?, &[(base, base + 128)],
             |x| x == code, |_, _| false).objects.is_empty());
+        split[32..40].copy_from_slice(&(base + 96).to_le_bytes());
+        let spans = [(base, &split[..20]), (base + 20, &split[20..])];
+        let image = ReadOnlyImage::new(&spans)?;
+        assert!(itanium_name(&image, base + 16, &|x| x == code, &|_, _| false).is_none());
         assert!(get(&data[..89])?.is_empty());
         for (slot, word) in [(8, base + 8), (40, base + 32), (32, base + 256),
             (32, base + 16), (32, base + 24), (32, base + 40)] {
@@ -287,6 +300,33 @@ mod tests {
         assert!(get(&data)?.is_empty());
         data[85] = 0x1b;
         assert!(get(&data)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn itanium_local_typeinfo_table_can_follow_a_long_vtable() -> Result<(), String> {
+        let base = 0x3000u64;
+        let code = 0x2000u64;
+        let table = base + 16;
+        let metadata = 2 + MAX_LOCAL_VTABLE_WORDS + 8;
+        let vptr = base + (metadata as u64 + 2) * 8;
+        let mut words = vec![code; metadata + 8];
+        let typeinfo = base + (metadata as u64 + 4) * 8;
+        words[0] = 0;
+        words[1] = typeinfo;
+        words[metadata] = 0;
+        words[metadata + 1] = base;
+        words[metadata + 4] = vptr;
+        words[metadata + 5] = typeinfo + 16;
+        words[metadata + 6] = u64::from_le_bytes(*b"3Foo\0\0\0\0");
+        let name = |words: &[u64]| -> Result<_, String> {
+            let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let spans = [(base, bytes.as_slice())];
+            Ok(itanium_name(&ReadOnlyImage::new(&spans)?, table, &|x| x == code, &|_, _| false))
+        };
+        assert_eq!(name(&words)?.as_deref(), Some("Foo"));
+        words[metadata + 1] = code;
+        assert_eq!(name(&words)?, None, "a distant slot in the same uninterrupted run");
         Ok(())
     }
 

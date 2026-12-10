@@ -277,6 +277,15 @@ impl<'a> Layout<'a> {
         Self::build_scoped(analysis, Some(roots))
     }
 
+    /// No type interpretation was available. Structural effect/access facts
+    /// may still refer to local metadata nodes, which have no layouts here.
+    pub fn without_types(analysis: &'a Analysis) -> Self {
+        Self {
+            scalars: Vec::new(), node_shapes: Vec::new(), node_views: Vec::new(), shapes: Vec::new(),
+            regions: Vec::new(), locals: BTreeMap::new(), transfer_sites: &analysis.constraints.transfer_sites,
+        }
+    }
+
     fn build_scoped(analysis: &'a Analysis, roots: Option<&[Node]>) -> Result<Self, String> {
         let count = analysis.types.len();
         let check = |node: Node| {
