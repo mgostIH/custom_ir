@@ -1156,6 +1156,10 @@ pub(super) fn join(
                 if reserve_targets(&mut written, count, &mut profile, &mut row) {
                     written_writers += row.evidence.writers.len();
                     if count != 0 {
+                        if count != 1 && row.evidence.linked_table.take().is_some() {
+                            // The layout witnesses only its slot target, not the discovery union.
+                            row.reason = Some("discovery_and_linked_dispatch_candidates".into());
+                        }
                         row.completeness = Completeness::Corroborated;
                         row.targets.reserve_exact(count);
                         row.targets.extend(jump.targets.iter().chain(new_targets()).copied().map(Pc::from));
@@ -1485,6 +1489,71 @@ mod tests {
     ) -> Joined {
         super::join(collected, trampolines, entry, &|pc| entry(Address { context: ContextId(0), pc }),
             image, premises, &BTreeMap::new(), leaf_vtables)
+    }
+
+    #[test]
+    fn partially_resolved_linked_tail_jump_round_trips_both_targets() -> Result<(), String> {
+        let at = |pc| Address { context: ContextId(0), pc };
+        let (owner, discovered, linked_target) = (at(0x100), at(0x200), at(0x1020));
+        let table = crate::DispatchTable {
+            base: 0x1000, bits: 32, big_endian: false, targets: vec![linked_target.into()],
+        };
+        let block = BlockId(0);
+        let facts = Facts {
+            tail_sites: vec![IndirectSite {
+                block, transfer: Some(Transfer::Context(owner.context)), extension: None, conditions: Default::default(),
+                origin: Some(Origin::Slot {
+                    offset: 0, vptr: Some(0), linked_table: Some(table.base),
+                    access: ir_core::ast::Access {
+                        width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Little, align: 4,
+                    },
+                }),
+            }],
+            ..Facts::default()
+        };
+        let discovery = Discovered {
+            jumps: vec![DiscoveredJump {
+                block: Some(block), residual: Some(block), source: Some(owner.into()),
+                constant: false, closed: false, targets: BTreeSet::from([discovered]),
+            }],
+            ..Discovered::default()
+        };
+        let collected = BTreeMap::from([(owner, Collected {
+            facts, discovery, sources: BTreeMap::new(), writer_sources: BTreeMap::new(), callbacks: Default::default(),
+        })]);
+        let mut joined = super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
+            &|target| target == discovered, &|pc| pc == discovered.pc, None, &|_| Default::default(),
+            &BTreeMap::from([(table.base, table.clone())]), None);
+        let index = crate::Index {
+            header: crate::Header {
+                contracts: vec![
+                    super::super::LINKED_LIBRARY_CONTRACT.into(),
+                    format!("{}dispatch.dll: SHA-1 {} (1 imports bound) at 0x1000 from 0x0..0x100",
+                        super::super::LINKED_LIBRARY_PREFIX, "0".repeat(40)),
+                ],
+                sha1: "1".repeat(40),
+                isa: "arm".into(),
+                abi: "aapcs".into(),
+                view: "rom".into(),
+            },
+            functions: vec![crate::FunctionSummary {
+                entry: owner.into(), blocks: 1, indirect_sites: joined.records.remove(&owner),
+                ..Default::default()
+            }],
+            linked_dispatch: vec![table],
+            linked_dispatch_entries: vec![linked_target.into()],
+            ..Default::default()
+        };
+        let mut wire = Vec::new();
+        index.write(&mut wire)?;
+        let restored = crate::Index::read(wire.as_slice())?;
+        let rows = restored.functions[0].indirect_sites.as_deref().expect("tail-jump inventory");
+        let [row] = rows else { panic!("expected one tail-jump row, got {rows:?}") };
+        assert_eq!(row.targets, [Pc::from(discovered), linked_target.into()]);
+        assert_eq!(row.completeness, Completeness::Corroborated);
+        assert_eq!(row.evidence.linked_table, None);
+        assert!(row.evidence.conditions.linked_library);
+        Ok(())
     }
 
     #[test]
