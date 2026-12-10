@@ -1,0 +1,262 @@
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
+
+use ir_analysis::Pc;
+use ir_index::{FunctionSummary, Header, Index};
+use serde_json::{Value, json};
+
+fn binary() -> Command { Command::new(env!("CARGO_BIN_EXE_custom-ir")) }
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let parent = std::env::temp_dir();
+        for n in 0.. {
+            let path = parent.join(format!("custom-ir-mcp-{}-{n}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => panic!("temporary directory: {e}"),
+            }
+        }
+        unreachable!()
+    }
+
+    fn join(&self, name: &str) -> PathBuf { self.0.join(name) }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+struct Client {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+}
+
+impl Client {
+    fn start(args: &[&str]) -> Self {
+        let mut child = binary().arg("mcp").args(args).stdin(Stdio::piped()).stdout(Stdio::piped())
+            .spawn().expect("spawn custom-ir mcp");
+        let input = child.stdin.take();
+        let output = BufReader::new(child.stdout.take().expect("stdout"));
+        Self { child, input, output }
+    }
+
+    fn raw(&mut self, line: &[u8]) {
+        let input = self.input.as_mut().expect("stdin");
+        input.write_all(line).expect("send line");
+        input.write_all(b"\n").expect("end line");
+    }
+
+    fn send(&mut self, value: &Value) { self.raw(value.to_string().as_bytes()); }
+
+    fn receive(&mut self) -> Value {
+        let mut line = String::new();
+        assert_ne!(self.output.read_line(&mut line).expect("read response"), 0, "unexpected EOF");
+        let response: Value = serde_json::from_str(&line).expect("JSON-RPC response");
+        assert_eq!(response["jsonrpc"], "2.0");
+        response
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.send(&json!({"jsonrpc":"2.0", "id":"request", "method":method, "params":params}));
+        let response = self.receive();
+        assert_eq!(response["id"], "request");
+        response
+    }
+
+    fn tool(&mut self, name: &str, arguments: Value, is_error: bool) -> Value {
+        let response = self.request("tools/call", json!({"name":name, "arguments":arguments}));
+        let result = &response["result"];
+        assert_eq!(result["isError"], is_error, "{response}");
+        let block = &result["content"][0];
+        assert_eq!(block["type"], "text");
+        serde_json::from_str(block["text"].as_str().expect("tool text")).expect("JSON tool payload")
+    }
+
+    fn initialize(&mut self, version: &str) {
+        let initialized = self.request("initialize", json!({
+            "protocolVersion":version, "capabilities":{}, "clientInfo":{"name":"test", "version":"1"}
+        }));
+        assert_eq!(initialized["result"]["protocolVersion"], version);
+        assert_eq!(initialized["result"]["serverInfo"], json!({"name":"custom-ir", "version":env!("CARGO_PKG_VERSION")}));
+        assert_eq!(initialized["result"]["capabilities"], json!({"tools":{}}));
+        self.send(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}));
+    }
+
+    fn finish(mut self) {
+        drop(self.input.take());
+        let mut extra = String::new();
+        assert_eq!(self.output.read_line(&mut extra).expect("EOF"), 0, "unexpected response: {extra}");
+        assert!(self.child.wait().expect("wait for MCP server").success());
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn path_text(path: &Path) -> &str { path.to_str().expect("UTF-8 path") }
+
+fn output(body: &Value) -> &str { body["output"].as_str().expect("query output") }
+
+#[test]
+fn lifecycle_and_queries_match_between_archive_and_qidx() {
+    let dir = TempDir::new();
+    let archive = dir.join("thumb.index");
+    let cache = dir.join("thumb.qidx");
+    let (source, cache) = (path_text(&archive), path_text(&cache));
+    let built = binary().args(["inspect", "--fixture", "thumb", "--index-all", "--index-out", source])
+        .output().expect("build fixture index");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let cached = binary().args(["query", source, "--write-query-cache", cache]).output().expect("build query cache");
+    assert!(cached.status.success(), "{}", String::from_utf8_lossy(&cached.stderr));
+    let index = Index::read(BufReader::new(File::open(&archive).expect("archive"))).expect("archive index");
+    let metadata = serde_json::to_value(&index.header).expect("header JSON");
+    assert_ne!(metadata["contracts"], json!([]));
+    let cli_score = binary().args(["scorecard", source]).output().expect("scorecard command");
+    assert!(cli_score.status.success());
+
+    let run = |args: &[&str]| {
+        let mut client = Client::start(args);
+        client.initialize("2024-11-05");
+        client.send(&json!({"jsonrpc":"2.0", "method":"no/such/notification"}));
+        assert_eq!(client.request("ping", json!({}))["result"], json!({}));
+        let listed = client.request("tools/list", json!({}));
+        let tools = listed["result"]["tools"].as_array().expect("list tools");
+        let schema = |name| &tools.iter().find(|t| t["name"] == name).expect("tool listed")["inputSchema"];
+        assert_eq!(schema("open_index")["required"], json!(["index_path"]));
+        assert_eq!(schema("find_symbols")["properties"]["json"]["type"], "boolean");
+        assert_eq!(schema("query_function")["properties"]["format"]["enum"], json!(["text", "json"]));
+        assert!(schema("query_index")["properties"]["option"]["enum"].as_array().expect("options").contains(&json!("--callers")));
+
+        let stats = client.tool("index_stats", json!({}), false);
+        assert!(output(&stats).contains("delegation-truncated functions: 0"));
+        let found = client.tool("find_symbols", json!({"pattern":"inspect_fixture", "json":true}), false);
+        let matches: Value = serde_json::from_str(output(&found)).expect("matches JSON");
+        let entry = matches["functions"][0]["id"].as_str().expect("fixture function");
+        let function = client.tool("query_function", json!({"selector":entry, "format":"json"}), false);
+        let row: Value = serde_json::from_str(output(&function)).expect("function JSON");
+        assert_eq!(row["function"]["entry"], matches["functions"][0]["entry"]);
+        let query = client.tool("query_index", json!({"option":"--address", "arg":entry, "format":"json"}), false);
+        assert_eq!(function, query);
+        assert_eq!(client.tool("query_function", json!({"selector":entry, "format":"json"}), false), function);
+        let score = client.tool("index_scorecard", json!({}), false);
+        assert_eq!(output(&score).as_bytes(), cli_score.stdout);
+        client.finish();
+        let results = [stats, found, function, query, score];
+        for result in &results {
+            assert_eq!(result["metadata"], metadata);
+            assert_eq!(result["truncated"], false);
+            assert_eq!(result["original_bytes"], output(result).len());
+        }
+        results
+    };
+    assert_eq!(run(&["--index", source]), run(&["--index", source, "--cache", cache]));
+}
+
+fn symbol_index(path: &Path, image: char, names: &[&str]) -> Header {
+    let index = Index {
+        header: Header {
+            sha1: image.to_string().repeat(40), isa: "x86".into(), abi: "sysv".into(), view: "canonical".into(),
+            contracts: vec!["test index contract".into()],
+        },
+        functions: names.iter().enumerate().map(|(i, name)| FunctionSummary {
+            entry: Pc(0, 0x1000 * (i as u64 + 1)), name: (*name).into(), blocks: 1, ..Default::default()
+        }).collect(),
+        ..Default::default()
+    };
+    index.write(File::create(path).expect("fixture file")).expect("write fixture index");
+    index.header
+}
+
+#[test]
+fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
+    let dir = TempDir::new();
+    let first = dir.join("first.index");
+    let second = dir.join("second.index");
+    let cache = dir.join("first.qidx");
+    let header = symbol_index(&first, 'a', &["ambiguous", "ambiguous", "_ZN2ns6Widget5buildEv"]);
+    let next = symbol_index(&second, 'b', &["replacement"]);
+    ir_index::WorkspaceSession::write_query_cache(&first, &cache).expect("valid cache for first index");
+    let mut client = Client::start(&[]);
+    client.initialize("2025-11-25");
+    client.raw(b"");
+    client.raw(b"{");
+    assert_eq!(client.receive()["error"]["code"], -32700);
+    client.raw(&vec![b'x'; (1 << 20) + 32]);
+    assert_eq!(client.receive()["error"]["code"], -32700);
+    client.send(&json!({"jsonrpc":"2.0", "id":[], "method":"ping"}));
+    let invalid = client.receive();
+    assert_eq!(invalid["id"], Value::Null);
+    assert_eq!(invalid["error"]["code"], -32600);
+    assert_eq!(client.request("unknown", json!({}))["error"]["code"], -32601);
+    for params in [
+        json!({"name":"no_such_tool"}),
+        json!({"name":"find_symbols", "arguments":{"pattern":false}}),
+        json!({"name":"query_index", "arguments":{"option":"--write-query-cache", "arg":cache}}),
+    ] {
+        assert_eq!(client.request("tools/call", params)["error"]["code"], -32602);
+    }
+    let none = client.tool("index_stats", json!({}), true);
+    assert!(none["metadata"].is_null());
+    assert!(output(&none).contains("no active index"));
+    let opened = client.tool("open_index", json!({"index_path":first, "cache_path":cache}), false);
+    let metadata = serde_json::to_value(header).expect("header JSON");
+    assert_eq!(opened["metadata"], metadata);
+    for (selector, message) in [("missing", "missing"), ("ambiguous", "ambiguous")] {
+        let failed = client.tool("query_function", json!({"selector":selector}), true);
+        assert!(output(&failed).contains(message), "{failed}");
+        assert_eq!(failed["metadata"], metadata);
+    }
+    let mismatch = client.tool("open_index", json!({"index_path":second, "cache_path":cache}), true);
+    assert_eq!(mismatch["metadata"], metadata);
+    let found = client.tool("find_symbols", json!({"pattern":"ns::Widget::build", "json":true}), false);
+    let matches: Value = serde_json::from_str(output(&found)).expect("matches JSON");
+    assert_eq!(matches["functions"][0]["demangled"], "ns::Widget::build");
+    assert_eq!(found["metadata"], metadata);
+    let replaced = client.tool("open_index", json!({"index_path":second}), false);
+    assert_eq!(replaced["metadata"]["sha1"], next.sha1);
+    let function = client.tool("query_function", json!({"selector":"replacement"}), false);
+    assert_eq!(function["metadata"], replaced["metadata"]);
+    client.finish();
+
+    let failed = binary().args(["mcp", "--index", path_text(&second), "--cache", path_text(&cache)])
+        .output().expect("start with mismatched cache");
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+}
+
+#[test]
+fn truncates_tool_text_at_a_utf8_boundary_without_losing_metadata() {
+    let dir = TempDir::new();
+    let archive = dir.join("unicode.index");
+    symbol_index(&archive, 'c', &["café"]);
+    let source = path_text(&archive);
+    let args = json!({"pattern":"café"});
+    let mut normal = Client::start(&["--index", source]);
+    normal.initialize("2025-06-18");
+    let full = normal.tool("find_symbols", args.clone(), false);
+    normal.finish();
+    let leading = output(&full).find('é').expect("non-ASCII output");
+    let cap = (leading + 1).to_string();
+    let mut limited = Client::start(&["--index", source, "--max-output-bytes", &cap]);
+    limited.initialize("2025-06-18");
+    let truncated = limited.tool("find_symbols", args, false);
+    assert_eq!(truncated["truncated"], true);
+    assert_eq!(truncated["original_bytes"], output(&full).len());
+    assert_eq!(truncated["metadata"], full["metadata"]);
+    assert_eq!(output(&truncated), &output(&full)[..leading]);
+    assert_eq!(limited.request("ping", json!({}))["result"], json!({}));
+    limited.finish();
+}
