@@ -233,7 +233,9 @@ pub(crate) fn substitute_observing_writes(
             (0..view.blocks.len()).map(|n| BlockId(n as u32)).collect()
         } else {
             let no_readonly = ir_passes::ReadOnlyImage::new(&[])?;
-            let cleaned = ir_passes::canonicalize_with_sources(&mut view, &provenance, &no_readonly)?;
+            let canonicalize = if preserve_writes { ir_passes::canonicalize_observing_registers_with_sources }
+                else { ir_passes::canonicalize_with_sources };
+            let cleaned = canonicalize(&mut view, &provenance, &no_readonly)?;
             provenance = cleaned.provenance;
             cleaned.terminators
         };

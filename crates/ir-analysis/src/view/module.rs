@@ -1,6 +1,6 @@
 use crate::{
     Analysis,
-    discover::{Discovery, IndirectResolver, Limits, discover},
+    discover::{Discovery, IndirectResolver, Limits, discover, discover_for_check},
     frame::{self, Frame, FrameContract},
     l3::{self, Application, RetainedCall, StatefulDisposition},
     project::BoundSummaries,
@@ -171,12 +171,14 @@ pub struct CheckContract<'a> {
 }
 
 impl<'a, 'i> CheckDiscovery<'a, 'i> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(entry: Address, abi: &'a Abi<'a>, image: &'a ReadOnlyImage<'i>, bytes: &'i [u8], limits: Limits,
-        decode: impl FnMut(Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>) -> Result<Self, String> {
+        decode: impl FnMut(Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
+        observe_terminators: bool) -> Result<Self, String> {
         if !image.ranges().iter().all(|(_,span)|crate::project::is_backed_by(bytes,span)) {
             return Err("discovery immutable ranges must be slices of the proof image".into());
         }
-        let body = discover(&[entry], abi, image.ranges(), limits, decode, resolver)?;
+        let body = discover_for_check(entry, abi, image.ranges(), limits, decode, resolver, observe_terminators)?;
         Ok(Self { body, image, bytes, abi })
     }
 

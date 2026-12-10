@@ -966,13 +966,25 @@ fn check_project_preserves_non_abi_return_register_writes() -> Result<(), Box<dy
 
 #[test]
 fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_core::ast::{Op, RegId, Term};
     use arch_gba::AAPCS;
     use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
     use serde_json::json;
 
     let dir = TestDir::new();
-    // mov r4,lr; movs r2,#9; movs r3,#7; bl odd_load; bx r4
-    let caller = [0x74, 0x46, 0x09, 0x22, 0x07, 0x23, 0x00, 0xf0, 0x03, 0xf8, 0x20, 0x47];
+    // Save entry r2 in r5, set r2 to 9, then branch on the saved value after
+    // the call. The branch and the merged return must both observe r2 = 5.
+    let caller = [
+        0x74, 0x46, // mov r4,lr
+        0x15, 0x00, // lsls r5,r2,#0
+        0x09, 0x22, // movs r2,#9
+        0x07, 0x23, // movs r3,#7
+        0x00, 0xf0, 0x06, 0xf8, // bl odd_load
+        0x00, 0x2d, // cmp r5,#0
+        0x00, 0xd0, // beq merged return
+        0x01, 0x26, // movs r6,#1
+        0x20, 0x47, // bx r4
+    ];
     // lsls r0,r2,#0; movs r2,#5; bx lr
     let callee = [0x10, 0x00, 0x05, 0x22, 0x70, 0x47];
     let rom = cartridge_fixture_with_code(&dir.0, &caller, &callee);
@@ -1000,14 +1012,33 @@ fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<
         &["--callee-summary", dir.path(), "--private-stack"],
         &["--callee-summary", dir.path(), "--ram"],
     ] {
+        let listing = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode).arg("--emit-ir").output()?;
+        assert!(listing.status.success(), "{}", String::from_utf8_lossy(&listing.stdout));
+        let listing: Value = serde_json::from_slice(&listing.stdout)?;
+        let text = listing["report"].as_str().ok_or("missing report")?;
+        let start = text.find("\nfn ").ok_or("missing emitted function")? + 1;
+        let end = start + text[start..].find("\n}").ok_or("missing function end")? + 2;
+        let body = ir_core::text::parse(&text[start..end])?;
+        let branch = body.blocks.iter().position(|b| matches!(b.term, Term::BranchIf { .. }))
+            .ok_or_else(|| format!("missing post-call branch: {text}"))?;
+        let saved = body.blocks[0].insts.iter().find(|i| matches!(i.op, Op::ReadReg(RegId(2), _)))
+            .ok_or("missing entry r2 read")?.results[0].id.0;
+        let predicate = format!("bb{branch}:r2 == %{saved}");
         let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode)
-            .args(["--assert", "return:r2 == 9", "--assert", "return:r0 == 9"]).output()?;
+            .args(["--assert", "return:r2 == 9", "--assert", "return:r0 == 9", "--assert", &predicate]).output()?;
         assert_eq!(out.status.code(), Some(1), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         let result: Value = serde_json::from_slice(&out.stdout)?;
         assert_eq!(result["receipt_applications"][0]["entry"], serde_json::to_value(entry)?, "{result}");
         assert_eq!(result["observations"][0]["verdict"], "refuted", "{result}");
         assert_eq!(result["observations"][0]["witness"]["values"], json!(["0x5"]), "{result}");
         assert_eq!(result["observations"][1]["verdict"], "proved", "{result}");
+        let branch = &result["observations"][2];
+        assert_eq!(branch["verdict"], "refuted", "{result}");
+        let witness = &branch["witness"];
+        let entry_r2 = witness["registers"].as_array().and_then(|regs| regs.iter().find(|pair| pair[0] == 2))
+            .ok_or("counterexample omitted entry r2")?;
+        assert_eq!(witness["values"], json!(["0x5", entry_r2[1]]), "{result}");
+        assert_ne!(entry_r2[1], "0x5", "{result}");
 
         let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode)
             .args(["--assert", "return:r3 == 7"]).output()?;

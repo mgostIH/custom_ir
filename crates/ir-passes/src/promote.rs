@@ -246,7 +246,7 @@ pub(crate) fn drop_unused_reads(f: &mut Function) {
 
 /// The caller has verified the SSA namespace. Allocate in the gaps rather than trusting a
 /// possibly huge `max_id+1`; `%4294967295` is legal text.
-pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<(), String> {
+pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_terminators: bool) -> Result<(), String> {
     let mut widths = BTreeMap::new();
     for b in &f.blocks {
         for i in &b.insts {
@@ -360,6 +360,8 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<()
         }
         // If a successor cannot carry a register (a join with an uninitialized path), spill it
         // on this predecessor. No read is speculated on the other incoming path.
+        // Check sites also observe the register bank before taking a local edge.
+        // Keep the carried SSA value for joins and backedges, but commit it here too.
         let escapes = match b.term {
             Term::Jump(_) | Term::BranchIf { .. } => false,
             Term::IndirectJump { .. } | Term::Call { .. } | Term::Return(_) | Term::TrapExit(_) => {
@@ -367,7 +369,7 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<()
             }
         };
         flush(&cache, &mut insts, |r| {
-            escapes
+            observe_terminators || escapes
                 || b.term
                     .edges()
                     .any(|e| !incoming[e.block.0 as usize].contains_key(&r))

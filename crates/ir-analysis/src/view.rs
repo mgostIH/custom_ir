@@ -72,9 +72,12 @@ pub(crate) fn with_sources(
     units: &BTreeMap<Address, Lifted>,
     image: &ir_passes::ReadOnlyImage<'_>,
     link_static: impl Fn(Address, BlockId) -> bool,
+    observe_terminators: bool,
 ) -> Result<Linked, String> {
     let (mut function, source, locations) = ir_passes::cfg::link_with_sources(entry, units, link_static)?;
-    let view = ir_passes::canonicalize_with_sources(&mut function, &source, image)?;
+    let canonicalize = if observe_terminators { ir_passes::canonicalize_observing_registers_with_sources }
+        else { ir_passes::canonicalize_with_sources };
+    let view = canonicalize(&mut function, &source, image)?;
     Ok(Linked {
         function,
         provenance: view.provenance,

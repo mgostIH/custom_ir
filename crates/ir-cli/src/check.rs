@@ -387,13 +387,15 @@ fn inlined_size(caller: &Function, callee: &Function) -> (usize, usize) {
     (caller.blocks.len() + callee.blocks.len() + returns, insts(caller) + insts(callee) + 3 * returns)
 }
 
-/// The canonical discovery L1 of the function at `entry` alone (calls stay calls), as
-/// `custom-ir inspect` lifts it, with its provenance.
-fn discover_one<'a, 'i>(cartridge: &ExecutableRom<'_, 'i>, entry: Address, readonly: &'a ReadOnlyImage<'i>) -> Result<(CheckDiscovery<'a,'i>, Function, Provenance), String> {
+/// Discover the function at `entry` alone, with its provenance. Receipt checks
+/// also keep the caller's register writes visible at intermediate terminators.
+fn discover_one<'a, 'i>(cartridge: &ExecutableRom<'_, 'i>, entry: Address, readonly: &'a ReadOnlyImage<'i>,
+    observe_terminators: bool) -> Result<(CheckDiscovery<'a,'i>, Function, Provenance), String> {
     let limits = discover::Limits { max_functions: 1, ..discover::Limits::default() };
     let mut resolver = PathSatResolver::default();
     let discovered =
-        CheckDiscovery::new(entry, &AAPCS, readonly, cartridge.image_bytes(), limits, |at| cartridge.decode(at, &Gba), Some(&mut resolver))?;
+        CheckDiscovery::new(entry, &AAPCS, readonly, cartridge.image_bytes(), limits, |at| cartridge.decode(at, &Gba),
+            Some(&mut resolver), observe_terminators)?;
     let function = discovered.discovery().functions.get(&entry).ok_or("discovery did not lift the function")?.clone();
     let provenance = discovered.discovery().provenance.get(&entry).cloned().unwrap_or_default();
     Ok((discovered, function, provenance))
@@ -450,7 +452,8 @@ fn lift_with_receipts<'a, 'i>(
     };
     let &[root] = selection.roots.as_slice() else { return Err("select one executable entry".into()); };
     let symbol = selection.names.get(&root).map_or("entry", String::as_str);
-    let (discovered, mut function, provenance) = discover_one(cartridge, root, readonly)?;
+    let observe_terminators = summaries.is_some() && receipt_use != ReceiptUse::AbiComposition;
+    let (discovered, mut function, provenance) = discover_one(cartridge, root, readonly, observe_terminators)?;
     let mut pending: VecDeque<_> = direct_calls(&function, &provenance).into_iter()
         .map(|(at, callee, back, pc)| (at, callee, back, pc, 1)).collect();
     let mut callees: BTreeMap<Address, Option<(Function, Provenance)>> = BTreeMap::new();
@@ -461,7 +464,7 @@ fn lift_with_receipts<'a, 'i>(
             continue;
         }
         let body = callees.entry(callee).or_insert_with(|| {
-            discover_one(cartridge, callee, readonly).ok().map(|(_, f, p)| (f, p)).filter(|(f, _)| {
+            discover_one(cartridge, callee, readonly, false).ok().map(|(_, f, p)| (f, p)).filter(|(f, _)| {
                 f.blocks.len() <= INLINE_MAX_BLOCKS
                     && is_acyclic(f)
                     && !f.blocks.iter().any(|b| matches!(b.term, Term::Return(_)))
@@ -590,7 +593,7 @@ fn lift_with_receipts<'a, 'i>(
             if let Some(Some((body, _))) = callees.get(&callee) {
                 recognize(body)
             } else {
-                discover_one(cartridge, callee, readonly).ok().and_then(|(_, body, _)| recognize(&body))
+                discover_one(cartridge, callee, readonly, false).ok().and_then(|(_, body, _)| recognize(&body))
             }
         });
         if let Some(reg) = *register {
