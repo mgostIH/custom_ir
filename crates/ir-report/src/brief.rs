@@ -1,7 +1,7 @@
 //! Compact human-readable analysis and annotated mnemonic L1 for the supplied view.
 mod clean;
 mod discovery;
-mod indexed;
+pub(crate) mod indexed;
 mod ir;
 mod objects;
 #[cfg(test)]

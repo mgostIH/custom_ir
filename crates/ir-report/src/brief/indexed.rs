@@ -15,6 +15,7 @@ pub struct CalleeIndex {
     header: Header,
     functions: Vec<FunctionSummary>,
     objects: ObjectLabels<Vec<ObjectName>>,
+    continuation_reads: BTreeMap<Pc, BTreeSet<u16>>,
 }
 
 impl CalleeIndex {
@@ -23,6 +24,12 @@ impl CalleeIndex {
         let Index { header, mut functions, objects, .. } = Index::read(input)?;
         check_identity(&header, sha1, isa, abi)?;
         functions.sort_unstable_by_key(|function| function.entry);
+        let mut continuation_reads = BTreeMap::<_, BTreeSet<_>>::new();
+        for edge in functions.iter().flat_map(|function| &function.calls) {
+            if let Some(reads) = edge.reads.as_ref().filter(|reads| !reads.is_empty()) {
+                continuation_reads.entry(edge.target).or_default().extend(reads);
+            }
+        }
         for function in &mut functions {
             if function.indirect_sites.is_some() {
                 function.calls = Vec::new();
@@ -31,23 +38,27 @@ impl CalleeIndex {
                 function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
             }
         }
-        Ok(Self { header, functions, objects: ObjectLabels::new(objects) })
+        Ok(Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads })
     }
 
     pub fn has_contract(&self, name: &str) -> bool { self.header.contracts.iter().any(|c| c == name) }
 
-    fn summary(&self, target: Address) -> Option<&FunctionSummary> {
+    pub(crate) fn continuation_reads(&self, target: Address) -> impl Iterator<Item = u16> + '_ {
+        self.continuation_reads.get(&target.into()).into_iter().flatten().copied()
+    }
+
+    pub(crate) fn summary(&self, target: Address) -> Option<&FunctionSummary> {
         self.functions.binary_search_by_key(&target.into(), |f| f.entry).ok().map(|n| &self.functions[n])
     }
 
-    pub(super) fn indirect_at(&self, owner: Address, source: Address) -> impl Iterator<Item = &CallEdge> {
+    pub(crate) fn indirect_at(&self, owner: Address, source: Address) -> impl Iterator<Item = &CallEdge> {
         let calls = self.summary(owner).map_or(&[][..], |f| f.calls.as_slice());
         let source = Pc::from(source);
         let start = calls.partition_point(|edge| edge.source < source);
         calls[start..].iter().take_while(move |edge| edge.source == source)
     }
 
-    pub(super) fn function_name(&self, target: Address) -> Option<&str> {
+    pub(crate) fn function_name(&self, target: Address) -> Option<&str> {
         self.summary(target).map(|f| f.name.as_str()).filter(|name| !name.trim().is_empty())
     }
 }
@@ -72,7 +83,7 @@ fn check_identity(header: &Header, sha1: &str, isa: &str, abi: &str) -> Result<(
     Ok(())
 }
 
-pub(super) fn validate(input: &Input<'_>) -> io::Result<()> {
+pub(crate) fn validate(input: &Input<'_>) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()) };
     let digest = input.image.digest.ok_or_else(|| io::Error::other("missing live image SHA-1"))?;
     check_identity(&index.header, digest, input.isa, input.abi_name).map_err(io::Error::other)
