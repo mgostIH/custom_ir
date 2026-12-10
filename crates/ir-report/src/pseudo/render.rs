@@ -2,8 +2,8 @@ use super::{
     PresentationOverlay, PseudoOptions, calls,
     cfg::{Cfg, index},
     facts::{
-        Def, FlagObservations, Values, elide_producers, entry_read, flag_writes, register_unchanged,
-        term_operands, unchanged_between, value,
+        Def, FlagObservations, Values, abi_elisions, elide_producers, entry_read, flag_writes,
+        live_params, register_unchanged, unchanged_between, undefined_flags, value,
     },
     mechanics::{Mechanics, ReturnValue, call_preserves},
     predicate::{Guard, Match, Predicate},
@@ -12,6 +12,7 @@ use crate::dossier::Input;
 use ir_analysis::effects::Effects;
 use ir_core::{
     ast::*,
+    memory::RegisterEffect,
     provenance::{Address, Provenance, Site},
     text::display_inst,
 };
@@ -19,9 +20,21 @@ use ir_index::display::Offset;
 use ir_passes::ReadOnlyImage;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::{self, Write},
 };
+
+struct BranchShape {
+    block: usize,
+    yes: Vec<RegionNode>,
+    no: Vec<RegionNode>,
+}
+
+enum RegionNode {
+    Linear(usize),
+    Branch(BranchShape),
+}
 
 type GuardEdges<'a> = (Guard<'a>, &'a Edge, &'a Edge, Option<usize>);
 
@@ -47,16 +60,20 @@ pub(super) struct Listing<'a, 'i, 'o> {
     pub provenance: Option<&'i Provenance>,
     pub effects: &'a BTreeMap<Address, Effects>,
     image: &'a ReadOnlyImage<'i>,
-    body: &'a Function,
-    cfg: &'a Cfg,
+    pub(super) body: &'a Function,
+    pub(super) cfg: &'a Cfg,
     values: &'a Values<'a>,
-    dead: Vec<Vec<bool>>,
+    pub(super) dead: Vec<Vec<bool>>,
     folded: HashMap<ValueId, u8>,
     uses: HashMap<ValueId, (Site, usize)>,
     comparisons: Vec<Option<Predicate<'a>>>,
     guards: Vec<Option<GuardEdges<'a>>>,
     mechanics: Mechanics<'a>,
-    rendered: Vec<Vec<&'a Operand>>,
+    pub(super) rendered: Vec<Vec<&'a Operand>>,
+    pub(super) call_args: Vec<calls::CallArgs>,
+    pub(super) live_regs_in: Vec<BTreeSet<RegId>>,
+    live_params: HashSet<ValueId>,
+    noted_sites: RefCell<HashSet<Address>>,
 }
 
 #[allow(
@@ -110,30 +127,28 @@ pub(super) fn function<'i>(
         body.blocks.iter().enumerate().map(|(n, b)| {
             let mut args = Vec::new();
             if hidden[n] { return args; }
-            if let Some((guard, _, go, _)) = guards[n] {
+            if let Some((guard, _, _, _)) = guards[n] {
                 match guard {
                     Guard::Alignment { ptr, proved: false, .. } | Guard::Mxcsr(ptr) => args.push(ptr),
                     Guard::Fault { cond, .. } => args.push(cond),
                     Guard::Alignment { proved: true, .. } => {}
                 }
-                args.extend(&go.args);
             } else if let Some(ret) = &mechanics.returns[n] {
                 args.extend(ret.iter().filter_map(|r| r.operand()));
             } else if let Some(p) = comparisons[n] {
                 args.extend([p.lhs, p.rhs]);
-                args.extend(b.term.edges().flat_map(|edge| &edge.args));
             } else {
-                args.extend(term_operands(&b.term));
+                match &b.term {
+                    Term::BranchIf { cond, .. } => args.push(cond),
+                    Term::Call { context, target, .. } | Term::IndirectJump { context, target } =>
+                        args.extend([context, target]),
+                    Term::Return(values) => args.extend(values),
+                    Term::Jump(_) | Term::TrapExit(_) => {}
+                }
             }
-            if let Some((base, _)) = mechanics.call_stack[n] { args.push(base); }
             args
         }).collect()
     };
-    if !opts.strict {
-        elide_producers(body, &values, &mut dead, &rendered, |def| {
-            mechanics.reads.contains(&def.site) || matches!(def.inst.op, Op::ReadReg(..))
-        });
-    }
     let mut listing = Listing {
         input,
         entry,
@@ -152,8 +167,26 @@ pub(super) fn function<'i>(
         effects,
         mechanics,
         rendered,
+        call_args: if opts.strict { Vec::new() } else {
+            std::iter::repeat_with(calls::CallArgs::default).take(body.blocks.len()).collect()
+        },
+        live_regs_in: Vec::new(),
+        live_params: HashSet::new(),
+        noted_sites: RefCell::default(),
     };
     if !opts.strict {
+        listing.plan_calls(observations.reads);
+        listing.clean_producers(&hidden);
+        if abi_elisions(input) {
+            listing.elide_register_writes(&hidden);
+            listing.fold_call_assignments();
+            listing.clean_producers_again(&hidden);
+            listing.elide_stack_setup(observations.reads.observes_host(entry));
+            listing.clean_producers_again(&hidden);
+        }
+        for (n, arg) in listing.mechanics.call_stack.iter().enumerate() {
+            if let Some((base, _)) = arg { listing.rendered[n].push(base); }
+        }
         listing.fold();
     }
     listing.header(out, elided)?;
@@ -177,6 +210,7 @@ pub(super) fn function<'i>(
             }
         }
     }
+    let mut fallthrough = None;
     for n in 0..body.blocks.len() {
         if emitted[n] {
             continue;
@@ -184,7 +218,12 @@ pub(super) fn function<'i>(
         if !opts.strict && listing.loop_at(out, n, &mut emitted)? {
             continue;
         }
-        listing.block(out, n, 1)?;
+        if fallthrough == Some(n) {
+            listing.instructions(out, n, 2)?;
+            fallthrough = None;
+        } else {
+            listing.block(out, n, 1)?;
+        }
         emitted[n] = true;
         let mut n = n;
         if !opts.verbose {
@@ -197,17 +236,178 @@ pub(super) fn function<'i>(
                 n = next;
             }
         }
+        if !opts.strict && !opts.verbose {
+            while let Term::Jump(edge) | Term::Call { continuation: edge, .. } = &body.blocks[n].term {
+                let next = index(edge.block);
+                if emitted[next] || cfg.pred[next].as_slice() != [n] || next == 0
+                    || listing.edge_args(edge).next().is_some() || cfg.loops[next].is_some()
+                    || listing.guards[next].is_some()
+                { break; }
+                listing.region_linear_term(out, n, 2)?;
+                listing.instructions(out, next, 2)?;
+                emitted[next] = true;
+                n = next;
+            }
+        }
         if !opts.strict
-            && (listing.switch(out, n, &mut emitted)? || listing.if_at(out, n, &mut emitted)?)
+            && (listing.switch(out, n, &mut emitted)? || listing.if_at(out, n, &mut emitted, &mut fallthrough)?)
         {
             continue;
         }
         listing.term(out, n, 2)?;
     }
+    listing.elided_site_notes(out)?;
     writeln!(out, "}}")
 }
 
+impl<'a> Listing<'a, '_, '_> {
+    fn clean_producers(&mut self, hidden: &[bool]) {
+        let body = self.body;
+        self.live_params = live_params(body, &self.dead, &self.rendered);
+        for (n, b) in body.blocks.iter().enumerate() {
+            if hidden[n] { continue; }
+            let mut add_edge = |edge: &'a Edge| {
+                self.rendered[n].extend(edge.args.iter().zip(&body.blocks[index(edge.block)].params)
+                    .filter(|(_, param)| self.live_params.contains(&param.id)).map(|(arg, _)| arg));
+            };
+            if let Some((_, _, go, _)) = self.guards[n] { add_edge(go); }
+            else { b.term.edges().for_each(add_edge); }
+        }
+        self.clean_producers_again(hidden);
+    }
+}
+
 impl Listing<'_, '_, '_> {
+
+    fn clean_producers_again(&mut self, hidden: &[bool]) {
+        for (n, arg) in self.mechanics.call_stack.iter().enumerate() {
+            if !hidden[n] && let Some((base, _)) = arg { self.rendered[n].push(base); }
+        }
+        let undef = |def: Def<'_>| undefined_flags(self.input, self.entry, &def.inst.op)
+            && self.provenance.and_then(|p| p.get(&def.site))
+                .is_some_and(|b| b.iter().any(|src| !src.bytes.is_empty()));
+        elide_producers(self.body, self.values, &mut self.dead, &self.rendered, |def| {
+            self.mechanics.reads.contains(&def.site) || matches!(def.inst.op, Op::ReadReg(..))
+        }, undef, |reg, width| super::facts::flag(self.input, reg, width) != 0);
+        for (n, arg) in self.mechanics.call_stack.iter().enumerate() {
+            if !hidden[n] && arg.is_some() { self.rendered[n].pop(); }
+        }
+    }
+
+    fn elide_register_writes(&mut self, hidden: &[bool]) {
+        let abi = self.input.abi;
+        let mut regs: BTreeSet<_> = abi.all_arg_registers().chain(abi.all_result_registers())
+            .filter(|r| !abi.callee_saved.contains(r)).collect();
+        regs.extend(&self.mechanics.spilled);
+        let len = self.body.blocks.len();
+        let mut live_regs_in = vec![BTreeSet::new(); len];
+        let mut writes = Vec::new();
+        let mut live_in = vec![false; len];
+        let mut queued = vec![false; len];
+        let mut work = VecDeque::new();
+        for reg in regs {
+            live_in.fill(false);
+            queued.fill(true);
+            work.extend((0..len).rev());
+            let before_term = |n: usize, live_in: &[bool]| {
+                let b = &self.body.blocks[n];
+                let after = b.term.edges().any(|e| live_in[index(e.block)]);
+                if hidden[n] { return after; }
+                match &b.term {
+                    Term::Call { .. } => {
+                        let call = &self.call_args[n];
+                        // SysV AMD64 passes the variadic vector-register count in AL.
+                        let vector_count = !call.known && self.input.isa == "x86"
+                            && abi.name == "sysv" && abi.pointer_width == Width::B64
+                            && abi.results.first() == Some(&reg);
+                        // The caller can observe a lane if the callee returns it unchanged.
+                        after || call.observes_host || vector_count || call.extra_reads.contains(&reg)
+                            || !call.known && abi.is_arg_register(reg)
+                            || call.regs.iter().any(|&(r, _)| r == reg)
+                    }
+                    Term::IndirectJump { .. } if self.mechanics.returns[n].is_some() =>
+                        self.mechanics.returns[n].iter().flatten().any(|r| matches!(r, ReturnValue::Reg(r, _) if *r == reg)),
+                    Term::Return(_) => abi.is_result_register(reg),
+                    Term::TrapExit(_) | Term::IndirectJump { .. } => true,
+                    Term::Jump(_) | Term::BranchIf { .. } => after,
+                }
+            };
+            let transfer = |n: usize, mut live: bool, mut dead_write: Option<&mut Vec<(usize, usize)>>| {
+                for (i, inst) in self.body.blocks[n].insts.iter().enumerate().rev() {
+                    if self.dead[n][i] { continue; }
+                    if let Op::ReadReg(r, _) = inst.op && r == reg {
+                        live |= self.param_origin(inst, Site::Inst(BlockId(n as u32), i)).is_none();
+                    } else if let Op::WriteReg(r, _) = inst.op && r == reg {
+                        if !live && let Some(writes) = dead_write.as_deref_mut() { writes.push((n, i)); }
+                        live = false;
+                    } else {
+                        live |= self.input.memory.register_effect(&inst.op) != RegisterEffect::Preserve;
+                    }
+                }
+                live
+            };
+            while let Some(n) = work.pop_front() {
+                queued[n] = false;
+                let before = transfer(n, before_term(n, &live_in), None);
+                if std::mem::replace(&mut live_in[n], before) == before { continue; }
+                for &p in &self.cfg.pred[n] {
+                    if !std::mem::replace(&mut queued[p], true) { work.push_back(p); }
+                }
+            }
+            for (n, &live) in live_in.iter().enumerate() {
+                if live { live_regs_in[n].insert(reg); }
+                transfer(n, before_term(n, &live_in), Some(&mut writes));
+            }
+        }
+        for (n, i) in writes { self.dead[n][i] = true; }
+        self.live_regs_in = live_regs_in;
+    }
+
+    fn elide_stack_setup(&mut self, host_observed: bool) {
+        let abi = self.input.abi;
+        let sp = abi.stack_pointer;
+        let Some(frame) = self.input.analysis.frames.get(&self.entry) else { return; };
+        if host_observed || frame.stack_pointer() != Some(sp) { return; }
+        let mut writes = Vec::new();
+        let mut roots = Vec::new();
+        let mut has_return = false;
+        if !matches!(abi.return_address, arch_common::ReturnAddress::Stack { .. })
+            && !frame.preserved_registers.contains(&sp)
+        { return; }
+        for (n, b) in self.body.blocks.iter().enumerate() {
+            match b.term {
+                Term::IndirectJump { .. } if self.mechanics.returns[n].is_none() => return,
+                Term::IndirectJump { .. } => has_return = true,
+                Term::Return(_) if !frame.preserved_registers.contains(&sp) => return,
+                Term::Return(_) => has_return = true,
+                Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } | Term::TrapExit(_) => {}
+            }
+            roots.extend(self.rendered[n].iter().copied());
+            for (i, inst) in b.insts.iter().enumerate() {
+                if self.dead[n][i] || self.mechanics.reads.contains(&Site::Inst(BlockId(n as u32), i)) {
+                    continue;
+                }
+                if matches!(inst.op, Op::WriteReg(r, _) if r == sp) {
+                    writes.push((n, i));
+                } else if !inst.op.is_total_pure() && !matches!(inst.op, Op::ReadReg(..)) {
+                    roots.extend(&inst.args);
+                }
+            }
+        }
+        if !has_return { return; }
+        let mut seen = HashSet::new();
+        while let Some(arg) = roots.pop() {
+            if let Some(id) = value(arg) && seen.insert(id)
+                && let Some(def) = self.values.def(arg)
+            {
+                if matches!(def.inst.op, Op::ReadReg(r, _) if r == sp) { return; }
+                roots.extend(&def.inst.args);
+            }
+        }
+        for (n, i) in writes { self.dead[n][i] = true; }
+        self.mechanics.call_stack.fill(None);
+    }
+
     fn fold(&mut self) {
         let mut note_use = |arg: &Operand, site| {
             if let Some(id) = value(arg) {
@@ -276,7 +476,17 @@ impl Listing<'_, '_, '_> {
                                 && self.folded.contains_key(&binding.id)
                             { next = binding.id; } else { break Some(use_site); }
                         }
-                        Site::Term(bid) if bid == block => break Some(use_site),
+                        Site::Term(bid) if bid == block => {
+                            // Continuation bindings are printed after the call, but
+                            // their L1 operands capture values before the transfer.
+                            if let Term::Call { continuation, .. } = &b.term
+                                && self.edge_args(continuation).any(|arg| value(arg) == Some(next))
+                                && !call_preserves(self.input, self.entry, block, &b.term, reg)
+                            {
+                                break None;
+                            }
+                            break Some(use_site);
+                        }
                         Site::Inst(..) | Site::Term(_) => break None,
                     }
                 };
@@ -319,11 +529,18 @@ impl Listing<'_, '_, '_> {
             writeln!(out, "  // {}", note_text(comment))?;
         }
         if let Some(signature) = self.input.analysis.signatures.get(&self.entry) {
+            let witnessed = (!self.opts.strict && self.effects.get(&self.entry).is_some_and(|e| !e.register_transfer_safe()))
+                .then(|| self.body.blocks.iter().enumerate().flat_map(|(n, b)| {
+                    b.insts.iter().enumerate().filter_map(move |(i, inst)| {
+                        (!self.dead[n][i]).then(|| self.param_origin(inst, Site::Inst(BlockId(n as u32), i))).flatten()
+                    })
+                }).collect::<BTreeSet<_>>());
             let mut used = self
                 .input
                 .abi
                 .all_arg_registers()
-                .filter(|reg| signature.inputs.contains_key(reg))
+                .filter(|reg| signature.inputs.contains_key(reg)
+                    && witnessed.as_ref().is_none_or(|regs| regs.contains(reg)))
                 .peekable();
             if used.peek().is_some() {
                 write!(out, "  // ABI inputs:")?;
@@ -389,10 +606,11 @@ impl Listing<'_, '_, '_> {
     fn label(&self, out: &mut impl Write, n: usize, depth: usize) -> io::Result<()> {
         indent(out, depth)?;
         write!(out, "bb{n}")?;
-        let params = &self.body.blocks[n].params;
-        if !params.is_empty() {
+        let mut params = self.body.blocks[n].params.iter()
+            .filter(|p| self.opts.strict || self.live_params.contains(&p.id)).peekable();
+        if params.peek().is_some() {
             write!(out, "(")?;
-            for (i, param) in params.iter().enumerate() {
+            for (i, param) in params.enumerate() {
                 if i != 0 {
                     write!(out, ", ")?;
                 }
@@ -1015,14 +1233,10 @@ impl Listing<'_, '_, '_> {
                 if src.address.context != self.entry.context {
                     write!(out, ":c{}", src.address.context.0)?;
                 }
-                if let Some(note) = self
-                    .overlay
-                    .and_then(|o| o.site_note(self.entry, src.address))
-                {
-                    write!(out, " [{}]", note_text(note))?;
-                }
-                if let Some(text) = self.overlay.and_then(|o| o.site_note_utf16le(self.entry, src.address)) {
-                    write!(out, " [UTF-16LE: {}]", note_text(text))?;
+                let notes = self.site_notes(src.address);
+                if notes.0.is_some() || notes.1.is_some() {
+                    if !self.opts.strict { self.noted_sites.borrow_mut().insert(src.address); }
+                    write_site_notes(out, notes)?;
                 }
             }
             if self.opts.verbose {
@@ -1033,6 +1247,30 @@ impl Listing<'_, '_, '_> {
         Ok(started)
     }
 
+    fn site_notes(&self, address: Address) -> (Option<&str>, Option<&str>) {
+        self.overlay.map_or((None, None), |overlay| (
+            overlay.site_note(self.entry, address),
+            overlay.site_note_utf16le(self.entry, address),
+        ))
+    }
+
+    fn elided_site_notes(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.opts.strict || self.overlay.is_none() { return Ok(()); }
+        let Some(provenance) = self.provenance else { return Ok(()); };
+        let mut written = self.noted_sites.borrow_mut();
+        for src in provenance.values().flat_map(|bundle| bundle.iter()) {
+            if written.contains(&src.address) { continue; }
+            let notes = self.site_notes(src.address);
+            if notes.0.is_none() && notes.1.is_none() { continue; }
+            written.insert(src.address);
+            write!(out, "  // elided site @{:#x}", src.address.pc)?;
+            if src.address.context != self.entry.context { write!(out, ":c{}", src.address.context.0)?; }
+            write_site_notes(out, notes)?;
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+
     fn condition(
         &self,
         out: &mut impl Write,
@@ -1040,13 +1278,27 @@ impl Listing<'_, '_, '_> {
         cond: &Operand,
         inverted: bool,
     ) -> io::Result<()> {
+        let complement = if inverted {
+            match self.comparisons[n].and_then(Predicate::operator) {
+                Some("==") => Some("!="),
+                Some("!=") => Some("=="),
+                Some("<") => Some(">="),
+                Some("<=") => Some(">"),
+                Some(">") => Some("<="),
+                Some(">=") => Some("<"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let inverted = inverted && complement.is_none();
         if inverted {
             write!(out, "!(")?;
         }
         if let Some(pred) = self.comparisons[n] {
             let sign = if pred.signed() { 's' } else { 'u' };
             let width = self.values.width(pred.lhs).bits();
-            let op = pred.operator().expect("a renderable predicate");
+            let op = complement.unwrap_or_else(|| pred.operator().expect("a renderable predicate"));
             if pred.test {
                 write!(out, "(")?;
             }
@@ -1080,7 +1332,9 @@ impl Listing<'_, '_, '_> {
                 indent(out, depth)?;
                 write!(out, "if (")?;
                 self.condition(out, n, cond, false)?;
-                if !self.opts.strict && !self.opts.verbose && yes.args.is_empty() && no.args.is_empty() {
+                if !self.opts.strict && !self.opts.verbose
+                    && self.edge_args(yes).next().is_none() && self.edge_args(no).next().is_none()
+                {
                     write!(out, ") goto bb{}; else goto bb{};", yes.block.0, no.block.0)?;
                     self.trace(out, site, false)?;
                     return writeln!(out);
@@ -1100,7 +1354,7 @@ impl Listing<'_, '_, '_> {
                 self.call(out, n, term)?;
                 if !self.opts.strict && !self.opts.verbose {
                     write!(out, " goto bb{}", continuation.block.0)?;
-                    if !continuation.args.is_empty() { self.operands(out, &continuation.args)?; }
+                    self.edge_operands(out, continuation)?;
                     write!(out, ";")?;
                     self.trace(out, site, false)?;
                     return writeln!(out);
@@ -1207,6 +1461,22 @@ impl Listing<'_, '_, '_> {
         Ok(())
     }
 
+    fn edge_args<'b>(&'b self, edge: &'b Edge) -> impl Iterator<Item = &'b Operand> + 'b {
+        edge.args.iter().zip(&self.body.blocks[index(edge.block)].params)
+            .filter(|(_, param)| self.opts.strict || self.live_params.contains(&param.id)).map(|(arg, _)| arg)
+    }
+
+    fn edge_operands(&self, out: &mut impl Write, edge: &Edge) -> io::Result<()> {
+        let mut args = self.edge_args(edge).peekable();
+        if args.peek().is_none() { return Ok(()); }
+        write!(out, "(")?;
+        for (i, arg) in args.enumerate() {
+            if i != 0 { write!(out, ", ")?; }
+            self.operand(out, arg, false)?;
+        }
+        write!(out, ")")
+    }
+
     fn goto(
         &self,
         out: &mut impl Write,
@@ -1216,9 +1486,7 @@ impl Listing<'_, '_, '_> {
     ) -> io::Result<()> {
         indent(out, depth)?;
         write!(out, "goto bb{}", edge.block.0)?;
-        if !edge.args.is_empty() {
-            self.operands(out, &edge.args)?;
-        }
+        self.edge_operands(out, edge)?;
         write!(out, ";")?;
         if let Some(site) = site {
             self.trace(out, site, false)?;
@@ -1234,7 +1502,8 @@ impl Listing<'_, '_, '_> {
         depth: usize,
         site: Option<Site>,
     ) -> io::Result<()> {
-        if !self.opts.verbose && edge.args.is_empty() {
+        let empty = self.edge_args(edge).next().is_none();
+        if !self.opts.verbose && empty {
             let Some(site @ Site::Term(b)) = site else { return Ok(()); };
             if matches!(self.body.blocks[index(b)].term, Term::Call { .. }) { return Ok(()); }
             let Some(provenance) = self.provenance else { return Ok(()); };
@@ -1243,15 +1512,15 @@ impl Listing<'_, '_, '_> {
             }) { return Ok(()); }
         }
         indent(out, depth)?;
-        if edge.args.is_empty() {
+        if empty {
             write!(out, "// next bb{}", edge.block.0)?;
         } else {
             write!(out, "bind bb{}", edge.block.0)?;
-            self.operands(out, &edge.args)?;
+            self.edge_operands(out, edge)?;
             write!(out, ";")?;
         }
         if let Some(site) = site {
-            self.trace(out, site, edge.args.is_empty())?;
+            self.trace(out, site, empty)?;
         }
         writeln!(out)
     }
@@ -1288,7 +1557,135 @@ impl Listing<'_, '_, '_> {
         Ok(())
     }
 
-    fn if_at(&self, out: &mut impl Write, n: usize, emitted: &mut [bool]) -> io::Result<bool> {
+    fn region(
+        &self, mut from: usize, mut n: usize, end: usize, claimed: &mut [bool], nesting: u8,
+    ) -> Option<Vec<RegionNode>> {
+        let mut nodes = Vec::new();
+        let mut merge = false;
+        while n != end {
+            let has_external_input = if merge {
+                self.cfg.pred[n].iter().any(|&p| !claimed[p] || !self.cfg.dominates(from, p))
+            } else {
+                self.cfg.pred[n].as_slice() != [from]
+            };
+            if n == 0 || claimed[n] || has_external_input || self.guards[n].is_some() {
+                return None;
+            }
+            claimed[n] = true;
+            match &self.body.blocks[n].term {
+                Term::Jump(edge) | Term::Call { continuation: edge, .. } => {
+                    nodes.push(RegionNode::Linear(n));
+                    from = n;
+                    n = index(edge.block);
+                    merge = false;
+                }
+                Term::BranchIf { yes, no, .. } if yes.block != no.block && nesting != 0 => {
+                    let join = self.cfg.join(n)?;
+                    if join != end && !self.cfg.dominates(n, join) { return None; }
+                    nodes.push(RegionNode::Branch(BranchShape {
+                        block: n,
+                        yes: self.region(n, index(yes.block), join, claimed, nesting - 1)?,
+                        no: self.region(n, index(no.block), join, claimed, nesting - 1)?,
+                    }));
+                    from = n;
+                    n = join;
+                    merge = true;
+                }
+                Term::BranchIf { .. } | Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => return None,
+            }
+        }
+        Some(nodes)
+    }
+
+    fn region_linear_term(&self, out: &mut impl Write, n: usize, depth: usize) -> io::Result<()> {
+        let term = &self.body.blocks[n].term;
+        let site = Site::Term(BlockId(n as u32));
+        if matches!(term, Term::Call { .. }) {
+            indent(out, depth)?;
+            self.call(out, n, term)?;
+            self.trace(out, site, false)?;
+            writeln!(out)?;
+        }
+        let edge = term.edges().next().expect("linear region terminator");
+        if self.edge_args(edge).next().is_some() || self.has_visible_instructions(n) {
+            self.bind(out, edge, depth, Some(site))?;
+        }
+        Ok(())
+    }
+
+    fn has_visible_instructions(&self, n: usize) -> bool {
+        self.body.blocks[n].insts.iter().enumerate().any(|(i, inst)| self.visible(n, i, inst))
+    }
+
+    fn region_empty(&self, edge: &Edge, nodes: &[RegionNode]) -> bool {
+        self.edge_args(edge).next().is_none() && nodes.iter().all(|node| match *node {
+            RegionNode::Linear(n) if !self.has_visible_instructions(n) => {
+                matches!(&self.body.blocks[n].term, Term::Jump(edge) if self.edge_args(edge).next().is_none())
+            }
+            RegionNode::Linear(_) | RegionNode::Branch(_) => false,
+        })
+    }
+
+    fn region_branch(&self, out: &mut impl Write, shape: &BranchShape, depth: usize, emitted: &mut [bool]) -> io::Result<()> {
+        let n = shape.block;
+        let Term::BranchIf { cond, yes, no } = &self.body.blocks[n].term else { unreachable!() };
+        let y_empty = self.region_empty(yes, &shape.yes);
+        let z_empty = self.region_empty(no, &shape.no);
+        let (yes, no, y, z) = if y_empty { (no, yes, &shape.no, &shape.yes) }
+            else { (yes, no, &shape.yes, &shape.no) };
+        let nonempty = !(y_empty && z_empty);
+        if nonempty {
+            indent(out, depth)?;
+            write!(out, "if (")?;
+            self.condition(out, n, cond, y_empty)?;
+            write!(out, ") {{")?;
+            self.trace(out, Site::Term(BlockId(n as u32)), false)?;
+            writeln!(out)?;
+        }
+        self.region_arm(out, yes, y, depth + 1, emitted)?;
+        if !y_empty && !z_empty {
+            indent(out, depth)?;
+            writeln!(out, "}} else {{")?;
+        }
+        self.region_arm(out, no, z, depth + 1, emitted)?;
+        if nonempty {
+            indent(out, depth)?;
+            writeln!(out, "}}")?;
+        }
+        Ok(())
+    }
+
+    fn region_arm(&self, out: &mut impl Write, edge: &Edge, nodes: &[RegionNode], depth: usize, emitted: &mut [bool]) -> io::Result<()> {
+        self.bind(out, edge, depth, None)?;
+        for node in nodes {
+            match node {
+                RegionNode::Linear(n) => {
+                    emitted[*n] = true;
+                    let depth = self.region_instructions(out, *n, depth)?;
+                    self.region_linear_term(out, *n, depth)?;
+                }
+                RegionNode::Branch(shape) => {
+                    emitted[shape.block] = true;
+                    let depth = self.region_instructions(out, shape.block, depth)?;
+                    self.region_branch(out, shape, depth, emitted)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn region_instructions(&self, out: &mut impl Write, n: usize, depth: usize) -> io::Result<usize> {
+        if self.body.blocks[n].params.iter().any(|p| self.live_params.contains(&p.id)) {
+            self.label(out, n, depth)?;
+            self.instructions(out, n, depth + 1)?;
+            Ok(depth + 1)
+        } else {
+            self.instructions(out, n, depth)?;
+            Ok(depth)
+        }
+    }
+
+    fn if_at(&self, out: &mut impl Write, n: usize, emitted: &mut [bool], fallthrough: &mut Option<usize>) -> io::Result<bool> {
         let Term::BranchIf { cond, yes, no } = &self.body.blocks[n].term else {
             return Ok(false);
         };
@@ -1298,6 +1695,27 @@ impl Listing<'_, '_, '_> {
         let Some(join) = self.cfg.join(n) else {
             return self.terminal_if(out, n, cond, yes, no, emitted);
         };
+        if !self.opts.verbose && yes.block != no.block {
+            let mut claimed = emitted.to_vec();
+            if let Some(y) = self.region(n, index(yes.block), join, &mut claimed, 24)
+                && let Some(z) = self.region(n, index(no.block), join, &mut claimed, 24)
+            {
+                // No separately emitted edge may enter the join. Keep its label
+                // when it is needed by a parallel SSA binding or a loop.
+                let can_fall_through = !emitted[join]
+                    && claimed[..join].iter().all(|&b| b)
+                    && self.cfg.pred[join].iter().all(|&p| p == n || claimed[p] && !emitted[p])
+                    && self.cfg.loops[join].is_none()
+                    && !self.body.blocks[join].params.iter().any(|p| self.live_params.contains(&p.id));
+                self.region_branch(out, &BranchShape { block: n, yes: y, no: z }, 2, emitted)?;
+                if can_fall_through {
+                    *fallthrough = Some(join);
+                } else {
+                    writeln!(out, "    goto bb{join};")?;
+                }
+                return Ok(true);
+            }
+        }
         let Some(y) = self.cfg.chain(self.body, n, index(yes.block), join) else {
             return Ok(false);
         };
@@ -1610,6 +2028,12 @@ fn field_name(prefix: &str, offset: i64) -> String {
         if offset < 0 { "m" } else { "" },
         offset.unsigned_abs()
     )
+}
+
+fn write_site_notes(out: &mut impl Write, (note, utf16): (Option<&str>, Option<&str>)) -> io::Result<()> {
+    if let Some(note) = note { write!(out, " [{}]", note_text(note))?; }
+    if let Some(text) = utf16 { write!(out, " [UTF-16LE: {}]", note_text(text))?; }
+    Ok(())
 }
 
 fn indent(out: &mut impl Write, depth: usize) -> io::Result<()> {

@@ -66,6 +66,7 @@ fn reg_name(reg: RegId) -> Option<&'static str> {
         21 => Some("sf"),
         22 => Some("of"),
         23 => Some("mxcsr"),
+        24 => Some("xmm0"),
         _ => None,
     }
 }
@@ -97,12 +98,16 @@ impl Fixture {
         }
     }
 
-    fn pc(mut self, site: Site, pc: u64) -> Self {
+    fn pc(self, site: Site, pc: u64) -> Self {
+        self.source(site, pc, &[])
+    }
+
+    fn source(mut self, site: Site, pc: u64, bytes: &[u8]) -> Self {
         self.provenance.entry(ENTRY).or_default().insert(
             site,
             Arc::from([SourceInst {
                 address: address(pc),
-                bytes: Box::new([]),
+                bytes: bytes.into(),
             }]),
         );
         self
@@ -154,9 +159,20 @@ impl Fixture {
         index: Option<&CalleeIndex>,
         frame: FrameContract,
     ) -> String {
+        self.render_abi(opts, memory, overlay, index, (frame, &ABI))
+    }
+
+    fn render_abi(
+        &self,
+        opts: &PseudoOptions,
+        memory: MemoryContract,
+        overlay: Option<&dyn PresentationOverlay>,
+        index: Option<&CalleeIndex>,
+        (frame, abi): (FrameContract, &Abi<'_>),
+    ) -> String {
         let analysis = ir_analysis::analyze_with_options(
             &self.functions,
-            &ABI,
+            abi,
             100_000,
             &self.provenance,
             frame,
@@ -166,8 +182,8 @@ impl Fixture {
             &Input {
                 module: "fixture",
                 isa: "x86",
-                abi_name: ABI.name,
-                abi: &ABI,
+                abi_name: abi.name,
+                abi,
                 image: Image {
                     origin: "fixture",
                     digest: Some(DIGEST),
@@ -439,7 +455,7 @@ join:
 }",
     )
     .pc(inst(0, 1), 0x1010)
-    .pc(inst(3, 5), 0x1030);
+    .source(inst(3, 5), 0x1030, &[0x85, 0xc0]);
     let pretty = fixture.show(false);
     assert!(pretty.contains("// ABI-dead flags elided"));
     assert!(!pretty.contains("@0x1010"), "{pretty}");
@@ -450,11 +466,7 @@ join:
             && pretty.contains("select<bv32>")
     );
     assert!(pretty.contains("zf:bv1 = ") && !pretty.contains("of:bv1 = "));
-    assert!(
-        pretty.contains("read_input[0, bv16]()")
-            && pretty.contains("@0x1030")
-            && !pretty.contains("extract<4")
-    );
+    assert!(!pretty.contains("read_input[0, bv16]()") && !pretty.contains("extract<4"), "{pretty}");
     let strict = fixture.show(true);
     for line in [
         "write_reg[cf, bv1]",
@@ -1477,7 +1489,7 @@ fn compact_direct_indexed_call_states_its_argument_premises() {
         };
         let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap();
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert!(text.lines().any(|line| line.contains("indexed_target(rcx, rdx);")
+        assert!(text.lines().any(|line| line.contains("indexed_target(rdx);")
             && line.contains("snapshot arguments: index ABI/memory")
             && line.contains(premise) && line.contains("linked-library")), "{text}");
     }
@@ -1489,7 +1501,7 @@ fn resident_unmodeled_callee_keeps_arguments_open() {
     for body in ["trap_exit[unimplemented]", "trap[unimplemented]\nret"] {
         fixture.functions.insert(CALLEE, parse(&format!("fn @callee() -> () {{ entry: {body} }}")).unwrap());
         let text = fixture.show(false);
-        assert!(text.contains("callee(?"), "{text}");
+        assert!(text.contains("callee(); /* open call: arity unproved */"), "{text}");
     }
 }
 
@@ -1516,7 +1528,7 @@ fn resident_indexed_call_states_linked_library_premise() {
     };
     let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap();
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-    assert!(text.contains("indexed_callee(rdx"), "{text}");
+    assert!(text.contains("indexed_callee();"), "{text}");
     assert!(text.contains("linked-library premise:") && !text.contains("indexed callee 0x4000"), "{text}");
     let verbose = fixture.render(&PseudoOptions { verbose: true, ..Default::default() }, MemoryContract::Normal, None, Some(&index));
     let (listing, external) = verbose.split_once("indexed callee 0x4000").unwrap();
@@ -1554,11 +1566,11 @@ done:
     );
     assert!(pretty.contains("be align=8 */; // @0x1010"), "{pretty}");
     assert!(
-        pretty.contains("rcx->field_28 /* +0x28; Retypd */(?; rcx, rdx)"),
+        pretty.contains("rcx->field_28 /* +0x28; Retypd */(); /* open call: arity unproved */"),
         "{pretty}"
     );
     assert!(
-        pretty.contains("%6(?; rcx, rdx); /* captured dispatch: entry_rcx->vtable_10->slot_58; vptr+0x10, slot+0x58; dispatch shape */"),
+        pretty.contains("%6(); /* open call: arity unproved */ /* captured dispatch: entry_rcx->vtable_10->slot_58; vptr+0x10, slot+0x58; dispatch shape */"),
         "{pretty}"
     );
     assert!(
@@ -1575,7 +1587,7 @@ done:
 }
 
 #[test]
-fn return_flags_observed_in_index_or_live_continuations_are_not_elided() {
+fn return_flags_are_dead_under_abi_but_snapshot_reads_still_apply_without_it() {
     let mut fixture = Fixture::new(
         "fn @callee() -> () {
 entry:
@@ -1631,11 +1643,12 @@ next:
     let mut bytes = Vec::new();
     snapshot.write(&mut bytes).unwrap();
     let index = CalleeIndex::read(Cursor::new(bytes), DIGEST, "x86", "win64").unwrap();
-    let text = fixture.render(
+    let text = fixture.render_frame(
         &PseudoOptions::default(),
         MemoryContract::Normal,
         None,
         Some(&index),
+        FrameContract::StrictFlatMemory,
     );
     for flag in ["cf", "sf"] {
         assert!(text.contains(&format!("{flag}:bv1 = ")), "{text}");
@@ -1650,11 +1663,11 @@ next:
     );
     fixture.functions.insert(CALLEE, parse(caller).unwrap());
     let text = fixture.show(false);
-    assert!(text.contains("zf:bv1 = "), "{text}");
+    assert!(!text.contains("zf:bv1 = ") && text.contains("read_reg<bv1>(zf)"), "{text}");
 }
 
 #[test]
-fn caller_host_events_observe_callee_flags_without_register_reads() {
+fn abi_return_does_not_export_flags_to_host_events_in_the_caller() {
     let mut fixture = Fixture::new("fn @callee() -> () {
 entry:
     write_reg[20, bv1] 1:bv1
@@ -1674,7 +1687,7 @@ next:
     {continuation}
 }}")).unwrap());
         let text = fixture.show(false);
-        assert_eq!(text.contains("zf:bv1 = 0x1:bv1;"), continuation != "ret", "{text}");
+        assert!(!text.contains("zf:bv1 = 0x1:bv1;"), "{text}");
     }
 }
 
@@ -1712,7 +1725,7 @@ next:
 }
 
 #[test]
-fn open_computed_call_keeps_observed_flag_in_potential_callees() {
+fn open_calls_do_not_export_volatile_flag_writes_from_possible_callees() {
     let mut fixture = Fixture::new(
         "fn @caller(%target: bv64) -> bv1 {
 entry:
@@ -1739,14 +1752,12 @@ entry:
         );
     }
     let text = fixture.show(false);
-    for bit in [0, 1] {
-        assert!(text.contains(&format!("cf:bv1 = 0x{bit}:bv1;")), "{text}");
-    }
-    assert!(!text.contains("zf:bv1 = "), "{text}");
+    assert!(!text.contains("cf:bv1 = ") && !text.contains("zf:bv1 = "), "{text}");
+    assert!(text.contains("read_reg<bv1>(cf)"), "{text}");
 }
 
 #[test]
-fn observed_flags_follow_tail_chains_and_open_tail_falls_back_to_all_entries() {
+fn abi_volatile_return_flags_stay_dead_through_tail_chains() {
     let mut fixture = Fixture::new(
         "fn @caller() -> bv1 {
 entry:
@@ -1774,10 +1785,7 @@ next:
             .functions
             .insert(address(entry), parse(body).unwrap());
     }
-    for (load, open) in [
-        ("%target: bv64 = const 0x2000", false),
-        ("%target: bv64 = read_reg[1, bv64]", true),
-    ] {
+    for load in ["%target: bv64 = const 0x2000", "%target: bv64 = read_reg[1, bv64]"] {
         fixture.functions.insert(
             address(0x4000),
             parse(&format!(
@@ -1790,14 +1798,13 @@ entry:
             .unwrap(),
         );
         let text = fixture.show(false);
-        assert!(text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
-        assert_eq!(text.contains("cf:bv1 = 0x0:bv1;"), open, "{text}");
+        assert!(!text.contains("cf:bv1 = "), "{text}");
         assert!(!text.contains("zf:bv1 = "), "{text}");
     }
 }
 
 #[test]
-fn returned_call_flags_follow_observers_through_ordinary_continuations() {
+fn ordinary_continuations_do_not_export_abi_volatile_return_flags() {
     let mut fixture = Fixture::new(
         "fn @observer() -> bv1 {
 entry:
@@ -1829,13 +1836,13 @@ done:
 }}",
         )).unwrap());
         let text = fixture.show(false);
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), overwrite.is_empty(), "{text}");
+        assert!(!text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
         assert!(!text.contains("zf:bv1 = "), "{text}");
     }
 }
 
 #[test]
-fn reachable_calls_read_continuation_flags_before_an_overwrite() {
+fn later_calls_do_not_export_abi_volatile_return_flags() {
     let mut fixture = Fixture::new("fn @initial() -> () {\nentry:\nret\n}");
     fixture.functions.insert(CALLEE, parse(
         "fn @producer() -> () {\nentry:\nwrite_reg[17, bv1] 1:bv1\nret\n}",
@@ -1864,12 +1871,12 @@ done:
 }}",
         )).unwrap());
         let text = fixture.show(false);
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), overwrite.is_empty(), "{text}");
+        assert!(!text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
     }
 }
 
 #[test]
-fn linked_tail_calls_forward_caller_flag_observations() {
+fn linked_tail_calls_do_not_export_abi_volatile_flags() {
     let mut fixture = Fixture::new(
         "fn @observer() -> bv1 {
 entry:
@@ -1894,7 +1901,7 @@ next:
         "fn @leaf() -> () {\nentry:\nwrite_reg[17, bv1] 1:bv1\nwrite_reg[20, bv1] 0:bv1\nret\n}",
     ).unwrap());
     let text = fixture.show(false);
-    assert!(text.contains("zf:bv1 = 0x0:bv1;"), "{text}");
+    assert!(!text.contains("zf:bv1 = 0x0:bv1;"), "{text}");
     assert!(!text.contains("cf:bv1 = "), "{text}");
 }
 
@@ -2014,4 +2021,321 @@ entry:
         );
         assert!(!text.contains("rcx->callback"), "{text}");
     }
+}
+
+#[test]
+fn open_call_prints_reaching_preparations_but_does_not_pass_them_through_an_open_call() {
+    let fixture = Fixture::new("fn @caller(%target: bv64, %cond: bv1) -> bv16 {
+entry:
+    write_reg[1, bv64] 7:bv64
+    br_if %cond, setup, invoke
+setup:
+    write_reg[2, bv64] 8:bv64
+    jump invoke
+invoke:
+    %undef: bv16 = read_input[0, bv16]
+    %af: bv1 = extract[4, bv1] %undef
+    write_reg[19, bv1] %af
+    call 0:bv32, %target, next
+next:
+    call 0:bv32, %target, done
+done:
+    %data: bv16 = read_input[0, bv16]
+    ret %data
+}");
+    let text = fixture.source(inst(2, 0), 0x1010, &[0x85, 0xc0]).show(false);
+    assert!(text.contains("(rcx); /* open call: arity unproved */"), "{text}");
+    assert!(text.contains(")(); /* open call: arity unproved */"), "{text}");
+    assert_eq!(text.matches("read_input[0, bv16]()").count(), 1, "{text}");
+    assert!(!text.contains("af:bv1 = "), "{text}");
+}
+
+#[test]
+fn open_win64_call_ignores_fp_setup_on_an_infeasible_path() {
+    let abi = Abi { fp_args: &[RegId(24)], ..ABI };
+    let text = Fixture::new("fn @caller(%target: bv64) -> () {
+entry:
+    br_if 0:bv1, unreachable_setup, invoke
+unreachable_setup:
+    write_reg[24, bv128] 0:bv128
+    jump invoke
+invoke:
+    call 0:bv32, %target, done
+done:
+    ret
+}").render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
+    (FrameContract::AbiPrivateLocals, &abi));
+    assert!(text.contains("indirect(0x0:bv32, %0)(); /* open call: arity unproved */"), "{text}");
+}
+
+#[test]
+fn open_sysv_call_keeps_the_variadic_vector_count_in_al() {
+    let abi = Abi { name: "sysv", arg_banks: ArgBankLayout::Independent, fp_args: &[RegId(24)], ..ABI };
+    let text = Fixture::new("fn @caller(%target: bv64) -> () {
+entry:
+    write_reg[24, bv128] 0:bv128
+    write_reg[0, bv64] 1:bv64
+    call 0:bv32, %target, done
+done:
+    write_reg[0, bv64] 0:bv64
+    ret
+}").render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
+    (FrameContract::AbiPrivateLocals, &abi));
+    let (setup, call) = text.split_once("indirect(").unwrap();
+    assert!(setup.contains("rax:bv64 = 0x1:bv64;") && call.contains("(xmm0 = "), "{text}");
+}
+
+#[test]
+fn call_continuation_binds_the_pre_call_register_snapshot() {
+    for (setup, capture) in [("", "%s"), ("%derived: bv64 = add %s, 1:bv64", "%derived")] {
+        let text = Fixture::new(&format!("fn @caller(%target: bv64) -> bv64 {{
+entry:
+    %s: bv64 = read_reg[0, bv64]
+    {setup}
+    call 0:bv32, %target, done({capture}, {capture})
+done(%v: bv64, %unused: bv64):
+    ret %v
+}}")).show(false);
+        let (before, call) = text.split_once("indirect(").unwrap();
+        assert!(before.contains("%1: bv64 = read_reg<bv64>(rax);"), "{text}");
+        assert!(call.contains("goto bb1(") && call.contains("%1") && !call.contains("rax:bv64"), "{text}");
+    }
+}
+
+#[test]
+fn structured_arm_declares_its_bound_parameter() {
+    let text = Fixture::new("fn @structured(%cond: bv1, %addr: bv64) -> () {
+entry:
+    br_if %cond, arm(42:bv64), done
+arm(%v: bv64):
+    write_mem[bv64, le, align=1] %addr, %v
+    jump done
+done:
+    ret
+}").show(false);
+    assert!(text.contains("bind bb1(0x2a:bv64);") && text.contains("bb1(%2: bv64):")
+        && text.contains(" = %2;"), "{text}");
+}
+
+#[test]
+fn unused_data_inputs_stay_visible_after_pruning_block_parameters() {
+    let text = Fixture::new("fn @data() -> () {
+entry:
+    %discard: bv16 = read_input[0, bv16]
+    %unused: bv16 = read_input[0, bv16]
+    jump done(%discard)
+done(%unused_param: bv16):
+    ret
+}").show(false);
+    assert_eq!(text.matches("read_input[0, bv16]()").count(), 2, "{text}");
+    assert!(!text.contains("bb1("), "{text}");
+}
+
+#[test]
+fn undefined_flags_require_every_extraction_to_end_in_a_dead_flag_write() {
+    for (extra, edge, expected) in [
+        ("", "done", false),
+        ("", "done(%bit)", true),
+        ("write_reg[0, bv1] %bit", "done", true),
+        ("write_reg[17, bv1] %bit\n%carry: bv1 = read_reg[17, bv1]\nwrite_reg[0, bv1] %carry", "done", true),
+    ] {
+        let params = if edge == "done" { "" } else { "(%unused: bv1)" };
+        let text = Fixture::new(&format!("fn @flags() -> () {{
+entry:
+    %u: bv16 = read_input[0, bv16]
+    %bit: bv1 = extract[0, bv1] %u
+    %low: bv8 = trunc[bv8] %u
+    %other: bv1 = extract[1, bv1] %low
+    write_reg[19, bv1] %bit
+    write_reg[22, bv1] %other
+    {extra}
+    jump {edge}
+done{params}:
+    ret
+}}")).source(inst(0, 0), 0x1010, &[0x85, 0xc0]).show(false);
+        assert_eq!(text.contains("read_input[0, bv16]()"), expected, "{text}");
+    }
+}
+
+#[test]
+fn pc_only_flag_projection_input_stays_visible() {
+    let text = Fixture::new("fn @synthetic() -> () {
+entry:
+    %u: bv16 = read_input[0, bv16]
+    %af: bv1 = extract[0, bv1] %u
+    write_reg[19, bv1] %af
+    ret
+}").pc(inst(0, 0), 0x1010).show(false);
+    assert!(text.contains("read_input[0, bv16]()") && !text.contains("af:bv1 ="), "{text}");
+}
+
+#[test]
+fn x86_flag_input_disclosure_and_elision_require_the_abi_premise() {
+    let fixture = Fixture::new("fn @flags() -> () {
+entry:
+    %u: bv16 = read_input[0, bv16]
+    %af: bv1 = extract[4, bv1] %u
+    write_reg[19, bv1] %af
+    ret
+}").source(inst(0, 0), 0x1010, &[0x85, 0xc0]);
+    let disclosure = "Dead x86 undefined-flag inputs (read_input[0, bv16]) may be elided";
+    let pretty = fixture.show(false);
+    assert!(pretty.contains(disclosure) && !pretty.contains("read_input[0, bv16]()"), "{pretty}");
+    let flat = fixture.render_frame(&PseudoOptions::default(), MemoryContract::Normal, None, None,
+        FrameContract::StrictFlatMemory);
+    assert!(!flat.contains(disclosure) && flat.contains("read_input[0, bv16]()"), "{flat}");
+    let strict = fixture.show(true);
+    assert!(!strict.contains(disclosure) && strict.contains("read_input[0, bv16];"), "{strict}");
+}
+
+#[test]
+fn conditional_argument_setup_stays_visible_before_an_open_call() {
+    let text = Fixture::new("fn @caller(%target: bv64, %cond: bv1) -> () {
+entry:
+    br_if %cond, setup, invoke
+setup:
+    write_reg[2, bv64] 8:bv64
+    jump invoke
+invoke:
+    call 0:bv32, %target, done
+done:
+    ret
+}").show(false);
+    assert!(text.contains("rdx:bv64 = 0x8:bv64;"), "{text}");
+    assert!(text.contains(")(); /* open call: arity unproved */"), "{text}");
+}
+
+#[test]
+fn modeled_sysv_call_can_read_rax_before_the_continuation_overwrites_it() {
+    let abi = Abi { name: "sysv", arg_banks: ArgBankLayout::Independent, ..ABI };
+    let mut fixture = Fixture::new("fn @caller() -> () {
+entry:
+    write_reg[0, bv64] 1:bv64
+    call 0:bv32, 0x2000:bv64, next
+next:
+    write_reg[0, bv64] 0:bv64
+    ret
+}");
+    fixture.functions.insert(CALLEE, parse("fn @variadic() -> bv8 {
+entry:
+    %count: bv64 = read_reg[0, bv64]
+    %al: bv8 = extract[0, bv8] %count
+    ret %al
+}").unwrap());
+    let text = fixture.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
+        (FrameContract::AbiPrivateLocals, &abi));
+    let (before, call) = text.split_once("variadic();").unwrap();
+    assert!(before.contains("rax:bv64 = 0x1:bv64;") && !call.starts_with(" /* open call"), "{text}");
+}
+
+#[test]
+fn fp_preparation_on_the_returning_path_does_not_reach_an_open_call() {
+    let abi = Abi { fp_args: &[RegId(24)], ..ABI };
+    let text = Fixture::new("fn @caller(%target: bv64, %c: bv1) -> () {
+entry:
+    br_if %c, setup, merge
+setup:
+    write_reg[24, bv128] 7:bv128
+    jump merge
+merge:
+    br_if %c, done, invoke
+invoke:
+    call 0:bv32, %target, done
+done:
+    ret
+}").render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
+        (FrameContract::AbiPrivateLocals, &abi));
+    assert!(text.lines().any(|line| line.contains("indirect(")
+        && line.contains(")(); /* open call: arity unproved */")), "{text}");
+}
+
+#[test]
+fn a_custom_eight_byte_entry_alignment_does_not_prove_a_sixteen_byte_spill() {
+    let text = Fixture::new("fn @spill(%value: bv64) -> () {
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %old: bv64 = read_reg[3, bv64]
+    %slot: bv64 = sub %sp, 8:bv64
+    write_mem[bv64, le, align=16] %slot, %old
+    write_reg[4, bv64] %slot
+    write_reg[3, bv64] %value
+    %restore: bv64 = read_mem[bv64, le, align=16] %slot
+    write_reg[3, bv64] %restore
+    %retaddr: bv64 = read_mem[bv64, le, align=1] %sp
+    %pop: bv64 = add %sp, 8:bv64
+    write_reg[4, bv64] %pop
+    indirect_jump 0:bv32, %retaddr
+}").show(false);
+    assert!(text.contains("align=16") && text.contains("return;"), "{text}");
+}
+
+#[test]
+fn visible_unimplemented_trap_can_observe_a_private_save() {
+    let text = Fixture::new("fn @trap_split(%cond: bv1) -> () {
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %old: bv64 = read_reg[3, bv64]
+    %slot: bv64 = sub %sp, 8:bv64
+    write_mem[bv64, le, align=1] %slot, %old
+    write_reg[4, bv64] %slot
+    write_reg[3, bv64] 0:bv64
+    br_if %cond, fault(1:bv64), done
+fault(%p: bv64):
+    trap[unimplemented]
+    trap_exit[unimplemented]
+done:
+    %old_again: bv64 = read_mem[bv64, le, align=1] %slot
+    write_reg[3, bv64] %old_again
+    %retaddr: bv64 = read_mem[bv64, le, align=1] %sp
+    %pop: bv64 = add %sp, 8:bv64
+    write_reg[4, bv64] %pop
+    indirect_jump 0:bv32, %retaddr
+}").pc(inst(0, 3), 0x1010).show(false);
+    assert!(text.lines().any(|line| line.contains("*(bv64*)(") && line.contains("@0x1010")), "{text}");
+    assert!(text.contains("trap_exit[unimplemented]") && text.contains("return;"), "{text}");
+}
+
+#[test]
+fn strict_flat_memory_preserves_flags_observed_by_callee_fp_fault() {
+    let mut fixture = Fixture::new("fn @caller() -> () {
+entry:
+    write_reg[20, bv1] 1:bv1
+    call 0:bv32, 0x2000:bv64, done
+done:
+    ret
+}");
+    fixture.functions.insert(CALLEE, parse("fn @callee() -> () {
+entry:
+    %v: bv32, %flags: bv5 = fsqrt[f32, daz=off, ftz=off, nan=canonical, tininess=after, trap_subnormal=on] 1:bv32, 0:bv3
+    ret
+}").unwrap());
+    let text = fixture.render_frame(&PseudoOptions::default(), MemoryContract::Normal, None, None,
+        FrameContract::StrictFlatMemory);
+    let (before, _) = text.split_once("callee();").unwrap();
+    assert!(before.contains("zf:bv1 = 0x1:bv1;"), "{text}");
+}
+
+#[test]
+fn snapshot_does_not_close_an_incomplete_resident_call() {
+    let mut fixture = Fixture::new("fn @caller() -> () {
+entry:
+    write_reg[1, bv64] 7:bv64
+    call 0:bv32, 0x2000:bv64, done
+done:
+    ret
+}");
+    fixture.functions.insert(CALLEE, parse("fn @wrapper() -> () {
+entry:
+    %target: bv64 = read_reg[1, bv64]
+    call 0:bv32, %target, done
+done:
+    ret
+}").unwrap());
+    let index = observer_index(vec![FunctionSummary {
+        entry: CALLEE.into(), name: "wrapper".into(), declared: true, declared_here: true,
+        ..Default::default()
+    }]);
+    let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(text.lines().any(|line| line.contains("wrapper(rcx")
+        && line.contains("open call: arity unproved")), "{text}");
 }

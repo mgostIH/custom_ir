@@ -323,7 +323,8 @@ fn incomplete_indexed_parameters_remain_open_and_linked_callee_facts_state_their
         live.image.digest = Some(digest);
         live.supplements.index = Some(&index);
         let pseudo = render_pseudo_to_string(&live, &PseudoOptions::default(), None)?;
-        assert_eq!(pseudo.contains("External(?"), unmodeled || failure.is_some(), "{pseudo}");
+        assert!(pseudo.contains("External();"), "{pseudo}");
+        assert_eq!(pseudo.contains("open call: arity unproved"), unmodeled || failure.is_some(), "{pseudo}");
         if failure.is_none() {
             let mut annotation = Vec::new();
             indexed::write_target(&mut annotation, &live, target)?;

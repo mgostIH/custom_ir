@@ -1,4 +1,4 @@
-use super::{cfg::{Cfg, index}, facts::{Def, Values, abi_elisions, entry_read, register_unchanged, value}};
+use super::{cfg::{Cfg, index}, facts::{Def, Values, abi_elisions, entry_read_through, register_unchanged, value}};
 use crate::dossier::Input;
 use arch_common::ReturnAddress;
 use ir_analysis::{extract::destination, frame::{SlotKind, SlotLifetime}};
@@ -10,6 +10,7 @@ pub(super) struct Mechanics<'a> {
     pub returns: Vec<Option<Vec<ReturnValue<'a>>>>,
     pub call_stack: Vec<Option<(&'a Operand, i64)>>,
     pub reads: BTreeSet<Site>,
+    pub spilled: BTreeSet<RegId>,
 }
 
 #[derive(Clone, Copy)]
@@ -31,15 +32,16 @@ impl<'a> Mechanics<'a> {
             returns: vec![None; body.blocks.len()],
             call_stack: vec![None; body.blocks.len()],
             reads: BTreeSet::new(),
+            spilled: BTreeSet::new(),
         };
         let frame = input.analysis.frames.get(&entry);
         let provenance = input.provenance.get(&entry);
         let abi = input.abi;
         let elide = abi_elisions(input);
         let fetch = abi.program_counter.filter(|&reg| elide && input.isa == "x86"
+            && !host_observed
             && !body.blocks.iter().zip(dead.iter()).any(|(b, dead)| b.insts.iter().zip(dead).any(|(inst, &dead)| {
-                !dead && (matches!(inst.op, Op::ReadReg(r, _) if r == reg)
-                    || input.memory.register_effect(&inst.op) != RegisterEffect::Preserve)
+                !dead && matches!(inst.op, Op::ReadReg(r, _) if r == reg)
             })));
         for (n, block) in body.blocks.iter().enumerate() {
             let id = BlockId(n as u32);
@@ -93,6 +95,24 @@ impl<'a> Mechanics<'a> {
                         })
                     { dead[n][i] = true; }
                 }
+                if elide && !host_observed
+                    && matches!(abi.return_address, ReturnAddress::Interwork { .. } | ReturnAddress::Link { .. })
+                {
+                    for (i, inst) in block.insts.iter().enumerate() {
+                        let Op::WriteReg(reg, _) = inst.op else { continue; };
+                        let mode = matches!(abi.return_address, ReturnAddress::Interwork { .. })
+                            && input.supplements.reg_names.and_then(|name| name(reg)) == Some("t");
+                        if (Some(reg) == abi.program_counter || mode
+                            || (reg == abi.stack_pointer && frame.is_some_and(|f| f.preserved_registers.contains(&reg))))
+                            && block.insts[i + 1..].iter().all(|other| {
+                                !matches!(other.op, Op::ReadReg(r, _) if r == reg)
+                                    && input.memory.register_effect(&other.op) == RegisterEffect::Preserve
+                            })
+                        {
+                            dead[n][i] = true;
+                        }
+                    }
+                }
             }
             if elide && input.isa == "x86" {
                 if let Some(reg) = fetch {
@@ -128,12 +148,13 @@ impl<'a> Mechanics<'a> {
             }
         }
         if elide && !host_observed && let Some(frame) = frame {
-            plan.spills(input, body, cfg, values, dead, frame);
+            plan.spills(input, entry, body, cfg, values, dead, frame);
         }
         plan
     }
 
-    fn spills(&mut self, input: &Input<'_>, body: &'a Function, cfg: &Cfg, values: &Values<'a>,
+    #[allow(clippy::too_many_arguments, reason = "use the existing frame and CFG proofs")]
+    fn spills(&mut self, input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg, values: &Values<'a>,
         dead: &mut [Vec<bool>], frame: &ir_analysis::frame::Frame) {
         let inst = |site| match site {
             Site::Inst(b, i) => &body.blocks[index(b)].insts[i],
@@ -162,30 +183,36 @@ impl<'a> Mechanics<'a> {
                 }) { continue; }
             let store = inst(*save);
             let Op::WriteMem(store_access) = store.op else { continue; };
-            if !u64::from(input.abi.stack_alignment).is_multiple_of(u64::from(store_access.align))
+            // The ABI describes alignment at entry, after any call push.
+            if !input.abi.stack_alignment.is_multiple_of(store_access.align)
                 || web.offset.rem_euclid(i64::from(store_access.align)) != 0
             { continue; }
             let Some(def) = values.def(&store.args[1]) else { continue; };
             let Op::ReadReg(reg, width) = def.inst.op else { continue; };
-            if width != web.width || !input.abi.callee_saved.contains(&reg)
-                || !frame.preserved_registers.contains(&reg) || !entry_read(input, body, cfg, def.site, reg)
+            let link = match input.abi.return_address {
+                ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => Some(reg),
+                ReturnAddress::None | ReturnAddress::Stack { .. } => None,
+            };
+            if width != web.width || !(input.abi.callee_saved.contains(&reg) || Some(reg) == link)
+                || !frame.preserved_registers.contains(&reg)
+                || !entry_read_through(input, body, cfg, def.site, reg, |block, term| {
+                    call_preserves(input, entry, block, term, reg)
+                })
             { continue; }
             let restore = |load| {
                 let load = inst(load);
                 let Op::ReadMem(load_access) = load.op else { return None; };
                 if load_access != store_access { return None; }
                 let (1, Some(site @ Site::Inst(b, i))) = *uses.get(&load.results[0].id)? else { return None; };
-                // A proved machine return has no successors; only the instruction suffix
-                // can observe the restored architectural register before that return.
+                // A restore can precede a shared epilogue, but cannot supply
+                // an actual architectural read anywhere on that corridor.
                 (matches!(inst(site).op, Op::WriteReg(r, w) if r == reg && w == width)
-                    && frame.machine_returns.contains_key(&b) && cfg.dominates(index(*block), index(b))
-                    && body.blocks[index(b)].insts[i + 1..].iter().all(|other| {
-                        !matches!(other.op, Op::ReadReg(r, _) if r == reg)
-                            && input.memory.register_effect(&other.op) == RegisterEffect::Preserve
-                    })).then_some(site)
+                    && cfg.dominates(index(*block), index(b))
+                    && restore_reaches_return(input, body, frame, b, i + 1, reg)).then_some(site)
             };
             if web.reads.iter().copied().all(|load| restore(load).is_some()) {
                 dead[index(*block)][*i] = true;
+                self.spilled.insert(reg);
                 for load in web.reads.iter().copied() {
                     self.reads.insert(load);
                     if let Some(Site::Inst(b, i)) = restore(load) { dead[index(b)][i] = true; }
@@ -193,6 +220,35 @@ impl<'a> Mechanics<'a> {
             }
         }
     }
+}
+
+fn restore_reaches_return(
+    input: &Input<'_>, body: &Function, frame: &ir_analysis::frame::Frame,
+    start: BlockId, after: usize, reg: RegId,
+) -> bool {
+    let mut work = vec![(start, after)];
+    let mut seen = BTreeSet::new();
+    let mut returns = false;
+    while let Some((id, from)) = work.pop() {
+        if !seen.insert((id, from)) { continue; }
+        let block = &body.blocks[index(id)];
+        if block.insts[from..].iter().any(|other| {
+            matches!(other.op, Op::ReadReg(r, _) if r == reg)
+                || input.memory.register_effect(&other.op) != RegisterEffect::Preserve
+        }) {
+            return false;
+        }
+        match block.term {
+            Term::Return(_) => returns = true,
+            Term::IndirectJump { .. } if frame.machine_returns.contains_key(&id) => returns = true,
+            Term::Call { .. } if input.abi.is_arg_register(reg) => return false,
+            Term::TrapExit(_) | Term::IndirectJump { .. } => return false,
+            Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } => {
+                work.extend(block.term.edges().map(|edge| (edge.block, 0)));
+            }
+        }
+    }
+    returns
 }
 
 fn result_write(input: &Input<'_>, block: &Block, reg: RegId) -> Option<(usize, Width)> {

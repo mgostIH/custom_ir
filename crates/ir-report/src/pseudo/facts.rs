@@ -1,5 +1,6 @@
 use super::cfg::{Cfg, index};
 use crate::dossier::Input;
+use super::predicate::{Guard, Match};
 use ir_analysis::{discover::EdgeEvidence, effects::Effects, extract::destination};
 use ir_core::{
     ast::*,
@@ -7,7 +8,7 @@ use ir_core::{
     provenance::{Address, Provenance, Site, SourceInst},
 };
 use ir_index::SiteKind;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy)]
 pub(super) struct Def<'a> {
@@ -186,42 +187,31 @@ fn flag_mask(input: &Input<'_>, regs: &std::collections::BTreeSet<RegId>) -> u8 
     regs.iter().fold(0, |m, &r| m | flag(input, r, Width::B1))
 }
 
-fn possible_call_inputs(input: &Input<'_>, effects: &BTreeMap<Address, Effects>) -> u8 {
-    effects.iter().fold(0, |mask, (entry, e)| {
-        let inputs = flag_mask(input, &e.raw_register_inputs) | flag_mask(input, &e.register_inputs);
-        if e.register_transfer_safe() || inputs == 0 { return mask | inputs; }
-        let witnessed = input.functions.get(entry).into_iter().flat_map(|f| &f.blocks)
-            .flat_map(|b| &b.insts).fold(0, |bits, inst| {
-                if let Op::ReadReg(reg, width) = inst.op { bits | flag(input, reg, width) } else { bits }
-            });
-        mask | (inputs & witnessed)
-    })
-}
 
 #[derive(Default)]
 pub(super) struct CallFlagReads {
     host_observers: BTreeSet<Address>,
+    local_observers: BTreeSet<Address>,
     host_call_sites: BTreeSet<(Address, BlockId)>,
-    indirect: u8,
 }
 
 impl CallFlagReads {
-    pub fn new(input: &Input<'_>, effects: &BTreeMap<Address, Effects>) -> Self {
+    pub fn new(input: &Input<'_>) -> Self {
         let candidates = candidate_call_targets(input);
-        let host_observers = host_observers(input, &candidates);
+        let (local_observers, host_observers) = host_observers(input, &candidates);
         let host_call_sites = candidates.into_iter().filter_map(|(site, targets)| {
             targets.into_iter().any(|target| host_observers.contains(&target)).then_some(site)
         }).collect();
-        let indirect = if host_observers.iter().any(|entry| input.functions.contains_key(entry)) {
-            ALL_FLAGS
-        } else {
-            possible_call_inputs(input, effects)
-        };
-        Self { host_observers, host_call_sites, indirect }
+        Self { local_observers, host_observers, host_call_sites }
     }
 
     pub fn observes_host(&self, entry: Address) -> bool {
-        self.host_observers.contains(&entry)
+        self.local_observers.contains(&entry) || self.host_observers.contains(&entry)
+    }
+
+    pub fn observes_call(&self, entry: Address, block: BlockId, target: Option<Address>) -> bool {
+        self.host_call_sites.contains(&(entry, block))
+            || target.is_some_and(|target| self.host_observers.contains(&target))
     }
 }
 
@@ -304,9 +294,10 @@ fn candidate_call_targets(input: &Input<'_>) -> CallTargets {
 }
 
 // Host callbacks can read registers and stack bytes that are not in the ABI inputs.
-fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> BTreeSet<Address> {
+fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Address>, BTreeSet<Address>) {
     let mut callers = BTreeMap::<Address, Vec<Address>>::new();
     let mut observers = BTreeSet::new();
+    let mut local = BTreeSet::new();
     let indexed = input.supplements.index;
     let mut snapshot_targets = BTreeSet::new();
     for (&entry, body) in input.functions {
@@ -314,23 +305,45 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> BTreeSet<Addre
         let ranges = input.analysis.ranges.get(&entry);
         let cfg = std::cell::OnceCell::new();
         let values = std::cell::OnceCell::new();
+        let provenance = input.provenance.get(&entry);
         let mut local_observer = false;
+        let mut cross_call = false;
         for (n, block) in body.blocks.iter().enumerate() {
             let reachable = ranges.map_or_else(|| cfg.get_or_init(|| Cfg::new(body)).dominates(0, n),
                 |ranges| ranges.reachable(BlockId(n as u32)));
-            if reachable && !local_observer && (matches!(block.term, Term::TrapExit(_)) || block.insts.iter().any(|inst| {
-                if let Op::Fp(fp) = inst.op {
-                    fp.policy.trap_subnormal || inst.args.last().is_some_and(|mode| {
-                        let values = values.get_or_init(|| Values::new(body));
-                        values.width(mode).bits() > 2 && values.small(mode).is_none_or(|mode| mode > 3)
-                    })
-                } else {
-                    input.memory.register_effect(&inst.op) != RegisterEffect::Preserve
-                }
-            })) {
-                local_observer = true;
-            }
             let id = BlockId(n as u32);
+            if reachable && !(local_observer && cross_call) {
+                let proved_alignment = matches!(block.term, Term::TrapExit(_)) && {
+                    let cfg = cfg.get_or_init(|| Cfg::new(body));
+                    let matcher = Match { values: values.get_or_init(|| Values::new(body)), body, cfg, input, entry };
+                    matches!(cfg.pred[n].as_slice(), [p] if matches!(matcher.guard(*p),
+                        Some((Guard::Alignment { proved: true, .. }, trap, _, _)) if trap.block == id))
+                };
+                if !proved_alignment {
+                    // A lifted machine fault can observe its own frame, but is
+                    // not evidence the callee can inspect its caller's private frame.
+                    let explicit_trap = |site| !abi_elisions(input) || term_bundle(provenance, site).is_empty();
+                    if matches!(block.term, Term::TrapExit(_)) {
+                        local_observer = true;
+                        cross_call |= explicit_trap(Site::Term(id));
+                    }
+                    for (i, inst) in block.insts.iter().enumerate() {
+                        if let Op::Fp(fp) = inst.op {
+                            let values = values.get_or_init(|| Values::new(body));
+                            let invalid_mode = inst.args.last().filter(|mode| values.width(mode).bits() > 2)
+                                .map(|mode| values.small(mode));
+                            let observes = fp.policy.trap_subnormal
+                                || invalid_mode.is_some_and(|mode| mode.is_none_or(|m| m > 3));
+                            local_observer |= observes;
+                            cross_call |= invalid_mode.flatten().is_some_and(|m| m > 3)
+                                || !abi_elisions(input) && observes;
+                        } else if input.memory.register_effect(&inst.op) != RegisterEffect::Preserve {
+                            local_observer = true;
+                            cross_call |= !matches!(inst.op, Op::Trap(_)) || explicit_trap(Site::Inst(id, i));
+                        }
+                    }
+                }
+            }
             let target = match &block.term {
                 Term::Call { .. } => call_target(input, entry, id, &block.term),
                 Term::IndirectJump { .. } if frame.is_some_and(|f| f.machine_returns.contains_key(&id)) => continue,
@@ -343,12 +356,13 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> BTreeSet<Addre
                 if !resident && indexed.is_some() {
                     snapshot_targets.insert(target);
                 }
-                if reachable && !local_observer && (resident || indexed.is_some()) {
+                if reachable && (resident || indexed.is_some()) {
                     callers.entry(target).or_default().push(entry);
                 }
             }
         }
-        if local_observer { observers.insert(entry); }
+        if local_observer { local.insert(entry); }
+        if cross_call { observers.insert(entry); }
     }
     // Visit each referenced snapshot-only body once, then propagate observations
     // through the combined graph, including cycles between live and indexed bodies.
@@ -379,7 +393,7 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> BTreeSet<Addre
             if observers.insert(caller) { work.push(caller); }
         }
     }
-    observers
+    (local, observers)
 }
 
 fn tail_target(input: &Input<'_>, entry: Address, id: BlockId, context: &Operand, target: &Operand) -> Option<Address> {
@@ -399,18 +413,20 @@ fn call_transfer(
     input: &Input<'_>, effects: &BTreeMap<Address, Effects>, target: Option<Address>,
     reads: &CallFlagReads, site: Option<(Address, BlockId)>,
 ) -> Transfer {
-    if site.is_some_and(|site| reads.host_call_sites.contains(&site))
-        || target.is_some_and(|target| reads.observes_host(target))
+    if site.map_or_else(|| target.is_some_and(|target| reads.host_observers.contains(&target)),
+        |(entry, block)| reads.observes_call(entry, block, target))
     {
         return Transfer::OPAQUE;
     }
+    if abi_elisions(input) {
+        let reads = target.and_then(|target| effects.get(&target))
+            .filter(|e| e.register_transfer_safe())
+            .map_or(0, |e| flag_mask(input, &e.raw_register_inputs) | flag_mask(input, &e.register_inputs));
+        return Transfer { reads, kills: ALL_FLAGS };
+    }
     let mask = |regs| flag_mask(input, regs);
     let Some(e) = target.and_then(|target| effects.get(&target)) else {
-        // An open ABI call need not read incoming flags. Carry continuation
-        // observations backwards: an open call might also preserve them.
-        return if abi_elisions(input) {
-            Transfer { reads: if target.is_none() { reads.indirect } else { 0 }, kills: 0 }
-        } else { Transfer::OPAQUE };
+        return Transfer::OPAQUE;
     };
     Transfer {
         reads: mask(&e.raw_register_inputs) | mask(&e.register_inputs),
@@ -426,6 +442,9 @@ pub(super) fn abi_elisions(input: &Input<'_>) -> bool {
 /// Conservative return-observation masks for the supplied module. Each edge
 /// carries only the output flags that can survive to the owner's caller.
 pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effects>, reads: &CallFlagReads) -> BTreeMap<Address, u8> {
+    if abi_elisions(input) {
+        return BTreeMap::new();
+    }
     let mut masks = BTreeMap::<Address, u8>::new();
     let mut all = 0;
     let mut edges = BTreeMap::<Address, Vec<(Option<Address>, u8)>>::new();
@@ -556,6 +575,7 @@ pub(super) fn flag_writes(
             .fold(observations.callers, |m, r| m | flag(input, r, Width::B1)),
         kills: 0,
     };
+    let abi_return = if abi_elisions(input) { pass } else { abi_return };
     let inst_transfer = |inst: &Inst| inst_transfer(input, inst);
     let terms: Vec<_> = body
         .blocks
@@ -629,6 +649,86 @@ pub(super) fn flag_writes(
         .collect()
 }
 
+/// Mark block parameters that feed an emitted operation, including uses
+/// through chains and cycles of parallel edge bindings.
+pub(super) fn live_params(
+    body: &Function, dead: &[Vec<bool>], rendered: &[Vec<&Operand>],
+) -> HashSet<ValueId> {
+    let mut incoming = vec![Vec::new(); body.blocks.len()];
+    let mut params = HashMap::new();
+    for (n, b) in body.blocks.iter().enumerate() {
+        for (i, p) in b.params.iter().enumerate() { params.insert(p.id, (n, i)); }
+        for edge in b.term.edges() { incoming[index(edge.block)].push(edge); }
+    }
+    if params.is_empty() { return HashSet::new(); }
+    let mut work = Vec::new();
+    for (n, b) in body.blocks.iter().enumerate() {
+        for (inst, &dead) in b.insts.iter().zip(&dead[n]) {
+            if !dead { work.extend(inst.args.iter().filter_map(value)); }
+        }
+        work.extend(rendered[n].iter().copied().filter_map(value));
+    }
+    let mut live = HashSet::new();
+    while let Some(id) = work.pop() {
+        if let Some(&(n, i)) = params.get(&id) && live.insert(id) {
+            work.extend(incoming[n].iter().filter_map(|edge| value(&edge.args[i])));
+        }
+    }
+    live
+}
+
+pub(super) fn x86_flag_input_elisions(input: &Input<'_>) -> bool {
+    abi_elisions(input) && input.isa == "x86"
+}
+
+/// The x86 lifter reserves input channel 0, bv16, for undefined flags
+/// (distinct from its undefined data-result channel). Do not apply that
+/// namespace to substituted contract bodies.
+pub(super) fn undefined_flags(input: &Input<'_>, entry: Address, op: &Op) -> bool {
+    x86_flag_input_elisions(input)
+        && !input.discovery.is_declared(entry) && !input.discovery.is_proved_receipt(entry)
+        && matches!(op, Op::ReadInput(0, Width::B16))
+}
+
+/// Peel the original def-use graph backwards from dead flag writes. A
+/// projection joins the proof only after every use has joined it; uses in
+/// original edge bindings or terminators never do.
+fn flag_only_inputs(
+    body: &Function, values: &Values<'_>, dead: &[Vec<bool>],
+    flag_input: impl Fn(Def<'_>) -> bool, flag_write: impl Fn(RegId, Width) -> bool,
+) -> HashSet<Site> {
+    let projection = |op: &Op| matches!(op, Op::Extract { .. } | Op::Trunc(_));
+    let mut pending = HashMap::<ValueId, usize>::new();
+    let mut work = Vec::new();
+    for (n, b) in body.blocks.iter().enumerate() {
+        for (i, inst) in b.insts.iter().enumerate() {
+            for id in inst.args.iter().filter_map(value) {
+                *pending.entry(id).or_default() += 1;
+            }
+            if dead[n][i] && matches!(inst.op, Op::WriteReg(r, Width::B1) if flag_write(r, Width::B1)) {
+                work.extend(&inst.args);
+            }
+        }
+        for id in term_operands(&b.term).filter_map(value) {
+            *pending.entry(id).or_default() += 1;
+        }
+    }
+    let mut inputs = HashSet::new();
+    while let Some(arg) = work.pop() {
+        let Some(id) = value(arg) else { continue; };
+        let Some(remaining) = pending.get_mut(&id) else { continue; };
+        *remaining -= 1;
+        if *remaining != 0 { continue; }
+        let Some(def) = values.def(arg) else { continue; };
+        if projection(&def.inst.op) {
+            work.extend(&def.inst.args);
+        } else if flag_input(def) {
+            inputs.insert(def.site);
+        }
+    }
+    inputs
+}
+
 /// Remove total producers that feed only omitted statements or replaced operands.
 /// Memory and input reads stay unless separately discharged by a specific proof.
 pub(super) fn elide_producers<'a>(
@@ -637,8 +737,11 @@ pub(super) fn elide_producers<'a>(
     dead: &mut [Vec<bool>],
     rendered: &[Vec<&'a Operand>],
     removable_read: impl Fn(Def<'_>) -> bool,
+    flag_input: impl Fn(Def<'_>) -> bool,
+    flag_write: impl Fn(RegId, Width) -> bool,
 ) {
     let mut uses = HashMap::<_, usize>::new();
+    let flag_inputs = flag_only_inputs(body, values, dead, flag_input, flag_write);
     let mut add = |arg: &Operand| {
         if let Some(id) = value(arg) {
             *uses.entry(id).or_default() += 1;
@@ -662,7 +765,7 @@ pub(super) fn elide_producers<'a>(
             unreachable!()
         };
         if dead[index(block)][i]
-            || !(def.inst.op.is_total_pure() || removable_read(def))
+            || !(def.inst.op.is_total_pure() || removable_read(def) || flag_inputs.contains(&def.site))
             || def
                 .inst
                 .results
@@ -678,6 +781,15 @@ pub(super) fn elide_producers<'a>(
             }
         }
         work.extend(&def.inst.args);
+    }
+    for (n, b) in body.blocks.iter().enumerate() {
+        for (i, inst) in b.insts.iter().enumerate() {
+            if matches!(inst.op, Op::ReadReg(..))
+                && inst.results.iter().all(|binding| uses.get(&binding.id).copied().unwrap_or(0) == 0)
+            {
+                dead[n][i] = true;
+            }
+        }
     }
 }
 
@@ -729,6 +841,13 @@ pub(super) fn entry_read(
     site: Site,
     reg: RegId,
 ) -> bool {
+    entry_read_through(input, body, cfg, site, reg, |_, _| false)
+}
+
+pub(super) fn entry_read_through(
+    input: &Input<'_>, body: &Function, cfg: &Cfg, site: Site, reg: RegId,
+    preserves: impl Fn(BlockId, &Term) -> bool,
+) -> bool {
     let Site::Inst(block, mut end) = site else {
         return false;
     };
@@ -746,7 +865,8 @@ pub(super) fn entry_read(
         let &[p] = cfg.pred[n].as_slice() else {
             return false;
         };
-        if matches!(body.blocks[p].term, Term::Call { .. }) {
+        let term = &body.blocks[p].term;
+        if matches!(term, Term::Call { .. }) && !preserves(BlockId(p as u32), term) {
             return false;
         }
         n = p;

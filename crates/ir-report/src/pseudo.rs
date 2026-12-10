@@ -135,7 +135,10 @@ pub fn render_pseudo(
         let frame = if facts::abi_elisions(input) {
             " ABI-conforming callers/callees, aligned mapped private stack and return slots, callee-owned home space, no hidden stack arguments or aliases; synthetic PC/spills/call pushes may be elided."
         } else { "" };
-        writeln!(out, "// ABI-dead flags, proved returns and trap register snapshots may be elided.{frame} --pseudo-strict for all L1 effects; --verbose for contracts and callees.")?;
+        let flags = if facts::x86_flag_input_elisions(input) {
+            " Dead x86 undefined-flag inputs (read_input[0, bv16]) may be elided under the x86 lifter convention."
+        } else { "" };
+        writeln!(out, "// ABI-dead flags, proved returns and trap register snapshots may be elided.{frame}{flags} --pseudo-strict keeps all L1 effects verbatim; --verbose for contracts and callees.")?;
     }
     if input.supplements.assume_aligned_loads { writeln!(out, "// Contract: assumes naturally aligned loads")?; }
     let mut notes = Comments { out, start: true };
@@ -165,7 +168,7 @@ pub fn render_pseudo(
     } else {
         Default::default()
     };
-    let flag_reads = if opts.strict { Default::default() } else { facts::CallFlagReads::new(input, &effects) };
+    let flag_reads = if opts.strict { Default::default() } else { facts::CallFlagReads::new(input) };
     let caller_flags = if opts.strict {
         Default::default()
     } else {
