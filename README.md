@@ -65,7 +65,7 @@ graph LR
 | `ir-cranelift` | Native JIT/AOT from verified IR; the only `unsafe` block in the workspace |
 | `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |
 | `ir-fuzz` | Seeded verified-IR generator and the five-oracle differential test |
-| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `verify`, `check`, `mcp`, `n64`, `elf` (Linux x86-64 executables) |
+| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `eval`, `overlay`, `read-bytes`, `verify`, `check`, `mcp`, `n64`, `elf` (Linux x86-64 executables) |
 | `arch-*` | Lifters: `arch-gba` (ARMv4T plus GBA bus), `arch-mips` (VR4300), `arch-x86` (x86-64 subset) |
 | `gba-image` | Verified GBA cartridge images: ARM32 ELF admission, ROM/ELF byte agreement, executable ARM/Thumb ranges, `--checkout` resolution |
 | `gba-replay` | mGBA trace replay through L0, canonical and fact-guided L1, and native code |
@@ -163,13 +163,32 @@ not proofs of runtime bytes: `noreturn` ends the normal continuation and
 symbols. ABI reports distinguish banked FP/vector lanes from other register
 effects; a possible clobber is not a definite result.
 
-`query --find` searches demangled names as well as indexed symbol spellings.
-`query INDEX --batch --keep-going --batch-format jsonl` keeps a session across
-request errors. `custom-ir mcp` exposes read-only stdio tools backed by a retained
-archive or QIDX v3 session. `inspect --root-only` limits printed bodies to the
-requested roots; field-budget fallback retains lifted IR and effects with partial
-types. MXCSR-control guards are separate from unmodeled instructions;
-`--assume-default-mxcsr` omits those guards under the default-control precondition.
+### Interactive binary analysis
+
+- `query --find` searches indexed and demangled names, including PE imports
+  and RTTI objects. Use `--xrefs` for references to a target, `--refs-from` for
+  references from a function, and `--call-sites` for known direct calls and
+  their recorded arguments. `query INDEX --batch --keep-going --batch-format
+  jsonl` retains the session across request errors.
+- `read-bytes` reports initial mapped image bytes and decoded previews; it
+  does not read live process memory.
+- `eval` runs sandboxed IR with explicit inputs. `--eval-call-sites` uses
+  indexed call-site inputs, `--stop-at` observes an intermediate PC,
+  `--smt-concretize` attempts to resolve symbolic outputs, and `--write-overlay`
+  saves presentation findings. A stopped or unmodeled run is not a return.
+- `overlay init` creates a sidecar; `overlay import-c` and `overlay
+  import-dwarf` bring in declarations. Pass `--overlay` to apply names, types
+  and notes as presentation data, not proof premises.
+- `inspect --format pseudo` renders structured, lossless pseudocode with
+  explicit machine effects. `--pseudo-strict` rejects rendering fallbacks.
+  `--root-only` limits printed bodies to the requested roots; field-budget
+  fallback retains lifted IR and effects with partial types. MXCSR-control
+  guards are separate from unmodeled instructions; `--assume-default-mxcsr`
+  omits those guards under the default-control precondition.
+- `mcp` serves a retained archive or QIDX v4 session over stdio. Bind the
+  guest image at startup for image-backed tools. Overlay writes require
+  opt-in `--writable-overlay`; it enables `annotate_symbol`, `define_struct`
+  and `add_site_note` against the bound sidecar.
 
 `query INDEX --function NAME` accepts scoped Rust v0 (`_R...`) selectors.
 Decoded paths include inherent and trait methods, while the output retains

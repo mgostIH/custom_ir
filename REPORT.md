@@ -9,6 +9,192 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 25: autonomous deobfuscation, P0 overlay, lossless pseudocode and core depth — freeze `6c17ae6cb5`
+
+Rust freeze `6c17ae6cb5cb98cfeb5c82f004f47675d0caa9e1`; baseline
+`167ec0e621b64ee28e7c82ef3f6da7c397f72d41` (docs `f85f4627c8`); release CLI SHA-256
+`0bb6c75c3b0737f8f97cd8613bf33956d750f44a8f1889c573e31fb21b1f00f7`.
+The archive `~/.cache/custom_ir-round25-6c17ae6cb5-evidence.tar.gz` contains
+876 files; SHA-256 `d27a21793eaf9a70ea5c1b179d2fcecb4462da2b4d758ae1b3129786c71a92fa`.
+Extraction verified 875/875 manifest payloads: exactly four approved non-PE
+indexes and zero forbidden files. See [PROFILE §27](PROFILE.md#27-round-25--v19-qidx-v4-and-core-depth-scalingab).
+
+| Track | What changed and what was checked before freeze |
+| --- | --- |
+| Baseline and freeze | Serial A/B, scaling and reuse; preflight and final checks verified the baseline and freeze executables. |
+| Evaluator (`9ef75c6`, `3414112`) | Sandboxed IR evaluation and SMT output concretization, with CLI and MCP call-site evaluation. |
+| Index and byte queries (`e43ca78`) | V19/QIDX v4, RTTI symbols, xrefs, call-site arguments, PE import fixes and initial-image byte reads. |
+| Lossless pseudocode (`40130fe`) | Structured rendering retains explicit machine effects. |
+| P0 overlay (`8722395`) | DWARF/C import, opt-in MCP writes and CLI/MCP pseudocode; review preserved mapped cartridge symbol aliases for selector ranking. |
+| Core depth (`e770d02`, `2cfbbb5`) | Win64 callee-owned home space under `AbiPrivateLocals`, whole-index partial-type fallback, writable-data callback initializer evidence and cross-call receiver scoping. Review preserved independent exhaustive proofs. |
+| Freeze review (`3bf5360`, `6c17ae6`) | Closed polish findings and final edge cases: CR splicing, the index-only overlay base and mixed linked-provenance disclosure. |
+
+### Certification matrix and hygiene
+
+| Gate | Exit | Passed | Failed | Ignored | Wall s | Peak RSS KiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| clippy | 0 |  |  |  | 0.13 | 54784 |
+| workspace | 0 | 1757 | 0 | 33 | 111.21 | 786188 |
+| lean | 0 | 17 | 0 | 0 | 38.25 | 8518764 |
+| x86-native | 0 | 1 | 0 | 0 | 9.39 | 243620 |
+| fuzz | 0 | 44 | 0 | 2 | 79.33 | 968548 |
+| slot-join-0xdee95eed | 0 | 1 | 0 | 0 | 33.08 | 2046308 |
+| codeptr-0xdee95eed | 0 | 26 | 0 | 0 | 0.09 | 48216 |
+| slot-join-0x1 | 0 | 1 | 0 | 0 | 0.17 | 48128 |
+| codeptr-0x1 | 0 | 26 | 0 | 0 | 0.18 | 48056 |
+| slot-join-0x5eed2121 | 0 | 1 | 0 | 0 | 0.18 | 46696 |
+| codeptr-0x5eed2121 | 0 | 26 | 0 | 0 | 0.17 | 47764 |
+| benchmarks-receipt | 0 | 5 | 0 | 0 | 33.20 | 1508172 |
+| link | 0 | 11 | 0 | 0 | 0.90 | 600400 |
+| mcp | 0 | 16 | 0 | 0 | 0.68 | 591012 |
+| eval | 0 | 13 | 0 | 0 | 0.53 | 581392 |
+| pseudo | 0 | 18 | 0 | 0 | 6.74 | 624608 |
+| runtime-project | 0 | 3 | 0 | 0 | 0.09 | 23092 |
+
+```text
+native x86 seed=0xa6c8d331921e6f05, stubs=3742, native cases=248200, matched model runs=239344, subnormal inputs compared=33714, FpSubnormal=0, legacy subnormal guard=0, FpRoundingMode=0, unsupported=11376, mismatches=0
+```
+
+- **39/39** scaling and **7/7** incremental comparisons were byte-identical;
+  **11/11** profiles reported `reuse_fallback: false`.
+- Lean passed with no tracked escape matches. No added unsafe outside
+  Cranelift or Cargo manifest/lock diff; target literal matches were confined
+  to Rust PE tests. No guest C, assembly or headers were read.
+- Fuzz: `killed 13/13`. All six extended seed gates passed. Slot join killed all four planted mutants per seed; 4,096 cases for `0xdee95eed`, 16,384 each for `0x1` and `0x5eed2121`. The encompassing codeptr filter reran that oracle for each seed.
+- Live probes passed after correcting the synthetic driver; the initial
+  diagnostic was retained.
+
+### Real-binary A/B and runtime packs
+
+Paired `sqlite3.alone` speedups were **2.630x at j1** and **1.613x at j12**.
+Retypd accumulated less time, including in affine projection, and widening
+retries fell from 389 to 23. `fmod.alone` and both GeometryDash builds took
+longer; `rust_hard` and Emerald changed little. **14/14** freeze A/B indexes
+matched the scaling indexes. Wall/RSS, index sizes and solver phases are in
+[PROFILE §27](PROFILE.md#27-round-25--v19-qidx-v4-and-core-depth-scalingab).
+
+Track 5D eliminated the pack-induced failure increase on both
+`GeometryDash.exe` builds. Cells show default → pack; contracts describe
+declared behavior, not verified linked runtime bytes. V18 did not persist
+per-function `partial_types`.
+
+| Build | R24 failures | R25 failures | R25 unknown_call | R25 partial_types |
+| --- | --- | --- | --- | --- |
+| GeometryDash.alone | 7 → 9 | 3 → 3 | 15639 → 8164 | 888 → 1339 |
+| GeometryDash.linked | 7 → 9 | 3 → 3 | 15159 → 7669 | 4683 → 4694 |
+| libcocos2d.alone | 0 → 0 | 0 → 0 | 3464 → 2637 | 100 → 211 |
+| rust_hard | 0 → 0 | 0 → 0 | 474 → 415 | 54 → 54 |
+
+### QIDX v4 latency
+
+Cold = fresh process (OS caches not dropped), median of five runs. Warm = median of 50 requests after one warm-up; CLI output compared byte-for-byte.
+
+| build | selector | cold_archive_ms | cold_qidx_ms | warm_batch_ms | qidx_build_ms | qidx_bytes | stdout_sha256 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| libcocos2d.alone | CCNode::update | 622.712 | 39.404 | 1.092 | 731.371 | 25185623 | fd6c432724957e0e5673b68a0dbcc561da348761496f718188fff4dd7b5e4ea7 |
+| sqlite3.alone | sqlite3_open | 83.436 | 6.229 | 0.152 | 130.358 | 12522058 | 9c8928d950bb062e41c28181ed0290bed93ea3012dbb72874aca60c47868f1b5 |
+| GeometryDash.linked | 0x140046310 | 240.153 | 24.638 | 0.091 | 575.376 | 73730976 | bb7d9065e72e04eaddf1551c54e25767f629b1c1ddae0927302fd2f98f0bd14b |
+
+### Live reverse-engineering excerpts
+
+**RTTI and PE imports.** `--find` exposes both object kinds; select a numeric
+RTTI address or qualify an overloaded function before querying references or
+callers. Strided may-touch reports are not definite accesses.
+
+```text
+Matches for "PlayLayer" (case-insensitive): 0 functions, 10 objects
+  object 0x1407d5900 PlayLayer [RTTI]
+  object 0x1407d5910 PlayLayer [RTTI]
+Cross-references to "0x1407d5900" (0x1407d5900):
+  0x14006d270@0x14006d270/ctx0 possible strided read (origin=0x14070e954, stride=1, index=unbounded) at 0x14006d307/ctx0
+  0x140074180@0x140074180/ctx0 possible strided read (origin=0x14070ec11, stride=1, index=unbounded) [may-touch] at 0x140074263/ctx0
+Matches for "CCSprite::create" (case-insensitive): 0 functions, 6 objects
+  object 0x140c9d8b0 libcocos2d.dll!?createWithTexture@CCSprite@cocos2d@@SAPEAV12@PEAVCCTexture2D@2@@Z (cocos2d::CCSprite::createWithTexture) [PE]
+  object 0x140c9df10 libcocos2d.dll!?create@CCSprite@cocos2d@@SAPEAV12@XZ (cocos2d::CCSprite::create) [PE]
+Callers of libcocos2d.dll!?create@CCSprite@cocos2d@@SAPEAV12@XZ@0x140c9df10/ctx0
+  0x1400c4e00@0x1400c4e00/ctx0 via direct external (proved target, unavailable body) at 0x1400c5797/ctx0 continuation-reads=[rax, rbp, rsi, rdi, r12, r13, r14, cf, pf, af, zf, sf, of, xmm0, xmm6]
+Callers of libcocos2d.dll!?create@CCSprite@cocos2d@@SAPEAV12@PEBD@Z@0x140c9f8b0/ctx0
+  0x1400400d0@0x1400400d0/ctx0 via direct external (proved target, unavailable body) at 0x140040397/ctx0 continuation-reads=[rax, rbx, rbp, rsi, rdi, r12, r13, r14, r15, xmm0, xmm6]
+```
+
+**Call-site arguments and concrete evaluation.** `--call-sites` records the
+known inputs, not an exhaustive caller set. `sqlite3_libversion_number`
+returned with `rax=0x2e6eba`.
+
+```text
+Known direct call sites of sqlite3_bind_double@0x18001d0b0/ctx0:
+  sqlite3_bind_value@0x18001d280/ctx0 at 0x18001d360/ctx0 [direct] rcx=entry_rcx+0x0 rdx=entry_rdx+0x0 r8=entry_r8+0x0 r9=0x0
+  sqlite3_bind_value@0x18001d280/ctx0 at 0x18001d375/ctx0 [direct] rcx=entry_rcx+0x0 rdx=entry_rdx+0x0 r8=entry_r8+0x0 r9=0x0
+```
+
+**Receiver narrowing.** `CCNode::setPosition` narrowed from 4 to 3 targets,
+dropping `0x18007dd40/ctx0` without making the set exhaustive. The
+GeometryDash standalone and linked probes retained their existing site classifications.
+
+```text
+?setPosition@CCNode@cocos2d@@UEAAXMM@Z@0x180004e80/ctx0 bb1 0x180004ea0/ctx0 ComputedCall TableRun Corroborated targets=3 ABI-conditional (stack frame) slot=+0xb8 vptr=+0x0 reason=receiver_scoped_readonly_dispatch_slot 0x180004e60/ctx0 0x18005f180/ctx0 0x18008f850/ctx0
+```
+
+**Synthetic XOR and stack string.** The call-site replay decoded `Alpha`;
+`--stop-at` exposed the inline stack string. MCP used `annotate_symbol`,
+`define_struct` and `add_site_note`, then rendered the refinement in strict
+pseudocode. CLI replay with the same sidecar kept the annotations separate
+from analysis evidence:
+
+```text
+  // Presentation overlay (not analysis evidence):
+  // 0x4010c0/ctx0 [overlay:agent] name=Some("decoded_name") comment=None
+  //   parameter rdi=encoded [overlay:agent]
+  // 0x4010c0/ctx0@0x4010c0/ctx0 [overlay:agent] comment=None [overlay:agent] decoded=Some("café") utf16le=None bytes=None
+  // struct Example [overlay:agent] size=Some(8)
+```
+
+### Brief + Mem2Reg versus pseudocode
+
+Tokens below are whitespace-delimited words, not model tokenizer tokens. Full verbatim stdout and diagnostics are in `excerpts/`.
+
+| Target | Brief lines | Brief bytes | Brief tokens | Pseudo lines | Pseudo bytes | Pseudo tokens |
+| --- | --- | --- | --- | --- | --- | --- |
+| cocos-init | 39 | 2731 | 295 | 24 | 2286 | 246 |
+| cocos-update | 250 | 12749 | 1473 | 221 | 11416 | 1248 |
+| emerald-nature | 48 | 2767 | 325 | 45 | 2305 | 289 |
+| gd-040830 | 281 | 14447 | 1681 | 246 | 13627 | 1552 |
+| gd-046310 | 90 | 5078 | 601 | 67 | 4676 | 526 |
+| rust-push-const | 192 | 11172 | 1311 | 153 | 8460 | 977 |
+| sqlite-bind-double | 251 | 11841 | 1479 | 211 | 9575 | 1158 |
+| sqlite-sleep | 353 | 18012 | 2169 | 302 | 15540 | 1835 |
+
+From `cocos-init-pseudo.txt` (opening excerpt):
+
+```text
+fn cocos2d::CCSprite::init() { // @0x18008eca0 (ctx 0)
+  // ABI inputs: rcx
+  bb0:
+    %0: bv64 = read_reg<bv64>(rcx);
+    %1: bv64 = *(bv64*)(%0); // @0x18008eca0
+    %7: bv16 = read_input[0, bv16](); // @0x18008ecaa
+    %18: bv64 = %1->field_380 /* +0x380:bv64 (Retypd); base=%1 */; // @0x18008ecac
+```
+
+### Limits and Round 26 directions
+
+- Pseudocode achieved 1.13x–1.63x line reduction on the headline comparisons,
+  short of >=3x; the full table also includes the smaller Emerald reduction.
+  Register-flush trap diamonds, `MachineReturn` flag/jump rendering and
+  prologue/call-push boilerplate still dominate. Compact the rendering without
+  hiding those effects.
+- Track 5C initializer tables passed synthetic tests, but `sqlite3.dll`
+  recorded 0 initializer-only edges and 0 writable-initial-data sites. Seek a
+  real-binary witness before claiming coverage gains.
+- Emerald eval returned for `r0=0,24`. Sampled `r0>=25` stopped on
+  uninitialized `r4` (`undefined or wrong-width register 4`), not a returned
+  remainder. The separate guarded receipt reports `[0,24]`; it does not
+  discharge the concrete evaluator's missing input. Investigate entry state.
+- `libcocos2d.alone` slowed with richer Win64 home-space and Retypd work:
+  baseline/freeze wall ratios were 0.627x at j1 and 0.629x at j12;
+  default `out_writes` fell from 2400 to 1735. Profile the extra solver work
+  and account for lost write evidence before claiming a net precision win.
+
 ## Round 24: guarded checks, callback evidence and banked ABI — freeze `167ec0e621`
 
 Rust freeze `167ec0e621b64ee28e7c82ef3f6da7c397f72d41`; baseline
@@ -24,7 +210,7 @@ indexes and no guest binaries. See [PROFILE §26](PROFILE.md#26-round-24-callbac
 | 0 — baseline and freeze | Baseline `3742ce84dc`, freeze `167ec0e621`; separate serial A/B and scaling runs, byte comparisons across jobs and reuse. No separate Track 0 Rust commit is identified in the range. |
 | 1 — CLI and proofs (`1323228`, `055b973`, `c242e02`, `8cc63b2`, `4ac1f01`, `854ebe5`, `4ec14f5`, `f1e50c3`) | Demangled lookup, resilient batches, root-only reports, field-budget fallback and distinct MXCSR guards. Review fixes validate receipts independently of declarations, carry register state through joins and backedges to observed terminators, require reachability for unread-input independence, and preserve fatal errors, root diagnostics and qualified find IDs. |
 | 2 — runtime contracts and allocation effects (`8f81e5f`, `437411c`, `48c84b6`, `9defa40`, `8fe1fdb`) | V18 transports bounded allocation lifetimes and conditional result fields through direct and linked calls. Review fixes distinguish open exits from declared termination, cut sink proofs at ordinary calls and trapping FP, retain potential aliases, require live sites for field disjointness and reject conflicting ELF names at one address. |
-| 3 — dispatch and callbacks (`7febffa`, `80057b7`, `08fe271`, `14428f77`, `a114ffa`, `f0c7bb1`, `9489f27`, `3e00f38`) | RTTI narrows comparable receiver families and retains unknown tables. Stored values and independently read immutable copy lanes corroborate callbacks without closing sites. Review fixes bound joins and phi walks, handle overlapping ICF families, require source-width alignment and keep possible frame aliases out of receiver scopes. A merged linked tail keeps the linked condition without falsely retaining a singleton witness. |
+| 3 — dispatch and callbacks (`7febffa`, `80057b7`, `08fe271`, `14428f7`, `a114ffa`, `f0c7bb1`, `9489f27`, `3e00f38`) | RTTI narrows comparable receiver families and retains unknown tables. Stored values and independently read immutable copy lanes corroborate callbacks without closing sites. Review fixes bound joins and phi walks, handle overlapping ICF families, require source-width alignment and keep possible frame aliases out of receiver scopes. A merged linked tail keeps the linked condition without falsely retaining a singleton witness. |
 | 4 — retained sessions (`1c50232`, `ec3d982`, `768e2eb`, `4b14718`) | Read-only bounded MCP stdio tools serve the bound archive or QIDX v3 session. Review fixes reject explicit null tool arguments, bind scorecards to the session, keep values out of flag parsing and share supported JSON option validation with the CLI. |
 | 5 — banked ABI (`27810a5`, `215abc2`, `167ec0e`) | FP/vector lanes enter reuse identity without changing integer stack-return receipt digests. Review fixes distinguish may-clobbers from definite FP results, retain FP liveness across substitution and unsafe continuations, include O32 leading FP arguments and both even FP return cells, and retain linked provenance for overlapping tail targets. |
 

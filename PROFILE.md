@@ -2495,3 +2495,169 @@ are declarations, not verification of the linked runtime bytes.
 
 Evidence: `~/.cache/custom_ir-round24-167ec0e621-evidence.tar.gz`, 678 files,
 SHA-256 `8266af85198b4af11e26f53fce45ee148ce4372fcff0c81a85df5f76de35e12a`.
+
+## 27. Round 25 — V19, QIDX v4, and core-depth scaling/A-B
+
+Freeze `6c17ae6cb5cb98cfeb5c82f004f47675d0caa9e1`; baseline
+`167ec0e621b64ee28e7c82ef3f6da7c397f72d41`. Runs used serial user scopes
+with `MemoryMax=28G` and `MemorySwapMax=0`; wall time and peak RSS are
+from GNU time. See [REPORT](REPORT.md#round-25-autonomous-deobfuscation-p0-overlay-lossless-pseudocode-and-core-depth--freeze-6c17ae6cb5) for certification.
+
+### 13-build parallel scaling and determinism
+
+39/39 byte-identical comparisons. Records are decoded index lines, not function counts.
+
+| build | jobs | wall_s | rss_kib | index_bytes | records | speedup | status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| sm64-default | 1 | 24.19 | 378840 | 681917 | 2303 | 1.000 | 0 |
+| sm64-default | 4 | 7.51 | 833568 | 681917 | 2303 | 3.221 | 0 |
+| sm64-default | 8 | 4.74 | 1206876 | 681917 | 2303 | 5.103 | 0 |
+| sm64-default | 12 | 3.65 | 1471264 | 681917 | 2303 | 6.627 | 0 |
+| emerald | 1 | 66.77 | 640320 | 4256726 | 40551 | 1.000 | 0 |
+| emerald | 4 | 19.20 | 942620 | 4256726 | 40551 | 3.478 | 0 |
+| emerald | 8 | 10.99 | 1312620 | 4256726 | 40551 | 6.076 | 0 |
+| emerald | 12 | 8.05 | 1671108 | 4256726 | 40551 | 8.294 | 0 |
+| cpp_hard | 1 | 0.18 | 40280 | 18670 | 174 | 1.000 | 0 |
+| cpp_hard | 4 | 0.06 | 46388 | 18670 | 174 | 3.000 | 0 |
+| cpp_hard | 8 | 0.06 | 52896 | 18670 | 174 | 3.000 | 0 |
+| cpp_hard | 12 | 0.06 | 60788 | 18670 | 174 | 3.000 | 0 |
+| rust_hard | 1 | 24.71 | 310556 | 236697 | 734 | 1.000 | 0 |
+| rust_hard | 4 | 9.66 | 556188 | 236697 | 734 | 2.558 | 0 |
+| rust_hard | 8 | 7.82 | 802120 | 236697 | 734 | 3.160 | 0 |
+| rust_hard | 12 | 7.47 | 1062072 | 236697 | 734 | 3.308 | 0 |
+| zlib1.alone | 1 | 5.59 | 220760 | 228980 | 316 | 1.000 | 0 |
+| zlib1.alone | 4 | 1.96 | 371688 | 228980 | 316 | 2.852 | 0 |
+| zlib1.alone | 8 | 1.53 | 562020 | 228980 | 316 | 3.654 | 0 |
+| zlib1.alone | 12 | 1.51 | 624896 | 228980 | 316 | 3.702 | 0 |
+| libExtensions.alone | 1 | 1.71 | 88596 | 900583 | 2446 | 1.000 | 0 |
+| libExtensions.alone | 4 | 0.51 | 135560 | 900583 | 2446 | 3.353 | 0 |
+| libExtensions.alone | 8 | 0.36 | 169704 | 900583 | 2446 | 4.750 | 0 |
+| libExtensions.alone | 12 | 0.32 | 198480 | 900583 | 2446 | 5.344 | 0 |
+| libcocos2d.alone | 1 | 38.95 | 1189192 | 13508964 | 12248 | 1.000 | 0 |
+| libcocos2d.alone | 4 | 12.26 | 1465284 | 13508964 | 12248 | 3.177 | 0 |
+| libcocos2d.alone | 8 | 7.16 | 1742864 | 13508964 | 12248 | 5.440 | 0 |
+| libcocos2d.alone | 12 | 5.43 | 1975788 | 13508964 | 12248 | 7.173 | 0 |
+| sqlite3.alone | 1 | 59.62 | 432756 | 1618699 | 2007 | 1.000 | 0 |
+| sqlite3.alone | 4 | 21.55 | 908400 | 1618699 | 2007 | 2.767 | 0 |
+| sqlite3.alone | 8 | 15.29 | 1973364 | 1618699 | 2007 | 3.899 | 0 |
+| sqlite3.alone | 12 | 14.63 | 2509396 | 1618699 | 2007 | 4.075 | 0 |
+| fmod.alone | 1 | 206.60 | 1393376 | 4089399 | 5126 | 1.000 | 0 |
+| fmod.alone | 4 | 59.56 | 1780184 | 4089399 | 5126 | 3.469 | 0 |
+| fmod.alone | 8 | 32.92 | 2449204 | 4089399 | 5126 | 6.276 | 0 |
+| fmod.alone | 12 | 24.63 | 3158260 | 4089399 | 5126 | 8.388 | 0 |
+| GeometryDash.alone | 1 | 234.96 | 951692 | 5803955 | 21151 | 1.000 | 0 |
+| GeometryDash.alone | 4 | 68.67 | 1525232 | 5803955 | 21151 | 3.422 | 0 |
+| GeometryDash.alone | 8 | 38.90 | 2250072 | 5803955 | 21151 | 6.040 | 0 |
+| GeometryDash.alone | 12 | 29.23 | 2904480 | 5803955 | 21151 | 8.038 | 0 |
+| libcocos2d.linked | 1 | 41.93 | 1208936 | 13529930 | 12249 | 1.000 | 0 |
+| libcocos2d.linked | 4 | 12.46 | 1431304 | 13529930 | 12249 | 3.365 | 0 |
+| libcocos2d.linked | 8 | 7.18 | 1763280 | 13529930 | 12249 | 5.840 | 0 |
+| libcocos2d.linked | 12 | 5.43 | 2039284 | 13529930 | 12249 | 7.722 | 0 |
+| libExtensions.linked | 1 | 2.87 | 359824 | 1842408 | 2471 | 1.000 | 0 |
+| libExtensions.linked | 4 | 1.37 | 360960 | 1842408 | 2471 | 2.095 | 0 |
+| libExtensions.linked | 8 | 1.18 | 395028 | 1842408 | 2471 | 2.432 | 0 |
+| libExtensions.linked | 12 | 1.10 | 450924 | 1842408 | 2471 | 2.609 | 0 |
+| GeometryDash.linked | 1 | 350.91 | 1476244 | 6025370 | 21156 | 1.000 | 0 |
+| GeometryDash.linked | 4 | 104.80 | 1958068 | 6025370 | 21156 | 3.348 | 0 |
+| GeometryDash.linked | 8 | 58.74 | 2589184 | 6025370 | 21156 | 5.974 | 0 |
+| GeometryDash.linked | 12 | 43.38 | 3251344 | 6025370 | 21156 | 8.089 | 0 |
+
+### Incremental reuse
+
+7/7 byte-identical comparisons. All 11 profiles reported `reuse_fallback: false`.
+
+| Run | Wall s | Peak RSS KiB | Reused SCCs | Reanalyzed SCCs | Reuse fallback |
+| --- | --- | --- | --- | --- | --- |
+| GeometryDash.linked-cold-j1 | 337.58 | 1502656 | 0 | 15888 | false |
+| GeometryDash.linked-cold-j12 | 47.27 | 3572440 | 0 | 15888 | false |
+| GeometryDash.linked-warm-j1 | 54.7 | 953888 | 15690 | 198 | false |
+| GeometryDash.linked-warm-j12 | 12.72 | 1272664 | 15690 | 198 | false |
+| emerald-default-cold | 11.02 | 1687704 | 0 | 15903 | false |
+| emerald-proved-cold | 10.92 | 1582920 | 0 | 15903 | false |
+| emerald-proved-warm | 11.03 | 1757920 | 9680 | 6223 | false |
+| sm64-default-cold-j1 | 24.56 | 384028 | 0 | 2300 | false |
+| sm64-default-cold-j12 | 3.8 | 1390832 | 0 | 2300 | false |
+| sm64-default-warm-j1 | 4.76 | 191196 | 2300 | 0 | false |
+| sm64-default-warm-j12 | 0.87 | 362872 | 2300 | 0 | false |
+
+### Paired A/B and index sizes
+
+Peak host PSI some avg10/avg60/avg300 across 28 before/after snapshots: 0.22% / 0.06% / 0.01%. Host scheduling was not reserved.
+
+| build | jobs | baseline_s | freeze_s | speedup | baseline_rss_kib | freeze_rss_kib | baseline_status | freeze_status | R24 index bytes | R25 index bytes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sqlite3.alone | 1 | 156.20 | 59.40 | 2.630 | 478508 | 419380 | 0 | 0 | 1452703 | 1618699 |
+| sqlite3.alone | 12 | 22.79 | 14.13 | 1.613 | 2798956 | 2437296 | 0 | 0 | 1452703 | 1618699 |
+| fmod.alone | 1 | 181.48 | 204.92 | 0.886 | 1315700 | 1393348 | 0 | 0 | 4610974 | 4089399 |
+| fmod.alone | 12 | 21.37 | 25.12 | 0.851 | 3016676 | 3325988 | 0 | 0 | 4610974 | 4089399 |
+| GeometryDash.alone | 1 | 200.35 | 224.05 | 0.894 | 885348 | 953396 | 0 | 0 | 5893543 | 5803955 |
+| GeometryDash.alone | 12 | 26.29 | 28.73 | 0.915 | 2944768 | 3017348 | 0 | 0 | 5893543 | 5803955 |
+| GeometryDash.linked | 1 | 271.32 | 347.72 | 0.780 | 1204496 | 1477144 | 0 | 0 | 6130864 | 6025370 |
+| GeometryDash.linked | 12 | 34.51 | 43.32 | 0.797 | 3050948 | 3335140 | 0 | 0 | 6130864 | 6025370 |
+| libcocos2d.alone | 1 | 23.25 | 37.10 | 0.627 | 830360 | 1190612 | 0 | 0 | 10947324 | 13508964 |
+| libcocos2d.alone | 12 | 3.35 | 5.33 | 0.629 | 1372808 | 2007588 | 0 | 0 | 10947324 | 13508964 |
+| rust_hard | 1 | 24.67 | 24.05 | 1.026 | 312936 | 317076 | 0 | 0 | 244756 | 236697 |
+| rust_hard | 12 | 7.33 | 7.33 | 1.000 | 1151532 | 1050432 | 0 | 0 | 244756 | 236697 |
+| emerald | 1 | 65.48 | 65.60 | 0.998 | 633884 | 637140 | 0 | 0 | 4129098 | 4256726 |
+| emerald | 12 | 7.74 | 7.78 | 0.995 | 1702236 | 1712960 | 0 | 0 | 4129098 | 4256726 |
+
+14/14 Round 25 A/B indexes matched scaling.
+
+| Build | Archived R24 bytes | Replayed R24 bytes | R25 bytes | Delta vs archived R24 |
+| --- | --- | --- | --- | --- |
+| sm64-default | 596405 | 596405 | 681917 | 85512 |
+| emerald | 4129098 | 4129098 | 4256726 | 127628 |
+| cpp_hard | 18605 | 18605 | 18670 | 65 |
+| rust_hard | 244756 | 244756 | 236697 | -8059 |
+| zlib1.alone | 205505 | 205505 | 228980 | 23475 |
+| libExtensions.alone | 782869 | 782869 | 900583 | 117714 |
+| libcocos2d.alone | 10947324 | 10947324 | 13508964 | 2561640 |
+| sqlite3.alone | 1452703 | 1452703 | 1618699 | 165996 |
+| fmod.alone | 4610974 | 4610974 | 4089399 | -521575 |
+| GeometryDash.alone | 5893543 | 5893543 | 5803955 | -89588 |
+| libcocos2d.linked | 10998046 | 10998046 | 13529930 | 2531884 |
+| libExtensions.linked | 1786525 | 1786525 | 1842408 | 55883 |
+| GeometryDash.linked | 6130864 | 6130864 | 6025370 | -105494 |
+
+Retypd phase timings and counters (accumulated, not wall time):
+
+| build | jobs | version | retypd_us | kernel_solve_us | rule_setup_us | variance_closure_us | affine_projection_us | sketch_record_us | scalar_evidence_us | scheme_projection_us | exact_region_attempts | widened_region_retries | successful_omission_recoveries | inherited_widening_without_retry |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sqlite3.alone | 1 | old | 124423606 | 95746656 | 2691846 | 15051498 | 63127439 | 2474177 | 5756905 | 13294285 | 2532 | 389 | 100 | 58 |
+| sqlite3.alone | 1 | new | 32898837 | 22245268 | 1371810 | 9850915 | 3951436 | 1440908 | 2973321 | 4589718 | 2403 | 23 | 92 | 3 |
+| sqlite3.alone | 12 | old | 132661750 | 102404887 | 2611081 | 17347158 | 67251621 | 2584181 | 6175381 | 14224019 | 2532 | 389 | 100 | 58 |
+| sqlite3.alone | 12 | new | 37395130 | 25484055 | 1449646 | 11452940 | 4454248 | 1694114 | 3442111 | 5517919 | 2403 | 23 | 92 | 3 |
+| fmod.alone | 1 | old | 113519588 | 73502531 | 5154018 | 17121808 | 16077454 | 9157244 | 15091206 | 26956913 | 5476 | 49 | 50 | 1768 |
+| fmod.alone | 1 | new | 128472664 | 73792579 | 6985063 | 12498273 | 13819422 | 9751099 | 18249441 | 40669838 | 5368 | 36 | 24 | 1716 |
+| fmod.alone | 12 | old | 142802109 | 93134813 | 5779694 | 24790098 | 18662695 | 11336034 | 18469658 | 33846354 | 5476 | 49 | 50 | 1768 |
+| fmod.alone | 12 | new | 165887667 | 95255627 | 7979837 | 18585733 | 16569726 | 13209950 | 22606064 | 52927160 | 5368 | 36 | 24 | 1716 |
+| GeometryDash.alone | 1 | old | 85230086 | 48872719 | 4324649 | 7215339 | 11859271 | 4852845 | 14003914 | 16107779 | 16501 | 28 | 19 | 76 |
+| GeometryDash.alone | 1 | new | 103148151 | 57268464 | 5035626 | 8576323 | 13444142 | 6016020 | 16322683 | 24782743 | 16514 | 34 | 12 | 74 |
+| GeometryDash.alone | 12 | old | 114745915 | 67141308 | 5900615 | 10379416 | 15469251 | 6923409 | 18681076 | 21516783 | 16501 | 28 | 19 | 76 |
+| GeometryDash.alone | 12 | new | 139884403 | 78787338 | 7198540 | 12088073 | 17400816 | 8530263 | 21900259 | 33554712 | 16514 | 34 | 12 | 74 |
+| GeometryDash.linked | 1 | old | 133145501 | 83762221 | 6643919 | 10560837 | 21843380 | 9093411 | 23469208 | 24638625 | 16644 | 41 | 17 | 527 |
+| GeometryDash.linked | 1 | new | 186155806 | 112835590 | 9845483 | 14324082 | 25864428 | 13553645 | 31823804 | 44217125 | 16657 | 45 | 18 | 483 |
+| GeometryDash.linked | 12 | old | 179379396 | 113947061 | 9279931 | 14877989 | 28843314 | 12306155 | 31102035 | 33409030 | 16644 | 41 | 17 | 527 |
+| GeometryDash.linked | 12 | new | 251069384 | 152376141 | 13973801 | 20693401 | 33221099 | 17899105 | 41897071 | 60716028 | 16657 | 45 | 18 | 483 |
+| libcocos2d.alone | 1 | old | 9768002 | 5316665 | 414451 | 724622 | 1219500 | 561031 | 1738741 | 2206903 | 5534 | 2 | 0 | 2 |
+| libcocos2d.alone | 1 | new | 19415490 | 10299646 | 939890 | 1401864 | 1874866 | 1244573 | 3318951 | 6073516 | 5534 | 2 | 0 | 2 |
+| libcocos2d.alone | 12 | old | 12943567 | 7338129 | 570391 | 957924 | 1578691 | 881762 | 2316234 | 2801867 | 5534 | 2 | 0 | 2 |
+| libcocos2d.alone | 12 | new | 27204760 | 15064132 | 1384229 | 2020471 | 2461271 | 2116853 | 4551045 | 8148885 | 5534 | 2 | 0 | 2 |
+| rust_hard | 1 | old | 11428744 | 5471694 | 319788 | 581863 | 2890601 | 267830 | 934235 | 4558070 | 800 | 20 | 1 | 0 |
+| rust_hard | 1 | new | 10988840 | 5202965 | 296087 | 552587 | 2800146 | 245280 | 861708 | 4398614 | 782 | 20 | 1 | 0 |
+| rust_hard | 12 | old | 12436588 | 6049771 | 354919 | 690189 | 3073497 | 318207 | 1057987 | 4852229 | 800 | 20 | 1 | 0 |
+| rust_hard | 12 | new | 11913060 | 5746937 | 319556 | 650211 | 3005591 | 285807 | 977332 | 4657610 | 782 | 20 | 1 | 0 |
+| emerald | 1 | old | 21931524 | 13814427 | 816904 | 2582303 | 3509990 | 1802549 | 3549352 | 2692272 | 21840 | 12 | 8 | 0 |
+| emerald | 1 | new | 21991289 | 13739484 | 806969 | 2571601 | 3475605 | 1805052 | 3529664 | 2712492 | 21840 | 12 | 8 | 0 |
+| emerald | 12 | old | 29229608 | 19195050 | 1115419 | 3785800 | 4585560 | 2654325 | 4639655 | 3516801 | 21840 | 12 | 8 | 0 |
+| emerald | 12 | new | 29498651 | 19249688 | 1111110 | 3872836 | 4506193 | 2682854 | 4625038 | 3619049 | 21840 | 12 | 8 | 0 |
+
+### QIDX v4 query latency
+
+Cold = fresh process (OS caches not dropped), median of five runs. Warm = median of 50 requests after one warm-up; CLI output compared byte-for-byte.
+
+| build | selector | cold_archive_ms | cold_qidx_ms | warm_batch_ms | qidx_build_ms | qidx_bytes | stdout_sha256 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| libcocos2d.alone | CCNode::update | 622.712 | 39.404 | 1.092 | 731.371 | 25185623 | fd6c432724957e0e5673b68a0dbcc561da348761496f718188fff4dd7b5e4ea7 |
+| sqlite3.alone | sqlite3_open | 83.436 | 6.229 | 0.152 | 130.358 | 12522058 | 9c8928d950bb062e41c28181ed0290bed93ea3012dbb72874aca60c47868f1b5 |
+| GeometryDash.linked | 0x140046310 | 240.153 | 24.638 | 0.091 | 575.376 | 73730976 | bb7d9065e72e04eaddf1551c54e25767f629b1c1ddae0927302fd2f98f0bd14b |
