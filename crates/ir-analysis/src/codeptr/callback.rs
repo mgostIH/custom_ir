@@ -86,9 +86,20 @@ impl Trace<'_, '_, '_> {
             match (&inst.op, inst.args.as_slice()) {
                 (Op::ReadMem(access), [addr]) if shift + width.bits() <= access.width.bits() => {
                     self.callback_values(at, addr, 0, self.cx.abi.pointer_width, budget, &mut |addr| {
-                        if let Some(bits) = self.cx.image.and_then(|image| image.read(addr, *access)) {
-                            let imm = Operand::Imm(bits);
-                            self.callback_values(at, &imm, shift, width, &mut 1, emit);
+                        let Some(image) = self.cx.image else { return };
+                        let lane_shift = match access.endian {
+                            Endian::Little => shift,
+                            Endian::Big => access.width.bits() - width.bits() - shift,
+                        };
+                        if lane_shift.is_multiple_of(8) {
+                            let word = Access { width, endian: access.endian, align: width.bits() / 8 };
+                            if let Some(bits) = addr.checked_add(u64::from(lane_shift / 8))
+                                .and_then(|at| image.read(at, word))
+                            {
+                                emit(bits.low_u64());
+                            }
+                        } else if let Some(bits) = image.read(addr, *access) {
+                            self.callback_values(at, &Operand::Imm(bits), shift, width, &mut 1, emit);
                         }
                     });
                 }
@@ -106,8 +117,8 @@ impl Trace<'_, '_, '_> {
         }).collect());
         let Some(&(at, i)) = params.get(id) else { return };
         for &pred in &self.pred[at.0 as usize] {
-            if !self.ranges.reachable(pred) { continue; }
-            for edge in self.f.blocks[pred.0 as usize].term.edges().filter(|edge| edge.block == at) {
+            for (index, edge) in self.f.blocks[pred.0 as usize].term.edges().enumerate() {
+                if edge.block != at || !self.ranges.reachable_edge(self.f, pred, index) { continue; }
                 if let Some(incoming) = edge.args.get(i) {
                     self.callback_values(pred, incoming, shift, width, budget, emit);
                 }

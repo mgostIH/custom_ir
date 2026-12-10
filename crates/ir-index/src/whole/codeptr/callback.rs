@@ -134,8 +134,8 @@ fn split(op: &Operand, defs: &BTreeMap<ValueId, &ir_core::ast::Inst>) -> Option<
 
 fn compatible(reader: &[(Field, u8)], writer: &[(Field, u8)]) -> bool {
     // Missing observations are not proof of incompatibility. Require an
-    // independent exact coordinate; wider block copies can overlap a scalar
-    // field without implying a different layout.
+    // independent exact coordinate; block copies and narrower scalar views
+    // can overlap other fields without implying a different layout.
     let mut matched = false;
     for &(from, kinds) in reader {
         let exact = writer.binary_search_by_key(&from, |&(f, _)| f).ok();
@@ -143,11 +143,6 @@ fn compatible(reader: &[(Field, u8)], writer: &[(Field, u8)]) -> bool {
             let stored = writer[i].1;
             if kinds != 0 && stored != 0 && kinds & stored == 0 { return false; }
             matched = true;
-        }
-        if exact.is_none() && from.width.bits() <= 64 && writer.iter().any(|&(to, _)| {
-            to.width.bits() <= 64 && overlaps(from, to) && reader.binary_search_by_key(&to, |&(f, _)| f).is_err()
-        }) {
-            return false;
         }
     }
     matched
@@ -203,7 +198,8 @@ impl<'a> Index<'a> {
     ) -> Option<Answer> {
         let slot = match site.origin {
             Some(Origin::Slot { offset, access, linked_table: None, .. }) => Some((offset, access)),
-            None | Some(Origin::ParameterTable(_)) => None,
+            None => None,
+            Some(Origin::ParameterTable(table)) if table.stride == 0 => None,
             _ => return None,
         };
         let at = item.callbacks.loads.binary_search_by_key(&site.block, |&(block, _)| block).ok()?;
@@ -351,6 +347,73 @@ mod tests {
         let expected: Vec<_> = std::iter::once(at(0x100).into())
             .chain((1..MAX_ALTERNATIVES).map(|n| at(0x300 + n as u64).into())).collect();
         assert_eq!(*retained, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn callback_join_unions_slot_and_parameter_candidates_and_resolves_tail_shape() -> Result<(), String> {
+        use super::super::{AddressArithmetic, Discovered, DiscoveredJump};
+        use ir_analysis::codeptr::ParameterTable;
+        use ir_core::ast::{Access, RegId};
+
+        let access = Access { width: Width::B64, endian: Endian::Little, align: 8 };
+        let field = |offset, width| Field { offset, width, big: false };
+        let shape = |width| Key::Shape {
+            field: field(24, Width::B64),
+            features: vec![(field(8, Width::B32), 1), (field(16, width), 1)],
+        };
+        let cell = Key::Cell(Location::cell(0x500, 8, false));
+        let write = Site::Inst(BlockId(7), 3);
+        let table_write = Site::Inst(BlockId(7), 4);
+        let site = |n, origin| IndirectSite { block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
+            origin: Some(origin), extension: None, conditions: Default::default() };
+        let parameter = || Origin::ParameterTable(ParameterTable {
+            register: RegId(0), offset: 0, stride: 0, base_extension: None, arithmetic: AddressArithmetic::Native,
+            access, address_width: Width::B64, bounds: None,
+        });
+        let collected = BTreeMap::from([
+            (at(0xa0), Collected {
+                callbacks: Facts { stores: vec![(write, shape(Width::B32), 0x108, false), (write, cell.clone(), 0x200, true)],
+                    loads: Vec::new() },
+                facts: ir_analysis::codeptr::Facts {
+                    table_stores: vec![(table_write, 0x240)], table_store_offsets: vec![(table_write, 24)],
+                    table_arguments: vec![(at(0xc0), RegId(0), 0x248)], ..Default::default()
+                },
+                sources: BTreeMap::new(), writer_sources: BTreeMap::new(), discovery: Default::default(),
+            }),
+            (at(0xc0), Collected {
+                callbacks: Facts { stores: Vec::new(), loads: vec![
+                    (BlockId(0), cell), (BlockId(1), shape(Width::B8)), (BlockId(2), shape(Width::B8)),
+                ] },
+                facts: ir_analysis::codeptr::Facts {
+                    sites: vec![site(0, Origin::Slot { offset: 8, access, vptr: Some(24), linked_table: None }),
+                        site(1, parameter())],
+                    tail_sites: vec![site(2, parameter())], ..Default::default()
+                },
+                sources: (0..3).map(|i| (BlockId(i), at(0xc0 + u64::from(i)).into())).collect(),
+                writer_sources: BTreeMap::new(),
+                discovery: Discovered { jumps: vec![DiscoveredJump {
+                    block: Some(BlockId(2)), residual: Some(BlockId(2)), source: Some(at(0xc2).into()),
+                    constant: false, closed: false, targets: BTreeSet::new(),
+                }], ..Default::default() },
+            }),
+        ]);
+        let callback = [0u64, 0x110].map(u64::to_le_bytes).concat();
+        let generic = [0u64, 0x118].map(u64::to_le_bytes).concat();
+        let spans = [(0x200, callback.as_slice()), (0x240, generic.as_slice())];
+        let image = ReadOnlyImage::new(&spans)?;
+        let joined = super::super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| (0x100..0x120).contains(&entry.pc), Some(&image), &|_| Default::default(), &BTreeMap::new(), None);
+        let rows = &joined.records[&at(0xc0)];
+        let row = |block| rows.iter().find(|r| r.block == Some(block)).expect("site");
+        assert_eq!(row(0).targets, [at(0x110).into(), at(0x118).into()]);
+        let witness_targets: BTreeSet<_> = row(0).evidence.writers.iter().map(|w| w.target).collect();
+        assert_eq!(witness_targets, BTreeSet::from([at(0x110).into(), at(0x118).into()]));
+        assert_eq!(row(1).targets, [at(0x108).into(), at(0x118).into()]);
+        assert!(row(1).evidence.parameter_table.is_some());
+        assert_eq!(row(2).targets, row(1).targets);
+        assert_eq!(row(2).evidence.writers[0].target, at(0x108).into());
+        assert!(rows.iter().all(|r| r.completeness == Completeness::Corroborated));
         Ok(())
     }
 }

@@ -202,6 +202,43 @@ fn callback_stores_collect_phi_alternatives_and_wide_copy_lanes() -> Result<(), 
     Ok(())
 }
 
+#[test]
+fn callback_join_ignores_infeasible_edge_from_reachable_predecessor() -> Result<(), String> {
+    let output = facts("fn @install() -> () {
+      entry:
+        %flag: bv1 = read_reg[0, bv1]
+        br_if %flag, left, right
+      left:
+        br_if 0:bv1, shared(0x08000201:bv32), exit
+      right:
+        %pick: bv1 = read_reg[1, bv1]
+        br_if %pick, shared(0x08000301:bv32), shared(0x08000401:bv32)
+      shared(%cb: bv32):
+        write_mem[bv32, le, align=4] 0x02000000:bv32, %cb
+        jump exit
+      exit:
+        ret
+    }", &[])?;
+    let actual: Vec<_> = output.stores.iter().map(|(_, dest, raw)| (dest.base, *raw)).collect();
+    assert_eq!(actual, [(0x02000000, 0x08000301), (0x02000000, 0x08000401)]);
+    Ok(())
+}
+
+#[test]
+fn wide_callback_copy_reads_only_the_immutable_lane() -> Result<(), String> {
+    for (endian, word) in [("le", 0x08000401u32), ("be", 0x08000401u32.swap_bytes())] {
+        let output = facts_with(&format!("fn @install() -> () {{
+          entry:
+            %span: bv128 = read_mem[bv128, {endian}, align=16] 0x08001000:bv32
+            write_mem[bv128, {endian}, align=16] 0x02000000:bv32, %span
+            ret
+        }}"), Setup { words: &[word], table: TABLE + 8, ..Setup::default() })?;
+        let actual: Vec<_> = output.stores.iter().map(|(_, dest, raw)| (dest.base, *raw)).collect();
+        assert_eq!(actual, [(0x02000008, 0x08000401)], "{endian}");
+    }
+    Ok(())
+}
+
 fn origin(text: &str, setup: Setup<'_>) -> Result<Option<Origin>, String> {
     let found = facts_with(text, setup)?;
     let [site] = found.sites.as_slice() else { return Err(format!("expected one site: {found:?}")) };

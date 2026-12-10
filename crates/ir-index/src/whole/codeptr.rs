@@ -389,7 +389,7 @@ pub(super) fn join(
     let mut table_bases: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     if image.is_some() {
         for (&consumer, item) in collected {
-            for site in &item.facts.sites {
+            for site in item.facts.sites.iter().chain(&item.facts.tail_sites) {
                 if let Some(Origin::ParameterTable(table)) = &site.origin {
                     table_bases.entry((consumer, table.register)).or_default();
                 }
@@ -478,7 +478,9 @@ pub(super) fn join(
             });
         }
     }
-    let receiver_scopes = receiver::Scopes::recover(leaf_vtables, image, collected, stored_tables.keys().copied());
+    let receiver_scopes = receiver::Scopes::recover(leaf_vtables, image, collected,
+        stored_tables.keys().copied(), &|table| stored_tables.contains_key(&table), entry);
+    let stored_by_receiver = receiver_scopes.index(stored_tables.keys().copied());
     let no_tables = BTreeMap::new();
     // Leading words of a table that are null or decode (as a site's transfer
     // does) to a known entry, plus optional fat-pointer trait-vtable metadata
@@ -502,7 +504,8 @@ pub(super) fn join(
         budget_capped: bool,
     }
     let mut extents: BTreeMap<Extent, TableLayout> = BTreeMap::new();
-    let mut fat_tables_by_format: BTreeMap<FormatKey, Option<BTreeMap<u64, Writer<'_>>>> = BTreeMap::new();
+    type FatTables<'a> = (BTreeMap<u64, Writer<'a>>, receiver::TableIndex);
+    let mut fat_tables_by_format: BTreeMap<FormatKey, Option<FatTables<'_>>> = BTreeMap::new();
     let mut slot_memo: BTreeMap<SlotQuery, SlotAnswer> = BTreeMap::new();
     let mut slot_reads = 0usize;
     let mut comparisons = 0usize;
@@ -568,8 +571,10 @@ pub(super) fn join(
     let decode = |site: &IndirectSite, value: u64| site.decode(value, trampolines).filter(|&target| entry(target));
     let callback_targets = |item: &Collected, site: &IndirectSite, cap: usize, row: &mut IndirectRecord| {
         let answer = callback_index.query(item, site, image, cap, &|raw| decode(site, raw))?;
-        row.reason = Some(answer.reason.into());
-        row.evidence.writers = answer.writers;
+        if matches!(row.reason.as_deref(), None | Some("residual_indirect_jump")) {
+            row.reason = Some(answer.reason.into());
+        }
+        row.evidence.writers.extend(answer.writers);
         row.evidence.writers_truncated |= answer.truncated;
         join_conditions(&mut row.evidence.conditions, answer.conditions);
         Some(Rc::new(answer.targets))
@@ -763,6 +768,10 @@ pub(super) fn join(
             let mut fat = BTreeMap::new();
             let mut complete = true;
             for (&table, writer) in &stored_tables {
+                if !charge_slot_comparison(&mut slot_reads) {
+                    complete = false;
+                    break;
+                }
                 let Some(layout) = table_layout(table, site, access, image, &mut extents, &mut slot_reads) else {
                     complete = false;
                     break;
@@ -773,6 +782,10 @@ pub(super) fn join(
             }
             if complete && width > 0 {
                 for (&table, writer) in &arg_table_candidates {
+                    if !charge_slot_comparison(&mut slot_reads) {
+                        complete = false;
+                        break;
+                    }
                     if stored_tables.contains_key(&table) || !table.is_multiple_of(width)
                         || decode(site, table).is_some() || image.read(table, word).is_none()
                     {
@@ -787,11 +800,14 @@ pub(super) fn join(
                     }
                 }
             }
-            fat_tables_by_format.insert(format_key, complete.then_some(fat));
+            fat_tables_by_format.insert(format_key, complete.then(|| {
+                let indexed = receiver_scopes.index(fat.keys().copied());
+                (fat, indexed)
+            }));
         }
         let fat_map = if fat_eligible {
             match fat_tables_by_format.get(&format_key) {
-                Some(Some(map)) => Some(map),
+                Some(Some(tables)) => Some(tables),
                 Some(None) => {
                     budget_capped = true;
                     None
@@ -801,9 +817,39 @@ pub(super) fn join(
         } else {
             None
         };
-        if !budget_capped {
+        if !budget_capped && let Some(scope) = scope {
+            let mut candidates = BTreeSet::new();
+            match scope {
+                receiver::Scope::Store(table) => { candidates.insert(table); }
+                receiver::Scope::Family(family) => {
+                    let common = receiver_scopes.family(family);
+                    budget_capped = stored_by_receiver.candidates(
+                        common, &mut slot_reads, MAX_FIELD_COMPARISONS, &mut candidates,
+                    ).is_none() || fat_map.is_some_and(|(_, index)| index.candidates(
+                        common, &mut slot_reads, MAX_FIELD_COMPARISONS, &mut candidates,
+                    ).is_none());
+                }
+            }
+            if !budget_capped {
+                for table in candidates {
+                    if !charge_slot_comparison(&mut slot_reads) {
+                        budget_capped = true;
+                        break;
+                    }
+                    let writer = direct.get(&table).map(|writer| (writer, false)).or_else(||
+                        fat_map.and_then(|(map, _)| map.get(&table)).map(|writer| (writer, true))
+                    );
+                    if let Some((writer, from_fat_only)) = writer
+                        && !consider(table, writer, from_fat_only, &mut extents, &mut slot_reads)
+                    {
+                        budget_capped = true;
+                        break;
+                    }
+                }
+            }
+        } else if !budget_capped {
             let mut direct_iter = direct.iter().peekable();
-            let mut fat_iter = fat_map.into_iter().flat_map(|m| m.iter()).filter(|(t, _)| !direct.contains_key(t)).peekable();
+            let mut fat_iter = fat_map.into_iter().flat_map(|(m, _)| m.iter()).peekable();
             loop {
                 let next_item = match (direct_iter.peek(), fat_iter.peek()) {
                     (Some(&(&dt, dw)), Some(&(&ft, fw))) => {
@@ -826,7 +872,13 @@ pub(super) fn join(
                     (None, None) => None,
                 };
                 let Some((table, writer, from_fat_only)) = next_item else { break };
-                if scope.is_some_and(|scope| !receiver_scopes.allows(scope, table)) { continue; }
+                if from_fat_only && direct.contains_key(&table) {
+                    if !charge_slot_comparison(&mut slot_reads) {
+                        budget_capped = true;
+                        break;
+                    }
+                    continue;
+                }
                 if !consider(table, writer, from_fat_only, &mut extents, &mut slot_reads) {
                     budget_capped = true;
                     break;
@@ -887,12 +939,20 @@ pub(super) fn join(
             if cap > 0 { row.evidence.writers.push(writer); }
             join_conditions(&mut row.evidence.conditions, writer.conditions);
             join_conditions(&mut row.evidence.conditions, conditions);
-            return (Rc::new(BTreeSet::from([target])), false, row.evidence.conditions.abi());
+            let mut targets = Rc::new(BTreeSet::from([target]));
+            if let Some(callback) = callback_targets(owner.1, site, cap.saturating_sub(1), row) {
+                targets = union_targets(targets, callback);
+            }
+            return (targets, false, row.evidence.conditions.abi());
         }
         let (mut budget_empty, mut fat_outside, mut abi) = (false, false, false);
         let mut scoped = false;
         let targets = if let Some(image) = image && let Some(index) = checkable {
-            let scope = receiver_scopes.at(owner.0, owner.1, site.block);
+            let scope = receiver_scopes.at(owner.0, owner.1, site.block).filter(|(scope, _)| {
+                matches!(scope, receiver::Scope::Store(_))
+                    || access.width == ir_core::ast::Width::B64
+                        && access.endian == ir_core::ast::Endian::Little && site.extension.is_none()
+            });
             let mut answer = query_slot(site, offset, access, vptr, scope.map(|(scope, _)| scope), index, image);
             if let Some((_, conditions)) = scope {
                 scoped = !answer.targets.is_empty();
@@ -901,11 +961,6 @@ pub(super) fn join(
                 } else if !answer.budget_capped {
                     answer = query_slot(site, offset, access, vptr, None, index, image);
                 }
-            }
-            if answer.targets.is_empty()
-                && let Some(targets) = callback_targets(owner.1, site, cap, row)
-            {
-                return (targets, false, row.evidence.conditions.abi());
             }
             let take = answer.writers.len().min(cap);
             row.evidence.writers.extend_from_slice(&answer.writers[..take]);
@@ -918,7 +973,7 @@ pub(super) fn join(
         } else {
             Rc::new(BTreeSet::new())
         };
-        row.reason = Some(if budget_empty {
+        let generic_reason = if budget_empty {
             "join_budget_capped"
         } else if scoped {
             "receiver_scoped_readonly_dispatch_slot"
@@ -930,8 +985,60 @@ pub(super) fn join(
                 (Some(_), Some(_), false, true) | (Some(_), None, false, _) => "slot_of_stored_readonly_tables",
                 (Some(_), None, true, _) => "no_stored_table_holds_a_target_at_the_slot",
             }
-        }.into());
+        };
+        if !targets.is_empty() { row.reason = Some(generic_reason.into()); }
+        let callback_cap = cap.saturating_sub(row.evidence.writers.len());
+        if let Some(callback) = callback_targets(owner.1, site, callback_cap, row) {
+            return (union_targets(targets, callback), false, row.evidence.conditions.abi());
+        }
+        row.reason = Some(generic_reason.into());
         (targets, budget_empty, abi)
+    };
+    let join_parameter_table = |
+        (function, item): (Address, &Collected), site: &IndirectSite, table: &codeptr::ParameterTable,
+        cap: usize, parameter_values: &mut usize, row: &mut IndirectRecord,
+    | -> (EdgeKind, Rc<BTreeSet<Address>>) {
+        row.origin = SiteOrigin::Param;
+        row.evidence.parameter_table = Some(ParameterTable {
+            register: table.register.0, offset: table.offset, stride: table.stride,
+            base_conversion: table.base_extension.map(|ext| (ext.from.bits(), ext.to.bits(), ext.signed)),
+            sign_extended_sum: match table.arithmetic {
+                AddressArithmetic::Native => None,
+                AddressArithmetic::SignExtended { word, outer_offset } => Some((word.bits(), outer_offset)),
+            },
+        });
+        let mut targets = BTreeSet::new();
+        if let Some(image) = image && let Some(bases) = table_bases.get(&(function, table.register)) {
+            for &base in bases {
+                if *parameter_values >= MAX_FIELD_COMPARISONS { break; }
+                *parameter_values += 1;
+                let premised = base_premises.get(&(function, table.register, base)).copied().unwrap_or_default();
+                for (_, raw) in table.words(base, image).take(MAX_FIELD_COMPARISONS - *parameter_values) {
+                    *parameter_values += 1;
+                    let Some(target) = decode(site, raw) else {
+                        if table.bounds.is_none() { break; }
+                        continue;
+                    };
+                    targets.insert(target);
+                    join_conditions(&mut row.evidence.conditions, premised);
+                }
+            }
+        }
+        if !targets.is_empty() {
+            row.reason = Some("immutable_table_from_known_callers_only".into());
+        }
+        if let Some(matches) = callback_targets(item, site, cap, row) {
+            if targets.is_empty() {
+                row.origin = SiteOrigin::Field;
+                row.evidence.parameter_table = None;
+                return (EdgeKind::IndirectField, matches);
+            }
+            return (EdgeKind::IndirectParam, union_targets(Rc::new(targets), matches));
+        }
+        if targets.is_empty() {
+            row.reason = Some("parameter_table_contents_unknown".into());
+        }
+        (EdgeKind::IndirectParam, Rc::new(targets))
     };
     let mut profile = IndirectProfile::default();
     let (mut tables, mut locations) = (BTreeSet::new(), BTreeSet::new());
@@ -967,7 +1074,8 @@ pub(super) fn join(
                 join_conditions(&mut row.evidence.conditions, premises(function));
                 let mut conditional = !site.conditions.is_empty();
                 let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                profile.tail_jumps += usize::from(matches!(site.origin, Some(Origin::Field(_) | Origin::Slot { .. })));
+                profile.tail_jumps += usize::from(matches!(site.origin,
+                    Some(Origin::Field(_) | Origin::Slot { .. } | Origin::ParameterTable(_))));
                 let (kind, targets, location) = match &site.origin {
                     Some(Origin::Field(location)) => {
                         row.origin = SiteOrigin::Field;
@@ -999,6 +1107,15 @@ pub(super) fn join(
                         }
                         targets_seen.extend(targets.iter().copied());
                         (if budget_empty { None } else { Some(EdgeKind::IndirectTableRun) }, Some(targets), None)
+                    }
+                    Some(Origin::ParameterTable(table)) => {
+                        profile.parameter += 1;
+                        profile.parameter_tables += 1;
+                        let (kind, targets) = join_parameter_table((function, item), site, table, cap, &mut parameter_values, &mut row);
+                        conditional |= row.evidence.conditions.abi();
+                        profile.uncorroborated += usize::from(targets.is_empty());
+                        targets_seen.extend(targets.iter().copied());
+                        (Some(kind), Some(targets), None)
                     }
                     None => {
                         if let Some(targets) = callback_targets(item, site, cap, &mut row) {
@@ -1155,45 +1272,12 @@ pub(super) fn join(
                 Some(Origin::ParameterTable(table)) => {
                     profile.parameter += 1;
                     profile.parameter_tables += 1;
-                    row.evidence.parameter_table = Some(ParameterTable {
-                        register: table.register.0, offset: table.offset, stride: table.stride,
-                        base_conversion: table.base_extension.map(|ext| (ext.from.bits(), ext.to.bits(), ext.signed)),
-                        sign_extended_sum: match table.arithmetic {
-                            AddressArithmetic::Native => None,
-                            AddressArithmetic::SignExtended { word, outer_offset } => Some((word.bits(), outer_offset)),
-                        },
-                    });
-                    let mut targets = BTreeSet::new();
-                    if let Some(image) = image && let Some(bases) = table_bases.get(&(function, table.register)) {
-                        for &base in bases {
-                            if parameter_values >= MAX_FIELD_COMPARISONS { break; }
-                            parameter_values += 1;
-                            let premised = base_premises.get(&(function, table.register, base)).copied().unwrap_or_default();
-                            for (_, raw) in table.words(base, image).take(MAX_FIELD_COMPARISONS - parameter_values) {
-                                parameter_values += 1;
-                                let Some(target) = decode(site, raw) else {
-                                    if table.bounds.is_none() { break; }
-                                    continue;
-                                };
-                                targets.insert(target);
-                                join_conditions(&mut row.evidence.conditions, premised);
-                            }
-                        }
-                    }
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                    if targets.is_empty() && table.stride == 0 && let Some(matches) = callback_targets(item, site, cap, row) {
-                        row.origin = SiteOrigin::Field;
-                        row.evidence.parameter_table = None;
-                        conditional |= row.evidence.conditions.abi();
-                        targets_seen.extend(matches.iter().copied());
-                        (Some(EdgeKind::IndirectField), Some(matches))
-                    } else {
-                        profile.uncorroborated += usize::from(targets.is_empty());
-                        targets_seen.extend(targets.iter().copied());
-                        row.reason = Some(if targets.is_empty() { "parameter_table_contents_unknown" }
-                            else { "immutable_table_from_known_callers_only" }.into());
-                        (Some(EdgeKind::IndirectParam), Some(Rc::new(targets)))
-                    }
+                    let (kind, targets) = join_parameter_table((function, item), site, table, cap, &mut parameter_values, row);
+                    conditional |= row.evidence.conditions.abi();
+                    profile.uncorroborated += usize::from(targets.is_empty());
+                    targets_seen.extend(targets.iter().copied());
+                    (Some(kind), Some(targets))
                 }
                 Some(Origin::Slot { offset, access, vptr, linked_table }) => {
                     profile.table_run += 1;
@@ -1320,6 +1404,20 @@ pub(super) fn join(
         (owner, witnesses)
     }).collect();
     Joined { edges, targets: targets_seen, profile, records, leaf_vtables: leaf_runs.entries, leaf_relays }
+}
+
+fn charge_slot_comparison(spent: &mut usize) -> bool {
+    if *spent >= MAX_FIELD_COMPARISONS { return false; }
+    *spent += 1;
+    true
+}
+
+fn union_targets(mut primary: Rc<BTreeSet<Address>>, extra: Rc<BTreeSet<Address>>) -> Rc<BTreeSet<Address>> {
+    if primary.is_empty() { return extra; }
+    if !extra.is_subset(&primary) {
+        Rc::make_mut(&mut primary).extend(extra.iter().copied());
+    }
+    primary
 }
 
 fn reserve_targets(written: &mut usize, count: usize, profile: &mut IndirectProfile, row: &mut IndirectRecord) -> bool {
