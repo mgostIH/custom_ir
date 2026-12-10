@@ -2661,3 +2661,47 @@ Cold = fresh process (OS caches not dropped), median of five runs. Warm = median
 | libcocos2d.alone | CCNode::update | 622.712 | 39.404 | 1.092 | 731.371 | 25185623 | fd6c432724957e0e5673b68a0dbcc561da348761496f718188fff4dd7b5e4ea7 |
 | sqlite3.alone | sqlite3_open | 83.436 | 6.229 | 0.152 | 130.358 | 12522058 | 9c8928d950bb062e41c28181ed0290bed93ea3012dbb72874aca60c47868f1b5 |
 | GeometryDash.linked | 0x140046310 | 240.153 | 24.638 | 0.091 | 575.376 | 73730976 | bb7d9065e72e04eaddf1551c54e25767f629b1c1ddae0927302fd2f98f0bd14b |
+
+## 28. Round 26 live index and pseudocode measurements
+
+Freeze `3c8635b355821d5b482fae4c7eb54234eb6f568a`; release SHA-256
+`848a8764f0dc3eb5656985c55fcd6026e5e1d78aa17ab67e7cc5843df89bf6ec`.
+Serial runs used a user scope with `MemoryMax=24G`, `MemorySwapMax=0`.
+Index wall time and peak RSS are from GNU `time`; cold means a fresh build
+without reuse, not a drop of the OS file cache.
+
+| Index build | Wall s | Peak RSS KiB | Bytes |
+|---|---:|---:|---:|
+| `libcocos2d.dll` j12 cold | 2.84 | 861,312 | 1,906,195 |
+| `sqlite3.dll` j12 cold, reusable | 15.60 | 2,376,932 | 2,776,296 |
+| `sqlite3.dll` j1 cold, reusable | 58.58 | 458,552 | 2,776,296 |
+| `sqlite3.dll` j12 warm from j12 cold | 1.10 | 442,488 | 2,776,296 |
+
+SQLite archive SHA-256 (all three):
+`28826152b0bdf62fbe5be601663d7cc18e06ed11bd588d3ed4632505df30eeb6`.
+The warm build had `reuse_fallback: false`, 1,466 reused SCCs and zero
+reanalyzed. SQLite scored 91 closed / 886 partial / 1,599 open indirect
+sites. `libcocos2d.dll` scored 2,401 out-writes (Round 25: 1,735), and
+`CCNode::setPosition` kept three targets at its one computed site.
+The [certification report](REPORT.md#round-26-freeze-and-live-certification)
+records the SQLite `xSleep` miss, writable-slot probe, Emerald returns,
+and xref checks.
+
+### Single-function CLI vs Kuna `gd-01eb2056`
+
+Cells are stdout lines / bytes / wall seconds. One fresh process per cell.
+The CLI uses `--root-only --index … --format pseudo`, adding `--pseudo-strict`
+for the strict column; the timing includes opening the matched snapshot.
+Kuna runs `decompile` by address on the same DLL. These are output sizes
+and end-to-end times, not an equivalence or output-quality judgment.
+
+| Target | CLI pseudo | CLI strict | Kuna |
+|---|---:|---:|---:|
+| `CCNode::update` `0x1800055d0` | 105 / 5,637 / 0.089894 | 253 / 12,179 / 0.088406 | 16 / 513 / 0.841563 |
+| `sqlite3_bind_double` `0x18001d0b0` | 109 / 5,671 / 0.127899 | 256 / 10,934 / 0.126827 | 17 / 421 / 0.488753 |
+| `sqlite3_sleep` `0x1800026e0` | 161 / 8,105 / 0.129542 | 377 / 17,446 / 0.127309 | 32 / 609 / 0.488084 |
+
+MCP `decompile_pseudo` matched the CLI byte-for-byte for `CCNode::update`:
+105 lines / 5,637 bytes in default mode; 253 lines / 12,179 bytes in strict
+mode. `PushConstOp::exec` was skipped because no prebuilt `rust_hard` was
+available in the checked paths.

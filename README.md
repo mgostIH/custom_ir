@@ -690,3 +690,14 @@ their regeneration commands.
 - [`PLAN.md`](PLAN.md): the original plan with a status map
 - [Round 23 measurements](PROFILE.md#25-round-23-exact-retypd-work-and-seekable-queries): baseline A/B, parallel scaling, incremental reuse and QIDX query latency
 - [`docs/HISTORY.md`](docs/HISTORY.md): milestone-by-milestone history and metrics
+
+## Round 26 verification
+
+The [freeze report](REPORT.md#round-26-freeze-and-live-certification)
+records the Rust commit and release checksum, passing build and core gates,
+and live binary probes. `libcocos2d.dll` recovered 2,401 out-writes (up from
+1,735), SQLite cold and warm indexes were byte-identical, and three Emerald
+`GetNatureFromPersonality` runs returned without an `r4` input. SQLite's
+expected `xSleep` target was visible in the writable image bytes but was not
+recovered as an index edge. See the [Kuna re-benchmark](PROFILE.md#28-round-26-live-index-and-pseudocode-measurements)
+for the three single-function comparisons and CLI/MCP byte parity.

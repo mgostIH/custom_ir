@@ -9,6 +9,50 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 26 freeze and live certification
+
+Rust freeze on `master`: `3c8635b355821d5b482fae4c7eb54234eb6f568a`.
+Frozen `custom-ir` SHA-256:
+`848a8764f0dc3eb5656985c55fcd6026e5e1d78aa17ab67e7cc5843df89bf6ec`.
+Index schema V19 and QIDX v4 are unchanged.
+
+| Locked gate (24 GiB, no swap) | Result | Wall s |
+|---|---|---:|
+| Release `custom-ir` build | Passed | 108.70 |
+| Workspace Clippy, all targets, `-D warnings` | Passed | 3.62 |
+| Workspace tests | 1,796 passed, 0 failed, 33 ignored | 136.14 |
+| Ignored Lean suite | 17 passed; no proof escapes found | 29.53 |
+| Ignored native x86 differential | 1 passed; 248,200 native cases, 239,344 model runs, 0 mismatches | 9.57 |
+| Release fuzz oracles | 44 passed, 0 failed, 2 ignored; 13/13 mutants killed | 11.34 |
+
+- `libcocos2d.dll` recovered `out_writes` from 1,735 to **2,401**. `CCNode::setPosition`
+  at `0x180004e80` has one computed site (`0x180004ea0`) with the same three
+  corroborated candidates as Round 25's 4→3 narrowing.
+- The three SQLite archives are byte-identical; warm reuse replayed 1,466
+  SCCs, reanalyzed none, and reported `reuse_fallback: false`. The scorecard
+  reports 91 closed, 886 partial and 1,599 open indirect sites.
+- **Track 5C v2 live gate did not pass.** At `sqlite3_sleep+0x7f`
+  (`0x18000275f`), the default and private-stack-value indexes both report
+  `Open`, zero targets, `unclassified_origin`; neither emits `IndirectInitialData`.
+  The reusable snapshot records writers for the VFS head at `0x1800f0720`
+  but no initializer dispatch path for `sqlite3_sleep`. Reading the four
+  writable VFS slots at `0x1800ee140`, `0x1800ee1f0`, `0x1800ee2a0`, and
+  `0x1800ee350` confirms the expected `0x18000d3b0` pointer in the image.
+  That is byte evidence, not a resolved call edge.
+- Emerald `GetNatureFromPersonality` returned `r0=0x0`, `0x1`, and `0x14`
+  for `25`, `26`, and `0xffffffff`, supplying only `r0`. The matched ELF
+  provided the symbol; replay used the ROM bytes.
+- Ranked xrefs show exact hits first and cap default unbounded overlaps at
+  five: `sqlite3_bind_double` has 17 exact hits and 143 unbounded overlaps
+  (138 omitted by default); `CCNode::update` has 1 exact, 67 other, and 54
+  unbounded (49 omitted).
+
+MCP `decompile_pseudo` and the CLI matched byte-for-byte for `CCNode::update`
+in both default and strict mode. Index timings and the side-by-side
+[`gd-01eb2056` Kuna measurements](PROFILE.md#28-round-26-live-index-and-pseudocode-measurements)
+use the frozen binary and the installed DLLs. No prebuilt `rust_hard` was
+found in the repository or baseline scratch, so it was skipped.
+
 ## Round 25: autonomous deobfuscation, P0 overlay, lossless pseudocode and core depth — freeze `6c17ae6cb5`
 
 Rust freeze `6c17ae6cb5cb98cfeb5c82f004f47675d0caa9e1`; baseline
