@@ -642,6 +642,7 @@ impl ExportSummary {
             returning_preserved: reg_set(&wire.returning_preserved),
             fixed_return: wire.fixed_return.map(|(bit, bounded)| FixedReturnCoverage { bit, bounded: bounded.map(|[a, b, c]| (a, b, c)) }),
             unknown_causes: wire.unknown_causes,
+            declared_noreturn: self.interface.declared_noreturn,
             parameter_accesses_truncated: wire.parameter_accesses_withheld,
             linked: true,
             ..Effects::default()

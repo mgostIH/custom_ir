@@ -151,7 +151,7 @@ fn transfer(
     changed |= add_flag(&mut into.unknown_memory_write, unknown_write);
     // What arises at this call, noted at its terminator as well.
     let mut arose = UnknownCauses::default();
-    if from.normal_return_only && !into.can_return {
+    if from.normal_return_only && into.declared_noreturn {
         changed |= add_flag(&mut into.unknown_call, true);
         changed |= add_flag(&mut into.unknown_memory_read, true);
         changed |= add_flag(&mut into.unknown_memory_write, true);

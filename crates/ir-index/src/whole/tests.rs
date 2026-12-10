@@ -232,7 +232,7 @@ fn declared_sink_excludes_only_its_cold_normal_return_paths() -> Result<(), Stri
     use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory};
     use ir_core::ast::Width;
     let addresses: BTreeMap<_, _> = [(0x1000, "sink"), (0x2000, "mixed"), (0x3000, "only_sink"),
-        (0x4000, "wrapper"), (0x5000, "normal_unknown")].into_iter()
+        (0x4000, "wrapper"), (0x5000, "normal_unknown"), (0x6000, "open_exit"), (0x7000, "stops_after_mixed")].into_iter()
         .map(|(pc, name)| (Address { context: ARM, pc }, name.to_owned())).collect();
     let bodies = BTreeMap::from([
         (0x1000, parse("fn @sink() -> () {\nentry:\nret\n}")?),
@@ -272,6 +272,21 @@ fn declared_sink_excludes_only_its_cold_normal_return_paths() -> Result<(), Stri
             done:
                 ret
         }")?),
+        (0x6000, parse("fn @open_exit() -> () {
+            entry:
+                call 0:bv32, 8192:bv32, done
+            done:
+                %target: bv32 = read_reg[1, bv32]
+                indirect_jump 0:bv32, %target
+        }")?),
+        (0x7000, parse("fn @stops_after_mixed() -> () {
+            entry:
+                call 0:bv32, 8192:bv32, stops
+            stops:
+                call 0:bv32, 4096:bv32, impossible
+            impossible:
+                ret
+        }")?),
     ]);
     let sink = Address { context: ARM, pc: 0x1000 };
     let declared = BTreeMap::from([(sink, CalleeContract {
@@ -300,5 +315,9 @@ fn declared_sink_excludes_only_its_cold_normal_return_paths() -> Result<(), Stri
     assert!(only.declared && only.returns.is_empty() && only.effects.unknown_read && only.effects.unknown_write, "{only:?}");
     let unknown = &declared[&0x5000];
     assert!(unknown.declared && unknown.effects.unknown_call && unknown.effects.unknown_read && unknown.effects.unknown_write, "{unknown:?}");
+    let open = &declared[&0x6000];
+    assert!(open.declared && open.effects.unresolved_indirect && !open.effects.unknown_call, "{open:?}");
+    let stopping = &declared[&0x7000];
+    assert!(stopping.declared && stopping.effects.unknown_read && stopping.effects.unknown_write, "{stopping:?}");
     Ok(())
 }

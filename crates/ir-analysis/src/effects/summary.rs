@@ -429,6 +429,9 @@ pub struct Effects {
     pub raw_register_inputs: BTreeSet<RegId>,
     /// There is a finite modeled normal-return path (or the proof was budgeted out).
     pub can_return: bool,
+    /// An admitted declaration rules out all normal continuations.
+    /// Unlike `!can_return`, this is not just absence of a modeled return.
+    pub declared_noreturn: bool,
     /// Cold effects were omitted under a declared non-returning contract.
     pub normal_return_only: bool,
     /// Additional exact SSA constants from local register/SSA propagation.
@@ -581,7 +584,7 @@ impl Effects {
             mut fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
-            normal_return_only,
+            normal_return_only, declared_noreturn,
             allocator, may_retire, fresh_results,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
@@ -608,7 +611,7 @@ impl Effects {
             fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
-            normal_return_only,
+            normal_return_only, declared_noreturn,
             allocator, may_retire, fresh_results,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read: unknown_memory_read || cut_reads,

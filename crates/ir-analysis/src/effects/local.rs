@@ -298,20 +298,22 @@ pub(super) fn local<'a, 'r>(
     };
     let scope = normal_scope(f, key, analysis, transfers);
     let allocator = transfers.allocators.get(&key).copied();
+    let declared_noreturn = analysis.declared_noreturn.contains(&key);
     let mut effects = Effects {
         returning_writes: analysis.closed_writes.get(&key).cloned(),
         returning_preserved: analysis.returning_preserved.get(&key).cloned().unwrap_or_default(),
         fixed_return: analysis.fixed_writes.get(&key)
             .map(|&(bit, _)| FixedReturnCoverage { bit, bounded: None }),
         dispatch_loads,
-        declared: scope.is_some() || analysis.declared_noreturn.contains(&key) || allocator.is_some(),
+        declared: scope.is_some() || declared_noreturn || allocator.is_some(),
+        declared_noreturn,
         allocator,
         may_retire: matches!(allocator, Some(crate::project::contracts::Allocation::Release { .. } | crate::project::contracts::Allocation::Resize { .. })),
         normal_return_only: scope.as_ref().is_some_and(|(_, mixed)| *mixed),
         ..Effects::default()
     };
     effects.preserved_registers.clone_from(&frame.preserved_registers);
-    if analysis.declared_noreturn.contains(&key) { effects.preserved_registers.clear(); }
+    if declared_noreturn { effects.preserved_registers.clear(); }
     // An unmodeled instruction below a call may come back with another stack
     // pointer: in the blocks past such a call, the offset frame recovery
     // recorded for a slot access places nothing.
