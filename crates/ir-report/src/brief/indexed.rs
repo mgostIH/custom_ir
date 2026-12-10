@@ -159,7 +159,11 @@ pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Addres
             write!(out, "      store candidate {} by {} snapshot bb{}.{}",
                 Addr(writer.target.into()), Addr(writer.function.into()), writer.block, writer.instruction)?;
             if let Some(source) = writer.source { write!(out, " @{}", Addr(source.into()))?; }
-            write!(out, " writing {}", address(input, writer.base))?;
+            if site.writer_uses_shape_offset() {
+                write!(out, " writing shape field {:+#x}", writer.base as i64)?;
+            } else {
+                write!(out, " writing {}", address(input, writer.base))?;
+            }
             if writer.stride != 0 { write!(out, " stride={}B", writer.stride)?; }
             if let Some(reg) = writer.parameter { write!(out, " from caller-supplied register {reg}")?; }
             if !writer.conditions.is_empty() { write!(out, " {}", writer.conditions)?; }

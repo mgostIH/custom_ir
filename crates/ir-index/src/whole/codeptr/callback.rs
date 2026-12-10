@@ -192,6 +192,12 @@ impl<'a> Index<'a> {
         index
     }
 
+    pub(super) fn charge(&self, steps: usize) -> bool {
+        let Some(consumed) = self.spent.get().checked_add(steps).filter(|&n| n <= JOIN_WORK) else { return false };
+        self.spent.set(consumed);
+        true
+    }
+
     pub(super) fn query(
         &self, item: &Collected, site: &IndirectSite, image: Option<&ReadOnlyImage<'_>>,
         cap: usize, decode: &dyn Fn(u64) -> Option<Address>,
@@ -210,11 +216,7 @@ impl<'a> Index<'a> {
             (Key::Shape { .. }, Some(_)) => "shape_scoped_callback_table_slot",
             (Key::Shape { .. }, None) => "shape_scoped_callback_field",
         };
-        let charge = |steps: usize| {
-            let consumed = self.spent.get().saturating_add(steps);
-            self.spent.set(consumed);
-            (consumed <= JOIN_WORK).then_some(())
-        };
+        let charge = |steps| self.charge(steps).then_some(());
         let mut answer = Answer { targets: BTreeSet::new(), writers: Vec::new(), conditions: CodePtrConditions::default(), truncated: false, reason };
         let mut add = |writer: &Writer| -> Option<()> {
             charge(1)?;
@@ -328,7 +330,7 @@ mod tests {
         let spans = [(0x200, bytes.as_slice())];
         let image = ReadOnlyImage::new(&spans)?;
         let run = |collected: &BTreeMap<Address, Collected>| super::super::join(collected, &Evaluations::new(&BTreeMap::new(), 0),
-            &|entry| entry.pc >= 0x100, Some(&image), &|_| Default::default(), &BTreeMap::new(), None);
+            &|entry| entry.pc >= 0x100, &|pc| pc >= 0x100, Some(&image), &|_| Default::default(), &BTreeMap::new(), None);
         let joined = run(&collected);
         let rows = &joined.records[&at(0xc0)];
         assert_eq!(rows[0].targets, [at(0x100).into()]);
@@ -351,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn callback_join_unions_slot_and_parameter_candidates_and_resolves_tail_shape() -> Result<(), String> {
+    fn callback_join_preserves_parameter_and_shape_evidence_on_calls_and_partial_tail_jumps() -> Result<(), String> {
         use super::super::{AddressArithmetic, Discovered, DiscoveredJump};
         use ir_analysis::codeptr::ParameterTable;
         use ir_core::ast::{Access, RegId};
@@ -394,7 +396,7 @@ mod tests {
                 writer_sources: BTreeMap::new(),
                 discovery: Discovered { jumps: vec![DiscoveredJump {
                     block: Some(BlockId(2)), residual: Some(BlockId(2)), source: Some(at(0xc2).into()),
-                    constant: false, closed: false, targets: BTreeSet::new(),
+                    constant: false, closed: false, targets: BTreeSet::from([at(0x110), at(0x118)]),
                 }], ..Default::default() },
             }),
         ]);
@@ -403,7 +405,8 @@ mod tests {
         let spans = [(0x200, callback.as_slice()), (0x240, generic.as_slice())];
         let image = ReadOnlyImage::new(&spans)?;
         let joined = super::super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
-            &|entry| (0x100..0x120).contains(&entry.pc), Some(&image), &|_| Default::default(), &BTreeMap::new(), None);
+            &|entry| (0x100..0x120).contains(&entry.pc), &|pc| (0x100..0x120).contains(&pc),
+            Some(&image), &|_| Default::default(), &BTreeMap::new(), None);
         let rows = &joined.records[&at(0xc0)];
         let row = |block| rows.iter().find(|r| r.block == Some(block)).expect("site");
         assert_eq!(row(0).targets, [at(0x110).into(), at(0x118).into()]);
@@ -411,9 +414,28 @@ mod tests {
         assert_eq!(witness_targets, BTreeSet::from([at(0x110).into(), at(0x118).into()]));
         assert_eq!(row(1).targets, [at(0x108).into(), at(0x118).into()]);
         assert!(row(1).evidence.parameter_table.is_some());
-        assert_eq!(row(2).targets, row(1).targets);
+        assert_eq!(row(2).targets, [at(0x108).into(), at(0x110).into(), at(0x118).into()]);
         assert_eq!(row(2).evidence.writers[0].target, at(0x108).into());
+        let tail_edges: Vec<_> = joined.edges[&at(0xc0)].iter().filter(|e| e.source == Pc::from(at(0xc2)))
+            .map(|e| e.target).collect();
+        assert_eq!(tail_edges, [at(0x108).into()]);
+        assert_eq!((joined.profile.sites, joined.profile.parameter, joined.profile.parameter_tables, joined.profile.tail_jumps),
+            (2, 1, 1, 1));
         assert!(rows.iter().all(|r| r.completeness == Completeness::Corroborated));
+
+        let index = crate::Index {
+            functions: vec![crate::FunctionSummary {
+                entry: at(0xc0).into(), name: "mixed_reader".into(), blocks: 3,
+                indirect_sites: Some(rows.clone()), ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut rendered = Vec::new();
+        index.query("--indirect-sites", Some("mixed_reader"), &mut rendered)?;
+        let rendered = String::from_utf8(rendered).map_err(|e| e.to_string())?;
+        assert!(rendered.contains("immutable_table_from_known_callers_only"), "{rendered}");
+        assert_eq!(rendered.matches("writing shape field +0x18").count(), 2, "{rendered}");
+        assert!(!rendered.contains("writing 0x18"), "{rendered}");
         Ok(())
     }
 }

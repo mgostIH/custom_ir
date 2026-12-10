@@ -225,6 +225,50 @@ fn callback_join_ignores_infeasible_edge_from_reachable_predecessor() -> Result<
 }
 
 #[test]
+fn callback_phi_budget_counts_infeasible_edges() -> Result<(), String> {
+    use std::fmt::Write as _;
+
+    let fan_in = |feasible_first| -> Result<Facts, String> {
+        let mut text = "fn @install() -> () {\nentry:\n  jump branch0\n".to_owned();
+        let feasible = "  live:\n    %pick: bv1 = read_reg[1, bv1]
+            br_if %pick, shared(0x08000301:bv32), shared(0x08000401:bv32)\n";
+        if feasible_first { text.push_str(feasible); }
+        for i in 0..40 {
+            let next = if i == 39 { "live".into() } else { format!("branch{}", i + 1) };
+            writeln!(text, "  branch{i}:
+                %pick{i}: bv1 = read_reg[0, bv1]
+                br_if %pick{i}, dead{i}, {next}
+              dead{i}:
+                br_if 0:bv1, shared(0x08000201:bv32), {next}").map_err(|e| e.to_string())?;
+        }
+        if !feasible_first { text.push_str(feasible); }
+        text.push_str("  shared(%cb: bv32):
+            write_mem[bv32, le, align=4] 0x02000000:bv32, %cb
+            ret
+        }");
+        facts(&text, &[])
+    };
+    assert!(fan_in(false)?.stores.is_empty());
+    let first = fan_in(true)?;
+    assert_eq!(first.stores.iter().map(|&(_, _, raw)| raw).collect::<Vec<_>>(),
+        [0x08000301, 0x08000401]);
+    Ok(())
+}
+
+#[test]
+fn wide_callback_copy_rejects_misaligned_source() -> Result<(), String> {
+    let output = facts("fn @install() -> () {
+      entry:
+        %pair: bv64 = read_mem[bv64, le, align=8] 0x08001004:bv32
+        write_mem[bv64, le, align=8] 0x02000000:bv32, %pair
+        ret
+    }", &[0, 0x08000401, 0x08000501])?;
+    assert!(output.callback_stores.is_empty());
+    assert!(output.stores.is_empty());
+    Ok(())
+}
+
+#[test]
 fn wide_callback_copy_reads_only_the_immutable_lane() -> Result<(), String> {
     for (endian, word) in [("le", 0x08000401u32), ("be", 0x08000401u32.swap_bytes())] {
         let output = facts_with(&format!("fn @install() -> () {{

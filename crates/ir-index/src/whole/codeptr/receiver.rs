@@ -10,6 +10,7 @@ use ir_passes::ReadOnlyImage;
 use super::{Collected, MAX_DISPATCH_WORDS, leaf::LeafVtables};
 
 const MAX_HIERARCHY: u32 = 256;
+const MAX_FAMILY_BASES: usize = MAX_HIERARCHY as usize;
 const MAX_MEMBERSHIP_READS: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -84,11 +85,26 @@ impl TableIndex {
     }
 }
 
+fn charge(budget: &mut usize, work: usize) -> Option<()> {
+    *budget = budget.checked_sub(work)?;
+    Some(())
+}
+
+fn visit_owners(
+    by_pc: &BTreeMap<u64, Vec<Address>>, pc: u64, budget: &mut usize, mut visit: impl FnMut(Address),
+) -> Option<()> {
+    for &owner in by_pc.get(&pc).into_iter().flatten() {
+        charge(budget, 1)?;
+        visit(owner);
+    }
+    Some(())
+}
+
 impl Scopes {
     pub(super) fn recover(
         loader: Option<LeafVtables<'_>>, image: Option<&ReadOnlyImage<'_>>,
         collected: &BTreeMap<Address, Collected>, tables: impl Iterator<Item = u64> + Clone,
-        is_start: &dyn Fn(u64) -> bool, entry: &dyn Fn(Address) -> bool,
+        is_start: &dyn Fn(u64) -> bool, entry_pc: &dyn Fn(u64) -> bool,
     ) -> Self {
         let (Some(loader), Some(image)) = (loader, image) else { return Self::default() };
         let mut out = Self {
@@ -98,10 +114,14 @@ impl Scopes {
         let mut owners: BTreeMap<_, Vec<_>> = collected.iter().filter(|(_, item)| {
             item.facts.dispatch_receivers.iter().any(|&(_, receiver, _)| matches!(receiver, DispatchReceiver::Entry | DispatchReceiver::EntryShape))
         }).map(|(&owner, _)| (owner, Vec::new())).collect();
+        if owners.is_empty() { return out; }
+        let mut by_pc = BTreeMap::<u64, Vec<Address>>::new();
+        for &owner in owners.keys() {
+            by_pc.entry(owner.pc).or_default().push(owner);
+        }
         let mut budget = MAX_MEMBERSHIP_READS;
         // Scan unknown tables too: a competing membership without valid RTTI
         // makes the receiver ambiguous, not evidence for the known hierarchy.
-        let contexts: BTreeSet<_> = owners.keys().map(|owner| owner.context).collect();
         for table in tables {
             let mut prefix = true;
             let mut fat = false;
@@ -109,11 +129,10 @@ impl Scopes {
             for i in 0..MAX_DISPATCH_WORDS {
                 let Some(slot) = table.checked_add(i * 8) else { break };
                 if i != 0 && is_start(slot) { break; }
-                let Some(left) = budget.checked_sub(1) else { return Self::default() };
-                budget = left;
+                if charge(&mut budget, 1).is_none() { return Self::default(); }
                 let Some(raw) = integer(image, slot, Width::B64) else { break };
                 let member = if raw == 0 { None } else { (loader.word)(slot) };
-                let code = member.is_some() || raw != 0 && contexts.iter().any(|&context| entry(Address { context, pc: raw }));
+                let code = member.is_some() || raw != 0 && entry_pc(raw);
                 prefix &= raw == 0 || code;
                 if i < 3 {
                     initial[i as usize] = raw;
@@ -121,32 +140,36 @@ impl Scopes {
                     // Also admit the metadata-headed prefix accepted by the
                     // slot join. Extra observations only widen the scope.
                     let [drop, size, align] = initial;
-                    fat = (drop == 0 || (loader.word)(table).is_some()
-                        || contexts.iter().any(|&context| entry(Address { context, pc: drop })))
-                        && size < 1 << 63 && align <= 1 << 63
-                        && align.is_power_of_two() && size.is_multiple_of(align);
+                    if size < 1 << 63 && align <= 1 << 63 && align.is_power_of_two() && size.is_multiple_of(align) {
+                        fat = drop == 0 || (loader.word)(table).is_some() || entry_pc(drop);
+                    }
                 }
                 fat &= code;
                 if !prefix && !fat && (i == 0 || i >= 3) { break; }
-                if let Some(matches) = member.and_then(|m| owners.get_mut(&m)) {
+                let direct = if let Some(member) = member {
+                    if charge(&mut budget, 1).is_none() { return Self::default(); }
+                    owners.get_mut(&member)
+                } else {
+                    None
+                };
+                let record = |matches: &mut Vec<u64>| {
                     if matches.last() != Some(&table) { matches.push(table); }
-                } else if raw != 0 {
-                    for &context in &contexts {
-                        if let Some(matches) = owners.get_mut(&Address { context, pc: raw })
-                            && matches.last() != Some(&table)
-                        {
-                            matches.push(table);
-                        }
-                    }
+                };
+                if let Some(matches) = direct {
+                    record(matches);
+                } else if raw != 0 && visit_owners(&by_pc, raw, &mut budget, |owner| {
+                    if let Some(matches) = owners.get_mut(&owner) { record(matches); }
+                }).is_none() {
+                    return Self::default();
                 }
                 if i + 1 == MAX_DISPATCH_WORDS { return Self::default(); }
             }
         }
         let mut families = BTreeMap::new();
         for (owner, matches) in owners {
-            if let Some(common) = out.common_bases(&matches) {
+            if let Some(bases) = out.family_bases(&matches, &mut budget) {
                 let next = families.len() as u64;
-                let family = *families.entry(common).or_insert(next);
+                let family = *families.entry(bases).or_insert(next);
                 out.entry.insert(owner, family);
             }
         }
@@ -157,17 +180,26 @@ impl Scopes {
         out
     }
 
-    fn common_bases(&self, tables: &[u64]) -> Option<BTreeSet<u64>> {
-        let first = self.tables.get(tables.first()?)?;
-        if !first.primary { return None; }
-        let mut common = first.bases.clone();
-        for table in &tables[1..] {
+    fn family_bases(&self, tables: &[u64], budget: &mut usize) -> Option<BTreeSet<u64>> {
+        if tables.is_empty() { return None; }
+        let mut bases = BTreeSet::new();
+        let mut seen: BTreeSet<&BTreeSet<u64>> = BTreeSet::new();
+        for table in tables {
             let next = self.tables.get(table)?;
             if !next.primary { return None; }
-            common.retain(|base| next.bases.contains(base));
-            if common.is_empty() { return None; }
+            charge(budget, next.bases.len())?;
+            if seen.contains(&next.bases) { continue; }
+            // A common base can link neighboring observations without linking
+            // all of them. Check each pair before using the union to scope.
+            for other in &seen {
+                charge(budget, other.len().min(next.bases.len()))?;
+                if other.is_disjoint(&next.bases) { return None; }
+            }
+            bases.extend(next.bases.iter().copied());
+            if bases.len() > MAX_FAMILY_BASES { return None; }
+            seen.insert(&next.bases);
         }
-        Some(common)
+        Some(bases)
     }
 
     pub(super) fn index(&self, tables: impl Iterator<Item = u64>) -> TableIndex {
@@ -214,13 +246,13 @@ mod tests {
             (300, tags(BTreeSet::from([4]))),
         ]), ..Scopes::default() };
         let index = scopes.index([100, 200, 300, 400].into_iter());
-        let common = scopes.common_bases(&[100]).expect("inherited member");
+        let bases = scopes.family_bases(&[100], &mut 20).expect("inherited member");
         let mut candidates = BTreeSet::new();
-        assert_eq!(index.candidates(&common, &mut 0, 20, &mut candidates), Some(()));
+        assert_eq!(index.candidates(&bases, &mut 0, 20, &mut candidates), Some(()));
         assert_eq!(candidates, BTreeSet::from([100, 200, 400]));
-        assert_eq!(scopes.common_bases(&[100, 200]), Some(BTreeSet::from([1])));
+        assert_eq!(scopes.family_bases(&[100, 200], &mut 20), Some(BTreeSet::from([1, 2, 3, 5])));
         for tables in [&[][..], &[100, 300], &[100, 400]] {
-            assert_eq!(scopes.common_bases(tables), None);
+            assert_eq!(scopes.family_bases(tables, &mut 20), None);
         }
     }
 
@@ -240,6 +272,22 @@ mod tests {
         assert_eq!(index.candidates(&BTreeSet::from([33]), &mut spent, 64, &mut candidates), None);
         assert!(candidates.is_empty());
         assert_eq!(spent, 64);
+    }
+
+    #[test]
+    fn receiver_membership_checks_only_matching_pc_and_stops_at_budget() {
+        use ir_core::ast::ContextId;
+        let at = |context, pc| Address { context: ContextId(context), pc };
+        let by_pc = BTreeMap::from([
+            (100, vec![at(0, 100), at(1, 100), at(2, 100)]),
+            (200, (0..256).map(|id| at(id, 200)).collect()),
+        ]);
+        let mut seen = Vec::new();
+        let mut budget = 2;
+        assert_eq!(visit_owners(&by_pc, 300, &mut budget, |owner| seen.push(owner)), Some(()));
+        assert_eq!(visit_owners(&by_pc, 100, &mut budget, |owner| seen.push(owner)), None);
+        assert_eq!(seen, [at(0, 100), at(1, 100)]);
+        assert_eq!(budget, 0);
     }
 
     #[test]
@@ -267,37 +315,44 @@ mod tests {
         let image = ReadOnlyImage::new(&spans)?;
         let loader = LeafVtables { word: &|slot| (slot == table + 8).then_some(owner), leaf_end: &|_| None };
         let scopes = Scopes::recover(Some(loader), Some(&image), &collected, [table].into_iter(),
-            &|slot| slot == table, &|address| address == owner);
+            &|slot| slot == table, &|pc| pc == owner.pc);
         assert_eq!(scopes.at(owner, &collected[&owner], block).map(|(scope, _)| scope), Some(Scope::Family(0)));
         assert_eq!(scopes.family(0), &BTreeSet::from([0x1060]));
         Ok(())
     }
 
     #[test]
-    fn abstract_base_dispatch_retains_sibling_override() -> Result<(), String> {
+    fn icf_dispatch_retains_overrides_from_all_observed_receiver_families() -> Result<(), String> {
         use ir_analysis::codeptr::{Evaluations, IndirectSite, Origin, Transfer};
         use ir_core::{ast::{BlockId, ContextId}, provenance::Site};
         let at = |pc| Address { context: ContextId(0), pc };
         let block = BlockId(0);
         let owner = at(0x4000);
-        // Only Derived1, Derived2, and Other have stored vtables. Derived2
-        // invokes Base::M directly, so its slot for M names its own override.
+        // ICF folds A::f and B::f to owner. D1 : A, X and D2 : B, X
+        // list owner; D3 : A overrides f and calls A::f directly.
         let table = |rva| 0x1000 + rva + 0x80;
-        let layouts = [(0u64, 0x500, 0x520, owner.pc, 0x4010),
-            (0x100, 0x510, 0x520, 0x4020, 0x4030), (0x200, 0x530, 0x530, 0x4040, 0x4050)];
-        let mut bytes = [0; 0x300];
-        for (rva, class, base, method, slot) in layouts {
+        let layouts: [(u64, &[u32], u64, u64); 4] = [
+            (0, &[0x600, 0x640, 0x660], 0x4010, owner.pc),
+            (0x100, &[0x610, 0x650, 0x660], 0x4020, owner.pc),
+            (0x200, &[0x620, 0x640], 0x4030, 0x4040),
+            (0x300, &[0x630], 0x4050, 0x4060),
+        ];
+        let mut bytes = [0; 0x400];
+        for (rva, bases, method, slot) in layouts {
             let mut put = |off: usize, value: u32| {
                 let i = rva as usize + off;
                 bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
             };
             let r = rva as u32;
-            let has_base = u32::from(class != base);
-            for (off, value) in [(0x10, 1), (0x1c, class), (0x20, r + 0x30), (0x24, r + 0x10),
-                (0x38, 1 + has_base), (0x3c, r + 0x40), (0x40, r + 0x50), (0x44, r + 0x58),
-                (0x50, class), (0x54, has_base), (0x58, base), (0x78, 0x1010 + r),
+            let count = bases.len() as u32;
+            for (off, value) in [(0x10, 1), (0x1c, bases[0]), (0x20, r + 0x30), (0x24, r + 0x10),
+                (0x38, count), (0x3c, r + 0x40), (0x54, count - 1), (0x78, 0x1010 + r),
                 (0x80, method as u32), (0x88, slot as u32)] {
                 put(off, value);
+            }
+            for (i, &base) in bases.iter().enumerate() {
+                put(0x40 + i * 4, r + 0x50 + i as u32 * 8);
+                put(0x50 + i * 8, base);
             }
         }
         let spans = [(0x1000, bytes.as_slice())];
@@ -317,14 +372,14 @@ mod tests {
             facts, sources: BTreeMap::from([(block, owner.into())]), writer_sources: BTreeMap::new(),
             discovery: Default::default(), callbacks: Default::default(),
         })]);
-        let entry = |address: Address| (0x4000..=0x4050).contains(&address.pc);
+        let entry = |address: Address| (0x4000..=0x4060).contains(&address.pc);
         let word = |slot| integer(&image, slot, Width::B64).map(at).filter(|&address| entry(address));
         let loader = LeafVtables { word: &word, leaf_end: &|_| None };
         let joined = super::super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
-            &entry, Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader));
+            &entry, &|pc| entry(at(pc)), Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader));
         let row = &joined.records[&owner][0];
         assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot"));
-        assert_eq!(row.targets, [at(0x4010).into(), at(0x4030).into()]);
+        assert_eq!(row.targets, [owner.into(), at(0x4040).into()]);
         Ok(())
     }
 }

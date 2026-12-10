@@ -376,6 +376,7 @@ pub(super) fn join(
     collected: &BTreeMap<Address, Collected>,
     trampolines: &Evaluations<'_>,
     entry: &dyn Fn(Address) -> bool,
+    entry_pc: &dyn Fn(u64) -> bool,
     image: Option<&ir_passes::ReadOnlyImage<'_>>,
     premises: &dyn Fn(Address) -> CodePtrConditions,
     linked: &BTreeMap<u64, crate::DispatchTable>,
@@ -479,7 +480,7 @@ pub(super) fn join(
         }
     }
     let receiver_scopes = receiver::Scopes::recover(leaf_vtables, image, collected,
-        stored_tables.keys().copied(), &|table| stored_tables.contains_key(&table), entry);
+        stored_tables.keys().copied(), &|table| stored_tables.contains_key(&table), entry_pc);
     let stored_by_receiver = receiver_scopes.index(stored_tables.keys().copied());
     let no_tables = BTreeMap::new();
     // Leading words of a table that are null or decode (as a site's transfer
@@ -569,15 +570,25 @@ pub(super) fn join(
         Some((targets, witnesses, truncated, conditions))
     };
     let decode = |site: &IndirectSite, value: u64| site.decode(value, trampolines).filter(|&target| entry(target));
-    let callback_targets = |item: &Collected, site: &IndirectSite, cap: usize, row: &mut IndirectRecord| {
+    let callback_targets = |item: &Collected, site: &IndirectSite, cap: usize,
+                            primary: Option<&Rc<BTreeSet<Address>>>, row: &mut IndirectRecord| {
         let answer = callback_index.query(item, site, image, cap, &|raw| decode(site, raw))?;
+        let targets = if let Some(primary) = primary {
+            let Some(targets) = union_targets(primary, answer.targets, |work| callback_index.charge(work)) else {
+                row.evidence.writers_truncated = true;
+                return None;
+            };
+            targets
+        } else {
+            Rc::new(answer.targets)
+        };
         if matches!(row.reason.as_deref(), None | Some("residual_indirect_jump")) {
             row.reason = Some(answer.reason.into());
         }
         row.evidence.writers.extend(answer.writers);
         row.evidence.writers_truncated |= answer.truncated;
         join_conditions(&mut row.evidence.conditions, answer.conditions);
-        Some(Rc::new(answer.targets))
+        Some(targets)
     };
     let table_layout = |
         table: u64,
@@ -939,10 +950,8 @@ pub(super) fn join(
             if cap > 0 { row.evidence.writers.push(writer); }
             join_conditions(&mut row.evidence.conditions, writer.conditions);
             join_conditions(&mut row.evidence.conditions, conditions);
-            let mut targets = Rc::new(BTreeSet::from([target]));
-            if let Some(callback) = callback_targets(owner.1, site, cap.saturating_sub(1), row) {
-                targets = union_targets(targets, callback);
-            }
+            let targets = Rc::new(BTreeSet::from([target]));
+            let targets = callback_targets(owner.1, site, cap.saturating_sub(1), Some(&targets), row).unwrap_or(targets);
             return (targets, false, row.evidence.conditions.abi());
         }
         let (mut budget_empty, mut fat_outside, mut abi) = (false, false, false);
@@ -988,8 +997,8 @@ pub(super) fn join(
         };
         if !targets.is_empty() { row.reason = Some(generic_reason.into()); }
         let callback_cap = cap.saturating_sub(row.evidence.writers.len());
-        if let Some(callback) = callback_targets(owner.1, site, callback_cap, row) {
-            return (union_targets(targets, callback), false, row.evidence.conditions.abi());
+        if let Some(merged) = callback_targets(owner.1, site, callback_cap, Some(&targets), row) {
+            return (merged, false, row.evidence.conditions.abi());
         }
         row.reason = Some(generic_reason.into());
         (targets, budget_empty, abi)
@@ -1027,18 +1036,19 @@ pub(super) fn join(
         if !targets.is_empty() {
             row.reason = Some("immutable_table_from_known_callers_only".into());
         }
-        if let Some(matches) = callback_targets(item, site, cap, row) {
+        let targets = Rc::new(targets);
+        if let Some(matches) = callback_targets(item, site, cap, Some(&targets), row) {
             if targets.is_empty() {
                 row.origin = SiteOrigin::Field;
                 row.evidence.parameter_table = None;
                 return (EdgeKind::IndirectField, matches);
             }
-            return (EdgeKind::IndirectParam, union_targets(Rc::new(targets), matches));
+            return (EdgeKind::IndirectParam, matches);
         }
         if targets.is_empty() {
             row.reason = Some("parameter_table_contents_unknown".into());
         }
-        (EdgeKind::IndirectParam, Rc::new(targets))
+        (EdgeKind::IndirectParam, targets)
     };
     let mut profile = IndirectProfile::default();
     let (mut tables, mut locations) = (BTreeSet::new(), BTreeSet::new());
@@ -1066,8 +1076,8 @@ pub(super) fn join(
                 location: None, targets: Vec::new(),
                 evidence: IndirectEvidence::default(),
             };
-            if !jump.closed && jump.targets.is_empty()
-                && let Some(&site) = jump.residual.and_then(|b| tail_sites.get(&b))
+            if !jump.closed && let Some(&site) = jump.residual.and_then(|b| tail_sites.get(&b))
+                && (jump.targets.is_empty() || matches!(site.origin, Some(Origin::ParameterTable(_))))
             {
                 row.source = row.source.or_else(|| item.sources.get(&site.block).copied());
                 row.evidence.conditions = site.conditions.into();
@@ -1109,16 +1119,14 @@ pub(super) fn join(
                         (if budget_empty { None } else { Some(EdgeKind::IndirectTableRun) }, Some(targets), None)
                     }
                     Some(Origin::ParameterTable(table)) => {
-                        profile.parameter += 1;
-                        profile.parameter_tables += 1;
                         let (kind, targets) = join_parameter_table((function, item), site, table, cap, &mut parameter_values, &mut row);
                         conditional |= row.evidence.conditions.abi();
-                        profile.uncorroborated += usize::from(targets.is_empty());
+                        profile.uncorroborated += usize::from(targets.is_empty() && jump.targets.is_empty());
                         targets_seen.extend(targets.iter().copied());
                         (Some(kind), Some(targets), None)
                     }
                     None => {
-                        if let Some(targets) = callback_targets(item, site, cap, &mut row) {
+                        if let Some(targets) = callback_targets(item, site, cap, None, &mut row) {
                             row.origin = SiteOrigin::Field;
                             conditional |= row.evidence.conditions.abi();
                             targets_seen.extend(targets.iter().copied());
@@ -1131,15 +1139,26 @@ pub(super) fn join(
                 };
                 let kind = if conditional { kind.map(|_| EdgeKind::IndirectAbi) } else { kind };
                 let local = targets.as_deref().unwrap_or(&no_targets);
-                if reserve_targets(&mut written, local.len(), &mut profile, &mut row) {
+                // Discovery edges already exist. Publish the union on the row,
+                // but write only newly joined edges to the call graph.
+                let new_targets = || local.iter().filter(|target| !jump.targets.contains(target));
+                let added = if jump.targets.len() <= MAX_FUNCTION_EDGES && local.len() <= MAX_FUNCTION_EDGES {
+                    if jump.targets.is_empty() { local.len() } else { new_targets().count() }
+                } else {
+                    local.len()
+                };
+                let count = jump.targets.len() + added;
+                if reserve_targets(&mut written, count, &mut profile, &mut row) {
                     written_writers += row.evidence.writers.len();
-                    if !local.is_empty() {
+                    if count != 0 {
                         row.completeness = Completeness::Corroborated;
-                        row.targets.extend(local.iter().copied().map(Pc::from));
-                        if let (Some(kind), Some(source)) = (kind, row.source) {
-                            profile.edges += local.len();
+                        row.targets.reserve_exact(count);
+                        row.targets.extend(jump.targets.iter().chain(new_targets()).copied().map(Pc::from));
+                        row.targets.sort_unstable();
+                        if let (Some(kind), Some(source)) = (kind, row.source) && added != 0 {
+                            profile.edges += added;
                             let kind = linked_edge_kind(kind, &row.evidence);
-                            edges.entry(function).or_default().extend(local.iter().map(|&target| CallEdge {
+                            edges.entry(function).or_default().extend(new_targets().map(|&target| CallEdge {
                                 target: target.into(), kind, source, reads: None, location,
                             }));
                         }
@@ -1299,7 +1318,7 @@ pub(super) fn join(
                 }
                 None => {
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                    if let Some(targets) = callback_targets(item, site, cap, row) {
+                    if let Some(targets) = callback_targets(item, site, cap, None, row) {
                         row.origin = SiteOrigin::Field;
                         profile.field += 1;
                         conditional |= row.evidence.conditions.abi();
@@ -1412,12 +1431,19 @@ fn charge_slot_comparison(spent: &mut usize) -> bool {
     true
 }
 
-fn union_targets(mut primary: Rc<BTreeSet<Address>>, extra: Rc<BTreeSet<Address>>) -> Rc<BTreeSet<Address>> {
-    if primary.is_empty() { return extra; }
-    if !extra.is_subset(&primary) {
-        Rc::make_mut(&mut primary).extend(extra.iter().copied());
-    }
-    primary
+fn union_targets(
+    primary: &Rc<BTreeSet<Address>>, mut extra: BTreeSet<Address>, mut charge: impl FnMut(usize) -> bool,
+) -> Option<Rc<BTreeSet<Address>>> {
+    if primary.len().max(extra.len()) > MAX_FUNCTION_EDGES { return None; }
+    if primary.is_empty() { return Some(Rc::new(extra)); }
+    // Count only novel callback targets before allocating the merged set. An
+    // all-duplicate answer keeps sharing the memoized set.
+    if !charge(extra.len()) { return None; }
+    extra.retain(|target| !primary.contains(target));
+    if extra.is_empty() { return Some(Rc::clone(primary)); }
+    if extra.len() > MAX_FUNCTION_EDGES - primary.len() || !charge(primary.len()) { return None; }
+    extra.extend(primary.iter().copied());
+    Some(Rc::new(extra))
 }
 
 fn reserve_targets(written: &mut usize, count: usize, profile: &mut IndirectProfile, row: &mut IndirectRecord) -> bool {
@@ -1452,7 +1478,31 @@ mod tests {
         image: Option<&ir_passes::ReadOnlyImage<'_>>, premises: &dyn Fn(Address) -> CodePtrConditions,
         leaf_vtables: Option<leaf::LeafVtables<'_>>,
     ) -> Joined {
-        super::join(collected, trampolines, entry, image, premises, &BTreeMap::new(), leaf_vtables)
+        super::join(collected, trampolines, entry, &|pc| entry(Address { context: ContextId(0), pc }),
+            image, premises, &BTreeMap::new(), leaf_vtables)
+    }
+
+    #[test]
+    fn callback_union_bounds_shared_target_merge() {
+        let at = |pc| Address { context: ContextId(0), pc };
+        let primary = Rc::new((0..MAX_FUNCTION_EDGES as u64 - 1).map(at).collect::<BTreeSet<_>>());
+        let shared = Rc::clone(&primary);
+        let novel = at(MAX_FUNCTION_EDGES as u64);
+        let mut budget = MAX_FUNCTION_EDGES + 1;
+        let mut charge = |steps| {
+            let Some(left) = budget.checked_sub(steps) else { return false };
+            budget = left;
+            true
+        };
+        let merged = union_targets(&primary, BTreeSet::from([at(0), novel]), &mut charge).expect("one bounded union");
+        assert_eq!(merged.len(), MAX_FUNCTION_EDGES);
+        assert!(merged.contains(&novel) && primary.is_subset(&merged) && !shared.contains(&novel));
+        assert!(union_targets(&primary, BTreeSet::from([novel]), &mut charge).is_none());
+        assert_eq!(budget, 0);
+
+        assert!(union_targets(&merged, BTreeSet::from([at(novel.pc + 1)]), |steps| steps == 1).is_none());
+        let duplicate = union_targets(&primary, BTreeSet::from([at(0)]), |steps| steps == 1).expect("only a probe");
+        assert!(Rc::ptr_eq(&shared, &duplicate));
     }
 
     /// Review regression: a function's indirect edges are bounded, and a complete

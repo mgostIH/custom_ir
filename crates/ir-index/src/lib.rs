@@ -604,6 +604,16 @@ pub struct IndirectRecord {
     pub evidence: IndirectEvidence,
 }
 
+impl IndirectRecord {
+    /// Direct shape witnesses use signed object-relative offsets in `FieldWriter::base`.
+    pub fn writer_uses_shape_offset(&self) -> bool {
+        // Immutable parameter-table candidates have no store witnesses. Any
+        // writers alongside them come from the shape callback join.
+        self.reason.as_deref() == Some("shape_scoped_callback_field")
+            || (self.evidence.parameter_table.is_some() && self.evidence.slot.is_none())
+    }
+}
+
 /// Supplemental provenance, not a proof of target-set completeness.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

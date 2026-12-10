@@ -2407,7 +2407,7 @@ fn build_once(
             ..Default::default()
         }
     };
-    let joined = codeptr::join(&collected, &evaluations, &known_entry, image, &marked, linked_tables, leaf_vtables);
+    let joined = codeptr::join(&collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables);
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without
     // a refusal in a build without the records, the order changes nothing.
