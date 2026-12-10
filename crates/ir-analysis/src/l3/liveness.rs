@@ -70,6 +70,11 @@ impl Calls<'_> {
         if let Some(summary) = summary {
             let footprint = &summary.record.footprint;
             live.regs.extend(footprint.register_reads.iter().copied().map(RegId));
+            // A scoped return proof observes the entry divisor even if the
+            // original machine body can compute its result without reading it.
+            if let Some(claim) = summary.record.guarded_return {
+                live.regs.insert(RegId(claim.divisor));
+            }
             if footprint.may_trap { live.observe_all(bank); }
         }
     }

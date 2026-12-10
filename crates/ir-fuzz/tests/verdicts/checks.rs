@@ -399,7 +399,7 @@ fn check_dep(
             }
             Ok("unreachable")
         }
-        dep::Verdict::Independent => {
+        dep::Verdict::Independent | dep::Verdict::UnreadRegister => {
             // If either run visits the site repeatedly, compare all observations
             // across the two executions, not a zip of equal iteration counts.
             for (a, b) in pairs {
