@@ -604,8 +604,7 @@ pub(crate) fn exact_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, '
 
 fn load_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, 'a>, rom: &'a [u8], required: bool)
     -> Result<ir_analysis::project::ReadonlySummaries<'a>, String> {
-    let mut project = Project::load(dir)?;
-    if !required { crate::inspect::keep_unshadowed_summaries(&mut project); }
+    let project = Project::load(dir)?;
     let catalog = cartridge.function_catalog();
     let bound = project.bind_summaries_with_readonly(rom, "gba", "aapcs", &AAPCS, cartridge.readonly(), |entry, len| {
         if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
@@ -1427,7 +1426,7 @@ fn register(text: &str, arch: Option<&dyn Lifter>) -> Result<RegId, String> {
         }
         return Ok(id);
     }
-    let named = |lifter: &dyn Lifter| (0..=u16::MAX).map_while(|id| lifter.register(RegId(id))).find(|r| r.name == text).map(|r| r.id);
+    let named = |lifter: &dyn Lifter| (0..=u16::MAX).filter_map(|id| lifter.register(RegId(id))).find(|r| r.name == text).map(|r| r.id);
     match arch {
         Some(lifter) => named(lifter).ok_or_else(|| format!("unknown register {text:?} for this architecture; expected regN or an ABI name")),
         None if named(&Gba).is_some() => Err(format!("register name {text:?} needs --real (with --ir write regN)")),
@@ -1553,17 +1552,17 @@ fn assertion_atom(text: &str) -> Result<AssertionAtom<'_>, String> {
     Ok((value, cmp, rhs))
 }
 
-/// The end of the `%name`, or of the register name (`regN` or a GBA name), at the start
-/// of `text`, if one is there.
+/// Lex an operand name; the selected architecture validates register names later.
 fn value_end(text: &str) -> Option<usize> {
     if let Some(name) = text.strip_prefix('%') {
         let len = name.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))).unwrap_or(name.len());
         return (len > 0).then_some(1 + len);
     }
     let prefix = usize::from(text.starts_with('$'));
-    let len = prefix + text[prefix..].find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(text.len() - prefix);
-    let arch: &dyn Lifter = if prefix != 0 { &Vr4300 } else { &Gba };
-    (len > 0 && register(&text[..len], Some(arch)).is_ok()).then_some(len)
+    let name = &text[prefix..];
+    let first = *name.as_bytes().first()?;
+    if !(first.is_ascii_alphabetic() || prefix != 0 && first.is_ascii_digit()) { return None; }
+    Some(prefix + name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len()))
 }
 
 /// A decimal or `0x` hexadecimal integer of any size, optionally signed.

@@ -368,3 +368,44 @@ fn receipt_effects_cover_the_proved_link_mode_only() -> Result<(), String> {
     assert!(summaries[&arm].unknown_memory_read && summaries[&arm].unknown_causes.read.contains(UnknownCause::LinkMode));
     Ok(())
 }
+
+#[test]
+fn guarded_receipt_declines_a_link_returning_inside_its_body() -> Result<(), String> {
+    use ir_core::provenance::{Provenance, Site, SourceInst};
+
+    let binding = RegisterBinding { register: 0, width: 32 };
+    let receipt = VerifiedSummary::seal_with_readonly(
+        ENTRY.into(), IMAGE, &IMAGE[..4], "specs/bound.ir".into(),
+        "fn @bound(%divisor: bv32) -> bv32 { entry: ret 1:bv32 }",
+        SummaryContract {
+            domain: "guarded result".into(), test_domain: "fixture".into(),
+            parameters: vec![binding], results: vec![binding], preserved: vec![], clobbers: vec![],
+            preconditions: vec![ValuePrecondition { register: 0, width: 32,
+                constraint: ValueConstraint::UnsignedRange { min: 1, max: u64::from(u32::MAX) } }],
+            stack: SummaryStack::None, bus: SummaryBus::Gba,
+        },
+        Verification::ExactSmtUnsat,
+        SummaryFootprint { register_reads: vec![0], register_writes: vec![0], ..Default::default() },
+        &AAPCS, &ReadOnlyImage::new(&[])?,
+    )?;
+    let receipt = VerifiedSummary::seal_guarded(receipt, GuardedReturnBound { result: 0, divisor: 0, min: 1 })?;
+    let bound = BoundSummaries(BTreeMap::from([(ENTRY, receipt)]));
+    for (distance, imm, applied) in [(6, 1, 1), (4, 0, 0)] {
+        let call = Address { pc: ENTRY.pc - distance, ..ENTRY };
+        let caller = parse(&format!("fn @caller() -> () {{
+            entry:
+                write_reg[14, bv32] {}:bv32
+                call 1:bv32, {}:bv32, back
+            back:
+                write_reg[0, bv32] 0:bv32
+                ret
+        }}", (call.pc + 4) | 1, ENTRY.pc))?;
+        let source = Provenance::from([(Site::Term(BlockId(0)), vec![
+            SourceInst { address: call, bytes: Box::new([0x00, 0xf0]) },
+            SourceInst { address: Address { pc: call.pc + 2, ..call }, bytes: Box::new([imm, 0xf8]) },
+        ].into())]);
+        let claims = bound.guarded_calls(&caller, &source, &AAPCS, crate::frame::FrameContract::StrictFlatMemory)?;
+        assert_eq!(claims.len(), applied, "call at {call:?}");
+    }
+    Ok(())
+}

@@ -93,6 +93,11 @@ fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
     assert_eq!(bytes.len(), write_archive(&source, 1).len());
     reject("source SHA-256 mismatch");
     fs::write(&source, &bytes).expect("restore source");
+    let mut previous_format = valid.clone();
+    assert_eq!(&previous_format[..8], b"IRQIDX\x03\0");
+    previous_format[6] = 2;
+    fs::write(&cache, previous_format).expect("write previous cache format");
+    reject("not a supported query cache");
     let mut wrong_schema = valid.clone();
     wrong_schema[8..12].copy_from_slice(&(crate::CURRENT_SCHEMA_VERSION + 1).to_le_bytes());
     fs::write(&cache, wrong_schema).expect("write wrong schema");

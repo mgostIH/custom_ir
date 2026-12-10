@@ -454,6 +454,20 @@ fn mxcsr_guard_does_not_hide_unmodeled_opcodes() -> Result<(), String> {
 }
 
 #[test]
+fn check_resolves_x86_register_names_past_the_register_id_gap() -> Result<(), String> {
+    let dir = TestDir::new();
+    let image = dir.0.join("xmm.elf");
+    // xorps xmm0,xmm0; xorps xmm6,xmm6; ret
+    fs::write(&image, x86_executable(0x401000, &[0x0f, 0x57, 0xc0, 0x0f, 0x57, 0xf6, 0xc3]))
+        .map_err(|e| e.to_string())?;
+    let image = image.to_str().ok_or("non-UTF8 ELF path")?;
+    let out = custom_ir(&["check", "--elf", image, "--entry", "0x401000", "--assert", "return:xmm0 == xmm6"])?;
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("(xmm0)") && text.contains("(xmm6)") && text.contains("PROVED"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn executable_dependence_distinguishes_unread_input_from_unavailable_output() -> Result<(), String> {
     let dir = TestDir::new();
     let image = dir.0.join("registers.elf");
@@ -928,6 +942,70 @@ fn cartridge_fixture_with_code(dir: &Path, caller: &[u8], callee: [u8; 4]) -> Ve
     fs::write(dir.join("pokeemerald.elf"), elf).expect("write fixture ELF");
     fs::write(dir.join("pokeemerald.gba"), &rom).expect("write fixture cartridge");
     rom
+}
+
+#[test]
+fn check_project_preserves_non_abi_return_register_writes() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new();
+    // Thumb-1 low-register move (lsls r0,r2,#0); movs r2,#5; bx lr.
+    let rom = cartridge_fixture_with_code(&dir.0, &[0x10, 0x00, 0x05, 0x22, 0x70, 0x47], [0x70, 0x47, 0, 0]);
+    fs::write(dir.0.join("manifest.json"), serde_json::json!({
+        "version": 1, "sha1": arch_common::image_sha1(&rom).iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        "isa": "gba", "abi": "aapcs",
+    }).to_string())?;
+    let base = ["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
+        "--project", dir.path(), "--format", "json", "--assert"];
+    for (predicate, code, verdict) in [("return:r2 == r0", 1, "refuted"), ("return:r2 == 5", 0, "proved")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).arg(predicate).output()?;
+        assert_eq!(out.status.code(), Some(code), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let result: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(result["observations"][0]["verdict"], verdict, "{result}");
+    }
+    Ok(())
+}
+
+#[test]
+fn check_project_validates_and_applies_receipts_at_declared_entries() -> Result<(), Box<dyn std::error::Error>> {
+    use arch_gba::AAPCS;
+    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
+
+    let dir = TestDir::new();
+    let caller = [0x00, 0xf0, 0x04, 0xf8, 0xfe, 0xe7, 0xc0, 0x46]; // bl LOAD; b .; nop
+    let rom = cartridge_fixture_with_code(&dir.0, &caller, [0x05, 0x20, 0x70, 0x47]); // movs r0,#5; bx lr
+    let entry = ir_analysis::Pc(1, u64::from(LOAD));
+    let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
+    let seal = |body: &[u8]| VerifiedSummary::seal(entry, &rom, body, "specs/constant.ir".into(), spec, SummaryContract {
+        domain: "constant result".into(), test_domain: "fixture".into(), parameters: vec![],
+        results: vec![RegisterBinding { register: 0, width: 32 }],
+        preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
+        clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
+    }, Verification::ExactSmtUnsat, SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS);
+    let receipt = seal(&rom[0x10c..0x110])?;
+    fs::create_dir_all(dir.0.join("facts/specs"))?;
+    fs::write(dir.0.join("manifest.json"), serde_json::json!({
+        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": "aapcs",
+        "contracts": ["declared-callee-contracts"],
+    }).to_string())?;
+    fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({
+        "address": entry, "evidence": "separate human declaration", "reads": [], "writes": [],
+        "memory_reads": "none", "memory_writes": "none",
+    }).to_string())?;
+    fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
+    let receipts = dir.0.join("facts/summaries.jsonl");
+    fs::write(&receipts, serde_json::to_string(&receipt)?)?;
+    let args = ["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
+        "--project", dir.path(), "--emit-ir"];
+    let out = custom_ir(&[args.as_slice(), &["--format", "json"]].concat())?;
+    let result: Value = serde_json::from_slice(&out)?;
+    let applications = result["receipt_applications"].as_array().ok_or("missing receipt applications")?;
+    assert_eq!(applications.len(), 1, "{result}");
+    assert_eq!(applications[0]["entry"], serde_json::to_value(entry)?);
+
+    // Keep the correct image hash and extent, but seal against a different range.
+    fs::write(receipts, serde_json::to_string(&seal(&rom[0x108..0x10c])?)?)?;
+    let error = custom_ir(&args).expect_err("receipt target bytes must be validated despite the declaration");
+    assert!(error.contains("summary target SHA-1 mismatch"), "{error}");
+    Ok(())
 }
 
 #[test]

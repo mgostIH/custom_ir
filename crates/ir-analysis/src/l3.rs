@@ -128,6 +128,13 @@ pub fn substitute_with_inputs(
     f: &mut Function, source: &Provenance, abi: &Abi<'_>, summaries: &BoundSummaries,
     projection: Projection, inputs: &CalleeInputs,
 ) -> Result<Substitution, String> {
+    substitute_observing_writes(f, source, abi, summaries, projection, inputs, false)
+}
+
+pub(crate) fn substitute_observing_writes(
+    f: &mut Function, source: &Provenance, abi: &Abi<'_>, summaries: &BoundSummaries,
+    projection: Projection, inputs: &CalleeInputs, preserve_writes: bool,
+) -> Result<Substitution, String> {
     verify(f)?;
     let mut plans: Vec<Option<Plan<'_>>> = (0..f.blocks.len()).map(|_| None).collect();
     let mut retained = BTreeMap::new();
@@ -200,7 +207,8 @@ pub fn substitute_with_inputs(
     }
     let mut provenance = source.clone();
     let mut applied = Vec::new();
-    if plans.iter().any(Option::is_some) || projection == Projection::AbiPrivate {
+    let trim_writes = projection == Projection::AbiPrivate && !preserve_writes;
+    if plans.iter().any(Option::is_some) || trim_writes {
         let mut view = f.clone();
         let mut fallbacks = Vec::new();
         if plans.iter().any(Option::is_some) {
@@ -229,7 +237,7 @@ pub fn substitute_with_inputs(
             provenance = cleaned.provenance;
             cleaned.terminators
         };
-        if projection == Projection::AbiPrivate {
+        if trim_writes {
             let mut cleaned = false;
             loop {
                 let trimmed = liveness::trim_writes(&mut view, &mut provenance, &calls, &origins, &covered)?;

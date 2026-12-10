@@ -153,6 +153,30 @@ fn find_matches_qualified_symbols_without_changing_raw_identifiers() {
 }
 
 #[test]
+fn annotated_find_id_round_trips_as_function_selector() {
+    let fixture = Fixture::new();
+    let source = fixture.archive();
+    let mut index = Index::read(std::io::BufReader::new(fs::File::open(&source).expect("fixture archive")))
+        .expect("fixture index");
+    index.annotations.functions.push(ir_analysis::project::FunctionAnnotation {
+        address: Pc(0, 0x2000), name: "annotated callee".into(),
+    });
+    index.write(fs::File::create(&source).expect("open archive for replacement")).expect("write annotated index");
+    let (status, json) = cli(&source, &["--find", "annotated callee", "--format", "json"], b"");
+    status.expect("find annotated callee");
+    let row: serde_json::Value = serde_json::from_slice(&json).expect("find JSON");
+    let hit = &row["functions"][0];
+    let display = hit["display"].as_str().expect("human-readable label");
+    assert!(display.contains("[human]") && display.contains("(indexed name callee)"), "{row}");
+    let id = hit["id"].as_str().expect("function selector");
+    let (status, json) = cli(&source, &["--function", id, "--format", "json"], b"");
+    status.expect("round-trip find selector");
+    let function: serde_json::Value = serde_json::from_slice(&json).expect("function JSON");
+    assert_eq!(function["function"]["entry"], hit["entry"]);
+    assert_eq!(function["function"]["name"], "callee");
+}
+
+#[test]
 fn explicit_bad_cache_and_output_alias_are_errors_without_stdout() {
     let fixture = Fixture::new();
     let (source, cache) = (fixture.archive(), fixture.cache());

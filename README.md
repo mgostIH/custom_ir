@@ -530,12 +530,14 @@ custom-ir pe Game.exe --index-all --jobs 12 --index-out game.index
 
 ### Seekable index queries
 
-`custom-ir query INDEX --write-query-cache PATH` builds a QIDX v2 sidecar
+`custom-ir query INDEX --write-query-cache PATH` builds a QIDX v3 sidecar
 bound to the archive's exact bytes and schema; it does not rewrite the
 archive. Use `custom-ir query INDEX --cache PATH --function NAME` for a
 targeted lookup or `custom-ir query INDEX --cache PATH --batch` for a
 JSON-lines session. `WorkspaceSession` retains query state between requests;
 archive, cached and batch queries share selection and rendering.
+Older sidecars must be rebuilt. With `--find PATTERN --format json`, pass a
+result's `id` directly to `--function`; `display` is the human-readable label.
 
 ### Index scorecards
 

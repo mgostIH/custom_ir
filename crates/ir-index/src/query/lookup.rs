@@ -434,9 +434,9 @@ impl Index {
         if json {
             let functions: Vec<_> = entries.iter().map(|(&pc, (name, alias))| {
                 let f = functions.get(&pc).copied();
-                let id = super::FunctionLabel(names, f.map(|f| f.name.as_str()).or(*name), pc);
+                let display = super::FunctionLabel(names, f.map(|f| f.name.as_str()).or(*name), pc);
                 serde_json::json!({
-                    "id": id.to_string(), "entry": pc,
+                    "id": pc.to_string(), "display": display.to_string(), "entry": pc,
                     "name": name.or_else(|| names.function(pc)),
                     "demangled": alias, "indexed": f.is_some(),
                 })

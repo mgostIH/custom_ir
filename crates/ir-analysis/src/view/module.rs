@@ -170,7 +170,8 @@ impl<'a, 'i> CheckDiscovery<'a, 'i> {
         let frame = FrameContract::AbiPrivateLocals;
         let support = support_inputs(&self.body, abi, frame, bound, |roots, limits|
             discover(roots, abi, self.image.ranges(), limits, &mut decode, None));
-        let module = prepare_module(&self.body, abi, frame, IrView::Canonical, bound, support)?;
+        // Check can observe registers outside the ABI result set, at any block.
+        let module = prepare_module_with_observation(&self.body, abi, frame, IrView::Canonical, bound, support, true)?;
         let source = module.provenance.get(&entry).cloned().ok_or("missing proof provenance")?;
         let (proof, log) = module.into_check_function(entry, abi, limit, self.image)?;
         Ok((proof, source, log))
@@ -190,6 +191,18 @@ pub fn prepare_module<'a>(
     view: IrView,
     bound: Option<&'a BoundSummaries>,
     support: SupportInputs,
+) -> Result<PreparedModule<'a>, String> {
+    prepare_module_with_observation(d, abi, frame, view, bound, support, false)
+}
+
+fn prepare_module_with_observation<'a>(
+    d: &'a Discovery,
+    abi: &Abi<'_>,
+    frame: FrameContract,
+    view: IrView,
+    bound: Option<&'a BoundSummaries>,
+    support: SupportInputs,
+    preserve_writes: bool,
 ) -> Result<PreparedModule<'a>, String> {
     if view == IrView::Canonical && bound.is_none() {
         if let Some(entry) = d.functions.keys().find(|e| !d.provenance.contains_key(e)) {
@@ -225,13 +238,14 @@ pub fn prepare_module<'a>(
                 .map_err(|e| format!("prepare {view:?} at {entry:?}: {e}"))?;
         if let Some(log) = &mut summary {
             let decisions = match frame {
-                FrameContract::AbiPrivateLocals => l3::substitute_with_inputs(
+                FrameContract::AbiPrivateLocals => l3::substitute_observing_writes(
                     &mut body,
                     &source,
                     abi,
                     log.bound,
                     l3::Projection::AbiPrivate,
                     &log.support.inputs,
+                    preserve_writes,
                 ),
                 FrameContract::StrictFlatMemory => {
                     l3::substitute(&mut body, &source, abi, log.bound)

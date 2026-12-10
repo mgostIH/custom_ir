@@ -381,13 +381,16 @@ impl BoundSummaries {
             }
             let id = BlockId(n as u32);
             let Some(source) = provenance.get(&Site::Term(id)).and_then(|bundle| bundle.last()) else { continue };
+            let continuation = source.address.pc.checked_add(source.bytes.len() as u64).ok_or("call link overflow")?;
+            let body = entry.pc..entry.pc.saturating_add(record.body_len);
             if source.address.context != entry.context
                 || (abi.code_pointer)(1).is_none_or(|a| a.context != entry.context)
-                || (entry.pc..entry.pc.saturating_add(record.body_len)).contains(&source.address.pc)
+                || body.contains(&source.address.pc)
+                || body.contains(&continuation)
             {
                 continue;
             }
-            let link = source.address.pc.checked_add(source.bytes.len() as u64).ok_or("call link overflow")? | 1;
+            let link = continuation | 1;
             if block.insts.iter().rev().find(|i| matches!(i.op, Op::WriteReg(reg, _) if reg == lr))
                 .is_none_or(|i| !matches!(i.args.as_slice(), [Operand::Imm(value)] if value.low_u64() == link))
             {

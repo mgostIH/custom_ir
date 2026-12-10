@@ -47,8 +47,8 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     input.supplements.write_proved_receipt_contracts(out, "  Contract: ")?;
     if let Some(log)=input.supplements.summary { log.write_text(out,input.analysis)?; }
     indexed::write_contracts(out, input, verbose)?;
+    discovery::write(out, input)?;
     if input.supplements.report_roots.is_none() {
-        discovery::write(out, input)?;
         objects::write(out, input, &layout, &globals)?;
     }
     if let Some(project) = input.supplements.project {

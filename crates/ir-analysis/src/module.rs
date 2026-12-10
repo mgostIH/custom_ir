@@ -350,6 +350,24 @@ fn reduced_summary(
     })
 }
 
+fn is_field_budget(error: &str) -> bool {
+    error.contains(" exceeds analysis field work budget (")
+        || error.starts_with("field closure exceeds analysis relation budget (")
+        || error.starts_with("affine field projection exceeds analysis observation budget (")
+        || error == "affine field projection exceeds analysis state budget"
+        || error.starts_with("field sketch materialization exceeds analysis shape budget (")
+}
+
+fn field_budget_retry<T>(result: Result<T, String>) -> Result<Option<T>, String> {
+    match result {
+        Ok(solved) => Ok(Some(solved)),
+        Err(error) if is_field_budget(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+type ReducedRegion = (Graph, solve::Saturation<'static>, Omitted);
+
 /// The first omission level whose region solves within the budgets, after the full
 /// region exhausted one, with its omitted instances. The members are then
 /// typed without those callees' type constraints.
@@ -357,17 +375,19 @@ fn reduced_region(
     region: &Graph,
     instances: &[Instance],
     max: usize,
-) -> Option<(Graph, solve::Saturation<'static>, Omitted)> {
-    omission_levels(region, instances, max, &[]).find_map(|(graph, omitted)| {
-        let solved = solve::saturate(&graph).ok()?.into_owned();
-        Some((graph, solved, omitted))
-    })
+) -> Result<Option<ReducedRegion>, String> {
+    for (graph, omitted) in omission_levels(region, instances, max, &[]) {
+        if let Some(solved) = field_budget_retry(solve::saturate(&graph).map(solve::Saturation::into_owned))? {
+            return Ok(Some((graph, solved, omitted)));
+        }
+    }
+    Ok(None)
 }
 
 /// Keep scalar, register, and value facts when even local field constraints
 /// cannot be closed. Node IDs stay unchanged for signatures and IR witnesses.
 fn omit_fields(graph: &mut Graph, error: String, allowed: bool) -> Result<solve::Saturation<'static>, String> {
-    if !allowed || !error.contains("field") || !error.contains("budget") { return Err(error); }
+    if !allowed || !is_field_budget(&error) { return Err(error); }
     graph.fields.clear();
     graph.field_origins.clear();
     Ok(solve::saturate(graph)?.into_owned())
@@ -1005,19 +1025,21 @@ fn analyze_impl(
                 if imported_widened && let Some(stats) = attempts.as_deref_mut() { stats.inherited_widening_without_retry += 1; }
                 solved
             }
-            Err(error) if fallbacks && error.contains("budget") => {
-                let retry = error.contains("affine field projection").then(|| {
+            Err(error) if fallbacks && is_field_budget(&error) => {
+                let retry = if error.starts_with("affine field projection") {
                     if let Some(stats) = attempts.as_deref_mut() { stats.widened_retries += 1; }
                     let _kernel = Timer::new(kernel);
-                    solve::saturate_widened_profiled(&region, phases)
-                });
+                    field_budget_retry(solve::saturate_widened_profiled(&region, phases))?
+                } else {
+                    None
+                };
                 match retry {
-                    Some(Ok(solved)) => {
+                    Some(solved) => {
                         widened = true;
                         solved
                     }
-                    Some(Err(_)) | None => {
-                        if let Some((graph, solved, dropped)) = reduced_region(&region, &instances, MAX_SUMMARY_NODES) {
+                    None => {
+                        if let Some((graph, solved, dropped)) = reduced_region(&region, &instances, MAX_SUMMARY_NODES)? {
                             if let Some(stats) = attempts.as_mut() { stats.omission_recoveries += 1; }
                             reduced_graph = Some(graph);
                             omitted = dropped;
@@ -1412,11 +1434,23 @@ mod tests {
     #[test]
     fn subthreshold_imports_can_degrade_to_a_local_region() -> Result<(), String> {
         let (g, instances, signature) = region();
-        let (graph, solved, omitted) = reduced_region(&g, &instances, MAX_SUMMARY_NODES).ok_or("no local fallback")?;
+        let (graph, solved, omitted) = reduced_region(&g, &instances, MAX_SUMMARY_NODES)?.ok_or("no local fallback")?;
         assert_eq!(omitted, [0, 1]);
         let projected = summary::project(&graph, &solved, &signature, |_| None, 1_000)?;
         assert_eq!(offsets(&projected), BTreeSet::from([100]));
         Ok(())
+    }
+
+    #[test]
+    fn field_budget_retries_propagate_non_budget_errors() {
+        let allocation_error = "allocating sketches for 42 nodes: memory allocation failed";
+        assert_eq!(field_budget_retry::<()>(Err(allocation_error.into())).err().as_deref(), Some(allocation_error));
+
+        let (mut g, instances, _) = region();
+        g.affine(Affine { base: Node(0), result: Node(1), delta: 1,
+            width: Width::B32, kind: crate::model::AffineKind::Alignment });
+        let error = reduced_region(&g, &instances, MAX_SUMMARY_NODES).err().expect("invalid local affine must propagate");
+        assert!(error.starts_with("invalid affine displacement"), "{error}");
     }
 
     #[test]
@@ -1432,7 +1466,7 @@ mod tests {
         let kept = |&(a, b): &(Node, Node)| !inside(a) && !inside(b);
         assert_eq!(reduced.subtypes, g.subtypes.iter().copied().filter(kept).collect());
         // The retry takes the first level whose region solves, and names what it omitted.
-        let (graph, solved, omitted) = reduced_region(&g, &instances, 16).ok_or("no reduced region")?;
+        let (graph, solved, omitted) = reduced_region(&g, &instances, 16)?.ok_or("no reduced region")?;
         assert_eq!(graph.fields, reduced.fields);
         assert_eq!(omitted, [0]);
         assert_eq!(solved.types.len(), g.count);

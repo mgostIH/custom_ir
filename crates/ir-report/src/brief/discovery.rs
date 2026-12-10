@@ -82,9 +82,9 @@ fn named(out: &mut impl Write, input: &Input<'_>, address: Address) -> io::Resul
 
 pub(super) fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     let discovery = input.discovery;
-    if discovery.edges().is_empty() && discovery.diagnostics.is_empty() { return Ok(()); }
+    let roots = input.supplements.report_roots;
     let mut targets = BTreeMap::<Address, Target<'_>>::new();
-    for edge in discovery.edges() {
+    for edge in roots.is_none().then(|| discovery.edges()).into_iter().flatten() {
         let target = targets.entry(edge.target).or_default();
         target.direct |= edge.evidence == EdgeEvidence::Direct;
         target.entry_requested |= matches!(edge.evidence,
@@ -95,13 +95,15 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     // Observed diagnostics already have their own edge witnesses.
     let mut diagnostics: Vec<_> = discovery.diagnostics.iter().filter(|diag| {
         !matches!(diag.kind, DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry | DiagnosticKind::MxcsrControlGuard)
+            && roots.is_none_or(|roots| roots.contains(&diag.function)
+                && diag.target == Some(diag.function) && !discovery.functions.contains_key(&diag.function))
     }).collect();
     diagnostics.sort_unstable();
     diagnostics.dedup();
     for diag in &diagnostics {
         if let Some(address) = diag.target {
             let target = targets.entry(address).or_default();
-            target.entry_requested |= diag.kind == DiagnosticKind::FunctionLimit;
+            target.entry_requested |= roots.is_some() || diag.kind == DiagnosticKind::FunctionLimit;
             target.record(diag.function, diag.source, Evidence::Diagnostic(&diag.kind));
         }
     }
@@ -120,6 +122,7 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             }
         }
     }
+    if targets.is_empty() && diagnostics.is_empty() { return Ok(()); }
 
     writeln!(out, "\nDiscovery (observed = individual witnesses; exhaustiveness applies only to the resolver round; \
         repeated sites summarized, exact witnesses: --format dossier):")?;
