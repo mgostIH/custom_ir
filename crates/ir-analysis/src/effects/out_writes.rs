@@ -75,6 +75,9 @@ fn distinct(field: MemoryRegion, access: MemoryRegion) -> bool {
         return field.within_fresh() && access.within_fresh();
     }
     if let (RegionBase::Fresh(a), RegionBase::Fresh(b)) = (field.base, access.base) && a != b {
+        // Different result registers from a single call may return the same
+        // allocation. Keep their facts separate, but do not assume disjointness.
+        if a.block == b.block { return false; }
         return field.within_fresh() && access.within_fresh();
     }
     field.base == access.base && field.address_width == access.address_width
@@ -208,8 +211,7 @@ impl Fields {
     }
 
     pub(super) fn read_dispatch(&self, address: Option<Origins>, access: Access) -> Option<(u64, bool)> {
-        let set = address?;
-        let at = set.single().or_else(|| super::origin::fresh_origin(set).map(|(loc, _)| loc))
+        let at = address?.single()
             .filter(|loc| loc.step == 0 && !loc.residue() && loc.arithmetic == AddressArithmetic::Native)?;
         let region = at.access(access.width);
         let field = self.0.iter().find(|field| field.region == region && field.access.endian == access.endian

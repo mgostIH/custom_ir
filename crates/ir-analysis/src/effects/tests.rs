@@ -410,3 +410,212 @@ fn an_overflowing_region_merges_into_its_neighbor() {
     assert!(insert_region(&mut strict, &mut unknown, &mut causes, Some(at(0x0200_0010)), 2, UnknownCause::CalleeRebase));
     assert!(unknown);
 }
+
+fn analyze_fixture(
+    functions: &BTreeMap<Address, ir_core::ast::Function>,
+    abi: &arch_common::Abi<'_>,
+    imports: &BTreeMap<Address, crate::module::Scheme>,
+    declared: Option<Address>,
+) -> Result<(crate::Analysis, BTreeMap<Address, crate::module::Scheme>), String> {
+    let mut exports = BTreeMap::new();
+    let code = crate::extract::CodeFacts {
+        value: &|_| false, dead: &|_, _| false, declared_body: &|a| declared == Some(a),
+        depends_on_declarations: &|_| declared.is_some(), return_bounds: None,
+    };
+    let analysis = crate::module::analyze_region(functions, abi, 10_000, &BTreeMap::new(), None, crate::module::Region {
+        imports, wanted: &functions.keys().copied().collect(), exports: &mut exports, code: Some(&code),
+        times: &mut Default::default(), frame_contract: Default::default(), guard: None,
+        counts: &mut Default::default(), footprint_only: false,
+    })?;
+    Ok((analysis, exports))
+}
+
+fn fixture_address(pc: u64) -> Address { Address { context: ContextId(0), pc } }
+
+const DECLARED_SINK: (u64, &str) = (8192, "fn @sink() -> () { entry: trap_exit[7] }");
+const SINK_STORE: u64 = 0x300_0000;
+const LOOP_STORE: u64 = 0x300_1000;
+
+fn sink_fixture(programs: &[(u64, &str)]) -> Result<BTreeMap<Address, Effects>, String> {
+    let functions = programs.iter().copied().chain([DECLARED_SINK])
+        .map(|(pc, body)| Ok((fixture_address(pc), ir_core::text::parse(body)?)))
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
+    let abi = &arch_gba::AAPCS;
+    let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), Some(fixture_address(DECLARED_SINK.0)))?;
+    super::summarize(&functions, &analysis, abi)
+}
+
+#[test]
+fn mixed_returns_omit_declared_sink_effects_but_keep_sink_free_cycles() -> Result<(), String> {
+    let code = format!("fn @mixed(%return: bv1, %stop: bv1) -> () {{
+        entry: br_if %return, done, other
+        other: br_if %stop, sink, spin
+        sink:
+            write_reg[5, bv32] 7:bv32
+            write_mem[bv32, le, align=4] {SINK_STORE}:bv32, 7:bv32
+            call 0:bv32, 8192:bv32, done
+        spin:
+            write_reg[6, bv32] 3:bv32
+            write_mem[bv32, le, align=4] {LOOP_STORE}:bv32, 3:bv32
+            jump spin
+        done: ret
+    }}");
+    let effects = sink_fixture(&[(4096, &code)])?;
+    let e = &effects[&fixture_address(4096)];
+    assert!(e.normal_return_only && !e.unknown_memory_write);
+    assert_eq!(e.memory_writes.iter().map(|r| r.base).collect::<Vec<_>>(), [RegionBase::Global(LOOP_STORE)]);
+    assert!(e.register_outputs.contains(&RegId(6)) && !e.register_outputs.contains(&RegId(5)));
+    Ok(())
+}
+
+#[test]
+fn declared_sink_wrappers_must_reach_the_sink_instead_of_spinning() -> Result<(), String> {
+    let effects = sink_fixture(&[
+        (4096, "fn @sink_or_loop(%stop: bv1) -> () {
+            entry: br_if %stop, sink, spin
+            sink: call 0:bv32, 8192:bv32, spin
+            spin: jump spin
+        }"),
+        (12288, "fn @only_sink() -> () {
+            entry: call 0:bv32, 8192:bv32, spin
+            spin: jump spin
+        }"),
+    ])?;
+    assert!(!effects[&fixture_address(4096)].declared_noreturn);
+    assert!(effects[&fixture_address(12288)].declared_noreturn);
+    Ok(())
+}
+
+#[test]
+fn caller_widens_a_pruned_callee_on_its_trapping_and_looping_paths() -> Result<(), String> {
+    let mixed = format!("fn @mixed(%stop: bv1) -> () {{
+        entry: br_if %stop, sink, done
+        sink:
+            write_mem[bv32, le, align=4] {SINK_STORE}:bv32, 7:bv32
+            call 0:bv32, 8192:bv32, done
+        done: ret
+    }}");
+    for (continuation, widened) in [
+        ("ret", false),
+        ("trap_exit[9]", true),
+        ("jump next", true),
+        ("br_if %good, out, trap\n out: ret\n trap: trap_exit[9]", true),
+        ("call 0:bv32, 16384:bv32, impossible\n impossible: ret", true),
+    ] {
+        let caller = format!("fn @caller(%good: bv1) -> () {{
+            entry: call 0:bv32, 4096:bv32, next
+            next: {continuation}
+        }}");
+        let effects = sink_fixture(&[(4096, &mixed), (12288, &caller), (16384, "fn @trap() -> () { entry: trap_exit[9] }")])?;
+        let callee = &effects[&fixture_address(4096)];
+        assert!(callee.normal_return_only && callee.memory_writes.is_empty() && !callee.unknown_memory_write);
+        let caller = &effects[&fixture_address(12288)];
+        assert!(!caller.declared_noreturn);
+        assert_eq!((caller.unknown_call, caller.unknown_memory_read, caller.unknown_memory_write),
+            (widened, widened, widened), "{continuation}");
+        assert_eq!(caller.unknown_causes.write.contains(UnknownCause::UnknownCall), widened, "{continuation}");
+    }
+    Ok(())
+}
+
+#[test]
+fn writing_through_a_second_factory_result_kills_the_first_results_field() -> Result<(), String> {
+    use crate::project::contracts::Allocation;
+    use ir_core::text::parse;
+    use std::sync::Arc;
+    let abi = &arch_x86::SYSV;
+    let (factory, alloc, caller) = (fixture_address(4096), fixture_address(8192), fixture_address(12288));
+    let functions = BTreeMap::from([
+        (factory, parse("fn @factory() -> () {
+            entry:
+                write_reg[7, bv64] 8:bv64
+                call 0:bv32, 8192:bv64, init
+            init:
+                %p: bv64 = read_reg[0, bv64]
+                write_mem[bv64, le, align=8] %p, 42:bv64
+                write_reg[2, bv64] %p
+                ret
+        }")?),
+        (alloc, parse("fn @allocate() -> () {
+            entry:
+                %size: bv64 = read_reg[7, bv64]
+                %p: bv64 = havoc[bv64]
+                write_reg[0, bv64] %p
+                ret
+        }")?),
+    ]);
+    let (analysis, schemes) = analyze_fixture(&functions, abi, &BTreeMap::new(), None)?;
+    let transfers = super::Transfers { allocators: BTreeMap::from([(alloc, Allocation::Allocate {
+        bytes: 7, count: None, result: 0, nullable: false, zeroed: false,
+    })]), ..Default::default() };
+    let effects = super::summarize_region(&functions, &analysis, abi, &BTreeMap::new(), &transfers, &BTreeMap::new(), Default::default())?.effects;
+    assert!(abi.results.iter().all(|reg| effects[&factory].out_writes.iter()
+        .any(|field| field.register == *reg && field.return_min_bytes == Some(8))));
+    let imports = BTreeMap::from([(factory, Arc::new(effects[&factory].clone()))]);
+    for (store, survives) in [("", true), ("write_mem[bv64, le, align=8] %p, 99:bv64", false)] {
+        let f = parse(&format!("fn @caller() -> () {{
+            entry: call 0:bv32, 4096:bv64, next
+            next:
+                %p: bv64 = read_reg[2, bv64]
+                %is_null: bv1 = eq %p, 0:bv64
+                br_if %is_null, null, success
+            success:
+                {store}
+                ret
+            null:
+                write_reg[0, bv64] 0:bv64
+                ret
+        }}"))?;
+        let functions = BTreeMap::from([(caller, f)]);
+        let (analysis, _) = analyze_fixture(&functions, abi, &schemes, None)?;
+        let e = super::summarize_region(&functions, &analysis, abi, &imports, &Default::default(),
+            &BTreeMap::new(), Default::default())?.effects;
+        assert_eq!(e[&caller].out_writes.iter().any(|field| field.register == RegId(0) && field.offset == 0
+            && field.return_min_bytes == Some(8)), survives, "{store}: {:?}", e[&caller].out_writes);
+        if !survives {
+            let writes = &e[&caller].memory_writes;
+            assert_eq!(writes.len(), 1, "{writes:?}");
+            assert!(writes.iter().any(|r| matches!(r.base, RegionBase::Fresh(site) if site.register == RegId(2))));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn counted_allocation_must_fit_the_pointer_width() -> Result<(), String> {
+    use crate::project::contracts::Allocation;
+    use ir_core::text::parse;
+    let (caller, alloc) = (fixture_address(4096), fixture_address(8192));
+    let allocator = parse("fn @allocate() -> () {
+        entry:
+            %bytes: bv32 = read_reg[0, bv32]
+            %count: bv32 = read_reg[1, bv32]
+            %p: bv32 = havoc[bv32]
+            write_reg[0, bv32] %p
+            ret
+    }")?;
+    let transfers = super::Transfers { allocators: BTreeMap::from([(alloc, Allocation::Allocate {
+        bytes: 0, count: Some(1), result: 0, nullable: false, zeroed: false,
+    })]), ..Default::default() };
+    let abi = &arch_gba::AAPCS;
+    for (count, admitted) in [(65535, true), (65536, false)] {
+        let f = parse(&format!("fn @caller() -> () {{
+            entry:
+                write_reg[0, bv32] 65536:bv32
+                write_reg[1, bv32] {count}:bv32
+                call 0:bv32, 8192:bv32, next
+            next:
+                %p: bv32 = read_reg[0, bv32]
+                write_mem[bv32, le, align=4] %p, 42:bv32
+                ret
+        }}"))?;
+        let functions = BTreeMap::from([(caller, f), (alloc, allocator.clone())]);
+        let analysis = crate::analyze(&functions, abi)?;
+        let effects = super::summarize_region(&functions, &analysis, abi, &BTreeMap::new(), &transfers,
+            &BTreeMap::new(), Default::default())?.effects;
+        let e = &effects[&caller];
+        assert_eq!(e.fresh_results.get(&RegId(0)).copied(), admitted.then_some(65536 * count));
+        assert_eq!(e.memory_writes.iter().any(|r| matches!(r.base, RegionBase::Fresh(_))), admitted);
+    }
+    Ok(())
+}

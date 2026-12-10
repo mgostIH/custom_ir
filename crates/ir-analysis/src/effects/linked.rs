@@ -568,27 +568,30 @@ impl ExportSummary {
         }
     }
 
-    /// An export resting on declarations transports only its scoped return
+    /// Transport only the declared non-returning interface or scoped return
     /// claims. It says nothing about register preservation, memory, or types.
-    pub fn declared_remainders(scheme: &Scheme, abi: &arch_common::Abi<'_>) -> Option<Self> {
+    pub fn declared_interface(scheme: &Scheme, abi: &arch_common::Abi<'_>) -> Option<Self> {
         let returns = scheme.return_values();
+        let declared_noreturn = scheme.interface().declared_noreturn;
         let remainder_claims: Vec<_> = returns.remainder_claims()
             .filter(|claim| claim.scoped.basis.transport == RemainderTransport::Local
                 && claim.scoped.basis.trust != crate::value::RemainderTrust::ProvedReceipt).cloned().collect();
-        if remainder_claims.is_empty() {
+        if remainder_claims.is_empty() && !declared_noreturn {
             return None;
         }
         let mut unknown_causes = UnknownCauses::default();
         unknown_causes.both(UnknownCause::UnknownCall);
+        let mut interface = crate::extract::fallback_interface(abi);
+        interface.declared_noreturn = declared_noreturn;
         Some(Self {
             effects: WireEffects {
                 flags: ["unknown_call", "unknown_memory_read", "unknown_memory_write", "can_return", "declared"]
-                    .into_iter().map(str::to_owned).collect(),
+                    .into_iter().filter(|&flag| !declared_noreturn || flag != "can_return").map(str::to_owned).collect(),
                 unknown_causes,
                 ..WireEffects::default()
             },
-            interface: WireInterface::new(&crate::extract::fallback_interface(abi)),
-            returns: WireReturns { mode: returns.mode(), remainder_claims, ..WireReturns::default() },
+            interface: WireInterface::new(&interface),
+            returns: WireReturns { mode: returns.mode(), remainder_claims, never: declared_noreturn, ..WireReturns::default() },
             structure: None,
         })
     }

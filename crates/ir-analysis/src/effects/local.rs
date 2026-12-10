@@ -71,6 +71,13 @@ impl<'a> Imports<'a> {
         let wider = generic.is_some_and(|generic| (variant.0 && !generic.0) || (variant.1 && !generic.1) || (variant.2 && !generic.2));
         (!wider).then_some(key)
     }
+
+    pub(super) fn has_pruned_footprints(self) -> bool {
+        self.generic.values().any(|e| e.normal_return_only)
+            || self.variants.is_some_and(|variants| variants.values().any(|by_key| {
+                by_key.values().any(|e| e.normal_return_only)
+            }))
+    }
 }
 
 /// A variant whose entry condition the call site proves. The register value
@@ -96,6 +103,8 @@ pub(super) struct Call<'a> {
     pub(super) alternatives: FxHashMap<RegId, Origins>,
     pub(super) token: Option<bool>,
     pub(super) returning_writes: Option<&'a BTreeSet<RegId>>,
+    /// The caller can omit declared sink paths from the footprint at this call.
+    pub(super) returning_scope: bool,
     /// For a trampoline call with proved targets, each target and its summary:
     /// imported in place of `callee`'s memory effects and flags.
     pub(super) through: Vec<(Address, Callee<'a>)>,
@@ -145,50 +154,45 @@ impl Call<'_> {
     }
 }
 
+#[derive(Default)]
+struct Scope {
+    sinks: Option<Vec<bool>>,
+    returning: Option<Vec<bool>>,
+    saw_sink: bool,
+}
+
 /// An opt-in sink has no normal continuation. Retain the pre-sink effects
-/// when there is no modeled return, and keep every path to a return or an
-/// independently unresolved exit when there is one.
-fn normal_scope(f: &Function, key: Address, analysis: &Analysis, transfers: &Transfers) -> Option<(Vec<bool>, bool)> {
+/// when there is no modeled return, otherwise omit only inevitable sinks.
+fn normal_scope(f: &Function, key: Address, analysis: &Analysis) -> Scope {
     let ranges = &analysis.ranges[&key];
-    let sink = |block: BlockId, term: &Term| ranges.ends(block)
-        && crate::extract::destination(term).is_some_and(|a| analysis.declared_noreturn.contains(&a));
-    if analysis.declared_noreturn.is_empty() || !f.blocks.iter().enumerate()
-        .any(|(n, b)| sink(BlockId(n as u32), &b.term) && ranges.reachable(BlockId(n as u32)))
-    {
-        return None;
-    }
     let frame = &analysis.frames[&key];
-    let mut preds = vec![Vec::new(); f.blocks.len()];
-    let mut pending = Vec::new();
-    let mut returning = false;
-    let mut keep = vec![false; f.blocks.len()];
-    for (n, b) in f.blocks.iter().enumerate() {
+    let sink = |id, term: &Term| ranges.ends(id)
+        && crate::extract::destination(term).is_some_and(|a| analysis.declared_noreturn.contains(&a));
+    let returns = |id, term: &Term| matches!(term, Term::Return(_))
+        || frame.machine_returns.contains_key(&id) || frame.fixed_returns.contains_key(&id);
+    let mut saw_sink = false;
+    let mut saw_return = false;
+    let mut saw_call = false;
+    for (n, block) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
         if !ranges.reachable(id) { continue; }
-        returning |= matches!(b.term, Term::Return(_)) || frame.machine_returns.contains_key(&id)
-            || frame.fixed_returns.contains_key(&id);
-        if !sink(id, &b.term) && (matches!(b.term, Term::Return(_) | Term::TrapExit(_))
-            || matches!(b.term, Term::IndirectJump { .. }) && !transfers.dead.contains(&(key, id))
-            || b.insts.iter().any(|i| matches!(i.op, Op::Trap(ir_core::ast::TrapReason::Unimplemented))))
-        {
-            keep[n] = true;
-            pending.push(n);
-        }
-        for (i, edge) in b.term.edges().enumerate() {
-            if ranges.reachable_edge(f, id, i) { preds[edge.block.0 as usize].push(n); }
-        }
+        saw_sink |= sink(id, &block.term);
+        saw_return |= returns(id, &block.term);
+        saw_call |= matches!(block.term, Term::Call { .. });
     }
-    let mixed = returning;
-    if mixed {
-        while let Some(n) = pending.pop() {
-            for &p in &preds[n] {
-                if !std::mem::replace(&mut keep[p], true) { pending.push(p); }
-            }
-        }
-    } else {
-        keep.fill(true);
-    }
-    Some((keep, mixed))
+    let edge = |id, i| ranges.reachable_edge(f, id, i);
+    let exit = |id, b: &ir_core::ast::Block| {
+        if !ranges.reachable(id) || b.insts.iter().any(|i| matches!(i.op, Op::Trap(_))) { Some(false) }
+        else if sink(id, &b.term) { Some(true) }
+        else { None }
+    };
+    let sinks = (saw_sink && saw_return).then(|| crate::extract::must_reach(f, exit, edge));
+    // A pruned callee footprint suffices only when the caller can itself
+    // project onto normal returns and their declared sink alternatives.
+    let returning = (saw_return && saw_call).then(|| crate::extract::must_reach(f, |id, b| {
+        exit(id, b).or_else(|| returns(id, &b.term).then_some(true))
+    }, edge));
+    Scope { sinks, returning, saw_sink }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -202,6 +206,7 @@ pub(super) fn local<'a, 'r>(
     sources: Option<&BTreeMap<Address, Provenance>>,
     budget: &mut Budget,
     transfers: &Transfers,
+    may_project: bool,
 ) -> Result<(Effects, Vec<Call<'a>>), String> {
     let dead = &transfers.dead;
     let ranges = analysis
@@ -296,7 +301,7 @@ pub(super) fn local<'a, 'r>(
             .filter_map(|(&(_, id), &node)| Some((node, values.get(&id)?.current?)))
             .collect()
     };
-    let scope = normal_scope(f, key, analysis, transfers);
+    let scope = if may_project { normal_scope(f, key, analysis) } else { Scope::default() };
     let allocator = transfers.allocators.get(&key).copied();
     let declared_noreturn = analysis.declared_noreturn.contains(&key);
     let mut effects = Effects {
@@ -305,11 +310,11 @@ pub(super) fn local<'a, 'r>(
         fixed_return: analysis.fixed_writes.get(&key)
             .map(|&(bit, _)| FixedReturnCoverage { bit, bounded: None }),
         dispatch_loads,
-        declared: scope.is_some() || declared_noreturn || allocator.is_some(),
+        declared: scope.saw_sink || declared_noreturn || allocator.is_some(),
         declared_noreturn,
         allocator,
         may_retire: matches!(allocator, Some(crate::project::contracts::Allocation::Release { .. } | crate::project::contracts::Allocation::Resize { .. })),
-        normal_return_only: scope.as_ref().is_some_and(|(_, mixed)| *mixed),
+        normal_return_only: scope.sinks.is_some(),
         ..Effects::default()
     };
     effects.preserved_registers.clone_from(&frame.preserved_registers);
@@ -343,7 +348,7 @@ pub(super) fn local<'a, 'r>(
             continue;
         };
         let block = BlockId(n as u32);
-        if scope.as_ref().is_some_and(|(active, mixed)| *mixed && !active[n]) {
+        if scope.sinks.as_ref().is_some_and(|sinks| sinks[n]) {
             if let Some(target) = crate::extract::destination(&body.term) {
                 effects.direct_callees.insert(target);
                 effects.linked |= imports.and_then(|m| m.generic.get(&target)).is_some_and(|e| e.linked);
@@ -708,6 +713,7 @@ pub(super) fn local<'a, 'r>(
                         overwritten: state.overwritten,
                         token: analysis.calls[&(key, block)].return_token_bit,
                         returning_writes: analysis.returning_writes_at(key, block, target),
+                        returning_scope: scope.returning.as_ref().is_some_and(|returning| returning[n]),
                         through,
                     });
                 } else {

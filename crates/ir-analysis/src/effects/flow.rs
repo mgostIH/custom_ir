@@ -120,8 +120,10 @@ impl State {
             let origin = self.regs.get(&reg).copied().and_then(|set| narrowed(set, || ranges.register(block, reg)));
             if null_noop && origin.and_then(Origins::constant) == Some(0) { return; }
             if let Some((at, _)) = origin.and_then(fresh_origin) && at.offset == 0
-                && let RegionBase::Fresh(site) = at.base && self.fresh.remove(&site)
+                && let RegionBase::Fresh(site) = at.base && self.fresh.contains(&site)
             {
+                // Other results of the same call may designate this allocation.
+                self.fresh.retain(|other| other.block != site.block);
                 self.fields.retain_live(&self.fresh);
                 return;
             }
@@ -628,8 +630,8 @@ fn repeated_calls(f: &Function) -> BTreeSet<BlockId> {
         .flatten().filter(|&n| matches!(f.blocks[n].term, Term::Call { .. })).map(|n| BlockId(n as u32)).collect()
 }
 
-fn direct_birth(callee: &Effects, state: &State, ranges: &ValueAnalysis, id: BlockId) -> Option<(RegId, u64, bool)> {
-    let Allocation::Allocate { bytes, count, result, nullable, .. } = callee.allocator? else { return None; };
+fn direct_birth(callee: &Effects, state: &State, ranges: &ValueAnalysis, id: BlockId, pointer: Width) -> Option<(RegId, u64, bool)> {
+    let allocation @ Allocation::Allocate { bytes, count, result, nullable, .. } = callee.allocator? else { return None; };
     let bounds = |r: u16| {
         let reg = RegId(r);
         state.regs.get(&reg).and_then(|set| set.constant()).map(|n| (n, n))
@@ -637,8 +639,9 @@ fn direct_birth(callee: &Effects, state: &State, ranges: &ValueAnalysis, id: Blo
     };
     let (low, high) = bounds(bytes)?;
     let (first, last) = match count { Some(r) => bounds(r)?, None => (1, 1) };
-    high.checked_mul(last)?;
-    let size = low.checked_mul(first)?;
+    allocation.requested_extent(pointer, |r| Some(if r == bytes { high } else { last }))?;
+    // Both factors are bounded above by the admitted request.
+    let size = low * first;
     (size != 0).then_some((RegId(result), size, nullable))
 }
 
@@ -861,7 +864,7 @@ pub(super) fn origins<'a>(
                 } else { None };
                 state.retire(callee, id, ranges);
                 let birth = if repeated.as_ref().is_some_and(|set| !set.contains(&id)) {
-                    callee.and_then(|callee| direct_birth(callee, &state, ranges, id))
+                    callee.and_then(|callee| direct_birth(callee, &state, ranges, id, width))
                 } else { None };
                 if !state.fields.is_empty() {
                     budget.spend(callee.map_or(1, |e| e.memory_writes.len()))?;

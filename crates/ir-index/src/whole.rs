@@ -2348,10 +2348,10 @@ fn build_once(
         let scheme = published.schemes.remove(export);
         let summary = published.imports.get(export).filter(|e| !e.proved_receipt).zip(scheme.as_deref())
             .and_then(|(effects, scheme)| {
-                if !effects.has_returned_out_writes()
-                    && (effects.declared || scheme.return_values().remainder_claims().any(|claim| claim.scoped.basis.depends_on_declarations))
+                if effects.declared_noreturn || (!effects.has_returned_out_writes()
+                    && (effects.declared || scheme.return_values().remainder_claims().any(|claim| claim.scoped.basis.depends_on_declarations)))
                 {
-                    effects::ExportSummary::declared_remainders(scheme, abi)
+                    effects::ExportSummary::declared_interface(scheme, abi)
                 } else {
                     Some(effects::ExportSummary::new(effects, scheme))
                 }

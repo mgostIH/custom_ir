@@ -151,12 +151,7 @@ fn transfer(
     changed |= add_flag(&mut into.unknown_memory_write, unknown_write);
     // What arises at this call, noted at its terminator as well.
     let mut arose = UnknownCauses::default();
-    if from.normal_return_only && into.declared_noreturn {
-        changed |= add_flag(&mut into.unknown_call, true);
-        changed |= add_flag(&mut into.unknown_memory_read, true);
-        changed |= add_flag(&mut into.unknown_memory_write, true);
-        arose.both(UnknownCause::UnknownCall);
-    }
+    changed |= widen_pruned(into, call, from.normal_return_only, &mut arose);
     changed |= add_flag(&mut into.normal_return_only, from.normal_return_only);
     changed |= add_flag(&mut into.may_retire, from.may_retire);
     if !from.mode_matches(call.token) {
@@ -248,6 +243,14 @@ fn transfer_through(
     Ok(changed)
 }
 
+fn widen_pruned(into: &mut Effects, call: &Call<'_>, pruned: bool, arose: &mut UnknownCauses) -> bool {
+    if !pruned || (into.can_return && call.returning_scope) { return false; }
+    arose.both(UnknownCause::UnknownCall);
+    add_flag(&mut into.unknown_call, true)
+        | add_flag(&mut into.unknown_memory_read, true)
+        | add_flag(&mut into.unknown_memory_write, true)
+}
+
 fn transfer_self(
     into: &mut Effects,
     call: &Call<'_>,
@@ -270,6 +273,7 @@ fn transfer_self(
     }
     let mut changed = into.nested_clobbers.len() != before;
     let mut arose = UnknownCauses::default();
+    changed |= widen_pruned(into, call, into.normal_return_only, &mut arose);
     if !into.mode_matches(call.token) {
         changed |= add_flag(&mut into.unresolved_indirect, true);
         changed |= add_flag(&mut into.unknown_memory_read, true);
@@ -343,6 +347,7 @@ pub(super) fn summarize_impl<'a>(
     memory: MemoryContract,
 ) -> Result<Run<'a>, String> {
     let keep_origins = imports.is_none();
+    let may_project = !analysis.declared_noreturn.is_empty() || imports.is_some_and(Imports::has_pruned_footprints);
     if abi.pointer_width.bits() > 64 {
         return Err("effect summary pointer width exceeds 64 bits".into());
     }
@@ -362,7 +367,7 @@ pub(super) fn summarize_impl<'a>(
     for n in callee_first(&static_edges).into_iter().flatten() {
         let (&key, f) = bodies[n];
         let resident = |target: Address| done[indices[&target]].as_ref().map(|(e, _)| e);
-        let walked = local((key, f), analysis, abi, &indices, imports, &resident, sources, &mut budget, transfers)?;
+        let walked = local((key, f), analysis, abi, &indices, imports, &resident, sources, &mut budget, transfers, may_project)?;
         let mut walked = walked;
         walked.0.proved_receipt = transfers.proved_receipts.contains(&key);
         // A guarded receipt leaves the body in place. Record reliance on its

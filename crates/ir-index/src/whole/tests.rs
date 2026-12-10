@@ -316,7 +316,8 @@ fn declared_sink_excludes_only_its_cold_normal_return_paths() -> Result<(), Stri
     let unknown = &declared[&0x5000];
     assert!(unknown.declared && unknown.effects.unknown_call && unknown.effects.unknown_read && unknown.effects.unknown_write, "{unknown:?}");
     let open = &declared[&0x6000];
-    assert!(open.declared && open.effects.unresolved_indirect && !open.effects.unknown_call, "{open:?}");
+    assert!(open.declared && open.effects.unresolved_indirect && open.effects.unknown_call
+        && open.effects.unknown_read && open.effects.unknown_write, "{open:?}");
     let stopping = &declared[&0x7000];
     assert!(stopping.declared && stopping.effects.unknown_read && stopping.effects.unknown_write, "{stopping:?}");
     Ok(())

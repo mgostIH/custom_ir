@@ -437,7 +437,7 @@ impl ReturnPaths {
         let mut pending = Vec::new();
         let mut returns = vec![false; f.blocks.len()];
         for (n, b) in f.blocks.iter().enumerate() {
-            if reached.as_ref().is_some_and(|(active, _)| !active[n]) { continue; }
+            if reached.as_ref().is_some_and(|active| !active[n]) { continue; }
             if stops(&b.term) { continue; }
             for edge in b.term.edges() {
                 predecessors[edge.block.0 as usize].push(n);
@@ -493,16 +493,14 @@ impl ReturnPaths {
 
 /// Entry reachability with only declared non-returning calls cut. `None`
 /// leaves default analysis unchanged and avoids allocating a worklist.
-fn reached_before_sinks(f: &Function, stops: &impl Fn(&Term) -> bool) -> Option<(Vec<bool>, bool)> {
+fn reached_before_sinks(f: &Function, stops: &impl Fn(&Term) -> bool) -> Option<Vec<bool>> {
     if !f.blocks.iter().any(|b| stops(&b.term)) { return None; }
     let mut reached = vec![false; f.blocks.len()];
     let mut pending = vec![0];
-    let mut saw_sink = false;
     reached[0] = true;
     while let Some(n) = pending.pop() {
         let term = &f.blocks[n].term;
         if stops(term) {
-            saw_sink = true;
             continue;
         }
         for edge in term.edges() {
@@ -510,7 +508,48 @@ fn reached_before_sinks(f: &Function, stops: &impl Fn(&Term) -> bool) -> Option<
             if !std::mem::replace(&mut reached[next], true) { pending.push(next); }
         }
     }
-    Some((reached, saw_sink))
+    Some(reached)
+}
+
+/// Least fixed point of blocks guaranteed to reach an accepted exit.
+/// Other leaves and any cycle without a cut edge stay out of the result.
+pub(crate) fn must_reach(
+    f: &Function,
+    exit: impl Fn(BlockId, &Block) -> Option<bool>,
+    edge: impl Fn(BlockId, usize) -> bool,
+) -> Vec<bool> {
+    let mut predecessors = vec![Vec::new(); f.blocks.len()];
+    let mut remaining = vec![0; f.blocks.len()];
+    let mut reached = vec![false; f.blocks.len()];
+    let mut pending = Vec::new();
+    for (n, block) in f.blocks.iter().enumerate() {
+        let id = BlockId(n as u32);
+        match exit(id, block) {
+            Some(true) => {
+                reached[n] = true;
+                pending.push(n);
+            }
+            Some(false) => {}
+            None => {
+                for (i, next) in block.term.edges().enumerate() {
+                    if edge(id, i) {
+                        predecessors[next.block.0 as usize].push(n);
+                        remaining[n] += 1;
+                    }
+                }
+            }
+        }
+    }
+    while let Some(n) = pending.pop() {
+        for &pred in &predecessors[n] {
+            remaining[pred] -= 1;
+            if remaining[pred] == 0 {
+                reached[pred] = true;
+                pending.push(pred);
+            }
+        }
+    }
+    reached
 }
 
 /// Recompute only the resident functions; imported interfaces are fixed callee facts.
@@ -547,11 +586,11 @@ pub(crate) fn interfaces(
                 let stops = |term: &Term| destination(term).is_some_and(|callee| {
                     known.get(&callee).is_some_and(|i| i.declared_noreturn)
                 });
-                if reached_before_sinks(f, &stops).is_some_and(|(active, saw_sink)| {
-                    saw_sink && f.blocks.iter().zip(active).enumerate().all(|(n, (b, active))| !active
-                        || (!unmodeled(b) && !matches!(b.term, Term::TrapExit(_))
-                            && (!ordinary_exit(&b.term) || dead(a, BlockId(n as u32)))))
-                }) {
+                if f.blocks.iter().any(|b| stops(&b.term)) && must_reach(f, |_, b| {
+                    if b.insts.iter().any(|i| matches!(i.op, Op::Trap(_))) { Some(false) }
+                    else if stops(&b.term) { Some(true) }
+                    else { None }
+                }, |_, _| true)[0] {
                     known.get_mut(&a).expect("resident interface").declared_noreturn = true;
                     changed = true;
                 }

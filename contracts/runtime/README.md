@@ -22,10 +22,14 @@ imports, PE delay-load slots or ordinals without an explicit match.
 Add `--include-local-symbols` to bind statically linked runtime functions from
 the index's function table as well. This is a separate opt-in assumption about
 the implementation of each name, not a byte-level check. Local matches use
-exact raw symbols or exact demangled Rust/Itanium C++ names (`llvm-cxxfilt`
-required for mangled candidates). Ambiguous matches are errors. Optional
-`local_symbols` replaces a row's default local match with explicit aliases;
-it does not affect import matching.
+exact index names or exact demangled Rust/Itanium C++ names (`llvm-cxxfilt`
+required for mangled candidates). For SysV, also supply `--elf image.elf`:
+the generator checks the original file's SHA-1 and uses GNU `readelf` to
+reject collisions across all defined section-backed function symbols in
+both ELF symbol tables, including aliases not named in the function rows.
+For Win64, local matching is limited to the index's function rows.
+Optional `local_symbols` replaces a row's default local match with explicit
+aliases; it does not affect import matching.
 
 The first JSONL object is `{"version":1,"isa":"x86","abi":"sysv"}` or
 its `win64` counterpart. Each following object is a project
@@ -45,8 +49,10 @@ and unpublished fresh storage, but account for accesses through existing
 allocation pointers. Returning Win64 entries include reads and writes to
 the 32-byte caller-allocated home area. `noreturn` excludes only the normal
 continuation; throwing and termination helpers leave memory effects unknown.
-In a caller with a modeled normal return, code exclusive to a declared
-non-returning path is not part of its normal-return footprint.
+With a modeled normal return, only paths that must reach a declared sink
+are omitted from the effect footprint. Open exits, traps, and sink-free
+loops are retained. A caller with no modeled return cannot use a pruned
+callee footprint to bound the omitted effects.
 
 Allocator declarations also opt in to valid heap lifetimes: nonempty live
 allocations are disjoint from one another and from stack storage. Only

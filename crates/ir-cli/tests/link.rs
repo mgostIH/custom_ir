@@ -348,6 +348,64 @@ fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn linked_declared_sink_cuts_the_host_continuation() -> Result<()> {
+    use ir_analysis::project::contracts::{CalleeContract, DECLARED_CALLEE_CONTRACTS, DeclaredMemory};
+    let scratch = Scratch::new()?;
+    let (library, host, bare, exported, linked) = (scratch.path("fill.dll"), scratch.path("host.exe"),
+        scratch.path("bare.index"), scratch.path("declared.index"), scratch.path("linked.index"));
+    fs::write(&library, library_dll())?;
+    let mut image = PeBuilder::new(false);
+    let image_base = image.base;
+    image.entry = 0x1000;
+    image.imports = vec![ImportModule { name: "fill.dll", symbols: &[ImportSymbol::Name("fill")] }];
+    image.exports = vec![Export { name: Some("caller"), ordinal: 1, target: ExportTarget::Code(0x1000) }];
+    image.runtime_functions.push(RuntimeFunction {
+        code: 0x1000..0x1016, unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x42, 0, 0]),
+    });
+    image.section(".text", 0x1000, 0x200, CODE, vec![
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+        0xff, 0x15, 0xf6, 0x10, 0, 0, // call [fill]
+        0xc6, 0x05, 0xef, 0x1f, 0, 0, 1, // mov byte [rip+0x1fef], 1 (RVA 0x3000)
+        0x48, 0x83, 0xc4, 0x28, 0xc3,
+    ]);
+    image.section(".data", 0x3000, 0x800, READ_WRITE, vec![0; 16]);
+    fs::write(&host, image.build())?;
+
+    custom_ir(&["pe", &library, "--index-all", "--index-exports", "--index-out", &bare]);
+    let library_index = read(&bare)?;
+    let entry = row(&library_index, "fill").entry;
+    let project = scratch.0.join("project");
+    fs::create_dir_all(project.join("facts"))?;
+    fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+        "version": 1, "sha1": library_index.header.sha1, "isa": "x86", "abi": "win64",
+        "contracts": [DECLARED_CALLEE_CONTRACTS],
+    }))?)?;
+    fs::write(project.join("facts/contracts.jsonl"), serde_json::to_string(&CalleeContract {
+        address: entry, evidence: "synthetic termination contract".into(), reads: vec![], writes: vec![],
+        must_write: vec![], returns: vec![], allocator: None, noreturn: true,
+        memory_reads: DeclaredMemory::Unknown, memory_writes: DeclaredMemory::Unknown,
+    })?)?;
+    custom_ir(&["pe", &library, "--project", project.to_str().expect("UTF-8 path"), "--index-all",
+        "--index-exports", "--index-out", &exported]);
+    let lib = read(&exported)?;
+    let summary = lib.exports.as_ref().and_then(|table| table.symbols.iter()
+        .find(|sym| sym.entry == Some(entry))).and_then(|sym| sym.summary.as_ref()).expect("declared sink export");
+    let (effects, scheme) = summary.import(&[])?;
+    assert!(effects.declared_noreturn && effects.declared && effects.linked && !effects.can_return);
+    assert!(scheme.return_values().never());
+
+    let alone = scratch.path("alone.index");
+    custom_ir(&["pe", &host, "--index-all", "--index-out", &alone]);
+    let writes_after_call = |row: &FunctionSummary| row.accesses.iter().any(|a| a.base == image_base + 0x3000);
+    assert!(writes_after_call(row(&read(&alone)?, "caller")));
+    custom_ir(&["pe", &host, "--link", &format!("fill.dll={exported}"), "--index-all", "--index-out", &linked]);
+    let linked = read(&linked)?;
+    let caller = row(&linked, "caller");
+    assert!(caller.declared && caller.linked_library && !writes_after_call(caller), "{caller:?}");
+    Ok(())
+}
+
 /// `--reuse-index` replays the components whose inputs digest the same and
 /// writes the index a build without it writes: unchanged, and after the
 /// linked library changes one export.
@@ -739,13 +797,15 @@ fn factory_dll() -> Vec<u8> {
     image.build()
 }
 
-fn factory_host(overwrite: bool) -> Vec<u8> {
+fn factory_host(checked: bool, overwrite: bool) -> Vec<u8> {
     let mut image = PeBuilder::new(false);
     image.entry = 0x1000;
     image.imports = vec![ImportModule { name: "factory.dll", symbols: &[ImportSymbol::Name("make")] }];
     image.exports = vec![Export { name: Some("use_object"), ordinal: 1, target: ExportTarget::Code(0x1000) }];
     let mut code = vec![0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 0xf6, 0x10, 0, 0]; // call [factory]
-    code.extend([0x48, 0x85, 0xc0, 0x74, if overwrite { 12 } else { 9 }]); // test rax,rax; jz done
+    if checked {
+        code.extend([0x48, 0x85, 0xc0, 0x74, if overwrite { 12 } else { 9 }]); // test rax,rax; jz done
+    }
     if overwrite { code.extend([0xc6, 0x00, 0]); } // partial overwrite [rax]
     code.extend([0x48, 0x89, 0xc1, 0x48, 0x8b, 0x00, 0xff, 0x50, 0]); // mov rcx,rax; mov rax,[rax]; call [rax+0]
     code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
@@ -798,17 +858,18 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
         && f.return_min_bytes == Some(16)), "{factory:?}");
     let exports = made.exports.as_ref().expect("exports");
     assert_eq!(exports.tables.iter().map(|t| t.base).collect::<Vec<_>>(), [LIBRARY_BASE + 0x6000]);
-    for overwrite in [false, true] {
-        fs::write(&host, factory_host(overwrite))?;
-        let linked = scratch.path(if overwrite { "overwrite.index" } else { "linked.index" });
+    for (checked, overwrite, name) in [(true, false, "linked"), (false, false, "unchecked"), (true, true, "overwrite")] {
+        fs::write(&host, factory_host(checked, overwrite))?;
+        let linked = scratch.path(&format!("{name}.index"));
         custom_ir(&["pe", &host, "--index-all", "--link", &format!("factory.dll={index}"), "--index-out", &linked]);
         let linked = read(&linked)?;
         let f = row(&linked, "use_object");
         assert!(f.declared && f.linked_library);
         let dispatched = f.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("virtual slot");
-        assert_eq!(dispatched.evidence.linked_table.is_some(), !overwrite, "{dispatched:?}");
-        if !overwrite {
-            assert_eq!(dispatched.completeness, ir_index::Completeness::Corroborated);
+        let corroborated = checked && !overwrite;
+        assert_eq!(dispatched.evidence.linked_table.is_some(), corroborated, "{dispatched:?}");
+        assert_eq!(dispatched.completeness == ir_index::Completeness::Corroborated, corroborated, "{dispatched:?}");
+        if corroborated {
             assert!(dispatched.evidence.conditions.declared_body && dispatched.evidence.conditions.linked_library);
         }
     }

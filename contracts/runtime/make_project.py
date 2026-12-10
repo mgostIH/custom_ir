@@ -3,10 +3,12 @@
 
 import argparse
 import gzip
+import hashlib
 import json
 import re
 import subprocess
 from itertools import chain
+from os import environ
 from pathlib import Path
 
 
@@ -68,7 +70,53 @@ def demangled(names, by_symbol):
             yield before, after
 
 
-def bind_local(rows, bound, imported, by_symbol):
+def local_matches(names, by_symbol):
+    pairs = ((name, name) for name in sorted(names.keys() & by_symbol.keys()))
+    yield from chain(pairs, demangled(names, by_symbol))
+
+
+def elf_function_names(path, sha1):
+    image = path.read_bytes()
+    if hashlib.sha1(image).hexdigest() != sha1:
+        raise ValueError("--elf SHA-1 does not match the index")
+    if image[:6] != b"\x7fELF\x02\x01" or image[16:20] not in (
+        b"\x02\x00\x3e\x00", b"\x03\x00\x3e\x00",
+    ):
+        raise ValueError("--elf must be a little-endian x86-64 ELF executable or shared object")
+    result = subprocess.run(
+        ["readelf", "--wide", "--symbols", "--", str(path)],
+        check=True, capture_output=True, encoding="utf-8", errors="surrogateescape",
+        env={**environ, "LC_ALL": "C"},
+    )
+    if result.stderr:
+        raise ValueError(f"cannot verify ELF symbol tables: {result.stderr.strip()}")
+    names = {}
+    for line in result.stdout.split("\n"):
+        columns = line.split(maxsplit=7)
+        if len(columns) != 8 or columns[3] not in ("FUNC", "IFUNC") or not columns[6].isdigit():
+            continue
+        # readelf renders GNU version suffixes on dynamic symbols. Include
+        # those definitions in the ambiguity check under the unversioned name.
+        name = columns[7].partition("@")[0]
+        if name:
+            names.setdefault(name, set()).add(int(columns[1], 16))
+    return names
+
+
+def resolved_local_matches(names, by_symbol):
+    matched = {}
+    for raw, alias in local_matches(names, by_symbol):
+        if len(by_symbol[alias]) != 1 or len(names[raw]) != 1:
+            raise ValueError(f"ambiguous local runtime contract for {alias!r}")
+        symbol, body = by_symbol[alias][0]
+        address = next(iter(names[raw]))
+        if symbol in matched and matched[symbol] != address:
+            raise ValueError(f"ambiguous local runtime symbol {alias!r}")
+        matched[symbol] = address
+        yield symbol, body, address
+
+
+def bind_local(rows, bound, imported, by_symbol, elf_names):
     named = {}
     for row in rows:
         kind = row.get("kind")
@@ -79,25 +127,18 @@ def bind_local(rows, bound, imported, by_symbol):
         data = row["data"]
         context, address = data["entry"]
         if context == 0 and not data.get("declared") and address not in imported:
-            named.setdefault(data["name"], set()).add(address)
+            name = data["name"]
+            if elf_names is None or name in elf_names:
+                named.setdefault(name, set()).add(address)
     else:
         raise ValueError("truncated index function section")
-    matched = {}
-    pairs = ((name, name) for name in sorted(named.keys() & by_symbol.keys()))
-    for raw, alias in chain(pairs, demangled(named, by_symbol)):
-        if len(by_symbol[alias]) != 1 or len(named[raw]) != 1:
-            raise ValueError(f"ambiguous local runtime contract for {alias!r}")
-        symbol, body = by_symbol[alias][0]
-        address = next(iter(named[raw]))
-        if symbol in matched and matched[symbol] != address:
-            raise ValueError(f"ambiguous local runtime symbol {alias!r}")
+    for symbol, body, address in resolved_local_matches(named, by_symbol):
         if address in bound and bound[address] != {"address": [0, address], **body}:
             raise ValueError(f"conflicting local runtime contract for {symbol!r} at {address:#x}")
-        matched[symbol] = address
         bound[address] = {"address": [0, address], **body}
 
 
-def bind(index, pack, include_local_symbols=False):
+def bind(index, pack, include_local_symbols=False, *, elf=None):
     identity, by_symbol, local = read_pack(pack)
     with gzip.open(index, "rt", encoding="utf-8") as stream:
         rows = records(stream)
@@ -111,6 +152,15 @@ def bind(index, pack, include_local_symbols=False):
         sha1 = header["sha1"]
         if not isinstance(sha1, str) or len(sha1) != 40 or any(c not in "0123456789abcdef" for c in sha1):
             raise ValueError("invalid image SHA-1 in index header")
+        elf_names = None
+        if include_local_symbols and abi == "sysv":
+            if elf is None:
+                raise ValueError("--include-local-symbols for SysV requires --elf")
+            elf_names = elf_function_names(elf, sha1)
+            for _ in resolved_local_matches(elf_names, local):
+                pass  # Check aliases even when the index names neither definition.
+        elif elf is not None:
+            raise ValueError("--elf requires --include-local-symbols and a SysV index")
         bound = {}
         imported = set()
         # The ELF and PE loaders emit zero-size objects only for bound imports.
@@ -139,7 +189,7 @@ def bind(index, pack, include_local_symbols=False):
         else:
             raise ValueError("truncated index object section")
         if include_local_symbols and row["kind"] == "function":
-            bind_local(chain((row,), rows), bound, imported, local)
+            bind_local(chain((row,), rows), bound, imported, local, elf_names)
     manifest = {"version": 1, "sha1": sha1, "isa": isa, "abi": abi,
                 "contracts": ["declared-callee-contracts"]}
     return manifest, bound
@@ -152,9 +202,10 @@ def main():
     parser.add_argument("project", type=Path, help="new output project directory")
     parser.add_argument("--include-local-symbols", action="store_true",
                         help="also declare exact, unambiguous local runtime symbols")
+    parser.add_argument("--elf", type=Path, help="original ELF used to verify local SysV symbol aliases")
     args = parser.parse_args()
     try:
-        manifest, bound = bind(args.index, args.pack, args.include_local_symbols)
+        manifest, bound = bind(args.index, args.pack, args.include_local_symbols, elf=args.elf)
         args.project.mkdir()
         (args.project / "facts").mkdir()
         (args.project / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
