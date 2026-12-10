@@ -4,6 +4,9 @@ use serde_json::{Value, json};
 
 #[path = "support/eval_elf.rs"]
 mod fixture;
+#[path = "support/pe_fixture.rs"]
+#[allow(dead_code, reason = "this integration test only needs the PE builder")]
+mod pe_fixture;
 
 struct Fixture { dir: PathBuf, elf: PathBuf, index: PathBuf }
 
@@ -45,6 +48,111 @@ impl Drop for Fixture {
 }
 
 fn text(path: &Path) -> &str { path.to_str().expect("UTF-8 path") }
+
+#[test]
+fn thumb_eval_preserves_opaque_callee_saved_spills_but_rejects_data_use() {
+    let fixture = Fixture::new(false);
+    let rom = fixture.dir.join("spill.gba");
+    let mut image = vec![0; 0xc0];
+    for (offset, words) in [
+        (0xc0, [0xb510u16, 0x3001, 0xbd10]), // push {r4,lr}; adds r0,#1; pop {r4,pc}
+        (0xd0, [0x1900, 0x4770, 0]),       // adds r0,r0,r4; bx lr
+        (0xf0, [0x6820, 0x4770, 0]),       // ldr r0,[r4]; bx lr
+        (0x100, [0x2c00, 0xd000, 0x4770]), // cmp r4,#0; beq ...; bx lr
+        (0x110, [0x1c08, 0x4770, 0]),      // adds r0,r1,#0; bx lr
+    ] {
+        image.resize(offset, 0);
+        image.extend(words.into_iter().flat_map(u16::to_le_bytes));
+    }
+    image[0xe0..0xe8].copy_from_slice(&[0x04, 0x00, 0xa0, 0xe1, 0x1e, 0xff, 0x2f, 0xe1]); // ARM mov r0,r4; bx lr
+    fs::write(&rom, image).expect("opaque ROM fixture");
+    let eval = |entry| {
+        let run = fixture::invoke(&["eval", "--real", text(&rom), "--entry", entry, "--reg", "r0=25", "--format", "json"]);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        serde_json::from_slice::<Value>(&run.stdout).expect("eval verdict")
+    };
+    let restored = eval("0x080000c1");
+    assert_eq!(restored["verdict"]["kind"], "Returned", "{restored}");
+    assert_eq!(restored["final_regs"]["r0"], "0x1a", "{restored}");
+    assert!(restored["final_regs"]["r4"].is_null(), "{restored}");
+    for entry in ["0x080000d1", "0x080000e0", "0x080000f1", "0x08000101"] {
+        let rejected = eval(entry);
+        assert_eq!(rejected["verdict"]["kind"], "UnmodeledEvent", "{rejected}");
+        assert!(rejected["verdict"]["detail"].as_str().is_some_and(|s| s.contains("--reg r4=")), "{rejected}");
+    }
+    let undeclared = eval("0x08000111");
+    assert_eq!(undeclared["verdict"]["kind"], "UnmodeledEvent");
+    assert!(undeclared["verdict"]["detail"].as_str().is_some_and(|s| s.contains("r1")), "{undeclared}");
+}
+
+#[test]
+fn inspecting_thumb_sp_reports_opaque_spill_omissions_in_json_and_text() {
+    let fixture = Fixture::new(false);
+    let rom = fixture.dir.join("inspect-spill.gba");
+    let mut image = vec![0; 0xc0];
+    image.extend([0xb510u16, 0xbd10].into_iter().flat_map(u16::to_le_bytes)); // push {r4,lr}; pop {r4,pc}
+    fs::write(&rom, image).expect("opaque ROM fixture");
+    let eval = |format| {
+        let args = ["eval", "--real", text(&rom), "--entry", "0x080000c1",
+            "--stop-at", "0x080000c2", "--inspect-mem", "sp:8", "--format", format];
+        let run = fixture::invoke(&args);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        run.stdout
+    };
+    let run: Value = serde_json::from_slice(&eval("json")).expect("eval JSON");
+    assert_eq!(run["verdict"]["kind"], "StoppedAtPc", "{run}");
+    let memory = &run["inspected_memory"][0];
+    let address = memory["address"].as_u64().expect("concrete inspection address");
+    assert_eq!(run["final_regs"]["sp"], format!("{address:#x}"));
+    assert_eq!(*memory, json!({"register":"sp", "address":address, "requested_length":8,
+        "length":0, "truncated":true, "stopped_at_uninitialized_byte":true,
+        "preview":{"hex":"", "utf8":null, "utf16le":null}}));
+
+    let output = String::from_utf8(eval("text")).expect("eval text");
+    let inspection = output.lines().find(|line| line.starts_with("inspected_memory:")).expect("memory inspection");
+    for field in [r#""truncated":true"#, r#""stopped_at_uninitialized_byte":true"#, r#""hex":"""#] {
+        assert!(inspection.contains(field), "{inspection}");
+    }
+}
+
+#[test]
+fn win64_restores_opaque_rbx_from_register_home_area() {
+    use pe_fixture::{CODE, ENTRY_RVA, IMAGE_BASE, PeBuilder};
+
+    let fixture = Fixture::new(false);
+    let exe = fixture.dir.join("home-spill.exe");
+    let mut pe = PeBuilder::new(false);
+    pe.entry = ENTRY_RVA;
+    pe.section(".text", ENTRY_RVA, 0x200, CODE, vec![
+        0x48, 0x89, 0x5c, 0x24, 0x08, // mov [rsp+8], rbx
+        0xbb, 17, 0, 0, 0,           // mov ebx, 17
+        0x48, 0x8b, 0x5c, 0x24, 0x08, // mov rbx, [rsp+8]
+        0xb8, 42, 0, 0, 0,           // mov eax, 42
+        0xc3,                        // ret
+    ]);
+    fs::write(&exe, pe.build()).expect("Win64 home spill fixture");
+    let entry = IMAGE_BASE + u64::from(ENTRY_RVA);
+    let eval = |extra: &[&str]| {
+        let run = fixture::invoke(&[&["eval", "--pe", text(&exe), "--entry", &format!("{entry:#x}"),
+            "--format", "json"][..], extra].concat());
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        serde_json::from_slice::<Value>(&run.stdout).expect("eval JSON")
+    };
+    let run = eval(&[]);
+    assert_eq!(run["contracts"]["abi"], "win64");
+    assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+    assert_eq!(run["final_regs"]["rax"], "0x2a");
+    assert!(run["final_regs"]["rbx"].is_null(), "{run}");
+
+    let stopped = eval(&["--stop-at", &format!("{:#x}", entry + 5), "--inspect-mem", "rsp:16"]);
+    assert_eq!(stopped["verdict"]["kind"], "StoppedAtPc", "{stopped}");
+    let memory = &stopped["inspected_memory"][0];
+    assert_eq!(memory["requested_length"], 16);
+    assert_eq!(memory["length"], 8); // The concrete return slot precedes the opaque home slot.
+    assert_eq!(memory["preview"]["hex"].as_str().expect("preview hex").len(), 16);
+    assert_eq!(memory["truncated"], true);
+    assert_eq!(memory["stopped_at_uninitialized_byte"], true);
+}
 
 #[test]
 fn evaluates_paired_call_arguments_and_reports_skips_and_budgets() {
@@ -102,6 +210,8 @@ fn stops_before_call_and_inspects_stack_plaintext() {
     assert_eq!(run["final_regs"]["rdi"], run["final_regs"]["rsp"]);
     let memory = &run["inspected_memory"][0];
     assert_eq!(memory["length"], 32);
+    assert_eq!(memory["truncated"], false);
+    assert_eq!(memory["stopped_at_uninitialized_byte"], false);
     assert_eq!(memory["preview"]["hex"], format!("496e6c696e6500{}", "00".repeat(25)));
     assert_eq!(memory["preview"]["utf8"], "Inline");
 }

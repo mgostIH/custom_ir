@@ -2,9 +2,10 @@ use super::{
     PresentationOverlay, PseudoOptions, calls,
     cfg::{Cfg, index},
     facts::{
-        Def, Values, elide_flag_producers, entry_read, flag_writes, register_unchanged,
-        unchanged_between, value,
+        Def, FlagObservations, Values, elide_producers, entry_read, flag_writes, register_unchanged,
+        term_operands, unchanged_between, value,
     },
+    mechanics::{Mechanics, ReturnValue, call_preserves},
     predicate::{Guard, Match, Predicate},
 };
 use crate::dossier::Input;
@@ -54,6 +55,8 @@ pub(super) struct Listing<'a, 'i, 'o> {
     uses: HashMap<ValueId, (Site, usize)>,
     comparisons: Vec<Option<Predicate<'a>>>,
     guards: Vec<Option<GuardEdges<'a>>>,
+    mechanics: Mechanics<'a>,
+    rendered: Vec<Vec<&'a Operand>>,
 }
 
 #[allow(
@@ -69,7 +72,7 @@ pub(super) fn function<'i>(
     overlay: Option<&dyn PresentationOverlay>,
     image: &ReadOnlyImage<'i>,
     effects: &BTreeMap<Address, Effects>,
-    caller_flags: u8,
+    observations: FlagObservations<'_>,
 ) -> io::Result<()> {
     let cfg = Cfg::new(body);
     let values = Values::new(body);
@@ -80,34 +83,57 @@ pub(super) fn function<'i>(
         input,
         entry,
     };
-    let mut dead = if opts.strict {
-        body.blocks
-            .iter()
-            .map(|b| vec![false; b.insts.len()])
-            .collect()
-    } else {
-        flag_writes(body, input, &cfg, effects, entry, caller_flags)
-    };
-    let elided = dead.iter().flatten().any(|&dead| dead);
-    if elided {
-        elide_flag_producers(body, &values, &mut dead);
-    }
-    let comparisons: Vec<_> = body
-        .blocks
-        .iter()
-        .map(|b| {
-            if !opts.strict
-                && let Term::BranchIf { cond, .. } = &b.term
-            {
-                matcher.predicate(cond)
-            } else {
-                None
-            }
-        })
-        .collect();
     let guards: Vec<_> = (0..body.blocks.len())
         .map(|n| (!opts.strict).then(|| matcher.guard(n)).flatten())
         .collect();
+    let mut hidden = vec![false; body.blocks.len()];
+    for (_, trap, _, _) in guards.iter().flatten() { hidden[index(trap.block)] = true; }
+    let mut dead = if opts.strict {
+        body.blocks.iter().map(|b| vec![false; b.insts.len()]).collect()
+    } else {
+        flag_writes(body, input, &cfg, effects, entry, observations, &hidden)
+    };
+    let elided = !opts.strict && body.blocks.iter().enumerate().any(|(n, block)| {
+        !hidden[n] && block.insts.iter().zip(&dead[n]).any(|(i, &dead)| dead && matches!(i.op, Op::WriteReg(..)))
+    });
+    let comparisons: Vec<_> = body.blocks.iter().zip(&guards).map(|(b, guard)| {
+        if !opts.strict && guard.is_none() && let Term::BranchIf { cond, .. } = &b.term {
+            matcher.predicate(cond)
+        } else { None }
+    }).collect();
+    let mechanics = if opts.strict {
+        Mechanics::default()
+    } else {
+        Mechanics::plan(input, entry, body, &cfg, &values, &mut dead, observations.reads.observes_host(entry))
+    };
+    let rendered = if opts.strict { Vec::new() } else {
+        body.blocks.iter().enumerate().map(|(n, b)| {
+            let mut args = Vec::new();
+            if hidden[n] { return args; }
+            if let Some((guard, _, go, _)) = guards[n] {
+                match guard {
+                    Guard::Alignment { ptr, proved: false, .. } | Guard::Mxcsr(ptr) => args.push(ptr),
+                    Guard::Fault { cond, .. } => args.push(cond),
+                    Guard::Alignment { proved: true, .. } => {}
+                }
+                args.extend(&go.args);
+            } else if let Some(ret) = &mechanics.returns[n] {
+                args.extend(ret.iter().filter_map(|r| r.operand()));
+            } else if let Some(p) = comparisons[n] {
+                args.extend([p.lhs, p.rhs]);
+                args.extend(b.term.edges().flat_map(|edge| &edge.args));
+            } else {
+                args.extend(term_operands(&b.term));
+            }
+            if let Some((base, _)) = mechanics.call_stack[n] { args.push(base); }
+            args
+        }).collect()
+    };
+    if !opts.strict {
+        elide_producers(body, &values, &mut dead, &rendered, |def| {
+            mechanics.reads.contains(&def.site) || matches!(def.inst.op, Op::ReadReg(..))
+        });
+    }
     let mut listing = Listing {
         input,
         entry,
@@ -124,6 +150,8 @@ pub(super) fn function<'i>(
         guards,
         provenance: input.provenance.get(&entry),
         effects,
+        mechanics,
+        rendered,
     };
     if !opts.strict {
         listing.fold();
@@ -158,6 +186,17 @@ pub(super) fn function<'i>(
         }
         listing.block(out, n, 1)?;
         emitted[n] = true;
+        let mut n = n;
+        if !opts.verbose {
+            while let Some(guard @ (_, _, go, _)) = listing.guards[n] {
+                let next = index(go.block);
+                if emitted[next] || cfg.pred[next].as_slice() != [n] || !go.args.is_empty() { break; }
+                listing.render_guard(out, n, 2, guard)?;
+                listing.instructions(out, next, 2)?;
+                emitted[next] = true;
+                n = next;
+            }
+        }
         if !opts.strict
             && (listing.switch(out, n, &mut emitted)? || listing.if_at(out, n, &mut emitted)?)
         {
@@ -188,22 +227,15 @@ impl Listing<'_, '_, '_> {
                 }
             }
             let site = Site::Term(id);
-            b.term.visit_operands(|arg| note_use(arg, site));
-            if let Some(p) = self.comparisons[n] {
-                note_use(p.lhs, site);
-                note_use(p.rhs, site);
-            }
-            if let Some((Guard::Alignment { ptr, .. }, ..)) = self.guards[n] {
-                note_use(ptr, site);
-            }
+            for arg in &self.rendered[n] { note_use(arg, site); }
         }
         for (n, b) in self.body.blocks.iter().enumerate() {
             let id = BlockId(n as u32);
             for (i, inst) in b.insts.iter().enumerate() {
-                let [result] = inst.results.as_slice() else {
-                    continue;
-                };
-                if self.dead[n][i] || !inst.op.is_total_pure() {
+                let Some(result) = inst.results.first() else { continue; };
+                let carry = self.simple_carry(inst);
+                let param = matches!(inst.op, Op::ReadReg(..)) && self.param_origin(inst, Site::Inst(id, i)).is_some();
+                if self.dead[n][i] || (!carry && (inst.results.len() != 1 || !(param || inst.op.is_total_pure()))) {
                     continue;
                 }
                 let depth = inst
@@ -225,6 +257,31 @@ impl Listing<'_, '_, '_> {
                 };
                 if can_fold {
                     self.folded.insert(result.id, depth + 1);
+                }
+            }
+        }
+        for (n, b) in self.body.blocks.iter().enumerate() {
+            let block = BlockId(n as u32);
+            for (i, inst) in b.insts.iter().enumerate() {
+                let Op::ReadReg(reg, width) = inst.op else { continue; };
+                let [result] = inst.results.as_slice() else { continue; };
+                if width == Width::B1 || self.dead[n][i] || self.folded.contains_key(&result.id) { continue; }
+                let site = Site::Inst(block, i);
+                let mut next = result.id;
+                let use_site = loop {
+                    let Some(&(use_site, 1)) = self.uses.get(&next) else { break None; };
+                    match use_site {
+                        Site::Inst(bid, user) if bid == block && !matches!(b.insts[user].op, Op::Fp(_)) => {
+                            if let Some(binding) = b.insts[user].results.first()
+                                && self.folded.contains_key(&binding.id)
+                            { next = binding.id; } else { break Some(use_site); }
+                        }
+                        Site::Term(bid) if bid == block => break Some(use_site),
+                        Site::Inst(..) | Site::Term(_) => break None,
+                    }
+                };
+                if use_site.is_some_and(|to| register_unchanged(self.input, self.body, self.cfg, site, to, reg)) {
+                    self.folded.insert(result.id, 1);
                 }
             }
         }
@@ -301,7 +358,7 @@ impl Listing<'_, '_, '_> {
                 .collect::<BTreeSet<_>>();
             &local
         };
-        if !targets.is_empty() {
+        if !targets.is_empty() && (self.opts.strict || self.opts.verbose) {
             let limit = if self.opts.verbose {
                 targets.len()
             } else {
@@ -362,7 +419,8 @@ impl Listing<'_, '_, '_> {
                     display_inst(inst, self.input.supplements.reg_names)
                 )?;
             } else {
-                for (i, result) in inst.results.iter().enumerate() {
+                let result_len = if self.simple_carry(inst) { 1 } else { inst.results.len() };
+                for (i, result) in inst.results[..result_len].iter().enumerate() {
                     if i != 0 {
                         write!(out, ", ")?;
                     }
@@ -404,7 +462,7 @@ impl Listing<'_, '_, '_> {
                 if let Op::Const(bits) = &def.inst.op {
                     self.literal(out, bits, address)
                 } else {
-                    self.expression(out, def.inst, None)
+                    self.expression(out, def.inst, Some(def.site))
                 }
             }
             Operand::Value(id) => write!(out, "%{}", id.0),
@@ -462,12 +520,28 @@ impl Listing<'_, '_, '_> {
         (end >= 3 && text.chars().all(|c| !c.is_control())).then_some(text)
     }
 
+    fn simple_carry(&self, inst: &Inst) -> bool {
+        !self.opts.strict && matches!(inst.op, Op::Adc | Op::Sbb)
+            && self.values.small(&inst.args[2]) == Some(0)
+            && inst.results[1..].iter().all(|b| !self.uses.contains_key(&b.id))
+    }
+
     fn expression(&self, out: &mut impl Write, inst: &Inst, site: Option<Site>) -> io::Result<()> {
         let args = inst.args.as_slice();
         match (&inst.op, args) {
             (Op::Const(bits), []) => return self.literal(out, bits, false),
             (Op::ReadReg(reg, width), []) => {
+                if let Some(site) = site && !self.opts.strict && let Some(origin) = self.param_origin(inst, site) {
+                    let name = self.reg(origin);
+                    if let Some(label) = self.param_label(&name, false) {
+                        return write!(out, "{}:{width}", identifier(label));
+                    }
+                    return write!(out, "entry_{name}:{width}");
+                }
                 let name = self.reg(*reg);
+                if inst.results.first().is_some_and(|b| self.folded.contains_key(&b.id)) {
+                    return write!(out, "{name}:{width}");
+                }
                 write!(out, "read_reg<{width}>({name})")?;
                 if self.input.abi.is_arg_register(*reg)
                     && let Some(site) = site
@@ -490,6 +564,9 @@ impl Listing<'_, '_, '_> {
             }
             (Op::Binary(op), [a, b]) => return self.binary(out, *op, a, b),
             (Op::Unary(op), [_]) => write!(out, "{}<{}>", op.name(), inst.results[0].width)?,
+            (Op::Adc | Op::Sbb, [a, b, _]) if self.simple_carry(inst) => {
+                return self.binary(out, if inst.op == Op::Adc { Binary::Add } else { Binary::Sub }, a, b);
+            }
             (Op::Adc, _) => write!(out, "adc<{}>", inst.results[0].width)?,
             (Op::Sbb, _) => write!(out, "sbb<{}>", inst.results[0].width)?,
             (Op::Select, _) => write!(out, "select<{}>", inst.results[0].width)?,
@@ -609,13 +686,45 @@ impl Listing<'_, '_, '_> {
     }
 
     fn entry_param(&self, base: &Operand) -> Option<RegId> {
+        if self.values.width(base) != self.input.abi.pointer_width { return None; }
         let Def { inst, site, .. } = self.values.def(base)?;
-        let Op::ReadReg(reg, _) = inst.op else {
-            return None;
+        self.param_origin(inst, site)
+    }
+
+    fn param_origin(&self, inst: &Inst, site: Site) -> Option<RegId> {
+        let Op::ReadReg(reg, width) = inst.op else { return None; };
+        let Site::Inst(block, end) = site else { return None; };
+        self.reaching_param(block, end, reg, width, &mut 128)
+    }
+
+    fn reaching_param(&self, block: BlockId, end: usize, reg: RegId, width: Width, fuel: &mut usize) -> Option<RegId> {
+        *fuel = fuel.checked_sub(1)?;
+        let n = index(block);
+        for inst in self.body.blocks[n].insts[..end].iter().rev() {
+            if let Op::WriteReg(r, w) = inst.op && r == reg {
+                if w != width { return None; }
+                let Def { inst, site: Site::Inst(block, end), .. } = self.values.def(&inst.args[0])? else { return None; };
+                let Op::ReadReg(source, w) = inst.op else { return None; };
+                if w != width { return None; }
+                return self.reaching_param(block, end, source, width, fuel);
+            }
+            if self.input.memory.register_effect(&inst.op) == ir_core::memory::RegisterEffect::Clobber {
+                return None;
+            }
+        }
+        let preds = &self.cfg.pred[n];
+        if n == 0 { return (preds.is_empty() && self.input.abi.is_arg_register(reg)).then_some(reg); }
+        let from = |&p: &usize, fuel: &mut usize| {
+            let pred = &self.body.blocks[p];
+            let id = BlockId(p as u32);
+            if matches!(pred.term, Term::Call { .. }) && !call_preserves(self.input, self.entry, id, &pred.term, reg) {
+                return None;
+            }
+            self.reaching_param(id, pred.insts.len(), reg, width, fuel)
         };
-        (self.input.abi.is_arg_register(reg)
-            && entry_read(self.input, self.body, self.cfg, site, reg))
-        .then_some(reg)
+        let (first, rest) = preds.split_first()?;
+        let origin = from(first, fuel)?;
+        rest.iter().all(|p| from(p, fuel) == Some(origin)).then_some(origin)
     }
 
     fn field(&self, base: &Operand, offset: i64) -> Option<FieldLabel<'_>> {
@@ -679,10 +788,17 @@ impl Listing<'_, '_, '_> {
     }
 
     fn object(&self, out: &mut impl Write, base: &Operand, site: Option<Site>) -> io::Result<()> {
-        if let Some(reg) = self.entry_param(base)
-            && site.is_some_and(|site| self.register_current(base, site))
-        {
-            write!(out, "{}", self.reg(reg))
+        if let Some(reg) = self.entry_param(base) {
+            let name = self.reg(reg);
+            if let Some(label) = self.param_label(&name, false) {
+                write!(out, "{}", identifier(label))
+            } else if self.values.def(base).is_some_and(|def| matches!(def.inst.op, Op::ReadReg(r, _) if r == reg))
+                && site.is_some_and(|site| self.register_current(base, site))
+            {
+                write!(out, "{name}")
+            } else {
+                write!(out, "entry_{name}")
+            }
         } else {
             self.operand(out, base, false)
         }
@@ -751,13 +867,26 @@ impl Listing<'_, '_, '_> {
         })
     }
 
+    pub fn call_stack(&self, out: &mut impl Write, n: usize) -> io::Result<()> {
+        if let Some((base, offset)) = self.mechanics.call_stack.get(n).copied().flatten() {
+            let abi = self.input.abi;
+            write!(out, "{}:{} = ", self.reg(abi.stack_pointer), abi.pointer_width)?;
+            self.operand(out, base, false)?;
+            if offset != 0 {
+                write!(out, " {} {:#x}:{}", if offset < 0 { "-" } else { "+" }, offset.unsigned_abs(), abi.pointer_width)?;
+            }
+            write!(out, "; ")?;
+        }
+        Ok(())
+    }
+
     pub fn dispatch_name(
         &self,
         out: &mut impl Write,
         dispatch: &Dispatch<'_>,
         site: Site,
     ) -> io::Result<()> {
-        if dispatch.inline {
+        if dispatch.inline || self.entry_param(dispatch.base).is_some() {
             self.object(out, dispatch.base, Some(site))?;
         } else {
             self.exact_value(out, dispatch.base)?;
@@ -826,9 +955,6 @@ impl Listing<'_, '_, '_> {
     }
 
     fn trace(&self, out: &mut impl Write, site: Site, mut started: bool) -> io::Result<bool> {
-        let block = match site {
-            Site::Inst(b, _) | Site::Term(b) => b,
-        };
         let mut visit = |arg: &Operand| -> io::Result<()> {
             if value(arg).is_some_and(|id| self.folded.contains_key(&id)) {
                 started = self.trace(
@@ -846,15 +972,35 @@ impl Listing<'_, '_, '_> {
                 }
             }
             Site::Term(b) => {
-                let mut status = Ok(());
-                self.body.blocks[index(b)].term.visit_operands(|arg| {
-                    if status.is_ok() {
-                        status = visit(arg);
+                if self.opts.strict {
+                    let mut status = Ok(());
+                    self.body.blocks[index(b)].term.visit_operands(|arg| {
+                        if status.is_ok() { status = visit(arg); }
+                    });
+                    status?;
+                } else {
+                    for arg in &self.rendered[index(b)] { visit(arg)?; }
+                    if let Term::BranchIf { cond, .. } = &self.body.blocks[index(b)].term {
+                        started = self.trace_condition(out, cond, started, &mut 32)?;
                     }
-                });
-                status?;
+                }
             }
         }
+        self.trace_provenance(out, site, started)
+    }
+
+    fn trace_condition(&self, out: &mut impl Write, cond: &Operand, mut started: bool, fuel: &mut u8) -> io::Result<bool> {
+        if *fuel != 0 && let Some(Def { inst, site: site @ Site::Inst(b, i), .. }) = self.values.def(cond)
+            && self.dead[index(b)][i]
+        {
+            *fuel -= 1;
+            for arg in &inst.args { started = self.trace_condition(out, arg, started, fuel)?; }
+            started = self.trace_provenance(out, site, started)?;
+        }
+        Ok(started)
+    }
+
+    fn trace_provenance(&self, out: &mut impl Write, site: Site, mut started: bool) -> io::Result<bool> {
         if let Some(bundle) = self
             .provenance
             .and_then(|p| p.get(&site))
@@ -880,6 +1026,7 @@ impl Listing<'_, '_, '_> {
                 }
             }
             if self.opts.verbose {
+                let block = match site { Site::Inst(b, _) | Site::Term(b) => b };
                 write!(out, " (bb{})", block.0)?;
             }
         }
@@ -923,46 +1070,8 @@ impl Listing<'_, '_, '_> {
     fn term(&self, out: &mut impl Write, n: usize, depth: usize) -> io::Result<()> {
         let site = Site::Term(BlockId(n as u32));
         let term = &self.body.blocks[n].term;
-        if let Some((guard, trap, go, resumes)) = self.guards[n] {
-            let trap_block = &self.body.blocks[index(trap.block)];
-            match guard {
-                Guard::Alignment { proved: true, .. } => {}
-                Guard::Alignment {
-                    ptr,
-                    bytes,
-                    proved: false,
-                } => {
-                    indent(out, depth)?;
-                    write!(out, "require_aligned(")?;
-                    self.operand(out, ptr, false)?;
-                    write!(out, ", {bytes}); // ")?;
-                    if let Term::TrapExit(reason) = trap_block.term {
-                        write!(out, "trap[{reason}] (exits)")?;
-                    } else if let Op::Trap(reason) = trap_block.insts[0].op {
-                        write!(out, "trap[{reason}] (resumes)")?;
-                    }
-                    self.guard_trace(out, n, trap, resumes, true)?;
-                    writeln!(out)?;
-                }
-                Guard::Mxcsr(captured) => {
-                    indent(out, depth)?;
-                    write!(out, "require_default_mxcsr(")?;
-                    if !self.register_current(captured, site) {
-                        self.operand(out, captured, false)?;
-                    }
-                    write!(
-                        out,
-                        "); // fp_control_state ({})",
-                        if resumes.is_some() {
-                            "resumes"
-                        } else {
-                            "exits"
-                        }
-                    )?;
-                    self.guard_trace(out, n, trap, resumes, true)?;
-                    writeln!(out)?;
-                }
-            }
+        if let Some(guard @ (_, _, go, _)) = self.guards[n] {
+            self.render_guard(out, n, depth, guard)?;
             return self.goto(out, go, depth, None);
         }
         match term {
@@ -971,6 +1080,11 @@ impl Listing<'_, '_, '_> {
                 indent(out, depth)?;
                 write!(out, "if (")?;
                 self.condition(out, n, cond, false)?;
+                if !self.opts.strict && !self.opts.verbose && yes.args.is_empty() && no.args.is_empty() {
+                    write!(out, ") goto bb{}; else goto bb{};", yes.block.0, no.block.0)?;
+                    self.trace(out, site, false)?;
+                    return writeln!(out);
+                }
                 write!(out, ") {{")?;
                 self.trace(out, site, false)?;
                 writeln!(out)?;
@@ -984,6 +1098,13 @@ impl Listing<'_, '_, '_> {
             Term::Call { continuation, .. } => {
                 indent(out, depth)?;
                 self.call(out, n, term)?;
+                if !self.opts.strict && !self.opts.verbose {
+                    write!(out, " goto bb{}", continuation.block.0)?;
+                    if !continuation.args.is_empty() { self.operands(out, &continuation.args)?; }
+                    write!(out, ";")?;
+                    self.trace(out, site, false)?;
+                    return writeln!(out);
+                }
                 self.trace(out, site, false)?;
                 writeln!(out)?;
                 return self.goto(out, continuation, depth, None);
@@ -991,6 +1112,23 @@ impl Listing<'_, '_, '_> {
             Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => {}
         }
         indent(out, depth)?;
+        if !self.opts.strict && let Some(results) = &self.mechanics.returns[n] {
+            write!(out, "return")?;
+            if let [arg] = results.as_slice() {
+                write!(out, " ")?;
+                self.return_value(out, *arg)?;
+            } else if !results.is_empty() {
+                write!(out, " (")?;
+                for (i, arg) in results.iter().enumerate() {
+                    if i != 0 { write!(out, ", ")?; }
+                    self.return_value(out, *arg)?;
+                }
+                write!(out, ")")?;
+            }
+            write!(out, ";")?;
+            self.trace(out, site, false)?;
+            return writeln!(out);
+        }
         match term {
             Term::IndirectJump { context, target } => {
                 write!(out, "jump_indirect(")?;
@@ -1009,6 +1147,46 @@ impl Listing<'_, '_, '_> {
         }
         write!(out, ";")?;
         self.trace(out, site, false)?;
+        writeln!(out)
+    }
+
+    fn return_value(&self, out: &mut impl Write, value: ReturnValue<'_>) -> io::Result<()> {
+        match value {
+            ReturnValue::Expr(arg) => self.operand(out, arg, false),
+            ReturnValue::Reg(reg, width) => write!(out, "{}:{width}", self.reg(reg)),
+        }
+    }
+
+    fn render_guard(&self, out: &mut impl Write, n: usize, depth: usize, guard: GuardEdges<'_>) -> io::Result<()> {
+        let (guard, trap, _, resumes) = guard;
+        let site = Site::Term(BlockId(n as u32));
+        let trap_block = &self.body.blocks[index(trap.block)];
+        let mode = if matches!(trap_block.term, Term::Jump(_)) { "resumes" } else { "exits" };
+        let reason = if let Term::TrapExit(reason) = trap_block.term { reason }
+            else if let Some(i) = resumes && let Op::Trap(reason) = trap_block.insts[i].op { reason }
+            else { unreachable!("recognized guard") };
+        if matches!(guard, Guard::Alignment { proved: true, .. }) { return Ok(()); }
+        indent(out, depth)?;
+        match guard {
+            Guard::Alignment { ptr, bytes, .. } => {
+                write!(out, "require_aligned(")?;
+                self.operand(out, ptr, false)?;
+                write!(out, ", {bytes}); // trap[{reason}] ({mode})")?;
+            }
+            Guard::Mxcsr(captured) => {
+                write!(out, "require_default_mxcsr(")?;
+                if !self.register_current(captured, site) { self.operand(out, captured, false)?; }
+                write!(out, "); // fp_control_state ({mode})")?;
+            }
+            Guard::Fault { cond, trap_on_true, reason } => {
+                write!(out, "require(")?;
+                if trap_on_true { write!(out, "!(")?; }
+                self.operand(out, cond, false)?;
+                if trap_on_true { write!(out, ")")?; }
+                write!(out, "); // trap[{reason}] ({mode})")?;
+            }
+        }
+        self.guard_trace(out, n, trap, resumes, true)?;
         writeln!(out)
     }
 
@@ -1056,6 +1234,14 @@ impl Listing<'_, '_, '_> {
         depth: usize,
         site: Option<Site>,
     ) -> io::Result<()> {
+        if !self.opts.verbose && edge.args.is_empty() {
+            let Some(site @ Site::Term(b)) = site else { return Ok(()); };
+            if matches!(self.body.blocks[index(b)].term, Term::Call { .. }) { return Ok(()); }
+            let Some(provenance) = self.provenance else { return Ok(()); };
+            if provenance.get(&site).is_none_or(|bundle| {
+                self.cfg.pred[index(b)].iter().any(|&p| provenance.get(&Site::Term(BlockId(p as u32))) == Some(bundle))
+            }) { return Ok(()); }
+        }
         indent(out, depth)?;
         if edge.args.is_empty() {
             write!(out, "// next bb{}", edge.block.0)?;
@@ -1079,7 +1265,11 @@ impl Listing<'_, '_, '_> {
     ) -> io::Result<()> {
         for &n in nodes {
             emitted[n] = true;
-            self.block(out, n, depth)?;
+            if !self.opts.verbose && self.body.blocks[n].params.is_empty() {
+                self.instructions(out, n, depth)?;
+            } else {
+                self.block(out, n, depth)?;
+            }
             let site = Site::Term(BlockId(n as u32));
             let term = &self.body.blocks[n].term;
             if matches!(term, Term::Call { .. }) {

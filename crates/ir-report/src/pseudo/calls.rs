@@ -54,6 +54,7 @@ impl Listing<'_, '_, '_> {
         };
         let block = BlockId(n as u32);
         let site = Site::Term(block);
+        self.call_stack(out, n)?;
         let source = self
             .provenance
             .and_then(|p| p.get(&site))
@@ -165,6 +166,9 @@ impl Listing<'_, '_, '_> {
             }
         }
         write!(out, ");")?;
+        if self.opts.strict {
+            write!(out, " /* L1: {term} */")?;
+        }
         if let Some(dispatch) = &dispatch {
             if !dispatch.inline {
                 write!(out, " /* captured dispatch: ")?;
@@ -192,6 +196,19 @@ impl Listing<'_, '_, '_> {
             }
             write!(out, " */")?;
         }
+        if !self.opts.strict && !self.opts.verbose && direct.is_some() && resident.is_none()
+            && let Some(row) = indexed
+        {
+            write!(out, " /* snapshot arguments: index ABI/memory")?;
+            for (applies, premise) in [
+                (row.declared || row.declared_here, "declared-contract"),
+                (row.proved_receipt || row.proved_receipt_here, "proved-receipt"),
+                (row.linked_library, "linked-library"),
+            ] {
+                if applies { write!(out, "; {premise}")?; }
+            }
+            write!(out, " */")?;
+        }
         let mut evidence = false;
         for record in records() {
             evidence = true;
@@ -215,6 +232,17 @@ impl Listing<'_, '_, '_> {
                 " /* {confidence}: {}{scope} targets",
                 record.targets.len()
             )?;
+            if !self.opts.verbose && !self.opts.strict {
+                if let Some(slot) = record.evidence.slot {
+                    write!(out, " ({slot})")?;
+                }
+                if !record.evidence.conditions.is_empty() {
+                    write!(out, "; {}", record.evidence.conditions)?;
+                }
+                if !record.targets.is_empty() { write!(out, ", --verbose for list")?; }
+                write!(out, " */")?;
+                continue;
+            }
             if let Some(slot) = record.evidence.slot {
                 write!(out, " {slot}")?;
             }
@@ -248,7 +276,11 @@ impl Listing<'_, '_, '_> {
                     if let Some(location) = edge.location {
                         write!(out, " from {location:#x}")?;
                     }
-                    self.targets(out, [edge.target.into()].into_iter())?;
+                    if self.opts.verbose || self.opts.strict {
+                        self.targets(out, [edge.target.into()].into_iter())?;
+                    } else {
+                        write!(out, ", --verbose for target")?;
+                    }
                     write!(out, " */")?;
                 }
             }

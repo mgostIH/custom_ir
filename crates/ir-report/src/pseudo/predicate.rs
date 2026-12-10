@@ -94,6 +94,7 @@ pub(super) enum Guard<'a> {
         proved: bool,
     },
     Mxcsr(&'a Operand),
+    Fault { cond: &'a Operand, trap_on_true: bool, reason: TrapReason },
 }
 
 pub(super) struct Match<'a, 'f> {
@@ -278,82 +279,67 @@ impl<'a> Match<'a, '_> {
         let Term::BranchIf { cond, yes, no } = &self.body.blocks[n].term else {
             return None;
         };
+        let mut fallback = None;
         for (trap, go, trap_on_true) in [(yes, no, true), (no, yes, false)] {
             let t = index(trap.block);
             let block = &self.body.blocks[t];
             if t == 0
                 || t == n
+                || trap.block == go.block
                 || self.cfg.pred[t].as_slice() != [n]
                 || !trap.args.is_empty()
                 || !block.params.is_empty()
             {
                 continue;
             }
-            let (reason, resumes) = match (block.insts.as_slice(), &block.term) {
-                ([], Term::TrapExit(reason)) => (*reason, None),
-                (
-                    [
-                        Inst {
-                            op: Op::Trap(reason),
-                            ..
-                        },
-                    ],
-                    Term::Jump(e),
-                ) if e == go => (*reason, Some(0)),
-                _ => continue,
+            let (reason, trap_inst, resumes) = match &block.term {
+                Term::TrapExit(reason) => {
+                    let (flushes, trap) = match block.insts.split_last() {
+                        Some((Inst { op: Op::Trap(r), .. }, flushes)) if r == reason =>
+                            (flushes, Some(block.insts.len() - 1)),
+                        _ => (block.insts.as_slice(), None),
+                    };
+                    if !flushes.iter().all(|i| matches!(i.op, Op::WriteReg(..))) { continue; }
+                    (*reason, trap, false)
+                }
+                Term::Jump(e) if e == go => {
+                    let [Inst { op: Op::Trap(reason), .. }] = block.insts.as_slice() else { continue; };
+                    (*reason, Some(0), true)
+                }
+                Term::Jump(_) | Term::BranchIf { .. } | Term::IndirectJump { .. } | Term::Call { .. } | Term::Return(_) => continue,
             };
-            let Some((lhs, rhs, equal_on_trap)) = self.guard_comparison(cond, trap_on_true) else {
-                continue;
-            };
-            if equal_on_trap {
-                continue;
+            if let Some(guard) = self.special_guard(cond, trap_on_true, reason, go.block) {
+                if resumes && matches!(guard, Guard::Alignment { proved: true, .. }) { continue; }
+                return Some((guard, trap, go, trap_inst));
             }
-            let guard = match reason {
-                TrapReason::FpControlState => {
-                    let Some(captured) = self.mxcsr(lhs, rhs).or_else(|| self.mxcsr(rhs, lhs))
-                    else {
-                        continue;
-                    };
-                    Guard::Mxcsr(captured)
-                }
-                TrapReason::Arch(_) => {
-                    let masked = self.values.zero_side(lhs, rhs)?;
-                    let Def { inst, lane: 0, .. } = self.values.def(masked)? else {
-                        continue;
-                    };
-                    let (ptr, bytes) = match (&inst.op, inst.args.as_slice()) {
-                        (Op::Extract { lo: 0, width }, [ptr]) => {
-                            (ptr, 1u64.checked_shl(width.bits().into())?)
-                        }
-                        (Op::Binary(Binary::And), [a, b]) => {
-                            let (ptr, mask) = self
-                                .values
-                                .small(b)
-                                .map(|k| (a, k))
-                                .or_else(|| self.values.small(a).map(|k| (b, k)))?;
-                            (ptr, mask.checked_add(1)?)
-                        }
-                        _ => continue,
-                    };
-                    if self.values.width(ptr) != self.input.abi.pointer_width
-                        || bytes < 2
-                        || !bytes.is_power_of_two()
-                    {
-                        continue;
-                    }
-                    Guard::Alignment {
-                        ptr,
-                        bytes,
-                        proved: self.stack_aligned(ptr, bytes),
-                    }
-                }
-                TrapReason::Unimplemented
-                | TrapReason::FpSubnormal
-                | TrapReason::FpRoundingMode => continue,
-            };
-            return Some((guard, trap, go, resumes));
+            fallback.get_or_insert((Guard::Fault { cond, trap_on_true, reason }, trap, go, trap_inst));
         }
-        None
+        fallback
+    }
+
+    fn special_guard(&self, cond: &'a Operand, trap_on_true: bool, reason: TrapReason, success: BlockId) -> Option<Guard<'a>> {
+        let (lhs, rhs, equal_on_trap) = self.guard_comparison(cond, trap_on_true)?;
+        if equal_on_trap { return None; }
+        match reason {
+            TrapReason::FpControlState => self.mxcsr(lhs, rhs).or_else(|| self.mxcsr(rhs, lhs)).map(Guard::Mxcsr),
+            TrapReason::Arch(_) => {
+                let Def { inst, lane: 0, .. } = self.values.def(self.values.zero_side(lhs, rhs)?)? else {
+                    return None;
+                };
+                let (ptr, bytes) = match (&inst.op, inst.args.as_slice()) {
+                    (Op::Extract { lo: 0, width }, [ptr]) => (ptr, 1u64.checked_shl(width.bits().into())?),
+                    (Op::Binary(Binary::And), [a, b]) => {
+                        let (ptr, mask) = self.values.small(b).map(|k| (a, k))
+                            .or_else(|| self.values.small(a).map(|k| (b, k)))?;
+                        (ptr, mask.checked_add(1)?)
+                    }
+                    _ => return None,
+                };
+                (self.values.width(ptr) == self.input.abi.pointer_width && bytes >= 2 && bytes.is_power_of_two())
+                    .then(|| Guard::Alignment { ptr, bytes, proved: self.stack_aligned(ptr, bytes, success) })
+            }
+            TrapReason::Unimplemented | TrapReason::FpSubnormal | TrapReason::FpRoundingMode => None,
+        }
     }
 
     fn guard_comparison(
@@ -399,7 +385,7 @@ impl<'a> Match<'a, '_> {
         })
     }
 
-    fn stack_aligned(&self, ptr: &'a Operand, bytes: u64) -> bool {
+    fn stack_aligned(&self, ptr: &'a Operand, bytes: u64, success: BlockId) -> bool {
         let abi = self.input.abi;
         let Some(frame) = self.input.analysis.frames.get(&self.entry) else {
             return false;
@@ -427,9 +413,15 @@ impl<'a> Match<'a, '_> {
         };
         modulus != 0
             && modulus.is_multiple_of(bytes)
-            && self
-                .sp_offset(ptr, 24)
-                .is_some_and(|off| (off as u64).wrapping_add(residue) & (bytes - 1) == 0)
+            && self.sp_offset(ptr, 24).or_else(|| {
+                frame.slots.values().find(|slot| {
+                    slot.reads.iter().chain(&slot.writes).any(|site| match *site {
+                        ir_core::provenance::Site::Inst(block, i) if block == success =>
+                            self.body.blocks[index(block)].insts[i].args.first() == Some(ptr),
+                        ir_core::provenance::Site::Inst(..) | ir_core::provenance::Site::Term(_) => false,
+                    })
+                }).map(|slot| slot.offset)
+            }).is_some_and(|off| (off as u64).wrapping_add(residue) & (bytes - 1) == 0)
     }
 
     fn sp_offset(&self, arg: &'a Operand, depth: u8) -> Option<i64> {

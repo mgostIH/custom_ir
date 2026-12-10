@@ -12,6 +12,41 @@ use serde_json::{Value, json};
 #[path = "support/eval_elf.rs"]
 mod eval_elf;
 
+#[path = "support/pe_fixture.rs"]
+#[allow(dead_code, reason = "this integration test only needs the baked PE fixture")]
+mod pe_fixture;
+
+#[test]
+fn cli_and_bound_pseudo_use_the_same_canonical_x86_decode() {
+    let dir = TempDir::new();
+    for (kind, image, target) in [
+        ("--elf", eval_elf::image(), "decrypt"),
+        ("--pe", pe_fixture::fixture(false), "entry_probe"),
+    ] {
+        let image_path = dir.join(&format!("{target}.bin"));
+        let index_path = dir.join(&format!("{target}.index"));
+        let image_path = path_text(&image_path);
+        let index = path_text(&index_path);
+        fs::write(image_path, image).expect("write fixture");
+        let build = eval_elf::invoke(&["inspect", kind, image_path, "--index-all", "--index-out", index]);
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        let mut mcp = Client::start(&[kind, image_path, "--index", index]);
+        mcp.initialize("2025-11-25");
+        for strict in [false, true] {
+            let mut args = vec!["inspect", kind, image_path, "--symbol", target, "--root-only", "--index", index, "--format", "pseudo"];
+            if strict { args.push("--pseudo-strict"); }
+            let cli = eval_elf::invoke(&args);
+            assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+            let cli = String::from_utf8(cli.stdout).expect("CLI UTF-8");
+            let result = mcp.tool("decompile_pseudo", json!({"target":target,"strict":strict}), false);
+            let bound = output(&result);
+            assert_eq!(cli, bound);
+            assert!(bound.contains("canonical dynamic data spans and near control targets") && bound.contains("bv8"), "{bound}");
+        }
+        mcp.finish();
+    }
+}
+
 fn binary() -> Command { Command::new(env!("CARGO_BIN_EXE_custom-ir")) }
 
 struct TempDir(PathBuf);

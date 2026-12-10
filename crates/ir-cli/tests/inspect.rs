@@ -636,9 +636,11 @@ fn declared_fixture_root_replaces_lifted_effects_in_all_reports() -> Result<(), 
     assert!(verbose.contains("unrelated body") && !verbose.contains("more declared bodies"), "{verbose}");
     let pseudo = String::from_utf8(report(&["--format", "pseudo"])?).map_err(|e| e.to_string())?;
     let (header, _) = pseudo.split_once("\nfn ").ok_or("missing pseudo function")?;
-    for expected in [evidence, "declared-contract at", &contract, "Image contract:", "frame=AbiPrivateLocals"] {
+    for expected in [evidence, "declared-contract at", "Live body assumptions:", "Image contract:", "frame=AbiPrivateLocals"] {
         assert!(header.contains(expected), "missing {expected:?}: {pseudo}");
     }
+    let verbose_pseudo = String::from_utf8(report(&["--format", "pseudo", "--verbose"])?).map_err(|e| e.to_string())?;
+    assert!(verbose_pseudo.contains(&contract), "{verbose_pseudo}");
     let dossier = rows(&report(&["--dossier", "--emit-ir"])?);
     let contracts = dossier[0]["contracts"]["declared_callee_bodies"].as_array().ok_or("missing declaration contracts")?;
     assert!(contracts.iter().any(|line| line == &contract));

@@ -45,12 +45,13 @@ impl CalleeIndex {
             }
         }
         for function in &mut functions {
-            if function.indirect_sites.is_some() {
-                function.calls = Vec::new();
-            } else {
-                function.calls.retain(|edge| edge.kind.indirect_confidence().is_some());
-                function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
-            }
+            function.calls.retain(|edge| {
+                use ir_index::EdgeKind::*;
+                edge.kind.indirect_confidence().is_some() || matches!(edge.kind,
+                    Direct | DirectExternal | StaticCall | HumanCall | TraceCall | TraceProjectCall
+                    | HumanEntry | TraceEntry | TraceProjectEntry)
+            });
+            function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
         }
         Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads }
     }
@@ -66,7 +67,16 @@ impl CalleeIndex {
     }
 
     pub(crate) fn indirect_at(&self, owner: Address, source: Address) -> impl Iterator<Item = &CallEdge> {
-        let calls = self.summary(owner).map_or(&[][..], |f| f.calls.as_slice());
+        let calls = self.summary(owner).filter(|row| row.indirect_sites.is_none());
+        Self::candidates_at(calls, source).filter(|edge| edge.kind.indirect_confidence().is_some())
+    }
+
+    pub(crate) fn call_candidates_at(&self, owner: Address, source: Address) -> impl Iterator<Item = &CallEdge> {
+        Self::candidates_at(self.summary(owner), source)
+    }
+
+    fn candidates_at(row: Option<&FunctionSummary>, source: Address) -> impl Iterator<Item = &CallEdge> {
+        let calls = row.map_or(&[][..], |f| f.calls.as_slice());
         let source = Pc::from(source);
         let start = calls.partition_point(|edge| edge.source < source);
         calls[start..].iter().take_while(move |edge| edge.source == source)

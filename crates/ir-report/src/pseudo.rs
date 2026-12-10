@@ -2,6 +2,7 @@
 mod calls;
 mod cfg;
 mod facts;
+mod mechanics;
 mod predicate;
 mod render;
 
@@ -110,12 +111,42 @@ pub fn render_pseudo(
     indexed::validate_pseudo_placement(input)?;
     writeln!(out, "// {} / {}; view={:?}; frame={:?}; memory={:?}", input.isa, input.abi_name,
         input.view, input.frame, input.memory)?;
-    writeln!(out, "// Image contract: {}", render::note_text(input.image.origin))?;
+    let detailed = opts.strict || opts.verbose;
+    if detailed {
+        writeln!(out, "// Image contract: {}", render::note_text(input.image.origin))?;
+    } else {
+        let origin = input.image.origin;
+        if origin.contains("canonical dynamic data spans and near control targets") {
+            let (placement, _) = origin.split_once(": ").unwrap_or((origin, ""));
+            let loader = if origin.starts_with("Windows") {
+                "read-only relocated image and load-bound IAT; delay IAT and loader slots mutable"
+            } else {
+                "read-only relocated PT_LOAD/RELRO and bound imports immutable; unresolved relocations mutable"
+            };
+            let mxcsr = if origin.contains("assumes default MXCSR controls") {
+                "; --assume-default-mxcsr: exceptions masked, DAZ/FTZ off, reserved bits clear (rounding/sticky flags dynamic)"
+            } else { "" };
+            writeln!(out, "// {placement}; {loader}; assumes 48-bit canonical dynamic data spans and near control targets{mxcsr}")?;
+        } else {
+            writeln!(out, "// Image contract: {}", render::note_text(origin))?;
+        }
+    }
+    if !opts.strict {
+        let frame = if facts::abi_elisions(input) {
+            " ABI-conforming callers/callees, aligned mapped private stack and return slots, callee-owned home space, no hidden stack arguments or aliases; synthetic PC/spills/call pushes may be elided."
+        } else { "" };
+        writeln!(out, "// ABI-dead flags, proved returns and trap register snapshots may be elided.{frame} --pseudo-strict for all L1 effects; --verbose for contracts and callees.")?;
+    }
     if input.supplements.assume_aligned_loads { writeln!(out, "// Contract: assumes naturally aligned loads")?; }
     let mut notes = Comments { out, start: true };
-    input.supplements.write_declared_contracts(&mut notes, "Contract: ")?;
-    input.supplements.write_proved_receipt_contracts(&mut notes, "Contract: ")?;
-    input.write_mxcsr_guards(&mut notes)?;
+    if detailed {
+        input.supplements.write_declared_contracts(&mut notes, "Contract: ")?;
+        input.supplements.write_proved_receipt_contracts(&mut notes, "Contract: ")?;
+        input.write_mxcsr_guards(&mut notes)?;
+    } else if !input.supplements.declared_contracts.is_empty() || !input.supplements.proved_receipt_contracts.is_empty() {
+        writeln!(notes, "Live body assumptions: {} declared contract(s), {} proved-receipt contract(s); --verbose for details",
+            input.supplements.declared_contracts.len(), input.supplements.proved_receipt_contracts.len())?;
+    }
     indexed::write_contracts(&mut notes, input, opts.verbose)?;
     if let Some(summary) = input.supplements.summary { summary.write_text(&mut notes, input.analysis)?; }
     let image = ReadOnlyImage::new(input.image.readonly).map_err(io::Error::other)?;
@@ -134,13 +165,15 @@ pub fn render_pseudo(
     } else {
         Default::default()
     };
+    let flag_reads = if opts.strict { Default::default() } else { facts::CallFlagReads::new(input, &effects) };
     let caller_flags = if opts.strict {
         Default::default()
     } else {
-        facts::caller_flags(input, &effects)
+        facts::caller_flags(input, &effects, &flag_reads)
     };
     let selected = |entry| input.supplements.report_roots.is_none_or(|roots| roots.contains(&entry));
-    for diagnostic in input.discovery.diagnostics.iter().filter(|d| selected(d.function)) {
+    for diagnostic in input.discovery.diagnostics.iter().filter(|d| selected(d.function)
+        && (detailed || !matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn | ir_analysis::discover::DiagnosticKind::MxcsrControlGuard))) {
         write!(out, "// {:?} at {} (function {}", diagnostic.kind,
             ir_analysis::Pc::from(diagnostic.source), ir_analysis::Pc::from(diagnostic.function))?;
         if let Some(target) = diagnostic.target { write!(out, ", target {}", ir_analysis::Pc::from(target))?; }
@@ -163,14 +196,14 @@ pub fn render_pseudo(
                         && !input.functions.contains_key(&edge.target)
                         && index.summary(edge.target).is_some_and(|row| row.failure.is_none()))
                     .map(|edge| edge.target).collect();
-                let limit = if opts.verbose { targets.len() } else { opts.max_inline_callees };
+                let limit = if opts.verbose { targets.len() } else if opts.strict { opts.max_inline_callees } else { 0 };
                 if !targets.is_empty() {
                     write!(out, "// indexed callees (snapshot evidence only): {}", targets.len())?;
                     for (n, &target) in targets.iter().take(limit).enumerate() {
                         write!(out, "{}{} @{:#x}", if n == 0 { ": " } else { ", " },
                             calls::name(input, overlay, target), target.pc)?;
                     }
-                    if targets.len() > limit { write!(out, " … ({} more)", targets.len() - limit)?; }
+                    if targets.len() > limit && detailed { write!(out, " … ({} more)", targets.len() - limit)?; }
                     writeln!(out)?;
                 }
                 let linked = |target| index.summary(target).is_some_and(|row| row.failure.is_none() && row.linked_library);
@@ -185,7 +218,11 @@ pub fn render_pseudo(
                             }).is_some_and(|target| (!displayed_linked || input.functions.contains_key(&target)) && linked(target))
                     })
                 {
-                    indexed::write_linked_premise(&mut notes, index)?;
+                    if !detailed {
+                        writeln!(notes, "linked-library premise: snapshot facts depend on the linked libraries the process loads; --verbose for contracts")?;
+                    } else {
+                        indexed::write_linked_premise(&mut notes, index)?;
+                    }
                 }
                 for target in targets.into_iter().take(limit) { indexed::write_target(&mut notes, input, target)?; }
             }
@@ -198,7 +235,7 @@ pub fn render_pseudo(
                 overlay,
                 &image,
                 &effects,
-                caller_flags.get(&entry).copied().unwrap_or_default(),
+                facts::FlagObservations { callers: caller_flags.get(&entry).copied().unwrap_or_default(), reads: &flag_reads },
             )?;
         }
     }

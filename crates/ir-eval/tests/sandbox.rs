@@ -63,6 +63,108 @@ fn machine_return(w: u16) -> &'static str {
     }
 }
 
+#[test]
+fn opaque_spills_restore_without_becoming_concrete() -> Result<(), String> {
+    let cfg = SandboxConfig {
+        callee_saved: BTreeMap::from([(RegId(4), Width::B32)]),
+        result_regs: vec![RegId(0)],
+        register_name: Some(|reg| match reg.0 { 0 => Some("r0"), 4 => Some("r4"), _ => None }),
+        ..abi(32)
+    };
+    let run = |body: &str| {
+        let f = parse(&format!("fn @f() -> () {{\nentry:\n{body}\n}}"))?;
+        evaluate(&f, &Provenance::new(), at(0x1000), &cfg, &mut NoCallees)
+    };
+    let spill = "
+    %saved: bv32 = read_reg[4, bv32]
+    %sp: bv32 = read_reg[10, bv32]
+    %slot: bv32 = sub %sp, 4:bv32
+    write_mem[bv32, le, align=4] %slot, %saved";
+    let run_ok = run(&format!("{spill}
+    write_reg[4, bv32] 27:bv32
+    %reloaded: bv32 = read_mem[bv32, le, align=4] %slot
+    write_reg[4, bv32] %reloaded
+    write_reg[0, bv32] 42:bv32
+    ret"))?;
+    assert_eq!(run_ok.verdict, Verdict::Returned);
+    assert_eq!(run_ok.state.registers[&RegId(0)], bits(32, 42));
+    assert!(!run_ok.state.registers.contains_key(&RegId(4)));
+    let sp = run_ok.state.registers[&SP].low_u64();
+    assert!(run_ok.state.memory.read_memory(sp - 4, 4).is_some_and(<[u8]>::is_empty));
+
+    for bad in [
+        "    %r: bv32 = add 2:bv32, %saved\n    write_reg[0, bv32] %r\n    ret",
+        "    %r: bv32 = read_mem[bv32, le, align=4] %saved\n    ret",
+        "    write_reg[0, bv32] %saved\n    ret",
+        "    indirect_jump 3:bv32, %saved",
+        "    write_mem[bv8, le, align=1] %slot, 42:bv8\n    %r: bv32 = read_mem[bv32, le, align=4] %slot\n    ret",
+    ] {
+        let run = run(&format!("{spill}\n{bad}"))?;
+        assert!(matches!(run.verdict, Verdict::UnmodeledEvent { detail, .. } if detail.contains("--reg r4=")), "{bad}");
+    }
+    let branch = parse("fn @f() -> () {
+entry:
+    %x: bv1 = read_reg[4, bv1]
+    jump test(%x)
+test(%y: bv1):
+    br_if %y, yes, no
+yes:
+    ret
+no:
+    ret
+}")?;
+    let narrow = SandboxConfig { callee_saved: BTreeMap::from([(RegId(4), Width::B1)]), ..cfg };
+    let run = evaluate(&branch, &Provenance::new(), at(0x1000), &narrow, &mut NoCallees)?;
+    assert!(matches!(run.verdict, Verdict::UnmodeledEvent { detail, .. } if detail.contains("--reg r4=")));
+    Ok(())
+}
+
+#[test]
+fn win64_home_area_preserves_opaque_rbx() -> Result<(), String> {
+    let rbx = RegId(3);
+    let entry = at(0x1000);
+    let mut cfg = SandboxConfig {
+        stack_home_size: 32,
+        callee_saved: BTreeMap::from([(rbx, Width::B64)]),
+        register_name: Some(|reg| (reg == RegId(3)).then_some("rbx")),
+        ..abi(64)
+    };
+    let sp = initial_state(&cfg, entry)?.registers[&SP].low_u64();
+    cfg.regions.push(MemoryRegion {
+        start: sp + 40,
+        bytes: vec![0; 8],
+        writable: true,
+        name: "ABI register home area".into(),
+    });
+    let run = |offset, align| {
+        let f = parse(&format!(
+            "fn @f() -> () {{
+entry:
+    %saved: bv64 = read_reg[3, bv64]
+    %sp: bv64 = read_reg[10, bv64]
+    %slot: bv64 = add %sp, {offset}:bv64
+    write_mem[bv64, le, align={align}] %slot, %saved
+    write_reg[3, bv64] 27:bv64
+    %reloaded: bv64 = read_mem[bv64, le, align={align}] %slot
+    write_reg[3, bv64] %reloaded
+    ret
+}}"
+        ))?;
+        evaluate(&f, &Provenance::new(), entry, &cfg, &mut NoCallees)
+    };
+    let restored = run(32, 8)?;
+    assert_eq!(restored.verdict, Verdict::Returned);
+    assert!(!restored.state.registers.contains_key(&rbx));
+    assert_eq!(restored.state.memory.read_memory(sp + 8, 32), Some(&[0; 24][..]));
+    assert_eq!(restored.state.memory.read_memory(sp + 32, 8), Some(&[][..]));
+    assert_eq!(restored.state.memory.read_memory(sp + 40, 8), Some(&[0; 8][..]));
+    for (offset, align) in [(36, 1), (40, 8)] {
+        let rejected = run(offset, align)?;
+        assert!(matches!(rejected.verdict, Verdict::UnmodeledEvent { detail, .. } if detail.contains("--reg rbx=")));
+    }
+    Ok(())
+}
+
 fn xor_loop(w: u16, setup: &str, finish: &str) -> Result<Function, String> {
     parse(&format!(
         "fn @xor_loop() -> () {{
@@ -196,6 +298,30 @@ fn stops_before_an_unknown_call_and_preserves_inline_stack_string() -> Result<()
         );
         assert_eq!(run.state.memory.read_c_string(stack, plain.len() - 1), None);
     }
+    Ok(())
+}
+
+#[test]
+fn stop_snapshot_replaces_opaque_pc_copy_with_concrete_stop_address() -> Result<(), String> {
+    let pc_reg = RegId(15);
+    let stop = at(0x1020);
+    let config = SandboxConfig {
+        callee_saved: BTreeMap::from([(OUTPUT, Width::B32)]),
+        observed_regs: vec![pc_reg],
+        pc_reg: Some(pc_reg),
+        stop_at: Some(stop),
+        ..abi(32)
+    };
+    let function = parse("fn @copy_pc() -> () {
+entry:
+    %opaque: bv32 = read_reg[4, bv32]
+    write_reg[15, bv32] %opaque
+    ret
+}")?;
+    let provenance = sites(&[(Site::Term(BlockId(0)), stop.pc)]);
+    let run = evaluate(&function, &provenance, at(0x1000), &config, &mut NoCallees)?;
+    assert_eq!(run.verdict, Verdict::StoppedAtPc);
+    assert_eq!(run.state.registers[&pc_reg], bits(32, stop.pc));
     Ok(())
 }
 
@@ -672,6 +798,40 @@ no:
     ]);
     let run = evaluate(&f, &source, at(0x1000), &config, &mut resolver)?;
     assert_eq!(run.verdict, Verdict::Returned);
+    Ok(())
+}
+
+#[test]
+fn implicit_call_replaces_an_opaque_link_with_the_resume_pointer() -> Result<(), String> {
+    let f = parse(
+        "fn @caller() -> () {
+entry:
+    %return: bv32 = read_reg[14, bv32]
+    %opaque: bv32 = read_reg[4, bv32]
+    write_reg[14, bv32] %opaque
+    call 3:bv32, 0x2000:bv32, resume
+resume:
+    write_reg[14, bv32] %return
+    ret
+}",
+    )?;
+    let child = ResolvedFunction {
+        function: Arc::new(parse("fn @callee() -> () { entry:\n ret\n }")?),
+        provenance: Arc::default(),
+    };
+    let mut resolver = |target| Ok((target == at(0x2000)).then(|| child.clone()));
+    let config = SandboxConfig {
+        callee_saved: BTreeMap::from([(OUTPUT, Width::B32)]),
+        implicit_call_setup: true,
+        ..abi(32)
+    };
+    let source = sites(&[
+        (Site::Term(BlockId(0)), 0x1000),
+        (Site::Inst(BlockId(1), 0), 0x1008),
+    ]);
+    let run = evaluate(&f, &source, at(0x1000), &config, &mut resolver)?;
+    assert_eq!(run.verdict, Verdict::Returned);
+    assert!(!run.state.registers.contains_key(&OUTPUT));
     Ok(())
 }
 

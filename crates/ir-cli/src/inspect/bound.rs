@@ -79,8 +79,10 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, mut session: Option<&m
         Image::Real { .. } => Cow::Borrowed("startup-bound cartridge; immutable ROM except the header"),
         Image::N64 { .. } => Cow::Borrowed("startup-bound mapped boot payload; no immutable RAM assumption"),
     };
+    let pe_lifter = crate::pe::analysis_lifter(false);
+    let elf_lifter = crate::elf::analysis_lifter(false);
     let pe = if let Image::Pe(image) = image {
-        Some(super::executable::PeDecoder::new(image, &readonly, guest.lifter, None)?)
+        Some(super::executable::PeDecoder::new(image, &readonly, &pe_lifter, None)?)
     } else { None };
     let mut raw = if let Image::Real { bytes, .. } = image && guest.cartridge.is_none() {
         Some(super::rom::Decoder::for_root(bytes, entry))
@@ -98,6 +100,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, mut session: Option<&m
     let discovery = discover_scoped(&roots, guest.abi, &readonly, limits,
         |root, at| {
             if let Some(pe) = &pe { pe.decode(root, at) }
+            else if let Image::Elf(image) = image { image.decode(at, None, &elf_lifter) }
             else if let Some(raw) = &mut raw { raw.decode(at, guest.lifter) }
             else { guest.decode_machine(root, at) }
         }, None, Tails { starts: &starts, contract: frame })?;

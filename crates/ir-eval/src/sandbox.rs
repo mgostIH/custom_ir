@@ -55,11 +55,19 @@ pub struct SandboxConfig {
     pub sign_extended_pointers: bool,
     pub endian: Endian,
     pub sp_reg: RegId,
+    /// Opaque entry values are enabled only for these ABI callee-saved registers.
+    pub callee_saved: BTreeMap<RegId, Width>,
+    pub result_regs: Vec<RegId>,
+    pub observed_regs: Vec<RegId>,
+    pub register_name: Option<fn(RegId) -> Option<&'static str>>,
     pub link_reg: Option<RegId>,
     pub initial_regs: BTreeMap<RegId, Bits>,
     pub inputs: BTreeMap<u32, Bits>,
     pub arguments: Vec<Bits>,
     pub stack_size: usize,
+    /// Writable ABI argument home bytes directly above the aligned stack top.
+    /// A nonempty home area requires an aligned `stack_size`.
+    pub stack_home_size: u16,
     pub buffers: Vec<(RegId, ScratchBufferSpec)>,
     pub buffer_aliases: Vec<(RegId, ScratchBufferAlias)>,
     pub regions: Vec<MemoryRegion>,
@@ -93,9 +101,14 @@ impl Default for SandboxConfig {
             sp_reg: RegId(0),
             link_reg: None,
             initial_regs: BTreeMap::new(),
+            callee_saved: BTreeMap::new(),
+            result_regs: Vec::new(),
+            observed_regs: Vec::new(),
+            register_name: None,
             inputs: BTreeMap::new(),
             arguments: Vec::new(),
             stack_size: 64 << 10,
+            stack_home_size: 0,
             buffers: Vec::new(),
             buffer_aliases: Vec::new(),
             regions: Vec::new(),
@@ -207,6 +220,11 @@ impl Mapping<'_> {
         if let Some(bits) = &mut self.initialized {
             for byte in offset..offset + len { bits[byte / 64] |= 1 << (byte % 64); }
         }
+    }
+
+    fn mark_opaque(&mut self, offset: usize, len: usize) {
+        let initialized = self.initialized.get_or_insert_with(|| vec![u64::MAX; self.bytes.len().div_ceil(64)]);
+        for byte in offset..offset + len { initialized[byte / 64] &= !(1 << (byte % 64)); }
     }
 }
 
@@ -370,6 +388,7 @@ struct Abi {
     word: usize,
     limit: u64,
     stack: u64,
+    stack_top: u64,
     scratch: u64,
 }
 
@@ -387,11 +406,15 @@ impl Abi {
             (64, false) => (Width::B64, u64::MAX, 0x7fff_0000_0000, 0x7000_0000_0000),
             _ => return Err("sandbox address width must be 32 or 64".into()),
         };
+        if !(ALIGN as usize..=MAX_STACK).contains(&config.stack_size) {
+            return Err("sandbox stack size must be between 16 bytes and 1 MiB".into());
+        }
         Ok(Self {
             width,
             word: usize::from(bits / 8),
             limit,
             stack,
+            stack_top: stack + (config.stack_size as u64 & !(ALIGN - 1)),
             scratch,
         })
     }
@@ -433,9 +456,6 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
     }
     if config.max_steps > MAX_STEPS || config.max_call_depth > MAX_DEPTH {
         return Err("sandbox step or call-depth limit exceeds the hard cap".into());
-    }
-    if !(ALIGN as usize..=MAX_STACK).contains(&config.stack_size) {
-        return Err("sandbox stack size must be between 16 bytes and 1 MiB".into());
     }
     let mut memory = MemorySnapshot::default();
     for r in &config.regions {
@@ -479,13 +499,12 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
     if config.link_reg == Some(config.sp_reg) {
         return Err("sandbox SP and link register must be different".into());
     }
-    let stack_top = abi.stack + (config.stack_size as u64 & !(ALIGN - 1));
     let mut stack = owned_mapping(config.stack_size, "sandbox stack");
     let sp = if let Some(link) = config.link_reg {
         bind_initial(&mut registers, link, Bits::from_u64(abi.width, sentinel))?;
-        stack_top
+        abi.stack_top
     } else {
-        let sp = stack_top - abi.word as u64;
+        let sp = abi.stack_top - abi.word as u64;
         let off = (sp - abi.stack) as usize;
         store_bytes(
             &mut stack.bytes.to_mut()[off..off + abi.word],
@@ -495,6 +514,15 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
         sp
     };
     memory.insert(abi.stack, stack, abi.limit)?;
+    if config.stack_home_size != 0 {
+        let size = usize::from(config.stack_home_size);
+        check_mapping_domain(config, abi.stack_top, size)?;
+        memory.insert(
+            abi.stack_top,
+            owned_mapping(size, "ABI register home area"),
+            abi.limit,
+        )?;
+    }
     bind_initial(&mut registers, config.sp_reg, Bits::from_u64(abi.width, sp))?;
 
     let mut next = abi.scratch;
@@ -737,6 +765,13 @@ pub fn evaluate_with_registers<'a>(
         return Err("sandbox return sentinel collides with resolvable code".into());
     }
     let mut host = Host {
+        opaque_regs: config.callee_saved.iter()
+            .filter(|(reg, _)| !state.registers.contains_key(reg))
+            .map(|(&reg, &width)| (reg, Opaque { reg, width }))
+            .collect(),
+        opaque_stack: BTreeMap::new(),
+        write_token: None,
+        read_token: None,
         state,
         config,
         abi,
@@ -766,6 +801,23 @@ struct Host<'a> {
     heap_used: usize,
     pc: Option<Address>,
     fault: Option<Verdict>,
+    opaque_regs: BTreeMap<RegId, Opaque>,
+    opaque_stack: BTreeMap<u64, OpaqueByte>,
+    write_token: Option<Opaque>,
+    read_token: Option<Opaque>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Opaque {
+    reg: RegId,
+    width: Width,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct OpaqueByte {
+    token: Opaque,
+    index: usize,
+    endian: Endian,
 }
 
 enum Transfer {
@@ -792,6 +844,8 @@ impl Host<'_> {
                     if self.is_allocator_entry(target) {
                         self.check_return(return_to)?;
                         self.allocator_call(target)?;
+                        self.check_outputs(&self.config.result_regs)?;
+                        if depth == 0 { self.check_outputs(&self.config.observed_regs)?; }
                         self.finish_return(return_to)?;
                         return Ok(Vec::new());
                     }
@@ -812,6 +866,8 @@ impl Host<'_> {
         depth: usize,
         resolver: &mut impl CalleeResolver,
     ) -> Run<Transfer> {
+        let mut opaque = BTreeMap::new();
+        let mut edge_tokens = Vec::new();
         let mut stop = self
             .config
             .stop_at
@@ -823,8 +879,9 @@ impl Host<'_> {
                 match stop.visit(bundle) {
                     StopMatch::Before(at) => {
                         if let Some((reg, bits)) = self.config.observation_pc(at) {
-                            self.state.registers.insert(reg, bits);
+                            self.write_concrete_reg(reg, bits);
                         }
+                        self.check_outputs(&self.config.observed_regs)?;
                         return Err(Verdict::StoppedAtPc);
                     }
                     StopMatch::AfterDelaySlot => {
@@ -840,12 +897,12 @@ impl Host<'_> {
                 return Err(Verdict::StepLimit { pc: self.pc });
             }
             self.steps += 1;
-            let step = machine
-                .step(self)
-                .map_err(|detail| self.fault.take().unwrap_or_else(|| self.unmodeled(detail)))?;
+            let step = self.step(&mut machine, site, &mut opaque, &mut edge_tokens)?;
             match step {
                 Step::Advanced(_) => {}
                 Step::Exit(Exit::Return(values)) => {
+                    self.check_outputs(&self.config.result_regs)?;
+                    if depth == 0 { self.check_outputs(&self.config.observed_regs)?; }
                     self.finish_return(return_to)?;
                     return Ok(Transfer::Returned(values));
                 }
@@ -856,6 +913,8 @@ impl Host<'_> {
                     });
                 }
                 Step::Exit(Exit::IndirectJump(target)) if target == return_to => {
+                    self.check_outputs(&self.config.result_regs)?;
+                    if depth == 0 { self.check_outputs(&self.config.observed_regs)?; }
                     return Ok(Transfer::Returned(Vec::new()));
                 }
                 Step::Exit(Exit::IndirectJump(target)) => return Ok(Transfer::Tail(target)),
@@ -913,6 +972,96 @@ impl Host<'_> {
         }
         Err(self.unmodeled("IR machine ended without an exit"))
     }
+    fn step(
+        &mut self,
+        machine: &mut crate::Machine<'_>,
+        site: Site,
+        opaque: &mut BTreeMap<ValueId, Opaque>,
+        edge_tokens: &mut Vec<Option<Opaque>>,
+    ) -> Run<Step> {
+        if opaque.is_empty() && (matches!(site, Site::Term(_)) || (self.opaque_regs.is_empty() && self.opaque_stack.is_empty())) {
+            return machine.step(self)
+                .map_err(|detail| self.fault.take().unwrap_or_else(|| self.unmodeled(detail)));
+        }
+        let token = |opaque: &BTreeMap<_, _>, arg: &Operand| match arg {
+            Operand::Imm(_) => None,
+            Operand::Value(id) => opaque.get(id).copied(),
+        };
+        let reject = |arg: &Operand| token(opaque, arg).map_or(Ok(()), |t| Err(self.opaque_use(t)));
+        let mut write_token = None;
+        let mut edge = None;
+        let mut result = None;
+        match site {
+            Site::Inst(block, i) => {
+                let inst = &machine.function.blocks[block.0 as usize].insts[i];
+                for (i, arg) in inst.args.iter().enumerate() {
+                    if matches!(inst.op, Op::WriteReg(..)) || i == 1 && matches!(inst.op, Op::WriteMem(_)) {
+                        write_token = token(opaque, arg);
+                    } else { reject(arg)?; }
+                }
+                if matches!(inst.op, Op::ReadReg(..) | Op::ReadMem(_)) {
+                    result = inst.results.first().map(|b| b.id);
+                } else if !opaque.is_empty() {
+                    for binding in &inst.results { opaque.remove(&binding.id); }
+                }
+            }
+            Site::Term(block) => match &machine.function.blocks[block.0 as usize].term {
+                Term::Jump(to) => edge = Some(to),
+                Term::BranchIf { cond, yes, no } => {
+                    reject(cond)?;
+                    let bits = match cond {
+                        Operand::Imm(bits) => bits,
+                        Operand::Value(id) => machine.value(*id).expect("verified branch condition"),
+                    };
+                    edge = Some(if bits.low_u64() == 0 { no } else { yes });
+                }
+                Term::Call { context, target, continuation } => {
+                    reject(context)?;
+                    reject(target)?;
+                    edge = Some(continuation);
+                }
+                Term::IndirectJump { context, target } => {
+                    reject(context)?;
+                    reject(target)?;
+                }
+                Term::Return(values) => values.iter().try_for_each(reject)?,
+                Term::TrapExit(_) => {}
+            },
+        }
+        if let Some(edge) = edge.filter(|_| !opaque.is_empty()) {
+            edge_tokens.extend(edge.args.iter().map(|arg| token(opaque, arg)));
+            for (p, taint) in machine.function.blocks[edge.block.0 as usize].params.iter().zip(edge_tokens.drain(..)) {
+                if let Some(taint) = taint { opaque.insert(p.id, taint); } else { opaque.remove(&p.id); }
+            }
+        }
+        self.write_token = write_token;
+        let step = machine.step(self)
+            .map_err(|detail| self.fault.take().unwrap_or_else(|| self.unmodeled(detail)))?;
+        if let Some(id) = result {
+            if let Some(taint) = self.read_token.take() { opaque.insert(id, taint); } else { opaque.remove(&id); }
+        }
+        Ok(step)
+    }
+
+    fn reg_label(&self, reg: RegId) -> Cow<'static, str> {
+        self.config.register_name.and_then(|name| name(reg))
+            .map_or_else(|| Cow::Owned(format!("register {}", reg.0)), Cow::Borrowed)
+    }
+
+    fn opaque_use(&self, token: Opaque) -> Verdict {
+        let name = self.reg_label(token.reg);
+        self.unmodeled(format!("uninitialized callee-saved register {name} used in computation or observed output; pass --reg {name}=..."))
+    }
+
+    fn check_outputs(&self, regs: &[RegId]) -> Run<()> {
+        for reg in regs {
+            if let Some(&token) = self.opaque_regs.get(reg) {
+                return Err(self.opaque_use(token));
+            }
+        }
+        Ok(())
+    }
+
 
     fn start<'f>(&self, f: &'f Function) -> Run<crate::Machine<'f>> {
         Executable::new(f)
@@ -955,11 +1104,17 @@ impl Host<'_> {
     }
 
     fn read_reg(&self, reg: RegId, width: Width) -> Run<&Bits> {
+        if let Some(&token) = self.opaque_regs.get(&reg) { return Err(self.opaque_use(token)); }
         self.state
             .registers
             .get(&reg)
             .filter(|bits| bits.width() == width)
-            .ok_or_else(|| self.unmodeled(format!("undefined or wrong-width register {}", reg.0)))
+            .ok_or_else(|| self.unmodeled(format!("undefined or wrong-width {}", self.reg_label(reg))))
+    }
+
+    fn write_concrete_reg(&mut self, reg: RegId, value: Bits) {
+        self.opaque_regs.remove(&reg);
+        self.state.registers.insert(reg, value);
     }
 
     fn return_pointer(&self) -> Run<u64> {
@@ -967,7 +1122,9 @@ impl Host<'_> {
             Ok(self.read_reg(reg, self.abi.width)?.low_u64())
         } else {
             let sp = self.read_reg(self.config.sp_reg, self.abi.width)?.low_u64();
-            Ok(self.load(sp, self.abi.slot(self.config))?.low_u64())
+            let slot = self.abi.slot(self.config);
+            if let Some(token) = self.stack_token(sp, slot)? { return Err(self.opaque_use(token)); }
+            Ok(self.load(sp, slot)?.low_u64())
         }
     }
 
@@ -991,9 +1148,7 @@ impl Host<'_> {
                 .checked_add(self.abi.word as u64)
                 .filter(|sp| self.config.contains_address_range(*sp, *sp))
                 .ok_or_else(|| self.unmodeled("return stack pointer overflow"))?;
-            self.state
-                .registers
-                .insert(reg, Bits::from_u64(self.abi.width, sp));
+            self.write_concrete_reg(reg, Bits::from_u64(self.abi.width, sp));
         }
         Ok(())
     }
@@ -1002,7 +1157,7 @@ impl Host<'_> {
         let pointer = Abi::pointer(self.config, resume).map_err(|e| self.unmodeled(e))?;
         let word = Bits::from_u64(self.abi.width, pointer);
         if let Some(reg) = self.config.link_reg {
-            self.state.registers.insert(reg, word);
+            self.write_concrete_reg(reg, word);
         } else {
             let reg = self.config.sp_reg;
             let sp = self
@@ -1011,9 +1166,7 @@ impl Host<'_> {
                 .checked_sub(self.abi.word as u64)
                 .ok_or_else(|| self.unmodeled("call stack pointer underflow"))?;
             self.store(sp, self.abi.slot(self.config), &word)?;
-            self.state
-                .registers
-                .insert(reg, Bits::from_u64(self.abi.width, sp));
+            self.write_concrete_reg(reg, Bits::from_u64(self.abi.width, sp));
         }
         Ok(())
     }
@@ -1051,13 +1204,46 @@ impl Host<'_> {
             .mappings
             .get_mut(&a.heap_base)
             .expect("validated heap");
+
         heap.bytes.to_mut()[start..end].fill(0);
         self.heap_used = end;
-        self.state.registers.insert(
+        self.write_concrete_reg(
             a.result_reg,
             Bits::from_u64(self.abi.width, a.heap_base + start as u64),
         );
         Ok(true)
+    }
+    fn stack_token(&self, addr: u64, access: Access) -> Run<Option<Opaque>> {
+        if self.opaque_stack.is_empty() { return Ok(None); }
+        let size = usize::from(access.width.bits() / 8);
+        let end = addr.saturating_add(size.saturating_sub(1) as u64);
+        let mut bytes = self.opaque_stack.range(addr..=end);
+        let Some((&at, first)) = bytes.next() else { return Ok(None); };
+        let token = first.token;
+        if token.width != access.width || at != addr || first.index != 0 || first.endian != access.endian
+            || (1..size).any(|i| bytes.next() != Some((&(addr + i as u64), &OpaqueByte { token, index: i, endian: access.endian })))
+        {
+            return Err(self.opaque_use(token));
+        }
+        Ok(Some(token))
+    }
+
+    fn spill(&mut self, addr: u64, access: Access, token: Opaque) -> Run<()> {
+        self.check_alignment(addr, access)?;
+        let size = usize::from(access.width.bits() / 8);
+        let Some((base, off, count)) = self.state.memory.segment(addr, size) else {
+            return Err(self.opaque_use(token));
+        };
+        let abi_stack = base == self.abi.stack
+            || (base == self.abi.stack_top && self.config.stack_home_size != 0);
+        if !abi_stack || count != size || access.width != token.width {
+            return Err(self.opaque_use(token));
+        }
+        self.state.memory.mappings.get_mut(&base).expect("mapped stack").mark_opaque(off, size);
+        for i in 0..size {
+            self.opaque_stack.insert(addr + i as u64, OpaqueByte { token, index: i, endian: access.endian });
+        }
+        Ok(())
     }
 
     fn load(&self, addr: u64, access: Access) -> Run<Bits> {
@@ -1114,6 +1300,9 @@ impl Host<'_> {
                 pc: self.pc,
             });
         }
+        if !self.opaque_stack.is_empty() {
+            for offset in 0..size { self.opaque_stack.remove(&(addr + offset as u64)); }
+        }
         let (base, off, count) = memory.segment(addr, size).expect("validated span");
         if count == size {
             let mapping = memory.mappings.get_mut(&base).expect("validated mapping");
@@ -1159,13 +1348,35 @@ impl Host<'_> {
 impl MachineEnv for Host<'_> {
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         let result = match event {
-            Event::ReadReg(reg, width) => self.read_reg(reg, width).cloned().map(Some),
+            Event::ReadReg(reg, width) => {
+                if let Some(token) = self.opaque_regs.get(&reg).copied().filter(|t| t.width == width) {
+                    self.read_token = Some(token);
+                    // This carrier stays private to Machine; every consumer is checked before stepping.
+                    Ok(Some(Bits::from_u64(width, 0)))
+                } else { self.read_reg(reg, width).cloned().map(Some) }
+            }
             Event::WriteReg(reg, value) => {
-                self.state.registers.insert(reg, value.clone());
+                if let Some(token) = self.write_token.take() {
+                    self.state.registers.remove(&reg);
+                    self.opaque_regs.insert(reg, token);
+                } else {
+                    self.write_concrete_reg(reg, value.clone());
+                }
                 Ok(None)
             }
-            Event::ReadMem(addr, access) => self.load(addr, access).map(Some),
-            Event::WriteMem(addr, access, value) => self.store(addr, access, value).map(|()| None),
+            Event::ReadMem(addr, access) => self.check_alignment(addr, access)
+                .and_then(|()| self.stack_token(addr, access)).and_then(|token| {
+                    self.read_token = token;
+                    if token.is_some() { Ok(Some(Bits::from_u64(access.width, 0))) }
+                    else { self.load(addr, access).map(Some) }
+                }),
+            Event::WriteMem(addr, access, value) => {
+                let token = self.write_token.take();
+                match token {
+                    Some(token) => self.spill(addr, access, token).map(|()| None),
+                    None => self.store(addr, access, value).map(|()| None),
+                }
+            }
             Event::ReadInput(id, width) => self
                 .config
                 .inputs

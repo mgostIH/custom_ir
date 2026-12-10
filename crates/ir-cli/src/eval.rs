@@ -315,7 +315,7 @@ impl<'a, 'e> Guest<'a, 'e> {
         }
     }
 
-    fn config(&self, max_steps: usize, assume_mxcsr: bool, initial_data: bool, entry: Address) -> Result<SandboxConfig, String> {
+    fn config(&self, max_steps: usize, assume_mxcsr: bool, initial_data: bool) -> Result<SandboxConfig, String> {
         let (endian, link_reg, encode_return_pointer) = match self.abi.return_address {
             ReturnAddress::Stack { endian, .. } => (endian, None, None),
             ReturnAddress::Interwork { reg } => (Endian::Little, Some(reg), Some(interwork_return as fn(Address) -> Option<u64>)),
@@ -326,19 +326,22 @@ impl<'a, 'e> Guest<'a, 'e> {
         let mut config = SandboxConfig {
             addr_bits: self.abi.pointer_width.bits(), sign_extended_pointers: matches!(self.abi.pointer_displacement, PointerDisplacement::SignExtended(_)),
             endian, sp_reg: self.abi.stack_pointer, link_reg, encode_return_pointer, pc_reg: self.abi.program_counter,
+            stack_home_size: self.abi.call_stack_home,
             has_delay_slots: matches!(self.image, Image::N64 { .. }),
             max_steps, assume_default_mxcsr: assume_mxcsr, mxcsr_reg: self.x86().then_some(arch_x86::MXCSR), ..Default::default()
         };
+        config.callee_saved = self.abi.callee_saved.iter()
+            .filter_map(|&id| self.lifter.register(id).map(|reg| (id, reg.width))).collect();
+        config.result_regs = self.abi.all_result_registers().collect();
+        config.register_name = Some(match self.image {
+            Image::Pe(_) | Image::Elf(_) => |id| arch_x86::X86.register(id).map(|r| r.name),
+            Image::Real { .. } => |id| arch_gba::Gba.register(id).map(|r| r.name),
+            Image::N64 { .. } => |id| arch_mips::Vr4300.register(id).map(|r| r.name),
+        });
         if self.x86() {
             for id in status::FLAGS.into_iter().filter_map(status::validity) {
                 config.initial_regs.insert(id, Bits::from_u64(ir_core::ast::Width::B1, 1));
             }
-        }
-        let home = self.abi.call_stack_home;
-        if home != 0 {
-            let prepared = sandbox::initial_state(&config, entry)?;
-            let start = prepared.registers[&config.sp_reg].low_u64() + u64::from(self.abi.call_return_stack_adjust);
-            config.regions.push(MemoryRegion { start, bytes: vec![0; usize::from(home)], writable: true, name: "ABI register home area".into() });
         }
         let (immutable, initial) = match self.image {
             Image::Pe(image) => (image.eval_readonly(), if initial_data { image.initial_data_spans() } else { Vec::new() }),
@@ -470,17 +473,27 @@ fn memory(run: &SandboxResult<'_>, reg: RegDesc, len: usize, addr_bits: u16) -> 
         return json!({"register":reg.name, "address":address, "requested_length":len, "error":"unmapped guest address"});
     };
     let mut additional = Vec::new();
-    if first.len() < len {
-        let mut read = first.len();
-        while let Some(next) = address.checked_add(read as u64)
-            .and_then(|at| run.state.memory.read_memory(at, len - read)).filter(|bytes| !bytes.is_empty()) {
-            if additional.is_empty() { additional.extend_from_slice(first); }
-            additional.extend_from_slice(next);
-            read += next.len();
+    let mut read = first.len();
+    // A mapped but empty prefix means the next byte is unknown, not zero.
+    let mut stopped_at_uninitialized_byte = first.is_empty();
+    while read < len && !stopped_at_uninitialized_byte {
+        let Some(next) = address.checked_add(read as u64)
+            .and_then(|at| run.state.memory.read_memory(at, len - read)) else { break; };
+        if next.is_empty() {
+            stopped_at_uninitialized_byte = true;
+            break;
         }
+        if additional.is_empty() {
+            additional = Vec::with_capacity(len);
+            additional.extend_from_slice(first);
+        }
+        additional.extend_from_slice(next);
+        read += next.len();
     }
     let bytes = if additional.is_empty() { first } else { &additional };
-    json!({"register":reg.name, "address":address, "requested_length":len, "length":bytes.len(), "preview":preview(bytes, len)})
+    json!({"register":reg.name, "address":address, "requested_length":len, "length":bytes.len(),
+        "truncated":bytes.len() < len, "stopped_at_uninitialized_byte":stopped_at_uninitialized_byte,
+        "preview":preview(bytes, len)})
 }
 
 fn contracts(guest: &Guest<'_, '_>, config: &SandboxConfig, initial_data: bool) -> Value {
@@ -546,7 +559,7 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
     let elf = cartridge_elf(image)?;
     let guest = Guest::new(image, elf.as_ref())?;
     let entry = guest.select(&opts.entry, index.as_deref_mut())?;
-    let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data, entry)?;
+    let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data)?;
     if let Some(stop) = &opts.stop_at {
         let (pc, context) = coordinate(stop)?;
         // An untagged cartridge stop PC uses the entry's instruction mode.
@@ -585,6 +598,8 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
         Ok((guest.register(reg)?, len))
     }).collect::<Result<Vec<_>, String>>()?;
     let concretize = opts.smt_concretize.as_deref().map(|reg| guest.register(reg)).transpose()?;
+    cfg.observed_regs.extend(inspections.iter().map(|(reg, _)| reg.id));
+    cfg.observed_regs.extend(concretize.iter().map(|reg| reg.id));
     let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new() };
     let body = resolver.resolve(entry)?.ok_or_else(|| format!("no executable body at {}", Pc::from(entry)))?;
     let run = sandbox::evaluate(&body.function, &body.provenance, entry, &cfg, &mut resolver)?;
@@ -698,7 +713,7 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
     let mut sites: Sites = index_query(index, "--call-sites", &selector)?;
     if target.as_ref().is_some_and(|row| row.function.entry != sites.target) { return Err("indexed call-site target changed".into()); }
     let entry: Address = sites.target.into();
-    let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data, entry)?;
+    let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data)?;
     let mut contracts = contracts(&guest, &cfg, opts.include_initial_data);
     contracts["caller_frame"] = json!({"initial_contents":"unknown", "bytes_after_last_pointer":FRAME_BUFFER,
         "max_bytes":MAX_BUFFER, "relative_offsets":"preserved"});
