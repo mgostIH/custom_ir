@@ -3,7 +3,7 @@ use std::{fs::File, io::{BufReader, Write}, path::Path};
 
 use ir_analysis::project::Project;
 
-use crate::{Header, Index, driver::HardwareNames, query::{QueryOptions, workspace::Selectors}};
+use crate::{Header, Index, driver::HardwareNames, query::{QueryOptions, workspace::Selectors}, scorecard::Scorecard};
 
 mod sha256;
 mod snapshot;
@@ -58,9 +58,19 @@ impl WorkspaceSession {
         }
     }
 
+    /// Compute aggregate metrics from this session's bound archive.
+    pub fn scorecard(&mut self) -> Result<Scorecard<'_>, String> {
+        Ok(Scorecard::from_index(self.full_index()?, false))
+    }
+
     /// Run one query with the same arguments and text output as [`Index::query`].
     pub fn query(&mut self, option: &str, arg: Option<&str>, out: impl Write) -> Result<(), String> {
         self.query_with_options(option, arg, out, None, None, QueryOptions::default())
+    }
+
+    /// Run one query with structured JSON output, where supported.
+    pub fn query_json(&mut self, option: &str, arg: Option<&str>, out: impl Write) -> Result<(), String> {
+        self.query_with_options(option, arg, out, None, None, QueryOptions { json: true, ..Default::default() })
     }
 
     pub(crate) fn query_with_options(
@@ -99,10 +109,13 @@ impl WorkspaceSession {
         }
         // Project overlays change function selection; whole-graph requests
         // need the input rows themselves, not just the selector directory.
-        let index = match &mut self.backing {
-            Backing::Archive { index, .. } => index,
-            Backing::Seekable(snapshot) => snapshot.full_index()?,
-        };
-        index.query_with_options(option, arg, out, project, hardware, options)
+        self.full_index()?.query_with_options(option, arg, out, project, hardware, options)
+    }
+
+    fn full_index(&mut self) -> Result<&Index, String> {
+        match &mut self.backing {
+            Backing::Archive { index, .. } => Ok(index),
+            Backing::Seekable(snapshot) => snapshot.full_index(),
+        }
     }
 }

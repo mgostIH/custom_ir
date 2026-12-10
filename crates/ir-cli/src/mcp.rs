@@ -1,8 +1,8 @@
 //! Newline-delimited MCP stdio transport for an already built index.
-use std::{fs::{self, File}, io::{self, BufRead, BufReader, Write}};
+use std::{fs, io::{self, BufRead, Write}};
 
-use ir_index::{Header, Index, WorkspaceSession, driver::IndexOptions, scorecard::Scorecard};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use ir_index::{Header, WorkspaceSession};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 pub(super) const USAGE: &str = "\
@@ -73,7 +73,6 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
 
 struct Active {
     session: WorkspaceSession,
-    source: File,
     scorecard: Option<Vec<u8>>,
 }
 
@@ -87,24 +86,20 @@ impl Active {
             }
         }
         regular(path)?;
-        let source = File::open(path).map_err(|e| format!("{path:?}: {e}"))?;
         let session = if let Some(cache) = cache {
             regular(cache)?;
             WorkspaceSession::open_with_cache(path, cache)?
         } else {
             WorkspaceSession::open(path)?
         };
-        Ok(Self { session, source, scorecard: None })
+        Ok(Self { session, scorecard: None })
     }
 
     fn write_scorecard(&mut self, out: &mut impl Write) -> Result<(), String> {
-        // WorkspaceSession does not expose the archive Index. Load the pinned
-        // source only on the first scorecard request, then retain the summary.
+        // Retain the encoded summary for repeated requests.
         if self.scorecard.is_none() {
-            let index = Index::read(BufReader::new(&self.source));
-            std::io::Seek::rewind(&mut self.source).map_err(|e| e.to_string())?;
             let mut bytes = Vec::new();
-            crate::scorecard::emit(&Scorecard::from_index(&index?, false), &mut bytes).map_err(|e| e.to_string())?;
+            crate::scorecard::emit(&self.session.scorecard()?, &mut bytes).map_err(|e| e.to_string())?;
             self.scorecard = Some(bytes);
         }
         out.write_all(self.scorecard.as_deref().unwrap_or_default()).map_err(|e| e.to_string())
@@ -186,13 +181,19 @@ struct ToolCall {
     name: String,
     #[serde(default = "empty_object")]
     arguments: Value,
+    #[serde(rename = "_meta")]
+    _meta: Option<Value>,
 }
 
 fn empty_object() -> Value { json!({}) }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Open { index_path: String, cache_path: Option<String> }
+struct Open {
+    index_path: String,
+    #[serde(default, deserialize_with = "present_string")]
+    cache_path: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,7 +205,17 @@ struct Function { selector: String, #[serde(default)] format: Format }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Query { option: String, arg: Option<String>, #[serde(default)] format: Format }
+struct Query {
+    option: String,
+    #[serde(default, deserialize_with = "present_string")]
+    arg: Option<String>,
+    #[serde(default)]
+    format: Format,
+}
+
+fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
 
 #[derive(Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -216,7 +227,7 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
 }
 
 fn call(params: Value, active: &mut Option<Active>, cap: usize) -> Result<Value, InvalidParams> {
-    let ToolCall { name, arguments } = parse(params)?;
+    let ToolCall { name, arguments, .. } = parse(params)?;
     let mut out = Bounded::new(cap);
     let mut query = |option: &str, arg: Option<&str>, format: Format| {
         with_active(active, |active| run_query(&mut active.session, option, arg, format, &mut out))
@@ -268,15 +279,10 @@ fn with_active(active: &mut Option<Active>, f: impl FnOnce(&mut Active) -> Resul
 }
 
 fn run_query(session: &mut WorkspaceSession, option: &str, arg: Option<&str>, format: Format, out: &mut Bounded) -> Result<(), String> {
-    if format == Format::Text {
-        return session.query(option, arg, out);
+    match format {
+        Format::Text => session.query(option, arg, out),
+        Format::Json => session.query_json(option, arg, out),
     }
-    // Reuse the driver's public formatted-session entry point. Its path marker
-    // is only needed during option parsing; no path is opened by the driver.
-    let (options, _) = IndexOptions::peel([
-        "--query-index", "active", option, arg.ok_or("query requires an argument")?, "--format", "json",
-    ].into_iter().map(str::to_owned))?;
-    options.run_session_query(session, out, None)
 }
 
 #[derive(Serialize)]

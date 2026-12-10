@@ -181,6 +181,80 @@ fn symbol_index(path: &Path, image: char, names: &[&str]) -> Header {
 }
 
 #[test]
+fn accepts_tool_request_metadata() {
+    let dir = TempDir::new();
+    let archive = dir.join("source.index");
+    let header = symbol_index(&archive, 'a', &["original"]);
+    let mut client = Client::start(&[]);
+    let response = client.request("tools/call", json!({
+        "name":"open_index", "arguments":{"index_path":archive}, "_meta":{"progressToken":"tok-1"}
+    }));
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let stats = client.tool("index_stats", json!({}), false);
+    assert_eq!(stats["metadata"]["sha1"], header.sha1);
+    client.finish();
+}
+
+#[test]
+fn scorecard_uses_the_archive_bound_at_open() {
+    let dir = TempDir::new();
+    let archive = dir.join("source.index");
+    let cache = dir.join("source.qidx");
+    let replacement = dir.join("replacement.index");
+    let header = symbol_index(&archive, 'a', &["original"]);
+    symbol_index(&replacement, 'b', &["replacement", "extra"]);
+    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v3 cache");
+
+    let mut archival = Client::start(&[]);
+    let mut seekable = Client::start(&[]);
+    archival.tool("open_index", json!({"index_path":archive}), false);
+    seekable.tool("open_index", json!({"index_path":archive, "cache_path":cache}), false);
+    fs::rename(&replacement, &archive).expect("replace archive path");
+    for mut client in [archival, seekable] {
+        let body = client.tool("index_scorecard", json!({}), false);
+        let score: Value = serde_json::from_str(output(&body)).expect("scorecard JSON");
+        assert_eq!(body["metadata"]["sha1"], header.sha1);
+        assert_eq!(score["index"]["sha1"], header.sha1);
+        assert_eq!(score["index"]["function_count"], 1);
+        client.finish();
+    }
+}
+
+#[test]
+fn scorecard_rejects_changes_to_the_validated_qidx_source() {
+    let dir = TempDir::new();
+    let archive = dir.join("source.index");
+    let cache = dir.join("source.qidx");
+    let header = symbol_index(&archive, 'a', &["original"]);
+    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v3 cache");
+    let mut client = Client::start(&[]);
+    client.tool("open_index", json!({"index_path":archive, "cache_path":cache}), false);
+    symbol_index(&archive, 'b', &["changed in place"]);
+    let failed = client.tool("index_scorecard", json!({}), true);
+    assert_eq!(failed["metadata"]["sha1"], header.sha1);
+    assert!(output(&failed).contains("query cache source SHA-256 mismatch"));
+    client.finish();
+}
+
+#[test]
+fn find_symbols_treats_double_dash_as_a_pattern_in_both_formats() {
+    let dir = TempDir::new();
+    let archive = dir.join("source.index");
+    symbol_index(&archive, 'a', &["with--dashes", "unmatched"]);
+    let mut client = Client::start(&["--index", path_text(&archive)]);
+    let text = client.tool("find_symbols", json!({"pattern":"--"}), false);
+    assert!(output(&text).contains("with--dashes"));
+    assert!(!output(&text).contains("unmatched"));
+    let body = client.tool("find_symbols", json!({"pattern":"--", "json":true}), false);
+    let matches: Value = serde_json::from_str(output(&body)).expect("matches JSON");
+    assert_eq!(matches["pattern"], "--");
+    let functions = matches["functions"].as_array().expect("function matches");
+    assert_eq!(functions.len(), 1);
+    assert_eq!(functions[0]["name"], "with--dashes");
+    client.finish();
+}
+
+#[test]
 fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
     let dir = TempDir::new();
     let first = dir.join("first.index");
@@ -205,6 +279,10 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
         json!({"name":"no_such_tool"}),
         json!({"name":"find_symbols", "arguments":{"pattern":false}}),
         json!({"name":"query_index", "arguments":{"option":"--write-query-cache", "arg":cache}}),
+        json!({"name":"open_index", "arguments":{"index_path":first, "cache_path":null}}),
+        json!({"name":"query_index", "arguments":{"option":"--indirect-sites", "arg":null}}),
+        json!({"name":"query_function", "arguments":{"selector":"missing", "format":null}}),
+        json!({"name":"find_symbols", "arguments":{"pattern":"missing", "json":null}}),
     ] {
         assert_eq!(client.request("tools/call", params)["error"]["code"], -32602);
     }
