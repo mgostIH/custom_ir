@@ -889,6 +889,35 @@ done:
 }
 
 #[test]
+fn resident_unmodeled_callee_keeps_arguments_open() {
+    let mut fixture = Fixture::new("fn @entry() -> () { entry: call 0:bv32, 0x2000:bv64, next\nnext: ret }");
+    for body in ["trap_exit[unimplemented]", "trap[unimplemented]\nret"] {
+        fixture.functions.insert(CALLEE, parse(&format!("fn @callee() -> () {{ entry: {body} }}")).unwrap());
+        let text = fixture.show(false);
+        assert!(text.contains("callee(?"), "{text}");
+    }
+}
+
+#[test]
+fn resident_indexed_call_states_linked_library_premise() {
+    let mut fixture = Fixture::new("fn @entry() -> () { entry: call 0:bv32, 0x2000:bv64, next\nnext: ret }");
+    fixture.functions.insert(CALLEE, parse("fn @callee() -> () { entry: ret }").unwrap());
+    let snapshot = Index {
+        header: Header { sha1: DIGEST.into(), isa: "x86".into(), abi: "win64".into(), ..Header::default() },
+        functions: vec![FunctionSummary {
+            entry: CALLEE.into(), name: "indexed_callee".into(), inputs: vec![2], linked_library: true,
+            ..FunctionSummary::default()
+        }],
+        ..Index::default()
+    };
+    let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap();
+    let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(text.contains("indexed_callee(rdx"), "{text}");
+    let (before_call, _) = text.split_once("indexed_callee(rdx").unwrap();
+    assert!(before_call.contains("linked-library premise:"), "{text}");
+}
+
+#[test]
 fn callback_and_vtable_spelling_keep_captured_loads_and_strict_dereferences() {
     let fixture = Fixture::new(
         "fn @dispatches() -> () {

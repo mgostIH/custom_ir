@@ -25,7 +25,13 @@ impl State {
         let digest = image.map(Image::digest).or_else(|| index.map(|i| i.header().sha1.as_str()));
         let value = if writable {
             let digest = digest.ok_or("--writable-overlay requires a startup image or index")?;
-            crate::overlay::update(&path, Some(digest))?
+            if let Some(overlay) = Overlay::read_optional(&path)? {
+                overlay
+            } else {
+                let mut overlay = Overlay::new(digest)?;
+                overlay.image_base = image.map(Image::load_base);
+                overlay
+            }
         } else { Overlay::read(&path)? };
         if let Some(image) = image {
             value.check_image(image.digest(), false)?;

@@ -560,6 +560,27 @@ fn overlay_tools_are_opt_in_image_bound_and_reflect_updates_live() {
 }
 
 #[test]
+fn mcp_new_overlay_rejects_reopening_at_another_load_base() {
+    let dir = TempDir::new();
+    let elf = dir.join("fixture.elf");
+    let overlay = dir.join("overlay.json");
+    let mut image = eval_elf::image();
+    image[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    fs::write(&elf, image).expect("write PIE fixture");
+    let (elf, overlay) = (path_text(&elf), path_text(&overlay));
+    let mut client = Client::start(&["--elf", elf, "--base", "0x100000", "--overlay", overlay, "--writable-overlay"]);
+    client.tool("annotate_symbol", json!({"kind":"global","target":"0x503000","name":"data"}), false);
+    client.finish();
+
+    for (base, success) in [("0x100000", true), ("0x200000", false)] {
+        let reopen = eval_elf::invoke(&["mcp", "--elf", elf, "--base", base, "--overlay", overlay, "--writable-overlay"]);
+        let stderr = String::from_utf8_lossy(&reopen.stderr);
+        assert_eq!(reopen.status.success(), success, "{stderr}");
+        if !success { assert!(stderr.contains("overlay image_base mismatch"), "{stderr}"); }
+    }
+}
+
+#[test]
 fn evaluated_annotations_round_trip_without_becoming_proof_premises() {
     use ir_index::overlay::{HypothesisEntry, HypothesisStatus, Overlay, OverlayProvenance};
 

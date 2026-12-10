@@ -6,7 +6,7 @@ mod predicate;
 mod render;
 
 use crate::{brief::indexed, dossier::Input};
-use ir_core::provenance::Address;
+use ir_core::{ast::{BlockId, Term}, provenance::Address};
 use ir_passes::ReadOnlyImage;
 use std::io::{self, Write};
 
@@ -163,8 +163,8 @@ pub fn render_pseudo(
                         && !input.functions.contains_key(&edge.target)
                         && index.summary(edge.target).is_some_and(|row| row.failure.is_none()))
                     .map(|edge| edge.target).collect();
+                let limit = if opts.verbose { targets.len() } else { opts.max_inline_callees };
                 if !targets.is_empty() {
-                    let limit = if opts.verbose { targets.len() } else { opts.max_inline_callees };
                     write!(out, "// indexed callees (snapshot evidence only): {}", targets.len())?;
                     for (n, &target) in targets.iter().take(limit).enumerate() {
                         write!(out, "{}{} @{:#x}", if n == 0 { ": " } else { ", " },
@@ -172,14 +172,22 @@ pub fn render_pseudo(
                     }
                     if targets.len() > limit { write!(out, " … ({} more)", targets.len() - limit)?; }
                     writeln!(out)?;
-                    let mut notes = Comments { out, start: true };
-                    if targets.iter().skip(limit).any(|&target| index.summary(target).is_some_and(|row| row.linked_library))
-                        && !targets.iter().take(limit).any(|&target| index.summary(target).is_some_and(|row| row.linked_library))
-                    {
-                        indexed::write_linked_premise(&mut notes, index)?;
-                    }
-                    for target in targets.into_iter().take(limit) { indexed::write_target(&mut notes, input, target)?; }
                 }
+                let linked = |target| index.summary(target).is_some_and(|row| row.failure.is_none() && row.linked_library);
+                let mut notes = Comments { out, start: true };
+                if !targets.iter().take(limit).copied().any(linked)
+                    && (targets.iter().skip(limit).copied().any(linked)
+                        || linked(entry)
+                        || body.blocks.iter().enumerate().any(|(n, block)| {
+                            matches!(block.term, Term::Call { .. })
+                                && ir_analysis::extract::destination(&block.term).or_else(|| {
+                                    input.analysis.calls.get(&(entry, BlockId(n as u32))).and_then(|call| call.target)
+                                }).is_some_and(linked)
+                        }))
+                {
+                    indexed::write_linked_premise(&mut notes, index)?;
+                }
+                for target in targets.into_iter().take(limit) { indexed::write_target(&mut notes, input, target)?; }
             }
             render::function(
                 out,
@@ -201,10 +209,13 @@ struct Comments<'a, W> { out: &'a mut W, start: bool }
 
 impl<W: Write> Write for Comments<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        let text = std::str::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        for line in text.split_inclusive('\n') {
             if self.start { self.out.write_all(b"// ")?; }
-            self.out.write_all(line)?;
-            self.start = line.ends_with(b"\n");
+            let content = line.strip_suffix('\n');
+            self.out.write_all(render::note_text(content.unwrap_or(line)).as_bytes())?;
+            self.start = content.is_some();
+            if self.start { self.out.write_all(b"\n")?; }
         }
         Ok(bytes.len())
     }
@@ -219,4 +230,15 @@ pub fn render_pseudo_to_string(
     let mut bytes = Vec::new();
     render_pseudo(&mut bytes, input, opts, overlay)?;
     String::from_utf8(bytes).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+#[test]
+fn rendered_line_comments_escape_control_characters() -> io::Result<()> {
+    let mut bytes = Vec::new();
+    let mut comments = Comments { out: &mut bytes, start: true };
+    write!(comments, "diagnostic: ")?;
+    writeln!(comments, "café\u{1b}[2J\u{7}\u{85}\r\nnext\tline")?;
+    assert_eq!(bytes, "// diagnostic: café\\u{1b}[2J\\u{7}\\u{85}\\r\n// next\\tline\n".as_bytes());
+    Ok(())
 }

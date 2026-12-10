@@ -2,7 +2,7 @@ use super::{PresentationOverlay, render::Listing};
 use crate::dossier::Input;
 use ir_analysis::extract::destination;
 use ir_core::{
-    ast::{BlockId, RegId, Term},
+    ast::{BlockId, Op, RegId, Term, TrapReason},
     provenance::{Address, Site},
 };
 use ir_index::{Completeness, FunctionSummary, SiteKind, SiteOrigin, display::Offset, symbol};
@@ -126,11 +126,20 @@ impl Listing<'_, '_, '_> {
                 || signature.is_some_and(|s| s.inputs.contains_key(&reg))
                 || indexed.is_some_and(|r| r.inputs.contains(&reg.0))
         };
-        let arguments_known = live.is_some_and(|e| e.register_transfer_safe())
+        let resident = callee.and_then(|c| self.input.functions.get(&c));
+        let indexed_unmodeled = indexed.is_some_and(|row| row.unmodeled || row.unmodeled_here);
+        let resident_unmodeled = resident.is_some_and(|body| {
+            indexed_unmodeled
+                || callee.is_some_and(|c| self.input.analysis.unmodeled.contains(&c))
+                || body.blocks.iter().any(|block| {
+                    matches!(block.term, Term::TrapExit(TrapReason::Unimplemented))
+                        || block.insts.iter().any(|inst| matches!(inst.op, Op::Trap(TrapReason::Unimplemented)))
+                })
+        });
+        let arguments_known = !resident_unmodeled && (live.is_some_and(|e| e.register_transfer_safe())
             || direct.is_some()
-                && (signature.is_some()
-                    && callee.is_some_and(|c| self.input.functions.contains_key(&c))
-                    || indexed.is_some_and(|row| row.failure.is_none() && !row.unmodeled));
+                && (signature.is_some() && resident.is_some()
+                    || indexed.is_some() && !indexed_unmodeled));
         let mut regs = self
             .input
             .abi

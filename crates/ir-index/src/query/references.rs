@@ -524,5 +524,11 @@ mod tests {
         assert_eq!(sourced["edge_kind"], serde_json::json!(EdgeKind::IndirectInitialData));
         assert_eq!(sourced["conditions"]["initial_data_section"], true);
         assert_eq!(rows.iter().find(|row| row["block"] == 1).expect("unsourced initializer")["conditions"]["open_call_preservation"], true);
+
+        out.clear();
+        index.query_with_options("--function", Some("0x1100"), &mut out, None, None, options).expect("function query");
+        let text = std::str::from_utf8(&out).expect("function text");
+        assert!(text.lines().any(|line| line.contains("indirect:initial_data")
+            && line.contains("at 0x1114") && line.contains("[ABI-conditional (open-call preservation)]")), "{text}");
     }
 }

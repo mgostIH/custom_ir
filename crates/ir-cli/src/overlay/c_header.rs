@@ -25,7 +25,7 @@ fn tokens(input: &str) -> Result<Vec<&str>, String> {
         } else if first == b'#' || rest.starts_with("%:") {
             return Err(format!("unsupported C preprocessor directive: {}", rest.lines().next().unwrap_or("").chars().take(80).collect::<String>()));
         } else if rest.starts_with("//") {
-            rest = rest.split_once('\n').map_or("", |(_, next)| next);
+            rest = rest.split_once(['\r', '\n']).map_or("", |(_, next)| next);
             continue;
         } else if first.is_ascii_alphanumeric() || first == b'_' {
             rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count()
@@ -203,6 +203,9 @@ fn directives_fail_closed_and_abi_controls_long_layout() {
     {
         assert!(parse(&format!("{prelude}\n{header}"), 8, Some(Abi::Sysv)).is_err());
     }
+    let error = parse(&format!("// comment\r#pragma pack(1)\r{header}"), 8, Some(Abi::Sysv))
+        .expect_err("bare CR ends the line comment");
+    assert!(error.starts_with("unsupported C preprocessor directive: #pragma pack(1)"), "{error}");
     for symbol in "=/'()!<>-".chars() {
         assert!(parse(&format!("/* ??{symbol} */\n{header}"), 8, None).expect_err("trigraph").contains("trigraph"));
     }

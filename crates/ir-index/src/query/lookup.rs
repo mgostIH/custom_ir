@@ -665,6 +665,7 @@ impl Index {
         writeln!(out, "  transfers ({}):", calls.len())?;
         for edge in calls {
             write!(out, "    {} -> {} at {}", edge_label(edge), super::FunctionLabel(names, name_at(edge.target), edge.target), edge.source)?;
+            super::write_conditional_edge_abi(f, edge, out)?;
             if is_call(edge) {
                 write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
             }
