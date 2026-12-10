@@ -21,7 +21,7 @@ use query::QueryBudget;
 
 mod cfg;
 mod constraints;
-mod memory;
+pub(crate) mod memory;
 pub(crate) mod query;
 #[cfg(test)]
 mod tests;
@@ -1651,7 +1651,7 @@ impl Encoder<'_, '_> {
     }
 }
 
-fn binary_work(op: Binary, width: usize, lane: usize) -> usize {
+pub(crate) fn binary_work(op: Binary, width: usize, lane: usize) -> usize {
     match op {
         Binary::Mul | Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem => {
             width.saturating_mul(lane)

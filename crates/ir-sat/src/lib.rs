@@ -4,6 +4,7 @@ mod blast;
 mod frontier;
 pub mod check;
 pub mod concolic;
+pub mod deobf;
 pub mod dep;
 pub mod dossier;
 pub mod equiv;

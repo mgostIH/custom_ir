@@ -1,0 +1,1334 @@
+//! Bounded execution of verified IR with private ABI state and no host effects.
+use crate::{Event, Executable, Exit, MachineEnv, Step};
+use ir_core::{
+    ast::*,
+    provenance::{Address, Provenance, Site, SourceInst},
+};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write, sync::Arc};
+
+const ALIGN: u64 = 16;
+const DELAY_SLOT_OFFSET: u64 = 4;
+const MAX_STACK: usize = 1 << 20;
+const MAX_PRIVATE: usize = 16 << 20;
+const MAX_STEPS: usize = 1_000_000;
+const MAX_DEPTH: usize = 256;
+
+#[derive(Clone, Debug)]
+pub struct MemoryRegion {
+    pub start: u64,
+    pub bytes: Vec<u8>,
+    pub writable: bool,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScratchBufferSpec {
+    pub name: String,
+    pub initial_bytes: Vec<u8>,
+    pub size: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct BumpAllocatorConfig {
+    pub alloc_entries: Vec<Address>,
+    pub free_entries: Vec<Address>,
+    pub size_arg_reg: RegId,
+    pub result_reg: RegId,
+    pub heap_base: u64,
+    pub heap_size: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxConfig {
+    pub addr_bits: u16,
+    /// Use sign-extended 32-bit addresses with 64-bit registers and a link register.
+    pub sign_extended_pointers: bool,
+    pub endian: Endian,
+    pub sp_reg: RegId,
+    pub link_reg: Option<RegId>,
+    pub initial_regs: BTreeMap<RegId, Bits>,
+    pub inputs: BTreeMap<u32, Bits>,
+    pub arguments: Vec<Bits>,
+    pub stack_size: usize,
+    pub buffers: Vec<(RegId, ScratchBufferSpec)>,
+    pub regions: Vec<MemoryRegion>,
+    pub allocator: Option<BumpAllocatorConfig>,
+    pub max_steps: usize,
+    /// Number of simultaneously active callees, excluding the entry function.
+    pub max_call_depth: usize,
+    pub assume_default_mxcsr: bool,
+    /// Architecture-supplied register ID. An explicit `initial_regs` value takes precedence.
+    pub mxcsr_reg: Option<RegId>,
+    pub stop_at: Option<Address>,
+    /// If supplied, a stop snapshot reports the observation address in this
+    /// register, even before a lifted instruction's synthetic fetch-PC update.
+    pub pc_reg: Option<RegId>,
+    /// Raw encoding of an ABI return pointer, e.g. one including a mode bit.
+    /// The default encoding is the unmodified PC.
+    pub encode_return_pointer: Option<fn(Address) -> Option<u64>>,
+    /// Lifted calls write their return slot/link before `Term::Call`. Set this only
+    /// for hand-authored IR in which the terminator itself must set up the call.
+    pub implicit_call_setup: bool,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            addr_bits: 64,
+            sign_extended_pointers: false,
+            endian: Endian::Little,
+            sp_reg: RegId(0),
+            link_reg: None,
+            initial_regs: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            arguments: Vec::new(),
+            stack_size: 64 << 10,
+            buffers: Vec::new(),
+            regions: Vec::new(),
+            allocator: None,
+            max_steps: 100_000,
+            max_call_depth: 64,
+            assume_default_mxcsr: false,
+            mxcsr_reg: None,
+            stop_at: None,
+            pc_reg: None,
+            encode_return_pointer: None,
+            implicit_call_setup: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedFunction {
+    pub function: Arc<Function>,
+    pub provenance: Arc<Provenance>,
+}
+
+pub trait CalleeResolver {
+    /// Return `Ok(None)` for addresses without code. Evaluation also probes the
+    /// proposed sentinel and rejects it if this resolver reports code there.
+    fn resolve(&mut self, target: Address) -> Result<Option<ResolvedFunction>, String>;
+}
+
+impl<F> CalleeResolver for F
+where
+    F: FnMut(Address) -> Result<Option<ResolvedFunction>, String>,
+{
+    fn resolve(&mut self, target: Address) -> Result<Option<ResolvedFunction>, String> {
+        self(target)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoCallees;
+
+impl CalleeResolver for NoCallees {
+    fn resolve(&mut self, _: Address) -> Result<Option<ResolvedFunction>, String> {
+        Ok(None)
+    }
+}
+
+/// `pc` is absent only when the executing IR site has no provenance.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Verdict {
+    Returned,
+    StoppedAtPc,
+    Trapped {
+        reason: TrapReason,
+        pc: Option<Address>,
+    },
+    StepLimit {
+        pc: Option<Address>,
+    },
+    UnmodeledCall {
+        target: Address,
+        pc: Option<Address>,
+    },
+    UnmappedRead {
+        addr: u64,
+        size: usize,
+        pc: Option<Address>,
+    },
+    UnmappedWrite {
+        addr: u64,
+        size: usize,
+        pc: Option<Address>,
+    },
+    ReadOnlyWrite {
+        addr: u64,
+        size: usize,
+        pc: Option<Address>,
+    },
+    UnmodeledEvent {
+        detail: String,
+        pc: Option<Address>,
+    },
+    CallDepthLimit {
+        depth: usize,
+        pc: Option<Address>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Mapping<'a> {
+    bytes: Cow<'a, [u8]>,
+    writable: bool,
+    name: &'a str,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MemorySnapshot<'a> {
+    mappings: BTreeMap<u64, Mapping<'a>>,
+}
+
+impl<'a> MemorySnapshot<'a> {
+    fn insert(&mut self, start: u64, mapping: Mapping<'a>, limit: u64) -> Result<(), String> {
+        let len = mapping.bytes.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let end = start
+            .checked_add((len - 1) as u64)
+            .filter(|end| *end <= limit)
+            .ok_or_else(|| format!("memory region {} exceeds the address space", mapping.name))?;
+        let overlap = self
+            .mappings
+            .range(..=end)
+            .next_back()
+            .filter(|&(base, other)| start.saturating_sub(*base) < other.bytes.len() as u64);
+        if let Some((&base, other)) = overlap {
+            return Err(format!(
+                "overlapping memory regions {} at {start:#x} and {} at {base:#x}",
+                mapping.name, other.name
+            ));
+        }
+        self.mappings.insert(start, mapping);
+        Ok(())
+    }
+
+    fn locate(&self, addr: u64) -> Option<(u64, usize)> {
+        let (&start, m) = self.mappings.range(..=addr).next_back()?;
+        let off = usize::try_from(addr - start).ok()?;
+        (off < m.bytes.len()).then_some((start, off))
+    }
+
+    fn exact(&self, addr: u64, size: usize) -> Option<&[u8]> {
+        let (start, off) = self.locate(addr)?;
+        self.mappings[&start].bytes.get(off..)?.get(..size)
+    }
+
+    fn segment(&self, addr: u64, size: usize) -> Option<(u64, usize, usize)> {
+        let (base, offset) = self.locate(addr)?;
+        Some((
+            base,
+            offset,
+            size.min(self.mappings[&base].bytes.len() - offset),
+        ))
+    }
+
+    fn copy_span(&self, mut addr: u64, mut dst: &mut [u8]) -> Option<()> {
+        while !dst.is_empty() {
+            let (base, off, count) = self.segment(addr, dst.len())?;
+            let (head, rest) = dst.split_at_mut(count);
+            head.copy_from_slice(&self.mappings[&base].bytes[off..off + count]);
+            dst = rest;
+            if !dst.is_empty() {
+                addr = addr.checked_add(count as u64)?;
+            }
+        }
+        Some(())
+    }
+
+    /// A bounded prefix in the single mapped region containing `addr`.
+    pub fn read_memory(&self, addr: u64, max_len: usize) -> Option<&[u8]> {
+        let (start, off) = self.locate(addr)?;
+        let suffix = &self.mappings[&start].bytes[off..];
+        Some(&suffix[..suffix.len().min(max_len)])
+    }
+
+    /// Bytes preceding a NUL in the same region and within `max_len`, or `None`.
+    pub fn read_c_string(&self, addr: u64, max_len: usize) -> Option<&[u8]> {
+        let bytes = self.read_memory(addr, max_len)?;
+        Some(&bytes[..bytes.iter().position(|&b| b == 0)?])
+    }
+
+    pub fn regions(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+        self.mappings
+            .iter()
+            .map(|(&start, m)| (start, m.bytes.as_ref()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScratchBuffer {
+    pub addr: u64,
+    pub size: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxState<'a> {
+    pub registers: BTreeMap<RegId, Bits>,
+    pub buffers: BTreeMap<&'a str, ScratchBuffer>,
+    pub memory: MemorySnapshot<'a>,
+    pub return_to: Address,
+    pub return_pointer: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxResult<'a> {
+    pub verdict: Verdict,
+    pub steps: usize,
+    pub return_values: Vec<Bits>,
+    pub state: SandboxState<'a>,
+}
+
+impl SandboxState<'_> {
+    pub fn buffer(&self, name: &str) -> Option<&[u8]> {
+        let buffer = self.buffers.get(name)?;
+        self.memory.exact(buffer.addr, buffer.size)
+    }
+}
+
+impl SandboxConfig {
+    /// Register image for an explicitly selected observation PC, if configured.
+    pub fn observation_pc(&self, address: Address) -> Option<(RegId, Bits)> {
+        Some((
+            self.pc_reg?,
+            Bits::from_u64(Width::new(self.addr_bits)?, address.pc),
+        ))
+    }
+
+    /// Check the full numeric range without crossing the sign-extension gap.
+    pub fn contains_address_range(&self, start: u64, end: u64) -> bool {
+        start <= end
+            && match (self.addr_bits, self.sign_extended_pointers) {
+                (64, true) => end <= i32::MAX as u64 || start >= (i32::MIN as i64 as u64),
+                (64, false) => true,
+                (32, false) => end <= u64::from(u32::MAX),
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Abi {
+    width: Width,
+    word: usize,
+    limit: u64,
+    stack: u64,
+    scratch: u64,
+}
+
+impl Abi {
+    fn new(config: &SandboxConfig) -> Result<Self, String> {
+        let bits = config.addr_bits;
+        if config.sign_extended_pointers && (bits != 64 || config.link_reg.is_none()) {
+            return Err(
+                "sign-extended pointers require 64-bit registers and a link register".into(),
+            );
+        }
+        let (width, limit, stack, scratch) = match (bits, config.sign_extended_pointers) {
+            (32, false) => (Width::B32, u64::from(u32::MAX), 0x7f00_0000, 0x7000_0000),
+            (64, true) => (Width::B64, u64::MAX, 0x7f00_0000, 0x7000_0000),
+            (64, false) => (Width::B64, u64::MAX, 0x7fff_0000_0000, 0x7000_0000_0000),
+            _ => return Err("sandbox address width must be 32 or 64".into()),
+        };
+        Ok(Self {
+            width,
+            word: usize::from(bits / 8),
+            limit,
+            stack,
+            scratch,
+        })
+    }
+
+    fn pointer(c: &SandboxConfig, address: Address) -> Result<u64, String> {
+        if !c.contains_address_range(address.pc, address.pc) {
+            return Err("return address exceeds the address space".into());
+        }
+        c.encode_return_pointer
+            .map_or(Some(address.pc), |encode| encode(address))
+            .filter(|&value| c.contains_address_range(value, value))
+            .ok_or_else(|| "invalid ABI return pointer".into())
+    }
+
+    fn slot(self, c: &SandboxConfig) -> Access {
+        Access {
+            width: self.width,
+            endian: c.endian,
+            align: self.word as u16,
+        }
+    }
+}
+
+fn owned_mapping(size: usize, name: &str) -> Mapping<'_> {
+    Mapping {
+        bytes: Cow::Owned(vec![0; size]),
+        writable: true,
+        name,
+    }
+}
+
+/// Construct the exact initial ABI state, including the reserved return pointer.
+/// Its byte regions can also be supplied to a read-only symbolic model.
+pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxState<'_>, String> {
+    let abi = Abi::new(config)?;
+    if !config.contains_address_range(entry.pc, entry.pc) {
+        return Err("entry exceeds the address space".into());
+    }
+    if config.max_steps > MAX_STEPS || config.max_call_depth > MAX_DEPTH {
+        return Err("sandbox step or call-depth limit exceeds the hard cap".into());
+    }
+    if !(ALIGN as usize..=MAX_STACK).contains(&config.stack_size) {
+        return Err("sandbox stack size must be between 16 bytes and 1 MiB".into());
+    }
+    let mut memory = MemorySnapshot::default();
+    for r in &config.regions {
+        check_mapping_domain(config, r.start, r.bytes.len())?;
+        memory.insert(
+            r.start,
+            Mapping {
+                bytes: Cow::Borrowed(&r.bytes),
+                writable: r.writable,
+                name: &r.name,
+            },
+            abi.limit,
+        )?;
+    }
+    let return_to = Address {
+        context: entry.context,
+        pc: abi.stack - ALIGN,
+    };
+    if entry == return_to || memory.locate(return_to.pc).is_some() {
+        return Err("sandbox return sentinel overlaps the entry or an image region".into());
+    }
+    let sentinel = Abi::pointer(config, return_to)?;
+    let mut registers = config.initial_regs.clone();
+    if config.assume_default_mxcsr {
+        // The lifter branches on MXCSR bits; seed its actual input, never waive a trap.
+        let reg = config
+            .mxcsr_reg
+            .ok_or("default MXCSR requires a register ID")?;
+        if reg == config.sp_reg
+            || Some(reg) == config.link_reg
+            || config.buffers.iter().any(|(id, _)| *id == reg)
+        {
+            return Err("MXCSR register conflicts with a sandbox ABI binding".into());
+        }
+        registers
+            .entry(reg)
+            .or_insert_with(|| Bits::from_u64(Width::B32, 0x1f80));
+    }
+    if config.link_reg == Some(config.sp_reg) {
+        return Err("sandbox SP and link register must be different".into());
+    }
+    let stack_top = abi.stack + (config.stack_size as u64 & !(ALIGN - 1));
+    let mut stack = owned_mapping(config.stack_size, "sandbox stack");
+    let sp = if let Some(link) = config.link_reg {
+        bind_initial(&mut registers, link, Bits::from_u64(abi.width, sentinel))?;
+        stack_top
+    } else {
+        let sp = stack_top - abi.word as u64;
+        let off = (sp - abi.stack) as usize;
+        store_bytes(
+            &mut stack.bytes.to_mut()[off..off + abi.word],
+            &Bits::from_u64(abi.width, sentinel),
+            config.endian,
+        );
+        sp
+    };
+    memory.insert(abi.stack, stack, abi.limit)?;
+    bind_initial(&mut registers, config.sp_reg, Bits::from_u64(abi.width, sp))?;
+
+    let mut next = abi.scratch;
+    let mut buffers = BTreeMap::new();
+    let mut bound = std::collections::BTreeSet::new();
+    for (reg, spec) in &config.buffers {
+        if *reg == config.sp_reg || Some(*reg) == config.link_reg || !bound.insert(*reg) {
+            return Err(format!("conflicting sandbox buffer register {}", reg.0));
+        }
+        let addr = next;
+        if spec.size == 0
+            || spec.initial_bytes.len() > spec.size
+            || buffers.contains_key(spec.name.as_str())
+        {
+            return Err(format!(
+                "invalid or duplicate scratch buffer {:?}",
+                spec.name
+            ));
+        }
+        next = next
+            .checked_add(spec.size as u64)
+            .and_then(|n| n.checked_add(ALIGN - 1))
+            .map(|n| n & !(ALIGN - 1))
+            .filter(|n| *n - abi.scratch <= MAX_PRIVATE as u64)
+            .ok_or("scratch buffers exceed the sandbox memory cap")?;
+        let mut mapping = owned_mapping(spec.size, &spec.name);
+        mapping.bytes.to_mut()[..spec.initial_bytes.len()].copy_from_slice(&spec.initial_bytes);
+        memory.insert(addr, mapping, abi.limit)?;
+        bind_initial(&mut registers, *reg, Bits::from_u64(abi.width, addr))?;
+        buffers.insert(
+            spec.name.as_str(),
+            ScratchBuffer {
+                addr,
+                size: spec.size,
+            },
+        );
+    }
+
+    if let Some(a) = &config.allocator {
+        if !a.heap_base.is_multiple_of(ALIGN) || !(1..=MAX_PRIVATE).contains(&a.heap_size) {
+            return Err("invalid sandbox allocator heap alignment or size".into());
+        }
+        if a.result_reg == config.sp_reg || Some(a.result_reg) == config.link_reg {
+            return Err("allocator result register conflicts with a sandbox ABI register".into());
+        }
+        let mut entries = std::collections::BTreeSet::new();
+        if a.alloc_entries.iter().chain(&a.free_entries).any(|&entry| {
+            entry == return_to
+                || !config.contains_address_range(entry.pc, entry.pc)
+                || !entries.insert(entry)
+        }) {
+            return Err("invalid or duplicate sandbox allocator entry".into());
+        }
+        check_mapping_domain(config, a.heap_base, a.heap_size)?;
+        memory.insert(
+            a.heap_base,
+            owned_mapping(a.heap_size, "sandbox heap"),
+            abi.limit,
+        )?;
+        if memory.locate(return_to.pc).is_some() {
+            return Err("sandbox heap overlaps the return sentinel".into());
+        }
+    }
+    Ok(SandboxState {
+        registers,
+        buffers,
+        memory,
+        return_to,
+        return_pointer: sentinel,
+    })
+}
+
+fn bind_initial(
+    registers: &mut BTreeMap<RegId, Bits>,
+    reg: RegId,
+    value: Bits,
+) -> Result<(), String> {
+    if registers.get(&reg).is_some_and(|fixed| fixed != &value) {
+        return Err(format!(
+            "initial register {} conflicts with the prepared sandbox binding",
+            reg.0
+        ));
+    }
+    registers.entry(reg).or_insert(value);
+    Ok(())
+}
+
+/// Reject a sentinel that points anywhere into an instruction in the lifted body.
+pub fn check_return_provenance(
+    provenance: &Provenance,
+    sentinel: Address,
+    addr_bits: u16,
+) -> Result<(), String> {
+    if provenance
+        .values()
+        .flat_map(|bundle| bundle.iter())
+        .any(|source| {
+            source.address.context == sentinel.context
+                && address_word(sentinel.pc.wrapping_sub(source.address.pc), addr_bits)
+                    < source.bytes.len().max(1) as u64
+        })
+    {
+        return Err("sandbox return sentinel collides with instruction provenance".into());
+    }
+    Ok(())
+}
+
+fn check_mapping_domain(config: &SandboxConfig, start: u64, len: usize) -> Result<(), String> {
+    if len != 0
+        && !start
+            .checked_add((len - 1) as u64)
+            .is_some_and(|end| config.contains_address_range(start, end))
+    {
+        return Err(format!(
+            "memory region at {start:#x} exceeds the pointer domain"
+        ));
+    }
+    Ok(())
+}
+
+/// A stop point on a single execution path. Visit source bundles in execution
+/// order, before their IR effects. The state survives CFG edges and forks with a path.
+#[derive(Clone, Copy, Debug)]
+pub struct StopBoundary {
+    address: Address,
+    delay_slot: Address,
+    saw_slot: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopMatch {
+    Before(Address),
+    AfterDelaySlot,
+    InsideBundle,
+    No,
+}
+
+impl StopBoundary {
+    pub fn new(address: Address, addr_bits: u16) -> Self {
+        let pc = address_word(address.pc.wrapping_add(DELAY_SLOT_OFFSET), addr_bits);
+        Self {
+            address,
+            delay_slot: Address { pc, ..address },
+            saw_slot: false,
+        }
+    }
+
+    pub fn visit(&mut self, bundle: &[SourceInst]) -> StopMatch {
+        match bundle
+            .iter()
+            .position(|source| source.address == self.address)
+        {
+            Some(0) if self.saw_slot && bundle[0].bytes.len() as u64 == DELAY_SLOT_OFFSET => {
+                StopMatch::AfterDelaySlot
+            }
+            Some(0) => StopMatch::Before(self.address),
+            Some(_) => StopMatch::InsideBundle,
+            None => {
+                self.saw_slot |= bundle
+                    .iter()
+                    .any(|source| source.address == self.delay_slot);
+                StopMatch::No
+            }
+        }
+    }
+}
+
+fn address_word(value: u64, addr_bits: u16) -> u64 {
+    if addr_bits == 32 {
+        u64::from(value as u32)
+    } else {
+        value
+    }
+}
+
+/// Execute `function` using one deterministic step budget shared by all transfers.
+/// Invalid initial configuration or entry IR is an error, not a guest verdict.
+pub fn evaluate<'a>(
+    function: &Function,
+    provenance: &Provenance,
+    entry: Address,
+    config: &'a SandboxConfig,
+    resolver: &mut impl CalleeResolver,
+) -> Result<SandboxResult<'a>, String> {
+    evaluate_with_registers(
+        function,
+        provenance,
+        entry,
+        config,
+        resolver,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+}
+
+/// Evaluate with supplemental entry registers. `required_prepared` bindings
+/// must already exist in the prepared sandbox state, before adding any inputs.
+pub fn evaluate_with_registers<'a>(
+    function: &Function,
+    provenance: &Provenance,
+    entry: Address,
+    config: &'a SandboxConfig,
+    resolver: &mut impl CalleeResolver,
+    registers: &BTreeMap<RegId, Bits>,
+    required_prepared: &BTreeMap<RegId, Bits>,
+) -> Result<SandboxResult<'a>, String> {
+    let executable = Executable::new(function)?;
+    let machine = executable.start(&config.arguments)?;
+    let abi = Abi::new(config)?;
+    let mut state = initial_state(config, entry)?;
+    for (reg, expected) in required_prepared {
+        if state.registers.get(reg) != Some(expected) {
+            return Err(format!(
+                "replay sandbox does not preserve ABI register {}",
+                reg.0
+            ));
+        }
+    }
+    for (&reg, bits) in registers {
+        if state.registers.get(&reg).is_some_and(|fixed| fixed != bits) {
+            return Err(format!(
+                "witness conflicts with fixed entry register {}",
+                reg.0
+            ));
+        }
+        state.registers.entry(reg).or_insert_with(|| bits.clone());
+    }
+    let return_to = state.return_to;
+    check_return_provenance(provenance, return_to, config.addr_bits)?;
+    if resolver.resolve(return_to)?.is_some() {
+        return Err("sandbox return sentinel collides with resolvable code".into());
+    }
+    let mut host = Host {
+        state,
+        config,
+        abi,
+        steps: 0,
+        heap_used: 0,
+        pc: None,
+        fault: None,
+    };
+    let outcome = host.run(machine, provenance, return_to, 0, resolver);
+    let (verdict, return_values) = match outcome {
+        Ok(values) => (Verdict::Returned, values),
+        Err(verdict) => (verdict, Vec::new()),
+    };
+    Ok(SandboxResult {
+        verdict,
+        steps: host.steps,
+        return_values,
+        state: host.state,
+    })
+}
+
+struct Host<'a> {
+    state: SandboxState<'a>,
+    config: &'a SandboxConfig,
+    abi: Abi,
+    steps: usize,
+    heap_used: usize,
+    pc: Option<Address>,
+    fault: Option<Verdict>,
+}
+
+enum Transfer {
+    Returned(Vec<Bits>),
+    Tail(Address),
+}
+
+type Run<T> = Result<T, Verdict>;
+
+impl Host<'_> {
+    fn run(
+        &mut self,
+        machine: crate::Machine<'_>,
+        provenance: &Provenance,
+        return_to: Address,
+        depth: usize,
+        resolver: &mut impl CalleeResolver,
+    ) -> Run<Vec<Bits>> {
+        let mut transfer = self.frame(machine, provenance, return_to, depth, resolver)?;
+        loop {
+            match transfer {
+                Transfer::Returned(values) => return Ok(values),
+                Transfer::Tail(target) => {
+                    if self.is_allocator_entry(target) {
+                        self.check_return(return_to)?;
+                        self.allocator_call(target)?;
+                        self.finish_return(return_to)?;
+                        return Ok(Vec::new());
+                    }
+                    let callee = self.resolve(target, resolver)?;
+                    let machine = self.start(&callee.function)?;
+                    transfer =
+                        self.frame(machine, &callee.provenance, return_to, depth, resolver)?;
+                }
+            }
+        }
+    }
+
+    fn frame(
+        &mut self,
+        mut machine: crate::Machine<'_>,
+        provenance: &Provenance,
+        return_to: Address,
+        depth: usize,
+        resolver: &mut impl CalleeResolver,
+    ) -> Run<Transfer> {
+        let mut stop = self
+            .config
+            .stop_at
+            .map(|at| StopBoundary::new(at, self.config.addr_bits));
+        while let Some(site) = machine.site() {
+            let bundle = provenance.get(&site).map_or([].as_slice(), AsRef::as_ref);
+            self.pc = bundle.first().map(|source| source.address);
+            if let Some(stop) = &mut stop {
+                match stop.visit(bundle) {
+                    StopMatch::Before(at) => {
+                        if let Some((reg, bits)) = self.config.observation_pc(at) {
+                            self.state.registers.insert(reg, bits);
+                        }
+                        return Err(Verdict::StoppedAtPc);
+                    }
+                    StopMatch::AfterDelaySlot => {
+                        return Err(self.unmodeled("stop PC is reached after its delay slot"));
+                    }
+                    StopMatch::InsideBundle => {
+                        return Err(self.unmodeled("stop PC is inside a fused provenance bundle"));
+                    }
+                    StopMatch::No => {}
+                }
+            }
+            if self.steps >= self.config.max_steps {
+                return Err(Verdict::StepLimit { pc: self.pc });
+            }
+            self.steps += 1;
+            let step = machine
+                .step(self)
+                .map_err(|detail| self.fault.take().unwrap_or_else(|| self.unmodeled(detail)))?;
+            match step {
+                Step::Advanced(_) => {}
+                Step::Exit(Exit::Return(values)) => {
+                    self.finish_return(return_to)?;
+                    return Ok(Transfer::Returned(values));
+                }
+                Step::Exit(Exit::Trap(reason)) => {
+                    return Err(Verdict::Trapped {
+                        reason,
+                        pc: self.pc,
+                    });
+                }
+                Step::Exit(Exit::IndirectJump(target)) if target == return_to => {
+                    return Ok(Transfer::Returned(Vec::new()));
+                }
+                Step::Exit(Exit::IndirectJump(target)) => return Ok(Transfer::Tail(target)),
+                Step::Exit(Exit::Call(target)) => {
+                    if !self.config.implicit_call_setup && linked_tail(&machine, provenance, site) {
+                        return Ok(Transfer::Tail(target));
+                    }
+                    let next_depth = depth + 1;
+                    if next_depth > self.config.max_call_depth {
+                        return Err(Verdict::CallDepthLimit {
+                            depth: next_depth,
+                            pc: self.pc,
+                        });
+                    }
+                    let call_pc = self.pc;
+                    let resolved = if self.is_allocator_entry(target) {
+                        None
+                    } else {
+                        Some(self.resolve(target, resolver)?)
+                    };
+                    let (exact, fallback) =
+                        resume_addresses(&machine, provenance, site, self.config.addr_bits)
+                            .map_err(|detail| self.unmodeled(detail))?;
+                    let resume = if self.config.implicit_call_setup {
+                        exact
+                    } else {
+                        let raw = self.return_pointer()?;
+                        exact
+                            .or(fallback)
+                            .filter(|&at| Abi::pointer(self.config, at) == Ok(raw))
+                    }
+                    .ok_or_else(|| {
+                        self.unmodeled(
+                            "call return pointer has no matching continuation provenance",
+                        )
+                    })?;
+                    if resume == self.state.return_to {
+                        return Err(self.unmodeled(
+                            "call continuation collides with the sandbox return sentinel",
+                        ));
+                    }
+                    if self.config.implicit_call_setup {
+                        self.prepare_call(resume)?;
+                    }
+                    if let Some(callee) = resolved {
+                        let child = self.start(&callee.function)?;
+                        self.run(child, &callee.provenance, resume, next_depth, resolver)?;
+                    } else {
+                        self.allocator_call(target)?;
+                        self.finish_return(resume)?;
+                    }
+                    self.pc = call_pc;
+                }
+            }
+        }
+        Err(self.unmodeled("IR machine ended without an exit"))
+    }
+
+    fn start<'f>(&self, f: &'f Function) -> Run<crate::Machine<'f>> {
+        Executable::new(f)
+            .and_then(|exe| exe.start(&[]))
+            .map_err(|e| self.unmodeled(e))
+    }
+
+    fn resolve(
+        &self,
+        target: Address,
+        resolver: &mut impl CalleeResolver,
+    ) -> Run<ResolvedFunction> {
+        let unknown = || Verdict::UnmodeledCall {
+            target,
+            pc: self.pc,
+        };
+        if !self.config.contains_address_range(target.pc, target.pc)
+            || target == self.state.return_to
+        {
+            return Err(unknown());
+        }
+        let callee = resolver
+            .resolve(target)
+            .map_err(|e| self.unmodeled(e))?
+            .ok_or_else(unknown)?;
+        check_return_provenance(
+            &callee.provenance,
+            self.state.return_to,
+            self.config.addr_bits,
+        )
+        .map_err(|e| self.unmodeled(e))?;
+        Ok(callee)
+    }
+
+    fn unmodeled(&self, detail: impl Into<String>) -> Verdict {
+        Verdict::UnmodeledEvent {
+            detail: detail.into(),
+            pc: self.pc,
+        }
+    }
+
+    fn read_reg(&self, reg: RegId, width: Width) -> Run<&Bits> {
+        self.state
+            .registers
+            .get(&reg)
+            .filter(|bits| bits.width() == width)
+            .ok_or_else(|| self.unmodeled(format!("undefined or wrong-width register {}", reg.0)))
+    }
+
+    fn return_pointer(&self) -> Run<u64> {
+        if let Some(reg) = self.config.link_reg {
+            Ok(self.read_reg(reg, self.abi.width)?.low_u64())
+        } else {
+            let sp = self.read_reg(self.config.sp_reg, self.abi.width)?.low_u64();
+            Ok(self.load(sp, self.abi.slot(self.config))?.low_u64())
+        }
+    }
+
+    fn check_return(&self, resume: Address) -> Run<()> {
+        let expected = Abi::pointer(self.config, resume).map_err(|e| self.unmodeled(e))?;
+        let raw = self.return_pointer()?;
+        if raw != expected {
+            return Err(
+                self.unmodeled("return slot or link register does not match the continuation")
+            );
+        }
+        Ok(())
+    }
+
+    fn finish_return(&mut self, resume: Address) -> Run<()> {
+        self.check_return(resume)?;
+        if self.config.link_reg.is_none() {
+            let reg = self.config.sp_reg;
+            let sp = self.read_reg(reg, self.abi.width)?.low_u64();
+            let sp = sp
+                .checked_add(self.abi.word as u64)
+                .filter(|sp| self.config.contains_address_range(*sp, *sp))
+                .ok_or_else(|| self.unmodeled("return stack pointer overflow"))?;
+            self.state
+                .registers
+                .insert(reg, Bits::from_u64(self.abi.width, sp));
+        }
+        Ok(())
+    }
+
+    fn prepare_call(&mut self, resume: Address) -> Run<()> {
+        let pointer = Abi::pointer(self.config, resume).map_err(|e| self.unmodeled(e))?;
+        let word = Bits::from_u64(self.abi.width, pointer);
+        if let Some(reg) = self.config.link_reg {
+            self.state.registers.insert(reg, word);
+        } else {
+            let reg = self.config.sp_reg;
+            let sp = self
+                .read_reg(reg, self.abi.width)?
+                .low_u64()
+                .checked_sub(self.abi.word as u64)
+                .ok_or_else(|| self.unmodeled("call stack pointer underflow"))?;
+            self.store(sp, self.abi.slot(self.config), &word)?;
+            self.state
+                .registers
+                .insert(reg, Bits::from_u64(self.abi.width, sp));
+        }
+        Ok(())
+    }
+
+    fn is_allocator_entry(&self, target: Address) -> bool {
+        self.config
+            .allocator
+            .as_ref()
+            .is_some_and(|a| a.alloc_entries.contains(&target) || a.free_entries.contains(&target))
+    }
+
+    fn allocator_call(&mut self, target: Address) -> Run<bool> {
+        let Some(a) = &self.config.allocator else {
+            return Ok(false);
+        };
+        if a.free_entries.contains(&target) {
+            return Ok(true);
+        } // Bump storage is never reused.
+        if !a.alloc_entries.contains(&target) {
+            return Ok(false);
+        }
+        let size = self.read_reg(a.size_arg_reg, self.abi.width)?.low_u64();
+        let size = usize::try_from(size)
+            .ok()
+            .filter(|&size| size != 0)
+            .ok_or_else(|| self.unmodeled("zero or overflowing allocator request"))?;
+        let start = self.heap_used.next_multiple_of(ALIGN as usize);
+        let end = start
+            .checked_add(size)
+            .filter(|end| *end <= a.heap_size)
+            .ok_or_else(|| self.unmodeled("sandbox allocator out of memory"))?;
+        let heap = self
+            .state
+            .memory
+            .mappings
+            .get_mut(&a.heap_base)
+            .expect("validated heap");
+        heap.bytes.to_mut()[start..end].fill(0);
+        self.heap_used = end;
+        self.state.registers.insert(
+            a.result_reg,
+            Bits::from_u64(self.abi.width, a.heap_base + start as u64),
+        );
+        Ok(true)
+    }
+
+    fn load(&self, addr: u64, access: Access) -> Run<Bits> {
+        self.check_alignment(addr, access)?;
+        let size = usize::from(access.width.bits() / 8);
+        let memory = &self.state.memory;
+        let (mut inline, mut wide);
+        let bytes = if let Some(bytes) = memory.exact(addr, size) {
+            bytes
+        } else {
+            let dst = if size <= 8 {
+                inline = [0; 8];
+                &mut inline[..size]
+            } else {
+                wide = vec![0; size];
+                wide.as_mut_slice()
+            };
+            memory.copy_span(addr, dst).ok_or(Verdict::UnmappedRead {
+                addr,
+                size,
+                pc: self.pc,
+            })?;
+            dst
+        };
+        Ok(match access.endian {
+            Endian::Little => Bits::from_le_bytes(access.width, bytes),
+            Endian::Big => Bits::from_be_bytes(access.width, bytes),
+        })
+    }
+
+    fn store(&mut self, addr: u64, access: Access, value: &Bits) -> Run<()> {
+        self.check_alignment(addr, access)?;
+        let size = usize::from(access.width.bits() / 8);
+        let unmapped = || Verdict::UnmappedWrite {
+            addr,
+            size,
+            pc: self.pc,
+        };
+        let memory = &mut self.state.memory;
+        let mut offset = 0;
+        let mut writable = true;
+        while offset < size {
+            let current = addr.checked_add(offset as u64).ok_or_else(unmapped)?;
+            let (base, _, count) = memory
+                .segment(current, size - offset)
+                .ok_or_else(unmapped)?;
+            writable &= memory.mappings[&base].writable;
+            offset += count;
+        }
+        if !writable {
+            return Err(Verdict::ReadOnlyWrite {
+                addr,
+                size,
+                pc: self.pc,
+            });
+        }
+        let (base, off, count) = memory.segment(addr, size).expect("validated span");
+        if count == size {
+            let mapping = memory.mappings.get_mut(&base).expect("validated mapping");
+            store_bytes(
+                &mut mapping.bytes.to_mut()[off..off + size],
+                value,
+                access.endian,
+            );
+        } else {
+            let (mut inline, mut wide);
+            let bytes = if size <= 8 {
+                inline = [0; 8];
+                &mut inline[..size]
+            } else {
+                wide = vec![0; size];
+                wide.as_mut_slice()
+            };
+            store_bytes(bytes, value, access.endian);
+            let mut offset = 0;
+            while offset < size {
+                let (base, off, count) = memory
+                    .segment(addr + offset as u64, size - offset)
+                    .expect("validated span");
+                let mapping = memory.mappings.get_mut(&base).expect("validated mapping");
+                mapping.bytes.to_mut()[off..off + count]
+                    .copy_from_slice(&bytes[offset..offset + count]);
+                offset += count;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_alignment(&self, addr: u64, access: Access) -> Run<()> {
+        if !addr.is_multiple_of(u64::from(access.align)) {
+            return Err(self.unmodeled(format!("misaligned memory access at {addr:#x}")));
+        }
+        Ok(())
+    }
+}
+
+impl MachineEnv for Host<'_> {
+    fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+        let result = match event {
+            Event::ReadReg(reg, width) => self.read_reg(reg, width).cloned().map(Some),
+            Event::WriteReg(reg, value) => {
+                self.state.registers.insert(reg, value.clone());
+                Ok(None)
+            }
+            Event::ReadMem(addr, access) => self.load(addr, access).map(Some),
+            Event::WriteMem(addr, access, value) => self.store(addr, access, value).map(|()| None),
+            Event::ReadInput(id, width) => self
+                .config
+                .inputs
+                .get(&id)
+                .filter(|v| v.width() == width)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| self.unmodeled(format!("unconfigured or wrong-width input {id}"))),
+            Event::Trap(reason) => Err(Verdict::Trapped {
+                reason,
+                pc: self.pc,
+            }),
+            Event::Barrier(reason) => Err(self.unmodeled(format!("barrier {reason}"))),
+            Event::DeviceRead(id, _) => Err(self.unmodeled(format!("device read {id}"))),
+            Event::DeviceWrite(id, _) => Err(self.unmodeled(format!("device write {id}"))),
+        };
+        result.map_err(|verdict| {
+            self.fault = Some(verdict);
+            "sandbox event rejected".into()
+        })
+    }
+}
+
+fn linked_tail(machine: &crate::Machine<'_>, provenance: &Provenance, call: Site) -> bool {
+    let Some(Site::Term(block)) = machine.site() else {
+        return false;
+    };
+    // Discovery represents a tail transfer as Call with a synthetic empty
+    // Return block carrying the very same source bundle as the transfer.
+    matches!(&machine.function.blocks[block.0 as usize].term, Term::Return(values) if values.is_empty())
+        && provenance
+            .get(&call)
+            .is_some_and(|bundle| provenance.get(&Site::Term(block)) == Some(bundle))
+}
+
+fn resume_addresses(
+    machine: &crate::Machine<'_>,
+    provenance: &Provenance,
+    call: Site,
+    addr_bits: u16,
+) -> Result<(Option<Address>, Option<Address>), &'static str> {
+    let source = provenance.get(&call);
+    let fallthrough = source
+        .and_then(|b| b.last())
+        .filter(|s| !s.bytes.is_empty())
+        .and_then(|s| {
+            Some(Address {
+                pc: s.address.pc.checked_add(s.bytes.len() as u64)?,
+                ..s.address
+            })
+        });
+    let Some(next) = machine.site() else {
+        return Ok((None, None));
+    };
+    let block = match next {
+        Site::Inst(block, _) | Site::Term(block) => block,
+    };
+    // Call-aware linking uses a synthetic continuation labeled with the call's
+    // provenance. Its terminal target, if retained, is the architecture's exact
+    // resume (including a delay slot), not the PC plus the call's byte length.
+    let mut entry = block;
+    if matches!(next, Site::Term(_)) && source.is_some() && provenance.get(&next) == source {
+        match &machine.function.blocks[block.0 as usize].term {
+            Term::IndirectJump {
+                context: Operand::Imm(context),
+                target: Operand::Imm(target),
+            } => {
+                let declared = Address {
+                    context: ContextId(context.low_u64() as u32),
+                    pc: target.low_u64(),
+                };
+                return Ok((Some(declared), fallthrough));
+            }
+            Term::Jump(edge) => entry = edge.block,
+            Term::BranchIf { .. }
+            | Term::IndirectJump { .. }
+            | Term::Call { .. }
+            | Term::Return(_)
+            | Term::TrapExit(_) => {}
+        }
+    }
+    let exact = continuation_source(machine.function, provenance, entry, addr_bits)?.filter(|at| {
+        source
+            .and_then(|b| b.first())
+            .is_none_or(|s| s.address != *at)
+    });
+    // Where the lifter supplies an encoded return pointer, it can confirm the
+    // decoded fallthrough. Never promote later continuation provenance to entry.
+    Ok((exact, fallthrough))
+}
+
+fn block_entry(function: &Function, block: BlockId) -> Site {
+    if function.blocks[block.0 as usize].insts.is_empty() {
+        Site::Term(block)
+    } else {
+        Site::Inst(block, 0)
+    }
+}
+
+fn continuation_source(
+    function: &Function,
+    provenance: &Provenance,
+    entry: BlockId,
+    addr_bits: u16,
+) -> Result<Option<Address>, &'static str> {
+    let Some(first) = provenance
+        .get(&block_entry(function, entry))
+        .and_then(|b| b.first())
+    else {
+        return Ok(None);
+    };
+    if first.bytes.len() as u64 != DELAY_SLOT_OFFSET {
+        return Ok(Some(first.address));
+    }
+
+    // A continuation can begin with the effects of another transfer's delay
+    // slot. Follow only the prefix attributed to that same machine instruction
+    // (or unattributed IR) through any internal CFG splits of those effects.
+    let pc = address_word(first.address.pc.wrapping_sub(DELAY_SLOT_OFFSET), addr_bits);
+    let branch = Address {
+        pc,
+        ..first.address
+    };
+    let mut pending = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+    let (mut delayed, mut other, mut ambiguous) = (false, false, false);
+    let mut current = Some(entry);
+    while let Some(block) = current {
+        let mut sources = provenance
+            .range(Site::Inst(block, 0)..=Site::Inst(block, usize::MAX))
+            .map(|(_, b)| b)
+            .chain(provenance.get(&Site::Term(block)))
+            .flat_map(|b| b.iter())
+            .peekable();
+        let starts_in_slot = sources
+            .peek()
+            .is_some_and(|src| src.address == first.address);
+        if let Some(src) = sources.find(|src| src.address != first.address) {
+            if src.address == branch && src.bytes.len() as u64 == DELAY_SLOT_OFFSET {
+                delayed = true;
+                // A plain jump from the first source PC to the lower PC is
+                // indistinguishable from a split with no evidence of slot
+                // effects inside the block that carries the branch source.
+                ambiguous |= !starts_in_slot;
+            } else {
+                other = true;
+            }
+        } else {
+            let term = &function.blocks[block.0 as usize].term;
+            if matches!(term, Term::Jump(_) | Term::BranchIf { .. }) && visited.insert(block) {
+                pending.extend(term.edges().map(|edge| edge.block));
+            } else if !matches!(
+                term,
+                Term::Jump(_) | Term::BranchIf { .. } | Term::TrapExit(_)
+            ) {
+                other = true;
+            }
+        }
+        current = pending.pop();
+    }
+    if delayed && (other || ambiguous) {
+        return Err("ambiguous machine entry for call continuation");
+    }
+    Ok(Some(if delayed { branch } else { first.address }))
+}
+
+fn store_bytes(dst: &mut [u8], value: &Bits, endian: Endian) {
+    let (word, wide);
+    let bytes = if value.width().bits() <= 64 {
+        word = value.low_u64().to_le_bytes();
+        &word[..dst.len()]
+    } else {
+        wide = value.to_le_bytes();
+        wide.as_slice()
+    };
+    match endian {
+        Endian::Little => dst.copy_from_slice(bytes),
+        Endian::Big => dst
+            .iter_mut()
+            .zip(bytes.iter().rev())
+            .for_each(|(dest, byte)| *dest = *byte),
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BytePreview {
+    pub hex: String,
+    pub utf8: Option<String>,
+    pub utf16le: Option<String>,
+}
+
+impl BytePreview {
+    /// Preview up to `max_len` bytes, ignoring a single terminal NUL only if
+    /// the complete input was included. Hex always preserves every previewed byte.
+    pub fn new(bytes: &[u8], max_len: usize) -> Self {
+        let complete = bytes.len() <= max_len;
+        let bytes = &bytes[..bytes.len().min(max_len)];
+        let mut hex = String::new();
+        for byte in bytes {
+            write!(hex, "{byte:02x}").expect("writing to String");
+        }
+        let utf8 = if complete {
+            bytes.strip_suffix(&[0]).unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        let utf8 = std::str::from_utf8(utf8)
+            .ok()
+            .filter(|s| printable(s))
+            .map(str::to_owned);
+        let utf16 = if complete {
+            bytes.strip_suffix(&[0, 0]).unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        let (units, remainder) = utf16.as_chunks::<2>();
+        let utf16le = remainder
+            .is_empty()
+            .then(|| {
+                char::decode_utf16(units.iter().copied().map(u16::from_le_bytes))
+                    .collect::<Result<String, _>>()
+                    .ok()
+                    .filter(|s| printable(s))
+            })
+            .flatten();
+        Self { hex, utf8, utf16le }
+    }
+}
+
+fn printable(string: &str) -> bool {
+    string
+        .chars()
+        .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+}

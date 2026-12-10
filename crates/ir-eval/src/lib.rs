@@ -9,6 +9,7 @@ use std::ops::ControlFlow;
 
 pub mod memory;
 pub mod pure;
+pub mod sandbox;
 mod softfloat;
 pub mod trace;
 

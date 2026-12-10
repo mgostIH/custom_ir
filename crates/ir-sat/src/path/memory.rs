@@ -388,7 +388,7 @@ fn query_stop(why: Unknown) -> Stop {
 }
 
 /// `count` bytes from `rom` at `address` in `endian` order (reads of at most 8 bytes each).
-fn rom_value(s: &mut Terms, rom: sat_smt::RomId, address: Term, count: u64, endian: Endian) -> Term {
+pub(crate) fn rom_value(s: &mut Terms, rom: sat_smt::RomId, address: Term, count: u64, endian: Endian) -> Term {
     let width = s.width(address);
     let chunks: Vec<Term> = (0..count.div_ceil(8)).map(|k| {
         let bytes = (count - 8 * k).min(8) as u32;
