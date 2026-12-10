@@ -3,7 +3,7 @@ use std::{fs::File, io::{BufReader, Write}, path::Path};
 
 use ir_analysis::project::Project;
 
-use crate::{Header, Index, driver::HardwareNames, query::{QueryOptions, workspace::Selectors}, scorecard::Scorecard};
+use crate::{Header, Index, driver::HardwareNames, query::{QueryOptions, supports_json, workspace::Selectors}, scorecard::Scorecard};
 
 mod sha256;
 mod snapshot;
@@ -68,7 +68,7 @@ impl WorkspaceSession {
         self.query_with_options(option, arg, out, None, None, QueryOptions::default())
     }
 
-    /// Run one query with structured JSON output, where supported.
+    /// Run one query with structured JSON output. Unsupported options return an error.
     pub fn query_json(&mut self, option: &str, arg: Option<&str>, out: impl Write) -> Result<(), String> {
         self.query_with_options(option, arg, out, None, None, QueryOptions { json: true, ..Default::default() })
     }
@@ -77,6 +77,9 @@ impl WorkspaceSession {
         &mut self, option: &str, arg: Option<&str>, mut out: impl Write,
         project: Option<&Project>, hardware: Option<HardwareNames<'_>>, options: QueryOptions,
     ) -> Result<(), String> {
+        if options.json && !supports_json(option, options.witnesses) {
+            return Err(format!("{option} does not support JSON with the supplied query options"));
+        }
         if let Some(project) = project {
             let header = self.header();
             project.check_image(&header.sha1, &header.isa, &header.abi)?;

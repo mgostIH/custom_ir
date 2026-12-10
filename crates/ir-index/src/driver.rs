@@ -1,5 +1,5 @@
 //! Shared index file/argument boundary for the GBA and N64 inspectors. Query mode never decodes code.
-use super::{Index, WorkspaceSession, query::{Direction, QueryOptions, WitnessOptions}};
+use super::{Index, WorkspaceSession, query::{Direction, QueryOptions, WitnessOptions, supports_json}};
 use crate::HardwareLookup;
 use ir_analysis::{frame::FrameContract, project::{Annotations, FunctionAnnotation, Project, ProvedBodies}};
 use crate::whole::RunProfile;
@@ -516,12 +516,7 @@ impl IndexOptions {
                     other => return Err(format!("--format {other}: an index query prints text or json")),
                 };
                 rest.drain(at..at + 2);
-                let supports_json = |(flag, _): &(String, Option<String>)| match flag.as_str() {
-                    "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown" => true,
-                    "--who-touches" | "--global-struct" => result.witnesses.selector_breakdown,
-                    _ => false,
-                };
-                if result.json && (result.queries.is_empty() || !result.queries.iter().all(supports_json)) {
+                if result.json && (result.queries.is_empty() || !result.queries.iter().all(|(flag, _)| supports_json(flag, result.witnesses))) {
                     return Err("--format json requires --function, --find, --explain-unknown, or a global query with --selector-breakdown".into());
                 }
             }
