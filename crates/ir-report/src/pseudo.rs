@@ -175,15 +175,15 @@ pub fn render_pseudo(
                 }
                 let linked = |target| index.summary(target).is_some_and(|row| row.failure.is_none() && row.linked_library);
                 let mut notes = Comments { out, start: true };
-                if !targets.iter().take(limit).copied().any(linked)
-                    && (targets.iter().skip(limit).copied().any(linked)
-                        || linked(entry)
-                        || body.blocks.iter().enumerate().any(|(n, block)| {
-                            matches!(block.term, Term::Call { .. })
-                                && ir_analysis::extract::destination(&block.term).or_else(|| {
-                                    input.analysis.calls.get(&(entry, BlockId(n as u32))).and_then(|call| call.target)
-                                }).is_some_and(linked)
-                        }))
+                let displayed_linked = targets.iter().take(limit).copied().any(linked);
+                if linked(entry)
+                    || (!displayed_linked && targets.iter().skip(limit).copied().any(linked))
+                    || body.blocks.iter().enumerate().any(|(n, block)| {
+                        matches!(block.term, Term::Call { .. })
+                            && ir_analysis::extract::destination(&block.term).or_else(|| {
+                                input.analysis.calls.get(&(entry, BlockId(n as u32))).and_then(|call| call.target)
+                            }).is_some_and(|target| (!displayed_linked || input.functions.contains_key(&target)) && linked(target))
+                    })
                 {
                     indexed::write_linked_premise(&mut notes, index)?;
                 }

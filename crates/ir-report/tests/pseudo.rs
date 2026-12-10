@@ -84,6 +84,7 @@ const fn inst(n: u32, i: usize) -> Site {
 struct Fixture {
     functions: BTreeMap<Address, Function>,
     provenance: BTreeMap<Address, Provenance>,
+    discovery: Discovery,
 }
 
 impl Fixture {
@@ -91,6 +92,7 @@ impl Fixture {
         Self {
             functions: [(ENTRY, parse(source).unwrap())].into(),
             provenance: BTreeMap::new(),
+            discovery: Discovery::default(),
         }
     }
 
@@ -149,7 +151,6 @@ impl Fixture {
             frame,
         )
         .unwrap();
-        let discovery = Discovery::default();
         render_pseudo_to_string(
             &Input {
                 module: "fixture",
@@ -162,7 +163,7 @@ impl Fixture {
                     mappings: &[],
                     readonly: &[(0x3000, b"immutable text\0")],
                 },
-                discovery: &discovery,
+                discovery: &self.discovery,
                 view: IrView::Canonical,
                 functions: &self.functions,
                 provenance: &self.provenance,
@@ -900,21 +901,31 @@ fn resident_unmodeled_callee_keeps_arguments_open() {
 
 #[test]
 fn resident_indexed_call_states_linked_library_premise() {
-    let mut fixture = Fixture::new("fn @entry() -> () { entry: call 0:bv32, 0x2000:bv64, next\nnext: ret }");
-    fixture.functions.insert(CALLEE, parse("fn @callee() -> () { entry: ret }").unwrap());
+    let external = address(0x4000);
+    let functions: BTreeMap<_, _> = [
+        (ENTRY, parse("fn @entry() -> () { entry: call 0:bv32, 0x2000:bv64, next\nnext: call 0:bv32, 0x4000:bv64, done\ndone: ret }").unwrap()),
+        (CALLEE, parse("fn @callee() -> () { entry: ret }").unwrap()),
+    ].into();
+    let discovery = ir_analysis::discover::discover(&[ENTRY], &ABI, &[], Limits::default(), |entry| {
+        Ok(functions.get(&entry).cloned().map(|body| arch_common::Lifted::new(body, Provenance::default(), 1)))
+    }, None).unwrap();
+    let fixture = Fixture { functions, provenance: BTreeMap::new(), discovery };
     let snapshot = Index {
         header: Header { sha1: DIGEST.into(), isa: "x86".into(), abi: "win64".into(), ..Header::default() },
-        functions: vec![FunctionSummary {
-            entry: CALLEE.into(), name: "indexed_callee".into(), inputs: vec![2], linked_library: true,
-            ..FunctionSummary::default()
-        }],
+        functions: vec![
+            FunctionSummary { entry: CALLEE.into(), name: "indexed_callee".into(), inputs: vec![2], linked_library: true,
+                ..FunctionSummary::default() },
+            FunctionSummary { entry: external.into(), name: "external".into(), linked_library: true,
+                ..FunctionSummary::default() },
+        ],
         ..Index::default()
     };
     let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap();
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("indexed_callee(rdx"), "{text}");
-    let (before_call, _) = text.split_once("indexed_callee(rdx").unwrap();
-    assert!(before_call.contains("linked-library premise:"), "{text}");
+    let (listing, external) = text.split_once("indexed callee 0x4000").unwrap();
+    assert!(listing.contains("linked-library premise:"), "{text}");
+    assert!(external.contains("linked-library premise:"), "{text}");
 }
 
 #[test]

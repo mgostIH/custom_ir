@@ -29,7 +29,8 @@ impl State {
                 overlay
             } else {
                 let mut overlay = Overlay::new(digest)?;
-                overlay.image_base = image.map(Image::load_base);
+                overlay.image_base = image.map(Image::load_base)
+                    .or_else(|| index.and_then(|index| crate::overlay::index_base(index.header())));
                 overlay
             }
         } else { Overlay::read(&path)? };

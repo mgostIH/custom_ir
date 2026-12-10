@@ -581,6 +581,36 @@ fn mcp_new_overlay_rejects_reopening_at_another_load_base() {
 }
 
 #[test]
+fn mcp_new_index_only_overlay_rejects_reopening_at_another_load_base() {
+    let dir = TempDir::new();
+    let index = dir.join("original.index");
+    let rebased = dir.join("rebased.index");
+    let overlay = dir.join("overlay.json");
+    for (path, base) in [(&index, "0x100000"), (&rebased, "0x200000")] {
+        let snapshot = ir_index::Index {
+            header: ir_index::Header {
+                isa: "x86".into(), abi: "win64".into(), sha1: "a".repeat(40),
+                view: "canonical".into(),
+                contracts: vec![format!("Windows x86-64 PE32+ at base {base}: fixture")],
+            },
+            ..Default::default()
+        };
+        snapshot.write(fs::File::create(path).expect("index")).expect("write index");
+    }
+    let overlay = path_text(&overlay);
+    let mut client = Client::start(&["--index", path_text(&index), "--overlay", overlay, "--writable-overlay"]);
+    client.tool("annotate_symbol", json!({"kind":"global","target":"0x101000","name":"data"}), false);
+    client.finish();
+
+    for (index, success) in [(&index, true), (&rebased, false)] {
+        let reopen = eval_elf::invoke(&["mcp", "--index", path_text(index), "--overlay", overlay, "--writable-overlay"]);
+        let stderr = String::from_utf8_lossy(&reopen.stderr);
+        assert_eq!(reopen.status.success(), success, "{stderr}");
+        if !success { assert!(stderr.contains("overlay image_base mismatch"), "{stderr}"); }
+    }
+}
+
+#[test]
 fn evaluated_annotations_round_trip_without_becoming_proof_premises() {
     use ir_index::overlay::{HypothesisEntry, HypothesisStatus, Overlay, OverlayProvenance};
 

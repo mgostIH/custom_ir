@@ -12,7 +12,7 @@ fn tokens(input: &str) -> Result<Vec<&str>, String> {
     if input.as_bytes().windows(3).any(|w| w.starts_with(b"??") && b"=/'()!<>-".contains(&w[2])) {
         return Err("unsupported C trigraph".into());
     }
-    if input.contains("\\\n") || input.contains("\\\r\n") { return Err("unsupported C line splice".into()); }
+    if input.contains("\\\n") || input.contains("\\\r") { return Err("unsupported C line splice".into()); }
     let mut result = Vec::new();
     let mut rest = input;
     while !rest.is_empty() {
@@ -175,6 +175,14 @@ mod tests {
             assert_eq!(def.size, Some(size));
             assert_eq!(def.fields.iter().map(|f| f.offset).collect::<Vec<_>>(), offsets);
             assert_eq!(def.fields[3].width, 128);
+        }
+    }
+
+    #[test]
+    fn rejects_line_splices_inside_line_comments() {
+        for newline in ["\r", "\n", "\r\n"] {
+            let header = format!("struct X {{{newline}// comment \\{newline}int x;{newline}}};");
+            assert_eq!(parse(&header, 8, None).expect_err("line splice"), "unsupported C line splice");
         }
     }
 
