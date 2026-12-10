@@ -386,19 +386,32 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
 }
 
 impl Index {
-    /// Case-insensitive substring search over function names (indexed and
-    /// human) and object labels (ELF and human), functions first.
-    pub(super) fn find(&self, names: &Names<'_>, pattern: &str, out: &mut impl Write) -> io::Result<()> {
+    /// Case-insensitive substring search over raw and qualified function names
+    /// and object labels. Only the raw name is used in the stable identifier.
+    pub(super) fn find(&self, names: &Names<'_>, pattern: &str, json: bool, out: &mut impl Write) -> io::Result<()> {
         let needle = pattern.to_lowercase();
         let hit = |name: &str| name.to_lowercase().contains(&needle);
         let functions = names.indexed_functions();
-        let mut entries = BTreeSet::new();
+        let mut entries = BTreeMap::new();
+        let search = |name: &str| {
+            let alias = super::symbol::qualified(name).map(|name| name.join("::"));
+            (hit(name) || alias.as_deref().is_some_and(hit), alias)
+        };
         for f in &self.functions {
-            if hit(&f.name) || names.function(f.entry).is_some_and(hit) {
-                entries.insert(f.entry);
+            let (matches, alias) = search(&f.name);
+            if matches || names.function(f.entry).is_some_and(hit) {
+                entries.insert(f.entry, (Some(f.name.as_str()), alias));
             }
         }
-        entries.extend(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)));
+        for pc in names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)) {
+            entries.entry(pc).or_default();
+        }
+        for symbol in self.exports.iter().flat_map(|table| &table.symbols) {
+            let (Some(pc), Some(name)) = (symbol.entry, symbol.name.as_deref()) else { continue };
+            if entries.contains_key(&pc) { continue; }
+            let (matches, alias) = search(name);
+            if matches { entries.insert(pc, (Some(name), alias)); }
+        }
         let mut objects = BTreeSet::new();
         for object in self.objects.iter().filter(|o| hit(&o.name)) {
             objects.insert((object.base, object.size, object.name.as_str(), "ELF"));
@@ -418,11 +431,36 @@ impl Index {
                 }
             }
         }
+        if json {
+            let functions: Vec<_> = entries.iter().map(|(&pc, (name, alias))| {
+                let f = functions.get(&pc).copied();
+                let id = super::FunctionLabel(names, f.map(|f| f.name.as_str()).or(*name), pc);
+                serde_json::json!({
+                    "id": id.to_string(), "entry": pc,
+                    "name": name.or_else(|| names.function(pc)),
+                    "demangled": alias, "indexed": f.is_some(),
+                })
+            }).collect();
+            let objects: Vec<_> = objects.iter().map(|(base, size, name, origin)| {
+                serde_json::json!({"base": base, "size": size, "name": name, "origin": origin})
+            }).collect();
+            serde_json::to_writer(&mut *out, &serde_json::json!({
+                "pattern": pattern, "functions": functions, "objects": objects,
+            })).map_err(io::Error::other)?;
+            return writeln!(out);
+        }
         writeln!(out, "Matches for {pattern:?} (case-insensitive): {} functions, {} objects", entries.len(), objects.len())?;
-        for pc in entries {
-            match functions.get(&pc) {
-                Some(f) => writeln!(out, "  function {} [{}]", FnName(names, Some(f), pc), tags(f))?,
-                None => writeln!(out, "  function {} [no indexed body]", FnName(names, None, pc))?,
+        for (pc, (name, alias)) in entries {
+            let f = functions.get(&pc).copied();
+            let indexed = f.map(|f| f.name.as_str());
+            write!(out, "  function {}", super::FunctionLabel(names, indexed.or(name), pc))?;
+            if let Some(name) = name.filter(|name| indexed.is_some() && Some(*name) != indexed) {
+                write!(out, " (export {name})")?;
+            }
+            if let Some(alias) = alias { write!(out, " ({alias})")?; }
+            match f {
+                Some(f) => writeln!(out, " [{}]", tags(f))?,
+                None => writeln!(out, " [no indexed body]")?,
             }
         }
         for (base, size, name, origin) in objects {

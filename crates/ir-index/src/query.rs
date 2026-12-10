@@ -144,7 +144,7 @@ impl Index {
                 let depth = options.max_depth.unwrap_or(reach::CALL_PATH_DEPTH);
                 self.call_paths(&names, ends, depth, options.witnesses.cap(5), &mut out)
             }
-            "--find" => self.find(&names, required()?, &mut out),
+            "--find" => self.find(&names, required()?, options.json, &mut out),
             "--function" | "--address" | "--symbol" if options.json => self.function_json(&names, required()?, &mut out),
             "--function" | "--address" | "--symbol" => self.describe_function(&names, required()?, &mut out),
             "--failures" => {
