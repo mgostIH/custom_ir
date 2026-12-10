@@ -130,6 +130,44 @@ fn receiver_forwarding_requires_the_entire_return_push_below_entry_sp() -> Resul
     Ok(())
 }
 
+#[test]
+fn entry_receiver_shape_does_not_prove_a_reaching_table() -> Result<(), String> {
+    let abi = &arch_x86::WIN64;
+    for (write, expected) in [
+        ("write_mem[bv64, le, align=1] %save, %saved", Some(DispatchReceiver::EntryShape)),
+        ("write_mem[bv64, le, align=1] %other, %saved", None),
+        ("", Some(DispatchReceiver::Entry)),
+    ] {
+        let body = parse(&format!("fn @dispatch() -> () {{
+          entry:
+            %sp: bv64 = read_reg[4, bv64]
+            %this: bv64 = read_reg[1, bv64]
+            %saved: bv64 = read_reg[3, bv64]
+            %other: bv64 = read_reg[2, bv64]
+            %save: bv64 = add %sp, 16:bv64
+            {write}
+            %table: bv64 = read_mem[bv64, le, align=1] %this
+            %slot: bv64 = add %table, 8:bv64
+            %target: bv64 = read_mem[bv64, le, align=1] %slot
+            call 0:bv32, %target, done
+          done:
+            ret
+        }}"))?;
+        let frame = frame::recover(&body, abi)?;
+        let ranges = analyze_verified_with_image(&body, None)?;
+        let empty = BTreeMap::new();
+        let trampolines = Evaluations::new(&empty, 0);
+        let cx = Context {
+            abi, image: None, entry: &|_| false, entry_pc: &|_| false,
+            trampolines: &trampolines, frame: Some(&frame), closed_writes: &BTreeMap::new(),
+            returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+        };
+        let facts = collect_dispatch(&body, &ranges, &cx, &BTreeMap::new());
+        assert_eq!(facts.dispatch_receivers.first().map(|&(_, receiver, _)| receiver), expected);
+    }
+    Ok(())
+}
+
 fn facts(text: &str, words: &[u32]) -> Result<Facts, String> {
     facts_with(text, Setup { words, ..Setup::default() })
 }

@@ -84,6 +84,7 @@ impl Runs {
                 match receiver {
                     DispatchReceiver::Store(site) => { local.entry(site).or_insert(marked); }
                     DispatchReceiver::Entry => { dispatches.entry(owner).or_insert(marked); }
+                    DispatchReceiver::EntryShape => {}
                 }
             }
             for &(site, table) in &item.facts.table_stores {
@@ -201,6 +202,7 @@ impl Runs {
         let (_, receiver, receiver_conditions) = facts.dispatch_receivers[found];
         let index = usize::try_from(index).ok()?;
         let (table, target, writer, from) = match receiver {
+            DispatchReceiver::EntryShape => return None,
             DispatchReceiver::Store(site) => {
                 let &(_, table) = facts.table_stores.iter().find(|&&(store, _)| store == site)?;
                 let run = self.tables.get(&table)?;

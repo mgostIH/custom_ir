@@ -258,6 +258,9 @@ impl Extension {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DispatchReceiver {
     Entry,
+    /// The entry receiver itself is unchanged, but frame stores before the
+    /// vptr load were not proved disjoint. Only typological corroboration may use it.
+    EntryShape,
     Store(Site),
 }
 
@@ -1275,9 +1278,9 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         None
     }
 
-    /// Prove the same reaching vptr on every path. Unknown writes and calls may
-    /// alias it even when the receiver register itself survives. As with the
-    /// register walk, revisit the initial block in full if reached by a back edge.
+    /// Follow the reaching entry vptr or local table store on all paths.
+    /// A frame alias without a private-slot proof can support an entry shape,
+    /// not an intact vptr or a particular reaching table store.
     fn reaching_vptr(
         &self, (mut block, mut end): (BlockId, usize), vptr: Pointer, this: RegId, store_endian: Option<Endian>,
         return_push: Option<Site>, conditions: &mut Conditions,
@@ -1287,6 +1290,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         let mut pending = [BlockId(0); MAX_TRACE_STEPS];
         let (mut cursor, mut queued) = (0, 0);
         let mut result = None;
+        let mut frame_alias = false;
         loop {
             let body = &self.f.blocks[block.0 as usize];
             let mut reaching = None;
@@ -1295,6 +1299,13 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                     let site = Site::Inst(block, index);
                     if entry_base && (self.is_private_write(site) || vptr.offset == 0 && return_push == Some(site)) {
                         conditions.stack_frame = true;
+                        continue;
+                    }
+                    if entry_base && vptr.offset == 0 && store_endian.is_some()
+                        && self.cx.frame.is_some_and(|frame| frame.contract() == FrameContract::AbiPrivateLocals)
+                        && self.is_frame_site(site)
+                    {
+                        frame_alias = true;
                         continue;
                     }
                     let store = self.receiver_pointer(Root::Value(address, block), conditions)?;
@@ -1332,7 +1343,13 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                     }
                 }
             }
-            if cursor == queued { return result; }
+            if cursor == queued {
+                return if frame_alias {
+                    if result != Some(DispatchReceiver::Entry) { return None; }
+                    conditions.stack_frame = true;
+                    Some(DispatchReceiver::EntryShape)
+                } else { result };
+            }
             block = pending[cursor];
             end = self.f.blocks[block.0 as usize].insts.len();
             cursor += 1;

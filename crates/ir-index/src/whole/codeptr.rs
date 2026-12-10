@@ -893,10 +893,12 @@ pub(super) fn join(
         let mut scoped = false;
         let targets = if let Some(image) = image && let Some(index) = checkable {
             let scope = receiver_scopes.at(owner.0, owner.1, site.block);
-            let mut answer = query_slot(site, offset, access, vptr, scope, index, image);
-            if scope.is_some() {
+            let mut answer = query_slot(site, offset, access, vptr, scope.map(|(scope, _)| scope), index, image);
+            if let Some((_, conditions)) = scope {
                 scoped = !answer.targets.is_empty();
-                if !scoped && !answer.budget_capped {
+                if scoped {
+                    join_conditions(&mut row.evidence.conditions, conditions.into());
+                } else if !answer.budget_capped {
                     answer = query_slot(site, offset, access, vptr, None, index, image);
                 }
             }
@@ -909,7 +911,7 @@ pub(super) fn join(
             row.evidence.writers.extend_from_slice(&answer.writers[..take]);
             row.evidence.writers_truncated |= answer.budget_capped || answer.total_writers > cap;
             join_conditions(&mut row.evidence.conditions, answer.conditions);
-            abi = answer.conditions.abi();
+            abi = row.evidence.conditions.abi();
             budget_empty = answer.budget_capped && answer.targets.is_empty();
             fat_outside = answer.used_fat_outside_vptr;
             answer.targets
@@ -1252,7 +1254,8 @@ pub(super) fn join(
             }
             let local_complete = !conditional && matches!(origin, SiteOrigin::Constant | SiteOrigin::Table)
                 && count == local.len();
-            let discovery_complete = count == discovered.len() && discovered.values().all(|&proved| proved);
+            let discovery_complete = row.reason.as_deref() != Some("receiver_scoped_readonly_dispatch_slot")
+                && count == discovered.len() && discovered.values().all(|&proved| proved);
             if local_complete || discovery_complete {
                 if discovery_complete && !local_complete {
                     written_writers -= row.evidence.writers.len();

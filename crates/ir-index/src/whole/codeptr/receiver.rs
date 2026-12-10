@@ -3,7 +3,7 @@
 //! whether another table is demonstrably outside that scope.
 use std::collections::{BTreeMap, BTreeSet};
 
-use ir_analysis::codeptr::DispatchReceiver;
+use ir_analysis::codeptr::{Conditions, DispatchReceiver};
 use ir_core::{ast::{Access, Endian, Width}, provenance::Address};
 use ir_passes::ReadOnlyImage;
 
@@ -74,7 +74,7 @@ impl Scopes {
             ..Self::default()
         };
         let mut owners: BTreeMap<_, Vec<_>> = collected.iter().filter(|(_, item)| {
-            item.facts.dispatch_receivers.iter().any(|&(_, receiver, _)| receiver == DispatchReceiver::Entry)
+            item.facts.dispatch_receivers.iter().any(|&(_, receiver, _)| matches!(receiver, DispatchReceiver::Entry | DispatchReceiver::EntryShape))
         }).map(|(&owner, _)| (owner, Vec::new())).collect();
         let mut budget = MAX_MEMBERSHIP_READS;
         // Scan unknown tables too: a competing membership without valid RTTI
@@ -114,12 +114,14 @@ impl Scopes {
         tables.iter().all(|table| self.tables[table].bases.contains(&scope.class)).then_some(scope.class)
     }
 
-    pub(super) fn at(&self, owner: Address, item: &Collected, block: ir_core::ast::BlockId) -> Option<Scope> {
+    pub(super) fn at(&self, owner: Address, item: &Collected, block: ir_core::ast::BlockId) -> Option<(Scope, Conditions)> {
         let index = item.facts.dispatch_receivers.binary_search_by_key(&block, |&(at, ..)| at).ok()?;
-        match item.facts.dispatch_receivers[index].1 {
-            DispatchReceiver::Entry => self.entry.get(&owner).copied().map(Scope::Family),
+        let (_, receiver, conditions) = item.facts.dispatch_receivers[index];
+        let scope = match receiver {
+            DispatchReceiver::Entry | DispatchReceiver::EntryShape => self.entry.get(&owner).copied().map(Scope::Family),
             DispatchReceiver::Store(site) => item.facts.table_stores.iter().find_map(|&(at, table)| (at == site).then_some(Scope::Store(table))),
-        }
+        }?;
+        Some((scope, conditions))
     }
 
     pub(super) fn allows(&self, scope: Scope, table: u64) -> bool {
