@@ -43,12 +43,15 @@ fn lift(words: &[u32]) -> Result<Function, String> {
 #[test]
 fn o32_fp_cells_are_argument_and_return_lanes() -> Result<(), String> {
     let f0 = arch_mips::FPR0;
+    let f2 = RegId(f0.0 + 2);
     let f12 = RegId(f0.0 + 12);
     let f14 = RegId(f0.0 + 14);
     let a0 = RegId(4);
     for (words, inputs, result) in [
         // swc1 f14,0(a0); mov.d f0,f12; jr ra; nop
         ([0xe48e_0000, 0x4620_6006, 0x03e0_0008, 0], [a0, f12, f14].as_slice(), f0),
+        // mov.d f2,f12; nop; jr ra; nop
+        ([0x4620_6086, 0, 0x03e0_0008, 0], [f12].as_slice(), f2),
         // addu v0,a0,a1; nop; jr ra; nop
         ([0x0085_1021, 0, 0x03e0_0008, 0], [a0, RegId(5)].as_slice(), RegId(2)),
     ] {

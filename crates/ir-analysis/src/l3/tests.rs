@@ -70,7 +70,11 @@ fn bound_with_footprint(
             Err(e) => return Err(e.to_string()),
         }
     };
-    let (isa, abi_name) = if abi.pointer_width == Width::B32 { ("gba", "aapcs") } else { ("mips", "o32") };
+    let (isa, abi_name) = match abi.name {
+        "win64" => ("x86", "win64"),
+        "o32" => ("mips", "o32"),
+        _ => ("gba", "aapcs"),
+    };
     let manifest = Manifest {
         version: 1, sha1: image_sha1(bytes).iter().map(|b| format!("{b:02x}")).collect(),
         isa: isa.into(), abi: abi_name.into(), contracts: vec![], rule_packs: vec![],
@@ -268,6 +272,63 @@ fn observed_flags_opaque_events_and_stateful_calls_stay_executable() -> Result<(
     Ok(())
 }
 
+const X86_HELPER: Address = Address { context: arch_x86::LONG, pc: 0x2000 };
+const XMM0: RegId = RegId(32);
+
+#[test]
+fn returning_an_unmodeled_fp_lane_retains_the_machine_call() -> Result<(), String> {
+    // The test IR models the call/return directly, without machine stack effects.
+    let abi = &Abi { return_address: arch_common::ReturnAddress::None, call_return_stack_adjust: 0, ..arch_x86::WIN64 };
+    let f = parse("fn @caller() -> () {
+        entry: call 0:bv32, 0x2000:bv64, done
+        done: ret
+    }")?;
+    for preserved in [false, true] {
+        let mut c = contract(abi, 1, 1);
+        if preserved { c.preserved.push(XMM0.0); }
+        let summaries = bound(abi, X86_HELPER, &[0x48, 0x89, 0xc8, 0xc3], // mov rax, rcx; ret
+            "fn @id(%arg: bv64) -> bv64 { entry: ret %arg }", c, vec![])?;
+        for projection in [Projection::NoPrivateStack, Projection::AbiPrivate] {
+            let mut caller = f.clone();
+            let report = substitute_with_projection(&mut caller, &Provenance::new(), abi, &summaries, projection)?;
+            assert_eq!(report.applied.len(), usize::from(preserved), "{:?}", report.retained);
+            assert_eq!(caller.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })), !preserved);
+            if !preserved {
+                assert!(report.retained[0].reason.contains("unmodeled register outputs: r32"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stateful_fp_clobber_is_not_a_definite_write() -> Result<(), String> {
+    let abi = &arch_x86::WIN64;
+    let mut c = contract(abi, 1, 1);
+    c.clobbers.push(XMM0.0);
+    let summaries = bound_with_footprint(abi, X86_HELPER, &[0x48, 0x8b, 0x01, 0xc3], // mov rax, [rcx]; ret
+        "fn @load(%ptr: bv64) -> bv64 {
+            entry: %value: bv64 = read_mem[bv64, le, align=1] %ptr
+            ret %value
+        }", c, SummaryFootprint {
+            relative_reads: vec![crate::project::RelativeRange { register: 1, start: 0, end: 8 }],
+            register_writes: vec![XMM0.0],
+            ..SummaryFootprint::default()
+        })?;
+    let f = parse("fn @caller() -> () {
+        entry: call 0:bv32, 0x2000:bv64, done
+        done: ret
+    }")?;
+    let entry = Address { pc: 0x1000, ..X86_HELPER };
+    let analysis = analyze(&BTreeMap::from([(entry, f)]), abi, 100_000, &BTreeMap::new(),
+        crate::frame::FrameContract::StrictFlatMemory, None, &summaries)?;
+    let site = analysis.calls[&(entry, BlockId(0))].stateful.as_ref().and_then(StatefulCall::interface)
+        .ok_or("stateful receipt was not applied")?;
+    assert!(site.outputs.contains(&XMM0));
+    assert_eq!(site.definite, BTreeSet::from([RegId(0)]));
+    Ok(())
+}
+
 #[test]
 fn lifted_thumb_call_rebinds_parallel_results_and_refuses_other_mode() -> Result<(), String> {
     let abi = &arch_gba::AAPCS;
@@ -327,6 +388,7 @@ fn lifted_mips_call_reads_argument_after_delay_slot() -> Result<(), String> {
     let abi = &arch_mips::O32;
     let mut c = contract(abi, 1, 1);
     c.preserved.push(3);
+    c.preserved.extend(abi.fp_results.iter().map(|r| r.0));
     let bound = bound(abi, MIPS_HELPER, MIPS_ID,
         "fn @word(%a: bv64) -> bv64 { entry: ret %a }", c, vec![])?;
     // jal 0x1020; addiu $a0,$zero,19 (the delay slot supplies the input).

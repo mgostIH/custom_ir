@@ -300,6 +300,8 @@ fn o32_effects_keep_the_word_modulus_and_outer_displacement() -> TestResult {
     assert_eq!(header["image"]["mappings"][0]["guest_start"], address(entry));
     assert_eq!(header["image"]["readonly_ranges"][0]["end_exclusive"], "0xffffffff80001004");
     assert_eq!(header["abi"]["pointer_displacement"], json!({"kind":"sign_extended","word_bits":32}));
+    assert_eq!(header["abi"]["argument_bank_layout"], "leading_fp_prefix");
+    assert_eq!(header["abi"]["fp_result_regs"], json!([35, 37]));
     assert_eq!(header["contracts"]["memory_fault_register_snapshot"], true);
     let effect = rows(&all, "memory_effect").next().ok_or("missing O32 region")?;
     assert_eq!(effect["access"], "read");

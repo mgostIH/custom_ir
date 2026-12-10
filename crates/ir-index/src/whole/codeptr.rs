@@ -1144,6 +1144,7 @@ pub(super) fn join(
                 };
                 let kind = if conditional { kind.map(|_| EdgeKind::IndirectAbi) } else { kind };
                 let local = targets.as_deref().unwrap_or(&no_targets);
+                let linked_target = row.evidence.linked_table.and_then(|_| local.first().copied());
                 // Discovery edges already exist. Publish the union on the row,
                 // but write only newly joined edges to the call graph.
                 let new_targets = || local.iter().filter(|target| !jump.targets.contains(target));
@@ -1166,9 +1167,9 @@ pub(super) fn join(
                         row.targets.sort_unstable();
                         if let (Some(kind), Some(source)) = (kind, row.source) && added != 0 {
                             profile.edges += added;
-                            let kind = linked_edge_kind(kind, &row.evidence);
                             edges.entry(function).or_default().extend(new_targets().map(|&target| CallEdge {
-                                target: target.into(), kind, source, reads: None, location,
+                                target: target.into(), source, reads: None, location,
+                                kind: if Some(target) == linked_target { EdgeKind::IndirectLinked } else { kind },
                             }));
                         }
                     }
@@ -1501,7 +1502,8 @@ mod tests {
         let block = BlockId(0);
         let facts = Facts {
             tail_sites: vec![IndirectSite {
-                block, transfer: Some(Transfer::Context(owner.context)), extension: None, conditions: Default::default(),
+                block, transfer: Some(Transfer::Context(owner.context)), extension: None,
+                conditions: codeptr::Conditions { stack_frame: true, ..Default::default() },
                 origin: Some(Origin::Slot {
                     offset: 0, vptr: Some(0), linked_table: Some(table.base),
                     access: ir_core::ast::Access {
@@ -1524,6 +1526,10 @@ mod tests {
         let mut joined = super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
             &|target| target == discovered, &|pc| pc == discovered.pc, None, &|_| Default::default(),
             &BTreeMap::from([(table.base, table.clone())]), None);
+        let mut calls = vec![CallEdge {
+            source: owner.into(), target: discovered.into(), kind: EdgeKind::StaticLocal, reads: None, location: None,
+        }];
+        calls.extend(joined.edges.remove(&owner).ok_or("missing joined tail edge")?);
         let index = crate::Index {
             header: crate::Header {
                 contracts: vec![
@@ -1538,6 +1544,7 @@ mod tests {
             },
             functions: vec![crate::FunctionSummary {
                 entry: owner.into(), blocks: 1, indirect_sites: joined.records.remove(&owner),
+                calls,
                 ..Default::default()
             }],
             linked_dispatch: vec![table],
@@ -1553,6 +1560,14 @@ mod tests {
         assert_eq!(row.completeness, Completeness::Corroborated);
         assert_eq!(row.evidence.linked_table, None);
         assert!(row.evidence.conditions.linked_library);
+        assert_eq!(restored.functions[0].calls.iter().map(|edge| (edge.target, edge.kind)).collect::<Vec<_>>(),
+            [(discovered.into(), EdgeKind::StaticLocal), (linked_target.into(), EdgeKind::IndirectLinked)]);
+        for (option, address) in [("--callers", "0x1020"), ("--callees", "0x100")] {
+            let mut answer = Vec::new();
+            restored.query(option, Some(address), &mut answer)?;
+            let answer = String::from_utf8(answer).map_err(|error| error.to_string())?;
+            assert!(answer.contains("linked-library corroboration") && answer.contains("ABI-conditional (stack frame)"), "{answer}");
+        }
         Ok(())
     }
 

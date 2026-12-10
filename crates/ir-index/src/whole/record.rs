@@ -726,8 +726,12 @@ struct Flow {
     predecessor: Option<usize>,
     successors: [Option<usize>; 2],
     use_mask: u64,
+    // Concrete reads of FP lanes, excluding implicit exit and opaque demand.
+    // Only these can establish FP result use for an opaque producer.
+    explicit_use_mask: u64,
     pass_mask: u64,
     live: u64,
+    explicit_live: u64,
     queued: bool,
 }
 
@@ -791,8 +795,10 @@ pub(super) fn continuation_reads<'a>(
         let mask = |reg: RegId| results.iter().position(|&r| r == reg).map_or(0, |i| 1 << i);
         let exit = abi.all_result_registers().fold(0, |set, r| set | mask(r));
         let fallback = abi.results.iter().fold(0, |set, &r| set | mask(r));
+        let fp = abi.fp_results.iter().fold(0, |set, &r| set | mask(r));
         for state in &mut flow {
             state.live = 0;
+            state.explicit_live = 0;
             state.queued = false;
         }
         for &(block, _, inputs) in &calls {
@@ -806,6 +812,7 @@ pub(super) fn continuation_reads<'a>(
                 (reads, kills)
             });
             state.use_mask = uses;
+            state.explicit_use_mask = if inputs.is_some() { uses & fp } else { 0 };
             state.pass_mask = all & !kills;
         }
         for &n in ranges.rpo().iter().rev() {
@@ -827,12 +834,18 @@ pub(super) fn continuation_reads<'a>(
                 Term::Call { .. } => (flow[n].use_mask, flow[n].pass_mask),
                 Term::BranchIf { .. } | Term::Jump(_) => (0, all),
             };
+            let mut explicit = if matches!(body.term, Term::Call { .. }) { flow[n].explicit_use_mask } else { 0 };
             for inst in body.insts.iter().rev() {
                 match inst.op {
-                    Op::ReadReg(r, _) => uses |= mask(r),
+                    Op::ReadReg(r, _) => {
+                        let read = mask(r);
+                        uses |= read;
+                        explicit |= read & fp;
+                    }
                     Op::WriteReg(r, _) => {
                         let keep = !mask(r);
                         uses &= keep;
+                        explicit &= keep;
                         passes &= keep;
                     }
                     Op::Trap(_) if matches!(body.term, Term::TrapExit(_)) => {}
@@ -847,6 +860,7 @@ pub(super) fn continuation_reads<'a>(
             }
             let state = &mut flow[n];
             state.use_mask = uses;
+            state.explicit_use_mask = explicit;
             state.pass_mask = passes;
             if uses != 0 {
                 work.push_back(n);
@@ -857,28 +871,36 @@ pub(super) fn continuation_reads<'a>(
             let state = &mut flow[n];
             state.queued = false;
             let successors = state.successors;
-            let next = successors.into_iter().flatten().fold(0, |set, i| set | flow[i].live);
+            let (next, explicit_next) = successors.into_iter().flatten().fold((0, 0), |(live, explicit), i| {
+                (live | flow[i].live, explicit | flow[i].explicit_live)
+            });
             let state = &mut flow[n];
             let live = state.use_mask | (state.pass_mask & next);
-            if live == state.live { continue; }
+            let explicit_live = state.explicit_use_mask | (state.pass_mask & explicit_next);
+            if live == state.live && explicit_live == state.explicit_live { continue; }
             state.live = live;
+            state.explicit_live = explicit_live;
             let mut pred = state.predecessor;
             while let Some(i) = pred {
                 let (p, next) = predecessors[i];
-                if !flow[p].queued && (flow[p].pass_mask & live & !flow[p].live) != 0 {
-                    flow[p].queued = true;
+                let prev = &mut flow[p];
+                if !prev.queued && prev.pass_mask & ((live & !prev.live) | (explicit_live & !prev.explicit_live)) != 0 {
                     work.push_back(p);
+                    prev.queued = true;
                 }
                 pred = next;
             }
         }
-        for &(block, continuation, _) in &calls {
+        for &(block, continuation, inputs) in &calls {
             // The worklist shares lane bits across the function. At this
             // site, exclude lanes introduced only by an unrelated call.
             let own = analysis.calls.get(&(key, block));
             let produced = own.map_or(fallback, |call| call.signature.outputs.keys()
                 .fold(fallback, |bits, &reg| bits | mask(reg)));
-            let live = flow[continuation.0 as usize].live & produced;
+            let state = &flow[continuation.0 as usize];
+            // An opaque callee may also supply an FP lane the caller actually
+            // reads. Implicit return demand alone doesn't imply an FP output.
+            let live = (state.live & produced) | if inputs.is_none() { state.explicit_live } else { 0 };
             reads.get_mut(&block).expect("continuation entry")
                 .extend(results.iter().enumerate().filter(|(i, _)| live & (1 << i) != 0).map(|(_, r)| r.0));
         }

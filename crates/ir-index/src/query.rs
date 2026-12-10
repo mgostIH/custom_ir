@@ -878,7 +878,7 @@ fn write_linked_edge_abi(owner: &FunctionSummary, edge: &CallEdge, out: &mut imp
     if edge.kind == EdgeKind::IndirectLinked {
         let mut abi = crate::CodePtrConditions::default();
         for site in owner.indirect_sites.iter().flatten().filter(|site| {
-            site.source == Some(edge.source) && site.evidence.linked_table.is_some()
+            site.source == Some(edge.source) && site.evidence.conditions.linked_library
                 && site.targets.binary_search(&edge.target).is_ok()
         }) {
             abi.stack_frame |= site.evidence.conditions.stack_frame;

@@ -194,6 +194,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovered_arguments_are_not_reused_for_an_uncoupled_o32_bank() -> Result<(), String> {
+        let abi = &arch_mips::O32;
+        let entry = Address { context: arch_mips::MIPS, pc: 0x1000 };
+        let mut discovery = Discovery::default();
+        discovery.functions.insert(entry, ir_core::text::parse("fn @leading_fp() -> () {
+            entry: %arg: bv64 = read_reg[47, bv64]
+            write_reg[35, bv64] %arg
+            ret
+        }")?);
+        let recovered = CalleeInputs::recover(&discovery, abi)?;
+        assert_eq!(recovered.for_abi(&entry, abi).0, Some(&BTreeSet::from([abi.fp_args[0]])));
+        let uncoupled = Abi { arg_banks: ArgBankLayout::Independent, ..*abi };
+        assert_eq!(recovered.for_abi(&entry, &uncoupled), (None, None));
+        Ok(())
+    }
+
+    #[test]
     fn work_exhaustion_is_not_an_empty_successful_input_scan() -> Result<(), String> {
         let mut f = ir_core::text::parse("fn @wide_bank() -> () { entry: ret }")?;
         // Distinct registers force the graph to solve many banks over the same block.

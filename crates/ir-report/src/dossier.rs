@@ -345,6 +345,7 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             "argument_bank_layout": match abi.arg_banks {
                 ArgBankLayout::Independent => "independent",
                 ArgBankLayout::PositionalPaired => "positional_paired",
+                ArgBankLayout::LeadingFpPrefix => "leading_fp_prefix",
             },
             "callee_saved_regs": regs(abi.callee_saved),
         },

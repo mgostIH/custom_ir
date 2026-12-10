@@ -46,8 +46,8 @@ pub const O32: Abi<'static> = Abi {
     // In FR=0 each even cell holds both halves of a double; the odd names
     // alias the upper halves rather than adding separate O32 lanes.
     fp_args: &[RegId(FPR0.0 + 12), RegId(FPR0.0 + 14)],
-    fp_results: &[FPR0],
-    arg_banks: arch_common::ArgBankLayout::Independent,
+    fp_results: &[FPR0, RegId(FPR0.0 + 2)],
+    arg_banks: arch_common::ArgBankLayout::LeadingFpPrefix,
     callee_saved: &[
         RegId(16),
         RegId(17),

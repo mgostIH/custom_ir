@@ -274,6 +274,8 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
         call receipt_leaf
         pop %rdi
         add %rdi,%rax
+        pxor %xmm0,%xmm0
+        pxor %xmm1,%xmm1
         ret
         .size receipt_caller,.-receipt_caller
         .type receipt_leaf,@function

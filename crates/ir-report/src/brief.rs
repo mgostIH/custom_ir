@@ -282,6 +282,7 @@ fn header(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<
         let layout = match abi.arg_banks {
             ArgBankLayout::Independent => "independent",
             ArgBankLayout::PositionalPaired => "positional-paired",
+            ArgBankLayout::LeadingFpPrefix => "leading-fp-prefix",
         };
         write!(out, "; argument-bank-layout={layout}; FP/vector args=[")?;
         regs(out, input, abi.fp_args.iter().copied())?;

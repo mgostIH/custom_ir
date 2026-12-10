@@ -132,7 +132,9 @@ fn summary(target: Address, record: &VerifiedSummary, abi: &Abi<'_>) -> Summary 
     let interface = Interface {
         inputs: effects.register_inputs.iter().copied().filter(|&r| abi.is_arg_register(r)).collect(),
         outputs: effects.register_outputs.iter().copied().filter(|&r| abi.is_result_register(r)).collect(),
-        definite: effects.register_outputs.iter().copied().filter(|&r| abi.is_result_register(r)).collect(),
+        // Footprint writes and clobbers are may-effects. Only spec results
+        // bind a new value on every normal return.
+        definite: c.results.iter().map(|b| RegId(b.register)).filter(|&r| abi.is_result_register(r)).collect(),
         clobbers: Default::default(), // opaque: not a closed body
         returning_preserved: Default::default(),
         fixed_writes: None,

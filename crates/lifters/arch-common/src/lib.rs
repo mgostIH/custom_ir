@@ -126,6 +126,10 @@ pub enum ArgBankLayout {
     Independent,
     /// Slot `i` uses either integer lane `i` or FP/vector lane `i`.
     PositionalPaired,
+    /// Only leading FP arguments may use the FP bank, consuming their integer
+    /// argument slots as well. Following a non-FP argument, FP values use the
+    /// integer slots or the stack (MIPS O32 hard-float).
+    LeadingFpPrefix,
 }
 
 /// Register-based ABI evidence for analyses. `stack_alignment` describes SP itself at entry.

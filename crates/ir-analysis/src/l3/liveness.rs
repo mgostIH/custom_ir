@@ -198,15 +198,12 @@ pub(super) fn reject(
     f: &Function, projection: Projection, calls: &Calls<'_>, covered: &[Option<&BoundSummary>],
     plans: &mut [Option<Plan<'_>>],
 ) -> Result<Vec<(usize, String)>, String> {
-    let mut flow = Flow::new(f, calls.abi, projection)?;
+    let flow = Flow::new(f, calls.abi, projection)?;
     let bank: BTreeSet<_> = plans.iter().flatten().flat_map(|plan| {
         let record = &plan.summary.record;
         record.contract.clobbers.iter().chain(&record.footprint.register_writes).copied().map(RegId)
             .filter(|&reg| calls.abi.is_fp_arg(reg) || calls.abi.is_fp_result(reg))
     }).collect();
-    // A scalar receipt without an FP write cannot supply an implicit FP
-    // return. An explicit continuation read remains independently live.
-    flow.abi_exit.retain(|&r| !calls.abi.is_fp_result(r) || bank.contains(&r));
     let private = projection == Projection::AbiPrivate;
     let mut result_uses = BTreeMap::new();
     if private {

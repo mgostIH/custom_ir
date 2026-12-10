@@ -264,7 +264,7 @@ fn result_use_crosses_loops_and_distinguishes_known_and_opaque_calls() -> Result
 }
 
 #[test]
-fn a_forwarded_fp_return_is_observed_only_for_its_producer() -> Result<(), String> {
+fn fp_continuation_use_requires_a_known_output_or_a_concrete_read() -> Result<(), String> {
     let abi = &arch_x86::WIN64;
     let entry = |pc| Address { context: arch_x86::LONG, pc };
     let fs = BTreeMap::from([
@@ -277,14 +277,24 @@ fn a_forwarded_fp_return_is_observed_only_for_its_producer() -> Result<(), Strin
                 write_reg[32, bv128] 0:bv128
                 ret
         }")?),
-        (entry(12288), parse("fn @opaque_wrapper() -> () {
+        (entry(12288), parse("fn @opaque_integer_consumer() -> () {
             entry: call 0:bv32, 16384:bv64, done
-            done: ret
+            done:
+                %value: bv64 = read_reg[0, bv64]
+                write_mem[bv64, le, align=1] 0x10000:bv64, %value
+                ret
+        }")?),
+        (entry(20480), parse("fn @opaque_float_consumer() -> () {
+            entry: call 0:bv32, 16384:bv64, done
+            done:
+                %value: bv128 = read_reg[32, bv128]
+                write_mem[bv128, le, align=1] 0x10000:bv64, %value
+                ret
         }")?),
     ]);
     let analysis = analyze(&fs, abi)?;
     let effects = effects::summarize(&fs, &analysis, abi)?;
-    for (caller, fp_used) in [(entry(4096), true), (entry(12288), false)] {
+    for (caller, fp_used) in [(entry(4096), true), (entry(12288), false), (entry(20480), true)] {
         let reads = continuation_reads(&fs[&caller], caller, &analysis, abi, |a| effects.get(&a));
         assert_eq!(reads[&BlockId(0)].contains(&32), fp_used, "{reads:?}");
     }
