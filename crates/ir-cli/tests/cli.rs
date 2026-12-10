@@ -598,7 +598,7 @@ fn check_accepts_source_labels_and_value_names() {
     for (file, args, reason) in [
         (ir, &["--reach", "nowhere"][..], "expected a block bbN or a block label"),
         (ir, &["--bounds", "small:%nothing"], "unknown value \"%nothing\""),
-        (ir, &["--assert", "small:low"], "expected a value %N"),
+        (ir, &["--assert", "small:low"], "unknown register \"low\": expected regN"),
         (ambiguous, &["--reach", "bb2"], "ambiguous block \"bb2\""),
     ] {
         let error = run(file, args);

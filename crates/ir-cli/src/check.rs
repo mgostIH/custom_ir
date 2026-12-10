@@ -1762,12 +1762,26 @@ mod tests {
         }
         assert_eq!(assertion_atom(" %low ")?, ("%low", Cmp::Ne, c(0)));
         for bad in ["%4 <", "% < 1", "%4 = 1", "%4 <> 1", "%4 < --1", "%4 < -", "%4 < +-1", "%4 < 0x", "%4 < 0x+1", "%4 < 1 2",
-            "%4 < 1_0", "%4 < %", "%4 < %5 + 1", "4 < 1", "%4 s 1", "%4 =< 1", "%v<=s1"]
+            "%4 < 1_0", "%4 < %", "%4 < %5 + 1", "4 < 1", "%4 s 1", "%4 =< 1", "%v<=1s"]
         {
             assert!(assertion("bb0", bad).is_err(), "{bad}");
         }
         assert!(site("bb4").is_err());
         assert!(resolve_block(None, 8, "4").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn assertion_rhs_register_name_is_validated_by_the_isa() -> Result<(), String> {
+        let (_, _, Operand2::Value(rhs)) = assertion_atom("%v<=s1")? else {
+            return Err("expected a register candidate on the assertion RHS".into());
+        };
+        let f = ir_core::text::parse("fn @leaf() -> () { entry: ret }")?;
+        for arch in [&arch_x86::X86 as &dyn Lifter, &Gba, &Vr4300] {
+            let err = resolve_operand(None, Some(arch), &f, BlockId(0), rhs)
+                .expect_err("accepted s1 as an ISA register name");
+            assert_eq!(err, "unknown register \"s1\" for this architecture; expected regN or an ABI name");
+        }
         Ok(())
     }
 }

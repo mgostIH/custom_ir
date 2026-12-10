@@ -159,6 +159,7 @@ pub struct CheckDiscovery<'a, 'i> {
     image: &'a ReadOnlyImage<'i>,
     bytes: &'i [u8],
     abi: &'a Abi<'a>,
+    observe_terminators: bool,
 }
 
 type DiscoveredProof<'m,'a,'i> = (PreparedFunction<'a,'i>, Provenance, Option<SummaryLog<'m>>);
@@ -179,17 +180,21 @@ impl<'a, 'i> CheckDiscovery<'a, 'i> {
             return Err("discovery immutable ranges must be slices of the proof image".into());
         }
         let body = discover_for_check(entry, abi, image.ranges(), limits, decode, resolver, observe_terminators)?;
-        Ok(Self { body, image, bytes, abi })
+        Ok(Self { body, image, bytes, abi, observe_terminators })
     }
 
     pub fn discovery(&self) -> &Discovery { &self.body }
 
     /// With a register bank, replace every output not established by a receipt
     /// with a known machine value or havoc. An empty bank keeps the ABI projection.
+    /// A nonempty bank requires discovery with terminator observation enabled.
     pub fn proof_function<'m>(&'m self, entry: Address, limit: usize,
         bound: Option<&'m BoundSummaries>, contract: CheckContract<'_>, mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>)
         -> Result<DiscoveredProof<'m,'a,'i>, String> {
         let CheckContract { frame, ordinary_ram, registers } = contract;
+        if !registers.is_empty() && !self.observe_terminators {
+            return Err("register proofs require discovery with terminator observation enabled".into());
+        }
         let abi = self.abi;
         if let Some(set) = bound { set.check_proof_image(self.bytes, self.image)?; }
         let support = support_inputs_with_outputs(&self.body, abi, frame, bound, registers, |roots, limits|
@@ -470,6 +475,31 @@ mod tests {
                 SupportInputs::default()).err().ok_or("accepted missing provenance")?;
             assert_eq!(err, format!("missing provenance for {entry:?}"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn register_proof_rejects_discovery_without_terminator_observation() -> Result<(), String> {
+        use arch_common::{Lifter, Window};
+
+        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_0000 };
+        let bytes = [0x70, 0x47]; // bx lr
+        let ranges = [(entry.pc, bytes.as_slice())];
+        let image = ReadOnlyImage::new(&ranges)?;
+        let decode = |address| {
+            if address == entry {
+                arch_gba::Gba.lift(Window { address, bytes: &bytes }).map(Some)
+            } else {
+                Ok(None)
+            }
+        };
+        let discovery = CheckDiscovery::new(entry, &arch_gba::AAPCS, &image, &bytes,
+            Limits::default(), decode, None, false)?;
+        let registers = [arch_gba::Gba.register(ir_core::ast::RegId(0)).ok_or("missing r0")?];
+        let contract = CheckContract { frame: FrameContract::StrictFlatMemory, ordinary_ram: false, registers: &registers };
+        let err = discovery.proof_function(entry, 1, None, contract, decode)
+            .err().ok_or("accepted a register proof without terminator observation")?;
+        assert_eq!(err, "register proofs require discovery with terminator observation enabled");
         Ok(())
     }
 }

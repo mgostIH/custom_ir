@@ -505,11 +505,13 @@ fn diff_rejects_an_old_index() {
     let mut bytes = Vec::new();
     image('a', Vec::new()).write(&mut bytes).expect("current snapshot");
     let current = String::from_utf8(bytes).expect("NDJSON");
-    std::fs::write(&path, current.replacen("\"version\":17", "\"version\":16", 1)).expect("fixture");
+    let version = ir_index::CURRENT_SCHEMA_VERSION;
+    let old = version - 1;
+    std::fs::write(&path, current.replacen(&format!("\"version\":{version}"), &format!("\"version\":{old}"), 1)).expect("fixture");
     let args = [path.clone().into_os_string(), path.clone().into_os_string()];
     let result = run(&args, Vec::new());
     std::fs::remove_file(path).expect("remove fixture");
-    assert!(result.expect_err("old snapshot").contains("unsupported index version 16 (expected 17)"));
+    assert!(result.expect_err("old snapshot").contains(&format!("unsupported index version {old} (expected {version})")));
 }
 
 #[test]
