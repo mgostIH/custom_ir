@@ -38,6 +38,7 @@ use ir_core::{
 use crate::{CallEdge, CodePtrConditions, Completeness, DispatchSlot, EdgeKind, FieldWriter, IndirectEvidence, IndirectRecord, ParameterTable, SiteKind, SiteOrigin};
 
 pub(super) mod leaf;
+mod receiver;
 
 /// Total retained site targets in one function, including targets with no source PC.
 pub const MAX_FUNCTION_EDGES: usize = 4096;
@@ -471,6 +472,7 @@ pub(super) fn join(
             });
         }
     }
+    let receiver_scopes = receiver::Scopes::recover(leaf_vtables, image, collected, stored_tables.keys().copied());
     let no_tables = BTreeMap::new();
     // Leading words of a table that are null or decode (as a site's transfer
     // does) to a known entry, plus optional fat-pointer trait-vtable metadata
@@ -483,7 +485,7 @@ pub(super) fn join(
     }
     type FormatKey = (Option<Transfer>, Option<Extension>, u16, bool);
     type Extent = (u64, Option<Transfer>, Option<Extension>, u16, bool);
-    type SlotQuery = (Option<i64>, i64, u16, Option<Transfer>, Option<Extension>, u16, bool);
+    type SlotQuery = (Option<receiver::Scope>, Option<i64>, i64, u16, Option<Transfer>, Option<Extension>, u16, bool);
     #[derive(Clone)]
     struct SlotAnswer {
         targets: Rc<BTreeSet<Address>>,
@@ -674,12 +676,13 @@ pub(super) fn join(
         offset: i64,
         access: ir_core::ast::Access,
         vptr: Option<i64>,
+        scope: Option<receiver::Scope>,
         index: u64,
         image: &ir_passes::ReadOnlyImage<'_>,
     | -> SlotAnswer {
         let bits = access.width.bits();
         let big = access.endian == ir_core::ast::Endian::Big;
-        let query_key = (vptr, offset, access.align, site.transfer, site.extension, bits, big);
+        let query_key = (scope, vptr, offset, access.align, site.transfer, site.extension, bits, big);
         if let Some(cached) = slot_memo.get(&query_key) {
             return cached.clone();
         }
@@ -809,6 +812,7 @@ pub(super) fn join(
                     (None, None) => None,
                 };
                 let Some((table, writer, from_fat_only)) = next_item else { break };
+                if scope.is_some_and(|scope| !receiver_scopes.allows(scope, table)) { continue; }
                 if !consider(table, writer, from_fat_only, &mut extents, &mut slot_reads) {
                     budget_capped = true;
                     break;
@@ -872,8 +876,16 @@ pub(super) fn join(
             return (Rc::new(BTreeSet::from([target])), false, row.evidence.conditions.abi());
         }
         let (mut budget_empty, mut fat_outside, mut abi) = (false, false, false);
+        let mut scoped = false;
         let targets = if let Some(image) = image && let Some(index) = checkable {
-            let answer = query_slot(site, offset, access, vptr, index, image);
+            let scope = receiver_scopes.at(owner.0, owner.1, site.block);
+            let mut answer = query_slot(site, offset, access, vptr, scope, index, image);
+            if scope.is_some() {
+                scoped = !answer.targets.is_empty();
+                if !scoped && !answer.budget_capped {
+                    answer = query_slot(site, offset, access, vptr, None, index, image);
+                }
+            }
             let take = answer.writers.len().min(cap);
             row.evidence.writers.extend_from_slice(&answer.writers[..take]);
             row.evidence.writers_truncated |= answer.budget_capped || answer.total_writers > cap;
@@ -887,6 +899,8 @@ pub(super) fn join(
         };
         row.reason = Some(if budget_empty {
             "join_budget_capped"
+        } else if scoped {
+            "receiver_scoped_readonly_dispatch_slot"
         } else {
             match (checkable, vptr, targets.is_empty(), fat_outside) {
                 (None, ..) => "slot_extent_not_checkable",
