@@ -1,6 +1,6 @@
-//! Bit-level entry demand for register self-splices, such as a COP1 word
-//! transfer which writes one half of a physical FPR cell. This changes
-//! signature liveness and full-definition kills, not raw effects or executable IR.
+//! Bit-level entry demand for register self-splices: retained bits of a physical
+//! FP/vector register are not evidence of a separate parameter read.
+//! This refines signature liveness and full-definition kills, not raw effects.
 use super::opaque;
 use ir_core::{ast::*, provenance::Site};
 use std::collections::{BTreeMap, HashMap};
@@ -9,12 +9,12 @@ const MAX_SNAPSHOT_EDGES: usize = 250_000;
 
 #[derive(Default)]
 pub(super) struct RegUses {
-    reads: BTreeMap<Site, u64>,
-    writes: BTreeMap<Site, u64>,
+    reads: BTreeMap<Site, u128>,
+    writes: BTreeMap<Site, u128>,
 }
 
-fn low_mask(bits: u16) -> u64 {
-    u64::MAX >> (64 - bits.min(64))
+fn low_mask(bits: u16) -> u128 {
+    u128::MAX >> (128 - bits.min(128))
 }
 
 #[derive(Clone, Copy)]
@@ -27,7 +27,7 @@ enum Source<'a> {
 struct Definition<'a> {
     width: Width,
     source: Option<Source<'a>>,
-    demanded: u64,
+    demanded: u128,
 }
 
 impl<'a> Definition<'a> {
@@ -53,10 +53,10 @@ impl Snapshot {
 
 fn narrow_plumbing(inst: &Inst) -> bool {
     matches!(inst.op, Op::ReadReg(..) | Op::Concat | Op::Extract { .. } | Op::Trunc(_) | Op::SExt(_) | Op::ZExt(_))
-        && inst.results[0].width.bits() <= 64
+        && inst.results[0].width.bits() <= 128
 }
 
-fn demand(defs: &mut HashMap<ValueId, Definition<'_>>, work: &mut Vec<(ValueId, u64)>, operand: &Operand, bits: u64) {
+fn demand(defs: &mut HashMap<ValueId, Definition<'_>>, work: &mut Vec<(ValueId, u128)>, operand: &Operand, bits: u128) {
     if let Operand::Value(id) = operand
         && let Some(def) = defs.get_mut(id)
         && def.source.is_some()
@@ -240,13 +240,13 @@ impl RegUses {
                 let bits = if matches!(i.op, Op::WriteReg(..)) {
                     info.write(Site::Inst(BlockId(n as u32), j))
                 } else {
-                    u64::MAX
+                    u128::MAX
                 };
                 for arg in &i.args { demand(&mut defs, &mut work, arg, bits); }
             }
             // Edge operands carry only the demand on their target block
             // parameter, not all the bits of every forwarded SSA value.
-            let mut used = |arg: &Operand| demand(&mut defs, &mut work, arg, u64::MAX);
+            let mut used = |arg: &Operand| demand(&mut defs, &mut work, arg, u128::MAX);
             match &b.term {
                 Term::Return(args) => args.iter().for_each(used),
                 Term::BranchIf { cond, .. } => used(cond),
@@ -298,11 +298,11 @@ impl RegUses {
         info
     }
 
-    pub(super) fn read(&self, site: Site) -> u64 {
-        self.reads.get(&site).copied().unwrap_or(u64::MAX)
+    pub(super) fn read(&self, site: Site) -> u128 {
+        self.reads.get(&site).copied().unwrap_or(u128::MAX)
     }
 
-    pub(super) fn write(&self, site: Site) -> u64 {
-        self.writes.get(&site).copied().unwrap_or(u64::MAX)
+    pub(super) fn write(&self, site: Site) -> u128 {
+        self.writes.get(&site).copied().unwrap_or(u128::MAX)
     }
 }

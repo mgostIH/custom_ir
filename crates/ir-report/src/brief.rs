@@ -12,7 +12,7 @@ pub use indexed::CalleeIndex;
 use crate::dossier::{Focus, Input, RegNameFn, SliceDirection};
 use ir_analysis::view::IrView;
 use ir_analysis::{effects::{self, Effects, MemoryRegion, RegionBase}, frame::FrameContract, globals, layout::Layout, slice::{MemoryPolicy, Seed, Slice, SliceGraph}, stride::AddressArithmetic, value::{AbsVal, Relation}};
-use arch_common::{PointerDisplacement, ReturnAddress};
+use arch_common::{ArgBankLayout, PointerDisplacement, ReturnAddress};
 use ir_index::display::Offset;
 use ir_core::{
     ast::{BlockId, RegId, Width},
@@ -278,6 +278,17 @@ fn header(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<
         regs(out, input, items.iter().copied())?;
         write!(out, "]")?;
     }
+    if !abi.fp_args.is_empty() || !abi.fp_results.is_empty() {
+        let layout = match abi.arg_banks {
+            ArgBankLayout::Independent => "independent",
+            ArgBankLayout::PositionalPaired => "positional-paired",
+        };
+        write!(out, "; argument-bank-layout={layout}; FP/vector args=[")?;
+        regs(out, input, abi.fp_args.iter().copied())?;
+        write!(out, "]; FP/vector results=[")?;
+        regs(out, input, abi.fp_results.iter().copied())?;
+        write!(out, "]")?;
+    }
     writeln!(out)?;
     write!(out, "Image {:?}", input.image.origin)?;
     if let Some(digest) = input.image.digest { write!(out, " digest={digest:?}")?; }
@@ -311,12 +322,12 @@ fn header(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<
 
 fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>, function: Address, e: &Effects) -> io::Result<()> {
     if let Some(signature) = input.analysis.signatures.get(&function) {
-        write!(out, "  Register live-in (")?;
-        list(out, &signature.inputs, ", ", |out, (&reg, &node)| {
+        write!(out, "  ABI inputs (")?;
+        list(out, signature.inputs.iter().filter(|&(reg, _)| input.abi.is_arg_register(*reg)), ", ", |out, (&reg, &node)| {
             write!(out, "{}:{}", Reg(input.supplements.reg_names, reg), objects::node(layout, node))
         })?;
-        write!(out, ") -> possible results (")?;
-        list(out, &signature.outputs, ", ", |out, (&reg, &node)| {
+        write!(out, ") -> ABI results (")?;
+        list(out, signature.outputs.iter().filter(|&(reg, _)| input.abi.is_result_register(*reg)), ", ", |out, (&reg, &node)| {
             write!(out, "{}:{}", Reg(input.supplements.reg_names, reg), objects::node(layout, node))
         })?;
         write!(out, ")")?;
@@ -326,6 +337,19 @@ fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
             write!(out, ")")?;
         }
         writeln!(out)?;
+        let mut other_inputs = signature.inputs.iter().filter(|&(reg, _)| !input.abi.is_arg_register(*reg)).peekable();
+        let mut other_outputs = signature.outputs.iter().filter(|&(reg, _)| !input.abi.is_result_register(*reg)).peekable();
+        if other_inputs.peek().is_some() || other_outputs.peek().is_some() {
+            write!(out, "  Other register live-in (")?;
+            list(out, other_inputs, ", ", |out, (&reg, &node)| {
+                write!(out, "{}:{}", Reg(input.supplements.reg_names, reg), objects::node(layout, node))
+            })?;
+            write!(out, ") -> possible writes (")?;
+            list(out, other_outputs, ", ", |out, (&reg, &node)| {
+                write!(out, "{}:{}", Reg(input.supplements.reg_names, reg), objects::node(layout, node))
+            })?;
+            writeln!(out, ")")?;
+        }
     }
     write!(out, "  May effects (incl. modeled calls): read [")?;
     regs(out, input, e.register_inputs.iter().copied())?;

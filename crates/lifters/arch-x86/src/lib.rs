@@ -115,8 +115,8 @@ pub const UNDEFINED_FLAGS: u32 = 0;
 /// Ordered input for an architecturally undefined integer result.
 pub const UNDEFINED_RESULT: u32 = 1;
 
-/// Integer/pointer SysV AMD64 register convention; floating-point argument classification
-/// requires source-level aggregate information and is not inferred by this preset.
+/// SysV AMD64 integer and SSE register lanes, without source-level classification
+/// of aggregate arguments.
 /// Includes Linux/SysV user-mode thread-pointer preservation (`FS_BASE`)
 /// across ABI-conforming calls. `GS_BASE` is not reserved by the psABI and is
 /// application-controlled in Linux user mode (`WRGSBASE`, `arch_prctl`), so a
@@ -135,6 +135,9 @@ pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
     code_pointer: long_mode_code_pointer,
     args: &[RegId(7), RegId(6), RegId(2), RegId(1), RegId(8), RegId(9)],
     results: &[RegId(0), RegId(2)],
+    fp_args: &[RegId(32), RegId(33), RegId(34), RegId(35), RegId(36), RegId(37), RegId(38), RegId(39)],
+    fp_results: &[RegId(32), RegId(33)],
+    arg_banks: arch_common::ArgBankLayout::Independent,
     callee_saved: &[
         RegId(3),
         RegId(4),
@@ -147,8 +150,7 @@ pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
     ],
 };
 
-/// Integer/pointer Windows x64 register convention; floating-point arguments
-/// are not classified by this preset. In the legacy SSE profile the nonvolatile
+/// Windows x64 positional integer and SSE register lanes. In the legacy SSE profile the nonvolatile
 /// vector registers are the 128-bit XMM6–XMM15. `GS_BASE` preserves the
 /// Windows user-mode thread pointer across ABI-conforming calls.
 pub const WIN64: arch_common::Abi<'static> = arch_common::Abi {
@@ -156,6 +158,9 @@ pub const WIN64: arch_common::Abi<'static> = arch_common::Abi {
     call_stack_home: 32,
     args: &[RegId(1), RegId(2), RegId(8), RegId(9)],
     results: &[RegId(0)],
+    fp_args: &[RegId(32), RegId(33), RegId(34), RegId(35)],
+    fp_results: &[RegId(32)],
+    arg_banks: arch_common::ArgBankLayout::PositionalPaired,
     callee_saved: &[
         RegId(3),
         RSP,

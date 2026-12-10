@@ -20,6 +20,8 @@ impl StackReturnEvidence {
         let ReturnAddress::Stack { context, endian } = abi.return_address else {
             return Err("stack-return receipt used with a non-stack return ABI".into());
         };
+        // V1 binds the integer calling convention only. Receipt admission
+        // rejects FP/vector bindings separately; those banks do not change this proof.
         digest(&(
             "ir-analysis-stack-return-abi-v1", abi.name, abi.stack_pointer, abi.program_counter,
             abi.stack_alignment, abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width,

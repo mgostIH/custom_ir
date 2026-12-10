@@ -318,6 +318,9 @@ fn private_spills_require_an_abi_valid_entry_stack() -> Result<(), String> {
             code_pointer: |_| None,
             args: &[],
             results: &[],
+            fp_args: &[],
+            fp_results: &[],
+            arg_banks: arch_common::ArgBankLayout::Independent,
             callee_saved: &[],
         };
         let access = Access {

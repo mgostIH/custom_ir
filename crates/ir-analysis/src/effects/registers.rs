@@ -101,7 +101,7 @@ pub(crate) struct Exits<'d> {
 }
 
 impl<'a> Graph<'a> {
-    pub(crate) fn track(&mut self, regs: &[RegId]) {
+    pub(crate) fn track(&mut self, regs: impl Iterator<Item = RegId>) {
         self.bank.extend(regs);
     }
 

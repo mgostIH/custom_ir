@@ -130,9 +130,9 @@ fn summary(target: Address, record: &VerifiedSummary, abi: &Abi<'_>) -> Summary 
         ..Effects::default()
     };
     let interface = Interface {
-        inputs: effects.register_inputs.iter().copied().filter(|r| abi.args.contains(r)).collect(),
-        outputs: effects.register_outputs.iter().copied().filter(|r| abi.results.contains(r)).collect(),
-        definite: effects.register_outputs.iter().copied().filter(|r| abi.results.contains(r)).collect(),
+        inputs: effects.register_inputs.iter().copied().filter(|&r| abi.is_arg_register(r)).collect(),
+        outputs: effects.register_outputs.iter().copied().filter(|&r| abi.is_result_register(r)).collect(),
+        definite: effects.register_outputs.iter().copied().filter(|&r| abi.is_result_register(r)).collect(),
         clobbers: Default::default(), // opaque: not a closed body
         returning_preserved: Default::default(),
         fixed_writes: None,

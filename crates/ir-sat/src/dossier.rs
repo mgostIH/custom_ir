@@ -85,7 +85,8 @@ mod tests {
             call_stack_home: 0, pointer_width: Width::B32, pointer_displacement: PointerDisplacement::Native,
             return_address: arch_common::ReturnAddress::None,
             literal_pool_address: None, code_pointer: |_| None,
-            args: &[], results: &[], callee_saved: &[] };
+            args: &[], results: &[], fp_args: &[], fp_results: &[],
+            arg_banks: arch_common::ArgBankLayout::Independent, callee_saved: &[] };
         let a = ir_analysis::analyze(&functions, &abi)?;
         sample_facts(pc, &functions[&pc], &a, &ReadOnlyImage::new(&[])?)
     }

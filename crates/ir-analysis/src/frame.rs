@@ -1358,11 +1358,6 @@ fn recover_pass(
     let mut exposure = Exposure::default();
     let mut loan_calls = Vec::new();
     let publishes = |arg: &Operand| operand(&values, arg).stack_derived();
-    let registers_publish = |regs: &Registers, interface: &[RegId]| {
-        interface
-            .iter()
-            .any(|reg| regs.get(reg).is_some_and(|fact| fact.stack_derived()))
-    };
     let mut stack_at_exit = vec![None; f.blocks.len()];
     for (block, (body, input)) in f.blocks.iter().zip(&inputs).enumerate() {
         let Some(input) = input else { continue };
@@ -1467,8 +1462,8 @@ fn recover_pass(
                 if contract == FrameContract::AbiPrivateLocals {
                     let before = exposure.arguments.len();
                     // An exact argument may still leave the prologue spills private.
-                    for reg in abi.args {
-                        match regs.get(reg).copied() {
+                    for reg in abi.all_arg_registers() {
+                        match regs.get(&reg).copied() {
                             Some(Fact::Stack(address)) => match address.displacement(abi, contract) {
                                 Some(offset) => exposure.arguments.push(offset),
                                 None => exposure.all = true,
@@ -1481,7 +1476,7 @@ fn recover_pass(
                         loan_calls.push((block, call_stack_floor(&regs, abi, contract)));
                     }
                 } else {
-                    exposure.all |= registers_publish(&regs, abi.args);
+                    exposure.all |= abi.all_arg_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()));
                 }
                 // A tail call's callee replaces this activation: nothing of this
                 // frame is read after it returns, so its frame covering these
@@ -1507,13 +1502,14 @@ fn recover_pass(
                 }
             }
             Term::Return(args) => {
-                exposure.all |= args.iter().any(publishes) || registers_publish(&regs, abi.results);
+                exposure.all |= args.iter().any(publishes)
+                    || abi.all_result_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()));
             }
             // Machine returns are represented by indirect jumps and expose ABI result registers.
             Term::IndirectJump { context, target } => {
                 exposure.all |= publishes(context)
                     || publishes(target)
-                    || registers_publish(&regs, abi.results);
+                    || abi.all_result_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()));
             }
             Term::BranchIf { cond, yes, no } => {
                 let terminal_trap = |edge: &Edge| {

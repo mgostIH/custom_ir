@@ -79,6 +79,9 @@ pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
     code_pointer: interwork_code_pointer,
     args: &[RegId(0), RegId(1), RegId(2), RegId(3)],
     results: &[RegId(0), RegId(1)],
+    fp_args: &[],
+    fp_results: &[],
+    arg_banks: arch_common::ArgBankLayout::Independent,
     callee_saved: &[
         RegId(4),
         RegId(5),

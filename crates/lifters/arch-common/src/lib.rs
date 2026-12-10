@@ -119,6 +119,15 @@ pub type LiteralPoolAddress = fn(&ir_core::provenance::SourceInst, ir_core::ast:
 /// (misaligned for every mode). Says nothing about whether code exists there.
 pub type CodePointer = fn(u64) -> Option<Address>;
 
+/// How the integer and FP/vector registers are assigned to scalar parameters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArgBankLayout {
+    /// Each bank advances independently.
+    Independent,
+    /// Slot `i` uses either integer lane `i` or FP/vector lane `i`.
+    PositionalPaired,
+}
+
 /// Register-based ABI evidence for analyses. `stack_alignment` describes SP itself at entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Abi<'a> {
@@ -140,7 +149,41 @@ pub struct Abi<'a> {
     pub return_address: ReturnAddress<'a>,
     pub literal_pool_address: Option<LiteralPoolAddress>,
     pub code_pointer: CodePointer,
+    /// Integer/pointer parameter registers, in ABI order.
     pub args: &'a [RegId],
+    /// Integer/pointer return registers, in ABI order.
     pub results: &'a [RegId],
+    /// FP/vector parameter registers, in ABI order.
+    pub fp_args: &'a [RegId],
+    /// FP/vector return registers, in ABI order.
+    pub fp_results: &'a [RegId],
+    pub arg_banks: ArgBankLayout,
     pub callee_saved: &'a [RegId],
+}
+
+impl Abi<'_> {
+    /// Candidate parameter registers, not the arguments of any particular call.
+    pub fn all_arg_registers(&self) -> impl Iterator<Item = RegId> + '_ {
+        self.args.iter().chain(self.fp_args).copied()
+    }
+
+    pub fn all_result_registers(&self) -> impl Iterator<Item = RegId> + '_ {
+        self.results.iter().chain(self.fp_results).copied()
+    }
+
+    pub fn is_arg_register(&self, reg: RegId) -> bool {
+        self.args.contains(&reg) || self.is_fp_arg(reg)
+    }
+
+    pub fn is_result_register(&self, reg: RegId) -> bool {
+        self.results.contains(&reg) || self.is_fp_result(reg)
+    }
+
+    pub fn is_fp_arg(&self, reg: RegId) -> bool {
+        self.fp_args.contains(&reg)
+    }
+
+    pub fn is_fp_result(&self, reg: RegId) -> bool {
+        self.fp_results.contains(&reg)
+    }
 }

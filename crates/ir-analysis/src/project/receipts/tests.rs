@@ -300,6 +300,7 @@ fn tampered_proof_artifact_prevents_loading_a_receipt_project() -> Result<(), St
 #[test]
 fn stack_return_admission_replays_the_original_frame_even_after_resealing() -> Result<(), String> {
     let abi = &arch_x86::SYSV;
+    let legacy_abi = Abi { fp_args: &[], fp_results: &[], ..*abi };
     let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
     // ret; followed by a separate function that overwrites its return address.
     let image = [0xc3, 0x48, 0xc7, 0x04, 0x24, 0, 0, 0, 0, 0xc3];
@@ -312,7 +313,7 @@ fn stack_return_admission_replays_the_original_frame_even_after_resealing() -> R
             preserved: abi.callee_saved.iter().filter(|&&reg| reg != abi.stack_pointer).map(|reg| reg.0).collect(),
             clobbers: vec![], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::OrdinaryMemory,
         }, Verification::ExactSatDrat { cnf_sha1: cnf_sha1.clone(), drat_sha1: drat_sha1.clone() },
-        SummaryFootprint::default(), abi)?;
+        SummaryFootprint::default(), &legacy_abi)?;
     let manifest = Manifest {
         version: 1, sha1: bound.record.image_sha1.clone(), isa: "x86".into(), abi: abi.name.into(),
         contracts: vec![], rule_packs: vec![], code: vec![], memory: vec![], linked_libraries: vec![],
@@ -327,6 +328,18 @@ fn stack_return_admission_replays_the_original_frame_even_after_resealing() -> R
         project.bind_summaries(&image, "x86", manifest.abi.as_str(), abi, |_, _| Ok(bytes)).map(|_| ())
     };
     admit(bound.record.clone(), &image[..1], abi)?;
+    for (parameter, reason) in [(true, "summary parameter"), (false, "summary result")] {
+        let mut invalid = bound.record.clone();
+        let binding = RegisterBinding { register: abi.fp_results[0].0, width: 64 };
+        if parameter {
+            invalid.contract.parameters.push(binding);
+            invalid.footprint.register_reads.push(binding.register);
+        } else {
+            invalid.contract.results.push(binding);
+            invalid.footprint.register_writes.push(binding.register);
+        }
+        assert!(admit(invalid, &image[..1], abi).is_err_and(|e| e.contains(reason) && e.contains("incompatible ABI")));
+    }
     let unbound = BoundSummary::without_image(bound.record.clone(), bound.spec);
     assert!(l3::substitutable(&unbound, abi).is_err_and(|e| e.contains("has not been replayed")));
     let changed_abi = Abi { stack_alignment: 16, ..*abi };

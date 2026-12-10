@@ -520,11 +520,33 @@ impl Index {
         if let Some(failure) = &f.failure {
             writeln!(out, "  failure: {failure}")?;
         }
-        let ports = |types: &BTreeMap<u16, String>| {
-            types.iter().map(|(&r, ty)| format!("{}: {ty}", names.register(r))).collect::<Vec<_>>().join("; ")
+        let mut render_ports = |label: &str, regs: &[u16], types: &BTreeMap<u16, String>, keep: &dyn Fn(u16) -> bool| -> io::Result<()> {
+            let list = fmt::from_fn(|out| {
+                let mut separator = "";
+                for reg in regs.iter().copied().filter(|&reg| keep(reg)) {
+                    write!(out, "{separator}{}", names.register(reg))?;
+                    separator = ", ";
+                }
+                Ok(())
+            });
+            write!(out, "  {label} [{list}] {{")?;
+            let mut separator = "";
+            for (&reg, ty) in types.iter().filter(|&(&reg, _)| keep(reg)) {
+                write!(out, "{separator}{}: {ty}", names.register(reg))?;
+                separator = "; ";
+            }
+            writeln!(out, "}}")
         };
-        writeln!(out, "  inputs {} {{{}}}", RegisterList(names, &f.inputs), ports(&f.input_types))?;
-        writeln!(out, "  outputs {} {{{}}}", RegisterList(names, &f.outputs), ports(&f.output_types))?;
+        let input = |reg| names.abi.is_none_or(|abi| abi.is_arg_register(ir_core::ast::RegId(reg)));
+        let output = |reg| names.abi.is_none_or(|abi| abi.is_result_register(ir_core::ast::RegId(reg)));
+        render_ports("inputs", &f.inputs, &f.input_types, &input)?;
+        render_ports("outputs", &f.outputs, &f.output_types, &output)?;
+        if f.inputs.iter().any(|&reg| !input(reg)) {
+            render_ports("other register live-ins", &f.inputs, &f.input_types, &|reg| !input(reg))?;
+        }
+        if f.outputs.iter().any(|&reg| !output(reg)) {
+            render_ports("other register writes", &f.outputs, &f.output_types, &|reg| !output(reg))?;
+        }
         writeln!(out, "  preserved {}; must-write {}", RegisterList(names, &f.preserved), RegisterList(names, &f.must_write_regs))?;
         let scope = if f.unknown_callers { "known callers only; unknown callers possible" } else { "recorded callers" };
         writeln!(out, "  caller-dead outputs ({scope}): {}", RegisterList(names, &f.caller_dead))?;

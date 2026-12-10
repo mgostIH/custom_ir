@@ -264,6 +264,34 @@ fn result_use_crosses_loops_and_distinguishes_known_and_opaque_calls() -> Result
 }
 
 #[test]
+fn a_forwarded_fp_return_is_observed_only_for_its_producer() -> Result<(), String> {
+    let abi = &arch_x86::WIN64;
+    let entry = |pc| Address { context: arch_x86::LONG, pc };
+    let fs = BTreeMap::from([
+        (entry(4096), parse("fn @float_wrapper() -> () {
+            entry: call 0:bv32, 8192:bv64, done
+            done: ret
+        }")?),
+        (entry(8192), parse("fn @float_getter() -> () {
+            entry:
+                write_reg[32, bv128] 0:bv128
+                ret
+        }")?),
+        (entry(12288), parse("fn @opaque_wrapper() -> () {
+            entry: call 0:bv32, 16384:bv64, done
+            done: ret
+        }")?),
+    ]);
+    let analysis = analyze(&fs, abi)?;
+    let effects = effects::summarize(&fs, &analysis, abi)?;
+    for (caller, fp_used) in [(entry(4096), true), (entry(12288), false)] {
+        let reads = continuation_reads(&fs[&caller], caller, &analysis, abi, |a| effects.get(&a));
+        assert_eq!(reads[&BlockId(0)].contains(&32), fp_used, "{reads:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn result_use_includes_non_argument_reads_and_survives_may_clobber() -> Result<(), String> {
     let (entry, producer, observer) = (at(0x1000), at(0x2000), at(0x3000));
     let abi = Abi { args: &[], ..AAPCS };

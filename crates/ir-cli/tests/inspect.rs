@@ -141,6 +141,35 @@ fn x86_executable(entry: u64, code: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn sysv_index_reports_fp_and_integer_functions_in_separate_banks() -> Result<(), String> {
+    let dir = TestDir::new();
+    let mut floating = Vec::new();
+    for lane in 0..8u8 {
+        // movss [rdi+4*lane], xmm<lane>
+        floating.extend([0xf3, 0x0f, 0x11, 0x47 | lane << 3, 4 * lane]);
+    }
+    floating.extend([0xf3, 0x0f, 0x10, 0x07, 0xc3]); // movss xmm0, [rdi]; ret
+    let integer = [0x48, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0xc3]; // mov rax,rdi; add rax,rsi; ret
+    for (name, body, inputs, outputs) in [
+        ("float", floating.as_slice(), "rdi, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7", "xmm0"),
+        ("integer", integer.as_slice(), "rsi, rdi", "rax"),
+    ] {
+        let image = dir.0.join(format!("{name}.elf"));
+        let index = dir.0.join(format!("{name}.index"));
+        fs::write(&image, x86_executable(0x401000, body)).map_err(|e| e.to_string())?;
+        let image = image.to_str().ok_or("non-UTF8 ELF path")?;
+        let index = index.to_str().ok_or("non-UTF8 index path")?;
+        custom_ir(&["elf", image, "--index-all", "--index-out", index])?;
+        let summary = custom_ir(&["query", index, "--function", "0x401000"])?;
+        let summary = String::from_utf8_lossy(&summary);
+        assert!(summary.contains(&format!("  inputs [{inputs}] {{")), "{summary}");
+        assert!(summary.contains(&format!("  outputs [{outputs}] {{")), "{summary}");
+        if name == "integer" { assert!(!summary.contains("xmm"), "{summary}"); }
+    }
+    Ok(())
+}
+
+#[test]
 fn x86_inspect_reports_realigned_locals_without_an_unresolved_return() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TestDir::new();
     let path = dir.0.join("frame.elf");

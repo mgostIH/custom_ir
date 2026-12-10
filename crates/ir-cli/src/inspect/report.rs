@@ -689,7 +689,7 @@ impl Report<'_> {
                     candidates.push((priority, site, "WriteReg r6".into()));
                 } else if !validator {
                     if let Op::WriteReg(r, _) = inst.op
-                        && abi.results.contains(&r)
+                        && abi.is_result_register(r)
                     {
                         candidates.push((1, site, format!("WriteReg {}", reg(self.target, r))));
                     } else if matches!(inst.op, Op::WriteMem(_)) {

@@ -771,8 +771,8 @@ impl VerifiedSummary {
                 return Err("stack-return receipt advances SP and must preserve all ABI callee-saved registers".into());
             }
         }
-        // Parameters are ABI arguments. A result is an ABI result or argument register:
-        // caller-saved and of the pointer width under every supported ABI.
+        // Scalar receipts bind integer lanes only. In particular, relative
+        // effects require pointer parameters, never FP/vector registers.
         let result = |reg: RegId| abi.results.contains(&reg) || abi.args.contains(&reg);
         for binding in &c.parameters {
             if !abi.args.contains(&RegId(binding.register)) || binding.width > abi.pointer_width.bits() {

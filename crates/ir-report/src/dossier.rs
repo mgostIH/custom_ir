@@ -11,7 +11,7 @@ pub use query::query_focus;
 mod tests;
 
 use ir_analysis::{Analysis, discover::{Diagnostic, DiagnosticKind, DiscoveredEdge, Discovery, EdgeEvidence, Limits, ObservedTargetKind}, effects, frame::FrameContract, globals, layout::Layout, slice::MemoryPolicy, value::{SatSample, SaturationCounts}};
-use arch_common::{Abi, PointerDisplacement};
+use arch_common::{Abi, ArgBankLayout, PointerDisplacement};
 use ir_analysis::view::IrView;
 use ir_index::HardwareLookup;
 use ir_core::{
@@ -340,6 +340,12 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             },
             "argument_regs": regs(abi.args),
             "result_regs": regs(abi.results),
+            "fp_argument_regs": regs(abi.fp_args),
+            "fp_result_regs": regs(abi.fp_results),
+            "argument_bank_layout": match abi.arg_banks {
+                ArgBankLayout::Independent => "independent",
+                ArgBankLayout::PositionalPaired => "positional_paired",
+            },
             "callee_saved_regs": regs(abi.callee_saved),
         },
         "contracts": {

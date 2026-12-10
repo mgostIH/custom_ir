@@ -1678,11 +1678,13 @@ fn build_once(
             use std::fmt::Write as _;
             // Variants live as long as their generic scheme: a caller finds every
             // variant its callee built, whatever else ran before it.
-            let mut global = format!("{fingerprint}\nvariants: scheme lifetime\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n").into_bytes();
-            // The calling convention, beyond what the fingerprint names.
-            global.extend(format!("{:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?}\n", abi.stack_pointer, abi.program_counter, abi.stack_alignment,
-                abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement, abi.return_address,
-                abi.args, abi.results, abi.callee_saved).into_bytes());
+            let mut global = format!(
+                "{fingerprint}\nvariants: scheme lifetime\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
+                 {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
+                abi.stack_pointer, abi.program_counter, abi.stack_alignment, abi.call_return_stack_adjust, abi.call_stack_home,
+                abi.pointer_width, abi.pointer_displacement, abi.return_address, abi.args, abi.results, abi.callee_saved,
+                abi.fp_args, abi.fp_results, abi.arg_banks,
+            ).into_bytes();
             for (base, data) in readonly {
                 global.extend(base.to_le_bytes());
                 global.extend((data.len() as u64).to_le_bytes());
@@ -1821,7 +1823,7 @@ fn build_once(
     let byte_offsets = (jobs > 1 && fingerprint.is_none() && !auditing).then(|| {
         let mut offsets = Vec::with_capacity(components.len() + 1);
         offsets.push(0usize);
-        let call_bytes = size_of::<(Address, CallerUse)>() + abi.args.len() * size_of::<Passed>();
+        let call_bytes = size_of::<(Address, CallerUse)>() + abi.all_arg_registers().count() * size_of::<Passed>();
         let mut offset = 0usize;
         for members in &components {
             let mut size = size_of::<ComponentOutput>();

@@ -195,7 +195,7 @@ fn data_lane(abi: &Abi<'_>, r: RegId) -> bool {
 fn transfer_use(abi: &Abi<'_>, block: &Block, continuation: Option<&Block>) -> TransferUse {
     let mut inputs = BTreeMap::new();
     for inst in block.insts.iter().rev().take_while(|i| !opaque(&i.op)) {
-        if let Op::WriteReg(r, w) = inst.op && abi.args.contains(&r) {
+        if let Op::WriteReg(r, w) = inst.op && abi.is_arg_register(r) {
             inputs.entry(r.0).or_insert(w);
         }
     }
@@ -204,7 +204,7 @@ fn transfer_use(abi: &Abi<'_>, block: &Block, continuation: Option<&Block>) -> T
     for inst in continuation.into_iter().flat_map(|b| &b.insts).take_while(|i| !opaque(&i.op)) {
         if let Op::WriteReg(r, _) = inst.op {
             replaced.insert(r);
-        } else if let Op::ReadReg(r, w) = inst.op && abi.results.contains(&r) && !replaced.contains(&r) {
+        } else if let Op::ReadReg(r, w) = inst.op && abi.is_result_register(r) && !replaced.contains(&r) {
             outputs.entry(r.0).or_insert(w);
         }
     }
@@ -237,6 +237,8 @@ impl Interface {
     }
 }
 pub(crate) fn fallback_interface(abi: &Abi<'_>) -> Interface {
+    // An opaque target gives no evidence that any FP/vector lane is used.
+    // In a paired layout those lanes are alternatives, not extra arguments.
     Interface {
         inputs: abi.args.iter().copied().collect(),
         outputs: abi.results.iter().copied().collect(),
@@ -287,12 +289,12 @@ fn liveness(
     abi: &Abi<'_>,
     frame: &Frame,
     report_inputs: Option<&RegUses>,
-) -> Vec<BTreeMap<RegId, u64>> {
+) -> Vec<BTreeMap<RegId, u128>> {
     let mut before = vec![BTreeMap::new(); f.blocks.len()];
     loop {
         let mut changed = false;
         for (n, b) in f.blocks.iter().enumerate().rev() {
-            let mut live = BTreeMap::<_, u64>::new();
+            let mut live = BTreeMap::<_, u128>::new();
             for e in b.term.edges() {
                 for (&reg, &bits) in &before[e.block.0 as usize] {
                     *live.entry(reg).or_default() |= bits;
@@ -304,22 +306,22 @@ fn liveness(
                 if callee.declared_noreturn { live.clear(); }
                 let bit = calls.tokens.bit(&b.term);
                 live.retain(|&r, _| callee.preserves(bit, r) || callee.forwards(abi, r));
-                live.extend(callee.inputs.iter().map(|&r| (r, u64::MAX)));
+                live.extend(callee.inputs.iter().map(|&r| (r, u128::MAX)));
             }
             if ordinary_exit(&b.term) {
                 let scratch = frame.machine_returns.get(&BlockId(n as u32)).and_then(|ret| ret.scratch);
-                live.extend(outputs.iter().filter(|&&r| Some(r) != scratch).map(|&r| (r, u64::MAX)));
+                live.extend(outputs.iter().filter(|&&r| Some(r) != scratch).map(|&r| (r, u128::MAX)));
             }
             for (j, i) in b.insts.iter().enumerate().rev() {
                 let site = Site::Inst(BlockId(n as u32), j);
                 if let Op::ReadReg(r, _) = i.op {
                     if report_inputs.is_none() || !frame.save_reads.contains(&site) {
-                        let bits = report_inputs.map_or(u64::MAX, |uses| uses.read(site));
+                        let bits = report_inputs.map_or(u128::MAX, |uses| uses.read(site));
                         if bits != 0 { *live.entry(r).or_default() |= bits; }
                     }
                 } else if let Op::WriteReg(r, _) = i.op {
                     if let Some(bits) = live.get_mut(&r) {
-                        *bits &= !report_inputs.map_or(u64::MAX, |uses| uses.write(site));
+                        *bits &= !report_inputs.map_or(u128::MAX, |uses| uses.write(site));
                         if *bits == 0 { live.remove(&r); }
                     }
                 } else if opaque(&i.op) {
@@ -360,7 +362,7 @@ fn returned(
         for (j, i) in b.insts.iter().enumerate() {
             if let Op::WriteReg(r, _) = i.op {
                 if data_lane(abi, r) && !restored.contains(&r)
-                    && definite.is_none_or(|uses| uses.write(Site::Inst(block, j)) == u64::MAX)
+                    && definite.is_none_or(|uses| uses.write(Site::Inst(block, j)) == u128::MAX)
                 {
                     state.insert(r);
                 }
@@ -705,7 +707,7 @@ pub(crate) fn interfaces(
                     let writes = b.insts.iter().enumerate().filter_map(move |(j, i)| {
                         let Op::WriteReg(r, _) = i.op else { return None };
                         (data_lane(abi, r)
-                            && uses.write(Site::Inst(BlockId(n as u32), j)) == u64::MAX).then_some(r)
+                            && uses.write(Site::Inst(BlockId(n as u32), j)) == u128::MAX).then_some(r)
                     });
                     let kills = if matches!(b.term, Term::Call { .. }) {
                         Some(&calls.interface(BlockId(n as u32), &b.term).definite)
@@ -1334,7 +1336,7 @@ pub(crate) fn extract(
     let call_interfaces = Calls { known, stateful, tokens: call_tokens, fallback: &fallback };
     let mut live = liveness(f, &interface.outputs, &call_interfaces, abi, frame, None);
     if canonical_blocks.is_some() {
-        live[0].extend(interface.inputs.iter().map(|&r| (r, u64::MAX)));
+        live[0].extend(interface.inputs.iter().map(|&r| (r, u128::MAX)));
     }
     let entries: Vec<BTreeMap<_, _>> = live
         .iter()

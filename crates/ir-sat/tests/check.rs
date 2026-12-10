@@ -436,7 +436,8 @@ fn replay_rejects_a_private_stack_mapped_as_immutable_memory() -> Result<(), Str
         stack_pointer: RegId(7), program_counter: None, stack_alignment: 1, call_return_stack_adjust: 0,
         call_stack_home: 0, pointer_width: Width::B8, pointer_displacement: PointerDisplacement::Native,
         return_address: ReturnAddress::None, literal_pool_address: None, code_pointer: |_| None,
-        args: &[], results: &[], callee_saved: &[],
+        args: &[], results: &[], fp_args: &[], fp_results: &[],
+        arg_banks: arch_common::ArgBankLayout::Independent, callee_saved: &[],
     };
     // Every possible concrete stack location is in the image. A model using the
     // spill abstraction must not be published, even when %p itself still matches.

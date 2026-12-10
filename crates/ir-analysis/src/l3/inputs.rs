@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use arch_common::{Abi, PointerDisplacement, ReturnAddress};
+use arch_common::{Abi, ArgBankLayout, PointerDisplacement, ReturnAddress};
 use ir_core::{MemoryContract, ast::*, provenance::Address, verify::verify};
 
 use crate::{
@@ -83,7 +83,7 @@ impl CalleeInputs {
         let complete: Vec<_> = discovery.functions.iter().filter(|(a, _)| !incomplete.contains(a)).collect();
         let indices: BTreeMap<_, _> = complete.iter().enumerate().map(|(i, (a, _))| (**a, i)).collect();
         let mut graph = Graph::default();
-        graph.track(abi.args);
+        graph.track(abi.all_arg_registers());
         let mut result = Self { abi: Some(AbiKey::new(abi)), ..Self::default() };
         for (&address, f) in complete.iter().copied() {
             verify(f)?;
@@ -116,8 +116,11 @@ impl CalleeInputs {
         }
         let facts = graph.solve(true).ok_or("L3 callee input recovery exhausted the register-transfer work budget")?;
         for ((&address, _), mut facts) in complete.into_iter().zip(facts) {
-            facts.inputs.retain(|r| abi.args.contains(r));
-            if abi.args.iter().any(|r| !facts.inputs.contains(r)) {
+            // An opaque transfer in the support body may use either bank. It
+            // cannot narrow a banked interface or supply actual FP input evidence.
+            if facts.opaque && !abi.fp_args.is_empty() { continue; }
+            facts.inputs.retain(|&r| abi.is_arg_register(r));
+            if abi.all_arg_registers().any(|r| !facts.inputs.contains(&r)) {
                 result.narrowed.insert(address, facts.inputs);
             }
             if !facts.kills.is_empty() { result.kills.insert(address, facts.kills); }
@@ -136,6 +139,7 @@ struct AbiScalars {
     pointer_width: Width,
     pointer_displacement: PointerDisplacement,
     return_address: ReturnAddress<'static>,
+    arg_banks: ArgBankLayout,
 }
 
 impl AbiScalars {
@@ -154,6 +158,7 @@ impl AbiScalars {
             pointer_width: abi.pointer_width,
             pointer_displacement: abi.pointer_displacement,
             return_address,
+            arg_banks: abi.arg_banks,
         }, contexts)
     }
 }
@@ -163,6 +168,8 @@ struct AbiKey {
     return_contexts: Vec<ContextId>,
     args: Vec<RegId>,
     results: Vec<RegId>,
+    fp_args: Vec<RegId>,
+    fp_results: Vec<RegId>,
     callee_saved: Vec<RegId>,
 }
 
@@ -170,13 +177,15 @@ impl AbiKey {
     fn new(abi: &Abi<'_>) -> Self {
         let (scalars, contexts) = AbiScalars::of(abi);
         Self { scalars, return_contexts: contexts.to_vec(), args: abi.args.to_vec(),
-            results: abi.results.to_vec(), callee_saved: abi.callee_saved.to_vec() }
+            results: abi.results.to_vec(), fp_args: abi.fp_args.to_vec(), fp_results: abi.fp_results.to_vec(),
+            callee_saved: abi.callee_saved.to_vec() }
     }
 
     fn matches(&self, abi: &Abi<'_>) -> bool {
         let (scalars, contexts) = AbiScalars::of(abi);
         self.scalars == scalars && self.return_contexts == contexts && self.args == abi.args
-            && self.results == abi.results && self.callee_saved == abi.callee_saved
+            && self.results == abi.results && self.fp_args == abi.fp_args && self.fp_results == abi.fp_results
+            && self.callee_saved == abi.callee_saved
     }
 }
 

@@ -1068,19 +1068,32 @@ fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
         ..FunctionSummary::default()
     });
     let gba = query(&index, "--function", Some("RegisterNames"))?;
-    for line in ["inputs [r4, r5, r6, sp] {sp: ptr}", "outputs [r2, pc, n, z, c, v, t]",
-        "preserved [sp]; must-write [pc, z]", "continuation-reads=[r2, pc]"] {
+    for line in ["inputs [] {}", "outputs [] {}", "other register live-ins [r4, r5, r6, sp] {sp: ptr}",
+        "other register writes [r2, pc, n, z, c, v, t]", "preserved [sp]; must-write [pc, z]", "continuation-reads=[r2, pc]"] {
         assert!(gba.contains(line), "missing {line}: {gba}");
     }
     index.header.isa = "mips".into();
     index.header.abi = "o32".into();
+    let row = index.functions.last_mut().ok_or("missing register naming fixture")?;
+    row.inputs.extend([47, 49]); // $f12, $f14
+    row.outputs.push(35); // $f0
     let mips = query(&index, "--function", Some("RegisterNames"))?;
-    assert!(mips.contains("inputs [$a0, $a1, $a2, $t5]") && mips.contains("continuation-reads=[$v0, $t7]"), "{mips}");
+    assert!(mips.contains("inputs [$a0, $a1, $a2, $f12, $f14]") && mips.contains("outputs [$v0, $f0]")
+        && mips.contains("other register live-ins [$t5]") && mips.contains("continuation-reads=[$v0, $t7]"), "{mips}");
     index.header.isa = "x86".into();
-    for abi in ["sysv", "win64"] {
+    let row = index.functions.last_mut().ok_or("missing register naming fixture")?;
+    row.inputs.truncate(4);
+    row.inputs.extend(32..40);
+    row.outputs.pop();
+    row.outputs.extend([32, 33]);
+    for (abi, inputs, outputs) in [
+        ("sysv", "[rsi, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7]", "[rdx, xmm0, xmm1]"),
+        ("win64", "[xmm0, xmm1, xmm2, xmm3]", "[xmm0]"),
+    ] {
         index.header.abi = abi.into();
         let x86 = query(&index, "--function", Some("RegisterNames"))?;
-        assert!(x86.contains("inputs [rsp, rbp, rsi, r13]") && x86.contains("continuation-reads=[rdx, r15]"), "{x86}");
+        assert!(x86.contains(&format!("inputs {inputs}")) && x86.contains(&format!("outputs {outputs}"))
+            && x86.contains("continuation-reads=[rdx, r15]"), "{x86}");
     }
     Ok(())
 }

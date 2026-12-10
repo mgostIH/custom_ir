@@ -63,6 +63,9 @@ impl Calls<'_> {
             live.regs.extend(used);
         } else if covered.is_none() {
             live.regs.extend(self.abi.args.iter().copied());
+            // A missing callee signature does not establish FP inputs. Keep
+            // existing definitions that it could read, without inventing lanes.
+            live.regs.extend(self.abi.fp_args.iter().filter(|r| bank.contains(r)).copied());
         }
         live.regs.extend(self.abi.callee_saved.iter().copied());
         live.regs.insert(self.abi.stack_pointer);
@@ -95,7 +98,7 @@ impl Flow {
             };
             frame::recover_verified(f, abi, contract, None)?.machine_returns
         } else { BTreeMap::new() };
-        let abi_exit = abi.results.iter().chain(abi.callee_saved).copied().chain([abi.stack_pointer]).collect();
+        let abi_exit = abi.all_result_registers().chain(abi.callee_saved.iter().copied()).chain([abi.stack_pointer]).collect();
         let mut predecessors = vec![vec![]; f.blocks.len()];
         for (n, b) in f.blocks.iter().enumerate() {
             for edge in b.term.edges() { predecessors[edge.block.0 as usize].push(n); }
@@ -195,8 +198,15 @@ pub(super) fn reject(
     f: &Function, projection: Projection, calls: &Calls<'_>, covered: &[Option<&BoundSummary>],
     plans: &mut [Option<Plan<'_>>],
 ) -> Result<Vec<(usize, String)>, String> {
-    let flow = Flow::new(f, calls.abi, projection)?;
-    let bank = BTreeSet::new();
+    let mut flow = Flow::new(f, calls.abi, projection)?;
+    let bank: BTreeSet<_> = plans.iter().flatten().flat_map(|plan| {
+        let record = &plan.summary.record;
+        record.contract.clobbers.iter().chain(&record.footprint.register_writes).copied().map(RegId)
+            .filter(|&reg| calls.abi.is_fp_arg(reg) || calls.abi.is_fp_result(reg))
+    }).collect();
+    // A scalar receipt without an FP write cannot supply an implicit FP
+    // return. An explicit continuation read remains independently live.
+    flow.abi_exit.retain(|&r| !calls.abi.is_fp_result(r) || bank.contains(&r));
     let private = projection == Projection::AbiPrivate;
     let mut result_uses = BTreeMap::new();
     if private {

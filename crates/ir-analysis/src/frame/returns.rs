@@ -277,6 +277,8 @@ pub(super) fn classify(
         || !f.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. }) || super::is_tail_call(f, &b.term))) {
         return;
     }
+    let fp_args = || abi.fp_args.iter().copied().filter(|reg| widths.contains_key(reg));
+    let fp_results = || abi.fp_results.iter().copied().filter(|reg| widths.contains_key(reg));
     let register_demand = widths.len().saturating_add(abi.args.len())
         .saturating_add(abi.results.len()).saturating_add(abi.callee_saved.len());
     if register_demand.saturating_mul(f.blocks.len()) > MAX_REGISTER_FLOW {
@@ -394,12 +396,14 @@ pub(super) fn classify(
         }
         if matches!(b.term, Term::Return(_) | Term::IndirectJump { .. }) {
             for &reg in &writes { flow.reg(n, &states[n], reg); }
-            for &reg in abi.results { flow.reg(n, &states[n], reg); }
+            for reg in abi.results.iter().copied().chain(fp_results()) { flow.reg(n, &states[n], reg); }
             if matches!(abi.return_address, ReturnAddress::Interwork { .. }) {
                 for &reg in widths.keys() { flow.reg(n, &states[n], reg); }
             }
         } else if matches!(b.term, Term::Call { .. }) {
-            for &reg in abi.args.iter().chain(abi.callee_saved) { flow.reg(n, &states[n], reg); }
+            for reg in abi.args.iter().chain(abi.callee_saved).copied().chain(fp_args()) {
+                flow.reg(n, &states[n], reg);
+            }
         }
     }
     // A constant transfer with the entry stack pointer may be a tail call, and
@@ -576,10 +580,11 @@ pub(super) fn classify(
         }
         if matches!(b.term, Term::Return(_) | Term::IndirectJump { .. }) {
             let scratch = frame.machine_returns.get(&BlockId(n as u32)).and_then(|ret| ret.scratch);
-            pending.extend(abi.results.iter().filter(|&&reg| Some(reg) != scratch).map(|&r| reg_at_exit(n, r)));
+            pending.extend(abi.results.iter().copied().chain(fp_results())
+                .filter(|&reg| Some(reg) != scratch).map(|reg| reg_at_exit(n, reg)));
         } else if matches!(b.term, Term::Call { .. }) {
             // Explicit and implicit register arguments can make a restored value a real use.
-            pending.extend(abi.args.iter().chain(abi.callee_saved).map(|&r| reg_at_exit(n, r)));
+            pending.extend(abi.args.iter().chain(abi.callee_saved).copied().chain(fp_args()).map(|reg| reg_at_exit(n, reg)));
         }
         match &b.term {
             Term::Jump(_) => (),

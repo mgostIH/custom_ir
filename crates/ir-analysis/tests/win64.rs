@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Abi, Lifter, Window};
 use arch_x86::{LONG, RSP, WIN64, X86, assume_canonical_memory_and_control_targets};
@@ -10,18 +10,22 @@ use ir_analysis::{
     view::link_calls,
 };
 use ir_core::{
-    ast::{Bits, Function, RegId, Width},
+    ast::{Bits, Function, Op, RegId, Width},
     provenance::{Address, Provenance},
     text::parse,
 };
 use ir_eval::{Executable, Exit, memory::Ram};
 
 const RAX: RegId = RegId(0);
+const RCX: RegId = RegId(1);
 const RDX: RegId = RegId(2);
 const RBX: RegId = RegId(3);
 const RSI: RegId = RegId(6);
 const RDI: RegId = RegId(7);
 const XMM0: RegId = RegId(32);
+const XMM1: RegId = RegId(33);
+const XMM2: RegId = RegId(34);
+const XMM4: RegId = RegId(36);
 const XMM6: RegId = RegId(38);
 const XMM7: RegId = RegId(39);
 const XMM_WIDTH: Width = Width::new(128).expect("valid XMM width");
@@ -47,6 +51,63 @@ fn lift(lifter: impl Lifter, entry: Address, hex: &str) -> Result<Function, Stri
         units.insert(address, unit);
     }
     link_calls(entry, units, &WIN64)
+}
+
+#[test]
+fn positional_fp_parameters_and_results_follow_lifted_uses() -> Result<(), String> {
+    let lift = |code| lift(assume_canonical_memory_and_control_targets(), CALLEE, code);
+    for (code, inputs, outputs) in [
+        // movss [rcx], xmm1; movss [rcx+4], xmm2; ret
+        ("f3 0f 11 09 f3 0f 11 51 04 c3", &[RCX, XMM1, XMM2][..], &[][..]),
+        // movss xmm0, xmm1; ret. The upper-bit self-splice is not a parameter.
+        ("f3 0f 10 c1 c3", &[XMM1][..], &[XMM0][..]),
+        // lea eax, [rcx+rdx]; ret
+        ("8d 04 11 c3", &[RCX, RDX][..], &[RAX][..]),
+    ] {
+        let body = lift(code)?;
+        let fs = BTreeMap::from([(CALLEE, body.clone())]);
+        let a = analyze(&fs, &WIN64)?;
+        let signature = &a.signatures[&CALLEE];
+        assert_eq!(signature.inputs.keys().copied().collect::<Vec<_>>(), inputs, "{code}");
+        assert_eq!(signature.outputs.keys().copied().collect::<Vec<_>>(), outputs, "{code}");
+        let mut projected = body;
+        ir_analysis::l3::substitute_with_projection(&mut projected, &Provenance::new(), &WIN64,
+            &Default::default(), ir_analysis::l3::Projection::AbiPrivate)?;
+        for &reg in outputs {
+            assert!(projected.blocks.iter().flat_map(|b| &b.insts)
+                .any(|i| matches!(i.op, Op::WriteReg(r, _) if r == reg)), "{projected}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn positional_calls_do_not_infer_unused_fp_parameters() -> Result<(), String> {
+    let view = assume_canonical_memory_and_control_targets();
+    let callee = lift(view, CALLEE, "8d 04 11 c3")?; // lea eax, [rcx+rdx]; ret
+    let caller = lift(view, CALLER, "0f 28 c4 e8 f8 0f 00 00 c3")?; // movaps xmm0, xmm4; call; ret
+    let mut discovery = ir_analysis::discover::Discovery::default();
+    discovery.functions = BTreeMap::from([(CALLER, caller), (CALLEE, callee)]);
+    let inputs = ir_analysis::l3::CalleeInputs::recover(&discovery, &WIN64)?;
+    assert_eq!(inputs.get(&CALLEE), Some(&BTreeSet::from([RCX, RDX])));
+    let known = analyze(&discovery.functions, &WIN64)?;
+    let call = known.calls.values().find(|call| call.target == Some(CALLEE)).ok_or("missing test call")?;
+    assert_eq!(call.signature.inputs.keys().copied().collect::<Vec<_>>(), [RCX, RDX]);
+    let sig = &known.signatures[&CALLER];
+    assert!(sig.inputs.contains_key(&XMM4)); // a machine read, not a Win64 argument
+    assert!(!WIN64.is_arg_register(XMM4));
+    assert!(!WIN64.callee_saved.contains(&XMM4));
+    assert!(WIN64.callee_saved.contains(&XMM6));
+
+    discovery.functions.remove(&CALLEE);
+    discovery.functions.insert(CALLER, lift(view, CALLER, "e8 fb 0f 00 00 c3")?);
+    let opaque = analyze(&discovery.functions, &WIN64)?;
+    let sig = &opaque.signatures[&CALLER];
+    assert!(!sig.inputs.keys().any(|&r| WIN64.is_fp_arg(r)), "{:?}", sig.inputs);
+    assert!(!sig.outputs.keys().any(|&r| WIN64.is_fp_result(r)), "{:?}", sig.outputs);
+    let inputs = ir_analysis::l3::CalleeInputs::recover(&discovery, &WIN64)?;
+    assert!(inputs.get(&CALLER).is_none());
+    Ok(())
 }
 
 fn assert_saves(hex: &str, slots: &[(RegId, i64, Width)]) -> Result<(), String> {
