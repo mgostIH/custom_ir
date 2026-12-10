@@ -33,7 +33,7 @@ use ir_passes::ReadOnlyImage;
 
 use crate::{
     extract::destination,
-    frame::{self, Frame, FrameContract, Slot, SlotKind, SlotLifetime},
+    frame::{self, Frame, FrameContract, Slot},
     stride::{self, AddressArithmetic, IndexedObservation},
     value::{self, ValueAnalysis},
 };
@@ -984,8 +984,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         self.private_writes.get_or_init(|| self.cx.frame.into_iter()
             .filter(|frame| frame.contract() == FrameContract::AbiPrivateLocals)
             .flat_map(|frame| frame.slots.values())
-            .filter(|slot| slot.offset <= -i64::from(slot.width.bits().div_ceil(8))
-                && slot.lifetime == SlotLifetime::NonEscaping)
+            .filter(|slot| slot.is_private_local())
             .flat_map(|slot| slot.writes.iter().copied())
             .collect()).contains(&site)
     }
@@ -1072,7 +1071,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         let frame = self.cx.frame?;
         let reloads = self.reloads.get_or_init(|| {
             let mut reads = BTreeMap::new();
-            for slot in frame.slots.values().filter(|slot| slot.kind == SlotKind::Incoming) {
+            for slot in frame.slots.values().filter(|slot| slot.offset >= 0) {
                 reads.extend(slot.reads.iter().map(|&read| (read, Reload::Incoming(slot))));
             }
             // This witness names an entry-SP displacement, never a dynamic anchor.
@@ -1083,9 +1082,8 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             }
             reads
         });
-        // Incoming home/argument slots are not private across calls. A local
-        // store still reaches a subsequent read with no intervening write or host
-        // event, even when the frame cannot form a private web for that slot.
+        // A store to an incoming or escaped home slot still reaches a subsequent
+        // read with no intervening write, call, or host event.
         let slot = match *reloads.get(&read)? {
             Reload::Scoped(write, offset) => return Some((write, offset)),
             Reload::Incoming(slot) => slot,

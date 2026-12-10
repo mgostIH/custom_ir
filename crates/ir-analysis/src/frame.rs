@@ -14,9 +14,11 @@ mod webs;
 pub use returns::MachineReturn;
 pub use webs::ScopedSlot;
 
-/// The ABI assumption behind prologue spill isolation (see [`FrameContract::AbiPrivateLocals`]).
+/// ABI isolation assumptions used for prologue spills and incoming home space.
 pub const PROLOGUE_SPILL_CONTRACT: &str = "conforming callees do not clobber the caller's prologue \
-    return-address or callee-saved spill slots, or the return address its call pushed, through an unrelated lower-local pointer";
+    return-address or callee-saved spill slots, or the return address its call pushed, through an unrelated lower-local pointer; \
+    incoming ABI home space is callee-owned and not shared through incoming arguments; \
+    unknown stores, published aliases, or overlapping outgoing frames may clobber it";
 
 /// Whether a body may stand in for the code a call reaches and end in a bare
 /// `ret`: only where the ABI's machine return leaves the stack pointer where
@@ -83,8 +85,15 @@ pub fn check_replacement_return(body: &Function, abi: &Abi<'_>) -> Result<(), St
 pub enum FrameContract {
     /// Assume an ABI-conforming, downward-growing stack and ordinary byte-addressed RAM.
     /// Unrelated ordinary stores do not alias unescaped local bytes below entry SP.
+    /// The ABI's incoming home space belongs to this activation:
+    /// `[entry SP + return adjustment, entry SP + return adjustment + home size)`.
+    /// An explicit premise is that incoming arguments do not alias these
+    /// callee-owned bytes. Slots must fit wholly inside the interval. Their
+    /// entry contents are unknown. Unknown stores may alias them, and publishing a potentially
+    /// aliasing stack address prevents isolation.
+    ///
     /// ABI calls preserve only the part still allocated at the call outside the
-    /// ABI's argument home area. ABI argument registers and the explicit call
+    /// *outgoing* argument home area. ABI argument registers and the explicit call
     /// target/context can expose additional addresses.
     ///
     /// Callers must also exclude unmodeled outgoing stack arguments and any other
@@ -109,6 +118,10 @@ pub enum FrameContract {
     /// Where the call pushes the return address, its slot `[entry SP, entry
     /// SP + pointer)` is private in the same way: unrelated stores leave it,
     /// and so do exact arguments strictly below entry SP.
+    /// The same spill-only exception applies in incoming home space when
+    /// every published argument is an exact address strictly below entry SP.
+    /// A pointer into home space carries no object bound that isolates other
+    /// slots there.
     #[default]
     AbiPrivateLocals,
     /// Do not assume frame isolation: a call or unclassified store may alias any slot.
@@ -208,8 +221,9 @@ impl Frame {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SlotKind {
+    /// Starts below entry SP, or fits entirely in callee-owned ABI home space.
     Local,
-    /// At or above entry SP; may hold arguments or ABI bookkeeping such as a return address.
+    /// Other bytes at or above entry SP, including stack arguments and return addresses.
     Incoming,
 }
 
@@ -231,6 +245,14 @@ pub struct Slot {
     pub lifetime: SlotLifetime,
     pub reads: Vec<Site>,
     pub writes: Vec<Site>,
+}
+
+impl Slot {
+    /// A non-escaping slot wholly inside a local region, not straddling entry SP.
+    pub(crate) fn is_private_local(&self) -> bool {
+        self.kind == SlotKind::Local && self.lifetime == SlotLifetime::NonEscaping
+            && (self.offset >= 0 || self.offset <= -i64::from(self.width.bits().div_ceil(8)))
+    }
 }
 
 /// `align_down(entry SP + entry_offset, alignment)` in a native-width frame.
@@ -853,8 +875,11 @@ fn call_stack_floor(regs: &Registers, abi: &Abi<'_>, contract: FrameContract) ->
 #[derive(Default)]
 struct Exposure {
     all: bool,
-    // Intersect the private ranges across aliasing events. An unclassified ordinary
-    // store can hit incoming bytes; a call can additionally hit bytes below its floor.
+    // Unknown stores may hit nonnegative slots even in callee-owned home space.
+    unknown_store: bool,
+    // A tail call can pass our own home space on to its callee.
+    tail_floor: Option<i64>,
+    // Intersect the private ranges across calls with continuations.
     floor: Option<i64>,
     // Exact entry-SP offsets published only as ABI call arguments (ABI-private only).
     arguments: Vec<i64>,
@@ -865,13 +890,18 @@ struct Exposure {
 }
 
 fn owned_home_slot(abi: &Abi<'_>, contract: FrameContract, offset: i64, width: Width) -> bool {
-    if contract != FrameContract::AbiPrivateLocals || abi.call_stack_home == 0 {
+    if !has_owned_home(abi, contract) {
         return false;
     }
     let start = i64::from(abi.call_return_stack_adjust);
     let end = start + i64::from(abi.call_stack_home);
-    let bytes = i64::from(width.bits() / 8);
-    offset >= start && offset.saturating_add(bytes) <= end
+    let bytes = i64::from(width.bits().div_ceil(8));
+    offset >= start && offset.checked_add(bytes).is_some_and(|end_of_slot| end_of_slot <= end)
+}
+
+fn has_owned_home(abi: &Abi<'_>, contract: FrameContract) -> bool {
+    contract == FrameContract::AbiPrivateLocals
+        && abi.call_return_stack_adjust > 0 && abi.call_stack_home > 0
 }
 
 struct ProtectedSpills {
@@ -883,12 +913,7 @@ struct ProtectedSpills {
 /// Prologue spill slots (see [`FrameContract::AbiPrivateLocals`]): local spills
 /// in `[local_low, 0)` and callee-owned home-space spills in
 /// `[call_return_stack_adjust, call_return_stack_adjust + call_stack_home)`.
-fn prologue_spills(
-    f: &Function,
-    abi: &Abi<'_>,
-    contract: FrameContract,
-    slots: &BTreeMap<(i64, Width), Slot>,
-) -> ProtectedSpills {
+fn prologue_spills(f: &Function, abi: &Abi<'_>, slots: &BTreeMap<(i64, Width), Slot>) -> ProtectedSpills {
     let mut out = ProtectedSpills {
         local_low: None,
         local_candidates: BTreeSet::new(),
@@ -931,7 +956,7 @@ fn prologue_spills(
         matches!(&entry.insts[store].args[..], [_, Operand::Value(value)] if entry_values.contains_key(value))
     };
     out.local_candidates = slots.iter()
-        .filter(|(_, slot)| slot.kind == SlotKind::Local && is_entry_save(slot))
+        .filter(|(_, slot)| slot.offset < 0 && is_entry_save(slot))
         .map(|(&key, _)| key)
         .collect();
     if let Some(low) = out.local_candidates.iter().map(|&(offset, _)| offset).min() {
@@ -943,10 +968,10 @@ fn prologue_spills(
             out.local_low = Some(low);
         }
     }
-    if abi.call_return_stack_adjust > 0 && abi.call_stack_home > 0 {
+    if abi.call_stack_home != 0 {
         for (&key @ (offset, width), slot) in slots {
-            if owned_home_slot(abi, contract, offset, width) && is_entry_save(slot) {
-                let end = offset.saturating_add(i64::from(width.bits() / 8));
+            if slot.kind == SlotKind::Local && offset >= 0 && is_entry_save(slot) {
+                let end = offset.saturating_add(i64::from(width.bits().div_ceil(8)));
                 let disjoint = slots.keys().all(|&other @ (o_off, o_w)| {
                     other == key
                         || o_off >= end
@@ -1028,6 +1053,24 @@ fn saves_entry_registers<'a>(
 }
 
 impl Exposure {
+    fn publish_arguments(&mut self, regs: &Registers, abi: &Abi<'_>, contract: FrameContract) {
+        for reg in abi.all_arg_registers() {
+            match regs.get(&reg).copied() {
+                Some(Fact::Stack(address)) => match address.displacement(abi, contract) {
+                    Some(offset) => self.arguments.push(offset),
+                    None => self.all = true,
+                },
+                Some(Fact::StackUnknown | Fact::CanaryXor(_)) => self.all = true,
+                Some(Fact::Unknown | Fact::Const(_)) | None => (),
+            }
+        }
+    }
+
+    fn expose_tail_home(&mut self, regs: &Registers, abi: &Abi<'_>, contract: FrameContract) {
+        let floor = call_stack_floor(regs, abi, contract).unwrap_or(i64::MAX);
+        self.tail_floor = Some(self.tail_floor.map_or(floor, |old| old.max(floor)));
+    }
+
     fn alias_unowned(&mut self, contract: FrameContract, floor: Option<i64>) {
         if contract == FrameContract::AbiPrivateLocals
             && let Some(floor) = floor
@@ -1038,13 +1081,12 @@ impl Exposure {
         }
     }
 
-    fn aliases(&self, slot: &Slot, abi: &Abi<'_>, contract: FrameContract) -> bool {
+    fn aliases(&self, slot: &Slot) -> bool {
         self.all
-            || self.floor.is_some_and(|floor| {
-                slot.offset < floor
-                    || (slot.offset > -i64::from(slot.width.bits() / 8)
-                        && !owned_home_slot(abi, contract, slot.offset, slot.width))
-            })
+            || (self.unknown_store && (slot.offset >= 0 || !slot.is_private_local()))
+            || self.floor.is_some_and(|floor| slot.offset < floor || !slot.is_private_local())
+            || (slot.offset >= 0 && slot.kind == SlotKind::Local
+                && self.tail_floor.is_some_and(|floor| slot.offset < floor))
     }
 }
 
@@ -1298,16 +1340,17 @@ fn recover_inner(
 ) -> Result<Frame, String> {
     let realign = contract == FrameContract::AbiPrivateLocals
         && abi.pointer_displacement == PointerDisplacement::Native && has_stack_return(abi);
-    if realign && let Some(frame) = recover_pass(f, abi, contract, context, preserves, true)? {
+    if realign && let Some(frame) = recover_pass(f, abi, contract, context, preserves, true, None)? {
         return Ok(frame);
     }
-    recover_pass(f, abi, contract, context, preserves, false)?
+    recover_pass(f, abi, contract, context, preserves, false, None)?
         .ok_or_else(|| "stack frame recovery failed without realignment".into())
 }
 
 fn recover_pass(
     f: &Function, abi: &Abi<'_>, contract: FrameContract, context: Option<ContextId>,
     preserves: Option<&crate::value::Preserves<'_>>, realign: bool,
+    provisional_returns: Option<&BTreeSet<BlockId>>,
 ) -> Result<Option<Frame>, String> {
     let word = stack_word_width(abi)?;
     let mut regs = Registers::new();
@@ -1359,6 +1402,7 @@ fn recover_pass(
     let mut loan_calls = Vec::new();
     let publishes = |arg: &Operand| operand(&values, arg).stack_derived();
     let mut stack_at_exit = vec![None; f.blocks.len()];
+    let mut skipped_indirect = Vec::new();
     for (block, (body, input)) in f.blocks.iter().zip(&inputs).enumerate() {
         let Some(input) = input else { continue };
         regs.clear();
@@ -1421,7 +1465,7 @@ fn recover_pass(
                 {
                     return Ok(None);
                 }
-                record_slot(&mut frame.realigned_slots, address.offset, access.width, site, write);
+                record_slot(&mut frame.realigned_slots, address.offset, access.width, SlotKind::Local, site, write);
                 continue;
             }
             let offset = if let Fact::Stack(address) = address {
@@ -1435,9 +1479,11 @@ fn recover_pass(
                 if write && !exposure.all {
                     // L1 can defer the architectural SP write across ordinary stores.
                     // Only calls expose the allocation boundary to another stack user.
-                    exposure.alias_unowned(contract, Some(i64::MIN));
-                    if !exposure.all {
+                    if contract == FrameContract::AbiPrivateLocals {
+                        exposure.unknown_store = true;
                         frame.disjoint_writes.push(site);
+                    } else {
+                        exposure.all = true;
                     }
                 }
                 continue;
@@ -1448,7 +1494,12 @@ fn recover_pass(
             {
                 return Ok(None);
             }
-            record_slot(&mut frame.slots, offset, access.width, site, write);
+            let kind = if offset < 0 || owned_home_slot(abi, contract, offset, access.width) {
+                SlotKind::Local
+            } else {
+                SlotKind::Incoming
+            };
+            record_slot(&mut frame.slots, offset, access.width, kind, site, write);
         }
         if lost_frame_pointer(&regs) { return Ok(None); }
         if let Some(Fact::Stack(address)) = regs.get(&abi.stack_pointer) {
@@ -1461,26 +1512,15 @@ fn recover_pass(
                 exposure.all |= publishes(context) || publishes(target);
                 if contract == FrameContract::AbiPrivateLocals {
                     let before = exposure.arguments.len();
-                    // An exact argument may still leave the prologue spills private.
-                    for reg in abi.all_arg_registers() {
-                        match regs.get(&reg).copied() {
-                            Some(Fact::Stack(address)) => match address.displacement(abi, contract) {
-                                Some(offset) => exposure.arguments.push(offset),
-                                None => exposure.all = true,
-                            },
-                            Some(Fact::StackUnknown | Fact::CanaryXor(_)) => exposure.all = true,
-                            Some(Fact::Unknown | Fact::Const(_)) | None => (),
-                        }
-                    }
+                    exposure.publish_arguments(&regs, abi, contract);
                     if exposure.arguments.len() != before {
                         loan_calls.push((block, call_stack_floor(&regs, abi, contract)));
                     }
                 } else {
                     exposure.all |= abi.all_arg_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()));
                 }
-                // A tail call's callee replaces this activation: nothing of this
-                // frame is read after it returns, so its frame covering these
-                // slots does not matter. What it is passed still escapes.
+                // A tail call replaces this activation, so its home area can
+                // expose our home bytes even without a continuing path.
                 if !is_tail_call(f, &body.term) {
                     let floor = call_stack_floor(&regs, abi, contract);
                     if let Some(realigned) = realigned {
@@ -1499,6 +1539,8 @@ fn recover_pass(
                         }
                     }
                     exposure.alias_unowned(contract, floor);
+                } else if has_owned_home(abi, contract) {
+                    exposure.expose_tail_home(&regs, abi, contract);
                 }
             }
             Term::Return(args) => {
@@ -1510,6 +1552,16 @@ fn recover_pass(
                 exposure.all |= publishes(context)
                     || publishes(target)
                     || abi.all_result_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()));
+                if has_owned_home(abi, contract) {
+                    let block = BlockId(block as u32);
+                    if provisional_returns.is_none_or(|returns| returns.contains(&block)) {
+                        skipped_indirect.push((block, abi.all_arg_registers()
+                            .any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()))));
+                    } else {
+                        exposure.publish_arguments(&regs, abi, contract);
+                        exposure.expose_tail_home(&regs, abi, contract);
+                    }
+                }
             }
             Term::BranchIf { cond, yes, no } => {
                 let terminal_trap = |edge: &Edge| {
@@ -1539,7 +1591,7 @@ fn recover_pass(
     // and so do calls whose stack floor is not above it.
     let pointer = i64::from(abi.pointer_width.bits() / 8);
     let stack_return = matches!(abi.return_address, ReturnAddress::Stack { .. });
-    let protected = (!exposure.all && !exposure.arguments.is_empty()).then(|| prologue_spills(f, abi, contract, &frame.slots));
+    let protected = (!exposure.all && !exposure.arguments.is_empty()).then(|| prologue_spills(f, abi, &frame.slots));
     if let Some(canary) = active_canary.filter(|_| !exposure.all) {
         let canary_key @ (canary_off, canary_w) = canary.slot;
         let canary_bytes = i64::from(canary_w.bits() / 8);
@@ -1604,7 +1656,7 @@ fn recover_pass(
         let clobbered = if returned {
             exposure.all || exposure.floor.is_some_and(|floor| key.0 < floor)
         } else {
-            exposure.aliases(slot, abi, contract)
+            exposure.aliases(slot)
         };
         if argument || clobbered {
             slot.lifetime = SlotLifetime::Escaping;
@@ -1639,6 +1691,20 @@ fn recover_pass(
     });
     let reachable = |n: usize| realigned.is_none() || inputs[n].is_some();
     returns::classify(f, abi, context, &stack_at_exit, &mut frame, preserves, reachable);
+    // Prove returns before treating other indirect exits as tail transfers.
+    // The added exposures can invalidate the shared entry return slot, so
+    // a return skipped on the next pass must still have a proof on that pass.
+    let has_private_home = !skipped_indirect.is_empty()
+        && frame.slots.values().any(|slot| slot.offset >= 0 && slot.is_private_local());
+    if skipped_indirect.iter().any(|&(block, publishes)| {
+        !frame.machine_returns.contains_key(&block)
+            && (publishes || has_private_home)
+    }) {
+        let returns = frame.machine_returns.keys().copied()
+            .filter(|block| provisional_returns.is_none_or(|prior| prior.contains(block)))
+            .collect();
+        return recover_pass(f, abi, contract, context, preserves, realign, Some(&returns));
+    }
     let mut exits = f.blocks.iter().enumerate().filter(|&(n, b)| {
         let block = BlockId(n as u32);
         matches!(b.term, Term::Return(_)) || frame.machine_returns.contains_key(&block) || frame.fixed_returns.contains_key(&block)
@@ -1684,9 +1750,9 @@ fn frame_pointer_save(f: &Function, abi: &Abi<'_>, values: &Values, anchor: Real
         .then_some(reg)
 }
 
-fn record_slot(slots: &mut BTreeMap<(i64, Width), Slot>, offset: i64, width: Width, site: Site, write: bool) {
+fn record_slot(slots: &mut BTreeMap<(i64, Width), Slot>, offset: i64, width: Width, kind: SlotKind, site: Site, write: bool) {
     let slot = slots.entry((offset, width)).or_insert_with(|| Slot {
-        offset, width, kind: if offset < 0 { SlotKind::Local } else { SlotKind::Incoming },
+        offset, width, kind,
         lifetime: SlotLifetime::NonEscaping, reads: Vec::new(), writes: Vec::new(),
     });
     if write { &mut slot.writes } else { &mut slot.reads }.push(site);
@@ -1714,5 +1780,44 @@ mod tests {
             assert!(high + 8 <= entry_offset);
             assert_eq!(anchor.entry_offsets(i64::MIN, 8), None);
         }
+    }
+
+    #[test]
+    fn indirect_tail_exposes_incoming_home() -> Result<(), String> {
+        for before_jump in ["", "%lower: bv64 = sub %sp, 40:bv64\n\
+            write_reg[4, bv64] %lower\nwrite_reg[1, bv64] %home"] {
+            let f = ir_core::text::parse(&format!("fn @tail() -> () {{
+              entry:
+                %sp: bv64 = read_reg[4, bv64]
+                %home: bv64 = add %sp, 16:bv64
+                write_mem[bv64, le, align=1] %home, 42:bv64
+                %value: bv64 = read_mem[bv64, le, align=1] %home
+                write_reg[0, bv64] %value
+                %target: bv64 = read_reg[2, bv64]
+                {before_jump}
+                indirect_jump 0:bv32, %target
+            }}"))?;
+            let frame = recover(&f, &arch_x86::WIN64)?;
+            assert_eq!(frame.slots[&(16, Width::B64)].lifetime, SlotLifetime::Escaping);
+            assert!(!frame.scoped.iter().any(|web| web.offset == 16));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn o32_argument_home_is_incoming() -> Result<(), String> {
+        let f = ir_core::text::parse("fn @home() -> () {
+          entry:
+            %sp: bv64 = read_reg[29, bv64]
+            %last: bv64 = add %sp, 12:bv64
+            write_mem[bv32, be, align=1] %sp, 1:bv32
+            write_mem[bv32, be, align=1] %last, 2:bv32
+            ret
+        }")?;
+        let frame = recover(&f, &arch_mips::O32)?;
+        for offset in [0, 12] {
+            assert_eq!(frame.slots[&(offset, Width::B32)].kind, SlotKind::Incoming);
+        }
+        Ok(())
     }
 }

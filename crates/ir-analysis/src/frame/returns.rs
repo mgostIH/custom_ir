@@ -321,12 +321,8 @@ pub(super) fn classify(
             };
             memory.insert(read, id);
         }
-        let in_home = web.realigned.is_none() && abi.call_stack_home > 0
-            && web.offset >= i64::from(abi.call_return_stack_adjust)
-            && web.offset.saturating_add(i64::from(web.width.bits() / 8))
-                <= i64::from(abi.call_return_stack_adjust) + i64::from(abi.call_stack_home);
         if !web.has_entry
-            && (web.offset < 0 || (frame.contract == super::FrameContract::AbiPrivateLocals && in_home))
+            && (web.offset < 0 || frame.slot_for_web(web).is_private_local())
             && !web.reads.is_empty()
             && web.reads.iter().all(|&read| Some(read_endian(at(f, read))) == stored_endian)
         {

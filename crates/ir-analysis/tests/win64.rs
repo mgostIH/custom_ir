@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Abi, Lifter, Window};
-use arch_x86::{LONG, RSP, WIN64, X86, assume_canonical_memory_and_control_targets};
+use arch_x86::{LONG, RSP, SYSV, WIN64, X86, assume_canonical_memory_and_control_targets};
 use ir_analysis::{
     analyze,
     effects::summarize,
@@ -119,7 +119,7 @@ fn assert_saves(hex: &str, slots: &[(RegId, i64, Width)]) -> Result<(), String> 
     assert!(!analysis.unmodeled.contains(&CALLEE));
     for &(reg, offset, width) in slots {
         let slot = &frame.slots[&(offset, width)];
-        assert_eq!(slot.kind, if offset < 0 { SlotKind::Local } else { SlotKind::Incoming });
+        assert_eq!(slot.kind, SlotKind::Local);
         assert_eq!((slot.writes.len(), slot.reads.len()), (1, 1), "{slot:?}");
         assert_eq!(slot.lifetime, SlotLifetime::NonEscaping, "{slot:?}");
         assert!(frame.preserved_registers.contains(&reg), "{reg:?}: {frame:?}");
@@ -284,6 +284,119 @@ fn win64_call_home_is_not_a_private_caller_spill() -> Result<(), String> {
 }
 
 #[test]
+fn win64_incoming_home_survives_a_call_that_clobbers_outgoing_home() -> Result<(), String> {
+    let view = assume_canonical_memory_and_control_targets();
+    let mut caller = lift(view, CALLER, concat!(
+        "48 89 4c 24 08 ", // mov [rsp+8], rcx (own home at entry SP + 8)
+        "57 ",             // push rdi (align for call)
+        "48 83 ec 20 ",    // sub rsp, 32
+        "48 89 0c 24 ",    // mov [rsp], rcx (outgoing home at entry SP - 40)
+        "e8 ed 0f 00 00 ", // call 0x2000 (next IP 0x1013)
+        "48 8b 44 24 30 ", // mov rax, [rsp+48] (own home)
+        "48 8b 14 24 ",    // mov rdx, [rsp] (outgoing home)
+        "48 83 c4 20 5f c3",
+    ))?;
+    let strict = recover_with_contract(&caller, &WIN64, FrameContract::StrictFlatMemory)?;
+    let strict_home = &strict.slots[&(8, Width::B64)];
+    assert_eq!((strict_home.kind, strict_home.lifetime), (SlotKind::Incoming, SlotLifetime::Escaping));
+
+    let frame = recover_with_contract(&caller, &WIN64, FrameContract::AbiPrivateLocals)?;
+    let home = &frame.slots[&(8, Width::B64)];
+    assert_eq!((home.kind, home.lifetime), (SlotKind::Local, SlotLifetime::NonEscaping));
+    assert!(frame.scoped.iter().any(|web| web.offset == 8 && !web.has_entry
+        && web.writes == home.writes && web.reads == home.reads));
+    assert_eq!(frame.slots[&(-40, Width::B64)].lifetime, SlotLifetime::Escaping);
+    assert!(!frame.scoped.iter().any(|web| web.offset == -40));
+
+    mem2reg::promote(&mut caller, &Provenance::new(), &WIN64)?;
+    let promoted = recover_with_contract(&caller, &WIN64, FrameContract::AbiPrivateLocals)?;
+    assert!(!promoted.slots.contains_key(&(8, Width::B64)));
+    let callee = lift(view, CALLEE, concat!(
+        "b9 00 00 00 00 ",            // mov ecx, 0
+        "48 c7 44 24 08 33 00 00 00 ", // mov qword ptr [rsp+8], 0x33
+        "c3",
+    ))?;
+    let mut ram = stack_ram();
+    ram.regs.insert(RCX, Bits::from_u64(Width::B64, 0x11));
+    ram.regs.insert(RDI, Bits::from_u64(Width::B64, 0x55));
+    run_call(&BTreeMap::from([(CALLER, caller), (CALLEE, callee)]), 0x1013, &mut ram)?;
+    assert_eq!(ram.regs[&RAX].low_u64(), 0x11);
+    assert_eq!(ram.regs[&RDX].low_u64(), 0x33);
+    Ok(())
+}
+
+#[test]
+fn win64_home_entry_load_is_not_replaced_by_a_later_store() -> Result<(), String> {
+    let mut body = lift(assume_canonical_memory_and_control_targets(), CALLER, concat!(
+        "48 8b 44 24 08 ", // mov rax, [rsp+8] (reads entry memory)
+        "48 89 4c 24 08 ", // mov [rsp+8], rcx
+        "48 8b 54 24 08 ", // mov rdx, [rsp+8] (reads the stored value)
+        "c3",
+    ))?;
+    let frame = recover_with_contract(&body, &WIN64, FrameContract::AbiPrivateLocals)?;
+    let home = &frame.slots[&(8, Width::B64)];
+    assert_eq!(home.kind, SlotKind::Local);
+    assert!(frame.scoped.iter().any(|web| web.offset == 8 && web.has_entry && web.reads == home.reads[..1]));
+    assert!(frame.scoped.iter().any(|web| web.offset == 8 && !web.has_entry && web.reads == home.reads[1..]));
+    mem2reg::promote(&mut body, &Provenance::new(), &WIN64)?;
+    let mut ram = stack_ram();
+    ram.bytes[0x90..0x98].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    ram.regs.insert(RCX, Bits::from_u64(Width::B64, 0x1234));
+    assert_eq!(Executable::new(&body)?.start(&[])?.run(&mut ram, 256)?, Exit::IndirectJump(at(0x4000)));
+    assert_eq!(ram.regs[&RAX].low_u64(), 0x1122_3344_5566_7788);
+    assert_eq!(ram.regs[&RDX].low_u64(), 0x1234);
+    Ok(())
+}
+
+#[test]
+fn abi_home_slot_classification_requires_the_entire_access_inside_home() -> Result<(), String> {
+    for (abi, offset, expected) in [
+        (&WIN64, 4, SlotKind::Incoming),
+        (&WIN64, 8, SlotKind::Local),
+        (&WIN64, 32, SlotKind::Local),
+        (&WIN64, 36, SlotKind::Incoming),
+        (&WIN64, 40, SlotKind::Incoming),
+        (&SYSV, 16, SlotKind::Incoming),
+    ] {
+        let body = lift(assume_canonical_memory_and_control_targets(), CALLER, &format!("48 8b 44 24 {offset:02x} c3"))?;
+        let frame = recover_with_contract(&body, abi, FrameContract::AbiPrivateLocals)?;
+        assert_eq!(frame.slots[&(offset, Width::B64)].kind, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn win64_home_spill_cannot_survive_unknown_stores_or_published_aliases() -> Result<(), String> {
+    for interference in [
+        "write_mem[bv64, le, align=1] %other, 0:bv64",
+        "write_mem[bv64, le, align=1] %other, %home",
+        "write_reg[0, bv64] %home",
+    ] {
+        let mut body = parse(&format!("fn @spill() -> () {{
+          entry:
+            %sp: bv64 = read_reg[4, bv64]
+            %home: bv64 = add %sp, 16:bv64
+            %saved: bv64 = read_reg[3, bv64]
+            write_mem[bv64, le, align=1] %home, %saved
+            write_reg[3, bv64] 0:bv64
+            %other: bv64 = read_reg[2, bv64]
+            {interference}
+            %restore: bv64 = read_mem[bv64, le, align=1] %home
+            write_reg[3, bv64] %restore
+            ret
+        }}"))?;
+        let frame = recover_with_contract(&body, &WIN64, FrameContract::AbiPrivateLocals)?;
+        assert_eq!(frame.slots[&(16, Width::B64)].lifetime, SlotLifetime::Escaping, "{interference}");
+        assert!(!frame.scoped.iter().any(|web| web.offset == 16), "{interference}");
+        assert!(!frame.preserved_registers.contains(&RBX), "{interference}");
+        let original = body.clone();
+        mem2reg::promote(&mut body, &Provenance::new(), &WIN64)?;
+        assert_eq!(body, original, "{interference}");
+    }
+    Ok(())
+}
+
+#[test]
 fn win64_call_preserves_xmm6_but_not_volatile_xmm_lanes() -> Result<(), String> {
     let caller = lift(X86, CALLER, concat!(
         "48 83 ec 28 ",    // sub rsp, 0x28
@@ -313,19 +426,18 @@ fn win64_call_preserves_xmm6_but_not_volatile_xmm_lanes() -> Result<(), String> 
 }
 
 #[test]
-fn win64_home_spills_survive_ordinary_stores_subcalls_and_lower_local_loans() -> Result<(), String> {
+fn win64_home_spills_survive_subcalls_and_unrelated_lower_local_loans() -> Result<(), String> {
     let view = assume_canonical_memory_and_control_targets();
     // Non-leaf function saving rbx in Win64 home space (+0x10), pushing rdi (-0x08),
-    // writing through rcx, passing a lower local (-0x28) to a call, and returning.
+    // passing a lower local (-0x28) to a call, and returning.
     let f = lift(view, CALLER, concat!(
         "48 89 5c 24 10 ",    // mov [rsp+0x10], rbx      (entry_sp + 0x10)
         "57 ",                // push rdi                 (entry_sp - 0x08)
         "48 83 ec 40 ",       // sub rsp, 0x40            (rsp = entry_sp - 0x48)
-        "c7 01 07 00 00 00 ", // mov dword ptr [rcx], 7   (ordinary store)
         "48 8d 4c 24 20 ",    // lea rcx, [rsp+0x20]      (entry_sp - 0x28, lower local)
         "bb 09 00 00 00 ",    // mov ebx, 9
         "bf 0b 00 00 00 ",    // mov edi, 11
-        "e8 db 0f 00 00 ",    // call 0x2000
+        "e8 e2 0f 00 00 ",    // call 0x2000
         "48 8b 5c 24 58 ",    // mov rbx, [rsp+0x58]      (entry_sp + 0x10)
         "48 83 c4 40 ",       // add rsp, 0x40
         "5f c3",              // pop rdi; ret
@@ -340,22 +452,30 @@ fn win64_home_spills_survive_ordinary_stores_subcalls_and_lower_local_loans() ->
     assert!(!effects.register_inputs.contains(&RBX) && !effects.register_inputs.contains(&RDI),
         "home-space callee-saved save must not appear as a function input: {:?}", effects.register_inputs);
 
-    // Passing a temporary in Win64 home space (`entry_sp + 0x08`) leaves the return
-    // slot `[0, 8)` and pushed `rdi` (`-8`) private, while tainting `rbx` at `+0x10`.
-    let home_arg = lift(view, CALLER, concat!(
-        "48 89 5c 24 10 ", // mov [rsp+0x10], rbx
-        "57 ",             // push rdi
-        "48 83 ec 20 ",    // sub rsp, 0x20 (rsp = entry_sp - 0x28)
-        "48 8d 4c 24 30 ", // lea rcx, [rsp+0x30] (entry_sp + 0x08)
-        "e8 e7 0f 00 00 ", // call 0x2000
-        "48 8b 5c 24 38 ", // mov rbx, [rsp+0x38]
-        "48 83 c4 20 ",    // add rsp, 0x20
-        "5f c3",           // pop rdi; ret
-    ))?;
-    let home_frame = recover_with_contract(&home_arg, &WIN64, FrameContract::AbiPrivateLocals)?;
-    assert_eq!(home_frame.machine_returns.len(), 1, "home-space arg above return slot must keep ret");
-    assert!(home_frame.preserved_registers.contains(&RDI));
-    assert!(!home_frame.preserved_registers.contains(&RBX), "upward-growing home arg at +8 may overlap +16");
+    // A home pointer exposes the spill, including when it names a preceding
+    // home word rather than the spill itself. An unbounded pointer does too.
+    for (address, return_intact) in [
+        ("48 8d 4c 24 30", true), // lea rcx, [rsp+0x30] (entry SP + 8)
+        ("48 8d 4c 24 38", true), // lea rcx, [rsp+0x38] (entry SP + 16)
+        ("48 8d 4c 14 38", false), // lea rcx, [rsp+rdx+0x38]
+    ] {
+        let home_arg = lift(view, CALLER, &format!(concat!(
+            "48 89 5c 24 10 ", // mov [rsp+0x10], rbx
+            "57 ",             // push rdi
+            "48 83 ec 20 ",    // sub rsp, 0x20 (rsp = entry SP - 0x28)
+            "{} ",
+            "e8 ec 0f 00 00 ", // call 0x2000
+            "48 8b 5c 24 38 ", // mov rbx, [rsp+0x38]
+            "48 83 c4 20 ",    // add rsp, 0x20
+            "5f c3",           // pop rdi; ret
+        ), address))?;
+        let home_frame = recover_with_contract(&home_arg, &WIN64, FrameContract::AbiPrivateLocals)?;
+        assert_eq!(home_frame.machine_returns.len(), usize::from(return_intact));
+        assert_eq!(home_frame.preserved_registers.contains(&RDI), return_intact);
+        assert_eq!(home_frame.slots[&(16, Width::B64)].lifetime, SlotLifetime::Escaping);
+        assert!(!home_frame.scoped.iter().any(|web| web.offset == 16));
+        assert!(!home_frame.preserved_registers.contains(&RBX));
+    }
     Ok(())
 }
 

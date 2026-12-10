@@ -5,7 +5,7 @@ use ir_core::{ast::{BlockId, RegId}, provenance::{Address, Site}, text::parse};
 use ir_passes::ReadOnlyImage;
 
 use super::*;
-use crate::value::analyze_verified_with_image;
+use crate::{frame::SlotLifetime, value::analyze_verified_with_image};
 
 const TRAMPOLINE: &str = "fn @call_via_r1() -> () {
   entry:
@@ -153,7 +153,7 @@ fn entry_receiver_shape_does_not_assume_frame_disjointness() -> Result<(), Strin
           done:
             ret
         }}"))?;
-        let frame = frame::recover(&body, abi)?;
+        let frame = frame::recover_with_contract(&body, abi, FrameContract::StrictFlatMemory)?;
         let ranges = analyze_verified_with_image(&body, None)?;
         let empty = BTreeMap::new();
         let trampolines = Evaluations::new(&empty, 0);
@@ -165,6 +165,67 @@ fn entry_receiver_shape_does_not_assume_frame_disjointness() -> Result<(), Strin
         let facts = collect_dispatch(&body, &ranges, &cx, &BTreeMap::new());
         assert_eq!(facts.dispatch_receivers.first().map(|&(_, receiver, _)| receiver), expected);
         assert!(facts.dispatch_receivers.iter().all(|&(_, _, conditions)| conditions.is_empty()));
+    }
+    Ok(())
+}
+
+#[test]
+fn win64_entry_receiver_dispatch_uses_only_unescaped_home_spills() -> Result<(), String> {
+    let abi = &arch_x86::WIN64;
+    let rbx = RegId(3);
+    for (publish, expected) in [
+        ("", DispatchReceiver::Entry),
+        ("write_reg[2, bv64] %save", DispatchReceiver::EntryShape),
+    ] {
+        let body = parse(&format!("fn @dispatch() -> () {{
+          entry:
+            %entry: bv64 = read_reg[4, bv64]
+            %save: bv64 = add %entry, 16:bv64
+            %old: bv64 = read_reg[3, bv64]
+            write_mem[bv64, le, align=1] %save, %old
+            %object: bv64 = read_reg[1, bv64]
+            write_reg[3, bv64] %object
+            %receiver: bv64 = read_reg[3, bv64]
+            %table: bv64 = read_mem[bv64, le, align=1] %receiver
+            %slot: bv64 = add %table, 8:bv64
+            %target: bv64 = read_mem[bv64, le, align=1] %slot
+            %allocated: bv64 = sub %entry, 40:bv64
+            %pushed: bv64 = sub %allocated, 8:bv64
+            write_mem[bv64, le, align=1] %pushed, 4101:bv64
+            write_reg[4, bv64] %pushed
+            write_reg[1, bv64] %receiver
+            {publish}
+            call 0:bv32, %target, done
+          done:
+            %sp: bv64 = read_reg[4, bv64]
+            %reload: bv64 = add %sp, 56:bv64
+            %saved: bv64 = read_mem[bv64, le, align=1] %reload
+            write_reg[3, bv64] %saved
+            %entry_sp: bv64 = add %sp, 40:bv64
+            %resume: bv64 = read_mem[bv64, le, align=1] %entry_sp
+            %caller_sp: bv64 = add %entry_sp, 8:bv64
+            write_reg[4, bv64] %caller_sp
+            indirect_jump 0:bv32, %resume
+        }}"))?;
+        let frame = frame::recover(&body, abi)?;
+        let home = &frame.slots[&(16, Width::B64)];
+        assert_eq!(frame.machine_returns.len(), 1);
+        assert_eq!(frame.preserved_registers.contains(&rbx), publish.is_empty());
+        assert_eq!(frame.scoped.iter().any(|web| web.offset == 16 && !web.has_entry
+            && web.writes == home.writes && web.reads == home.reads), publish.is_empty());
+
+        let ranges = analyze_verified_with_image(&body, None)?;
+        let empty = BTreeMap::new();
+        let trampolines = Evaluations::new(&empty, 0);
+        let cx = Context {
+            abi, image: None, entry: &|_| false, entry_pc: &|_| false,
+            trampolines: &trampolines, frame: Some(&frame), closed_writes: &BTreeMap::new(),
+            returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+        };
+        let facts = collect_dispatch(&body, &ranges, &cx, &BTreeMap::new());
+        assert_eq!(facts.dispatch_receivers, [(BlockId(0), expected, Conditions {
+            stack_frame: publish.is_empty(), ..Default::default()
+        })]);
     }
     Ok(())
 }

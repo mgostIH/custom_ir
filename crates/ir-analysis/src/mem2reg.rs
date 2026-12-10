@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use arch_common::Abi;
 use ir_core::{ast::*, provenance::{Provenance, Site}, verify::verify};
 
-use crate::frame::{self, FrameContract, ScopedSlot, SlotKind, SlotLifetime};
+use crate::frame::{self, FrameContract, ScopedSlot};
 
 const MAX_WORK: usize = 1 << 22;
 
@@ -73,7 +73,7 @@ fn promote_bounded(
     }
     let mut candidates = frame.scoped.iter().filter(|web| {
         let slot = frame.slot_for_web(web);
-        slot.kind == SlotKind::Local && slot.lifetime == SlotLifetime::NonEscaping
+        slot.is_private_local()
             && !web.has_entry && !web.reads.is_empty() && !web.writes.is_empty()
             && eligible(f, web, abi.stack_alignment)
     }).peekable();
@@ -100,7 +100,7 @@ fn promote_bounded(
 
 fn eligible(f: &Function, web: &ScopedSlot, sp_align: u16) -> bool {
     let bits = web.width.bits();
-    if !bits.is_multiple_of(8) || web.offset > -i64::from(bits / 8) {
+    if !bits.is_multiple_of(8) {
         return false;
     }
     let mut endian = None;
