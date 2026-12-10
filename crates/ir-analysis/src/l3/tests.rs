@@ -302,6 +302,39 @@ fn returning_an_unmodeled_fp_lane_retains_the_machine_call() -> Result<(), Strin
 }
 
 #[test]
+fn unavailable_call_can_consume_an_unmodeled_fp_result() -> Result<(), String> {
+    let abi = &Abi { return_address: arch_common::ReturnAddress::None, call_return_stack_adjust: 0, ..arch_x86::WIN64 };
+    let summaries = bound(abi, X86_HELPER, &[0x48, 0x89, 0xc8, 0xc3], // mov rax, rcx; ret
+        "fn @id(%arg: bv64) -> bv64 { entry: ret %arg }", contract(abi, 1, 1), vec![])?;
+    for (overwrite, substitutes) in [("", false), ("write_reg[32, bv128] 0:bv128", true)] {
+        let mut f = parse(&format!("fn @caller() -> () {{
+            entry: call 0:bv32, 0x2000:bv64, next
+            next:
+                write_reg[1, bv64] 0:bv64
+                write_reg[2, bv64] 0:bv64
+                write_reg[8, bv64] 0:bv64
+                write_reg[9, bv64] 0:bv64
+                write_reg[33, bv128] 0:bv128
+                write_reg[34, bv128] 0:bv128
+                write_reg[35, bv128] 0:bv128
+                {overwrite}
+                call 0:bv32, 0x3000:bv64, done
+            done:
+                write_reg[32, bv128] 0:bv128
+                ret
+        }}"))?;
+        let report = substitute_with_projection(&mut f, &Provenance::new(), abi, &summaries, Projection::AbiPrivate)?;
+        assert_eq!(report.applied.len(), usize::from(substitutes), "{:?}", report.retained);
+        assert_eq!(f.blocks.iter().any(|b| destination(&b.term) == Some(X86_HELPER)), !substitutes);
+        if !substitutes {
+            assert!(report.retained.iter().any(|site| site.callee == Some(X86_HELPER)
+                && site.reason.contains("unmodeled register outputs: r32")), "{:?}", report.retained);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn stateful_fp_clobber_is_not_a_definite_write() -> Result<(), String> {
     let abi = &arch_x86::WIN64;
     let mut c = contract(abi, 1, 1);

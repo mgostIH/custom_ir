@@ -775,7 +775,7 @@ pub(super) fn continuation_reads<'a>(
             let inputs = analysis.calls.get(&(key, block))
                 .and_then(|call| {
                     let effects = known(ir_analysis::extract::destination(term)?)?;
-                    effects.register_transfer_safe().then_some((&call.signature.inputs, effects))
+                    Some((&call.signature.inputs, effects, effects.register_transfer_safe()))
                 });
             calls.push((block, continuation.block, inputs));
         }
@@ -803,16 +803,22 @@ pub(super) fn continuation_reads<'a>(
         }
         for &(block, _, inputs) in &calls {
             let state = &mut flow[block.0 as usize];
-            let (uses, kills) = inputs.map_or((all, 0), |(abi_inputs, effects)| {
-                let kills = effects.must_write_regs.iter().fold(0, |set, &r| set | mask(r));
+            let (uses, kills, explicit) = inputs.map_or((all, 0, 0), |(abi_inputs, effects, safe)| {
                 // Include actual reads even when the may-effects display
                 // treats the instruction as frame bookkeeping.
                 let reads = abi_inputs.keys().chain(&effects.register_inputs).chain(&effects.raw_register_inputs)
                     .fold(0, |set, &r| set | mask(r));
-                (reads, kills)
+                // Unsafe transfer still has concrete reads; only its
+                // conservative all-lane demand is not FP input evidence.
+                let (uses, kills) = if safe {
+                    (reads, effects.must_write_regs.iter().fold(0, |set, &r| set | mask(r)))
+                } else {
+                    (all, 0)
+                };
+                (uses, kills, reads & fp)
             });
             state.use_mask = uses;
-            state.explicit_use_mask = if inputs.is_some() { uses & fp } else { 0 };
+            state.explicit_use_mask = explicit;
             state.pass_mask = all & !kills;
         }
         for &n in ranges.rpo().iter().rev() {
@@ -900,7 +906,7 @@ pub(super) fn continuation_reads<'a>(
             let state = &flow[continuation.0 as usize];
             // An opaque callee may also supply an FP lane the caller actually
             // reads. Implicit return demand alone doesn't imply an FP output.
-            let live = (state.live & produced) | if inputs.is_none() { state.explicit_live } else { 0 };
+            let live = (state.live & produced) | if inputs.is_some_and(|(_, _, safe)| safe) { 0 } else { state.explicit_live };
             reads.get_mut(&block).expect("continuation entry")
                 .extend(results.iter().enumerate().filter(|(i, _)| live & (1 << i) != 0).map(|(_, r)| r.0));
         }

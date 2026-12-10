@@ -1145,8 +1145,8 @@ pub(super) fn join(
                 let kind = if conditional { kind.map(|_| EdgeKind::IndirectAbi) } else { kind };
                 let local = targets.as_deref().unwrap_or(&no_targets);
                 let linked_target = row.evidence.linked_table.and_then(|_| local.first().copied());
-                // Discovery edges already exist. Publish the union on the row,
-                // but write only newly joined edges to the call graph.
+                // Keep discovery's edges and add joined provenance for the
+                // linked target even when it is already in the row's union.
                 let new_targets = || local.iter().filter(|target| !jump.targets.contains(target));
                 let added = if jump.targets.len() <= MAX_FUNCTION_EDGES && local.len() <= MAX_FUNCTION_EDGES {
                     if jump.targets.is_empty() { local.len() } else { new_targets().count() }
@@ -1165,9 +1165,11 @@ pub(super) fn join(
                         row.targets.reserve_exact(count);
                         row.targets.extend(jump.targets.iter().chain(new_targets()).copied().map(Pc::from));
                         row.targets.sort_unstable();
-                        if let (Some(kind), Some(source)) = (kind, row.source) && added != 0 {
-                            profile.edges += added;
-                            edges.entry(function).or_default().extend(new_targets().map(|&target| CallEdge {
+                        let overlap = linked_target.filter(|target| jump.targets.contains(target));
+                        let added_edges = added + usize::from(overlap.is_some());
+                        if let (Some(kind), Some(source)) = (kind, row.source) && added_edges != 0 {
+                            profile.edges += added_edges;
+                            edges.entry(function).or_default().extend(new_targets().copied().chain(overlap).map(|target| CallEdge {
                                 target: target.into(), source, reads: None, location,
                                 kind: if Some(target) == linked_target { EdgeKind::IndirectLinked } else { kind },
                             }));
@@ -1494,8 +1496,18 @@ mod tests {
 
     #[test]
     fn partially_resolved_linked_tail_jump_round_trips_both_targets() -> Result<(), String> {
+        check_partially_resolved_linked_tail_jump(false)
+    }
+
+    #[test]
+    fn overlapping_discovered_tail_jump_keeps_linked_provenance() -> Result<(), String> {
+        check_partially_resolved_linked_tail_jump(true)
+    }
+
+    fn check_partially_resolved_linked_tail_jump(overlap: bool) -> Result<(), String> {
         let at = |pc| Address { context: ContextId(0), pc };
-        let (owner, discovered, linked_target) = (at(0x100), at(0x200), at(0x1020));
+        let (owner, linked_target) = (at(0x100), at(0x1020));
+        let discovered = if overlap { linked_target } else { at(0x200) };
         let table = crate::DispatchTable {
             base: 0x1000, bits: 32, big_endian: false, targets: vec![linked_target.into()],
         };
@@ -1556,9 +1568,10 @@ mod tests {
         let restored = crate::Index::read(wire.as_slice())?;
         let rows = restored.functions[0].indirect_sites.as_deref().expect("tail-jump inventory");
         let [row] = rows else { panic!("expected one tail-jump row, got {rows:?}") };
-        assert_eq!(row.targets, [Pc::from(discovered), linked_target.into()]);
+        let expected_targets = if overlap { vec![Pc::from(linked_target)] } else { vec![discovered.into(), linked_target.into()] };
+        assert_eq!(row.targets, expected_targets);
         assert_eq!(row.completeness, Completeness::Corroborated);
-        assert_eq!(row.evidence.linked_table, None);
+        assert_eq!(row.evidence.linked_table, overlap.then_some(0x1000));
         assert!(row.evidence.conditions.linked_library);
         assert_eq!(restored.functions[0].calls.iter().map(|edge| (edge.target, edge.kind)).collect::<Vec<_>>(),
             [(discovered.into(), EdgeKind::StaticLocal), (linked_target.into(), EdgeKind::IndirectLinked)]);

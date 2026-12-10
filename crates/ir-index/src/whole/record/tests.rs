@@ -302,6 +302,40 @@ fn fp_continuation_use_requires_a_known_output_or_a_concrete_read() -> Result<()
 }
 
 #[test]
+fn trapping_continuation_callee_still_observes_concrete_fp_input() -> Result<(), String> {
+    let abi = &arch_x86::WIN64;
+    let entry = |pc| Address { context: arch_x86::LONG, pc };
+    let mut fs = BTreeMap::from([(entry(12288), parse("fn @observer() -> () {
+        entry:
+            %value: bv128 = read_reg[32, bv128]
+            %zero: bv1 = eq %value, 0:bv128
+            br_if %zero, failed, done
+        failed:
+            trap[4]
+            trap_exit[4]
+        done: ret
+    }")?)]);
+    for (caller, observer, overwrite) in [(4096, 12288, "write_reg[32, bv128] 0:bv128"), (8192, 16384, "")] {
+        fs.insert(entry(caller), parse(&format!("fn @caller() -> () {{
+            entry: call 0:bv32, 20480:bv64, next
+            next: call 0:bv32, {observer}:bv64, done
+            done:
+                {overwrite}
+                ret
+        }}"))?);
+    }
+    let analysis = analyze(&fs, abi)?;
+    let effects = effects::summarize(&fs, &analysis, abi)?;
+    assert!(effects[&entry(12288)].trap);
+    for (caller, fp_used) in [(entry(4096), true), (entry(8192), false)] {
+        let reads = continuation_reads(&fs[&caller], caller, &analysis, abi, |a| effects.get(&a));
+        assert_eq!(reads[&BlockId(0)].contains(&32), fp_used, "{reads:?}");
+    }
+    assert!(analysis.signatures[&entry(8192)].inputs.keys().all(|&r| !abi.is_fp_arg(r)));
+    Ok(())
+}
+
+#[test]
 fn result_use_includes_non_argument_reads_and_survives_may_clobber() -> Result<(), String> {
     let (entry, producer, observer) = (at(0x1000), at(0x2000), at(0x3000));
     let abi = Abi { args: &[], ..AAPCS };

@@ -199,11 +199,13 @@ pub(super) fn reject(
     plans: &mut [Option<Plan<'_>>],
 ) -> Result<Vec<(usize, String)>, String> {
     let flow = Flow::new(f, calls.abi, projection)?;
-    let bank: BTreeSet<_> = plans.iter().flatten().flat_map(|plan| {
+    // Opaque callees can read incoming FP arguments even if they are absent
+    // from every receipt. This is substitution liveness, not ABI input evidence.
+    let bank: BTreeSet<_> = calls.abi.fp_args.iter().copied().chain(plans.iter().flatten().flat_map(|plan| {
         let record = &plan.summary.record;
         record.contract.clobbers.iter().chain(&record.footprint.register_writes).copied().map(RegId)
             .filter(|&reg| calls.abi.is_fp_arg(reg) || calls.abi.is_fp_result(reg))
-    }).collect();
+    })).collect();
     let private = projection == Projection::AbiPrivate;
     let mut result_uses = BTreeMap::new();
     if private {
