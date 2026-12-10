@@ -162,6 +162,9 @@ pub fn verify_witness(
         if abi.inputs != config.inputs {
             return Err("replay named inputs differ from the symbolic ABI inputs".into());
         }
+        if observation.stop_at.is_some() && abi.has_delay_slots != config.has_delay_slots {
+            return Err("witness replay delay-slot policy differs from the symbolic observation".into());
+        }
         sandbox::initial_state(abi, abi_entry)?.registers
     } else {
         BTreeMap::new()
@@ -489,6 +492,12 @@ fn encode(
         return Err("function size exceeds the term budget".into());
     }
     verify(function)?;
+    if config.abi.is_some_and(|(abi, _)| abi.buffers.iter().any(|(_, buffer)| {
+        buffer.uninitialized && buffer.initial_bytes.len() < buffer.size
+    })) {
+        // These reads are unsupported sandbox events, not infeasible memory faults.
+        return Err("symbolic evaluation does not model uninitialized caller-frame buffers".into());
+    }
     let initial = config
         .abi
         .map(|(abi, entry)| sandbox::initial_state(abi, entry))
@@ -569,7 +578,8 @@ fn encode(
         values,
         registers: BTreeMap::new(),
         stop: config.stop_at.map(|at| {
-            StopBoundary::new(at, abi.map_or(config.addr_bits, |abi| abi.config.addr_bits))
+            StopBoundary::new(at, abi.map_or(config.addr_bits, |abi| abi.config.addr_bits),
+                abi.is_some_and(|abi| abi.config.has_delay_slots))
         }),
     };
     let mut enc = Encoder {

@@ -64,6 +64,9 @@ pub struct Executable {
     code: Vec<(u64, u64, u64)>,
     /// Bytes that do not change once the executable is loaded.
     readonly: Vec<(u64, u64)>,
+    eval_readonly: Vec<(u64, u64)>,
+    /// Writable non-code spans with known initial bytes.
+    initial_data: Vec<(u64, u64)>,
     /// Defined function symbols: name and size (zero when unsized).
     pub functions: BTreeMap<Address, (String, u64)>,
     /// Function starts and lengths from the unwind table.
@@ -149,6 +152,7 @@ impl Executable {
         let mut code = Vec::new();
         let mut data_ranges = Vec::new();
         let mut readonly = Vec::new();
+        let mut writable = Vec::new();
         let mut relro = None;
         let mut dynamic = None;
         let mut unwind_header = None;
@@ -178,6 +182,9 @@ impl Executable {
                         }
                         if cursor < memsz { data_ranges.push((start + cursor, start + memsz)); }
                     }
+                    if flags.0 & (elf::PF_X.0 | elf::PF_W.0) == elf::PF_W.0 {
+                        writable.push((start, start + memsz));
+                    }
                     if flags.0 & elf::PF_R.0 != 0 && flags.0 & elf::PF_W.0 == 0 {
                         readonly.push((start, start + memsz));
                     }
@@ -195,12 +202,17 @@ impl Executable {
             return Err("loadable segments overlap".into());
         }
         data_ranges.sort_unstable();
+        let mut writable_sections = Vec::new();
         let mut sections: Vec<_> = file.sections().filter_map(|s| {
             let flags = s.elf_section_header().sh_flags(endian);
             if flags & elf::SHF_ALLOC != elf::SHF_ALLOC || s.size() == 0 { return None; }
-            let name = s.name().ok()?.to_owned();
             let start = base.checked_add(s.address())?;
-            Some((start, start.checked_add(s.size())?, name))
+            let end = start.checked_add(s.size())?;
+            if flags & elf::SHF_WRITE == elf::SHF_WRITE {
+                writable_sections.push((start, end));
+            }
+            let name = s.name().ok()?.to_owned();
+            Some((start, end, name))
         }).collect();
         sections.sort_unstable();
         if !sections.is_empty() {
@@ -229,14 +241,22 @@ impl Executable {
             base, pie, entry: Address { context: LONG, pc: base.wrapping_add(header.e_entry(endian)) },
             memory, data_ranges, sections, code, readonly: Vec::new(), functions: BTreeMap::new(), unwind: BTreeMap::new(),
             constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
+            initial_data: Vec::new(),
+            eval_readonly: Vec::new(),
             rtti_import_vptrs: BTreeMap::new(),
         };
         let (holes, slots) = image.relocate(dynamic, end)?;
+        // RELRO and eager/lazy binding knowledge belong to index analysis.
+        // Runtime opt-in is based on actual section and segment write flags.
+        writable_sections.extend(holes.iter().copied());
+        image.eval_readonly = immutable(readonly.clone(), &writable_sections);
         if let Some((start, len)) = relro {
             readonly.push((start, start + len));
         }
         readonly.extend(slots.iter().filter(|(_, (_, lazy))| *lazy).map(|(&slot, _)| (slot, slot + 8)));
         image.readonly = immutable(readonly, &holes);
+        let unavailable = holes.into_iter().chain(image.code.iter().map(|&(start, end, _)| (start, end))).collect::<Vec<_>>();
+        image.initial_data = immutable(writable, &unavailable);
         image.symbols(&file)?;
         image.linkage_stubs(&file, &slots);
         if let Some((at, len)) = unwind_header {
@@ -536,7 +556,19 @@ impl Executable {
     /// The immutable spans with their loaded bytes.
     /// A span crossing loaded segments yields one piece per segment.
     pub fn readonly(&self) -> Vec<(u64, &[u8])> {
-        self.readonly.iter().flat_map(|&(start, end)| self.memory.iter().filter_map(move |(at, data)| {
+        self.memory_spans(&self.readonly)
+    }
+
+    pub(crate) fn eval_readonly(&self) -> Vec<(u64, &[u8])> {
+        self.memory_spans(&self.eval_readonly)
+    }
+
+    pub(crate) fn initial_data_spans(&self) -> Vec<(u64, &[u8])> {
+        self.memory_spans(&self.initial_data)
+    }
+
+    fn memory_spans(&self, spans: &[(u64, u64)]) -> Vec<(u64, &[u8])> {
+        spans.iter().flat_map(|&(start, end)| self.memory.iter().filter_map(move |(at, data)| {
             let (low, high) = (start.max(*at), end.min(at + data.len() as u64));
             (low < high).then(|| (low, &data[(low - at) as usize..(high - at) as usize]))
         })).collect()
@@ -559,8 +591,8 @@ impl Executable {
     }
 
     pub(crate) fn immutable_bytes(&self, address: u64, len: usize) -> bool {
-        self.readonly.partition_point(|&(start, _)| start <= address).checked_sub(1)
-            .is_some_and(|i| address.checked_add(len as u64).is_some_and(|end| end <= self.readonly[i].1))
+        self.eval_readonly.partition_point(|&(start, _)| start <= address).checked_sub(1)
+            .is_some_and(|i| address.checked_add(len as u64).is_some_and(|end| end <= self.eval_readonly[i].1))
     }
 
     /// File offset and length of each decodable span.
@@ -777,6 +809,8 @@ mod tests {
             digest: String::new(), base: BASE, pie: true, entry: Address { context: LONG, pc: BASE },
             memory: vec![(BASE, data)], data_ranges: vec![(BASE, BASE + 0x1000)], sections: Vec::new(),
             code: Vec::new(), readonly: Vec::new(), functions: BTreeMap::new(),
+            initial_data: Vec::new(),
+            eval_readonly: Vec::new(),
             unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(),
             relocated: 0, unresolved: 0,
             rtti_import_vptrs: BTreeMap::new(),

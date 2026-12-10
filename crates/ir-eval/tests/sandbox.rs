@@ -127,6 +127,7 @@ fn decodes_multiple_call_sites_with_stack_and_link_returns() -> Result<(), Strin
                     name: "decoded".into(),
                     initial_bytes: vec![0xff; plain.len()],
                     size: plain.len(),
+                    uninitialized: false,
                 },
             )];
             let run = evaluate(
@@ -764,6 +765,7 @@ fn prepared_bindings_reject_conflicting_initial_registers() -> Result<(), String
             name: "test".into(),
             initial_bytes: Vec::new(),
             size: 4,
+            uninitialized: false,
         },
     ));
     let entry = at(0x1000);

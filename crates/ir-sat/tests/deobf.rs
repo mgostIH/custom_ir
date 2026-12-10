@@ -373,6 +373,7 @@ fn witness_cannot_replace_fixed_registers_or_prepared_abi_bindings() -> Result<(
             name: "test".into(),
             initial_bytes: Vec::new(),
             size: 8,
+            uninitialized: false,
         },
     ));
     let p = Provenance::new();
@@ -440,6 +441,7 @@ entry:
     ]);
     let sandbox = SandboxConfig {
         pc_reg: Some(pc),
+        has_delay_slots: true,
         stop_at: Some(slot),
         ..abi(64)
     };
@@ -552,6 +554,7 @@ fn branch_pc_does_not_observe_state_after_its_delay_slot() -> Result<(), String>
     p.extend(source(Site::Term(BlockId(0)), ENTRY));
     let sandbox = SandboxConfig {
         stop_at: Some(ENTRY),
+        has_delay_slots: true,
         ..abi(64)
     };
     let concrete = ir_eval::sandbox::evaluate(&f, &p, ENTRY, &sandbox, &mut NoCallees)?;
@@ -723,6 +726,7 @@ branch:
     for take in [0, 1] {
         let sandbox = SandboxConfig {
             stop_at: Some(ENTRY),
+            has_delay_slots: true,
             initial_regs: BTreeMap::from([(X, bits(1, take))]),
             ..abi(64)
         };
@@ -762,6 +766,7 @@ fn stop_detects_delay_slot_wrapping_in_the_address_width() -> Result<(), String>
         p.extend(source(Site::Term(BlockId(0)), jump));
         let sandbox = SandboxConfig {
             stop_at: Some(jump),
+            has_delay_slots: true,
             ..abi(width)
         };
         let concrete = ir_eval::sandbox::evaluate(&f, &p, jump, &sandbox, &mut NoCallees)?;

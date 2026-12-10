@@ -1,0 +1,156 @@
+use std::process::{Command, Output};
+
+pub const DECRYPT: u64 = 0x4010c0;
+pub const RODATA: u64 = 0x402000;
+const TEXT: u64 = 0x401000;
+const DATA: u64 = 0x403000;
+
+pub fn invoke(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(args).output().expect("run custom-ir")
+}
+
+pub fn build_index(elf: &str, index: &str) {
+    let run = invoke(&["inspect", "--elf", elf, "--index-all", "--index-out", index]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+fn u32_at(bytes: &mut [u8], at: usize, n: u32) { bytes[at..at + 4].copy_from_slice(&n.to_le_bytes()); }
+fn u64_at(bytes: &mut [u8], at: usize, n: u64) { bytes[at..at + 8].copy_from_slice(&n.to_le_bytes()); }
+
+fn displacement(code: &mut Vec<u8>, pc: u64, target: u64) {
+    let next = pc + code.len() as u64 + 4;
+    code.extend_from_slice(&i32::try_from(target as i64 - next as i64).expect("rel32").to_le_bytes());
+}
+
+fn caller(pc: u64, target: u64, pointer: Option<u64>, len: u32, key: u8) -> Vec<u8> {
+    let mut code = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp,40
+    if let Some(pointer) = pointer {
+        code.push(0xbf); // mov edi, pointer
+        code.extend_from_slice(&(pointer as u32).to_le_bytes());
+    }
+    code.push(0xbe); // mov esi,len
+    code.extend_from_slice(&len.to_le_bytes());
+    code.push(0xba); // mov edx,key
+    code.extend_from_slice(&u32::from(key).to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x8d, 0x0c, 0x24, 0xe8]); // lea rcx,[rsp]; call rel32
+    displacement(&mut code, pc, target);
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]); // add rsp,40; ret
+    code
+}
+
+pub fn image() -> Vec<u8> {
+    let mut image = vec![0; 0x3d00];
+    image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    image[16..20].copy_from_slice(&[2, 0, 62, 0]); // ET_EXEC, EM_X86_64
+    u32_at(&mut image, 20, 1);
+    u64_at(&mut image, 24, TEXT);
+    u64_at(&mut image, 32, 64);
+    u64_at(&mut image, 40, 0x3400);
+    image[52..64].copy_from_slice(&[64, 0, 56, 0, 3, 0, 64, 0, 7, 0, 6, 0]);
+    for (i, (file, pc, flags, size)) in [(0x1000, TEXT, 5, 0x400), (0x2000, RODATA, 4, 0x80), (0x3000, DATA, 6, 0x10)].into_iter().enumerate() {
+        let at = 64 + i * 56;
+        u32_at(&mut image, at, 1);
+        u32_at(&mut image, at + 4, flags);
+        u64_at(&mut image, at + 8, file);
+        u64_at(&mut image, at + 16, pc);
+        u64_at(&mut image, at + 24, pc);
+        u64_at(&mut image, at + 32, size);
+        u64_at(&mut image, at + 40, size);
+        u64_at(&mut image, at + 48, 0x1000);
+    }
+    for (offset, key, plain) in [(0x2000, 0x5a, &b"Alpha\0"[..]), (0x2020, 0x31, &b"second!\0"[..])] {
+        for (byte, plain) in image[offset..offset + plain.len()].iter_mut().zip(plain) { *byte = *plain ^ key; }
+    }
+    image[0x3000] = 17;
+
+    let (inline_pc, noop, fail, spin, mutate) = (TEXT + 0x100, TEXT + 0x140, TEXT + 0x1c0, TEXT + 0x200, TEXT + 0x240);
+    let mut inline = vec![0x48, 0x83, 0xec, 0x28, 0x48, 0xb8]; // allocate frame; movabs rax,imm64
+    inline.extend(b"Inline\0".iter().map(|b| b ^ 0x69));
+    inline.push(0);
+    inline.extend_from_slice(&[0x48, 0x89, 0x04, 0x24, 0x48, 0x8d, 0x3c, 0x24, 0x31, 0xc0]); // [rsp]=rax; rdi=rsp; eax=0
+    inline.extend_from_slice(&[0x80, 0x34, 0x07, 0x69, 0xff, 0xc0, 0x83, 0xf8, 7, 0x72, 0xf5]); // XOR loop
+    inline.push(0xe8);
+    displacement(&mut inline, inline_pc, noop);
+    inline.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+
+    let mut unavailable = vec![0xe8];
+    displacement(&mut unavailable, fail, 0x406000);
+    unavailable.push(0xc3);
+    let mut call_unavailable = vec![0x41, 0xb8, 0, 0, 0, 0, 0x41, 0xb9, 0, 0, 0, 0]; // mov r8d,0; mov r9d,0
+    call_unavailable.extend(caller(TEXT + 0x190 + call_unavailable.len() as u64, fail, Some(RODATA), 1, 0));
+    let mut mutation = vec![0xfe, 0x05]; // inc byte ptr [rip+disp32]
+    displacement(&mut mutation, mutate, DATA);
+    mutation.extend_from_slice(&[0x0f, 0xb6, 0x05]); // movzx eax,byte ptr [rip+disp32]
+    displacement(&mut mutation, mutate, DATA);
+    mutation.push(0xc3);
+    let frame_read = TEXT + 0x2a0;
+    let frame_alias = TEXT + 0x2b0;
+    let frame_caller = |pc: u64, target: u64| {
+        let mut code = vec![0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0x3c, 0x24, // sub rsp,40; lea rdi,[rsp]
+            0x48, 0x8d, 0x74, 0x24, 0x10, 0xe8]; // lea rsi,[rsp+16]; call rel32
+        displacement(&mut code, pc, target);
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        code
+    };
+
+    let functions = [
+        (TEXT, "first_caller", caller(TEXT, DECRYPT, Some(RODATA), 6, 0x5a)),
+        (TEXT + 0x40, "second_caller", caller(TEXT + 0x40, DECRYPT, Some(RODATA + 0x20), 8, 0x31)),
+        (TEXT + 0x80, "unknown_caller", caller(TEXT + 0x80, DECRYPT, None, 6, 0x5a)),
+        (DECRYPT, "decrypt", vec![0x85, 0xf6, 0x74, 0x14, 0x31, 0xc0, 0x44, 0x0f, 0xb6, 0x04, 0x07,
+            0x41, 0x31, 0xd0, 0x44, 0x88, 0x04, 0x01, 0xff, 0xc0, 0x39, 0xf0, 0x72, 0xee, 0xc3]),
+        (inline_pc, "inline_decode", inline),
+        (noop, "consume", vec![0xc3]),
+        (TEXT + 0x150, "opaque", vec![0x8d, 0x47, 0x01, 0x0f, 0xaf, 0xc7, 0xa8, 1, 0x75, 6,
+            0xb8, 42, 0, 0, 0, 0xc3, 0xb8, 99, 0, 0, 0, 0xc3]), // x*(x+1) is even
+        (TEXT + 0x180, "input_dependent", vec![0x48, 0x89, 0xf8, 0xc3]), // mov rax,rdi; ret
+        (TEXT + 0x190, "caller_unavailable", call_unavailable),
+        (fail, "unavailable", unavailable),
+        (TEXT + 0x1d0, "caller_spin", caller(TEXT + 0x1d0, spin, Some(RODATA), 1, 0)),
+        (spin, "spin", vec![0xeb, 0xfe]),
+        (mutate, "mutate_initial", mutation),
+        (TEXT + 0x280, "undefined_branch", vec![0x0f, 0xaf, 0xc7, 0x74, 1, 0xc3, 0xc3]), // imul makes ZF undefined
+        (frame_read, "read_frame", vec![0x0f, 0xb6, 0x07, 0xc3]), // movzx eax,byte [rdi]; ret
+        (frame_alias, "alias_frame", vec![0xc6, 0x47, 0x10, 0x37, 0x0f, 0xb6, 0x06, 0x48, 0x29, 0xfe, 0xc3]),
+        (TEXT + 0x2c0, "caller_alias_frame", frame_caller(TEXT + 0x2c0, frame_alias)),
+        (TEXT + 0x2e0, "caller_read_frame", frame_caller(TEXT + 0x2e0, frame_read)),
+        (TEXT + 0x300, "backward_stop", vec![0xeb, 4, 0x48, 0x83, 0xc0, 1, 0xeb, 0xfa]),
+    ];
+    let mut strings = vec![0];
+    let mut symbols = vec![0; 24];
+    for (pc, name, code) in functions {
+        let file = (pc - TEXT) as usize + 0x1000;
+        image[file..file + code.len()].copy_from_slice(&code);
+        symbols.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        symbols.extend_from_slice(&[0x12, 0, 1, 0]); // GLOBAL FUNC, .text
+        symbols.extend_from_slice(&pc.to_le_bytes());
+        symbols.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        strings.extend_from_slice(name.as_bytes());
+        strings.push(0);
+    }
+    let section_names = b"\0.text\0.rodata\0.data\0.symtab\0.strtab\0.shstrtab\0";
+    image[0x3600..0x3600 + symbols.len()].copy_from_slice(&symbols);
+    image[0x3900..0x3900 + strings.len()].copy_from_slice(&strings);
+    image[0x3c00..0x3c00 + section_names.len()].copy_from_slice(section_names);
+    for (i, (name, kind, flags, pc, offset, size, link, info, align, entsize)) in [
+        (1, 1, 6, TEXT, 0x1000, 0x400, 0, 0, 16, 0),
+        (7, 1, 2, RODATA, 0x2000, 0x80, 0, 0, 16, 0),
+        (15, 1, 3, DATA, 0x3000, 0x10, 0, 0, 16, 0),
+        (21, 2, 0, 0, 0x3600, symbols.len() as u64, 5, 1, 8, 24),
+        (29, 3, 0, 0, 0x3900, strings.len() as u64, 0, 0, 1, 0),
+        (37, 3, 0, 0, 0x3c00, section_names.len() as u64, 0, 0, 1, 0),
+    ].into_iter().enumerate() {
+        let at = 0x3400 + 64 * (i + 1);
+        u32_at(&mut image, at, name);
+        u32_at(&mut image, at + 4, kind);
+        u64_at(&mut image, at + 8, flags);
+        u64_at(&mut image, at + 16, pc);
+        u64_at(&mut image, at + 24, offset);
+        u64_at(&mut image, at + 32, size);
+        u32_at(&mut image, at + 40, link);
+        u32_at(&mut image, at + 44, info);
+        u64_at(&mut image, at + 48, align);
+        u64_at(&mut image, at + 56, entsize);
+    }
+    image
+}

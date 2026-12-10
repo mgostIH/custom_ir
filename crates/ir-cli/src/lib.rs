@@ -14,6 +14,9 @@ pub mod check;
 mod diff;
 pub mod elf;
 mod emit;
+mod eval;
+mod eval_lift;
+mod eval_status;
 pub mod format;
 mod image_bytes;
 pub mod inspect;
@@ -40,6 +43,7 @@ Commands:
   query    Query an index without lifting: custom-ir query INDEX --who-touches SELECTOR ...
            (the same as custom-ir inspect --query-index INDEX ...)
   read-bytes  Read a bounded byte preview from a supplied guest image
+  eval     Evaluate guest functions or recorded direct call sites in a bounded sandbox
   diff     Compare two whole-image index snapshots without lifting
   scorecard  Extract deterministic evaluation metrics from an index
   mcp      Serve read-only index tools over stdio JSON-RPC
@@ -93,6 +97,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
         Some((Some("read-bytes"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("read-bytes"), _)) => finish("read-bytes", strings(rest).and_then(|args| stdout(|out| image_bytes::run(args, out)))),
+        Some((Some("eval"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("eval"), _)) => finish("eval", strings(rest).and_then(|args| stdout(|out| eval::run(args, out)))),
         Some((Some("diff"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => {
             help(Some(&OsString::from("diff")))
         }
@@ -150,6 +156,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
             }));
         }
         Some((Some("read-bytes"), _)) => image_bytes::USAGE,
+        Some((Some("eval"), _)) => eval::USAGE,
         Some((Some("diff"), _)) => diff::USAGE,
         Some((Some("scorecard"), _)) => scorecard::USAGE,
         Some((Some("mcp"), _)) => mcp::USAGE,

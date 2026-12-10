@@ -9,6 +9,9 @@ use ir_analysis::Pc;
 use ir_index::{FunctionSummary, Header, Index};
 use serde_json::{Value, json};
 
+#[path = "support/eval_elf.rs"]
+mod eval_elf;
+
 fn binary() -> Command { Command::new(env!("CARGO_BIN_EXE_custom-ir")) }
 
 struct TempDir(PathBuf);
@@ -383,4 +386,93 @@ fn truncates_tool_text_at_a_utf8_boundary_without_losing_metadata() {
     assert_eq!(output(&truncated), &output(&full)[..leading]);
     assert_eq!(limited.request("ping", json!({}))["result"], json!({}));
     limited.finish();
+}
+
+#[test]
+fn evaluation_uses_only_the_startup_image_and_matching_active_index() {
+    let dir = TempDir::new();
+    let elf = dir.join("evaluate.elf");
+    let index = dir.join("evaluate.index");
+    let cache = dir.join("evaluate.qidx");
+    let (elf_path, index_path, cache_path) = (path_text(&elf), path_text(&index), path_text(&cache));
+    let mut image = eval_elf::image();
+    fs::write(&elf, &image).expect("ELF fixture");
+    eval_elf::build_index(elf_path, index_path);
+    ir_index::WorkspaceSession::write_query_cache(&index, &cache).expect("cache fixture");
+    let request = json!({"entry":"decrypt",
+        "regs":{"rdi":eval_elf::RODATA,"rsi":6,"rdx":"0x5a"},
+        "buffers":{"rcx":6},"inspect_mem":["rcx:6"]});
+    let batch = json!({"target":"decrypt","max_sites":2});
+
+    let mut missing = Client::start(&["--index", index_path]);
+    for (tool, args) in [("eval_function", &request), ("eval_call_sites", &batch)] {
+        let result = missing.tool(tool, args.clone(), true);
+        assert!(output(&result).contains("no guest image was bound at MCP startup"));
+    }
+    missing.finish();
+    let mut client = Client::start(&["--elf", elf_path, "--index", index_path, "--cache", cache_path]);
+    client.initialize("2025-11-25");
+    let listed = client.request("tools/list", json!({}));
+    for name in ["eval_function", "eval_call_sites"] {
+        let tool = listed["result"]["tools"].as_array().expect("tools")
+            .iter().find(|tool| tool["name"] == name).expect("eval tool listed");
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    }
+    let mut no_index = Client::start(&["--elf", elf_path]);
+    let error = no_index.tool("eval_call_sites", batch.clone(), true);
+    assert!(output(&error).contains("no active index"));
+    assert!(!no_index.tool("eval_function", request.clone(), false)["truncated"].as_bool().expect("not truncated"));
+    no_index.finish();
+    let mut limited = Client::start(&["--elf", elf_path, "--index", index_path, "--max-output-bytes", "125"]);
+    let prefix = limited.tool("eval_function", request.clone(), false);
+    assert_eq!(prefix["truncated"], true);
+    assert_eq!(output(&prefix).len(), 125);
+    limited.finish();
+
+    let last = image.len() - 1;
+    image[last] ^= 1;
+    fs::write(&elf, image).expect("replace backing image after startup");
+    let metadata = client.tool("eval_function", request.clone(), false);
+    let response: Value = serde_json::from_str(output(&metadata)).expect("function JSON");
+    assert_eq!(prefix["original_bytes"], output(&metadata).len());
+    assert!(output(&metadata).starts_with(output(&prefix)));
+    assert_eq!(response["verdict"]["kind"], "Returned", "{response}");
+    assert_eq!(response["entry"], json!([0, eval_elf::DECRYPT]));
+    assert_eq!(response["image_sha1"], metadata["metadata"]["sha1"]);
+    assert_eq!(response["buffers"]["rcx"]["preview"]["hex"], "416c70686100");
+    assert_eq!(response["inspected_memory"][0]["preview"]["utf8"], "Alpha");
+
+    let run: Value = serde_json::from_str(output(&client.tool("eval_call_sites", batch.clone(), false))).expect("batch JSON");
+    assert_eq!(run["image_sha1"], response["image_sha1"]);
+    assert_eq!(run["summary"]["returned"], 2);
+    assert_eq!(run["summary"]["omitted"], 1);
+    assert_eq!(run["call_sites"][1]["call_pc"], json!([0, 0x401057]));
+    assert_eq!(run["call_sites"][1]["preview"]["utf8"], "second!");
+    for (name, args) in [
+        ("eval_function", json!({"entry":"decrypt","path":elf})),
+        ("eval_function", json!({"entry":"decrypt","regs":null})),
+        ("eval_function", json!({"entry":"decrypt","buffers":{"rcx":null}})),
+        ("eval_function", json!({"entry":"decrypt","buffers":{"rcx":65537}})),
+        ("eval_function", json!({"entry":"decrypt","inspect_mem":["rdi:4097"]})),
+        ("eval_function", json!({"entry":"decrypt","stop_at":null})),
+        ("eval_function", json!({"entry":"decrypt","smt_concretize":null})),
+        ("eval_function", json!({"entry":"decrypt","include_initial_data":null})),
+        ("eval_function", json!({"entry":"decrypt","max_steps":1000001})),
+        ("eval_call_sites", json!({"target":"decrypt","elf":elf})),
+        ("eval_call_sites", json!({"target":"decrypt","force":null})),
+        ("eval_call_sites", json!({"target":"decrypt","max_steps":null})),
+        ("eval_call_sites", json!({"target":"decrypt","max_total_steps":10000001})),
+        ("eval_call_sites", json!({"target":"decrypt","max_sites":257})),
+    ] {
+        let response = client.request("tools/call", json!({"name":name,"arguments":args}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    client.finish();
+
+    let mut mismatch = Client::start(&["--elf", elf_path, "--index", index_path]);
+    for (tool, args) in [("eval_function", request), ("eval_call_sites", batch)] {
+        let result = mismatch.tool(tool, args, true);
+        assert!(output(&result).contains("does not match the index"), "{result}");
+    }
+    mismatch.finish();
 }

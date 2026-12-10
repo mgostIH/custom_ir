@@ -1,0 +1,908 @@
+//! Execute a startup-bound guest image with explicit inputs and no host effects.
+use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
+
+use arch_common::{Abi, Lifted, Lifter, PointerDisplacement, RegDesc, ReturnAddress, Window};
+use ir_analysis::Pc;
+use ir_core::{ast::{Bits, Endian, RegId}, provenance::Address};
+use ir_eval::sandbox::{self, BumpAllocatorConfig, BytePreview, CalleeResolver, MemoryRegion, ResolvedFunction, SandboxConfig, SandboxResult, ScratchBufferAlias, ScratchBufferSpec, Verdict};
+use ir_index::{CallArgValue, CallSiteArg, FunctionSummary, WorkspaceSession};
+use ir_sat::deobf::{self, ConcretizeConfig, ConcretizeVerdict};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use crate::{eval_lift, eval_status as status, image_bytes::{self, Image, Options}, inspect::executable};
+
+pub(super) const USAGE: &str = "\
+Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX]
+    --entry TARGET [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
+    [--stop-at PC] [--inspect-mem REG[:LEN]]... [--smt-concretize REG]
+    [--alloc TARGET [--free TARGET]] [common options]
+  or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] --index INDEX
+    --eval-call-sites TARGET [--force] [--max-total-steps N] [--max-sites N] [common options]
+
+Common options: --max-steps N --assume-default-mxcsr --include-initial-data --format text|json
+Default: 100000 IR steps/run, 2000000 steps/batch, at most 256 sites. Buffers: 64 KiB each.
+Only immutable image data is mapped by default. Initial writable data and allocation are opt-in.
+A raw cartridge PC uses the ARM/Thumb pointer convention (set bit zero for Thumb).";
+
+pub(super) const MAX_STEPS: usize = 1_000_000;
+pub(super) const MAX_TOTAL_STEPS: usize = 10_000_000;
+pub(super) const MAX_SITES: usize = 256;
+pub(super) const MAX_BUFFER: usize = 64 << 10;
+pub(super) const MAX_BUFFERS: usize = 8;
+pub(super) const MAX_INSPECTIONS: usize = 8;
+const MAX_REGS: usize = 64;
+const MAX_MAPPED_BYTES: usize = 128 << 20;
+const MAX_INDEX_QUERY_BYTES: usize = 16 << 20;
+const MAX_NAME: usize = 1024;
+const MAX_FUNCTIONS: usize = 64;
+const FRAME_BUFFER: usize = 256;
+// Sandbox scratch backing starts at a 16-byte aligned address. The private
+// binding leaves architectural argument registers free for interior views.
+const SCRATCH_ALIGNMENT: u64 = 16;
+const FRAME_BACKING: RegId = RegId(u16::MAX);
+const FRAME_BACKING_NAME: &str = "caller_frame_backing";
+const IMMUTABLE: &str = "immutable-image-bytes";
+const INITIAL: &str = "initial-data-bytes";
+const INITIAL_CODE: &str = "initial-code-bytes";
+
+const fn default_steps() -> usize { 100_000 }
+const fn default_total_steps() -> usize { 2_000_000 }
+const fn default_sites() -> usize { MAX_SITES }
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Literal {
+    Number(u64),
+    Text(String),
+}
+
+impl Literal {
+    fn validate(&self) -> Result<(), String> {
+        if let Self::Text(text) = self { name(text)?; }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Buffer {
+    Size(usize),
+    Hex(String),
+}
+
+impl Buffer {
+    fn size(&self) -> Result<usize, String> {
+        let size = match self {
+            Self::Size(size) => *size,
+            Self::Hex(hex) if hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit()) => hex.len() / 2,
+            Self::Hex(_) => return Err("buffer hex must contain complete hexadecimal byte pairs".into()),
+        };
+        bounded("buffer size", size, MAX_BUFFER)?;
+        Ok(size)
+    }
+
+    fn spec(&self, name: &str) -> Result<ScratchBufferSpec, String> {
+        let size = self.size()?;
+        let initial_bytes = match self {
+            Self::Size(_) => Vec::new(),
+            Self::Hex(hex) => hex.as_bytes().as_chunks::<2>().0.iter().map(|&[hi, lo]| {
+                let nibble = |b: u8| char::from(b).to_digit(16).expect("validated buffer hex") as u8;
+                nibble(hi) << 4 | nibble(lo)
+            }).collect(),
+        };
+        Ok(ScratchBufferSpec { name: name.into(), initial_bytes, size, uninitialized: false })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SingleOptions {
+    entry: Literal,
+    #[serde(default)]
+    regs: BTreeMap<String, Literal>,
+    #[serde(default)]
+    buffers: BTreeMap<String, Buffer>,
+    #[serde(default = "default_steps")]
+    max_steps: usize,
+    #[serde(default)]
+    assume_default_mxcsr: bool,
+    #[serde(default, deserialize_with = "present")]
+    stop_at: Option<Literal>,
+    #[serde(default)]
+    inspect_mem: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    smt_concretize: Option<String>,
+    #[serde(default)]
+    include_initial_data: bool,
+}
+
+impl SingleOptions {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        self.entry.validate()?;
+        bounded("max_steps", self.max_steps, MAX_STEPS)?;
+        if self.regs.len() > MAX_REGS || self.buffers.len() > MAX_BUFFERS || self.inspect_mem.len() > MAX_INSPECTIONS {
+            return Err(format!("at most {MAX_REGS} registers, {MAX_BUFFERS} buffers, and {MAX_INSPECTIONS} memory inspections are allowed"));
+        }
+        for (reg, value) in &self.regs { name(reg)?; value.validate()?; }
+        for (reg, buffer) in &self.buffers { name(reg)?; buffer.size()?; }
+        for inspection in &self.inspect_mem { inspect_spec(inspection)?; }
+        if let Some(reg) = &self.smt_concretize { name(reg)?; }
+        if let Some(stop) = &self.stop_at { coordinate(stop)?; }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BatchOptions {
+    target: String,
+    #[serde(default)]
+    force: bool,
+    #[serde(default = "default_steps")]
+    max_steps: usize,
+    #[serde(default = "default_total_steps")]
+    max_total_steps: usize,
+    #[serde(default = "default_sites")]
+    max_sites: usize,
+    #[serde(default)]
+    assume_default_mxcsr: bool,
+    #[serde(default)]
+    include_initial_data: bool,
+}
+
+impl BatchOptions {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        name(&self.target)?;
+        bounded("max_steps", self.max_steps, MAX_STEPS)?;
+        bounded("max_total_steps", self.max_total_steps, MAX_TOTAL_STEPS)?;
+        bounded("max_sites", self.max_sites, MAX_SITES)
+    }
+}
+
+fn bounded(what: &str, value: usize, limit: usize) -> Result<(), String> {
+    if !(1..=limit).contains(&value) { return Err(format!("{what} must be in 1..={limit}")); }
+    Ok(())
+}
+
+fn name(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() || text.len() > MAX_NAME || !text.chars().all(image_bytes::printable) {
+        return Err(format!("expected a printable, nonempty name or literal of at most {MAX_NAME} bytes"));
+    }
+    Ok(())
+}
+
+fn inspect_spec(text: &str) -> Result<(&str, usize), String> {
+    let (reg, len) = text.split_once(':').map_or((text, None), |(reg, len)| (reg, Some(len)));
+    name(reg)?;
+    let len = len.map_or(Ok(image_bytes::DEFAULT_LENGTH), str::parse).map_err(|_| "invalid inspection length")?;
+    image_bytes::check_length(len)?;
+    Ok((reg, len))
+}
+
+fn coordinate(value: &Literal) -> Result<(u64, Option<u32>), String> {
+    match value {
+        Literal::Number(value) => Ok((*value, None)),
+        Literal::Text(value) => {
+            name(value)?;
+            let (pc, context) = value.split_once("/ctx").map_or((value.as_str(), None), |(pc, ctx)| (pc, Some(ctx)));
+            let pc = image_bytes::parse_address(pc).ok_or("expected a hexadecimal PC")?;
+            let context = context.map(str::parse).transpose().map_err(|_| "invalid PC context")?;
+            Ok((pc, context))
+        }
+    }
+}
+
+struct Guest<'a, 'e> {
+    image: &'a Image,
+    cartridge: Option<gba_image::ExecutableRom<'e, 'a>>,
+    lifter: &'static dyn Lifter,
+    abi: &'static Abi<'static>,
+}
+
+impl<'a, 'e> Guest<'a, 'e> {
+    fn new(image: &'a Image, elf: Option<&'e gba_image::Elf<'e>>) -> Result<Self, String> {
+        let (lifter, abi): (&dyn Lifter, _) = match image {
+            Image::Pe(_) => (&arch_x86::X86, &arch_x86::WIN64),
+            Image::Elf(_) => (&arch_x86::X86, &arch_x86::SYSV),
+            Image::Real { .. } => (&arch_gba::Gba, &arch_gba::AAPCS),
+            Image::N64 { .. } => (&arch_mips::Vr4300, &arch_mips::O32),
+        };
+        let cartridge = match (image, elf) {
+            (Image::Real { bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
+            _ => None,
+        };
+        Ok(Self { image, cartridge, lifter, abi })
+    }
+
+    fn register(&self, text: &str) -> Result<RegDesc, String> {
+        (0..=u16::from(u8::MAX)).filter_map(|id| self.lifter.register(RegId(id)))
+            .find(|r| r.name.trim_start_matches('$').eq_ignore_ascii_case(text.trim_start_matches('$')))
+            .ok_or_else(|| format!("unknown architectural register {text:?}"))
+    }
+
+    fn reg_name(&self, id: RegId) -> Result<&'static str, String> {
+        self.lifter.register(id).map(|reg| reg.name).ok_or_else(|| format!("unknown register ID {}", id.0))
+    }
+
+    fn code_pc(&self, raw: u64, context: Option<u32>) -> Result<Address, String> {
+        let pointer = if matches!(self.image, Image::Real { .. }) && context == Some(arch_gba::THUMB.0) { raw | 1 } else { raw };
+        let mut at = (self.abi.code_pointer)(pointer).ok_or_else(|| format!("invalid guest code pointer {raw:#x}"))?;
+        if let Some(context) = context { at.context.0 = context; }
+        Ok(at)
+    }
+
+    fn symbol(&self, text: &str) -> Result<Address, String> {
+        match self.image {
+            Image::Elf(image) => executable::elf_symbol(image, text),
+            Image::Pe(image) => executable::pe_symbol(image, text),
+            Image::Real { .. } => {
+                let rom = self.cartridge.as_ref().ok_or("cartridge symbols require a matched image directory or index")?;
+                let selected = rom.select(&[text.to_owned()], &[], None)?;
+                let &[entry] = selected.roots.as_slice() else { return Err(format!("ambiguous cartridge symbol {text:?}")); };
+                Ok(entry)
+            }
+            Image::N64 { .. } => Err(format!("symbol {text:?} needs a matching index")),
+        }
+    }
+
+    fn select(&self, value: &Literal, index: Option<&mut WorkspaceSession>) -> Result<Address, String> {
+        let text = match value {
+            Literal::Number(raw) => return self.code_pc(*raw, None),
+            Literal::Text(text) => text,
+        };
+        let coordinate = coordinate(value);
+        if coordinate.is_ok() && (text.starts_with(|c: char| c.is_ascii_digit()) || text.contains("/ctx")) {
+            return self.select_pc(coordinate?, index);
+        }
+        if let Some(index) = index {
+            match indexed_function(index, text) {
+                Ok(row) => return Ok(row.function.entry.into()),
+                Err(error) if !error.starts_with("no indexed function or target matching") => return Err(error),
+                Err(_) => (),
+            }
+        }
+        self.symbol(text).or_else(|error| match coordinate {
+            Ok((pc, context)) => self.code_pc(pc, context),
+            Err(_) => Err(error),
+        })
+    }
+
+    fn select_pc(&self, (pc, context): (u64, Option<u32>), index: Option<&mut WorkspaceSession>) -> Result<Address, String> {
+        if context.is_none() && matches!(self.image, Image::Real { .. }) {
+            if let Some(cartridge) = &self.cartridge {
+                let selected = cartridge.select(&[], &[pc], None)?;
+                return selected.roots.first().copied().ok_or_else(|| "no executable cartridge entry".into());
+            }
+            if pc & 1 == 0 && let Some(index) = index {
+                match indexed_function(index, &format!("{pc:#x}")) {
+                    Ok(row) => return Ok(row.function.entry.into()),
+                    Err(error) if !error.starts_with("no indexed function or target matching") => return Err(error),
+                    Err(_) => (),
+                }
+            }
+        }
+        self.code_pc(pc, context)
+    }
+
+    fn x86(&self) -> bool { matches!(self.image, Image::Elf(_) | Image::Pe(_)) }
+
+    fn decode(&self, root: Address, at: Address) -> Result<Option<Lifted>, String> {
+        let mut unit = match self.image {
+            Image::Pe(image) => image.decode_scoped(root, at, self.lifter),
+            Image::Elf(image) => executable::elf_decode(image, root, at, self.lifter),
+            Image::N64 { image, .. } => image.decode(at, None),
+            Image::Real { bytes, .. } => {
+                if let Some(rom) = &self.cartridge { return rom.decode(at, self.lifter); }
+                let Some(offset) = at.pc.checked_sub(gba_image::ROM).and_then(|off| usize::try_from(off).ok()) else { return Ok(None); };
+                let end = if at.pc < gba_image::OVERLAY_START && at.context == arch_gba::ARM {
+                    bytes.len().min(gba_image::OVERLAY_START as usize - gba_image::ROM as usize)
+                } else if at.pc >= gba_image::HEADER_END { bytes.len() } else { return Ok(None); };
+                let Some(window) = bytes.get(offset..end).filter(|bytes| !bytes.is_empty()) else { return Ok(None); };
+                self.lifter.lift(Window { address: at, bytes: window }).map(Some)
+            }
+        }?;
+        if self.x86() && let Some(unit) = &mut unit { status::guard(unit); }
+        Ok(unit)
+    }
+
+    fn config(&self, max_steps: usize, assume_mxcsr: bool, initial_data: bool, entry: Address) -> Result<SandboxConfig, String> {
+        let (endian, link_reg, encode_return_pointer) = match self.abi.return_address {
+            ReturnAddress::Stack { endian, .. } => (endian, None, None),
+            ReturnAddress::Interwork { reg } => (Endian::Little, Some(reg), Some(interwork_return as fn(Address) -> Option<u64>)),
+            ReturnAddress::Link { reg, .. } => (Endian::Big, Some(reg), None),
+            ReturnAddress::None => return Err("guest ABI has no return address model".into()),
+        };
+        if assume_mxcsr && !self.x86() { return Err("default MXCSR applies only to x86 guests".into()); }
+        let mut config = SandboxConfig {
+            addr_bits: self.abi.pointer_width.bits(), sign_extended_pointers: matches!(self.abi.pointer_displacement, PointerDisplacement::SignExtended(_)),
+            endian, sp_reg: self.abi.stack_pointer, link_reg, encode_return_pointer, pc_reg: self.abi.program_counter,
+            has_delay_slots: matches!(self.image, Image::N64 { .. }),
+            max_steps, assume_default_mxcsr: assume_mxcsr, mxcsr_reg: self.x86().then_some(arch_x86::MXCSR), ..Default::default()
+        };
+        if self.x86() {
+            for id in status::FLAGS.into_iter().filter_map(status::validity) {
+                config.initial_regs.insert(id, Bits::from_u64(ir_core::ast::Width::B1, 1));
+            }
+        }
+        let home = self.abi.call_stack_home;
+        if home != 0 {
+            let prepared = sandbox::initial_state(&config, entry)?;
+            let start = prepared.registers[&config.sp_reg].low_u64() + u64::from(self.abi.call_return_stack_adjust);
+            config.regions.push(MemoryRegion { start, bytes: vec![0; usize::from(home)], writable: true, name: "ABI register home area".into() });
+        }
+        let (immutable, initial) = match self.image {
+            Image::Pe(image) => (image.eval_readonly(), if initial_data { image.initial_data_spans() } else { Vec::new() }),
+            Image::Elf(image) => (image.eval_readonly(), if initial_data { image.initial_data_spans() } else { Vec::new() }),
+            Image::Real { bytes, .. } => (bytes.get((gba_image::FOLDABLE_START - gba_image::ROM) as usize..)
+                .map_or_else(Vec::new, |data| vec![(gba_image::FOLDABLE_START, data)]), Vec::new()),
+            Image::N64 { image, .. } => {
+                if initial_data {
+                    // This entire boot span is decodable. Writes would invalidate
+                    // the image-backed instruction fetch and cached lifts.
+                    let range = image.kernel_range();
+                    let start = crate::n64::image::BOOT_START;
+                    let bytes = &image.normalized[start..start + (range.end - range.start) as usize];
+                    config.regions.push(MemoryRegion { start: range.start, bytes: bytes.to_vec(),
+                        writable: false, name: INITIAL_CODE.into() });
+                }
+                (Vec::new(), Vec::new())
+            }
+        };
+        let mut remaining = MAX_MAPPED_BYTES;
+        for (spans, writable, label) in [(immutable, false, IMMUTABLE), (initial, true, INITIAL)] {
+            for (start, bytes) in spans {
+                remaining = remaining.checked_sub(bytes.len()).ok_or("guest image mappings exceed the 128 MiB eval cap")?;
+                config.regions.push(MemoryRegion { start, bytes: bytes.to_vec(), writable, name: label.into() });
+            }
+        }
+        Ok(config)
+    }
+}
+
+fn interwork_return(at: Address) -> Option<u64> {
+    match at.context {
+        arch_gba::ARM => Some(at.pc),
+        arch_gba::THUMB => Some(at.pc | 1),
+        _ => None,
+    }
+}
+
+fn cartridge_elf(image: &Image) -> Result<Option<gba_image::Elf<'_>>, String> {
+    match image {
+        Image::Real { elf: Some(elf), .. } => gba_image::parse_elf(elf).map(Some),
+        Image::Pe(_) | Image::Elf(_) | Image::Real { elf: None, .. } | Image::N64 { .. } => Ok(None),
+    }
+}
+
+struct Resolver<'g, 'a, 'e> {
+    guest: &'g Guest<'a, 'e>,
+    functions: BTreeMap<Address, Option<ResolvedFunction>>,
+}
+
+impl CalleeResolver for Resolver<'_, '_, '_> {
+    fn resolve(&mut self, entry: Address) -> Result<Option<ResolvedFunction>, String> {
+        if let Some(body) = self.functions.get(&entry) { return Ok(body.clone()); }
+        if self.functions.len() >= MAX_FUNCTIONS { return Ok(None); }
+        // Do not fold memory: the sandbox must check every access against its own mappings.
+        let resolved = eval_lift::body(entry, self.guest.abi.pointer_width, self.guest.x86(),
+            |at| self.guest.decode(entry, at))?;
+        self.functions.insert(entry, resolved.clone());
+        Ok(resolved)
+    }
+}
+
+fn registrations(guest: &Guest<'_, '_>, regs: &BTreeMap<RegId, Bits>) -> BTreeMap<&'static str, String> {
+    regs.iter().filter_map(|(&id, bits)| {
+        if guest.x86() && status::validity(id).and_then(|shadow| regs.get(&shadow)).is_some_and(|valid| valid.low_u64() == 0) {
+            return None;
+        }
+        Some((guest.reg_name(id).ok()?, bits_text(bits)))
+    }).collect()
+}
+
+fn bits_text(bits: &Bits) -> String {
+    match bits.as_biguint() {
+        None => format!("{:#x}", bits.low_u64()),
+        Some(value) => format!("{value:#x}"),
+    }
+}
+
+fn declared_verdict(v: &Verdict) -> Value {
+    let memory = |kind, addr, size, pc: Option<Address>| json!({"kind":kind, "address":addr, "size":size, "pc":pc.map(Pc::from)});
+    match v {
+        Verdict::Returned => json!({"kind":"Returned"}),
+        Verdict::StoppedAtPc => json!({"kind":"StoppedAtPc"}),
+        Verdict::Trapped { reason, pc } => json!({"kind":"Trapped", "reason":format!("{reason:?}"), "pc":pc.map(Pc::from)}),
+        Verdict::UnmodeledCall { target, pc } => json!({"kind":"UnmodeledCall", "target":Pc::from(*target), "pc":pc.map(Pc::from)}),
+        Verdict::UnmodeledEvent { detail, pc } => json!({"kind":"UnmodeledEvent", "detail":detail, "pc":pc.map(Pc::from)}),
+        Verdict::CallDepthLimit { depth, pc } => json!({"kind":"CallDepthLimit", "depth":depth, "pc":pc.map(Pc::from)}),
+        Verdict::StepLimit { pc } => json!({"kind":"StepLimit", "pc":pc.map(Pc::from)}),
+        Verdict::UnmappedRead { addr, size, pc } => memory("UnmappedRead", addr, size, *pc),
+        Verdict::UnmappedWrite { addr, size, pc } => memory("UnmappedWrite", addr, size, *pc),
+        Verdict::ReadOnlyWrite { addr, size, pc } => memory("ReadOnlyWrite", addr, size, *pc),
+    }
+}
+
+fn preview(bytes: &[u8], limit: usize) -> Value {
+    let prefix = &bytes[..bytes.len().min(limit)];
+    let BytePreview { hex, utf8, utf16le } = BytePreview::new(prefix, limit);
+    let safe = |text: &str| !text.is_empty() && text.chars().all(image_bytes::printable);
+    let utf8 = match prefix.iter().position(|&b| b == 0) {
+        Some(end) => std::str::from_utf8(&prefix[..end]).ok().filter(|s| safe(s)).map(str::to_owned),
+        None => utf8.filter(|s| safe(s)),
+    };
+    let words = prefix.as_chunks::<2>().0;
+    let utf16le = match words.iter().position(|word| *word == [0, 0]) {
+        Some(end) => char::decode_utf16(words[..end].iter().copied().map(u16::from_le_bytes))
+            .collect::<Result<String, _>>().ok().filter(|s| safe(s)),
+        None => utf16le.filter(|s| safe(s)),
+    };
+    json!({"hex":hex, "utf8":utf8, "utf16le":utf16le})
+}
+
+fn buffers<'a>(run: &SandboxResult<'a>) -> BTreeMap<&'a str, Value> {
+    run.state.buffers.iter().filter_map(|(&name, buffer)| {
+        if name == FRAME_BACKING_NAME { return None; }
+        let bytes = run.state.memory.read_memory(buffer.addr, buffer.size.min(image_bytes::MAX_LENGTH + 1))?;
+        let truncated = bytes.len() > image_bytes::MAX_LENGTH;
+        Some((name, json!({"address":buffer.addr, "size":buffer.size,
+            "length":bytes.len().min(image_bytes::MAX_LENGTH), "truncated":truncated,
+            "stopped_at_uninitialized_byte": !truncated && bytes.len() < buffer.size,
+            "preview":preview(bytes, image_bytes::MAX_LENGTH)})))
+    }).collect()
+}
+
+fn memory(run: &SandboxResult<'_>, reg: RegDesc, len: usize, addr_bits: u16) -> Value {
+    let Some(address) = run.state.registers.get(&reg.id).filter(|bits| bits.width().bits() == addr_bits).map(Bits::low_u64) else {
+        return json!({"register":reg.name, "requested_length":len, "error":"register has no known pointer-width value"});
+    };
+    let Some(first) = run.state.memory.read_memory(address, len) else {
+        return json!({"register":reg.name, "address":address, "requested_length":len, "error":"unmapped guest address"});
+    };
+    let mut additional = Vec::new();
+    if first.len() < len {
+        let mut read = first.len();
+        while let Some(next) = address.checked_add(read as u64)
+            .and_then(|at| run.state.memory.read_memory(at, len - read)).filter(|bytes| !bytes.is_empty()) {
+            if additional.is_empty() { additional.extend_from_slice(first); }
+            additional.extend_from_slice(next);
+            read += next.len();
+        }
+    }
+    let bytes = if additional.is_empty() { first } else { &additional };
+    json!({"register":reg.name, "address":address, "requested_length":len, "length":bytes.len(), "preview":preview(bytes, len)})
+}
+
+fn contracts(guest: &Guest<'_, '_>, config: &SandboxConfig, initial_data: bool) -> Value {
+    json!({"abi":guest.abi.name, "immutable_image_bytes":IMMUTABLE,
+        "initial_code_bytes":(initial_data && config.has_delay_slots).then_some(INITIAL_CODE),
+        "initial_data_bytes":(initial_data && guest.x86()).then_some(INITIAL),
+        "initial_data_copy_on_write":initial_data && guest.x86(),
+        "assume_default_mxcsr":config.assume_default_mxcsr, "stack_bytes":config.stack_size,
+        "register_home_bytes":guest.abi.call_stack_home, "max_call_depth":config.max_call_depth,
+        "undefined_status_is_not_observed":guest.x86(),
+        "max_lifted_functions":MAX_FUNCTIONS, "stop_at":config.stop_at.map(Pc::from),
+        "allocator":config.allocator.as_ref().map(|alloc| json!({"kind":"private-bump", "heap_base":alloc.heap_base,
+            "heap_size":alloc.heap_size, "alloc_entries":alloc.alloc_entries.iter().copied().map(Pc::from).collect::<Vec<_>>(),
+            "free_entries":alloc.free_entries.iter().copied().map(Pc::from).collect::<Vec<_>>()}))})
+}
+
+fn smt(guest: &Guest<'_, '_>, body: &ResolvedFunction, entry: Address, cfg: &SandboxConfig, reg: RegDesc,
+    resolver: &mut impl CalleeResolver) -> Value {
+    if guest.x86() && status::may_be_undefined(&body.function, reg.id) {
+        return json!({"register":reg.name, "verdict":{"kind":"Unknown", "reason":"output status bit may be undefined", "solver_calls":0}});
+    }
+    let mut observation = ConcretizeConfig { abi: Some((cfg, entry)), addr_bits: cfg.addr_bits, stop_at: cfg.stop_at,
+        output_reg: reg.id, output_width: Some(reg.width), ..Default::default() };
+    observation.limits.max_steps = observation.limits.max_steps.min(cfg.max_steps);
+    let result = deobf::concretize_output(&body.function, &body.provenance, &observation);
+    let mut witness = |inputs: &deobf::WitnessInputs, value: &Bits| {
+        deobf::verify_witness(&body.function, &body.provenance, entry, cfg.clone(), resolver, &observation, (inputs, value))?;
+        Ok::<_, String>(json!({"inputs":registrations(guest, inputs), "value":bits_text(value)}))
+    };
+    let report = match result {
+        ConcretizeVerdict::Unique { value, witness_inputs, solver_calls } => match witness(&witness_inputs, &value) {
+            Ok(witness) => json!({"kind":"Unique", "value":bits_text(&value), "witness":witness, "solver_calls":solver_calls}),
+            Err(reason) => unknown_witness(&reason, solver_calls),
+        },
+        ConcretizeVerdict::Ambiguous { witness_a: (a, av), witness_b: (b, bv), solver_calls } => {
+            match witness(&a, &av).and_then(|a| witness(&b, &bv).map(|b| (a, b))) {
+                Ok((a, b)) => json!({"kind":"Ambiguous", "witness_a":a, "witness_b":b, "solver_calls":solver_calls}),
+                Err(reason) => unknown_witness(&reason, solver_calls),
+            }
+        }
+        ConcretizeVerdict::Unfeasible { solver_calls } => json!({"kind":"Unfeasible", "solver_calls":solver_calls}),
+        ConcretizeVerdict::Unknown { reason, solver_calls } => json!({"kind":"Unknown", "reason":reason, "solver_calls":solver_calls}),
+    };
+    json!({"register":reg.name, "verdict":report})
+}
+
+fn unknown_witness(reason: &str, solver_calls: usize) -> Value {
+    json!({"kind":"Unknown", "reason":format!("witness replay failed: {reason}"), "solver_calls":solver_calls})
+}
+
+#[derive(Default)]
+struct Allocator {
+    alloc: Option<Literal>,
+    free: Option<Literal>,
+}
+
+pub(super) fn single(image: &Image, index: Option<&mut WorkspaceSession>, opts: &SingleOptions) -> Result<Value, String> {
+    single_with_allocator(image, index, opts, Allocator::default())
+}
+
+fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>, opts: &SingleOptions, allocator: Allocator) -> Result<Value, String> {
+    if let Some(index) = &index { image.check_index(index.header())?; }
+    let elf = cartridge_elf(image)?;
+    let guest = Guest::new(image, elf.as_ref())?;
+    let entry = guest.select(&opts.entry, index.as_deref_mut())?;
+    let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data, entry)?;
+    if let Some(stop) = &opts.stop_at {
+        let (pc, context) = coordinate(stop)?;
+        // An untagged cartridge stop PC uses the entry's instruction mode.
+        cfg.stop_at = Some(if matches!(image, Image::Real { .. }) && pc & 1 == 0 && context.is_none() {
+            let raw = if entry.context == arch_gba::THUMB { pc | 1 } else { pc };
+            guest.code_pc(raw, None)?
+        } else { guest.code_pc(pc, context)? });
+    }
+    if let Some(alloc) = &allocator.alloc {
+        let alloc = guest.select(alloc, index.as_deref_mut())?;
+        let free = allocator.free.as_ref().map(|free| guest.select(free, index)).transpose()?;
+        cfg.allocator = Some(BumpAllocatorConfig { alloc_entries: vec![alloc], free_entries: free.into_iter().collect(),
+            size_arg_reg: guest.abi.args[0], result_reg: guest.abi.results[0], heap_base: if cfg.addr_bits == 64 && !cfg.sign_extended_pointers {
+                0x7100_0000_0000
+            } else { 0x7100_0000 }, heap_size: 1 << 20 });
+    }
+    let mut used = BTreeSet::new();
+    for (name, value) in &opts.regs {
+        let reg = guest.register(name)?;
+        bind(&cfg, &mut used, reg)?;
+        let bits = match value {
+            Literal::Text(text) => Bits::parse(reg.width, text)?,
+            Literal::Number(word) => number(reg, *word)?,
+        };
+        cfg.initial_regs.insert(reg.id, bits);
+    }
+    for (name, buffer) in &opts.buffers {
+        let reg = guest.register(name)?;
+        bind(&cfg, &mut used, reg)?;
+        if !guest.abi.args.contains(&reg.id) { return Err(format!("{} is not an ABI integer argument register", reg.name)); }
+        cfg.buffers.push((reg.id, buffer.spec(reg.name)?));
+    }
+    cfg.buffers.sort_unstable_by_key(|(reg, _)| *reg);
+    let inspections = opts.inspect_mem.iter().map(|text| {
+        let (reg, len) = inspect_spec(text)?;
+        Ok((guest.register(reg)?, len))
+    }).collect::<Result<Vec<_>, String>>()?;
+    let concretize = opts.smt_concretize.as_deref().map(|reg| guest.register(reg)).transpose()?;
+    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new() };
+    let body = resolver.resolve(entry)?.ok_or_else(|| format!("no executable body at {}", Pc::from(entry)))?;
+    let run = sandbox::evaluate(&body.function, &body.provenance, entry, &cfg, &mut resolver)?;
+    let checked = concretize.map(|reg| smt(&guest, &body, entry, &cfg, reg, &mut resolver));
+    let inputs = json!({"registers":registrations(&guest, &cfg.initial_regs), "buffers":cfg.buffers.iter().map(|(_, buffer)| {
+        json!({"name":buffer.name, "size":buffer.size, "initial":preview(&buffer.initial_bytes, image_bytes::MAX_LENGTH),
+            "initial_length":buffer.initial_bytes.len()})
+    }).collect::<Vec<_>>()});
+    let inspected: Vec<_> = inspections.into_iter().map(|(reg, len)| memory(&run, reg, len, cfg.addr_bits)).collect();
+    Ok(json!({"image_sha1":image.digest(), "entry":Pc::from(entry), "inputs":inputs, "steps":run.steps,
+        "verdict":declared_verdict(&run.verdict), "final_regs":registrations(&guest, &run.state.registers), "buffers":buffers(&run),
+        "inspected_memory":inspected, "contracts":contracts(&guest, &cfg, opts.include_initial_data), "smt_concretization":checked}))
+}
+
+fn bind(cfg: &SandboxConfig, used: &mut BTreeSet<RegId>, reg: RegDesc) -> Result<(), String> {
+    if reg.id == cfg.sp_reg || Some(reg.id) == cfg.link_reg || Some(reg.id) == cfg.pc_reg || !used.insert(reg.id) {
+        return Err(format!("conflicting or reserved input register {}", reg.name));
+    }
+    Ok(())
+}
+
+fn number(reg: RegDesc, word: u64) -> Result<Bits, String> {
+    if word.checked_shr(u32::from(reg.width.bits())).is_some_and(|high| high != 0) {
+        return Err(format!("value {word:#x} does not fit {} ({})", reg.name, reg.width));
+    }
+    Ok(Bits::from_u64(reg.width, word))
+}
+
+#[derive(Deserialize)]
+struct IndexedFunction { version: u32, function: FunctionSummary }
+
+fn indexed_function(index: &mut WorkspaceSession, selector: &str) -> Result<IndexedFunction, String> {
+    index_query(index, "--function", selector)
+}
+
+fn index_query<T: DeserializeOwned>(index: &mut WorkspaceSession, query: &str, selector: &str) -> Result<T, String> {
+    struct Capped(Vec<u8>);
+    impl Write for Capped {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > MAX_INDEX_QUERY_BYTES - self.0.len() {
+                return Err(io::Error::other("index query exceeds the eval evidence byte cap"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut out = Capped(Vec::new());
+    index.query_json(query, Some(selector), &mut out)?;
+    serde_json::from_slice(&out.0).map_err(|err| format!("cannot decode indexed evaluation evidence: {err}"))
+}
+
+#[derive(Deserialize)]
+struct Sites { target: Pc, call_sites: Vec<Site>, call_args_truncated: bool }
+
+#[derive(Deserialize)]
+struct Site { caller: Pc, caller_name: String, call_pc: Pc, args: Vec<CallSiteArg>, #[serde(default)] call_args_truncated: bool }
+
+#[derive(Clone, Copy, Serialize)]
+struct EvidenceProvenance { declared: bool, proved_receipt: bool, linked_library: bool }
+
+impl From<&FunctionSummary> for EvidenceProvenance {
+    fn from(row: &FunctionSummary) -> Self {
+        Self { declared: row.declared, proved_receipt: row.proved_receipt, linked_library: row.linked_library }
+    }
+}
+
+fn lifted_inputs(guest: &Guest<'_, '_>, entry: Address, body: &ResolvedFunction) -> Result<Vec<u16>, String> {
+    let analysis = ir_analysis::analyze_bounded(&BTreeMap::from([(entry, (*body.function).clone())]), guest.abi, 100_000)?;
+    let signature = analysis.signatures.get(&entry).ok_or("no lifted entry signature")?;
+    Ok(signature.inputs.keys().filter(|&&id| guest.abi.is_arg_register(id)).map(|id| id.0).collect())
+}
+
+pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOptions) -> Result<Value, String> {
+    image.check_index(index.header())?;
+    let elf = cartridge_elf(image)?;
+    let guest = Guest::new(image, elf.as_ref())?;
+    let mut image_selector = None;
+    let lookup = indexed_function(index, &opts.target).or_else(|error| {
+        if !error.starts_with("no indexed function or target matching") { return Err(error); }
+        let Ok(at) = guest.symbol(&opts.target) else { return Err(error); };
+        // A bodyless target's name may survive only in the image. Still
+        // require indexed call-site evidence and recheck eligibility by PC.
+        indexed_function(index, image_selector.insert(Pc::from(at).to_string()))
+    });
+    let target = match lookup {
+        Ok(row) => Some(row),
+        Err(error) if error.ends_with(": no indexed body") => None,
+        Err(error) => return Err(error),
+    };
+    let mut blockers = Vec::new();
+    if let Some(IndexedFunction { version, function: f }) = &target {
+        if *version < 19 { return Err("call-site evaluation requires a V19 or newer index".into()); }
+        for (set, flag) in [(f.unmodeled, "unmodeled"), (f.effects.device_read, "device_read"),
+            (f.effects.device_write, "device_write"), (f.effects.barrier, "barrier"),
+            (f.effects.unknown_call, "unknown_call"), (f.failure.is_some(), "failure"), (f.declared, "declared")] {
+            if set { blockers.push(flag); }
+        }
+    } else {
+        blockers.push("missing_function_summary");
+    }
+    if !opts.force && !blockers.is_empty() {
+        return Err(format!("target {:?} is not eligible: {}; use --force to override indexed eligibility only",
+            opts.target, blockers.join(", ")));
+    }
+    let selector = target.as_ref().map(|row| row.function.entry.to_string())
+        .or(image_selector).unwrap_or_else(|| opts.target.clone());
+    let mut sites: Sites = index_query(index, "--call-sites", &selector)?;
+    if target.as_ref().is_some_and(|row| row.function.entry != sites.target) { return Err("indexed call-site target changed".into()); }
+    let entry: Address = sites.target.into();
+    let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data, entry)?;
+    let mut contracts = contracts(&guest, &cfg, opts.include_initial_data);
+    contracts["caller_frame"] = json!({"initial_contents":"unknown", "bytes_after_last_pointer":FRAME_BUFFER,
+        "max_bytes":MAX_BUFFER, "relative_offsets":"preserved"});
+    contracts["declared_index_evidence"] = json!("conditional on indexed declarations; execution uses guest bytes");
+    let target_provenance = target.as_ref().map(|row| EvidenceProvenance::from(&row.function));
+    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new() };
+    let mut body = None;
+    let lifted_inputs = if target.is_none() && !sites.call_sites.is_empty() {
+        body = Some(resolver.resolve(entry)?);
+        body.as_ref().and_then(Option::as_ref).map(|body| lifted_inputs(&guest, entry, body))
+    } else { None };
+    contracts["required_inputs_source"] = json!(if target.is_some() { Some("indexed-summary") }
+        else if lifted_inputs.is_some() { Some("lifted-register-live-ins") } else { None });
+    let mut callers = BTreeMap::new();
+    let mut rows = Vec::new();
+    let (mut steps, mut returned, mut skipped) = (0, 0, 0);
+    sites.call_sites.sort_by_key(|s| (s.caller, s.call_pc));
+    let omitted = sites.call_sites.len().saturating_sub(opts.max_sites);
+    for site in sites.call_sites.into_iter().take(opts.max_sites) {
+        cfg.initial_regs.retain(|id, _| guest.lifter.register(*id).is_none());
+        cfg.buffers.clear();
+        cfg.buffer_aliases.clear();
+        cfg.max_steps = opts.max_steps.min(opts.max_total_steps - steps);
+        let provenance = match callers.entry(site.caller) {
+            std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let caller = indexed_function(index, &site.caller.to_string())?;
+                *slot.insert(EvidenceProvenance::from(&caller.function))
+            }
+        };
+        let mut row = json!({"caller":site.caller, "caller_name":site.caller_name, "call_pc":site.call_pc,
+            "inputs":site.args, "call_args_truncated":site.call_args_truncated, "caller_provenance":provenance,
+            "steps":0, "output_regs":{}, "buffers":{}, "preview":null});
+        let eligibility = if cfg.max_steps == 0 {
+            Err("total step budget exhausted".into())
+        } else if let Some(target) = &target {
+            site_inputs(&guest, &mut cfg, &target.function.inputs, &site)
+        } else {
+            match &lifted_inputs {
+                Some(Ok(inputs)) => site_inputs(&guest, &mut cfg, inputs, &site),
+                Some(Err(error)) => Err(format!("cannot establish required arguments: {error}")),
+                None => Ok(()),
+            }
+        };
+        if let Err(reason) = eligibility {
+            row["verdict"] = json!({"kind":"Skipped", "reason":reason});
+            skipped += 1;
+        } else {
+            if body.is_none() { body = Some(resolver.resolve(entry)?); }
+            if let Some(Some(body)) = &body {
+                let run = sandbox::evaluate(&body.function, &body.provenance, entry, &cfg, &mut resolver)?;
+                steps += run.steps;
+                returned += usize::from(run.verdict == Verdict::Returned);
+                row["steps"] = json!(run.steps);
+                row["verdict"] = declared_verdict(&run.verdict);
+                row["output_regs"] = json!(registrations(&guest, &run.state.registers));
+                let buffers = buffers(&run);
+                if let Some(buffer) = buffers.values().next() { row["preview"] = buffer["preview"].clone(); }
+                row["buffers"] = json!(buffers);
+            } else {
+                row["verdict"] = declared_verdict(&Verdict::UnmodeledCall { target: entry, pc: Some(site.call_pc.into()) });
+            }
+        }
+        rows.push(row);
+    }
+    let failed = rows.len() - returned - skipped;
+    Ok(json!({"image_sha1":image.digest(), "entry":sites.target, "target":opts.target,
+        "index_sha1":index.header().sha1, "index_version":ir_index::CURRENT_SCHEMA_VERSION, "forced":opts.force,
+        "target_provenance":target_provenance,
+        "blocking_effects":blockers, "contracts":contracts, "call_sites":rows, "call_args_truncated":sites.call_args_truncated,
+        "summary":{"returned":returned, "skipped":skipped, "failed":failed, "omitted":omitted, "steps":steps,
+            "max_steps":opts.max_steps, "max_total_steps":opts.max_total_steps, "max_sites":opts.max_sites}}))
+}
+
+fn site_inputs(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, required: &[u16], site: &Site) -> Result<(), String> {
+    for id in required.iter().copied().map(RegId).filter(|&id| guest.abi.is_arg_register(id)) {
+        if !site.args.iter().any(|arg| arg.register == id.0) {
+            return Err(format!("missing indexed value for required argument {}", guest.reg_name(id)?));
+        }
+    }
+    let mut frames = Vec::new();
+    for arg in &site.args {
+        let reg = guest.lifter.register(RegId(arg.register)).filter(|reg| guest.abi.is_arg_register(reg.id))
+            .ok_or("indexed argument is not an ABI register")?;
+        match arg.value {
+            CallArgValue::Const { v } => { cfg.initial_regs.insert(reg.id, number(reg, v)?); }
+            CallArgValue::Frame { off } if guest.abi.args.contains(&reg.id) => {
+                frames.push((off, reg));
+            }
+            value @ (CallArgValue::Frame { .. } | CallArgValue::GlobalWord { .. } | CallArgValue::Param { .. }) => {
+                if required.contains(&reg.id.0) {
+                    return Err(format!("unresolved indexed argument {}: {value:?}", reg.name));
+                }
+            }
+        }
+    }
+    frames.sort_unstable_by_key(|&(off, reg)| (off, reg.id));
+    if let Some(&(base, _)) = frames.first() {
+        let end = frames.last().expect("nonempty caller frame").0;
+        let adjust = u64::from(guest.abi.call_return_stack_adjust);
+        let align = u64::from(guest.abi.stack_alignment).max(SCRATCH_ALIGNMENT).max(adjust * 2);
+        let entry_residue = (align - adjust) % align;
+        let padding = (entry_residue as i64).wrapping_add(base).rem_euclid(align as i64) as usize;
+        let delta = usize::try_from(end.abs_diff(base)).ok().filter(|&delta| delta <= MAX_BUFFER - FRAME_BUFFER - padding)
+            .ok_or("caller-frame argument span exceeds the shared scratch buffer cap")?;
+        cfg.buffers.push((FRAME_BACKING, ScratchBufferSpec { name: FRAME_BACKING_NAME.into(), initial_bytes: Vec::new(),
+            size: padding + delta + FRAME_BUFFER, uninitialized: true }));
+        for (off, alias) in frames {
+            cfg.buffer_aliases.push((alias.id, ScratchBufferAlias {
+                name: format!("frame_arg_{}", alias.name.trim_start_matches('$')),
+                buffer_reg: FRAME_BACKING, offset: padding + off.abs_diff(base) as usize,
+            }));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn write_json(out: &mut impl Write, value: &Value) -> Result<(), String> {
+    serde_json::to_writer(&mut *out, value).map_err(|err| err.to_string())?;
+    writeln!(out).map_err(|err| err.to_string())
+}
+
+fn write_text(out: &mut impl Write, value: &Value) -> io::Result<()> {
+    writeln!(out, "Guest {} entry {}", value["image_sha1"], value["entry"])?;
+    writeln!(out, "Contracts: {}", value["contracts"])?;
+    if let Some(rows) = value["call_sites"].as_array() {
+        writeln!(out, "forced={} blocking_effects={} call_args_truncated={}",
+            value["forced"], value["blocking_effects"], value["call_args_truncated"])?;
+        writeln!(out, "Target provenance: {}", value["target_provenance"])?;
+        writeln!(out, "Caller / call PC | verdict | steps | inputs | output registers | buffers | caller provenance")?;
+        for row in rows {
+            writeln!(out, "{} {} / {} | {} | {} | {} | {} | {} | {} call_args_truncated={}", row["caller_name"], row["caller"], row["call_pc"],
+                row["verdict"], row["steps"], row["inputs"], row["output_regs"], row["buffers"],
+                row["caller_provenance"], row["call_args_truncated"])?;
+        }
+        writeln!(out, "Summary: {}", value["summary"])?;
+    } else {
+        writeln!(out, "{} after {} IR steps", value["verdict"], value["steps"])?;
+        for key in ["inputs", "final_regs", "buffers", "inspected_memory", "smt_concretization"] {
+            if !value[key].is_null() { writeln!(out, "{key}: {}", value[key])?; }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
+    let mut image = Options::default();
+    let mut args = args.into_iter();
+    let mut single = SingleOptions { entry: Literal::Text(String::new()), regs: BTreeMap::new(), buffers: BTreeMap::new(),
+        max_steps: default_steps(), assume_default_mxcsr: false, stop_at: None, inspect_mem: Vec::new(), smt_concretize: None, include_initial_data: false };
+    let mut batch = BatchOptions { target: String::new(), force: false, max_steps: default_steps(),
+        max_total_steps: default_total_steps(), max_sites: default_sites(), assume_default_mxcsr: false, include_initial_data: false };
+    let mut allocator = Allocator::default();
+    let (mut index, mut json) = (None, false);
+    let mut seen = BTreeSet::new();
+    while let Some(flag) = args.next() {
+        if image.take(&flag, &mut args)? { continue; }
+        let flag_text = flag.as_str();
+        if !matches!(flag_text, "--reg" | "--buf" | "--buf-hex" | "--inspect-mem") && !seen.insert(flag.clone()) {
+            return Err(format!("repeated {flag}"));
+        }
+        let mut value = || image_bytes::value(&flag, &mut args);
+        match flag_text {
+            "--index" => index = Some(value()?),
+            "--entry" => single.entry = Literal::Text(value()?),
+            "--eval-call-sites" => batch.target = value()?,
+            "--reg" | "--buf" | "--buf-hex" => {
+                let pair = value()?;
+                let (name, value) = pair.split_once('=').ok_or_else(|| format!("{flag} expects NAME=VALUE"))?;
+                let duplicate = match flag_text {
+                    "--reg" => single.regs.insert(name.into(), Literal::Text(value.into())).is_some(),
+                    "--buf" => single.buffers.insert(name.into(), Buffer::Size(parse_count(&flag, value)?)).is_some(),
+                    _ => single.buffers.insert(name.into(), Buffer::Hex(value.into())).is_some(),
+                };
+                if duplicate { return Err(format!("duplicate input register {name:?}")); }
+            }
+            "--inspect-mem" => single.inspect_mem.push(value()?),
+            "--stop-at" => single.stop_at = Some(Literal::Text(value()?)),
+            "--smt-concretize" => single.smt_concretize = Some(value()?),
+            "--alloc" => allocator.alloc = Some(Literal::Text(value()?)),
+            "--free" => allocator.free = Some(Literal::Text(value()?)),
+            "--assume-default-mxcsr" => { single.assume_default_mxcsr = true; batch.assume_default_mxcsr = true; }
+            "--include-initial-data" => { single.include_initial_data = true; batch.include_initial_data = true; }
+            "--max-steps" => { single.max_steps = parse_count(&flag, &value()?)?; batch.max_steps = single.max_steps; }
+            "--max-total-steps" => batch.max_total_steps = parse_count(&flag, &value()?)?,
+            "--max-sites" => batch.max_sites = parse_count(&flag, &value()?)?,
+            "--force" => batch.force = true,
+            "--format" => json = match value()?.as_str() { "text" => false, "json" => true, _ => return Err("--format expects text or json".into()) },
+            _ => return Err(format!("unknown option {flag}\n{USAGE}")),
+        }
+    }
+    let image = image.load()?.ok_or("eval requires --elf, --pe, --real or --n64")?;
+    let mut index = index.as_deref().map(WorkspaceSession::open).transpose()?;
+    let result = if seen.contains("--entry") && !seen.contains("--eval-call-sites") {
+        if ["--force", "--max-total-steps", "--max-sites"].iter().any(|&flag| seen.contains(flag)) {
+            return Err("--force, --max-total-steps and --max-sites require --eval-call-sites".into());
+        }
+        if allocator.free.is_some() && allocator.alloc.is_none() { return Err("--free requires --alloc".into()); }
+        for value in allocator.alloc.iter().chain(&allocator.free) { value.validate()?; }
+        single.validate()?;
+        single_with_allocator(&image, index.as_mut(), &single, allocator)?
+    } else if seen.contains("--eval-call-sites") && !seen.contains("--entry") {
+        if !single.regs.is_empty() || !single.buffers.is_empty() || !single.inspect_mem.is_empty()
+            || single.stop_at.is_some() || single.smt_concretize.is_some() || allocator.alloc.is_some() || allocator.free.is_some() {
+            return Err("single-run input, observation and allocator options require --entry".into());
+        }
+        batch.validate()?;
+        self::batch(&image, index.as_mut().ok_or("--eval-call-sites requires --index")?, &batch)?
+    } else { return Err("select exactly one of --entry or --eval-call-sites".into()); };
+    if json { write_json(out, &result) } else { write_text(out, &result).map_err(|err| err.to_string()) }
+}
+
+fn parse_count(flag: &str, text: &str) -> Result<usize, String> {
+    text.parse().map_err(|_| format!("{flag} expects an unsigned decimal count"))
+}

@@ -61,16 +61,16 @@ impl Options {
             Kind::Pe => Image::Pe(crate::pe::Executable::load(&read()?, self.base)?),
             Kind::Elf => Image::Elf(crate::elf::Executable::load(&read()?, self.base)?),
             Kind::Real => {
-                let bytes = if meta.is_dir() {
+                let (bytes, elf) = if meta.is_dir() {
                     let images = gba_image::read_images(path)?.ok_or("guest image directory lacks its cartridge ELF or ROM")?;
                     let elf = gba_image::parse_elf(&images.elf)?;
                     gba_image::verified_rom(&elf, &images.rom)?;
-                    images.rom
+                    (images.rom, Some(images.elf))
                 } else {
-                    ir_core::io::read_file(path, gba_image::MAX_ROM_BYTES).map_err(|e| format!("{}: {e}", path.display()))?
+                    (ir_core::io::read_file(path, gba_image::MAX_ROM_BYTES).map_err(|e| format!("{}: {e}", path.display()))?, None)
                 };
                 if bytes.is_empty() { return Err("empty cartridge ROM".into()); }
-                Image::Real { digest: digest(&bytes), bytes }
+                Image::Real { digest: digest(&bytes), bytes, elf }
             }
             Kind::N64 => {
                 let image = crate::n64::image::Image::read(path)?;
@@ -85,11 +85,19 @@ impl Options {
 pub(crate) enum Image {
     Pe(crate::pe::Executable),
     Elf(crate::elf::Executable),
-    Real { bytes: Vec<u8>, digest: String },
+    Real { bytes: Vec<u8>, digest: String, elf: Option<Vec<u8>> },
     N64 { image: crate::n64::image::Image, digest: String },
 }
 
 impl Image {
+    pub(crate) fn digest(&self) -> &str {
+        match self {
+            Self::Pe(image) => &image.digest,
+            Self::Elf(image) => &image.digest,
+            Self::Real { digest, .. } | Self::N64 { digest, .. } => digest,
+        }
+    }
+
     pub(crate) fn check_index(&self, header: &Header) -> Result<(), String> {
         let (sha1, target, origin) = match self {
             Self::Pe(image) => (&image.digest, crate::inspect::target::Target::Win64.identity(), Some(image.origin(false))),
@@ -167,7 +175,7 @@ impl Image {
     }
 }
 
-fn printable(ch: char) -> bool {
+pub(crate) fn printable(ch: char) -> bool {
     !ch.is_control() && !matches!(ch, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
         | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
@@ -184,7 +192,7 @@ pub(crate) fn check_length(length: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {
+pub(crate) fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {
     args.next().filter(|value| !value.is_empty() && !value.starts_with("--")).ok_or_else(|| format!("{flag} requires a value"))
 }
 

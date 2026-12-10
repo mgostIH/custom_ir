@@ -5,6 +5,7 @@ use ir_index::{Header, WorkspaceSession};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+use crate::eval;
 use crate::image_bytes::{self, Image, Options as ImageOptions};
 
 pub(super) const USAGE: &str = "\
@@ -13,6 +14,8 @@ Usage: custom-ir mcp [--index PATH [--cache PATH]] [(--pe|--elf|--real|--n64) PA
 Serve one active, read-only index across MCP calls. Without --index, use
 open_index first. An explicit QIDX cache must match the source index.
 read_image_bytes reads only the guest image loaded at startup, if supplied.
+eval_function and eval_call_sites use that same startup-bound image. Call-site
+evaluation also requires a matching active index.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
 newlines inside strings as JSON escapes. Blank lines are ignored; lines over
 1 MiB are rejected and drained before the next request.
@@ -168,6 +171,9 @@ fn tools() -> Value {
     }
     let string = json!({"type": "string"});
     let format = json!({"type": "string", "enum": ["text", "json"]});
+    let boolean = json!({"type": "boolean"});
+    let count = |max| json!({"type": "integer", "minimum": 1, "maximum": max});
+    let literal = json!({"anyOf": [string, {"type": "integer", "minimum": 0}]});
     json!({"tools": [
         tool("open_index", "Open or replace the active index, optionally with a validated QIDX cache.",
             json!({"index_path": string, "cache_path": string}), &["index_path"]),
@@ -184,6 +190,17 @@ fn tools() -> Value {
         tool("read_image_bytes", "Read initial bytes from the guest image bound at startup; never reads a request-supplied path.",
             json!({"address": {"anyOf": [string, {"type": "integer", "minimum": 0}]},
                 "length": {"type": "integer", "minimum": 1, "maximum": image_bytes::MAX_LENGTH}}), &["address", "length"]),
+        tool("eval_function", "Evaluate a function in the guest image bound at startup.",
+            json!({"entry": literal, "regs": {"type": "object", "additionalProperties": literal},
+                "buffers": {"type": "object", "maxProperties": eval::MAX_BUFFERS, "additionalProperties": {
+                    "anyOf": [count(eval::MAX_BUFFER), {"type": "string", "maxLength": eval::MAX_BUFFER * 2}]}},
+                "max_steps": count(eval::MAX_STEPS), "assume_default_mxcsr": boolean, "stop_at": literal,
+                "inspect_mem": {"type": "array", "items": string, "maxItems": eval::MAX_INSPECTIONS},
+                "smt_concretize": string, "include_initial_data": boolean}), &["entry"]),
+        tool("eval_call_sites", "Evaluate paired direct call-site inputs from the active index in its matching startup-bound image.",
+            json!({"target": string, "force": boolean, "max_steps": count(eval::MAX_STEPS),
+                "max_total_steps": count(eval::MAX_TOTAL_STEPS), "max_sites": count(eval::MAX_SITES),
+                "assume_default_mxcsr": boolean, "include_initial_data": boolean}), &["target"]),
     ]})
 }
 
@@ -290,6 +307,22 @@ fn call(params: Value, active: &mut Option<Active>, image: Option<&Image>, cap: 
             } else {
                 Err("no guest image was bound at MCP startup".into())
             }
+        }
+        "eval_function" => {
+            let request: eval::SingleOptions = parse(arguments)?;
+            request.validate().map_err(invalid)?;
+            image.ok_or_else(|| "no guest image was bound at MCP startup".into())
+                .and_then(|image| eval::single(image, active.as_mut().map(|active| &mut active.session), &request))
+                .and_then(|result| eval::write_json(&mut out, &result))
+        }
+        "eval_call_sites" => {
+            let request: eval::BatchOptions = parse(arguments)?;
+            request.validate().map_err(invalid)?;
+            image.ok_or_else(|| "no guest image was bound at MCP startup".into())
+                .and_then(|image| with_active(active, |active| {
+                    let result = eval::batch(image, &mut active.session, &request)?;
+                    eval::write_json(&mut out, &result)
+                }))
         }
         "query_index" => {
             let Query { option, arg, format } = parse(arguments)?;

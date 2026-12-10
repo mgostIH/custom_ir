@@ -111,6 +111,7 @@ pub struct Executable {
     pub delay_imports: usize,
     sections: Vec<Section>,
     readonly: Vec<Span>,
+    initial_data: Vec<Span>,
     /// All pdata ranges, indexed by start: (end, owning primary start).
     ranges: BTreeMap<u32, (u32, u32)>,
     /// Populated by catalog discovery only when structural leaf recovery is enabled.
@@ -231,6 +232,7 @@ impl Executable {
             import_counts: BTreeMap::new(), exports: Vec::new(), delay_imports: 0, sections,
             readonly: Vec::new(), ranges: BTreeMap::new(), relocations: 0, table_fixups: Vec::new(), config_slots: 0,
             decoded_code: None,
+            initial_data: Vec::new(),
         };
         let directory_count = u32_at(opt, 108) as usize;
         if directory_count > 16 || directory_count > (opt.len() - 112) / 8 {
@@ -341,7 +343,21 @@ impl Executable {
     }
 
     pub fn readonly(&self) -> Vec<(u64, &[u8])> {
-        self.readonly.iter().map(|&(start, end)| {
+        self.memory_spans(self.readonly.iter().copied())
+    }
+
+    pub(crate) fn eval_readonly(&self) -> Vec<(u64, &[u8])> {
+        self.memory_spans(self.readonly.iter().copied().filter(|&(start, _)| {
+            self.section(start).is_some_and(|section| section.flags & WRITE == 0)
+        }))
+    }
+
+    pub(crate) fn initial_data_spans(&self) -> Vec<(u64, &[u8])> {
+        self.memory_spans(self.initial_data.iter().copied())
+    }
+
+    fn memory_spans(&self, spans: impl Iterator<Item = Span>) -> Vec<(u64, &[u8])> {
+        spans.map(|(start, end)| {
             let section = self.section(start).expect("immutable spans lie in a section");
             (self.base + u64::from(start), &section.bytes[(start - section.start) as usize..(end - section.start) as usize])
         }).collect()
@@ -570,7 +586,13 @@ impl Executable {
                 return Err(format!("mutable loader slot at RVA {start:#x} overlaps metadata, eager IAT or executable bytes"));
             }
         }
-        self.readonly = self.immutable(&eager, &merge(holes));
+        let holes = merge(holes);
+        self.readonly = self.immutable(&eager, &holes);
+        // Eager IAT bindings remain useful to analysis, but a writable section
+        // must never become part of the default runtime memory contract.
+        for section in self.sections.iter().filter(|s| s.flags & (WRITE | EXECUTE) == WRITE) {
+            append_without_holes(&mut self.initial_data, (section.start, section.end()), &holes);
+        }
         self.bind(eager, size)?;
         self.delay_imports = delayed;
         self.config_slots = config_slots;
@@ -683,21 +705,23 @@ impl Executable {
     fn immutable(&self, eager: &[ImportSlot], holes: &[Span]) -> Vec<Span> {
         let mut spans = Vec::new();
         for section in self.sections.iter().filter(|s| s.flags & WRITE == 0) {
-            let mut start = section.start;
-            let end = section.end();
-            let first = holes.partition_point(|&(_, hi)| hi <= start);
-            for &(lo, hi) in &holes[first..] {
-                if lo >= end { break; }
-                if lo > start { spans.push((start, lo)); }
-                start = start.max(hi);
-            }
-            if start < end { spans.push((start, end)); }
+            append_without_holes(&mut spans, (section.start, section.end()), holes);
         }
         spans.extend(eager.iter().filter(|slot| self.section(slot.rva).expect("validated IAT slot").flags & WRITE != 0)
             .map(|slot| (slot.rva, slot.rva + 8)));
         spans.sort_unstable();
         spans
     }
+}
+
+fn append_without_holes(spans: &mut Vec<Span>, (mut start, end): Span, holes: &[Span]) {
+    let first = holes.partition_point(|&(_, hi)| hi <= start);
+    for &(lo, hi) in &holes[first..] {
+        if lo >= end { break; }
+        if lo > start { spans.push((start, lo)); }
+        start = start.max(hi);
+    }
+    if start < end { spans.push((start, end)); }
 }
 
 fn merge(mut spans: Vec<Span>) -> Vec<Span> {
@@ -1078,6 +1102,12 @@ mod tests {
         assert!(image.readonly.iter().any(|&(start, end)| start == NAMED_IAT_RVA && end == start + 8));
         assert!(!image.readonly.iter().any(|&(start, end)| (start..end).contains(&(NAMED_IAT_RVA + 8))));
         assert!(!image.immutable_bytes(IMAGE_BASE + u64::from(NAMED_IAT_RVA), 8));
+        let slot = IMAGE_BASE + u64::from(NAMED_IAT_RVA);
+        assert!(image.eval_readonly().iter().all(|(start, bytes)| !(*start..*start + bytes.len() as u64).contains(&slot)));
+        let expected = image.import_table[0].address.to_le_bytes();
+        assert!(image.initial_data_spans().iter().any(|(start, bytes)| {
+            slot.checked_sub(*start).and_then(|offset| bytes.get(offset as usize..offset as usize + 8)) == Some(&expected)
+        }));
         Ok(())
     }
 

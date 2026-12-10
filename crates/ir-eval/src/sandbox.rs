@@ -26,6 +26,16 @@ pub struct ScratchBufferSpec {
     pub name: String,
     pub initial_bytes: Vec<u8>,
     pub size: usize,
+    /// Only `initial_bytes` and subsequent guest stores initialize this buffer.
+    pub uninitialized: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScratchBufferAlias {
+    pub name: String,
+    /// Register bound to the backing buffer in `SandboxConfig::buffers`.
+    pub buffer_reg: RegId,
+    pub offset: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +61,7 @@ pub struct SandboxConfig {
     pub arguments: Vec<Bits>,
     pub stack_size: usize,
     pub buffers: Vec<(RegId, ScratchBufferSpec)>,
+    pub buffer_aliases: Vec<(RegId, ScratchBufferAlias)>,
     pub regions: Vec<MemoryRegion>,
     pub allocator: Option<BumpAllocatorConfig>,
     pub max_steps: usize,
@@ -60,6 +71,8 @@ pub struct SandboxConfig {
     /// Architecture-supplied register ID. An explicit `initial_regs` value takes precedence.
     pub mxcsr_reg: Option<RegId>,
     pub stop_at: Option<Address>,
+    /// Enable interpretation of the instruction following a transfer as a delay slot.
+    pub has_delay_slots: bool,
     /// If supplied, a stop snapshot reports the observation address in this
     /// register, even before a lifted instruction's synthetic fetch-PC update.
     pub pc_reg: Option<RegId>,
@@ -84,6 +97,7 @@ impl Default for SandboxConfig {
             arguments: Vec::new(),
             stack_size: 64 << 10,
             buffers: Vec::new(),
+            buffer_aliases: Vec::new(),
             regions: Vec::new(),
             allocator: None,
             max_steps: 100_000,
@@ -91,6 +105,7 @@ impl Default for SandboxConfig {
             assume_default_mxcsr: false,
             mxcsr_reg: None,
             stop_at: None,
+            has_delay_slots: false,
             pc_reg: None,
             encode_return_pointer: None,
             implicit_call_setup: false,
@@ -174,6 +189,31 @@ struct Mapping<'a> {
     bytes: Cow<'a, [u8]>,
     writable: bool,
     name: &'a str,
+    /// One bit per byte, allocated only for mappings that can be uninitialized.
+    initialized: Option<Vec<u64>>,
+}
+
+impl Mapping<'_> {
+    fn is_initialized(&self, offset: usize) -> bool {
+        self.initialized.as_ref().is_none_or(|bits| bits[offset / 64] & (1 << (offset % 64)) != 0)
+    }
+
+    fn initialized_prefix(&self, offset: usize, len: usize) -> usize {
+        if self.initialized.is_none() { return len; }
+        (0..len).position(|i| !self.is_initialized(offset + i)).unwrap_or(len)
+    }
+
+    fn mark_initialized(&mut self, offset: usize, len: usize) {
+        if let Some(bits) = &mut self.initialized {
+            for byte in offset..offset + len { bits[byte / 64] |= 1 << (byte % 64); }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReadFault {
+    Unmapped,
+    Uninitialized,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -212,9 +252,12 @@ impl<'a> MemorySnapshot<'a> {
         (off < m.bytes.len()).then_some((start, off))
     }
 
-    fn exact(&self, addr: u64, size: usize) -> Option<&[u8]> {
-        let (start, off) = self.locate(addr)?;
-        self.mappings[&start].bytes.get(off..)?.get(..size)
+    fn exact(&self, addr: u64, size: usize) -> Result<Option<&[u8]>, ReadFault> {
+        let Some((start, off)) = self.locate(addr) else { return Ok(None); };
+        let mapping = &self.mappings[&start];
+        let Some(bytes) = mapping.bytes[off..].get(..size) else { return Ok(None); };
+        if mapping.initialized_prefix(off, size) != size { return Err(ReadFault::Uninitialized); }
+        Ok(Some(bytes))
     }
 
     fn segment(&self, addr: u64, size: usize) -> Option<(u64, usize, usize)> {
@@ -226,24 +269,27 @@ impl<'a> MemorySnapshot<'a> {
         ))
     }
 
-    fn copy_span(&self, mut addr: u64, mut dst: &mut [u8]) -> Option<()> {
+    fn copy_span(&self, mut addr: u64, mut dst: &mut [u8]) -> Result<(), ReadFault> {
         while !dst.is_empty() {
-            let (base, off, count) = self.segment(addr, dst.len())?;
+            let (base, off, count) = self.segment(addr, dst.len()).ok_or(ReadFault::Unmapped)?;
+            let mapping = &self.mappings[&base];
+            if mapping.initialized_prefix(off, count) != count { return Err(ReadFault::Uninitialized); }
             let (head, rest) = dst.split_at_mut(count);
-            head.copy_from_slice(&self.mappings[&base].bytes[off..off + count]);
+            head.copy_from_slice(&mapping.bytes[off..off + count]);
             dst = rest;
             if !dst.is_empty() {
-                addr = addr.checked_add(count as u64)?;
+                addr = addr.checked_add(count as u64).ok_or(ReadFault::Unmapped)?;
             }
         }
-        Some(())
+        Ok(())
     }
 
-    /// A bounded prefix in the single mapped region containing `addr`.
+    /// A bounded initialized prefix in the single mapped region containing `addr`.
     pub fn read_memory(&self, addr: u64, max_len: usize) -> Option<&[u8]> {
         let (start, off) = self.locate(addr)?;
-        let suffix = &self.mappings[&start].bytes[off..];
-        Some(&suffix[..suffix.len().min(max_len)])
+        let mapping = &self.mappings[&start];
+        let len = mapping.initialized_prefix(off, (mapping.bytes.len() - off).min(max_len));
+        Some(&mapping.bytes[off..off + len])
     }
 
     /// Bytes preceding a NUL in the same region and within `max_len`, or `None`.
@@ -253,9 +299,17 @@ impl<'a> MemorySnapshot<'a> {
     }
 
     pub fn regions(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
-        self.mappings
-            .iter()
-            .map(|(&start, m)| (start, m.bytes.as_ref()))
+        self.mappings.iter().flat_map(|(&start, mapping)| {
+            let mut off = 0;
+            std::iter::from_fn(move || {
+                let end = mapping.bytes.len();
+                while off < end && !mapping.is_initialized(off) { off += 1; }
+                if off == end { return None; }
+                let begin = off;
+                off += mapping.initialized_prefix(off, end - off);
+                Some((start + begin as u64, &mapping.bytes[begin..off]))
+            })
+        })
     }
 }
 
@@ -285,7 +339,7 @@ pub struct SandboxResult<'a> {
 impl SandboxState<'_> {
     pub fn buffer(&self, name: &str) -> Option<&[u8]> {
         let buffer = self.buffers.get(name)?;
-        self.memory.exact(buffer.addr, buffer.size)
+        self.memory.exact(buffer.addr, buffer.size).ok().flatten()
     }
 }
 
@@ -366,6 +420,7 @@ fn owned_mapping(size: usize, name: &str) -> Mapping<'_> {
         bytes: Cow::Owned(vec![0; size]),
         writable: true,
         name,
+        initialized: None,
     }
 }
 
@@ -391,6 +446,7 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
                 bytes: Cow::Borrowed(&r.bytes),
                 writable: r.writable,
                 name: &r.name,
+                initialized: None,
             },
             abi.limit,
         )?;
@@ -412,6 +468,7 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
         if reg == config.sp_reg
             || Some(reg) == config.link_reg
             || config.buffers.iter().any(|(id, _)| *id == reg)
+            || config.buffer_aliases.iter().any(|(id, _)| *id == reg)
         {
             return Err("MXCSR register conflicts with a sandbox ABI binding".into());
         }
@@ -442,11 +499,8 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
 
     let mut next = abi.scratch;
     let mut buffers = BTreeMap::new();
-    let mut bound = std::collections::BTreeSet::new();
+    let mut backing = BTreeMap::new();
     for (reg, spec) in &config.buffers {
-        if *reg == config.sp_reg || Some(*reg) == config.link_reg || !bound.insert(*reg) {
-            return Err(format!("conflicting sandbox buffer register {}", reg.0));
-        }
         let addr = next;
         if spec.size == 0
             || spec.initial_bytes.len() > spec.size
@@ -464,16 +518,25 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
             .filter(|n| *n - abi.scratch <= MAX_PRIVATE as u64)
             .ok_or("scratch buffers exceed the sandbox memory cap")?;
         let mut mapping = owned_mapping(spec.size, &spec.name);
+        if spec.uninitialized {
+            mapping.initialized = Some(vec![0; spec.size.div_ceil(64)]);
+            mapping.mark_initialized(0, spec.initial_bytes.len());
+        }
         mapping.bytes.to_mut()[..spec.initial_bytes.len()].copy_from_slice(&spec.initial_bytes);
         memory.insert(addr, mapping, abi.limit)?;
         bind_initial(&mut registers, *reg, Bits::from_u64(abi.width, addr))?;
-        buffers.insert(
-            spec.name.as_str(),
-            ScratchBuffer {
-                addr,
-                size: spec.size,
-            },
-        );
+        let buffer = ScratchBuffer { addr, size: spec.size };
+        if !config.buffer_aliases.is_empty() { backing.insert(*reg, buffer); }
+        buffers.insert(spec.name.as_str(), buffer);
+    }
+    for (reg, alias) in &config.buffer_aliases {
+        let buffer = backing.get(&alias.buffer_reg).ok_or("scratch alias requires a backing buffer")?;
+        if alias.offset >= buffer.size || buffers.contains_key(alias.name.as_str()) {
+            return Err(format!("invalid or duplicate scratch alias {:?}", alias.name));
+        }
+        let addr = buffer.addr + alias.offset as u64;
+        bind_initial(&mut registers, *reg, Bits::from_u64(abi.width, addr))?;
+        buffers.insert(alias.name.as_str(), ScratchBuffer { addr, size: buffer.size - alias.offset });
     }
 
     if let Some(a) = &config.allocator {
@@ -563,7 +626,7 @@ fn check_mapping_domain(config: &SandboxConfig, start: u64, len: usize) -> Resul
 #[derive(Clone, Copy, Debug)]
 pub struct StopBoundary {
     address: Address,
-    delay_slot: Address,
+    delay_slot: Option<Address>,
     saw_slot: bool,
 }
 
@@ -576,11 +639,14 @@ pub enum StopMatch {
 }
 
 impl StopBoundary {
-    pub fn new(address: Address, addr_bits: u16) -> Self {
-        let pc = address_word(address.pc.wrapping_add(DELAY_SLOT_OFFSET), addr_bits);
+    pub fn new(address: Address, addr_bits: u16, has_delay_slots: bool) -> Self {
+        let delay_slot = has_delay_slots.then(|| Address {
+            pc: address_word(address.pc.wrapping_add(DELAY_SLOT_OFFSET), addr_bits),
+            ..address
+        });
         Self {
             address,
-            delay_slot: Address { pc, ..address },
+            delay_slot,
             saw_slot: false,
         }
     }
@@ -596,9 +662,9 @@ impl StopBoundary {
             Some(0) => StopMatch::Before(self.address),
             Some(_) => StopMatch::InsideBundle,
             None => {
-                self.saw_slot |= bundle
-                    .iter()
-                    .any(|source| source.address == self.delay_slot);
+                self.saw_slot |= self.delay_slot.is_some_and(|slot| {
+                    bundle.iter().any(|source| source.address == slot)
+                });
                 StopMatch::No
             }
         }
@@ -749,7 +815,7 @@ impl Host<'_> {
         let mut stop = self
             .config
             .stop_at
-            .map(|at| StopBoundary::new(at, self.config.addr_bits));
+            .map(|at| StopBoundary::new(at, self.config.addr_bits, self.config.has_delay_slots));
         while let Some(site) = machine.site() {
             let bundle = provenance.get(&site).map_or([].as_slice(), AsRef::as_ref);
             self.pc = bundle.first().map(|source| source.address);
@@ -999,7 +1065,11 @@ impl Host<'_> {
         let size = usize::from(access.width.bits() / 8);
         let memory = &self.state.memory;
         let (mut inline, mut wide);
-        let bytes = if let Some(bytes) = memory.exact(addr, size) {
+        let fault = |fault| match fault {
+            ReadFault::Unmapped => Verdict::UnmappedRead { addr, size, pc: self.pc },
+            ReadFault::Uninitialized => self.unmodeled("read of uninitialized caller-frame buffer"),
+        };
+        let bytes = if let Some(bytes) = memory.exact(addr, size).map_err(fault)? {
             bytes
         } else {
             let dst = if size <= 8 {
@@ -1009,11 +1079,7 @@ impl Host<'_> {
                 wide = vec![0; size];
                 wide.as_mut_slice()
             };
-            memory.copy_span(addr, dst).ok_or(Verdict::UnmappedRead {
-                addr,
-                size,
-                pc: self.pc,
-            })?;
+            memory.copy_span(addr, dst).map_err(fault)?;
             dst
         };
         Ok(match access.endian {
@@ -1056,6 +1122,7 @@ impl Host<'_> {
                 value,
                 access.endian,
             );
+            mapping.mark_initialized(off, size);
         } else {
             let (mut inline, mut wide);
             let bytes = if size <= 8 {
@@ -1074,6 +1141,7 @@ impl Host<'_> {
                 let mapping = memory.mappings.get_mut(&base).expect("validated mapping");
                 mapping.bytes.to_mut()[off..off + count]
                     .copy_from_slice(&bytes[offset..offset + count]);
+                mapping.mark_initialized(off, count);
                 offset += count;
             }
         }
