@@ -79,6 +79,37 @@ fn full_and_seekable_sessions_match_archival_queries_and_errors() {
 }
 
 #[test]
+fn session_json_rejects_text_only_queries() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let source = dir.path().join("archive.ndjson.gz");
+    let cache = dir.path().join("archive.qidx");
+    write_archive(&source, 0);
+    WorkspaceSession::write_query_cache(&source, &cache).expect("build cache");
+
+    for mut session in [
+        WorkspaceSession::open(&source).expect("open archive"),
+        WorkspaceSession::open_with_cache(&source, &cache).expect("open cache"),
+    ] {
+        for (flag, arg) in [("--stats", None), ("--callers", Some("Scope::method")), ("--failures", None)] {
+            let (status, out) = result(|out| session.query_json(flag, arg, out));
+            assert!(status.expect_err(flag).contains("does not support JSON"), "{flag}");
+            assert!(out.is_empty(), "{flag} wrote output before rejecting JSON");
+        }
+        for (flag, arg) in [
+            ("--function", "entry"),
+            ("--address", "0x2000/ctx1"),
+            ("--symbol", "Scope::method"),
+            ("--find", "method"),
+            ("--explain-unknown", "entry"),
+        ] {
+            let (status, out) = result(|out| session.query_json(flag, Some(arg), out));
+            status.expect(flag);
+            serde_json::from_slice::<serde_json::Value>(&out).expect(flag);
+        }
+    }
+}
+
+#[test]
 fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let source = dir.path().join("archive.ndjson.gz");

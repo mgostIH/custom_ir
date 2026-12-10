@@ -53,7 +53,7 @@ pub(super) fn run(args: &[OsString], out: impl Write) -> Result<(), String> {
     }
 }
 
-fn emit(report: &Scorecard<'_>, mut out: impl Write) -> serde_json::Result<()> {
+pub(super) fn emit(report: &Scorecard<'_>, mut out: impl Write) -> serde_json::Result<()> {
     serde_json::to_writer(&mut out, report)?;
     writeln!(out).and_then(|()| out.flush()).map_err(serde_json::Error::io)
 }

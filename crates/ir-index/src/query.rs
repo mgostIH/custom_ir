@@ -71,6 +71,14 @@ pub(super) struct QueryOptions {
     pub(super) json: bool,
 }
 
+pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
+    match option {
+        "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown" => true,
+        "--who-touches" | "--global-struct" => witnesses.selector_breakdown,
+        _ => false,
+    }
+}
+
 impl Index {
     pub fn query(&self, option: &str, arg: Option<&str>, out: impl Write) -> Result<(), String> {
         self.query_with_project(option, arg, out, None)
