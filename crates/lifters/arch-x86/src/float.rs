@@ -206,7 +206,7 @@ fn checked_mxcsr(b: &mut Builder) -> Val {
     if !b.assumptions.default_mxcsr {
         let controls = b.bin(Binary::And, mxcsr, lit(Width::B32, u64::from(!MXCSR_FLAGS_AND_RC)));
         let supported = b.bin(Binary::Eq, controls, lit(Width::B32, u64::from(MXCSR_EXCEPTIONS_MASKED)));
-        b.require(supported, TrapReason::Unimplemented);
+        b.require(supported, TrapReason::FpControlState);
     }
     mxcsr
 }

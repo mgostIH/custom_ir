@@ -435,6 +435,16 @@ fn @empty(%x: bv4) -> bv4 {
     assert!(proved.witnesses.is_empty());
     assert_eq!(proved.calls, 1);
 
+    let input = ir_sat::dep::Input::Register(ir_core::ast::RegId(42), None);
+    for (block, limits, expected) in [
+        (at, Limits::default(), ir_sat::dep::Verdict::Unreachable),
+        (BlockId(4), Limits::default(), ir_sat::dep::Verdict::UnreadRegister),
+        (at, no_calls, ir_sat::dep::Verdict::Unknown(ir_sat::path::Unknown::Budget(ir_sat::path::Budget::Calls))),
+    ] {
+        let scope = ir_sat::check::Scope::new(&prepared, limits);
+        assert_eq!(ir_sat::dep::analyze(&scope, block, target, input)?, expected);
+    }
+
     let dead_by_facts = BlockId(3);
     let by_facts = solve(&prepared, dead_by_facts, returned(&f, dead_by_facts), no_calls)?;
     assert_eq!(by_facts.status, Status::Unreachable);

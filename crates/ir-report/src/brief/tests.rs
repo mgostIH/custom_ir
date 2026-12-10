@@ -479,6 +479,33 @@ fn discovery_distinguishes_direct_calls_observed_exits_and_residuals() -> TestRe
     Ok(())
 }
 
+#[test]
+fn root_only_keeps_unavailable_requested_entries_and_root_owned_diagnostics() -> TestResult {
+    let missing = at(0x10);
+    let limited = at(0x14);
+    let roots = [missing, ENTRY, limited];
+    let discovery = ir_analysis::discover::discover(&roots, &AAPCS, &[],
+        Limits { max_functions: 1, ..Limits::default() }, |address| {
+            let bytes: &[u8] = match address.pc - ENTRY.pc {
+                0 => &[0x00, 0xf0, 0x10, 0xf8], // bl 0x0800_0024
+                4 => &[0x00, 0x47], // bx r0: unresolved transfer in the available root
+                _ => return Ok(None),
+            };
+            Gba.lift(Window { address, bytes }).map(Some)
+        }, None)?;
+    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let mut input = input(&discovery, &analysis);
+    input.supplements.report_roots = Some(&roots);
+    let mut brief = Vec::new();
+    write(&mut brief, &input)?;
+    let brief = String::from_utf8(brief)?;
+    assert!(brief.contains("target 0x8000010/1 (body unavailable): unavailable"), "{brief}");
+    assert!(brief.contains("target 0x8000014/1 (body unavailable): function limit"), "{brief}");
+    assert!(brief.contains("0x8000000/1 @0x8000004/1: residual-indirect (unresolved)"), "{brief}");
+    assert!(brief.contains("target 0x8000024/1: function limit from 0x8000000/1"), "{brief}");
+    Ok(())
+}
+
 /// One effects line of a brief for an O32 leaf: an alignment check on the
 /// argument, one load through it, one store to a global, a return through `$ra`.
 fn o32_leaf_effects(fault: &str) -> Result<String, Box<dyn std::error::Error>> {

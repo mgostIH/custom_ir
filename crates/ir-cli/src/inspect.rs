@@ -171,10 +171,16 @@ fn report_discovery(
         writeln!(out, "// {label}; view={view:?}; aligned loads={aligned}").map_err(|e| e.to_string())?;
         return crate::emit::functions(out, &prepared, discovered, &supplements);
     }
-    let analysis = match prepared.analyze(abi,100_000,frame,image.readonly) {
+    let (analysis, types) = match prepared.analyze_for_report(abi,100_000,frame,image.readonly) {
         Err(reason) if options.emit_ir && !options.summary_only && options.slices.is_empty() => return crate::emit::without_analysis(out,&prepared,discovered,&supplements,options.format,&reason),
         result => result?,
     };
+    let type_notice = (!types.partial_regions.is_empty() || !types.widened_regions.is_empty()
+        || !types.reduced_summaries.is_empty() || !types.withheld_summaries.is_empty()).then(|| format!(
+        "type-analysis budget: partial types ({} functions in partial regions, {} widened; {} callee summaries reduced, {} withheld). Lifted IR and effects are retained.",
+        types.partial_regions.len(), types.widened_regions.len(), types.reduced_summaries.len(), types.withheld_summaries.len(),
+    ));
+    let supplements = Supplements { type_notice: type_notice.as_deref(), ..supplements };
     emit(out, options, target, roots, Input {
         module: label,
         isa: target.identity().0,
@@ -202,6 +208,7 @@ fn emit(
         emit_ir: options.emit_ir,
         slice_only: options.slice_only,
         summary_only: options.summary_only,
+        report_roots: options.root_only.then_some(roots),
         ..input.supplements
     };
     let input = Input { supplements, ..input };

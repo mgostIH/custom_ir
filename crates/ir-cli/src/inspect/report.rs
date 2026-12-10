@@ -98,6 +98,7 @@ fn diagnostic_kind(kind: &DiagnosticKind) -> (&'static str, Option<&str>) {
         DiagnosticKind::DecodeFailed(msg) => ("decode failed", Some(msg)),
         DiagnosticKind::InvalidLift(msg) => ("invalid lift", Some(msg)),
         DiagnosticKind::UnsupportedInstruction => ("unsupported instruction", None),
+        DiagnosticKind::MxcsrControlGuard => ("MXCSR-control guard", None),
         DiagnosticKind::InvalidTarget => ("invalid target", None),
         DiagnosticKind::FunctionLimit => ("function limit", None),
         DiagnosticKind::BlockLimit => ("block limit", None),
@@ -920,6 +921,8 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target)
             None => writeln!(out),
         })
         .map_err(|error| error.to_string())?;
+    if let Some(notice) = input.supplements.type_notice { writeln!(out, "  Notice: {notice}").map_err(|e| e.to_string())?; }
+    input.write_mxcsr_guards(out).map_err(|e| e.to_string())?;
     input.supplements.write_declared_contracts(out, "  Contract: ").map_err(|e| e.to_string())?;
     input.supplements.write_proved_receipt_contracts(out, "  Contract: ").map_err(|e| e.to_string())?;
     if let Some(log)=input.supplements.summary {log.write_text(out,input.analysis).map_err(|e|e.to_string())?;}

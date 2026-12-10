@@ -40,6 +40,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --mem2reg                     Promote proved private stack locals in report views; implies clean
   --use-summaries               Separate L3 analysis projection; requires a byte-matched --project
   --index FILE                  Enrich brief with image/ISA/ABI-matched index evidence (report only)
+  --root-only                   Print only requested root bodies in brief; retain analysis and callee evidence
   --index-sat-indirect           Opt in to bounded SAT closure where static index discovery gets stuck.
                                 Requires a complete projection; targets may overapproximate execution
   --emit-ir                     Text: list the selected L1 before type inference. Report formats: include annotated IR
@@ -80,6 +81,7 @@ pub(super) struct Options {
     pub slices: Vec<String>,
     pub slice_only: bool,
     pub summary_only: bool,
+    pub root_only: bool,
     pub index: ir_index::driver::IndexOptions,
     pub index_sat_indirect: bool,
     pub index_file: Option<PathBuf>,
@@ -209,6 +211,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--slice" => options.slices.push(value()?),
             "--slice-only" => options.slice_only = true,
             "--summary-only" => options.summary_only = true,
+            "--root-only" => options.root_only = true,
             "--" if source.is_some() => {
                 positional.extend(args);
                 break;
@@ -229,6 +232,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.summary_only && options.format != Format::Brief {
         return Err("--summary-only requires --format brief".into());
+    }
+    if options.root_only && (options.format != Format::Brief || options.index.index_out.is_some()) {
+        return Err("--root-only requires live inspection with --format brief".into());
     }
     if options.verbose && options.format != Format::Brief && source.as_deref() != Some("--help") {
         return Err("--verbose requires --format brief".into());

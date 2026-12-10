@@ -15,21 +15,21 @@ use ir_analysis::{
     codeptr::Trampoline,
     discover,
     extract::destination,
-    frame::{Frame, SlotLifetime},
-    l3::{self, Application, RetainedCall},
+    frame::{Frame, FrameContract, SlotLifetime},
+    l3::{Application, RetainedCall},
     project::{BoundSummaries, Project, SummaryStack},
     value::AbsVal,
-    view::{CheckDiscovery, PreparedFunction},
+    view::{CheckContract, CheckDiscovery, PreparedFunction},
 };
 use ir_core::{
-    ast::{Binary, BlockId, Bits, ContextId, Function, Op, Operand, RegId, Term, ValueId},
+    ast::{Binary, Binding, BlockId, Bits, ContextId, Function, Inst, Op, Operand, RegId, Term, ValueId},
     provenance::{Address, Provenance, Site},
     text::{Names, parse_with_names},
 };
 use ir_passes::inline::{CalleeReturn, inline_call, is_acyclic};
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
-    check::{self, BigInt, Cmp, Rhs, Scope, Verdict, Witness},
+    check::{self, BigInt, Cmp, GuardedCall, Rhs, Scope, Verdict, Witness},
     dep,
     path::Limits,
     resolve::PathSatResolver,
@@ -87,7 +87,7 @@ Queries (repeatable):
                            is the same on every such pair of jointly reaching runs; whether INPUT
                            decides reaching bbN is a separate question (--reach). UNREACHABLE
                            (exit 1): no execution reaches bbN. DEPENDENT (exit 1) gives both
-                           witnesses. INPUT: a register (regN, or an ABI name with --real),
+                           witnesses. INPUT: a register (regN or a name for the selected ISA),
                            %entry_parameter, or mem:ADDR:BYTES (decimal or 0x hex). Register and
                            parameter inputs may end in [LO+COUNT] to vary just those bits,
                            numbered from the least significant bit. Under --ram, fixed-address
@@ -102,7 +102,7 @@ Inputs:
                            immutable bytes as ROM tables; --checkout DIR, else $POKEEMERALD_DIR
   --n64 --rom FILE --entry ADDR   canonical O32 root (registers $v0, $a0, $sp, etc.); optional
                              GBA --real also accepts --entry ADDR instead of a symbol (Thumb bit or ELF mapping).
-                           --project DIR clips code; --assume-aligned-loads is a precondition
+                           --assume-aligned-loads is a precondition for --n64; --project DIR clips its code.
   --private-stack          (--real) assume the proved private stack frame of the AAPCS locals contract
                            (which includes --ram)
   --ram                    assume ordinary byte RAM on all queries; single-run queries model
@@ -111,6 +111,9 @@ Inputs:
                            their calls, N levels deep (default 0: calls stay calls), while the
                            function stays within 512 blocks and 8192 instructions (a call past that
                            is kept and reported: call retained: expansion budget)
+  --project DIR            (--real) apply byte-matched exact receipts, not human declarations.
+                           Includes the private stack contract. Guarded postconditions constrain
+                           normal returns only where the actual caller values meet their guard.
   --callee-summary DIR     (--real) substitute the exact callee summaries (L3 refinement receipts) of
                            project DIR at direct calls instead of inlining; a precondition the static
                            guard analysis cannot prove keeps the original call on the guard's false
@@ -164,7 +167,7 @@ pub(crate) enum ElfRoot<'a> { Symbol(&'a str), Entry(u64) }
 
 enum Source<'a> {
     Ir(&'a Path),
-    Real { checkout: Option<PathBuf>, root: ElfRoot<'a> },
+    Real { checkout: Option<PathBuf>, root: ElfRoot<'a>, project: Option<&'a Path> },
     N64 { rom: &'a Path, entry: &'a str, project: Option<&'a Path>, aligned: bool },
     Executable { kind: Kind, path: &'a Path, root: ElfRoot<'a>, base: Option<u64>, assume_default_mxcsr: bool },
 }
@@ -190,12 +193,19 @@ pub(crate) struct Subject<'a, 'i> {
     trampolines: BTreeMap<BlockId, (RegId, String)>,
     /// Callees inlined into `function`, in inlining order.
     inlined: Vec<String>,
-    /// Callee summaries applied (`--callee-summary`), and calls kept.
+    /// Scalar receipt applications and calls kept.
     pub(crate) summarized: Vec<SummaryCall>,
     pub(crate) retained: Vec<KeptCall>,
     /// Entry-SP offset ranges the erased calls of applied summaries may write (their
     /// private windows below SP at each call).
     pub(crate) windows: Vec<Range<i64>>,
+    guarded_calls: BTreeMap<BlockId, GuardedCall>,
+}
+
+impl Subject<'_, '_> {
+    fn uses_receipts(&self) -> bool {
+        !self.summarized.is_empty() || !self.guarded_calls.is_empty()
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -273,6 +283,7 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
             let subject = Subject {
                 label, prepared, names: Some(names), inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
                 windows: Vec::new(),
+                guarded_calls: BTreeMap::new(),
                 trampolines: BTreeMap::new(),
             };
             report(out, options, &subject)
@@ -283,7 +294,7 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
             let prepared = PreparedFunction::new(Cow::Owned(f), &image, options.private_stack.then_some(&O32), options.ordinary_ram)?;
             let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
                 prepared, names: None, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
-                windows: Vec::new(), trampolines: BTreeMap::new() };
+                windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new() };
             report(out, options, &subject)
         }
         Source::Executable { kind, path, root, base, assume_default_mxcsr } => {
@@ -321,18 +332,24 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
                 }
             }
         }
-        Source::Real { checkout: dir, root } => {
+        Source::Real { checkout: dir, root, project } => {
             let dir = checkout(dir.clone())?;
             let Some(Images { elf, rom }) = read_images(&dir)? else {
                 return Err(format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()));
             };
             let elf = parse_elf(&elf)?;
             let cartridge = ExecutableRom::new(&elf, &rom)?;
-            let bound = options.summaries.map(|dir| exact_summaries(dir, &cartridge, &rom)).transpose()?;
+            let bound = if let Some(dir) = project {
+                Some(load_summaries(dir, &cartridge, &rom, false)?)
+            } else {
+                options.summaries.map(|dir| exact_summaries(dir, &cartridge, &rom)).transpose()?
+            };
             let indirect = options.queries.iter().any(|query| matches!(query, Query::Sink("indirect")));
             let image = ReadOnlyImage::new(bound.as_ref().map_or_else(|| cartridge.readonly(), |view| view.ranges.as_ref()))?;
             let memory = Memory { readonly: &image, private_stack: options.private_stack, ordinary_ram: options.ordinary_ram };
-            let subject = lift(&cartridge, *root, memory, options.inline_depth, bound.as_ref().map(|view| &view.bound), indirect)?;
+            let subject = lift_with_receipts(&cartridge, *root, memory, options.inline_depth,
+                bound.as_ref().map(|view| &view.bound), indirect,
+                if project.is_some() { ReceiptUse::Project } else { ReceiptUse::Check })?;
             report(out, options, &subject)
         }
     }
@@ -350,7 +367,7 @@ fn report_executable(
     let prepared = PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(abi), options.ordinary_ram)?;
     let subject = Subject {
         label, prepared, names: None, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
-        windows: Vec::new(), trampolines: BTreeMap::new(),
+        windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new(),
     };
     report(out, options, &subject)
 }
@@ -370,13 +387,15 @@ fn inlined_size(caller: &Function, callee: &Function) -> (usize, usize) {
     (caller.blocks.len() + callee.blocks.len() + returns, insts(caller) + insts(callee) + 3 * returns)
 }
 
-/// The canonical discovery L1 of the function at `entry` alone (calls stay calls), as
-/// `custom-ir inspect` lifts it, with its provenance.
-fn discover_one<'a, 'i>(cartridge: &ExecutableRom<'_, 'i>, entry: Address, readonly: &'a ReadOnlyImage<'i>) -> Result<(CheckDiscovery<'a,'i>, Function, Provenance), String> {
+/// Discover the function at `entry` alone, with its provenance. Receipt checks
+/// also keep the caller's register writes visible at intermediate terminators.
+fn discover_one<'a, 'i>(cartridge: &ExecutableRom<'_, 'i>, entry: Address, readonly: &'a ReadOnlyImage<'i>,
+    observe_terminators: bool) -> Result<(CheckDiscovery<'a,'i>, Function, Provenance), String> {
     let limits = discover::Limits { max_functions: 1, ..discover::Limits::default() };
     let mut resolver = PathSatResolver::default();
     let discovered =
-        CheckDiscovery::new(entry, &AAPCS, readonly, cartridge.image_bytes(), limits, |at| cartridge.decode(at, &Gba), Some(&mut resolver))?;
+        CheckDiscovery::new(entry, &AAPCS, readonly, cartridge.image_bytes(), limits, |at| cartridge.decode(at, &Gba),
+            Some(&mut resolver), observe_terminators)?;
     let function = discovered.discovery().functions.get(&entry).ok_or("discovery did not lift the function")?.clone();
     let provenance = discovered.discovery().provenance.get(&entry).cloned().unwrap_or_default();
     Ok((discovered, function, provenance))
@@ -411,6 +430,21 @@ pub(crate) fn lift<'a, 'i>(
     summaries: Option<&BoundSummaries>,
     trampolines: bool,
 ) -> Result<Subject<'a, 'i>, String> {
+    lift_with_receipts(cartridge, selector, memory, inline_depth, summaries, trampolines, ReceiptUse::AbiComposition)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptUse { AbiComposition, Check, Project }
+
+fn lift_with_receipts<'a, 'i>(
+    cartridge: &ExecutableRom<'_, 'i>,
+    selector: ElfRoot<'_>,
+    memory: Memory<'a, 'i>,
+    inline_depth: usize,
+    summaries: Option<&BoundSummaries>,
+    trampolines: bool,
+    receipt_use: ReceiptUse,
+) -> Result<Subject<'a, 'i>, String> {
     let Memory { readonly, private_stack, ordinary_ram } = memory;
     let selection = match selector {
         ElfRoot::Symbol(name) => cartridge.select(&[name.to_owned()], &[], None)?,
@@ -418,7 +452,8 @@ pub(crate) fn lift<'a, 'i>(
     };
     let &[root] = selection.roots.as_slice() else { return Err("select one executable entry".into()); };
     let symbol = selection.names.get(&root).map_or("entry", String::as_str);
-    let (discovered, mut function, provenance) = discover_one(cartridge, root, readonly)?;
+    let observe_terminators = summaries.is_some() && receipt_use != ReceiptUse::AbiComposition;
+    let (discovered, mut function, provenance) = discover_one(cartridge, root, readonly, observe_terminators)?;
     let mut pending: VecDeque<_> = direct_calls(&function, &provenance).into_iter()
         .map(|(at, callee, back, pc)| (at, callee, back, pc, 1)).collect();
     let mut callees: BTreeMap<Address, Option<(Function, Provenance)>> = BTreeMap::new();
@@ -429,7 +464,7 @@ pub(crate) fn lift<'a, 'i>(
             continue;
         }
         let body = callees.entry(callee).or_insert_with(|| {
-            discover_one(cartridge, callee, readonly).ok().map(|(_, f, p)| (f, p)).filter(|(f, _)| {
+            discover_one(cartridge, callee, readonly, false).ok().map(|(_, f, p)| (f, p)).filter(|(f, _)| {
                 f.blocks.len() <= INLINE_MAX_BLOCKS
                     && is_acyclic(f)
                     && !f.blocks.iter().any(|b| matches!(b.term, Term::Return(_)))
@@ -458,7 +493,7 @@ pub(crate) fn lift<'a, 'i>(
     }
     let mode = if root.context == THUMB { "thumb" } else { "arm" };
     let label = if let Some(bound) = summaries {
-        format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, {} bound callee summaries)", root.pc, bound.len())
+        format!("{symbol} @ {:#010x} ({mode}; from canonical discovery L1, {} bound callee summaries)", root.pc, bound.len())
     } else if inline_depth == 0 {
         format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, callees not inlined)", root.pc)
     } else {
@@ -466,15 +501,19 @@ pub(crate) fn lift<'a, 'i>(
         format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, inline depth {inline_depth}; inlined: {names})", root.pc)
     };
     let (mut summarized, mut retained, mut windows) = (Vec::new(), over_budget, Vec::new());
+    let mut guarded_calls = BTreeMap::new();
     let prepared = if let Some(bound) = summaries {
-        let (proof, source, applied, kept) = if private_stack {
-            // The callee's private frame lies below the caller's stack pointer at the call.
-            // The other callees' argument reads (from their discovered bodies) refine
-            // which clobbered registers a later call may observe.
-            let (proof, source, log) = discovered.private_function(root, 100_000, Some(bound), |at| cartridge.decode(at, &Gba))?;
-            let log = log.ok_or("summary projection kept no log")?;
-            let applied: Vec<Application> = log.applied.into_iter().map(|(_, application)| application).collect();
-            let kept = log.retained.into_iter().map(|(_, call)| call).collect();
+        let frame = if private_stack { FrameContract::AbiPrivateLocals } else { FrameContract::StrictFlatMemory };
+        // GBA's physical register identifiers are dense. Verify composition
+        // separately enforces an ABI-only observation contract.
+        let registers: Vec<_> = if receipt_use == ReceiptUse::AbiComposition { Vec::new() }
+            else { (0..).map_while(|id| Gba.register(RegId(id))).collect() };
+        let contract = CheckContract { frame, ordinary_ram, registers: &registers };
+        let (proof, source, log) = discovered.proof_function(root, 100_000, Some(bound), contract, |at| cartridge.decode(at, &Gba))?;
+        let log = log.ok_or("summary projection kept no log")?;
+        let applied: Vec<Application> = log.applied.into_iter().map(|(_, application)| application).collect();
+        let kept = log.retained.into_iter().map(|(_, call)| call);
+        if private_stack {
             // An erased call may write its private window below the caller's SP at the
             // call: no slot there may become private once the call is gone.
             let before = discovered.discovery().functions.get(&root).ok_or("the canonical function is missing")?;
@@ -487,13 +526,7 @@ pub(crate) fn lift<'a, 'i>(
                      write them (they lie in its window below SP at the call); rerun without --callee-summary"
                 ));
             }
-            (proof, source, applied, kept)
-        } else {
-            bound.check_proof_image(cartridge.image_bytes(), readonly)?;
-            let substitution = l3::substitute(&mut function, &provenance, &AAPCS, bound)?;
-            let proof = PreparedFunction::new(Cow::Owned(function), readonly, None, ordinary_ram)?;
-            (proof, substitution.provenance, substitution.applied, substitution.retained)
-        };
+        }
         let catalog = cartridge.function_catalog();
         let name = |at: Address| catalog.get(&at).map_or_else(|| format!("{:#010x}", at.pc), |(name, _)| name.clone());
         for application in &applied {
@@ -509,14 +542,40 @@ pub(crate) fn lift<'a, 'i>(
             }
         }
         summarized = applied.iter().map(|a| summary_call(a, proof.function(), &source, &name(a.callee))).collect();
-        retained = kept.into_iter().map(|call: RetainedCall| KeptCall {
+        retained = kept.map(|call: RetainedCall| KeptCall {
             entry: call.callee.map(Into::into), pc: call.pc.map(Into::into), reason: call.reason,
             name: call.callee.map_or_else(|| "an indirect target".to_owned(), name),
         }).collect();
-        proof
+        if receipt_use == ReceiptUse::Project {
+            let claims = bound.guarded_calls(proof.function(), &source, &AAPCS, frame)?;
+            if claims.is_empty() {
+                proof
+            } else {
+                let mut function = proof.into_function();
+                let mut fresh = function.params.iter().chain(function.blocks.iter().flat_map(|b| {
+                    b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
+                })).map(|v| u64::from(v.id.0) + 1).max().unwrap_or(0)..;
+                for (site, claim) in claims {
+                    let width = claim.scoped.width().ok_or("invalid guarded receipt width")?;
+                    let ir_analysis::value::RemainderObligations::EntryDivisorAtLeast { min } = claim.scoped.obligations
+                        else { return Err("invalid guarded receipt premise".into()); };
+                    let id = ValueId(u32::try_from(fresh.next().expect("unbounded IDs")).map_err(|_| "receipt SSA identifier space exhausted")?);
+                    function.blocks[site.0 as usize].insts.push(Inst {
+                        results: vec![Binding { id, width }],
+                        op: Op::ReadReg(RegId(claim.divisor), width),
+                        args: Vec::new(),
+                    });
+                    guarded_calls.insert(site, GuardedCall { divisor: Operand::Value(id), result: RegId(claim.register), width, minimum: min });
+                }
+                PreparedFunction::new(Cow::Owned(function), readonly, private_stack.then_some(&AAPCS), ordinary_ram)?
+            }
+        } else {
+            proof
+        }
     } else if private_stack && inlined.is_empty() {
         // Under the frame contract the facts may also use values of proved private spills.
-        discovered.private_function(root, 100_000, None, |at| cartridge.decode(at, &Gba))?.0
+        let contract = CheckContract { frame: FrameContract::AbiPrivateLocals, ordinary_ram, registers: &[] };
+        discovered.proof_function(root, 100_000, None, contract, |at| cartridge.decode(at, &Gba))?.0
     } else {
         // Without in-module analysis the projection handles immutable loads and
         // any private stack recovered from the final, possibly inlined, body.
@@ -534,7 +593,7 @@ pub(crate) fn lift<'a, 'i>(
             if let Some(Some((body, _))) = callees.get(&callee) {
                 recognize(body)
             } else {
-                discover_one(cartridge, callee, readonly).ok().and_then(|(_, body, _)| recognize(&body))
+                discover_one(cartridge, callee, readonly, false).ok().and_then(|(_, body, _)| recognize(&body))
             }
         });
         if let Some(reg) = *register {
@@ -542,12 +601,17 @@ pub(crate) fn lift<'a, 'i>(
             recognized.insert(BlockId(index as u32), (reg, name));
         }
     }
-    Ok(Subject { label, prepared, names: None, inlined, summarized, retained, windows, trampolines: recognized })
+    Ok(Subject { label, prepared, names: None, inlined, summarized, retained, windows, trampolines: recognized, guarded_calls })
 }
 
 /// The exact callee summaries of project `dir` bound to this cartridge image; a
 /// differential (fuzz) receipt is refused: it is a sample, not a proof.
 pub(crate) fn exact_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, 'a>, rom: &'a [u8])
+    -> Result<ir_analysis::project::ReadonlySummaries<'a>, String> {
+    load_summaries(dir, cartridge, rom, true)
+}
+
+fn load_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, 'a>, rom: &'a [u8], required: bool)
     -> Result<ir_analysis::project::ReadonlySummaries<'a>, String> {
     let project = Project::load(dir)?;
     let catalog = cartridge.function_catalog();
@@ -564,7 +628,7 @@ pub(crate) fn exact_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, '
             summary.record.verification
         ));
     }
-    if bound.bound.is_empty() {
+    if required && bound.bound.is_empty() {
         return Err(format!("{}: the project has no callee summary", dir.display()));
     }
     Ok(bound)
@@ -721,22 +785,31 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
     let result = report_queries(&mut detail, options, subject, Some(&mut observations), Some(&mut guards));
     let (source, entry, isa) = match &options.source {
         Source::Ir(p) => (json!(p), json!(subject.prepared.function().name), "ir"),
-        Source::Real { checkout, root } => (json!({"checkout":checkout}), match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, "gba"),
+        Source::Real { checkout, root, project } => (json!({"checkout":checkout,"project":project}), match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, "gba"),
         Source::N64 { rom, entry, project, .. } => (json!({"rom":rom,"project":project}), json!(entry), "mips"),
         Source::Executable { kind, path, root, base, .. } => {
             let source = match kind { Kind::Elf => json!({"elf":path,"base":base}), Kind::Pe => json!({"pe":path,"base":base}) };
             (source, match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, kind.target().identity().0)
         }
     };
+    let view = if subject.uses_receipts() { "summary_l1" }
+        else if !subject.inlined.is_empty() { "inlined_l1" }
+        else if matches!(options.source, Source::Ir(_)) { "supplied_ir" }
+        else { "canonical_l1" };
+    let callee_summary = match &options.source {
+        Source::Real { project: Some(project), .. } if subject.uses_receipts() => Some(*project),
+        Source::Real { .. } | Source::Ir(_) | Source::N64 { .. } | Source::Executable { .. } => options.summaries,
+    };
     let record = json!({"format":"custom-ir-check-v2","subject":{"source":source,"label":subject.label,"entry":entry,"isa":isa},
-        "view":if options.summaries.is_some() {"summary_l1"} else if options.inline_depth!=0 {"inlined_l1"} else if matches!(options.source,Source::Ir(_)) {"supplied_ir"} else {"canonical_l1"},
+        "view":view,
         "contract":{"bus":"ir_byte_addresses","readonly_tables":!subject.prepared.readonly().is_empty(),"private_stack":subject.prepared.frame().is_some(),
             "ordinary_ram":subject.prepared.ordinary_ram() || subject.prepared.frame().is_some(),
             "aligned_loads":matches!(options.source,Source::N64{aligned:true,..}),
             "assume_default_mxcsr":matches!(options.source,Source::Executable{assume_default_mxcsr:true,..}),
-            "callee_summary":options.summaries},
+            "callee_summary":callee_summary},
         "receipt_applications":subject.summarized.iter().map(|c| json!({"name":c.callee, "entry":ir_analysis::Pc::from(c.entry),
             "pc":c.pc, "guarded":c.guarded, "fallback_blocks":c.fallbacks.iter().map(|b| b.0).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+        "guarded_receipt_calls":subject.guarded_calls.keys().map(|site|site.0).collect::<Vec<_>>(),
         "guards":guards, "retained_calls":subject.retained,
         "observations":observations,"termination":"not_applicable",
         "verdict":match &result { Ok(Outcome::Holds)=>"holds", Ok(Outcome::Refuted)=>"refuted", Ok(Outcome::Unknown)=>"unknown", Err(_)=>"error" },
@@ -749,7 +822,8 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
 fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, mut records: Option<&mut Vec<Value>>,
     mut guards: Option<&mut Vec<Value>>) -> Result<Outcome, String> {
     let Subject { label, prepared, names, inlined, summarized, retained, trampolines, .. } = subject;
-    let scope = Scope::new(prepared, options.limits);
+    let scope = Scope::new(prepared, options.limits).with_guarded_calls(&subject.guarded_calls);
+    let scope = if summarized.is_empty() { scope } else { scope.with_receipt_projection() };
     let scope = if options.ordinary_ram { scope } else { scope.without_ram_values() };
     let (function, facts, readonly, frame) = (scope.function(), scope.facts(), scope.readonly(), scope.frame());
     let names = names.as_ref();
@@ -757,8 +831,12 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     writeln!(out, "Function: {label}, {} blocks", function.blocks.len()).map_err(w)?;
     let image = if readonly.is_empty() { "no immutable bytes" } else { "immutable bytes as ROM tables" };
     let stack = if frame.is_some() { "proved private frame (AbiPrivateLocals)" } else { "no private frame contract" };
-    let calls = if options.summaries.is_some() {
-        format!("callee summaries: {} applied, {} calls kept", summarized.len(), retained.len())
+    let calls = if subject.uses_receipts() || options.summaries.is_some() {
+        let mut calls = format!("callee summaries: {} applied, {} calls kept", summarized.len(), retained.len());
+        if !subject.guarded_calls.is_empty() {
+            calls.push_str(&format!("; guarded receipt postconditions: {}", subject.guarded_calls.len()));
+        }
+        calls
     } else if inlined.is_empty() {
         "calls stay calls".to_owned()
     } else {
@@ -773,6 +851,10 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     };
     writeln!(out, "Contracts: image: {image}; private stack: {stack}{ram}; {calls}").map_err(w)?;
     for call in summarized { writeln!(out, "  {}", call.line).map_err(w)?; }
+    for (site, call) in &subject.guarded_calls {
+        writeln!(out, "  proved-receipt at bb{}: normal-return register {} is below the entry divisor when the divisor is at least {}; no call witness",
+            site.0, register_name(Some(&Gba), call.result), call.minimum).map_err(w)?;
+    }
     for call in retained { writeln!(out, "  {call}").map_err(w)?; }
     let arch: Option<&dyn Lifter> = match options.source {
         Source::Real { .. } => Some(&Gba), Source::N64 { .. } => Some(&Vr4300),
@@ -1005,7 +1087,16 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 let at = block(at_text)?;
                 let (output, shown) = resolve(at, value_text)?;
                 let input = dependence_input(names, arch, input_text)?;
-                let (status, result) = match dep::analyze(&scope, at, &output, input)? {
+                let input_reg = if let dep::Input::Register(reg, _) = input { Some(reg) } else { None };
+                let width = if let dep::Input::Register(reg, _) = input {
+                    arch.and_then(|isa| isa.register(reg)).map(|r| r.width)
+                } else { None };
+                let (status, result) = match dep::analyze_with_register_width(&scope, at, &output, input, width)? {
+                    dep::Verdict::UnreadRegister => {
+                        decision = ("independent","unread_input");
+                        let input_label = input_reg.map_or(Cow::Borrowed(*input_text), |reg| register_name(arch, reg));
+                        (format!("INDEPENDENT (input register {input_label} is unread)"), Outcome::Holds)
+                    }
                     dep::Verdict::Independent => { decision = ("independent","bounded_proof"); ("INDEPENDENT (proved: value independent on jointly reaching runs)".to_owned(), Outcome::Holds) }
                     dep::Verdict::Unreachable => {
                         decision = ("unreachable","bounded_proof");
@@ -1280,7 +1371,8 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
         };
         Source::Executable { kind, path, root, base, assume_default_mxcsr }
     } else {
-        if rom.is_some() || project.is_some() || aligned { return Err("--rom/--project/--assume-aligned-loads need --n64".into()); }
+        if rom.is_some() || aligned { return Err("--rom/--assume-aligned-loads need --n64".into()); }
+        if project.is_some() && !real { return Err("--project requires --real or --n64".into()); }
         if entry.is_some() && (!real || symbol.is_some()) { return Err("choose one --symbol or --entry with --real".into()); }
         match (ir, real, symbol) {
         (Some(path), false, None) => {
@@ -1292,17 +1384,23 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
             }
             Source::Ir(path)
         }
-        (None, true, Some(symbol)) => Source::Real { checkout: dir, root: ElfRoot::Symbol(symbol) },
+        (None, true, Some(symbol)) => Source::Real { checkout: dir, root: ElfRoot::Symbol(symbol), project },
         (None, true, None) => {
             let s = entry.ok_or("--real requires --symbol NAME or --entry ADDR")?;
             let raw = s.strip_prefix("0x").map_or_else(||s.parse(),|hex|u64::from_str_radix(hex,16)).map_err(|_|format!("bad entry {s:?}"))?;
-            Source::Real { checkout:dir,root:ElfRoot::Entry(raw) }
+            Source::Real { checkout:dir,root:ElfRoot::Entry(raw), project }
         }
         _ => return Err("choose one input: --ir FILE, or --real --symbol NAME".into()),
         }
     };
     if summaries.is_some() && inline_depth != 0 {
         return Err("choose --callee-summary or --inline-depth, not both".into());
+    }
+    if matches!(source, Source::Real { project: Some(_), .. }) {
+        if summaries.is_some() || inline_depth != 0 {
+            return Err("choose --project, --callee-summary or --inline-depth, not a combination".into());
+        }
+        private_stack = true;
     }
     if queries.is_empty() && !emit_ir {
         return Err("no query: use --reach, --bounds, --assert, --sink or --depends-on (or --emit-ir)".into());
@@ -1344,14 +1442,22 @@ fn resolve_value(names: Option<&Names>, text: &str) -> Result<ValueId, String> {
 /// `sp`, `lr`, `pc`, `n`, `z`, `c`, `v`, `t`).
 fn register(text: &str, arch: Option<&dyn Lifter>) -> Result<RegId, String> {
     if let Some(digits) = text.strip_prefix("reg").filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) {
-        return digits.parse().map(RegId).map_err(|_| format!("register number {text:?} is out of range"));
+        let id = digits.parse().map(RegId).map_err(|_| format!("register number {text:?} is out of range"))?;
+        if arch.is_some_and(|isa| isa.register(id).is_none()) {
+            return Err(format!("unknown register {text:?} for this architecture"));
+        }
+        return Ok(id);
     }
-    let named = |lifter: &dyn Lifter| (0..=u16::MAX).map_while(|id| lifter.register(RegId(id))).find(|r| r.name == text).map(|r| r.id);
+    let named = |lifter: &dyn Lifter| (0..=u16::MAX).filter_map(|id| lifter.register(RegId(id))).find(|r| r.name == text).map(|r| r.id);
     match arch {
         Some(lifter) => named(lifter).ok_or_else(|| format!("unknown register {text:?} for this architecture; expected regN or an ABI name")),
         None if named(&Gba).is_some() => Err(format!("register name {text:?} needs --real (with --ir write regN)")),
         None => Err(format!("unknown register {text:?}: expected regN")),
     }
+}
+
+fn register_name(arch: Option<&dyn Lifter>, reg: RegId) -> Cow<'static, str> {
+    arch.and_then(|isa| isa.register(reg)).map_or_else(|| Cow::Owned(format!("reg{}", reg.0)), |r| Cow::Borrowed(r.name))
 }
 
 /// A query operand at the terminator of `at`, with how it is shown: a value `%N` or
@@ -1364,7 +1470,8 @@ fn resolve_operand(names: Option<&Names>, arch: Option<&dyn Lifter>, f: &Functio
         return Ok((Operand::Value(value), shown_value(value, text)));
     }
     let reg = register(text, arch)?;
-    let operand = check::register_at_terminator(f, at, reg).map_err(|error| format!("{text}: {error}"))?;
+    let name = arch.and_then(|isa| isa.register(reg)).map(|r| r.name);
+    let operand = check::register_at_terminator_named(f, at, reg, name).map_err(|error| format!("{text}: {error}"))?;
     let shown = match &operand {
         Operand::Value(value) => format!("%{} ({text})", value.0),
         Operand::Imm(bits) => format!("{} ({text})", hex(bits)),
@@ -1467,17 +1574,17 @@ fn assertion_atom(text: &str) -> Result<AssertionAtom<'_>, String> {
     Ok((value, cmp, rhs))
 }
 
-/// The end of the `%name`, or of the register name (`regN` or a GBA name), at the start
-/// of `text`, if one is there.
+/// Lex an operand name; the selected architecture validates register names later.
 fn value_end(text: &str) -> Option<usize> {
     if let Some(name) = text.strip_prefix('%') {
         let len = name.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))).unwrap_or(name.len());
         return (len > 0).then_some(1 + len);
     }
     let prefix = usize::from(text.starts_with('$'));
-    let len = prefix + text[prefix..].find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(text.len() - prefix);
-    let arch: &dyn Lifter = if prefix != 0 { &Vr4300 } else { &Gba };
-    (len > 0 && register(&text[..len], Some(arch)).is_ok()).then_some(len)
+    let name = &text[prefix..];
+    let first = *name.as_bytes().first()?;
+    if !(first.is_ascii_alphabetic() || prefix != 0 && first.is_ascii_digit()) { return None; }
+    Some(prefix + name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len()))
 }
 
 /// A decimal or `0x` hexadecimal integer of any size, optionally signed.

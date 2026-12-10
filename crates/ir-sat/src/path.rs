@@ -16,7 +16,7 @@ use ir_passes::ReadOnlyImage;
 use sat_smt::{Config, Solver, Term as Expr, Terms};
 
 use crate::word;
-use crate::check::Scope;
+use crate::check::{GuardedCall, Scope};
 use query::QueryBudget;
 
 mod cfg;
@@ -274,12 +274,14 @@ impl Target<'_> {
 
 /// Private encoder inputs, also used by discovery before a proof subject exists.
 struct Inputs<'a, 'i> {
+    guarded_calls: Option<&'a BTreeMap<BlockId, GuardedCall>>,
     function: &'a Function,
     facts: &'a ValueAnalysis,
     readonly: &'a ReadOnlyImage<'i>,
     frame: Option<&'a Frame>,
     ordinary_ram: bool,
     check_completion: bool,
+    receipt_projection: bool,
 }
 
 /// Use the same path encoder at a concrete instruction (before its effect), or
@@ -302,6 +304,8 @@ pub(crate) fn encode_site(
     let inputs = Inputs {
         function: scope.function(), facts: scope.facts(), readonly: scope.readonly(),
         frame: scope.frame(), ordinary_ram: scope.ordinary_ram() && (coupled_ram || scope.model_ram_values), check_completion: true,
+        guarded_calls: scope.guarded_calls,
+        receipt_projection: scope.receipt_projection,
     };
     encode_target(inputs, Target { block, before, outputs }, options, resume)
 }
@@ -319,7 +323,8 @@ pub(crate) fn encode(
     options: impl Into<EncodeOptions>,
 ) -> Result<Encode, String> {
     let options = options.into();
-    let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false };
+    let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, guarded_calls: None,
+        receipt_projection: false };
     encode_target(inputs, Target { block: at, before: None, outputs }, options, None)
 }
 
@@ -354,7 +359,7 @@ fn build(
     options: EncodeOptions,
     resume: Option<(Solver, QueryBudget)>,
 ) -> ResultOf<Projection> {
-    let Inputs { function: f, facts, readonly, frame, ordinary_ram, check_completion } = inputs;
+    let Inputs { function: f, facts, readonly, frame, ordinary_ram, check_completion, guarded_calls, receipt_projection } = inputs;
     let EncodeOptions { limits, discovery, coupled_ram } = options;
     let mut memory = memory::Memory::new(readonly, frame, limits);
     let at = target.block;
@@ -386,7 +391,7 @@ fn build(
         Slice::default()
     } else {
         dependencies(f, target, &plan, facts, frame.map(|frame| (frame, &memory)), check_completion,
-            ordinary_ram && !coupled_ram && !discovery, graph_work)?
+            ordinary_ram && !coupled_ram && !discovery, graph_work, guarded_calls)?
     };
     let (mut s, query_budget) = resume.unwrap_or_else(|| {
         let config = Config { gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX), ..Config::default() };
@@ -417,6 +422,7 @@ fn build(
         regs: BTreeMap::new(),
         stack: frame.and_then(Stack::new),
         check_completion,
+        receipt_projection,
         derived: HashMap::new(),
         memory,
         lost,
@@ -457,7 +463,7 @@ fn build(
         let never = enc.s.ff();
         return enc.finish(f, facts, target, never);
     }
-    enc.lower(f, facts, target, &plan, &needed)
+    enc.lower(f, facts, target, &plan, &needed, guarded_calls)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,6 +476,7 @@ fn dependencies(
     check_completion: bool,
     track_stores: bool,
     graph_work: usize,
+    guarded_calls: Option<&BTreeMap<BlockId, GuardedCall>>,
 ) -> ResultOf<Slice> {
     let at = target.block;
     let policy = match frame {
@@ -516,6 +523,9 @@ fn dependencies(
     // values. Seed every predicate in the complete entry-to-site CFG as well.
     for &block in &plan.order {
         let block_id = BlockId(block as u32);
+        if block_id != at && let Some(call) = guarded_calls.and_then(|calls| calls.get(&block_id)) {
+            extend(&mut needed, Seed::Operand(&call.divisor))?;
+        }
         if block_id != at
             && matches!(f.blocks[block].term, Term::BranchIf { .. })
             && !needed.sites.contains(&Site::Term(block_id))
@@ -690,6 +700,7 @@ struct Encoder<'a, 'i> {
     regs: BTreeMap<RegId, (usize, Width)>,
     stack: Option<Stack>,
     check_completion: bool,
+    receipt_projection: bool,
     /// Whether a term depends on the free part of the entry stack pointer.
     derived: HashMap<Expr, bool>,
     memory: memory::Memory<'a, 'i>,
@@ -730,6 +741,7 @@ impl Encoder<'_, '_> {
         target: &Target<'_>,
         plan: &cfg::Plan<'_>,
         needed: &Slice,
+        guarded_calls: Option<&BTreeMap<BlockId, GuardedCall>>,
     ) -> ResultOf<Projection> {
         let at = target.block;
         let mut exits: Vec<Option<Exit>> = (0..f.blocks.len()).map(|_| None).collect();
@@ -805,6 +817,19 @@ impl Encoder<'_, '_> {
                         state.memory.clear();
                         state.array = None;
                         state.ram.clobber(&mut self.s);
+                        if let Some(call) = guarded_calls.and_then(|calls| calls.get(&id))
+                            && let Some(&(index, width)) = self.regs.get(&call.result)
+                            && width == call.width
+                        {
+                            let divisor = self.operand(&call.divisor)?;
+                            let minimum = self.s.bv_u64(call.minimum, u32::from(width.bits()));
+                            let outside = self.s.bvult(divisor, minimum);
+                            let bound = self.s.bvult(state.regs[index], divisor);
+                            // Only constrain normal continuations satisfying the premise.
+                            // The opaque call still prevents replay witnesses on either path.
+                            let implication = self.s.or2(outside, bound);
+                            reach = self.s.and2(reach, implication);
+                        }
                     }
                     ([reach, none], [control, none])
                 }
@@ -1236,8 +1261,9 @@ impl Encoder<'_, '_> {
                     state.regs[index] = self.operand(&inst.args[0])?;
                 }
             }
-            // Any value, run by no executor: a projection through it could be
-            // neither replayed nor witnessed, selected or not.
+            // Never fabricate a witnessed value for a receipt's unknown output.
+            // An unused clobber cannot affect the sliced observation.
+            Op::Havoc(_) if self.receipt_projection && !selected => {}
             Op::Havoc(_) => return Err(Stop::Unsupported),
             Op::ReadInput(source, _) => {
                 // An input callback may write RAM.

@@ -21,7 +21,7 @@ use crate::span::Span;
 /// Operation attributes are positional, for example `extract[8, bv16]`, `lane_map[bv8, add]`,
 /// `read_reg[4, bv32]`, `read_mem[bv32, le, align=4]`, `read_input[4, bv1]` and `havoc[bv8]`.
 ///
-/// `trap` and `trap_exit` accept `unimplemented`, `fp_subnormal`, or `fp_rounding_mode`;
+/// `trap` and `trap_exit` accept `unimplemented`, `fp_subnormal`, `fp_rounding_mode`, or `fp_control_state`;
 /// `barrier` accepts `fence`. A decimal reason always denotes an architecture-specific code.
 ///
 /// FP instructions end their attribute list with `ieee` or an explicit policy such as
@@ -345,6 +345,7 @@ impl<'a> Parser<'a> {
         let reason = match self.head.text {
             "unimplemented" => TrapReason::Unimplemented,
             "fp_subnormal" => TrapReason::FpSubnormal,
+            "fp_control_state" => TrapReason::FpControlState,
             "fp_rounding_mode" => TrapReason::FpRoundingMode,
             _ => {
                 return self

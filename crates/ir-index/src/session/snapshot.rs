@@ -1,4 +1,4 @@
-//! QIDX v2: little-endian prefix, contiguous JSON bodies, and a checked
+//! QIDX v3: little-endian prefix, contiguous JSON bodies, and a checked
 //! directory at EOF. The directory is JSON metadata followed by fixed-size
 //! (end offset, SHA-256) entries, one per function in PC order.
 //!
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::sha256::{DigestReader, digest, digest_parts};
 use crate::{CURRENT_SCHEMA_VERSION, FunctionSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 
-const MAGIC: [u8; 8] = *b"IRQIDX\x02\0";
+const MAGIC: [u8; 8] = *b"IRQIDX\x03\0";
 pub(super) const PREFIX_LEN: u64 = 8 + 4 + 8 + 32 + 32;
 const ROW_ENTRY_LEN: usize = 8 + 32;
 const MAX_DIRECTORY_BYTES: usize = 256 << 20;

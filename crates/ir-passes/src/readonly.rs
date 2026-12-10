@@ -149,9 +149,28 @@ pub fn canonicalize_with_sources(
     source: &Provenance,
     image: &ReadOnlyImage<'_>,
 ) -> Result<ViewSources, String> {
+    canonicalize_registers(f, source, image, false)
+}
+
+/// Like [`canonicalize_with_sources`], but also commit register values at local
+/// terminators so an intermediate observer can resolve the reaching value.
+pub fn canonicalize_observing_registers_with_sources(
+    f: &mut Function,
+    source: &Provenance,
+    image: &ReadOnlyImage<'_>,
+) -> Result<ViewSources, String> {
+    canonicalize_registers(f, source, image, true)
+}
+
+fn canonicalize_registers(
+    f: &mut Function,
+    source: &Provenance,
+    image: &ReadOnlyImage<'_>,
+    observe_terminators: bool,
+) -> Result<ViewSources, String> {
     transform_with_sources(
         f, source, tracked_event, true,
-        |f| super::promote::registers(f, MemoryContract::Normal),
+        |f| super::promote::registers(f, MemoryContract::Normal, observe_terminators),
         |addr, access| image.read(addr, access),
     )
 }

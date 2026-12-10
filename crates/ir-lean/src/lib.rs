@@ -212,6 +212,7 @@ impl Emit {
         match reason {
             TrapReason::Unimplemented => self.text(".unimplemented"),
             TrapReason::FpSubnormal => self.text(".fpSubnormal"),
+            TrapReason::FpControlState => self.text(".fpControlState"),
             TrapReason::FpRoundingMode => self.text(".fpRoundingMode"),
             TrapReason::Arch(code) => self.write(format_args!(".arch {code}")),
         }

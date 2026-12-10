@@ -35,6 +35,8 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     let globals = globals::aggregate(input.analysis, input.functions, &effects);
     header(out, input, verbose)?;
+    if let Some(notice) = input.supplements.type_notice { writeln!(out, "  Notice: {notice}")?; }
+    input.write_mxcsr_guards(out)?;
     // A compact brief names the declared bodies this module analyzes or calls.
     let used: BTreeSet<Address> = input.functions.keys().copied()
         .chain(effects.values().flat_map(|e| e.transitive_callees.iter().copied())).collect();
@@ -46,7 +48,9 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     if let Some(log)=input.supplements.summary { log.write_text(out,input.analysis)?; }
     indexed::write_contracts(out, input, verbose)?;
     discovery::write(out, input)?;
-    objects::write(out, input, &layout, &globals)?;
+    if input.supplements.report_roots.is_none() {
+        objects::write(out, input, &layout, &globals)?;
+    }
     if let Some(project) = input.supplements.project {
         // What the analyzed functions are, branch from or transfer to.
         let related: BTreeSet<Address> = input.functions.keys().copied()
@@ -55,6 +59,7 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     }
     let mode = slice_only(out, input, &focus)?;
     for (&function, body) in input.functions {
+        if input.supplements.report_roots.is_some_and(|roots| !roots.contains(&function)) { continue; }
         let marks = SliceMarks::for_function(&focus, function);
         if mode == SliceOnly::Excerpts && marks.is_none() { continue; }
         writeln!(out)?;
@@ -62,6 +67,12 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
         input.write_declared_dependencies(out, function, &effects[&function])?;
         input.write_proved_receipt_dependencies(out, function, &effects[&function])?;
         function_summary(out, input, &layout, function, &effects[&function])?;
+        if input.supplements.report_roots.is_some() {
+            let unsupported = input.discovery.diagnostics.iter().filter(|d| d.function == function
+                && d.kind == ir_analysis::discover::DiagnosticKind::UnsupportedInstruction).count();
+            if unsupported != 0 { writeln!(out, "  Unsupported instruction sites: {unsupported}")?; }
+            indexed::write_root_callees(out, input, function)?;
+        }
         if let Some(reason) = omitted_blocks(input, mode) {
             ir::summary(out, input, function, body, &layout, reason)?;
             continue;

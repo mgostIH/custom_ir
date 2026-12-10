@@ -11,11 +11,12 @@ use proptest::prelude::*;
 #[test]
 fn named_reasons_do_not_claim_architecture_codes() {
     use BarrierReason::{Arch as BarrierArch, Fence};
-    use TrapReason::{Arch, FpRoundingMode, FpSubnormal, Unimplemented};
+    use TrapReason::{Arch, FpControlState, FpRoundingMode, FpSubnormal, Unimplemented};
     for (trap, reason, barrier, barrier_reason) in [
         ("unimplemented", Unimplemented, "fence", Fence),
         ("fp_subnormal", FpSubnormal, "0", BarrierArch(0)),
         ("fp_rounding_mode", FpRoundingMode, "1", BarrierArch(1)),
+        ("fp_control_state", FpControlState, "fence", Fence),
         ("1", Arch(1), "fence", Fence),
         ("2", Arch(2), "0", BarrierArch(0)),
         ("3", Arch(3), "1", BarrierArch(1)),

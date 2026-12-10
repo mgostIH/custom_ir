@@ -284,11 +284,12 @@ fn replay_keeps_trap_events_and_exits_distinct() -> Result<(), String> {
     }
 
     use BarrierReason::Fence;
-    use TrapReason::{Arch, FpRoundingMode, FpSubnormal, Unimplemented};
+    use TrapReason::{Arch, FpControlState, FpRoundingMode, FpSubnormal, Unimplemented};
     for (trap, exit, barrier) in [
         (Unimplemented, Arch(1), Fence),
         (FpSubnormal, Arch(2), BarrierReason::Arch(0)),
         (FpRoundingMode, Arch(3), Fence),
+        (FpControlState, FpControlState, Fence),
         (Arch(1), Unimplemented, BarrierReason::Arch(0)),
         (Arch(2), FpSubnormal, Fence),
         (Arch(3), FpRoundingMode, BarrierReason::Arch(0)),

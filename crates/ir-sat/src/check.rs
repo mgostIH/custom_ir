@@ -126,6 +126,14 @@ pub struct InputReply {
     pub value: Bits,
 }
 
+/// An admitted normal-return relation with its divisor read before the call.
+pub struct GuardedCall {
+    pub divisor: Operand,
+    pub result: RegId,
+    pub width: Width,
+    pub minimum: u64,
+}
+
 /// A prepared function and a separate per-query budget. No independently
 /// supplied analysis or memory contract can certify another function.
 ///
@@ -142,11 +150,27 @@ pub struct Scope<'a, 'i> {
     prepared: &'a PreparedFunction<'a, 'i>,
     limits: Limits,
     pub(crate) model_ram_values: bool,
+    pub(crate) guarded_calls: Option<&'a BTreeMap<BlockId, GuardedCall>>,
+    pub(crate) receipt_projection: bool,
 }
 
 impl<'a, 'i> Scope<'a, 'i> {
     pub fn new(prepared: &'a PreparedFunction<'a, 'i>, limits: Limits) -> Self {
-        Self { prepared, limits, model_ram_values: prepared.ordinary_ram() }
+        Self { prepared, limits, model_ram_values: prepared.ordinary_ram(), guarded_calls: None, receipt_projection: false }
+    }
+
+    /// Use validated, image-bound call relations for proofs only. A relation
+    /// must describe this exact terminator and use its actual entry operand.
+    pub fn with_guarded_calls(mut self, calls: &'a BTreeMap<BlockId, GuardedCall>) -> Self {
+        self.guarded_calls = (!calls.is_empty()).then_some(calls);
+        self
+    }
+
+    /// The subject contains receipt clobbers. Only clobbers outside the
+    /// observation's slice may be ignored and replayed with arbitrary values.
+    pub fn with_receipt_projection(mut self) -> Self {
+        self.receipt_projection = true;
+        self
     }
 
     /// Keep a private frame but decline ordinary-RAM value modeling outside it.
@@ -274,6 +298,12 @@ fn width_at(f: &Function, operand: &Operand, at: BlockId) -> Result<Width, Strin
 /// terminator is no operand of `f`) or when an explicit event after the access (a
 /// device access, barrier or trap) may replace registers.
 pub fn register_at_terminator(f: &Function, at: BlockId, reg: RegId) -> Result<Operand, String> {
+    register_at_terminator_named(f, at, reg, None)
+}
+
+/// Resolve the same operand but use the active architecture's register name in errors.
+pub fn register_at_terminator_named(f: &Function, at: BlockId, reg: RegId, name: Option<&str>) -> Result<Operand, String> {
+    let name = || name.map_or_else(|| std::borrow::Cow::Owned(reg.0.to_string()), std::borrow::Cow::Borrowed);
     if f.blocks.get(at.0 as usize).is_none() {
         return Err(format!("block {} does not exist", at.0));
     }
@@ -294,7 +324,7 @@ pub fn register_at_terminator(f: &Function, at: BlockId, reg: RegId) -> Result<O
                 Op::WriteReg(id, _) if *id == reg => return Ok(inst.args[0].clone()),
                 Op::ReadReg(id, _) if *id == reg => return Ok(Operand::Value(inst.results[0].id)),
                 Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_) => {
-                    return Err(format!("an event in bb{current} after the last access of register {} may replace it", reg.0));
+                    return Err(format!("an event in bb{current} after the last access of register {} may replace it", name()));
                 }
                 Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. } | Op::Concat
                 | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..)
@@ -308,8 +338,7 @@ pub fn register_at_terminator(f: &Function, at: BlockId, reg: RegId) -> Result<O
     }
     Err(format!(
         "register {} is not read or written on the single-predecessor path ending at bb{}, so its value at the terminator is \
-         no value of the function",
-        reg.0, at.0
+         no value of the function", name(), at.0
     ))
 }
 

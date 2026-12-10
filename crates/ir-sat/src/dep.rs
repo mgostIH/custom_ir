@@ -2,7 +2,7 @@
 //! observation, keeping their other entry inputs equal.
 use std::collections::BTreeMap;
 
-use ir_core::{ast::{BlockId, Op, Operand, RegId, ValueId, Width}, provenance::Site};
+use ir_core::{ast::{BlockId, Op, Operand, RegId, Term as Terminator, ValueId, Width}, provenance::Site};
 use ir_eval::Executable;
 use sat_smt::{Model, Term, Terms};
 
@@ -26,6 +26,8 @@ pub enum Verdict {
     /// No two executions that both reach the observation (and agree on every other
     /// entry input) see different values there.
     Independent,
+    /// There is no local or opaque read of the input on a reachable block.
+    UnreadRegister,
     /// No execution reaches the observation: there is no value to compare (whether
     /// the input decides reaching it is a different question).
     Unreachable,
@@ -70,16 +72,51 @@ impl Run {
 /// under the same initial state except for the given input. Paths through an
 /// unmodeled loop, device, memory effect, or call do not supply witnesses.
 pub fn analyze(scope: &Scope<'_, '_>, at: BlockId, output: &Operand, input: Input) -> Result<Verdict, String> {
+    analyze_with_register_width(scope, at, output, input, None)
+}
+
+/// A physical register's declared width also validates bit selections when the
+/// register has no access in the IR.
+pub fn analyze_with_register_width(
+    scope: &Scope<'_, '_>, at: BlockId, output: &Operand, input: Input, register_width: Option<Width>,
+) -> Result<Verdict, String> {
     let f = scope.function();
     if ir_core::verify::width_at_terminator(f, output, at)?.is_none() {
         return Err(format!("output is not in scope at the terminator of bb{}", at.0));
     }
     let input = match input {
         Input::Register(reg, bits) => {
-            let width = f.blocks.iter().flat_map(|b| &b.insts).find_map(|inst| {
-                if let Op::ReadReg(id, width) | Op::WriteReg(id, width) = inst.op && id == reg { Some(width) } else { None }
-            }).ok_or_else(|| format!("register {} does not occur in the function", reg.0))?;
-            Selected::Register(reg, range(width, bits)?)
+            let mut observed_width = None;
+            let mut may_read = false;
+            for (n, block) in f.blocks.iter().enumerate() {
+                let reachable = scope.facts().reachable(BlockId(n as u32));
+                may_read |= reachable && matches!(block.term, Terminator::Call { .. });
+                for inst in &block.insts {
+                    if let Op::ReadReg(id, width) | Op::WriteReg(id, width) = inst.op && id == reg {
+                        observed_width = Some(width);
+                        may_read |= reachable && matches!(inst.op, Op::ReadReg(..));
+                    }
+                    may_read |= reachable && matches!(inst.op,
+                        Op::ReadInput(..) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_));
+                }
+            }
+            let width = observed_width.or(register_width);
+            let selection = match (width, bits) {
+                (Some(width), _) => range(width, bits)?,
+                (None, Some(_)) => return Err(format!("reg{} has no known width for a bit selection", reg.0)),
+                // Used only when opaque effects prevent the fast path. Such a
+                // register has no term to vary, but opaque effects stay inexact.
+                (None, None) => (0, 1),
+            };
+            if !scope.facts().reachable(at) { return Ok(Verdict::Unreachable); }
+            if !may_read {
+                return Ok(match check::reach(scope, at)? {
+                    check::Verdict::Proved => Verdict::Unreachable,
+                    check::Verdict::Witnessed(_) => Verdict::UnreadRegister,
+                    check::Verdict::Unknown(why) => Verdict::Unknown(why),
+                });
+            }
+            Selected::Register(reg, selection)
         }
         Input::Parameter(id, bits) => {
             let (index, binding) = f.params.iter().enumerate().find(|(_, p)| p.id == id)

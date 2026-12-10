@@ -76,6 +76,7 @@ pub enum TrapReason {
     Unimplemented,
     FpSubnormal,
     FpRoundingMode,
+    FpControlState,
     Arch(u32),
 }
 
@@ -85,6 +86,7 @@ impl std::fmt::Display for TrapReason {
             Self::Unimplemented => f.write_str("unimplemented"),
             Self::FpSubnormal => f.write_str("fp_subnormal"),
             Self::FpRoundingMode => f.write_str("fp_rounding_mode"),
+            Self::FpControlState => f.write_str("fp_control_state"),
             Self::Arch(code) => std::fmt::Display::fmt(code, f),
         }
     }

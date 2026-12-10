@@ -281,6 +281,14 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
         "--export-summary", path(&receipts)])?;
     assert!(proof.contains("termination proved") && proof.contains("Guarded postcondition"), "{proof}");
     println!("{proof}");
+    let result = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args([
+        "check", "--real", "--checkout", path(&checkout), "--symbol", "GetNatureFromPersonality",
+        "--project", path(&receipts), "--bounds", "return:r0", "--format", "json",
+    ]).output()?;
+    assert!(result.status.success(), "{result:?}");
+    let check: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(check["observations"][0]["outer"]["unsigned"], json!([0,24]), "{check}");
+    assert!(!check["guarded_receipt_calls"].as_array().ok_or("missing guarded calls")?.is_empty(), "{check}");
 
     let inspect = |out: &Path, project: Option<&Path>, jobs: &str| -> Result<()> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_custom-ir"));

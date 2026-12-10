@@ -52,13 +52,16 @@ a missing image is an error, never a skip.";
 /// Usage of `custom-ir query`, followed by the shared query flags.
 pub const QUERY_USAGE: &str = "\
 Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
-       custom-ir query INDEX [--cache FILE] --batch
+       custom-ir query INDEX [--cache FILE] --batch [--keep-going] [--batch-format text|jsonl]
        custom-ir query INDEX --write-query-cache OUTPUT
 
 Query an existing snapshot without lifting. --cache reads an explicit,
 source-checked query cache. --write-query-cache creates a new file without
 replacing any existing path. --batch reads one JSON array of flags per line,
-runs them in one session, and concatenates the normal query output.
+runs them in one session, and concatenates the normal query output. In text
+mode --keep-going prints line errors and continues. JSONL always continues and
+emits one object per input line: either {\"ok\":true,\"output\":\"...\"} or
+{\"ok\":false,\"error\":\"...\"}.
 Example batch line: [\"--function\", \"0x1234\", \"--format\", \"json\"]
 
 Queries and filters:";

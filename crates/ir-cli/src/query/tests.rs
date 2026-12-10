@@ -27,6 +27,10 @@ impl Fixture {
                 FunctionSummary { entry: from, name: "root with space".into(), blocks: 1, ops: 2,
                     calls: vec![CallEdge { target: to, kind: EdgeKind::Direct, source: from, reads: Some(vec![]), location: None }], ..Default::default() },
                 FunctionSummary { entry: to, name: "callee".into(), blocks: 1, ops: 1, ..Default::default() },
+                FunctionSummary { entry: Pc(0, 0x3000), name: "?create@CCSprite@cocos2d@@SAPEAV12@XZ".into(), blocks: 1, ..Default::default() },
+                FunctionSummary { entry: Pc(0, 0x4000), name: "_ZN2ns6Widget5buildEv".into(), blocks: 1, ..Default::default() },
+                FunctionSummary { entry: Pc(0, 0x5000), name: "_RNvXCslLo6bhQmdae_9rust_hardNtB2_11PushConstOpNtB2_9OpHandler4exec".into(), blocks: 1, ..Default::default() },
+                FunctionSummary { entry: Pc(0, 0x6000), name: "_ZN4core3ptr13drop_in_place17h0123456789abcdefE".into(), blocks: 1, ..Default::default() },
             ],
             ..Default::default()
         };
@@ -97,6 +101,79 @@ fn batch_reports_the_failing_line_and_does_not_run_later_queries() {
     let (status, output) = cli(&source, &["--batch"], input);
     assert!(status.expect_err("missing target").contains("stdin line 2: --function requires a value"));
     assert_eq!(output, expected);
+}
+
+#[test]
+fn batch_keep_going_drops_partial_errors_and_jsonl_frames_every_line() {
+    let fixture = Fixture::new();
+    let source = fixture.archive();
+    let input = b"[\"--function\",\"callee\"]\n[\"--function\",\"missing\"]\n[\"--find\",\"callee\"]\n";
+    let (status, text) = cli(&source, &["--batch", "--keep-going"], input);
+    status.expect("continued text batch");
+    let text = String::from_utf8(text).expect("text");
+    assert!(text.contains("error: stdin line 2:") && text.contains("Matches for \"callee\""), "{text}");
+
+    let (status, jsonl) = cli(&source, &["--batch", "--batch-format", "jsonl"], input);
+    status.expect("continued JSONL batch");
+    let rows: Vec<serde_json::Value> = String::from_utf8(jsonl).expect("text").lines()
+        .map(|line| serde_json::from_str(line).expect("one object per input line")).collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!((rows[0]["ok"].as_bool(), rows[1]["ok"].as_bool(), rows[2]["ok"].as_bool()), (Some(true), Some(false), Some(true)));
+    assert!(rows[1]["error"].as_str().expect("error").contains("stdin line 2:"));
+    assert!(rows[2]["output"].as_str().expect("output").contains("Matches for \"callee\""));
+}
+
+#[test]
+fn find_matches_qualified_symbols_without_changing_raw_identifiers() {
+    let fixture = Fixture::new();
+    let source = fixture.archive();
+    for (fragment, alias, raw) in [
+        ("CCSprite::create", "cocos2d::CCSprite::create", "?create@CCSprite@cocos2d@@SAPEAV12@XZ"),
+        ("widget::BUILD", "ns::Widget::build", "_ZN2ns6Widget5buildEv"),
+        ("PushConstOp::exec", "rust_hard::PushConstOp::exec", "_RNvXCslLo6bhQmdae_9rust_hardNtB2_11PushConstOpNtB2_9OpHandler4exec"),
+        ("ptr::drop_in_place", "core::ptr::drop_in_place", "_ZN4core3ptr13drop_in_place17h0123456789abcdefE"),
+    ] {
+        let (status, text) = cli(&source, &["--find", fragment], b"");
+        status.expect("text find");
+        let text = String::from_utf8(text).expect("find text");
+        assert!(text.contains(&format!("{raw}@")) && text.contains(&format!("({alias})")), "{text}");
+        let (status, json) = cli(&source, &["--find", fragment, "--format", "json"], b"");
+        status.expect("JSON find");
+        let row: serde_json::Value = serde_json::from_slice(&json).expect("structured find");
+        let matches = row["functions"].as_array().expect("functions");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["name"], raw);
+        assert_eq!(matches[0]["demangled"], alias);
+    }
+    for fragment in ["Widget::exec", "CCSprite::build", "PushConstOp::opcode", "ptr::h0123456789abcdef"] {
+        let (status, text) = cli(&source, &["--find", fragment], b"");
+        status.expect("find with no match");
+        assert!(String::from_utf8(text).expect("find text").contains("0 functions, 0 objects"));
+    }
+}
+
+#[test]
+fn annotated_find_id_round_trips_as_function_selector() {
+    let fixture = Fixture::new();
+    let source = fixture.archive();
+    let mut index = Index::read(std::io::BufReader::new(fs::File::open(&source).expect("fixture archive")))
+        .expect("fixture index");
+    index.annotations.functions.push(ir_analysis::project::FunctionAnnotation {
+        address: Pc(0, 0x2000), name: "annotated callee".into(),
+    });
+    index.write(fs::File::create(&source).expect("open archive for replacement")).expect("write annotated index");
+    let (status, json) = cli(&source, &["--find", "annotated callee", "--format", "json"], b"");
+    status.expect("find annotated callee");
+    let row: serde_json::Value = serde_json::from_slice(&json).expect("find JSON");
+    let hit = &row["functions"][0];
+    let display = hit["display"].as_str().expect("human-readable label");
+    assert!(display.contains("[human]") && display.contains("(indexed name callee)"), "{row}");
+    let id = hit["id"].as_str().expect("function selector");
+    let (status, json) = cli(&source, &["--function", id, "--format", "json"], b"");
+    status.expect("round-trip find selector");
+    let function: serde_json::Value = serde_json::from_slice(&json).expect("function JSON");
+    assert_eq!(function["function"]["entry"], hit["entry"]);
+    assert_eq!(function["function"]["name"], "callee");
 }
 
 #[test]

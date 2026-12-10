@@ -65,7 +65,7 @@ fn literal(name: &'static str, value: u32) -> (&'static str, Cow<'static, Operan
 fn trap(reason: TrapReason) -> Vec<(&'static str, Cow<'static, Operand>)> {
     match reason {
         TrapReason::Arch(code) => vec![literal("code", code)],
-        TrapReason::Unimplemented | TrapReason::FpSubnormal | TrapReason::FpRoundingMode => Vec::new(),
+        TrapReason::Unimplemented | TrapReason::FpSubnormal | TrapReason::FpRoundingMode | TrapReason::FpControlState => Vec::new(),
     }
 }
 

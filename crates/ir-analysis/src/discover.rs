@@ -106,6 +106,7 @@ pub enum DiagnosticKind {
     DecodeFailed(String),
     InvalidLift(String),
     UnsupportedInstruction,
+    MxcsrControlGuard,
     InvalidTarget,
     FunctionLimit,
     BlockLimit,
@@ -319,6 +320,7 @@ struct Inputs<'a, 'i, 'r, 'o, D> {
     hints: &'o [TargetHint],
     declared: Declared<'o>,
     tails: Tails<'o>,
+    observe_terminators: bool,
 }
 
 /// Where a constant transfer may be a tail call (see [`discover`]): the
@@ -390,7 +392,20 @@ pub fn discover_with_observed(
     resolver: Option<&mut dyn IndirectResolver>,
     observed: &ObservedTargets,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[], Declared::NONE, Tails::REFUSED)
+    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[], Declared::NONE, Tails::REFUSED, false)
+}
+
+pub(crate) fn discover_for_check(
+    entry: Address,
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    resolver: Option<&mut dyn IndirectResolver>,
+    observe_terminators: bool,
+) -> Result<Discovery, String> {
+    discover_inner(&[entry], abi, readonly, limits, |_, address| decode(address), resolver,
+        &ObservedTargets::default(), &[], Declared::NONE, Tails::REFUSED, observe_terminators)
 }
 
 /// Like [`discover`], but the decoder receives the function entry whose code
@@ -408,7 +423,7 @@ pub fn discover_scoped(
     resolver: Option<&mut dyn IndirectResolver>,
     tails: Tails<'_>,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, false)
 }
 
 /// Like [`discover_scoped`], admitting each of `bodies` in place of what the
@@ -425,7 +440,7 @@ pub fn discover_with_declared(
     bodies: &BTreeMap<Address, Function>,
 ) -> Result<Discovery, String> {
     let declared = Declared { entry: &|entry| bodies.contains_key(&entry), bodies: Some(bodies) };
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], declared, Tails::REFUSED)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], declared, Tails::REFUSED, false)
 }
 
 /// Discovery with project hints and the entries the project declares
@@ -442,7 +457,7 @@ pub(crate) fn discover_with_hints(
     declared: Declared<'_>,
     tails: Tails<'_>,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared, tails)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared, tails, false)
 }
 
 fn hints_at(hints: &[TargetHint], source: Address) -> &[TargetHint] {
@@ -463,10 +478,11 @@ fn discover_inner(
     hints: &[TargetHint],
     declared: Declared<'_>,
     tails: Tails<'_>,
+    observe_terminators: bool,
 ) -> Result<Discovery, String> {
     let mut input = Inputs {
         abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, readonly, decode,
-        thunk_leaves: BTreeMap::new(), resolver, observed, hints, declared, tails,
+        thunk_leaves: BTreeMap::new(), resolver, observed, hints, declared, tails, observe_terminators,
     };
     let mut result = Discovery::default();
     let mut pending = VecDeque::new();
@@ -998,11 +1014,11 @@ impl Local {
         }
     }
 
-    fn link(&mut self, image: &ReadOnlyImage<'_>) -> Result<Linked,String> {
+    fn link(&mut self, image: &ReadOnlyImage<'_>, observe_terminators: bool) -> Result<Linked,String> {
         let start = std::time::Instant::now();
         let linked = view::with_sources(self.entry, &self.units, image, |window, block| {
             !self.external_static.contains(&(window, block))
-        });
+        }, observe_terminators);
         self.canonical_time += start.elapsed();
         linked
     }
@@ -1011,7 +1027,7 @@ impl Local {
     where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     {
         loop {
-            let linked = self.link(&input.image)?;
+            let linked = self.link(&input.image, input.observe_terminators)?;
             let mut round = Round::default();
             let mut analysis = None;
             let mut definitions = None;
@@ -1040,6 +1056,10 @@ impl Local {
                     Term::IndirectJump { context, target } => (context, target),
                     Term::TrapExit(TrapReason::Unimplemented) => {
                         round.issues.push((source, None, DiagnosticKind::UnsupportedInstruction));
+                        continue;
+                    }
+                    Term::TrapExit(TrapReason::FpControlState) => {
+                        round.issues.push((source, None, DiagnosticKind::MxcsrControlGuard));
                         continue;
                     }
                     Term::Jump(_)
@@ -1231,7 +1251,7 @@ impl Local {
             }
             // Remove proven-dead residual arms only after the explored graph has
             // stabilized. New local backedges can otherwise invalidate earlier facts.
-            return self.link(&input.image);
+            return self.link(&input.image, input.observe_terminators);
         }
     }
 

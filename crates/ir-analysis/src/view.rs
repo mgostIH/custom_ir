@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::frame::FrameContract;
 
 mod module;
-pub use module::{CheckDiscovery, PreparedFunction, PreparedModule, SUPPORT_LIMITS, SummaryLog, SupportInputs, prepare_module, support_inputs};
+pub use module::{CheckContract, CheckDiscovery, PreparedFunction, PreparedModule, SUPPORT_LIMITS, SummaryLog, SupportInputs, prepare_module, support_inputs};
 
 /// In addition to the ABI frame contract, required by any client observing the promoted IR.
 pub const PRIVATE_STACK_CONTRACT: &str = "private stack bytes are mapped, nonfaulting, plain RAM; only their exact slot accesses observe them (no bus trace, aliases, host/interrupt inspection, or post-exit observations of these bytes)";
@@ -72,9 +72,12 @@ pub(crate) fn with_sources(
     units: &BTreeMap<Address, Lifted>,
     image: &ir_passes::ReadOnlyImage<'_>,
     link_static: impl Fn(Address, BlockId) -> bool,
+    observe_terminators: bool,
 ) -> Result<Linked, String> {
     let (mut function, source, locations) = ir_passes::cfg::link_with_sources(entry, units, link_static)?;
-    let view = ir_passes::canonicalize_with_sources(&mut function, &source, image)?;
+    let canonicalize = if observe_terminators { ir_passes::canonicalize_observing_registers_with_sources }
+        else { ir_passes::canonicalize_with_sources };
+    let view = canonicalize(&mut function, &source, image)?;
     Ok(Linked {
         function,
         provenance: view.provenance,

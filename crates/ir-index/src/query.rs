@@ -144,7 +144,7 @@ impl Index {
                 let depth = options.max_depth.unwrap_or(reach::CALL_PATH_DEPTH);
                 self.call_paths(&names, ends, depth, options.witnesses.cap(5), &mut out)
             }
-            "--find" => self.find(&names, required()?, &mut out),
+            "--find" => self.find(&names, required()?, options.json, &mut out),
             "--function" | "--address" | "--symbol" if options.json => self.function_json(&names, required()?, &mut out),
             "--function" | "--address" | "--symbol" => self.describe_function(&names, required()?, &mut out),
             "--failures" => {
@@ -454,7 +454,11 @@ impl Index {
         let (mut closed, mut partial, mut open) = (0, 0, 0);
         let (mut computed, mut trampolines, mut jumps) = (0, 0, 0);
         let mut without_pc = 0;
+        let (mut mxcsr_functions, mut mxcsr_sites, mut unmodeled_functions) = (0, 0u64, 0);
         for function in &self.functions {
+            mxcsr_functions += usize::from(function.mxcsr_guard_sites != 0);
+            mxcsr_sites += u64::from(function.mxcsr_guard_sites);
+            unmodeled_functions += usize::from(function.unmodeled_here);
             truncated += usize::from(function.delegation_truncated);
             blocks += u64::from(function.blocks);
             ops += u64::from(function.ops);
@@ -510,6 +514,10 @@ impl Index {
             }
         }
         writeln!(out, "functions: {} (failed {failed}, unresolved {unresolved}); blocks: {blocks}; ops: {ops}", self.functions.len())?;
+        writeln!(out, "unmodeled instructions: {unmodeled_functions} functions; MXCSR-control guards: {mxcsr_sites} sites in {mxcsr_functions} functions")?;
+        if mxcsr_sites != 0 {
+            writeln!(out, "  --assume-default-mxcsr omits these guards under the default-control precondition")?;
+        }
         writeln!(out, "image: {} {} {} view={}", self.header.sha1, self.header.isa, self.header.abi, self.header.view)?;
         // Each declared body's evidence is shown with its row (`--function`).
         let (bodies, contracts): (Vec<_>, Vec<_>) = self.header.contracts.iter()
@@ -677,13 +685,20 @@ impl Index {
 }
 
 fn address(header: &Header, value: &str) -> Option<u64> {
+    hex_address(value).map(|addr| canonical_address(header, addr))
+}
+
+fn hex_address(value: &str) -> Option<u64> {
     let digits = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
-    let addr = u64::from_str_radix(digits, 16).ok()?;
-    Some(if header.isa == "mips" && (0x8000_0000..=0xffff_ffff).contains(&addr) {
+    u64::from_str_radix(digits, 16).ok()
+}
+
+fn canonical_address(header: &Header, addr: u64) -> u64 {
+    if header.isa == "mips" && (0x8000_0000..=0xffff_ffff).contains(&addr) {
         (addr as i32 as i64) as u64
     } else {
         addr
-    })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -693,7 +708,7 @@ fn select_entry(
     header: &Header,
     value: &str,
     by_name: impl Fn(&str, NameTier) -> BTreeSet<Pc>,
-    by_address: impl FnOnce(u64) -> BTreeSet<Pc>,
+    by_address: impl Fn(u64) -> BTreeSet<Pc>,
     label: impl Fn(Pc) -> String,
 ) -> Result<Pc, String> {
     let named = |name| {
@@ -706,13 +721,18 @@ fn select_entry(
     let exact = if literal { BTreeSet::new() } else { named(value) };
     let matches = if !exact.is_empty() {
         exact
-    } else if let Some(addr) = address(header, raw) {
+    } else if let Some(addr) = hex_address(raw) {
         let context = context.map(str::parse::<u32>).transpose().map_err(|_| format!("invalid context in {value:?}"))?;
         let qualified = qualifier.map(named);
-        let mut available = by_address(addr);
-        available.retain(|pc| context.is_none_or(|context| pc.0 == context)
-            && qualified.as_ref().is_none_or(|names| names.contains(pc)));
-        available
+        let matches_at = |addr| {
+            let mut available = by_address(addr);
+            available.retain(|pc| context.is_none_or(|context| pc.0 == context)
+                && qualified.as_ref().is_none_or(|names| names.contains(pc)));
+            available
+        };
+        let exact = matches_at(addr);
+        let canonical = canonical_address(header, addr);
+        if exact.is_empty() && canonical != addr { matches_at(canonical) } else { exact }
     } else {
         by_name(value, NameTier::Substring)
     };

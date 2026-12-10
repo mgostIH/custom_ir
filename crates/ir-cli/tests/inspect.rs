@@ -405,7 +405,11 @@ fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<()
         let file = std::io::BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?);
         let index = ir_index::Index::read(file)?;
         assert_eq!(index.functions.len(), 1);
-        assert_eq!(index.functions[0].unmodeled_here, !assume);
+        assert!(!index.functions[0].unmodeled_here);
+        assert_eq!(index.functions[0].mxcsr_guard_sites, u32::from(!assume));
+        assert!(index.functions[0].diagnostics.iter().all(|d| !d.contains("MxcsrControlGuard")));
+        let stats = String::from_utf8_lossy(&custom_ir(&["query", path, "--stats"])?).into_owned();
+        assert!(stats.contains(&format!("unmodeled instructions: 0 functions; MXCSR-control guards: {} sites", usize::from(!assume))), "{stats}");
         assert_eq!(index.functions[0].effects.trap, !assume);
         let origin = &index.header.contracts[0];
         assert_eq!(origin.contains("assumes default MXCSR controls"), assume, "{origin}");
@@ -414,6 +418,8 @@ fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<()
         let live = ["--elf", image, "--format", "brief", "--index", path];
         let brief = String::from_utf8_lossy(&run(&[&live[..], opt].concat())?).into_owned();
         assert_eq!(brief.lines().next().unwrap_or("").contains("assumes default MXCSR controls"), assume, "{brief}");
+        assert_eq!(brief.contains("MXCSR-control guards: 1 sites"), !assume, "{brief}");
+        assert!(!brief.contains("unsupported instruction"), "{brief}");
         let wrong = if assume { &[][..] } else { &["--assume-default-mxcsr"][..] };
         assert!(run(&[&live[..], wrong].concat()).expect_err("mixed ELF analysis contracts").contains("another loader model"));
 
@@ -422,6 +428,66 @@ fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<()
         assert_eq!(out["contract"]["assume_default_mxcsr"], assume);
     }
     assert!(origins[1].starts_with(&origins[0]));
+    Ok(())
+}
+
+#[test]
+fn mxcsr_guard_does_not_hide_unmodeled_opcodes() -> Result<(), String> {
+    let dir = TestDir::new();
+    let image = dir.0.join("mixed.elf");
+    // ADDSS xmm0,xmm1; VPXOR xmm0,xmm0,xmm1 (unmodeled).
+    fs::write(&image, x86_executable(0x401000, &[0xf3, 0x0f, 0x58, 0xc1, 0xc5, 0xf9, 0xef, 0xc1]))
+        .map_err(|e| e.to_string())?;
+    let image = image.to_str().ok_or("non-UTF8 ELF path")?;
+    let path = dir.0.join("mixed.index");
+    let path = path.to_str().ok_or("non-UTF8 index path")?;
+    custom_ir(&["elf", image, "--index-all", "--index-out", path])?;
+    let snapshot = ir_index::Index::read(fs::read(path).map_err(|e| e.to_string())?.as_slice())?;
+    assert!(snapshot.functions[0].unmodeled_here && snapshot.functions[0].mxcsr_guard_sites == 1);
+    let stats = String::from_utf8_lossy(&custom_ir(&["query", path, "--stats"])?).into_owned();
+    assert!(stats.contains("unmodeled instructions: 1 functions; MXCSR-control guards: 1 sites"), "{stats}");
+    let brief = String::from_utf8_lossy(&run(&["--elf", image, "--format", "brief"])?).into_owned();
+    assert!(brief.contains("unsupported instruction") && brief.contains("MXCSR-control guards: 1 sites"), "{brief}");
+    let root = String::from_utf8_lossy(&run(&["--elf", image, "--format", "brief", "--root-only", "--summary-only"])?).into_owned();
+    assert!(root.contains("Unsupported instruction sites: 1") && root.contains("MXCSR-control guards: 1 sites"), "{root}");
+    Ok(())
+}
+
+#[test]
+fn check_resolves_x86_register_names_past_the_register_id_gap() -> Result<(), String> {
+    let dir = TestDir::new();
+    let image = dir.0.join("xmm.elf");
+    // xorps xmm0,xmm0; xorps xmm6,xmm6; ret
+    fs::write(&image, x86_executable(0x401000, &[0x0f, 0x57, 0xc0, 0x0f, 0x57, 0xf6, 0xc3]))
+        .map_err(|e| e.to_string())?;
+    let image = image.to_str().ok_or("non-UTF8 ELF path")?;
+    let out = custom_ir(&["check", "--elf", image, "--entry", "0x401000", "--assert", "return:xmm0 == xmm6"])?;
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("(xmm0)") && text.contains("(xmm6)") && text.contains("PROVED"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn executable_dependence_distinguishes_unread_input_from_unavailable_output() -> Result<(), String> {
+    let dir = TestDir::new();
+    let image = dir.0.join("registers.elf");
+    // mov %rsi,%rax; ret
+    fs::write(&image, x86_executable(0x401000, &[0x48, 0x89, 0xf0, 0xc3])).map_err(|e| e.to_string())?;
+    let check = |query: &str| Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["check", "--elf"]).arg(&image).args(["--entry", "0x401000", "--private-stack", "--depends-on", query])
+        .output().map_err(|e| e.to_string());
+    let unread = check("return:rax:rdi")?;
+    assert_eq!(unread.status.code(), Some(0), "{unread:?}");
+    assert!(String::from_utf8_lossy(&unread.stdout).contains("INDEPENDENT (input register rdi is unread)"));
+    let dependent = check("return:rax:rsi")?;
+    assert_eq!(dependent.status.code(), Some(1), "{dependent:?}");
+    assert!(String::from_utf8_lossy(&dependent.stdout).contains(":rsi: DEPENDENT"));
+    let unavailable = check("return:reg7:rax")?;
+    assert_eq!(unavailable.status.code(), Some(2), "{unavailable:?}");
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("register rdi is not read or written"));
+    for query in ["return:rax:reg65535", "return:rax:missing", "return:rax:rdi[63+2]"] {
+        assert_eq!(check(query)?.status.code(), Some(2), "{query}");
+    }
     Ok(())
 }
 
@@ -802,12 +868,16 @@ fn cartridge_fixture(dir: &Path) -> Vec<u8> {
 }
 
 fn cartridge_fixture_with_callee(dir: &Path, callee: [u8; 4]) -> Vec<u8> {
-    let mut text_bytes = [
-        0x00, 0xb5, 0x00, 0xf0, 0x03, 0xf8, 0x00, 0xbd, // push {lr}; bl LOAD; pop {pc}
-        0x30, 0x01, 0x00, 0x04, // $d literal
-        0, 0, 0, 0, // LOAD, populated below
-    ];
-    text_bytes[12..].copy_from_slice(&callee);
+    let caller = [0x00, 0xb5, 0x00, 0xf0, 0x03, 0xf8, 0x00, 0xbd]; // push {lr}; bl LOAD; pop {pc}
+    cartridge_fixture_with_code(dir, &caller, &callee)
+}
+
+fn cartridge_fixture_with_code(dir: &Path, caller: &[u8], callee: &[u8]) -> Vec<u8> {
+    let pool = ROOT + caller.len() as u32;
+    let load = pool + 4;
+    let mut text_bytes = caller.to_vec();
+    text_bytes.extend([0x30, 0x01, 0x00, 0x04]); // $d literal
+    text_bytes.extend_from_slice(callee);
     let strings = b"\0$t\0$d\0$t.2\0arbitrary_root\0odd_load\0pool_name\0";
     let section_names = b"\0.text\0.strtab\0.symtab\0.shstrtab\0";
     let offset = |buf: &[u8], name: &str| buf.split_inclusive(|&byte| byte == 0)
@@ -835,11 +905,11 @@ fn cartridge_fixture_with_callee(dir: &Path, callee: [u8; 4]) -> Vec<u8> {
     elf.extend_from_slice(&[0; 16]);
     for (name, value, size, info) in [
         ("$t", ROOT, 0, 0),
-        ("$d", POOL, 0, 0),
-        ("$t.2", LOAD, 0, 0),
-        ("arbitrary_root", ROOT | 1, 8, 0x12),
-        ("odd_load", LOAD | 1, 4, 0x12),
-        ("pool_name", POOL, 4, 0x11),
+        ("$d", pool, 0, 0),
+        ("$t.2", load, 0, 0),
+        ("arbitrary_root", ROOT | 1, caller.len() as u32, 0x12),
+        ("odd_load", load | 1, callee.len() as u32, 0x12),
+        ("pool_name", pool, 4, 0x11),
     ] {
         let mut sym = [0; 16];
         u32(&mut sym, 0, offset(strings, name));
@@ -872,6 +942,159 @@ fn cartridge_fixture_with_callee(dir: &Path, callee: [u8; 4]) -> Vec<u8> {
     fs::write(dir.join("pokeemerald.elf"), elf).expect("write fixture ELF");
     fs::write(dir.join("pokeemerald.gba"), &rom).expect("write fixture cartridge");
     rom
+}
+
+#[test]
+fn check_project_preserves_non_abi_return_register_writes() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new();
+    // Thumb-1 low-register move (lsls r0,r2,#0); movs r2,#5; bx lr.
+    let rom = cartridge_fixture_with_code(&dir.0, &[0x10, 0x00, 0x05, 0x22, 0x70, 0x47], &[0x70, 0x47, 0, 0]);
+    fs::write(dir.0.join("manifest.json"), serde_json::json!({
+        "version": 1, "sha1": arch_common::image_sha1(&rom).iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        "isa": "gba", "abi": "aapcs",
+    }).to_string())?;
+    let base = ["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
+        "--project", dir.path(), "--format", "json", "--assert"];
+    for (predicate, code, verdict) in [("return:r2 == r0", 1, "refuted"), ("return:r2 == 5", 0, "proved")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).arg(predicate).output()?;
+        assert_eq!(out.status.code(), Some(code), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let result: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(result["observations"][0]["verdict"], verdict, "{result}");
+    }
+    Ok(())
+}
+
+#[test]
+fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_core::ast::{Op, RegId, Term};
+    use arch_gba::AAPCS;
+    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
+    use serde_json::json;
+
+    let dir = TestDir::new();
+    // Save entry r2 in r5, set r2 to 9, then branch on the saved value after
+    // the call. The branch and the merged return must both observe r2 = 5.
+    let caller = [
+        0x74, 0x46, // mov r4,lr
+        0x15, 0x00, // lsls r5,r2,#0
+        0x09, 0x22, // movs r2,#9
+        0x07, 0x23, // movs r3,#7
+        0x00, 0xf0, 0x06, 0xf8, // bl odd_load
+        0x00, 0x2d, // cmp r5,#0
+        0x00, 0xd0, // beq merged return
+        0x01, 0x26, // movs r6,#1
+        0x20, 0x47, // bx r4
+    ];
+    // lsls r0,r2,#0; movs r2,#5; bx lr
+    let callee = [0x10, 0x00, 0x05, 0x22, 0x70, 0x47];
+    let rom = cartridge_fixture_with_code(&dir.0, &caller, &callee);
+    let offset = 0x104 + caller.len();
+    let entry = ir_analysis::Pc(arch_gba::THUMB.0, 0x0800_0000 + offset as u64);
+    let spec = "fn @copy(%x: bv32) -> bv32 { entry: ret %x }";
+    let receipt = VerifiedSummary::seal(entry, &rom, &rom[offset..], "specs/copy.ir".into(), spec, SummaryContract {
+        domain: "r0 result".into(), test_domain: "fixture".into(),
+        parameters: vec![RegisterBinding { register: 2, width: 32 }],
+        results: vec![RegisterBinding { register: 0, width: 32 }],
+        preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).chain([1]).collect(),
+        clobbers: vec![2, 16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
+    }, Verification::ExactSmtUnsat, SummaryFootprint { register_reads: vec![2], register_writes: vec![0, 2, 16, 17],
+        ..Default::default() }, &AAPCS)?;
+    fs::create_dir_all(dir.0.join("facts/specs"))?;
+    fs::write(dir.0.join("manifest.json"), serde_json::to_vec(&json!({
+        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": AAPCS.name,
+    }))?)?;
+    fs::write(dir.0.join("facts/specs/copy.ir"), spec)?;
+    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_vec(&receipt)?)?;
+
+    let base = ["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root", "--format", "json"];
+    for mode in [
+        &["--project", dir.path()][..],
+        &["--callee-summary", dir.path(), "--private-stack"],
+        &["--callee-summary", dir.path(), "--ram"],
+    ] {
+        let listing = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode).arg("--emit-ir").output()?;
+        assert!(listing.status.success(), "{}", String::from_utf8_lossy(&listing.stdout));
+        let listing: Value = serde_json::from_slice(&listing.stdout)?;
+        let text = listing["report"].as_str().ok_or("missing report")?;
+        let start = text.find("\nfn ").ok_or("missing emitted function")? + 1;
+        let end = start + text[start..].find("\n}").ok_or("missing function end")? + 2;
+        let body = ir_core::text::parse(&text[start..end])?;
+        let branch = body.blocks.iter().position(|b| matches!(b.term, Term::BranchIf { .. }))
+            .ok_or_else(|| format!("missing post-call branch: {text}"))?;
+        let saved = body.blocks[0].insts.iter().find(|i| matches!(i.op, Op::ReadReg(RegId(2), _)))
+            .ok_or("missing entry r2 read")?.results[0].id.0;
+        let predicate = format!("bb{branch}:r2 == %{saved}");
+        let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode)
+            .args(["--assert", "return:r2 == 9", "--assert", "return:r0 == 9", "--assert", &predicate]).output()?;
+        assert_eq!(out.status.code(), Some(1), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let result: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(result["receipt_applications"][0]["entry"], serde_json::to_value(entry)?, "{result}");
+        assert_eq!(result["observations"][0]["verdict"], "refuted", "{result}");
+        assert_eq!(result["observations"][0]["witness"]["values"], json!(["0x5"]), "{result}");
+        assert_eq!(result["observations"][1]["verdict"], "proved", "{result}");
+        let branch = &result["observations"][2];
+        assert_eq!(branch["verdict"], "refuted", "{result}");
+        let witness = &branch["witness"];
+        let entry_r2 = witness["registers"].as_array().and_then(|regs| regs.iter().find(|pair| pair[0] == 2))
+            .ok_or("counterexample omitted entry r2")?;
+        assert_eq!(witness["values"], json!(["0x5", entry_r2[1]]), "{result}");
+        assert_ne!(entry_r2[1], "0x5", "{result}");
+
+        let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode)
+            .args(["--assert", "return:r3 == 7"]).output()?;
+        assert_eq!(out.status.code(), Some(2), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let result: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(result["observations"][0]["verdict"], "unknown", "{result}");
+    }
+    Ok(())
+}
+
+#[test]
+fn check_project_validates_and_applies_receipts_at_declared_entries() -> Result<(), Box<dyn std::error::Error>> {
+    use arch_gba::AAPCS;
+    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
+
+    let dir = TestDir::new();
+    let caller = [0x00, 0xf0, 0x04, 0xf8, 0xfe, 0xe7, 0xc0, 0x46]; // bl LOAD; b .; nop
+    let rom = cartridge_fixture_with_code(&dir.0, &caller, &[0x05, 0x20, 0x70, 0x47]); // movs r0,#5; bx lr
+    let entry = ir_analysis::Pc(1, u64::from(LOAD));
+    let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
+    let seal = |body: &[u8]| VerifiedSummary::seal(entry, &rom, body, "specs/constant.ir".into(), spec, SummaryContract {
+        domain: "constant result".into(), test_domain: "fixture".into(), parameters: vec![],
+        results: vec![RegisterBinding { register: 0, width: 32 }],
+        preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
+        clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
+    }, Verification::ExactSmtUnsat, SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS);
+    let receipt = seal(&rom[0x10c..0x110])?;
+    fs::create_dir_all(dir.0.join("facts/specs"))?;
+    fs::write(dir.0.join("manifest.json"), serde_json::json!({
+        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": "aapcs",
+        "contracts": ["declared-callee-contracts"],
+    }).to_string())?;
+    fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({
+        "address": entry, "evidence": "separate human declaration", "reads": [], "writes": [],
+        "memory_reads": "none", "memory_writes": "none",
+    }).to_string())?;
+    fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
+    let receipts = dir.0.join("facts/summaries.jsonl");
+    fs::write(&receipts, serde_json::to_string(&receipt)?)?;
+    let args = ["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
+        "--project", dir.path(), "--emit-ir"];
+    let out = custom_ir(&[args.as_slice(), &["--format", "json"]].concat())?;
+    let result: Value = serde_json::from_slice(&out)?;
+    let applications = result["receipt_applications"].as_array().ok_or("missing receipt applications")?;
+    assert_eq!(applications.len(), 1, "{result}");
+    assert_eq!(applications[0]["entry"], serde_json::to_value(entry)?);
+    assert_eq!(result["view"], "summary_l1", "{result}");
+    assert_eq!(result["contract"]["callee_summary"], dir.path(), "{result}");
+    let text = String::from_utf8(custom_ir(&args)?)?;
+    assert!(text.contains("callee summaries: 1 applied, 0 calls kept") && !text.contains("calls stay calls"), "{text}");
+
+    // Keep the correct image hash and extent, but seal against a different range.
+    fs::write(receipts, serde_json::to_string(&seal(&rom[0x108..0x10c])?)?)?;
+    let error = custom_ir(&args).expect_err("receipt target bytes must be validated despite the declaration");
+    assert!(error.contains("summary target SHA-1 mismatch"), "{error}");
+    Ok(())
 }
 
 #[test]
@@ -1080,6 +1303,9 @@ fn live_fixture_index_enriches_multiple_functions_and_rejects_ignored_uses() -> 
     let output = String::from_utf8(run(&args)?).map_err(|e| e.to_string())?;
     assert!(output.contains("2 analyzed / 2 discovered functions"), "{output}");
     assert!(output.matches("    indexed callee ").count() >= 2, "{output}");
+    let root = String::from_utf8(run(&[&args[..], &["--root-only"]].concat())?).map_err(|e| e.to_string())?;
+    assert_eq!(root.lines().filter(|line| line.starts_with("L1 @")).count(), 1, "{root}");
+    assert!(root.contains("indexed callee "), "{root}");
 
     for (args, reason) in [
         (&["--index", path, "--fixture", "thumb"][..], "requires --format brief"),
@@ -1090,6 +1316,70 @@ fn live_fixture_index_enriches_multiple_functions_and_rejects_ignored_uses() -> 
         (&["--index", path, "--index-all", "--index-out", path], "--index cannot be combined"),
     ] {
         assert!(run(args).expect_err("ignored live index option").contains(reason), "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    use arch_gba::{AAPCS, THUMB};
+    use ir_analysis::{Pc, project::*};
+    use serde_json::json;
+    let dir = TestDir::new();
+    let project = dir.0.join("receipts");
+    fs::create_dir_all(project.join("facts/specs"))?;
+    let spec = "fn @bound(%d: bv32) -> bv32 { entry: ret 1:bv32 }";
+    fs::write(project.join("facts/specs/bound.ir"), spec)?;
+    let callee = [0x00, 0x20, 0x70, 0x47]; // movs r0, #0; bx lr
+    let body = |divisor: Option<u8>| {
+        let [lo, hi] = divisor.map_or([0x01, 0x1c], |divisor| [divisor, 0x21]); // adds r1,r0,#0 or movs r1,#divisor
+        [0x00, 0xb5, lo, hi, 0x00, 0xf0, 0x05, 0xf8, 0x40, 0x00, 0x08, 0xbc, 0x18, 0x47]
+        // push {lr}; assign r1; bl callee; lsls r0,r0,#1; pop {r3}; bx r3
+    };
+    for (divisor, mismatched) in [(Some(25), false), (Some(3), false), (None, false), (Some(25), true)] {
+        let caller = body(divisor);
+        let rom = cartridge_fixture_with_code(&dir.0, &caller, &callee);
+        let at = usize::try_from(ROOT - 0x0800_0000)? + caller.len() + 4;
+        let bytes = if mismatched { &rom[at - 4..at] } else { &rom[at..] };
+        let bound = VerifiedSummary::seal_with_readonly(
+            Pc(THUMB.0, u64::from(ROOT) + caller.len() as u64 + 4), &rom, bytes, "specs/bound.ir".into(), spec,
+            SummaryContract {
+                domain: "guarded result".into(), test_domain: "fixture".into(),
+                parameters: vec![RegisterBinding { register: 1, width: 32 }],
+                results: vec![RegisterBinding { register: 0, width: 32 }],
+                preserved: AAPCS.callee_saved.iter().map(|r| r.0).collect(),
+                clobbers: vec![arch_gba::N.0, arch_gba::Z.0],
+                preconditions: vec![ValuePrecondition { register: 1, width: 32,
+                    constraint: ValueConstraint::UnsignedRange { min: 4, max: u32::MAX.into() } }],
+                stack: SummaryStack::None, bus: SummaryBus::Gba,
+            }, Verification::ExactSmtUnsat,
+            SummaryFootprint { register_reads: vec![1], register_writes: vec![0, arch_gba::N.0, arch_gba::Z.0], ..Default::default() },
+            &AAPCS, &ir_passes::ReadOnlyImage::new(&[])?,
+        )?;
+        let receipt = VerifiedSummary::seal_guarded(bound, GuardedReturnBound { result: 0, divisor: 1, min: 4 })?.record;
+        fs::write(project.join("manifest.json"), serde_json::to_vec(&json!({
+            "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": AAPCS.name
+        }))?)?;
+        fs::write(project.join("facts/summaries.jsonl"), serde_json::to_vec(&receipt)?)?;
+        let outcome = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+            .args(["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root", "--project"])
+            .arg(&project).args(["--bounds", "return:r0", "--format", "json"]).output()?;
+        let report: Value = serde_json::from_slice(&outcome.stdout)?;
+        if mismatched {
+            assert_eq!(outcome.status.code(), Some(2), "{outcome:?}");
+            assert!(report["error"].as_str().ok_or("error detail")?.contains("summary target SHA-1 mismatch"), "{report}");
+        } else {
+            assert!(outcome.status.success(), "{report}");
+            assert_eq!(report["guarded_receipt_calls"].as_array().ok_or("missing guarded calls")?.len(), 1, "{report}");
+            assert_eq!(report["view"], "summary_l1", "{report}");
+            assert_eq!(report["contract"]["callee_summary"], json!(project), "{report}");
+            let header = report["report"].as_str().ok_or("missing text report")?;
+            assert!(header.contains("guarded receipt postconditions: 1") && !header.contains("calls stay calls"), "{header}");
+            let upper = report["observations"][0]["outer"]["unsigned"][1].as_u64().ok_or("missing bound")?;
+            if divisor == Some(25) { assert_eq!(upper, 48, "{report}"); }
+            else { assert!(upper > 48, "{report}"); }
+            assert_eq!(report["observations"][0]["values"], json!([]), "{report}");
+        }
     }
     Ok(())
 }

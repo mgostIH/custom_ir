@@ -695,6 +695,7 @@ pub(super) fn summarize(
             linked_library: local.linked,
             unmodeled,
             unmodeled_here: unmodeled && holds_unmodeled(f),
+            mxcsr_guard_sites: f.blocks.iter().filter(|block| block.term == Term::TrapExit(TrapReason::FpControlState)).count() as u32,
             unknown_causes: local.unknown_causes,
             unknown_sites: cause_sites(sources, entry, &local.cause_sites),
             effects_mode,

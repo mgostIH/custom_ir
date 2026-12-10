@@ -127,6 +127,43 @@ fn assertions_are_proved_or_refuted_with_the_value() -> Result<(), String> {
 }
 
 #[test]
+fn register_observation_at_a_loop_header_includes_the_backedge() -> Result<(), String> {
+    use ir_core::{ast::{RegId, Term}, provenance::Provenance};
+    use ir_sat::check::register_at_terminator;
+
+    let mut f = parse("fn @loop_state() -> () {
+        entry:
+            write_reg[2, bv8] 5:bv8
+            jump header(1:bv1)
+        header(%again: bv1):
+            br_if %again, next, done
+        next:
+            write_reg[2, bv8] 9:bv8
+            jump header(0:bv1)
+        done:
+            ret
+    }")?;
+    let image = ReadOnlyImage::new(&[])?;
+    ir_passes::canonicalize_observing_registers_with_sources(&mut f, &Provenance::default(), &image)?;
+    let at = BlockId(f.blocks.iter().position(|b| matches!(b.term, Term::BranchIf { .. }))
+        .ok_or("missing loop header")? as u32);
+    let r2 = register_at_terminator(&f, at, RegId(2))?;
+    let exit = BlockId(f.blocks.iter().position(|b| matches!(b.term, Term::Return(_)))
+        .ok_or("missing loop exit")? as u32);
+    let exit_r2 = register_at_terminator(&f, exit, RegId(2))?;
+    let results = verdicts(&f, &image, |scope| Ok(vec![
+        assert(scope, at, &r2, Cmp::Ule, Rhs::constant(9))?,
+        assert(scope, at, &r2, Cmp::Eq, Rhs::constant(5))?,
+        assert(scope, exit, &exit_r2, Cmp::Eq, Rhs::constant(5))?,
+    ]))?;
+    assert_eq!(results[0], Verdict::Proved);
+    assert_ne!(results[1], Verdict::Proved, "r2 changes on the second visit to the header");
+    let Verdict::Witnessed(witness) = &results[2] else { return Err(format!("{results:?}")) };
+    assert_eq!(witness.values, [Bits::from_u64(Width::B8, 9)]);
+    Ok(())
+}
+
+#[test]
 fn immutable_table_loads_are_rom_reads() -> Result<(), String> {
     // A 256-entry halfword table indexed by a byte: entry i is 3 * i + 1.
     let table: Vec<u8> = (0..256u16).flat_map(|i| (3 * i + 1).to_le_bytes()).collect();

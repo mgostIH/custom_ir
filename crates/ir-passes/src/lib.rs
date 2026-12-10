@@ -9,7 +9,8 @@ pub mod inline;
 pub mod promote;
 mod readonly;
 pub use readonly::{
-    ReadOnlyImage, ViewSources, canonicalize_with_sources, clean_with_pack_sources, cleanup_with_sources, fold_readonly_memory,
+    ReadOnlyImage, ViewSources, canonicalize_observing_registers_with_sources, canonicalize_with_sources,
+    clean_with_pack_sources, cleanup_with_sources, fold_readonly_memory,
     fold_readonly_memory_with_sites, saturate_with_fact_sources, saturate_with_pack_sources,
 };
 pub mod saturate;
@@ -30,7 +31,7 @@ pub fn canonicalize_with_contract(
 ) -> Result<Function, String> {
     verify(l0)?;
     let mut l1 = l0.clone();
-    promote::registers(&mut l1, contract)?;
+    promote::registers(&mut l1, contract, false)?;
     simplify::simplify(&mut l1)?;
     promote::drop_unused_reads(&mut l1);
     verify(&l1)?;

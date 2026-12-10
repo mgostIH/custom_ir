@@ -174,6 +174,26 @@ pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Addres
     Ok(())
 }
 
+/// Keep local call evidence with a root listing without restoring its whole
+/// discovery table. Only unavailable, retained direct targets use this view.
+pub(super) fn write_root_callees(out: &mut impl Write, input: &Input<'_>, owner: Address) -> io::Result<()> {
+    if input.supplements.index.is_none() { return Ok(()); }
+    let targets: std::collections::BTreeSet<_> = input.discovery.edges().iter().filter(|edge| {
+        edge.function == owner && edge.evidence == ir_analysis::discover::EdgeEvidence::Direct
+            && !input.functions.contains_key(&edge.target)
+            && input.supplements.summary.is_none_or(|log| {
+                !log.applied.iter().any(|(function, call)| *function == owner && call.callee == edge.target)
+                    || log.retained.iter().any(|(function, call)| *function == owner && call.callee == Some(edge.target))
+            })
+    }).map(|edge| edge.target).collect();
+    const LIMIT: usize = 3;
+    for &target in targets.iter().take(LIMIT) { write_target(out, input, target)?; }
+    if targets.len() > LIMIT {
+        writeln!(out, "    {} more indexed callee lookups (omit --root-only for discovery)", targets.len() - LIMIT)?;
+    }
+    Ok(())
+}
+
 pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Address) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
     let summary = index.summary(target);

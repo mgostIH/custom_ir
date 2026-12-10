@@ -105,12 +105,12 @@ fn check(
     Ok(())
 }
 
-fn check_trap(exec: &Executable<'_>, mut state: State) -> Result<(), String> {
+fn check_trap(exec: &Executable<'_>, mut state: State, reason: TrapReason) -> Result<(), String> {
     assert_eq!(
         exec.start(&[])?.run(&mut state, 256)?,
-        Exit::Trap(TrapReason::Unimplemented)
+        Exit::Trap(reason)
     );
-    assert_eq!(state.traps, [TrapReason::Unimplemented]);
+    assert_eq!(state.traps, [reason]);
     assert!(state.writes.is_empty());
     Ok(())
 }
@@ -416,9 +416,9 @@ fn nondefault_controls_trap_unless_explicitly_assumed() -> Result<(), String> {
     let normal = u128::from(1.0_f32.to_bits());
     for function in [&lifted.function, &optimized, &assumed.function] {
         let exec = Executable::new(function)?;
-        assert!(function.blocks.iter().any(|block| block.term == Term::TrapExit(TrapReason::Unimplemented)));
+        assert!(function.blocks.iter().any(|block| block.term == Term::TrapExit(TrapReason::FpControlState)));
         for csr in [RESET | 0x40, RESET | 0x8000, RESET | 0x10000, RESET & !0x80] {
-            check_trap(&exec, State::new(UPPER | normal, normal, csr))?;
+            check_trap(&exec, State::new(UPPER | normal, normal, csr), TrapReason::FpControlState)?;
         }
     }
     assert_eq!(default_mxcsr.function.blocks.len(), 1);
@@ -508,7 +508,7 @@ fn packed_conversions_use_the_correct_lanes_and_memory_widths() -> Result<(), St
         code.push(0xc1); // xmm0, xmm1
         check(&code, UPPER, src, csr, result, csr | flags)?;
         check_trap(&Executable::new(&lift(&code)?.function)?,
-            State::new(UPPER, src, csr | 0x40))?;
+            State::new(UPPER, src, csr | 0x40), TrapReason::FpControlState)?;
 
         *code.last_mut().expect("ModRM") = 0x00; // xmm0, [rax]
         let lifted = lift(&code)?;
@@ -545,6 +545,7 @@ fn non_legacy_xmm_forms_are_explicitly_unsupported() -> Result<(), String> {
         check_trap(
             &Executable::new(&lifted.function)?,
             State::new(UPPER, SRC_UPPER, RESET),
+            TrapReason::Unimplemented,
         )?;
     }
     Ok(())

@@ -49,7 +49,7 @@ pub(crate) fn at(
     outputs: &[&Operand],
     witness: &Witness,
 ) -> Result<(), String> {
-    let actual = observe(scope, executable, site, outputs, witness, None)?;
+    let actual = observe(scope, executable, site, outputs, witness, None, scope.receipt_projection)?;
     if actual != witness.values {
         return Err(format!("replay at {site:?}: model {:?}, execution {actual:?}", witness.values));
     }
@@ -71,7 +71,7 @@ pub(super) fn sample(
     }
     let mut initialized = BTreeMap::new();
     let ram = (fill != 0).then_some((fill, &mut initialized));
-    w.values = observe(scope, executable, site, outputs, &w, ram).ok()?;
+    w.values = observe(scope, executable, site, outputs, &w, ram, false).ok()?;
     w.memory = initialized;
     Some(w)
 }
@@ -79,6 +79,7 @@ pub(super) fn sample(
 fn observe(
     scope: &Scope<'_, '_>, executable: &Executable<'_>, site: Site, outputs: &[&Operand],
     witness: &Witness, sampled_ram: Option<(u8, &mut BTreeMap<u64, u8>)>,
+    ignore_havoc: bool,
 ) -> Result<Vec<Bits>, String> {
     let inputs: HashMap<_, _> = witness.inputs.iter().map(|reply| (reply.site, reply)).collect();
     if inputs.len() != witness.inputs.len() {
@@ -92,6 +93,7 @@ fn observe(
         registers: HashMap::new(),
         ram: HashMap::new(),
         sampled_ram,
+        ignore_havoc,
         site: Site::Inst(BlockId(0), 0),
         accept_sink: false,
         observed_sink: false,
@@ -186,6 +188,7 @@ struct Host<'a, 'i> {
     ram: HashMap<u64, u8>,
     // Sample a consistent initial RAM image, retaining only the bytes read.
     sampled_ram: Option<(u8, &'a mut BTreeMap<u64, u8>)>,
+    ignore_havoc: bool,
     site: Site,
     accept_sink: bool,
     observed_sink: bool,
@@ -294,6 +297,10 @@ impl Host<'_, '_> {
 }
 
 impl MachineEnv for Host<'_, '_> {
+    fn havoc(&mut self, width: Width) -> Result<Bits, String> {
+        if self.ignore_havoc { Ok(Bits::from_u64(width, 0)) } else { Err("cannot replay an abstract output".into()) }
+    }
+
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         let zero = |width: Width| Bits::from_u64(width, 0);
         Ok(match event {

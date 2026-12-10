@@ -192,7 +192,7 @@ fn lookup_queries_and_brief_modes_report_exit_status() {
     assert_eq!(no_argument.status.code(), Some(1));
     assert!(text(&no_argument.stderr).contains("--explain-unknown requires a value"));
     for (args, reason) in [
-        (&["--stats", "--format", "json"][..], "--format json requires --function, --explain-unknown"),
+        (&["--stats", "--format", "json"][..], "--format json requires --function, --find"),
         (&["--function", &entry, "--format", "xml"], "an index query prints text or json"),
         (&["--function", &entry, "--max-functions", "1"], "takes no lifting, indexing or display option (--max-functions)"),
     ] {

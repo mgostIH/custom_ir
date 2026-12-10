@@ -354,6 +354,55 @@ impl BoundSummaries {
     pub fn len(&self) -> usize { self.0.len() }
     pub fn is_empty(&self) -> bool { self.0.is_empty() }
 
+    /// Guarded postconditions for same-mode linked calls outside the callee body.
+    /// The caller must model the guard using the actual entry divisor and must
+    /// not treat the postcondition as an executable computation or a witness.
+    pub fn guarded_calls(
+        &self, caller: &Function, provenance: &ir_core::provenance::Provenance,
+        abi: &Abi<'_>, frame: crate::frame::FrameContract,
+    ) -> Result<BTreeMap<BlockId, crate::value::RemainderClaim>, String> {
+        use arch_common::ReturnAddress;
+        use ir_core::provenance::Site;
+        let ReturnAddress::Interwork { reg: lr } = abi.return_address else { return Ok(BTreeMap::new()); };
+        let tokens = crate::extract::CallTokens::collect(caller, abi);
+        let mut calls = BTreeMap::new();
+        for (n, block) in caller.blocks.iter().enumerate() {
+            let Some(entry) = crate::extract::destination(&block.term) else { continue };
+            let Some(summary) = self.get(&entry) else { continue };
+            let record = &summary.record;
+            let Some(claim) = record.scoped_bound(Some(true)) else { continue };
+            if !record.verification.is_exact()
+                || crate::frame::is_tail_call(caller, &block.term)
+                || tokens.bit(&block.term) != claim.scoped.scope.link_mode
+                || !matches!(record.contract.stack, SummaryStack::None)
+                    && frame != crate::frame::FrameContract::AbiPrivateLocals
+            {
+                continue;
+            }
+            let id = BlockId(n as u32);
+            let Some(source) = provenance.get(&Site::Term(id)).and_then(|bundle| bundle.last()) else { continue };
+            let continuation = source.address.pc.checked_add(source.bytes.len() as u64).ok_or("call link overflow")?;
+            let body = entry.pc..entry.pc.saturating_add(record.body_len);
+            if source.address.context != entry.context
+                || (abi.code_pointer)(1).is_none_or(|a| a.context != entry.context)
+                || body.contains(&source.address.pc)
+                || body.contains(&continuation)
+            {
+                continue;
+            }
+            let link = continuation | 1;
+            if block.insts.iter().rev().find(|i| matches!(i.op, Op::WriteReg(reg, _) if reg == lr))
+                .is_none_or(|i| !matches!(i.args.as_slice(), [Operand::Imm(value)] if value.low_u64() == link))
+            {
+                continue;
+            }
+            record.check_call_return(abi)?;
+            crate::l3::validate_scalar_projection(summary)?;
+            calls.insert(id, claim);
+        }
+        Ok(calls)
+    }
+
     /// Proof preparation may use this set only with the same physical image
     /// and the same mapping for every read discharged by substitution.
     pub fn check_proof_image(&self, image: &[u8], readonly: &ir_passes::ReadOnlyImage<'_>) -> Result<(), String> {

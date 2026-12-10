@@ -399,7 +399,7 @@ fn check_dep(
             }
             Ok("unreachable")
         }
-        dep::Verdict::Independent => {
+        dep::Verdict::Independent | dep::Verdict::UnreadRegister => {
             // If either run visits the site repeatedly, compare all observations
             // across the two executions, not a zip of equal iteration counts.
             for (a, b) in pairs {
@@ -442,7 +442,7 @@ fn sink_ops(f: &Function, site: Site) -> Vec<Operand> {
     let code = |n| Operand::Imm(Bits::from_u64(Width::B32, u64::from(n)));
     let trap = |reason| match reason {
         TrapReason::Arch(n) => vec![code(n)],
-        TrapReason::Unimplemented | TrapReason::FpSubnormal | TrapReason::FpRoundingMode => Vec::new(),
+        TrapReason::Unimplemented | TrapReason::FpSubnormal | TrapReason::FpRoundingMode | TrapReason::FpControlState => Vec::new(),
     };
     match site {
         Site::Inst(block, index) => {

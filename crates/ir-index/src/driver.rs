@@ -118,7 +118,7 @@ macro_rules! query_usage {
         transfers not followed, effect sources, touched globals, pointer cells and tables\n    \
         --call-paths FROM TO       Shortest chains of proved direct calls, with the call sites of each hop\n      \
         --max-depth N              Call-depth bound (default: none for --transitive-effects, 8 for --call-paths)\n    \
-        --find PATTERN             Case-insensitive substring over function and object names\n    \
+        --find PATTERN             Case-insensitive substring over raw and demangled function names and object names\n    \
         --failures                 Failed functions grouped by failure reason\n    \
         --indirect-tables [SELECTOR] Code-pointer tables and fields, with owning callers and targets\n    \
         --indirect-sites [TARGET]   Indirect transfers by function; --open-only selects sites without candidates\n    \
@@ -517,12 +517,12 @@ impl IndexOptions {
                 };
                 rest.drain(at..at + 2);
                 let supports_json = |(flag, _): &(String, Option<String>)| match flag.as_str() {
-                    "--function" | "--address" | "--symbol" | "--explain-unknown" => true,
+                    "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown" => true,
                     "--who-touches" | "--global-struct" => result.witnesses.selector_breakdown,
                     _ => false,
                 };
                 if result.json && (result.queries.is_empty() || !result.queries.iter().all(supports_json)) {
-                    return Err("--format json requires --function, --explain-unknown, or a global query with --selector-breakdown".into());
+                    return Err("--format json requires --function, --find, --explain-unknown, or a global query with --selector-breakdown".into());
                 }
             }
             if let Some(other) = build.then_some("--index-all").or_else(|| rest.first().map(|arg| arg.to_str().unwrap_or("a non-UTF-8 argument"))) {

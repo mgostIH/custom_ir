@@ -341,14 +341,44 @@ fn reduced_summary(
     limit: usize,
     max: usize,
     already_omitted: &[usize],
-) -> Option<summary::Summary> {
-    omission_levels(region, instances, max, already_omitted).find_map(|(graph, _)| {
-        let solved = solve::saturate(&graph).ok()?;
-        let mut summary = summary::project(&graph, &solved, interface, &width, limit).ok()?;
-        summary.reduced = true;
-        (summary.graph.count <= max).then_some(summary)
-    })
+) -> Result<Option<summary::Summary>, String> {
+    for (graph, _) in omission_levels(region, instances, max, already_omitted) {
+        let Some(solved) = field_budget_retry(solve::saturate(&graph))? else { continue; };
+        let mut summary = match summary::project(&graph, &solved, interface, &width, limit) {
+            Ok(summary) => summary,
+            Err(error) if is_summary_budget(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        if summary.graph.count <= max {
+            summary.reduced = true;
+            return Ok(Some(summary));
+        }
+    }
+    Ok(None)
 }
+
+fn is_field_budget(error: &str) -> bool {
+    error.contains(" exceeds analysis field work budget (")
+        || error.starts_with("field closure exceeds analysis relation budget (")
+        || error.starts_with("affine field projection exceeds analysis observation budget (")
+        || error == "affine field projection exceeds analysis state budget"
+        || error.starts_with("field sketch materialization exceeds analysis shape budget (")
+}
+
+fn is_summary_budget(error: &str) -> bool {
+    is_field_budget(error) || matches!(error,
+        "type summary projection exceeds analysis work budget" | "type summary exceeds analysis node budget")
+}
+
+fn field_budget_retry<T>(result: Result<T, String>) -> Result<Option<T>, String> {
+    match result {
+        Ok(solved) => Ok(Some(solved)),
+        Err(error) if is_field_budget(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+type ReducedRegion = (Graph, solve::Saturation<'static>, Omitted);
 
 /// The first omission level whose region solves within the budgets, after the full
 /// region exhausted one, with its omitted instances. The members are then
@@ -357,11 +387,22 @@ fn reduced_region(
     region: &Graph,
     instances: &[Instance],
     max: usize,
-) -> Option<(Graph, solve::Saturation<'static>, Omitted)> {
-    omission_levels(region, instances, max, &[]).find_map(|(graph, omitted)| {
-        let solved = solve::saturate(&graph).ok()?.into_owned();
-        Some((graph, solved, omitted))
-    })
+) -> Result<Option<ReducedRegion>, String> {
+    for (graph, omitted) in omission_levels(region, instances, max, &[]) {
+        if let Some(solved) = field_budget_retry(solve::saturate(&graph).map(solve::Saturation::into_owned))? {
+            return Ok(Some((graph, solved, omitted)));
+        }
+    }
+    Ok(None)
+}
+
+/// Keep scalar, register, and value facts when even local field constraints
+/// cannot be closed. Node IDs stay unchanged for signatures and IR witnesses.
+fn omit_fields(graph: &mut Graph, error: String, allowed: bool) -> Result<solve::Saturation<'static>, String> {
+    if !allowed || !is_field_budget(&error) { return Err(error); }
+    graph.fields.clear();
+    graph.field_origins.clear();
+    Ok(solve::saturate(graph)?.into_owned())
 }
 
 /// The region with every node of the `omitted` ranges isolated: their relations
@@ -401,6 +442,9 @@ struct Context<'a> {
     /// summaries (see [`MAX_SUMMARY_NODES`]) and record it in [`AnalysisTimes`].
     /// Elsewhere, and in guarded variants, a budget error stays an error.
     fallbacks: bool,
+    /// Live reports can still show the L1 and effects if a local field closure
+    /// exceeds budget. Index regions must not export such a scalar-only graph.
+    omit_local_fields: bool,
     /// See [`Region::footprint_only`].
     footprint_only: bool,
 }
@@ -414,6 +458,21 @@ pub(super) fn analyze(
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, String> {
     analyze_impl(fs, abi, limit, provenance, frame_contract, image, Context::default())
+}
+
+pub(super) fn analyze_for_report(
+    fs: &BTreeMap<Address, Function>,
+    abi: &Abi<'_>,
+    limit: usize,
+    provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
+    frame: frame::FrameContract,
+    image: Option<&ReadOnlyImage<'_>>,
+    bound: Option<&BoundSummaries>,
+) -> Result<(Analysis, AnalysisTimes), String> {
+    let mut times = AnalysisTimes::default();
+    let context = Context { bound, times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
+    let analysis = analyze_impl(fs, abi, limit, provenance, frame, image, context)?;
+    Ok((analysis, times))
 }
 
 pub fn analyze_stateful(
@@ -502,6 +561,7 @@ pub fn analyze_region(
         counts: Some(region.counts),
         code: region.code,
         fallbacks: region.guard.is_none(),
+        omit_local_fields: false,
         footprint_only: region.footprint_only,
     };
     analyze_impl(fs, abi, limit, provenance, region.frame_contract, image, context)
@@ -514,7 +574,7 @@ fn analyze_impl(
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-    Context { imports, bound, mut exports, mut times, guard, mut counts, code, fallbacks, footprint_only }: Context<'_>,
+    Context { imports, bound, mut exports, mut times, guard, mut counts, code, fallbacks, omit_local_fields, footprint_only }: Context<'_>,
 ) -> Result<Analysis, String> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
     for (a, f) in fs {
@@ -982,24 +1042,31 @@ fn analyze_impl(
                 if imported_widened && let Some(stats) = attempts.as_deref_mut() { stats.inherited_widening_without_retry += 1; }
                 solved
             }
-            Err(error) if fallbacks && error.contains("budget") => {
-                let retry = error.contains("affine field projection").then(|| {
+            Err(error) if fallbacks && is_field_budget(&error) => {
+                let retry = if error.starts_with("affine field projection") {
                     if let Some(stats) = attempts.as_deref_mut() { stats.widened_retries += 1; }
                     let _kernel = Timer::new(kernel);
-                    solve::saturate_widened_profiled(&region, phases)
-                });
+                    field_budget_retry(solve::saturate_widened_profiled(&region, phases))?
+                } else {
+                    None
+                };
                 match retry {
-                    Some(Ok(solved)) => {
+                    Some(solved) => {
                         widened = true;
                         solved
                     }
-                    Some(Err(_)) | None => {
-                        let (graph, solved, dropped) = reduced_region(&region, &instances, MAX_SUMMARY_NODES).ok_or(error)?;
-                        if let Some(stats) = attempts.as_mut() { stats.omission_recoveries += 1; }
-                        reduced_graph = Some(graph);
-                        omitted = dropped;
-                        partial = true;
-                        solved
+                    None => {
+                        if let Some((graph, solved, dropped)) = reduced_region(&region, &instances, MAX_SUMMARY_NODES)? {
+                            if let Some(stats) = attempts.as_mut() { stats.omission_recoveries += 1; }
+                            reduced_graph = Some(graph);
+                            omitted = dropped;
+                            partial = true;
+                            solved
+                        } else {
+                            let solved = omit_fields(&mut region, error, omit_local_fields)?;
+                            partial = true;
+                            solved
+                        }
                     }
                 }
             }
@@ -1050,10 +1117,10 @@ fn analyze_impl(
                     projected.proved_receipt = proved_receipt;
                     Some(projected)
                 }
-                Err(error) if !fallbacks || !error.contains("budget") => return Err(error),
+                Err(error) if !fallbacks || !is_summary_budget(&error) => return Err(error),
                 // Oversized, or over a projection budget: without oversized callee instances.
                 Ok(_) | Err(_) => {
-                    let smaller = reduced_summary(graph, &instances, &interface, width, limit, MAX_SUMMARY_NODES, &omitted)
+                    let smaller = reduced_summary(graph, &instances, &interface, width, limit, MAX_SUMMARY_NODES, &omitted)?
                         .map(|mut summary| { summary.widened |= widened; summary.proved_receipt = proved_receipt; summary });
                     if let Some((reduced, withheld, _, _)) = lists.as_mut() {
                         if smaller.is_some() { reduced } else { withheld }.push(addresses[i]);
@@ -1124,6 +1191,23 @@ mod tests {
     use super::*;
     use crate::model::{AccessKind, Field};
     use ir_core::ast::RegId;
+
+    #[test]
+    fn inspection_retains_local_nodes_after_field_closure_budget() -> Result<(), String> {
+        let mut graph = Graph::default();
+        for offset in 0..2 {
+            let [base, value] = std::array::from_fn(|_| graph.fresh());
+            graph.field(base, Field { offset, width: Width::B32, access: AccessKind::Load, big_endian: false }, value);
+        }
+        let Err(error) = solve::saturate_with_work_budget(&graph, 10) else { panic!("field closure unexpectedly fit the work budget"); };
+        assert!(error.contains("field closure exceeds analysis field work budget"), "{error}");
+        assert_eq!(omit_fields(&mut graph, error.clone(), false).err().as_deref(), Some(error.as_str()));
+        assert_eq!(graph.fields.len(), 2);
+        let partial = omit_fields(&mut graph, error, true)?;
+        assert!(graph.fields.is_empty());
+        assert_eq!(partial.types.len(), 4);
+        Ok(())
+    }
 
     #[test]
     fn body_return_survives_an_undischarged_receipt() -> Result<(), String> {
@@ -1352,26 +1436,48 @@ mod tests {
         // of the limit) goes, the small one and the member's own field stay.
         let max = full.graph.count - 1;
         assert!(instances[0].nodes > max / 4 && instances[1].nodes <= max / 4);
-        let reduced = reduced_summary(&g, &instances, &interface, |_| None, 1_000, max, &[]).ok_or("no reduced summary")?;
+        let reduced = reduced_summary(&g, &instances, &interface, |_| None, 1_000, max, &[])?.ok_or("no reduced summary")?;
         assert!(reduced.reduced && reduced.graph.count <= max);
         assert_eq!(offsets(&reduced), BTreeSet::from([100, 200]));
         // Instances of reduced callee summaries go first, whatever their size.
         let marked = [instances[0], Instance { reduced: true, ..instances[1] }];
-        let first = reduced_summary(&g, &marked, &interface, |_| None, 1_000, full.graph.count + 1, &[]).ok_or("no summary")?;
+        let first = reduced_summary(&g, &marked, &interface, |_| None, 1_000, full.graph.count + 1, &[])?.ok_or("no summary")?;
         assert_eq!(offsets(&first), BTreeSet::from([0, 4, 8, 12, 100]));
         // Nothing fits: the summary is withheld.
-        assert!(reduced_summary(&g, &instances, &interface, |_| None, 1_000, 1, &[]).is_none());
+        assert!(reduced_summary(&g, &instances, &interface, |_| None, 1_000, 1, &[])?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn reduced_summary_propagates_non_budget_solve_errors() {
+        let (mut g, instances, interface) = region();
+        g.affine(Affine { base: Node(0), result: Node(1), delta: 1,
+            width: Width::B32, kind: crate::model::AffineKind::Alignment });
+        let error = reduced_summary(&g, &instances, &interface, |_| None, 1_000, 4, &[])
+            .err().expect("invalid local affine must propagate");
+        assert!(error.starts_with("invalid affine displacement"), "{error}");
     }
 
     #[test]
     fn subthreshold_imports_can_degrade_to_a_local_region() -> Result<(), String> {
         let (g, instances, signature) = region();
-        let (graph, solved, omitted) = reduced_region(&g, &instances, MAX_SUMMARY_NODES).ok_or("no local fallback")?;
+        let (graph, solved, omitted) = reduced_region(&g, &instances, MAX_SUMMARY_NODES)?.ok_or("no local fallback")?;
         assert_eq!(omitted, [0, 1]);
         let projected = summary::project(&graph, &solved, &signature, |_| None, 1_000)?;
         assert_eq!(offsets(&projected), BTreeSet::from([100]));
         Ok(())
+    }
+
+    #[test]
+    fn field_budget_retries_propagate_non_budget_errors() {
+        let allocation_error = "allocating sketches for 42 nodes: memory allocation failed";
+        assert_eq!(field_budget_retry::<()>(Err(allocation_error.into())).err().as_deref(), Some(allocation_error));
+
+        let (mut g, instances, _) = region();
+        g.affine(Affine { base: Node(0), result: Node(1), delta: 1,
+            width: Width::B32, kind: crate::model::AffineKind::Alignment });
+        let error = reduced_region(&g, &instances, MAX_SUMMARY_NODES).err().expect("invalid local affine must propagate");
+        assert!(error.starts_with("invalid affine displacement"), "{error}");
     }
 
     #[test]
@@ -1387,7 +1493,7 @@ mod tests {
         let kept = |&(a, b): &(Node, Node)| !inside(a) && !inside(b);
         assert_eq!(reduced.subtypes, g.subtypes.iter().copied().filter(kept).collect());
         // The retry takes the first level whose region solves, and names what it omitted.
-        let (graph, solved, omitted) = reduced_region(&g, &instances, 16).ok_or("no reduced region")?;
+        let (graph, solved, omitted) = reduced_region(&g, &instances, 16)?.ok_or("no reduced region")?;
         assert_eq!(graph.fields, reduced.fields);
         assert_eq!(omitted, [0]);
         assert_eq!(solved.types.len(), g.count);
