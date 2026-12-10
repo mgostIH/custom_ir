@@ -20,9 +20,10 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
   or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] --index INDEX
     --eval-call-sites TARGET [--force] [--max-total-steps N] [--max-sites N] [common options]
 
-Common options: --max-steps N --assume-default-mxcsr --include-initial-data --format text|json
+Common options: --max-steps N --assume-default-mxcsr --include-initial-data --format text|json --write-overlay PATH
 Default: 100000 IR steps/run, 2000000 steps/batch, at most 256 sites. Buffers: 64 KiB each.
 Only immutable image data is mapped by default. Initial writable data and allocation are opt-in.
+--write-overlay saves observed bytes and decoded text from successful runs as presentation-only site notes.
 A raw cartridge PC uses the ARM/Thumb pointer convention (set bit zero for Thumb).";
 
 pub(super) const MAX_STEPS: usize = 1_000_000;
@@ -56,7 +57,7 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Literal {
+pub(crate) enum Literal {
     Number(u64),
     Text(String),
 }
@@ -197,15 +198,15 @@ fn coordinate(value: &Literal) -> Result<(u64, Option<u32>), String> {
     }
 }
 
-struct Guest<'a, 'e> {
+pub(crate) struct Guest<'a, 'e> {
     image: &'a Image,
-    cartridge: Option<gba_image::ExecutableRom<'e, 'a>>,
-    lifter: &'static dyn Lifter,
-    abi: &'static Abi<'static>,
+    pub(crate) cartridge: Option<gba_image::ExecutableRom<'e, 'a>>,
+    pub(crate) lifter: &'static dyn Lifter,
+    pub(crate) abi: &'static Abi<'static>,
 }
 
 impl<'a, 'e> Guest<'a, 'e> {
-    fn new(image: &'a Image, elf: Option<&'e gba_image::Elf<'e>>) -> Result<Self, String> {
+    pub(crate) fn new(image: &'a Image, elf: Option<&'e gba_image::Elf<'e>>) -> Result<Self, String> {
         let (lifter, abi): (&dyn Lifter, _) = match image {
             Image::Pe(_) => (&arch_x86::X86, &arch_x86::WIN64),
             Image::Elf(_) => (&arch_x86::X86, &arch_x86::SYSV),
@@ -236,7 +237,7 @@ impl<'a, 'e> Guest<'a, 'e> {
         Ok(at)
     }
 
-    fn symbol(&self, text: &str) -> Result<Address, String> {
+    pub(crate) fn symbol(&self, text: &str) -> Result<Address, String> {
         match self.image {
             Image::Elf(image) => executable::elf_symbol(image, text),
             Image::Pe(image) => executable::pe_symbol(image, text),
@@ -250,7 +251,7 @@ impl<'a, 'e> Guest<'a, 'e> {
         }
     }
 
-    fn select(&self, value: &Literal, index: Option<&mut WorkspaceSession>) -> Result<Address, String> {
+    pub(crate) fn select(&self, value: &Literal, index: Option<&mut WorkspaceSession>) -> Result<Address, String> {
         let text = match value {
             Literal::Number(raw) => return self.code_pc(*raw, None),
             Literal::Text(text) => text,
@@ -292,7 +293,13 @@ impl<'a, 'e> Guest<'a, 'e> {
     fn x86(&self) -> bool { matches!(self.image, Image::Elf(_) | Image::Pe(_)) }
 
     fn decode(&self, root: Address, at: Address) -> Result<Option<Lifted>, String> {
-        let mut unit = match self.image {
+        let mut unit = self.decode_machine(root, at)?;
+        if self.x86() && let Some(unit) = &mut unit { status::guard(unit); }
+        Ok(unit)
+    }
+
+    pub(crate) fn decode_machine(&self, root: Address, at: Address) -> Result<Option<Lifted>, String> {
+        match self.image {
             Image::Pe(image) => image.decode_scoped(root, at, self.lifter),
             Image::Elf(image) => executable::elf_decode(image, root, at, self.lifter),
             Image::N64 { image, .. } => image.decode(at, None),
@@ -305,9 +312,7 @@ impl<'a, 'e> Guest<'a, 'e> {
                 let Some(window) = bytes.get(offset..end).filter(|bytes| !bytes.is_empty()) else { return Ok(None); };
                 self.lifter.lift(Window { address: at, bytes: window }).map(Some)
             }
-        }?;
-        if self.x86() && let Some(unit) = &mut unit { status::guard(unit); }
-        Ok(unit)
+        }
     }
 
     fn config(&self, max_steps: usize, assume_mxcsr: bool, initial_data: bool, entry: Address) -> Result<SandboxConfig, String> {
@@ -372,7 +377,7 @@ fn interwork_return(at: Address) -> Option<u64> {
     }
 }
 
-fn cartridge_elf(image: &Image) -> Result<Option<gba_image::Elf<'_>>, String> {
+pub(crate) fn cartridge_elf(image: &Image) -> Result<Option<gba_image::Elf<'_>>, String> {
     match image {
         Image::Real { elf: Some(elf), .. } => gba_image::parse_elf(elf).map(Some),
         Image::Pe(_) | Image::Elf(_) | Image::Real { elf: None, .. } | Image::N64 { .. } => Ok(None),
@@ -589,9 +594,12 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
             "initial_length":buffer.initial_bytes.len()})
     }).collect::<Vec<_>>()});
     let inspected: Vec<_> = inspections.into_iter().map(|(reg, len)| memory(&run, reg, len, cfg.addr_bits)).collect();
-    Ok(json!({"image_sha1":image.digest(), "entry":Pc::from(entry), "inputs":inputs, "steps":run.steps,
+    let mut result = json!({"image_sha1":image.digest(), "entry":Pc::from(entry), "inputs":inputs, "steps":run.steps,
         "verdict":declared_verdict(&run.verdict), "final_regs":registrations(&guest, &run.state.registers), "buffers":buffers(&run),
-        "inspected_memory":inspected, "contracts":contracts(&guest, &cfg, opts.include_initial_data), "smt_concretization":checked}))
+        "inspected_memory":inspected, "contracts":contracts(&guest, &cfg, opts.include_initial_data), "smt_concretization":checked});
+    // The stopping address is reported only when execution reached it.
+    if run.verdict == Verdict::StoppedAtPc { result["stop_pc"] = json!(cfg.stop_at.map(Pc::from)); }
+    Ok(result)
 }
 
 fn bind(cfg: &SandboxConfig, used: &mut BTreeSet<RegId>, reg: RegDesc) -> Result<(), String> {
@@ -844,7 +852,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut batch = BatchOptions { target: String::new(), force: false, max_steps: default_steps(),
         max_total_steps: default_total_steps(), max_sites: default_sites(), assume_default_mxcsr: false, include_initial_data: false };
     let mut allocator = Allocator::default();
-    let (mut index, mut json) = (None, false);
+    let (mut index, mut write_overlay, mut json) = (None, None, false);
     let mut seen = BTreeSet::new();
     while let Some(flag) = args.next() {
         if image.take(&flag, &mut args)? { continue; }
@@ -855,6 +863,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         let mut value = || image_bytes::value(&flag, &mut args);
         match flag_text {
             "--index" => index = Some(value()?),
+            "--write-overlay" => write_overlay = Some(value()?),
             "--entry" => single.entry = Literal::Text(value()?),
             "--eval-call-sites" => batch.target = value()?,
             "--reg" | "--buf" | "--buf-hex" => {
@@ -884,6 +893,13 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     }
     let image = image.load()?.ok_or("eval requires --elf, --pe, --real or --n64")?;
     let mut index = index.as_deref().map(WorkspaceSession::open).transpose()?;
+    let overlay = write_overlay.as_deref().map(std::path::Path::new)
+        .map(|path| {
+            let mut overlay = crate::overlay::update(path, Some(image.digest()))?;
+            overlay.check_base(Some(image.load_base()))?;
+            overlay.image_base = Some(image.load_base());
+            Ok::<_, String>((path, overlay))
+        }).transpose()?;
     let result = if seen.contains("--entry") && !seen.contains("--eval-call-sites") {
         if ["--force", "--max-total-steps", "--max-sites"].iter().any(|&flag| seen.contains(flag)) {
             return Err("--force, --max-total-steps and --max-sites require --eval-call-sites".into());
@@ -900,9 +916,91 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         batch.validate()?;
         self::batch(&image, index.as_mut().ok_or("--eval-call-sites requires --index")?, &batch)?
     } else { return Err("select exactly one of --entry or --eval-call-sites".into()); };
+    if let Some((path, mut overlay)) = overlay
+        && record_overlay(&mut overlay, &result)?
+    {
+        overlay.write_atomic(path)?;
+    }
     if json { write_json(out, &result) } else { write_text(out, &result).map_err(|err| err.to_string()) }
+}
+
+fn record_overlay(overlay: &mut ir_index::overlay::Overlay, result: &Value) -> Result<bool, String> {
+    use ir_index::overlay::{OverlayProvenance, SiteNote, site_key};
+
+    fn pc(value: &Value) -> Result<Pc, String> {
+        serde_json::from_value(value.clone()).map_err(|e| format!("missing evaluated site coordinate: {e}"))
+    }
+    fn previews(row: &Value) -> impl Iterator<Item = &Value> {
+        row["inspected_memory"].as_array().into_iter().flatten()
+            .chain(row["buffers"].as_object().into_iter().flat_map(|buffers| buffers.values()))
+            .map(|observation| &observation["preview"])
+            .filter(|preview| preview["hex"].as_str().is_some_and(|hex| !hex.is_empty()))
+    }
+    fn decoded(preview: &Value) -> Option<&str> {
+        let utf8 = preview["utf8"].as_str();
+        let utf16 = preview["utf16le"].as_str();
+        match (utf8, utf16) {
+            (Some(prefix), Some(wide)) if wide.len() > prefix.len() && wide.starts_with(prefix)
+                && preview["hex"].as_str().is_some_and(|hex| hex.ends_with("0000")) => Some(wide),
+            _ => utf8.or(utf16),
+        }
+    }
+
+    let mut changed = false;
+    let mut record = |row: &Value, entry: &Value, source: &Value| -> Result<(), String> {
+        if !matches!(row["verdict"]["kind"].as_str(), Some("Returned" | "StoppedAtPc")) { return Ok(()); }
+        let mut candidates = previews(row);
+        let Some(first) = candidates.next() else { return Ok(()); };
+        let preview = if decoded(first).is_some() { first } else { candidates.find(|p| decoded(p).is_some()).unwrap_or(first) };
+        let key = site_key(pc(entry)?, pc(source)?).to_string();
+        let note = overlay.site_notes.entry(key).or_insert_with(|| SiteNote {
+            provenance: OverlayProvenance::EvaluatedConstant,
+            comment: Some("Observed in a bounded concrete evaluation; not a general claim.".into()),
+            ..Default::default()
+        });
+        note.decoded_string = decoded(preview).map(str::to_owned);
+        note.decoded_utf16le = preview["utf16le"].as_str()
+            .filter(|wide| Some(*wide) != note.decoded_string.as_deref()).map(str::to_owned);
+        note.evaluated_bytes_hex = preview["hex"].as_str().map(str::to_owned);
+        note.evaluated_provenance = Some(OverlayProvenance::EvaluatedConstant);
+        changed = true;
+        Ok(())
+    };
+    if let Some(rows) = result["call_sites"].as_array() {
+        for row in rows { record(row, &row["caller"], &row["call_pc"])?; }
+    } else {
+        let entry = &result["entry"];
+        let source = if result["stop_pc"].is_null() { entry } else { &result["stop_pc"] };
+        record(result, entry, source)?;
+    }
+    Ok(changed)
 }
 
 fn parse_count(flag: &str, text: &str) -> Result<usize, String> {
     text.parse().map_err(|_| format!("{flag} expects an unsigned decimal count"))
+}
+
+#[cfg(test)]
+#[test]
+fn evaluated_utf16_does_not_relabel_analyst_comments() {
+    use ir_index::overlay::{Overlay, OverlayProvenance, SiteNote};
+    let mut overlay = Overlay::new(&"0".repeat(40)).expect("digest");
+    overlay.site_notes.insert("0x10@0x10".into(), SiteNote {
+        comment: Some("reviewed site".into()), ..Default::default()
+    });
+    let result = |bytes: &[u8]| json!({"entry":[0,16],"verdict":{"kind":"Returned"},
+        "inspected_memory":[{"preview":preview(bytes, bytes.len())}]});
+    let first = result(&[0x41, 0, 0x2d, 0x4e, 0, 0]);
+    assert!(record_overlay(&mut overlay, &first).expect("record evaluated bytes"));
+    let note = &overlay.site_notes["0x10@0x10"];
+    assert_eq!(note.provenance, OverlayProvenance::Analyst);
+    assert_eq!(note.evaluated_provenance, Some(OverlayProvenance::EvaluatedConstant));
+    assert_eq!(note.comment.as_deref(), Some("reviewed site"));
+    assert_eq!(note.decoded_string.as_deref(), Some("A中"));
+    assert!(record_overlay(&mut overlay, &result(&[0x2d, 0x4e, 0, 0])).expect("record ambiguous bytes"));
+    let note = &overlay.site_notes["0x10@0x10"];
+    assert_eq!(note.decoded_string.as_deref(), Some("-N"));
+    assert_eq!(note.decoded_utf16le.as_deref(), Some("中"));
+    assert!(record_overlay(&mut overlay, &result(&[0x2d, 0x4e])).expect("record unterminated bytes"));
+    assert_eq!(overlay.site_notes["0x10@0x10"].decoded_utf16le.as_deref(), Some("中"));
 }

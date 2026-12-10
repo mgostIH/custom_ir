@@ -273,7 +273,7 @@ impl Listing<'_, '_, '_> {
                 for reg in used {
                     let name = self.reg(reg);
                     write!(out, " {name}")?;
-                    if let Some(alias) = self.overlay.and_then(|o| o.param_name(self.entry, &name))
+                    if let Some(alias) = self.param_label(&name, false)
                     {
                         write!(out, "={}", note_text(alias))?;
                     }
@@ -438,7 +438,7 @@ impl Listing<'_, '_, '_> {
 
     pub fn address(&self, out: &mut impl Write, addr: u64) -> io::Result<()> {
         if let Some(name) = self.overlay.and_then(|o| o.global_name(addr)) {
-            write!(out, "{} /* {addr:#x} */", note_text(name))?;
+            write!(out, "{} /* {addr:#x} */", identifier(name))?;
         } else {
             write!(out, "{addr:#x}")?;
         }
@@ -471,7 +471,7 @@ impl Listing<'_, '_, '_> {
                 write!(out, "read_reg<{width}>({name})")?;
                 if self.input.abi.is_arg_register(*reg)
                     && let Some(site) = site
-                    && let Some(alias) = self.overlay.and_then(|o| o.param_name(self.entry, &name))
+                    && let Some(alias) = self.param_label(&name, false)
                     && entry_read(self.input, self.body, self.cfg, site, *reg)
                 {
                     write!(out, " /* {} */", note_text(alias))?;
@@ -572,14 +572,18 @@ impl Listing<'_, '_, '_> {
             align,
         } = access;
         if !self.opts.strict
-            && let Some((base, offset)) = self.values.base_offset(addr)
+            && let Some((base, offset)) = self.values.base_offset(addr).or_else(|| {
+                let reg = self.entry_param(addr)?;
+                self.param_label(&self.reg(reg), true)?;
+                Some((addr, 0))
+            })
             && let Some(field) = self.field(base, offset)
         {
             self.object(out, base, site)?;
             write!(
                 out,
                 "->{} /* {}:{width} ({})",
-                note_text(&field.name),
+                identifier(&field.name),
                 Offset(offset.into()),
                 field.evidence
             )?;
@@ -629,7 +633,7 @@ impl Listing<'_, '_, '_> {
             && let Some(overlay) = self.overlay
         {
             let name = self.reg(reg);
-            let explicit = overlay.param_type(self.entry, &name);
+            let explicit = self.param_label(&name, true);
             let hint = explicit.or(indexed_type).unwrap_or(&name);
             if let Some((field, ty)) = overlay.struct_field(hint, offset) {
                 return Some(FieldLabel {
@@ -682,6 +686,11 @@ impl Listing<'_, '_, '_> {
         } else {
             self.operand(out, base, false)
         }
+    }
+
+    fn param_label(&self, name: &str, ty: bool) -> Option<&str> {
+        let overlay = self.overlay?;
+        if ty { overlay.param_type(self.entry, name) } else { overlay.param_name(self.entry, name) }
     }
 
     fn exact_value(&self, out: &mut impl Write, base: &Operand) -> io::Result<()> {
@@ -762,7 +771,7 @@ impl Listing<'_, '_, '_> {
             write!(out, "->{}", field_name("slot", dispatch.offset))
         } else {
             let field = dispatch.field.as_ref().expect("a one-level dispatch field");
-            write!(out, "->{}", note_text(&field.name))
+            write!(out, "->{}", identifier(&field.name))
         }
     }
 
@@ -865,6 +874,9 @@ impl Listing<'_, '_, '_> {
                     .and_then(|o| o.site_note(self.entry, src.address))
                 {
                     write!(out, " [{}]", note_text(note))?;
+                }
+                if let Some(text) = self.overlay.and_then(|o| o.site_note_utf16le(self.entry, src.address)) {
+                    write!(out, " [UTF-16LE: {}]", note_text(text))?;
                 }
             }
             if self.opts.verbose {
@@ -1418,9 +1430,26 @@ fn indent(out: &mut impl Write, depth: usize) -> io::Result<()> {
 }
 
 pub(super) fn note_text(text: &str) -> Cow<'_, str> {
-    if text.contains(['\n', '\r']) || text.contains("*/") {
-        Cow::Owned(text.replace(['\n', '\r'], " ").replace("*/", "* /"))
+    if !text.contains("*/") && !text.chars().any(char::is_control) { return Cow::Borrowed(text); }
+    let mut escaped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_control() { escaped.extend(c.escape_debug()); }
+        else {
+            escaped.push(c);
+            if c == '*' && chars.peek() == Some(&'/') { escaped.push(' '); }
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+pub(super) fn identifier(name: &str) -> Cow<'_, str> {
+    if name.split("::").all(|part| {
+        part.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }) {
+        Cow::Borrowed(name)
     } else {
-        Cow::Borrowed(text)
+        Cow::Owned(format!("{:?}", note_text(name)))
     }
 }

@@ -9,6 +9,7 @@ use ir_core::{ast::Function, provenance::Address};
 use ir_passes::MemoryContract;
 use ir_sat::resolve::PathSatResolver;
 
+pub(crate) mod bound;
 mod dossier;
 pub(crate) use dossier::indexed_hardware;
 pub(crate) mod executable;
@@ -123,15 +124,26 @@ fn inspect_static(
         options.project.as_ref().filter(|_| options.export_ir.is_none()), abi, target, &options.proved))
         .as_ref().map_err(Clone::clone)?;
     let mut resolver = PathSatResolver::default();
+    let indexed_roots = options.root_only && module.index.is_some();
+    let limits = root_limits(options.limits, roots, indexed_roots);
+    let mut discover_decode = |root, at| {
+        if indexed_roots && !roots.contains(&root) { return Ok(None); }
+        decode(root, at)
+    };
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let tails = ir_analysis::discover::Tails { starts, contract: frame };
     let mut discovered = if let Some(project) = &options.project {
-        project.discover_with_declared(roots, abi, image.readonly, options.limits, &mut decode, resolver, &declared.bodies, tails)?
+        project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
     } else {
-        discover_scoped(roots, abi, image.readonly, options.limits, &mut decode, resolver, tails)?
+        discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
     };
     discovered.mark_proved_receipts(options.proved.bodies.keys().copied());
     report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, aligned)
+}
+
+pub(crate) fn root_limits(mut limits: ir_analysis::discover::Limits, roots: &[Address], indexed_roots: bool) -> ir_analysis::discover::Limits {
+    if indexed_roots { limits.max_functions = limits.max_functions.min(roots.len()); }
+    limits
 }
 
 fn report_discovery(
@@ -151,13 +163,13 @@ fn report_discovery(
             packs: options.project.as_ref().and_then(|p| p.manifest.selected_rule_packs()).unwrap_or_else(|| target.rule_packs()) },
     };
     let bound=options.bound.as_ref();
-    let support=ir_analysis::view::support_inputs(discovered,abi,frame,bound,|entries,limits| {
+    let support=if options.root_only && callee_index.is_some() { Default::default() } else { ir_analysis::view::support_inputs(discovered,abi,frame,bound,|entries,limits| {
         let project=options.project.as_ref().filter(|p| !p.manifest.code.is_empty());
         discover_with_declared(entries,abi,image.readonly,limits,|root, at| {
             if project.is_some_and(|p| !p.admits_code(at,1)) {return Ok(None);}
             Ok(decode(root, at)?.filter(|u| project.is_none_or(|p|p.admits_code(at,u.len as u64))))
         },None,&declared.bodies)
-    });
+    }) };
     let prepared = prepare_module(discovered,abi,frame,view,bound,support)?;
     if let Some(path) = &options.export_ir {
         let [root] = roots else { return Err("--export-ir requires exactly one root".into()); };
@@ -220,7 +232,13 @@ fn emit(
         queried.extend(requests);
     }
     let input = Input { supplements: Supplements { focus: &queried, ..input.supplements }, ..input };
+    let overlay = options.overlay.load(options.index.project.as_deref(), input.image.digest)?;
+    if let Some(overlay) = &overlay {
+        let base = if input.isa == "x86" { crate::overlay::placement(input.image.origin) } else { Some(0) };
+        overlay.check_base(base)?;
+    }
     match options.format {
+        Format::Pseudo => write_pseudo(out, &input, options.pseudo_strict, options.verbose, overlay.as_ref())?,
         Format::Dossier => {
             dossier::write(out, input)?;
             for seed in unmatched {
@@ -233,6 +251,7 @@ fn emit(
         Format::Brief | Format::Text => {
             if options.format == Format::Brief {
                 ir_report::brief::write_with_verbosity(out, &input, options.verbose).map_err(|error| error.to_string())?;
+                if let Some(overlay) = &overlay { write_overlay_notes(out, &input, overlay).map_err(|error| error.to_string())?; }
             } else {
                 report::show_text(out, &input, target)?;
                 if options.emit_ir {
@@ -248,13 +267,85 @@ fn emit(
     Ok(())
 }
 
+pub(crate) fn write_pseudo(out: &mut impl Write, input: &Input<'_>, strict: bool, verbose: bool,
+    overlay: Option<&ir_index::overlay::Overlay>,
+) -> Result<(), String> {
+    let options = ir_report::pseudo::PseudoOptions { strict, verbose, ..Default::default() };
+    ir_report::pseudo::render_pseudo(out, input, &options, overlay.map(|o| o as &dyn ir_report::pseudo::PresentationOverlay))
+        .and_then(|()| overlay.map_or(Ok(()), |overlay| write_overlay_notes(out, input, overlay)))
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn write_overlay_notes(out: &mut impl Write, input: &Input<'_>, overlay: &ir_index::overlay::Overlay) -> std::io::Result<()> {
+    let mut header = false;
+    let mut row = |args: std::fmt::Arguments<'_>| {
+        if !std::mem::replace(&mut header, true) { writeln!(out, "  // Presentation overlay (not analysis evidence):")?; }
+        writeln!(out, "  // {args}")
+    };
+    for &entry in input.functions.keys().filter(|entry| input.supplements.report_roots.is_none_or(|roots| roots.contains(entry))) {
+        let entry = ir_analysis::Pc::from(entry);
+        if let Some(note) = overlay.function(entry) {
+            row(format_args!("{entry} [overlay:{}] name={:?} comment={:?}", note.provenance, note.name, note.comment))?;
+            for (reg, name) in &note.param_names {
+                row(format_args!("  parameter {reg}={name} [overlay:{}]", note.provenance))?;
+            }
+            for (reg, hint) in &note.param_types {
+                row(format_args!("  parameter {reg} type={hint:?} [overlay:{}]", note.provenance))?;
+            }
+        }
+        if !overlay.site_notes.is_empty() {
+            for (pc, note) in overlay.sites_for(entry) {
+                row(format_args!("{entry}@{pc} [overlay:{}] comment={:?} [overlay:{}] decoded={:?} utf16le={:?} bytes={:?}",
+                    note.provenance, note.comment, note.evaluated_provenance.unwrap_or(note.provenance), note.decoded_string, note.decoded_utf16le, note.evaluated_bytes_hex))?;
+            }
+        }
+    }
+    for (addr, global) in &overlay.globals {
+        row(format_args!("global {addr} [overlay:{}] name={:?} type={:?} comment={:?}",
+            global.provenance, global.name, global.type_hint, global.comment))?;
+    }
+    for (name, def) in &overlay.structs {
+        row(format_args!("struct {name} [overlay:{}] size={:?}", def.provenance, def.size))?;
+        for field in &def.fields {
+            row(format_args!("  {:+#x} bv{} {} type={:?} comment={:?}",
+                field.offset, field.width, field.name, field.type_hint, field.comment))?;
+        }
+    }
+    Ok(())
+}
+
 /// Run `custom-ir inspect` with its arguments (after the subcommand name).
 pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Result<(), String> {
     use ir_index::driver::{IndexOptions, USAGE as INDEX_USAGE};
-    let (index, rest) = IndexOptions::peel(args)?;
-    if index.run_query_with_names(out, dossier::indexed_hardware)? { return Ok(()); }
+    let args: Vec<_> = args.collect();
+    if args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--n64") {
+        let mut options = true;
+        return crate::n64::run(args.into_iter().map(|arg| {
+            options &= arg != "--";
+            if options && arg == "--n64" { "--rom".into() } else { std::ffi::OsString::from(arg) }
+        }), out, &mut std::io::sink()).map_err(|e| e.to_string());
+    }
+    let mut args = args.into_iter();
+    let mut overlay = crate::overlay::Options::default();
+    let mut forwarded = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--" { forwarded.push(arg); forwarded.extend(args); break; }
+        if !overlay.take(&arg, &mut args)? { forwarded.push(arg); }
+    }
+    let (index, rest) = IndexOptions::peel(forwarded)?;
+    if let Some(path) = &index.query_index {
+        if overlay.path.is_some() || overlay.allow_mismatch || index.project.is_some() {
+            let mut session = ir_index::WorkspaceSession::open(path)?;
+            let presence = overlay.load(index.project.as_deref(), Some(&session.header().sha1))?;
+            if let Some(overlay) = &presence { overlay.check_base(crate::overlay::index_base(session.header()))?; }
+            let hardware = indexed_hardware(&session.header().isa);
+            return index.run_session_query_with_overlay(&mut session, out, hardware, None, presence.as_ref());
+        }
+        index.run_query_with_names(out, dossier::indexed_hardware)?;
+        return Ok(());
+    }
     let project = index.project.as_deref().map(ir_analysis::project::Project::load).transpose()?;
-    let (source, mut options) = options::parse(rest.into_iter(), Options { index, project, ..Default::default() })?;
+    let (source, mut options) = options::parse(rest.into_iter(), Options { index, project, overlay, ..Default::default() })?;
     if options.use_summaries && let Some(project) = &mut options.project { keep_unshadowed_summaries(project); }
     if matches!(source, Source::Hardware { .. }) && options.index.index_out.is_some() {
         return Err("--hardware does not build an index; use --real or --rom with --index-all/--index-out".into());
@@ -290,7 +381,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                 data_ranges.sort_unstable();
                 return index::build(out, &options, index::Input {target:fixture.target,abi:fixture.abi,
                     image,roots,names:&fixture.names,objects:Vec::new(),start:std::time::Instant::now(),extent:(0,0),exports:Vec::new(),
-                    imports:Vec::new(),dispatch_data:&[],data_ranges:&data_ranges,leaf_vtables:None,rtti_truncated:false},
+                    imports:Vec::new(),dispatch_data:&[],data_ranges:&data_ranges,initial_data:&[],leaf_vtables:None,rtti_truncated:false},
                     true, |_, a| fixture.decode(a, lifter));
             }
             let callee_index = load_index(&options, fixture.target, image.digest)?;
@@ -312,6 +403,8 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
             }, |address| fixture.decode(address, lifter), true)
         }),
         Source::Real => real::run(&gba_image::checkout(options.checkout.clone())?, &mut options, out),
+        Source::RealPath(path) if path.is_dir() => real::run(&path, &mut options, out),
+        Source::RealPath(path) => rom::run(&path, &mut options, out),
         Source::Rom(path) => rom::run(&path, &mut options, out),
         Source::Executable(kind, path) => executable::run(kind, &path, &mut options, out),
         Source::Hardware { traces } => {

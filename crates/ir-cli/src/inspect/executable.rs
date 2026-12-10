@@ -35,13 +35,16 @@ pub(crate) fn elf_symbol(image: &elf::Executable, wanted: &str) -> Result<Addres
 }
 
 pub(crate) fn pe_symbol(image: &pe::Executable, wanted: &str) -> Result<Address, String> {
-    // Use the export table rather than the primary name at each address:
-    // distinct export aliases may name the same function.
-    find_symbol(wanted, image.exports.iter().filter_map(|export| {
+    find_symbol(wanted, pe_symbols(image))
+}
+
+pub(super) fn pe_symbols(image: &pe::Executable) -> impl Iterator<Item = (&str, Address)> {
+    // Export aliases may name the same function.
+    image.exports.iter().filter_map(|export| {
         let pe::ExportTarget::Address(pc) = export.target else { return None };
         let name = export.name.as_deref()?;
         image.functions.contains_key(&Address { context: LONG, pc }).then_some((name, Address { context: LONG, pc }))
-    }))
+    })
 }
 
 /// An exact name, else whole trailing C++ scope components (`Class::method`
@@ -222,6 +225,7 @@ struct Loaded<'a> {
     import_refs: Vec<ImportRef>,
     dispatch_data: Vec<(u64, u64)>,
     data_ranges: &'a [(u64, u64)],
+    initial_data: Vec<(u64, &'a [u8])>,
     leaf_loader: Option<&'a pe::Executable>,
 }
 
@@ -268,6 +272,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
+                initial_data: if indexing { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
             }, |root, at| {
                 if indexing { elf_decode(&image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
@@ -322,16 +327,48 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,
                 leaf_loader: leaf_enabled.then_some(&image), rtti_truncated,
+                initial_data: if indexing { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
             }, |root, at| decoder.decode(root, at))
         }
     }
+}
+
+/// Eval includes writable RELRO and eager IAT bytes only with its private-copy
+/// opt-in. The index already models those exact intervals as immutable.
+fn initial_for_index<'a>(mut initial: Vec<(u64, &'a [u8])>, readonly: &[(u64, &[u8])]) -> Vec<(u64, &'a [u8])> {
+    let mut split = Vec::new();
+    initial.retain_mut(|span| {
+        let (base, bytes) = *span;
+        let end = base + bytes.len() as u64;
+        let mut start = base;
+        let mut first = None;
+        let mut keep = |lo, hi| {
+            if lo < hi {
+                let part = (lo, &bytes[(lo - base) as usize..(hi - base) as usize]);
+                if first.is_none() { first = Some(part); } else { split.push(part); }
+            }
+        };
+        let overlap = readonly.partition_point(|&(at, bytes)| at + bytes.len() as u64 <= base);
+        for &(at, bytes) in &readonly[overlap..] {
+            if at >= end { break; }
+            keep(start, at);
+            start = at + bytes.len() as u64;
+        }
+        keep(start, end);
+        if let Some(first) = first { *span = first; true } else { false }
+    });
+    if !split.is_empty() {
+        initial.append(&mut split);
+        initial.sort_unstable_by_key(|&(base, _)| base);
+    }
+    initial
 }
 
 fn run_loaded(
     out: &mut impl Write, options: &Options, loaded: Loaded<'_>,
     decode: impl Fn(Address, Address) -> Result<Option<Lifted>, String> + Sync,
 ) -> Result<(), String> {
-    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, leaf_loader, rtti_truncated } = loaded;
+    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, initial_data, leaf_loader, rtti_truncated } = loaded;
     let target = kind.target();
     let abi = target.abi();
     let mut names: BTreeMap<Address, String> = functions.iter().map(|(&at, (name, _))| (at, name.clone())).collect();
@@ -346,7 +383,7 @@ fn run_loaded(
         let leaf_vtables = leaf_loader.map(|_| ir_index::whole::LeafVtables { word: &word, leaf_end: &leaf_end });
         return super::index::build(out, options, super::index::Input {
             target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs,
-            dispatch_data: &dispatch_data, data_ranges, leaf_vtables, rtti_truncated,
+            dispatch_data: &dispatch_data, data_ranges, initial_data: &initial_data, leaf_vtables, rtti_truncated,
         }, true, decode);
     }
     if selected.is_empty() {
@@ -367,4 +404,16 @@ fn run_loaded(
         frame: FrameContract::AbiPrivateLocals, index: callee_index.as_ref(),
         starts: &|at| starts.contains(&at),
     }, decode, true, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initializer_spans_keep_only_bytes_outside_the_immutable_view() {
+        let writable = vec![(0x1000, &b"abcdefgh"[..]), (0x2000, b"ijkl"), (0x3000, b"mnop")];
+        let readonly = [(0x0fff, &b"za"[..]), (0x1003, b"de"), (0x1007, b"h"), (0x2000, b"ijkl")];
+        assert_eq!(initial_for_index(writable, &readonly), [(0x1001, &b"bc"[..]), (0x1005, b"fg"), (0x3000, b"mnop")]);
+    }
 }

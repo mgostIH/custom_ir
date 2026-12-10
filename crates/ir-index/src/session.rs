@@ -73,6 +73,24 @@ impl WorkspaceSession {
         self.query_with_options(option, arg, out, None, None, QueryOptions { json: true, ..Default::default() })
     }
 
+    /// Query with an already image-checked presentation sidecar.
+    pub fn query_with_overlay(&mut self, option: &str, arg: Option<&str>, out: impl Write, json: bool,
+        overlay: Option<&crate::overlay::Overlay>,
+    ) -> Result<(), String> {
+        self.query_with_options(option, arg, out, None, None, QueryOptions { json, overlay, ..Default::default() })
+    }
+
+    /// Resolve a live inspection target using the same selectors as index queries.
+    pub fn select_entry(&mut self, value: &str, overlay: Option<&crate::overlay::Overlay>) -> Result<ir_analysis::Pc, String> {
+        if overlay.is_none() && let Backing::Archive { index, selectors, .. } = &self.backing {
+            return selectors.select(index, value);
+        }
+        self.full_index()?.select_entry_for_presentation(value, overlay)
+    }
+
+    /// The exact active snapshot, without reopening its source or cache paths.
+    pub fn report_snapshot(&mut self) -> Result<&Index, String> { self.full_index() }
+
     pub(crate) fn query_with_options(
         &mut self, option: &str, arg: Option<&str>, mut out: impl Write,
         project: Option<&Project>, hardware: Option<HardwareNames<'_>>, options: QueryOptions<'_>,
@@ -99,7 +117,7 @@ impl WorkspaceSession {
             };
             return out.write_all(stats).map_err(|e| e.to_string());
         }
-        if project.is_none() && matches!(option, "--function" | "--address" | "--symbol") {
+        if project.is_none() && options.overlay.is_none() && matches!(option, "--function" | "--address" | "--symbol") {
             let value = arg.filter(|s| !s.is_empty()).ok_or_else(|| format!("{option} requires a query argument"))?;
             return match &mut self.backing {
                 Backing::Archive { index, selectors, ordinals, .. } => {

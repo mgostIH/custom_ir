@@ -24,14 +24,18 @@ pub mod image;
 pub(crate) mod learning;
 mod report;
 
-pub const USAGE: &str = "custom-ir n64 [--format text|brief|dossier | --dossier] [--emit-ir] \
+pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier | --dossier] [--emit-ir] \
                      [--view canonical|guided|clean] [--mem2reg] [--use-summaries --project DIR] \
                      [--rom PATH | --fixture] [--entry HEX] [--max-functions N]\n\
                      --help, -h: print usage.\n\
                      --mem2reg implies clean; the default L1 view is canonical.\n\
                      --export-ir FILE: write the selected root as parseable ir-core text before type inference.\n\
-                     --symbol NAME: select a named project entry. --verbose: detailed brief header.\n\
-                     --index FILE: annotate brief from a matched index (report only).\n\
+                     --symbol NAME: select a named project entry. --verbose: detailed brief or complete pseudo callee list.\n\
+                     --index FILE: annotate brief or pseudo from a matched index (report only).\n\
+                     --root-only: print only root bodies; with --index, do not lift nonroot bodies.\n\
+                     --pseudo-strict: retain L1 statements and control flow in pseudo output.\n\
+                     --overlay PATH: presentation-only names and notes (default: project overlay.json).\n\
+                     --allow-sha1-mismatch: explicitly accept an overlay for a different image.\n\
                      --immutable-boot-payload: assume mapped payload bytes never change (ROM input only).\n\
                      --project DIR: contract immutable-boot-ranges admits only listed immutable memory intervals from the ROM boot mapping.\n\
                      The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).\n\
@@ -61,6 +65,7 @@ struct Scan<'a> {
     bound: Option<&'a ir_analysis::project::BoundSummaries>,
     proved: &'a ir_analysis::project::ProvedBodies,
     index: Option<&'a brief::CalleeIndex>,
+    overlay: Option<&'a ir_index::overlay::Overlay>,
 }
 
 impl Scan<'_> {
@@ -97,6 +102,8 @@ struct Output {
     emit_ir: bool,
     export_ir: Option<PathBuf>,
     verbose: bool,
+    strict: bool,
+    root_only: bool,
     aligned: bool,
     slices: Vec<String>,
     slice_only: bool,
@@ -179,9 +186,12 @@ fn inspect(
     limits: Limits,
     output: Output,
     scan: Scan<'_>,
-    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
 ) -> Result<(), Box<dyn Error>> {
     let entry = roots[0];
+    let indexed_roots = output.root_only && scan.index.is_some();
+    let limits = crate::inspect::root_limits(limits, roots, indexed_roots);
+    let mut decode = decode;
     if output.format == Format::Text {
         writeln!(
             out,
@@ -204,13 +214,22 @@ fn inspect(
     driver::proved_receipt_contracts(scan.proved, &mut proved_receipt_contracts);
     let mut d = if let Some(project) = scan.project {
         project.discover_with_declared(roots, &O32, scan.image.readonly, limits,
-            |_, at| decode(at), None, &bodies, ir_analysis::discover::Tails { contract: scan.frame, ..ir_analysis::discover::Tails::REFUSED })?
+            |root, at| {
+                if indexed_roots && !roots.contains(&root) { return Ok(None); }
+                decode(at)
+            }, None, &bodies, ir_analysis::discover::Tails { contract: scan.frame, ..ir_analysis::discover::Tails::REFUSED })?
+    } else if indexed_roots {
+        ir_analysis::discover::discover_scoped(roots, &O32, scan.image.readonly, limits,
+            |root, at| {
+                if !roots.contains(&root) { return Ok(None); }
+                decode(at)
+            }, None, ir_analysis::discover::Tails::REFUSED)?
     } else { scan.discover(roots, limits, &mut decode)? };
     d.mark_proved_receipts(scan.proved.receipts.keys().copied());
     let frame = scan.frame;
     let view = output.view;
-    let support=ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
-        |entries,limits|discover_with_declared(entries,&O32,scan.image.readonly,limits,|_, at| decode(at),None,&bodies));
+    let support=if indexed_roots { Default::default() } else { ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
+        |entries,limits|discover_with_declared(entries,&O32,scan.image.readonly,limits,|_, at| decode(at),None,&bodies)) };
     let prepared=prepare_module(&d,&O32,frame,view,scan.bound,support)?;
     if let Some(path) = &output.export_ir {
         return Ok(crate::emit::export(path, entry, &prepared)?);
@@ -219,6 +238,7 @@ fn inspect(
         names: scan.project.map(|p| &p.entries), project: scan.project, declared_contracts: &declared_contracts,
         proved_receipt_contracts: &proved_receipt_contracts, proved_receipts: Some(&scan.proved.receipts),
         index: scan.index, assume_aligned_loads: output.aligned, emit_ir: output.emit_ir,
+        report_roots: output.root_only.then_some(roots),
         summary: prepared.summary.as_ref(),
         ..Default::default()
     };
@@ -242,6 +262,7 @@ fn inspect(
         input.module = &compact;
     }
     match output.format {
+        Format::Pseudo => crate::inspect::write_pseudo(out, &input, output.strict, output.verbose, scan.overlay)?,
         Format::Text => {
             report::show(out, &input)?;
             if output.emit_ir {
@@ -260,6 +281,7 @@ fn inspect(
             input.supplements.slice_only = output.slice_only;
             input.supplements.summary_only = output.summary_only;
             brief::write_with_verbosity(out, &input, output.verbose)?;
+            if let Some(overlay) = scan.overlay { crate::inspect::write_overlay_notes(out, &input, overlay)?; }
             for seed in unmatched {
                 writeln!(out, "Focus {seed}: no matching site in the reported L1")?;
             }
@@ -301,6 +323,8 @@ pub fn run(
     let mut emit_ir = false;
     let (mut symbol, mut index_file, mut export_ir) = (None, None, None);
     let (mut verbose, mut immutable) = (false, false);
+    let (mut strict, mut root_only) = (false, false);
+    let mut overlay = crate::overlay::Options::default();
     let mut seed_parameter_tables = false;
     let mut aligned = false;
     let mut slices = Vec::new();
@@ -320,12 +344,16 @@ pub fn run(
             Some("--dossier") if format.is_none() => format = Some(Format::Dossier),
             Some("--format") if format.is_none() => {
                 format = Some(args.next().as_deref().and_then(|value| value.to_str()).and_then(Format::parse)
-                    .ok_or("--format needs text, brief or dossier")?);
+                    .ok_or("--format needs text, brief, pseudo or dossier")?);
             }
             Some("--emit-ir") if !emit_ir => emit_ir = true,
             Some("--export-ir") if export_ir.is_none() => export_ir = Some(PathBuf::from(args.next().ok_or("--export-ir requires a path")?)),
             Some("--index") if index_file.is_none() => index_file = Some(PathBuf::from(args.next().ok_or("--index requires a path")?)),
             Some("--verbose") if !verbose => verbose = true,
+            Some("--pseudo-strict") if !strict => strict = true,
+            Some("--root-only") if !root_only => root_only = true,
+            Some("--overlay") if overlay.path.is_none() => overlay.path = Some(args.next().ok_or("--overlay requires a path")?.into()),
+            Some("--allow-sha1-mismatch") if !overlay.allow_mismatch => overlay.allow_mismatch = true,
             Some("--immutable-boot-payload") if !immutable => immutable = true,
             Some("--index-seed-parameter-tables") if !seed_parameter_tables => seed_parameter_tables = true,
             Some("--assume-aligned-loads") if !aligned => aligned = true,
@@ -396,6 +424,7 @@ pub fn run(
         },
         emit_ir,
         export_ir, verbose, aligned,
+        strict, root_only,
         slices,
         slice_only,
         summary_only,
@@ -405,7 +434,11 @@ pub fn run(
         return Err("--index-seed-parameter-tables requires --index-all, --rom and a project with code and immutable-boot-ranges".into());
     }
     if symbol.is_some() && (entry.is_some() || index.project.is_none()) { return Err("--symbol needs --project and cannot accompany --entry".into()); }
-    if (verbose || index_file.is_some()) && output.format != Format::Brief { return Err("--verbose and --index require --format brief".into()); }
+    if (verbose || root_only || index_file.is_some()) && !matches!(output.format, Format::Brief | Format::Pseudo) {
+        return Err("--verbose, --root-only and --index require --format brief or pseudo".into());
+    }
+    if strict && output.format != Format::Pseudo { return Err("--pseudo-strict requires --format pseudo".into()); }
+    if output.format == Format::Pseudo && emit_ir { return Err("--format pseudo does not take --emit-ir".into()); }
     if output.export_ir.is_some() && output.view != IrView::Canonical {
         return Err("--export-ir requires --view canonical; standalone IR cannot encode view assumptions".into());
     }
@@ -568,7 +601,10 @@ pub fn run(
             || range_key.as_deref().is_some_and(|key| !snapshot.has_contract(key))) {
         return Err("snapshot immutable boot ranges differ from the live view".into());
     }
-    let scan = Scan { image, project, rom, frame, bound: bound.as_ref(), proved: &proved, index: matched.as_ref() };
+    let overlay = overlay.load(index.project.as_deref(), image.digest)?;
+    if let Some(overlay) = &overlay { overlay.check_base(Some(0))?; }
+    let scan = Scan { image, project, rom, frame, bound: bound.as_ref(), proved: &proved,
+        index: matched.as_ref(), overlay: overlay.as_ref() };
     let mut roots = vec![root];
     if let Some(project) = project && (entry.is_none() || index.index_out.is_some()) {
         roots.extend(project.entries.keys().copied().filter(|&addr| addr != root));
@@ -685,7 +721,7 @@ pub fn run(
         index.publish(&snapshot, &profile, timing, out)?;
         return Ok(());
     }
-    if (output.format != Format::Brief || verbose) && output.format != Format::Dossier && output.export_ir.is_none() {
+    if (output.format == Format::Text || output.format == Format::Brief && verbose) && output.export_ir.is_none() {
         if let Some(rom) = rom {
             let digest = image.digest.ok_or("missing ROM digest")?;
             writeln!(out, "ROM order: {}; normalized .z64 SHA-1: {digest}", rom.order)?;

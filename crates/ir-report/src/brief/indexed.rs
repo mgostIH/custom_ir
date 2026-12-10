@@ -21,8 +21,22 @@ pub struct CalleeIndex {
 impl CalleeIndex {
     /// Accept a plain or gzip snapshot only if its SHA-1, ISA and ABI match the live source.
     pub fn read(input: impl BufRead, sha1: &str, isa: &str, abi: &str) -> Result<Self, String> {
-        let Index { header, mut functions, objects, .. } = Index::read(input)?;
+        Self::from_owned(Index::read(input)?, sha1, isa, abi)
+    }
+
+    /// Bind display summaries to the exact snapshot already open in a session.
+    pub fn from_snapshot(index: &Index, sha1: &str, isa: &str, abi: &str) -> Result<Self, String> {
+        check_identity(&index.header, sha1, isa, abi)?;
+        Ok(Self::retain(index.header.clone(), index.functions.clone(), index.objects.clone()))
+    }
+
+    fn from_owned(index: Index, sha1: &str, isa: &str, abi: &str) -> Result<Self, String> {
+        let Index { header, functions, objects, .. } = index;
         check_identity(&header, sha1, isa, abi)?;
+        Ok(Self::retain(header, functions, objects))
+    }
+
+    fn retain(header: Header, mut functions: Vec<FunctionSummary>, objects: Vec<ObjectName>) -> Self {
         functions.sort_unstable_by_key(|function| function.entry);
         let mut continuation_reads = BTreeMap::<_, BTreeSet<_>>::new();
         for edge in functions.iter().flat_map(|function| &function.calls) {
@@ -38,7 +52,7 @@ impl CalleeIndex {
                 function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
             }
         }
-        Ok(Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads })
+        Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads }
     }
 
     pub fn has_contract(&self, name: &str) -> bool { self.header.contracts.iter().any(|c| c == name) }
@@ -89,7 +103,32 @@ pub(crate) fn validate(input: &Input<'_>) -> io::Result<()> {
     check_identity(&index.header, digest, input.isa, input.abi_name).map_err(io::Error::other)
 }
 
-pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
+pub(crate) fn write_linked_premise(out: &mut impl Write, index: &CalleeIndex) -> io::Result<()> {
+    writeln!(out, "      linked-library premise: these facts depend on the linked libraries the process loads")?;
+    for contract in index.header.contracts.iter().filter(|line| ir_index::whole::is_linked_library_contract(line)
+        || line.starts_with(ir_index::whole::LINKED_LIBRARY_PREFIX))
+    {
+        writeln!(out, "      Index assumption: {contract:?}")?;
+    }
+    Ok(())
+}
+
+fn placement(origin: &str) -> Option<&str> {
+    (origin.starts_with("Linux x86-64 ELF64 executable, ") || origin.starts_with("Windows x86-64 PE32+ at base "))
+        .then(|| origin.split_once(": ").map(|(placement, _)| placement)).flatten()
+}
+
+pub(crate) fn validate_pseudo_placement(input: &Input<'_>) -> io::Result<()> {
+    let Some(index) = input.supplements.index else { return Ok(()); };
+    if let Some(live) = placement(input.image.origin)
+        && index.header.contracts.first().and_then(|origin| placement(origin)) != Some(live)
+    {
+        return Err(io::Error::other("index load placement does not match the live image"));
+    }
+    Ok(())
+}
+
+pub(crate) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
     if !verbose {
         let declared = if index.header.contracts.iter().any(|c| c == ir_index::whole::DECLARED_BODY_CONTRACT) {
@@ -209,7 +248,7 @@ pub(super) fn write_root_callees(out: &mut impl Write, input: &Input<'_>, owner:
     Ok(())
 }
 
-pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Address) -> io::Result<()> {
+pub(crate) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Address) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
     let summary = index.summary(target);
     // The target row already carries live image/project labels. Never guess a
@@ -225,6 +264,9 @@ pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
         return writeln!(out, ": summary failed ({failure:?}); effects, register facts and caller-dead outputs unknown");
     }
     writeln!(out, " (snapshot evidence only):")?;
+    if summary.linked_library {
+        write_linked_premise(out, index)?;
+    }
     let e = &summary.effects;
     let flags = [
         (summary.local_unresolved, "local-unresolved"), (e.unresolved_indirect, "unresolved-indirect"),
@@ -233,6 +275,7 @@ pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
         (e.trap, "trap"), (e.read_input, "read-input"), (summary.declared, "declared-contract"),
         (e.range_specialized, "range-specialized-effects"),
         (summary.proved_receipt, "proved-receipt"),
+        (summary.linked_library, "linked-library"),
     ];
     write!(out, "      recorded effect flags: [")?;
     list(out, flags.into_iter().filter_map(|(set, name)| set.then_some(name)), ", ", |out, name| write!(out, "{name}"))?;

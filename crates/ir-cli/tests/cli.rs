@@ -293,12 +293,12 @@ fn json_verdict_commands_envelope_non_utf8_arguments() {
 
 #[test]
 fn every_help_spelling_prints_the_same_command_specific_usage() {
-    let expected: [(&str, &[&str], &[&str]); 7] = [
+    let expected: [(&str, &[&str], &[&str]); 9] = [
         ("inspect", &["--fixture", "--index-all --index-out FILE", "--query-index FILE"], &[]),
         ("query", &["Usage: custom-ir query INDEX QUERY...", "--who-touches SELECTOR", "--callers TARGET",
             "--witness-limit N", "--find PATTERN", "--function TARGET", "--failures", "--indirect-tables [SELECTOR]",
-            "--explain-unknown TARGET", "--selector-breakdown"],
-            &["--fixture", "--index-all", "--project DIR"]),
+            "--explain-unknown TARGET", "--selector-breakdown", "--overlay PATH", "--project DIR", "--allow-sha1-mismatch"],
+            &["--fixture", "--index-all"]),
         ("diff", &["Usage: custom-ir diff A.index B.index", "--format text|json", "--summary", "--top N"], &["--who-touches"]),
         ("scorecard", &["Usage: custom-ir scorecard INDEX", "--per-function", "--output PATH"], &["--who-touches"]),
         ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE",
@@ -307,6 +307,8 @@ fn every_help_spelling_prints_the_same_command_specific_usage() {
             "inspect callees for transitive effects"], &["--demo"]),
         ("n64", &["custom-ir n64", "--rom PATH", "--index-all --index-out FILE", "--query-index FILE",
             "--who-touches SELECTOR"], &[]),
+        ("mcp", &["Usage: custom-ir mcp", "--writable-overlay"], &[]),
+        ("overlay", &["Usage: custom-ir overlay init", "import-c", "import-dwarf"], &[]),
     ];
     for (command, wanted, unwanted) in expected {
         let usage = custom_ir(&["help", command]);

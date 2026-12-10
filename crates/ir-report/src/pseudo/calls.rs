@@ -22,7 +22,7 @@ pub(super) fn name<'a>(
             .project
             .and_then(|p| p.function_name(entry))
     }) {
-        return Cow::Borrowed(name);
+        return super::render::identifier(name);
     }
     let symbol = input
         .supplements
@@ -37,8 +37,8 @@ pub(super) fn name<'a>(
         .or_else(|| input.functions.get(&entry).map(|body| body.name.as_str()));
     match symbol {
         Some(name) => symbol::qualified(name).map_or_else(
-            || Cow::Borrowed(name.split_once('!').map_or(name, |(_, symbol)| symbol)),
-            |parts| Cow::Owned(parts.join("::")),
+            || super::render::identifier(name.split_once('!').map_or(name, |(_, symbol)| symbol)),
+            |parts| Cow::Owned(super::render::identifier(&parts.join("::")).into_owned()),
         ),
         None => Cow::Owned(format!("sub_{:x}", entry.pc)),
     }
@@ -130,7 +130,7 @@ impl Listing<'_, '_, '_> {
             || direct.is_some()
                 && (signature.is_some()
                     && callee.is_some_and(|c| self.input.functions.contains_key(&c))
-                    || indexed.is_some());
+                    || indexed.is_some_and(|row| row.failure.is_none() && !row.unmodeled));
         let mut regs = self
             .input
             .abi
@@ -211,7 +211,7 @@ impl Listing<'_, '_, '_> {
             }
             if let Some(location) = record.location {
                 write!(out, " from ")?;
-                self.address(out, location)?;
+                write!(out, "{location:#x}")?;
             }
             self.targets(out, record.targets.iter().copied().map(Address::from))?;
             if !record.evidence.conditions.is_empty() {

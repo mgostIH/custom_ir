@@ -476,3 +476,221 @@ fn evaluation_uses_only_the_startup_image_and_matching_active_index() {
     }
     mismatch.finish();
 }
+
+#[test]
+fn overlay_tools_are_opt_in_image_bound_and_reflect_updates_live() {
+    let dir = TempDir::new();
+    let elf = dir.join("presentation.elf");
+    let archive = dir.join("presentation.index");
+    let sidecar = dir.join("overlay.json");
+    let (elf, archive, sidecar) = (path_text(&elf), path_text(&archive), path_text(&sidecar));
+    fs::write(elf, eval_elf::image()).expect("write fixture");
+    eval_elf::build_index(elf, archive);
+    let bytes = fs::read(archive).expect("index bytes");
+    let annotate = json!({"kind":"function","target":"decrypt","name":"decoded_name","param_names":{"rdi":"encoded"}});
+    let writes = ["annotate_symbol", "define_struct", "add_site_note"];
+    let mut unbound = Client::start(&["--index", archive]);
+    let listed = unbound.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().expect("tools");
+    assert!(tools.iter().any(|tool| tool["name"] == "decompile_pseudo"));
+    for name in writes {
+        assert!(!tools.iter().any(|tool| tool["name"] == name));
+        assert_eq!(unbound.request("tools/call", json!({"name":name,"arguments":annotate}))["error"]["code"], -32602);
+    }
+    let hidden = unbound.tool("decompile_pseudo", json!({"target":"decrypt"}), true);
+    assert!(output(&hidden).contains("no guest image was bound at MCP startup"));
+    unbound.finish();
+    let no_overlay = eval_elf::invoke(&["mcp", "--elf", elf, "--writable-overlay"]);
+    assert!(!no_overlay.status.success());
+
+    let mut client = Client::start(&["--elf", elf, "--index", archive, "--overlay", sidecar, "--writable-overlay"]);
+    for name in writes {
+        let listed = client.request("tools/list", json!({}));
+        assert!(listed["result"]["tools"].as_array().expect("tools").iter().any(|tool| tool["name"] == name));
+    }
+    let before = client.tool("decompile_pseudo", json!({"target":"decrypt"}), false);
+    assert!(output(&before).contains("fn decrypt("));
+    fs::remove_file(elf).expect("remove original image after startup");
+    client.tool("annotate_symbol", annotate.clone(), false);
+    client.tool("define_struct", json!({"name":"Example","size":8,
+        "fields":[{"offset":4,"width":32,"name":"payload"},{"offset":0,"width":32,"name":"kind"}]}), false);
+    client.tool("add_site_note", json!({"function":"decoded_name","pc":"0x4010c0","decoded_string":"café"}), false);
+    assert!(output(&client.tool("find_symbols", json!({"pattern":"decoded_name"}), false)).contains("decrypt"));
+    let listing = client.tool("decompile_pseudo", json!({"target":"decoded_name","strict":true}), false);
+    for needle in ["fn decoded_name(", "encoded", "café", "struct Example", "payload"] {
+        assert!(output(&listing).contains(needle), "{listing}");
+    }
+    client.tool("annotate_symbol", json!({"kind":"function","target":"read_frame","name":"decrypt_suffix"}), false);
+    let exact = client.tool("decompile_pseudo", json!({"target":"decrypt"}), false);
+    assert!(output(&exact).contains("fn decoded_name("), "{exact}");
+    client.tool("annotate_symbol", json!({"kind":"function","target":"read_frame","name":"decrypt"}), false);
+    let ambiguous = client.tool("decompile_pseudo", json!({"target":"decrypt"}), true);
+    assert!(output(&ambiguous).contains("ambiguous function"), "{ambiguous}");
+    client.tool("add_site_note", json!({"function":"decoded_name","pc":"0x4010c0","decoded_string":"café\u{1b}[2J\u{7}\u{85}*/"}), false);
+    let safe = client.tool("decompile_pseudo", json!({"target":"decoded_name"}), false);
+    assert!(!output(&safe).contains(['\u{1b}', '\u{7}', '\u{85}']), "{safe}");
+    assert!(output(&safe).contains(r"café\u{1b}[2J\u{7}\u{85}* /"), "{safe}");
+    client.tool("annotate_symbol", json!({"kind":"function","target":"read_frame","name":"0x4010c0","param_types":{"rdi":"Example"}}), false);
+    let numeric = client.tool("decompile_pseudo", json!({"target":"0x4010c0"}), false);
+    assert!(output(&numeric).contains("fn decoded_name("), "{numeric}");
+    let field = client.tool("decompile_pseudo", json!({"target":"read_frame"}), false);
+    assert!(output(&field).contains("->kind"), "{field}");
+    client.tool("annotate_symbol", json!({"kind":"function","target":"read_frame","name":"f() { injected(); } */"}), false);
+    let quoted = client.tool("decompile_pseudo", json!({"target":"read_frame"}), false);
+    assert!(output(&quoted).contains("fn \"f() { injected(); } * /\"("), "{quoted}");
+    let accepted = fs::read(sidecar).expect("published overlay");
+    let note = json!({"function":"decoded_name","pc":"0x4010c0","comment":null});
+    for (name, arguments) in [
+        ("annotate_symbol", json!({"kind":"global","target":"0x403000","name":"x","path":sidecar})),
+        ("define_struct", json!({"name":"Example","fields":[{"offset":0,"width":32,"name":"x","comment":null}]})),
+        ("add_site_note", note),
+        ("decompile_pseudo", json!({"target":"decoded_name","elf":elf})),
+        ("decompile_pseudo", json!({"target":"decoded_name","strict":null})),
+    ] {
+        assert_eq!(client.request("tools/call", json!({"name":name,"arguments":arguments}))["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read(sidecar).expect("unchanged overlay"), accepted);
+    assert_eq!(fs::read(archive).expect("unchanged index"), bytes);
+    client.finish();
+
+    let mut readonly = Client::start(&["--index", archive, "--overlay", sidecar]);
+    assert!(output(&readonly.tool("find_symbols", json!({"pattern":"decoded_name"}), false)).contains("[overlay:agent]"));
+    assert_eq!(readonly.request("tools/call", json!({"name":"annotate_symbol","arguments":annotate}))["error"]["code"], -32602);
+    readonly.finish();
+}
+
+#[test]
+fn evaluated_annotations_round_trip_without_becoming_proof_premises() {
+    use ir_index::overlay::{HypothesisEntry, HypothesisStatus, Overlay, OverlayProvenance};
+
+    let dir = TempDir::new();
+    let elf = dir.join("round-trip.elf");
+    let archive = dir.join("round-trip.index");
+    let sidecar = dir.join("overlay.json");
+    let hypotheses = dir.join("hypotheses.json");
+    let (elf, archive, sidecar) = (path_text(&elf), path_text(&archive), path_text(&sidecar));
+    fs::write(elf, eval_elf::image()).expect("write fixture");
+    eval_elf::build_index(elf, archive);
+    let run = |args: &[&str]| {
+        let output = eval_elf::invoke(args);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).expect("CLI UTF-8 output")
+    };
+    run(&["overlay", "init", "--output", sidecar, "--elf", elf]);
+    run(&["eval", "--elf", elf, "--entry", "decrypt", "--reg", "rdi=0x402000", "--reg", "rsi=6",
+        "--reg", "rdx=0x5a", "--buf", "rcx=6", "--write-overlay", sidecar]);
+    run(&["eval", "--elf", elf, "--index", archive, "--eval-call-sites", "decrypt", "--max-sites", "2",
+        "--write-overlay", sidecar]);
+    let result = run(&["query", archive, "--overlay", sidecar, "--function", "decrypt"]);
+    assert!(result.contains("[overlay:evaluated-constant]") && result.contains("Alpha"), "{result}");
+    assert!(run(&["query", archive, "--overlay", sidecar, "--call-sites", "decrypt"]).contains("second!"));
+    let listing = run(&["inspect", "--elf", elf, "--symbol", "decrypt", "--overlay", sidecar, "--format", "pseudo"]);
+    assert!(listing.contains("fn decrypt(") && listing.contains("Alpha"), "{listing}");
+    let brief = run(&["inspect", "--elf", elf, "--symbol", "decrypt", "--overlay", sidecar, "--format", "brief"]);
+    assert!(brief.contains("[overlay:evaluated-constant]") && brief.contains("Alpha"));
+
+    let c_header = dir.join("layout.h");
+    fs::write(&c_header, "struct Face { unsigned tag; uint8_t bytes[12]; };\n")
+        .expect("write synthetic header");
+    run(&["overlay", "import-c", "--header", path_text(&c_header), "--overlay", sidecar]);
+    let layout = run(&["query", archive, "--overlay", sidecar, "--global-struct", "Face"]);
+    assert!(layout.contains("struct Face [overlay:analyst]") && layout.contains("bv96 bytes"));
+    assert!(!run(&["query", archive, "--overlay", sidecar, "--global-struct", "0xface"]).contains("struct Face"));
+
+    let other = dir.join("other.json");
+    Overlay::new(&"0".repeat(40)).expect("other digest").write_atomic(&other).expect("other overlay");
+    let wrong = eval_elf::invoke(&["query", archive, "--overlay", path_text(&other), "--function", "decrypt"]);
+    assert!(!wrong.status.success() && String::from_utf8_lossy(&wrong.stderr).contains("image_sha1 mismatch"));
+    assert!(run(&["query", archive, "--overlay", path_text(&other), "--allow-sha1-mismatch", "--function", "decrypt"])
+        .contains("Function decrypt"));
+
+    let plain = run(&["inspect", "--elf", elf, "--symbol", "first_caller", "--root-only", "--index", archive,
+        "--format", "pseudo", "--pseudo-strict"]);
+    assert!(plain.contains("fn first_caller(") && plain.contains("indexed callees") && !plain.contains("fn decrypt("), "{plain}");
+    assert!(plain.contains("Image contract:") && plain.contains("frame=AbiPrivateLocals")
+        && plain.contains("recorded effect flags") && plain.contains("must-write before read"));
+    assert_eq!(plain, run(&["inspect", "--elf", elf, "--symbol", "first_caller", "--root-only", "--query-index", archive,
+        "--format", "pseudo", "--pseudo-strict"]));
+    let formatted = run(&["inspect", "--elf", elf, "--symbol", "first_caller", "--root-only", "--index", archive, "--format", "pseudo"]);
+    assert_ne!(formatted, plain, "--pseudo-strict must retain L1 statements the default listing rewrites");
+
+    let overlay = Overlay::read(Path::new(sidecar)).expect("evaluated overlay");
+    let mut overlay = Overlay::new(&overlay.image_sha1).expect("image digest");
+    overlay.hypotheses.push(HypothesisEntry {
+        id: "fake-effects".into(), entry: "0x401000".into(), kind: "effects".into(),
+        claim: json!({"unknown_call":false,"must_return":true}), status: HypothesisStatus::DeclaredContract,
+        provenance: OverlayProvenance::Analyst, notes: None,
+    });
+    overlay.write_atomic(&hypotheses).expect("publish hypotheses");
+    assert_eq!(plain, run(&["inspect", "--elf", elf, "--symbol", "first_caller", "--root-only", "--index", archive,
+        "--format", "pseudo", "--pseudo-strict", "--overlay", path_text(&hypotheses)]));
+}
+
+#[test]
+fn pseudo_selector_ranks_startup_image_exact_match_above_index_substring() {
+    let dir = TempDir::new();
+    let elf_path = dir.join("selector.elf");
+    let index_path = dir.join("selector.index");
+    let (elf, archive) = (path_text(&elf_path), path_text(&index_path));
+    fs::write(elf, eval_elf::image()).expect("write fixture");
+    eval_elf::build_index(elf, archive);
+    let bytes = fs::read(archive).expect("read index");
+    let mut snapshot = ir_index::Index::read(bytes.as_slice()).expect("parse index");
+    for row in &mut snapshot.functions {
+        if row.name == "decrypt" { row.name = "decoded".into(); }
+        if row.name == "read_frame" { row.name = "decrypt_worker".into(); }
+    }
+    snapshot.write(fs::File::create(archive).expect("open archive")).expect("write index");
+    let mut client = Client::start(&["--elf", elf, "--index", archive]);
+    let result = client.tool("decompile_pseudo", json!({"target":"decrypt"}), false);
+    assert!(output(&result).contains("fn decrypt("), "{result}");
+    let alias = client.tool("decompile_pseudo", json!({"target":"load_frame_alias"}), false);
+    assert!(output(&alias).contains("fn read_frame("), "{alias}");
+    client.finish();
+}
+
+#[test]
+fn n64_mcp_writes_sign_extended_function_global_and_site_keys() {
+    let dir = TempDir::new();
+    let rom = dir.join("boot.z64");
+    let path = dir.join("overlay.json");
+    let mut image = vec![0; 0x1008];
+    for (offset, word) in [(0, 0x8037_1240u32), (8, 0x8000_4200), (0x1000, 0x03e0_0008)] {
+        image[offset..offset+4].copy_from_slice(&word.to_be_bytes());
+    }
+    fs::write(&rom, image).expect("N64 fixture");
+    let mut client = Client::start(&["--n64", path_text(&rom), "--overlay", path_text(&path), "--writable-overlay"]);
+    client.tool("annotate_symbol", json!({"kind":"function","target":"0x80004200/ctx2","name":"bootstrap"}), false);
+    client.tool("annotate_symbol", json!({"kind":"global","target":"0x80004204","name":"constant"}), false);
+    client.tool("add_site_note", json!({"function":"bootstrap","pc":"0x80004204/ctx3","comment":"delay slot"}), false);
+    client.finish();
+    let overlay = ir_index::overlay::Overlay::read(&path).expect("published overlay");
+    assert_eq!(overlay.functions["0xffffffff80004200/ctx2"].name.as_deref(), Some("bootstrap"));
+    assert_eq!(overlay.globals["0x80004204"].name.as_deref(), Some("constant"));
+    assert_eq!(overlay.site_notes["0xffffffff80004200/ctx2@0xffffffff80004204/ctx3"].comment.as_deref(), Some("delay slot"));
+}
+
+#[test]
+fn mips_numeric_annotations_use_indexed_contexts_and_reject_ambiguity() {
+    use ir_index::{FunctionSummary, Header, Index};
+    use ir_analysis::Pc;
+    let dir = TempDir::new();
+    let index = dir.join("context.index");
+    let path = dir.join("overlay.json");
+    let snapshot = Index {
+        header: Header { isa: "mips".into(), abi: "o32".into(), sha1: "a".repeat(40),
+            view: "canonical".into(), ..Default::default() },
+        functions: [(1, 0xffff_ffff_8000_4200), (0, 0xffff_ffff_8000_4210), (1, 0xffff_ffff_8000_4210)]
+            .into_iter().map(|(ctx, addr)| FunctionSummary { entry: Pc(ctx, addr), ..Default::default() }).collect(),
+        ..Default::default()
+    };
+    snapshot.write(fs::File::create(&index).expect("index")).expect("write index");
+    let mut client = Client::start(&["--index", path_text(&index), "--overlay", path_text(&path), "--writable-overlay"]);
+    client.tool("annotate_symbol", json!({"kind":"function","target":"0x80004200","name":"unique_context"}), false);
+    let ambiguous = client.request("tools/call", json!({"name":"annotate_symbol","arguments":{
+        "kind":"function","target":"0x80004210","name":"ambiguous_context"}}));
+    assert!(ambiguous["error"]["message"].as_str().is_some_and(|text| text.contains("ambiguous")), "{ambiguous}");
+    client.finish();
+    let overlay = ir_index::overlay::Overlay::read(&path).expect("published overlay");
+    assert_eq!(overlay.functions["0xffffffff80004200/ctx1"].name.as_deref(), Some("unique_context"));
+}

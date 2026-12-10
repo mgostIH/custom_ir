@@ -7,7 +7,7 @@ use ir_core::ast::ContextId;
 use super::executable::Kind;
 use crate::format::Format;
 
-pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|thumb|x86] | --real | --rom PATH | --elf PATH | --pe PATH | --hardware TRACE...]
+pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|thumb|x86] | --real [PATH] | --rom PATH | --elf PATH | --pe PATH | --n64 PATH | --hardware TRACE...]
   --help                        Print this help; -- ends option parsing after a source selector
   --checkout DIR                pokeemerald checkout for --real/--hardware (default: $POKEEMERALD_DIR)
   --elf PATH                    A Linux x86-64 ELF64 executable (also: custom-ir elf PATH ...): executable segments
@@ -25,8 +25,11 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 that call it (an export table after the rows)
   --link NAME=INDEX             ELF/PE only (repeatable): take the exports INDEX records for calls bound to
                                 library NAME (PE: the DLL name; ELF: any name, symbols match by name)
-  --format text|brief|dossier    Output format (default: text; --dossier is an alias)
-  --verbose                     Include the full ABI, contracts and image details in brief
+  --format text|brief|pseudo|dossier   Output format (default: text; --dossier is an alias)
+  --pseudo-strict               Keep the selected L1 statements and control flow verbatim
+  --verbose                     Full brief details or full pseudo modeled-callee lists
+  --overlay PATH                Presentation-only names and notes (default: project overlay.json)
+  --allow-sha1-mismatch         Explicitly accept an overlay for a different image
   --symbol NAME                 ELF function or code label (--real; repeatable); with --elf or --pe, an
                                 exact function symbol/export name or the one containing NAME
   --entry HEX                   Absolute guest entry, not a file offset (repeatable); --elf and --pe
@@ -39,8 +42,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --view canonical|guided|clean L1 for analysis; canonical by default
   --mem2reg                     Promote proved private stack locals in report views; implies clean
   --use-summaries               Separate L3 analysis projection; requires a byte-matched --project
-  --index FILE                  Enrich brief with image/ISA/ABI-matched index evidence (report only)
-  --root-only                   Print only requested root bodies in brief; retain analysis and callee evidence
+  --index FILE                  Enrich brief/pseudo with matched index evidence (report only)
+  --root-only                   Print only root bodies; with --index, do not lift nonroot bodies
   --index-sat-indirect           Opt in to bounded SAT closure where static index discovery gets stuck.
                                 Requires a complete projection; targets may overapproximate execution
   --emit-ir                     Text: list the selected L1 before type inference. Report formats: include annotated IR
@@ -68,6 +71,8 @@ pub(super) enum View {
 #[derive(Default)]
 pub(super) struct Options {
     pub format: Format,
+    pub pseudo_strict: bool,
+    pub overlay: crate::overlay::Options,
     pub verbose: bool,
     pub view: View,
     pub symbols: Vec<String>,
@@ -109,6 +114,7 @@ impl Options {
 
 pub(super) enum Source {
     Fixture(Option<String>),
+    RealPath(PathBuf),
     Real,
     Rom(PathBuf),
     Executable(Kind, PathBuf),
@@ -148,7 +154,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--format" | "--dossier" => {
                 let selected = if arg == "--dossier" { Format::Dossier } else {
                     let name = value()?;
-                    Format::parse(&name).ok_or_else(|| format!("unknown output format {name:?}; expected text, brief or dossier"))?
+                    Format::parse(&name).ok_or_else(|| format!("unknown output format {name:?}; expected text, brief, pseudo or dossier"))?
                 };
                 if format.replace(selected).is_some_and(|old| old != selected) {
                     return Err("conflicting --format/--dossier options".into());
@@ -156,6 +162,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 options.format = selected;
             }
             "--verbose" => options.verbose = true,
+            "--pseudo-strict" => options.pseudo_strict = true,
             "--view" => {
                 let selected = match value()?.as_str() {
                     "canonical" => View::Canonical,
@@ -233,11 +240,18 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if options.summary_only && options.format != Format::Brief {
         return Err("--summary-only requires --format brief".into());
     }
-    if options.root_only && (options.format != Format::Brief || options.index.index_out.is_some()) {
-        return Err("--root-only requires live inspection with --format brief".into());
+    let presentation = matches!(options.format, Format::Brief | Format::Pseudo);
+    if options.root_only && (!presentation || options.index.index_out.is_some()) {
+        return Err("--root-only requires live inspection with --format brief or pseudo".into());
     }
-    if options.verbose && options.format != Format::Brief && source.as_deref() != Some("--help") {
-        return Err("--verbose requires --format brief".into());
+    if options.verbose && !presentation && source.as_deref() != Some("--help") {
+        return Err("--verbose requires --format brief or pseudo".into());
+    }
+    if options.pseudo_strict && options.format != Format::Pseudo {
+        return Err("--pseudo-strict requires --format pseudo".into());
+    }
+    if options.format == Format::Pseudo && (options.emit_ir || !options.slices.is_empty()) {
+        return Err("--format pseudo does not take --emit-ir or --slice".into());
     }
     if options.index_file.is_some() {
         if options.index.index_out.is_some() {
@@ -246,8 +260,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         if source.as_deref() == Some("--help") {
             return Err("--index requires live inspection; not available with --help".into());
         }
-        if options.format != Format::Brief {
-            return Err("--index requires --format brief".into());
+        if !presentation {
+            return Err("--index requires --format brief or pseudo".into());
         }
     }
     if options.use_summaries && (options.project.is_none() || options.index.index_out.is_some()) {
@@ -304,7 +318,11 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             if options.mode.is_some() && !has_queries {
                 return Err("--arm or --thumb with --real requires --entry or --symbol".into());
             }
-            Source::Real
+            match values.next() {
+                Some(path) if options.checkout.is_none() => Source::RealPath(path.into()),
+                Some(_) => return Err("--real PATH and --checkout are mutually exclusive".into()),
+                None => Source::Real,
+            }
         }
         Some("--rom") => {
             if !options.symbols.is_empty() {
@@ -343,7 +361,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.export_ir.is_some() && (options.emit_ir || options.assume_aligned_loads || options.use_summaries || options.format != Format::Text || !options.slices.is_empty()
         || options.index.index_out.is_some() || match &source {
-            Source::Real | Source::Rom(_) | Source::Executable(..) => options.entries.len() + options.symbols.len() != 1,
+            Source::Real | Source::RealPath(_) | Source::Rom(_) | Source::Executable(..) => options.entries.len() + options.symbols.len() != 1,
             Source::Fixture(mode) => mode.is_none(),
             Source::Hardware { .. } | Source::Help => true,
         }) {

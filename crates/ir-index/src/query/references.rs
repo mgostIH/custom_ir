@@ -3,7 +3,7 @@ use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}, ops::Range};
 use ir_analysis::Pc;
 use serde::Serialize;
 
-use super::{FnName, Index, Names};
+use super::{FnName, Index, Names, NameTier, canonical_address, hex_address};
 use crate::{CallArgValue, CallSiteArg, DataRef, EdgeKind, FunctionSummary};
 use crate::display::Offset;
 
@@ -34,6 +34,62 @@ struct Reference {
     stride: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bounds: Option<(u64, u64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edge_kind: Option<EdgeKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conditions: Option<crate::CodePtrConditions>,
+    #[serde(skip_serializing_if = "crate::is_zero")]
+    places: u8,
+    #[serde(skip_serializing_if = "crate::is_false")]
+    guarded: bool,
+}
+
+impl Reference {
+    fn new(addr: u64, source: Option<Pc>, kind: Kind) -> Self {
+        Self { addr, source, kind, stride: None, bounds: None, block: None, confidence: None, edge_kind: None, conditions: None, places: 0, guarded: false }
+    }
+
+    fn call(owner: &FunctionSummary, edge: &crate::CallEdge, import: bool) -> Option<Self> {
+        let confidence = edge.kind.indirect_confidence();
+        let kind = if edge.kind == EdgeKind::StaticCall { Kind::StaticCallCandidate }
+            else if edge.kind == EdgeKind::HumanCall { Kind::HumanCallHint }
+            else if confidence.is_some() { Kind::IndirectCallTarget }
+            else if !edge.kind.is_call() { return None; }
+            else if !edge.kind.is_direct() { Kind::ObservedCall }
+            else if import { Kind::ImportTarget }
+            else { Kind::CallTarget };
+        let conditions = confidence.and_then(|_| {
+            let mut merged = crate::CodePtrConditions { initial_data_section: edge.kind == EdgeKind::IndirectInitialData, ..Default::default() };
+            for site in super::edge_sites(owner, edge) {
+                let c = site.evidence.conditions;
+                merged.open_call_preservation |= c.open_call_preservation;
+                merged.stack_frame |= c.stack_frame;
+                merged.initial_data_section |= c.initial_data_section;
+                merged.linked_library |= c.linked_library;
+                merged.declared_body |= c.declared_body;
+                merged.proved_receipt |= c.proved_receipt;
+            }
+            (!merged.is_empty()).then_some(merged)
+        });
+        Some(Self { confidence, edge_kind: Some(edge.kind), conditions, ..Self::new(edge.target.1, Some(edge.source), kind) })
+    }
+
+    fn unsourced_call(site: &crate::IndirectRecord, addr: u64) -> Self {
+        Self {
+            block: site.block,
+            confidence: Some(match site.completeness {
+                crate::Completeness::Exhaustive => "exhaustive",
+                crate::Completeness::Corroborated => "corroborated",
+                crate::Completeness::Open => "open",
+            }),
+            conditions: (!site.evidence.conditions.is_empty()).then_some(site.evidence.conditions),
+            ..Self::new(addr, None, Kind::IndirectCallTarget)
+        }
+    }
 }
 
 impl std::fmt::Display for Reference {
@@ -48,7 +104,18 @@ impl std::fmt::Display for Reference {
         } else {
             out.write_str(self.kind.text())?;
         }
-        write!(out, " at {}", location(self.source))
+        if let Some(confidence) = self.confidence { write!(out, " [{confidence}]")?; }
+        match self.places {
+            0 => (),
+            1 => out.write_str(" [may-touch]")?,
+            n => write!(out, " [may-touch: one of {n} places]")?,
+        }
+        if self.guarded { out.write_str(" [guarded-effects]")?; }
+        write!(out, " at {}", location(self.source))?;
+        if let Some(block) = self.block { write!(out, " (block {block})")?; }
+        if let Some(kind) = self.edge_kind { write!(out, " [{kind}]")?; }
+        if let Some(conditions) = self.conditions { write!(out, " [{conditions}]")?; }
+        Ok(())
     }
 }
 
@@ -66,13 +133,15 @@ fn accesses(row: &FunctionSummary, point: Option<u64>) -> impl Iterator<Item = R
             };
             if !hit { return None; }
         }
-        Some(Reference { addr, source: access.source, kind: if access.write { Kind::Write } else { Kind::Read },
-            stride: (access.stride != 0).then_some(access.stride), bounds: access.bounds })
+        let kind = if access.write { Kind::Write } else { Kind::Read };
+        Some(Reference { stride: (access.stride != 0).then_some(access.stride), bounds: access.bounds,
+            places: access.places, guarded: access.guarded,
+            ..Reference::new(addr, access.source, kind) })
     })
 }
 
 fn operands(row: &FunctionSummary) -> impl Iterator<Item = Reference> + '_ {
-    row.data_refs.iter().map(|reference| Reference { addr: reference.addr, source: reference.source, kind: Kind::Operand, stride: None, bounds: None })
+    row.data_refs.iter().map(|reference| Reference::new(reference.addr, reference.source, Kind::Operand))
 }
 
 fn arguments(row: &FunctionSummary, addr: u64) -> impl Iterator<Item = Reference> + '_ {
@@ -83,13 +152,14 @@ fn arguments(row: &FunctionSummary, addr: u64) -> impl Iterator<Item = Reference
         let corroborated = row.data_refs.binary_search(&DataRef { addr, source }).is_ok()
             || row.accesses.iter().any(|a| a.source == source && a.direct_addr() == Some(addr));
         let kind = if corroborated { Kind::CallArgument } else { Kind::CallArgumentValue };
-        Some(Reference { addr, source, kind, stride: None, bounds: None })
+        Some(Reference::new(addr, source, kind))
     }))
 }
 
 fn import_targets<'a>(row: &'a FunctionSummary, imports: &'a BTreeSet<u64>) -> impl Iterator<Item = Reference> + 'a {
-    row.calls.iter().filter(|edge| (edge.kind.is_call() || edge.kind.indirect_confidence().is_some()) && imports.contains(&edge.target.1))
-        .map(|edge| Reference { addr: edge.target.1, source: Some(edge.source), kind: Kind::ImportTarget, stride: None, bounds: None })
+    row.calls.iter().filter(|edge| imports.contains(&edge.target.1)).filter_map(|edge| Reference::call(row, edge, true))
+        .chain(super::unsourced_calls(row).flat_map(|site| site.targets.iter().filter(|pc| imports.contains(&pc.1))
+            .map(|pc| Reference::unsourced_call(site, pc.1))))
 }
 
 fn write_json(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
@@ -103,54 +173,82 @@ impl Index {
             .map(|o| o.base).collect()
     }
 
+    fn known_reference_address(&self, names: &Names<'_>, addr: u64) -> bool {
+        self.objects.iter().any(|o| addr == o.base || addr.checked_sub(o.base).is_some_and(|off| off < o.size))
+            || names.sidecar.is_some_and(|overlay| overlay.global(addr).is_some())
+            || names.overlay.into_iter().chain([names.stored]).any(|a| {
+                a.objects.iter().any(|o| o.base == addr) || a.structs.iter().any(|s| s.base == addr)
+            })
+            || names.indexed_functions().keys().any(|pc| pc.1 == addr)
+            || names.function_entries().any(|pc| pc.1 == addr)
+            || names.sidecar.is_some_and(|o| o.functions.keys().any(|key| crate::overlay::parse_pc(key).is_some_and(|pc| pc.1 == addr)))
+            || self.exports.iter().flat_map(|table| &table.symbols).any(|s| s.entry.is_some_and(|pc| pc.1 == addr))
+            || names.indexed_functions().values().any(|f| f.data_refs.binary_search_by_key(&addr, |r| r.addr).is_ok()
+                || accesses(f, Some(addr)).next().is_some()
+                || f.calls.iter().any(|edge| edge.target.1 == addr && (edge.kind.is_call() || edge.kind.indirect_confidence().is_some()))
+                || super::unsourced_calls(f).any(|site| site.targets.iter().any(|pc| pc.1 == addr)))
+    }
+
     pub(super) fn xrefs(&self, names: &Names<'_>, value: &str, json: bool, out: &mut impl Write) -> io::Result<()> {
         let functions = names.indexed_functions();
-        let (addr, target) = match self.resolve_global_point(names, value).map_err(io::Error::other)? {
-            Some(selector) => (selector.start(), None),
-            None => {
-                let target = self.select_function(names, value, functions).map_err(io::Error::other)?;
-                (target.1, Some(target))
-            }
+        let named = self.resolve_named_global(names, value).map_err(io::Error::other)?;
+        let exact_function = !value.starts_with("0x") && !value.starts_with("0X")
+            && !value.starts_with(|c: char| c.is_ascii_digit())
+            && !self.matching_functions(names, value, NameTier::Exact).is_empty();
+        let (addr, target) = if let Some(selector) = named {
+            (selector.start(), None)
+        } else if let Some(raw) = hex_address(value).filter(|_| !exact_function) {
+            let canonical = canonical_address(&self.header, raw);
+            (if raw == canonical || self.known_reference_address(names, raw) { raw } else { canonical }, None)
+        } else {
+            let target = self.select_function(names, value, functions).map_err(io::Error::other)?;
+            (target.1, Some(target))
         };
         let point = u128::from(addr);
         let imports = self.import_addresses(&(point..point + 1));
-        let known_address = self.objects.iter().any(|o| addr == o.base || addr.checked_sub(o.base).is_some_and(|off| off < o.size))
-            || functions.keys().any(|pc| pc.1 == addr)
-            || functions.values().any(|f| f.data_refs.binary_search_by_key(&addr, |r| r.addr).is_ok()
-                || accesses(f, Some(addr)).next().is_some());
+        let known_address = named.is_some() || target.is_some() || self.known_reference_address(names, addr);
         let truncated_functions = functions.values().filter(|f| f.data_refs_truncated).count();
         let call_args_truncated_functions = functions.values().filter(|f| f.call_args_truncated).count();
         let rows = functions.values().flat_map(|&f| {
             let arguments = known_address.then(|| arguments(f, addr)).into_iter().flatten();
             let targets = f.calls.iter().filter_map(|edge| {
                 if edge.target.1 != addr || target.is_some_and(|pc| pc != edge.target) { return None; }
-                let indirect = edge.kind.indirect_confidence().is_some();
-                if !edge.kind.is_call() && !indirect { return None; }
-                let kind = if edge.kind == EdgeKind::StaticCall { Kind::StaticCallCandidate }
-                    else if edge.kind == EdgeKind::HumanCall { Kind::HumanCallHint }
-                    else if indirect { Kind::IndirectCallTarget }
-                    else if !edge.kind.is_direct() { Kind::ObservedCall }
-                    else if imports.contains(&addr) { Kind::ImportTarget }
-                    else { Kind::CallTarget };
-                Some(Reference { addr, source: Some(edge.source), kind, stride: None, bounds: None })
+                Reference::call(f, edge, imports.contains(&addr))
             });
-            let unsourced = super::unsourced_calls(f).flat_map(|site| site.targets.iter())
-                .filter(|&&pc| pc.1 == addr && target.is_none_or(|selected| selected == pc))
-                .map(|_| Reference { addr, source: None, kind: Kind::IndirectCallTarget, stride: None, bounds: None });
+            let unsourced = super::unsourced_calls(f).filter(|site| {
+                site.targets.iter().any(|&pc| pc.1 == addr && target.is_none_or(|selected| selected == pc))
+            }).map(|site| Reference::unsourced_call(site, addr));
             let exact = operands(f).filter(|r| r.addr == addr).chain(arguments).chain(targets).chain(unsourced);
             let refs: BTreeSet<_> = accesses(f, Some(addr)).chain(exact).collect();
             refs.into_iter().map(move |reference| (f, reference))
         });
         #[derive(Serialize)]
-        struct Row<'a> { function: Pc, function_name: &'a str, #[serde(flatten)] reference: Reference }
-        if json {
-            let references: Vec<_> = rows.map(|(f, reference)| Row { function: f.entry, function_name: &f.name, reference }).collect();
-            return write_json(out, &serde_json::json!({"address": addr, "references": references,
-                "truncated_functions": truncated_functions, "call_args_truncated_functions": call_args_truncated_functions}));
+        struct Row<'a> {
+            function: Pc, function_name: &'a str,
+            #[serde(flatten)] reference: Reference,
+            #[serde(skip_serializing_if = "Option::is_none")] overlay_function: Option<&'a crate::overlay::FunctionNote>,
+            #[serde(skip_serializing_if = "Option::is_none")] overlay_site: Option<&'a crate::overlay::SiteNote>,
         }
-        writeln!(out, "Cross-references to {value:?} ({addr:#x}):")?;
+        if json {
+            let references: Vec<_> = rows.map(|(f, reference)| Row { function: f.entry, function_name: &f.name, reference,
+                overlay_function: names.sidecar.and_then(|o| o.function(f.entry)), overlay_site: names.site_note(f.entry, reference.source),
+            }).collect();
+            let mut result = serde_json::json!({"address": addr, "references": references,
+                "truncated_functions": truncated_functions, "call_args_truncated_functions": call_args_truncated_functions});
+            if let Some(overlay) = names.sidecar {
+                if let Some(note) = overlay.global(addr) { result["overlay_global"] = serde_json::json!(note); }
+                if let Some(note) = target.and_then(|pc| overlay.function(pc)) { result["overlay_target"] = serde_json::json!(note); }
+            }
+            return write_json(out, &result);
+        }
+        write!(out, "Cross-references to {value:?} ({addr:#x})")?;
+        if let Some(global) = names.sidecar.and_then(|o| o.global(addr)) {
+            write!(out, " [overlay:{}]", global.provenance)?;
+            if let Some(name) = &global.name { write!(out, " {name}")?; }
+        }
+        writeln!(out, ":")?;
         for (f, reference) in rows {
-            writeln!(out, "  {} {reference}", FnName(names, Some(f), f.entry))?;
+            writeln!(out, "  {} {reference}{}", FnName(names, Some(f), f.entry), names.site_label(f.entry, reference.source))?;
         }
         if truncated_functions != 0 { writeln!(out, "  Incomplete: {truncated_functions} functions omitted additional address operands.")?; }
         if call_args_truncated_functions != 0 {
@@ -168,18 +266,31 @@ impl Index {
             refs.entry(reference.addr).or_default().insert(reference);
         }
         #[derive(Serialize)]
-        struct Row { address: u64, label: String, references: BTreeSet<Reference> }
-        let label = |addr| names.object_labels().address(addr).to_string();
+        struct Row<'a> {
+            address: u64, label: String, references: BTreeSet<Reference>,
+            #[serde(skip_serializing_if = "Vec::is_empty")] overlay_sites: Vec<(Pc, &'a crate::overlay::SiteNote)>,
+        }
+        let label = |addr| names.object_at(addr).to_string();
         if json {
-            let references: Vec<_> = refs.into_iter().map(|(address, references)| Row { address, label: label(address), references }).collect();
-            return write_json(out, &serde_json::json!({"function": pc, "function_name": f.name,
-                "data_refs_truncated": f.data_refs_truncated, "references": references}));
+            let references: Vec<_> = refs.into_iter().map(|(address, references)| {
+                let overlay_sites = references.iter().filter_map(|r| {
+                    let pc = r.source?;
+                    Some((pc, names.site_note(f.entry, Some(pc))?))
+                }).collect();
+                Row { address, label: label(address), references, overlay_sites }
+            }).collect();
+            let mut result = serde_json::json!({"function": pc, "function_name": f.name,
+                "data_refs_truncated": f.data_refs_truncated, "references": references});
+            if let Some(note) = names.sidecar.and_then(|o| o.function(f.entry)) {
+                result["overlay_function"] = serde_json::json!(note);
+            }
+            return write_json(out, &result);
         }
         writeln!(out, "Data references from {}:", FnName(names, Some(f), pc))?;
         for (addr, references) in refs {
             writeln!(out, "  {}", label(addr))?;
             for reference in references {
-                writeln!(out, "    {reference}")?;
+                writeln!(out, "    {reference}{}", names.site_label(f.entry, reference.source))?;
             }
         }
         if f.data_refs_truncated { writeln!(out, "  additional address operands omitted")?; }
@@ -194,17 +305,26 @@ impl Index {
             caller: Pc, caller_name: &'a str, call_pc: Pc, kind: EdgeKind, args: &'a [CallSiteArg],
             #[serde(skip_serializing_if = "crate::is_false")]
             call_args_truncated: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            overlay_caller: Option<&'a crate::overlay::FunctionNote>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            overlay_site: Option<&'a crate::overlay::SiteNote>,
         }
         let rows = functions.values().flat_map(|&f| {
             let mut selected: Vec<_> = f.calls.iter().filter(|edge| edge.target == target && edge.kind.is_direct()).collect();
             selected.sort_unstable_by_key(|edge| (edge.source, edge.kind));
             selected.into_iter().map(move |edge| Row { caller: f.entry, caller_name: &f.name, call_pc: edge.source,
-                kind: edge.kind, args: &edge.args, call_args_truncated: f.call_args_truncated })
+                kind: edge.kind, args: &edge.args, call_args_truncated: f.call_args_truncated,
+                overlay_caller: names.sidecar.and_then(|o| o.function(f.entry)), overlay_site: names.site_note(f.entry, Some(edge.source)) })
         });
         if json {
             let call_sites: Vec<_> = rows.collect();
             let call_args_truncated = call_sites.iter().any(|r| r.call_args_truncated);
-            return write_json(out, &serde_json::json!({"target": target, "call_sites": call_sites, "call_args_truncated": call_args_truncated}));
+            let mut result = serde_json::json!({"target": target, "call_sites": call_sites, "call_args_truncated": call_args_truncated});
+            if let Some(note) = names.sidecar.and_then(|o| o.function(target)) {
+                result["overlay_target"] = serde_json::to_value(note).map_err(io::Error::other)?;
+            }
+            return write_json(out, &result);
         }
         writeln!(out, "Known direct call sites of {}:", FnName(names, functions.get(&target).copied(), target))?;
         for row in rows {
@@ -212,14 +332,14 @@ impl Index {
             for arg in row.args {
                 write!(out, " {}=", names.register(arg.register))?;
                 match arg.value {
-                    CallArgValue::Const { v } => write!(out, "{}", names.object_labels().address(v))?,
+                    CallArgValue::Const { v } => write!(out, "{}", names.object_at(v))?,
                     CallArgValue::Frame { off } => write!(out, "entry_sp{}", Offset(i128::from(off)))?,
-                    CallArgValue::GlobalWord { base, off } => write!(out, "*[{}]{}", names.object_labels().address(base), Offset(i128::from(off)))?,
+                    CallArgValue::GlobalWord { base, off } => write!(out, "*[{}]{}", names.object_at(base), Offset(i128::from(off)))?,
                     CallArgValue::Param { reg, off } => write!(out, "entry_{}{}", names.register(reg), Offset(i128::from(off)))?,
                 }
             }
             if row.call_args_truncated { write!(out, " [call arguments truncated in caller]")?; }
-            writeln!(out)?;
+            writeln!(out, "{}", names.site_label(row.caller, Some(row.call_pc)))?;
         }
         Ok(())
     }
@@ -231,7 +351,7 @@ impl Index {
             for reference in operands(f).chain(import_targets(f, &imports)).filter(|r| range.contains(&u128::from(r.addr))) {
                 if count == 0 { writeln!(out, "  Address references (not reads or writes):")?; }
                 if count < limit {
-                    writeln!(out, "    {} {} at {}", FnName(names, Some(f), f.entry), reference.kind.text(), location(reference.source))?;
+                    writeln!(out, "    {} {reference}", FnName(names, Some(f), f.entry))?;
                 }
                 count += 1;
             }
@@ -243,4 +363,166 @@ impl Index {
 
 fn location(source: Option<Pc>) -> impl std::fmt::Display {
     std::fmt::from_fn(move |out| match source { Some(pc) => write!(out, "{pc}"), None => out.write_str("unknown PC") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CallEdge, Completeness, Header, IndirectRecord, ObjectName, ObjectProvenance, SiteKind, SiteOrigin};
+
+    fn xrefs(index: &Index, target: &str) -> serde_json::Value {
+        let names = index.query_names(None, None);
+        let mut bytes = Vec::new();
+        index.xrefs(&names, target, true, &mut bytes).expect("xrefs query");
+        serde_json::from_slice(&bytes).expect("xrefs JSON")
+    }
+
+    fn call(target: u64, source: u64, kind: EdgeKind) -> CallEdge {
+        CallEdge { target: Pc(0, target), source: Pc(0, source), kind, reads: None, location: None, args: Vec::new() }
+    }
+
+    #[test]
+    fn xrefs_prefers_exact_function_names_and_raw_mips_addresses() {
+        let raw = 0x8000_0100;
+        let signed = 0xffff_ffff_8000_0100;
+        let function = FunctionSummary { entry: Pc(0, 0x1000), name: "add".into(),
+            calls: vec![call(raw, 0x1004, EdgeKind::Direct), call(signed, 0x1008, EdgeKind::Direct)],
+            ..Default::default() };
+        let index = Index { header: Header { isa: "mips".into(), ..Default::default() }, functions: vec![function], ..Default::default() };
+        assert_eq!(xrefs(&index, "add")["address"], 0x1000);
+        let raw_refs = xrefs(&index, "80000100");
+        assert_eq!(raw_refs["address"], raw);
+        assert_eq!(raw_refs["references"][0]["source"], serde_json::json!([0, 0x1004]));
+        assert_eq!(xrefs(&index, "ffffffff80000100")["references"][0]["source"], serde_json::json!([0, 0x1008]));
+    }
+
+    #[test]
+    fn mips_raw_export_and_sidecar_addresses_precede_sign_extension() {
+        let (export, alias) = (0x8000_0200, 0x8000_0300u64);
+        let index = Index {
+            header: Header { isa: "mips".into(), ..Default::default() },
+            exports: Some(crate::ExportTable { symbols: vec![crate::Export {
+                entry: Some(Pc(0, export)), name: Some("exported".into()), ordinal: None, forward: None, summary: None,
+            }], ..Default::default() }),
+            ..Default::default()
+        };
+        assert_eq!(xrefs(&index, "80000200")["address"], export);
+        let mut overlay = crate::overlay::Overlay::new(&"0".repeat(40)).expect("digest");
+        overlay.functions.insert(format!("{alias:#x}"), crate::overlay::FunctionNote { name: Some("alias".into()), ..Default::default() });
+        let mut names = index.query_names(None, None);
+        names.sidecar = Some(&overlay);
+        let mut bytes = Vec::new();
+        index.xrefs(&names, "80000300", true, &mut bytes).expect("xrefs query");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).expect("xrefs JSON")["address"], alias);
+    }
+
+    #[test]
+    fn mips_object_and_struct_annotations_admit_numeric_argument_witnesses() {
+        use ir_analysis::project::{ObjectAnnotation, ObjectKind, StructAnnotation};
+        let object = 0x8000_0400;
+        let shape = 0x8000_0500;
+        let mut edge = call(0x2000, 0x1004, EdgeKind::Direct);
+        for (reg, addr) in [(1, object), (2, shape)] {
+            edge.args.push(CallSiteArg { register: reg, value: CallArgValue::Const { v: addr } });
+        }
+        let mut index = Index { header: Header { isa: "mips".into(), ..Default::default() },
+            functions: vec![FunctionSummary { entry: Pc(0, 0x1000), calls: vec![edge], ..Default::default() }],
+            ..Default::default() };
+        index.annotations.objects.push(ObjectAnnotation { base: object, kind: ObjectKind::Global, name: "object".into() });
+        index.annotations.structs.push(StructAnnotation { base: shape, kind: ObjectKind::Global, name: "shape".into() });
+        for (selector, addr) in [("80000400", object), ("80000500", shape), ("object", object), ("shape", shape)] {
+            let result = xrefs(&index, selector);
+            assert_eq!(result["address"], addr);
+            assert_eq!(result["references"][0]["kind"], "call_argument_value");
+        }
+    }
+
+    #[test]
+    fn non_strided_references_retain_place_multiplicity_and_guards() {
+        let f = FunctionSummary { entry: Pc(0, 0x1000), name: "reader".into(), accesses: vec![crate::Access {
+            base: 0x2000, width: 32, address_bits: 32, arithmetic: "native".into(), source: Some(Pc(0, 0x1004)),
+            places: 2, guarded: true, ..Default::default()
+        }], ..Default::default() };
+        let index = Index { functions: vec![f], ..Default::default() };
+        let names = index.query_names(None, None);
+        for from in [false, true] {
+            let render = |json, out: &mut Vec<u8>| {
+                if from { index.refs_from(&names, "reader", json, out) }
+                else { index.xrefs(&names, "0x2001", json, out) }
+            };
+            let mut out = Vec::new();
+            render(true, &mut out).expect("JSON references");
+            let value: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+            let row = &value["references"][0];
+            let detail = if from { &row["references"][0] } else { row };
+            assert_eq!(detail["places"], 2);
+            assert_eq!(detail["guarded"], true);
+            out.clear();
+            render(false, &mut out).expect("text references");
+            let text = std::str::from_utf8(&out).expect("text");
+            assert!(text.contains("one of 2 places") && text.contains("guarded-effects"), "{text}");
+        }
+    }
+
+    #[test]
+    fn xrefs_keeps_unindexed_target_arguments_and_distinct_unsourced_sites() {
+        let target = 0x2000;
+        let mut edge = call(target, 0x1104, EdgeKind::Direct);
+        edge.args.push(CallSiteArg { register: 1, value: CallArgValue::Const { v: target } });
+        let site = |block, completeness| IndirectRecord {
+            block: Some(block), source: None, kind: SiteKind::ComputedCall, origin: SiteOrigin::Constant, completeness,
+            location: None, reason: None, targets: vec![Pc(0, 0x3000)], evidence: Default::default(),
+        };
+        let index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1100), calls: vec![edge],
+            indirect_sites: Some(vec![site(2, Completeness::Exhaustive), site(3, Completeness::Corroborated)]),
+            ..Default::default() }], ..Default::default() };
+        let result = xrefs(&index, "0x2000");
+        let refs = result["references"].as_array().expect("references");
+        assert!(refs.iter().any(|r| r["kind"] == "call_argument_value"));
+        let sites = xrefs(&index, "0x3000");
+        let indirect = sites["references"].as_array().expect("indirect site references");
+        assert_eq!(indirect.len(), 2);
+        assert_eq!(indirect[0]["block"], 2);
+        assert_eq!(indirect[0]["confidence"], "exhaustive");
+        assert_eq!(indirect[1]["block"], 3);
+        assert_eq!(indirect[1]["confidence"], "corroborated");
+    }
+
+    #[test]
+    fn import_witnesses_keep_confidence() {
+        let site = |block, source| IndirectRecord { block: Some(block), source,
+            kind: SiteKind::ComputedCall, origin: SiteOrigin::Field, completeness: Completeness::Corroborated,
+            targets: vec![Pc(0, 0x2000)], location: Some(0x3000), reason: None,
+            evidence: crate::IndirectEvidence { conditions: crate::CodePtrConditions {
+                initial_data_section: true, open_call_preservation: true, ..Default::default()
+            }, ..Default::default() }
+        };
+        let index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1100), calls: vec![
+            call(0x2000, 0x1104, EdgeKind::DirectExternal), call(0x2000, 0x1108, EdgeKind::StaticCall),
+            call(0x2000, 0x110c, EdgeKind::HumanCall), call(0x2000, 0x1110, EdgeKind::IndirectField),
+            call(0x2000, 0x1114, EdgeKind::IndirectInitialData),
+        ], indirect_sites: Some(vec![site(0, Some(Pc(0, 0x1114))), site(1, None)]),
+           ..Default::default() }], objects: vec![ObjectName { base: 0x2000, size: 0, name: "external".into(),
+            provenance: Some(ObjectProvenance::PeImport) }], ..Default::default() };
+        let mut out = Vec::new();
+        let options = super::super::QueryOptions {
+            witnesses: super::super::WitnessOptions { all: true, ..Default::default() }, ..Default::default()
+        };
+        index.query_with_options("--who-touches", Some("external"), &mut out, None, None, options).expect("witness query");
+        let text = std::str::from_utf8(&out).expect("witness text");
+        for label in ["import target at 0x1104", "static call candidate at 0x1108", "human call hint at 0x110c",
+            "indirect call target candidate [corroborated] at 0x1110"] {
+            assert!(text.contains(label), "{text}");
+        }
+        for at in ["at 0x1114", "at unknown PC (block 1)"] {
+            assert!(text.lines().any(|line| line.contains(at) && line.contains("open-call preservation")
+                && line.contains("initial_data_section_not_exhaustive")), "{text}");
+        }
+        let json = xrefs(&index, "external");
+        let rows = json["references"].as_array().expect("references");
+        let sourced = rows.iter().find(|row| row["source"] == serde_json::json!([0, 0x1114])).expect("sourced initializer");
+        assert_eq!(sourced["edge_kind"], serde_json::json!(EdgeKind::IndirectInitialData));
+        assert_eq!(sourced["conditions"]["initial_data_section"], true);
+        assert_eq!(rows.iter().find(|row| row["block"] == 1).expect("unsourced initializer")["conditions"]["open_call_preservation"], true);
+    }
 }

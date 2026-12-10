@@ -1,0 +1,209 @@
+//! Bounded parser for ordinary named C structs with explicit scalar, array,
+//! pointer and earlier named struct types. No C preprocessing or guessing.
+use std::collections::BTreeMap;
+
+use ir_index::overlay::{OverlayProvenance, StructDef, StructField};
+
+pub(super) const MAX_BYTES: usize = 1 << 20;
+const MAX_TOKENS: usize = 100_000;
+
+fn tokens(input: &str) -> Result<Vec<&str>, String> {
+    if input.len() > MAX_BYTES { return Err("C header exceeds 1 MiB".into()); }
+    if input.as_bytes().windows(3).any(|w| w.starts_with(b"??") && b"=/'()!<>-".contains(&w[2])) {
+        return Err("unsupported C trigraph".into());
+    }
+    if input.contains("\\\n") || input.contains("\\\r\n") { return Err("unsupported C line splice".into()); }
+    let mut result = Vec::new();
+    let mut rest = input;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let Some(&first) = rest.as_bytes().first() else { break; };
+        let take = if let Some(comment) = rest.strip_prefix("/*") {
+            let end = comment.find("*/").ok_or("unterminated block comment")?;
+            rest = &comment[end + 2..];
+            continue;
+        } else if first == b'#' || rest.starts_with("%:") {
+            return Err(format!("unsupported C preprocessor directive: {}", rest.lines().next().unwrap_or("").chars().take(80).collect::<String>()));
+        } else if rest.starts_with("//") {
+            rest = rest.split_once('\n').map_or("", |(_, next)| next);
+            continue;
+        } else if first.is_ascii_alphanumeric() || first == b'_' {
+            rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count()
+        } else if first == b'"' || first == b'\'' {
+            let mut escaped = false;
+            rest.bytes().enumerate().skip(1).find_map(|(i, b)| {
+                let hit = b == first && !escaped;
+                escaped = b == b'\\' && !escaped;
+                hit.then_some(i + 1)
+            }).ok_or("unterminated C literal")?
+        } else {
+            rest.chars().next().expect("nonempty").len_utf8()
+        };
+        if matches!(&rest[..take], "_Pragma" | "__pragma") {
+            return Err(format!("unsupported C pragma operator {}", &rest[..take]));
+        }
+        if matches!(&rest[..take], "__attribute__" | "__attribute" | "_Alignas" | "alignas" | "__declspec") {
+            return Err(format!("unsupported C layout attribute {}", &rest[..take]));
+        }
+        result.push(&rest[..take]);
+        if result.len() > MAX_TOKENS { return Err("C header exceeds token limit".into()); }
+        rest = &rest[take..];
+    }
+    Ok(result)
+}
+
+fn identifier(token: &str) -> bool {
+    token.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn count(raw: &str) -> Option<u64> {
+    let raw = raw.trim_end_matches(['u', 'U', 'l', 'L']);
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else if raw.len() > 1 && raw.starts_with('0') {
+        u64::from_str_radix(raw, 8).ok()
+    } else { raw.parse().ok() }
+}
+
+fn align(offset: u64, align: u64) -> Result<u64, String> {
+    offset.checked_add((align - offset % align) % align).ok_or_else(|| "C struct size overflow".into())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Abi { Win64, Sysv, Aapcs, O32 }
+
+impl Abi {
+    pub(super) fn ptr(self) -> u64 {
+        match self { Self::Win64 | Self::Sysv => 8, Self::Aapcs | Self::O32 => 4 }
+    }
+}
+
+fn scalar(ty: &[&str], ptr_bytes: u64, abi: Option<Abi>, known: &BTreeMap<String, (u64, u64)>) -> Option<(u64, u64)> {
+    let bytes = match ty {
+        ["struct", name] => return known.get(*name).copied(),
+        ["uint8_t" | "int8_t" | "char" | "_Bool" | "bool"] | ["signed" | "unsigned", "char"] => 1,
+        ["uint16_t" | "int16_t" | "short"] | ["short", "int"] | ["signed" | "unsigned", "short"]
+        | ["signed" | "unsigned", "short", "int"] => 2,
+        ["uint32_t" | "int32_t" | "int" | "signed" | "unsigned" | "float"] | ["signed" | "unsigned", "int"] => 4,
+        ["uint64_t" | "int64_t" | "double"] | ["long", "long"] | ["long", "long", "int"]
+        | ["signed" | "unsigned", "long", "long"] | ["signed" | "unsigned", "long", "long", "int"] => 8,
+        ["size_t" | "ssize_t" | "uintptr_t" | "intptr_t" | "ptrdiff_t"] => ptr_bytes,
+        ["long"] | ["long", "int"] | ["signed" | "unsigned", "long"] | ["signed" | "unsigned", "long", "int"] =>
+            if abi == Some(Abi::Sysv) { 8 } else { 4 },
+        _ => return None,
+    };
+    Some((bytes, if abi.is_some() { bytes } else { bytes.min(ptr_bytes) }))
+}
+
+struct Field<'a> { name: &'a str, size: u64, align: u64, type_hint: String }
+
+fn field<'a>(mut decl: &[&'a str], ptr_bytes: u64, abi: Option<Abi>, known: &BTreeMap<String, (u64, u64)>) -> Result<Field<'a>, String> {
+    let mut arrays = 1u64;
+    let original = decl;
+    while let [before @ .., "[", length, "]"] = decl {
+        let len = count(length).filter(|n| *n > 0).ok_or_else(|| format!("unsupported array length {length:?}"))?;
+        arrays = arrays.checked_mul(len).ok_or("C array size overflow")?;
+        decl = before;
+    }
+    let [base @ .., name] = decl else { return Err("empty member declaration".into()); };
+    if !identifier(name) { return Err(format!("unsupported member declaration {decl:?}")); }
+    let ty: Vec<_> = base.iter().copied().filter(|s| !matches!(*s, "const" | "volatile" | "restrict")).collect();
+    let result = if let Some(star) = ty.iter().position(|&s| s == "*") {
+        if star == 0 || !ty[..star].iter().all(|s| identifier(s)) || !ty[star..].iter().all(|&s| s == "*") {
+            return Err(format!("unsupported pointer member declaration {decl:?}"));
+        }
+        Some((ptr_bytes, ptr_bytes))
+    } else {
+        if ty.contains(&"long") && abi.is_none() { return Err("C long and long long fields require --abi or a guest image".into()); }
+        scalar(&ty, ptr_bytes, abi, known)
+    };
+    let (size, align) = result.ok_or_else(|| format!("unsupported member type {ty:?}"))?;
+    let size = size.checked_mul(arrays).ok_or("C field size overflow")?;
+    let mut type_hint = base.join(" ");
+    for token in &original[decl.len()..] { type_hint.push_str(token); }
+    Ok(Field { name, size, align, type_hint })
+}
+
+pub(super) fn parse(text: &str, ptr_bytes: u64, abi: Option<Abi>) -> Result<BTreeMap<String, StructDef>, String> {
+    let tokens = tokens(text)?;
+    let mut structs = BTreeMap::new();
+    let mut known = BTreeMap::new();
+    let mut rest = tokens.as_slice();
+    while !rest.is_empty() {
+        let ["struct", name, "{", body @ ..] = rest else { rest = &rest[1..]; continue; };
+        if !identifier(name) { return Err("invalid C structure name".into()); }
+        let close = body.iter().position(|&token| token == "}").ok_or_else(|| format!("unterminated struct {name}"))?;
+        let members = &body[..close];
+        rest = &body[close + 1..];
+        if !matches!(rest, [";", ..] | [_, ";", ..]) {
+            return Err(format!("unsupported layout or declaration after struct {name}"));
+        }
+        if members.last() != Some(&";") { return Err(format!("missing member semicolon in struct {name}")); }
+        let mut fields = Vec::new();
+        let (mut offset, mut max_align) = (0, 1);
+        for decl in members[..members.len() - 1].split(|&token| token == ";") {
+            let Field { name: field_name, size, align: field_align, type_hint } = field(decl, ptr_bytes, abi, &known)
+                .map_err(|e| format!("struct {name}: {e}"))?;
+            offset = align(offset, field_align)?;
+            let width = size.checked_mul(8).and_then(|bits| u16::try_from(bits).ok()).ok_or("C field width exceeds overlay limit")?;
+            fields.push(StructField { offset: i64::try_from(offset).map_err(|_| "C field offset exceeds overlay limit")?,
+                width, name: field_name.into(), type_hint: Some(type_hint), comment: None });
+            offset = offset.checked_add(size).ok_or("C struct size overflow")?;
+            max_align = max_align.max(field_align);
+        }
+        let size = align(offset, max_align)?;
+        if known.insert((*name).into(), (size, max_align)).is_some() {
+            return Err(format!("duplicate C struct {name}"));
+        }
+        structs.insert((*name).into(), StructDef { size: Some(size), fields, provenance: OverlayProvenance::Analyst });
+    }
+    if structs.is_empty() { return Err("no supported named C structure definitions".into()); }
+    Ok(structs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_struct_layouts_and_comments() {
+        let header = "struct Foo { uint32_t x; /* gap */ int64_t y;\nvoid *ptr; uint8_t bytes[16]; };";
+        for (ptr, size, offsets) in [(8, 40, [0, 8, 16, 24]), (4, 32, [0, 4, 12, 16])] {
+            let layouts = parse(header, ptr, None).expect("parse supported C struct");
+            let def = &layouts["Foo"];
+            assert_eq!(def.size, Some(size));
+            assert_eq!(def.fields.iter().map(|f| f.offset).collect::<Vec<_>>(), offsets);
+            assert_eq!(def.fields[3].width, 128);
+        }
+    }
+
+    #[test]
+    fn rejects_layouts_it_cannot_establish() {
+        for header in ["struct X { char field[SIZE]; };", "struct X { unsigned x:2; };", "struct X { mystery field; };",
+            "struct X { int x;", "/* unterminated", "struct X { char data[8192]; };"] {
+            assert!(parse(header, 8, None).is_err(), "{header}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn directives_fail_closed_and_abi_controls_long_layout() {
+    let header = "struct Test { char pad; long word; char next; long long wide; };";
+    for (abi, offsets) in [(Abi::Win64, [0, 4, 8, 16]), (Abi::Sysv, [0, 8, 16, 24]),
+        (Abi::Aapcs, [0, 4, 8, 16]), (Abi::O32, [0, 4, 8, 16])]
+    {
+        let parsed = parse(header, abi.ptr(), Some(abi)).expect("ABI layout");
+        assert_eq!(parsed["Test"].fields.iter().map(|f| f.offset).collect::<Vec<_>>(), offsets);
+    }
+    assert!(parse(header, 8, None).is_err());
+    for prelude in ["#pragma pack(1)", "#include <stdint.h>", "#if 0", "#define X 1", "_Alignas(16)",
+        "%:pragma pack(1)", "_Pragma(\"pack(1)\")", "__pragma(pack(1))", "// comment \\\n%:pragma pack(1)"]
+    {
+        assert!(parse(&format!("{prelude}\n{header}"), 8, Some(Abi::Sysv)).is_err());
+    }
+    for symbol in "=/'()!<>-".chars() {
+        assert!(parse(&format!("/* ??{symbol} */\n{header}"), 8, None).expect_err("trigraph").contains("trigraph"));
+    }
+}

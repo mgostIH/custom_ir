@@ -68,10 +68,11 @@ fn help_documents_live_and_cold_query_modes_and_selector_syntax() -> Result<(), 
         "--profile-out", "--query-index", "--who-touches", "--global-struct", "--callers",
         "--callees", "--include-local", "--stats", "--top-globals", "--witness-limit", "--all-witnesses",
         "--include-possible", "--reads-only", "--writes-only", "--offset",
+        "--pseudo-strict", "--overlay", "--allow-sha1-mismatch", "--n64",
     ] {
         assert!(words.contains(option), "undocumented option {option}: {text}");
     }
-    for syntax in ["START..END", "NAME", "site:bN:I", "+0x", "canonical|guided|clean", "text|brief|dossier"] {
+    for syntax in ["START..END", "NAME", "site:bN:I", "+0x", "canonical|guided|clean", "text|brief|pseudo|dossier"] {
         assert!(text.contains(syntax), "undocumented syntax {syntax}: {text}");
     }
     Ok(())
@@ -633,6 +634,11 @@ fn declared_fixture_root_replaces_lifted_effects_in_all_reports() -> Result<(), 
     }
     let verbose = brief(&["--verbose"])?;
     assert!(verbose.contains("unrelated body") && !verbose.contains("more declared bodies"), "{verbose}");
+    let pseudo = String::from_utf8(report(&["--format", "pseudo"])?).map_err(|e| e.to_string())?;
+    let (header, _) = pseudo.split_once("\nfn ").ok_or("missing pseudo function")?;
+    for expected in [evidence, "declared-contract at", &contract, "Image contract:", "frame=AbiPrivateLocals"] {
+        assert!(header.contains(expected), "missing {expected:?}: {pseudo}");
+    }
     let dossier = rows(&report(&["--dossier", "--emit-ir"])?);
     let contracts = dossier[0]["contracts"]["declared_callee_bodies"].as_array().ok_or("missing declaration contracts")?;
     assert!(contracts.iter().any(|line| line == &contract));

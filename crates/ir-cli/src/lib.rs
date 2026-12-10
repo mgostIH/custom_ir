@@ -23,6 +23,7 @@ pub mod inspect;
 mod learn;
 mod mcp;
 pub mod n64;
+mod overlay;
 pub mod output;
 pub mod pe;
 mod query;
@@ -46,7 +47,8 @@ Commands:
   eval     Evaluate guest functions or recorded direct call sites in a bounded sandbox
   diff     Compare two whole-image index snapshots without lifting
   scorecard  Extract deterministic evaluation metrics from an index
-  mcp      Serve read-only index tools over stdio JSON-RPC
+  mcp      Serve index and inspection tools over stdio JSON-RPC (read-only by default)
+  overlay  Initialize or import image-bound presentation metadata
   verify   Prove or test an explicit interface between a lifted guest and an IR spec
   check    Decide reachability, bounds and assertions at block terminators of one function
   n64      Inspect the big-endian N64 boot payload (VR4300, O32)
@@ -63,6 +65,7 @@ Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
        custom-ir query INDEX [--cache FILE] --batch [--keep-going] [--batch-format text|jsonl]
        custom-ir query INDEX --write-query-cache OUTPUT
        custom-ir query INDEX --global-struct SELECTOR (--pe|--elf|--real|--n64) PATH
+       custom-ir query INDEX QUERY... [--overlay PATH] [--project DIR] [--allow-sha1-mismatch]
 
 Query an existing snapshot without lifting. --cache reads an explicit,
 source-checked query cache. --write-query-cache creates a new file without
@@ -72,6 +75,8 @@ mode --keep-going prints line errors and continues. JSONL always continues and
 emits one object per input line: either {\"ok\":true,\"output\":\"...\"} or
 {\"ok\":false,\"error\":\"...\"}.
 Example: printf '%s\\n' '[\"--function\", \"0x1234\", \"--format\", \"json\"]' | custom-ir query INDEX --batch --batch-format jsonl
+An explicit --overlay wins over a project's overlay.json; image SHA-1 must
+match unless --allow-sha1-mismatch is set.
 
 Queries and filters:";
 
@@ -109,6 +114,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some((Some("mcp"), _)) => {
             finish("mcp", strings(rest).and_then(|args| stdout(|out| mcp::run(args, io::stdin().lock(), out))))
         }
+        Some((Some("overlay"), _)) => finish("overlay", strings(rest).and_then(|args| stdout(|out| overlay::run(args, out)))),
         Some((Some("n64"), _)) => finish("n64", stdout(|out| {
             n64::run(rest, out, &mut io::stderr().lock()).map_err(|error| error.to_string())
         })),
@@ -160,6 +166,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         Some((Some("diff"), _)) => diff::USAGE,
         Some((Some("scorecard"), _)) => scorecard::USAGE,
         Some((Some("mcp"), _)) => mcp::USAGE,
+        Some((Some("overlay"), _)) => overlay::USAGE,
         Some((Some("verify"), _)) => {
             let mut sink = Vec::new();
             return match verify::run_to(&["--help"], &mut sink) {

@@ -10,6 +10,7 @@ mod edge;
 pub use edge::EdgeKind;
 pub mod driver;
 mod globals;
+pub mod overlay;
 mod query;
 pub mod scorecard;
 mod session;
@@ -720,7 +721,7 @@ impl std::fmt::Display for DispatchSlot {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodePtrConditions {
     #[serde(default, skip_serializing_if = "is_false")]

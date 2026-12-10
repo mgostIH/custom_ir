@@ -8,14 +8,18 @@ use serde_json::{Value, json};
 use crate::eval;
 use crate::image_bytes::{self, Image, Options as ImageOptions};
 
+mod overlay;
+
 pub(super) const USAGE: &str = "\
 Usage: custom-ir mcp [--index PATH [--cache PATH]] [(--pe|--elf|--real|--n64) PATH] [--max-output-bytes N]
+                     [--overlay PATH [--writable-overlay]]
 
 Serve one active, read-only index across MCP calls. Without --index, use
 open_index first. An explicit QIDX cache must match the source index.
 read_image_bytes reads only the guest image loaded at startup, if supplied.
-eval_function and eval_call_sites use that same startup-bound image. Call-site
-evaluation also requires a matching active index.
+eval_function, eval_call_sites and decompile_pseudo use that same startup-bound
+image. Call-site evaluation also requires a matching active index.
+Overlay tools write only with --overlay PATH and --writable-overlay at startup.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
 newlines inside strings as JSON escapes. Blank lines are ignored; lines over
 1 MiB are rejected and drained before the next request.
@@ -36,13 +40,20 @@ const QUERY_OPTIONS: &[&str] = &[
 
 pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Write) -> Result<(), String> {
     let (mut index, mut cache, mut cap) = (None, None, None);
+    let mut overlay_path = None;
+    let mut writable_overlay = false;
     let mut image = ImageOptions::default();
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         if image.take(&flag, &mut args)? { continue; }
+        if flag == "--writable-overlay" {
+            if std::mem::replace(&mut writable_overlay, true) { return Err("repeated --writable-overlay".into()); }
+            continue;
+        }
         let slot = match flag.as_str() {
             "--index" => &mut index,
             "--cache" => &mut cache,
+            "--overlay" => &mut overlay_path,
             "--max-output-bytes" => &mut cap,
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         };
@@ -59,6 +70,8 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         .map_err(|_| "--max-output-bytes expects a nonnegative byte count")?.min(MAX_OUTPUT);
     let image = image.load()?;
     let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
+    let mut overlay = overlay::State::open(overlay_path.map(Into::into), writable_overlay, image.as_ref(),
+        active.as_ref().map(|active| &active.session))?;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -72,7 +85,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         } else if line.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(&line, &mut active, image.as_ref(), cap)
+            respond(&line, &mut active, image.as_ref(), &mut overlay, cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
@@ -84,6 +97,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
 struct Active {
     session: WorkspaceSession,
     scorecard: Option<Vec<u8>>,
+    callees: Option<ir_report::brief::CalleeIndex>,
 }
 
 impl Active {
@@ -102,7 +116,7 @@ impl Active {
         } else {
             WorkspaceSession::open(path)?
         };
-        Ok(Self { session, scorecard: None })
+        Ok(Self { session, scorecard: None, callees: None })
     }
 
     fn write_scorecard(&mut self, out: &mut impl Write) -> Result<(), String> {
@@ -124,7 +138,7 @@ type InvalidParams = (i32, String);
 
 fn invalid(message: impl Into<String>) -> InvalidParams { (-32602, message.into()) }
 
-fn respond(line: &[u8], active: &mut Option<Active>, image: Option<&Image>, cap: usize) -> Option<Value> {
+fn respond(line: &[u8], active: &mut Option<Active>, image: Option<&Image>, overlay: &mut overlay::State, cap: usize) -> Option<Value> {
     let mut request: Value = match serde_json::from_slice(line) {
         Ok(request) => request,
         Err(_) => return Some(rpc_error(Value::Null, -32700, "Parse error")),
@@ -148,8 +162,8 @@ fn respond(line: &[u8], active: &mut Option<Active>, image: Option<&Image>, cap:
         },
         "ping" | "tools/list" if !params.is_object() => Err(invalid("params must be an object")),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(tools()),
-        "tools/call" => call(params, active, image, cap),
+        "tools/list" => Ok(tools(overlay.writable())),
+        "tools/call" => call(params, active, image, overlay, cap),
         _ => Err((-32601, "Method not found".into())),
     };
     Some(match result {
@@ -163,18 +177,19 @@ fn initialized(version: &str) -> Value {
         "serverInfo": {"name": "custom-ir", "version": env!("CARGO_PKG_VERSION")} })
 }
 
-fn tools() -> Value {
-    fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-        json!({"name": name, "description": description, "inputSchema": {
-            "type": "object", "properties": properties, "required": required, "additionalProperties": false
-        }})
-    }
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"name": name, "description": description, "inputSchema": {
+        "type": "object", "properties": properties, "required": required, "additionalProperties": false
+    }})
+}
+
+fn tools(writable: bool) -> Value {
     let string = json!({"type": "string"});
     let format = json!({"type": "string", "enum": ["text", "json"]});
     let boolean = json!({"type": "boolean"});
     let count = |max| json!({"type": "integer", "minimum": 1, "maximum": max});
     let literal = json!({"anyOf": [string, {"type": "integer", "minimum": 0}]});
-    json!({"tools": [
+    let mut tools = vec![
         tool("open_index", "Open or replace the active index, optionally with a validated QIDX cache.",
             json!({"index_path": string, "cache_path": string}), &["index_path"]),
         tool("index_stats", "Report index statistics.", json!({}), &[]),
@@ -201,7 +216,11 @@ fn tools() -> Value {
             json!({"target": string, "force": boolean, "max_steps": count(eval::MAX_STEPS),
                 "max_total_steps": count(eval::MAX_TOTAL_STEPS), "max_sites": count(eval::MAX_SITES),
                 "assume_default_mxcsr": boolean, "include_initial_data": boolean}), &["target"]),
-    ]})
+        tool("decompile_pseudo", "Render a function from the startup-bound guest image and active index/overlay.",
+            json!({"target": string, "strict": boolean, "verbose": boolean}), &["target"]),
+    ];
+    if writable { tools.extend(overlay::tools()); }
+    json!({"tools": tools})
 }
 
 #[derive(Deserialize)]
@@ -238,6 +257,16 @@ struct CallSites { target: String }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Decompile {
+    target: String,
+    #[serde(default)]
+    strict: bool,
+    #[serde(default)]
+    verbose: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadImageBytes { address: ImageAddress, length: usize }
 
 #[derive(Deserialize)]
@@ -267,16 +296,20 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
     serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
 }
 
-fn call(params: Value, active: &mut Option<Active>, image: Option<&Image>, cap: usize) -> Result<Value, InvalidParams> {
+fn call(params: Value, active: &mut Option<Active>, image: Option<&Image>, overlay: &mut overlay::State, cap: usize) -> Result<Value, InvalidParams> {
     let ToolCall { name, arguments, .. } = parse(params)?;
     let mut out = Bounded::new(cap);
     let mut query = |option: &str, arg: Option<&str>, format: Format| {
-        with_active(active, |active| run_query(&mut active.session, option, arg, format, &mut out))
+        with_active(active, |active| active.session.query_with_overlay(option, arg, &mut out, format == Format::Json, overlay.value.as_ref()))
     };
     let result = match name.as_str() {
         "open_index" => {
             let Open { index_path, cache_path } = parse(arguments)?;
-            Active::open(&index_path, cache_path.as_deref()).map(|next| *active = Some(next))
+            Active::open(&index_path, cache_path.as_deref()).and_then(|next| {
+                overlay.check_index(&next.session)?;
+                *active = Some(next);
+                Ok(())
+            })
         }
         "index_stats" | "index_scorecard" if arguments.as_object().is_none_or(|a| !a.is_empty()) =>
             return Err(invalid("tool takes no arguments")),
@@ -324,6 +357,32 @@ fn call(params: Value, active: &mut Option<Active>, image: Option<&Image>, cap: 
                     eval::write_json(&mut out, &result)
                 }))
         }
+        "decompile_pseudo" => {
+            let Decompile { target, strict, verbose } = parse(arguments)?;
+            if target.trim().is_empty() || target.len() > 1024 || !target.chars().all(image_bytes::printable) {
+                return Err(invalid("expected a printable nonempty function selector up to 1024 bytes"));
+            }
+            image.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|image| {
+                let mut options = crate::inspect::bound::Options { target, strict, verbose, index: None, overlay: overlay.value.as_ref() };
+                let mut session = None;
+                if let Some(active) = active {
+                    image.check_index(active.session.header())?;
+                    if active.callees.is_none() {
+                        let snapshot = active.session.report_snapshot()?;
+                        let header = &snapshot.header;
+                        active.callees = Some(ir_report::brief::CalleeIndex::from_snapshot(
+                            snapshot, image.digest(), &header.isa, &header.abi)?);
+                    }
+                    options.index = active.callees.as_ref();
+                    session = Some(&mut active.session);
+                }
+                crate::inspect::bound::render(&mut out, image, session, options)
+            })
+        }
+        "annotate_symbol" | "define_struct" | "add_site_note" => {
+            overlay.write(&name, arguments, active.as_mut().map(|active| &mut active.session), image)?;
+            writeln!(out, "overlay updated").map_err(|e| e.to_string())
+        }
         "query_index" => {
             let Query { option, arg, format } = parse(arguments)?;
             if !QUERY_OPTIONS.contains(&option.as_str()) {
@@ -353,13 +412,6 @@ fn call(params: Value, active: &mut Option<Active>, image: Option<&Image>, cap: 
 
 fn with_active(active: &mut Option<Active>, f: impl FnOnce(&mut Active) -> Result<(), String>) -> Result<(), String> {
     f(active.as_mut().ok_or("no active index; use open_index first")?)
-}
-
-fn run_query(session: &mut WorkspaceSession, option: &str, arg: Option<&str>, format: Format, out: &mut Bounded) -> Result<(), String> {
-    match format {
-        Format::Text => session.query(option, arg, out),
-        Format::Json => session.query_json(option, arg, out),
-    }
 }
 
 #[derive(Serialize)]

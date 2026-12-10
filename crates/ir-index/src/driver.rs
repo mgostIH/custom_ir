@@ -509,6 +509,13 @@ impl IndexOptions {
         if !build && result.jobs.is_some() {
             return Err("--jobs requires --index-all".into());
         }
+        // A live root-only listing uses the snapshot for presentation, not as the command source.
+        if result.queries.is_empty() && rest.iter().any(|arg| arg == "--root-only")
+            && rest.iter().any(|arg| matches!(arg.to_str(), Some("--real" | "--rom" | "--fixture" | "--elf" | "--pe")))
+            && let Some(path) = result.query_index.take()
+        {
+            rest.extend([OsString::from("--index"), path.into_os_string()]);
+        }
         if result.query_index.is_some() {
             for (at, query) in symbols.into_iter().rev() {
                 let name = rest.remove(at + 1).into_string().map_err(|_| "--symbol requires UTF-8")?;
@@ -616,6 +623,14 @@ impl IndexOptions {
         &self, session: &mut WorkspaceSession, out: &mut impl Write, hardware: Option<HardwareNames<'_>>,
         image: Option<&crate::display::ImageReader<'_>>,
     ) -> Result<(), String> {
+        self.run_session_query_with_overlay(session, out, hardware, image, None)
+    }
+
+    /// Run queries with image-checked presentation metadata, never proof premises.
+    pub fn run_session_query_with_overlay(
+        &self, session: &mut WorkspaceSession, out: &mut impl Write, hardware: Option<HardwareNames<'_>>,
+        image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
+    ) -> Result<(), String> {
         if image.is_some() && !self.queries.iter().any(|(flag, _)| flag == "--global-struct") {
             return Err("guest image flags require --global-struct".into());
         }
@@ -623,7 +638,7 @@ impl IndexOptions {
         if self.queries.is_empty() {
             return session.query_with_options("--stats", None, out, project.as_ref(), hardware, self.query_options());
         }
-        let options = QueryOptions { image, ..self.query_options() };
+        let options = QueryOptions { image, overlay, ..self.query_options() };
         for (flag, value) in &self.queries {
             session.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, options)?;
         }
@@ -631,7 +646,7 @@ impl IndexOptions {
     }
 
     fn query_options(&self) -> QueryOptions<'static> {
-        QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth, json: self.json, image: None }
+        QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth, json: self.json, image: None, overlay: None }
     }
 
     pub fn publish(

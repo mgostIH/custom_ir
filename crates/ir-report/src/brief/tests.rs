@@ -299,6 +299,43 @@ fn clean_does_not_prune_using_snapshot_only_overwrite_evidence() -> TestResult {
 }
 
 #[test]
+fn incomplete_indexed_parameters_remain_open_and_linked_callee_facts_state_their_premise() -> TestResult {
+    use ir_index::{FunctionSummary, Header, Index, whole::LINKED_LIBRARY_CONTRACT};
+    use crate::pseudo::{PseudoOptions, render_pseudo_to_string};
+    let target = at(0x24);
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, parse("fn @caller() -> () {
+        entry: call 1:bv32, 0x8000024:bv32, done
+        done: ret
+    }")?);
+    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    let digest = "1234567890abcdef1234567890abcdef12345678";
+    for (unmodeled, failure) in [(true, None), (false, Some("unavailable".into())), (false, None)] {
+        let snapshot = Index {
+            header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: digest.into(),
+                view: "canonical".into(), contracts: vec![LINKED_LIBRARY_CONTRACT.into()] },
+            functions: vec![FunctionSummary { entry: target.into(), name: "External".into(), linked_library: true,
+                unmodeled, failure: failure.clone(), ..Default::default() }],
+            ..Default::default()
+        };
+        let index = CalleeIndex::from_snapshot(&snapshot, digest, "gba", "aapcs")?;
+        let mut live = input(&discovery, &analysis);
+        live.image.digest = Some(digest);
+        live.supplements.index = Some(&index);
+        let pseudo = render_pseudo_to_string(&live, &PseudoOptions::default(), None)?;
+        assert_eq!(pseudo.contains("External(?"), unmodeled || failure.is_some(), "{pseudo}");
+        if failure.is_none() {
+            let mut annotation = Vec::new();
+            indexed::write_target(&mut annotation, &live, target)?;
+            let annotation = std::str::from_utf8(&annotation)?;
+            let (assumptions, _) = annotation.split_once("recorded effect flags").ok_or("missing effect facts")?;
+            assert!(assumptions.contains("linked-library premise") && assumptions.contains(LINKED_LIBRARY_CONTRACT), "{annotation}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn term_relations_show_new_guarantees_and_local_uses_not_unrelated_inheritance() -> TestResult {
     let body = parse("fn @guards(%i: bv32, %n: bv32, %other: bv1) -> bv32 {
         entry:

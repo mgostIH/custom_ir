@@ -263,6 +263,17 @@ impl<'elf, 'rom> ExecutableRom<'elf, 'rom> {
         (ty != STT_FUNC || (raw & 1 != 0) == (addr.context == THUMB)).then_some(addr)
     }
 
+    /// All mapped names, including aliases at the same executable address.
+    pub fn executable_symbols(&self) -> impl Iterator<Item = (&'elf str, Address)> + '_ {
+        self.elf.symbols().filter_map(|symbol| {
+            let ty = symbol.elf_symbol().st_type();
+            if !matches!(ty, STT_FUNC | STT_NOTYPE) { return None; }
+            let address = self.mapped_symbol(symbol.section_index()?, symbol.address(), ty)?;
+            let name = symbol.name().ok()?;
+            (!name.is_empty() && !name.starts_with('$')).then_some((name, address))
+        })
+    }
+
     /// Typed functions at independently executable addresses, not labels in
     /// literal pools or symbols in debug sections. The size is an ELF byte extent.
     pub fn function_catalog(&self) -> BTreeMap<Address,(String,u64)> {

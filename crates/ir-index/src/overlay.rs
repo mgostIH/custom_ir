@@ -1,0 +1,368 @@
+//! Image-bound presentation metadata. Hypotheses here are records, not inputs to analysis.
+use std::{
+    collections::BTreeMap,
+    fmt::{self, Write as _},
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::Path,
+};
+
+use ir_analysis::Pc;
+use serde::{Deserialize, Serialize};
+
+pub const OVERLAY_VERSION: u32 = 1;
+pub const MAX_OVERLAY_BYTES: usize = 16 << 20;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Overlay {
+    pub overlay_version: u32,
+    pub image_sha1: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_base: Option<u64>,
+    #[serde(default)]
+    pub functions: BTreeMap<String, FunctionNote>,
+    #[serde(default)]
+    pub globals: BTreeMap<String, GlobalNote>,
+    #[serde(default)]
+    pub structs: BTreeMap<String, StructDef>,
+    #[serde(default)]
+    pub site_notes: BTreeMap<String, SiteNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hypotheses: Vec<HypothesisEntry>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverlayProvenance {
+    #[default]
+    Analyst,
+    Agent,
+    EvaluatedConstant,
+    Rtti,
+    DebugInfo,
+}
+
+impl fmt::Display for OverlayProvenance {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Analyst => "analyst",
+            Self::Agent => "agent",
+            Self::EvaluatedConstant => "evaluated-constant",
+            Self::Rtti => "rtti",
+            Self::DebugInfo => "debug-info",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionNote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_names: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_types: BTreeMap<String, String>,
+    pub provenance: OverlayProvenance,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalNote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    pub provenance: OverlayProvenance,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    pub fields: Vec<StructField>,
+    pub provenance: OverlayProvenance,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructField {
+    pub offset: i64,
+    /// Storage width in bits; offsets and structure sizes are in bytes.
+    pub width: u16,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteNote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_string: Option<String>,
+    /// Alternate decoding when the same bytes also look like a different string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_utf16le: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_bytes_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_provenance: Option<OverlayProvenance>,
+    pub provenance: OverlayProvenance,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HypothesisStatus { Hypothesis, ProvedReceipt, DeclaredContract, Refuted }
+
+/// Even `proved-receipt` and `declared-contract` are labels here. A project
+/// must independently admit its byte-bound receipts and declared contracts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HypothesisEntry {
+    pub id: String,
+    pub entry: String,
+    pub kind: String,
+    pub claim: serde_json::Value,
+    pub status: HypothesisStatus,
+    pub provenance: OverlayProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+/// Accept hex, optionally with a context; canonical keys omit `/ctx0`.
+pub fn parse_pc(value: &str) -> Option<Pc> {
+    let (address, context) = match value.split_once("/ctx") {
+        Some((address, context)) => (address, context.parse().ok()?),
+        None => (value, 0),
+    };
+    Some(Pc(context, parse_address(address)?))
+}
+
+pub fn parse_address(value: &str) -> Option<u64> {
+    let digits = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+}
+
+pub fn pc_key(pc: Pc) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        write!(out, "{:#x}", pc.1)?;
+        if pc.0 != 0 { write!(out, "/ctx{}", pc.0)?; }
+        Ok(())
+    })
+}
+
+pub fn site_key(entry: Pc, source: Pc) -> impl fmt::Display {
+    fmt::from_fn(move |out| write!(out, "{}@{}", pc_key(entry), pc_key(source)))
+}
+
+/// Stack lookup keys avoid allocating strings at every rendered reference.
+struct Key { bytes: [u8; 65], len: usize }
+
+impl fmt::Write for Key {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.len + text.len();
+        self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?.copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+impl Key {
+    fn lookup<T>(map: &BTreeMap<String, T>, value: impl fmt::Display) -> Option<&T> {
+        if map.is_empty() { return None; }
+        let mut key = Self { bytes: [0; 65], len: 0 };
+        write!(key, "{value}").ok()?;
+        map.get(std::str::from_utf8(&key.bytes[..key.len]).ok()?)
+    }
+}
+
+impl Overlay {
+    pub fn new(image_sha1: &str) -> Result<Self, String> {
+        if !crate::is_sha1(image_sha1) { return Err("overlay image_sha1 must be 40 hexadecimal digits".into()); }
+        Ok(Self { overlay_version: OVERLAY_VERSION, image_sha1: image_sha1.to_ascii_lowercase(),
+            image_base: None,
+            functions: BTreeMap::new(), globals: BTreeMap::new(), structs: BTreeMap::new(),
+            site_notes: BTreeMap::new(), hypotheses: Vec::new() })
+    }
+
+    pub fn check_image(&self, expected: &str, allow_mismatch: bool) -> Result<(), String> {
+        if !allow_mismatch && !self.image_sha1.eq_ignore_ascii_case(expected) {
+            return Err(format!("overlay image_sha1 mismatch: overlay {}, active image {expected}", self.image_sha1));
+        }
+        Ok(())
+    }
+
+    pub fn check_base(&self, active: Option<u64>) -> Result<(), String> {
+        if let Some(expected) = self.image_base && active != Some(expected) {
+            return Err(format!("overlay image_base mismatch: expected {expected:#x}, active {active:#x?}"));
+        }
+        Ok(())
+    }
+
+    pub fn function(&self, entry: Pc) -> Option<&FunctionNote> { Key::lookup(&self.functions, pc_key(entry)) }
+
+    pub fn global(&self, address: u64) -> Option<&GlobalNote> { Key::lookup(&self.globals, format_args!("{address:#x}")) }
+
+    pub fn site(&self, entry: Pc, source: Pc) -> Option<&SiteNote> { Key::lookup(&self.site_notes, site_key(entry, source)) }
+
+    pub fn sites_for(&self, entry: Pc) -> impl Iterator<Item = (Pc, &SiteNote)> {
+        let prefix = format!("{}@", pc_key(entry));
+        self.site_notes.range::<str, _>((std::ops::Bound::Included(prefix.as_str()), std::ops::Bound::Unbounded))
+            .map_while(move |(key, note)| Some((parse_pc(key.strip_prefix(&prefix)?)?, note)))
+    }
+
+    pub fn canonicalize(&mut self) -> Result<(), String> {
+        if self.overlay_version != OVERLAY_VERSION {
+            return Err(format!("unsupported overlay_version {}; expected {OVERLAY_VERSION}", self.overlay_version));
+        }
+        if !crate::is_sha1(&self.image_sha1) { return Err("overlay image_sha1 must be 40 hexadecimal digits".into()); }
+        self.image_sha1.make_ascii_lowercase();
+        let canonical_pc = |key: &str| parse_pc(key).is_some_and(|pc| pc_key(pc).to_string() == key);
+        let named = |name: &str| !name.trim().is_empty() && !name.chars().any(char::is_control);
+        for (key, note) in &self.functions {
+            if !canonical_pc(key) || !note.name.as_deref().is_none_or(named)
+                || note.param_names.iter().any(|(reg, name)| !named(reg) || !named(name))
+                || note.param_types.iter().any(|(reg, hint)| !named(reg) || !named(hint))
+            { return Err(format!("invalid overlay function {key:?}")); }
+        }
+        for (key, note) in &self.globals {
+            if !parse_address(key).is_some_and(|addr| format!("{addr:#x}") == *key)
+                || !note.name.as_deref().is_none_or(named) || !note.type_hint.as_deref().is_none_or(named)
+            { return Err(format!("invalid overlay global {key:?}")); }
+        }
+        for (name, def) in &mut self.structs {
+            if !named(name) || def.size == Some(0) { return Err(format!("invalid overlay struct {name:?}")); }
+            for field in &def.fields {
+                if !named(&field.name) || !field.type_hint.as_deref().is_none_or(named)
+                    || field.width == 0 || !field.width.is_multiple_of(8)
+                    || (field.offset >= 0 && def.size.is_some_and(|size| {
+                        field.offset as u64 + u64::from(field.width / 8) > size
+                    }))
+                { return Err(format!("invalid overlay field {:?} in {name:?}", field.name)); }
+            }
+            def.fields.sort_by(|a, b| (a.offset, &a.name).cmp(&(b.offset, &b.name)));
+        }
+        for (key, note) in &mut self.site_notes {
+            if !key.split_once('@').is_some_and(|(entry, source)| canonical_pc(entry) && canonical_pc(source)) {
+                return Err(format!("invalid overlay site key {key:?}"));
+            }
+            if let Some(hex) = &mut note.evaluated_bytes_hex {
+                if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("invalid overlay evaluated bytes at {key}"));
+                }
+                hex.make_ascii_lowercase();
+            }
+        }
+        self.hypotheses.sort_by(|a, b| a.id.cmp(&b.id));
+        if self.hypotheses.iter().any(|h| !named(&h.id) || !canonical_pc(&h.entry) || !named(&h.kind) || h.claim.is_null())
+            || self.hypotheses.windows(2).any(|h| h[0].id == h[1].id)
+        { return Err("invalid or duplicate overlay hypothesis".into()); }
+        Ok(())
+    }
+
+    pub fn read(path: &Path) -> Result<Self, String> {
+        Self::read_optional(path)?.ok_or_else(|| format!("{}: overlay does not exist", path.display()))
+    }
+
+    pub fn read_optional(path: &Path) -> Result<Option<Self>, String> {
+        let error = |message: &dyn fmt::Display| format!("{}: {message}", path.display());
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(error(&"expected a regular overlay file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(error(&e)),
+        }
+        let file = File::open(path).map_err(|e| error(&e))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_OVERLAY_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| error(&e))?;
+        if bytes.len() > MAX_OVERLAY_BYTES { return Err(error(&"overlay exceeds 16 MiB")); }
+        let mut overlay: Self = serde_json::from_slice(&bytes).map_err(|e| error(&e))?;
+        overlay.canonicalize().map_err(|e| error(&e))?;
+        Ok(Some(overlay))
+    }
+
+    /// Publish a validated sidecar, never replacing an existing non-overlay file.
+    pub fn write_atomic(&mut self, path: &Path) -> Result<(), String> {
+        self.canonicalize()?;
+        if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("index") || ext.eq_ignore_ascii_case("qidx")
+        }) { return Err("overlay output cannot be an .index or .qidx path".into()); }
+        let existing = Self::read_optional(path)?;
+        if let Some(existing) = &existing { existing.check_image(&self.image_sha1, false)?; }
+        if let Some(old) = &existing { old.check_base(self.image_base)?; }
+        let error = |message: &dyn fmt::Display| format!("{}: {message}", path.display());
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| error(&e))?;
+        let mut writer = Capped { out: temp.as_file_mut(), left: MAX_OVERLAY_BYTES };
+        serde_json::to_writer_pretty(&mut writer, self).map_err(|e| error(&e))?;
+        writer.write_all(b"\n").map_err(|e| error(&e))?;
+        temp.as_file().sync_all().map_err(|e| error(&e))?;
+        if existing.is_some() { temp.persist(path).map_err(|e| error(&e))?; }
+        else { temp.persist_noclobber(path).map_err(|e| error(&e))?; }
+        Ok(())
+    }
+}
+
+struct Capped<W> { out: W, left: usize }
+
+impl<W: Write> Write for Capped<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.left { return Err(io::Error::other("overlay exceeds 16 MiB")); }
+        let n = self.out.write(bytes)?;
+        self.left -= n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> { self.out.flush() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_atomic_round_trip_and_image_binding() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let path = dir.path().join("overlay.json");
+        let mut overlay = Overlay::new(&"A".repeat(40)).expect("image digest");
+        overlay.functions.insert("0x20/ctx1".into(), FunctionNote { name: Some("second".into()), ..Default::default() });
+        overlay.functions.insert("0x10".into(), FunctionNote { name: Some("first".into()), ..Default::default() });
+        overlay.write_atomic(&path).expect("publish overlay");
+        let bytes = fs::read(&path).expect("read overlay bytes");
+        let text = std::str::from_utf8(&bytes).expect("overlay UTF-8");
+        assert!(text.find("\"0x10\"").expect("first key") < text.find("\"0x20/ctx1\"").expect("second key"));
+        let read = Overlay::read(&path).expect("read overlay");
+        assert_eq!(read.function(Pc(1, 0x20)).expect("function").name.as_deref(), Some("second"));
+        assert!(read.check_image(&"b".repeat(40), false).is_err());
+        assert!(read.check_image(&"b".repeat(40), true).is_ok());
+        overlay.functions.insert("0x010".into(), FunctionNote::default());
+        assert!(overlay.write_atomic(&path).is_err());
+        assert_eq!(fs::read(&path).expect("read retained overlay"), bytes);
+        assert_eq!(fs::read_dir(dir.path()).expect("read test directory").count(), 1);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_versions() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let path = dir.path().join("overlay.json");
+        let mut overlay = Overlay::new(&"a".repeat(40)).expect("image digest");
+        overlay.overlay_version = 2;
+        fs::write(&path, serde_json::to_vec(&overlay).expect("overlay JSON")).expect("test overlay");
+        assert!(Overlay::read(&path).expect_err("version error").contains("overlay_version"));
+        let mut value = serde_json::to_value(overlay).expect("overlay JSON");
+        value["unexpected"] = true.into();
+        fs::write(&path, serde_json::to_vec(&value).expect("malformed overlay JSON")).expect("test overlay");
+        assert!(Overlay::read(&path).expect_err("unknown field error").contains("unknown field"));
+    }
+}

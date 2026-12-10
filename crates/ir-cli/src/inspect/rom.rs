@@ -9,11 +9,17 @@ use ir_core::{ast::ContextId, provenance::Address};
 
 use super::{Inspection, options::Options, target::{Target, hex_digest}};
 
-struct Decoder<'a> {
+pub(super) struct Decoder<'a> {
     bytes: &'a [u8],
     mode: Option<ContextId>,
     admitted: BTreeSet<Address>,
     project: Option<&'a ir_analysis::project::Project>,
+}
+
+impl<'a> Decoder<'a> {
+    pub(super) fn for_root(bytes: &'a [u8], root: Address) -> Self {
+        Self { bytes, mode: None, admitted: BTreeSet::from([root]), project: None }
+    }
 }
 
 impl Decoder<'_> {
@@ -32,7 +38,7 @@ impl Decoder<'_> {
         (bytes.len() >= width as usize).then_some(Window { address, bytes })
     }
 
-    fn decode(&mut self, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
+    pub(super) fn decode(&mut self, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
         if !self.admitted.contains(&address) && !self.project.is_some_and(|p| p.admits_code(address,1)) { return Ok(None); }
         let Some(window) = self.window(address) else { return Ok(None); };
         let unit = lifter.lift(window)?;
@@ -109,7 +115,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
         // Each root's discovery admits only that root: one discovery at a time.
         let decoder = std::sync::Mutex::new(&mut decoder);
         return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
-            image,roots:names.clone(),names:&names,objects:Vec::new(),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&[],leaf_vtables:None,rtti_truncated:false},false,|root, at| {
+            image,roots:names.clone(),names:&names,objects:Vec::new(),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&[],initial_data:&[],leaf_vtables:None,rtti_truncated:false},false,|root, at| {
             let mut decoder = decoder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if root==at { decoder.admitted.clear(); decoder.admitted.insert(root); }
             decoder.decode(at,lifter)

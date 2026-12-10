@@ -52,8 +52,50 @@ pub trait PresentationOverlay {
     fn site_note(&self, _entry: Address, _pc: Address) -> Option<&str> {
         None
     }
+    fn site_note_utf16le(&self, _entry: Address, _pc: Address) -> Option<&str> {
+        None
+    }
     fn image_preview(&self, _addr: u64) -> Option<String> {
         None
+    }
+}
+
+impl PresentationOverlay for ir_index::overlay::Overlay {
+    fn function_name(&self, entry: Address) -> Option<&str> {
+        self.function(entry.into())?.name.as_deref()
+    }
+
+    fn param_name(&self, entry: Address, register: &str) -> Option<&str> {
+        self.function(entry.into())?.param_names.get(register).map(String::as_str)
+    }
+
+    fn param_type(&self, entry: Address, register: &str) -> Option<&str> {
+        self.function(entry.into())?.param_types.get(register).map(String::as_str)
+    }
+
+    fn function_comment(&self, entry: Address) -> Option<&str> {
+        self.function(entry.into())?.comment.as_deref()
+    }
+
+    fn global_name(&self, addr: u64) -> Option<&str> {
+        self.global(addr)?.name.as_deref()
+    }
+
+    fn struct_field(&self, hint: &str, offset: i64) -> Option<(&str, Option<&str>)> {
+        let hint = hint.trim_end_matches('*').trim();
+        let hint = hint.strip_prefix("struct ").unwrap_or(hint);
+        let fields = &self.structs.get(hint)?.fields;
+        let field = fields.get(fields.partition_point(|field| field.offset < offset))?;
+        (field.offset == offset).then_some((field.name.as_str(), field.type_hint.as_deref()))
+    }
+
+    fn site_note(&self, entry: Address, pc: Address) -> Option<&str> {
+        let note = self.site(entry.into(), pc.into())?;
+        note.decoded_string.as_deref().or(note.evaluated_bytes_hex.as_deref()).or(note.comment.as_deref())
+    }
+
+    fn site_note_utf16le(&self, entry: Address, pc: Address) -> Option<&str> {
+        self.site(entry.into(), pc.into())?.decoded_utf16le.as_deref()
     }
 }
 
@@ -65,6 +107,17 @@ pub fn render_pseudo(
     overlay: Option<&dyn PresentationOverlay>,
 ) -> io::Result<()> {
     indexed::validate(input)?;
+    indexed::validate_pseudo_placement(input)?;
+    writeln!(out, "// {} / {}; view={:?}; frame={:?}; memory={:?}", input.isa, input.abi_name,
+        input.view, input.frame, input.memory)?;
+    writeln!(out, "// Image contract: {}", render::note_text(input.image.origin))?;
+    if input.supplements.assume_aligned_loads { writeln!(out, "// Contract: assumes naturally aligned loads")?; }
+    let mut notes = Comments { out, start: true };
+    input.supplements.write_declared_contracts(&mut notes, "Contract: ")?;
+    input.supplements.write_proved_receipt_contracts(&mut notes, "Contract: ")?;
+    input.write_mxcsr_guards(&mut notes)?;
+    indexed::write_contracts(&mut notes, input, opts.verbose)?;
+    if let Some(summary) = input.supplements.summary { summary.write_text(&mut notes, input.analysis)?; }
     let image = ReadOnlyImage::new(input.image.readonly).map_err(io::Error::other)?;
     let effects = if input.functions.values().any(|f| {
         f.blocks
@@ -86,12 +139,48 @@ pub fn render_pseudo(
     } else {
         facts::caller_flags(input, &effects)
     };
+    let selected = |entry| input.supplements.report_roots.is_none_or(|roots| roots.contains(&entry));
+    for diagnostic in input.discovery.diagnostics.iter().filter(|d| selected(d.function)) {
+        write!(out, "// {:?} at {} (function {}", diagnostic.kind,
+            ir_analysis::Pc::from(diagnostic.source), ir_analysis::Pc::from(diagnostic.function))?;
+        if let Some(target) = diagnostic.target { write!(out, ", target {}", ir_analysis::Pc::from(target))?; }
+        writeln!(out, ")")?;
+    }
     for (&entry, body) in input.functions {
-        if input
-            .supplements
-            .report_roots
-            .is_none_or(|roots| roots.contains(&entry))
-        {
+        if selected(entry) {
+            if input.discovery.is_declared(entry) {
+                let evidence = input.supplements.declared_evidence(input.discovery, entry).unwrap_or("project declaration");
+                writeln!(out, "// declared-contract at {entry:?}: {}", render::note_text(evidence))?;
+            }
+            if input.discovery.is_proved_receipt(entry) {
+                let digest = input.supplements.proved_receipt_evidence(input.discovery, entry).unwrap_or("validated receipt");
+                writeln!(out, "// proved-receipt at {entry:?}: {}", render::note_text(digest))?;
+            }
+            if let Some(index) = input.supplements.index {
+                let targets: std::collections::BTreeSet<_> = input.discovery.edges().iter()
+                    .filter(|edge| edge.function == entry
+                        && edge.evidence == ir_analysis::discover::EdgeEvidence::Direct
+                        && !input.functions.contains_key(&edge.target)
+                        && index.summary(edge.target).is_some_and(|row| row.failure.is_none()))
+                    .map(|edge| edge.target).collect();
+                if !targets.is_empty() {
+                    let limit = if opts.verbose { targets.len() } else { opts.max_inline_callees };
+                    write!(out, "// indexed callees (snapshot evidence only): {}", targets.len())?;
+                    for (n, &target) in targets.iter().take(limit).enumerate() {
+                        write!(out, "{}{} @{:#x}", if n == 0 { ": " } else { ", " },
+                            calls::name(input, overlay, target), target.pc)?;
+                    }
+                    if targets.len() > limit { write!(out, " … ({} more)", targets.len() - limit)?; }
+                    writeln!(out)?;
+                    let mut notes = Comments { out, start: true };
+                    if targets.iter().skip(limit).any(|&target| index.summary(target).is_some_and(|row| row.linked_library))
+                        && !targets.iter().take(limit).any(|&target| index.summary(target).is_some_and(|row| row.linked_library))
+                    {
+                        indexed::write_linked_premise(&mut notes, index)?;
+                    }
+                    for target in targets.into_iter().take(limit) { indexed::write_target(&mut notes, input, target)?; }
+                }
+            }
             render::function(
                 out,
                 input,
@@ -106,6 +195,20 @@ pub fn render_pseudo(
         }
     }
     Ok(())
+}
+
+struct Comments<'a, W> { out: &'a mut W, start: bool }
+
+impl<W: Write> Write for Comments<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+            if self.start { self.out.write_all(b"// ")?; }
+            self.out.write_all(line)?;
+            self.start = line.ends_with(b"\n");
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { self.out.flush() }
 }
 
 pub fn render_pseudo_to_string(

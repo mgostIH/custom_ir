@@ -1546,6 +1546,35 @@ fn site_inventory_stats_fall_back_to_edges_for_uninventoried_functions() -> Resu
 }
 
 #[test]
+fn sourced_initializer_calls_keep_abi_conditions_in_both_directions_and_stats() -> Result<(), String> {
+    let mut index = make_index();
+    let target = Pc(1, 0x300);
+    let mut caller = function(Pc(1, 0x100), "reader", vec![]);
+    caller.calls.push(CallEdge {
+        target, source: Pc(1, 0x102), kind: EdgeKind::IndirectInitialData, reads: None,
+        location: Some(0x3000), args: Vec::new(),
+    });
+    caller.indirect_sites = Some(vec![IndirectRecord {
+        block: Some(0), source: Some(Pc(1, 0x102)), kind: SiteKind::TrampolineCall, origin: SiteOrigin::Field,
+        completeness: Completeness::Corroborated, location: Some(0x3000), reason: None, targets: vec![target],
+        evidence: IndirectEvidence {
+            conditions: CodePtrConditions { initial_data_section: true, open_call_preservation: true, stack_frame: true, ..Default::default() },
+            ..Default::default()
+        },
+    }]);
+    index.functions.extend([caller, function(target, "callback", vec![])]);
+    for (flag, target) in [("--callees", "reader"), ("--callers", "callback")] {
+        let text = query(&index, flag, Some(target))?;
+        assert!(text.contains("indirect:initial_data") && text.contains("stack frame") && text.contains("open-call preservation"), "{text}");
+    }
+    let tables = query(&index, "--indirect-tables", None)?;
+    assert!(tables.contains("initial_data") && tables.contains("ABI-conditional (open-call preservation, stack frame)"), "{tables}");
+    let stats = query(&index, "--stats", None)?;
+    assert!(stats.contains("ABI-conditional: 1 edges, 1 sites"), "{stats}");
+    Ok(())
+}
+
+#[test]
 fn field_writer_witnesses_round_trip_and_render_without_inventing_a_source() -> Result<(), String> {
     let mut index = make_index();
     let mut caller = function(Pc(1, 0x100), "reader", vec![]);

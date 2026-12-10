@@ -98,6 +98,14 @@ impl Image {
         }
     }
 
+    pub(crate) fn load_base(&self) -> u64 {
+        match self {
+            Self::Pe(image) => image.base,
+            Self::Elf(image) => image.base,
+            Self::Real { .. } | Self::N64 { .. } => 0,
+        }
+    }
+
     pub(crate) fn check_index(&self, header: &Header) -> Result<(), String> {
         let (sha1, target, origin) = match self {
             Self::Pe(image) => (&image.digest, crate::inspect::target::Target::Win64.identity(), Some(image.origin(false))),

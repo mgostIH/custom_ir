@@ -1,11 +1,12 @@
 //! Output formats shared by the GBA and N64 inspectors.
 
-/// Human text, the compact LLM brief, or the deterministic NDJSON dossier.
+/// Human text, L1 brief, pseudo-code or deterministic NDJSON dossier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Format {
     #[default]
     Text,
     Brief,
+    Pseudo,
     Dossier,
 }
 
@@ -15,6 +16,7 @@ impl Format {
         match name {
             "text" => Some(Self::Text),
             "brief" => Some(Self::Brief),
+            "pseudo" => Some(Self::Pseudo),
             "dossier" => Some(Self::Dossier),
             _ => None,
         }

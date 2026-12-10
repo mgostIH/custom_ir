@@ -183,6 +183,10 @@ fn pe_check_and_inspect_share_the_loader_and_reject_mismatched_index_contracts()
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success() && stderr.contains("another loader model"), "{extra:?}: {stderr}");
     }
+    let pseudo = ["inspect", "--pe", image, "--symbol", "entry_probe", "--format", "pseudo", "--root-only", "--index", index];
+    assert!(custom_ir(&pseudo).contains("fn entry_probe("));
+    let output = invoke(&[pseudo.as_slice(), &["--base", &base_arg]].concat());
+    assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains("load base"));
 
     let relocated_entry = new_base + u64::from(ENTRY_RVA);
     let entry_arg = format!("{relocated_entry:#x}");

@@ -1,6 +1,7 @@
 use ir_analysis::Pc;
 use super::{CallEdge, Completeness, EdgeKind, FunctionSummary, Header, Index, IndirectRecord, ObjectName, SiteKind, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
 use crate::display::{Arithmetic, HexRange, ObjectLabels, Offset};
+use crate::overlay::{self, Overlay, SiteNote};
 use arch_common::{Abi, Lifter};
 use ir_analysis::project::{Annotations, FieldAnnotation, ObjectKind, Project};
 use ir_core::ast::{RegId, Width};
@@ -71,6 +72,7 @@ pub(super) struct QueryOptions<'a> {
     /// Print structured query output instead of its text view.
     pub(super) json: bool,
     pub(super) image: Option<&'a crate::display::ImageReader<'a>>,
+    pub(super) overlay: Option<&'a Overlay>,
 }
 
 pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
@@ -103,12 +105,38 @@ impl Index {
         if let Some(project) = project {
             project.check_image(&self.header.sha1, &self.header.isa, &self.header.abi)?;
         }
-        let names = self.query_names(project, hardware);
+        let mut names = self.query_names(project, hardware);
+        names.sidecar = options.overlay;
         let required = || arg.filter(|s| !s.is_empty()).ok_or_else(|| format!("{option} requires a query argument"));
+        if option == "--address" && let Some(overlay) = names.sidecar {
+            let value = required()?;
+            if let Some(selector) = self.resolve_global_point(&names, value)?
+                && let Some(note) = overlay.global(selector.start())
+                && self.select_function(&names, value, names.indexed_functions()).is_err_and(|e| e.starts_with("no indexed function"))
+            {
+                if options.json {
+                    serde_json::to_writer(&mut out, &serde_json::json!({"address": selector.start(), "overlay_global": note}))
+                        .map_err(|e| e.to_string())?;
+                    return writeln!(out).map_err(|e| e.to_string());
+                }
+                writeln!(out, "Address {}", names.object_labels().address(selector.start())).map_err(|e| e.to_string())?;
+                return names.write_overlay_global(selector.start(), &mut out).map_err(|e| e.to_string());
+            }
+        }
         let result = match option {
             "--callers" | "--callees" => self.query_calls(&names, option, required()?, options.include_local, &mut out),
             "--who-touches" | "--global-struct" => {
                 let value = required()?;
+                if option == "--global-struct" && !value.starts_with("0x") && !value.starts_with("0X")
+                    && let Some(def) = names.sidecar.and_then(|o| o.structs.get(value))
+                {
+                    if options.json {
+                        serde_json::to_writer(&mut out, &serde_json::json!({"query": "global-struct", "selector": value,
+                            "overlay_structure": def})).map_err(|e| e.to_string())?;
+                        return writeln!(out).map_err(|e| e.to_string());
+                    }
+                    return write_overlay_struct(out, value, def).map_err(|e| e.to_string());
+                }
                 let selector = self.select_global(&names, value)?;
                 let layouts = globals::synthesize(self)?;
                 let layout_query = option == "--global-struct";
@@ -123,6 +151,7 @@ impl Index {
                         else if layout_query && options.image.is_some() {
                             writeln!(out, "  initial-image-bytes unavailable: selector starts outside the loaded image")?;
                         }
+                        if layout_query { names.write_overlay_global(selector.start(), &mut out)?; }
                         if !layout_query && options.witnesses.direction == Direction::Any && options.witnesses.offset.is_none() {
                             self.render_address_witnesses(&names, query.range, options.witnesses.limit(), &mut out)?;
                         }
@@ -191,6 +220,7 @@ impl Index {
         Names {
             stored: &self.annotations,
             overlay: project.map(|p| &p.annotations),
+            sidecar: None,
             project,
             hardware,
             functions: &self.functions,
@@ -203,33 +233,53 @@ impl Index {
         }
     }
 
+    pub(crate) fn select_entry_for_presentation(&self, value: &str, overlay: Option<&Overlay>) -> Result<Pc, String> {
+        let mut names = self.query_names(None, None);
+        names.sidecar = overlay;
+        self.select_function(&names, value, names.indexed_functions())
+    }
+
+    /// Names available from the active snapshot, without applying a match tier.
+    pub fn presentation_symbols(&self) -> impl Iterator<Item = (&str, Pc)> + '_ {
+        self.functions.iter().map(|f| (f.name.as_str(), f.entry))
+            .chain(self.annotations.functions.iter().map(|f| (f.name.as_str(), f.address)))
+            .chain(self.exports.iter().flat_map(|table| &table.symbols).filter_map(|s| s.name.as_deref().zip(s.entry)))
+            .chain(self.objects.iter().filter_map(|o| o.import_entry().map(|pc| (o.name.as_str(), pc))))
+    }
+
+    fn matching_functions(&self, names: &Names<'_>, name: &str, tier: NameTier) -> BTreeSet<Pc> {
+        let scoped = matches!(tier, NameTier::Scoped).then(|| symbol::query_path(name)).flatten();
+        let hit = |s: &str| match tier {
+            NameTier::Exact => s == name,
+            NameTier::Scoped => scoped.as_ref().is_some_and(|path| symbol::matches(s, path)),
+            NameTier::Substring => s.contains(name),
+        };
+        names.indexed_functions().values().filter(|f| hit(&f.name)).map(|f| f.entry)
+            .chain(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)))
+            .chain(names.sidecar.into_iter().flat_map(|o| &o.functions).filter_map(|(key, note)| {
+                note.name.as_deref().is_some_and(hit).then(|| overlay::parse_pc(key)).flatten()
+            }))
+            .chain(self.exports.iter().flat_map(|table| &table.symbols)
+                .filter_map(|symbol| symbol.name.as_deref().is_some_and(hit).then_some(symbol.entry).flatten()))
+            .chain(self.objects.iter().filter_map(|o| hit(&o.name).then(|| o.import_entry()).flatten()))
+            .collect()
+    }
+
     fn select_function(&self, names: &Names<'_>, value: &str, functions: &BTreeMap<Pc, &FunctionSummary>) -> Result<Pc, String> {
         let aliases = || self.exports.iter().flat_map(|table| &table.symbols)
             .filter_map(|symbol| Some((symbol.entry?, symbol.name.as_deref()?)));
         let imports = || self.objects.iter().filter_map(|o| Some((o.import_entry()?, o.name.as_str())));
-        let matches_name = |name: &str, tier: NameTier| {
-            let scoped = symbol::query_path(name);
-            let hit = |s: &str| match tier {
-                NameTier::Exact => s == name,
-                NameTier::Scoped => scoped.as_ref().is_some_and(|path| symbol::matches(s, path)),
-                NameTier::Substring => s.contains(name),
-            };
-            functions.values().filter(|f| hit(&f.name)).map(|f| f.entry)
-                .chain(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)))
-                .chain(aliases().filter_map(|(pc, alias)| hit(alias).then_some(pc)))
-                .chain(imports().filter_map(|(pc, name)| hit(name).then_some(pc)))
-                .collect::<BTreeSet<_>>()
-        };
         let addresses = |addr| {
             functions.keys().copied()
                 .chain(self.functions.iter().flat_map(|f| f.calls.iter().filter(|edge| is_call(edge) || is_indirect(edge)).map(|edge| edge.target)))
                 .chain(self.functions.iter().flat_map(unsourced_calls).flat_map(|site| site.targets.iter().copied()))
                 .chain(names.function_entries())
+                .chain(names.sidecar.into_iter().flat_map(|o| o.functions.keys()).filter_map(|key| overlay::parse_pc(key)))
                 .chain(aliases().map(|(pc, _)| pc))
                 .chain(imports().map(|(pc, _)| pc))
                 .filter(|pc| pc.1 == addr).collect()
         };
-        select_entry(&self.header, value, matches_name, addresses, |pc| {
+        select_entry(&self.header, value, |name, tier| self.matching_functions(names, name, tier), addresses, |pc| {
             FnName(names, functions.get(&pc).copied(), pc).to_string()
         })
     }
@@ -304,9 +354,10 @@ impl Index {
                 edges.sort_unstable();
                 for edge in edges {
                     found = true;
-                    writeln!(out, "  {} via {} at {} continuation-reads={}{}{}", label(function.entry), edge_label(edge), edge.source, Reads(names, &edge.reads),
+                    write!(out, "  {} via {} at {} continuation-reads={}{}{}", label(function.entry), edge_label(edge), edge.source, Reads(names, &edge.reads),
                         if edge_declared(function, edge) { DECLARED_MARK } else { "" },
                         if edge_proved_receipt(function, edge) { PROVED_RECEIPT_MARK } else { "" })?;
+                    writeln!(out, "{}", names.site_label(function.entry, Some(edge.source)))?;
                 }
             }
             let mut indirect: Vec<_> = functions.values()
@@ -316,12 +367,13 @@ impl Index {
             found |= !indirect.is_empty();
             for (caller, edge) in indirect {
                 write!(out, "  {} via {}", label(caller.entry), edge_label(edge))?;
-                write_linked_edge_abi(caller, edge, out)?;
+                write_conditional_edge_abi(caller, edge, out)?;
                 if let Some(base) = edge.location {
                     write!(out, " from {}", names.object_labels().address(base))?;
                 }
-                writeln!(out, " at {}{}{}", edge.source, if edge_declared(caller, edge) { DECLARED_MARK } else { "" },
-                    if edge_proved_receipt(caller, edge) { PROVED_RECEIPT_MARK } else { "" })?;
+                writeln!(out, " at {}{}{}{}", edge.source, if edge_declared(caller, edge) { DECLARED_MARK } else { "" },
+                    if edge_proved_receipt(caller, edge) { PROVED_RECEIPT_MARK } else { "" },
+                    names.site_label(caller.entry, Some(edge.source)))?;
             }
             for function in functions.values() {
                 for site in unsourced_calls(function).filter(|site| site.targets.contains(&target)) {
@@ -371,14 +423,14 @@ impl Index {
                 let call = is_call(edge) || is_indirect(edge);
                 let category = if call { "" } else { " (not a call)" };
                 write!(out, "{}", edge_label(edge))?;
-                write_linked_edge_abi(focus, edge, out)?;
+                write_conditional_edge_abi(focus, edge, out)?;
                 write!(out, "{category} -> {} at {}", label(edge.target), edge.source)?;
                 if call {
                     write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
                     if edge_declared(focus, edge) { write!(out, "{DECLARED_MARK}")?; }
                     if edge_proved_receipt(focus, edge) { write!(out, "{PROVED_RECEIPT_MARK}")?; }
                 }
-                writeln!(out)?;
+                writeln!(out, "{}", names.site_label(focus.entry, Some(edge.source)))?;
             }
             for site in unsourced {
                 for &target in &site.targets {
@@ -437,6 +489,10 @@ impl Index {
     }
 
     fn resolve_global_point(&self, names: &Names<'_>, value: &str) -> Result<Option<Selector>, String> {
+        Ok(self.resolve_named_global(names, value)?.or_else(|| address(&self.header, value).map(Selector::Address)))
+    }
+
+    fn resolve_named_global(&self, names: &Names<'_>, value: &str) -> Result<Option<Selector>, String> {
         let mut objects: Vec<_> = self.objects.iter().filter(|o| o.name == value).collect();
         if objects.is_empty() && let Some(path) = symbol::query_path(value) {
             objects.extend(self.objects.iter().filter(|o| symbol::matches(&o.name, &path)));
@@ -453,6 +509,18 @@ impl Index {
                 });
             }
         }
+        for (key, note) in names.sidecar.into_iter().flat_map(|overlay| &overlay.globals) {
+            if note.name.as_deref() != Some(value) { continue; }
+            if let Some(base) = overlay::parse_address(key)
+                && !matches.iter().any(|selector| selector.start() == base)
+            {
+                if let Some(object) = self.objects.iter().find(|object| object.base == base) {
+                    matches.insert(Selector::Symbol(Extent(base, object.size)));
+                } else {
+                    matches.insert(Selector::Address(base));
+                }
+            }
+        }
         if let Some((base, size)) = names.hardware.and_then(|map| (map.resolve_register)(value)) {
             let extent = Extent(base, size);
             if !matches.contains(&Selector::Symbol(extent)) {
@@ -467,7 +535,7 @@ impl Index {
             if candidates.is_empty() { candidates.extend(matches.iter().map(ToString::to_string)); }
             return Err(format!("ambiguous global {value:?}: {} (use a numeric address)", candidates.into_iter().collect::<Vec<_>>().join(", ")));
         }
-        Ok(address(&self.header, value).map(Selector::Address))
+        Ok(None)
     }
 
     fn stats(&self, layouts: &[Layout<'_>], out: &mut impl Write) -> io::Result<()> {
@@ -498,6 +566,8 @@ impl Index {
         let (mut closed, mut partial, mut open) = (0, 0, 0);
         let (mut computed, mut trampolines, mut jumps) = (0, 0, 0);
         let mut without_pc = 0;
+        let mut initial_data_sites = 0;
+        let (mut initial_abi_sites, mut initial_abi_edges) = (0, 0);
         let (mut mxcsr_functions, mut mxcsr_sites, mut unmodeled_functions) = (0, 0u64, 0);
         for function in &self.functions {
             mxcsr_functions += usize::from(function.mxcsr_guard_sites != 0);
@@ -522,6 +592,8 @@ impl Index {
                 inventoried += 1;
                 for site in sites {
                     without_pc += usize::from(site.source.is_none());
+                    initial_data_sites += usize::from(site.evidence.conditions.initial_data_section);
+                    initial_abi_sites += usize::from(site.evidence.conditions.initial_data_section && site.evidence.conditions.abi());
                     match site.completeness {
                         Completeness::Exhaustive => closed += 1,
                         Completeness::Corroborated => partial += 1,
@@ -539,6 +611,7 @@ impl Index {
                 external += usize::from(edge.kind == EdgeKind::DirectExternal);
                 if is_indirect(edge) {
                     *indirect.entry(edge.kind).or_default() += 1;
+                    initial_abi_edges += usize::from(edge.kind == EdgeKind::IndirectInitialData && edge_abi(function, edge).abi());
                     if function.indirect_sites.is_none() {
                         legacy_sites.insert((function.entry, edge.source, edge.kind));
                     }
@@ -598,6 +671,11 @@ impl Index {
             writeln!(out, "indirect call edges (code-pointer evidence): proved constant {}, proved table {}; corroborated table run {}, field {}, parameter {}, ABI-conditional {}",
                 edges(EdgeKind::IndirectConstant), edges(EdgeKind::IndirectTable), edges(EdgeKind::IndirectTableRun),
                 edges(EdgeKind::IndirectField), edges(EdgeKind::IndirectParam), edges(EdgeKind::IndirectAbi))?;
+        }
+        let initial_data_edges = edges(EdgeKind::IndirectInitialData);
+        initial_data_sites += legacy_sites.iter().filter(|(.., kind)| *kind == EdgeKind::IndirectInitialData).count();
+        if initial_data_edges != 0 || initial_data_sites != 0 {
+            writeln!(out, "indirect:initial_data: {initial_data_edges} initializer-only edges, {initial_data_sites} sites with writable initial bytes (corroborated, not exhaustive); ABI-conditional: {initial_abi_edges} edges, {initial_abi_sites} sites")?;
         }
         writeln!(out, "functions with unknown callers: {unknown_callers}; unknown calls: {unknown_calls}")?;
         writeln!(out, "caller-dead outputs: {dead} (plus {dead_open} among known callers only)")?;
@@ -689,7 +767,7 @@ impl Index {
         let bytes = selector.map(Selector::bytes);
         let limit = witnesses.limit();
         // Per (location, kind): the (caller, source) call sites, and the targets.
-        type Group = (BTreeSet<(Pc, Pc)>, BTreeSet<Pc>);
+        type Group = (BTreeMap<(Pc, Pc), crate::CodePtrConditions>, BTreeSet<Pc>);
         let mut groups: BTreeMap<(u64, &str), Group> = BTreeMap::new();
         for function in &self.functions {
             for edge in function.calls.iter().filter(|e| is_indirect(e)) {
@@ -697,7 +775,10 @@ impl Index {
                     && bytes.as_ref().is_none_or(|bytes| bytes.contains(&u128::from(base)))
                 {
                     let group = groups.entry((base, edge.kind.as_str())).or_default();
-                    group.0.insert((function.entry, edge.source));
+                    let abi = group.0.entry((function.entry, edge.source)).or_default();
+                    let edge_abi = edge_abi(function, edge);
+                    abi.stack_frame |= edge_abi.stack_frame;
+                    abi.open_call_preservation |= edge_abi.open_call_preservation;
                     group.1.insert(edge.target);
                 }
             }
@@ -708,8 +789,10 @@ impl Index {
             writeln!(out, "  {} {}: {} call site{}, {} target{}",
                 names.object_labels().address(*base), kind.trim_start_matches("indirect:"), sites.len(), plural(sites.len()),
                 targets.len(), plural(targets.len()))?;
-            for &(caller, source) in sites.iter().take(limit) {
-                writeln!(out, "    caller {} at {source}", FnName(names, functions.get(&caller).copied(), caller))?;
+            for (&(caller, source), abi) in sites.iter().take(limit) {
+                write!(out, "    caller {} at {source}", FnName(names, functions.get(&caller).copied(), caller))?;
+                if abi.abi() { write!(out, " [{abi}]")?; }
+                writeln!(out)?;
             }
             for &target in targets.iter().take(limit) {
                 writeln!(out, "    target {}", FnName(names, functions.get(&target).copied(), target))?;
@@ -907,29 +990,42 @@ fn edge_label(edge: &CallEdge) -> &str {
         EdgeKind::IndirectTable => "indirect:table (proved: every entry the bounded index selects in a read-only table)",
         EdgeKind::IndirectTableRun => "indirect:table_run (corroborated: read-only table entries, target set incomplete)",
         EdgeKind::IndirectField => "indirect:field (corroborated: code pointers stored to the loaded location)",
+        EdgeKind::IndirectInitialData => "indirect:initial_data (corroborated: initial bytes of writable data section, not exhaustive)",
         EdgeKind::IndirectLinked => "indirect:linked_library (linked-library corroboration, target set incomplete)",
         EdgeKind::IndirectParam => "indirect:param (corroborated: code pointers known callers pass)",
     }
 }
 
-fn write_linked_edge_abi(owner: &FunctionSummary, edge: &CallEdge, out: &mut impl Write) -> io::Result<()> {
-    if edge.kind == EdgeKind::IndirectLinked {
-        let mut abi = crate::CodePtrConditions::default();
-        for site in owner.indirect_sites.iter().flatten().filter(|site| {
-            site.source == Some(edge.source) && site.evidence.conditions.linked_library
-                && site.targets.binary_search(&edge.target).is_ok()
-        }) {
-            abi.stack_frame |= site.evidence.conditions.stack_frame;
-            abi.open_call_preservation |= site.evidence.conditions.open_call_preservation;
-        }
-        if abi.abi() { write!(out, " [{abi}]")?; }
-    }
+fn write_conditional_edge_abi(owner: &FunctionSummary, edge: &CallEdge, out: &mut impl Write) -> io::Result<()> {
+    let abi = edge_abi(owner, edge);
+    if abi.abi() { write!(out, " [{abi}]")?; }
     Ok(())
 }
 
+fn edge_abi(owner: &FunctionSummary, edge: &CallEdge) -> crate::CodePtrConditions {
+    let mut abi = crate::CodePtrConditions::default();
+    if !matches!(edge.kind, EdgeKind::IndirectLinked | EdgeKind::IndirectInitialData) { return abi; }
+    for site in edge_sites(owner, edge) {
+        abi.stack_frame |= site.evidence.conditions.stack_frame;
+        abi.open_call_preservation |= site.evidence.conditions.open_call_preservation;
+    }
+    abi
+}
+
+fn edge_sites<'a>(owner: &'a FunctionSummary, edge: &'a CallEdge) -> impl Iterator<Item = &'a IndirectRecord> {
+    owner.indirect_sites.iter().flatten().filter(|site| {
+        let c = site.evidence.conditions;
+        (edge.kind != EdgeKind::IndirectLinked || c.linked_library)
+            && (edge.kind != EdgeKind::IndirectInitialData || c.initial_data_section)
+            && site.source == Some(edge.source) && site.targets.binary_search(&edge.target).is_ok()
+    })
+}
+
 struct Names<'a> {
+    // Project annotations are distinct from the versioned presentation sidecar.
     stored: &'a Annotations,
     overlay: Option<&'a Annotations>,
+    sidecar: Option<&'a Overlay>,
     project: Option<&'a Project>,
     hardware: Option<HardwareNames<'a>>,
     functions: &'a [FunctionSummary],
@@ -945,6 +1041,57 @@ struct Names<'a> {
 impl<'a> Names<'a> {
     fn object_labels(&self) -> &ObjectLabels<&'a [ObjectName]> {
         self.labels.get_or_init(|| ObjectLabels::new(self.objects))
+    }
+
+    fn object_at(&self, address: u64) -> impl fmt::Display + '_ {
+        fmt::from_fn(move |out| {
+            write!(out, "{}", self.object_labels().address(address))?;
+            if let Some(note) = self.sidecar.and_then(|o| o.global(address)) && let Some(name) = &note.name {
+                write!(out, " {name} [overlay:{}]", note.provenance)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn site_note(&self, entry: Pc, source: Option<Pc>) -> Option<&'a SiteNote> {
+        self.sidecar?.site(entry, source?)
+    }
+
+    fn site_label(&self, entry: Pc, source: Option<Pc>) -> impl fmt::Display + '_ {
+        fmt::from_fn(move |out| {
+            if let Some(note) = self.site_note(entry, source) {
+                write!(out, " [overlay:{}]", note.provenance)?;
+                if let Some(comment) = &note.comment { write!(out, " {comment:?}")?; }
+                if let Some(provenance) = note.evaluated_provenance && provenance != note.provenance {
+                    write!(out, " [overlay:{provenance}]")?;
+                }
+                if let Some(text) = &note.decoded_string { write!(out, " decoded={text:?}")?; }
+                if let Some(text) = &note.decoded_utf16le { write!(out, " utf16le={text:?}")?; }
+                if let Some(bytes) = &note.evaluated_bytes_hex { write!(out, " bytes={bytes}")?; }
+            }
+            Ok(())
+        })
+    }
+
+    fn overlay_global(&self, addr: u64) -> Option<OverlayGlobal<'_>> {
+        let overlay = self.sidecar?;
+        let note = overlay.global(addr)?;
+        let structure = note.type_hint.as_deref().and_then(|hint| {
+            let name = hint.strip_prefix("struct ").unwrap_or(hint);
+            Some((name, overlay.structs.get(name)?))
+        });
+        Some(OverlayGlobal { note, structure })
+    }
+
+    fn write_overlay_global(&self, addr: u64, out: &mut impl Write) -> io::Result<()> {
+        let Some(OverlayGlobal { note, structure }) = self.overlay_global(addr) else { return Ok(()); };
+        write!(out, "  global {addr:#x} [overlay:{}]", note.provenance)?;
+        if let Some(name) = &note.name { write!(out, " {name}")?; }
+        if let Some(hint) = &note.type_hint { write!(out, " : {hint}")?; }
+        if let Some(comment) = &note.comment { write!(out, " {comment:?}")?; }
+        writeln!(out)?;
+        if let Some((name, def)) = structure { write_overlay_struct(out, name, def)?; }
+        Ok(())
     }
 
     fn register(&self, id: u16) -> impl fmt::Display + use<> {
@@ -1013,8 +1160,39 @@ impl fmt::Display for FnName<'_, '_> {
 
 struct FunctionLabel<'a, 'b>(&'a Names<'b>, Option<&'a str>, Pc);
 
+struct OverlayGlobal<'a> {
+    note: &'a crate::overlay::GlobalNote,
+    structure: Option<(&'a str, &'a crate::overlay::StructDef)>,
+}
+
+fn write_overlay_struct(mut out: impl Write, name: &str, def: &crate::overlay::StructDef) -> io::Result<()> {
+    write!(out, "  struct {name} [overlay:{}]", def.provenance)?;
+    if let Some(size) = def.size { write!(out, " ({size} bytes)")?; }
+    writeln!(out)?;
+    for field in &def.fields {
+        write!(out, "    {} bv{} {} [overlay:{}]", Offset(i128::from(field.offset)), field.width, field.name, def.provenance)?;
+        if let Some(hint) = &field.type_hint { write!(out, " : {hint}")?; }
+        if let Some(comment) = &field.comment { write!(out, " {comment:?}")?; }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for FunctionLabel<'_, '_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(note) = self.0.sidecar.and_then(|o| o.function(self.2))
+            && let Some(name) = &note.name
+        {
+            write!(out, "{name}@{} [overlay:{}] (", self.2, note.provenance)?;
+            self.write_indexed(out)?;
+            return out.write_str(")");
+        }
+        self.write_indexed(out)
+    }
+}
+
+impl FunctionLabel<'_, '_> {
+    fn write_indexed(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(human) = self.0.function(self.2) {
             write!(out, "{human}@{} [human]", self.2)?;
             if let Some(name) = self.1 && name != human && !name.is_empty() {
@@ -1367,6 +1545,24 @@ impl WitnessQuery {
                 })
             })
         }).collect();
+        if self.layout_query && let Some(OverlayGlobal { note, structure }) = names.overlay_global(self.selector.start()) {
+            #[derive(serde::Serialize)]
+            struct Report<'a, 'b> {
+                query: &'static str,
+                selector: &'a str,
+                scope: &'static str,
+                fields: Vec<selector_evidence::FieldBreakdown<'b>>,
+                #[serde(rename = "initial-image-bytes", skip_serializing_if = "Option::is_none")]
+                preview: Option<&'a crate::display::ImagePreview>,
+                overlay_global: &'a crate::overlay::GlobalNote,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                overlay_structure: Option<(&'a str, &'a crate::overlay::StructDef)>,
+            }
+            serde_json::to_writer(&mut *out, &Report { query: "global-struct", selector: value,
+                scope: "Observed constant-selector evidence (known direct callers; unpaired by site; not exhaustive)",
+                fields, preview, overlay_global: note, overlay_structure: structure })?;
+            return writeln!(out);
+        }
         selector_evidence::render_json(self.layout_query, value, fields, preview, out)
     }
 

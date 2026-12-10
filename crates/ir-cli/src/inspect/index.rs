@@ -42,6 +42,7 @@ pub(super) struct Input<'a> {
     pub imports: Vec<ImportRef>,
     pub dispatch_data: &'a [(u64, u64)],
     pub data_ranges: &'a [(u64, u64)],
+    pub initial_data: &'a [(u64, &'a [u8])],
     pub leaf_vtables: Option<whole::LeafVtables<'a>>,
     pub rtti_truncated: bool,
 }
@@ -253,6 +254,7 @@ pub(super) fn build(
         imports,
         dispatch_data,
         data_ranges,
+        initial_data,
         leaf_vtables,
         rtti_truncated,
     } = input;
@@ -346,6 +348,7 @@ pub(super) fn build(
     }).collect();
     build.object_bases = Some(&object_bases);
     build.data_ranges = data_ranges;
+    build.initial_data = initial_data;
     build.leaf_vtables = leaf_vtables;
     let exported_entries: BTreeSet<Address> = exports.iter().filter_map(|export| export.entry.map(Address::from)).collect();
     if options.index_exports {

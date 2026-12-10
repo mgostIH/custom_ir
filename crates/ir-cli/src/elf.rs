@@ -69,6 +69,7 @@ pub struct Executable {
     initial_data: Vec<(u64, u64)>,
     /// Defined function symbols: name and size (zero when unsized).
     pub functions: BTreeMap<Address, (String, u64)>,
+    pub(crate) function_aliases: BTreeSet<(String, Address)>,
     /// Function starts and lengths from the unwind table.
     pub unwind: BTreeMap<u64, u64>,
     /// Code addresses held by init and fini arrays.
@@ -240,6 +241,7 @@ impl Executable {
             digest: crate::inspect::target::hex_digest(image_sha1(bytes)),
             base, pie, entry: Address { context: LONG, pc: base.wrapping_add(header.e_entry(endian)) },
             memory, data_ranges, sections, code, readonly: Vec::new(), functions: BTreeMap::new(), unwind: BTreeMap::new(),
+            function_aliases: BTreeSet::new(),
             constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
             initial_data: Vec::new(),
             eval_readonly: Vec::new(),
@@ -493,7 +495,9 @@ impl Executable {
             let at = self.base.wrapping_add(symbol.address());
             match symbol.kind() {
                 SymbolKind::Text if self.code_end(at).is_some() => {
-                    self.functions.entry(Address { context: LONG, pc: at }).or_insert_with(|| (name.to_owned(), symbol.size()));
+                    let entry = Address { context: LONG, pc: at };
+                    let primary = self.functions.entry(entry).or_insert_with(|| (name.to_owned(), symbol.size()));
+                    if primary.0 != name { self.function_aliases.insert((name.to_owned(), entry)); }
                 }
                 SymbolKind::Data if symbol.size() != 0 => {
                     objects.entry((at, symbol.size())).or_insert_with(|| name.to_owned());
@@ -809,6 +813,7 @@ mod tests {
             digest: String::new(), base: BASE, pie: true, entry: Address { context: LONG, pc: BASE },
             memory: vec![(BASE, data)], data_ranges: vec![(BASE, BASE + 0x1000)], sections: Vec::new(),
             code: Vec::new(), readonly: Vec::new(), functions: BTreeMap::new(),
+            function_aliases: BTreeSet::new(),
             initial_data: Vec::new(),
             eval_readonly: Vec::new(),
             unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(),

@@ -111,6 +111,7 @@ pub fn image() -> Vec<u8> {
         (mutate, "mutate_initial", mutation),
         (TEXT + 0x280, "undefined_branch", vec![0x0f, 0xaf, 0xc7, 0x74, 1, 0xc3, 0xc3]), // imul makes ZF undefined
         (frame_read, "read_frame", vec![0x0f, 0xb6, 0x07, 0xc3]), // movzx eax,byte [rdi]; ret
+        (frame_read, "load_frame_alias", vec![]),
         (frame_alias, "alias_frame", vec![0xc6, 0x47, 0x10, 0x37, 0x0f, 0xb6, 0x06, 0x48, 0x29, 0xfe, 0xc3]),
         (TEXT + 0x2c0, "caller_alias_frame", frame_caller(TEXT + 0x2c0, frame_alias)),
         (TEXT + 0x2e0, "caller_read_frame", frame_caller(TEXT + 0x2e0, frame_read)),

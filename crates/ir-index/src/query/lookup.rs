@@ -40,14 +40,13 @@ fn write_access(out: &mut impl Write, names: &Names<'_>, access: &Access) -> io:
 /// Direction, coordinate and address form of one access, without its witness.
 fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> io::Result<()> {
     let direction = if access.write { "W" } else { "R" };
-    let labels = names.object_labels();
     let direct = !access.cell && access.stride == 0 && access.arithmetic == "native";
     if direct {
         let address = access.base.wrapping_add_signed(access.offset) & (u64::MAX >> (64 - access.address_bits));
-        write!(out, "    {direction} global {}", labels.address(address))?;
+        write!(out, "    {direction} global {}", names.object_at(address))?;
     } else {
         let kind = if access.cell { "pointer-cell" } else { "global" };
-        write!(out, "    {direction} {kind} {}", labels.address(access.base))?;
+        write!(out, "    {direction} {kind} {}", names.object_at(access.base))?;
     }
     if let Some(width) = access.cell_width {
         write!(out, ":bv{width}")?;
@@ -150,7 +149,7 @@ fn write_bound(out: &mut impl Write, fact: &RegisterFact) -> io::Result<()> {
 
 /// One place a returned address may be.
 fn write_place(out: &mut impl Write, names: &Names<'_>, place: &ReturnPlace) -> io::Result<()> {
-    let labels = names.object_labels();
+    let address = |addr| names.object_at(addr);
     let summed = |word: u16| fmt::from_fn(move |out| {
         if word == 0 { Ok(()) } else { write!(out, " added in the low {word} bits and sign-extended") }
     });
@@ -160,20 +159,20 @@ fn write_place(out: &mut impl Write, names: &Names<'_>, place: &ReturnPlace) -> 
             write!(out, "null")?;
             if place.offset != 0 { write!(out, " {offset}")?; }
         }
-        (PlaceRoot::Constant, _) if place.stride == 0 && place.offset == 0 => write!(out, "{}", labels.address(place.base))?,
-        (PlaceRoot::Constant, _) if place.stride == 0 => write!(out, "{} {offset}", labels.address(place.base))?,
-        (PlaceRoot::Constant, _) => write!(out, "element of {} {offset}", labels.address(place.base))?,
+        (PlaceRoot::Constant, _) if place.stride == 0 && place.offset == 0 => write!(out, "{}", address(place.base))?,
+        (PlaceRoot::Constant, _) if place.stride == 0 => write!(out, "{} {offset}", address(place.base))?,
+        (PlaceRoot::Constant, _) => write!(out, "element of {} {offset}", address(place.base))?,
         (PlaceRoot::EntryRegister, _) => write!(out, "entry {} {offset}", names.register(place.register))?,
-        (PlaceRoot::LoadedWord, _) => write!(out, "the bv{} word loaded from {} {offset}", place.loaded_bits, labels.address(place.base))?,
+        (PlaceRoot::LoadedWord, _) => write!(out, "the bv{} word loaded from {} {offset}", place.loaded_bits, address(place.base))?,
         (PlaceRoot::LoadedThrough, Some(_)) => {
             // The cells first first: each later one inside the one before.
             let cells = place.cells();
             for _ in cells.clone().filter(|cell| !cell.repeated) { write!(out, "the word loaded through [")?; }
             let first = cells.clone().next().expect("through is present");
             match first.root {
-                PlaceRoot::Constant => write!(out, "{}", labels.address(first.base))?,
+                PlaceRoot::Constant => write!(out, "{}", address(first.base))?,
                 PlaceRoot::EntryRegister => write!(out, "entry {}", names.register(first.register))?,
-                PlaceRoot::LoadedWord => write!(out, "the bv{} word loaded from {}", first.loaded_bits, labels.address(first.base))?,
+                PlaceRoot::LoadedWord => write!(out, "the bv{} word loaded from {}", first.loaded_bits, address(first.base))?,
                 PlaceRoot::LoadedThrough => write!(out, "an undescribed cell")?,
             }
             for cell in cells {
@@ -402,12 +401,21 @@ impl Index {
         };
         for f in &self.functions {
             let (matches, alias) = search(&f.name);
-            if matches || names.function(f.entry).is_some_and(hit) {
+            if matches || names.function(f.entry).is_some_and(hit)
+                || names.sidecar.and_then(|o| o.function(f.entry)).and_then(|n| n.name.as_deref()).is_some_and(hit)
+            {
                 entries.insert(f.entry, (Some(f.name.as_str()), alias));
             }
         }
         for pc in names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)) {
             entries.entry(pc).or_default();
+        }
+        for (key, note) in names.sidecar.into_iter().flat_map(|o| &o.functions) {
+            if note.name.as_deref().is_some_and(hit)
+                && let Some(pc) = crate::overlay::parse_pc(key)
+            {
+                entries.entry(pc).or_default();
+            }
         }
         for symbol in self.exports.iter().flat_map(|table| &table.symbols) {
             let (Some(pc), Some(name)) = (symbol.entry, symbol.name.as_deref()) else { continue };
@@ -438,26 +446,38 @@ impl Index {
                 }
             }
         }
+        let overlay_objects = names.sidecar.into_iter().flat_map(|o| &o.globals).filter_map(|(key, note)| {
+            let name = note.name.as_deref().filter(|name| hit(name))?;
+            Some((crate::overlay::parse_address(key)?, name, note.provenance))
+        });
         if json {
             let functions: Vec<_> = entries.iter().map(|(&pc, (name, alias))| {
                 let f = functions.get(&pc).copied();
                 let display = super::FunctionLabel(names, f.map(|f| f.name.as_str()).or(*name), pc);
-                serde_json::json!({
+                let mut row = serde_json::json!({
                     "id": pc.to_string(), "display": display.to_string(), "entry": pc,
                     "name": name.or_else(|| names.function(pc)),
                     "demangled": alias, "indexed": f.is_some(),
-                })
+                });
+                if let Some(note) = names.sidecar.and_then(|o| o.function(pc)) {
+                    row["overlay"] = serde_json::json!(note);
+                }
+                row
             }).collect();
             let objects: Vec<_> = objects.iter().map(|(base, size, name, origin, provenance, alias)| {
                 serde_json::json!({"base": base, "size": size, "id": name, "name": name, "origin": origin,
                     "display": alias.as_deref().unwrap_or(name), "demangled": alias, "provenance": provenance})
-            }).collect();
+            }).chain(overlay_objects.map(|(base, name, provenance)| serde_json::json!({
+                "base": base, "id": name, "name": name, "display": name,
+                "origin": format!("overlay:{provenance}"), "provenance": provenance,
+            }))).collect();
             serde_json::to_writer(&mut *out, &serde_json::json!({
                 "pattern": pattern, "functions": functions, "objects": objects, "rtti_truncated": rtti_truncated,
             })).map_err(io::Error::other)?;
             return writeln!(out);
         }
-        writeln!(out, "Matches for {pattern:?} (case-insensitive): {} functions, {} objects", entries.len(), objects.len())?;
+        writeln!(out, "Matches for {pattern:?} (case-insensitive): {} functions, {} objects",
+            entries.len(), objects.len() + overlay_objects.clone().count())?;
         if rtti_truncated { writeln!(out, "  {}", crate::whole::rtti::TRUNCATED_NOTE)?; }
         for (pc, (name, alias)) in entries {
             let f = functions.get(&pc).copied();
@@ -479,6 +499,9 @@ impl Index {
             if let Some(alias) = alias { write!(out, " ({alias})")?; }
             writeln!(out, " [{origin}]")?;
         }
+        for (base, name, provenance) in overlay_objects {
+            writeln!(out, "  object {base:#x} {name} [overlay:{provenance}]")?;
+        }
         Ok(())
     }
 
@@ -487,6 +510,14 @@ impl Index {
     pub(super) fn function_json(&self, names: &Names<'_>, target: &str, out: &mut impl Write) -> io::Result<()> {
         let functions = names.indexed_functions();
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
+        if let Some(overlay) = names.sidecar {
+            let f = functions.get(&entry).copied().ok_or_else(|| io::Error::other(format!("{entry}: no indexed body")))?;
+            let notes: Vec<_> = overlay.sites_for(entry).collect();
+            let row = serde_json::json!({ "version": self.version, "function": f, "overlay": overlay.function(entry),
+                "overlay_sites": notes });
+            serde_json::to_writer_pretty(&mut *out, &row).map_err(io::Error::other)?;
+            return writeln!(out);
+        }
         self.render_function_json(entry, functions.get(&entry).copied(), out)
     }
 
@@ -517,6 +548,17 @@ impl Index {
         &self, names: &Names<'_>, f: &FunctionSummary, name_at: impl Fn(Pc) -> Option<&'a str>, out: &mut impl Write,
     ) -> io::Result<()> {
         writeln!(out, "Function {} [{}]", FnName(names, Some(f), f.entry), tags(f))?;
+        if let Some(overlay) = names.sidecar {
+            if let Some(note) = overlay.function(f.entry) {
+                if let Some(comment) = &note.comment { writeln!(out, "  [overlay:{}] {comment:?}", note.provenance)?; }
+                for (register, name) in &note.param_names {
+                    writeln!(out, "  parameter {register}: {name} [overlay:{}]", note.provenance)?;
+                }
+            }
+            for (pc, _) in overlay.sites_for(f.entry) {
+                writeln!(out, "  site {pc}{}", names.site_label(f.entry, Some(pc)))?;
+            }
+        }
         if f.mxcsr_guard_sites != 0 {
             writeln!(out, "  MXCSR-control guards: {} sites (--assume-default-mxcsr under the default-control precondition)", f.mxcsr_guard_sites)?;
         }
