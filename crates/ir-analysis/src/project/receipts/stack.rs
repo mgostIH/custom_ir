@@ -3,7 +3,7 @@ use ir_core::{ast::Op, provenance::{Address, Site}};
 use serde::{Deserialize, Serialize};
 
 use super::{SummaryStack, sha1};
-use crate::{discover::{Limits, discover}, frame::check_stack_return};
+use crate::{discover::{Limits, Tails, discover_scoped}, frame::{FrameContract, check_stack_return}};
 
 /// The ABI and strict frame judgment of the original machine body, not the
 /// normalized scalar miter. Admission recomputes both from the bound bytes.
@@ -33,12 +33,12 @@ impl StackReturnEvidence {
     pub fn replay(entry: Address, bytes: &[u8], abi: &Abi<'_>, stack: SummaryStack) -> Result<Self, String> {
         let lifter = arch_x86::assume_canonical_memory_and_control_targets();
         let limits = Limits { max_functions: 1, ..Limits::default() };
-        let found = discover(&[entry], abi, &[], limits, |at| {
+        let found = discover_scoped(&[entry], abi, &[], limits, |_, at| {
             if at.context != entry.context { return Ok(None); }
             let Some(window) = at.pc.checked_sub(entry.pc).and_then(|off| usize::try_from(off).ok())
                 .and_then(|off| bytes.get(off..)).filter(|window| !window.is_empty()) else { return Ok(None); };
             lifter.lift(Window { address: at, bytes: window }).map(Some)
-        }, None)?;
+        }, None, Tails { starts: &|_| false, contract: FrameContract::StrictFlatMemory })?;
         let body = found.functions.get(&entry).ok_or("missing original stack-return body")?;
         let frame = check_stack_return(body, abi)?;
         let adjust = abi.call_return_stack_adjust;

@@ -159,7 +159,7 @@ impl Index {
                     })
                 }
             }
-            "--xrefs" => self.xrefs(&names, required()?, options.json, &mut out),
+            "--xrefs" => self.xrefs(&names, required()?, options.json, options.witnesses, &mut out),
             "--refs-from" => self.refs_from(&names, required()?, options.json, &mut out),
             "--call-sites" => self.call_sites(&names, required()?, options.json, &mut out),
             "--top-globals" => {

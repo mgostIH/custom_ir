@@ -49,6 +49,23 @@ struct Reference {
 }
 
 impl Reference {
+    fn possible_strided(self) -> bool {
+        self.stride.is_some() && self.bounds.is_none()
+    }
+
+    fn exact(self) -> bool {
+        !self.possible_strided() && match self.kind {
+            Kind::Read | Kind::Write | Kind::Operand | Kind::CallArgument
+            | Kind::ImportTarget | Kind::CallTarget | Kind::ObservedCall => true,
+            Kind::IndirectCallTarget => self.confidence == Some("exhaustive"),
+            Kind::CallArgumentValue | Kind::StaticCallCandidate | Kind::HumanCallHint => false,
+        }
+    }
+
+    fn rank(self) -> u8 {
+        if self.exact() { 0 } else if self.possible_strided() { 2 } else { 1 }
+    }
+
     fn new(addr: u64, source: Option<Pc>, kind: Kind) -> Self {
         Self { addr, source, kind, stride: None, bounds: None, block: None, confidence: None, edge_kind: None, conditions: None, places: 0, guarded: false }
     }
@@ -68,7 +85,6 @@ impl Reference {
                 let c = site.evidence.conditions;
                 merged.open_call_preservation |= c.open_call_preservation;
                 merged.stack_frame |= c.stack_frame;
-                merged.initial_data_section |= c.initial_data_section;
                 merged.linked_library |= c.linked_library;
                 merged.declared_body |= c.declared_body;
                 merged.proved_receipt |= c.proved_receipt;
@@ -189,7 +205,7 @@ impl Index {
                 || super::unsourced_calls(f).any(|site| site.targets.iter().any(|pc| pc.1 == addr)))
     }
 
-    pub(super) fn xrefs(&self, names: &Names<'_>, value: &str, json: bool, out: &mut impl Write) -> io::Result<()> {
+    pub(super) fn xrefs(&self, names: &Names<'_>, value: &str, json: bool, witnesses: super::WitnessOptions, out: &mut impl Write) -> io::Result<()> {
         let functions = names.indexed_functions();
         let named = self.resolve_named_global(names, value).map_err(io::Error::other)?;
         let exact_function = !value.starts_with("0x") && !value.starts_with("0X")
@@ -226,13 +242,17 @@ impl Index {
         struct Row<'a> {
             function: Pc, function_name: &'a str,
             #[serde(flatten)] reference: Reference,
+            exact: bool,
+            possible_strided: bool,
             #[serde(skip_serializing_if = "Option::is_none")] overlay_function: Option<&'a crate::overlay::FunctionNote>,
             #[serde(skip_serializing_if = "Option::is_none")] overlay_site: Option<&'a crate::overlay::SiteNote>,
         }
         if json {
-            let references: Vec<_> = rows.map(|(f, reference)| Row { function: f.entry, function_name: &f.name, reference,
+            let mut references: Vec<_> = rows.map(|(f, reference)| Row { function: f.entry, function_name: &f.name, reference,
+                exact: reference.exact(), possible_strided: reference.possible_strided(),
                 overlay_function: names.sidecar.and_then(|o| o.function(f.entry)), overlay_site: names.site_note(f.entry, reference.source),
             }).collect();
+            references.sort_unstable_by_key(|row| (row.reference.rank(), row.function, row.reference));
             let mut result = serde_json::json!({"address": addr, "references": references,
                 "truncated_functions": truncated_functions, "call_args_truncated_functions": call_args_truncated_functions});
             if let Some(overlay) = names.sidecar {
@@ -247,8 +267,27 @@ impl Index {
             if let Some(name) = &global.name { write!(out, " {name}")?; }
         }
         writeln!(out, ":")?;
+        let mut render = |f: &FunctionSummary, reference: Reference| {
+            writeln!(out, "  {} {reference}{}", FnName(names, Some(f), f.entry), names.site_label(f.entry, reference.source))
+        };
+        let mut other = Vec::new();
+        let mut possible = Vec::new();
+        let mut possible_count = 0;
+        let cap = witnesses.cap(5);
         for (f, reference) in rows {
-            writeln!(out, "  {} {reference}{}", FnName(names, Some(f), f.entry), names.site_label(f.entry, reference.source))?;
+            match reference.rank() {
+                0 => render(f, reference)?,
+                1 => other.push((f, reference)),
+                _ => {
+                    if possible_count < cap { possible.push((f, reference)); }
+                    possible_count += 1;
+                }
+            }
+        }
+        for (f, reference) in other { render(f, reference)?; }
+        for (f, reference) in possible { render(f, reference)?; }
+        if possible_count > cap {
+            writeln!(out, "  ... plus {} possible unbounded strided overlaps (pass --all-witnesses to list all)", possible_count - cap)?;
         }
         if truncated_functions != 0 { writeln!(out, "  Incomplete: {truncated_functions} functions omitted additional address operands.")?; }
         if call_args_truncated_functions != 0 {
@@ -373,7 +412,7 @@ mod tests {
     fn xrefs(index: &Index, target: &str) -> serde_json::Value {
         let names = index.query_names(None, None);
         let mut bytes = Vec::new();
-        index.xrefs(&names, target, true, &mut bytes).expect("xrefs query");
+        index.xrefs(&names, target, true, Default::default(), &mut bytes).expect("xrefs query");
         serde_json::from_slice(&bytes).expect("xrefs JSON")
     }
 
@@ -412,7 +451,7 @@ mod tests {
         let mut names = index.query_names(None, None);
         names.sidecar = Some(&overlay);
         let mut bytes = Vec::new();
-        index.xrefs(&names, "80000300", true, &mut bytes).expect("xrefs query");
+        index.xrefs(&names, "80000300", true, Default::default(), &mut bytes).expect("xrefs query");
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).expect("xrefs JSON")["address"], alias);
     }
 
@@ -448,7 +487,7 @@ mod tests {
         for from in [false, true] {
             let render = |json, out: &mut Vec<u8>| {
                 if from { index.refs_from(&names, "reader", json, out) }
-                else { index.xrefs(&names, "0x2001", json, out) }
+                else { index.xrefs(&names, "0x2001", json, Default::default(), out) }
             };
             let mut out = Vec::new();
             render(true, &mut out).expect("JSON references");
@@ -462,6 +501,41 @@ mod tests {
             let text = std::str::from_utf8(&out).expect("text");
             assert!(text.contains("one of 2 places") && text.contains("guarded-effects"), "{text}");
         }
+    }
+
+    #[test]
+    fn xrefs_rank_exact_before_unbounded_and_cap_only_text() -> Result<(), String> {
+        let access = |pc, bounds| crate::Access {
+            base: 0x2000, width: 32, address_bits: 32, arithmetic: "native".into(),
+            source: Some(Pc(0, pc)), stride: 4, bounds, ..Default::default()
+        };
+        let early = FunctionSummary { entry: Pc(0, 0x1000), name: "noise".into(),
+            accesses: (0..7).map(|i| access(0x1000 + i * 4, None)).collect(), ..Default::default() };
+        let late = FunctionSummary { entry: Pc(0, 0x1800), name: "caller".into(),
+            calls: vec![call(0x2000, 0x1804, EdgeKind::Direct)],
+            accesses: vec![access(0x1808, Some((0, 2)))], ..Default::default() };
+        let index = Index { functions: vec![early, late], ..Default::default() };
+        let json = xrefs(&index, "0x2000");
+        let rows = json["references"].as_array().expect("references");
+        assert_eq!(rows.len(), 9);
+        assert!(rows[..2].iter().all(|row| row["exact"] == true && row["possible_strided"] == false));
+        assert!(rows[2..].iter().all(|row| row["exact"] == false && row["possible_strided"] == true));
+        for all in [false, true] {
+            let mut out = Vec::new();
+            let mut args = vec!["--query-index", "stored.idx", "--xrefs", "0x2000"];
+            if all { args.push("--all-witnesses"); }
+            crate::driver::IndexOptions::peel(args.into_iter().map(str::to_owned))?;
+            let options = super::super::QueryOptions {
+                witnesses: super::super::WitnessOptions { all, ..Default::default() }, ..Default::default()
+            };
+            index.query_with_options("--xrefs", Some("0x2000"), &mut out, None, None, options)?;
+            let text = std::str::from_utf8(&out).expect("text");
+            let noise = text.find("index=unbounded").expect("unbounded row");
+            assert!(text[..noise].contains("call target") && text[..noise].contains("index=0..=2"), "{text}");
+            assert_eq!(text.matches("index=unbounded").count(), if all { 7 } else { 5 });
+            assert_eq!(text.contains("plus 2 possible unbounded strided overlaps"), !all);
+        }
+        Ok(())
     }
 
     #[test]

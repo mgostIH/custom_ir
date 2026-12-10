@@ -39,7 +39,7 @@ use crate::{
 };
 
 mod callback;
-pub use callback::CallbackStore;
+pub use callback::{CallbackStore, InitialDispatch, InitialHead, InitialLink, InitialRead};
 
 /// Table words read for one indirect site, at most.
 pub const MAX_TABLE_WORDS: u64 = 1024;
@@ -287,6 +287,9 @@ pub struct Facts {
     /// The target load and, for an indirect table slot, the preceding pointer load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callback_loads: Vec<(BlockId, Site, Option<Site>)>,
+    /// Bounded pointer-flow graphs rooted at exact global cells.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_dispatches: Vec<(BlockId, InitialDispatch)>,
     /// Table stores whose destination is based on the incoming first argument.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receiver_table_stores: Vec<(Site, Conditions)>,
@@ -529,7 +532,7 @@ impl Trampoline {
 
 /// Collects the code-pointer facts of `f` (see the module docs).
 pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
-    collect_impl::<false>(f, ranges, cx, None)
+    collect_impl::<false>(f, ranges, cx, None, None)
 }
 
 /// Evidence for the receiver walk, not for resolving any transfer semantically.
@@ -543,7 +546,16 @@ pub struct DispatchContext<'a> {
 
 /// Like [`collect`], also trace the first ABI argument at computed dispatches.
 pub fn collect_dispatch(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, dispatch: DispatchContext<'_>) -> Facts {
-    collect_impl::<false>(f, ranges, cx, Some(dispatch))
+    collect_impl::<false>(f, ranges, cx, Some(dispatch), None)
+}
+
+/// Collect callback candidates from writable initializer addresses as well.
+/// These bytes are not inputs to value, frame or exhaustive table proofs.
+pub fn collect_initialized(
+    f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, dispatch: Option<DispatchContext<'_>>,
+    initial_data: &ReadOnlyImage<'_>,
+) -> Facts {
+    collect_impl::<false>(f, ranges, cx, dispatch, Some(initial_data))
 }
 
 /// Local pre-catalog analysis for opt-in parameter-table entry seeding. It sees
@@ -566,7 +578,7 @@ pub fn catalog_parameter_facts(
         entry: &|_| false, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
         dispatch_loads: None,
     };
-    let mut facts = collect_impl::<true>(f, &ranges, &cx, None);
+    let mut facts = collect_impl::<true>(f, &ranges, &cx, None, None);
     facts.sites.retain(|site| matches!(site.origin, Some(Origin::ParameterTable(_))));
     Ok(facts)
 }
@@ -592,7 +604,7 @@ pub fn catalog_trampoline_targets(
         entry: known, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
         dispatch_loads: None,
     };
-    Ok(collect_impl::<true>(f, &ranges, &cx, None).sites.into_iter().filter_map(|site| {
+    Ok(collect_impl::<true>(f, &ranges, &cx, None, None).sites.into_iter().filter_map(|site| {
         let targets = match site.origin? {
             Origin::Constant(target) => vec![target],
             Origin::Table { targets, exhaustive: true, .. } => targets,
@@ -605,7 +617,10 @@ pub fn catalog_trampoline_targets(
 }
 
 /// With `SITES_ONLY`, no stores or passed code pointers: sites and table arguments.
-fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, dispatch: Option<DispatchContext<'_>>) -> Facts {
+fn collect_impl<const SITES_ONLY: bool>(
+    f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, dispatch: Option<DispatchContext<'_>>,
+    initial_data: Option<&ReadOnlyImage<'_>>,
+) -> Facts {
     let source = dispatch.map(|d| d.source);
     let defs = definitions(f);
     let pred = predecessors(f);
@@ -629,9 +644,22 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
             let start = trampoline.map_or(start, |(reg, width)| {
                 fallback.reaching(site.block, f.blocks[site.block.0 as usize].insts.len(), reg, Some(width))
             });
-            receiver = fallback.classify(site, start, decode, dispatch, &mut load);
+            let mut fallback_load = None;
+            receiver = fallback.classify(site, start, decode, dispatch, &mut fallback_load);
+            if fallback_load.is_some() || site.origin.is_some() {
+                load = fallback_load;
+            }
         }
         if let Some((receiver, conditions)) = receiver { facts.dispatch_receivers.push((site.block, receiver, conditions)); }
+        if !SITES_ONLY && (initial_data.is_some() || cx.image.is_some_and(|image| !image.is_empty()))
+            && let Some((target, _)) = load
+            && matches!(site.origin, None | Some(Origin::Slot { linked_table: None, .. }))
+        {
+            let traced = if site.conditions.open_call_preservation { fallback().unwrap_or(&trace) } else { &trace };
+            if let Some(path) = traced.initial_dispatch(target) {
+                facts.initial_dispatches.push((site.block, path));
+            }
+        }
         if let Some((target, table)) = load { facts.callback_loads.push((site.block, target, table)); }
         load.is_some()
     };
@@ -682,7 +710,7 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                         Location::cell(base, (cx.abi.pointer_width.bits() / 8) as u8, access.endian == Endian::Big)
                     })
                 } else { location };
-                trace.callback_store(at, *access, value, destination, &code, &mut facts);
+                trace.callback_store(at, *access, value, destination, (&code, initial_data), &mut facts);
             }
         }
         if !SITES_ONLY
@@ -1538,7 +1566,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         if let Some(Origin::Table { exhaustive, .. }) = &mut origin && !conditions.is_empty() {
             *exhaustive = false;
         }
-        if origin.is_some() || self.baseline.is_none() {
+        if origin.is_some() || load.is_some() || self.baseline.is_none() {
             site.origin = origin;
             site.extension = extension;
             site.conditions = conditions;

@@ -1,8 +1,8 @@
 //! Bounded candidate joins by exact cell, or by an observed structural field.
 //! Shape matches are not heap aliases or statements about when a store ran.
-use std::{cell::Cell, collections::{BTreeMap, BTreeSet}};
+use std::{cell::Cell, collections::{BTreeMap, BTreeSet, VecDeque}};
 
-use ir_analysis::{Analysis, codeptr::{IndirectSite, Location, Origin}, model::{Strength, Tag}};
+use ir_analysis::{Analysis, codeptr::{IndirectSite, InitialDispatch, InitialRead, Location, Origin}, model::{Strength, Tag}};
 use ir_core::{ast::{Access, Binary, BlockId, Endian, Function, Op, Operand, ValueId, Width}, provenance::{Address, Site}};
 use ir_passes::ReadOnlyImage;
 
@@ -14,6 +14,8 @@ const MAX_ALTERNATIVES: usize = 16;
 const MAX_SHAPE_BUCKET: usize = 128;
 const JOIN_WORK: usize = 1 << 20;
 const MAX_INITIAL_WORDS: u64 = 64;
+const MAX_INITIAL_DEPTH: u8 = 8;
+const MAX_INITIAL_NODES: usize = 32;
 
 fn cell_access(loc: Location, align: u16) -> Option<Access> {
     let width = Width::try_from(u16::from(loc.bytes) * 8).ok()?;
@@ -34,6 +36,13 @@ fn table_word(image: &ReadOnlyImage<'_>, base: u64, offset: i64, access: Access)
         return None;
     }
     image.read(at, access).map(|bits| bits.low_u64())
+}
+
+fn initialized_word(
+    images: (Option<&ReadOnlyImage<'_>>, Option<&ReadOnlyImage<'_>>), base: u64, read: InitialRead,
+) -> Option<(u64, bool)> {
+    images.1.and_then(|data| table_word(data, base, read.offset, read.access)).map(|raw| (raw, true))
+        .or_else(|| images.0.and_then(|image| table_word(image, base, read.offset, read.access)).map(|raw| (raw, false)))
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
@@ -206,11 +215,33 @@ pub(super) struct Index<'a> {
 
 pub(super) struct Answer {
     pub(super) targets: BTreeSet<Address>,
-    pub(super) initial_only: Option<Address>,
+    pub(super) initial: BTreeSet<Address>,
     pub(super) writers: Vec<FieldWriter>,
     pub(super) conditions: CodePtrConditions,
     pub(super) truncated: bool,
     pub(super) reason: &'static str,
+}
+
+impl Answer {
+    fn new(reason: &'static str) -> Self {
+        Self { targets: BTreeSet::new(), initial: BTreeSet::new(), writers: Vec::new(),
+            conditions: CodePtrConditions::default(), truncated: false, reason }
+    }
+
+    fn record_writer(&mut self, writer: &Writer, target: Address, base: u64, cap: usize) {
+        super::join_conditions(&mut self.conditions, writer.conditions);
+        let Site::Inst(block, instruction) = writer.site else { return };
+        let witness = FieldWriter {
+            function: writer.function.into(), source: writer.source, block: block.0, instruction, target: target.into(),
+            base, stride: 0, count: Some(1), parameter: None, conditions: writer.conditions,
+        };
+        if self.writers.contains(&witness) { return; }
+        if self.writers.len() < cap {
+            self.writers.push(witness);
+        } else {
+            self.truncated = true;
+        }
+    }
 }
 
 impl<'a> Index<'a> {
@@ -255,9 +286,96 @@ impl<'a> Index<'a> {
         (!targets.is_empty()).then_some(targets)
     }
 
+    fn initial_dispatch(
+        &self, path: &InitialDispatch, images: (Option<&ReadOnlyImage<'_>>, Option<&ReadOnlyImage<'_>>),
+        cap: usize, decode: &dyn Fn(u64) -> Option<Address>,
+    ) -> Option<Answer> {
+        let mut answer = Answer::new("runtime_head_callback_table_slot");
+        let mut remaining = MAX_INITIAL_NODES;
+        let mut seen = BTreeSet::new();
+        let mut pending = VecDeque::new();
+        for head in &path.heads {
+            let access = cell_access(head.cell, head.align)?;
+            if !head.cell.base.is_multiple_of(u64::from(access.align)) {
+                continue;
+            }
+            let writers = self.cells.get(&head.cell).into_iter().flatten().filter(|writer| writer.table);
+            let file = images.1.and_then(|data| data.read(head.cell.base, access))
+                .map(|bits| (bits.low_u64(), None));
+            for (base, writer) in file.into_iter().chain(writers.map(|writer| (writer.value, Some(writer)))) {
+                if !self.charge(1) { return None; }
+                if base == 0 { continue; }
+                seen.clear();
+                pending.push_back((head.node, base, 0, writer.is_none()));
+                while let Some((node, base, depth, writable)) = pending.pop_front() {
+                    if !self.charge(1) { return None; }
+                    if !seen.insert((node, base, writable)) { continue; }
+                    remaining = remaining.checked_sub(1)?;
+                    if node == 0
+                        && let Some((raw, from_data)) = initialized_word(images, base, path.target)
+                        && let Some(target) = decode(raw)
+                    {
+                        answer.targets.insert(target);
+                        if writable || from_data { answer.initial.insert(target); }
+                        if answer.targets.len() > MAX_ALTERNATIVES { return None; }
+                        if let Some(writer) = writer {
+                            let at = base.checked_add_signed(path.target.offset)?;
+                            answer.record_writer(writer, target, at, cap);
+                        }
+                    }
+                    if !self.charge(path.links.len()) { return None; }
+                    for link in path.links.iter().filter(|link| link.from == node) {
+                        if let Some(read) = link.read {
+                            if depth < MAX_INITIAL_DEPTH
+                                && let Some((next, from_data)) = initialized_word(images, base, read)
+                                && next != 0
+                            {
+                                pending.push_back((link.to, next, depth + 1, writable || from_data));
+                            }
+                        } else {
+                            pending.push_front((link.to, base, depth, writable));
+                        }
+                    }
+                }
+            }
+        }
+        if answer.targets.is_empty() { return None; }
+        if !answer.initial.is_empty() {
+            answer.conditions.initial_data_section = true;
+            answer.reason = "initial_data_callback_table_slot";
+        }
+        super::join_conditions(&mut answer.conditions, path.conditions.into());
+        Some(answer)
+    }
+
     pub(super) fn query(
         &self, item: &Collected, site: &IndirectSite, image: Option<&ReadOnlyImage<'_>>,
         cap: usize, decode: &dyn Fn(u64) -> Option<Address>, initial_data: Option<&ReadOnlyImage<'_>>,
+    ) -> Option<Answer> {
+        let paths = &item.facts.initial_dispatches;
+        let path = paths.binary_search_by_key(&site.block, |&(block, _)| block).ok().map(|i| &paths[i].1);
+        let initialized = path.and_then(|path| self.initial_dispatch(path, (image, initial_data), cap, decode));
+        let shape = self.query_keys(item, site, (image, initial_data), cap, decode);
+        match (initialized, shape) {
+            (Some(mut answer), Some(shape)) => {
+                answer.targets.extend(shape.targets);
+                answer.initial.extend(shape.initial);
+                for writer in shape.writers {
+                    if answer.writers.contains(&writer) { continue; }
+                    if answer.writers.len() < cap { answer.writers.push(writer); }
+                    else { answer.truncated = true; }
+                }
+                answer.truncated |= shape.truncated;
+                super::join_conditions(&mut answer.conditions, shape.conditions);
+                Some(answer)
+            }
+            (answer, None) | (None, answer) => answer,
+        }
+    }
+
+    fn query_keys(
+        &self, item: &Collected, site: &IndirectSite, (image, initial_data): (Option<&ReadOnlyImage<'_>>, Option<&ReadOnlyImage<'_>>),
+        cap: usize, decode: &dyn Fn(u64) -> Option<Address>,
     ) -> Option<Answer> {
         let slot = match site.origin {
             Some(Origin::Slot { offset, access, linked_table: None, .. }) => Some((offset, access)),
@@ -267,6 +385,12 @@ impl<'a> Index<'a> {
         };
         let at = item.callbacks.loads.binary_search_by_key(&site.block, |&(block, _)| block).ok()?;
         let (_, key) = &item.callbacks.loads[at];
+        if let Key::Cell(loc) = key
+            && item.callbacks.initial_alignment(site.block)
+                .is_some_and(|align| !loc.base.is_multiple_of(u64::from(align)))
+        {
+            return None;
+        }
         let reason = match (key, slot) {
             (Key::Cell(_), Some(_)) => "mutable_global_dispatch_slot",
             (Key::Cell(_), None) => return None,
@@ -274,7 +398,7 @@ impl<'a> Index<'a> {
             (Key::Shape { .. }, None) => "shape_scoped_callback_field",
         };
         let charge = |steps| self.charge(steps).then_some(());
-        let mut answer = Answer { targets: BTreeSet::new(), initial_only: None, writers: Vec::new(), conditions: CodePtrConditions::default(), truncated: false, reason };
+        let mut answer = Answer::new(reason);
         if let (Key::Cell(loc), Some((offset, access)), Some(data)) = (key, slot, initial_data)
             && loc.stride == 0 && u16::from(loc.bytes) * 8 == access.width.bits()
             && self.charge(2)
@@ -285,50 +409,57 @@ impl<'a> Index<'a> {
             && let Some(target) = decode(raw)
         {
             answer.targets.insert(target);
-            answer.initial_only = Some(target);
+            answer.initial.insert(target);
             answer.conditions.initial_data_section = true;
             answer.reason = "initial_data_callback_table_slot";
         }
         let mut add = |writer: &Writer| -> Option<()> {
             charge(1)?;
-            let (base, raw) = match slot {
+            let (base, raw, initialized) = match slot {
                 Some((offset, access)) if writer.table && offset >= 0 => {
                     let width = u64::from(access.width.bits() / 8);
                     if width == 0 || !offset.unsigned_abs().is_multiple_of(width) || offset.unsigned_abs() / width >= 64 { return Some(()); }
                     let Some(base) = writer.value.checked_add_signed(offset) else { return Some(()) };
-                    let Some(image) = image else { return Some(()) };
-                    let word = ir_core::ast::Access { align: width as u16, ..access };
-                    for i in 0..offset.unsigned_abs() / width {
-                        charge(1)?;
-                        let at = writer.value + i * width;
-                        if !image.read(at, word).is_some_and(|bits| {
-                            let raw = bits.low_u64();
-                            raw == 0 || decode(raw).is_some() || i == 0 && u32::try_from(raw).is_ok()
-                        }) { return Some(()); }
-                    }
-                    let Some(raw) = image.read(base, access) else { return Some(()) };
-                    (base, raw.low_u64())
+                    let word = Access { align: width as u16, ..access };
+                    let valid_prefix = |image: &ReadOnlyImage<'_>| -> Option<bool> {
+                        for i in 0..offset.unsigned_abs() / width {
+                            charge(1)?;
+                            let at = writer.value + i * width;
+                            if !image.read(at, word).is_some_and(|bits| {
+                                let raw = bits.low_u64();
+                                raw == 0 || decode(raw).is_some() || i == 0 && u32::try_from(raw).is_ok()
+                            }) { return Some(false); }
+                        }
+                        Some(true)
+                    };
+                    let (raw, initialized) = if let Some(data) = initial_data
+                        && let Some(raw) = table_word(data, writer.value, offset, access)
+                    {
+                        if !valid_prefix(data)? { return Some(()); }
+                        (raw, true)
+                    } else {
+                        let Some(image) = image else { return Some(()) };
+                        let Some(raw) = image.read(base, access) else { return Some(()) };
+                        if !valid_prefix(image)? { return Some(()); }
+                        (raw.low_u64(), false)
+                    };
+                    (base, raw, initialized)
                 }
                 None if !writer.table => {
                     let Key::Shape { field, .. } = key else { return Some(()) };
-                    (field.offset as u64, writer.value)
+                    (field.offset as u64, writer.value, false)
                 }
                 _ => return Some(()),
             };
             let Some(target) = decode(raw) else { return Some(()) };
             answer.targets.insert(target);
-            if answer.initial_only == Some(target) { answer.initial_only = None; }
-            if answer.targets.len() > MAX_ALTERNATIVES { return None; }
-            super::join_conditions(&mut answer.conditions, writer.conditions);
-            let Site::Inst(block, instruction) = writer.site else { return Some(()) };
-            if answer.writers.len() < cap {
-                answer.writers.push(FieldWriter {
-                    function: writer.function.into(), source: writer.source, block: block.0, instruction, target: target.into(),
-                    base, stride: 0, count: Some(1), parameter: None, conditions: writer.conditions,
-                });
-            } else {
-                answer.truncated = true;
+            if initialized {
+                answer.initial.insert(target);
+                answer.conditions.initial_data_section = true;
+                answer.reason = "initial_data_callback_table_slot";
             }
+            if answer.targets.len() > MAX_ALTERNATIVES { return None; }
+            answer.record_writer(writer, target, base, cap);
             Some(())
         };
         match key {
@@ -364,6 +495,34 @@ mod tests {
     fn at(pc: u64) -> Address { Address { context: ContextId(0), pc } }
 
     #[test]
+    fn writable_cycle_deduplicates_witnesses_before_the_cap() -> Result<(), String> {
+        use ir_analysis::codeptr::{InitialHead, InitialLink};
+        let cell = Location::cell(0x700, 8, false);
+        let access = Access { width: Width::B64, endian: Endian::Little, align: 8 };
+        let read = Some(InitialRead { offset: 0, access });
+        let path = InitialDispatch {
+            target: InitialRead { offset: 8, access },
+            heads: vec![InitialHead { node: 0, cell, align: 8 }],
+            links: vec![InitialLink { from: 0, to: 1, read }, InitialLink { from: 1, to: 0, read }],
+            conditions: Default::default(),
+        };
+        let index = Index { cells: BTreeMap::from([(cell, (0..2).map(|i| Writer {
+            function: at(0x500), site: Site::Inst(BlockId(0), i), source: None,
+            value: 0x800, table: true, conditions: CodePtrConditions::default(),
+        }).collect())]), ..Default::default() };
+        let table = [0x900u64, 0x100].map(u64::to_le_bytes).concat();
+        let back = 0x800u64.to_le_bytes();
+        let ro = [(0x800, table.as_slice())];
+        let rw = [(0x900, back.as_slice())];
+        let answer = index.initial_dispatch(&path, (Some(&ReadOnlyImage::new(&ro)?), Some(&ReadOnlyImage::new(&rw)?)),
+            2, &|raw| (raw == 0x100).then(|| at(raw))).ok_or("missing callback")?;
+        assert_eq!(answer.initial, BTreeSet::from([at(0x100)]));
+        assert_eq!(answer.writers.iter().map(|w| w.instruction).collect::<Vec<_>>(), [0, 1]);
+        assert!(!answer.truncated);
+        Ok(())
+    }
+
+    #[test]
     fn initial_fields_do_not_scan_unbounded_or_oversized_patterns() -> Result<(), String> {
         let bytes = [0x100u64; MAX_INITIAL_WORDS as usize + 1].map(u64::to_le_bytes).concat();
         let spans = [(0x200, bytes.as_slice())];
@@ -376,6 +535,136 @@ mod tests {
         assert_eq!(index.initial_field(loc(None), 8, &data, &decode), None);
         assert_eq!(table_word(&data, 0x200, MAX_INITIAL_WORDS as i64 * 8,
             Access { width: Width::B64, endian: Endian::Little, align: 8 }), None);
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_global_head_reads_immutable_struct_without_a_code_prefix() -> Result<(), String> {
+        use ir_analysis::codeptr::{InitialHead, InitialDispatch, InitialRead};
+        let word = Access { width: Width::B64, endian: Endian::Big, align: 8 };
+        let cell = Location::cell(0x701, 8, true);
+        let owner = at(0x300);
+        let writer = at(0x400);
+        let target = at(0x500);
+        let site = IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(ContextId(0))),
+            origin: Some(Origin::Slot { offset: 0x70, access: word, vptr: None, linked_table: None }),
+            conditions: ir_analysis::codeptr::Conditions { stack_frame: true, ..Default::default() }, extension: None };
+        let write = Site::Inst(BlockId(0), 0);
+        let collected = BTreeMap::from([
+            (writer, Collected { callbacks: Facts { stores: vec![(write, Key::Cell(cell), 0x800, true)], ..Default::default() },
+                facts: Default::default(), sources: BTreeMap::new(), writer_sources: BTreeMap::new(), discovery: Default::default() }),
+            (owner, Collected { facts: ir_analysis::codeptr::Facts {
+                sites: vec![site], initial_dispatches: vec![(BlockId(0), InitialDispatch {
+                    target: InitialRead { offset: 0x70, access: word }, heads: vec![InitialHead { node: 0, cell, align: 1 }],
+                    links: Vec::new(), conditions: Default::default(),
+                })], ..Default::default() },
+                callbacks: Default::default(), sources: BTreeMap::from([(BlockId(0), owner.into())]),
+                writer_sources: BTreeMap::new(), discovery: Default::default() }),
+        ]);
+        let mut bytes = [0xff; 0x78];
+        bytes[0x70..].copy_from_slice(&target.pc.to_be_bytes());
+        let spans = [(0x800, bytes.as_slice())];
+        let image = ReadOnlyImage::new(&spans)?;
+        let run = |collected: &BTreeMap<Address, Collected>| super::super::join(collected, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry == target, &|pc| pc == target.pc, Some(&image),
+            &|addr| CodePtrConditions { declared_body: addr == writer, ..Default::default() },
+            &BTreeMap::new(), None, None);
+        let joined = run(&collected);
+        let row = &joined.records[&owner][0];
+        assert_eq!((row.completeness, row.targets.as_slice()), (Completeness::Corroborated, &[target.into()][..]));
+        assert!(!row.evidence.conditions.initial_data_section && row.evidence.conditions.stack_frame
+            && row.evidence.conditions.declared_body);
+        assert!(!joined.edges[&owner].iter().any(|edge| edge.kind == EdgeKind::IndirectInitialData));
+        let index = crate::Index { functions: vec![crate::FunctionSummary {
+            entry: owner.into(), name: "reader".into(), calls: joined.edges[&owner].clone(),
+            indirect_sites: Some(vec![row.clone()]), ..Default::default()
+        }], ..Default::default() };
+        let mut text = Vec::new();
+        index.query("--indirect-sites", Some("reader"), &mut text)?;
+        assert!(!String::from_utf8_lossy(&text).contains("writable"));
+        let writable = super::super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry == target, &|pc| pc == target.pc, None, &|_| Default::default(),
+            &BTreeMap::new(), None, Some(&image));
+        assert_eq!(writable.edges[&owner][0].kind, EdgeKind::IndirectInitialData);
+        assert!(writable.records[&owner][0].evidence.conditions.initial_data_section);
+        let mut crowded = collected.clone();
+        let reader = crowded.get_mut(&owner).ok_or("missing reader")?;
+        let targets: Vec<_> = (0x1000..0x1400).map(at).collect();
+        for n in 1..=4 {
+            reader.facts.sites.push(IndirectSite {
+                block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))), extension: None,
+                conditions: Default::default(), origin: Some(Origin::Table {
+                    location: Location::cell(0x900, 8, true), targets: targets.clone(), exhaustive: true,
+                }),
+            });
+        }
+        let full = super::super::join(&crowded, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry == target || (0x1000..0x1400).contains(&entry.pc), &|pc| pc == target.pc,
+            None, &|_| Default::default(), &BTreeMap::new(), None, Some(&image));
+        let rows = &full.records[&owner];
+        assert_eq!(rows[0].reason.as_deref(), Some("target_budget_capped"));
+        assert!(rows[1..].iter().all(|row| row.completeness == Completeness::Exhaustive && row.targets.len() == 1024));
+        let reader = crowded.get_mut(&owner).ok_or("missing reader")?;
+        for site in &mut reader.facts.sites[1..] {
+            if let Some(Origin::Table { targets, .. }) = &mut site.origin { targets[0] = targets[1]; }
+        }
+        let run_budget = |collected: &BTreeMap<Address, Collected>| super::super::join(collected, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry == target || (0x1000..0x1400).contains(&entry.pc), &|pc| pc == target.pc,
+            None, &|_| Default::default(), &BTreeMap::new(), None, Some(&image));
+        assert_eq!(run_budget(&crowded).records[&owner][0].targets, [target.into()]);
+        let reader = crowded.get_mut(&owner).ok_or("missing reader")?;
+        reader.facts.sites[4].transfer = None;
+        reader.facts.sites[4].origin = None;
+        reader.discovery.calls.insert(BlockId(4), (0..1027).map(|i| (Address {
+            context: ContextId(i % 2), pc: 0x1000 + u64::from(i),
+        }, true)).collect());
+        let mixed_contexts = run_budget(&crowded);
+        assert!(mixed_contexts.records[&owner][0].targets.is_empty());
+        assert_eq!(mixed_contexts.records[&owner][4].completeness, Completeness::Exhaustive);
+        assert_eq!(mixed_contexts.records[&owner][4].targets.len(), 1027);
+        let mut mixed = collected.clone();
+        mixed.get_mut(&owner).ok_or("missing reader")?.callbacks.loads.push((BlockId(0), Key::Cell(cell)));
+        mixed.get_mut(&writer).ok_or("missing writer")?.callbacks.stores.push((write, Key::Cell(cell), 0x900, true));
+        let other = at(0x600);
+        let head = [0; 0x70];
+        let slot_bytes = other.pc.to_be_bytes();
+        let spans = [(0x900, head.as_slice()), (0x970, slot_bytes.as_slice())];
+        let ro = ReadOnlyImage::new(&spans)?;
+        let merged = super::super::join(&mixed, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry == target || entry == other, &|pc| pc == target.pc || pc == other.pc,
+            Some(&ro), &|_| Default::default(), &BTreeMap::new(), None, Some(&image));
+        assert_eq!(merged.records[&owner][0].targets, [target.into(), other.into()]);
+        assert_eq!(merged.records[&owner][0].evidence.writers.len(), 2);
+        let index = crate::Index { functions: vec![crate::FunctionSummary {
+            entry: owner.into(), name: "mixed_reader".into(), calls: merged.edges[&owner].clone(),
+            indirect_sites: Some(merged.records[&owner].clone()), ..Default::default()
+        }], ..Default::default() };
+        for (addr, writable) in [("0x500", true), ("0x600", false)] {
+            let mut out = Vec::new();
+            index.query("--xrefs", Some(addr), &mut out)?;
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.contains("corroborated"), "{text}");
+            assert_eq!(text.contains("initial_data_section_not_exhaustive"), writable, "{text}");
+        }
+        let mut capped = collected.clone();
+        let reader = capped.get_mut(&owner).ok_or("missing reader")?;
+        reader.callbacks.loads.push((BlockId(0), Key::Cell(cell)));
+        let path = &mut reader.facts.initial_dispatches[0].1;
+        // An unsupported graph offset must not discard the separately observed slot.
+        path.target.offset = MAX_INITIAL_WORDS as i64 * 8;
+        let mut prefix = [0; 0x78];
+        prefix[0x70..].copy_from_slice(&target.pc.to_be_bytes());
+        let ranges = [(0x800, prefix.as_slice())];
+        let readonly = ReadOnlyImage::new(&ranges)?;
+        let fallback = super::super::join(&capped, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry == target, &|pc| pc == target.pc, Some(&readonly), &|_| Default::default(),
+            &BTreeMap::new(), None, None);
+        assert_eq!(fallback.records[&owner][0].targets, [target.into()]);
+        assert_eq!(fallback.records[&owner][0].evidence.writers[0].base, 0x870);
+        assert_eq!(row.evidence.writers[0].base, 0x870);
+        let mut wrong_endian = collected;
+        wrong_endian.get_mut(&owner).ok_or("missing reader")?.facts.initial_dispatches[0].1.target.access.endian = Endian::Little;
+        assert!(run(&wrong_endian).records[&owner][0].targets.is_empty());
         Ok(())
     }
 
@@ -441,7 +730,9 @@ mod tests {
                 let sites = &joined.records[&owner];
                 assert_eq!(sites[0].completeness, Completeness::Exhaustive);
                 assert!(!sites[0].evidence.conditions.initial_data_section);
-                assert_eq!(sites[1].completeness, Completeness::Corroborated);
+                assert_eq!(sites[1].completeness, Completeness::Exhaustive);
+                assert_eq!(sites[1].targets, [owner.into()]);
+                assert!(!sites[1].evidence.conditions.initial_data_section);
             }
         }
         Ok(())
@@ -497,6 +788,14 @@ mod tests {
         assert!(rows[..3].iter().all(|r| r.completeness == Completeness::Corroborated));
         assert_eq!(rows[3].completeness, Completeness::Open);
         assert_eq!(joined.edges[&at(0xc0)][0].kind, EdgeKind::IndirectField);
+        let writable = super::super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry.pc >= 0x100, &|pc| pc >= 0x100, None, &|_| Default::default(), &BTreeMap::new(), None, Some(&image));
+        for row in &writable.records[&at(0xc0)][1..3] {
+            assert_eq!(row.targets, [at(0x118).into()]);
+            assert_eq!(row.completeness, Completeness::Corroborated);
+            assert!(row.evidence.conditions.initial_data_section);
+        }
+        assert_eq!(writable.edges[&at(0xc0)].iter().filter(|edge| edge.kind == EdgeKind::IndirectInitialData).count(), 2);
 
         let stores = &mut collected.get_mut(&at(0xa0)).ok_or("missing writer")?.callbacks.stores;
         stores.extend((0..MAX_ALTERNATIVES).rev().map(|n| (write, shape(24, 1), 0x300 + n as u64, false)));

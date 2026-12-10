@@ -1215,6 +1215,8 @@ impl LinkedLibrary {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildOptions<'a> {
+    /// Analysis contract. The discovery loader must use this same contract in
+    /// `ir_analysis::discover::Tails`, including for machine-return recognition.
     pub frame_contract: FrameContract,
     /// Permit guarded L2 proofs through proven ABI-private, naturally aligned
     /// plain RAM spills, including callee summaries restricted by those guards,
@@ -1712,7 +1714,7 @@ fn build_once(
             // Variants live as long as their generic scheme: a caller finds every
             // variant its callee built, whatever else ran before it.
             let mut global = format!(
-                "{fingerprint}\nvariants: scheme lifetime\nreference witnesses: local operands only\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
+                "{fingerprint}\nvariants: scheme lifetime\nreference witnesses: local operands only\ncallback joins: merged runtime initializer heads\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
                  {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.stack_pointer, abi.program_counter, abi.stack_alignment, abi.call_return_stack_adjust, abi.call_stack_home,
                 abi.pointer_width, abi.pointer_displacement, abi.return_address, abi.args, abi.results, abi.callee_saved,
@@ -2130,7 +2132,7 @@ fn build_once(
                                     && !analysis.unmodeled_calls.contains(&(a, block));
                                 codeptr::call_preserves_entry_vptr(callee, modeled, args, &analysis.frames[&a], abi)
                             };
-                            let shared = codeptr::Shared { abi, image, entry: &known_entry, entry_pc: &known_entry_pc,
+                            let shared = codeptr::Shared { abi, image, initial_data, entry: &known_entry, entry_pc: &known_entry_pc,
                                 trampolines: &*evaluations, dispatch: leaf_vtables.is_some(), preserves_entry_vptr: &preserves_entry_vptr };
                             evaluations.watch();
                             item.code = Some(codeptr::collect(a, &fs[&a], &analysis, sources, &shared,

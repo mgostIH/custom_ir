@@ -156,6 +156,40 @@ fn win64_home_spills_preserve_rbx_and_rsi_alongside_pushed_rdi() -> Result<(), S
     ), &[(RBX, 8, Width::B64), (RSI, 16, Width::B64), (RDI, -8, Width::B64)])
 }
 
+#[test]
+fn win64_copy_constructor_keeps_home_spill_across_argument_stores() -> Result<(), String> {
+    let copy = concat!(
+        "48 89 5c 24 10 ", // mov [rsp+0x10], rbx
+        "48 89 cb ",       // mov rbx, rcx
+        "48 89 53 08 ",    // mov [rbx+8], rdx
+        "48 8b 5c 24 10 ", // mov rbx, [rsp+0x10]
+        "c3",
+    );
+    assert_saves(copy, &[(RBX, 16, Width::B64)])?;
+    let body = lift(X86, CALLEE, copy)?;
+    for (abi, contract) in [
+        (&WIN64, FrameContract::StrictFlatMemory),
+        (&SYSV, FrameContract::AbiPrivateLocals),
+    ] {
+        let frame = recover_with_contract(&body, abi, contract)?;
+        assert_eq!(frame.slots[&(16, Width::B64)].lifetime, SlotLifetime::Escaping);
+        assert!(!frame.preserved_registers.contains(&RBX));
+    }
+    let caller = lift(X86, CALLER, concat!(
+        "53 ",                // push rbx
+        "48 89 cb ",          // mov rbx, rcx
+        "48 83 ec 20 ",       // sub rsp, 0x20
+        "e8 f3 0f 00 00 ",    // call 0x2000
+        "48 c7 43 10 07 00 00 00 ", // mov qword [rbx+16], 7
+        "48 83 c4 20 5b c3", // add rsp, 0x20; pop rbx; ret
+    ))?;
+    let fs = BTreeMap::from([(CALLER, caller), (CALLEE, body)]);
+    let effects = summarize(&fs, &analyze(&fs, &WIN64)?, &WIN64)?;
+    assert!(effects[&CALLER].out_writes.iter().any(|out| out.register == RCX && out.offset == 16
+        && out.value.and_then(|v| v.unsigned()) == Some((7, 7))), "{:?}", effects[&CALLER].out_writes);
+    Ok(())
+}
+
 const XMM_SPILLS: &str = concat!(
     "48 83 ec 48 ",       // sub rsp, 0x48
     "0f 29 74 24 30 ",    // movaps [rsp+0x30], xmm6
@@ -366,10 +400,14 @@ fn abi_home_slot_classification_requires_the_entire_access_inside_home() -> Resu
 }
 
 #[test]
-fn win64_home_spill_cannot_survive_unknown_stores_or_published_aliases() -> Result<(), String> {
+fn win64_home_spill_cannot_survive_published_aliases() -> Result<(), String> {
     for interference in [
-        "write_mem[bv64, le, align=1] %other, 0:bv64",
         "write_mem[bv64, le, align=1] %other, %home",
+        "write_mem[bv64, le, align=1] %other, %home\n\
+         %reload: bv64 = read_mem[bv64, le, align=1] %other\n\
+         write_mem[bv64, le, align=1] %reload, 0:bv64",
+        "%unknown_home: bv64 = add %home, %other\n\
+         write_mem[bv64, le, align=1] %other, %unknown_home",
         "write_reg[0, bv64] %home",
     ] {
         let mut body = parse(&format!("fn @spill() -> () {{
@@ -392,6 +430,36 @@ fn win64_home_spill_cannot_survive_unknown_stores_or_published_aliases() -> Resu
         let original = body.clone();
         mem2reg::promote(&mut body, &Provenance::new(), &WIN64)?;
         assert_eq!(body, original, "{interference}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_stores_preserve_home_only_under_the_win64_private_contract() -> Result<(), String> {
+    for address in ["sub %rcx, 8:bv64", "read_input[1, bv64]", "read_mem[bv64, le, align=8] %rcx"] {
+        let body = parse(&format!("fn @spill() -> () {{
+        entry:
+            %sp: bv64 = read_reg[4, bv64]
+            %home: bv64 = add %sp, 32:bv64
+            %saved: bv64 = read_reg[3, bv64]
+            write_mem[bv64, le, align=8] %home, %saved
+            write_reg[3, bv64] 0:bv64
+            %rcx: bv64 = read_reg[1, bv64]
+            %address: bv64 = {address}
+            write_mem[bv64, le, align=1] %address, 0:bv64
+            %restored: bv64 = read_mem[bv64, le, align=8] %home
+            write_reg[3, bv64] %restored
+            ret
+        }}"))?;
+        for (abi, contract, private) in [
+            (&WIN64, FrameContract::AbiPrivateLocals, true),
+            (&WIN64, FrameContract::StrictFlatMemory, false),
+            (&SYSV, FrameContract::AbiPrivateLocals, false),
+        ] {
+            let frame = recover_with_contract(&body, abi, contract)?;
+            assert_eq!(frame.slots[&(32, Width::B64)].lifetime,
+                if private { SlotLifetime::NonEscaping } else { SlotLifetime::Escaping }, "{address}");
+        }
     }
     Ok(())
 }

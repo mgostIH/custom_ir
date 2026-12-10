@@ -14,10 +14,149 @@ pub struct CallbackStore {
     pub cell: Option<Location>,
 }
 
+/// A checked load through an initializer object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InitialRead {
+    pub offset: i64,
+    pub access: Access,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InitialHead {
+    pub node: u8,
+    pub cell: Location,
+    pub align: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InitialLink {
+    pub from: u8,
+    pub to: u8,
+    /// `None` forwards a pointer along a reaching definition or phi edge.
+    pub read: Option<InitialRead>,
+}
+
+/// Observed pointer flow from exact global cells to a callback's base (node 0).
+/// Memory edges name observed link loads, not arbitrary pointer-like fields.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InitialDispatch {
+    pub target: InitialRead,
+    pub heads: Vec<InitialHead>,
+    pub links: Vec<InitialLink>,
+    pub conditions: Conditions,
+}
+
+impl InitialDispatch {
+    pub fn valid(&self) -> bool {
+        let width = self.target.access.width;
+        let node = |n: u8| usize::from(n) < MAX_WALK;
+        let access = |a: Access| a.width == width && a.align.is_power_of_two();
+        matches!(width.bits(), 32 | 64) && access(self.target.access)
+            && !self.heads.is_empty() && self.heads.len() + self.links.len() <= MAX_WALK
+            && self.heads.iter().all(|head| node(head.node) && head.cell.stride == 0
+                && u16::from(head.cell.bytes) * 8 == width.bits() && head.align.is_power_of_two())
+            && self.links.iter().all(|link| node(link.from) && node(link.to)
+                && link.read.is_none_or(|read| access(read.access)))
+    }
+}
+
+/// Split one constant displacement without inventing a field from variable
+/// arithmetic. Both operands already have the verified address width.
+fn pointer_operand<'a>(address: &'a Operand, definition: Option<&'a ir_core::ast::Inst>) -> (&'a Operand, i64) {
+    let Some(inst) = definition else { return (address, 0) };
+    let (base, k, negative) = match (&inst.op, inst.args.as_slice()) {
+        (Op::Binary(Binary::Add), [base @ Operand::Value(_), Operand::Imm(k)]
+            | [Operand::Imm(k), base @ Operand::Value(_)]) => (base, k, false),
+        (Op::Binary(Binary::Sub), [base @ Operand::Value(_), Operand::Imm(k)]) => (base, k, true),
+        _ => return (address, 0),
+    };
+    let shift = 64 - k.width().bits().min(64);
+    let raw = if negative { k.low_u64().wrapping_neg() } else { k.low_u64() };
+    (base, ((raw << shift) as i64) >> shift)
+}
+impl Trace<'_, '_, '_> {
+    fn split_pointer_operand<'a>(&'a self, address: &'a Operand) -> (&'a Operand, i64) {
+        let definition = if let Operand::Value(id) = address {
+            self.defs.get(id).map(|&(b, n)| &self.f.blocks[b.0 as usize].insts[n])
+        } else { None };
+        pointer_operand(address, definition)
+    }
+
+    pub(super) fn initial_dispatch(&self, target: Site) -> Option<InitialDispatch> {
+        let width = self.cx.abi.pointer_width;
+        if !matches!(width.bits(), 32 | 64) || self.is_frame_site(target) { return None; }
+        let Site::Inst(block, n) = target else { return None };
+        let load = |block: BlockId, n: usize| {
+            let inst = &self.f.blocks[block.0 as usize].insts[n];
+            let Op::ReadMem(access) = inst.op else { return None };
+            (access.width == width
+                && self.ranges.operand(block, &inst.args[0]).is_some_and(|v| v.width() == width))
+                .then(|| (access, &inst.args[0]))
+        };
+        let (access, addr) = load(block, n)?;
+        let (Operand::Value(base), offset) = self.split_pointer_operand(addr) else { return None };
+        let mut path = InitialDispatch { target: InitialRead { offset, access },
+            heads: Vec::new(), links: Vec::new(), conditions: Conditions::default() };
+        let mut nodes = [(*base, block); MAX_WALK];
+        let mut size = 1;
+        let mut budget = MAX_WALK;
+        let mut next = 0;
+        while next < size {
+            budget = budget.checked_sub(1)?;
+            let (id, block) = nodes[next];
+            let node = next as u8;
+            next += 1;
+            let mut add_parent = |base: &Operand, block, read| -> Option<()> {
+                let Operand::Value(base) = base else { return Some(()) };
+                let from = if let Some(i) = nodes[..size].iter().position(|&(id, _)| id == *base) {
+                    i
+                } else {
+                    *nodes.get_mut(size)? = (*base, block);
+                    size += 1;
+                    size - 1
+                };
+                path.links.push(InitialLink { from: from as u8, to: node, read });
+                Some(())
+            };
+            if self.defs.contains_key(&id) {
+                let operand = Operand::Value(id);
+                let (root, extension, conditions) = self.root(block, &operand);
+                path.conditions.stack_frame |= conditions.stack_frame;
+                path.conditions.open_call_preservation |= conditions.open_call_preservation;
+                let Root::Load(read) = root else { continue };
+                if extension.is_some() || self.is_frame_site(Site::Inst(read.block, read.index)) { continue; }
+                let Some((access, addr)) = load(read.block, read.index) else { continue };
+                if let Some(base) = (self.cx.constant)(Site::Inst(read.block, read.index))
+                    .or_else(|| self.constant(read.block, addr))
+                {
+                    let cell = Location::of(base, 0, Some(1), access)?;
+                    path.heads.push(InitialHead { node, cell, align: access.align });
+                } else {
+                    let (base, offset) = self.split_pointer_operand(addr);
+                    add_parent(base, read.block, Some(InitialRead { offset, access }))?;
+                }
+            } else {
+                let params = self.params.get_or_init(|| self.f.blocks.iter().enumerate().flat_map(|(n, body)| {
+                    body.params.iter().enumerate().map(move |(i, binding)| (binding.id, (BlockId(n as u32), i)))
+                }).collect());
+                let Some(&(at, i)) = params.get(&id) else { continue };
+                for &pred in &self.pred[at.0 as usize] {
+                    for (n, edge) in self.f.blocks[pred.0 as usize].term.edges().enumerate() {
+                        budget = budget.checked_sub(1)?;
+                        if edge.block == at && self.ranges.reachable_edge(self.f, pred, n) {
+                            add_parent(&edge.args[i], pred, None)?;
+                        }
+                    }
+                }
+            }
+        }
+        path.valid().then_some(path)
+    }
+}
 impl Trace<'_, '_, '_> {
     pub(super) fn callback_store(
         &self, site: Site, access: Access, value: &Operand, destination: Option<Location>,
-        code: &dyn Fn(u64) -> bool, facts: &mut Facts,
+        (code, initial_data): (&dyn Fn(u64) -> bool, Option<&ReadOnlyImage<'_>>), facts: &mut Facts,
     ) {
         let Site::Inst(block, _) = site else { return };
         let width = self.cx.abi.pointer_width;
@@ -39,7 +178,11 @@ impl Trace<'_, '_, '_> {
             self.callback_values(block, value, shift, width, &mut budget, &mut |raw| {
                 if code(raw) {
                     candidates.insert((raw, false));
-                } else if raw.is_multiple_of(bytes) && self.cx.image.is_some_and(|image| image.read(raw, word).is_some()) {
+                } else if raw != 0 && raw.is_multiple_of(bytes)
+                    && (self.cx.image.is_some_and(|image| image.read(raw, word).is_some())
+                        || initial_data.is_some_and(|data| data.read(raw, word).is_some()))
+                    && destination.is_none_or(|loc| loc.stride != 0 || loc.base.is_multiple_of(u64::from(access.align)))
+                {
                     candidates.insert((raw, true));
                 }
             });

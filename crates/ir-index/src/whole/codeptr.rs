@@ -140,6 +140,11 @@ impl Collected {
         if locations.any(|location| !(1..=8).contains(&location.bytes) || location.stride != 0 && location.count == Some(0)) {
             return Err("a code-pointer location names no cell".into());
         }
+        if !facts.initial_dispatches.is_sorted_by(|a, b| a.0 < b.0)
+            || facts.initial_dispatches.iter().any(|(_, path)| !path.valid())
+        {
+            return Err("invalid initializer pointer-flow evidence".into());
+        }
         self.callbacks.validate()
     }
 }
@@ -210,6 +215,7 @@ impl Discovered {
 pub(super) struct Shared<'a, 'i> {
     pub abi: &'a arch_common::Abi<'a>,
     pub image: Option<&'a ir_passes::ReadOnlyImage<'i>>,
+    pub initial_data: Option<&'a ir_passes::ReadOnlyImage<'i>>,
     pub entry: &'a dyn Fn(Address) -> bool,
     /// Whether a known entry starts at a PC in any execution context.
     pub entry_pc: &'a dyn Fn(u64) -> bool,
@@ -271,8 +277,12 @@ pub(super) fn collect(
         dispatch_loads: (!dispatch_loads.is_empty()).then_some(dispatch_loads),
     };
     let ranges = &analysis.ranges[&entry];
-    let facts = if shared.dispatch && let Some(source) = sources.get(&entry) {
-        codeptr::collect_dispatch(f, ranges, &cx, codeptr::DispatchContext { source, preserves_entry_vptr: shared.preserves_entry_vptr })
+    let dispatch = shared.dispatch.then(|| sources.get(&entry)).flatten()
+        .map(|source| codeptr::DispatchContext { source, preserves_entry_vptr: shared.preserves_entry_vptr });
+    let facts = if let Some(data) = shared.initial_data {
+        codeptr::collect_initialized(f, ranges, &cx, dispatch, data)
+    } else if let Some(dispatch) = dispatch {
+        codeptr::collect_dispatch(f, ranges, &cx, dispatch)
     } else {
         codeptr::collect(f, ranges, &cx)
     };
@@ -586,7 +596,7 @@ pub(super) fn join(
     let callback_targets = |item: &Collected, site: &IndirectSite, cap: usize,
                             primary: Option<&Rc<BTreeSet<Address>>>, row: &mut IndirectRecord| {
         let answer = callback_index.query(item, site, image, cap, &|raw| decode(site, raw), initial_data)?;
-        let initial_only = answer.initial_only.filter(|target| primary.is_none_or(|targets| !targets.contains(target)));
+        let initial = answer.initial;
         let targets = if let Some(primary) = primary {
             let Some(targets) = union_targets(primary, answer.targets, |work| callback_index.charge(work)) else {
                 row.evidence.writers_truncated = true;
@@ -602,7 +612,7 @@ pub(super) fn join(
         row.evidence.writers.extend(answer.writers);
         row.evidence.writers_truncated |= answer.truncated;
         join_conditions(&mut row.evidence.conditions, answer.conditions);
-        Some((targets, initial_only))
+        Some((targets, initial))
     };
     let table_layout = |
         table: u64,
@@ -1089,6 +1099,24 @@ pub(super) fn join(
     let no_discovery = BTreeMap::new();
     for (&function, item) in collected {
         let mut written = 0;
+        let proof_size = |site: &IndirectSite| {
+            let local = match &site.origin {
+                Some(Origin::Constant(_)) if site.conditions.is_empty() => 1,
+                Some(Origin::Table { exhaustive: true, targets, .. }) if site.conditions.is_empty() => {
+                    if targets.is_sorted_by(|a, b| a < b) { targets.len() }
+                    else { targets.iter().collect::<BTreeSet<_>>().len() }
+                }
+                _ => 0,
+            };
+            let discovered = if !matches!(site.transfer, Some(Transfer::Trampoline(_))) {
+                item.discovery.calls.get(&site.block).filter(|targets| targets.values().all(|&proved| proved))
+                    .map_or(0, BTreeMap::len)
+            } else { 0 };
+            local.max(discovered)
+        };
+        let mut reserved = item.discovery.jumps.iter().filter(|jump| jump.closed).map(|jump| jump.targets.len())
+            .chain(item.facts.sites.iter().map(proof_size))
+            .fold(item.discovery.folded_calls.len(), usize::saturating_add);
         let mut written_writers = 0;
         let rows = records.entry(function).or_insert_with(Vec::new);
         let tail_sites: BTreeMap<BlockId, &IndirectSite> = item.facts.tail_sites.iter().map(|s| (s.block, s)).collect();
@@ -1156,7 +1184,8 @@ pub(super) fn join(
                         (Some(kind), Some(targets), None)
                     }
                     None => {
-                        if let Some((targets, _)) = callback_targets(item, site, cap, None, &mut row) {
+                        if let Some((targets, initial)) = callback_targets(item, site, cap, None, &mut row) {
+                            initial_only = initial;
                             row.origin = SiteOrigin::Field;
                             conditional |= row.evidence.conditions.abi();
                             targets_seen.extend(targets.iter().copied());
@@ -1179,7 +1208,7 @@ pub(super) fn join(
                     local.len()
                 };
                 let count = jump.targets.len() + added;
-                if reserve_targets(&mut written, count, &mut profile, &mut row) {
+                if reserve_with_pending(&mut written, reserved, count, &mut profile, &mut row) {
                     written_writers += row.evidence.writers.len();
                     if count != 0 {
                         if count != 1 && row.evidence.linked_table.take().is_some() {
@@ -1208,7 +1237,9 @@ pub(super) fn join(
                 rows.push(row);
                 continue;
             }
-            if reserve_targets(&mut written, jump.targets.len(), &mut profile, &mut row) {
+            if jump.closed { reserved = reserved.saturating_sub(jump.targets.len()); }
+            let pending = if jump.closed { 0 } else { reserved };
+            if reserve_with_pending(&mut written, pending, jump.targets.len(), &mut profile, &mut row) {
                 row.targets.extend(jump.targets.iter().copied().map(Pc::from));
                 if jump.closed {
                     row.completeness = Completeness::Exhaustive;
@@ -1228,6 +1259,7 @@ pub(super) fn join(
             let mut row = IndirectRecord { block: Some(block.0), source, kind: SiteKind::ComputedCall,
                 origin: SiteOrigin::Constant, completeness: Completeness::Open, location: None, targets: Vec::new(), reason: None,
                 evidence: IndirectEvidence::default() };
+            reserved = reserved.saturating_sub(1);
             if reserve_targets(&mut written, 1, &mut profile, &mut row) {
                 row.targets.push(Pc::from(target));
                 row.completeness = Completeness::Exhaustive;
@@ -1235,6 +1267,8 @@ pub(super) fn join(
             rows.push(row);
         }
         for site in &item.facts.sites {
+            let proof = proof_size(site);
+            reserved = reserved.saturating_sub(proof);
             profile.sites += 1;
             let origin = match &site.origin {
                 Some(Origin::Constant(_)) => SiteOrigin::Constant,
@@ -1360,7 +1394,8 @@ pub(super) fn join(
                 }
                 None => {
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                    if let Some((targets, _)) = callback_targets(item, site, cap, None, row) {
+                    if let Some((targets, initial)) = callback_targets(item, site, cap, None, row) {
+                        initial_only = initial;
                         row.origin = SiteOrigin::Field;
                         profile.field += 1;
                         conditional |= row.evidence.conditions.abi();
@@ -1373,15 +1408,30 @@ pub(super) fn join(
                 }
             };
             let mut kind = if conditional { kind.map(|_| EdgeKind::IndirectAbi) } else { kind };
-            let local = targets.as_deref().unwrap_or(&no_targets);
+            let mut local = targets.as_deref().unwrap_or(&no_targets);
             let discovered = if row.kind == SiteKind::ComputedCall {
                 item.discovery.calls.get(&site.block).unwrap_or(&no_discovery)
             } else {
                 &no_discovery
             };
+            // Runtime initializer candidates cannot contradict a separately
+            // established exhaustive transfer. Do not spend the site's target
+            // allowance on those candidates or attach their premises to the proof.
+            if (row.evidence.conditions.initial_data_section || row.reason.as_deref() == Some("runtime_head_callback_table_slot"))
+                && !discovered.is_empty()
+                && discovered.values().all(|&proved| proved)
+            {
+                local = &no_targets;
+            }
             let count = local.len() + discovered.keys().filter(|&t| !local.contains(t)).count();
             profile.unsourced += usize::from(row.source.is_none());
-            if !reserve_targets(&mut written, count, &mut profile, row) {
+            let local_complete = !conditional && matches!(origin, SiteOrigin::Constant | SiteOrigin::Table)
+                && count == local.len();
+            let discovery_complete = row.reason.as_deref() != Some("receiver_scoped_readonly_dispatch_slot")
+                && count == discovered.len() && discovered.values().all(|&proved| proved);
+            let exhaustive = discovery_complete || local_complete && !row.evidence.conditions.initial_data_section;
+            let pending = if exhaustive { 0 } else { reserved };
+            if !reserve_with_pending(&mut written, pending, count, &mut profile, row) {
                 row.evidence.writers_truncated |= !row.evidence.writers.is_empty();
                 row.evidence.writers.clear();
                 row.evidence.linked_table = None;
@@ -1397,11 +1447,7 @@ pub(super) fn join(
                 }.into());
                 continue;
             }
-            let local_complete = !conditional && matches!(origin, SiteOrigin::Constant | SiteOrigin::Table)
-                && count == local.len();
-            let discovery_complete = row.reason.as_deref() != Some("receiver_scoped_readonly_dispatch_slot")
-                && count == discovered.len() && discovered.values().all(|&proved| proved);
-            if discovery_complete || local_complete && !row.evidence.conditions.initial_data_section {
+            if exhaustive {
                 if discovery_complete && (!local_complete || row.evidence.conditions.initial_data_section) {
                     written_writers -= row.evidence.writers.len();
                     row.origin = SiteOrigin::Unclassified;
@@ -1496,6 +1542,15 @@ fn reserve_targets(written: &mut usize, count: usize, profile: &mut IndirectProf
     }
     *written += count;
     true
+}
+
+fn reserve_with_pending(written: &mut usize, pending: usize, count: usize, profile: &mut IndirectProfile, row: &mut IndirectRecord) -> bool {
+    if count > (MAX_FUNCTION_EDGES - *written).saturating_sub(pending) {
+        profile.truncated += 1;
+        row.reason = Some("target_budget_capped".into());
+        return false;
+    }
+    reserve_targets(written, count, profile, row)
 }
 
 /// The joined indirect-call evidence.

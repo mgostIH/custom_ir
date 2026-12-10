@@ -123,9 +123,8 @@ macro_rules! query_usage {
         --failures                 Failed functions grouped by failure reason\n    \
         --indirect-tables [SELECTOR] Code-pointer tables and fields, with owning callers and targets\n    \
         --indirect-sites [TARGET]   Indirect transfers by function; --open-only selects sites without candidates\n    \
-        --witness-limit N          Show up to N witnesses per field, or N sites and targets per location\n                                   \
-        (default 3; 0 counts only)\n      \
-        --all-witnesses            Show every witness (also with --indirect-tables)\n    \
+        --witness-limit N          Cap witnesses (default 3; --xrefs caps only possible unbounded overlaps, default 5)\n      \
+        --all-witnesses            Show every witness (also with --xrefs and --indirect-tables)\n    \
         Further witness filters (only for --who-touches / --global-struct):\n      \
         --include-possible         Show possible strided overlaps and anchored unknown addresses\n      \
         --selector-breakdown       Show observed constant-selector evidence at known direct callers (not exhaustive)\n      \
@@ -560,13 +559,14 @@ impl IndexOptions {
             return Err("--max-depth requires --transitive-effects or --call-paths".into());
         }
         let tables = sites || reach || result.queries.iter().any(|(flag, _)| flag == "--indirect-tables");
+        let xrefs = result.queries.iter().any(|(flag, _)| flag == "--xrefs");
         if !globals && (result.witnesses.include_possible || result.witnesses.direction != Direction::Any
             || result.witnesses.offset.is_some() || result.witnesses.selector_breakdown) {
             return Err("witness filters require --who-touches or --global-struct".into());
         }
-        if !globals && !tables && (result.witnesses.all || result.witnesses.limit.is_some()) {
+        if !globals && !tables && !xrefs && (result.witnesses.all || result.witnesses.limit.is_some()) {
             return Err("--all-witnesses and --witness-limit require --who-touches, --global-struct, --indirect-tables, \
-                --transitive-effects or --call-paths".into());
+                --transitive-effects, --call-paths or --xrefs".into());
         }
         if result.witnesses.all && result.witnesses.limit.is_some() {
             return Err("--all-witnesses and --witness-limit are mutually exclusive".into());

@@ -505,6 +505,8 @@ enum Link {
 /// every relation and distinct interface colors matter: e.g. equally typed fields of
 /// disconnected arguments are not equivalent. Each separate instantiation is fresh.
 fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<Node> {
+    let identity = || (0..g.count).map(Node).collect();
+    if g.count == roots.len() { return identity(); }
     let mut pins = vec![None; g.count];
     for &n in roots {
         pins[n.0] = Some(n);
@@ -557,6 +559,7 @@ fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<N
             }
         }
     }
+    if pins.iter().all(Option::is_some) { return identity(); }
     // A pin is already a singleton partition: it will never be refined.
     // Unpinned neighbors still see the pin's distinct color.
     let mut relations = vec![Vec::new(); g.count];

@@ -808,6 +808,88 @@ fn writable_struct_initializers_corroborate_only_observed_callback_loads() -> Re
 }
 
 #[test]
+fn runtime_head_joins_initialized_callbacks_and_replays_identically() -> Result<(), String> {
+    const WRITER: u64 = 0x4800;
+    const HEAD: u64 = 0x300_0000;
+    const FIRST: u64 = HEAD + 0x10;
+    const SECOND: u64 = FIRST + 0x80;
+    let reader = |align| format!("fn @reader() -> () {{
+        entry:
+            %head: bv32 = read_mem[bv32, le, align=4] {HEAD}:bv32
+            jump test(%head)
+        test(%node: bv32):
+            %pick: bv1 = read_input[1, bv1]
+            br_if %pick, invoke, advance
+        advance:
+            %next_ptr: bv32 = add %node, 8:bv32
+            %next: bv32 = read_mem[bv32, le, align=4] %next_ptr
+            jump test(%next)
+        invoke:
+            %slot: bv32 = add %node, 112:bv32
+            %method: bv32 = read_mem[bv32, le, align={align}] %slot
+            call 0:bv32, %method, done
+        done: ret
+    }}");
+    let writer = format!("fn @writer() -> () {{
+        entry:
+            write_mem[bv32, le, align=4] {HEAD}:bv32, {FIRST}:bv32
+            ret
+    }}");
+    let leaf = "fn @method() -> () {\nentry:\nret\n}";
+    let entries = BTreeMap::from([named(MAIN, "reader"), named(WRITER, "writer"),
+        named(CALLEE, "first"), named(OTHER, "second")]);
+    let encode = |rows, products: whole::Products| -> Result<Vec<u8>, String> {
+        let mut index = cause_index(rows);
+        index.reuse = Some(ir_index::ReuseTable {
+            fingerprint: "runtime initializer test".into(), schedule: products.schedule, evicted: products.evicted,
+            evaluations_refused: products.evaluations_refused, components: products.components,
+        });
+        let mut bytes = Vec::new();
+        index.write(&mut bytes)?;
+        Ok(bytes)
+    };
+    for (next, first, align, expected) in [(SECOND, CALLEE, 4, &[CALLEE, OTHER][..]),
+        (FIRST, CALLEE, 4, &[CALLEE][..]), (SECOND, FIRST, 4, &[OTHER][..]), (SECOND, CALLEE, 512, &[][..])]
+    {
+        let body = reader(align);
+        let programs = [(MAIN, body.as_str()), (WRITER, writer.as_str()), (CALLEE, leaf), (OTHER, leaf)];
+        let mut bytes = [0; 0x110];
+        for (addr, value) in [(FIRST + 8, next), (FIRST + 112, first), (SECOND + 112, OTHER)] {
+            let offset = (addr - HEAD) as usize;
+            bytes[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        }
+        let spans = [(HEAD, bytes.as_slice())];
+        let loader = |entry| discover(&[entry], &AAPCS, &[], Limits { max_functions: 1, ..Limits::default() },
+            |entry| sourced(entry, &programs), None);
+        let build = |jobs, reuse| whole::build_exporting(&entries, &AAPCS, &[], Limits::default(),
+            whole::BuildOptions { initial_data: &spans, jobs, reusable: Some("runtime initializer test"), reuse,
+                discover: Some(whole::Discoverer(&loader)), ..Default::default() }, loader);
+        let (rows, _, products) = build(1, None)?;
+        let row = summary(&rows, MAIN);
+        let [site] = row.indirect_sites.as_deref().ok_or("missing computed call")? else {
+            return Err("expected exactly one computed call".into());
+        };
+        let targets: Vec<_> = expected.iter().map(|&pc| Pc::from(at(pc))).collect();
+        assert_eq!(site.targets, targets, "{site:?}");
+        assert_eq!(site.evidence.conditions.initial_data_section, !targets.is_empty());
+        assert_eq!(site.completeness, if targets.is_empty() { Completeness::Open } else { Completeness::Corroborated });
+        let edges: Vec<_> = row.calls.iter().filter(|edge| edge.kind == ir_index::EdgeKind::IndirectInitialData)
+            .map(|edge| edge.target).collect();
+        assert_eq!(edges, targets);
+        if expected.len() == 2 {
+            let cold = encode(rows, products)?;
+            let (rows, _, products) = build(12, None)?;
+            assert_eq!(encode(rows, products)?, cold);
+            let prior = Index::read(cold.as_slice())?.reuse.ok_or("no reuse records")?;
+            let (rows, profile, products) = build(12, Some(&prior))?;
+            assert_eq!(encode(rows, products)?, cold);
+            assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (4, 0, false));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn native_reads_and_writes_are_delegated_without_changing_local_counts() -> Result<(), String> {
     let caller = "fn @caller() -> () {
         entry:

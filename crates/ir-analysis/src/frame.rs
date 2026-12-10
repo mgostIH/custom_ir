@@ -17,8 +17,8 @@ pub use webs::ScopedSlot;
 /// ABI isolation assumptions used for prologue spills and incoming home space.
 pub const PROLOGUE_SPILL_CONTRACT: &str = "conforming callees do not clobber the caller's prologue \
     return-address or callee-saved spill slots, or the return address its call pushed, through an unrelated lower-local pointer; \
-    incoming ABI home space is callee-owned and not shared through incoming arguments; \
-    unknown stores, published aliases, or overlapping outgoing frames may clobber it";
+    unrelated ordinary stores do not alias unescaped local bytes below entry SP or callee-owned incoming home space; \
+    stack-derived aliases, overlapping outgoing frames or tail calls, and strict flat memory do not provide this isolation";
 
 /// Whether a body may stand in for the code a call reaches and end in a bare
 /// `ret`: only where the ABI's machine return leaves the stack pointer where
@@ -84,13 +84,12 @@ pub fn check_replacement_return(body: &Function, abi: &Abi<'_>) -> Result<(), St
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum FrameContract {
     /// Assume an ABI-conforming, downward-growing stack and ordinary byte-addressed RAM.
-    /// Unrelated ordinary stores do not alias unescaped local bytes below entry SP.
-    /// The ABI's incoming home space belongs to this activation:
+    /// Unrelated ordinary stores do not alias unescaped local bytes below entry SP
+    /// or unescaped callee-owned ABI home space
     /// `[entry SP + return adjustment, entry SP + return adjustment + home size)`.
-    /// An explicit premise is that incoming arguments do not alias these
-    /// callee-owned bytes. Slots must fit wholly inside the interval. Their
-    /// entry contents are unknown. Unknown stores may alias them, and publishing a potentially
-    /// aliasing stack address prevents isolation.
+    /// Slots must fit wholly inside that interval; their entry contents are unknown.
+    /// Published stack aliases and overlapping outgoing frames or tail calls can
+    /// clobber home space. Strict flat memory makes no isolation assumption.
     ///
     /// ABI calls preserve only the part still allocated at the call outside the
     /// *outgoing* argument home area. ABI argument registers and the explicit call
@@ -882,7 +881,7 @@ fn call_stack_floor(regs: &Registers, abi: &Abi<'_>, contract: FrameContract) ->
 #[derive(Default)]
 struct Exposure {
     all: bool,
-    // Unknown stores may hit nonnegative slots even in callee-owned home space.
+    // Unknown ordinary stores may hit storage outside private local slots.
     unknown_store: bool,
     // A tail call can pass our own home space on to its callee.
     tail_floor: Option<i64>,
@@ -1068,7 +1067,7 @@ impl Exposure {
                     None => self.all = true,
                 },
                 Some(Fact::StackUnknown | Fact::CanaryXor(_)) => self.all = true,
-                Some(Fact::Unknown | Fact::Const(_)) | None => (),
+                _ => (),
             }
         }
     }
@@ -1090,7 +1089,7 @@ impl Exposure {
 
     fn aliases(&self, slot: &Slot) -> bool {
         self.all
-            || (self.unknown_store && (slot.offset >= 0 || !slot.is_private_local()))
+            || (self.unknown_store && !slot.is_private_local())
             || self.floor.is_some_and(|floor| slot.offset < floor || !slot.is_private_local())
             || (slot.offset >= 0 && slot.kind == SlotKind::Local
                 && self.tail_floor.is_some_and(|floor| slot.offset < floor))
@@ -1828,3 +1827,4 @@ mod tests {
         Ok(())
     }
 }
+

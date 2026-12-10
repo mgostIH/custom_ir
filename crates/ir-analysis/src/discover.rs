@@ -404,16 +404,17 @@ pub(crate) fn discover_for_check(
     resolver: Option<&mut dyn IndirectResolver>,
     observe_terminators: bool,
 ) -> Result<Discovery, String> {
+    // Proof preparation can select strict flat memory after discovery.
+    let tails = Tails { contract: frame::FrameContract::StrictFlatMemory, ..Tails::REFUSED };
     discover_inner(&[entry], abi, readonly, limits, |_, address| decode(address), resolver,
-        &ObservedTargets::default(), &[], Declared::NONE, Tails::REFUSED, observe_terminators)
+        &ObservedTargets::default(), &[], Declared::NONE, tails, observe_terminators)
 }
 
 /// Like [`discover`], but the decoder receives the function entry whose code
 /// extent it must respect. A bounded leaf probe uses its own callee entry;
 /// the caller's recovered destinations still use the caller's extent.
-/// `tails` names the image's other function entries, where a constant
-/// transfer, like one to an address the decoder refuses, may be a tail call
-/// (see [`discover`]).
+/// `tails` supplies both the frame contract for recognizing returns and the
+/// image's other function entries for recognizing constant tail transfers.
 pub fn discover_scoped(
     entries: &[Address],
     abi: &Abi<'_>,
@@ -1107,7 +1108,7 @@ impl Local {
                 }
                 if input.abi.return_address != arch_common::ReturnAddress::None
                     && returns.get_or_insert_with(|| frame::recover_verified(
-                        &linked.function, &input.abi, frame::FrameContract::default(), Some(self.entry.context),
+                        &linked.function, &input.abi, input.tails.contract, Some(self.entry.context),
                     ).ok()).as_ref().is_some_and(|frame| frame.machine_returns.contains_key(&id))
                 {
                     round.issues.push((source, None, DiagnosticKind::MachineReturn));
@@ -1464,4 +1465,26 @@ struct Round {
     dead: Vec<(Location, Address)>,
     returns: Vec<(Location, Address)>,
     issues: Vec<(Address, Option<Address>, DiagnosticKind)>,
+}
+
+#[cfg(test)]
+#[test]
+fn strict_discovery_keeps_a_clobberable_home_space_return_residual() -> Result<(), String> {
+    let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+    // mov rax,[rsp]; mov [rsp+8],rax; mov [rcx],rdx;
+    // mov rax,[rsp+8]; add rsp,8; jmp rax.
+    let bytes = [0x48, 0x8b, 0x04, 0x24, 0x48, 0x89, 0x44, 0x24, 8, 0x48, 0x89, 0x11,
+        0x48, 0x8b, 0x44, 0x24, 8, 0x48, 0x83, 0xc4, 8, 0xff, 0xe0];
+    let lifter = arch_x86::assume_canonical_memory_and_control_targets();
+    for (contract, private) in [(frame::FrameContract::AbiPrivateLocals, true),
+        (frame::FrameContract::StrictFlatMemory, false)] {
+        let found = discover_scoped(&[entry], &arch_x86::WIN64, &[], Limits::default(), |_, address| {
+            use arch_common::Lifter;
+            let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|off| bytes.get(off as usize..))
+                .filter(|slice| !slice.is_empty()) else { return Ok(None) };
+            lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
+        }, None, Tails { starts: &|_| false, contract })?;
+        assert_eq!(found.indirect_jumps(entry).iter().any(|jump| jump.residual.is_some()), !private);
+    }
+    Ok(())
 }

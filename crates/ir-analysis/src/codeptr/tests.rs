@@ -889,6 +889,30 @@ fn open_calls_corroborate_saved_base_at_a_join_and_on_a_backedge() -> Result<(),
 }
 
 #[test]
+fn fallback_unclassified_phi_load_keeps_its_conversion_and_premise() -> Result<(), String> {
+    let text = "fn @caller(%pick: bv1, %left: bv32, %right: bv32) -> () {
+      entry:
+        br_if %pick, merge(%left), merge(%right)
+      merge(%address: bv32):
+        %word: bv16 = read_mem[bv16, le, align=1] %address
+        %target: bv32 = sext[bv32] %word
+        write_reg[5, bv32] %target
+        call 0:bv32, 0x08000600:bv32, dispatch
+      dispatch:
+        %saved: bv32 = read_reg[5, bv32]
+        call 0:bv32, %saved, done
+      done: ret
+    }";
+    let found = facts(text, &[])?;
+    let [site] = found.sites.as_slice() else { return Err("expected one indirect site".into()); };
+    assert!(site.origin.is_none());
+    assert!(site.conditions.open_call_preservation);
+    assert_eq!(site.extension.and_then(|conversion| conversion.apply(0x8000)), Some(0xffff8000));
+    assert_eq!(found.callback_loads, [(site.block, Site::Inst(BlockId(1), 0), None)]);
+    Ok(())
+}
+
+#[test]
 fn a_stack_reloaded_parameter_table_is_not_a_direct_parameter() -> Result<(), String> {
     let text = "fn @dispatcher(%i: bv32) -> () {
   entry:
