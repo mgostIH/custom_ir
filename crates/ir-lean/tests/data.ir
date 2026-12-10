@@ -20,7 +20,7 @@ fn @"wide \"name\" \\\n\u{202e}\u{0}"(%0: bv1, %1: bv3) -> (bv129, bv32, bv5) {
     indirect_jump 19:bv32, 0x1000:bv16
   trapped:
     trap[3]
-    trap_exit[fp_subnormal]
+    trap_exit[fp_control_state]
   done(%11: bv129, %12: bv32, %13: bv5):
     jump result(0x100000000000000000000000000000003:bv129, %12, %13)
   result(%14: bv129, %15: bv32, %16: bv5):

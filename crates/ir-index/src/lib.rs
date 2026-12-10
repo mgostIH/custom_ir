@@ -187,6 +187,9 @@ pub struct FunctionSummary {
     /// Such an instruction is in this body itself.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unmodeled_here: bool,
+    /// Local modeled SSE sites guarded by the supported MXCSR control profile.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mxcsr_guard_sites: u32,
     /// Bottom-up: where the address in a result register points at every
     /// modeled return, for any caller, relative to this function's entry
     /// state. One entry per register, sorted; a register without one is not

@@ -265,6 +265,17 @@ impl<'m> PreparedModule<'m> {
         self.analyze_with_image(abi, limit, frame, &ReadOnlyImage::new(readonly)?)
     }
 
+    /// Live inspection may present partial field types without weakening its IR
+    /// or effect analysis. The returned diagnostics must be shown by the report.
+    pub fn analyze_for_report(
+        &self, abi: &Abi<'_>, limit: usize, frame: FrameContract, readonly: &[(u64, &[u8])],
+    ) -> Result<(Analysis, crate::module::AnalysisTimes), String> {
+        let image = ReadOnlyImage::new(readonly)?;
+        let bound = self.summary.as_ref().map(|log| log.bound);
+        crate::module::analyze_for_report(&self.functions, abi, limit, &self.provenance, frame,
+            (bound.is_some() || !image.is_empty()).then_some(&image), bound)
+    }
+
     fn analyze_with_image(
         &self,
         abi: &Abi<'_>,

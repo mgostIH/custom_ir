@@ -147,6 +147,11 @@ pub(crate) fn saturate_widened_profiled<'g>(g: &'g Graph, phases: Option<&mut Ke
 }
 
 #[cfg(test)]
+pub(crate) fn saturate_with_work_budget(g: &Graph, work: usize) -> Result<Saturation<'_>, String> {
+    solve_with(g, FieldLimits { work, ..FIELD_LIMITS }, None)
+}
+
+#[cfg(test)]
 fn saturate_with_limits(g: &Graph, limits: FieldLimits) -> Result<Saturation<'_>, String> {
     solve_with(g, limits, None)
 }

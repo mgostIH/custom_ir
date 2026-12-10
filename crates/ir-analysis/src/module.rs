@@ -364,6 +364,15 @@ fn reduced_region(
     })
 }
 
+/// Keep scalar, register, and value facts when even local field constraints
+/// cannot be closed. Node IDs stay unchanged for signatures and IR witnesses.
+fn omit_fields(graph: &mut Graph, error: String, allowed: bool) -> Result<solve::Saturation<'static>, String> {
+    if !allowed || !error.contains("field") || !error.contains("budget") { return Err(error); }
+    graph.fields.clear();
+    graph.field_origins.clear();
+    Ok(solve::saturate(graph)?.into_owned())
+}
+
 /// The region with every node of the `omitted` ranges isolated: their relations
 /// are dropped and ids are kept, so the remaining nodes need no renumbering.
 fn without(g: &Graph, omitted: &[(usize, usize)]) -> Graph {
@@ -401,6 +410,9 @@ struct Context<'a> {
     /// summaries (see [`MAX_SUMMARY_NODES`]) and record it in [`AnalysisTimes`].
     /// Elsewhere, and in guarded variants, a budget error stays an error.
     fallbacks: bool,
+    /// Live reports can still show the L1 and effects if a local field closure
+    /// exceeds budget. Index regions must not export such a scalar-only graph.
+    omit_local_fields: bool,
     /// See [`Region::footprint_only`].
     footprint_only: bool,
 }
@@ -414,6 +426,21 @@ pub(super) fn analyze(
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, String> {
     analyze_impl(fs, abi, limit, provenance, frame_contract, image, Context::default())
+}
+
+pub(super) fn analyze_for_report(
+    fs: &BTreeMap<Address, Function>,
+    abi: &Abi<'_>,
+    limit: usize,
+    provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
+    frame: frame::FrameContract,
+    image: Option<&ReadOnlyImage<'_>>,
+    bound: Option<&BoundSummaries>,
+) -> Result<(Analysis, AnalysisTimes), String> {
+    let mut times = AnalysisTimes::default();
+    let context = Context { bound, times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
+    let analysis = analyze_impl(fs, abi, limit, provenance, frame, image, context)?;
+    Ok((analysis, times))
 }
 
 pub fn analyze_stateful(
@@ -502,6 +529,7 @@ pub fn analyze_region(
         counts: Some(region.counts),
         code: region.code,
         fallbacks: region.guard.is_none(),
+        omit_local_fields: false,
         footprint_only: region.footprint_only,
     };
     analyze_impl(fs, abi, limit, provenance, region.frame_contract, image, context)
@@ -514,7 +542,7 @@ fn analyze_impl(
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-    Context { imports, bound, mut exports, mut times, guard, mut counts, code, fallbacks, footprint_only }: Context<'_>,
+    Context { imports, bound, mut exports, mut times, guard, mut counts, code, fallbacks, omit_local_fields, footprint_only }: Context<'_>,
 ) -> Result<Analysis, String> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
     for (a, f) in fs {
@@ -989,12 +1017,17 @@ fn analyze_impl(
                         solved
                     }
                     Some(Err(_)) | None => {
-                        let (graph, solved, dropped) = reduced_region(&region, &instances, MAX_SUMMARY_NODES).ok_or(error)?;
-                        if let Some(stats) = attempts.as_mut() { stats.omission_recoveries += 1; }
-                        reduced_graph = Some(graph);
-                        omitted = dropped;
-                        partial = true;
-                        solved
+                        if let Some((graph, solved, dropped)) = reduced_region(&region, &instances, MAX_SUMMARY_NODES) {
+                            if let Some(stats) = attempts.as_mut() { stats.omission_recoveries += 1; }
+                            reduced_graph = Some(graph);
+                            omitted = dropped;
+                            partial = true;
+                            solved
+                        } else {
+                            let solved = omit_fields(&mut region, error, omit_local_fields)?;
+                            partial = true;
+                            solved
+                        }
                     }
                 }
             }
@@ -1119,6 +1152,23 @@ mod tests {
     use super::*;
     use crate::model::{AccessKind, Field};
     use ir_core::ast::RegId;
+
+    #[test]
+    fn inspection_retains_local_nodes_after_field_closure_budget() -> Result<(), String> {
+        let mut graph = Graph::default();
+        for offset in 0..2 {
+            let [base, value] = std::array::from_fn(|_| graph.fresh());
+            graph.field(base, Field { offset, width: Width::B32, access: AccessKind::Load, big_endian: false }, value);
+        }
+        let Err(error) = solve::saturate_with_work_budget(&graph, 10) else { panic!("field closure unexpectedly fit the work budget"); };
+        assert!(error.contains("field closure exceeds analysis field work budget"), "{error}");
+        assert_eq!(omit_fields(&mut graph, error.clone(), false).err().as_deref(), Some(error.as_str()));
+        assert_eq!(graph.fields.len(), 2);
+        let partial = omit_fields(&mut graph, error, true)?;
+        assert!(graph.fields.is_empty());
+        assert_eq!(partial.types.len(), 4);
+        Ok(())
+    }
 
     #[test]
     fn body_return_survives_an_undischarged_receipt() -> Result<(), String> {

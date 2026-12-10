@@ -32,6 +32,7 @@ impl fmt::Display for Evidence<'_> {
                 DiagnosticKind::DecodeFailed(msg) => return write!(out, "decode failed {msg:?}"),
                 DiagnosticKind::InvalidLift(msg) => return write!(out, "invalid lift {msg:?}"),
                 DiagnosticKind::UnsupportedInstruction => "unsupported instruction",
+                DiagnosticKind::MxcsrControlGuard => "MXCSR-control guard",
                 DiagnosticKind::InvalidTarget => "invalid target",
                 DiagnosticKind::FunctionLimit => "function limit",
                 DiagnosticKind::BlockLimit => "block limit",
@@ -93,7 +94,7 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     }
     // Observed diagnostics already have their own edge witnesses.
     let mut diagnostics: Vec<_> = discovery.diagnostics.iter().filter(|diag| {
-        !matches!(diag.kind, DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry)
+        !matches!(diag.kind, DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry | DiagnosticKind::MxcsrControlGuard)
     }).collect();
     diagnostics.sort_unstable();
     diagnostics.dedup();

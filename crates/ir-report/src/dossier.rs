@@ -68,6 +68,10 @@ pub struct Supplements<'a> {
     pub slice_only: bool,
     /// Brief lists evidence and per-function signature/effect headers, no L1 blocks.
     pub summary_only: bool,
+    /// Brief-only presentation scope; analysis and callee evidence are unchanged.
+    pub report_roots: Option<&'a [Address]>,
+    /// Type-analysis fallback diagnostics, independent of discovery.
+    pub type_notice: Option<&'a str>,
     pub hardware: Option<&'a HardwareLookup<'a>>,
     pub reg_names: Option<&'a RegNameFn<'a>>,
     /// Analysis-view precondition, not an assertion about the lossless lift.
@@ -146,6 +150,24 @@ pub struct Input<'a> {
 }
 
 impl Input<'_> {
+    /// Show modeled FP-control guards apart from unsupported instructions.
+    pub fn write_mxcsr_guards(&self, out: &mut impl Write) -> io::Result<()> {
+        let mut functions = std::collections::BTreeSet::new();
+        let mut sites = 0;
+        for d in &self.discovery.diagnostics {
+            if d.kind == DiagnosticKind::MxcsrControlGuard
+                && self.supplements.report_roots.is_none_or(|roots| roots.contains(&d.function))
+            {
+                sites += 1;
+                functions.insert(d.function);
+            }
+        }
+        if sites != 0 {
+            writeln!(out, "  MXCSR-control guards: {sites} sites in {} functions (--assume-default-mxcsr under the default-control precondition)", functions.len())?;
+        }
+        Ok(())
+    }
+
     /// Declared bodies actually used by this function's analysis, including its own.
     pub fn declared_dependencies<'a>(&'a self, entry: Address, effects: &'a effects::Effects)
         -> impl Iterator<Item = (Address, &'a str)> + 'a {
@@ -285,6 +307,7 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         "isa": input.isa,
         "analyzed_ir": analyzed_ir(input),
         "base_ir": input.view.name(),
+        "type_analysis_notice": input.supplements.type_notice,
         "l3_auxiliary_inputs": input.supplements.summary.map(|log|json!({
             "scope":"static incoming ABI argument reads only; not an exhaustive callee/body or substitution proof",
             "max_functions":log.support.limits.map(|l|l.max_functions),
@@ -440,6 +463,7 @@ fn write_diagnostic(out: &mut impl Write, diagnostic: &Diagnostic) -> io::Result
         DiagnosticKind::DecodeFailed(msg) => ("decode_failed", Some(msg), "unknown"),
         DiagnosticKind::InvalidLift(msg) => ("invalid_lift", Some(msg), "unknown"),
         DiagnosticKind::UnsupportedInstruction => ("unsupported_instruction", None, "unknown"),
+        DiagnosticKind::MxcsrControlGuard => ("mxcsr_control_guard", Some("--assume-default-mxcsr omits the guard under the default-control precondition"), "modeled"),
         DiagnosticKind::InvalidTarget => ("invalid_target", None, "unknown"),
         DiagnosticKind::FunctionLimit => ("function_limit", None, "unknown"),
         DiagnosticKind::BlockLimit => ("block_limit", None, "unknown"),

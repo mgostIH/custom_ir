@@ -454,7 +454,11 @@ impl Index {
         let (mut closed, mut partial, mut open) = (0, 0, 0);
         let (mut computed, mut trampolines, mut jumps) = (0, 0, 0);
         let mut without_pc = 0;
+        let (mut mxcsr_functions, mut mxcsr_sites, mut unmodeled_functions) = (0, 0u64, 0);
         for function in &self.functions {
+            mxcsr_functions += usize::from(function.mxcsr_guard_sites != 0);
+            mxcsr_sites += u64::from(function.mxcsr_guard_sites);
+            unmodeled_functions += usize::from(function.unmodeled_here);
             truncated += usize::from(function.delegation_truncated);
             blocks += u64::from(function.blocks);
             ops += u64::from(function.ops);
@@ -510,6 +514,10 @@ impl Index {
             }
         }
         writeln!(out, "functions: {} (failed {failed}, unresolved {unresolved}); blocks: {blocks}; ops: {ops}", self.functions.len())?;
+        writeln!(out, "unmodeled instructions: {unmodeled_functions} functions; MXCSR-control guards: {mxcsr_sites} sites in {mxcsr_functions} functions")?;
+        if mxcsr_sites != 0 {
+            writeln!(out, "  --assume-default-mxcsr omits these guards under the default-control precondition")?;
+        }
         writeln!(out, "image: {} {} {} view={}", self.header.sha1, self.header.isa, self.header.abi, self.header.view)?;
         // Each declared body's evidence is shown with its row (`--function`).
         let (bodies, contracts): (Vec<_>, Vec<_>) = self.header.contracts.iter()

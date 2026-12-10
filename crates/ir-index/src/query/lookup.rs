@@ -508,6 +508,9 @@ impl Index {
         &self, names: &Names<'_>, f: &FunctionSummary, name_at: impl Fn(Pc) -> Option<&'a str>, out: &mut impl Write,
     ) -> io::Result<()> {
         writeln!(out, "Function {} [{}]", FnName(names, Some(f), f.entry), tags(f))?;
+        if f.mxcsr_guard_sites != 0 {
+            writeln!(out, "  MXCSR-control guards: {} sites (--assume-default-mxcsr under the default-control precondition)", f.mxcsr_guard_sites)?;
+        }
         writeln!(out, "  blocks {}, ops {}; machine returns {}", f.blocks, f.ops, f.machine_returns)?;
         if !f.machine_return_sites.is_empty() {
             writeln!(out, "  machine-return sites: {}", f.machine_return_sites.iter().map(Pc::to_string).collect::<Vec<_>>().join(" "))?;

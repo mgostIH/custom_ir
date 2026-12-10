@@ -46,7 +46,7 @@ impl CalleeInputs {
                 // A resolver stop is diagnostic only; the residual transfer itself
                 // is handled as opaque at its actual site by the register graph.
                 DiagnosticKind::MachineReturn | DiagnosticKind::ResidualIndirect
-                | DiagnosticKind::ResolverStopped(_) | DiagnosticKind::FunctionLimit => false,
+                | DiagnosticKind::ResolverStopped(_) | DiagnosticKind::FunctionLimit | DiagnosticKind::MxcsrControlGuard => false,
                 DiagnosticKind::Unavailable | DiagnosticKind::DecodeFailed(_) | DiagnosticKind::InvalidLift(_)
                 | DiagnosticKind::InvalidTarget | DiagnosticKind::BlockLimit => {
                     // A refused child is represented by its Call. Rejecting its

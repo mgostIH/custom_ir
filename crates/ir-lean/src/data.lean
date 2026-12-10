@@ -36,7 +36,7 @@ structure Access where
   deriving Repr
 
 inductive TrapReason where
-  | unimplemented | fpSubnormal | fpRoundingMode
+  | unimplemented | fpSubnormal | fpRoundingMode | fpControlState
   | arch (code : Nat)
   deriving DecidableEq, Repr
 

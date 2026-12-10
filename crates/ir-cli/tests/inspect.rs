@@ -405,7 +405,11 @@ fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<()
         let file = std::io::BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?);
         let index = ir_index::Index::read(file)?;
         assert_eq!(index.functions.len(), 1);
-        assert_eq!(index.functions[0].unmodeled_here, !assume);
+        assert!(!index.functions[0].unmodeled_here);
+        assert_eq!(index.functions[0].mxcsr_guard_sites, u32::from(!assume));
+        assert!(index.functions[0].diagnostics.iter().all(|d| !d.contains("MxcsrControlGuard")));
+        let stats = String::from_utf8_lossy(&custom_ir(&["query", path, "--stats"])?).into_owned();
+        assert!(stats.contains(&format!("unmodeled instructions: 0 functions; MXCSR-control guards: {} sites", usize::from(!assume))), "{stats}");
         assert_eq!(index.functions[0].effects.trap, !assume);
         let origin = &index.header.contracts[0];
         assert_eq!(origin.contains("assumes default MXCSR controls"), assume, "{origin}");
@@ -414,6 +418,8 @@ fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<()
         let live = ["--elf", image, "--format", "brief", "--index", path];
         let brief = String::from_utf8_lossy(&run(&[&live[..], opt].concat())?).into_owned();
         assert_eq!(brief.lines().next().unwrap_or("").contains("assumes default MXCSR controls"), assume, "{brief}");
+        assert_eq!(brief.contains("MXCSR-control guards: 1 sites"), !assume, "{brief}");
+        assert!(!brief.contains("unsupported instruction"), "{brief}");
         let wrong = if assume { &[][..] } else { &["--assume-default-mxcsr"][..] };
         assert!(run(&[&live[..], wrong].concat()).expect_err("mixed ELF analysis contracts").contains("another loader model"));
 
@@ -422,6 +428,52 @@ fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<()
         assert_eq!(out["contract"]["assume_default_mxcsr"], assume);
     }
     assert!(origins[1].starts_with(&origins[0]));
+    Ok(())
+}
+
+#[test]
+fn mxcsr_guard_does_not_hide_unmodeled_opcodes() -> Result<(), String> {
+    let dir = TestDir::new();
+    let image = dir.0.join("mixed.elf");
+    // ADDSS xmm0,xmm1; VPXOR xmm0,xmm0,xmm1 (unmodeled).
+    fs::write(&image, x86_executable(0x401000, &[0xf3, 0x0f, 0x58, 0xc1, 0xc5, 0xf9, 0xef, 0xc1]))
+        .map_err(|e| e.to_string())?;
+    let image = image.to_str().ok_or("non-UTF8 ELF path")?;
+    let path = dir.0.join("mixed.index");
+    let path = path.to_str().ok_or("non-UTF8 index path")?;
+    custom_ir(&["elf", image, "--index-all", "--index-out", path])?;
+    let snapshot = ir_index::Index::read(fs::read(path).map_err(|e| e.to_string())?.as_slice())?;
+    assert!(snapshot.functions[0].unmodeled_here && snapshot.functions[0].mxcsr_guard_sites == 1);
+    let stats = String::from_utf8_lossy(&custom_ir(&["query", path, "--stats"])?).into_owned();
+    assert!(stats.contains("unmodeled instructions: 1 functions; MXCSR-control guards: 1 sites"), "{stats}");
+    let brief = String::from_utf8_lossy(&run(&["--elf", image, "--format", "brief"])?).into_owned();
+    assert!(brief.contains("unsupported instruction") && brief.contains("MXCSR-control guards: 1 sites"), "{brief}");
+    let root = String::from_utf8_lossy(&run(&["--elf", image, "--format", "brief", "--root-only", "--summary-only"])?).into_owned();
+    assert!(root.contains("Unsupported instruction sites: 1") && root.contains("MXCSR-control guards: 1 sites"), "{root}");
+    Ok(())
+}
+
+#[test]
+fn executable_dependence_distinguishes_unread_input_from_unavailable_output() -> Result<(), String> {
+    let dir = TestDir::new();
+    let image = dir.0.join("registers.elf");
+    // mov %rsi,%rax; ret
+    fs::write(&image, x86_executable(0x401000, &[0x48, 0x89, 0xf0, 0xc3])).map_err(|e| e.to_string())?;
+    let check = |query: &str| Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["check", "--elf"]).arg(&image).args(["--entry", "0x401000", "--private-stack", "--depends-on", query])
+        .output().map_err(|e| e.to_string());
+    let unread = check("return:rax:rdi")?;
+    assert_eq!(unread.status.code(), Some(0), "{unread:?}");
+    assert!(String::from_utf8_lossy(&unread.stdout).contains("INDEPENDENT (input register rdi is unread)"));
+    let dependent = check("return:rax:rsi")?;
+    assert_eq!(dependent.status.code(), Some(1), "{dependent:?}");
+    assert!(String::from_utf8_lossy(&dependent.stdout).contains(":rsi: DEPENDENT"));
+    let unavailable = check("return:reg7:rax")?;
+    assert_eq!(unavailable.status.code(), Some(2), "{unavailable:?}");
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("register rdi is not read or written"));
+    for query in ["return:rax:reg65535", "return:rax:missing", "return:rax:rdi[63+2]"] {
+        assert_eq!(check(query)?.status.code(), Some(2), "{query}");
+    }
     Ok(())
 }
 
@@ -1084,6 +1136,10 @@ fn live_fixture_index_enriches_multiple_functions_and_rejects_ignored_uses() -> 
     let output = String::from_utf8(run(&args)?).map_err(|e| e.to_string())?;
     assert!(output.contains("2 analyzed / 2 discovered functions"), "{output}");
     assert!(output.matches("    indexed callee ").count() >= 2, "{output}");
+    let root = String::from_utf8(run(&[&args[..], &["--root-only"]].concat())?).map_err(|e| e.to_string())?;
+    assert!(!root.contains("Discovery (observed"), "{root}");
+    assert_eq!(root.lines().filter(|line| line.starts_with("L1 @")).count(), 1, "{root}");
+    assert!(root.contains("indexed callee "), "{root}");
 
     for (args, reason) in [
         (&["--index", path, "--fixture", "thumb"][..], "requires --format brief"),

@@ -778,6 +778,7 @@ fn lean_trap(reason: &TrapReason) -> String {
     match reason {
         TrapReason::Unimplemented => ".unimplemented".into(),
         TrapReason::FpSubnormal => ".fpSubnormal".into(),
+        TrapReason::FpControlState => ".fpControlState".into(),
         TrapReason::FpRoundingMode => ".fpRoundingMode".into(),
         TrapReason::Arch(code) => format!("(.arch {code})"),
     }

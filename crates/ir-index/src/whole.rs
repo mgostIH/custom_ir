@@ -909,6 +909,8 @@ fn catalog_loop(
     }
     for item in catalog.values_mut() {
         for d in std::mem::take(&mut item.diagnostics) {
+            // Counted in the body row; don't serialize a diagnostic string per SSE instruction.
+            if d.kind == DiagnosticKind::MxcsrControlGuard { continue; }
             if d.kind == DiagnosticKind::FunctionLimit && d.target.is_some_and(|a| admitted.contains(&a)) {
                 // The single-root discovery could not admit it; the outer catalog did.
                 continue;
@@ -999,7 +1001,7 @@ fn reload_uncached(
     let mut found = load(entry).map_err(|e| format!("reloading {}: {e}", address(entry)))?;
     let Some(f) = found.functions.remove(&entry) else {
         item.wire.diagnostics.extend(found.diagnostics.into_iter()
-            .filter(|d| d.function == entry).map(diagnostic_message));
+            .filter(|d| d.function == entry && d.kind != DiagnosticKind::MxcsrControlGuard).map(diagnostic_message));
         return Err(format!("missing reloaded body at {}", address(entry)));
     };
     if Footprint::of(&f) != item.size || !direct_calls(&f).eq(item.direct.iter().copied()) {

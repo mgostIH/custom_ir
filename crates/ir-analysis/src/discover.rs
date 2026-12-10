@@ -106,6 +106,7 @@ pub enum DiagnosticKind {
     DecodeFailed(String),
     InvalidLift(String),
     UnsupportedInstruction,
+    MxcsrControlGuard,
     InvalidTarget,
     FunctionLimit,
     BlockLimit,
@@ -1040,6 +1041,10 @@ impl Local {
                     Term::IndirectJump { context, target } => (context, target),
                     Term::TrapExit(TrapReason::Unimplemented) => {
                         round.issues.push((source, None, DiagnosticKind::UnsupportedInstruction));
+                        continue;
+                    }
+                    Term::TrapExit(TrapReason::FpControlState) => {
+                        round.issues.push((source, None, DiagnosticKind::MxcsrControlGuard));
                         continue;
                     }
                     Term::Jump(_)
