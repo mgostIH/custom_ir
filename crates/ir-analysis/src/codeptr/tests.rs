@@ -134,6 +134,36 @@ fn facts(text: &str, words: &[u32]) -> Result<Facts, String> {
     facts_with(text, Setup { words, ..Setup::default() })
 }
 
+#[test]
+fn callback_stores_collect_phi_alternatives_and_wide_copy_lanes() -> Result<(), String> {
+    let text = "fn @install() -> () {
+      entry:
+        %flag: bv1 = read_reg[0, bv1]
+        br_if %flag, left, right
+      left:
+        jump shared(0x08000201:bv32, 0x08001000:bv32)
+      right:
+        jump shared(0x08000301:bv32, 0x08001004:bv32)
+      shared(%cb: bv32, %src: bv32):
+        %one: bv32 = read_mem[bv32, le, align=4] %src
+        %pair: bv64 = read_mem[bv64, le, align=8] 0x08001000:bv32
+        write_mem[bv32, le, align=4] 0x02000000:bv32, %cb
+        write_mem[bv32, le, align=4] 0x02000004:bv32, %one
+        write_mem[bv64, le, align=8] 0x02000008:bv32, %pair
+        ret
+    }";
+    let output = facts(text, &[0x08000401, 0x08000501])?;
+    let actual: Vec<_> = output.stores.iter().map(|(_, dest, raw)| (dest.base, *raw)).collect();
+    assert_eq!(actual, [
+        (0x02000000, 0x08000201), (0x02000000, 0x08000301),
+        (0x02000004, 0x08000401), (0x02000004, 0x08000501),
+        (0x02000008, 0x08000401), (0x0200000c, 0x08000501),
+    ]);
+    let readonly_missing = facts(text, &[])?;
+    assert!(readonly_missing.stores.iter().all(|(_, dest, _)| dest.base == 0x02000000));
+    Ok(())
+}
+
 fn origin(text: &str, setup: Setup<'_>) -> Result<Option<Origin>, String> {
     let found = facts_with(text, setup)?;
     let [site] = found.sites.as_slice() else { return Err(format!("expected one site: {found:?}")) };

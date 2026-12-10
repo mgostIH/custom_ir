@@ -268,7 +268,7 @@ mod tests {
         let sources = facts.dispatch_receivers.iter().map(|&(block, ..)| (block, owner.into()))
             .chain(facts.receiver_arguments.iter().map(|&(_, block, _)| (block, owner.into()))).collect();
         let writer_sources = facts.table_stores.iter().map(|&(site, _)| (site, owner.into())).collect();
-        Collected { facts, sources, writer_sources, discovery: Default::default() }
+        Collected { facts, sources, writer_sources, discovery: Default::default(), callbacks: Default::default() }
     }
 
     fn installer(tables: &[u64]) -> Collected {

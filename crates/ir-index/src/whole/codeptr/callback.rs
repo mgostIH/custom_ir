@@ -1,0 +1,313 @@
+//! Bounded candidate joins by exact cell, or by an observed structural field.
+//! Shape matches are not heap aliases or statements about when a store ran.
+use std::collections::{BTreeMap, BTreeSet};
+
+use ir_analysis::{Analysis, codeptr::{IndirectSite, Location, Origin}, model::{Strength, Tag}};
+use ir_core::{ast::{Binary, BlockId, Endian, Function, Op, Operand, ValueId, Width}, provenance::{Address, Site}};
+use ir_passes::ReadOnlyImage;
+
+use super::Collected;
+use crate::{CodePtrConditions, FieldWriter, Pc};
+
+const MAX_SHAPE_FIELDS: usize = 32;
+const MAX_ALTERNATIVES: usize = 16;
+const MAX_SHAPE_BUCKET: usize = 128;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+struct Field {
+    offset: i64,
+    width: Width,
+    big: bool,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+enum Key {
+    Cell(Location),
+    Shape { field: Field, features: Vec<(Field, u8)> },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Facts {
+    stores: Vec<(Site, Key, u64, bool)>,
+    loads: Vec<(BlockId, Key)>,
+}
+
+impl Facts {
+    pub(super) fn is_empty(&self) -> bool { self.stores.is_empty() && self.loads.is_empty() }
+
+    pub(super) fn collect(owner: Address, f: &Function, a: &Analysis, facts: &ir_analysis::codeptr::Facts) -> Self {
+        if facts.callback_stores.is_empty() && facts.callback_loads.is_empty() { return Self::default(); }
+        let defs: BTreeMap<_, _> = f.blocks.iter().flat_map(|b| b.insts.iter())
+            .flat_map(|i| i.results.iter().map(move |r| (r.id, i))).collect();
+        let site = |site: Site| {
+            let Site::Inst(block, n) = site else { return None };
+            f.blocks.get(block.0 as usize)?.insts.get(n)
+        };
+        let frame = &a.frames[&owner];
+        let frame_sites: BTreeSet<_> = frame.slots.values().chain(frame.realigned_slots.values())
+            .flat_map(|slot| slot.reads.iter().chain(&slot.writes).copied()).collect();
+        let key = |at: Site| {
+            let inst = site(at)?;
+            let (Op::ReadMem(access) | Op::WriteMem(access), Some(addr)) = (&inst.op, inst.args.first()) else { return None };
+            let big = access.endian == Endian::Big;
+            if frame_sites.contains(&at) || a.strided.contains_key(&(owner, at)) { return None; }
+            let address = match addr {
+                Operand::Imm(bits) => Some(bits.low_u64()),
+                Operand::Value(_) => a.constant_accesses.get(&(owner, at)).map(|access| access.address),
+            };
+            if let Some(base) = address {
+                return Some(Key::Cell(Location::cell(base, (access.width.bits() / 8) as u8, big)));
+            }
+            let (base, offset) = split(addr, &defs)?;
+            let node = a.values.get(&(owner, base))?;
+            let field = Field { offset, width: access.width, big };
+            let shape = &a.types[node.0];
+            let mut features = BTreeMap::<Field, u8>::new();
+            for (observed, targets) in shape.fields() {
+                let other = Field { offset: observed.offset, width: observed.width, big: observed.big_endian };
+                if overlaps(field, other) { continue; }
+                let tags = targets.iter().flat_map(|node| a.types[node.0].evidence.keys()).fold(0, |mask, claim| {
+                    if claim.strength != Strength::Strong { return mask; }
+                    mask | match claim.tag {
+                        Tag::Pointer => 1,
+                        Tag::CodePointer => 2,
+                        Tag::Float32 | Tag::Float64 => 4,
+                        Tag::Signed | Tag::Unsigned | Tag::Boolean => 8,
+                        Tag::Integer => 0,
+                    }
+                });
+                *features.entry(other).or_default() |= tags;
+                if features.len() > MAX_SHAPE_FIELDS { return None; }
+            }
+            (!features.is_empty()).then(|| Key::Shape { field, features: features.into_iter().collect() })
+        };
+        let stores = facts.callback_stores.iter().filter_map(|s| {
+            let key = s.cell.map(Key::Cell).or_else(|| if s.lane == 0 { key(s.site) } else { None })?;
+            Some((s.site, key, s.value, s.table))
+        }).collect();
+        let loads = facts.callback_loads.iter().filter_map(|&(block, target, table)| Some((block, key(table.unwrap_or(target))?))).collect();
+        Self { stores, loads }
+    }
+}
+
+fn overlaps(a: Field, b: Field) -> bool {
+    let (a_start, b_start) = (i128::from(a.offset), i128::from(b.offset));
+    a_start < b_start + i128::from(b.width.bits().div_ceil(8)) && b_start < a_start + i128::from(a.width.bits().div_ceil(8))
+}
+
+fn split(op: &Operand, defs: &BTreeMap<ValueId, &ir_core::ast::Inst>) -> Option<(ValueId, i64)> {
+    let Operand::Value(id) = op else { return None };
+    if let Some(inst) = defs.get(id) {
+        let signed = |k: &ir_core::ast::Bits, negative| {
+            let n = 64 - k.width().bits().min(64);
+            let raw = if negative { k.low_u64().wrapping_neg() } else { k.low_u64() };
+            ((raw << n) as i64) >> n
+        };
+        match (&inst.op, inst.args.as_slice()) {
+            (Op::Binary(Binary::Add), [Operand::Value(base), Operand::Imm(k)] | [Operand::Imm(k), Operand::Value(base)]) => return Some((*base, signed(k, false))),
+            (Op::Binary(Binary::Sub), [Operand::Value(base), Operand::Imm(k)]) => return Some((*base, signed(k, true))),
+            _ => {}
+        }
+    }
+    Some((*id, 0))
+}
+
+fn compatible(reader: &[(Field, u8)], writer: &[(Field, u8)]) -> bool {
+    // Compare shared observed fields. Missing observations alone are not a
+    // contradiction, but do not use a shape unless one non-callback field
+    // independently corroborates the match. Reject competing layouts rather
+    // than unioning unrelated structs which happen to use the same offset.
+    let mut matched = false;
+    for &(from, kinds) in reader {
+        for &(to, stored) in writer {
+            if !overlaps(from, to) { continue; }
+            if from != to || kinds != 0 && stored != 0 && kinds & stored == 0 { return false; }
+            matched = true;
+        }
+    }
+    matched
+}
+
+#[derive(Clone, Copy)]
+struct Writer {
+    function: Address,
+    site: Site,
+    source: Option<Pc>,
+    value: u64,
+    table: bool,
+    conditions: CodePtrConditions,
+}
+
+#[derive(Default)]
+pub(super) struct Index<'a> {
+    cells: BTreeMap<Location, Vec<Writer>>,
+    shapes: BTreeMap<Field, BTreeMap<&'a [(Field, u8)], Vec<Writer>>>,
+}
+
+pub(super) struct Answer {
+    pub(super) targets: BTreeSet<Address>,
+    pub(super) writers: Vec<FieldWriter>,
+    pub(super) conditions: CodePtrConditions,
+    pub(super) truncated: bool,
+    pub(super) reason: &'static str,
+}
+
+impl<'a> Index<'a> {
+    pub(super) fn new(collected: &'a BTreeMap<Address, Collected>, premises: &dyn Fn(Address) -> CodePtrConditions) -> Self {
+        let mut index = Self::default();
+        for (&function, item) in collected {
+            for (site, key, value, table) in &item.callbacks.stores {
+                let writers = match key {
+                    Key::Cell(loc) => index.cells.entry(*loc).or_default(),
+                    Key::Shape { field, features } => index.shapes.entry(*field).or_default().entry(features).or_default(),
+                };
+                if writers.len() > MAX_SHAPE_BUCKET { continue; }
+                writers.push(Writer { function, site: *site, value: *value, table: *table,
+                    source: item.writer_sources.get(site).copied(), conditions: premises(function) });
+            }
+        }
+        index
+    }
+
+    pub(super) fn query(
+        &self, item: &Collected, site: &IndirectSite, image: Option<&ReadOnlyImage<'_>>,
+        cap: usize, decode: &dyn Fn(u64) -> Option<Address>,
+    ) -> Option<Answer> {
+        let slot = match site.origin {
+            Some(Origin::Slot { offset, access, linked_table: None, .. }) => Some((offset, access)),
+            None | Some(Origin::ParameterTable(_)) => None,
+            _ => return None,
+        };
+        let at = item.callbacks.loads.binary_search_by_key(&site.block, |&(block, _)| block).ok()?;
+        let (_, key) = &item.callbacks.loads[at];
+        let reason = match (key, slot) {
+            (Key::Cell(_), Some(_)) => "mutable_global_dispatch_slot",
+            (Key::Cell(_), None) => return None,
+            (Key::Shape { .. }, Some(_)) => "shape_scoped_callback_table_slot",
+            (Key::Shape { .. }, None) => "shape_scoped_callback_field",
+        };
+        let mut answer = Answer { targets: BTreeSet::new(), writers: Vec::new(), conditions: CodePtrConditions::default(), truncated: false, reason };
+        let mut add = |writer: &Writer| -> Option<()> {
+            let (base, raw) = match slot {
+                Some((offset, access)) if writer.table && offset >= 0 => {
+                    let width = u64::from(access.width.bits() / 8);
+                    if width == 0 || !offset.unsigned_abs().is_multiple_of(width) || offset.unsigned_abs() / width >= 64 { return Some(()); }
+                    let Some(base) = writer.value.checked_add_signed(offset) else { return Some(()) };
+                    let Some(image) = image else { return Some(()) };
+                    let word = ir_core::ast::Access { align: width as u16, ..access };
+                    for i in 0..offset.unsigned_abs() / width {
+                        let at = writer.value + i * width;
+                        if !image.read(at, word).is_some_and(|bits| {
+                            let raw = bits.low_u64();
+                            raw == 0 || decode(raw).is_some() || i == 0 && u32::try_from(raw).is_ok()
+                        }) { return Some(()); }
+                    }
+                    let Some(raw) = image.read(base, access) else { return Some(()) };
+                    (base, raw.low_u64())
+                }
+                None if !writer.table => (0, writer.value),
+                _ => return Some(()),
+            };
+            let Some(target) = decode(raw) else { return Some(()) };
+            answer.targets.insert(target);
+            if answer.targets.len() > MAX_ALTERNATIVES { return None; }
+            super::join_conditions(&mut answer.conditions, writer.conditions);
+            let Site::Inst(block, instruction) = writer.site else { return Some(()) };
+            if answer.writers.len() < cap {
+                answer.writers.push(FieldWriter {
+                    function: writer.function.into(), source: writer.source, block: block.0, instruction, target: target.into(),
+                    base, stride: 0, count: Some(1), parameter: None, conditions: writer.conditions,
+                });
+            } else {
+                answer.truncated = true;
+            }
+            Some(())
+        };
+        match key {
+            Key::Cell(loc) => {
+                let writers = self.cells.get(loc)?;
+                if writers.len() > MAX_SHAPE_BUCKET { return None; }
+                for writer in writers { add(writer)?; }
+            }
+            Key::Shape { field, features } => {
+                let shapes = self.shapes.get(field)?;
+                if shapes.len() > MAX_SHAPE_BUCKET { return None; }
+                for (other, writers) in shapes {
+                    if compatible(features, other) {
+                        if writers.len() > MAX_SHAPE_BUCKET { return None; }
+                        for writer in writers { add(writer)?; }
+                    }
+                }
+            }
+        }
+        (!answer.targets.is_empty()).then_some(answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Completeness, EdgeKind};
+    use ir_analysis::codeptr::{Evaluations, Transfer};
+    use ir_core::ast::ContextId;
+
+    fn at(pc: u64) -> Address { Address { context: ContextId(0), pc } }
+
+    #[test]
+    fn callback_join_preserves_scope_writers_and_epistemic_bound() -> Result<(), String> {
+        let field = |offset, width| Field { offset, width, big: false };
+        let shape = |offset, tag| Key::Shape {
+            field: field(offset, Width::B64), features: vec![(field(16, Width::B32), tag)],
+        };
+        let cell = |pc| Key::Cell(Location::cell(pc, 8, false));
+        let direct = |n| IndirectSite { block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
+            origin: None, extension: None, conditions: Default::default() };
+        let slot = |n| IndirectSite { origin: Some(Origin::Slot {
+            offset: 8, access: ir_core::ast::Access { width: Width::B64, endian: Endian::Little, align: 8 },
+            vptr: Some(24), linked_table: None,
+        }), ..direct(n) };
+        let write = Site::Inst(BlockId(7), 3);
+        let stores = vec![
+            (write, shape(24, 1), 0x100, false),
+            (write, shape(24, 4), 0x108, false),
+            (write, shape(32, 1), 0x110, false),
+            (write, shape(24, 1), 0x200, true),
+            (write, cell(0x500), 0x200, true),
+        ];
+        let mut collected = BTreeMap::from([
+            (at(0xa0), Collected { callbacks: Facts { stores, loads: Vec::new() },
+                facts: Default::default(), sources: BTreeMap::new(),
+                writer_sources: BTreeMap::from([(write, at(0xb0).into())]), discovery: Default::default() }),
+            (at(0xc0), Collected { callbacks: Facts { stores: Vec::new(), loads: vec![
+                (BlockId(0), shape(24, 1)), (BlockId(1), shape(24, 1)),
+                (BlockId(2), cell(0x500)), (BlockId(3), cell(0x508)),
+            ] }, facts: ir_analysis::codeptr::Facts { sites: vec![direct(0), slot(1), slot(2), slot(3)], ..Default::default() },
+                sources: (0..4).map(|i| (BlockId(i), at(0xc0 + u64::from(i)).into())).collect(),
+                writer_sources: BTreeMap::new(), discovery: Default::default() }),
+        ]);
+        let bytes: Vec<_> = [1u64, 0x118].into_iter().flat_map(u64::to_le_bytes).collect();
+        let spans = [(0x200, bytes.as_slice())];
+        let image = ReadOnlyImage::new(&spans)?;
+        let run = |collected: &BTreeMap<Address, Collected>| super::super::join(collected, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry.pc >= 0x100, Some(&image), &|_| Default::default(), &BTreeMap::new(), None);
+        let joined = run(&collected);
+        let rows = &joined.records[&at(0xc0)];
+        assert_eq!(rows[0].targets, [at(0x100).into()]);
+        assert_eq!(rows[1].targets, [at(0x118).into()]);
+        assert_eq!(rows[2].targets, rows[1].targets);
+        assert_eq!(rows[2].evidence.writers[0].source, Some(at(0xb0).into()));
+        assert!(rows[..3].iter().all(|r| r.completeness == Completeness::Corroborated));
+        assert_eq!(rows[3].completeness, Completeness::Open);
+        assert_eq!(joined.edges[&at(0xc0)][0].kind, EdgeKind::IndirectField);
+
+        let stores = &mut collected.get_mut(&at(0xa0)).ok_or("missing writer")?.callbacks.stores;
+        stores.extend((0..MAX_ALTERNATIVES).rev().map(|n| (write, shape(24, 1), 0x300 + n as u64, false)));
+        assert_eq!(run(&collected).records[&at(0xc0)][0].completeness, Completeness::Open);
+        collected.get_mut(&at(0xa0)).ok_or("missing writer")?.callbacks.stores.pop();
+        let retained = &run(&collected).records[&at(0xc0)][0].targets;
+        let expected: Vec<_> = std::iter::once(at(0x100).into())
+            .chain((1..MAX_ALTERNATIVES).map(|n| at(0x300 + n as u64).into())).collect();
+        assert_eq!(*retained, expected);
+        Ok(())
+    }
+}

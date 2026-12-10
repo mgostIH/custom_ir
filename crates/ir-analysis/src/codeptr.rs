@@ -38,6 +38,9 @@ use crate::{
     value::{self, ValueAnalysis},
 };
 
+mod callback;
+pub use callback::CallbackStore;
+
 /// Table words read for one indirect site, at most.
 pub const MAX_TABLE_WORDS: u64 = 1024;
 
@@ -275,6 +278,12 @@ pub struct Facts {
     /// value (`[object + k] = table`, as a constructor installs a vtable).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_store_offsets: Vec<(Site, i64)>,
+    /// Callback values at dynamic fields and table pointers installed in an exact cell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callback_stores: Vec<CallbackStore>,
+    /// The target load and, for an indirect table slot, the preceding pointer load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callback_loads: Vec<(BlockId, Site, Option<Site>)>,
     /// Table stores whose destination is based on the incoming first argument.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receiver_table_stores: Vec<(Site, Conditions)>,
@@ -600,6 +609,20 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
     let code = |value: u64| (cx.entry_pc)(value)
         || (cx.abi.code_pointer)(value).is_some_and(|a| (cx.entry)(a) || (cx.entry_pc)(a.pc));
     let mut facts = Facts::default();
+    let classify = |site: &mut IndirectSite, start, trampoline: Option<(RegId, Width)>,
+        decode: &dyn Fn(u64) -> Option<Address>, dispatch, facts: &mut Facts| {
+        let mut load = None;
+        let mut receiver = trace.classify(site, start, decode, dispatch, &mut load);
+        if site.origin.is_none() && let Some(fallback) = fallback() {
+            let start = trampoline.map_or(start, |(reg, width)| {
+                fallback.reaching(site.block, f.blocks[site.block.0 as usize].insts.len(), reg, Some(width))
+            });
+            receiver = fallback.classify(site, start, decode, dispatch, &mut load);
+        }
+        if let Some((receiver, conditions)) = receiver { facts.dispatch_receivers.push((site.block, receiver, conditions)); }
+        if let Some((target, table)) = load { facts.callback_loads.push((site.block, target, table)); }
+        load.is_some()
+    };
     for (n, block) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
         if !ranges.reachable(id) {
@@ -608,6 +631,8 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
         if !SITES_ONLY {
             for (index, inst) in block.insts.iter().enumerate() {
                 let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) else { continue };
+                let at = Site::Inst(id, index);
+                let location = location(at, *access, address, id, ranges, cx);
                 if access.width == cx.abi.pointer_width && let Some(image) = cx.image
                     && let Some(raw) = trace.constant(id, value)
                     && raw.is_multiple_of(u64::from(access.width.bits() / 8))
@@ -626,20 +651,26 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                         }
                     }
                 }
-                let Some(location) = location(Site::Inst(id, index), *access, address, id, ranges, cx) else { continue };
-                if let Some(raw) = trace.constant(id, value).filter(|&raw| {
-                    code(raw) || (Extension { signed: true, from: access.width, to: cx.abi.pointer_width })
-                        .apply(raw).is_some_and(|extended| extended != raw && code(extended))
-                }) {
-                    facts.stores.push((Site::Inst(id, index), location, raw));
-                } else {
+                if let Some(location) = location {
+                    if let Some(raw) = trace.constant(id, value).filter(|&raw| {
+                        code(raw) || (Extension { signed: true, from: access.width, to: cx.abi.pointer_width })
+                            .apply(raw).is_some_and(|extended| extended != raw && code(extended))
+                    }) {
+                        facts.stores.push((at, location, raw));
+                        continue;
+                    }
                     let (root, extension, conditions) = trace.root(id, value);
                     if let Root::Register(register) = root {
-                        facts.parameter_stores.push(ParameterStore {
-                            site: Site::Inst(id, index), location, register, extension, conditions,
-                        });
+                        facts.parameter_stores.push(ParameterStore { site: at, location, register, extension, conditions });
+                        continue;
                     }
                 }
+                let destination = if access.width > cx.abi.pointer_width {
+                    (cx.constant)(at).or_else(|| trace.constant(id, address)).map(|base| {
+                        Location::cell(base, (cx.abi.pointer_width.bits() / 8) as u8, access.endian == Endian::Big)
+                    })
+                } else { location };
+                trace.callback_store(at, *access, value, destination, &code, &mut facts);
             }
         }
         if !SITES_ONLY
@@ -655,12 +686,8 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                 conditions: Conditions::default(),
             };
             let decode = |pc: u64| Some(Address { context, pc }).filter(|&a| (cx.entry)(a));
-            let mut receiver = trace.classify(&mut site, Root::Value(target, id), &decode, dispatch);
-            if site.origin.is_none() && let Some(fallback) = fallback() {
-                receiver = fallback.classify(&mut site, Root::Value(target, id), &decode, dispatch);
-            }
-            if let Some((receiver, conditions)) = receiver { facts.dispatch_receivers.push((id, receiver, conditions)); }
-            if matches!(site.origin, Some(Origin::Slot { .. } | Origin::Field(_))) {
+            let load = classify(&mut site, Root::Value(target, id), None, &decode, dispatch, &mut facts);
+            if load || matches!(site.origin, Some(Origin::Slot { .. } | Origin::Field(_))) {
                 facts.tail_sites.push(site);
             }
             continue;
@@ -672,10 +699,8 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     let decode = |value: u64| cx.trampolines.target(callee, value).filter(|&a| (cx.entry)(a));
                     let mut site = IndirectSite { block: id, transfer: Some(Transfer::Trampoline(callee)),
                         origin: None, extension: None, conditions: Conditions::default() };
-                    trace.classify(&mut site, trace.reaching(id, block.insts.len(), trampoline.register, Some(trampoline.width)), &decode, false);
-                    if site.origin.is_none() && let Some(fallback) = fallback() {
-                        fallback.classify(&mut site, fallback.reaching(id, block.insts.len(), trampoline.register, Some(trampoline.width)), &decode, false);
-                    }
+                    let (reg, width) = (trampoline.register, trampoline.width);
+                    classify(&mut site, trace.reaching(id, block.insts.len(), reg, Some(width)), Some((reg, width)), &decode, false, &mut facts);
                     facts.sites.push(site);
                 }
                 None => {
@@ -704,11 +729,7 @@ fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx
                     origin: None, extension: None, conditions: Conditions::default() };
                 if let Some(context) = context {
                     let decode = |pc: u64| Some(Address { context, pc }).filter(|&a| (cx.entry)(a));
-                    let mut receiver = trace.classify(&mut site, Root::Value(target, id), &decode, dispatch);
-                    if site.origin.is_none() && let Some(fallback) = fallback() {
-                        receiver = fallback.classify(&mut site, Root::Value(target, id), &decode, dispatch);
-                    }
-                    if let Some((receiver, conditions)) = receiver { facts.dispatch_receivers.push((id, receiver, conditions)); }
+                    classify(&mut site, Root::Value(target, id), None, &decode, dispatch, &mut facts);
                 }
                 facts.sites.push(site);
             }
@@ -892,6 +913,7 @@ fn mask(width: Width) -> u64 {
 // Bound each backward walk, including loop-carried register and memory versions.
 const MAX_TRACE_STEPS: usize = 128;
 
+#[derive(Clone, Copy)]
 enum Root<'f> {
     Value(&'f Operand, BlockId),
     Register(RegId),
@@ -899,6 +921,7 @@ enum Root<'f> {
     Unknown,
 }
 
+#[derive(Clone, Copy)]
 struct Read<'f> {
     block: BlockId,
     index: usize,
@@ -931,6 +954,7 @@ struct Trace<'f, 'a, 'i> {
     defs: &'f Definitions,
     pred: &'f [Vec<BlockId>],
     indexed: OnceCell<BTreeMap<Site, IndexedObservation>>,
+    params: OnceCell<BTreeMap<ValueId, (BlockId, usize)>>,
     reloads: OnceCell<BTreeMap<Site, Reload<'f>>>,
     frame_sites: OnceCell<BTreeSet<Site>>,
     private_writes: OnceCell<BTreeSet<Site>>,
@@ -940,7 +964,7 @@ struct Trace<'f, 'a, 'i> {
 impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     fn new(f: &'f Function, ranges: &'f ValueAnalysis, cx: &'f Context<'a, 'i>, defs: &'f Definitions, pred: &'f [Vec<BlockId>]) -> Self {
         Self { f, ranges, cx, defs, pred,
-            indexed: OnceCell::new(), reloads: OnceCell::new(),
+            indexed: OnceCell::new(), params: OnceCell::new(), reloads: OnceCell::new(),
             frame_sites: OnceCell::new(), private_writes: OnceCell::new(), baseline: None }
     }
 
@@ -1417,7 +1441,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     }
 
     fn classify(&self, site: &mut IndirectSite, start: Root<'f>, decode: &dyn Fn(u64) -> Option<Address>,
-        dispatch: bool,
+        dispatch: bool, load: &mut Option<(Site, Option<Site>)>,
     ) -> Option<(DispatchReceiver, Conditions)> {
         let mut receiver = None;
         let (root, extension, mut conditions) = match start {
@@ -1435,6 +1459,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             Root::Load(read) => {
                 let block = read.block;
                 let at = Site::Inst(block, read.index);
+                *load = Some((at, None));
                 let indexed = (self.cx.indexed)(at).or_else(|| {
                     let baseline = self.baseline?;
                     let obs = self.indexed(at)?;
@@ -1463,8 +1488,20 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                     }))
                 }).or_else(|| {
                     let (origin, pointer) = self.slot(block, address, access, &mut conditions)?;
+                    *load = Some((at, Some(Site::Inst(pointer.block, pointer.index))));
                     if dispatch { receiver = self.dispatch_receiver(site.block, &pointer); }
                     Some(origin)
+                }).or_else(|| {
+                    if indexed.is_some() || self.cx.image.is_none_or(|image| image.is_empty())
+                        || self.cx.abi.pointer_width != access.width
+                    { return None; }
+                    let pointer = self.receiver_pointer(Root::Value(address, block), &mut conditions)?;
+                    let PointerBase::Register(register) = pointer.base else { return None };
+                    if !self.cx.abi.args.contains(&register) { return None; }
+                    Some(Origin::ParameterTable(ParameterTable {
+                        register, base_extension: None, offset: pointer.offset as i64, stride: 0,
+                        access, address_width: width?, bounds: None, arithmetic: AddressArithmetic::Native,
+                    }))
                 })
             }
             Root::Unknown => None,
