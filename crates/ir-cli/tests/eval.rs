@@ -413,6 +413,37 @@ fn interpreterless_eager_elf_does_not_promote_relro() {
 }
 
 #[test]
+fn executable_zero_entry_pie_does_not_get_dso_relro() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::eager_relro(24, 0, false);
+    bytes[24..32].fill(0);
+    let header = 64 + 5 * 56; // Replace PT_INTERP with a file-backed RX load at zero.
+    bytes[header..header + 56].fill(0);
+    bytes[header..header + 8].copy_from_slice(&[1, 0, 0, 0, 5, 0, 0, 0]);
+    for field in [32, 40] { bytes[header + field..header + field + 8].copy_from_slice(&0x1000u64.to_le_bytes()); }
+    bytes[0x12a0..0x12a8].copy_from_slice(&[0x0f, 0xb6, 0x05, 0x59, 0x0d, 0, 0, 0xc3]);
+    fs::write(&fixture.elf, bytes).expect("executable zero-entry PIE");
+    let ir = fixture.dir.join("zero-entry.ir");
+    let out = fixture::invoke(&["elf", text(&fixture.elf), "--base", "0", "--symbol", "read_frame", "--export-ir", text(&ir)]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(fs::read_to_string(ir).expect("zero-entry IR").contains("read_mem"));
+}
+
+#[test]
+fn runtime_never_executes_an_external_relocation_in_an_instruction() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::relro_with_external_function();
+    bytes[0x2300..0x2308].copy_from_slice(&(fixture::DECRYPT + 2).to_le_bytes());
+    bytes[0x2308..0x2310].copy_from_slice(&((1u64 << 32) | 1).to_le_bytes()); // R_X86_64_64.
+    bytes[0x10c0..0x10cb].copy_from_slice(&[0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3]);
+    fs::write(&fixture.elf, bytes).expect("external text relocation");
+    let run = fixture.eval(&["--base", "0", "--entry", "decrypt"]);
+    assert!(!run.status.success());
+    let error = String::from_utf8_lossy(&run.stderr);
+    assert!(error.contains("unverified instruction bytes") && error.contains("external relocation"), "{error}");
+}
+
+#[test]
 fn full_relro_snapshot_merges_only_matching_bytes_and_never_advises_opt_in() {
     let fixture = Fixture::new(false);
     let bytes = fixture::eager_relro(24, 0, false);

@@ -70,6 +70,7 @@ pub struct Executable {
     initial_data: Vec<(u64, u64)>,
     /// Byte spans touched by dynamic relocations, irrespective of resolution.
     relocation_spans: Vec<(u64, u64)>,
+    unverified_ranges: Vec<(u64, u64)>,
     /// Defined function symbols: name and size (zero when unsized).
     pub functions: BTreeMap<Address, (String, u64)>,
     pub(crate) function_aliases: BTreeSet<(String, Address)>,
@@ -192,6 +193,7 @@ impl Executable {
         let mut relro = None;
         let mut dynamic = None;
         let mut interpreter = false;
+        let mut executable_at_zero = false;
         let mut unwind_header = None;
         for ph in ph {
             let (vaddr, memsz, filesz) = (ph.p_vaddr(endian), ph.p_memsz(endian), ph.p_filesz(endian));
@@ -205,6 +207,7 @@ impl Executable {
                     data.resize(memsz as usize, 0);
                     let flags = ph.p_flags(endian);
                     if flags.0 & elf::PF_X.0 != 0 {
+                        executable_at_zero |= start <= base && base < start + memsz;
                         executable_segments.push(start);
                         if filesz != 0 {
                             code.push((start, start + filesz, ph.p_offset(endian)));
@@ -290,6 +293,7 @@ impl Executable {
             constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
             initial_data: Vec::new(),
             relocation_spans: Vec::new(),
+            unverified_ranges: Vec::new(),
             eval_readonly: Vec::new(),
             eval_relro: false,
             static_relro: false,
@@ -311,13 +315,13 @@ impl Executable {
         holes.extend(dynamic.map(|(start, len)| (start, start + len)));
         let eval_relro = static_relro.filter(|&(start, end)| interpreter
             && !external.iter().any(|&(lo, hi)| lo < end && start < hi));
-        let concrete_holes: Vec<_> = holes.iter().chain(&external).copied().collect();
-        writable_sections.extend(concrete_holes.iter().copied());
-        let concrete_relro = immutable(eval_relro.into_iter().collect(), &concrete_holes);
+        image.unverified_ranges = immutable(holes.iter().chain(&external).copied().collect(), &[]);
+        writable_sections.extend(image.unverified_ranges.iter().copied());
+        let concrete_relro = immutable(eval_relro.into_iter().collect(), &image.unverified_ranges);
         image.eval_relro = !concrete_relro.is_empty();
         image.eval_readonly = immutable(immutable(readonly.clone(), &writable_sections)
             .into_iter().chain(concrete_relro).collect(), &[]);
-        if interpreter || (pie && header.e_entry(endian) == 0) {
+        if interpreter || (pie && header.e_entry(endian) == 0 && !executable_at_zero) {
             image.static_relro = static_relro.is_some();
             readonly.extend(static_relro);
         }
@@ -329,7 +333,7 @@ impl Executable {
             relro.is_none_or(|(start, len)| end <= start || start + len <= slot).then_some((slot, end))
         }));
         image.readonly = immutable(readonly, &holes);
-        let unavailable = concrete_holes.into_iter().chain(eval_relro)
+        let unavailable = image.unverified_ranges.iter().copied().chain(eval_relro)
             .chain(image.code.iter().map(|&(start, end, _)| (start, end))).collect::<Vec<_>>();
         image.initial_data = immutable(writable, &unavailable);
         image.relocation_spans = immutable(std::mem::take(&mut image.relocation_spans), &[]);
@@ -719,6 +723,12 @@ impl Executable {
         Some(crate::image_bytes::Span { name, start, end, bytes: &bytes[..(end - address) as usize] })
     }
 
+    pub(crate) fn overlaps_unverified_bytes(&self, address: u64, len: usize) -> bool {
+        address.checked_add(len as u64).is_none_or(|end|
+            self.unverified_ranges.get(self.unverified_ranges.partition_point(|&(_, end)| end <= address))
+                .is_some_and(|&(start, _)| start < end))
+    }
+
     pub(crate) fn immutable_bytes(&self, address: u64, len: usize) -> bool {
         self.eval_readonly.partition_point(|&(start, _)| start <= address).checked_sub(1)
             .is_some_and(|i| address.checked_add(len as u64).is_some_and(|end| end <= self.eval_readonly[i].1))
@@ -752,7 +762,9 @@ impl Executable {
             "; assumes default MXCSR controls at every modeled scalar SSE instruction \
              (exceptions masked, DAZ and FTZ off, reserved bits clear; MXCSR.RC and sticky flags remain dynamic)"
         } else { "" };
-        let relro = if self.static_relro { "; assumes dynamic linker enforces PT_GNU_RELRO for fully resolved, eagerly bound spans" } else { "" };
+        let relro = if self.static_relro {
+            "; assumes dynamic linker enforces PT_GNU_RELRO for fully resolved, eagerly bound spans (including loader-managed DSOs)"
+        } else { "" };
         format!("Linux x86-64 ELF64 executable, {placement}: executable PT_LOAD bytes decodable; read-only PT_LOAD immutable{relro}; \
             {} dynamic relocations (relative ones, and symbol \
             ones whose symbol is defined or a strong import){imports}; {} relocations without one value (weak import, \
@@ -953,6 +965,7 @@ mod tests {
             eval_relro: false,
             static_relro: false,
             relocation_spans: Vec::new(),
+            unverified_ranges: Vec::new(),
             unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(),
             relocated: 0, unresolved: 0,
             rtti_import_vptrs: BTreeMap::new(),

@@ -445,13 +445,17 @@ impl Executable {
         })
     }
 
+    pub(crate) fn overlaps_import_slot(&self, address: u64, len: usize) -> bool {
+        address.checked_add(len as u64).is_none_or(|end|
+            self.import_table.get(self.import_table.partition_point(|import| import.slot + 8 <= address))
+                .is_some_and(|import| import.slot < end))
+    }
+
     pub(crate) fn immutable_bytes(&self, address: u64, len: usize) -> bool {
         let Some(rva) = self.rva(address) else { return false; };
         let Some(end) = u64::from(rva).checked_add(len as u64) else { return false };
         if !self.section(rva).is_some_and(|s| s.flags & WRITE == 0 && end <= u64::from(s.end())) { return false; }
-        if self.import_table.get(self.import_table.partition_point(|import| import.slot + 8 <= address))
-            .is_some_and(|import| import.slot < self.base + end)
-        { return false; }
+        if self.overlaps_import_slot(address, len) { return false; }
         self.readonly.partition_point(|&(start, _)| start <= rva).checked_sub(1)
             .is_some_and(|i| end <= u64::from(self.readonly[i].1))
     }
