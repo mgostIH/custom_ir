@@ -41,8 +41,7 @@ pub(super) fn read_text(path: &Path) -> Result<String, String> {
 }
 
 pub(super) fn ir(path: &Path) -> Result<Function, String> {
-    let text = read_text(path)?;
-    ir_core::text::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
+    crate::standalone::load(path).map(|(f, _)| f)
 }
 
 pub(super) fn guest(source: Guest<'_>, aligned: bool, budget: usize) -> Result<Function, String> {

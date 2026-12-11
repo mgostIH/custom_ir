@@ -7,8 +7,9 @@ use crate::{
     },
     word,
 };
-use ir_core::ast::{
-    Binary, BlockId, Edge, Endian, Function, Op, Operand, RegId, Term as Exit, ValueId, Width,
+use ir_core::{
+    ast::{Binary, BlockId, ContextId, Edge, Endian, Function, Op, Operand, RegId, Term as Exit, ValueId, Width},
+    provenance::Address,
 };
 use sat_smt::{Config, RomId, RomTable, Solver, Term, Terms};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -100,20 +101,82 @@ fn fits(v: u64, w: u32) -> bool {
     w == 64 || (w < 64 && v < (1u64 << w))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Location {
+    Ram(u64),
+    Register(RegId),
+}
+
+#[derive(Clone, Copy)]
+pub enum ReturnAddress {
+    Link(RegId),
+    Interwork { reg: RegId, arm: ContextId, thumb: ContextId },
+    Stack { sp: RegId, width: Width, endian: Endian, context: ContextId },
+}
+
+impl ReturnAddress {
+    /// Decode the token captured at invocation entry, exactly as the lifted return does.
+    pub fn target(self, token: u64, context: ContextId) -> Address {
+        match self {
+            Self::Link(_) => Address { pc: token, context },
+            Self::Interwork { arm, .. } if token & 1 == 0 => Address { pc: token & !3, context: arm },
+            Self::Interwork { thumb, .. } => Address { pc: token & !1, context: thumb },
+            Self::Stack { context, .. } => Address { pc: token, context },
+        }
+    }
+
+    fn token(self, t: &mut Terms, p: &Path, rom: &[RomId]) -> Term {
+        let zero = t.bv_u64(0, 64);
+        match self {
+            Self::Link(reg) | Self::Interwork { reg, .. } => *p.regs.get(&reg).unwrap_or(&zero),
+            Self::Stack { sp, width, endian, .. } => {
+                let addr = *p.regs.get(&sp).unwrap_or(&zero);
+                let word = load(t, p.ram, addr, width, endian, rom);
+                resize(t, word, 64)
+            }
+        }
+    }
+
+    fn matches(self, t: &mut Terms, frame: &Frame, context: Term, target: Term) -> Term {
+        let (mode, pc) = match self {
+            Self::Link(_) => (t.bv_u64(frame.context.0.into(), 32), frame.token),
+            Self::Stack { context, .. } => (t.bv_u64(context.0.into(), 32), frame.token),
+            Self::Interwork { arm, thumb, .. } => {
+                let bit = t.extract(frame.token, 0, 0);
+                let is_thumb = word::is_set(t, bit);
+                let arm = t.bv_u64(arm.0.into(), 32);
+                let thumb = t.bv_u64(thumb.0.into(), 32);
+                let mask_arm = t.bv_u64(!3, 64);
+                let mask_thumb = t.bv_u64(!1, 64);
+                let mask = t.ite(is_thumb, mask_thumb, mask_arm);
+                (t.ite(is_thumb, thumb, arm), t.bvand(frame.token, mask))
+            }
+        };
+        let same_ctx = t.eq(context, mode);
+        let same_pc = t.eq(target, pc);
+        t.and2(same_ctx, same_pc)
+    }
+}
+
 /// Checked machine inputs; cell `i` reads axis `i`. Remaining axes model abstract call results.
 pub struct Tick<'a> {
     pub bodies: &'a BTreeMap<u64, Function>,
     pub entry: u64,
     pub abstract_calls: &'a BTreeSet<u64>,
     pub results: &'a BTreeMap<(u64, BlockId), usize>,
-    pub link: RegId,
+    pub return_address: ReturnAddress,
+    pub entry_context: ContextId,
+    pub targets: &'a BTreeMap<Address, u64>,
+    pub tails: &'a BTreeMap<Address, u64>,
     pub result: RegId,
     pub registers: &'a BTreeMap<RegId, u64>,
-    pub state: (u64, Width),
+    pub state: (Location, Width),
+    pub state_validity: Option<RegId>,
     pub initial_state: u64,
     pub endian: Endian,
     pub memory: &'a [(u64, Width, u64)],
-    pub cells: &'a [u64],
+    pub cells: &'a [Location],
+    pub initial_data: &'a [(u64, Vec<u8>)],
     pub axes: &'a [(Width, Domain)],
     pub immutable: &'a [(u64, Vec<u8>)],
 }
@@ -132,7 +195,8 @@ pub struct Oracle {
 struct Frame {
     pc: u64,
     at: BlockId,
-    link: Term,
+    context: ContextId,
+    token: Term,
     values: HashMap<ValueId, Term>,
 }
 impl Frame {
@@ -206,6 +270,32 @@ fn bytes(w: Width) -> Result<u32, String> {
         8 | 16 | 32 | 64 => Ok(u32::from(w.bits()) / 8),
         _ => Err("unmodeled machine cell width".into()),
     }
+}
+
+fn write_cell(t: &mut Terms, ram: &mut Term, regs: &mut BTreeMap<RegId, Term>, at: Location,
+    data: Term, endian: Endian) -> Result<(), String>
+{
+    match at {
+        Location::Ram(addr) => {
+            let width = Width::new(t.width(data) as u16).ok_or("invalid RAM cell width")?;
+            let n = bytes(width)?;
+            if addr.checked_add(u64::from(n - 1)).is_none() {
+                return Err("machine RAM cell wraps".into());
+            }
+            let addr = t.bv_u64(addr, 64);
+            *ram = store(t, *ram, addr, data, endian);
+        }
+        Location::Register(reg) => {
+            let width = t.width(data);
+            let data = if width == 64 { data } else {
+                let zero = t.bv_u64(0, 64);
+                let old = t.extract(*regs.get(&reg).unwrap_or(&zero), 63, width);
+                t.concat(old, data)
+            };
+            regs.insert(reg, data);
+        }
+    }
+    Ok(())
 }
 impl Oracle {
     pub fn hints(&self) -> &BTreeSet<Predicate> {
@@ -283,27 +373,27 @@ impl Oracle {
             };
             domain = t.and2(domain, valid);
         }
-        for (addr, w, v) in
-            c.memory
-                .iter()
-                .copied()
-                .chain(std::iter::once((c.state.0, c.state.1, c.initial_state)))
-        {
-            let n = bytes(w)?;
-            if addr.checked_add(u64::from(n - 1)).is_none() || !fits(v, w.bits().into()) {
-                return Err("invalid reset cell".into());
-            }
-            let a = t.bv_u64(addr, 64);
-            let data = t.bv_u64(v, w.bits().into());
-            ram = store(t, ram, a, data, c.endian);
+        if c.initial_data.iter().map(|(_, d)| d.len()).sum::<usize>() > limits.max_table_cells {
+            return Err("initial writable byte budget exceeded".into());
         }
-        for (i, &addr) in c.cells.iter().enumerate() {
-            let n = bytes(c.axes[i].0)?;
-            if addr.checked_add(u64::from(n - 1)).is_none() {
-                return Err("input cell wraps".into());
+        for (start, data) in c.initial_data {
+            for (i, &v) in data.iter().enumerate().filter(|&(_, v)| *v != 0) {
+                let addr = t.bv_u64(start.checked_add(i as u64).ok_or("initial data wraps")?, 64);
+                let data = t.bv_u64(v.into(), 8);
+                ram = t.store(ram, addr, data);
             }
-            let a = t.bv_u64(addr, 64);
-            ram = store(t, ram, a, me.axes[i], c.endian);
+        }
+        let mut regs: BTreeMap<_, _> = c.registers.iter().map(|(&id, &v)| (id, t.bv_u64(v, 64))).collect();
+        for &(addr, w, v) in c.memory {
+            if !fits(v, w.bits().into()) { return Err("invalid reset cell".into()); }
+            let data = t.bv_u64(v, w.bits().into());
+            write_cell(t, &mut ram, &mut regs, Location::Ram(addr), data, c.endian)?;
+        }
+        if !fits(c.initial_state, c.state.1.bits().into()) { return Err("invalid initial state".into()); }
+        let data = t.bv_u64(c.initial_state, c.state.1.bits().into());
+        write_cell(t, &mut ram, &mut regs, c.state.0, data, c.endian)?;
+        for (i, &cell) in c.cells.iter().enumerate() {
+            write_cell(t, &mut ram, &mut regs, cell, me.axes[i], c.endian)?;
         }
         if c.immutable.iter().map(|(_, d)| d.len()).sum::<usize>() > limits.max_table_cells {
             return Err("immutable byte budget exceeded".into());
@@ -313,19 +403,15 @@ impl Oracle {
             .iter()
             .map(|(base, data)| t.add_rom(RomTable::new(*base, data.as_slice())))
             .collect();
-        let regs: BTreeMap<_, _> = c
-            .registers
-            .iter()
-            .map(|(&id, &v)| (id, t.bv_u64(v, 64)))
-            .collect();
         let zero = t.bv_u64(0, 64);
         let frame = Frame {
             pc: c.entry,
             at: BlockId(0),
-            link: *regs.get(&c.link).unwrap_or(&zero),
+            context: c.entry_context,
+            token: zero,
             values: HashMap::new(),
         };
-        let mut pending = vec![Path {
+        let mut initial = Path {
             guard: domain,
             ram,
             regs,
@@ -333,7 +419,9 @@ impl Oracle {
             frame,
             callers: vec![],
             fuel: 10_000,
-        }];
+        };
+        initial.frame.token = c.return_address.token(t, &initial, &rom);
+        let mut pending = vec![initial];
         let mut work = 0;
         while let Some(mut p) = pending.pop() {
             let pc = p.frame.pc;
@@ -422,6 +510,12 @@ impl Oracle {
                         {
                             mine(t, &me.axes, *b, &args, &mut me.hints);
                         }
+                        if matches!(op, Op::Sbb) && t.bv_value(args[2]).is_some_and(|v| v.low_u64() == 0) {
+                            // A zero-borrow subtract is also the x86 compare idiom;
+                            // the equality predicate remains useful through its flag computation.
+                            mine(t, &me.axes, Binary::Eq, &args, &mut me.hints);
+                            mine(t, &me.axes, Binary::Sub, &args, &mut me.hints);
+                        }
                         word::lower(t, op, &args)?
                     }
                     Op::ReadReg(..)
@@ -485,13 +579,16 @@ impl Oracle {
                     let (Operand::Imm(ctx), Operand::Imm(dest)) = (context, target) else {
                         return Err("open indirect call".into());
                     };
-                    if ctx.low_u64() != 0 {
-                        return Err("open call context".into());
-                    }
-                    let dest = dest.low_u64();
+                    let address = Address { context: ContextId(ctx.low_u64() as u32), pc: dest.low_u64() };
+                    let dest = *c.targets.get(&address).ok_or("open call context or target")?;
                     p.calls.push(dest);
                     p.frame.enter(t, f, continuation);
                     if c.abstract_calls.contains(&dest) {
+                        if let ReturnAddress::Stack { sp, width, .. } = c.return_address {
+                            let before = *p.regs.get(&sp).unwrap_or(&zero);
+                            let word = t.bv_u64(u64::from(width.bits() / 8), 64);
+                            p.regs.insert(sp, t.bvadd(before, word));
+                        }
                         if let Some(&j) = c.results.get(&(pc, at)) {
                             let x = *me.axes.get(j).ok_or("invalid call return axis")?;
                             p.regs.insert(c.result, resize(t, x, 64));
@@ -503,7 +600,8 @@ impl Oracle {
                         let callee = Frame {
                             pc: dest,
                             at: BlockId(0),
-                            link: *p.regs.get(&c.link).unwrap_or(&zero),
+                            context: address.context,
+                            token: c.return_address.token(t, &p, &rom),
                             values: HashMap::new(),
                         };
                         p.callers.push(std::mem::replace(&mut p.frame, callee));
@@ -518,18 +616,50 @@ impl Oracle {
                         let dst = p.frame.operand(t, target);
                         let dst = resize(t, dst, 64);
                         let ctx = resize(t, ctx, 32);
-                        let zero = t.bv_u64(0, 32);
-                        let normal = t.eq(ctx, zero);
-                        let link = t.eq(dst, p.frame.link);
-                        let ok = t.and2(normal, link);
-                        me.require(p.guard, ok, "open indirect jump")?;
+                        let returned = c.return_address.matches(t, &p.frame, ctx, dst);
+                        let mut covered = returned;
+                        for (&addr, &entry) in c.tails {
+                            let t = me.q.terms();
+                            let mode = t.bv_u64(addr.context.0.into(), 32);
+                            let pc = t.bv_u64(addr.pc, 64);
+                            let same_ctx = t.eq(ctx, mode);
+                            let same_pc = t.eq(dst, pc);
+                            let same = t.and2(same_ctx, same_pc);
+                            let uncovered = t.not(covered);
+                            let edge = t.and2(uncovered, same);
+                            let guard = t.and2(p.guard, edge);
+                            covered = t.or2(covered, same);
+                            if me.feasible(guard)? {
+                                let mut next = p.clone();
+                                next.guard = guard;
+                                next.frame.pc = entry;
+                                next.frame.at = BlockId(0);
+                                next.frame.values.clear();
+                                pending.push(next);
+                            }
+                        }
+                        me.require(p.guard, covered, "open indirect jump")?;
+                        let guard = me.q.terms().and2(p.guard, returned);
+                        if !me.feasible(guard)? { continue; }
+                        p.guard = guard;
                     }
                     if let Some(caller) = p.callers.pop() {
                         p.frame = caller;
                     } else {
+                        if let Some(reg) = c.state_validity {
+                            let t = me.q.terms();
+                            let bit = resize(t, *p.regs.get(&reg).unwrap_or(&zero), 1);
+                            let valid = word::is_set(t, bit);
+                            me.require(p.guard, valid, "undefined architectural state at tick return")?;
+                        }
                         let t = me.q.terms();
-                        let a = t.bv_u64(c.state.0, 64);
-                        let state = load(t, p.ram, a, c.state.1, c.endian, &rom);
+                        let state = match c.state.0 {
+                            Location::Ram(addr) => {
+                                let a = t.bv_u64(addr, 64);
+                                load(t, p.ram, a, c.state.1, c.endian, &rom)
+                            }
+                            Location::Register(reg) => resize(t, *p.regs.get(&reg).unwrap_or(&zero), c.state.1.bits().into()),
+                        };
                         me.ends.push(Return {
                             guard: p.guard,
                             state,

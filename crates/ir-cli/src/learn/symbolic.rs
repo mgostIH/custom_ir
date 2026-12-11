@@ -156,42 +156,31 @@ fn learn<'a>(m: &'a Machine<'_>) -> Result<Learned<'a>, String> {
     let mut access = BTreeMap::from([(c.initial, Vec::<Vec<u64>>::new())]);
     let mut queue = VecDeque::from([c.initial]);
     let widths: Vec<_> = m.axes.iter().map(|(w, _)| *w).collect();
-    let cells: Vec<_> = c.inputs.iter().map(|i| i.address).collect();
-    let memory: Vec<_> = c
-        .memory
-        .iter()
-        .map(|r| (r.address, Width::new(r.width).expect("validated"), r.value))
-        .collect();
     let abstract_calls = m
         .mode
         .iter()
         .filter_map(|(&pc, k)| (!matches!(k, Helper::Execute)).then_some(pc))
         .collect();
     while let Some(state) = queue.pop_front() {
-        let entry = *usize::try_from(state)
-            .ok()
-            .and_then(|i| m.program.handlers.get(i))
-            .ok_or_else(|| format!("open state {state}: outside declared table"))?;
+        let entry = m.entry(state)?;
         let mut oracle = Oracle::encode(&Tick {
             entry,
             bodies: &m.program.bodies,
             abstract_calls: &abstract_calls,
             results: &m.predicates,
-            link: RegId(m.link),
-            result: RegId(m.result),
+            return_address: m.return_address,
+            entry_context: m.context(entry),
+            targets: &m.setup.targets,
+            tails: &m.setup.tails,
+            result: m.result,
             registers: &m.registers,
-            state: (
-                c.state.address,
-                Width::new(c.state.width).expect("validated"),
-            ),
+            state: m.state,
+            state_validity: m.state_validity,
             initial_state: state,
-            endian: if c.big_endian {
-                Endian::Big
-            } else {
-                Endian::Little
-            },
-            memory: &memory,
-            cells: &cells,
+            endian: m.endian(),
+            memory: &m.memory,
+            cells: &m.cells,
+            initial_data: &m.setup.initial_data,
             axes: &m.axes,
             immutable: &m.program.immutable,
         })

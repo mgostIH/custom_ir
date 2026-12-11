@@ -286,3 +286,65 @@ fn symbolic_spilled_destination_keeps_its_alias_to_state() -> Result<(), String>
         && r["observed"]["next"] == 1 && r["observed"]["emits"] == json!(["call 0x5a"])));
     Ok(())
 }
+
+#[test]
+fn finite_and_symbolic_cells_preserve_register_high_bits_and_accept_signed_offsets() -> Result<(), String> {
+    let make = |domain| {
+        serde_json::from_value::<Contract>(json!({
+            "initial":0, "abi":"sysv", "state":{"register":"rax","width":8},
+            "inputs":[{"name":"byte","reg":"rdi","offset":"-0x10","width":8,"values":domain},
+                {"name":"trigger","register":"rsi","width":1,"values":[0,1]}],
+            "registers":{"rdi":"0x1010","rsi":"0x10","rax":"0xab00"}
+        })).map_err(|e| e.to_string())
+    };
+    let c = make([0, 7])?;
+    let rax = wire::register("rax", c.abi)?;
+    let rsi = wire::register("rsi", c.abi)?;
+    let f = function(&format!(
+        "%a: bv64 = read_reg[{rax}, bv64]\n %b: bv64 = read_reg[{rsi}, bv64]\n\
+         %x: bv8 = read_mem[bv8, le, align=1] 0x1000:bv64\n\
+         %yes: bv1 = eq %b, 17:bv64\n %high: bv1 = ule 0xab00:bv64, %a\n\
+         %both: bv1 = and %yes, %high\n %n: bv8 = select %both, %x, 0:bv8\n\
+         %word: bv64 = zext[bv64] %n\n write_reg[{rax}, bv64] %word\n ret"
+    ))?;
+    let p = Program { handlers: vec![10], bodies: BTreeMap::from([(10, f)]), ..Default::default() };
+    let finite = Machine::new(&c, &p)?;
+    assert_eq!(finite.step(0, &[7, 1])?.next, 7);
+    assert_eq!(finite.step(7, &[7, 0])?.next, 0);
+    let mut c = make([0, 7])?;
+    c.inputs[1].values = None;
+    c.inputs[1].domain = Some("full".into());
+    let m = Machine::new(&c, &p)?;
+    let mut out = Vec::new();
+    symbolic::run(&m, BTreeMap::new(), "json", &mut out)?;
+    let result: serde_json::Value = serde_json::from_slice(&out).map_err(|e| e.to_string())?;
+    assert_eq!(result["equivalence"], "unsat-lifted-ir");
+    assert_eq!(result["machine"]["states"], json!([0, 7]));
+    Ok(())
+}
+
+#[test]
+fn invalid_cells_fail_before_running_handler() -> Result<(), String> {
+    let p = Program { handlers: vec![0], bodies: BTreeMap::from([(0, function("ret")?)]), ..Default::default() };
+    let parse = |state, input| serde_json::from_value::<Contract>(json!({
+        "abi":"win64", "initial":0, "state":state, "registers":{"rcx":4},
+        "inputs":[input]
+    }));
+    let input = json!({"name":"byte","address":4,"width":8,"values":[0]});
+    for (state, reason) in [
+        (json!({"address":0,"register":"rcx","width":8}), "exactly one"),
+        (json!({"reg":"rcx","offset":-5,"width":8}), "overflows"),
+        (json!({"reg":"rcx","offset":0,"width":8}), "overlapping"),
+        (json!({"reg":"rdx","offset":0,"width":8}), "explicit initial"),
+        (json!({"address":0,"width":7}), "cell width"),
+    ] {
+        let c = parse(state, input.clone()).map_err(|e| e.to_string())?;
+        let error = Machine::new(&c, &p).err().ok_or("invalid cell admitted")?;
+        assert!(error.contains(reason), "{error}");
+    }
+    let c = parse(json!({"register":"rcx","width":8}), json!({"name":"byte","register":"rcx","width":1,"values":[0]}))
+        .map_err(|e| e.to_string())?;
+    assert!(Machine::new(&c, &p).err().is_some_and(|e| e.contains("overlapping register")));
+    assert!(parse(json!({"address":0,"width":8}), json!({"name":"byte","address":4,"width":8,"values":[0],"unknown":0})).is_err());
+    Ok(())
+}

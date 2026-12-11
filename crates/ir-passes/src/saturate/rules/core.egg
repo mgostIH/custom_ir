@@ -100,6 +100,14 @@
 ; rule: mul-one-left
 (rewrite (Mul w (K w 1) a) a)
 
+; Per bit, a + b = (a xor b) + 2*(a and b), modulo the word width.
+; rule: add-xor-and-mul
+(rewrite (Add w (Xor w a b) (Mul w (And w a b) (K w 2))) (Add w a b) :when ((< 1 w)))
+; rule: add-xor-and-mul-commuted
+(rewrite (Add w (Xor w a b) (Mul w (K w 2) (And w a b))) (Add w a b) :when ((< 1 w)))
+; rule: add-xor-and-shl
+(rewrite (Add w (Xor w a b) (Shl w (And w a b) (K w 1))) (Add w a b) :when ((< 1 w)))
+
 ; rule: and-commute
 (rewrite (And w a b) (And w b a))
 ; rule: and-zero

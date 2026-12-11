@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{eval_lift, eval_status as status, image_bytes::{self, Image, Options}, inspect::executable};
+mod standalone_eval;
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX]
@@ -21,6 +22,13 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
     --snapshot FILE --snapshot-id ID [--entry TARGET] [--reg NAME=VALUE]... [--max-steps N]
   or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] --index INDEX
     --eval-call-sites TARGET [--force] [--max-total-steps N] [--max-sites N] [common options]
+  or: custom-ir eval --ir FILE.ir [--abi o32|aapcs|sysv|win64]
+    [--arg NAME=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
+    [--inspect-mem REG[:LEN]]... [--max-steps N] [--format text|json]
+
+For standalone IR, bind every SSA parameter by its name (%name), ID (%N), or position (N or pN).
+Registers use numeric IDs (N or rN), or architectural names with --abi. No image or external
+callees are mapped. Buffers bind pointer-valued registers, not SSA parameters.
 
 Common options: --max-steps N --assume-default-mxcsr --include-initial-data --format text|json --write-overlay PATH
 Default: 100000 IR steps/run, 2000000 steps/batch, at most 256 sites. Buffers: 64 KiB each.
@@ -327,7 +335,7 @@ impl<'a, 'e> Guest<'a, 'e> {
 
     fn x86(&self) -> bool { matches!(self.image, Image::Elf(_) | Image::Pe(_)) }
 
-    fn decode(&self, root: Address, at: Address) -> Result<Option<Lifted>, String> {
+    pub(super) fn decode(&self, root: Address, at: Address) -> Result<Option<Lifted>, String> {
         let mut unit = self.decode_machine(root, at)?;
         if self.x86() && let Some(unit) = &mut unit { status::guard(unit); }
         Ok(unit)
@@ -350,7 +358,7 @@ impl<'a, 'e> Guest<'a, 'e> {
         }
     }
 
-    fn config(&self, max_steps: usize, assume_mxcsr: bool, initial_data: bool) -> Result<SandboxConfig, String> {
+    pub(super) fn config(&self, max_steps: usize, assume_mxcsr: bool, initial_data: bool) -> Result<SandboxConfig, String> {
         let (endian, link_reg, encode_return_pointer) = match self.abi.return_address {
             ReturnAddress::Stack { endian, .. } => (endian, None, None),
             ReturnAddress::Interwork { reg } => (Endian::Little, Some(reg), Some(interwork_return as fn(Address) -> Option<u64>)),
@@ -510,12 +518,12 @@ fn buffers<'a>(run: &SandboxResult<'a>) -> BTreeMap<&'a str, Value> {
     }).collect()
 }
 
-fn memory(run: &SandboxResult<'_>, reg: RegDesc, len: usize, addr_bits: u16) -> Value {
-    let Some(address) = run.state.registers.get(&reg.id).filter(|bits| bits.width().bits() == addr_bits).map(Bits::low_u64) else {
-        return json!({"register":reg.name, "requested_length":len, "error":"register has no known pointer-width value"});
+fn memory(run: &SandboxResult<'_>, reg: RegId, name: &str, len: usize, addr_bits: u16) -> Value {
+    let Some(address) = run.state.registers.get(&reg).filter(|bits| bits.width().bits() == addr_bits).map(Bits::low_u64) else {
+        return json!({"register":name, "requested_length":len, "error":"register has no known pointer-width value"});
     };
     let Some(first) = run.state.memory.read_memory(address, len) else {
-        return json!({"register":reg.name, "address":address, "requested_length":len, "error":"unmapped guest address"});
+        return json!({"register":name, "address":address, "requested_length":len, "error":"unmapped guest address"});
     };
     let mut additional = Vec::new();
     let mut read = first.len();
@@ -536,7 +544,7 @@ fn memory(run: &SandboxResult<'_>, reg: RegDesc, len: usize, addr_bits: u16) -> 
         read += next.len();
     }
     let bytes = if additional.is_empty() { first } else { &additional };
-    json!({"register":reg.name, "address":address, "requested_length":len, "length":bytes.len(),
+    json!({"register":name, "address":address, "requested_length":len, "length":bytes.len(),
         "truncated":bytes.len() < len, "stopped_at_uninitialized_byte":stopped_at_uninitialized_byte,
         "preview":preview(bytes, len)})
 }
@@ -669,7 +677,7 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
         json!({"name":buffer.name, "size":buffer.size, "initial":preview(&buffer.initial_bytes, image_bytes::MAX_LENGTH),
             "initial_length":buffer.initial_bytes.len()})
     }).collect::<Vec<_>>()});
-    let inspected: Vec<_> = inspections.into_iter().map(|(reg, len)| memory(&run, reg, len, cfg.addr_bits)).collect();
+    let inspected: Vec<_> = inspections.into_iter().map(|(reg, len)| memory(&run, reg.id, reg.name, len, cfg.addr_bits)).collect();
     let mut result = json!({"image_sha1":image.digest(), "entry":Pc::from(entry), "inputs":inputs, "steps":run.steps,
         "verdict":declared_verdict(&run.verdict), "final_regs":registrations(&guest, &run.state.registers), "buffers":buffers(&run),
         "inspected_memory":inspected, "contracts":contracts(&guest, &cfg, opts.include_initial_data), "smt_concretization":checked});
@@ -990,7 +998,11 @@ pub(super) fn write_json(out: &mut impl Write, value: &Value) -> Result<(), Stri
 }
 
 fn write_text(out: &mut impl Write, value: &Value) -> io::Result<()> {
-    writeln!(out, "Guest {} entry {}", value["image_sha1"], value["entry"])?;
+    if value["source"] == crate::standalone::SOURCE {
+        writeln!(out, "Standalone IR {}", value["function"])?;
+    } else {
+        writeln!(out, "Guest {} entry {}", value["image_sha1"], value["entry"])?;
+    }
     writeln!(out, "Contracts: {}", value["contracts"])?;
     if let Some(rows) = value["call_sites"].as_array() {
         writeln!(out, "forced={} blocking_effects={} call_args_truncated={}",
@@ -1005,7 +1017,7 @@ fn write_text(out: &mut impl Write, value: &Value) -> io::Result<()> {
         writeln!(out, "Summary: {}", value["summary"])?;
     } else {
         writeln!(out, "{} after {} IR steps", value["verdict"], value["steps"])?;
-        for key in ["inputs", "final_regs", "buffers", "inspected_memory", "smt_concretization"] {
+        for key in ["inputs", "final_regs", "return_values", "buffers", "inspected_memory", "smt_concretization"] {
             if !value[key].is_null() { writeln!(out, "{key}: {}", value[key])?; }
         }
     }
@@ -1022,6 +1034,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut allocator = Allocator::default();
     let (mut index, mut write_overlay, mut json) = (None, None, false);
     let (mut snapshot_file, mut snapshot_id) = (None, None);
+    let (mut ir, mut abi, mut ssa_args) = (None, None, BTreeMap::new());
     let mut auto = false;
     let mut seen = BTreeSet::new();
     while let Some(flag) = args.next() {
@@ -1033,7 +1046,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         }
         if image.take(&flag, &mut args)? { continue; }
         let flag_text = flag.as_str();
-        if !matches!(flag_text, "--reg" | "--buf" | "--buf-hex" | "--inspect-mem") && !seen.insert(flag.clone()) {
+        if !matches!(flag_text, "--reg" | "--arg" | "--buf" | "--buf-hex" | "--inspect-mem") && !seen.insert(flag.clone()) {
             return Err(format!("repeated {flag}"));
         }
         let mut value = || image_bytes::value(&flag, &mut args);
@@ -1044,6 +1057,15 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--snapshot" => snapshot_file = Some(value()?),
             "--snapshot-id" => snapshot_id = Some(value()?),
             "--eval-call-sites" => batch.target = Some(value()?),
+            "--ir" => ir = Some(value()?),
+            "--abi" => abi = Some(value()?),
+            "--arg" => {
+                let pair = value()?;
+                let (name, value) = pair.split_once('=').ok_or("--arg expects NAME=VALUE")?;
+                if ssa_args.insert(name.to_owned(), value.to_owned()).is_some() {
+                    return Err(format!("duplicate argument {name:?}"));
+                }
+            }
             "--reg" | "--buf" | "--buf-hex" => {
                 let pair = value()?;
                 let (name, value) = pair.split_once('=').ok_or_else(|| format!("{flag} expects NAME=VALUE"))?;
@@ -1069,6 +1091,16 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
+    if let Some(path) = ir {
+        if image.is_set() || seen.iter().any(|flag| !matches!(flag.as_str(), "--ir" | "--abi" | "--max-steps" | "--format")) {
+            return Err("--ir cannot be combined with guest image or execution options".into());
+        }
+        single.entry = Literal::Number(0);
+        single.validate()?;
+        let result = standalone_eval::evaluate(&path, abi.as_deref(), &ssa_args, &single)?;
+        return if json { write_json(out, &result) } else { write_text(out, &result).map_err(|e| e.to_string()) };
+    }
+    if abi.is_some() || !ssa_args.is_empty() { return Err("--abi and --arg require --ir".into()); }
     if auto && snapshot_file.is_none() { return Err("--base auto requires --snapshot".into()); }
     let open_index = || index.as_deref().map(WorkspaceSession::open).transpose();
     let snapshot_args = if snapshot_file.is_some() || snapshot_id.is_some() {

@@ -13,6 +13,42 @@ enum Number {
     Integer(u64),
     String(String),
 }
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub(super) enum Entry {
+    Address(u64),
+    Text(String),
+}
+
+impl Entry {
+    pub(super) fn address(&self) -> Result<u64, String> {
+        match self {
+            Self::Address(n) => Ok(*n),
+            Self::Text(s) => integer(s),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Offset { Unsigned(u64), Signed(i64), Text(String) }
+
+pub(super) fn optional_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i128>, D::Error> {
+    let value = match Offset::deserialize(d)? {
+        Offset::Unsigned(n) => i128::from(n),
+        Offset::Signed(n) => i128::from(n),
+        Offset::Text(s) => {
+            let (sign, digits) = s.strip_prefix('-').map_or((1, s.as_str()), |n| (-1, n));
+            i128::from(integer(digits).map_err(D::Error::custom)?) * sign
+        }
+    };
+    Ok(Some(value))
+}
+
+pub(super) fn optional_scalar<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    scalar(d).map(Some)
+}
+
 fn integer(s: &str) -> Result<u64, String> {
     if let Some(hex) = s.strip_prefix("0x") {
         u64::from_str_radix(hex, 16)
@@ -66,17 +102,29 @@ pub(super) fn registers<'de, D: Deserializer<'de>>(
         .map(|(k, n)| Ok((k, n.get().map_err(D::Error::custom)?)))
         .collect()
 }
-#[derive(Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Abi {
+pub(crate) enum Abi {
     O32,
     Aapcs,
+    Sysv,
+    Win64,
 }
 impl Abi {
-    pub(super) fn frame(self) -> &'static arch_common::Abi<'static> {
+    pub(crate) fn frame(self) -> &'static arch_common::Abi<'static> {
         match self {
             Self::O32 => &arch_mips::O32,
             Self::Aapcs => &arch_gba::AAPCS,
+            Self::Sysv => &arch_x86::SYSV,
+            Self::Win64 => &arch_x86::WIN64,
+        }
+    }
+
+    pub(crate) fn lifter(self) -> &'static dyn Lifter {
+        match self {
+            Self::O32 => &arch_mips::Vr4300,
+            Self::Aapcs => &arch_gba::Gba,
+            Self::Sysv | Self::Win64 => &arch_x86::X86,
         }
     }
 }
@@ -85,6 +133,10 @@ impl Abi {
 pub(super) enum Register {
     Id(u16),
     Name(String),
+}
+
+pub(super) fn optional_register<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Register>, D::Error> {
+    Register::deserialize(d).map(Some)
 }
 impl Register {
     pub(super) fn resolve(&self, abi: Option<Abi>) -> Result<u16, String> {
@@ -98,13 +150,9 @@ pub(super) fn register(name: &str, abi: Option<Abi>) -> Result<u16, String> {
     if let Ok(id) = name.parse() {
         return Ok(id);
     }
-    let lifter: &dyn Lifter =
-        match abi.ok_or_else(|| format!("register {name:?} requires an ABI"))? {
-            Abi::O32 => &arch_mips::Vr4300,
-            Abi::Aapcs => &arch_gba::Gba,
-        };
-    (0..=u16::MAX)
-        .map_while(|id| lifter.register(RegId(id)))
+    let lifter = abi.ok_or_else(|| format!("register {name:?} requires an ABI"))?.lifter();
+    (0..=u16::from(u8::MAX))
+        .filter_map(|id| lifter.register(RegId(id)))
         .find(|r| r.name.trim_start_matches('$') == name.trim_start_matches('$'))
         .map(|r| r.id.0)
         .ok_or_else(|| format!("unknown ABI register {name:?}"))

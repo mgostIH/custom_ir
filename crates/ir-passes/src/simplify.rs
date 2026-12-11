@@ -10,6 +10,16 @@ pub fn simplify(f: &mut Function) -> Result<(), String> {
     simplify_with_reads(f, |_, _| None, |_| {})
 }
 
+/// Share dominated total expressions, and remove their now-dead producers.
+pub fn cse(f: &mut Function) -> Result<(), String> {
+    let cfg = Cfg::new(f);
+    if super::cse::dominated(f, &cfg.order, &cfg.idom()) {
+        let defs = definitions(f);
+        eliminate_dead(f, &cfg, &defs, &mut 0)?;
+    }
+    Ok(())
+}
+
 pub(super) fn simplify_with_reads(
     f: &mut Function,
     read: impl Fn(u64, Access) -> Option<Bits>,

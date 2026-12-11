@@ -24,7 +24,7 @@ use ir_analysis::{
 use ir_core::{
     ast::{Binary, Binding, BlockId, Bits, ContextId, Function, Inst, Op, Operand, RegId, Term, ValueId},
     provenance::{Address, Provenance, Site},
-    text::{Names, parse_with_names},
+    text::Names,
 };
 use ir_passes::inline::{CalleeReturn, inline_call, is_acyclic};
 use ir_passes::ReadOnlyImage;
@@ -319,8 +319,7 @@ pub(crate) fn write_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, reaso
 fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,String> {
     match &options.source {
         Source::Ir(path) => {
-            let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-            let (function, names) = parse_with_names(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            let (function, names) = crate::standalone::load(path)?;
             let image = ReadOnlyImage::new(&[])?;
             let label = format!("{} (@{})", path.display(), function.name);
             let prepared = PreparedFunction::new(Cow::Owned(function), &image, None, options.ordinary_ram)

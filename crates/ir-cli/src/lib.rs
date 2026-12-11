@@ -24,10 +24,12 @@ mod learn;
 mod mcp;
 pub mod n64;
 mod overlay;
+mod opt;
 pub mod output;
 pub mod pe;
 mod query;
 mod scorecard;
+mod standalone;
 mod trace_audit;
 pub mod verify;
 
@@ -45,7 +47,8 @@ Commands:
   query    Query an index without lifting: custom-ir query INDEX --who-touches SELECTOR ...
            (the same as custom-ir inspect --query-index INDEX ...)
   read-bytes  Read a bounded byte preview from a supplied guest image
-  eval     Evaluate guest functions or recorded direct call sites in a bounded sandbox
+  eval     Evaluate guest functions, recorded call sites, or standalone IR in a bounded sandbox
+  opt      Verify and optionally optimize a standalone L1 IR function
   trace-audit  Compare runtime witnesses with recorded static indirect sites
   diff     Compare two whole-image index snapshots without lifting
   scorecard  Extract deterministic evaluation metrics from an index
@@ -107,6 +110,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some((Some("read-bytes"), _)) => finish("read-bytes", strings(rest).and_then(|args| stdout(|out| image_bytes::run(args, out)))),
         Some((Some("eval"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("eval"), _)) => finish("eval", strings(rest).and_then(|args| stdout(|out| eval::run(args, out)))),
+        Some((Some("opt"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("opt"), _)) => finish("opt", strings(rest).and_then(|args| stdout(|out| opt::run(args, out)))),
         Some((Some("trace-audit"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("trace-audit"), _)) => match strings(rest).and_then(|args|
             CliOutput::run_to_verdict(io::stdout().lock(), |out| trace_audit::run(args, out))) {
@@ -173,6 +178,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         }
         Some((Some("read-bytes"), _)) => image_bytes::USAGE,
         Some((Some("eval"), _)) => eval::USAGE,
+        Some((Some("opt"), _)) => opt::USAGE,
         Some((Some("trace-audit"), _)) => trace_audit::USAGE,
         Some((Some("diff"), _)) => diff::USAGE,
         Some((Some("scorecard"), _)) => scorecard::USAGE,

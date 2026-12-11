@@ -1,0 +1,186 @@
+//! Bind a learn contract to one image and lift only its admitted bodies.
+use super::*;
+use crate::{eval::{self, Guest, Literal}, eval_lift, image_bytes::{self, Image, Options}};
+use ir_analysis::discover::{self, EdgeEvidence, Limits, Tails};
+use ir_passes::ReadOnlyImage;
+
+pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Result<(Program, Setup, &'static str), String> {
+    let mut args = crate::strings(options.to_vec())?.into_iter();
+    let mut seen = BTreeSet::new();
+    let mut image = Options::default();
+    let (mut real, mut checkout, mut rom, mut project) = (false, None, None, None);
+    let (mut mxcsr, mut initial_data) = (false, false);
+    let mut format = "text";
+    while let Some(flag) = args.next() {
+        if !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
+        if flag != "--real" && image.take(&flag, &mut args)? { continue; }
+        let mut value = || image_bytes::value(&flag, &mut args);
+        match flag.as_str() {
+            "--real" => real = true,
+            "--checkout" => checkout = Some(PathBuf::from(value()?)),
+            "--rom" => rom = Some(value()?),
+            "--project" => project = Some(value()?),
+            "--assume-default-mxcsr" => mxcsr = true,
+            "--include-initial-data" => initial_data = true,
+            "--format" => format = match value()?.as_str() {
+                "text" => "text", "json" => "json", _ => return Err("expected --format text or json".into()),
+            },
+            _ => return Err(format!("unknown option {flag}\n{USAGE}")),
+        }
+    }
+    if real {
+        let dir = gba_image::checkout(checkout)?;
+        let dir = dir.into_os_string().into_string().map_err(|_| "checkout path is not UTF-8")?;
+        image.take("--real", &mut std::iter::once(dir))?;
+    } else if checkout.is_some() {
+        return Err("--checkout requires --real".into());
+    }
+    if rom.is_some() || project.is_some() {
+        if image.is_set() || mxcsr || initial_data || !c.handlers.is_empty() || !c.bodies.is_empty() || c.entry.is_some() {
+            return Err("--rom and --project are only for a legacy admitted ROM table".into());
+        }
+        let (Some(rom), Some(dir), Some(table)) = (rom, project, &c.table) else {
+            return Err("--rom and --project require an admitted ROM table".into());
+        };
+        if !c.big_endian { return Err("ROM table requires big_endian".into()); }
+        if c.abi.is_some_and(|abi| abi != wire::Abi::O32) { return Err("ROM table requires o32 ABI".into()); }
+        c.abi = Some(wire::Abi::O32);
+        let program = crate::n64::learning::load(Path::new(&rom), Path::new(&dir), table, &c.assume_disjoint)?;
+        return Ok((program, Setup::default(), format));
+    }
+    let Some(image) = image.load()? else {
+        if mxcsr || initial_data || c.table.is_some() { return Err("image options and tables require a guest image".into()); }
+        let mut p = Program { handlers: c.handlers.clone(), ..Program::default() };
+        for (&pc, file) in &c.bodies {
+            let file = path.parent().unwrap_or(Path::new(".")).join(file);
+            let (f, _) = crate::standalone::load(&file)?;
+            p.bodies.insert(pc, f);
+        }
+        return Ok((p, Setup::default(), format));
+    };
+    let (p, setup) = lift(&image, c, mxcsr, initial_data)?;
+    Ok((p, setup, format))
+}
+
+fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: bool) -> Result<(Program, Setup), String> {
+    if !c.bodies.is_empty() || c.table.is_some() && !c.handlers.is_empty() {
+        return Err("image contracts use entry, handlers or table, not bodies or both handlers and table".into());
+    }
+    let abi = match image {
+        Image::Elf(_) => wire::Abi::Sysv,
+        Image::Pe(_) => wire::Abi::Win64,
+        Image::Real { .. } => wire::Abi::Aapcs,
+        Image::N64 { .. } => wire::Abi::O32,
+    };
+    if c.abi.is_some_and(|declared| declared != abi) { return Err(format!("image requires ABI {}", abi.frame().name)); }
+    c.abi = Some(abi);
+    c.big_endian |= abi == wire::Abi::O32;
+    let elf = eval::cartridge_elf(image)?;
+    let guest = Guest::new(image, elf.as_ref())?;
+    let mut config = guest.config(10_000, mxcsr, initial_data)?;
+    if let Some(reg) = config.mxcsr_reg.filter(|_| mxcsr) {
+        // The strict lift still checks the effects of a nondefault explicit binding.
+        config.initial_regs.insert(reg, Bits::from_u64(Width::B32, 0x1f80));
+    }
+    let mut p = Program::default();
+    let mut setup = Setup {
+        registers: config.initial_regs.into_iter().map(|(reg, bits)| (reg, bits.low_u64())).collect(),
+        lifted: true, ..Default::default()
+    };
+    for region in config.regions {
+        let spans = if region.writable { &mut setup.initial_data } else { &mut p.immutable };
+        spans.push((region.start, region.bytes));
+    }
+    if let (Image::N64 { image, .. }, Some(table)) = (image, &mut c.table) {
+        if !(1..=64).contains(&table.count) { return Err("action table count outside 1..64".into()); }
+        // The declared table admits only those bytes of the boot payload, not the
+        // rest of its initially writable storage.
+        if let Ok(word) = u32::try_from(table.address) {
+            table.address = i64::from(word as i32) as u64;
+        }
+        if !initial_data {
+            let range = image.kernel_range();
+            let start = table.address.checked_sub(range.start).and_then(|n| usize::try_from(n).ok());
+            let end = table.address.checked_add(4 * table.count as u64).ok_or("table wraps")?;
+            let start = start.filter(|_| end <= range.end).ok_or("action table outside boot payload")? + crate::n64::image::BOOT_START;
+            p.immutable.push((table.address, image.normalized[start..start + 4 * table.count].to_vec()));
+        }
+    }
+    let spans: Vec<_> = p.immutable.iter().map(|(addr, data)| (*addr, data.as_slice())).collect();
+    let memory = ReadOnlyImage::new(&spans)?;
+    let select = |word| guest.select(&Literal::Text(format!("{word:#x}")), None);
+    let endian = if c.big_endian { Endian::Big } else { Endian::Little };
+    let handlers = if let Some(table) = &c.table {
+        if !(1..=64).contains(&table.count) { return Err("action table count outside 1..64".into()); }
+        // O32 stores code pointers as 32-bit words even though the lift uses 64-bit registers.
+        let width = if abi == wire::Abi::O32 { Width::B32 } else { guest.abi.pointer_width };
+        let word = width.bits() / 8;
+        let access = Access { width, endian, align: word };
+        (0..table.count).map(|i| {
+            let at = table.address.checked_add(u64::from(word) * i as u64).ok_or("table wraps")?;
+            let value = memory.read(at, access).ok_or_else(|| format!("table word at {at:#x} is not immutable or aligned"))?;
+            (guest.abi.code_pointer)(value.low_u64()).ok_or_else(|| format!("invalid code pointer in table at {at:#x}"))
+        }).collect::<Result<Vec<_>, String>>()?
+    } else {
+        c.handlers.iter().copied().map(select).collect::<Result<_, _>>()?
+    };
+    let explicit_entry = c.entry.as_ref().map(|value| {
+        let value = match value {
+            wire::Entry::Address(n) => Literal::Text(format!("{n:#x}")),
+            wire::Entry::Text(s) => Literal::Text(s.clone()),
+        };
+        guest.select(&value, None)
+    }).transpose()?;
+    let dispatcher = explicit_entry.or_else(|| match handlers.as_slice() {
+        [only] if c.table.is_none() => Some(*only),
+        _ => None,
+    });
+    p.handlers = handlers.iter().map(|&at| key(c.abi, at)).collect();
+    let mut tails = BTreeSet::new();
+    if explicit_entry.is_some() { tails.extend(handlers.iter().copied()); }
+    if let Some(entry) = dispatcher.filter(|_| tails.is_empty()) {
+        // Static discovery proposes addresses only. The strict one-tick projection
+        // must independently establish coverage of every feasible actual transfer.
+        let mut resolver = ir_sat::resolve::PathSatResolver::default().with_discovery_projection();
+        let x86 = crate::elf::analysis_lifter(mxcsr);
+        let discovered = discover::discover_scoped(&[entry], guest.abi, &spans,
+            Limits { max_functions: 1, max_indirect_targets: 64, ..Limits::default() },
+            |root, at| match image {
+                // Candidate discovery may follow a table outside the dispatcher's symbol extent.
+                // The execution lift below still scopes each admitted body independently.
+                Image::Elf(image) => image.decode(at, None, &x86),
+                Image::Pe(image) => image.decode(at, None, &x86),
+                Image::Real { .. } | Image::N64 { .. } => guest.decode_machine(root, at),
+            }, Some(&mut resolver), Tails::REFUSED)?;
+        tails.extend(discovered.indirect_jumps(entry).iter().filter_map(|j| j.exhaustive_targets.as_ref()).flatten().copied());
+        tails.extend(discovered.edges().iter().filter(|edge| {
+            matches!(edge.evidence, EdgeEvidence::RomStatic { .. } | EdgeEvidence::SatExhaustive)
+        }).map(|edge| edge.target));
+    }
+    setup.entry = explicit_entry.map(|a| key(c.abi, a));
+    setup.tails = tails.iter().map(|&a| (a, key(c.abi, a))).collect();
+    let required: BTreeSet<_> = handlers.into_iter().chain(explicit_entry).chain(tails).collect();
+    let mut pending: Vec<_> = required.iter().copied().collect();
+    let mut seen = BTreeSet::new();
+    while let Some(root) = pending.pop() {
+        if !seen.insert(root) { continue; }
+        if seen.len() > 128 { return Err("learn transitive body budget (128) exhausted".into()); }
+        let Some(body) = eval_lift::body(root, guest.abi.pointer_width, config.mxcsr_reg.is_some(), |at| guest.decode(root, at))? else {
+            if required.contains(&root) { return Err(format!("no admitted body at {:#x}", root.pc)); }
+            continue;
+        };
+        let f = std::sync::Arc::unwrap_or_clone(body.function);
+        for b in &f.blocks {
+            if let Term::Call { context, target, .. } = &b.term
+                && let Some(at) = direct_target(context, target)
+                && !c.assume_disjoint.contains(&key(c.abi, at))
+            {
+                pending.push(at);
+            }
+        }
+        let pc = key(c.abi, root);
+        setup.targets.insert(root, pc);
+        if p.bodies.insert(pc, f).is_some() { return Err(format!("ambiguous code context at {pc:#x}")); }
+    }
+    Ok((p, setup))
+}
