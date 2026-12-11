@@ -134,6 +134,11 @@ fn inspect_static(
             return Err("standalone IR export cannot encode a declared body assumption".into());
         }
     }
+    if options.direction_slice.is_some() {
+        let project = options.project.as_ref();
+        frame = slice_view::discovery_frame(frame, project, slice_view::non_ram(project, matches!(target, Target::Gba)),
+            matches!(options.view, View::Clean { private_stack: true }));
+    }
     let declared = options.declared.get_or_init(|| Declarations::new(
         options.project.as_ref().filter(|_| options.export_ir.is_none()), abi, target, &options.proved))
         .as_ref().map_err(Clone::clone)?;

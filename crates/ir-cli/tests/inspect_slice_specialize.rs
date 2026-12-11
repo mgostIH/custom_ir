@@ -209,6 +209,11 @@ fn raw_project_selects_single_root_and_escapes_ir_header() -> Result<(), Box<dyn
     assert_eq!(result["frame_contract"],"AbiPrivateLocals");
     assert!(result["memory_policy_reason"].as_str().is_some_and(|reason| reason.starts_with("project declares MMIO ranges")));
     assert!(result["view"].as_str().is_some_and(|view| view.contains("private_stack: true")));
+    let premise = result["private_stack_mem2reg"].as_str().ok_or("missing mem2reg premise")?;
+    assert!(premise.contains("non-faulting and unobservable to other memory accesses or host state"));
+    let slice_text = String::from_utf8(stdout(&["inspect","--rom",path,"--project",project,"--function","selected",
+        "--mem2reg","--slice-to","return"]))?;
+    assert!(slice_text.lines().any(|line| line == premise), "{slice_text}");
     let text = String::from_utf8(stdout(&["inspect","--rom",path,"--project",project,"--entry","08000101",
         "--specialize","r0=3","--format","ir"]))?;
     ir_core::verify::verify(&ir_core::text::parse(&text)?)?;
@@ -248,7 +253,7 @@ fn specialization_lifts_a_call_resume_at_a_second_function_symbol() -> Result<()
 }
 
 #[test]
-fn mmio_policy_preserves_the_discovered_tail_transfer() -> Result<(), Box<dyn std::error::Error>> {
+fn mmio_policy_does_not_discover_a_tail_using_private_return_slot_isolation() -> Result<(), Box<dyn std::error::Error>> {
     let scratch = fixture("mmio-tail")?;
     // mov [rdi],rsi; jmp to the independently named leaf at 0x401140.
     let image = synthetic_elf(&scratch, &[0x48,0x89,0x37,0xe9,0xc8,0xfd,0xff,0xff], &[])?;
@@ -260,9 +265,19 @@ fn mmio_policy_preserves_the_discovered_tail_transfer() -> Result<(), Box<dyn st
     write_manifest(&scratch, &image, "x86", "sysv", serde_json::json!([{"kind":"mmio","start":4096,"end":4100}]))?;
     let args: Vec<_> = args.into_iter().chain(["--project",scratch.0.to_str().ok_or("project path")?]).collect();
     let generic: Value = serde_json::from_slice(&stdout(&args))?;
-    assert_eq!(generic["frame_contract"], "AbiPrivateLocals");
+    assert_eq!(generic["frame_contract"], "StrictFlatMemory");
     assert_eq!(generic["memory_policy"], "generic");
-    assert_eq!(generic["opaque_sites"], plain["opaque_sites"], "{generic}");
+    assert_eq!(generic["opaque_sites"], serde_json::json!([]), "{generic}");
+    assert!(generic["memory_reads"].as_array().is_some_and(|sites| sites.iter().any(|row|
+        row["machine_pcs"][0]["pc"] == "0x401140")), "{generic}");
+    let manifest = scratch.0.join("manifest.json");
+    let mut explicit: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    explicit["contracts"] = serde_json::json!(["abi-private-locals"]);
+    fs::write(manifest, serde_json::to_vec(&explicit)?)?;
+    let opted_in: Value = serde_json::from_slice(&stdout(&args))?;
+    assert_eq!(opted_in["frame_contract"], "AbiPrivateLocals");
+    assert_eq!(opted_in["memory_policy"], "generic");
+    assert_eq!(opted_in["opaque_sites"], plain["opaque_sites"]);
     Ok(())
 }
 
@@ -278,7 +293,7 @@ fn raw_console_slice_preserves_eeprom_read_order() -> Result<(), Box<dyn std::er
         "--entry","08000101","--thumb","--slice-to","pc:0x8000104","--format","json"]))?;
     assert_eq!(result["memory_policy"],"generic");
     assert!(result["memory_policy_reason"].as_str().is_some_and(|reason| reason.starts_with("console address space")));
-    assert_eq!(result["frame_contract"],"AbiPrivateLocals");
+    assert_eq!(result["frame_contract"],"StrictFlatMemory");
     let reads = result["memory_reads"].as_array().ok_or("missing reads")?;
     for pc in ["0x8000102", "0x8000104"] {
         assert!(reads.iter().any(|row| row["machine_pcs"][0]["pc"] == pc), "{result}");

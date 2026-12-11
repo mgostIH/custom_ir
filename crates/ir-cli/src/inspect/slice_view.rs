@@ -102,6 +102,12 @@ pub(crate) fn non_ram(project: Option<&Project>, console: bool) -> Option<&'stat
     } else { console.then_some("console address space; ordinary memory operations may access devices") }
 }
 
+pub(crate) fn discovery_frame(frame: FrameContract, project: Option<&Project>, non_ram: Option<&str>, mem2reg: bool) -> FrameContract {
+    if non_ram.is_some() && !mem2reg && project.and_then(|p| p.manifest.frame_contract()).is_none() {
+        FrameContract::StrictFlatMemory
+    } else { frame }
+}
+
 #[derive(Serialize)]
 struct MachinePc { pc: String, context: u32 }
 
@@ -137,6 +143,7 @@ pub(crate) struct Report<'a> {
     memory_policy_reason: &'static str,
     fixed_return_link_bits: Vec<(BlockId, bool)>,
     frame_contract: String,
+    private_stack_mem2reg: Option<&'static str>,
     image_contract: &'a str,
     assume_aligned_loads: bool,
     view: String,
@@ -302,6 +309,8 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
             Site::Inst(..) => None,
         }).collect(),
         seed_sites: locate(sites), frame_contract: format!("{frame:?}"), memory_policy, memory_contract: format!("{memory:?}"),
+        private_stack_mem2reg: matches!(view, IrView::Clean { private_stack: true, .. }).then_some(
+            "--mem2reg promotes proved private stack slots assuming they are non-faulting and unobservable to other memory accesses or host state."),
         image_contract, assume_aligned_loads: aligned_loads, view: format!("{view:?}"),
         total_blocks: function.blocks.len(),
         total_sites: function.blocks.iter().map(|b| 1 + b.insts.len()).sum(),
@@ -336,6 +345,7 @@ impl Report<'_> {
         writeln!(out, "May-dependence on normal success at the seed, not executable IR or a reachability proof.")?;
         writeln!(out, "view={}; memory_policy={}; memory_contract={}; frame_contract={}; aligned_loads={}",
             self.view, self.memory_policy, self.memory_contract, self.frame_contract, self.assume_aligned_loads)?;
+        if let Some(premise) = self.private_stack_mem2reg { writeln!(out, "{premise}")?; }
         writeln!(out, "memory_policy_reason={}", self.memory_policy_reason)?;
         if let Some(note) = self.pc_provenance_note { writeln!(out, "{note}")?; }
         for &(block, bit) in &self.fixed_return_link_bits {
