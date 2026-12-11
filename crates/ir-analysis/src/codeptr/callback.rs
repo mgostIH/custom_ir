@@ -120,25 +120,12 @@ impl Trace<'_, '_, '_> {
             }
             if !stop && block != BlockId(0) {
                 for &previous in &self.pred[block.0 as usize] {
+                    if !self.reaches_successor(previous, block, budget)? { continue; }
                     let term = &self.f.blocks[previous.0 as usize].term;
-                    let mut reachable = false;
-                    for (n, edge) in term.edges().enumerate() {
-                        *budget = budget.checked_sub(1)?;
-                        if edge.block == block { *budget = budget.checked_sub(edge.args.len())?; }
-                        if edge.block == block && self.ranges.reachable_edge_metered(self.f, previous, n, budget)? {
-                            reachable = true;
-                            break;
-                        }
-                    }
-                    if !reachable { continue; }
                     let mut conditional = conditional;
                     if matches!(term, Term::Call { .. }) {
-                        if self.closed(term).is_some() {
-                            if !self.preserved(term, reg) { continue; }
-                        } else {
-                            if reg == self.cx.abi.stack_pointer || !self.cx.abi.callee_saved.contains(&reg) { continue; }
-                            conditional = true;
-                        }
+                        let Some(open) = self.call_preservation(term, reg, true) else { continue; };
+                        conditional |= open;
                     }
                     let state = (previous, conditional);
                     if !pending[..queued].contains(&state) {

@@ -194,6 +194,11 @@ impl Conditions {
     pub fn is_empty(self) -> bool {
         !self.open_call_preservation && !self.stack_frame
     }
+
+    fn include(&mut self, other: Self) {
+        self.open_call_preservation |= other.open_call_preservation;
+        self.stack_frame |= other.stack_frame;
+    }
 }
 
 /// How a site turns a target value into a machine address.
@@ -659,7 +664,8 @@ fn collect_impl<const SITES_ONLY: bool>(
                 load = fallback_load;
             }
         }
-        if let Some((receiver, conditions, crossed)) = receiver {
+        if let Some((receiver, mut conditions, crossed)) = receiver {
+            conditions.include(site.conditions);
             facts.dispatch_receivers.push((site.block, receiver, conditions));
             if receiver == DispatchReceiver::Entry && conditions.open_call_preservation && !crossed {
                 facts.register_only_receivers.push(site.block);
@@ -964,6 +970,7 @@ fn mask(width: Width) -> u64 {
 
 // Bound each backward walk, including loop-carried register and memory versions.
 const MAX_TRACE_STEPS: usize = 128;
+const MAX_TRACE_REGISTER_SCAN: usize = 1024;
 
 #[derive(Clone, Copy)]
 enum Root<'f> {
@@ -1051,25 +1058,37 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         self.cx.closed_writes.get(&destination(term)?)
     }
 
-    fn preserved(&self, term: &Term, reg: RegId) -> bool {
-        if reg == self.cx.abi.stack_pointer && self.cx.abi.call_return_stack_adjust != 0 {
-            return false;
+    /// `Some(true)` denotes preservation under the ABI rather than a closed write proof.
+    fn call_preservation(&self, term: &Term, reg: RegId, allow_open: bool) -> Option<bool> {
+        let abi = self.cx.abi;
+        let closed = self.closed(term);
+        if reg == abi.stack_pointer && (abi.call_return_stack_adjust != 0 || closed.is_none()) {
+            return None;
         }
-        self.closed(term).map_or_else(
-            || self.baseline.is_some() && self.cx.abi.callee_saved.contains(&reg),
-            |written| !written.contains(&reg),
-        )
+        match closed {
+            Some(written) => (!written.contains(&reg)).then_some(false),
+            None => (allow_open && abi.callee_saved.contains(&reg)).then_some(true),
+        }
+    }
+
+    /// Charge all inspected edges, including infeasible ones, and the work of
+    /// refining a candidate edge. Exhaustion is not evidence that it is dead.
+    fn reaches_successor(&self, from: BlockId, to: BlockId, budget: &mut usize) -> Option<bool> {
+        for (i, edge) in self.f.blocks[from.0 as usize].term.edges().enumerate() {
+            *budget = budget.checked_sub(1)?;
+            if edge.block == to {
+                *budget = budget.checked_sub(edge.args.len())?;
+                if self.ranges.reachable_edge_metered(self.f, from, i, budget)? { return Some(true); }
+            }
+        }
+        Some(false)
     }
 
     fn conditional(&self) -> Option<ValueAnalysis> {
-        let abi = self.cx.abi;
         if !self.f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) && self.closed(&b.term).is_none()) {
             return None;
         }
-        let kept = |term: &Term, reg| self.closed(term).map_or_else(
-            || abi.callee_saved.contains(&reg),
-            |written| !written.contains(&reg),
-        );
+        let kept = |term: &Term, reg| self.call_preservation(term, reg, true).is_some();
         let returns = SiteReturns(self.cx.returns);
         let calls = value::CallFacts { preserves: Some(&kept), returns: Some(&returns) };
         value::analyze_registers(self.f, self.cx.image, None, calls).ok()
@@ -1079,33 +1098,69 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         constant(self.defs, self.ranges, block, arg)
     }
 
-    /// The exact reaching register value on a straight predecessor chain. For
-    /// multi-path constants (including loop invariants) use value analysis instead.
-    fn reaching(&self, mut block: BlockId, mut end: usize, reg: RegId, width: Option<Width>) -> Root<'f> {
-        for _ in 0..MAX_TRACE_STEPS {
+    fn reaching(&self, block: BlockId, end: usize, reg: RegId, width: Option<Width>) -> Root<'f> {
+        self.reaching_register(block, end, reg, width, self.baseline.is_some())
+            .map_or(Root::Unknown, |(root, _)| root)
+    }
+
+    /// Find a single reaching register definition. A write ends its path;
+    /// all feasible predecessors must agree, including paths around loops.
+    fn reaching_register(
+        &self, mut block: BlockId, mut end: usize, reg: RegId, width: Option<Width>, allow_open: bool,
+    ) -> Option<(Root<'f>, bool)> {
+        let mut pending = [BlockId(0); MAX_TRACE_STEPS];
+        let (mut cursor, mut queued) = (0, 0);
+        let mut result = None;
+        let (mut budget, mut scan) = (MAX_TRACE_STEPS, MAX_TRACE_REGISTER_SCAN);
+        let mut open_call = false;
+        loop {
+            budget = budget.checked_sub(1)?;
             let body = &self.f.blocks[block.0 as usize];
+            let mut reaching = None;
             for inst in body.insts[..end].iter().rev() {
+                scan = scan.checked_sub(1)?;
                 if let Op::WriteReg(written, w) = inst.op && written == reg {
-                    return if width.is_none_or(|read| read == w) {
-                        Root::Value(&inst.args[0], block)
-                    } else { Root::Unknown };
+                    if width.is_some_and(|read| read != w) { return None; }
+                    reaching = Some(Root::Value(&inst.args[0], block));
+                    break;
                 }
-                if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
-                    return Root::Unknown;
+                if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return None; }
+            }
+            if reaching.is_none() && block == BlockId(0) {
+                if !self.pred[0].is_empty() { return None; }
+                reaching = Some(Root::Register(reg));
+            }
+            if let Some(reaching) = reaching {
+                match (result, reaching) {
+                    (None, _) => result = Some(reaching),
+                    (Some(Root::Value(a, at)), Root::Value(b, bt)) if a == b => {
+                        // Parameter facts are queried at the writer; an
+                        // instruction result instead uses its defining block.
+                        if at != bt && matches!(a, Operand::Value(id) if !self.defs.contains_key(id)) {
+                            return None;
+                        }
+                    }
+                    (Some(Root::Register(a)), Root::Register(b)) if a == b => {}
+                    _ => return None,
+                }
+            } else {
+                for &previous in &self.pred[block.0 as usize] {
+                    if !self.reaches_successor(previous, block, &mut budget)? { continue; }
+                    let term = &self.f.blocks[previous.0 as usize].term;
+                    if matches!(term, Term::Call { .. }) {
+                        open_call |= self.call_preservation(term, reg, allow_open)?;
+                    }
+                    if !pending[..queued].contains(&previous) {
+                        *pending.get_mut(queued)? = previous;
+                        queued += 1;
+                    }
                 }
             }
-            if block == BlockId(0) {
-                return if self.pred[0].is_empty() { Root::Register(reg) } else { Root::Unknown };
-            }
-            let &[previous] = self.pred[block.0 as usize].as_slice() else { return Root::Unknown };
-            let previous_body = &self.f.blocks[previous.0 as usize];
-            if matches!(previous_body.term, Term::Call { .. }) && !self.preserved(&previous_body.term, reg) {
-                return Root::Unknown;
-            }
-            block = previous;
-            end = previous_body.insts.len();
+            if cursor == queued { return result.map(|root| (root, open_call)); }
+            block = pending[cursor];
+            end = self.f.blocks[block.0 as usize].insts.len();
+            cursor += 1;
         }
-        Root::Unknown
     }
 
     fn same_address(&self, a: &Operand, b: &Operand) -> bool {
@@ -1226,59 +1281,11 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         (Root::Unknown, extension, conditions)
     }
 
-    /// Find a single reaching receiver definition across a bounded slice of
-    /// the CFG. Writes stop each path; a loop with no write only visits each
-    /// full predecessor once. A disagreement or a clobber fails closed.
-    fn receiver_register(&self, mut block: BlockId, mut end: usize, reg: RegId, conditions: &mut Conditions) -> Root<'f> {
-        let mut pending = [BlockId(0); MAX_TRACE_STEPS];
-        let (mut cursor, mut queued) = (0, 0);
-        let mut result = None;
-        loop {
-            let body = &self.f.blocks[block.0 as usize];
-            let mut reaching = None;
-            for inst in body.insts[..end].iter().rev() {
-                if let Op::WriteReg(written, width) = inst.op && written == reg {
-                    if width != self.cx.abi.pointer_width { return Root::Unknown; }
-                    reaching = Some(Root::Value(&inst.args[0], block));
-                    break;
-                }
-                if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return Root::Unknown; }
-            }
-            if reaching.is_none() && block == BlockId(0) {
-                if !self.pred[0].is_empty() { return Root::Unknown; }
-                reaching = Some(Root::Register(reg));
-            }
-            if let Some(reaching) = reaching {
-                match (&result, &reaching) {
-                    (None, _) => result = Some(reaching),
-                    (Some(Root::Value(a, _)), Root::Value(b, _)) if a == b => {}
-                    (Some(Root::Register(a)), Root::Register(b)) if a == b => {}
-                    _ => return Root::Unknown,
-                }
-            } else {
-                for &previous in &self.pred[block.0 as usize] {
-                    if !self.ranges.reachable(previous) { continue; }
-                    let term = &self.f.blocks[previous.0 as usize].term;
-                    if matches!(term, Term::Call { .. }) {
-                        if self.closed(term).is_some() {
-                            if !self.preserved(term, reg) { return Root::Unknown; }
-                        } else {
-                            if reg == self.cx.abi.stack_pointer || !self.cx.abi.callee_saved.contains(&reg) { return Root::Unknown; }
-                            conditions.open_call_preservation = true;
-                        }
-                    }
-                    if !pending[..queued].contains(&previous) {
-                        if queued == pending.len() { return Root::Unknown; }
-                        pending[queued] = previous;
-                        queued += 1;
-                    }
-                }
-            }
-            if cursor == queued { return result.unwrap_or(Root::Unknown); }
-            block = pending[cursor];
-            end = self.f.blocks[block.0 as usize].insts.len();
-            cursor += 1;
-        }
+    fn receiver_register(&self, block: BlockId, end: usize, reg: RegId, conditions: &mut Conditions) -> Root<'f> {
+        let Some((root, open_call)) = self.reaching_register(block, end, reg, Some(self.cx.abi.pointer_width), true)
+            else { return Root::Unknown };
+        conditions.open_call_preservation |= open_call;
+        root
     }
 
     fn receiver_pointer<'s>(&'s self, mut root: Root<'s>, conditions: &mut Conditions) -> Option<Pointer> {
@@ -1526,7 +1533,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         if extension.is_some() || pointer.access.width != access.width {
             return None;
         }
-        conditions.stack_frame |= base_conditions.stack_frame;
+        conditions.include(base_conditions);
         let load_site = Site::Inst(pointer.block, pointer.index);
         let vptr = (!self.is_frame_site(load_site))
             .then(|| displacement(self.f, self.defs, Some(self.cx.abi.stack_pointer), pointer.address))
@@ -1541,7 +1548,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     }
 
     fn indexed(&self, site: Site) -> Option<&IndexedObservation> {
-        let preserved = |term: &Term, reg| self.preserved(term, reg);
+        let preserved = |term: &Term, reg| self.call_preservation(term, reg, self.baseline.is_some()).is_some();
         self.indexed.get_or_init(|| stride::recover_verified(self.f, self.ranges, self.cx.abi, Some(&preserved))
             .1.into_iter().map(|obs| (obs.access.site, obs)).collect()).get(&site)
     }

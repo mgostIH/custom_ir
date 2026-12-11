@@ -859,7 +859,10 @@ pub(super) fn continuation_reads<'a>(
                 let (uses, kills) = if safe {
                     (reads, effects.must_write_regs.iter().fold(0, |set, &r| set | mask(r)))
                 } else {
-                    (all, 0)
+                    let opaque = results.iter().enumerate().fold(0, |set, (i, &reg)| {
+                        set | (u64::from(effects.opaque_may_read_register(reg)) << i)
+                    });
+                    (reads | opaque, 0)
                 };
                 (uses, kills, reads & fp)
             });

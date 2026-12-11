@@ -418,6 +418,31 @@ fn streamed_normal_return_kill_hides_the_earlier_call_result_and_survives_reload
 }
 
 #[test]
+fn streamed_opaque_call_demands_only_results_that_reach_its_observation() -> Result<(), String> {
+    let caller = "fn @caller() -> () {
+        entry: call 0:bv32, 8192:bv32, next
+        next: call 0:bv32, 12288:bv32, done
+        done: write_reg[0, bv32] 0:bv32
+            write_reg[1, bv32] 0:bv32
+            ret
+    }";
+    for (before, expected) in [("", &[0, 1][..]), ("write_reg[1, bv32] 1:bv32", &[0][..])] {
+        let observer = format!("fn @observer() -> () {{
+            entry: {before}
+                %target: bv32 = read_reg[4, bv32]
+                call 0:bv32, %target, done
+            done: ret
+        }}");
+        let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
+            Limits::default(), |entry| root(entry, &[(MAIN, caller), (CALLEE, BODY), (OTHER, &observer)]))?;
+        assert!(summary(&functions, OTHER).effects.unknown_call);
+        assert_eq!(summary(&functions, MAIN).calls.iter().find(|e| e.target == at(CALLEE).into())
+            .and_then(|e| e.reads.as_deref()), Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_failed_region_leaves_other_functions_and_an_explicit_external_call() -> Result<(), String> {
     let entries = BTreeMap::from([named(MAIN, "caller"), named(OTHER, "independent")]);
     let mut callee_loads = 0;

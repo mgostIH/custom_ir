@@ -382,7 +382,10 @@ pub(super) fn summarize_impl<'a>(
     for ((&key, f), sites) in functions.iter().zip(&calls) {
         let mut sites = sites.iter().peekable();
         let dead = |block: BlockId| transfers.dead.contains(&(key, block));
-        let exits = registers::Exits { incomplete: transfers.incomplete.contains(&key), dead: &dead };
+        let exits = registers::Exits {
+            incomplete: transfers.incomplete.contains(&key) && !transfers.register_cfg_complete.contains(&key),
+            dead: &dead,
+        };
         register_graph.add(f, Some(&analysis.ranges[&key]), Some(&analysis.frames[&key]), memory, exits, |block| {
                 match sites.next_if(|call| call.block == block) {
                     // Several targets: no one callee's register facts.
@@ -405,6 +408,7 @@ pub(super) fn summarize_impl<'a>(
             e.must_write_regs = facts.kills;
             e.can_return = facts.can_return;
             e.register_observer |= facts.opaque;
+            e.opaque_overwritten_regs = facts.opaque_overwritten;
         }
     } else {
         // Keep the original local-write-only may-input propagation, but do

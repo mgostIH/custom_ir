@@ -106,6 +106,9 @@ impl RelativePlaces {
 pub struct Transfers {
     /// Functions with unresolved local transfers: no delegated walk starts there.
     pub incomplete: BTreeSet<Address>,
+    /// Members of `incomplete` whose remaining transfers are present as opaque
+    /// terminators, not missing paths. Register analysis observes them at those sites.
+    pub register_cfg_complete: BTreeSet<Address>,
     /// Residual indirect terminators proved to have no feasible target
     /// ([`crate::discover::Discovery::dead_transfers`]); they are not unresolved.
     pub dead: BTreeSet<(Address, BlockId)>,
@@ -425,6 +428,10 @@ pub struct Effects {
     pub cause_sites: CauseSites,
     /// Opaque register observation in the streamed analysis, including through callees.
     pub register_observer: bool,
+    /// Tracked registers whose entry value cannot reach any opaque observation
+    /// without an intervening write. Unlisted registers are not proved overwritten.
+    /// Kept for in-memory imports; not represented in index wire summaries.
+    pub opaque_overwritten_regs: BTreeSet<RegId>,
     /// Proof inputs include recognized frame saves, unlike the public may-input set.
     pub raw_register_inputs: BTreeSet<RegId>,
     /// There is a finite modeled normal-return path (or the proof was budgeted out).
@@ -525,6 +532,18 @@ impl Effects {
             && !self.trap && !self.register_observer
     }
 
+    /// Can an opaque observation see this register before any overwrite?
+    /// Summaries without an overwrite proof conservatively include untracked lanes.
+    pub fn opaque_may_read_register(&self, reg: RegId) -> bool {
+        !self.register_transfer_safe() && !self.opaque_overwritten_regs.contains(&reg)
+    }
+
+    /// Includes concrete bookkeeping reads as well as opaque observations.
+    pub fn may_read_register(&self, reg: RegId) -> bool {
+        self.register_inputs.contains(&reg) || self.raw_register_inputs.contains(&reg)
+            || self.opaque_may_read_register(reg)
+    }
+
     /// Proved unchanged on returning paths. An opaque effect need not clobber
     /// the continuation if an independent restore proves the final value.
     pub fn preserves(&self, reg: RegId) -> bool {
@@ -583,7 +602,7 @@ impl Effects {
             returning_writes, returning_preserved,
             mut fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
-            must_write_regs, raw_register_inputs, can_return,
+            must_write_regs, raw_register_inputs, opaque_overwritten_regs, can_return,
             normal_return_only, declared_noreturn,
             allocator, may_retire, fresh_results,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
@@ -610,7 +629,7 @@ impl Effects {
             returning_writes, returning_preserved,
             fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
-            must_write_regs, raw_register_inputs, can_return,
+            must_write_regs, raw_register_inputs, opaque_overwritten_regs, can_return,
             normal_return_only, declared_noreturn,
             allocator, may_retire, fresh_results,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,

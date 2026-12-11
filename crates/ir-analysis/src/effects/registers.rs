@@ -1,6 +1,6 @@
 //! Register transfer over verified bodies. Recursion is solved over finite
-//! witnesses (reads and returns that carry the entry value), never by assuming a
-//! recursive call returns or kills anything.
+//! witnesses (reads, opaque observations, and returns that carry the entry
+//! value), never by assuming a recursive call returns or kills anything.
 use std::{collections::BTreeSet, ops::Range};
 
 use ir_core::{ast::*, memory::{MemoryContract, RegisterEffect}};
@@ -55,6 +55,7 @@ pub(crate) struct Summary {
     pub(crate) inputs: BTreeSet<RegId>,
     pub(crate) raw_inputs: BTreeSet<RegId>,
     pub(crate) kills: BTreeSet<RegId>,
+    pub(crate) opaque_overwritten: BTreeSet<RegId>,
     pub(crate) can_return: bool,
     pub(crate) opaque: bool,
 }
@@ -65,19 +66,22 @@ struct Control {
     opaque: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Witnesses {
     reads: u64,
     unwritten: u64,
+    opaque: u64,
 }
 
 struct Local {
     raw_reads: u64,
     reported_reads: u64,
+    opaque: u64,
     pass: u64,
     external_raw_reads: u64,
     external_reported_reads: u64,
     external_pass: u64,
+    external_opaque: u64,
 }
 
 struct Schedule {
@@ -109,8 +113,9 @@ impl<'a> Graph<'a> {
         &mut self, f: &Function, ranges: Option<&ValueAnalysis>, frame: Option<&Frame>,
         memory: MemoryContract, exits: Exits<'_>, mut target: impl FnMut(BlockId) -> Target<'a>,
     ) {
-        self.scanned = f.blocks.iter().fold(self.scanned, |n, b| n.saturating_add(1 + b.insts.len()));
         if self.scanned > MAX_WORK { return; }
+        self.scanned = f.blocks.iter().fold(self.scanned, |n, b| n.saturating_add(1 + b.insts.len()));
+        let Some(mut remaining) = MAX_WORK.checked_sub(self.scanned) else { return; };
         let entry = self.blocks.len();
         self.entries.push(entry);
         for (i, block) in f.blocks.iter().enumerate() {
@@ -147,31 +152,40 @@ impl<'a> Graph<'a> {
                         self.bank.extend(&e.register_inputs);
                         self.bank.extend(&e.raw_register_inputs);
                         self.bank.extend(&e.must_write_regs);
+                        self.bank.extend(&e.opaque_overwritten_regs);
                     }
                     End::Call(callee)
                 }
                 Term::BranchIf { .. } | Term::Jump(_) => End::Edges,
             };
             let taken = match &block.term {
-                Term::BranchIf { cond, .. } => {
-                    let value = match cond {
-                        Operand::Imm(bits) => Some(bits.low_u64()),
-                        Operand::Value(_) => ranges.and_then(|r| r.operand(id, cond)).and_then(|v| v.unsigned())
-                            .and_then(|(lo, hi)| (lo == hi).then_some(lo)),
-                    };
-                    value.map(|value| usize::from(value == 0))
-                }
-                Term::Return(_) | Term::Jump(_) | Term::Call { .. } | Term::IndirectJump { .. }
-                | Term::TrapExit(_) => None,
+                Term::BranchIf { cond: Operand::Imm(bits), .. } => Some(usize::from(bits.low_u64() == 0)),
+                Term::BranchIf { .. } | Term::Jump(_) | Term::Call { .. } | Term::Return(_)
+                | Term::IndirectJump { .. } | Term::TrapExit(_) => None,
             };
             let mut successors = [None; 2];
             for (which, edge) in block.term.edges().enumerate() {
-                if taken.is_none_or(|taken| which == taken) && ranges.is_none_or(|r| r.reachable(edge.block)) {
+                let reachable = if let Some(ranges) = ranges {
+                    let metered = remaining.checked_sub(1 + edge.args.len()).and_then(|left| {
+                        remaining = left;
+                        ranges.reachable_edge_metered(f, id, which, &mut remaining)
+                    });
+                    let Some(reachable) = metered else {
+                        // The partial graph must never be used to prove an overwrite.
+                        self.scanned = MAX_WORK + 1;
+                        return;
+                    };
+                    reachable
+                } else {
+                    taken.is_none_or(|taken| which == taken)
+                };
+                if reachable {
                     successors[which] = Some(entry + edge.block.0 as usize);
                 }
             }
             self.blocks.push(Block { predecessors: None, successors, accesses: start..self.accesses.len(), end });
         }
+        self.scanned = MAX_WORK - remaining;
     }
 
     fn predecessor(&mut self, node: usize, predecessor: usize) {
@@ -225,11 +239,11 @@ impl<'a> Graph<'a> {
                 End::Call(Target::Resident(callee)) => {
                     let child = control[self.entries[callee]];
                     value.can_return &= child.can_return;
-                    value.opaque |= child.opaque;
+                    value.opaque = child.opaque || (child.can_return && value.opaque);
                 }
                 End::Call(Target::Imported(e)) => {
                     value.can_return &= e.can_return;
-                    value.opaque |= !e.register_transfer_safe();
+                    value.opaque = !e.register_transfer_safe() || (e.can_return && value.opaque);
                 }
                 End::Call(Target::Unknown | Target::Footprint(_)) => value.opaque = true,
                 End::Edges => {}
@@ -248,11 +262,12 @@ impl<'a> Graph<'a> {
         let mut kills = vec![0; self.entries.len()];
         for slab in bank.chunks(u64::BITS as usize) {
             let all = u64::MAX >> (u64::BITS as usize - slab.len());
+            let opaque_bank = if opaque_reads { 0 } else { all };
             let bit = |reg| slab.binary_search(&reg).map_or(0, |i| 1u64 << i);
             budget = budget.checked_sub(self.accesses.len() + size)?;
             local.clear();
             for b in &self.blocks {
-                let (mut reads, mut report, mut written) = (0, 0, 0);
+                let (mut reads, mut report, mut written, mut opaque) = (0, 0, 0, 0);
                 for access in &self.accesses[b.accesses.clone()] {
                     match *access {
                         Access::Read(reg, bookkeeping) => {
@@ -261,54 +276,66 @@ impl<'a> Graph<'a> {
                             if !bookkeeping || opaque_reads { report |= demand; }
                         }
                         Access::Write(reg) => written |= bit(reg),
-                        Access::Observe if opaque_reads => report |= all & !written,
-                        Access::Observe => {}
+                        Access::Observe => opaque |= all & !written,
                     }
                 }
-                let (call_raw, call_report, call_pass) = match b.end {
+                let (call_raw, call_report, call_pass, call_opaque) = match b.end {
                     End::Call(Target::Imported(e)) => {
                         let safe = e.register_transfer_safe();
                         (mask(&e.raw_register_inputs, slab), mask(&e.register_inputs, slab),
-                         if safe { all & !mask(&e.must_write_regs, slab) } else { all })
+                         if safe { all & !mask(&e.must_write_regs, slab) } else { all },
+                         if opaque_reads || safe { 0 } else { all & !mask(&e.opaque_overwritten_regs, slab) })
                     }
-                    End::Call(Target::Footprint(e)) => (all, mask(&e.register_inputs, slab), all),
-                    End::OpaqueExit | End::Call(Target::Unknown) if opaque_reads => (all, all, all),
-                    End::Call(Target::Resident(_) | Target::Unknown) | End::NormalExit
-                    | End::OpaqueExit | End::Edges => (0, 0, all),
+                    End::Call(Target::Footprint(e)) => (all, mask(&e.register_inputs, slab), all, opaque_bank),
+                    End::OpaqueExit | End::Call(Target::Unknown) => {
+                        let reads = if opaque_reads { all } else { 0 };
+                        (reads, reads, all, opaque_bank)
+                    }
+                    End::Call(Target::Resident(_)) | End::NormalExit | End::Edges => (0, 0, all, 0),
                 };
                 local.push(Local {
-                    raw_reads: reads, reported_reads: report, pass: all & !written,
+                    raw_reads: reads, reported_reads: report | if opaque_reads { opaque } else { 0 },
+                    pass: all & !written, opaque,
                     external_raw_reads: call_raw, external_reported_reads: call_report,
-                    external_pass: call_pass,
+                    external_pass: call_pass, external_opaque: call_opaque,
                 });
             }
-            // A read witnesses use of the entry value even on a diverging path.
-            // A continuation can carry that value only if the child has a
-            // returning path without an overwrite. Both witnesses grow from
-            // empty across recursion; an unattainable return cannot prove a kill.
+            // Reads and opaque observations can occur on diverging paths.
+            // Only a returning path without an overwrite carries the entry
+            // value to the continuation. All witnesses grow from empty;
+            // an unmodeled return carrying the value is already witnessed at
+            // the opaque point itself.
             raw.fill(Witnesses::default());
             self.propagate(&schedule, &mut work, &mut budget, |n, b| {
                 let local = &local[n];
-                let mut next = Witnesses { reads: 0, unwritten: if matches!(b.end, End::NormalExit) { all } else { 0 } };
+                let mut next = Witnesses {
+                    unwritten: if matches!(b.end, End::NormalExit) { all } else { 0 },
+                    ..Witnesses::default()
+                };
                 for s in b.successors.into_iter().flatten() {
                     next.reads |= raw[s].reads;
                     next.unwritten |= raw[s].unwritten;
+                    if !opaque_reads { next.opaque |= raw[s].opaque; }
                 }
-                let (child_read, child_pass) = match b.end {
-                    End::Call(Target::Resident(callee)) => {
-                        let child = raw[self.entries[callee]];
-                        (child.reads, child.unwritten)
-                    }
-                    End::Call(Target::Imported(e)) if !e.can_return => (local.external_raw_reads, 0),
+                let child = match b.end {
+                    End::Call(Target::Resident(callee)) => raw[self.entries[callee]],
                     End::Call(Target::Imported(_) | Target::Footprint(_) | Target::Unknown)
-                    | End::NormalExit | End::OpaqueExit | End::Edges => (local.external_raw_reads, local.external_pass),
+                    | End::NormalExit | End::OpaqueExit | End::Edges => Witnesses {
+                        reads: local.external_raw_reads,
+                        unwritten: if matches!(b.end, End::Call(Target::Imported(e)) if !e.can_return) {
+                            0
+                        } else { local.external_pass },
+                        opaque: local.external_opaque,
+                    },
                 };
                 let value = Witnesses {
-                    reads: local.raw_reads | (local.pass & (child_read | (child_pass & next.reads))),
-                    unwritten: local.pass & child_pass & next.unwritten,
+                    reads: local.raw_reads | (local.pass & (child.reads | (child.unwritten & next.reads))),
+                    unwritten: local.pass & child.unwritten & next.unwritten,
+                    opaque: if opaque_reads { 0 } else {
+                        local.opaque | (local.pass & (child.opaque | (child.unwritten & next.opaque)))
+                    },
                 };
-                let old = std::mem::replace(&mut raw[n], value);
-                old.reads != value.reads || old.unwritten != value.unwritten
+                std::mem::replace(&mut raw[n], value) != value
             })?;
             for (i, &entry) in self.entries.iter().enumerate() {
                 let c = control[entry];
@@ -330,6 +357,9 @@ impl<'a> Graph<'a> {
             })?;
             for (i, &entry) in self.entries.iter().enumerate() {
                 let regs = |bits| slab.iter().enumerate().filter_map(move |(j, &reg)| (bits & (1u64 << j) != 0).then_some(reg));
+                if !opaque_reads && summaries[i].opaque {
+                    summaries[i].opaque_overwritten.extend(regs(all & !raw[entry].opaque));
+                }
                 summaries[i].inputs.extend(regs(reported[entry]));
                 summaries[i].raw_inputs.extend(regs(raw[entry].reads));
                 summaries[i].kills.extend(regs(kills[i]));
@@ -361,4 +391,43 @@ impl<'a> Graph<'a> {
         }
         Some(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn l3_keeps_local_opaque_demand_with_a_budget_that_excludes_opaque_proof_propagation() -> Result<(), String> {
+    let f = ir_core::text::parse("fn @observer() -> () {
+        entry: write_reg[0, bv32] 7:bv32
+            jump watch
+        watch: %word: bv32 = read_mem[bv32, le, align=4] 0:bv32
+            jump watch
+    }")?;
+    let mut graph = Graph::default();
+    graph.track([RegId(0), RegId(1)].into_iter());
+    graph.add(&f, None, None, MemoryContract::PreciseFaults, Exits { incomplete: false, dead: &|_| false },
+        |_| Target::Unknown);
+    // At this budget there is room for the control, raw and reported passes,
+    // but not for propagating the additional opaque witness around the loop.
+    graph.scanned = MAX_WORK - 18;
+    let summaries = graph.solve(true).ok_or("register demand exhausted its remaining work budget")?;
+    let e = &summaries[0];
+    assert!(e.opaque && !e.can_return);
+    assert_eq!(e.inputs, BTreeSet::from([RegId(1)]));
+    assert!(e.kills.is_empty() && e.opaque_overwritten.is_empty());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn edge_budget_exhaustion_abandons_the_register_proof() -> Result<(), String> {
+    let f = ir_core::text::parse("fn @branch() -> () {
+        entry: jump done(0:bv32, 1:bv32, 2:bv32, 3:bv32, 4:bv32)
+        done(%a: bv32, %b: bv32, %c: bv32, %d: bv32, %e: bv32): ret
+    }")?;
+    let ranges = crate::value::analyze_verified_with_image(&f, None)?;
+    let mut graph = Graph { scanned: MAX_WORK - 7, ..Graph::default() };
+    graph.add(&f, Some(&ranges), None, MemoryContract::Normal, Exits { incomplete: false, dead: &|_| false },
+        |_| Target::Unknown);
+    assert!(graph.solve(false).is_none());
+    Ok(())
 }

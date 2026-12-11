@@ -285,6 +285,169 @@ fn entry_shape_joins_and_captured_vptr_needs_only_register_preservation() -> Res
 }
 
 #[test]
+fn captured_vptr_across_call_bypass_requires_preservation_on_both_paths() -> Result<(), String> {
+    let abi = &arch_x86::WIN64;
+    for (reg, after, expected) in [(3, "", true), (3, "write_reg[3, bv64] 0:bv64", false), (0, "", false)] {
+        let body = parse(&format!("fn @dispatch() -> () {{
+            entry:
+                %object: bv64 = read_reg[1, bv64]
+                %field: bv64 = add %object, 8:bv64
+                %table: bv64 = read_mem[bv64, le, align=1] %field
+                write_reg[{reg}, bv64] %table
+                %flag: bv1 = read_input[0, bv1]
+                br_if %flag, invoke, grow
+            grow:
+                call 0:bv32, 0x3000:bv64, after
+            after:
+                {after}
+                jump invoke
+            invoke:
+                %saved: bv64 = read_reg[{reg}, bv64]
+                %slot: bv64 = add %saved, 40:bv64
+                %method: bv64 = read_mem[bv64, le, align=1] %slot
+                call 0:bv32, %method, done
+            done: ret
+        }}"))?;
+        let ranges = analyze_verified_with_image(&body, None)?;
+        let empty = BTreeMap::new();
+        let trampolines = Evaluations::new(&empty, 0);
+        let cx = Context {
+            abi, image: None, entry: &|_| false, entry_pc: &|_| false,
+            trampolines: &trampolines, frame: None, closed_writes: &BTreeMap::new(),
+            returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+        };
+        let facts = collect(&body, &ranges, &cx);
+        let [site] = facts.sites.as_slice() else { return Err("expected one indirect site".into()); };
+        if expected {
+            assert!(matches!(site.origin, Some(Origin::Slot { offset: 40, vptr: Some(8), .. })));
+            assert_eq!(site.conditions, Conditions { open_call_preservation: true, stack_frame: false });
+        } else {
+            assert!(site.origin.is_none(), "{site:?}");
+        }
+    }
+    Ok(())
+}
+
+fn win64_dispatch(f: &Function, closed_writes: &BTreeMap<Address, BTreeSet<RegId>>) -> Result<Facts, String> {
+    let ranges = analyze_verified_with_image(f, None)?;
+    let empty = BTreeMap::new();
+    let trampolines = Evaluations::new(&empty, 0);
+    let cx = Context {
+        abi: &arch_x86::WIN64, image: None, entry: &|_| true, entry_pc: &|_| true,
+        trampolines: &trampolines, frame: None, closed_writes, returns: &|_| None,
+        indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
+    };
+    Ok(collect_dispatch(f, &ranges, &cx, DispatchContext {
+        source: &BTreeMap::new(), preserves_entry_vptr: &|_| false,
+    }))
+}
+
+#[test]
+fn joined_parameter_writers_do_not_choose_one_arms_constant() -> Result<(), String> {
+    let f = parse("fn @dispatch(%p: bv64) -> () {
+        entry: %is_first: bv1 = eq %p, 0x3000:bv64
+            br_if %is_first, first, second_check
+        first: write_reg[3, bv64] %p
+            jump invoke
+        second_check: %is_second: bv1 = eq %p, 0x4000:bv64
+            br_if %is_second, second, done
+        second: write_reg[3, bv64] %p
+            jump invoke
+        invoke: %method: bv64 = read_reg[3, bv64]
+            call 0:bv32, %method, done
+        done: ret
+    }")?;
+    let found = win64_dispatch(&f, &BTreeMap::new())?;
+    let [site] = found.sites.as_slice() else { return Err("expected one indirect site".into()); };
+    assert!(!matches!(site.origin, Some(Origin::Constant(_))), "{site:?}");
+    Ok(())
+}
+
+#[test]
+fn return_adjusted_stack_pointer_does_not_prune_a_vptr_clobber() -> Result<(), String> {
+    let f = parse("fn @dispatch() -> () {
+        entry: %object: bv64 = read_reg[1, bv64]
+            %table: bv64 = read_mem[bv64, le, align=1] %object
+            write_reg[3, bv64] %table
+            call 0:bv32, 0x2000:bv64, choose
+        choose: %flag: bv1 = read_input[0, bv1]
+            br_if %flag, invoke, adjust
+        adjust: write_reg[4, bv64] 0x6000:bv64
+            call 0:bv32, 0x3000:bv64, check
+        check: %sp: bv64 = read_reg[4, bv64]
+            %same: bv1 = eq %sp, 0x6000:bv64
+            br_if %same, invoke, clobber
+        clobber: write_reg[3, bv64] 0:bv64
+            jump invoke
+        invoke: %saved: bv64 = read_reg[3, bv64]
+            %slot: bv64 = add %saved, 40:bv64
+            %method: bv64 = read_mem[bv64, le, align=1] %slot
+            call 0:bv32, %method, done
+        done: ret
+    }")?;
+    for closed in [BTreeMap::new(), BTreeMap::from([(Address { context: arch_x86::LONG, pc: 0x3000 }, BTreeSet::new())])] {
+        let found = win64_dispatch(&f, &closed)?;
+        let [site] = found.sites.as_slice() else { return Err("expected one indirect site".into()); };
+        assert!(site.origin.is_none(), "{site:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn captured_vptr_passes_its_open_call_premise_to_the_entry_receiver() -> Result<(), String> {
+    let f = parse("fn @dispatch() -> () {
+        entry: %this: bv64 = read_reg[1, bv64]
+            %table: bv64 = read_mem[bv64, le, align=1] %this
+            write_reg[3, bv64] %table
+            %flag: bv1 = read_input[0, bv1]
+            br_if %flag, invoke, open
+        open: call 0:bv32, 0x3000:bv64, invoke
+        invoke: %saved: bv64 = read_reg[3, bv64]
+            %slot: bv64 = add %saved, 40:bv64
+            %method: bv64 = read_mem[bv64, le, align=1] %slot
+            write_reg[1, bv64] %this
+            call 0:bv32, %method, done
+        done: ret
+    }")?;
+    let found = win64_dispatch(&f, &BTreeMap::new())?;
+    let [site] = found.sites.as_slice() else { return Err("expected one indirect site".into()); };
+    assert!(matches!(site.origin, Some(Origin::Slot { offset: 40, vptr: Some(0), .. })));
+    let conditions = Conditions { open_call_preservation: true, stack_frame: false };
+    assert_eq!(site.conditions, conditions);
+    assert_eq!(found.dispatch_receivers, [(site.block, DispatchReceiver::Entry, conditions)]);
+    assert_eq!(found.register_only_receivers, [site.block]);
+    Ok(())
+}
+
+#[test]
+fn register_join_meters_infeasible_predecessor_edges() -> Result<(), String> {
+    use std::fmt::Write as _;
+    for (count, expect_slot) in [(2, true), (MAX_TRACE_STEPS + 1, false)] {
+        let mut f = String::from("fn @dispatch() -> () {
+            entry: %object: bv64 = read_reg[1, bv64]
+                %table: bv64 = read_mem[bv64, le, align=1] %object
+                write_reg[3, bv64] %table
+                %flag: bv1 = read_input[0, bv1]
+                br_if %flag, invoke, arm0
+        ");
+        for i in 0..count {
+            writeln!(f, "arm{i}: br_if 0:bv1, invoke, arm{}", i + 1).expect("write to string");
+        }
+        writeln!(f, "arm{count}: jump done").expect("write to string");
+        f.push_str("invoke: %saved: bv64 = read_reg[3, bv64]
+                %slot: bv64 = add %saved, 40:bv64
+                %method: bv64 = read_mem[bv64, le, align=1] %slot
+                call 0:bv32, %method, done
+            done: ret
+        }");
+        let found = win64_dispatch(&parse(&f)?, &BTreeMap::new())?;
+        let [site] = found.sites.as_slice() else { return Err("expected one indirect site".into()); };
+        assert_eq!(site.origin.is_some(), expect_slot, "{site:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn callback_initializer_rejects_an_overwide_conditional_edge() -> Result<(), String> {
     let tail = ", 0:bv64".repeat(32);
     let params = (0..32).map(|i| format!(", %p{i}: bv64")).collect::<String>();

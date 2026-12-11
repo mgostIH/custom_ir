@@ -432,6 +432,73 @@ fn analyze_fixture(
 
 fn fixture_address(pc: u64) -> Address { Address { context: ContextId(0), pc } }
 
+#[test]
+fn opaque_calls_observe_only_entry_registers_that_can_reach_them_unwritten() -> Result<(), String> {
+    use ir_core::text::parse;
+    let rcx = RegId(1);
+    let rdx = RegId(2);
+    let opaque = "call 0:bv32, 0x5000:bv64, done";
+    for (entry, killed, explicit) in [
+        ("write_reg[1, bv64] 8:bv64", true, false),
+        ("", false, false),
+        ("%flag: bv1 = read_input[0, bv1]\n br_if %flag, overwrite, untouched\n
+          overwrite: write_reg[1, bv64] 8:bv64\n jump untouched\n untouched:", false, false),
+        ("%old: bv64 = read_reg[1, bv64]\n write_reg[1, bv64] 8:bv64", true, true),
+        ("br_if 0:bv1, dead, overwrite\n dead: call 0:bv32, 0x5000:bv64, done\n overwrite: write_reg[1, bv64] 8:bv64",
+            true, false),
+    ] {
+        let f = parse(&format!("fn @f() -> () {{ entry: {entry}\n {opaque}\n done: ret }}"))?;
+        let key = fixture_address(4096);
+        let functions = BTreeMap::from([(key, f)]);
+        let abi = &arch_x86::WIN64;
+        let analysis = crate::analyze(&functions, abi)?;
+        let effects = super::summarize(&functions, &analysis, abi)?;
+        let e = &effects[&key];
+        assert!(e.unknown_call);
+        assert_eq!(e.opaque_may_read_register(rcx), !killed, "{entry}");
+        assert!(e.opaque_may_read_register(rdx), "{entry}");
+        assert_eq!(e.register_inputs.contains(&rcx), explicit, "{entry}");
+        assert_eq!(e.may_read_register(rcx), explicit || !killed, "{entry}");
+        assert!(e.must_write_regs.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn opaque_read_witnesses_propagate_through_resident_calls_and_recursion() -> Result<(), String> {
+    use ir_core::text::parse;
+    for (before_call, before_opaque, killed) in [
+        ("write_reg[1, bv64] 8:bv64", "", true),
+        ("", "write_reg[1, bv64] 8:bv64", true),
+        ("", "", false),
+    ] {
+        let caller = parse(&format!("fn @f() -> () {{
+            entry: {before_call}
+                call 0:bv32, 0x2000:bv64, done
+            done: ret
+        }}"))?;
+        let recursive = parse(&format!("fn @g() -> () {{
+            entry: %again: bv1 = read_input[0, bv1]
+                br_if %again, recurse, observe
+            recurse: call 0:bv32, 0x2000:bv64, done
+            observe: {before_opaque}
+                call 0:bv32, 0x5000:bv64, done
+            done: ret
+        }}"))?;
+        let f = fixture_address(4096);
+        let g = fixture_address(8192);
+        let functions = BTreeMap::from([(f, caller), (g, recursive)]);
+        let abi = &arch_x86::WIN64;
+        let analysis = crate::analyze(&functions, abi)?;
+        let effects = super::summarize(&functions, &analysis, abi)?;
+        assert_eq!(effects[&f].may_read_register(RegId(1)), !killed);
+        assert_eq!(effects[&g].may_read_register(RegId(1)), before_opaque.is_empty());
+        assert!(effects[&f].may_read_register(RegId(2)));
+        assert!(effects[&g].may_read_register(RegId(2)));
+    }
+    Ok(())
+}
+
 const DECLARED_SINK: (u64, &str) = (8192, "fn @sink() -> () { entry: trap_exit[7] }");
 const SINK_STORE: u64 = 0x300_0000;
 const LOOP_STORE: u64 = 0x300_1000;

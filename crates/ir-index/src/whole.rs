@@ -462,6 +462,8 @@ struct CatalogEntry {
     code_discovery: codeptr::Discovered,
     /// Residual transfers proved to have no feasible target ([`Discovery::dead_transfers`]).
     dead: BTreeSet<BlockId>,
+    /// Discovery reported a gap not accounted for by a retained opaque terminator.
+    missing_register_paths: bool,
     /// SHA-1 of the canonical body and its provenance, where reuse needs it.
     content: Option<String>,
 }
@@ -483,6 +485,7 @@ impl CatalogEntry {
             code: None,
             code_discovery: codeptr::Discovered::default(),
             dead: BTreeSet::new(),
+            missing_register_paths: false,
             content: None,
         }
     }
@@ -924,6 +927,10 @@ fn catalog_loop(
             let known_external = d.kind == DiagnosticKind::FunctionLimit
                 && d.target.is_some_and(|target| item.direct.iter().any(|&(_, a)| a == target));
             item.wire.local_unresolved |= !known_external && !informative(&d.kind);
+            item.missing_register_paths |= !known_external && matches!(d.kind,
+                DiagnosticKind::Unavailable | DiagnosticKind::DecodeFailed(_) | DiagnosticKind::InvalidLift(_)
+                | DiagnosticKind::UnsupportedInstruction | DiagnosticKind::InvalidTarget
+                | DiagnosticKind::FunctionLimit | DiagnosticKind::BlockLimit);
             item.wire.diagnostics.push(diagnostic_message(d));
         }
     }
@@ -1714,7 +1721,7 @@ fn build_once(
             // Variants live as long as their generic scheme: a caller finds every
             // variant its callee built, whatever else ran before it.
             let mut global = format!(
-                "{fingerprint}\nvariants: scheme lifetime\nreference witnesses: local operands only\ncallback joins: path-specific call and spill premises\nentry receivers: separate register and vptr preservation\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
+                "{fingerprint}\nvariants: scheme lifetime\nreference witnesses: local operands only\ncallback joins: path-specific call and spill premises\nentry receivers: separate register and vptr preservation\nopaque entry-register observations; bounded register joins and call premises; metered register CFG edges\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
                  {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.stack_pointer, abi.program_counter, abi.stack_alignment, abi.call_return_stack_adjust, abi.call_stack_home,
                 abi.pointer_width, abi.pointer_displacement, abi.return_address, abi.args, abi.results, abi.callee_saved,
@@ -2009,6 +2016,9 @@ fn build_once(
                     let transfers = effects::Transfers {
                         private_stack_values,
                         incomplete: members.iter().filter(|&&i| catalog[i].wire.local_unresolved).map(|&i| addresses[i]).collect(),
+                        register_cfg_complete: members.iter().filter(|&&i| {
+                            catalog[i].wire.local_unresolved && !catalog[i].missing_register_paths
+                        }).map(|&i| addresses[i]).collect(),
                         dead: members.iter().flat_map(|&i| {
                             let a = addresses[i];
                             catalog[i].dead.iter().map(move |&b| (a, b))
