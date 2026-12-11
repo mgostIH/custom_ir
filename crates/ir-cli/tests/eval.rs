@@ -420,7 +420,10 @@ fn executable_zero_entry_pie_does_not_get_dso_relro() {
     let header = 64 + 5 * 56; // Replace PT_INTERP with a file-backed RX load at zero.
     bytes[header..header + 56].fill(0);
     bytes[header..header + 8].copy_from_slice(&[1, 0, 0, 0, 5, 0, 0, 0]);
-    for field in [32, 40] { bytes[header + field..header + field + 8].copy_from_slice(&0x1000u64.to_le_bytes()); }
+    for (field, value) in [(8, 0x1100u64), (16, 0x100), (48, 0x1000)] {
+        bytes[header + field..header + field + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    for field in [32, 40] { bytes[header + field..header + field + 8].copy_from_slice(&0x100u64.to_le_bytes()); }
     bytes[0x12a0..0x12a8].copy_from_slice(&[0x0f, 0xb6, 0x05, 0x59, 0x0d, 0, 0, 0xc3]);
     fs::write(&fixture.elf, bytes).expect("executable zero-entry PIE");
     let ir = fixture.dir.join("zero-entry.ir");
@@ -433,14 +436,28 @@ fn executable_zero_entry_pie_does_not_get_dso_relro() {
 fn runtime_never_executes_an_external_relocation_in_an_instruction() {
     let fixture = Fixture::new(false);
     let mut bytes = fixture::relro_with_external_function();
-    bytes[0x2300..0x2308].copy_from_slice(&(fixture::DECRYPT + 2).to_le_bytes());
+    bytes[0x2300..0x2308].copy_from_slice(&(fixture::DECRYPT + 12).to_le_bytes());
     bytes[0x2308..0x2310].copy_from_slice(&((1u64 << 32) | 1).to_le_bytes()); // R_X86_64_64.
-    bytes[0x10c0..0x10cb].copy_from_slice(&[0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3]);
+    bytes[0x10c0..0x10d5].copy_from_slice(&[
+        0x85, 0xff, 0x75, 6, 0xb8, 42, 0, 0, 0, 0xc3, // test edi,edi; jne relocated; return 42.
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3,
+    ]);
     fs::write(&fixture.elf, bytes).expect("external text relocation");
-    let run = fixture.eval(&["--base", "0", "--entry", "decrypt"]);
-    assert!(!run.status.success());
-    let error = String::from_utf8_lossy(&run.stderr);
-    assert!(error.contains("unverified instruction bytes") && error.contains("external relocation"), "{error}");
+    let run = fixture.checked(&["--base", "0", "--entry", "decrypt", "--reg", "rdi=0"]);
+    assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+    assert_eq!(run["final_regs"]["rax"], "0x2a");
+    let run = fixture.checked(&["--base", "0", "--entry", "decrypt", "--reg", "rdi=1"]);
+    assert_eq!(run["verdict"]["kind"], "Trapped", "{run}");
+    assert!(run["final_regs"]["rax"].is_null(), "{run}");
+}
+
+#[test]
+fn copied_argument_follows_the_source_register_across_a_native_call() {
+    let fixture = Fixture::new(false);
+    fs::write(&fixture.elf, fixture::image_with_copied_argument()).expect("caller copying a volatile register");
+    fixture::build_index(text(&fixture.elf), text(&fixture.index));
+    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt", "--max-sites", "1"]);
+    assert_eq!(run["call_sites"][0]["preview"]["utf8"], "Alpha", "{run}");
 }
 
 #[test]

@@ -532,9 +532,17 @@ impl CalleeResolver for Resolver<'_, '_, '_> {
         // Do not fold memory: the sandbox must check every access against its own mappings.
         let resolved = eval_lift::body(entry, self.guest.abi.pointer_width, self.guest.x86(),
             |at| {
-                let unit = self.guest.decode(entry, at)?;
-                if unit.as_ref().is_some_and(|unit| overlaps_unverified_loader_bytes(self.guest.image, at, unit)) {
-                    return Err(format!("unverified instruction bytes at {}: external relocation or loader-written bytes", Pc::from(at)));
+                let mut unit = self.guest.decode(entry, at)?;
+                if let Some(unit) = &mut unit && overlaps_unverified_loader_bytes(self.guest.image, at, unit) {
+                    use ir_core::ast::{Block, Inst, Op, TrapReason};
+                    let bundle = unit.provenance.values().next().cloned().ok_or("relocated instruction has no provenance")?;
+                    unit.provenance.clear();
+                    unit.provenance.insert(IrSite::Term(BlockId(0)), bundle);
+                    unit.function.blocks = vec![Block { params: Vec::new(), insts: vec![Inst {
+                        results: Vec::new(), op: Op::Trap(TrapReason::Unimplemented), args: Vec::new(),
+                    }], term: Term::TrapExit(TrapReason::Unimplemented) }];
+                    unit.direct_call = None;
+                    unit.computed_call = None;
                 }
                 if let (Some(regions), Image::N64 { image, .. }, Some(unit)) =
                     (self.captured_code, self.guest.image, &unit)
@@ -1180,32 +1188,57 @@ fn caller_values(guest: &Guest<'_, '_>, entry: Address, body: &ResolvedFunction,
 /// preservation candidate. Do not speculate about dependencies of the new
 /// value: if the local analyses cannot recover it, the site is declined.
 fn preceding_calls(f: &ir_core::ast::Function, site: BlockId, registers: &[RegId]) -> BTreeSet<Address> {
-    use ir_core::ast::Op;
+    use ir_core::ast::{Op, Operand};
     let blocks = &f.blocks;
     let mut predecessors = vec![Vec::new(); blocks.len()];
     for (i, body) in blocks.iter().enumerate() {
         for edge in body.term.edges() { predecessors[edge.block.0 as usize].push(i); }
     }
-    let stop = |i: usize, reg| blocks[i].insts.iter().any(|inst| matches!(inst.op, Op::WriteReg(dst, _) if dst == reg));
-    let mut calls = BTreeSet::new();
-    let mut visited = vec![false; blocks.len()];
-    let mut pending = Vec::<usize>::new();
-    let mut definitions = Vec::new();
-    for &reg in registers {
-        let site = site.0 as usize;
-        if stop(site, reg) { continue; }
-        visited.fill(false);
-        pending.extend(&predecessors[site]);
-        while let Some(i) = pending.pop() {
-            if std::mem::replace(&mut visited[i], true) { continue; }
-            if stop(i, reg) { definitions.push(i); } else { pending.extend(&predecessors[i]); }
+    // Trace an in-block write through scalar copies to the source register,
+    // then continue before its read. Other expressions terminate this slice.
+    let definitions: BTreeMap<_, _> = blocks.iter().enumerate().flat_map(|(i, block)|
+        block.insts.iter().enumerate().flat_map(move |(j, inst)| inst.results.iter()
+            .map(move |binding| (binding.id, (i, j, &inst.op, inst.args.as_slice()))))).collect();
+    let before = |mut i: usize, mut reg| {
+        let mut end = blocks[i].insts.len();
+        loop {
+            let Some(write) = blocks[i].insts[..end].iter().rfind(|inst|
+                matches!(inst.op, Op::WriteReg(dst, _) if dst == reg))
+            else { return Some((i, reg)); };
+            let [source] = write.args.as_slice() else { return None };
+            let mut source = source;
+            loop {
+                let Operand::Value(id) = source else { return None };
+                let &(block, index, op, args) = definitions.get(id)?;
+                match (op, args) {
+                    (Op::ReadReg(src, _), _) => { i = block; end = index; reg = *src; break; }
+                    (Op::Extract { lo: 0, .. } | Op::ZExt(_) | Op::Trunc(_) | Op::SExt(_), [value]) => source = value,
+                    _ => return None,
+                }
+            }
         }
-        // Restrict the backward slice to paths that actually have a reaching definition.
-        pending.append(&mut definitions);
-        while let Some(i) = pending.pop() {
-            if !std::mem::replace(&mut visited[i], false) { continue; }
+    };
+    let mut calls = BTreeSet::new();
+    let mut pending: Vec<_> = registers.iter().map(|&reg| (site.0 as usize, reg)).collect();
+    let mut forward = BTreeMap::<_, Vec<_>>::new();
+    let mut visited = BTreeSet::new();
+    let mut definitions = Vec::new();
+    while let Some(state @ (i, reg)) = pending.pop() {
+        if !visited.insert(state) { continue; }
+        if let Some((i, reg)) = before(i, reg) {
+            for &pred in &predecessors[i] {
+                let prior = (pred, reg);
+                forward.entry(prior).or_default().push(state);
+                pending.push(prior);
+            }
+        } else {
+            definitions.push(state);
+        }
+    }
+    while let Some(state @ (i, _)) = definitions.pop() {
+        if let Some(next) = forward.remove(&state) {
             calls.extend(ir_analysis::extract::destination(&blocks[i].term));
-            pending.extend(blocks[i].term.edges().map(|edge| edge.block.0 as usize));
+            definitions.extend(next);
         }
     }
     calls

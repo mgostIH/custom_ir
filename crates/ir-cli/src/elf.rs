@@ -207,7 +207,8 @@ impl Executable {
                     data.resize(memsz as usize, 0);
                     let flags = ph.p_flags(endian);
                     if flags.0 & elf::PF_X.0 != 0 {
-                        executable_at_zero |= start <= base && base < start + memsz;
+                        let align = ph.p_align(endian);
+                        executable_at_zero |= vaddr < if align.is_power_of_two() { align.max(0x1000) } else { 0x1000 };
                         executable_segments.push(start);
                         if filesz != 0 {
                             code.push((start, start + filesz, ph.p_offset(endian)));

@@ -277,6 +277,22 @@ pub fn relro_import_comparison(in_leaf: bool) -> Vec<u8> {
 }
 
 #[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn image_with_copied_argument() -> Vec<u8> {
+    let mut image = image();
+    let mut code = vec![0x48, 0x83, 0xec, 0x28, 0x41, 0xba, 6, 0, 0, 0, 0xe8]; // sub rsp,40; mov r10d,6; call
+    displacement(&mut code, TEXT, TEXT + 0x140);
+    code.extend_from_slice(&[0x44, 0x89, 0xd6]); // mov esi,r10d
+    let direct = caller(TEXT, DECRYPT, Some(RODATA), 6, 0x5a);
+    code.extend_from_slice(&direct[4..9]);
+    code.extend_from_slice(&direct[14..24]);
+    displacement(&mut code, TEXT, DECRYPT);
+    code.extend_from_slice(&direct[28..]);
+    image[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    u64_at(&mut image, 0x3600 + 24 + 16, code.len() as u64);
+    image
+}
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
 pub fn image_with_split_stack_join() -> Vec<u8> {
     let mut image = image();
     let mut code = vec![
