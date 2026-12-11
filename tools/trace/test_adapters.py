@@ -1,5 +1,9 @@
 import json
 from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -22,6 +26,7 @@ class LinuxTraceTests(unittest.TestCase):
             linux_trace.write_trace(out, 'f' * 40, 0x9000, linux_trace.trace_rows(hits, edges))
             head, *rows = (json.loads(row) for row in out.read_text().splitlines())
             self.assertEqual(head['module_base'], '0x9000')
+            self.assertNotIn('truncated', head)
             self.assertEqual(rows, [
                 {'kind': 'hit', 'rva': '0x10', 'count': 2}, {'kind': 'hit', 'rva': '0x14', 'count': 1},
                 {'kind': 'edge', 'src_rva': '0x10', 'dst_rva': '0x2a', 'edge_kind': 'indirect_call', 'count': 2},
@@ -29,6 +34,71 @@ class LinuxTraceTests(unittest.TestCase):
             ])
             with self.assertRaises(FileExistsError):
                 linux_trace.write_trace(out, '0' * 40, 0x1000, [])
+
+    def test_perf_import_rejects_keep_aslr(self):
+        run = subprocess.run([sys.executable, linux_trace.__file__, '--image', __file__, '--output', __file__,
+                              '--perf-script', __file__, '--module-base', '0', '--keep-aslr'],
+                             text=True, capture_output=True, timeout=5)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn('--keep-aslr cannot be combined with --perf-script', run.stderr)
+
+    @unittest.skipUnless(sys.platform == 'linux' and platform.machine() == 'x86_64'
+                         and all(shutil.which(tool) for tool in ('cc', 'gdb', 'nm', 'objdump')),
+                         'requires Linux x86-64 GDB and compiler tools')
+    def test_gdb_stop_budget_publishes_partial_snapshot_and_branches(self):
+        assembly = '''
+.globl main, capture, indirect, target
+main:
+    sub $8, %rsp
+    call capture
+    add $8, %rsp
+    xor %eax, %eax
+    ret
+capture:
+    lea target(%rip), %rax
+indirect:
+    call *%rax
+    jmp indirect
+target:
+    ret
+.section .note.GNU-stack,"",@progbits
+'''
+        with tempfile.TemporaryDirectory() as work:
+            image = Path(work) / 'fixture.elf'
+            subprocess.run(['cc', '-pie', '-x', 'assembler', '-o', str(image), '-'],
+                           input=assembly, text=True, capture_output=True, check=True, timeout=15)
+            symbols = subprocess.check_output(['nm', str(image)], text=True, timeout=5)
+            rvas = {row[2]: hex(int(row[0], 16)) for line in symbols.splitlines() if len(row := line.split()) == 3}
+
+            def capture(name, budget, *extra):
+                out = Path(work) / name
+                run = subprocess.run([sys.executable, linux_trace.__file__, '--image', str(image), '--output', str(out),
+                                      '--entry', rvas['capture'], '--site', rvas['indirect'],
+                                      '--observe', 'rax', '--max-stops', str(budget), *extra],
+                                     text=True, capture_output=True, timeout=30)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn('stop budget', run.stderr)
+                self.assertNotIn('ValueError', run.stderr)
+                self.assertIn('snapshot=entry native_rax=none truncated=true', run.stdout)
+                head, *rows = [json.loads(line) for line in out.read_text().splitlines()]
+                self.assertEqual(head['trace_version'], 1)
+                self.assertEqual(head['image_sha1'], linux_trace.digest_file(image))
+                self.assertIs(head['truncated'], True)
+                self.assertEqual(rows[0]['entry_rva'], rvas['capture'])
+                self.assertEqual(rows[1]['kind'], 'observation')
+                return head, rows[2:], run.stderr
+
+            default, branches, stderr = capture('default.jsonl', 3)
+            self.assertEqual(branches, [
+                {'kind': 'hit', 'rva': rvas['indirect'], 'count': 2},
+                {'kind': 'edge', 'src_rva': rvas['indirect'], 'dst_rva': rvas['target'],
+                 'edge_kind': 'indirect_call', 'count': 2},
+            ])
+            randomized, branches, _ = capture('aslr.jsonl', 1, '--keep-aslr')
+            self.assertEqual(branches, [])
+            if 'Error disabling address space randomization' not in stderr and Path('/proc/sys/kernel/randomize_va_space').read_text().strip() != '0':
+                self.assertEqual(default['module_base'], '0x555555554000')
+                self.assertNotEqual(randomized['module_base'], default['module_base'])
 
 
 class MgbaTraceTests(unittest.TestCase):

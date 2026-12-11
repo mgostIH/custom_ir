@@ -60,7 +60,7 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
         }], ..Default::default() };
     let write = |archive: &Index| archive.write(fs::File::create(&index).expect("index")).expect("write index");
     write(&archive);
-    let header = json!({"trace_version":1,"image_sha1":sha,"module_base":"0x9000"});
+    let header = json!({"trace_version":1,"image_sha1":sha,"module_base":"0x9000","truncated":true});
     let mut rows = format!("{header}\n");
     let edge = |src, dst, kind| format!("{}\n", json!({"kind":"edge","src_rva":src,"dst_rva":dst,"edge_kind":kind,"count":1}));
     for (src, dst) in [(1, 30), (2, 31), (3, 32), (4, 33), (7, 35), (11, 38), (12, 39)] {
@@ -72,6 +72,7 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let clean = fixture::invoke(&args);
     assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
     let report: Value = serde_json::from_slice(&clean.stdout).expect("audit JSON");
+    assert_eq!(report["truncated"], true);
     assert_eq!(report["counts"], json!({"matched_closed":1,"matched_corroborated":1,"newly_witnessed_open":4,
         "unmatched_site":1,"discrepancies":0}));
     for source in [0x500b, 0x500c] {
@@ -89,6 +90,7 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let fail = fixture::invoke(&args[..5]);
     assert_eq!(fail.status.code(), Some(1));
     let text = String::from_utf8(fail.stdout).expect("audit text");
+    assert!(text.contains("Trace truncated: capture stopped at its stop budget."), "{text}");
     assert_eq!(text.matches("DISCREPANCY (observed-trace)").count(), 4, "{text}");
     assert!(text.contains("Closed (Exhaustive)") && text.contains("RTTI/receiver-scoped"), "{text}");
     archive.header.contracts.push(ir_index::whole::rtti::TRUNCATED_NOTE.into());

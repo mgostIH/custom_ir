@@ -15,6 +15,7 @@ import sys
 MAX_RECORDS = 1 << 17
 MAX_FILE = 16 << 20
 MAX_SITES = 256
+MAX_AUTO_SITES = 4096
 REGS = 'rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15'.split()
 FLAGS = dict(cf=0, pf=2, af=4, zf=6, sf=7, of=11)
 BRANCH = re.compile(r'^\s*([0-9a-f]+):\s+(?:(?:bnd|notrack)\s+)?(callq?|jmpq?)\s+(\*?)[^\s]')
@@ -64,9 +65,12 @@ def trace_rows(hits, edges):
         yield row
 
 
-def write_trace(path, sha, base, rows):
+def write_trace(path, sha, base, rows, *, truncated=False):
     # Check before publishing; do not replace existing traces.
-    wire = [json.dumps(dict(trace_version=1, image_sha1=sha, module_base=hex(base)), separators=(',', ':'))]
+    header = dict(trace_version=1, image_sha1=sha, module_base=hex(base))
+    if truncated:
+        header['truncated'] = True
+    wire = [json.dumps(header, separators=(',', ':'))]
     size = len(wire[0]) + 1
     for n, row in enumerate(rows):
         line = json.dumps(row, separators=(',', ':'), sort_keys=True)
@@ -140,7 +144,7 @@ def capture(config):
 
     gdb.execute('set pagination off')
     gdb.execute('set confirm off')
-    gdb.execute('set disable-randomization off')
+    gdb.execute('set disable-randomization ' + ('off' if config['keep_aslr'] else 'on'))
     gdb.execute('starti', to_string=True)
     inferior = gdb.selected_inferior()
     maps = proc_maps(inferior.pid)
@@ -161,6 +165,7 @@ def capture(config):
     stop = None
     steps = 0
     ready = False
+    truncated = False
     while gdb.selected_thread() is not None:
         if not ready:
             gdb.execute('continue', to_string=True)
@@ -170,7 +175,9 @@ def capture(config):
         pc = reg('pc')
         steps += 1
         if steps > config['max_stops']:
-            raise ValueError('GDB stop budget exhausted')
+            truncated = True
+            gdb.execute('kill', to_string=True)
+            break
         if stop and (pc, reg('rsp'), gdb.selected_thread().global_num) == stop[:3]:
             native = reg('rax')
             stop[3].delete()
@@ -207,13 +214,16 @@ def capture(config):
             ready = dst != pc and (dst in sites or dst == entry or stop and dst == stop[0])
         elif pc != entry and native is None and (not stop or pc != stop[0]):
             raise ValueError(f'unexpected debugger stop at {pc:#x}')
-    if entry is not None and (snapshot is None or native is None):
+    if not truncated and entry is not None and (snapshot is None or native is None):
         raise ValueError('selected entry did not complete a native return')
     rows = (row for row in (snapshot, observation) if row is not None)
     from itertools import chain
-    write_trace(config['output'], config['image_sha1'], base, chain(rows, trace_rows(hits, edges)))
+    write_trace(config['output'], config['image_sha1'], base, chain(rows, trace_rows(hits, edges)), truncated=truncated)
+    if truncated:
+        print(f'linux_trace: GDB stop budget ({config["max_stops"]}) exhausted; wrote a truncated trace', file=sys.stderr)
     print(f'ir-trace module_base={base:#x} edges={len(edges)} edge_hits={sum(edges.values())} '
-          f'snapshot={config["snapshot_id"] if snapshot else "none"} native_rax={hex(native) if native is not None else "none"}')
+          f'snapshot={config["snapshot_id"] if snapshot is not None else "none"} '
+          f'native_rax={hex(native) if native is not None else "none"}' + (' truncated=true' if truncated else ''))
 
 
 def main():
@@ -231,9 +241,12 @@ def main():
     p.add_argument('--observe', action='append', default=[], choices=REGS, help='record this captured register as a hypothesis')
     p.add_argument('--receiver', choices=REGS, default='rdi', help='pointer to candidate vptr on an indirect branch')
     p.add_argument('--max-stops', type=int, default=10000)
+    p.add_argument('--keep-aslr', action='store_true', help='leave address-space randomization enabled in GDB')
     p.add_argument('args', nargs=argparse.REMAINDER, help='inferior arguments after --')
     args = p.parse_args()
     try:
+        if args.perf_script and args.keep_aslr:
+            raise ValueError('--keep-aslr cannot be combined with --perf-script')
         path = args.image.resolve(strict=True)
         pie, origin, code = elf_layout(path)
         sha = digest_file(path)
@@ -253,8 +266,10 @@ def main():
             raise ValueError('GDB discovers module_base; --module-base is for --perf-script')
         indirect = {pc: kind for pc, kind in sites.items() if kind != 'direct_call'}
         selected = {pc: indirect[pc] for pc in args.site} if args.site else indirect
-        if len(selected) > MAX_SITES or not 1 <= args.max_stops <= MAX_RECORDS // 2:
-            raise ValueError('too many sites or invalid stop budget; use explicit --site values')
+        if len(selected) > (MAX_SITES if args.site else MAX_AUTO_SITES):
+            raise ValueError('too many sites; use explicit --site values')
+        if not 1 <= args.max_stops <= MAX_RECORDS // 2:
+            raise ValueError('invalid stop budget')
         if not re.fullmatch(r'[!-~]{1,128}', args.snapshot_id):
             raise ValueError('invalid snapshot ID')
         memory = [item.split(':', 1) for item in args.memory]
@@ -264,7 +279,8 @@ def main():
             raise ValueError('invalid stack/heap capture size or capture register')
         config = dict(image=str(path), image_sha1=sha, output=str(args.output.resolve()), origin=origin, pie=pie, code=code,
                       sites=selected, entry=args.entry, snapshot_id=args.snapshot_id, receiver=args.receiver, memory=memory,
-                      stack_bytes=args.stack_bytes, heap_bytes=args.heap_bytes, observe=args.observe, max_stops=args.max_stops)
+                      stack_bytes=args.stack_bytes, heap_bytes=args.heap_bytes, observe=args.observe, max_stops=args.max_stops,
+                      keep_aslr=args.keep_aslr)
         script = str(Path(__file__).resolve()).encode().hex()
         encoded = json.dumps(config).encode().hex()
         cmd = f"import runpy, json; runpy.run_path(bytes.fromhex('{script}').decode())['capture'](json.loads(bytes.fromhex('{encoded}')))"

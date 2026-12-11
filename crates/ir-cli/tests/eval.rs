@@ -487,6 +487,157 @@ fn trace_snapshot_replays_stack_and_heap_but_never_fills_memory_holes() {
 }
 
 #[test]
+fn trace_snapshot_uses_pie_runtime_base_and_rejects_conflicting_bases() {
+    let fixture = Fixture::new(false);
+    let trace = fixture.dir.join("snapshot.json");
+    let mut image = fixture::image();
+    image[16] = 3; // ET_DYN
+    let runtime_base = 0x7f00_1234_0000u64;
+    let write = |image: &[u8]| {
+        let sha: String = arch_common::image_sha1(image).iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(&fixture.elf, image).expect("ELF");
+        fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":runtime_base,"records":[{
+            "kind":"snapshot","id":"entry","entry_rva":"0x401180","regs":{"rsp":"0x800008","rdi":"0x2a"},
+            "memory":[{"addr":"0x800008","bytes_hex":"1000400000000000","writable":true}]
+        }]}).to_string()).expect("write trace");
+    };
+    write(&image);
+    let args = ["--snapshot", text(&trace), "--snapshot-id", "entry"];
+    let index = text(&fixture.index);
+    let base = format!("{runtime_base:#x}");
+    let check = |extra: &[&str]| {
+        let result = fixture.checked(&[&args[..], extra].concat());
+        assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
+        assert_eq!(result["entry"], json!([0, runtime_base + 0x401180]));
+        assert_eq!(result["final_regs"]["rax"], "0x2a");
+    };
+    let reject = |extra: &[&str], message: &str| {
+        let run = fixture.eval(&[&args[..], extra].concat());
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && stderr.contains(message), "{stderr}");
+    };
+
+    check(&[]);
+    check(&["--base", "auto"]);
+    fixture::build_index(text(&fixture.elf), index);
+    reject(&["--index", index], "disagrees with snapshot runtime base");
+    reject(&["--index", index, "--base", &base], "disagrees with index image base");
+    reject(&["--base","0x700000000000"], "disagrees with snapshot runtime base");
+    let placed = fixture.dir.join("placed.index");
+    let built = fixture::invoke(&["inspect","--elf",text(&fixture.elf),"--base",&base,"--index-all","--index-out",text(&placed)]);
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    check(&["--index",text(&placed)]);
+
+    image[16] = 2; // ET_EXEC
+    write(&image);
+    reject(&[], "does not match guest image base 0x0");
+    reject(&["--base","auto"], "--base auto requires a relocatable image");
+}
+
+#[test]
+fn trace_snapshot_rejects_wrong_digests_before_records_or_placement() {
+    let fixture = Fixture::new(true);
+    let trace = fixture.dir.join("snapshot.jsonl");
+    let args = ["--snapshot",text(&trace),"--snapshot-id","entry"];
+    let mut image = fixture::image();
+    image[16] = 3; // ET_DYN
+    let sha: String = arch_common::image_sha1(&image).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&fixture.elf, image).expect("PIE fixture");
+    let write = |digest: &str, record: &str| {
+        let header = json!({"trace_version":1,"image_sha1":digest,"module_base":1});
+        fs::write(&trace, format!("{header}\n{record}\n")).expect("write trace");
+    };
+    for record in [r#"{"kind":"snapshot","id":"entry","entry_rva":0,"regs":{},"memory":[]}"#, "not a record"] {
+        write(&"f".repeat(40), record);
+        let run = fixture.eval(&args);
+        assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("trace image_sha1 mismatch"),
+            "{}", String::from_utf8_lossy(&run.stderr));
+    }
+    write(&sha, "not a record");
+    let run = fixture.eval(&[&args[..], &["--index",text(&fixture.index)]].concat());
+    assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("index image SHA-1 mismatch"),
+        "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn auto_base_requires_snapshot_mode_and_relocatable_images() {
+    let fixture = Fixture::new(false);
+    for args in [
+        &["--base","auto","--entry","0x401180"][..],
+        &["--base","auto","--snapshot-id","entry"][..],
+        &["--base","auto","--eval-call-sites","callee"][..],
+    ] {
+        let run = fixture.eval(args);
+        assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("--base auto requires --snapshot"));
+    }
+    for (flag, name) in [("--real","fixture.gba"), ("--n64","fixture.z64")] {
+        let rom = fixture.dir.join(name);
+        let run = fixture::invoke(&["eval",flag,text(&rom),"--base","auto","--snapshot",text(&rom),"--snapshot-id","entry"]);
+        assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("--base auto requires a relocatable image"));
+    }
+}
+
+#[test]
+fn eval_validates_arguments_and_guest_before_opening_the_index() {
+    let fixture = Fixture::new(false);
+    let index = text(&fixture.index);
+    let trace = fixture.dir.join("snapshot.json");
+    let trace = text(&trace);
+    let elf = text(&fixture.elf);
+    let reject = |args: &[&str], expected: &str| {
+        let run = fixture::invoke(&[&["eval","--index",index][..], args].concat());
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && stderr.contains(expected), "{stderr}");
+    };
+    reject(&["--snapshot",trace], "--snapshot requires --snapshot-id");
+    reject(&["--snapshot-id","entry"], "--snapshot-id requires --snapshot");
+    reject(&["--snapshot",trace,"--snapshot-id","entry","--eval-call-sites","callee"], "snapshot replay cannot use call-site batch");
+    reject(&["--elf",elf,"--entry","0x401180","--eval-call-sites","callee"], "select exactly one");
+    reject(&["--entry","0x401180"], "eval requires --elf");
+    reject(&["--snapshot",trace,"--snapshot-id","entry"], "eval requires --elf");
+    reject(&["--elf",elf,"--snapshot",trace,"--snapshot-id","entry","--base","0"], "fixed addresses");
+    reject(&["--elf",elf,"--snapshot",trace,"--snapshot-id","entry","--base","auto"], "requires a relocatable image");
+    let mut pie = fixture::image();
+    pie[16] = 3; // ET_DYN
+    fs::write(elf, pie).expect("PIE fixture");
+    reject(&["--elf",elf,"--snapshot",trace,"--snapshot-id","entry","--base","1"], "not a canonical page address");
+    let pe = fixture.dir.join("fixture.exe");
+    fs::write(&pe, pe_fixture::fixture(false)).expect("PE fixture");
+    reject(&["--pe",text(&pe),"--snapshot",trace,"--snapshot-id","entry","--base","1"], "unaligned");
+    fs::write(elf, b"not an executable").expect("invalid guest header");
+    reject(&["--elf",elf,"--entry","0x401180"], "not a little-endian ELF64 executable");
+    reject(&["--elf",elf,"--snapshot",trace,"--snapshot-id","entry"], "not a little-endian ELF64 executable");
+}
+
+#[test]
+fn trace_snapshot_relocates_pe_image_data() {
+    use pe_fixture::{CODE, ENTRY_RVA, IMAGE_BASE, PeBuilder, READ_ONLY};
+
+    let fixture = Fixture::new(false);
+    let exe = fixture.dir.join("snapshot.exe");
+    let trace = fixture.dir.join("snapshot.json");
+    let base = IMAGE_BASE + 0x10000;
+    let mut pe = PeBuilder::new(false);
+    pe.entry = ENTRY_RVA;
+    pe.section(".text", ENTRY_RVA, 0x200, CODE, vec![0x48, 0x8b, 0x05, 0xf9, 0x1f, 0, 0, 0xc3]); // mov rax,[rip+0x1ff9]; ret
+    pe.section(".const", 0x3000, 0x200, READ_ONLY, (IMAGE_BASE + 0x1234).to_le_bytes().to_vec());
+    pe.dir64.push(0x3000);
+    let bytes = pe.build();
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&exe, bytes).expect("PE fixture");
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":base,"records":[{
+        "kind":"snapshot","id":"entry","entry_rva":ENTRY_RVA,"regs":{"rsp":"0x800008"},
+        "memory":[{"addr":"0x800008","bytes_hex":"1000400000000000","writable":true}]
+    }]}).to_string()).expect("write trace");
+    let run = fixture::invoke(&["eval","--pe",text(&exe),"--snapshot",text(&trace),"--snapshot-id","entry","--format","json"]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let result: Value = serde_json::from_slice(&run.stdout).expect("eval JSON");
+    assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
+    assert_eq!(result["entry"], json!([0, base + u64::from(ENTRY_RVA)]));
+    assert_eq!(result["final_regs"]["rax"], format!("{:#x}", base + 0x1234));
+}
+
+#[test]
 fn trace_snapshot_n64_uses_only_captured_mutable_boot_ram() {
     let fixture = Fixture::new(false);
     let rom = fixture.dir.join("snapshot.z64");

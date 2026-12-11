@@ -179,6 +179,17 @@ fn reuse_the_spec_never_the_receipt() -> Result<()> {
         let callback = cli(&["query",path(&idx),"--indirect-sites","dispatch"], 0)?;
         assert!(callback.contains("TrampolineCall Field Corroborated targets=1"), "{name}: {callback}");
         assert!(callback.contains(&format!("{:#x}/ctx1", symbol("helper").address() & !1)), "{name}: {callback}");
+        let ir = cli(&["inspect","--real","--checkout",path(&build.dir),"--symbol","dispatch",
+            "--root-only","--index",path(&idx),"--format","ir-json"], 0)?;
+        let ir: Value = serde_json::from_str(&ir)?;
+        let functions = ir["functions"].as_array().expect("root-only functions");
+        assert_eq!(functions.len(), 1);
+        let root = &functions[0];
+        let trampoline = root["indexed_indirect_sites"].as_array().expect("function sites").iter()
+            .find(|site| site["kind"] == "trampoline_call").expect("indexed veneer site");
+        assert!(root["blocks"].as_array().expect("blocks").iter().any(|block|
+            block["terminator"]["op"] == "call" && block["indexed_indirect_sites"].as_array()
+                .is_some_and(|sites| sites.contains(trampoline))), "{name}: {ir}");
         fs::write(build.dir.join("dispatch.txt"), callback)?;
         let switch = cli(&["query",path(&idx),"--indirect-sites","choose"], 0)?;
         if matches!(name, "B" | "C") {

@@ -3,6 +3,7 @@ use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 use ir_analysis::{Node, discover::EdgeEvidence, extract::destination, layout::Layout, value::AbsVal, view::IrView};
 use ir_core::{ast::*, provenance::{Address, Provenance, Site}};
+use ir_index::SiteKind;
 use serde_json::{Value, json};
 
 use crate::{brief::indexed, dossier::Input};
@@ -68,14 +69,51 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         };
         let args = |values: &[Operand]| values.iter().map(arg).collect::<Vec<_>>();
         let indexed = input.supplements.index.and_then(|index| index.summary(entry));
+        let indexed_sites = indexed.and_then(|row| row.indirect_sites.as_ref());
+        // Indexed block IDs belong to the snapshot's discovery, not this view.
+        let machine_body = !input.discovery.is_declared(entry) && !input.discovery.is_proved_receipt(entry);
+        let mut sites_by_source: Vec<_> = indexed_sites.filter(|_| machine_body).into_iter().flatten().enumerate()
+            .filter_map(|(n, site)| Some((site.source?, n, site))).collect();
+        sites_by_source.sort_unstable_by_key(|&(pc, n, _)| (pc, n));
         let jumps = input.discovery.indirect_jumps(entry);
         let folded = input.discovery.folded_computed_calls(entry);
         let canonical_sites = input.view == IrView::Canonical && input.supplements.summary.is_none();
         // Discovery retains the original sites even when a switch became
         // branches or a register call folded to an immediate.
         let jump_sites: BTreeSet<_> = jumps.iter().map(|jump| (jump.window, jump.site)).collect();
-        let computed_call = |block| folded.binary_search_by_key(&block, |&(site, _)| site).is_ok();
         let canonical = input.discovery.functions.get(&entry);
+        let folded_call = |block| folded.binary_search_by_key(&block, |&(site, _)| site).is_ok();
+        let computed_call = |block: BlockId| {
+            folded_call(block) || canonical.and_then(|f| f.blocks.get(block.0 as usize)).is_some_and(|b|
+                matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none())
+        };
+        let canonical_source = input.discovery.provenance.get(&entry);
+        let transfer_sources = |blocks: &mut dyn Iterator<Item = BlockId>| -> BTreeSet<_> {
+            if sites_by_source.is_empty() { return BTreeSet::new(); }
+            blocks.filter_map(|block| canonical_source?.get(&Site::Term(block)).map(|bundle| bundle.as_ptr())).collect()
+        };
+        let jump_blocks: BTreeSet<_> = jumps.iter().flat_map(|jump| jump.block.into_iter().chain(jump.residual)).collect();
+        let jump_sources = transfer_sources(&mut jump_blocks.iter().copied());
+        let calls_at = |function: &Function, provenance: Option<&Provenance>, include: &dyn Fn(BlockId) -> bool| {
+            let mut calls = BTreeMap::new();
+            if !sites_by_source.is_empty() && let Some(provenance) = provenance {
+                for (n, b) in function.blocks.iter().enumerate() {
+                    if !matches!(b.term, Term::Call { .. }) { continue; }
+                    let block = BlockId(n as u32);
+                    if include(block) && let Some(bundle) = provenance.get(&Site::Term(block)) {
+                        for inst in bundle.iter() {
+                            calls.entry(inst.address).and_modify(|unique| {
+                                if *unique != Some(block) { *unique = None; }
+                            }).or_insert(Some(block));
+                        }
+                    }
+                }
+            }
+            calls
+        };
+        let canonical_calls = canonical.map(|f| calls_at(f, canonical_source, &|_| true)).unwrap_or_default();
+        let canonical_computed = canonical.map(|f| calls_at(f, canonical_source, &computed_call)).unwrap_or_default();
+        let rewritten_calls = (!canonical_sites).then(|| calls_at(f, source, &|_| true));
         while edges.next_if(|edge| edge.function < entry).is_some() {}
         let live_indirect_edges = std::iter::from_fn(|| edges.next_if(|edge| edge.function == entry))
             .filter(|edge| {
@@ -108,7 +146,7 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             "canonical_folded_computed_calls":folded.iter().map(|&(block,target)|json!({
                 "block":block,"target":address(target)
             })).collect::<Vec<_>>(),
-            "indexed_indirect_sites":indexed.and_then(|row|row.indirect_sites.as_ref()),
+            "indexed_indirect_sites":indexed_sites,
             "indexed_indirect_edges":indexed.filter(|row|row.indirect_sites.is_none()).map(|row|row.calls.iter()
                 .filter(|edge|edge.kind.indirect_confidence().is_some()).collect::<Vec<_>>()),
         });
@@ -131,9 +169,60 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             let call_evidence = indirect_call.then(|| json!({
                 "resolved_target": input.analysis.calls.get(&(entry, block)).and_then(|call|call.target).map(address)
             }));
-            let row = json!({"id":n,"reachable_terminator":ranges.map(|r|r.reachable(block)),
+            let mut row = json!({"id":n,"reachable_terminator":ranges.map(|r|r.reachable(block)),
                 "parameters":b.params.iter().map(|p|binding(p, Some(block))).collect::<Vec<_>>(),
                 "terminator":term,"terminator_provenance":provenance(source, term_site),"live_indirect_call":call_evidence});
+            if !sites_by_source.is_empty()
+                && let Some(bundle) = source.and_then(|p| p.get(&term_site))
+                && let Some(inst) = bundle.first()
+            {
+                let pc = inst.address.into();
+                let start = sites_by_source.partition_point(|&(source, _, _)| source < pc);
+                if sites_by_source.get(start).is_some_and(|&(source, _, _)| source == pc) {
+                    let sites = sites_by_source[start..].iter().take_while(|&&(source, _, _)| source == pc);
+                    let direct = destination(&b.term);
+                    let canonical_call = canonical_calls.get(&inst.address).copied().flatten();
+                    let computed_origin = canonical_computed.get(&inst.address).copied().flatten();
+                    let unique_rewrite = rewritten_calls.as_ref().is_some_and(|calls| calls.get(&inst.address) == Some(&Some(block)));
+                    let computed = matches!(&b.term, Term::Call { .. }) && if canonical_sites {
+                        computed_origin == Some(block)
+                    } else {
+                        unique_rewrite && computed_origin.is_some() && computed_origin == canonical_call
+                            && computed_origin.and_then(|origin| canonical_source?.get(&Site::Term(origin)))
+                                .is_some_and(|original| original.as_ptr() == bundle.as_ptr())
+                    };
+                    let unique_call = canonical_call.is_some_and(|origin| {
+                        (if canonical_sites { origin == block } else { unique_rewrite })
+                            && bundle.iter().all(|inst| canonical_calls.get(&inst.address) == Some(&Some(origin))
+                                && rewritten_calls.as_ref().is_none_or(|calls| calls.get(&inst.address) == Some(&Some(block))))
+                    });
+                    // A direct edge can name a different instruction in the same transfer bundle (e.g. Thumb BL).
+                    let trampoline = unique_call && sites.clone().any(|&(_, _, site)| site.kind == SiteKind::TrampolineCall)
+                        && direct.is_some_and(|target| {
+                            let Some(index) = input.supplements.index else { return false; };
+                            let mut destinations = bundle.iter().flat_map(|inst| index.call_candidates_at(entry, inst.address))
+                                .filter(|edge| matches!(edge.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal))
+                                .map(|edge| edge.target);
+                            let target = target.into();
+                            destinations.next() == Some(target) && destinations.all(|at| at == target)
+                        });
+                    let recovered_jump = if canonical_sites { jump_blocks.contains(&block) }
+                        else { jump_sources.contains(&bundle.as_ptr()) };
+                    let jump = match &b.term {
+                        Term::IndirectJump { context, target } =>
+                            !matches!((context, target), (Operand::Imm(_), Operand::Imm(_))) || recovered_jump,
+                        Term::Jump(_) | Term::BranchIf { .. } => recovered_jump,
+                        Term::Call { .. } | Term::Return(_) | Term::TrapExit(_) => false,
+                    };
+                    let matched: Vec<_> = sites.filter(|&&(_, _, site)| match site.kind {
+                        SiteKind::ComputedCall => computed,
+                        SiteKind::TrampolineCall => trampoline,
+                        SiteKind::IndirectJump => jump,
+                    })
+                        .map(|&(_, _, site)| json!(site)).collect();
+                    if !matched.is_empty() { row["indexed_indirect_sites"] = Value::Array(matched); }
+                }
+            }
             open_array(out, &row, "instructions")?;
             for (i, inst) in b.insts.iter().enumerate() {
                 if i != 0 { out.write_all(b",")?; }

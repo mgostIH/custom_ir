@@ -157,6 +157,12 @@ pub(crate) fn analysis_lifter(assume_default_mxcsr: bool) -> impl Lifter {
 
 impl Executable {
     pub fn load(bytes: &[u8], base: Option<u64>) -> Result<Self, String> {
+        Self::load_bound(bytes, base, false, None)
+    }
+
+    pub(super) fn load_bound(bytes: &[u8], base: Option<u64>, auto: bool,
+        bind: Option<crate::image_bytes::SnapshotBinding<'_>>,
+    ) -> Result<Self, String> {
         if bytes.len() < 64 || &bytes[..2] != b"MZ" {
             return Err("not a PE executable (missing DOS header)".into());
         }
@@ -171,7 +177,6 @@ impl Executable {
             .ok_or("truncated PE32+ optional header")?;
         if u16_at(opt, 0) != 0x20b { return Err("not a PE32+ executable (optional-header magic != 0x20b)".into()); }
         let preferred = u64_at(opt, 24);
-        let base = base.unwrap_or(preferred);
         let image_size = u32_at(opt, 56);
         let headers = u32_at(opt, 60);
         let section_align = u32_at(opt, 32);
@@ -183,16 +188,23 @@ impl Executable {
         if image_size == 0 || image_size > MAX_IMAGE || !image_size.is_multiple_of(section_align) {
             return Err("invalid or oversized PE SizeOfImage".into());
         }
-        for (address, align) in [(preferred, 0x10000), (base, u64::from(PAGE))] {
+        let validate_base = |address: u64, align| {
             if !address.is_multiple_of(align) || !canonical_span(address, u64::from(image_size)) {
                 return Err(format!("PE image at base {address:#x} is unaligned or outside the canonical address space"));
             }
-        }
+            Ok(())
+        };
+        validate_base(preferred, 0x10000)?;
+        if let Some(base) = base { validate_base(base, u64::from(PAGE))?; }
         let section_count = usize::from(u16_at(coff, 6));
         let section_end = optional_end + section_count * 40;
         if !(1..=96).contains(&section_count) || headers > image_size || headers as usize > bytes.len()
             || (headers as usize) < section_end || !headers.is_multiple_of(file_align) {
             return Err("invalid PE headers or section table bounds".into());
+        }
+        let directory_count = u32_at(opt, 108) as usize;
+        if directory_count > 16 || directory_count > (opt.len() - 112) / 8 {
+            return Err("invalid PE data-directory count".into());
         }
         let mut raw = BTreeMap::from([(0, headers)]);
         let mut virtual_spans = raw.clone();
@@ -227,17 +239,13 @@ impl Executable {
         }
         sections.sort_unstable_by_key(|section| section.start);
         let mut image = Self {
-            digest: crate::inspect::target::hex_digest(image_sha1(bytes)), base, entry: None,
+            digest: String::new(), base: preferred, entry: None,
             functions: BTreeMap::new(), roots: BTreeSet::new(), imports: BTreeMap::new(), import_table: Vec::new(),
             import_counts: BTreeMap::new(), exports: Vec::new(), delay_imports: 0, sections,
             readonly: Vec::new(), ranges: BTreeMap::new(), relocations: 0, table_fixups: Vec::new(), config_slots: 0,
             decoded_code: None,
             initial_data: Vec::new(),
         };
-        let directory_count = u32_at(opt, 108) as usize;
-        if directory_count > 16 || directory_count > (opt.len() - 112) / 8 {
-            return Err("invalid PE data-directory count".into());
-        }
         let mut dirs = [None; 16];
         let mut directory_spans = BTreeMap::new();
         for (i, dst) in dirs.iter_mut().enumerate().take(directory_count) {
@@ -259,7 +267,33 @@ impl Executable {
             insert_slot(&mut directory_spans, start, end, "PE data directories")?;
             *dst = Some((start, end));
         }
-        image.finish(&dirs, u32_at(opt, 16), preferred, flags & 1 != 0, image_size)?;
+        let fixups = image.dir64_fixups(&dirs, flags & 1 != 0)?;
+        let validate_rebase = |base| {
+            if fixups.is_empty() {
+                if auto { return Err("--base auto requires a relocatable image with DIR64 relocations".to_string()); }
+                if base != preferred {
+                    return Err(if dirs[RELOC].is_none() { "cannot rebase PE image without base relocations" }
+                        else { "cannot rebase PE image without DIR64 relocations" }.into());
+                }
+            }
+            Ok(())
+        };
+        validate_rebase(base.unwrap_or(preferred))?;
+        let hash = || crate::inspect::target::hex_digest(image_sha1(bytes));
+        if let Some(bind) = bind {
+            image.digest = hash();
+            let snapshot_base = bind(&image.digest)?;
+            if base.is_none() {
+                validate_base(snapshot_base, u64::from(PAGE))?;
+                validate_rebase(snapshot_base)?;
+            }
+            image.base = base.unwrap_or(snapshot_base);
+        } else {
+            image.base = base.unwrap_or(preferred);
+        }
+        image.apply_fixups(preferred, &fixups);
+        image.finish(&dirs, u32_at(opt, 16), fixups, image_size)?;
+        if image.digest.is_empty() { image.digest = hash(); }
         Ok(image)
     }
 
@@ -563,8 +597,7 @@ struct Imports {
 }
 
 impl Executable {
-    fn finish(&mut self, dirs: &[Option<Span>; 16], entry: u32, preferred: u64, stripped: bool, size: u32) -> Result<(), String> {
-        let fixups = self.relocate(dirs, preferred, stripped)?;
+    fn finish(&mut self, dirs: &[Option<Span>; 16], entry: u32, fixups: BTreeMap<u32, u32>, size: u32) -> Result<(), String> {
         self.relocations = fixups.len();
         let mut metadata = Metadata {
             image: self, fixups: &fixups,
@@ -633,10 +666,9 @@ impl Executable {
         Ok(())
     }
 
-    fn relocate(&mut self, dirs: &[Option<Span>; 16], preferred: u64, stripped: bool) -> Result<BTreeMap<u32, u32>, String> {
+    fn dir64_fixups(&self, dirs: &[Option<Span>; 16], stripped: bool) -> Result<BTreeMap<u32, u32>, String> {
         let mut targets = BTreeMap::new();
         let Some((start, end)) = dirs[RELOC] else {
-            if self.base != preferred { return Err("cannot rebase PE image without base relocations".into()); }
             return Ok(targets);
         };
         if stripped { return Err("PE base relocation directory contradicts RELOCS_STRIPPED".into()); }
@@ -668,15 +700,17 @@ impl Executable {
             }
             table = &table[size..];
         }
+        Ok(targets)
+    }
+
+    fn apply_fixups(&mut self, preferred: u64, targets: &BTreeMap<u32, u32>) {
         if self.base != preferred {
-            if targets.is_empty() { return Err("cannot rebase PE image without DIR64 relocations".into()); }
             let delta = self.base.wrapping_sub(preferred);
             for &rva in targets.keys() {
                 let section = self.section(rva).expect("validated DIR64 target");
                 self.write_word(rva, u64_at(&section.bytes, (rva - section.start) as usize).wrapping_add(delta));
             }
         }
-        Ok(targets)
     }
 
     fn bind(&mut self, eager: Vec<ImportSlot>, size: u32) -> Result<(), String> {
@@ -1052,6 +1086,37 @@ mod tests {
         assert!(error(&bytes, None).contains("magic"));
         bytes[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
         assert!(error(&bytes, None).contains("Machine"));
+    }
+
+    #[test]
+    fn auto_base_rejects_relocation_padding_without_dir64_fixups() -> Result<(), String> {
+        let mut pe = pe_fixture::PeBuilder::new(false);
+        pe.entry = ENTRY_RVA;
+        pe.section(".text", ENTRY_RVA, 0x200, pe_fixture::CODE, vec![0xc3]);
+        pe.section(".data", RELOCATED_POINTER_RVA, 0x200, pe_fixture::READ_WRITE, IMAGE_BASE.to_le_bytes().to_vec());
+        pe.dir64.push(RELOCATED_POINTER_RVA);
+        let mut bytes = pe.build();
+        let mut binding = |_: &str| Ok(IMAGE_BASE);
+        assert_eq!(Executable::load_bound(&bytes, None, true, Some(&mut binding))?.relocations, 1);
+        let entry = file_offset(&bytes, RELOC_RVA + 8);
+        bytes[entry..entry + 2].fill(0);
+        assert_eq!(Executable::load(&bytes, None)?.relocations, 0);
+        let mut must_not_bind = |_: &str| panic!("snapshot binding ran before DIR64 validation");
+        let error = Executable::load_bound(&bytes, Some(IMAGE_BASE + 0x10000), false, Some(&mut must_not_bind))
+            .err().expect("padding-only image cannot be rebased");
+        assert!(error.contains("cannot rebase PE image without DIR64 relocations"), "{error}");
+        let error = Executable::load_bound(&bytes, None, true, Some(&mut must_not_bind)).err().expect("padding-only image");
+        assert!(error.contains("--base auto requires a relocatable image with DIR64 relocations"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_binding_does_not_run_on_invalid_pe_headers() {
+        let mut bytes = fixture(false);
+        bytes[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
+        let error = Executable::load_bound(&bytes, None, false, Some(&mut |_| panic!("binding before header validation")))
+            .err().expect("unsupported machine");
+        assert!(error.contains("Machine"), "{error}");
     }
 
     #[test]

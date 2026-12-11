@@ -248,6 +248,115 @@ fn check_tools_export_ir_and_smt_prune_in_one_session() {
 }
 
 #[test]
+fn ir_json_locates_indexed_sites_by_machine_address_in_cli_and_mcp() {
+    use ir_index::{CodePtrConditions, Completeness, DispatchSlot, IndirectEvidence, IndirectRecord, SiteKind, SiteOrigin};
+
+    let dir = TempDir::new();
+    let elf = dir.join("fixture.elf");
+    let index = dir.join("fixture.index");
+    let (elf, index) = (path_text(&elf), path_text(&index));
+    let mut bytes = eval_elf::image();
+    bytes[0x1180..0x1184].copy_from_slice(&[0xff, 0xd7, 0xc3, 0x90]); // call rdi; ret; nop
+    fs::write(elf, bytes).expect("ELF fixture");
+    eval_elf::build_index(elf, index);
+    let mut archive = Index::read(BufReader::new(File::open(index).expect("index"))).expect("read index");
+    let root = Pc(0, 0x401180);
+    let site = IndirectRecord {
+        block: Some(93), source: Some(root), kind: SiteKind::ComputedCall, origin: SiteOrigin::TableRun,
+        completeness: Completeness::Corroborated, location: Some(0x402008), reason: None, targets: vec![Pc(0, 0x401140)],
+        evidence: IndirectEvidence { conditions: CodePtrConditions { open_call_preservation: true, ..Default::default() },
+            slot: Some(DispatchSlot { offset: 48, vptr: Some(8) }), ..Default::default() },
+    };
+    let mut unmatched = site.clone();
+    unmatched.source = Some(Pc(1, root.1));
+    archive.functions.iter_mut().find(|f| f.entry == root).expect("indexed body").indirect_sites = Some(vec![site, unmatched]);
+    archive.write(File::create(index).expect("index")).expect("write corroboration");
+
+    let cli = eval_elf::invoke(&["inspect","--elf",elf,"--entry","0x401180","--root-only","--index",index,"--format","ir-json"]);
+    assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+    let report: Value = serde_json::from_slice(&cli.stdout).expect("ir-json");
+    let function = &report["functions"][0];
+    let sites = &function["indexed_indirect_sites"];
+    assert_eq!(sites[0], json!({
+        "block":93,"source":[0,0x401180],"kind":"computed_call","origin":"table_run","completeness":"corroborated",
+        "location":0x402008,"targets":[[0,0x401140]],"evidence":{
+            "conditions":{"open_call_preservation":true},"slot":{"offset":48,"vptr":8}
+        }
+    }));
+    assert_eq!(sites[1]["source"], json!([1,0x401180]));
+    let attached: Vec<_> = function["blocks"].as_array().expect("blocks").iter()
+        .filter(|b| b.get("indexed_indirect_sites").is_some()).collect();
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0]["terminator"]["op"], "call");
+    assert_eq!(attached[0]["terminator_provenance"], json!([{"context":0,"pc":"0x401180","bytes_hex":"ffd7"}]));
+    assert_eq!(attached[0]["indexed_indirect_sites"], json!([sites[0]]));
+    assert!(function["live_indirect_edges"].as_array().expect("live edges").is_empty());
+
+    let mut client = Client::start(&["--elf",elf,"--index",index]);
+    let export = client.tool("export_ir", json!({"target":"0x401180"}), false);
+    let exported: Value = serde_json::from_str(output(&export)).expect("MCP ir-json");
+    assert_eq!(exported["module"], "ELF64");
+    assert_eq!(exported["functions"], report["functions"]);
+    client.finish();
+}
+
+#[test]
+fn function_tools_accept_exactly_one_nonempty_selector_name() {
+    let dir = TempDir::new();
+    let elf = dir.join("fixture.elf");
+    let index = dir.join("fixture.index");
+    let (elf, index) = (path_text(&elf), path_text(&index));
+    fs::write(elf, eval_elf::image()).expect("ELF fixture");
+    eval_elf::build_index(elf, index);
+    let mut client = Client::start(&["--elf",elf,"--index",index]);
+    let listed = client.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().expect("tools");
+    for (name, primary, alias, function, extra) in [
+        ("query_function", "selector", "target", "decrypt", json!({"format":"json"})),
+        ("query_call_sites", "target", "selector", "decrypt", json!({})),
+        ("eval_call_sites", "target", "selector", "decrypt", json!({"max_sites":2})),
+        ("decompile_pseudo", "target", "selector", "masked_result", json!({})),
+        ("export_ir", "target", "selector", "masked_result", json!({})),
+        ("check_reach", "target", "selector", "masked_result", json!({"query":"return","private_stack":true})),
+        ("check_bounds", "target", "selector", "masked_result", json!({"query":"return:rax","private_stack":true})),
+        ("check_assert", "target", "selector", "masked_result", json!({"query":"return:rax<=31","private_stack":true})),
+        ("check_depends_on", "target", "selector", "masked_result", json!({"query":"return:rax:rcx","private_stack":true})),
+    ] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).expect("advertised tool");
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["oneOf"], json!([{"required":[primary]},{"required":[alias]}]));
+        assert_eq!(schema["required"], if name.starts_with("check_") { json!(["query"]) } else { json!([]) });
+        for field in [primary, alias] {
+            assert_eq!(schema["properties"][field]["type"], "string");
+            assert!(schema["properties"][field]["pattern"].as_str().expect("nonblank pattern").contains(r"\u0085"));
+        }
+        assert!(tool["description"].as_str().expect("description").contains(&format!("either {primary} or {alias}")));
+
+        let mut preferred = extra.clone();
+        preferred[primary] = json!(function);
+        let mut alternate = extra.clone();
+        alternate[alias] = json!(function);
+        let expected = client.tool(name, preferred.clone(), false);
+        assert_eq!(client.tool(name, alternate, false), expected, "{name}");
+        for (field, value) in [(alias, json!(function)), (alias, Value::Null), ("unknown", json!(1))] {
+            let mut args = preferred.clone();
+            args[field] = value;
+            let response = client.request("tools/call", json!({"name":name,"arguments":args}));
+            assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
+        }
+        let response = client.request("tools/call", json!({"name":name,"arguments":extra}));
+        assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
+        for empty in ["", "  ", "\u{0085}"] {
+            preferred[primary] = json!(empty);
+            let response = client.request("tools/call", json!({"name":name,"arguments":preferred}));
+            assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
+        }
+    }
+    client.finish();
+}
+
+#[test]
 fn lifecycle_and_queries_match_between_archive_and_qidx() {
     let dir = TempDir::new();
     let archive = dir.join("thumb.index");

@@ -171,10 +171,13 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<bool, Strin
     let trace = Trace::load(Path::new(&path), &index.header.sha1, base)?;
     let (counts, rows) = compare(index, &trace);
     if json == Some(true) {
-        serde_json::to_writer(&mut *out, &serde_json::json!({"image_sha1":trace.image_sha1, "provenance":PROVENANCE,
+        serde_json::to_writer(&mut *out, &serde_json::json!({"image_sha1":trace.image_sha1, "provenance":PROVENANCE, "truncated":trace.truncated,
             "counts":counts, "edges":rows, "status":if counts.discrepancies == 0 { "ok" } else { "DISCREPANCY" }})).map_err(|e| e.to_string())?;
         writeln!(out).map_err(|e| e.to_string())?;
     } else {
+        if trace.truncated {
+            writeln!(out, "Trace truncated: capture stopped at its stop budget.").map_err(|e| e.to_string())?;
+        }
         for row in rows {
             write!(out, "{} ({PROVENANCE}): {:#x} -> {:#x} {:?}, hit {}×", row.status.label(), row.source, row.target, row.edge_kind, row.count).map_err(|e| e.to_string())?;
             if let Some(vptr) = row.vptr { write!(out, " vptr={vptr:#x}").map_err(|e| e.to_string())?; }

@@ -368,6 +368,15 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
 
 #[test]
 fn folded_computed_jump_does_not_match_its_predicated_fallthrough() -> TestResult {
+    check_predicated_jump(false)
+}
+
+#[test]
+fn decoded_predicated_fallthrough_does_not_attach_an_indirect_jump_to_the_guard() -> TestResult {
+    check_predicated_jump(true)
+}
+
+fn check_predicated_jump(decoded_fallthrough: bool) -> TestResult {
     use ir_core::ast::Term;
     use ir_index::{Completeness, IndirectRecord, SiteKind, SiteOrigin};
 
@@ -378,6 +387,7 @@ fn folded_computed_jump_does_not_match_its_predicated_fallthrough() -> TestResul
         // The return address is overwritten: a jump, not a tail call.
         let word: u32 = if address == entry { 0xe3a0_e001 } // mov lr, #1
             else if address == bx { 0x112f_ff1e } // bxne lr
+            else if decoded_fallthrough && address.pc == bx.pc + 4 { 0xe3a0_002a } // mov r0, #42
             else { return Ok(None); };
         Gba.lift(Window { address, bytes: &word.to_le_bytes() }).map(Some)
     }, None)?;
@@ -415,7 +425,13 @@ fn folded_computed_jump_does_not_match_its_predicated_fallthrough() -> TestResul
             }
         }
         let taken = fixed_exits[&0];
-        assert!(fixed_exits.contains_key(&(bx.pc + 4)), "{fixed_exits:?}");
+        if decoded_fallthrough {
+            assert!(provenance.iter().any(|(&site, bundle)| matches!(site, Site::Term(block)
+                if matches!(function.blocks[block.0 as usize].term, Term::BranchIf { .. }))
+                && bundle.first().is_some_and(|inst| inst.address == bx)));
+        } else {
+            assert!(fixed_exits.contains_key(&(bx.pc + 4)), "{fixed_exits:?}");
+        }
         let functions = BTreeMap::from([(entry, function)]);
         let provenance = BTreeMap::from([(entry, provenance)]);
         let analysis = ir_analysis::analyze_with_provenance(&functions, &AAPCS, &provenance)?;
@@ -430,6 +446,112 @@ fn folded_computed_jump_does_not_match_its_predicated_fallthrough() -> TestResul
         let out = String::from_utf8(out)?;
         let line = out.lines().find(|line| line.contains("0x8000004/0 IndirectJump")).ok_or("missing jump line")?;
         assert!(line.trim_start().starts_with(&format!("bb{} 0x8000004/0", taken.0)), "{out}");
+
+        let mut json = Vec::new();
+        crate::ir_json::write(&mut json, &live)?;
+        let report: serde_json::Value = serde_json::from_slice(&json)?;
+        let function = &report["functions"][0];
+        let sites = &function["indexed_indirect_sites"];
+        assert_eq!(sites[0]["kind"], "indirect_jump");
+        let attached: Vec<_> = function["blocks"].as_array().ok_or("missing blocks")?.iter()
+            .filter(|block| block.get("indexed_indirect_sites").is_some()).collect();
+        assert_eq!(attached.len(), 1, "{attached:?}");
+        assert_eq!(attached[0]["id"], taken.0);
+        assert_eq!(&attached[0]["indexed_indirect_sites"], sites);
+    }
+    Ok(())
+}
+
+#[test]
+fn guided_view_attaches_computed_and_trampoline_evidence_to_the_same_call() -> TestResult {
+    check_call_attachments(false, 0x40)
+}
+
+#[test]
+fn shared_call_provenance_never_attaches_sites_to_the_fixed_fallthrough() -> TestResult {
+    check_call_attachments(true, 0x44)
+}
+
+#[test]
+fn trampoline_attachment_requires_the_indexed_veneer_destination() -> TestResult {
+    check_call_attachments(false, 0x44)
+}
+
+fn check_call_attachments(fallthrough: bool, veneer_offset: u64) -> TestResult {
+    use ir_analysis::extract::destination;
+    use ir_index::{CallEdge, Completeness, EdgeKind, IndirectRecord, SiteKind, SiteOrigin};
+
+    let mut discovery = Discovery::default();
+    let function = if fallthrough {
+        "fn @fixture(%p: bv1) -> () {
+            entry: br_if %p, taken, skipped
+            taken:
+                %target: bv32 = add 0x08000000:bv32, 64:bv32
+                call 1:bv32, %target, done
+            skipped: call 1:bv32, 0x08000044:bv32, done
+            done: ret }"
+    } else {
+        "fn @fixture() -> () {
+            entry:
+                %target: bv32 = add 0x08000000:bv32, 64:bv32
+                call 1:bv32, %target, done
+            done: ret }"
+    };
+    discovery.functions.insert(ENTRY, parse(function)?);
+    let taken = BlockId(u32::from(fallthrough));
+    let skip = BlockId(2);
+    let bundle: ir_core::provenance::Bundle = vec![source(0x10), source(0x12)].into();
+    let mut provenance = BTreeMap::from([(Site::Term(taken), bundle.clone())]);
+    if fallthrough { provenance.insert(Site::Term(skip), bundle); }
+    discovery.provenance.insert(ENTRY, provenance);
+    let canonical = &discovery.functions[&ENTRY];
+    assert!(destination(&canonical.blocks[taken.0 as usize].term).is_none());
+    assert!(discovery.folded_computed_calls(ENTRY).is_empty());
+
+    let sha1 = "34".repeat(20);
+    let index = Index { header: Header {
+        isa: "gba".into(), abi: "aapcs".into(), sha1: sha1.clone(), view: "canonical".into(), ..Default::default()
+    }, functions: vec![FunctionSummary { entry: ENTRY.into(), calls: vec![CallEdge {
+        target: at(veneer_offset).into(), kind: EdgeKind::Direct, source: at(0x12).into(),
+        reads: None, location: None, args: Vec::new(),
+    }], indirect_sites: Some(
+        [SiteKind::ComputedCall, SiteKind::TrampolineCall].into_iter().map(|kind| IndirectRecord {
+            block: Some(0), source: Some(at(0x10).into()), kind, origin: SiteOrigin::Constant,
+            completeness: Completeness::Corroborated, location: None, reason: None, targets: vec![at(0x60).into()],
+            evidence: Default::default(),
+        }).collect()), ..Default::default()
+    }], ..Default::default() };
+    let index = CalleeIndex::from_snapshot(&index, &sha1, "gba", "aapcs")?;
+    for view in [IrView::Canonical, IrView::FactGuided] {
+        let prepared = ir_analysis::view::prepare_module(&discovery, &AAPCS, FrameContract::AbiPrivateLocals, view, None, Default::default())?;
+        if view == IrView::FactGuided {
+            assert!(prepared.functions[&ENTRY].blocks.iter().any(|b| destination(&b.term) == Some(at(0x40))));
+        }
+        let analysis = ir_analysis::analyze_with_provenance(&prepared.functions, &AAPCS, &prepared.provenance)?;
+        let mut input = input(&discovery, &analysis);
+        input.view = view;
+        input.image.digest = Some(&sha1);
+        input.supplements.index = Some(&index);
+        input.functions = &prepared.functions;
+        input.provenance = &prepared.provenance;
+        let mut json = Vec::new();
+        crate::ir_json::write(&mut json, &input)?;
+        let report: serde_json::Value = serde_json::from_slice(&json)?;
+        let function = &report["functions"][0];
+        let sites = &function["indexed_indirect_sites"];
+        assert_eq!(sites.as_array().ok_or("missing function sites")?.len(), 2);
+        let attached: Vec<_> = function["blocks"].as_array().ok_or("missing blocks")?.iter()
+            .filter(|b| b.get("indexed_indirect_sites").is_some()).collect();
+        if fallthrough && view == IrView::FactGuided {
+            assert!(attached.is_empty(), "{attached:?}");
+        } else {
+            assert_eq!(attached.len(), 1, "{attached:?}");
+            if view == IrView::Canonical { assert_eq!(attached[0]["id"], taken.0); }
+            let expected = if view == IrView::FactGuided && veneer_offset == 0x40 {
+                sites.clone()
+            } else { serde_json::json!([sites[0]]) };
+            assert_eq!(attached[0]["indexed_indirect_sites"], expected);
+        }
     }
     Ok(())
 }

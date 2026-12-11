@@ -17,6 +17,8 @@ pub(crate) struct Span<'a> {
     pub bytes: &'a [u8],
 }
 
+pub(super) type SnapshotBinding<'a> = &'a mut dyn FnMut(&str) -> Result<u64, String>;
+
 #[derive(Clone, Copy)]
 enum Kind { Pe, Elf, Real, N64 }
 
@@ -46,11 +48,18 @@ impl Options {
 
     pub(crate) fn is_set(&self) -> bool { self.image.is_some() || self.base.is_some() }
 
+    pub(super) fn base(&self) -> Option<u64> { self.base }
+
     pub(crate) fn load(self) -> Result<Option<Image>, String> {
+        self.load_bound(false, None)
+    }
+
+    pub(super) fn load_bound(self, auto: bool, bind: Option<SnapshotBinding<'_>>) -> Result<Option<Image>, String> {
         let Some((kind, path)) = self.image else {
             return if self.base.is_some() { Err("--base requires --pe or --elf".into()) } else { Ok(None) };
         };
         if self.base.is_some() && !matches!(kind, Kind::Pe | Kind::Elf) { return Err("--base requires --pe or --elf".into()); }
+        if auto && !matches!(kind, Kind::Pe | Kind::Elf) { return Err("--base auto requires a relocatable image".into()); }
         let path = Path::new(&path);
         let meta = fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
         if !meta.is_file() && !(matches!(kind, Kind::Real) && meta.is_dir()) {
@@ -58,8 +67,8 @@ impl Options {
         }
         let read = || fs::read(path).map_err(|error| format!("{}: {error}", path.display()));
         let image = match kind {
-            Kind::Pe => Image::Pe(crate::pe::Executable::load(&read()?, self.base)?),
-            Kind::Elf => Image::Elf(crate::elf::Executable::load(&read()?, self.base)?),
+            Kind::Pe => Image::Pe(crate::pe::Executable::load_bound(&read()?, self.base, auto, bind)?),
+            Kind::Elf => Image::Elf(crate::elf::Executable::load_bound(&read()?, self.base, auto, bind)?),
             Kind::Real => {
                 let (bytes, elf) = if meta.is_dir() {
                     let images = gba_image::read_images(path)?.ok_or("guest image directory lacks its cartridge ELF or ROM")?;
@@ -70,11 +79,14 @@ impl Options {
                     (ir_core::io::read_file(path, gba_image::MAX_ROM_BYTES).map_err(|e| format!("{}: {e}", path.display()))?, None)
                 };
                 if bytes.is_empty() { return Err("empty cartridge ROM".into()); }
-                Image::Real { digest: digest(&bytes), bytes, elf }
+                let digest = digest(&bytes);
+                if let Some(bind) = bind { bind(&digest)?; }
+                Image::Real { digest, bytes, elf }
             }
             Kind::N64 => {
                 let image = crate::n64::image::Image::read(path)?;
                 let digest = crate::inspect::target::hex_digest(image.sha1);
+                if let Some(bind) = bind { bind(&digest)?; }
                 Image::N64 { image, digest }
             }
         };

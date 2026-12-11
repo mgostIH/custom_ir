@@ -218,6 +218,19 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     }})
 }
 
+fn function_tool(name: &str, description: &str, primary: &str, properties: Value, required: &[&str]) -> Value {
+    let alias = if primary == "target" { "selector" } else { "target" };
+    let mut definition = tool(name, &format!("{description} Supply either {primary} or {alias}, not both."),
+        properties, required);
+    let schema = &mut definition["inputSchema"];
+    // Unicode White_Space, matching Rust's trim; ECMAScript \s has a different set.
+    let non_blank = r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
+    schema["properties"][primary] = json!({"type": "string", "pattern": non_blank, "description": "Function selector."});
+    schema["properties"][alias] = json!({"type": "string", "pattern": non_blank, "description": format!("Alias for {primary}.")});
+    schema["oneOf"] = json!([{"required": [primary]}, {"required": [alias]}]);
+    definition
+}
+
 fn tools(writable: bool) -> Value {
     let string = json!({"type": "string"});
     let format = json!({"type": "string", "enum": ["text", "json"]});
@@ -230,13 +243,13 @@ fn tools(writable: bool) -> Value {
         tool("index_stats", "Report index statistics.", json!({}), &[]),
         tool("find_symbols", "Search raw and demangled function names and object names.",
             json!({"pattern": string, "json": {"type": "boolean"}}), &["pattern"]),
-        tool("query_function", "Report a function's recorded signature, effects, accesses, returns and shapes.",
-            json!({"selector": string, "format": format}), &["selector"]),
+        function_tool("query_function", "Report a function's recorded signature, effects, accesses, returns and shapes.",
+            "selector", json!({"format": format}), &[]),
         tool("query_index", "Run a read-only index query; --call-paths takes FROM and TO separated by a newline.",
             json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string, "format": format}), &["option"]),
         tool("index_scorecard", "Report deterministic index evaluation metrics as JSON.", json!({}), &[]),
-        tool("query_call_sites", "Report paired arguments at known direct call sites of an indexed target.",
-            json!({"target": string}), &["target"]),
+        function_tool("query_call_sites", "Report paired arguments at known direct call sites of an indexed target.",
+            "target", json!({}), &[]),
         tool("read_image_bytes", "Read initial bytes from the guest image bound at startup; never reads a request-supplied path.",
             json!({"address": {"anyOf": [string, {"type": "integer", "minimum": 0}]},
                 "length": {"type": "integer", "minimum": 1, "maximum": image_bytes::MAX_LENGTH}}), &["address", "length"]),
@@ -251,14 +264,14 @@ fn tools(writable: bool) -> Value {
             json!({"snapshot_id": string, "regs": {"type": "object", "additionalProperties": literal},
                 "max_steps": count(eval::MAX_STEPS), "stop_at": literal,
                 "inspect_mem": {"type": "array", "items": string, "maxItems": eval::MAX_INSPECTIONS}}), &["snapshot_id"]),
-        tool("eval_call_sites", "Evaluate paired direct call-site inputs from the active index in its matching startup-bound image.",
-            json!({"target": string, "force": boolean, "max_steps": count(eval::MAX_STEPS),
+        function_tool("eval_call_sites", "Evaluate paired direct call-site inputs from the active index in its matching startup-bound image.",
+            "target", json!({"force": boolean, "max_steps": count(eval::MAX_STEPS),
                 "max_total_steps": count(eval::MAX_TOTAL_STEPS), "max_sites": count(eval::MAX_SITES),
-                "assume_default_mxcsr": boolean, "include_initial_data": boolean}), &["target"]),
-        tool("decompile_pseudo", "Render a function from the startup-bound guest image and active index/overlay.",
-            json!({"target": string, "strict": boolean, "verbose": boolean, "smt_prune": boolean}), &["target"]),
-        tool("export_ir", "Export structured L1 JSON from the startup-bound guest image and optional matching index.",
-            json!({"target": string}), &["target"]),
+                "assume_default_mxcsr": boolean, "include_initial_data": boolean}), &[]),
+        function_tool("decompile_pseudo", "Render a function from the startup-bound guest image and active index/overlay.",
+            "target", json!({"strict": boolean, "verbose": boolean, "smt_prune": boolean}), &[]),
+        function_tool("export_ir", "Export structured L1 JSON from the startup-bound guest image and optional matching index.",
+            "target", json!({}), &[]),
     ];
     let limits = ir_sat::path::Limits::default();
     for (name, description) in [
@@ -267,8 +280,8 @@ fn tools(writable: bool) -> Value {
         ("check_assert", "Prove or refute a bit-vector formula: query is BLOCK:FORMULA."),
         ("check_depends_on", "Check dependence: query is BLOCK:OPERAND:INPUT."),
     ] {
-        tools.push(tool(name, description, json!({
-            "target": string, "query": string, "block": string,
+        tools.push(function_tool(name, description, "target", json!({
+            "query": string, "block": string,
             "max_steps": count(MAX_CHECK_STEPS),
             "max_blocks": count(limits.max_blocks), "max_ops": count(limits.max_ops),
             "max_gates": count(limits.max_gates), "max_calls": count(limits.max_calls),
@@ -277,7 +290,7 @@ fn tools(writable: bool) -> Value {
             "inline_depth": {"type": "integer", "minimum": 0, "maximum": MAX_INLINE_DEPTH},
             "private_stack": boolean, "ram": boolean,
             "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
-        }), &["target", "query"]));
+        }), &["query"]));
     }
     if writable { tools.extend(overlay::tools()); }
     json!({"tools": tools})
@@ -309,16 +322,25 @@ struct Find { pattern: String, #[serde(default)] json: bool }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Function { selector: String, #[serde(default)] format: Format }
+struct Function {
+    #[serde(default, alias = "target", deserialize_with = "present_string")]
+    selector: Option<String>,
+    #[serde(default)]
+    format: Format,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CallSites { target: String }
+struct CallSites {
+    #[serde(default, alias = "selector", deserialize_with = "present_string")]
+    target: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Decompile {
-    target: String,
+    #[serde(default, alias = "selector", deserialize_with = "present_string")]
+    target: Option<String>,
     #[serde(default)]
     strict: bool,
     #[serde(default)]
@@ -333,7 +355,8 @@ const MAX_CHECK_STEPS: usize = 8192;
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Check {
-    target: String,
+    #[serde(default, alias = "selector", deserialize_with = "present_string")]
+    target: Option<String>,
     query: String,
     #[serde(default, deserialize_with = "present_string")]
     block: Option<String>,
@@ -354,7 +377,7 @@ struct Check {
 impl Default for Check {
     fn default() -> Self {
         let limits = ir_sat::path::Limits::default();
-        Self { target: String::new(), query: String::new(), block: None, max_steps: MAX_CHECK_STEPS, max_blocks: limits.max_blocks,
+        Self { target: None, query: String::new(), block: None, max_steps: MAX_CHECK_STEPS, max_blocks: limits.max_blocks,
             max_ops: limits.max_ops, max_gates: limits.max_gates, max_calls: limits.max_calls, max_ticks: limits.max_ticks,
             max_table_bytes: limits.max_table_cells, inline_depth: 0, private_stack: false, ram: false,
             assume_aligned_loads: false, assume_default_mxcsr: false }
@@ -391,6 +414,10 @@ fn selector(target: &str) -> Result<(), InvalidParams> {
         return Err(invalid("expected a printable nonempty selector up to 1024 bytes"));
     }
     Ok(())
+}
+
+fn function_target(target: Option<String>) -> Result<String, InvalidParams> {
+    target.filter(|value| !value.trim().is_empty()).ok_or_else(|| invalid("expected exactly one nonempty target or selector"))
 }
 
 #[derive(Deserialize)]
@@ -456,12 +483,11 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         }
         "query_function" => {
             let Function { selector, format } = parse(arguments)?;
-            query("--function", Some(&selector), format)
+            query("--function", Some(&function_target(selector)?), format)
         }
         "query_call_sites" => {
             let CallSites { target } = parse(arguments)?;
-            if target.trim().is_empty() { return Err(invalid("target must not be empty")); }
-            query("--call-sites", Some(&target), Format::Json)
+            query("--call-sites", Some(&function_target(target)?), Format::Json)
         }
         "read_image_bytes" => {
             let ReadImageBytes { address, length } = parse(arguments)?;
@@ -503,9 +529,10 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         }
         "check_reach" | "check_bounds" | "check_assert" | "check_depends_on" => {
             let request: Check = parse(arguments)?;
-            selector(&request.target)?;
             selector(&request.query)?;
             let settings = request.options()?;
+            let target = function_target(request.target)?;
+            selector(&target)?;
             let flag = match name.as_str() {
                 "check_reach" => "--reach",
                 "check_bounds" => "--bounds",
@@ -520,7 +547,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 &full
             } else { &request.query };
             bound.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|bound|
-                bound.check(&mut out, &request.target, flag, query, settings).map(|_| ()))
+                bound.check(&mut out, &target, flag, query, settings).map(|_| ()))
         }
         "decompile_pseudo" | "export_ir" => {
             let (target, format, strict, verbose, smt_prune) = if name == "export_ir" {
@@ -531,6 +558,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 if strict && smt_prune { return Err(invalid("smt_prune cannot be combined with strict")); }
                 (target, crate::format::Format::Pseudo, strict, verbose, smt_prune)
             };
+            let target = function_target(target)?;
             selector(&target)?;
             image.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|image| {
                 let mut options = crate::inspect::bound::Options {

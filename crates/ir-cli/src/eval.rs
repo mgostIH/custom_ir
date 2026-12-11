@@ -17,7 +17,7 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
     --entry TARGET [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--stop-at PC] [--inspect-mem REG[:LEN]]... [--smt-concretize REG]
     [--alloc TARGET [--free TARGET]] [common options]
-  or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX]
+  or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX|auto] [--index INDEX]
     --snapshot FILE --snapshot-id ID [--entry TARGET] [--reg NAME=VALUE]... [--max-steps N]
   or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] --index INDEX
     --eval-call-sites TARGET [--force] [--max-total-steps N] [--max-sites N] [common options]
@@ -26,7 +26,8 @@ Common options: --max-steps N --assume-default-mxcsr --include-initial-data --fo
 Default: 100000 IR steps/run, 2000000 steps/batch, at most 256 sites. Buffers: 64 KiB each.
 Only immutable image data is mapped by default. Initial writable data and allocation are opt-in.
 --write-overlay saves observed bytes and decoded text from successful runs as presentation-only site notes.
-Snapshot memory and pointers are runtime addresses: place PIE/PE at the recorded module_base.
+With --snapshot, omit --base or use --base auto to load PIE/relocatable PE at the recorded module_base.
+An explicit base and any supplied index must agree with the snapshot.
 A raw cartridge PC uses the ARM/Thumb pointer convention (set bit zero for Thumb).";
 
 pub(super) const MAX_STEPS: usize = 1_000_000;
@@ -170,7 +171,8 @@ impl SnapshotOptions {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BatchOptions {
-    target: String,
+    #[serde(default, alias = "selector", deserialize_with = "present")]
+    target: Option<String>,
     #[serde(default)]
     force: bool,
     #[serde(default = "default_steps")]
@@ -186,8 +188,12 @@ pub(super) struct BatchOptions {
 }
 
 impl BatchOptions {
+    fn target(&self) -> Result<&str, String> {
+        self.target.as_deref().ok_or_else(|| "expected exactly one of target or selector".into())
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
-        name(&self.target)?;
+        name(self.target()?)?;
         bounded("max_steps", self.max_steps, MAX_STEPS)?;
         bounded("max_total_steps", self.max_total_steps, MAX_TOTAL_STEPS)?;
         bounded("max_sites", self.max_sites, MAX_SITES)
@@ -679,7 +685,7 @@ fn snapshot(image: &Image, index: Option<&mut WorkspaceSession>, trace: &ir_inde
     trace.check_image(image.digest())?;
     if let Some(index) = &index { trace.check_image(&index.header().sha1)?; }
     if trace.image_base != crate::trace_audit::image_base(image) || trace.module_base != trace.image_base {
-        return Err(format!("snapshot runtime base {:#x} does not match guest image base {:#x}; use --base for a relocatable image",
+        return Err(format!("snapshot runtime base {:#x} does not match guest image base {:#x}",
             trace.module_base, crate::trace_audit::image_base(image)));
     }
     if !opts.buffers.is_empty() || opts.include_initial_data {
@@ -823,13 +829,14 @@ fn lifted_inputs(guest: &Guest<'_, '_>, entry: Address, body: &ResolvedFunction)
 }
 
 pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOptions) -> Result<Value, String> {
+    let requested = opts.target()?;
     image.check_index(index.header())?;
     let elf = cartridge_elf(image)?;
     let guest = Guest::new(image, elf.as_ref())?;
     let mut image_selector = None;
-    let lookup = indexed_function(index, &opts.target).or_else(|error| {
+    let lookup = indexed_function(index, requested).or_else(|error| {
         if !error.starts_with("no indexed function or target matching") { return Err(error); }
-        let Ok(at) = guest.symbol(&opts.target) else { return Err(error); };
+        let Ok(at) = guest.symbol(requested) else { return Err(error); };
         // A bodyless target's name may survive only in the image. Still
         // require indexed call-site evidence and recheck eligibility by PC.
         indexed_function(index, image_selector.insert(Pc::from(at).to_string()))
@@ -851,12 +858,12 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         blockers.push("missing_function_summary");
     }
     if !opts.force && !blockers.is_empty() {
-        return Err(format!("target {:?} is not eligible: {}; use --force to override indexed eligibility only",
-            opts.target, blockers.join(", ")));
+        return Err(format!("target {requested:?} is not eligible: {}; use --force to override indexed eligibility only",
+            blockers.join(", ")));
     }
     let selector = target.as_ref().map(|row| row.function.entry.to_string())
-        .or(image_selector).unwrap_or_else(|| opts.target.clone());
-    let mut sites: Sites = index_query(index, "--call-sites", &selector)?;
+        .or(image_selector);
+    let mut sites: Sites = index_query(index, "--call-sites", selector.as_deref().unwrap_or(requested))?;
     if target.as_ref().is_some_and(|row| row.function.entry != sites.target) { return Err("indexed call-site target changed".into()); }
     let entry: Address = sites.target.into();
     let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data)?;
@@ -926,7 +933,7 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         rows.push(row);
     }
     let failed = rows.len() - returned - skipped;
-    Ok(json!({"image_sha1":image.digest(), "entry":sites.target, "target":opts.target,
+    Ok(json!({"image_sha1":image.digest(), "entry":sites.target, "target":requested,
         "index_sha1":index.header().sha1, "index_version":ir_index::CURRENT_SCHEMA_VERSION, "forced":opts.force,
         "target_provenance":target_provenance,
         "blocking_effects":blockers, "contracts":contracts, "call_sites":rows, "call_args_truncated":sites.call_args_truncated,
@@ -1007,16 +1014,23 @@ fn write_text(out: &mut impl Write, value: &Value) -> io::Result<()> {
 
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let mut image = Options::default();
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     let mut single = SingleOptions { entry: Literal::Text(String::new()), regs: BTreeMap::new(), buffers: BTreeMap::new(),
         max_steps: default_steps(), assume_default_mxcsr: false, stop_at: None, inspect_mem: Vec::new(), smt_concretize: None, include_initial_data: false };
-    let mut batch = BatchOptions { target: String::new(), force: false, max_steps: default_steps(),
+    let mut batch = BatchOptions { target: None, force: false, max_steps: default_steps(),
         max_total_steps: default_total_steps(), max_sites: default_sites(), assume_default_mxcsr: false, include_initial_data: false };
     let mut allocator = Allocator::default();
     let (mut index, mut write_overlay, mut json) = (None, None, false);
     let (mut snapshot_file, mut snapshot_id) = (None, None);
+    let mut auto = false;
     let mut seen = BTreeSet::new();
     while let Some(flag) = args.next() {
+        if flag == "--base" {
+            if !seen.insert(flag) { return Err("repeated --base".into()); }
+            auto = args.next_if(|value| value == "auto").is_some();
+            if !auto { image.take("--base", &mut args)?; }
+            continue;
+        }
         if image.take(&flag, &mut args)? { continue; }
         let flag_text = flag.as_str();
         if !matches!(flag_text, "--reg" | "--buf" | "--buf-hex" | "--inspect-mem") && !seen.insert(flag.clone()) {
@@ -1029,7 +1043,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--entry" => single.entry = Literal::Text(value()?),
             "--snapshot" => snapshot_file = Some(value()?),
             "--snapshot-id" => snapshot_id = Some(value()?),
-            "--eval-call-sites" => batch.target = value()?,
+            "--eval-call-sites" => batch.target = Some(value()?),
             "--reg" | "--buf" | "--buf-hex" => {
                 let pair = value()?;
                 let (name, value) = pair.split_once('=').ok_or_else(|| format!("{flag} expects NAME=VALUE"))?;
@@ -1055,8 +1069,67 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
-    let image = image.load()?.ok_or("eval requires --elf, --pe, --real or --n64")?;
-    let mut index = index.as_deref().map(WorkspaceSession::open).transpose()?;
+    if auto && snapshot_file.is_none() { return Err("--base auto requires --snapshot".into()); }
+    let open_index = || index.as_deref().map(WorkspaceSession::open).transpose();
+    let snapshot_args = if snapshot_file.is_some() || snapshot_id.is_some() {
+        if ["--eval-call-sites", "--alloc", "--free", "--max-total-steps", "--max-sites", "--force", "--smt-concretize"]
+            .iter().any(|flag| seen.contains(*flag)) {
+            return Err("snapshot replay cannot use call-site batch, allocator or SMT options".into());
+        }
+        let path = snapshot_file.as_deref().ok_or("--snapshot-id requires --snapshot")?;
+        let id = snapshot_id.as_deref().ok_or("--snapshot requires --snapshot-id")?;
+        Some((path, id))
+    } else { None };
+    let explicit_entry = seen.contains("--entry");
+    let call_sites = seen.contains("--eval-call-sites");
+    if let Some((_, id)) = snapshot_args {
+        name(id)?;
+        if !single.buffers.is_empty() || single.include_initial_data {
+            return Err("snapshot replay cannot map synthetic buffers or initial writable image data".into());
+        }
+        if !explicit_entry { single.entry = Literal::Number(0); }
+        single.validate()?;
+    } else if explicit_entry && !call_sites {
+        if ["--force", "--max-total-steps", "--max-sites"].iter().any(|&flag| seen.contains(flag)) {
+            return Err("--force, --max-total-steps and --max-sites require --eval-call-sites".into());
+        }
+        if allocator.free.is_some() && allocator.alloc.is_none() { return Err("--free requires --alloc".into()); }
+        for value in allocator.alloc.iter().chain(&allocator.free) { value.validate()?; }
+        single.validate()?;
+    } else if call_sites && !explicit_entry {
+        if !single.regs.is_empty() || !single.buffers.is_empty() || !single.inspect_mem.is_empty()
+            || single.stop_at.is_some() || single.smt_concretize.is_some() || allocator.alloc.is_some() || allocator.free.is_some() {
+            return Err("single-run input, observation and allocator options require --entry".into());
+        }
+        if index.is_none() { return Err("--eval-call-sites requires --index".into()); }
+        batch.validate()?;
+    } else { return Err("select exactly one of --entry or --eval-call-sites".into()); }
+    let explicit_base = image.base();
+    let mut capture = None;
+    let mut index = None;
+    let image = if let Some((path, id)) = snapshot_args { image.load_bound(auto, Some(&mut |digest| {
+        index = open_index()?;
+        if let Some(index) = &index && !index.header().sha1.eq_ignore_ascii_case(digest) {
+            return Err(format!("index image SHA-1 mismatch: index {}, active image {digest}", index.header().sha1));
+        }
+        let trace = ir_index::trace::Trace::load_runtime(std::path::Path::new(path), digest)?;
+        let runtime = trace.module_base;
+        if let Some(index) = &index {
+            let index_base = crate::trace_audit::index_base(index.header()).ok_or("cannot determine index image base for --snapshot")?;
+            if let Some(base) = explicit_base && base != index_base {
+                return Err(format!("--base {base:#x} disagrees with index image base {index_base:#x}"));
+            }
+            if index_base != runtime {
+                return Err(format!("index image base {index_base:#x} disagrees with snapshot runtime base {runtime:#x}"));
+            }
+        }
+        if let Some(base) = explicit_base && base != runtime {
+            return Err(format!("--base {base:#x} disagrees with snapshot runtime base {runtime:#x}"));
+        }
+        capture = Some((trace, id));
+        Ok(runtime)
+    })) } else { image.load() }?.ok_or("eval requires --elf, --pe, --real or --n64")?;
+    if snapshot_args.is_none() { index = open_index()?; }
     let overlay = write_overlay.as_deref().map(std::path::Path::new)
         .map(|path| {
             let mut overlay = crate::overlay::update(path, Some(image.digest()))?;
@@ -1064,34 +1137,13 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             overlay.image_base = Some(image.load_base());
             Ok::<_, String>((path, overlay))
         }).transpose()?;
-    let result = if snapshot_file.is_some() || snapshot_id.is_some() {
-        if ["--eval-call-sites", "--alloc", "--free", "--max-total-steps", "--max-sites", "--force", "--smt-concretize"]
-            .iter().any(|flag| seen.contains(*flag)) {
-            return Err("snapshot replay cannot use call-site batch, allocator or SMT options".into());
-        }
-        let path = snapshot_file.as_deref().ok_or("--snapshot-id requires --snapshot")?;
-        let id = snapshot_id.as_deref().ok_or("--snapshot requires --snapshot-id")?;
-        let trace = crate::trace_audit::load_bound(path, Some(&image), None)?;
-        let explicit = seen.contains("--entry");
-        if !explicit { single.entry = Literal::Number(0); }
-        single.validate()?;
-        snapshot(&image, index.as_mut(), &trace, id, &single, explicit)?
-    } else if seen.contains("--entry") && !seen.contains("--eval-call-sites") {
-        if ["--force", "--max-total-steps", "--max-sites"].iter().any(|&flag| seen.contains(flag)) {
-            return Err("--force, --max-total-steps and --max-sites require --eval-call-sites".into());
-        }
-        if allocator.free.is_some() && allocator.alloc.is_none() { return Err("--free requires --alloc".into()); }
-        for value in allocator.alloc.iter().chain(&allocator.free) { value.validate()?; }
-        single.validate()?;
+    let result = if let Some((trace, id)) = capture {
+        snapshot(&image, index.as_mut(), &trace, id, &single, explicit_entry)?
+    } else if call_sites {
+        self::batch(&image, index.as_mut().expect("validated index option"), &batch)?
+    } else {
         single_with_allocator(&image, index.as_mut(), &single, allocator, None)?
-    } else if seen.contains("--eval-call-sites") && !seen.contains("--entry") {
-        if !single.regs.is_empty() || !single.buffers.is_empty() || !single.inspect_mem.is_empty()
-            || single.stop_at.is_some() || single.smt_concretize.is_some() || allocator.alloc.is_some() || allocator.free.is_some() {
-            return Err("single-run input, observation and allocator options require --entry".into());
-        }
-        batch.validate()?;
-        self::batch(&image, index.as_mut().ok_or("--eval-call-sites requires --index")?, &batch)?
-    } else { return Err("select exactly one of --entry or --eval-call-sites".into()); };
+    };
     if let Some((path, mut overlay)) = overlay
         && record_overlay(&mut overlay, &result)?
     {

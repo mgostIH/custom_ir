@@ -119,6 +119,12 @@ struct DynamicSymbol {
 impl Executable {
     /// Load `bytes`; `base` places a position-independent executable.
     pub fn load(bytes: &[u8], base: Option<u64>) -> Result<Self, String> {
+        Self::load_bound(bytes, base, false, None)
+    }
+
+    pub(super) fn load_bound(bytes: &[u8], base: Option<u64>, auto: bool,
+        bind: Option<crate::image_bytes::SnapshotBinding<'_>>,
+    ) -> Result<Self, String> {
         let file = ElfFile64::<LittleEndian>::parse(bytes).map_err(|e| format!("not a little-endian ELF64 executable: {e}"))?;
         let endian = file.endian();
         let header = file.elf_header();
@@ -130,15 +136,17 @@ impl Executable {
             elf::ET_DYN => true,
             _ => return Err("not an executable ELF file (ET_EXEC or ET_DYN)".into()),
         };
-        let base = match (pie, base) {
-            (false, Some(_)) => return Err("--base places a position-independent executable; this one has fixed addresses".into()),
-            (false, None) => 0,
-            (true, base) => base.unwrap_or(DEFAULT_PIE_BASE),
-        };
-        if !base.is_multiple_of(0x1000) || !arch_x86::canonical(base) {
-            return Err(format!("load base {base:#x} is not a canonical page address"));
+        if auto && !pie { return Err("--base auto requires a relocatable image".into()); }
+        if !pie && base.is_some() {
+            return Err("--base places a position-independent executable; this one has fixed addresses".into());
         }
-        let place = |vaddr: u64, len: u64| -> Result<u64, String> {
+        let validate_base = |base: u64| {
+            if !base.is_multiple_of(0x1000) || !arch_x86::canonical(base) {
+                return Err(format!("load base {base:#x} is not a canonical page address"));
+            }
+            Ok(())
+        };
+        let place_at = |base: u64, vaddr: u64, len: u64| -> Result<u64, String> {
             let start = base.checked_add(vaddr).filter(|&a| arch_x86::canonical(a));
             match start.and_then(|s| s.checked_add(len).map(|end| (s, end))) {
                 Some((start, end)) if end == start || arch_x86::canonical(end - 1) => Ok(start),
@@ -146,6 +154,28 @@ impl Executable {
             }
         };
         let ph = file.elf_program_headers();
+        if let Some(base) = base {
+            validate_base(base)?;
+            if bind.is_some() {
+                for segment in ph {
+                    if segment.p_memsz(endian) != 0 && matches!(segment.p_type(endian),
+                        elf::PT_LOAD | elf::PT_GNU_RELRO | elf::PT_DYNAMIC | elf::PT_GNU_EH_FRAME)
+                    {
+                        place_at(base, segment.p_vaddr(endian), segment.p_memsz(endian))?;
+                    }
+                }
+            }
+        }
+        let hash = || crate::inspect::target::hex_digest(image_sha1(bytes));
+        let (digest, snapshot_base) = if let Some(bind) = bind {
+            let digest = hash();
+            let base = bind(&digest)?;
+            (digest, Some(base))
+        } else { (String::new(), None) };
+        let explicit = base.is_some();
+        let base = if pie { base.or(snapshot_base).unwrap_or(DEFAULT_PIE_BASE) } else { 0 };
+        if !explicit { validate_base(base)?; }
+        let place = |vaddr, len| place_at(base, vaddr, len);
         let ph_start = header.e_phoff(endian);
         let ph_end = ph_start.checked_add(ph.len() as u64 * u64::from(header.e_phentsize(endian)))
             .ok_or("ELF program header extent overflows")?;
@@ -244,7 +274,7 @@ impl Executable {
         }
         let end = memory.last().map_or(base, |(start, data)| start + data.len() as u64);
         let mut image = Self {
-            digest: crate::inspect::target::hex_digest(image_sha1(bytes)),
+            digest,
             base, pie, entry: Address { context: LONG, pc: base.wrapping_add(header.e_entry(endian)) },
             memory, data_ranges, sections, code, readonly: Vec::new(), functions: BTreeMap::new(), unwind: BTreeMap::new(),
             executable_segments,
@@ -282,6 +312,7 @@ impl Executable {
                 }
             }
         }
+        if image.digest.is_empty() { image.digest = hash(); }
         Ok(image)
     }
 
@@ -814,6 +845,13 @@ mod tests {
     use super::*;
 
     const BASE: u64 = 0x1_0000;
+
+    #[test]
+    fn snapshot_binding_does_not_run_on_invalid_elf_headers() {
+        let error = Executable::load_bound(b"not an ELF", None, false, Some(&mut |_| panic!("binding before header validation")))
+            .err().expect("invalid ELF");
+        assert!(error.contains("not a little-endian ELF64 executable"), "{error}");
+    }
 
     /// One position-independent segment at `BASE` holding `words` at link
     /// offsets, with its dynamic table at link offset 0x100.

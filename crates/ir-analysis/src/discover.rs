@@ -639,7 +639,7 @@ fn discover_inner(
         let jumps = local.take_jumps(&sites);
         let mut provenance = linked.provenance;
         if !jumps.is_empty() {
-            preserve_jump_sources(&linked.function, &mut provenance, &jumps);
+            preserve_jump_sources(&mut provenance, &jumps);
             result.indirect_jumps.insert(entry, jumps);
         }
         for ((location, source, target), evidence) in local.edges {
@@ -675,19 +675,17 @@ fn discover_inner(
     Ok(result)
 }
 
-/// Keep transfer identity in the surviving bundles, including across presentation
-/// views that renumber blocks. A predicated jump and its fixed fallthrough may
-/// share the same instruction bytes and even the same original allocation.
-fn preserve_jump_sources(function: &Function, provenance: &mut Provenance, jumps: &[DiscoveredJump]) {
+/// Keep computed jumps distinct from other terminators of the same
+/// machine instruction, including across views that renumber blocks.
+fn preserve_jump_sources(provenance: &mut Provenance, jumps: &[DiscoveredJump]) {
     let computed: BTreeSet<_> = jumps.iter().flat_map(|jump| jump.block.into_iter().chain(jump.residual)).collect();
-    let fixed: BTreeSet<_> = provenance.iter().filter_map(|(&site, bundle)| {
+    let other: BTreeSet<_> = provenance.iter().filter_map(|(&site, bundle)| {
         let Site::Term(block) = site else { return None };
-        (!computed.contains(&block) && matches!(&function.blocks[block.0 as usize].term, Term::IndirectJump { .. }))
-            .then(|| bundle.as_ptr())
+        (!computed.contains(&block)).then(|| bundle.as_ptr())
     }).collect();
     for block in computed {
         if let Some(bundle) = provenance.get_mut(&Site::Term(block))
-            && fixed.contains(&bundle.as_ptr())
+            && other.contains(&bundle.as_ptr())
         {
             *bundle = bundle.as_ref().into();
         }

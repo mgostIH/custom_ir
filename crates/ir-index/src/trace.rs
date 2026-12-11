@@ -61,6 +61,7 @@ pub struct Trace {
     /// Runtime origin used by the producer. Memory and registers are not rebased.
     pub module_base: u64,
     pub image_base: u64,
+    pub truncated: bool,
     pub edges: BTreeMap<u64, BTreeMap<Edge, u64>>,
     pub hits: BTreeMap<u64, u64>,
     pub snapshots: BTreeMap<String, Snapshot>,
@@ -82,7 +83,13 @@ impl Address {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Header { trace_version: u32, image_sha1: String, module_base: Address }
+struct Header {
+    trace_version: u32,
+    image_sha1: String,
+    module_base: Address,
+    #[serde(default)]
+    truncated: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +99,8 @@ struct Document {
     module_base: Address,
     #[serde(rename = "records")]
     _records: IgnoredAny,
+    #[serde(default)]
+    truncated: bool,
 }
 
 /// The validated document's only possible top-level array is `records`.
@@ -145,26 +154,46 @@ enum Record {
 #[serde(deny_unknown_fields)]
 struct MemoryRow { addr: Address, bytes_hex: String, writable: bool }
 
+fn check_digest(digest: &str, expected: &str) -> Result<(), String> {
+    if !digest.eq_ignore_ascii_case(expected) {
+        return Err(format!("trace image_sha1 mismatch: trace {digest}, active image {expected}"));
+    }
+    Ok(())
+}
+
 impl Trace {
     pub fn load(path: &Path, image_sha1: &str, image_base: u64) -> Result<Self, String> {
+        Self::load_with_binding(path, image_sha1, Some(image_base))
+    }
+
+    /// Validate the image binding and load snapshot coordinates at their runtime base.
+    pub fn load_runtime(path: &Path, image_sha1: &str) -> Result<Self, String> {
+        Self::load_with_binding(path, image_sha1, None)
+    }
+
+    fn load_with_binding(path: &Path, image_sha1: &str, image_base: Option<u64>) -> Result<Self, String> {
         let load = || -> Result<Self, String> {
             let meta = fs::metadata(path).map_err(|e| e.to_string())?;
             if !meta.is_file() || meta.len() > MAX_FILE as u64 { return Err("expected a regular trace file of at most 16 MiB".into()); }
             let mut text = String::new();
             fs::File::open(path).map_err(|e| e.to_string())?.take(MAX_FILE as u64 + 1)
                 .read_to_string(&mut text).map_err(|e| e.to_string())?;
-            Self::parse(&text, image_sha1, image_base)
+            Self::parse_with_binding(&text, image_sha1, image_base)
         };
         load().map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn parse(text: &str, image_sha1: &str, image_base: u64) -> Result<Self, String> {
+        Self::parse_with_binding(text, image_sha1, Some(image_base))
+    }
+
+    fn parse_with_binding(text: &str, expected: &str, image_base: Option<u64>) -> Result<Self, String> {
         if text.len() > MAX_FILE { return Err("trace exceeds 16 MiB".into()); }
         let mut lines = text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty());
         let (_, first) = lines.next().ok_or("empty trace")?;
         let mut memory_left = MAX_TOTAL_MEMORY;
         if let Ok(header) = serde_json::from_str::<Header>(first) {
-            let mut trace = Self::new(header, image_sha1, image_base)?;
+            let mut trace = Self::new(header, expected, image_base)?;
             for (i, (line_no, line)) in lines.enumerate() {
                 if i == MAX_RECORDS || line.len() > MAX_RECORD {
                     return Err(format!("trace line {} exceeds record size or count cap", line_no + 1));
@@ -175,27 +204,26 @@ impl Trace {
             }
             Ok(trace)
         } else {
-            let Document { trace_version, image_sha1: digest, module_base, .. } =
+            let Document { trace_version, image_sha1, module_base, truncated, .. } =
                 serde_json::from_str(text).map_err(|e| format!("invalid trace JSON or NDJSON header: {e}"))?;
-            let mut trace = Self::new(Header { trace_version, image_sha1: digest, module_base }, image_sha1, image_base)?;
+            let mut trace = Self::new(Header { trace_version, image_sha1, module_base, truncated }, expected, image_base)?;
             document_records(record_array(text).ok_or("trace records must be an array")?, |row| trace.push(row, &mut memory_left))?;
             Ok(trace)
         }
     }
 
     pub fn check_image(&self, expected: &str) -> Result<(), String> {
-        if !self.image_sha1.eq_ignore_ascii_case(expected) {
-            return Err(format!("trace image_sha1 mismatch: trace {}, active image {expected}", self.image_sha1));
-        }
-        Ok(())
+        check_digest(&self.image_sha1, expected)
     }
 
-    fn new(header: Header, expected: &str, image_base: u64) -> Result<Self, String> {
+    fn new(header: Header, expected: &str, image_base: Option<u64>) -> Result<Self, String> {
         if header.trace_version != VERSION { return Err(format!("unsupported trace_version {}; expected {VERSION}", header.trace_version)); }
         if !crate::is_sha1(&header.image_sha1) { return Err("trace image_sha1 must be 40 hexadecimal digits".into()); }
-        let trace = Self { image_sha1: header.image_sha1.to_ascii_lowercase(), module_base: header.module_base.get()?, image_base,
+        check_digest(&header.image_sha1, expected)?;
+        let module_base = header.module_base.get()?;
+        let trace = Self { image_sha1: header.image_sha1.to_ascii_lowercase(), module_base, image_base: image_base.unwrap_or(module_base),
+            truncated: header.truncated,
             edges: BTreeMap::new(), hits: BTreeMap::new(), snapshots: BTreeMap::new(), observations: BTreeSet::new() };
-        trace.check_image(expected)?;
         Ok(trace)
     }
 
@@ -286,11 +314,34 @@ mod tests {
         let b = r#"{"kind":"snapshot","id":"capture","entry_rva":4,"regs":{"r0":"0x42"},"memory":[{"addr":"0x9100","bytes_hex":"a1B2","writable":true}]}"#;
         for input in [format!("{{{h},\n\"records\":[{a},{b},{a}]}}"), format!("{{{h}}}\n{a}\n{b}\n{a}\n")] {
             let trace = Trace::parse(&input, SHA, 0x1000).expect("valid trace");
+            assert!(!trace.truncated);
             assert_eq!(trace.edges[&0x1004][&Edge { dst: 0x1010, kind: EdgeKind::IndirectCall, vptr: Some(0x1014) }], 4);
             assert_eq!(trace.snapshots["capture"].entry, 0x1004);
             assert_eq!(trace.snapshots["capture"].memory[0].addr, 0x9100);
             assert_eq!(trace.snapshots["capture"].memory[0].bytes, [0xa1, 0xb2]);
         }
+    }
+
+    #[test]
+    fn truncated_headers_preserve_rows_in_both_formats() {
+        let header = format!(r#""trace_version":1,"image_sha1":"{SHA}","module_base":0,"truncated":true"#);
+        let row = r#"{"kind":"hit","rva":4,"count":3}"#;
+        for text in [format!("{{{header},\"records\":[{row}]}}"), format!("{{{header}}}\n{row}\n")] {
+            let trace = Trace::parse(&text, SHA, 0x1000).expect("truncated trace");
+            assert!(trace.truncated);
+            assert_eq!(trace.hits[&0x1004], 3);
+            assert!(Trace::parse(&text.replace("\"truncated\"", "\"unknown\""), SHA, 0x1000).is_err());
+        }
+    }
+
+    #[test]
+    fn positional_v1_documents_keep_records_as_the_fourth_field() {
+        let trace = Trace::parse(&format!(r#"[1,"{SHA}",0,[]]"#), SHA, 0).expect("positional v1 document");
+        assert!(!trace.truncated);
+        let trace = Trace::parse(&format!(r#"[1,"{SHA}",0,[{{"kind":"hit","rva":4,"count":3}}],true]"#), SHA, 0)
+            .expect("positional truncated document");
+        assert!(trace.truncated);
+        assert_eq!(trace.hits[&4], 3);
     }
 
     #[test]
