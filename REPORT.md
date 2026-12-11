@@ -9,6 +9,82 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 29 freeze and live certification
+
+Starting baseline: `68aa0d1e5e`. Final Rust freeze on `master`:
+`7562e4753b26233f866ba8d30eaf57e50ea16d10`; release `custom-ir` SHA-256:
+`3f4c9b8914db49bd2149aa8714196212353c787f73a460a3b588c334b83eae51`.
+Schema V19 and QIDX v4 are unchanged.
+
+Verified evidence archive:
+`/home/dennis/.cache/custom_ir-round29-7562e4753b-evidence.tar.gz`
+(21,151,554 bytes; 1,086 tar entries; 1,071/1,071 checksums passed;
+0 forbidden members; SHA-256
+`39a817abce9b5eaed1f64667502f01e114022d8b54ce28d3b0bae74b0fb80612`).
+See [PROFILE §31](PROFILE.md#31-round-29-certification-scaling-reuse-ab-and-kuna-comparison)
+for the certification matrix, scaling, reuse, and paired comparisons.
+
+### Implementation tracks
+
+- **1A — FSM learning:** ISA-agnostic `custom-ir learn` supports ELF, PE,
+  GBA, and N64 images; o32, aapcs, sysv, and win64 ABIs; stack and link
+  returns; and RAM and register cells. The symbolic proofs found five
+  reachable states each for `c_sys_easy::step_global_fsm` (12 transition rows)
+  and `tlv_feed_byte` (7), with `unsat-lifted-ir` under their declared reset
+  memory contracts.
+- **1B — Standalone L1 workbench:** `custom-ir opt` exposes `--simplify`,
+  `--cse`, `--saturate`, and `--smt-prune`, with `ir`, `pseudo`, and
+  `ir-json` output. `custom-ir eval --ir` uses a bounded, sentinel-free
+  sandbox. Three MBA rules in `core.egg` have new Lean 4 bit-vector proofs:
+  `Proofs.add_xor_and_mul`, `Proofs.add_xor_and_mul_commuted`, and
+  `Proofs.add_xor_and_shl`. The ignored Lean suite passed 17/17 with zero
+  proof escapes.
+- **1C — Directional slicing:** `inspect --slice-to` (backward) and
+  `--slice-from` (forward) produce text or JSON slices, apply the generic
+  bus policy to console and project-MMIO images, and disclose
+  `PRIVATE_STACK_CONTRACT` when used.
+- **1D — Specialization:** `inspect --specialize REG=VAL` binds constant
+  entry inputs, admits initial mapped data only with `--include-initial-data`,
+  verifies residual L1 IR, and fails closed on budget exhaustion.
+- **2 — Pseudocode:** Compact rendering uses matched canonical indexed
+  leaf preservation and three-tier call-output liveness. It separates
+  scalar returns from explicit `WriteReg` effects without losing data or
+  flattening two-tuples. It renders wraparound subtraction, cleaner
+  dereferences and `->field_0`, and names private stack slots `local_N`.
+  Dead-code cleanup follows rewriting and SMT pruning. Natural `do ... while`
+  loops use parallel `bind`; branches form `if / else if / else` chains.
+  Balanced shrink-wrapped spills can be elided. `--pseudo-strict` remains
+  the untouched verbatim L1 rendering path.
+- **3A — Unchecked switch tables:** Bounds-check-free intra-function
+  tables are strictly `Corroborated`, with the residual indirect jump
+  retained: 6/6 targets for `c_sys_hard::eval_variant_unchecked`, unstripped
+  and stripped, and 5/5 in-extent for `rust_hard::summarize_value`.
+- **3B — Evaluation and value analysis:** Batch `--eval-call-sites` with
+  `--write-overlay` decoded all 11 distinct strings across 17 sites, with
+  zero failures or skips: six in `obf_easy::xor_decode_const`, five in
+  `obf_medium::decode_rolling_string`. Static ELF analysis admits byte-wise
+  `PT_GNU_RELRO` minus lazy `DT_PLTGOT[1..3]`; concrete `eval` uses full
+  RELRO. With the CFG-edge-aware value-analysis work allowance, `rust_hard`
+  recorded zero failures, 15 more closed indirect sites, and 18 more
+  resolved calls; `sqlite3` went from 1 failure to 0 and
+  `GeometryDash.linked` from 3 to 2 with 24 more closed indirect sites.
+
+### MCP parity and strict comparison limits
+
+Five sandboxed MCP tools (`slice_function`, `specialize_function`, `opt_ir`,
+`eval_ir`, `learn_machine`) accept no request-supplied filesystem paths.
+`decompile_pseudo` and `export_ir` expose `assume_default_mxcsr`. MCP tests
+passed 37/37; live CLI/MCP output matched byte-for-byte in 13/13 comparisons.
+
+All 18 core gates passed. The full certification matrix is **not passed**:
+strict cross-version output was byte-identical for PE `CCNode::update` and
+N64 `sm64-default`. Emerald differed only in one neutral image-contract
+comment (`pokeemerald.gba` → `matched GBA cartridge ROM`). Four ELF pairs
+were not comparable: index validation intentionally rejected the shared
+index across the two loader contracts (two pairs in each direction). R29's
+tightened ELF contract excludes lazy `DT_PLTGOT[1..3]` from static read-only
+admission. These rejections also failed the all-demos-pass check.
+
 ## Round 28 freeze and live certification
 
 Final Rust freeze on `master`: `b9ba70c513ba9c612d592c2de0eb78ae6b6379a2`

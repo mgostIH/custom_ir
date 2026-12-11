@@ -2934,3 +2934,342 @@ Every listed run reported `reuse_fallback: false`.
 | `sqlite3.alone` | 13.96 | 13.86 | 1.007× | 2,468,716 | 2,501,540 | 1,611 | partial indirect +3, open indirect −3, corroborated slots +1 | 0.04% |
 
 Maximum startup CPU PSI across paired runs: 0.11%.
+
+## 31. Round 29 Certification, Scaling, Reuse, A/B, and Kuna Comparison
+
+Freeze `7562e4753b26233f866ba8d30eaf57e50ea16d10` on `master`.
+Release SHA-256: `3f4c9b8914db49bd2149aa8714196212353c787f73a460a3b588c334b83eae51`. See [REPORT](REPORT.md#round-29-freeze-and-live-certification) for the implementation and strict comparison limits.
+
+### Certification gates (18/18 core commands passed)
+
+| Gate | Exit | Passed | Failed | Ignored | Wall s | RSS KiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| build | 0 | — | — | — | 88.75 | 2341152 |
+| clippy | 0 | — | — | — | 3.57 | 721188 |
+| workspace | 0 | 2067 | 0 | 34 | 154.70 | 2547872 |
+| lean | 0 | 17 | 0 | 0 | 25.38 | 8248416 |
+| native | 0 | 1 | 0 | 0 | 9.29 | 242964 |
+| fuzz | 0 | 44 | 0 | 2 | 75.49 | 983188 |
+| 08-codeptr-0x1 | 0 | 75 | 0 | 0 | 11.29 | 1457868 |
+| 08-codeptr-0x5eed2121 | 0 | 75 | 0 | 0 | 0.89 | 48520 |
+| 08-codeptr-0xdee95eed | 0 | 75 | 0 | 0 | 0.30 | 47888 |
+| 08-slot-join-0x1 | 0 | 1 | 0 | 0 | 0.86 | 48548 |
+| 08-slot-join-0x5eed2121 | 0 | 1 | 0 | 0 | 0.84 | 46872 |
+| 08-slot-join-0xdee95eed | 0 | 1 | 0 | 0 | 0.27 | 48684 |
+| 09-contracts-runtime | 0 | 3 | 0 | 0 | 0.10 | 22744 |
+| 09-emerald-receipt | 0 | 3 | 0 | 0 | 20.29 | 603224 |
+| 09-link | 0 | 11 | 0 | 0 | 0.24 | 68280 |
+| 09-mcp | 0 | 37 | 0 | 0 | 0.65 | 71092 |
+| 09-trace-adapters | 0 | 5 | 0 | 0 | 0.28 | 65016 |
+| 09-x86-benchmarks | 0 | 3 | 0 | 0 | 2.93 | 134756 |
+
+Clippy: 4 Cargo dependency-manifest warnings; no Rust/Clippy diagnostics (see gate log).
+- `native`: `native x86 seed=0xa6c8d331921e6f05, stubs=3742, native cases=248200, matched model runs=239344, subnormal inputs compared=33714, FpSubnormal=0, legacy subnormal guard=0, FpRoundingMode=0, unsupported=11376, mismatches=0`
+- `fuzz`: `killed 13/13`
+
+Hygiene: 0 added `unsafe` tokens outside `crates/ir-cranelift/`; 0 tracked Lean proof escape tokens; reviewed target literal matches confined to integration tests. Schema V19 and QIDX v4 magic unchanged; no Cargo manifest/lock diff and clean `../sat_solver`.
+
+Extended slot-join cases: `0xdee95eed` × 4,096; `0x1` and `0x5eed2121` × 16,384 each. The slot-join test asserts all four planted mutants are killed for each seed.
+
+The codeptr Cargo filters were run under all three environments; the deterministic codeptr tests do not consume those variables, apart from the slot-join oracle when included by the filter.
+
+### 13-target scaling (j1/j4/j8/j12)
+
+39/39 index comparisons byte-identical. Peak startup CPU PSI `some avg10`: 0.23%.
+
+| Target | Jobs | Exit | Wall s | RSS KiB | Index bytes | Speedup | CPU PSI % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| zlib1.alone | 1 | 0 | 5.20 | 201568 | 205239 | 1.000× | 0.23 |
+| sqlite3.alone | 1 | 0 | 58.05 | 424332 | 1731447 | 1.000× | 0.12 |
+| fmod.alone | 1 | 0 | 190.52 | 1328688 | 4652788 | 1.000× | 0.00 |
+| libcocos2d.alone | 1 | 0 | 25.41 | 850900 | 10789325 | 1.000× | 0.00 |
+| libcocos2d.linked | 1 | 0 | 25.37 | 856732 | 10850116 | 1.000× | 0.00 |
+| libExtensions.alone | 1 | 0 | 1.72 | 84932 | 791905 | 1.000× | 0.00 |
+| libExtensions.linked | 1 | 0 | 2.66 | 321552 | 1801826 | 1.000× | 0.00 |
+| GeometryDash.alone | 1 | 0 | 212.75 | 944044 | 5858931 | 1.000× | 0.00 |
+| GeometryDash.linked | 1 | 0 | 289.06 | 1159032 | 6067347 | 1.000× | 0.00 |
+| cpp_hard | 1 | 0 | 0.16 | 41092 | 18858 | 1.000× | 0.00 |
+| rust_hard | 1 | 0 | 24.68 | 317828 | 241232 | 1.000× | 0.00 |
+| emerald | 1 | 0 | 67.77 | 641104 | 4243875 | 1.000× | 0.00 |
+| sm64-default | 1 | 0 | 24.33 | 377364 | 684454 | 1.000× | 0.00 |
+| zlib1.alone | 4 | 0 | 1.80 | 321564 | 205239 | 2.889× | 0.00 |
+| sqlite3.alone | 4 | 0 | 20.62 | 884416 | 1731447 | 2.815× | 0.00 |
+| fmod.alone | 4 | 0 | 54.22 | 1693424 | 4652788 | 3.514× | 0.00 |
+| libcocos2d.alone | 4 | 0 | 7.85 | 1049472 | 10789325 | 3.237× | 0.00 |
+| libcocos2d.linked | 4 | 0 | 7.91 | 1077472 | 10850116 | 3.207× | 0.00 |
+| libExtensions.alone | 4 | 0 | 0.52 | 127880 | 791905 | 3.308× | 0.00 |
+| libExtensions.linked | 4 | 0 | 1.22 | 327952 | 1801826 | 2.180× | 0.00 |
+| GeometryDash.alone | 4 | 0 | 62.80 | 1551796 | 5858931 | 3.388× | 0.00 |
+| GeometryDash.linked | 4 | 0 | 86.18 | 1721380 | 6067347 | 3.354× | 0.00 |
+| cpp_hard | 4 | 0 | 0.06 | 44764 | 18858 | 2.667× | 0.00 |
+| rust_hard | 4 | 0 | 9.52 | 581168 | 241232 | 2.592× | 0.00 |
+| emerald | 4 | 0 | 18.96 | 911028 | 4243875 | 3.574× | 0.00 |
+| sm64-default | 4 | 0 | 7.54 | 942436 | 684454 | 3.227× | 0.00 |
+| zlib1.alone | 8 | 0 | 1.42 | 482808 | 205239 | 3.662× | 0.00 |
+| sqlite3.alone | 8 | 0 | 15.00 | 2047368 | 1731447 | 3.870× | 0.00 |
+| fmod.alone | 8 | 0 | 29.42 | 2405716 | 4652788 | 6.476× | 0.00 |
+| libcocos2d.alone | 8 | 0 | 4.66 | 1236600 | 10789325 | 5.453× | 0.00 |
+| libcocos2d.linked | 8 | 0 | 4.64 | 1301816 | 10850116 | 5.468× | 0.00 |
+| libExtensions.alone | 8 | 0 | 0.36 | 158212 | 791905 | 4.778× | 0.00 |
+| libExtensions.linked | 8 | 0 | 1.00 | 369280 | 1801826 | 2.660× | 0.00 |
+| GeometryDash.alone | 8 | 0 | 36.04 | 2329160 | 5858931 | 5.903× | 0.00 |
+| GeometryDash.linked | 8 | 0 | 46.62 | 2436832 | 6067347 | 6.200× | 0.00 |
+| cpp_hard | 8 | 0 | 0.06 | 52656 | 18858 | 2.667× | 0.00 |
+| rust_hard | 8 | 0 | 7.64 | 823596 | 241232 | 3.230× | 0.00 |
+| emerald | 8 | 0 | 10.47 | 1302336 | 4243875 | 6.473× | 0.00 |
+| sm64-default | 8 | 0 | 4.58 | 1242704 | 684454 | 5.312× | 0.00 |
+| zlib1.alone | 12 | 0 | 1.37 | 592392 | 205239 | 3.796× | 0.00 |
+| sqlite3.alone | 12 | 0 | 13.96 | 2486904 | 1731447 | 4.158× | 0.00 |
+| fmod.alone | 12 | 0 | 22.19 | 3067124 | 4652788 | 8.586× | 0.00 |
+| libcocos2d.alone | 12 | 0 | 3.70 | 1339160 | 10789325 | 6.868× | 0.00 |
+| libcocos2d.linked | 12 | 0 | 3.72 | 1382056 | 10850116 | 6.820× | 0.00 |
+| libExtensions.alone | 12 | 0 | 0.31 | 197472 | 791905 | 5.548× | 0.00 |
+| libExtensions.linked | 12 | 0 | 0.95 | 419292 | 1801826 | 2.800× | 0.00 |
+| GeometryDash.alone | 12 | 0 | 29.81 | 3129144 | 5858931 | 7.137× | 0.00 |
+| GeometryDash.linked | 12 | 0 | 37.09 | 3120492 | 6067347 | 7.793× | 0.07 |
+| cpp_hard | 12 | 0 | 0.06 | 59220 | 18858 | 2.667× | 0.00 |
+| rust_hard | 12 | 0 | 7.41 | 1010132 | 241232 | 3.331× | 0.00 |
+| emerald | 12 | 0 | 8.02 | 1680444 | 4243875 | 8.450× | 0.00 |
+| sm64-default | 12 | 0 | 3.69 | 1423220 | 684454 | 6.593× | 0.00 |
+
+Scorecards (all builds in the evidence directory; one representative per target below).
+
+| Index | functions | failures | resolved_calls | closed_indirect | partial_indirect | open_indirect | corroborated_slots | unknown_call | unknown_read | unknown_write | unresolved_local | out_writes | return_origins | type_ports | partial_types |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| zlib1.alone.j12 | 185 | 0 | 459 | 94 | 1 | 63 | 0 | 108 | 125 | 119 | 30 | 16 | 5 | 3003 | 25 |
+| sqlite3.alone.j12 | 1611 | 0 | 9358 | 91 | 890 | 1595 | 19 | 1338 | 1459 | 1409 | 606 | 15 | 34 | 50559 | 1008 |
+| fmod.alone.j12 | 3873 | 2 | 12857 | 442 | 435 | 1540 | 418 | 2898 | 3294 | 3165 | 1149 | 364 | 66 | 101494 | 1828 |
+| libcocos2d.alone.j12 | 5360 | 0 | 18362 | 2218 | 2153 | 762 | 2139 | 3464 | 3964 | 3721 | 1393 | 2401 | 878 | 89271 | 11 |
+| libcocos2d.linked.j12 | 5360 | 0 | 18362 | 2218 | 2153 | 762 | 2139 | 3464 | 3964 | 3721 | 1393 | 2401 | 878 | 89305 | 82 |
+| libExtensions.alone.j12 | 976 | 0 | 2698 | 1559 | 360 | 524 | 360 | 762 | 804 | 796 | 290 | 46 | 59 | 12131 | 0 |
+| libExtensions.linked.j12 | 998 | 0 | 2720 | 1581 | 362 | 522 | 362 | 735 | 799 | 786 | 290 | 84 | 91 | 14754 | 131 |
+| GeometryDash.alone.j12 | 15911 | 2 | 139150 | 61131 | 3719 | 30958 | 3686 | 15639 | 15681 | 15686 | 5345 | 107 | 98 | 333731 | 749 |
+| GeometryDash.linked.j12 | 15911 | 2 | 139150 | 61108 | 3719 | 30939 | 3686 | 15159 | 15353 | 15330 | 5345 | 152 | 124 | 356512 | 4582 |
+| cpp_hard.j12 | 103 | 0 | 218 | 25 | 14 | 9 | 14 | 87 | 92 | 96 | 22 | 3 | 13 | 1322 | 0 |
+| rust_hard.j12 | 621 | 0 | 2313 | 1635 | 162 | 179 | 87 | 476 | 545 | 523 | 302 | 17 | 42 | 13696 | 54 |
+| emerald.j12 | 15913 | 0 | 53228 | 708 | 317 | 845 | 0 | 4 | 7660 | 7449 | 727 | 1098 | 1769 | 184370 | 75 |
+| sm64-default.j12 | 2301 | 0 | 7090 | 0 | 0 | 328 | 0 | 1007 | 1558 | 1512 | 304 | 76 | 81 | 55657 | 50 |
+
+### Seven new synthetic benchmarks
+
+All 14 unstripped/stripped scorecards recorded zero failures.
+
+7/7 index comparisons byte-identical. Peak startup CPU PSI `some avg10`: 0.00%.
+
+| Target | Jobs | Exit | Wall s | RSS KiB | Index bytes | Speedup | CPU PSI % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| obf_easy | 1 | 0 | 0.02 | 25812 | 5121 | 1.000× | 0.00 |
+| obf_easy | 12 | 0 | 0.01 | 29208 | 5121 | 2.000× | 0.00 |
+| obf_easy.stripped | 12 | 0 | 0.01 | 28060 | 4665 | — | 0.00 |
+| obf_medium | 1 | 0 | 0.03 | 26660 | 5018 | 1.000× | 0.00 |
+| obf_medium | 12 | 0 | 0.02 | 28184 | 5018 | 1.500× | 0.00 |
+| obf_medium.stripped | 12 | 0 | 0.02 | 28304 | 4575 | — | 0.00 |
+| obf_hard | 1 | 0 | 0.02 | 27300 | 4717 | 1.000× | 0.00 |
+| obf_hard | 12 | 0 | 0.01 | 28104 | 4717 | 2.000× | 0.00 |
+| obf_hard.stripped | 12 | 0 | 0.01 | 28708 | 4318 | — | 0.00 |
+| c_sys_easy | 1 | 0 | 0.01 | 24804 | 4185 | 1.000× | 0.00 |
+| c_sys_easy | 12 | 0 | 0.00 | 26108 | 4185 | — | 0.00 |
+| c_sys_easy.stripped | 12 | 0 | 0.00 | 24240 | 3740 | — | 0.00 |
+| c_sys_medium | 1 | 0 | 0.02 | 27184 | 6118 | 1.000× | 0.00 |
+| c_sys_medium | 12 | 0 | 0.01 | 30956 | 6118 | 2.000× | 0.00 |
+| c_sys_medium.stripped | 12 | 0 | 0.01 | 30292 | 5690 | — | 0.00 |
+| c_sys_hard | 1 | 0 | 0.01 | 26572 | 4788 | 1.000× | 0.00 |
+| c_sys_hard | 12 | 0 | 0.00 | 28736 | 4788 | — | 0.00 |
+| c_sys_hard.stripped | 12 | 0 | 0.01 | 27200 | 4393 | — | 0.00 |
+| abi_hard | 1 | 0 | 0.02 | 26284 | 5128 | 1.000× | 0.00 |
+| abi_hard | 12 | 0 | 0.01 | 28748 | 5128 | 2.000× | 0.00 |
+| abi_hard.stripped | 12 | 0 | 0.01 | 26564 | 4704 | — | 0.00 |
+
+Scorecards (all builds in the evidence directory; one representative per target below).
+
+| Index | functions | failures | resolved_calls | closed_indirect | partial_indirect | open_indirect | corroborated_slots | unknown_call | unknown_read | unknown_write | unresolved_local | out_writes | return_origins | type_ports | partial_types |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| obf_easy.j12 | 22 | 0 | 42 | 2 | 0 | 3 | 0 | 4 | 7 | 8 | 3 | 0 | 2 | 180 | 0 |
+| obf_easy.stripped.j12 | 19 | 0 | 41 | 2 | 0 | 2 | 0 | 3 | 6 | 7 | 2 | 0 | 2 | 152 | 0 |
+| obf_medium.j12 | 23 | 0 | 18 | 3 | 0 | 4 | 0 | 4 | 7 | 8 | 4 | 0 | 2 | 189 | 0 |
+| obf_medium.stripped.j12 | 20 | 0 | 17 | 3 | 0 | 3 | 0 | 3 | 6 | 7 | 3 | 0 | 2 | 161 | 0 |
+| obf_hard.j12 | 21 | 0 | 11 | 2 | 0 | 3 | 0 | 6 | 9 | 9 | 4 | 0 | 0 | 247 | 0 |
+| obf_hard.stripped.j12 | 18 | 0 | 10 | 2 | 0 | 2 | 0 | 5 | 8 | 8 | 3 | 0 | 0 | 218 | 0 |
+| c_sys_easy.j12 | 22 | 0 | 5 | 1 | 0 | 4 | 0 | 2 | 5 | 5 | 4 | 4 | 0 | 175 | 0 |
+| c_sys_easy.stripped.j12 | 19 | 0 | 4 | 1 | 0 | 3 | 0 | 1 | 4 | 4 | 3 | 4 | 0 | 147 | 0 |
+| c_sys_medium.j12 | 29 | 0 | 28 | 5 | 4 | 5 | 3 | 13 | 15 | 14 | 5 | 3 | 2 | 271 | 0 |
+| c_sys_medium.stripped.j12 | 26 | 0 | 27 | 5 | 4 | 4 | 3 | 12 | 14 | 13 | 4 | 3 | 2 | 243 | 0 |
+| c_sys_hard.j12 | 18 | 0 | 12 | 1 | 1 | 5 | 0 | 4 | 8 | 8 | 6 | 0 | 1 | 159 | 0 |
+| c_sys_hard.stripped.j12 | 15 | 0 | 11 | 1 | 1 | 4 | 0 | 3 | 7 | 7 | 5 | 0 | 1 | 130 | 0 |
+| abi_hard.j12 | 25 | 0 | 22 | 1 | 0 | 3 | 0 | 2 | 9 | 6 | 3 | 0 | 3 | 262 | 0 |
+| abi_hard.stripped.j12 | 22 | 0 | 21 | 1 | 0 | 2 | 0 | 1 | 8 | 5 | 2 | 0 | 3 | 233 | 0 |
+
+### Incremental reuse
+
+10/10 cold/warm or cross-round comparisons byte-identical. Peak startup CPU PSI: 0.00%. The R28→R29 V19 runs for `rust_hard` and `c_sys_hard` reanalyzed all SCCs without fallback; each matched its R29 cold index.
+
+| Target | Run | Exit | Wall s | RSS KiB | CPU PSI % | Reuse fallback | Reused SCCs | Reanalyzed SCCs | Cold cmp |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| rust_hard | rust_hard.cold | 0 | 7.40 | 1011520 | 0.00 | False | 0 | 577 | — |
+| rust_hard | rust_hard.warm | 0 | 0.87 | 344240 | 0.00 | False | 577 | 0 | True |
+| cpp_hard | cpp_hard.cold | 0 | 0.06 | 60328 | 0.00 | False | 0 | 103 | — |
+| cpp_hard | cpp_hard.warm | 0 | 0.03 | 46928 | 0.00 | False | 103 | 0 | True |
+| sqlite3.alone | sqlite3.alone.cold | 0 | 14.25 | 2576116 | 0.00 | False | 0 | 1466 | — |
+| sqlite3.alone | sqlite3.alone.warm | 0 | 1.28 | 482732 | 0.00 | False | 1466 | 0 | True |
+| libcocos2d.alone | libcocos2d.alone.cold | 0 | 4.31 | 1591060 | 0.00 | False | 0 | 5352 | — |
+| libcocos2d.alone | libcocos2d.alone.warm | 0 | 2.69 | 888416 | 0.00 | False | 5351 | 1 | True |
+| c_sys_hard | c_sys_hard.cold | 0 | 0.01 | 28768 | 0.00 | False | 0 | 18 | — |
+| c_sys_hard | c_sys_hard.warm | 0 | 0.00 | 24464 | 0.00 | False | 18 | 0 | True |
+| emerald | emerald.cold | 0 | 11.07 | 1621420 | 0.00 | False | 0 | 15903 | — |
+| emerald | emerald.warm | 0 | 2.90 | 697772 | 0.00 | False | 15903 | 0 | True |
+| sm64-default | sm64-default.cold | 0 | 3.86 | 1450668 | 0.00 | False | 0 | 2300 | — |
+| sm64-default | sm64-default.warm | 0 | 0.86 | 351160 | 0.00 | False | 2300 | 0 | True |
+| GeometryDash.linked | GeometryDash.linked.cold | 0 | 39.79 | 3218728 | 0.00 | False | 0 | 15888 | — |
+| GeometryDash.linked | GeometryDash.linked.warm | 0 | 12.04 | 1194996 | 0.00 | False | 15690 | 198 | True |
+| rust_hard | r28-rust_hard.cold | 0 | 7.64 | 1146152 | 0.00 | False | 0 | 577 | — |
+| rust_hard | rust_hard.cross | 0 | 7.43 | 1166932 | 0.00 | False | 0 | 577 | True |
+| c_sys_hard | r28-c_sys_hard.cold | 0 | 0.01 | 30016 | 0.00 | False | 0 | 18 | — |
+| c_sys_hard | c_sys_hard.cross | 0 | 0.01 | 31420 | 0.00 | False | 0 | 18 | True |
+
+### Paired A/B vs R28 `b9ba70c513` (12 jobs)
+
+| Target | R28 s | R29 s | R28/R29 | R28 RSS KiB | R29 RSS KiB | Functions | Peak CPU PSI | Scorecard delta |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| libcocos2d.alone | 3.67 | 3.68 | 0.997× | 1396224 | 1382912 | 5360 → 5360 | 0.00% | unchanged |
+| sqlite3.alone | 14.18 | 14.04 | 1.010× | 2524032 | 2463916 | 1611 → 1611 | 0.00% | failures=-1, partial_types=+1, type_ports=+38, unresolved_local=-1 |
+| rust_hard | 7.56 | 7.43 | 1.017× | 1029712 | 1048024 | 621 → 621 | 0.00% | closed_indirect=+15, open_indirect=-5, partial_indirect=+6, resolved_calls=+18, type_ports=+33, unknown_call=+2 |
+| cpp_hard | 0.06 | 0.06 | 1.000× | 58316 | 61352 | 103 → 103 | 0.00% | unchanged |
+| GeometryDash.linked | 36.55 | 36.70 | 0.996× | 3134644 | 3177380 | 15911 → 15911 | 0.00% | closed_indirect=+24, failures=-1, open_indirect=+4, partial_types=+1, type_ports=+42 |
+| emerald | 7.97 | 7.99 | 0.997× | 1667952 | 1626316 | 15913 → 15913 | 0.00% | unchanged |
+
+A/B scorecards (absolute values):
+
+| Index | functions | failures | resolved_calls | closed_indirect | partial_indirect | open_indirect | corroborated_slots | unknown_call | unknown_read | unknown_write | unresolved_local | out_writes | return_origins | type_ports | partial_types |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| r28ab-libcocos2d.alone | 5360 | 0 | 18362 | 2218 | 2153 | 762 | 2139 | 3464 | 3964 | 3721 | 1393 | 2401 | 878 | 89271 | 11 |
+| r29ab-libcocos2d.alone | 5360 | 0 | 18362 | 2218 | 2153 | 762 | 2139 | 3464 | 3964 | 3721 | 1393 | 2401 | 878 | 89271 | 11 |
+| r28ab-sqlite3.alone | 1611 | 1 | 9358 | 91 | 890 | 1595 | 19 | 1338 | 1459 | 1409 | 607 | 15 | 34 | 50521 | 1007 |
+| r29ab-sqlite3.alone | 1611 | 0 | 9358 | 91 | 890 | 1595 | 19 | 1338 | 1459 | 1409 | 606 | 15 | 34 | 50559 | 1008 |
+| r28ab-rust_hard | 621 | 0 | 2295 | 1620 | 156 | 184 | 87 | 474 | 545 | 523 | 302 | 17 | 42 | 13663 | 54 |
+| r29ab-rust_hard | 621 | 0 | 2313 | 1635 | 162 | 179 | 87 | 476 | 545 | 523 | 302 | 17 | 42 | 13696 | 54 |
+| r28ab-cpp_hard | 103 | 0 | 218 | 25 | 14 | 9 | 14 | 87 | 92 | 96 | 22 | 3 | 13 | 1322 | 0 |
+| r29ab-cpp_hard | 103 | 0 | 218 | 25 | 14 | 9 | 14 | 87 | 92 | 96 | 22 | 3 | 13 | 1322 | 0 |
+| r28ab-GeometryDash.linked | 15911 | 3 | 139150 | 61084 | 3719 | 30935 | 3686 | 15159 | 15353 | 15330 | 5345 | 152 | 124 | 356470 | 4581 |
+| r29ab-GeometryDash.linked | 15911 | 2 | 139150 | 61108 | 3719 | 30939 | 3686 | 15159 | 15353 | 15330 | 5345 | 152 | 124 | 356512 | 4582 |
+| r28ab-emerald | 15913 | 0 | 53228 | 708 | 317 | 845 | 0 | 4 | 7660 | 7449 | 727 | 1098 | 1769 | 184370 | 75 |
+| r29ab-emerald | 15913 | 0 | 53228 | 708 | 317 | 845 | 0 | 4 | 7660 | 7449 | 727 | 1098 | 1769 | 184370 | 75 |
+
+A/B index bytes (compares independently generated indexes):
+
+| Target | cmp exit |
+| --- | --- |
+| libcocos2d.alone | 1 |
+| sqlite3.alone | 1 |
+| rust_hard | 1 |
+| cpp_hard | 1 |
+| GeometryDash.linked | 1 |
+| emerald | 1 |
+
+### Live evidence
+
+- `rust_hard` failure query: `Failed functions: 0 of 621 in 0 reasons`
+
+- `step_global_fsm`: 5 reachable states, 12 transition rows, `unsat-lifted-ir` under declared reset-memory contract.
+- `tlv_feed_byte`: 5 reachable states, 7 transition rows, `unsat-lifted-ir` under declared reset-memory contract.
+- `obf_easy::xor_decode_const`: 12 returned, 0 failed, 0 skipped. 12 overlay sites; 6 distinct strings: `alpha_token`, `beta_secret`, `delta_gate`, `epsilon_key`, `gamma_pass`, `zeta_valid`.
+- `obf_medium::decode_rolling_string`: 5 returned, 0 failed, 0 skipped. 5 overlay sites; 5 distinct strings: `cfg_flat_ok`, `dispatch_v2`, `masked_ptr`, `roll_key_1`, `state_done`.
+- Native `dispatch_masked_table` trace audit: 0 discrepancies, 6 new open edges, 0 unmatched sites.
+- `demos/strict-ipa_caller_keeps_scratch.r29.txt` exited 1; see its stderr.
+- `demos/strict-caller_mixed_abis.r29.txt` exited 1; see its stderr.
+- `demos/strict-opaque_parity_branch.r28.txt` exited 1; see its stderr.
+- `demos/strict-opaque_square_mod4_branch.r28.txt` exited 1; see its stderr.
+- Strict R28/R29 stdout comparisons: 2/3 comparable pairs identical; 4 not comparable. Both commands used the same index in each pair.
+- CLI/MCP byte comparisons: 13/13 identical.
+
+| Strict sample | cmp exit / availability |
+| --- | --- |
+| ipa_caller_keeps_scratch | not-comparable |
+| caller_mixed_abis | not-comparable |
+| opaque_parity_branch | not-comparable |
+| opaque_square_mod4_branch | not-comparable |
+| CCNode::update | 0 |
+| emerald | 1 |
+| sm64-default | 0 |
+
+| CLI/MCP check | CLI bytes | MCP bytes | Identical |
+| --- | --- | --- | --- |
+| xor_decode_const | 12053 | 12053 | 1 |
+| decode_stack_tag | 3047 | 3047 | 1 |
+| slice-backward-text | 2007 | 2007 | 1 |
+| slice-backward-json | 2885 | 2885 | 1 |
+| slice-forward-text | 3526 | 3526 | 1 |
+| slice-forward-json | 6779 | 6779 | 1 |
+| specialize-ir | 4136 | 4136 | 1 |
+| specialize-pseudo | 3437 | 3437 | 1 |
+| specialize-ir-json | 23444 | 23444 | 1 |
+| learn | 8927 | 8927 | 1 |
+| abi-pseudo | 8991 | 8991 | 1 |
+| abi-strict | 16997 | 16997 | 1 |
+| abi-mxcsr | 5732 | 5732 | 1 |
+
+#### Indirect-site corroboration
+
+- `c_sys_hard-eval_variant_unchecked.sites`: eval_variant_unchecked@0x555555555320/ctx0 bb0 0x555555555331/ctx0 IndirectJump Unclassified Corroborated targets=6 reason=residual_indirect_jump 0x555555555338/ctx0 0x555555555350/ctx0 0x555555555368/ctx0.
+- `c_sys_hard.stripped-eval_variant_unchecked.sites`: 0x555555555320@0x555555555320/ctx0 bb0 0x555555555331/ctx0 IndirectJump Unclassified Corroborated targets=6 reason=residual_indirect_jump 0x555555555338/ctx0 0x555555555350/ctx0 0x555555555368/ctx0.
+- `rust_hard-summarize_value.sites`: _RNvCslLo6bhQmdae_9rust_hard15summarize_value@0x55555556c480/ctx0 bb0 0x55555556c496/ctx0 IndirectJump Unclassified Corroborated targets=5 reason=residual_indirect_jump 0x55555556c498/ctx0 0x55555556c4a1/ctx0 0x55555556c4c9/ctx0.
+
+#### Kuna `gd-01eb2056`
+
+Binary SHA-256: `19bc8c17e4c6ef172cebe565509773bb839d94e3681eae1c1625f5e20d220164`.
+
+| Function | R29 lines / bytes | R29 default MXCSR lines / bytes | Kuna lines / bytes |
+| --- | --- | --- | --- |
+| ipa_caller_keeps_scratch | 23 / 2322 | 23 / 2431 | 10 / 268 |
+| caller_mixed_abis | 126 / 8991 | 62 / 5732 | 14 / 453 |
+
+
+Kuna's shorter C-style output loses ABI-preset dataflow: in `ipa_caller_keeps_scratch` it passes `ipa_leaf_mix`'s result as a third argument to `ipa_leaf_shift` and reads unassigned `v2`/`v3`. R29 tracks the copied result in `rdx` across the shift call and the shift result in `rax`. In `caller_mixed_abis` Kuna prints `helper_ms_abi()` without arguments and reduces the FP pair return to one scalar, using the original input for the other addend. R29 records the mixed-ABI register assignments and both live lanes of each pair (`rax`/`rdx` and `xmm0`/`xmm1`). Line/byte counts are not semantic equivalence.
+
+### Verification results
+
+Standalone `opt` + `eval --ir`: both original/optimized pairs returned with the same registers (`rax=0xef`, `rdi=0xbeef`); `0x123 + 0x52` returned `0x175` and `0xffffffff + 1` wrapped to `0x0`. Both went from 15 to 6 steps.
+
+| Check | Result |
+| --- | --- |
+| All 18 core commands exit successfully | PASS |
+| Native differential mismatches: 0 | PASS |
+| Fuzz: 13/13 mutants killed | PASS |
+| Lean ignored: 17 passed, 0 failed | PASS |
+| No Lean proof escapes in checked Lean run | PASS |
+| Clippy: no Rust/Clippy diagnostics | PASS |
+| scaling: 39/39 matching bytes and all commands pass | PASS |
+| new: 7/7 matching bytes and all commands pass | PASS |
+| reuse: 10/10 matching bytes and all commands pass | PASS |
+| All 14 synthetic unstripped/stripped scorecards have zero failures | PASS |
+| All warm/cross profiles report reuse_fallback=false | PASS |
+| Six A/B pairs completed | PASS |
+| rust_hard A/B: zero R29 failures and no coverage regression | PASS |
+| Strict parity on all tested shared indexes | FAIL |
+| CLI/MCP parity 13/13 | PASS |
+| All recorded demonstration commands passed | FAIL |
+| Kuna provenance SHA-256 verified | PASS |
+| Hygiene gates passed | PASS |
+| Both FSMs: lifted-IR equivalence and five reachable states | PASS |
+| Call-site evaluation: all 11 distinct plaintexts, zero failures or skips | PASS |
+| Trace audit: zero discrepancies and zero unmatched sites | PASS |
+| Standalone original/optimized returns and RAX match on both inputs | PASS |
+
+Certification: **NOT PASSED**. See failed checks above.
+
+#### Input digests
+
+- `28df65081128530a4672d2bbe94409e779ad0aec918895239a78983731555741  /tmp/r29-baseline/custom-ir-b9ba70c`
+- `19bc8c17e4c6ef172cebe565509773bb839d94e3681eae1c1625f5e20d220164  /home/dennis/Desktop/Coding/Github/kuna-worktrees/entry-lookup-cache/decompiler/target/release/kuna`
+- `bd238ab39a780f421abebcc92e7b22988db8ef5f6ca6c688d7f7d2ed590939a6  /tmp/r29-cert-final/projects/sm64-default/manifest.json`
+- `bf5fc94b887a81bb651466bc19f3bc85276915965279c868b4a87f570f96d264  /tmp/r29-cert-final/projects/sm64-default/facts/entries.jsonl`
+
+Generated index SHA-256 values: `bench/new/all-indexes.sha256`.
+
+### Verified archive
+
+- Path: `/home/dennis/.cache/custom_ir-round29-7562e4753b-evidence.tar.gz`
+- Bytes: 21151554
+- Tar entries: 1086
+- SHA-256: `39a817abce9b5eaed1f64667502f01e114022d8b54ce28d3b0bae74b0fb80612`
+- Checksums: 1071/1071 passed. Forbidden members: 0. Approved non-PE indexes: 11.
+- 1072 regular files scanned; 0 guest image signatures.

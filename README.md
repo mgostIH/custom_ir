@@ -172,14 +172,22 @@ effects; a possible clobber is not a definite result.
   jsonl` retains the session across request errors.
 - `read-bytes` reports initial mapped image bytes and decoded previews; it
   does not read live process memory.
-- `eval` runs sandboxed IR with explicit inputs. `--eval-call-sites` uses
-  indexed call-site inputs; `--snapshot TRACE --snapshot-id ID` replays an
-  `ir-trace` v1 snapshot (optional `--reg` overrides, failing closed on
+- `eval` runs sandboxed IR with explicit inputs. `eval --eval-call-sites`
+  evaluates indexed call sites in a batch; combine it with `--write-overlay`
+  to save presentation findings. `--snapshot TRACE --snapshot-id ID` replays
+  an `ir-trace` v1 snapshot (optional `--reg` overrides, failing closed on
   unmapped reads and stale code overlap). Snapshot base is adopted by default;
   use `--base auto` explicitly or supply a base to override. `--stop-at`
-  observes an intermediate PC, `--smt-concretize` attempts to resolve
-  symbolic outputs, and `--write-overlay` saves presentation findings. A
-  stopped or unmodeled run is not a return.
+  observes an intermediate PC; `--smt-concretize` attempts to resolve
+  symbolic outputs. A stopped or unmodeled run is not a return.
+- `opt` applies standalone L1 passes (`--simplify`, `--cse`, `--saturate`,
+  `--smt-prune`) and emits `ir`, `pseudo`, or `ir-json`. `eval --ir` runs
+  standalone L1 in a bounded sandbox without a guest image or a return
+  sentinel.
+- `learn` learns finite-state machines from lifted code across ELF, PE, GBA,
+  and N64 images (`o32`, `aapcs`, `sysv`, and `win64`). It supports stack
+  and link returns, and state in RAM or register cells; a symbolic result
+  is scoped to the declared machine and reset contracts.
 - `overlay init` creates a sidecar; `overlay import-c`, `overlay import-dwarf`,
   and `overlay import-trace` (tagging dynamic observations strictly as
   `"observed-hypothesis"`, never proof premises) bring in declarations and
@@ -205,12 +213,20 @@ effects; a possible clobber is not a definite result.
   fallback retains lifted IR and effects with partial types. MXCSR-control
   guards are separate from unmodeled instructions; `--assume-default-mxcsr`
   omits those guards under the default-control precondition.
+  Use `--slice-to` for a backward slice or `--slice-from` for a forward
+  slice, as text or JSON. Use `--specialize REG=VAL` to bind a constant
+  entry input (repeatable); `--include-initial-data` opts into initial
+  image data. Specialization emits verified residual L1 and fails closed
+  if it exhausts its budget.
 - `mcp` serves a retained archive or QIDX v4 session over stdio. Bind the
   guest image, optional `--project` receipts, and optional `--trace` sidecar
-  strictly at startup (no request-supplied file paths on image/check/trace
-  tools); exposes `check_reach`, `check_bounds`, `check_assert`,
-  `check_depends_on`, `decompile_pseudo` (with opt-in `smt_prune`), `export_ir`,
-  and `eval_snapshot`. MCP `selector` and `target` are aliases with parity.
+  strictly at startup; analysis tools do not accept request-supplied
+  filesystem paths. Tools include `check_reach`, `check_bounds`,
+  `check_assert`, `check_depends_on`, `decompile_pseudo` (with opt-in
+  `smt_prune`), `export_ir`, `eval_snapshot`, `slice_function`,
+  `specialize_function`, `opt_ir`, `eval_ir`, and `learn_machine`.
+  `decompile_pseudo` and `export_ir` accept `assume_default_mxcsr`.
+  MCP `selector` and `target` are aliases with parity.
   Overlay writes require opt-in `--writable-overlay`; it
   enables `annotate_symbol`, `define_struct` and `add_site_note` against the
   bound sidecar.
@@ -713,6 +729,7 @@ their regeneration commands.
 
 ## Further reading
 
+- [Round 29 report](REPORT.md#round-29-freeze-and-live-certification) and [measurements](PROFILE.md#31-round-29-certification-scaling-reuse-ab-and-kuna-comparison): L1 workbench, FSM learning, slicing, specialization, and CLI/MCP parity
 - [Round 23 report](REPORT.md#round-23-linked-dispatch-scoped-receipts-realigned-frames--seekable-queries--freeze-3742ce84dc58): V17 linked dispatch evidence, strict Win64 leaf roots, scoped receipts, dynamically realigned frames and seekable queries
 - [Round 24 report](REPORT.md#round-24-guarded-checks-callback-evidence-and-banked-abi--freeze-167ec0e621): V18, QIDX v3, MCP and real-binary findings
 - [Round 24 measurements](PROFILE.md#26-round-24-callback-evidence-and-retained-sessions): A/B, scaling, reuse, latency and runtime packs
