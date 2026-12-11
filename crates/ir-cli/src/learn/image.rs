@@ -73,7 +73,7 @@ pub(super) fn abi(image: &Image) -> wire::Abi {
 
 fn guarded_decode(image: &Image, at: Address, decode: impl FnOnce() -> Result<Option<arch_common::Lifted>, String>)
     -> Result<Option<arch_common::Lifted>, String> {
-    eval::guard_loader_bytes(image, at, decode, |_, _| Err(format!("unverified loader bytes at {:#x}", at.pc)))
+    eval::guard_loader_bytes(image, at, decode, |bundle, len| Ok(Some(eval::unverified_instruction(bundle, len))))
 }
 
 pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: bool) -> Result<(Program, Setup), String> {

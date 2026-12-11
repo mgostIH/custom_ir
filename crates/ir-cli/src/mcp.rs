@@ -99,8 +99,14 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         };
         let loaded = Project::load(path)?;
         let receipts = crate::check::bind_summaries(&loaded, cartridge, bytes)?;
-        let proved = if loaded.summaries.is_empty() { ProvedBodies::default() }
-            else { crate::inspect::prove_cartridge_bodies(&loaded, bytes, cartridge, &cartridge.function_catalog())? };
+        // Check-only preconditions are valid for scoped checks, not body replacement.
+        let inspection = if loaded.summaries.iter().any(check_only_receipt) {
+            let mut eligible = loaded.clone();
+            eligible.summaries.retain(|receipt| !check_only_receipt(receipt));
+            std::borrow::Cow::Owned(eligible)
+        } else { std::borrow::Cow::Borrowed(&loaded) };
+        let proved = if inspection.summaries.is_empty() { ProvedBodies::default() }
+            else { crate::inspect::prove_cartridge_bodies(&inspection, bytes, cartridge, &cartridge.function_catalog())? };
         project_data = Some((loaded, proved));
         Some(receipts)
     } else { None };
@@ -146,6 +152,10 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
 struct Indexes {
     startup: Option<Active>,
     opened: Option<Active>,
+}
+
+fn check_only_receipt(receipt: &ir_analysis::project::VerifiedSummary) -> bool {
+    receipt.guarded_return.is_none() && !receipt.contract.preconditions.is_empty()
 }
 
 struct Active {
@@ -359,10 +369,11 @@ fn learn_schema(literal: &Value, regs: &Value) -> Value {
     input["values"] = list(literal, learn::MAX_VALUES);
     input["range"] = json!({"type": "array", "minItems": 2, "maxItems": 2, "items": literal});
     input["domain"] = json!({"const": "full"});
-    let mut state = coordinates;
-    state["width"] = json!({"type": "integer", "enum": [8, 16, 32, 64]});
+    let mut state = object(coordinates, &["width"]);
+    state["if"] = json!({"required": ["register"]});
+    state["else"] = json!({"properties": {"width": {"enum": [8, 16, 32, 64]}}});
     object(json!({
-        "abi": abi_schema(), "initial": literal, "state": object(state, &["width"]),
+        "abi": abi_schema(), "initial": literal, "state": state,
         "entry": literal, "private_stack": {"type": "boolean"}, "big_endian": {"type": "boolean"},
         "registers": regs, "result_register": literal, "link_register": literal,
         "memory": list(&object(json!({"address": literal, "width": width, "value": literal}), &["address", "width", "value"]), learn::MAX_RESETS),
@@ -770,7 +781,7 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
                 };
                 let mut session = None;
                 if let Some(active) = active {
-                    image.check_index(active.session.header())?;
+                    image.check_index(&active.session.report_snapshot()?.header)?;
                     if !options.directional_or_specialized() {
                         if active.callees.is_none() {
                             let snapshot = active.session.report_snapshot()?;

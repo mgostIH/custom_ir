@@ -910,7 +910,10 @@ fn standalone_work(machine: &crate::Machine<'_>, site: Site) -> usize {
             // A call cannot run in the standalone sandbox.
             match term {
                 Term::Jump(edge) => edge_work(edge).max(1),
-                Term::BranchIf { yes, no, .. } => edge_work(yes).max(edge_work(no)).max(1),
+                Term::BranchIf { cond, yes, no } => {
+                    let edge = if crate::get(&machine.values, cond).low_u64() == 0 { no } else { yes };
+                    edge_work(edge).max(1)
+                }
                 Term::Return(values) => values.iter().map(operand).sum::<usize>().max(1),
                 Term::Call { .. } | Term::IndirectJump { .. } | Term::TrapExit(_) => 1,
             }

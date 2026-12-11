@@ -1408,20 +1408,27 @@ fn learning_refuses_elf_relocations_before_and_after_decoding() {
     let dir = TempDir::new();
     let file = dir.join("relocated.elf");
     let contract_path = dir.join("contract.json");
-    let contract = json!({"initial":0,"entry":"decrypt","state":{"register":"rax","width":8}});
+    let contract = json!({"initial":0,"entry":"decrypt","state":{"register":"rax","width":1}});
     fs::write(&contract_path, contract.to_string()).expect("contract");
     for (offset, first) in [(0, 0x06), (2, 0x48)] {
         let mut bytes = eval_elf::relro_with_external_function();
-        bytes[0x2300..0x2308].copy_from_slice(&(eval_elf::DECRYPT + offset).to_le_bytes());
+        bytes[0x2300..0x2308].copy_from_slice(&(eval_elf::DECRYPT + 10 + offset).to_le_bytes());
         bytes[0x2308..0x2310].copy_from_slice(&37u64.to_le_bytes()); // unresolved IRELATIVE
-        bytes[0x10c0..0x10cb].copy_from_slice(&[first, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3]);
+        bytes[0x10c0..0x10d5].copy_from_slice(&[
+            0x85, 0xff, 0x75, 6, 0xb8, 1, 0, 0, 0, 0xc3, // test edi,edi; jne relocated; return 1
+            first, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3,
+        ]);
         fs::write(&file, bytes).expect("text relocation fixture");
         let file = path_text(&file);
-        let cli = eval_elf::invoke(&["learn",path_text(&contract_path),"--elf",file,"--base","0"]);
-        assert!(!cli.status.success() && String::from_utf8_lossy(&cli.stderr).contains("unverified loader bytes"), "{cli:?}");
+        let cli = cli_output(&["learn",path_text(&contract_path),"--elf",file,"--base","0","--format","json"]);
         let mut mcp = Client::start(&["--elf",file,"--base","0"]);
-        let result = mcp.tool("learn_machine", json!({"contract":contract}), true);
-        assert!(output(&result).contains("unverified loader bytes"), "{result}");
+        assert_tool_bytes(&mcp.tool("learn_machine", json!({"contract":contract,"format":"json"}), false), &cli);
+        let learned: Value = serde_json::from_str(&cli).expect("learned state");
+        assert_eq!(learned["machine"]["states"], json!([0,1]));
+        let mut reachable = contract.clone();
+        reachable["registers"] = json!({"rdi":1});
+        let result = mcp.tool("learn_machine", json!({"contract":reachable}), true);
+        assert!(output(&result).contains("Unimplemented"), "{result}");
         mcp.finish();
     }
 }
@@ -1517,5 +1524,18 @@ fn n64_mcp_respects_the_cli_function_discovery_limit() {
     assert_ne!(cli, wide, "fixture should expose the nominated discovery limit");
     let mut mcp = Client::start(&["--n64",rom]);
     assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target":"0x80004200","verbose":true}), false), &cli);
+    mcp.finish();
+}
+
+#[test]
+fn inline_eval_charges_only_the_taken_branch_edge() {
+    let bindings = (0..32).map(|i| format!("%v{i}: bv64")).collect::<Vec<_>>().join(", ");
+    let values = ["0:bv64"; 32].join(", ");
+    let ir = format!("fn @branch() -> () {{ entry:\n br_if 1:bv1, cheap, expensive({values})\n cheap:\n ret\n expensive({bindings}):\n ret\n}}");
+    let mut mcp = Client::start(&[]);
+    let result = mcp.tool("eval_ir", json!({"ir":ir,"max_steps":2,"format":"json"}), false);
+    let run: Value = serde_json::from_str(output(&result)).expect("eval result");
+    assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+    assert_eq!(run["steps"], 2);
     mcp.finish();
 }

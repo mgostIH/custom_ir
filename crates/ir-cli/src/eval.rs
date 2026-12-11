@@ -485,7 +485,7 @@ pub(super) fn guard_loader_bytes(
     Ok(unit)
 }
 
-fn unverified_instruction(bundle: ir_core::provenance::Bundle, len: usize) -> Lifted {
+pub(super) fn unverified_instruction(bundle: ir_core::provenance::Bundle, len: usize) -> Lifted {
     use ir_core::ast::{Block, Function, Inst, Op, TrapReason};
     Lifted::new(Function { name: String::new(), params: Vec::new(), returns: Vec::new(), blocks: vec![Block {
         params: Vec::new(), insts: vec![Inst { results: Vec::new(), op: Op::Trap(TrapReason::Unimplemented), args: Vec::new() }],

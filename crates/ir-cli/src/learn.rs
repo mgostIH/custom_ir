@@ -302,8 +302,11 @@ impl Contract {
         if self.table.is_some() && !self.handlers.is_empty() {
             return Err("image contracts use either handlers or table, not both".into());
         }
-        Cell::last_byte_offset(self.state.width).map_err(|e| format!("state: {e}"))?;
-        fits(self.initial, Width::new(self.state.width).ok_or("invalid state width")?)?;
+        if self.state.register.is_none() {
+            Cell::last_byte_offset(self.state.width).map_err(|e| format!("state: {e}"))?;
+        }
+        let state_width = Width::new(self.state.width).filter(|w| w.bits() <= 64).ok_or("state width must be in 1..=64")?;
+        fits(self.initial, state_width)?;
         let mut names = BTreeSet::new();
         for input in &self.inputs {
             if input.name.is_empty() || input.name.starts_with("call_ret@") || !names.insert(&input.name) {

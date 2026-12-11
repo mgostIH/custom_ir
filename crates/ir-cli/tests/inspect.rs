@@ -1440,6 +1440,30 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
             SummaryFootprint { register_reads: vec![1], register_writes: vec![0, arch_gba::N.0, arch_gba::Z.0], ..Default::default() },
             &AAPCS, &ir_passes::ReadOnlyImage::new(&[])?,
         )?;
+        if divisor == Some(25) && !mismatched {
+            use std::{io::Write, process::Stdio};
+            fs::write(project.join("manifest.json"), serde_json::to_vec(&json!({
+                "version": 1, "sha1": bound.record.image_sha1, "isa": "gba", "abi": AAPCS.name
+            }))?)?;
+            fs::write(project.join("facts/summaries.jsonl"), serde_json::to_vec(&bound.record)?)?;
+            let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+                .args(["mcp", "--real", dir.path(), "--project"]).arg(&project)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+            writeln!(mcp.stdin.take().ok_or("MCP stdin")?, "{}", json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_bounds",
+                    "arguments":{"target":"arbitrary_root","query":"return:r0"}}
+            }))?;
+            let result = mcp.wait_with_output()?;
+            assert!(result.status.success(), "{result:?}");
+            let reply: Value = serde_json::from_slice(&result.stdout)?;
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            let payload: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().ok_or("MCP text")?)?;
+            let check: Value = serde_json::from_str(payload["output"].as_str().ok_or("MCP output")?)?;
+            // Startup still binds the check view even when inspection cannot
+            // substitute this preconditioned body.
+            assert_eq!(check["contract"]["private_stack"], true, "{check}");
+            assert_eq!(check["observations"][0]["verdict"], "complete_bounds", "{check}");
+        }
         let receipt = VerifiedSummary::seal_guarded(bound, GuardedReturnBound { result: 0, divisor: 1, min: 4 })?.record;
         fs::write(project.join("manifest.json"), serde_json::to_vec(&json!({
             "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": AAPCS.name
