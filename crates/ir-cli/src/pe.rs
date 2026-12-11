@@ -340,6 +340,10 @@ impl Executable {
         section.bytes.get(start..start.checked_add(usize::try_from(len).ok()?)?)
     }
 
+    pub(crate) fn synthetic_import(&self, address: u64) -> bool {
+        self.imports.range(..=address).next_back().is_some_and(|(&start, _)| address - start < IMPORT_STRIDE)
+    }
+
     pub fn decode(&self, address: Address, limit: Option<u64>, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
         if address.context != LONG { return Ok(None); }
         let Some(rva) = self.rva(address.pc) else { return Ok(None) };

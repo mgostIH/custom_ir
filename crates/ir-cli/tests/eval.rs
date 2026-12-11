@@ -286,7 +286,9 @@ fn frame_arguments_share_offsets_without_fabricating_contents() {
     assert_eq!(failed["verdict"]["kind"], "UnmodeledEvent", "{failed}");
     assert_eq!(failed["verdict"]["detail"], "read of uninitialized caller-frame buffer");
     assert_eq!(failed["buffers"]["frame_arg_rdi"]["preview"]["hex"], "");
-    let aliases = run("alias_frame");
+    let aliases = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "alias_frame", "--max-sites", "1"]);
+    // One caller analysis and two execution resolver entries; no preparation lift of consume.
+    assert_eq!(aliases["summary"]["lifted_functions"], 3, "{aliases}");
     let aliases = &aliases["call_sites"][0];
     assert_eq!(aliases["verdict"]["kind"], "Returned", "{aliases}");
     assert_eq!(aliases["output_regs"]["rax"], "0x37");
@@ -387,7 +389,18 @@ fn interpreterless_eager_elf_does_not_promote_relro() {
         let mut bytes = fixture::eager_relro(0x6fff_fffb, 1, false);
         bytes[16] = kind;
         bytes[56] = 5;
+        bytes[24..32].copy_from_slice(&0x401000u64.to_le_bytes());
+        let concrete = bytes.clone();
+        // movzx eax, byte [rip + 0xd59]; ret: read RELRO at 0x402000.
+        bytes[0x12a0..0x12a8].copy_from_slice(&[0x0f, 0xb6, 0x05, 0x59, 0x0d, 0, 0, 0xc3]);
         fs::write(&fixture.elf, bytes).expect("interpreterless fixture");
+        let ir = fixture.dir.join("freestanding.ir");
+        let mut args = vec!["elf", text(&fixture.elf), "--symbol", "read_frame", "--export-ir", text(&ir)];
+        if kind == 3 { args.extend(["--base", "0"]); }
+        let out = fixture::invoke(&args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(fs::read_to_string(ir).expect("freestanding IR").contains("read_mem"));
+        fs::write(&fixture.elf, concrete).expect("restore concrete read fixture");
         let mut args = vec!["--entry", "read_frame", "--reg", "rdi=0x402000"];
         if kind == 3 { args.extend(["--base", "0"]); }
         assert_eq!(fixture.checked(&args)["verdict"]["kind"], "UnmappedRead");
@@ -442,6 +455,25 @@ fn eager_relro_external_function_word_is_taken_only_from_the_snapshot() {
 }
 
 #[test]
+fn indexed_import_address_is_not_a_concrete_argument() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::relro_with_external_function();
+    bytes[16] = 2; // Fixed placement for the synthetic import namespace.
+    fs::write(&fixture.elf, bytes).expect("ELF with external function");
+    fixture::build_index(text(&fixture.elf), text(&fixture.index));
+    fixture.rewrite_index(|archive| {
+        let caller = archive.functions.iter_mut().find(|f| f.name == "first_caller").expect("first caller");
+        let call = caller.calls.iter_mut().find(|call| call.target.1 == fixture::DECRYPT).expect("decoder call");
+        call.args.iter_mut().find(|arg| arg.register == 7).expect("source argument").value =
+            ir_index::CallArgValue::Const { v: 0x500008 };
+    });
+    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt"]);
+    assert_eq!(run["call_sites"][0]["verdict"], json!({
+        "kind":"Skipped", "reason":"indexed argument rdi is a synthetic import address"
+    }));
+}
+
+#[test]
 fn immutable_table_predecessor_invalidates_the_indexed_caller_stack_coordinate() {
     let fixture = Fixture::new(false);
     fs::write(&fixture.elf, fixture::image_with_split_stack_join()).expect("split-stack caller");
@@ -486,10 +518,10 @@ fn pairs_local_buffer_with_constants_after_opaque_caller_continuation() {
     assert_eq!(site["call_pc"], json!([0, 0x40101c]));
     assert_eq!(site["verdict"]["kind"], "Returned", "{site}");
     assert_eq!(site["preview"]["utf8"], "Alpha");
-    assert!(site["preview"]["utf16le"].is_null(), "{site}");
+    assert_eq!(site["preview"]["utf16le"], "汁桰a", "{site}");
     let saved: Value = serde_json::from_slice(&fs::read(overlay).expect("overlay")).expect("overlay JSON");
     assert_eq!(saved["site_notes"]["0x401000@0x40101c"]["decoded_string"], "Alpha", "{saved}");
-    assert!(saved["site_notes"]["0x401000@0x40101c"]["decoded_utf16le"].is_null(), "{saved}");
+    assert_eq!(saved["site_notes"]["0x401000@0x40101c"]["decoded_utf16le"], "汁桰a", "{saved}");
 }
 
 #[test]

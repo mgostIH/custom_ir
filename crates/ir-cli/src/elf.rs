@@ -65,6 +65,7 @@ pub struct Executable {
     readonly: Vec<(u64, u64)>,
     eval_readonly: Vec<(u64, u64)>,
     pub(crate) eval_relro: bool,
+    static_relro: bool,
     /// Writable non-code spans with known initial bytes.
     initial_data: Vec<(u64, u64)>,
     /// Byte spans touched by dynamic relocations, irrespective of resolution.
@@ -291,9 +292,10 @@ impl Executable {
             relocation_spans: Vec::new(),
             eval_readonly: Vec::new(),
             eval_relro: false,
+            static_relro: false,
             rtti_import_vptrs: BTreeMap::new(),
         };
-        let (mut holes, slots, bind_now, external) = image.relocate(dynamic, end)?;
+        let (mut holes, slots, (bind_now, soname), external) = image.relocate(dynamic, end)?;
         let mut static_relro = None;
         if let Some((start, len)) = relro
             // The Linux loader protects only through the last full page.
@@ -315,7 +317,10 @@ impl Executable {
         image.eval_relro = !concrete_relro.is_empty();
         image.eval_readonly = immutable(immutable(readonly.clone(), &writable_sections)
             .into_iter().chain(concrete_relro).collect(), &[]);
-        if pie || interpreter { readonly.extend(static_relro); }
+        if interpreter || (pie && (header.e_entry(endian) == 0 || soname)) {
+            image.static_relro = static_relro.is_some();
+            readonly.extend(static_relro);
+        }
         // The index has a separate startup-binding contract for PLT slots.
         // It must not bypass the admission rule for any byte in GNU_RELRO.
         readonly.extend(slots.iter().filter_map(|(&slot, (_, jump_slot))| {
@@ -356,7 +361,7 @@ impl Executable {
     /// size or relocation type) refuses the executable.
     #[allow(clippy::type_complexity)]
     fn relocate(&mut self, dynamic: Option<(u64, u64)>, end: u64)
-        -> Result<(Vec<(u64, u64)>, BTreeMap<u64, (String, bool)>, bool, Vec<(u64, u64)>), String>
+        -> Result<(Vec<(u64, u64)>, BTreeMap<u64, (String, bool)>, (bool, bool), Vec<(u64, u64)>), String>
     {
         let base = self.base;
         let mut tags = BTreeMap::new();
@@ -509,7 +514,7 @@ impl Executable {
             }
         }
         self.imports = bound.into_iter().map(|(name, at)| (at, name)).collect();
-        Ok((holes, slots, bind_now, external))
+        Ok((holes, slots, (bind_now, tag(elf::DT_SONAME).is_some()), external))
     }
 
     /// Add the base to the link-time address the slot at `slot` holds.
@@ -623,6 +628,10 @@ impl Executable {
         let i = self.code.partition_point(|&(start, ..)| start <= at).checked_sub(1)?;
         let (_, end, _) = self.code[i];
         (at < end).then_some(end)
+    }
+
+    pub(crate) fn synthetic_import(&self, address: u64) -> bool {
+        self.imports.range(..=address).next_back().is_some_and(|(&start, _)| address - start < IMPORT_STRIDE)
     }
 
     /// Lift the instruction at `at`, no further than `limit` (exclusive) when given.
@@ -743,8 +752,9 @@ impl Executable {
             "; assumes default MXCSR controls at every modeled scalar SSE instruction \
              (exceptions masked, DAZ and FTZ off, reserved bits clear; MXCSR.RC and sticky flags remain dynamic)"
         } else { "" };
-        format!("Linux x86-64 ELF64 executable, {placement}: executable PT_LOAD bytes decodable; read-only PT_LOAD and \
-            fully resolved, eagerly bound PT_GNU_RELRO immutable after {} dynamic relocations (relative ones, and symbol \
+        let relro = if self.static_relro { "; assumes dynamic linker enforces PT_GNU_RELRO for fully resolved, eagerly bound spans" } else { "" };
+        format!("Linux x86-64 ELF64 executable, {placement}: executable PT_LOAD bytes decodable; read-only PT_LOAD immutable{relro}; \
+            {} dynamic relocations (relative ones, and symbol \
             ones whose symbol is defined or a strong import){imports}; {} relocations without one value (weak import, \
             IFUNC, TLS, copy) are not immutable; PLT slots outside RELRO are modeled as already bound; roots from function symbols, linkage stubs named after their slot's \
             symbol, the entry point, init/fini arrays and unwind-table function starts; assumes 48-bit canonical \
@@ -941,6 +951,7 @@ mod tests {
             initial_data: Vec::new(),
             eval_readonly: Vec::new(),
             eval_relro: false,
+            static_relro: false,
             relocation_spans: Vec::new(),
             unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(),
             relocated: 0, unresolved: 0,

@@ -291,8 +291,8 @@ impl Query<'_, '_, '_> {
                 out.merge_status(&addresses);
                 let mut loaded = BTreeSet::new();
                 for &addr in &addresses.values {
-                    if self.table_extent.is_some_and(|(load, start, end)| load == inst.results[0].id
-                        && (addr < start || addr.checked_add(u64::from(access.width.bits() / 8)).is_none_or(|past| past > end)))
+                    if self.table_extent.is_some_and(|(load, _, end)| load == inst.results[0].id
+                        && addr.checked_add(u64::from(access.width.bits() / 8)).is_none_or(|past| past > end))
                     {
                         out.exhaustive = false;
                         out.missing_memory = true;

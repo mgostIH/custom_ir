@@ -1589,14 +1589,18 @@ fn signed_relative_table_requires_a_selector_bound_for_exhaustive_evidence() -> 
     use arch_common::Lifter;
     let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
     let lifter = arch_x86::assume_canonical_memory_and_control_targets();
-    for (bounded, extent_known, hole) in [(false, true, false), (true, true, false), (true, false, false), (true, true, true)] {
-        let mut bytes = vec![0x48, 0x8d, 0x15, 0xf9, 0x0f, 0, 0]; // lea rdx,[0x2000]
-        if bounded { bytes.extend([0x83, 0xe0, 1]); } // and eax,1
+    for (bounded, extent_known, hole, negative) in [
+        (false, true, false, false), (true, true, false, false), (true, false, false, false),
+        (true, true, true, false), (true, true, false, true),
+    ] {
+        let mut bytes = vec![0x48, 0x8d, 0x15, if negative { 0xfd } else { 0xf9 }, 0x0f, 0, 0];
+        if bounded { bytes.extend([0x83, 0xe0, 1]); }
+        if negative { bytes.extend([0x48, 0x83, 0xe8, 1]); }
         bytes.extend([0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xd0, 0xff, 0xe0]); // signed load, add, jmp
         let first = entry.pc + bytes.len() as u64;
         bytes.extend([0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3]);
         let data: Vec<_> = [first, first + 6].into_iter()
-            .flat_map(|pc| ((pc as i32) - 0x2000).to_le_bytes()).collect();
+            .flat_map(|pc| ((pc as i32) - if negative { 0x2004 } else { 0x2000 }).to_le_bytes()).collect();
         let readonly = if hole { [(0x2004, &data[4..])] } else { [(0x2000, data.as_slice())] };
         let found = discover_scoped(&[entry], &arch_x86::SYSV, &readonly, Limits::default(), |_, address| {
             let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|off| bytes.get(off as usize..))

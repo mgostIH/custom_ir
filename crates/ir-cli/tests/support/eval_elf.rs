@@ -244,13 +244,14 @@ pub fn image_with_split_stack_join() -> Vec<u8> {
     let mut code = vec![
         0x48, 0x83, 0xec, 0x28, 0x85, 0xf6, 0x74, 14, // allocate; optionally skip dispatch
         0x83, 0xe0, 1, 0xff, 0x24, 0xc5, 0x40, 0x20, 0x40, 0, // jmp [rax*8+0x402040]
-        0x48, 0x83, 0xec, 0x10, // only slot 1 subtracts another 16
+        0xeb, 0x24, 0x90, 0x90, // path through an out-of-extent cold fragment
     ];
     let direct = caller(TEXT, DECRYPT, Some(RODATA), 6, 0x5a);
     code.extend_from_slice(&direct[4..24]);
     displacement(&mut code, TEXT, DECRYPT);
     code.extend_from_slice(&direct[28..]);
     image[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    image[0x1038..0x103e].copy_from_slice(&[0x48, 0x83, 0xec, 0x10, 0xeb, 0xd8]); // sub rsp,16; jump back to setup
     u64_at(&mut image, 0x3600 + 24 + 16, code.len() as u64);
     u64_at(&mut image, 0x2040, TEXT + 22);
     u64_at(&mut image, 0x2048, TEXT + 18);
