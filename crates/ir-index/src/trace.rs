@@ -1,0 +1,324 @@
+//! Image-bound runtime witnesses. Neither a missing edge nor a recorded range is a proof.
+use std::{
+    collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path,
+};
+
+use serde::{Deserialize, de::IgnoredAny};
+
+pub const VERSION: u32 = 1;
+pub const PROVENANCE: &str = "observed-trace";
+const MAX_FILE: usize = 16 << 20;
+const MAX_RECORD: usize = 3 << 20;
+const MAX_RECORDS: usize = 1 << 17;
+const MAX_SNAPSHOT_BYTES: usize = 1 << 20;
+const MAX_TOTAL_MEMORY: usize = 4 << 20;
+const MAX_REGS: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind { IndirectCall, IndirectJump, DirectCall }
+
+impl EdgeKind {
+    pub fn matches(self, kind: crate::SiteKind) -> bool {
+        matches!((self, kind), (Self::IndirectCall, crate::SiteKind::ComputedCall | crate::SiteKind::TrampolineCall)
+            | (Self::IndirectJump, crate::SiteKind::IndirectJump))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Edge {
+    pub dst: u64,
+    pub kind: EdgeKind,
+    pub vptr: Option<u64>,
+}
+
+#[derive(Debug)]
+pub struct Snapshot {
+    pub entry: u64,
+    pub regs: BTreeMap<String, String>,
+    pub memory: Vec<Memory>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Memory {
+    pub addr: u64,
+    pub bytes: Vec<u8>,
+    pub writable: bool,
+}
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Observation {
+    pub entry: u64,
+    pub site: Option<u64>,
+    pub reg_ranges: BTreeMap<String, [u64; 2]>,
+    pub non_null_regs: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+pub struct Trace {
+    pub image_sha1: String,
+    /// Runtime origin used by the producer. Memory and registers are not rebased.
+    pub module_base: u64,
+    pub image_base: u64,
+    pub edges: BTreeMap<u64, BTreeMap<Edge, u64>>,
+    pub hits: BTreeMap<u64, u64>,
+    pub snapshots: BTreeMap<String, Snapshot>,
+    pub observations: BTreeSet<Observation>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Address { Number(u64), Hex(String) }
+
+impl Address {
+    fn get(self) -> Result<u64, String> {
+        match self {
+            Self::Number(value) => Ok(value),
+            Self::Hex(text) => crate::overlay::parse_address(&text).ok_or_else(|| "invalid hexadecimal trace address or range endpoint".into()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header { trace_version: u32, image_sha1: String, module_base: Address }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    trace_version: u32,
+    image_sha1: String,
+    module_base: Address,
+    #[serde(rename = "records")]
+    _records: IgnoredAny,
+}
+
+/// The validated document's only possible top-level array is `records`.
+fn record_array(text: &str) -> Option<&str> {
+    let (mut depth, mut quoted, mut escaped) = (0, false, false);
+    for (i, b) in text.bytes().enumerate() {
+        if quoted {
+            if escaped { escaped = false; }
+            else if b == b'\\' { escaped = true; }
+            else if b == b'"' { quoted = false; }
+        } else {
+            match b {
+                b'"' => quoted = true,
+                b'[' if depth == 1 => return Some(&text[i + 1..]),
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn document_records(mut input: &str, mut record: impl FnMut(Record) -> Result<(), String>) -> Result<(), String> {
+    for i in 0..=MAX_RECORDS {
+        input = input.trim_start();
+        if input.starts_with(']') { return Ok(()); }
+        if i == MAX_RECORDS { return Err("trace record count exceeds cap".into()); }
+        let mut raw = serde_json::Deserializer::from_str(input).into_iter::<IgnoredAny>();
+        raw.next().ok_or("missing trace record")?.map_err(|e| e.to_string())?;
+        let len = raw.byte_offset();
+        if len > MAX_RECORD { return Err(format!("trace record {} exceeds record size cap", i + 1)); }
+        record(serde_json::from_str(&input[..len]).map_err(|e| e.to_string())?)?;
+        let tail = input[len..].trim_start();
+        if tail.starts_with(']') { return Ok(()); }
+        input = tail.strip_prefix(',').ok_or("missing trace record separator")?;
+    }
+    unreachable!("record limit checked in loop")
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Record {
+    Edge { src_rva: Address, dst_rva: Address, edge_kind: EdgeKind, count: u64, vptr_rva: Option<Address> },
+    Hit { rva: Address, count: u64 },
+    Snapshot { id: String, entry_rva: Address, regs: BTreeMap<String, String>, memory: Vec<MemoryRow>, note: Option<String> },
+    Observation { entry_rva: Address, site_rva: Option<Address>, reg_ranges: BTreeMap<String, [Address; 2]>, non_null_regs: BTreeSet<String> },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryRow { addr: Address, bytes_hex: String, writable: bool }
+
+impl Trace {
+    pub fn load(path: &Path, image_sha1: &str, image_base: u64) -> Result<Self, String> {
+        let load = || -> Result<Self, String> {
+            let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+            if !meta.is_file() || meta.len() > MAX_FILE as u64 { return Err("expected a regular trace file of at most 16 MiB".into()); }
+            let mut text = String::new();
+            fs::File::open(path).map_err(|e| e.to_string())?.take(MAX_FILE as u64 + 1)
+                .read_to_string(&mut text).map_err(|e| e.to_string())?;
+            Self::parse(&text, image_sha1, image_base)
+        };
+        load().map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn parse(text: &str, image_sha1: &str, image_base: u64) -> Result<Self, String> {
+        if text.len() > MAX_FILE { return Err("trace exceeds 16 MiB".into()); }
+        let mut lines = text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty());
+        let (_, first) = lines.next().ok_or("empty trace")?;
+        let mut memory_left = MAX_TOTAL_MEMORY;
+        if let Ok(header) = serde_json::from_str::<Header>(first) {
+            let mut trace = Self::new(header, image_sha1, image_base)?;
+            for (i, (line_no, line)) in lines.enumerate() {
+                if i == MAX_RECORDS || line.len() > MAX_RECORD {
+                    return Err(format!("trace line {} exceeds record size or count cap", line_no + 1));
+                }
+                let error = |e| format!("trace line {}: {e}", line_no + 1);
+                let row = serde_json::from_str(line).map_err(|e| error(e.to_string()))?;
+                trace.push(row, &mut memory_left).map_err(error)?;
+            }
+            Ok(trace)
+        } else {
+            let Document { trace_version, image_sha1: digest, module_base, .. } =
+                serde_json::from_str(text).map_err(|e| format!("invalid trace JSON or NDJSON header: {e}"))?;
+            let mut trace = Self::new(Header { trace_version, image_sha1: digest, module_base }, image_sha1, image_base)?;
+            document_records(record_array(text).ok_or("trace records must be an array")?, |row| trace.push(row, &mut memory_left))?;
+            Ok(trace)
+        }
+    }
+
+    pub fn check_image(&self, expected: &str) -> Result<(), String> {
+        if !self.image_sha1.eq_ignore_ascii_case(expected) {
+            return Err(format!("trace image_sha1 mismatch: trace {}, active image {expected}", self.image_sha1));
+        }
+        Ok(())
+    }
+
+    fn new(header: Header, expected: &str, image_base: u64) -> Result<Self, String> {
+        if header.trace_version != VERSION { return Err(format!("unsupported trace_version {}; expected {VERSION}", header.trace_version)); }
+        if !crate::is_sha1(&header.image_sha1) { return Err("trace image_sha1 must be 40 hexadecimal digits".into()); }
+        let trace = Self { image_sha1: header.image_sha1.to_ascii_lowercase(), module_base: header.module_base.get()?, image_base,
+            edges: BTreeMap::new(), hits: BTreeMap::new(), snapshots: BTreeMap::new(), observations: BTreeSet::new() };
+        trace.check_image(expected)?;
+        Ok(trace)
+    }
+
+    fn push(&mut self, row: Record, memory_left: &mut usize) -> Result<(), String> {
+        let (image, runtime) = (self.image_base, self.module_base);
+        let addr = |rva: Address| -> Result<u64, String> {
+            let rva = rva.get()?;
+            runtime.checked_add(rva).ok_or("trace RVA overflows runtime address space")?;
+            image.checked_add(rva).ok_or_else(|| "trace RVA overflows static address space".into())
+        };
+        match row {
+            Record::Edge { src_rva, dst_rva, edge_kind, count, vptr_rva } => {
+                let key = Edge { dst: addr(dst_rva)?, kind: edge_kind, vptr: vptr_rva.map(addr).transpose()? };
+                add(self.edges.entry(addr(src_rva)?).or_default().entry(key).or_default(), count)?;
+            }
+            Record::Hit { rva, count } => add(self.hits.entry(addr(rva)?).or_default(), count)?,
+            Record::Snapshot { id, entry_rva, regs, memory, note } => {
+                if !name(&id) || note.as_ref().is_some_and(|s| s.len() > 4096) || memory.len() > 256
+                    || regs.len() > MAX_REGS || regs.iter().any(|(reg, value)| !name(reg) || !reg_hex(value)) {
+                    return Err("invalid snapshot id, note, registers or memory region count".into());
+                }
+                let mut left = MAX_SNAPSHOT_BYTES;
+                let mut regions = Vec::with_capacity(memory.len());
+                for MemoryRow { addr, bytes_hex, writable } in memory {
+                    let addr = addr.get()?;
+                    let len = bytes_hex.len() / 2;
+                    if len == 0 || !bytes_hex.len().is_multiple_of(2) || !bytes_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err("snapshot bytes_hex must contain complete hexadecimal byte pairs".into());
+                    }
+                    addr.checked_add(len as u64).ok_or("snapshot memory range overflows")?;
+                    left = left.checked_sub(len).ok_or("snapshot exceeds 1 MiB memory cap")?;
+                    *memory_left = memory_left.checked_sub(len).ok_or("trace exceeds 4 MiB snapshot memory cap")?;
+                    let bytes = bytes_hex.as_bytes().as_chunks::<2>().0.iter().map(|&[hi, lo]| {
+                        let nibble = |b| if b <= b'9' { b - b'0' } else { (b | 32) - b'a' + 10 };
+                        nibble(hi) << 4 | nibble(lo)
+                    }).collect();
+                    regions.push(Memory { addr, bytes, writable });
+                }
+                regions.sort_unstable_by_key(|r| r.addr);
+                if regions.windows(2).any(|w| w[0].addr + w[0].bytes.len() as u64 > w[1].addr) {
+                    return Err("overlapping snapshot memory regions".into());
+                }
+                let entry = addr(entry_rva)?;
+                if self.snapshots.insert(id, Snapshot { entry, regs, memory: regions, note }).is_some() {
+                    return Err("duplicate trace snapshot id".into());
+                }
+            }
+            Record::Observation { entry_rva, site_rva, reg_ranges, non_null_regs } => {
+                if reg_ranges.len() > MAX_REGS || non_null_regs.len() > MAX_REGS
+                    || reg_ranges.keys().chain(&non_null_regs).any(|s| !name(s)) {
+                    return Err("invalid observation register names or count".into());
+                }
+                let mut ranges = BTreeMap::new();
+                for (reg, [lo, hi]) in reg_ranges {
+                    let (lo, hi) = (lo.get()?, hi.get()?);
+                    if lo > hi { return Err("observation range has min > max".into()); }
+                    ranges.insert(reg, [lo, hi]);
+                }
+                self.observations.insert(Observation { entry: addr(entry_rva)?, site: site_rva.map(addr).transpose()?, reg_ranges: ranges, non_null_regs });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn add(total: &mut u64, count: u64) -> Result<(), String> {
+    if count == 0 { return Err("trace count must be positive".into()); }
+    *total = total.checked_add(count).ok_or("trace count overflow")?;
+    Ok(())
+}
+
+fn name(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic()) }
+
+fn reg_hex(value: &str) -> bool {
+    value.strip_prefix("0x").is_some_and(|digits| (1..=128).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn json_and_ndjson_rebase_non_memory_coordinates_and_merge_counts() {
+        let h = format!(r#""trace_version":1,"image_sha1":"{SHA}","module_base":"0x9000""#);
+        let a = r#"{"kind":"edge","src_rva":4,"dst_rva":"0x10","edge_kind":"indirect_call","count":2,"vptr_rva":20}"#;
+        let b = r#"{"kind":"snapshot","id":"capture","entry_rva":4,"regs":{"r0":"0x42"},"memory":[{"addr":"0x9100","bytes_hex":"a1B2","writable":true}]}"#;
+        for input in [format!("{{{h},\n\"records\":[{a},{b},{a}]}}"), format!("{{{h}}}\n{a}\n{b}\n{a}\n")] {
+            let trace = Trace::parse(&input, SHA, 0x1000).expect("valid trace");
+            assert_eq!(trace.edges[&0x1004][&Edge { dst: 0x1010, kind: EdgeKind::IndirectCall, vptr: Some(0x1014) }], 4);
+            assert_eq!(trace.snapshots["capture"].entry, 0x1004);
+            assert_eq!(trace.snapshots["capture"].memory[0].addr, 0x9100);
+            assert_eq!(trace.snapshots["capture"].memory[0].bytes, [0xa1, 0xb2]);
+        }
+    }
+
+    #[test]
+    fn bad_binding_or_record_is_not_accepted() {
+        let h = format!(r#"{{"trace_version":1,"image_sha1":"{SHA}","module_base":0}}"#);
+        assert!(Trace::parse(&h, &"0".repeat(40), 0).expect_err("wrong image").contains("image_sha1 mismatch"));
+        for record in [r#"{"kind":"hit","rva":1,"count":1,"extra":0}"#, r#"{"kind":"hit","rva":1,"count":0}"#,
+            r#"{"kind":"hit","rva":"ffffffffffffffff","count":1}"#,
+            r#"{"kind":"snapshot","id":"x","entry_rva":0,"regs":{},"memory":[{"addr":2,"bytes_hex":"aabb","writable":true},{"addr":3,"bytes_hex":"cc","writable":false}]}"#] {
+            assert!(Trace::parse(&format!("{h}\n{record}"), SHA, 1).is_err(), "accepted {record}");
+        }
+    }
+
+    #[test]
+    fn escaped_record_bytes_count_toward_the_limit_in_both_formats() {
+        let header = format!(r#""trace_version":1,"image_sha1":"{SHA}","module_base":0"#);
+        let snapshot = |n: usize| format!(r#"{{"kind":"snapshot","id":"s","entry_rva":0,"regs":{{}},"memory":[{{"addr":1,"bytes_hex":"{}","writable":true}}]}}"#,
+            r"\u0030\u0030".repeat(n));
+        for n in [MAX_RECORD / 12 - 100, MAX_RECORD / 12] {
+            let row = snapshot(n);
+            for text in [format!("{{{header},\"rec\\u006frds\":[{row}]}}"), format!("{{{header}}}\n{row}")] {
+                let result = Trace::parse(&text, SHA, 0);
+                if row.len() <= MAX_RECORD {
+                    assert_eq!(result.expect("within wire limit").snapshots["s"].memory[0].bytes.len(), n);
+                } else {
+                    assert!(result.expect_err("oversize on the wire").contains("record size"));
+                }
+            }
+        }
+    }
+}

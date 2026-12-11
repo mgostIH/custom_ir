@@ -974,6 +974,7 @@ pub(super) fn join(
         // transfer fixes the context can check that prefix; a negative or
         // unaligned offset names no word. Either way the slot corroborates nothing.
         let checkable = index.filter(|_| matches!(site.transfer, Some(Transfer::Context(_))));
+        let mut slot_scan_capped = false;
         let leaf = checkable.and_then(|index| leaf_runs.answer(owner.0, owner.1, site, index, access, premises(owner.0)));
         let (mut budget_empty, mut fat_outside, mut abi) = (false, false, false);
         let mut scoped = false;
@@ -1005,15 +1006,18 @@ pub(super) fn join(
             join_conditions(&mut row.evidence.conditions, answer.conditions);
             abi = row.evidence.conditions.abi();
             budget_empty = answer.budget_capped && answer.targets.is_empty();
+            slot_scan_capped = answer.budget_capped;
             fat_outside = answer.used_fat_outside_vptr;
             answer.targets
         } else {
             Rc::new(BTreeSet::new())
         };
-        let generic_reason = if budget_empty {
+        let generic_reason = if slot_scan_capped && scoped {
+            "receiver_scoped_readonly_dispatch_slot_incomplete_scan"
+        } else if slot_scan_capped {
             "join_budget_capped"
         } else if scoped {
-            "receiver_scoped_readonly_dispatch_slot"
+            "receiver_scoped_readonly_dispatch_slot_complete_scan"
         } else {
             match (checkable, vptr, targets.is_empty(), fat_outside) {
                 (None, ..) => "slot_extent_not_checkable",
@@ -1039,7 +1043,7 @@ pub(super) fn join(
             && (reason != leaf::CONDITIONAL_REASON || fits(&targets, target))
             && let Some(merged) = union_targets(&targets, BTreeSet::from([target]), |work| callback_index.charge(work))
         {
-            row.reason = Some(reason.into());
+            row.reason = Some(if reason == leaf::CONDITIONAL_REASON && slot_scan_capped { generic_reason } else { reason }.into());
             if let Some(relay) = relay { leaf_relays.entry(owner.0).or_default().push((site.block, relay)); }
             if row.evidence.writers.len() < cap { row.evidence.writers.push(writer); }
             else { row.evidence.writers_truncated = true; }
@@ -1488,7 +1492,8 @@ pub(super) fn join(
             profile.unsourced += usize::from(row.source.is_none());
             let local_complete = !conditional && matches!(origin, SiteOrigin::Constant | SiteOrigin::Table)
                 && count == local.len();
-            let discovery_complete = row.reason.as_deref() != Some("receiver_scoped_readonly_dispatch_slot")
+            let discovery_complete = !matches!(row.reason.as_deref(), Some(
+                "receiver_scoped_readonly_dispatch_slot_complete_scan" | "receiver_scoped_readonly_dispatch_slot_incomplete_scan"))
                 && count == discovered.len() && discovered.values().all(|&proved| proved);
             let exhaustive = discovery_complete || local_complete && !row.evidence.conditions.initial_data_section;
             let pending = if exhaustive { 0 } else { reserved };

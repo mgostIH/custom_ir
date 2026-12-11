@@ -28,6 +28,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --format text|brief|pseudo|dossier|ir-json   Output format (default: text; --dossier is an alias)
   --pseudo-strict               Keep the selected L1 statements and control flow verbatim
   --smt-prune                   Prove dead branches and constant values in non-strict pseudo only
+  --trace FILE                   Image-bound runtime witnesses; requires --format pseudo (or --query-index)
   --verbose                     Full brief details or full pseudo modeled-callee lists
   --overlay PATH                Presentation-only names and notes (default: project overlay.json)
   --allow-sha1-mismatch         Explicitly accept an overlay for a different image
@@ -75,6 +76,8 @@ pub(super) struct Options {
     pub pseudo_strict: bool,
     pub smt_prune: bool,
     pub overlay: crate::overlay::Options,
+    pub trace_path: Option<String>,
+    pub trace_classes: std::collections::BTreeMap<u64, String>,
     pub verbose: bool,
     pub view: View,
     pub symbols: Vec<String>,
@@ -256,6 +259,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.smt_prune && (options.format != Format::Pseudo || options.pseudo_strict || options.index.index_out.is_some()) {
         return Err("--smt-prune requires --format pseudo without --pseudo-strict or indexing".into());
+    }
+    if options.trace_path.is_some() && (options.format != Format::Pseudo || options.export_ir.is_some()) {
+        return Err("--trace requires live --format pseudo (or --query-index)".into());
     }
     if options.format == Format::Pseudo && (options.emit_ir || !options.slices.is_empty()) {
         return Err("--format pseudo does not take --emit-ir or --slice".into());

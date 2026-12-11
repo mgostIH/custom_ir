@@ -152,9 +152,18 @@ fn output(body: &Value) -> &str { body["output"].as_str().expect("query output")
 fn check_tools_export_ir_and_smt_prune_in_one_session() {
     let dir = TempDir::new();
     let elf = dir.join("session.elf");
-    fs::write(&elf, eval_elf::image()).expect("write fixture");
+    let trace = dir.join("session-trace.json");
+    let bytes = eval_elf::image();
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&elf, bytes).expect("write fixture");
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[
+        {"kind":"hit","rva":"0x401320","count":142},
+        {"kind":"observation","entry_rva":"0x401350","reg_ranges":{"rdi":[0,0]},"non_null_regs":[]},
+        {"kind":"snapshot","id":"entry","entry_rva":"0x401180","regs":{"rsp":"0x800008","rdi":"0x17"},
+         "memory":[{"addr":"0x800008","bytes_hex":"1000400000000000","writable":true}]}
+    ]}).to_string()).expect("write trace");
     let elf = path_text(&elf);
-    let mut client = Client::start(&["--elf", elf, "--max-output-bytes", "262144"]);
+    let mut client = Client::start(&["--elf", elf, "--trace", path_text(&trace), "--max-output-bytes", "262144"]);
     client.initialize("2025-11-25");
     let mut check = |tool: &str, query: &str| {
         let response = client.tool(tool, json!({"target":"masked_result","query":query,"private_stack":true}), false);
@@ -203,10 +212,17 @@ fn check_tools_export_ir_and_smt_prune_in_one_session() {
     let pruned = client.tool("decompile_pseudo", json!({"target":"opaque_call","smt_prune":true}), false);
     assert!(output(&ordinary).contains("consume("), "{}", output(&ordinary));
     assert!(output(&pruned).contains("sat-smt pruned: branch @0x") && !output(&pruned).contains("consume("), "{}", output(&pruned));
-    let cli = eval_elf::invoke(&["inspect","--elf",elf,"--symbol","opaque_call","--root-only","--format","pseudo","--smt-prune"]);
+    assert!(output(&pruned).contains("/* trace: hit 142× */"));
+    let snapshot = client.tool("eval_snapshot", json!({"snapshot_id":"entry"}), false);
+    let replay: Value = serde_json::from_str(output(&snapshot)).expect("snapshot result");
+    assert_eq!(replay["verdict"]["kind"], "Returned", "{replay}");
+    assert_eq!(replay["final_regs"]["rax"], "0x17");
+    let cli = eval_elf::invoke(&["inspect","--elf",elf,"--symbol","opaque_call","--root-only","--format","pseudo","--smt-prune",
+        "--trace",path_text(&trace)]);
     assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
     let cli = String::from_utf8(cli.stdout).expect("pseudo UTF-8");
     assert!(cli.contains("sat-smt pruned") && !cli.contains("consume("), "{cli}");
+    assert!(cli.contains("/* trace: hit 142× */"), "{cli}");
     for flags in [&["--format", "brief"][..], &["--format", "pseudo", "--pseudo-strict"][..]] {
         let mut args = vec!["inspect","--elf",elf,"--symbol","opaque_call","--smt-prune"];
         args.extend_from_slice(flags);
@@ -862,4 +878,40 @@ fn mips_numeric_annotations_use_indexed_contexts_and_reject_ambiguity() {
     client.finish();
     let overlay = ir_index::overlay::Overlay::read(&path).expect("published overlay");
     assert_eq!(overlay.functions["0xffffffff80004200/ctx1"].name.as_deref(), Some("unique_context"));
+}
+
+#[test]
+fn mcp_snapshot_and_trace_are_startup_bound() {
+    let dir = TempDir::new();
+    let image = dir.join("fixture.elf");
+    let trace = dir.join("capture.json");
+    let wrong_index = dir.join("wrong.jsonl");
+    let bytes = eval_elf::image();
+    let digest: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&image, bytes).expect("image");
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":digest,"module_base":0,"records":[
+        {"kind":"hit","rva":"0x401180","count":142},
+        {"kind":"snapshot","id":"entry","entry_rva":"0x401180","regs":{"rsp":"0x800008","rdi":"0x17"},
+         "memory":[{"addr":"0x800008","bytes_hex":"1000400000000000","writable":true}]}
+    ]}).to_string()).expect("trace");
+    Index { header: Header { isa: "x86".into(), abi: "sysv".into(), sha1: "0".repeat(40), view: "canonical".into(),
+        ..Default::default() }, ..Default::default() }.write(File::create(&wrong_index).expect("index")).expect("write index");
+    let args = ["--elf", path_text(&image), "--trace", path_text(&trace)];
+    let startup = eval_elf::invoke(&[&["mcp"][..], &args, &["--index", path_text(&wrong_index)]].concat());
+    assert!(!startup.status.success());
+    let mut mcp = Client::start(&args);
+    mcp.initialize("2025-11-25");
+    let failure = mcp.tool("open_index", json!({"index_path":path_text(&wrong_index)}), true);
+    assert!(output(&failure).contains("trace image_sha1 mismatch"));
+    let result = mcp.tool("eval_snapshot", json!({"snapshot_id":"entry","regs":{"rdi":"0x25"}}), false);
+    let replay: Value = serde_json::from_str(output(&result)).expect("snapshot result");
+    assert_eq!(replay["final_regs"]["rax"], "0x25");
+    for args in [json!({"snapshot_id":"entry","path":path_text(&trace)}), json!({"snapshot_id":null}),
+        json!({"snapshot_id":"entry","stop_at":null})] {
+        let response = mcp.request("tools/call", json!({"name":"eval_snapshot","arguments":args}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    let pseudo = mcp.tool("decompile_pseudo", json!({"target":"input_dependent", "strict":true}), false);
+    assert!(output(&pseudo).contains("/* trace: hit 142× */"));
+    mcp.finish();
 }

@@ -62,6 +62,7 @@ pub struct Executable {
     /// Decodable spans `[start, end)` and their file offsets: the
     /// file-backed part of each executable segment.
     code: Vec<(u64, u64, u64)>,
+    executable_segments: Vec<u64>,
     /// Bytes that do not change once the executable is loaded.
     readonly: Vec<(u64, u64)>,
     eval_readonly: Vec<(u64, u64)>,
@@ -151,6 +152,7 @@ impl Executable {
         let headers = [(0, u64::from(header.e_ehsize(endian))), (ph_start, ph_end)];
         let mut memory = Vec::new();
         let mut code = Vec::new();
+        let mut executable_segments = Vec::new();
         let mut data_ranges = Vec::new();
         let mut readonly = Vec::new();
         let mut writable = Vec::new();
@@ -168,8 +170,11 @@ impl Executable {
                     let mut data = ph.data(endian, bytes).map_err(|_| format!("segment at {vaddr:#x} is outside the file"))?.to_vec();
                     data.resize(memsz as usize, 0);
                     let flags = ph.p_flags(endian);
-                    if flags.0 & elf::PF_X.0 != 0 && filesz != 0 {
-                        code.push((start, start + filesz, ph.p_offset(endian)));
+                    if flags.0 & elf::PF_X.0 != 0 {
+                        executable_segments.push(start);
+                        if filesz != 0 {
+                            code.push((start, start + filesz, ph.p_offset(endian)));
+                        }
                     }
                     if flags.0 & elf::PF_X.0 == 0 {
                         let offset = ph.p_offset(endian);
@@ -199,6 +204,7 @@ impl Executable {
         }
         memory.sort_unstable_by_key(|(start, _)| *start);
         code.sort_unstable_by_key(|&(start, ..)| start);
+        executable_segments.sort_unstable();
         if memory.windows(2).any(|pair| pair[0].0 + pair[0].1.len() as u64 > pair[1].0) {
             return Err("loadable segments overlap".into());
         }
@@ -241,6 +247,7 @@ impl Executable {
             digest: crate::inspect::target::hex_digest(image_sha1(bytes)),
             base, pie, entry: Address { context: LONG, pc: base.wrapping_add(header.e_entry(endian)) },
             memory, data_ranges, sections, code, readonly: Vec::new(), functions: BTreeMap::new(), unwind: BTreeMap::new(),
+            executable_segments,
             function_aliases: BTreeSet::new(),
             constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
             initial_data: Vec::new(),
@@ -567,6 +574,11 @@ impl Executable {
         self.memory_spans(&self.eval_readonly)
     }
 
+    pub(crate) fn executable_bytes(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+        self.memory.iter().filter(|(start, _)| self.executable_segments.binary_search(start).is_ok())
+            .map(|(start, bytes)| (*start, bytes.as_slice()))
+    }
+
     pub(crate) fn initial_data_spans(&self) -> Vec<(u64, &[u8])> {
         self.memory_spans(&self.initial_data)
     }
@@ -813,6 +825,7 @@ mod tests {
             digest: String::new(), base: BASE, pie: true, entry: Address { context: LONG, pc: BASE },
             memory: vec![(BASE, data)], data_ranges: vec![(BASE, BASE + 0x1000)], sections: Vec::new(),
             code: Vec::new(), readonly: Vec::new(), functions: BTreeMap::new(),
+            executable_segments: Vec::new(),
             function_aliases: BTreeSet::new(),
             initial_data: Vec::new(),
             eval_readonly: Vec::new(),

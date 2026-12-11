@@ -1,0 +1,140 @@
+# ir-trace v1 starter adapters
+
+Traces are existential observations from one execution. They never close an
+indirect site and never supply `check` premises. Only capture processes and
+memory you are authorized to inspect; register and memory snapshots may contain
+secrets. Keep them out of source control.
+
+## Wire format
+
+NDJSON starts with one header object, then one record per line. The JSON form is
+the same header with a `records` array. Use SHA-1 of the exact bound image bytes
+(40 hex digits). Coordinates and range endpoints allow unsigned JSON integers or
+hex strings; use hex strings for 64-bit values. Register values are `0x`-prefixed
+hex, including vectors. Unknown fields and mismatched SHA-1 are rejected.
+
+```jsonl
+{"trace_version":1,"image_sha1":"0123456789abcdef0123456789abcdef01234567","module_base":"0x9000"}
+{"kind":"hit","rva":"0x100","count":142}
+{"kind":"edge","src_rva":"0x100","dst_rva":"0x180","edge_kind":"indirect_call","count":7,"vptr_rva":"0x300"}
+{"kind":"snapshot","id":"entry","entry_rva":"0x180","regs":{"rsp":"0x90001008","rdi":"0x90002000"},"memory":[{"addr":"0x90001008","bytes_hex":"0090000000000000","writable":true}]}
+{"kind":"observation","entry_rva":"0x180","site_rva":"0x195","reg_ranges":{"rax":["0x1","0x8"]},"non_null_regs":["rax"]}
+```
+
+Edge kinds: `indirect_call`, `indirect_jump`, `direct_call`. `vptr_rva`, snapshot
+`note`, and observation `site_rva` are optional. `rva` fields are relative to the
+runtime module base; the reader adds the *static* image base and checks both
+additions. Linux uses the ELF load bias (zero for fixed-address ELF; its virtual
+addresses are then also RVAs). PE uses the runtime module base. GBA uses the
+first cartridge window base, `0x08000000`; the mGBA adapter omits mirrors and
+non-ROM edges. N64 boot payload uses absolute coordinates with base zero.
+
+Snapshot memory addresses and register values are **not relocated**. Replay
+PIE/PE with `--base` equal to the recorded runtime base. Supply the actual
+entry stack pointer and return slot or architectural link register; the
+sandbox stops at that return boundary. No synthetic stack, scratch buffers,
+allocator, or extra writable initial image regions are mapped. Captured memory
+may not overlap immutable image regions. Where a capture overlaps executable
+segments or lifted N64 instructions, those bytes must be read-only and match
+the image. Missing reads fail closed. Register overrides cannot replace the
+stack pointer, link register, or PC. For Thumb
+snapshots set architectural register `t` to `0x1`.
+
+Caps: 16 MiB per sidecar, 131072 records, 3 MiB per NDJSON record, 1 MiB per
+snapshot, and 4 MiB total decoded snapshot memory. Counts must be positive.
+
+## Linux ELF (GDB and perf)
+
+Python 3.11+, GNU objdump, and GDB built with Python support. Find the entry and
+indirect site virtual addresses using `nm -n` and `objdump -d` on the binary.
+Use `--site` repeatedly to select indirect instructions, or omit it to trace
+all such sites (maximum 256). GDB single-steps each stop to witness the actual
+target; only in-module executable destinations are recorded. The receiver
+register defaults to `rdi`; a readable in-module pointer is a candidate vptr,
+not a class proof. `--memory REG:SIZE` explicitly selects anonymous memory;
+`--heap-bytes N` selects a prefix of `[heap]`. GDB reports the first captured
+invocation's native `rax` at the matching return stack pointer.
+
+```sh
+python3 tools/trace/linux_trace.py --image "$IMAGE" --output run.ndjson \
+  --site "$SITE_RVA" --entry "$ENTRY_RVA" --memory rdi:256 --observe rdi -- "$ARG"
+custom-ir trace-audit "$INDEX" run.ndjson
+custom-ir query "$INDEX" --indirect-sites --trace run.ndjson
+custom-ir eval --elf "$IMAGE" --base "$RUNTIME_BASE" --snapshot run.ndjson --snapshot-id entry --format json
+```
+
+Omit `--base` for fixed-address ELF. For hardware branch stacks, when supported
+and permitted by the kernel:
+
+```sh
+perf record -b -- "$IMAGE"
+perf script -F brstack > branches.txt
+python3 tools/trace/linux_trace.py --image "$IMAGE" --output perf.ndjson \
+  --perf-script branches.txt --module-base "$RUNTIME_BASE"
+```
+
+Use a single module mapping/run (the `perf` mmap records can identify the load
+bias), or a fixed-address image with base zero. `objdump` classifies the sampled
+source instruction; perf samples may overlap and are not exact hit totals.
+
+## mGBA
+
+```sh
+python3 tools/trace/mgba_to_ir_trace.py capture.txt run.ndjson
+```
+
+The input is `mgba-trace 1 gba-le` from `tools/capture_mgba.py`. The adapter
+preserves the ROM SHA-1, counts step hits and dynamic PC updates, and exports
+initial registers and RAM **before** any recorded DMA/IRQ boundary events.
+Its `edge` records do not distinguish ABI calls from jumps; they are emitted
+as `indirect_jump`. It does not replace the mGBA bus/IRQ replay driver.
+
+## Win64 / Proton (Frida)
+
+`win64_frida.js` is a template for a known module in an x86-64 Frida session
+(including a Win64 game such as GeometryDash.exe under Proton, where the PE
+module must be visible to Frida). Attach using Frida's host bindings, load the
+script, then call its RPC `start(config)` and `stop()` before detaching. Pass the
+PE file's host-computed SHA-1, the module's actual name when it is not the main
+module, and a live guest thread ID. `output` is a **target-side** file; use a
+new path since Frida opens it for writing.
+
+```js
+// Host-side configuration values come from the selected image and session.
+const config = {
+  module: moduleName, imageSha1, threadId, output: outputPath,
+  sites: [callRva, jumpRva],                  // '0x…', decoded indirect instructions
+  entry: entryRva, snapshotId: 'entry',      // optional first entry snapshot
+  memory: [{ reg: 'rcx', size: 256 }]         // optional non-image range
+};
+```
+
+The Stalker callback at the next block records the executed destination, not a
+prediction from a static table. At the source it attempts to read `*(u64*)rcx`
+and includes its RVA only inside the selected module. Only one selected thread
+is traced. The snapshot captures GPRs, the return slot/nearby stack and requested
+non-image bytes; Frida's portable context does not provide complete flags or
+SIMD state for arbitrary replay. This template does not enable any external
+module tracing or guess indirect sites from names.
+
+## Check a hypothesis independently
+
+```sh
+custom-ir overlay import-trace --index "$INDEX" --trace run.ndjson --overlay overlay.json
+```
+`--base` controls trace RVA normalization; `--overlay-base` binds the overlay
+to a static placement. With `--index` or a guest image the two bases are
+inferred separately. SHA-only imports require an explicit `--overlay-base`,
+which must match any existing placement. For PIE, use the same value as
+`--base`. For GBA use `--base 08000000 --overlay-base 0`.
+
+
+Read `observed-hypothesis` entries from `overlay.json`. Resolve the recorded PC
+to the corresponding L1 check terminator for that image and entry (use
+`check --emit-ir` and the pseudo addresses). Submit the claim explicitly, e.g.
+`check --elf "$IMAGE" --entry "$ENTRY" --assert 'bb4:rax>=1 && rax<=8'`.
+Only that check's independently established proof supports promotion. `check`
+does not consume overlay hypotheses as assumptions or automatically promote
+an imported row.
+
+Adapter tests: `python3 -Bm unittest tools.trace.test_adapters`.

@@ -73,6 +73,7 @@ pub(super) struct QueryOptions<'a> {
     pub(super) json: bool,
     pub(super) image: Option<&'a crate::display::ImageReader<'a>>,
     pub(super) overlay: Option<&'a Overlay>,
+    pub(super) trace: Option<&'a crate::trace::Trace>,
 }
 
 pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
@@ -187,7 +188,7 @@ impl Index {
             }
             "--indirect-sites" => {
                 let focus = arg.map(|s| self.select_function(&names, s, names.indexed_functions())).transpose()?;
-                self.indirect_sites(&names, focus, options.witnesses, &mut out)
+                self.indirect_sites(&names, focus, options.witnesses, options.trace, &mut out)
             }
             "--indirect-tables" => {
                 let selector = arg.map(|value| self.select_global(&names, value)).transpose()?;
@@ -284,7 +285,8 @@ impl Index {
         })
     }
 
-    fn indirect_sites(&self, names: &Names<'_>, focus: Option<Pc>, opts: WitnessOptions, out: &mut impl Write) -> io::Result<()> {
+    fn indirect_sites(&self, names: &Names<'_>, focus: Option<Pc>, opts: WitnessOptions,
+        trace: Option<&crate::trace::Trace>, out: &mut impl Write) -> io::Result<()> {
         let mut missing = 0;
         for f in self.functions.iter().filter(|f| focus.is_none_or(|pc| f.entry == pc)) {
             let Some(sites) = &f.indirect_sites else { missing += 1; continue; };
@@ -309,6 +311,16 @@ impl Index {
                 if let Some(reason) = &site.reason { write!(out, " reason={reason}")?; }
                 for target in site.targets.iter().take(opts.limit()) { write!(out, " {target}")?; }
                 writeln!(out)?;
+                if let Some(edges) = trace.and_then(|trace| trace.edges.get(&site.source?.1)) {
+                    let mut observed = edges.iter().filter(|(edge, _)| edge.kind.matches(site.kind));
+                    for (edge, count) in observed.by_ref().take(opts.limit()) {
+                        write!(out, "  Corroborated ({}) -> {:#x} hit {count}×", crate::trace::PROVENANCE, edge.dst)?;
+                        if let Some(vptr) = edge.vptr { write!(out, " vptr={vptr:#x}")?; }
+                        writeln!(out)?;
+                    }
+                    let omitted = observed.count();
+                    if omitted > 0 { writeln!(out, "  {omitted} more observed witnesses")?; }
+                }
                 for writer in site.evidence.writers.iter().take(opts.limit()) {
                     let writer_name = FnName(names, names.indexed_functions().get(&writer.function).copied(), writer.function);
                     let at = writer.source.map_or_else(|| "no_pc".to_owned(), |pc| pc.to_string());

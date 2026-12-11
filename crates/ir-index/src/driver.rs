@@ -631,6 +631,16 @@ impl IndexOptions {
         &self, session: &mut WorkspaceSession, out: &mut impl Write, hardware: Option<HardwareNames<'_>>,
         image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
     ) -> Result<(), String> {
+        self.run_session_query_with_trace(session, out, hardware, image, overlay, None)
+    }
+
+    /// Optional trace is display-only, and independently bound to this index.
+    pub fn run_session_query_with_trace(
+        &self, session: &mut WorkspaceSession, out: &mut impl Write, hardware: Option<HardwareNames<'_>>,
+        image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
+        trace: Option<&crate::trace::Trace>,
+    ) -> Result<(), String> {
+        if let Some(trace) = trace { trace.check_image(&session.header().sha1)?; }
         if image.is_some() && !self.queries.iter().any(|(flag, _)| flag == "--global-struct") {
             return Err("guest image flags require --global-struct".into());
         }
@@ -638,7 +648,7 @@ impl IndexOptions {
         if self.queries.is_empty() {
             return session.query_with_options("--stats", None, out, project.as_ref(), hardware, self.query_options());
         }
-        let options = QueryOptions { image, overlay, ..self.query_options() };
+        let options = QueryOptions { image, overlay, trace, ..self.query_options() };
         for (flag, value) in &self.queries {
             session.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, options)?;
         }
@@ -646,7 +656,8 @@ impl IndexOptions {
     }
 
     fn query_options(&self) -> QueryOptions<'static> {
-        QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth, json: self.json, image: None, overlay: None }
+        QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth,
+            json: self.json, ..Default::default() }
     }
 
     pub fn publish(

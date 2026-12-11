@@ -41,6 +41,7 @@ pub enum OverlayProvenance {
     EvaluatedConstant,
     Rtti,
     DebugInfo,
+    ObservedHypothesis,
 }
 
 impl fmt::Display for OverlayProvenance {
@@ -51,6 +52,7 @@ impl fmt::Display for OverlayProvenance {
             Self::EvaluatedConstant => "evaluated-constant",
             Self::Rtti => "rtti",
             Self::DebugInfo => "debug-info",
+            Self::ObservedHypothesis => "observed-hypothesis",
         })
     }
 }

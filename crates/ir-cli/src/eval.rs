@@ -17,6 +17,8 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
     --entry TARGET [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--stop-at PC] [--inspect-mem REG[:LEN]]... [--smt-concretize REG]
     [--alloc TARGET [--free TARGET]] [common options]
+  or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX]
+    --snapshot FILE --snapshot-id ID [--entry TARGET] [--reg NAME=VALUE]... [--max-steps N]
   or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] --index INDEX
     --eval-call-sites TARGET [--force] [--max-total-steps N] [--max-sites N] [common options]
 
@@ -24,6 +26,7 @@ Common options: --max-steps N --assume-default-mxcsr --include-initial-data --fo
 Default: 100000 IR steps/run, 2000000 steps/batch, at most 256 sites. Buffers: 64 KiB each.
 Only immutable image data is mapped by default. Initial writable data and allocation are opt-in.
 --write-overlay saves observed bytes and decoded text from successful runs as presentation-only site notes.
+Snapshot memory and pointers are runtime addresses: place PIE/PE at the recorded module_base.
 A raw cartridge PC uses the ARM/Thumb pointer convention (set bit zero for Thumb).";
 
 pub(super) const MAX_STEPS: usize = 1_000_000;
@@ -138,6 +141,32 @@ impl SingleOptions {
     }
 }
 
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SnapshotOptions {
+    snapshot_id: String,
+    #[serde(default)]
+    regs: BTreeMap<String, Literal>,
+    #[serde(default = "default_steps")]
+    max_steps: usize,
+    #[serde(default, deserialize_with = "present")]
+    stop_at: Option<Literal>,
+    #[serde(default)]
+    inspect_mem: Vec<String>,
+}
+
+impl SnapshotOptions {
+    pub(super) fn evaluate(self, image: &Image, index: Option<&mut WorkspaceSession>,
+        trace: &ir_index::trace::Trace,
+    ) -> Result<Value, String> {
+        let opts = SingleOptions { entry: Literal::Number(0), regs: self.regs, buffers: BTreeMap::new(),
+            max_steps: self.max_steps, assume_default_mxcsr: false, stop_at: self.stop_at,
+            inspect_mem: self.inspect_mem, smt_concretize: None, include_initial_data: false };
+        opts.validate()?;
+        snapshot(image, index, trace, &self.snapshot_id, &opts, false)
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BatchOptions {
@@ -389,6 +418,7 @@ pub(crate) fn cartridge_elf(image: &Image) -> Result<Option<gba_image::Elf<'_>>,
 
 struct Resolver<'g, 'a, 'e> {
     guest: &'g Guest<'a, 'e>,
+    captured_code: Option<&'g [ir_index::trace::Memory]>,
     functions: BTreeMap<Address, Option<ResolvedFunction>>,
 }
 
@@ -398,7 +428,16 @@ impl CalleeResolver for Resolver<'_, '_, '_> {
         if self.functions.len() >= MAX_FUNCTIONS { return Ok(None); }
         // Do not fold memory: the sandbox must check every access against its own mappings.
         let resolved = eval_lift::body(entry, self.guest.abi.pointer_width, self.guest.x86(),
-            |at| self.guest.decode(entry, at))?;
+            |at| {
+                let unit = self.guest.decode(entry, at)?;
+                if let (Some(regions), Image::N64 { image, .. }, Some(unit)) =
+                    (self.captured_code, self.guest.image, &unit)
+                {
+                    let boot = crate::n64::image::BOOT_START + (at.pc - image.kernel_range().start) as usize;
+                    check_captured_code(regions, at.pc, &image.normalized[boot..boot + unit.len], "N64 ")?;
+                }
+                Ok(unit)
+            })?;
         self.functions.insert(entry, resolved.clone());
         Ok(resolved)
     }
@@ -501,8 +540,10 @@ fn contracts(guest: &Guest<'_, '_>, config: &SandboxConfig, initial_data: bool) 
         "initial_code_bytes":(initial_data && config.has_delay_slots).then_some(INITIAL_CODE),
         "initial_data_bytes":(initial_data && guest.x86()).then_some(INITIAL),
         "initial_data_copy_on_write":initial_data && guest.x86(),
-        "assume_default_mxcsr":config.assume_default_mxcsr, "stack_bytes":config.stack_size,
-        "register_home_bytes":guest.abi.call_stack_home, "max_call_depth":config.max_call_depth,
+        "assume_default_mxcsr":config.assume_default_mxcsr,
+        "stack_bytes":if config.captured_return.is_some() { 0 } else { config.stack_size },
+        "register_home_bytes":if config.captured_return.is_some() { 0 } else { guest.abi.call_stack_home },
+        "max_call_depth":config.max_call_depth,
         "undefined_status_is_not_observed":guest.x86(),
         "max_lifted_functions":MAX_FUNCTIONS, "stop_at":config.stop_at.map(Pc::from),
         "allocator":config.allocator.as_ref().map(|alloc| json!({"kind":"private-bump", "heap_base":alloc.heap_base,
@@ -551,15 +592,38 @@ struct Allocator {
 }
 
 pub(super) fn single(image: &Image, index: Option<&mut WorkspaceSession>, opts: &SingleOptions) -> Result<Value, String> {
-    single_with_allocator(image, index, opts, Allocator::default())
+    single_with_allocator(image, index, opts, Allocator::default(), None)
 }
 
-fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>, opts: &SingleOptions, allocator: Allocator) -> Result<Value, String> {
+fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>, opts: &SingleOptions,
+    allocator: Allocator, captured: Option<(&ir_index::trace::Snapshot, bool)>,
+) -> Result<Value, String> {
     if let Some(index) = &index { image.check_index(index.header())?; }
     let elf = cartridge_elf(image)?;
     let guest = Guest::new(image, elf.as_ref())?;
-    let entry = guest.select(&opts.entry, index.as_deref_mut())?;
     let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data)?;
+    if let Some((snapshot, _)) = captured { prepare_capture(&guest, &mut cfg, snapshot)?; }
+    let mut used = BTreeSet::new();
+    for (name, value) in &opts.regs {
+        let reg = guest.register(name)?;
+        bind(&cfg, &mut used, reg)?;
+        let bits = match value {
+            Literal::Text(text) => Bits::parse(reg.width, text)?,
+            Literal::Number(word) => number(reg, *word)?,
+        };
+        cfg.initial_regs.insert(reg.id, bits);
+    }
+    let entry = if let Some((snapshot, explicit)) = captured {
+        let raw = if matches!(image, Image::Real { .. }) {
+            cfg.initial_regs.get(&arch_gba::T).map_or(snapshot.entry,
+                |t| (snapshot.entry & !1) | t.low_u64())
+        } else { snapshot.entry };
+        let entry = guest.code_pc(raw, None)?;
+        if explicit && guest.select(&opts.entry, index.as_deref_mut())? != entry {
+            return Err("--entry does not match the captured snapshot entry".into());
+        }
+        entry
+    } else { guest.select(&opts.entry, index.as_deref_mut())? };
     if let Some(stop) = &opts.stop_at {
         let (pc, context) = coordinate(stop)?;
         // An untagged cartridge stop PC uses the entry's instruction mode.
@@ -576,16 +640,6 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
                 0x7100_0000_0000
             } else { 0x7100_0000 }, heap_size: 1 << 20 });
     }
-    let mut used = BTreeSet::new();
-    for (name, value) in &opts.regs {
-        let reg = guest.register(name)?;
-        bind(&cfg, &mut used, reg)?;
-        let bits = match value {
-            Literal::Text(text) => Bits::parse(reg.width, text)?,
-            Literal::Number(word) => number(reg, *word)?,
-        };
-        cfg.initial_regs.insert(reg.id, bits);
-    }
     for (name, buffer) in &opts.buffers {
         let reg = guest.register(name)?;
         bind(&cfg, &mut used, reg)?;
@@ -600,7 +654,8 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
     let concretize = opts.smt_concretize.as_deref().map(|reg| guest.register(reg)).transpose()?;
     cfg.observed_regs.extend(inspections.iter().map(|(reg, _)| reg.id));
     cfg.observed_regs.extend(concretize.iter().map(|reg| reg.id));
-    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new() };
+    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(),
+        captured_code: captured.map(|(snapshot, _)| snapshot.memory.as_slice()) };
     let body = resolver.resolve(entry)?.ok_or_else(|| format!("no executable body at {}", Pc::from(entry)))?;
     let run = sandbox::evaluate(&body.function, &body.provenance, entry, &cfg, &mut resolver)?;
     let checked = concretize.map(|reg| smt(&guest, &body, entry, &cfg, reg, &mut resolver));
@@ -615,6 +670,97 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
     // The stopping address is reported only when execution reached it.
     if run.verdict == Verdict::StoppedAtPc { result["stop_pc"] = json!(cfg.stop_at.map(Pc::from)); }
     Ok(result)
+}
+
+fn snapshot(image: &Image, index: Option<&mut WorkspaceSession>, trace: &ir_index::trace::Trace,
+    id: &str, opts: &SingleOptions, explicit_entry: bool,
+) -> Result<Value, String> {
+    name(id)?;
+    trace.check_image(image.digest())?;
+    if let Some(index) = &index { trace.check_image(&index.header().sha1)?; }
+    if trace.image_base != crate::trace_audit::image_base(image) || trace.module_base != trace.image_base {
+        return Err(format!("snapshot runtime base {:#x} does not match guest image base {:#x}; use --base for a relocatable image",
+            trace.module_base, crate::trace_audit::image_base(image)));
+    }
+    if !opts.buffers.is_empty() || opts.include_initial_data {
+        return Err("snapshot replay cannot map synthetic buffers or initial writable image data".into());
+    }
+    let capture = trace.snapshots.get(id).ok_or_else(|| format!("unknown trace snapshot id {id:?}"))?;
+    let mut result = single_with_allocator(image, index, opts, Allocator::default(), Some((capture, explicit_entry)))?;
+    result["snapshot_id"] = json!(id);
+    result["provenance"] = json!(ir_index::trace::PROVENANCE);
+    Ok(result)
+}
+
+fn check_captured_code(regions: &[ir_index::trace::Memory], pc: u64, code: &[u8], label: &str) -> Result<(), String> {
+    let end = pc + code.len() as u64;
+    let first = regions.partition_point(|r| r.addr + r.bytes.len() as u64 <= pc);
+    for region in regions[first..].iter().take_while(|r| r.addr < end) {
+        let start = region.addr.max(pc);
+        let stop = (region.addr + region.bytes.len() as u64).min(end);
+        let offset = (start - region.addr) as usize;
+        let code_offset = (start - pc) as usize;
+        let len = (stop - start) as usize;
+        if region.writable || region.bytes[offset..offset + len] != code[code_offset..code_offset + len] {
+            return Err(format!("snapshot memory overlaps {label}executable code at {start:#x} with writable or modified bytes"));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_capture(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, capture: &ir_index::trace::Snapshot) -> Result<(), String> {
+    let check = |pc, bytes| check_captured_code(&capture.memory, pc, bytes, "");
+    match guest.image {
+        Image::Elf(image) => {
+            for (pc, bytes) in image.executable_bytes() { check(pc, bytes)?; }
+        }
+        Image::Pe(image) => {
+            for (pc, bytes) in image.executable_bytes() { check(pc, bytes)?; }
+        }
+        Image::Real { bytes, .. } => check(gba_image::ROM, bytes)?,
+        // The flat boot payload has no executable segment map. Check actual
+        // instruction windows in the resolver, not adjacent mutable RDRAM.
+        Image::N64 { .. } => {}
+    }
+    let mut regs = BTreeSet::new();
+    for (name, value) in &capture.regs {
+        let reg = guest.register(name)?;
+        if !regs.insert(reg.id) { return Err(format!("duplicate architectural capture register {}", reg.name)); }
+        if Some(reg.id) != cfg.pc_reg {
+            cfg.initial_regs.insert(reg.id, Bits::parse(reg.width, value)?);
+        }
+    }
+    let word = |reg| cfg.initial_regs.get(&reg).ok_or("missing captured stack pointer or link register").map(Bits::low_u64);
+    let sp = word(cfg.sp_reg)?;
+    let raw = if let Some(link) = cfg.link_reg {
+        word(link)?
+    } else {
+        let mut bytes = [0; 8];
+        let width = usize::from(cfg.addr_bits / 8);
+        let mut addr = sp;
+        // The native return slot must come from the snapshot, not an image span.
+        for byte in &mut bytes[..width] {
+            let i = capture.memory.partition_point(|r| r.addr <= addr);
+            *byte = i.checked_sub(1).and_then(|i| {
+                let region = &capture.memory[i];
+                region.bytes.get(usize::try_from(addr - region.addr).ok()?)
+            }).copied().ok_or("captured return slot is unmapped")?;
+            addr = addr.checked_add(1).ok_or("captured return slot overflows")?;
+        }
+        match cfg.endian {
+            Endian::Little => u64::from_le_bytes(bytes),
+            Endian::Big => u64::from_be_bytes(bytes) >> (64 - cfg.addr_bits),
+        }
+    };
+    cfg.captured_return = Some(guest.code_pc(raw, None)?);
+    let mut remaining = MAX_MAPPED_BYTES - cfg.regions.iter().map(|r| r.bytes.len()).sum::<usize>();
+    for region in &capture.memory {
+        remaining = remaining.checked_sub(region.bytes.len()).ok_or("snapshot and image exceed the 128 MiB eval cap")?;
+        // The sandbox rejects overlaps, including any attempt to replace immutable bytes.
+        cfg.regions.push(MemoryRegion { start: region.addr, bytes: region.bytes.clone(), writable: region.writable,
+            name: "captured-memory".into() });
+    }
+    Ok(())
 }
 
 fn bind(cfg: &SandboxConfig, used: &mut BTreeSet<RegId>, reg: RegDesc) -> Result<(), String> {
@@ -719,7 +865,7 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         "max_bytes":MAX_BUFFER, "relative_offsets":"preserved"});
     contracts["declared_index_evidence"] = json!("conditional on indexed declarations; execution uses guest bytes");
     let target_provenance = target.as_ref().map(|row| EvidenceProvenance::from(&row.function));
-    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new() };
+    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(), captured_code: None };
     let mut body = None;
     let lifted_inputs = if target.is_none() && !sites.call_sites.is_empty() {
         body = Some(resolver.resolve(entry)?);
@@ -868,6 +1014,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         max_total_steps: default_total_steps(), max_sites: default_sites(), assume_default_mxcsr: false, include_initial_data: false };
     let mut allocator = Allocator::default();
     let (mut index, mut write_overlay, mut json) = (None, None, false);
+    let (mut snapshot_file, mut snapshot_id) = (None, None);
     let mut seen = BTreeSet::new();
     while let Some(flag) = args.next() {
         if image.take(&flag, &mut args)? { continue; }
@@ -880,6 +1027,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--index" => index = Some(value()?),
             "--write-overlay" => write_overlay = Some(value()?),
             "--entry" => single.entry = Literal::Text(value()?),
+            "--snapshot" => snapshot_file = Some(value()?),
+            "--snapshot-id" => snapshot_id = Some(value()?),
             "--eval-call-sites" => batch.target = value()?,
             "--reg" | "--buf" | "--buf-hex" => {
                 let pair = value()?;
@@ -915,14 +1064,26 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             overlay.image_base = Some(image.load_base());
             Ok::<_, String>((path, overlay))
         }).transpose()?;
-    let result = if seen.contains("--entry") && !seen.contains("--eval-call-sites") {
+    let result = if snapshot_file.is_some() || snapshot_id.is_some() {
+        if ["--eval-call-sites", "--alloc", "--free", "--max-total-steps", "--max-sites", "--force", "--smt-concretize"]
+            .iter().any(|flag| seen.contains(*flag)) {
+            return Err("snapshot replay cannot use call-site batch, allocator or SMT options".into());
+        }
+        let path = snapshot_file.as_deref().ok_or("--snapshot-id requires --snapshot")?;
+        let id = snapshot_id.as_deref().ok_or("--snapshot requires --snapshot-id")?;
+        let trace = crate::trace_audit::load_bound(path, Some(&image), None)?;
+        let explicit = seen.contains("--entry");
+        if !explicit { single.entry = Literal::Number(0); }
+        single.validate()?;
+        snapshot(&image, index.as_mut(), &trace, id, &single, explicit)?
+    } else if seen.contains("--entry") && !seen.contains("--eval-call-sites") {
         if ["--force", "--max-total-steps", "--max-sites"].iter().any(|&flag| seen.contains(flag)) {
             return Err("--force, --max-total-steps and --max-sites require --eval-call-sites".into());
         }
         if allocator.free.is_some() && allocator.alloc.is_none() { return Err("--free requires --alloc".into()); }
         for value in allocator.alloc.iter().chain(&allocator.free) { value.validate()?; }
         single.validate()?;
-        single_with_allocator(&image, index.as_mut(), &single, allocator)?
+        single_with_allocator(&image, index.as_mut(), &single, allocator, None)?
     } else if seen.contains("--eval-call-sites") && !seen.contains("--entry") {
         if !single.regs.is_empty() || !single.buffers.is_empty() || !single.inspect_mem.is_empty()
             || single.stop_at.is_some() || single.smt_concretize.is_some() || allocator.alloc.is_some() || allocator.free.is_some() {

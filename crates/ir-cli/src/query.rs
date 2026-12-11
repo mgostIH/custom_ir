@@ -16,11 +16,17 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     let mut image = ImageOptions::default();
     let mut overlay = OverlayOptions::default();
     let mut project = None;
+    let mut trace_path = None;
     let mut flags = Vec::new();
     while let Some(arg) = args.next() {
         if image.take(&arg, &mut args)? { continue; }
         if overlay.take(&arg, &mut args)? { continue; }
         match arg.as_str() {
+            "--trace" => {
+                if trace_path.replace(crate::overlay::argument(&arg, &mut args)?).is_some() {
+                    return Err("repeated --trace".into());
+                }
+            }
             "--batch" => {
                 if std::mem::replace(&mut batch, true) { return Err("repeated --batch".into()); }
             }
@@ -65,13 +71,14 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     let image = image.load()?;
     let mut session = open(&source, cache.as_deref())?;
     if let Some(image) = &image { image.check_index(session.header())?; }
+    let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_indexed(path, session.header())).transpose()?;
     let sidecar = overlay.load(project.as_deref().map(std::path::Path::new), Some(&session.header().sha1))?;
     if let Some(overlay) = &sidecar {
         overlay.check_base(image.as_ref().map(Image::load_base).or_else(|| crate::overlay::index_base(session.header())))?;
     }
     let run = |mut flags: Vec<String>, session: &mut WorkspaceSession, out: &mut dyn Write| {
         if let Some(project) = &project { flags.extend(["--project".into(), project.clone()]); }
-        session_query(&source, flags, session, image.as_ref(), sidecar.as_ref(), out)
+        session_query(&source, flags, session, image.as_ref(), sidecar.as_ref(), trace.as_ref(), out)
     };
     if batch {
         if !flags.is_empty() { return Err("--batch takes query flags on stdin, not on the command line".into()); }
@@ -124,14 +131,14 @@ fn query_args(source: &str, flags: Vec<String>) -> impl Iterator<Item = String> 
 }
 
 fn session_query(source: &str, flags: Vec<String>, session: &mut WorkspaceSession, image: Option<&Image>,
-    overlay: Option<&ir_index::overlay::Overlay>, mut out: &mut dyn Write,
+    overlay: Option<&ir_index::overlay::Overlay>, trace: Option<&ir_index::trace::Trace>, mut out: &mut dyn Write,
 ) -> Result<(), String> {
     let image = image.filter(|_| flags.iter().any(|flag| flag == "--global-struct"));
     let (options, _) = IndexOptions::peel(query_args(source, flags))?;
     let hardware = indexed_hardware(&session.header().isa);
     let preview = |at, len| image.and_then(|image| image.preview_at(at, len));
-    options.run_session_query_with_overlay(session, &mut out, hardware,
-        image.map(|_| &preview as &ir_index::display::ImageReader<'_>), overlay)
+    options.run_session_query_with_trace(session, &mut out, hardware,
+        image.map(|_| &preview as &ir_index::display::ImageReader<'_>), overlay, trace)
 }
 
 #[cfg(test)]

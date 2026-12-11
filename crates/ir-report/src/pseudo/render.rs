@@ -74,6 +74,7 @@ pub(super) struct Listing<'a, 'i, 'o> {
     pub(super) live_regs_in: Vec<BTreeSet<RegId>>,
     live_params: HashSet<ValueId>,
     noted_sites: RefCell<HashSet<Address>>,
+    trace_sites: RefCell<HashSet<Address>>,
 }
 
 #[allow(
@@ -173,6 +174,7 @@ pub(super) fn function<'i>(
         live_regs_in: Vec::new(),
         live_params: HashSet::new(),
         noted_sites: RefCell::default(),
+        trace_sites: RefCell::default(),
     };
     if !opts.strict {
         listing.plan_calls(observations.reads);
@@ -523,11 +525,13 @@ impl Listing<'_, '_, '_> {
             }
             write!(out, ")")?;
         }
-        writeln!(
+        write!(
             out,
             " {{ // @{:#x} (ctx {})",
             self.entry.pc, self.entry.context.0
         )?;
+        self.runtime_notes(out, self.entry)?;
+        writeln!(out)?;
         if let Some(comment) = self.overlay.and_then(|o| o.function_comment(self.entry)) {
             writeln!(out, "  // {}", note_text(comment))?;
         }
@@ -1251,6 +1255,7 @@ impl Listing<'_, '_, '_> {
                     if !self.opts.strict { self.noted_sites.borrow_mut().insert(src.address); }
                     write_site_notes(out, notes)?;
                 }
+                self.runtime_notes(out, src.address)?;
             }
             if self.opts.verbose {
                 let block = match site { Site::Inst(b, _) | Site::Term(b) => b };
@@ -1258,6 +1263,31 @@ impl Listing<'_, '_, '_> {
             }
         }
         Ok(started)
+    }
+
+    fn runtime_notes(&self, out: &mut impl Write, address: Address) -> io::Result<()> {
+        let Some(presentation) = self.input.supplements.trace else { return Ok(()); };
+        let trace = presentation.trace;
+        let hits = trace.hits.get(&address.pc);
+        let edges = trace.edges.get(&address.pc);
+        if hits.is_none() && edges.is_none() || !self.trace_sites.borrow_mut().insert(address) { return Ok(()); }
+        if let Some(hits) = hits { write!(out, " /* trace: hit {hits}× */")?; }
+        if let Some(edges) = edges {
+            let mut observed = edges.iter().filter(|(edge, _)| edge.kind != ir_index::trace::EdgeKind::DirectCall);
+            for (edge, count) in observed.by_ref().take(8) {
+                write!(out, " /* Corroborated ({}) -> {:#x} hit {count}×", ir_index::trace::PROVENANCE, edge.dst)?;
+                if let Some(vptr) = edge.vptr {
+                    write!(out, " vptr={vptr:#x}")?;
+                    if let Some(class) = presentation.classes.get(&vptr) {
+                        write!(out, " RTTI {}", note_text(class))?;
+                    }
+                }
+                write!(out, " */")?;
+            }
+            let omitted = observed.count();
+            if omitted > 0 { write!(out, " /* trace: {omitted} more observed witnesses */")?; }
+        }
+        Ok(())
     }
 
     fn site_notes(&self, address: Address) -> (Option<&str>, Option<&str>) {
@@ -1268,17 +1298,22 @@ impl Listing<'_, '_, '_> {
     }
 
     fn elided_site_notes(&self, out: &mut impl Write) -> io::Result<()> {
-        if self.opts.strict || self.overlay.is_none() { return Ok(()); }
+        if self.opts.strict || self.overlay.is_none() && self.input.supplements.trace.is_none() { return Ok(()); }
         let Some(provenance) = self.provenance else { return Ok(()); };
         let mut written = self.noted_sites.borrow_mut();
         for src in provenance.values().flat_map(|bundle| bundle.iter()) {
             if written.contains(&src.address) { continue; }
             let notes = self.site_notes(src.address);
-            if notes.0.is_none() && notes.1.is_none() { continue; }
+            let at = src.address;
+            let observed = self.input.supplements.trace.is_some_and(|p| !self.trace_sites.borrow().contains(&at)
+                && (p.trace.hits.contains_key(&at.pc) || p.trace.edges.get(&at.pc).is_some_and(|edges|
+                    edges.keys().any(|edge| edge.kind != ir_index::trace::EdgeKind::DirectCall))));
+            if notes.0.is_none() && notes.1.is_none() && !observed { continue; }
             written.insert(src.address);
             write!(out, "  // elided site @{:#x}", src.address.pc)?;
             if src.address.context != self.entry.context { write!(out, ":c{}", src.address.context.0)?; }
             write_site_notes(out, notes)?;
+            self.runtime_notes(out, at)?;
             writeln!(out)?;
         }
         Ok(())

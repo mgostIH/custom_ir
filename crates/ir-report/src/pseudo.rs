@@ -39,6 +39,13 @@ impl Default for PseudoOptions<'_> {
     }
 }
 
+/// Runtime witnesses and exact static RTTI address-point labels.
+#[derive(Clone, Copy)]
+pub struct TracePresentation<'a> {
+    pub trace: &'a ir_index::trace::Trace,
+    pub classes: &'a std::collections::BTreeMap<u64, String>,
+}
+
 /// Presentation-only labels. No method supplies a semantic fact or a proof.
 pub trait PresentationOverlay {
     fn function_name(&self, _entry: Address) -> Option<&str> {

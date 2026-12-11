@@ -58,6 +58,8 @@ pub struct Supplements<'a> {
     pub proved_receipts: Option<&'a BTreeMap<Address, String>>,
     /// Matched snapshot for report-only callee evidence in brief output.
     pub index: Option<&'a crate::brief::CalleeIndex>,
+    /// Runtime observations for pseudo comments only.
+    pub trace: Option<crate::pseudo::TracePresentation<'a>>,
     /// Explicit L3 analysis projection. Receipt evidence is not an implicit runtime replacement.
     pub summary: Option<&'a ir_analysis::view::SummaryLog<'a>>,
     pub saturation: Option<&'a BTreeMap<Address, SaturationCounts>>,

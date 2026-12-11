@@ -20,6 +20,7 @@ pub(crate) struct Options<'a> {
     pub smt_prune: bool,
     pub index: Option<&'a CalleeIndex>,
     pub overlay: Option<&'a Overlay>,
+    pub trace: Option<ir_report::pseudo::TracePresentation<'a>>,
 }
 
 pub(crate) fn render(out: &mut impl Write, image: &Image, mut session: Option<&mut WorkspaceSession>,
@@ -148,7 +149,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, mut session: Option<&m
         discovery: &discovery, view, functions: &prepared.functions, provenance: &prepared.provenance, analysis: &analysis,
         memory: ir_passes::MemoryContract::Normal, frame, limits,
         supplements: Supplements { names: Some(&names), reg_names: Some(&reg), index: options.index,
-            report_roots: Some(&roots), ..Default::default() },
+            report_roots: Some(&roots), trace: options.trace, ..Default::default() },
     };
     if options.format == Format::IrJson { return ir_report::ir_json::write(out, &input).map_err(|e| e.to_string()); }
     super::write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {

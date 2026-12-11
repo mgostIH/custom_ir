@@ -352,6 +352,11 @@ impl Executable {
         }))
     }
 
+    pub(crate) fn executable_bytes(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+        self.sections.iter().filter(|section| section.flags & EXECUTE != 0)
+            .map(|section| (self.base + u64::from(section.start), section.bytes.as_slice()))
+    }
+
     pub(crate) fn initial_data_spans(&self) -> Vec<(u64, &[u8])> {
         self.memory_spans(self.initial_data.iter().copied())
     }

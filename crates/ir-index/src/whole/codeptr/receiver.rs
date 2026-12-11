@@ -398,7 +398,7 @@ mod tests {
         let joined = super::super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
             &entry, &|pc| entry(at(pc)), Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
         let row = &joined.records[&owner][0];
-        assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot"));
+        assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot_complete_scan"));
         assert_eq!(row.targets, [owner.into(), at(0x4040).into()]);
         assert!(row.evidence.conditions.open_call_preservation);
         Ok(())
@@ -480,7 +480,7 @@ mod tests {
             let joined = super::super::join(&collected, &trampolines, &entry, &entry_pc, Some(&image),
                 &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
             let row = &joined.records[&owner][0];
-            let reason = if scoped { "receiver_scoped_readonly_dispatch_slot" } else { "slot_of_stored_readonly_tables" };
+            let reason = if scoped { "receiver_scoped_readonly_dispatch_slot_complete_scan" } else { "slot_of_stored_readonly_tables" };
             assert_eq!(row.reason.as_deref(), Some(reason), "{contract:?}: {save}");
             assert_eq!(row.evidence.conditions.stack_frame, scoped);
             let expected = [owner, installed].map(ir_analysis::Pc::from);

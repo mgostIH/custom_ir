@@ -241,6 +241,12 @@ fn emit(
         queried.extend(requests);
     }
     let input = Input { supplements: Supplements { focus: &queried, ..input.supplements }, ..input };
+    let trace = options.trace_path.as_deref().map(|path| ir_index::trace::Trace::load(std::path::Path::new(path),
+        input.image.digest.ok_or("--trace requires an image SHA-1")?,
+        crate::trace_audit::report_base(input.isa, input.image.origin).ok_or("cannot determine image base for --trace")?)).transpose()?;
+    let input = Input { supplements: Supplements { trace: trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation {
+        trace, classes: &options.trace_classes,
+    }), ..input.supplements }, ..input };
     let overlay = options.overlay.load(options.index.project.as_deref(), input.image.digest)?;
     if let Some(overlay) = &overlay {
         let base = if input.isa == "x86" { crate::overlay::placement(input.image.origin) } else { Some(0) };
@@ -338,25 +344,31 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
     }
     let mut args = args.into_iter();
     let mut overlay = crate::overlay::Options::default();
+    let mut trace_path = None;
     let mut forwarded = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--" { forwarded.push(arg); forwarded.extend(args); break; }
+        if arg == "--trace" {
+            if trace_path.replace(crate::overlay::argument(&arg, &mut args)?).is_some() { return Err("repeated --trace".into()); }
+            continue;
+        }
         if !overlay.take(&arg, &mut args)? { forwarded.push(arg); }
     }
     let (index, rest) = IndexOptions::peel(forwarded)?;
     if let Some(path) = &index.query_index {
-        if overlay.path.is_some() || overlay.allow_mismatch || index.project.is_some() {
+        if overlay.path.is_some() || overlay.allow_mismatch || index.project.is_some() || trace_path.is_some() {
             let mut session = ir_index::WorkspaceSession::open(path)?;
             let presence = overlay.load(index.project.as_deref(), Some(&session.header().sha1))?;
             if let Some(overlay) = &presence { overlay.check_base(crate::overlay::index_base(session.header()))?; }
             let hardware = indexed_hardware(&session.header().isa);
-            return index.run_session_query_with_overlay(&mut session, out, hardware, None, presence.as_ref());
+            let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_indexed(path, session.header())).transpose()?;
+            return index.run_session_query_with_trace(&mut session, out, hardware, None, presence.as_ref(), trace.as_ref());
         }
         index.run_query_with_names(out, dossier::indexed_hardware)?;
         return Ok(());
     }
     let project = index.project.as_deref().map(ir_analysis::project::Project::load).transpose()?;
-    let (source, mut options) = options::parse(rest.into_iter(), Options { index, project, overlay, ..Default::default() })?;
+    let (source, mut options) = options::parse(rest.into_iter(), Options { index, project, overlay, trace_path, ..Default::default() })?;
     if options.use_summaries && let Some(project) = &mut options.project { keep_unshadowed_summaries(project); }
     if matches!(source, Source::Hardware { .. }) && options.index.index_out.is_some() {
         return Err("--hardware does not build an index; use --real or --rom with --index-all/--index-out".into());

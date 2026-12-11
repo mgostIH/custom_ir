@@ -16,6 +16,7 @@ pub mod scorecard;
 mod session;
 pub use session::WorkspaceSession;
 pub mod symbol;
+pub mod trace;
 pub mod whole;
 
 use ir_analysis::{Pc, project::Annotations};

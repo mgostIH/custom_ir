@@ -35,6 +35,7 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-js
                      --root-only: print only root bodies; with --index, do not lift nonroot bodies.\n\
                      --pseudo-strict: retain L1 statements and control flow in pseudo output.\n\
                      --smt-prune: prove dead branches and constant values in non-strict pseudo only.\n\
+                     --trace FILE: image-bound observed witnesses for --format pseudo.\n\
                      --overlay PATH: presentation-only names and notes (default: project overlay.json).\n\
                      --allow-sha1-mismatch: explicitly accept an overlay for a different image.\n\
                      --immutable-boot-payload: assume mapped payload bytes never change (ROM input only).\n\
@@ -67,6 +68,7 @@ struct Scan<'a> {
     proved: &'a ir_analysis::project::ProvedBodies,
     index: Option<&'a brief::CalleeIndex>,
     overlay: Option<&'a ir_index::overlay::Overlay>,
+    trace: Option<ir_report::pseudo::TracePresentation<'a>>,
 }
 
 impl Scan<'_> {
@@ -253,6 +255,7 @@ fn inspect(
         index: scan.index, assume_aligned_loads: output.aligned, emit_ir: output.emit_ir,
         report_roots: output.root_only.then_some(roots),
         summary: prepared.summary.as_ref(),
+        trace: scan.trace,
         ..Default::default()
     };
     if output.emit_ir && output.format == Format::Text {
@@ -342,6 +345,7 @@ pub fn run(
     let (mut strict, mut root_only) = (false, false);
     let mut smt_prune = false;
     let mut overlay = crate::overlay::Options::default();
+    let mut trace_path = None;
     let mut seed_parameter_tables = false;
     let mut aligned = false;
     let mut slices = Vec::new();
@@ -371,6 +375,7 @@ pub fn run(
             Some("--smt-prune") if !smt_prune => smt_prune = true,
             Some("--root-only") if !root_only => root_only = true,
             Some("--overlay") if overlay.path.is_none() => overlay.path = Some(args.next().ok_or("--overlay requires a path")?.into()),
+            Some("--trace") if trace_path.is_none() => trace_path = Some(PathBuf::from(args.next().ok_or("--trace requires a path")?)),
             Some("--allow-sha1-mismatch") if !overlay.allow_mismatch => overlay.allow_mismatch = true,
             Some("--immutable-boot-payload") if !immutable => immutable = true,
             Some("--index-seed-parameter-tables") if !seed_parameter_tables => seed_parameter_tables = true,
@@ -458,6 +463,7 @@ pub fn run(
     if (root_only || index_file.is_some()) && !matches!(output.format, Format::Brief | Format::Pseudo | Format::IrJson) {
         return Err("--root-only and --index require --format brief, pseudo or ir-json".into());
     }
+    if trace_path.is_some() && output.format != Format::Pseudo { return Err("--trace requires --format pseudo".into()); }
     if strict && output.format != Format::Pseudo { return Err("--pseudo-strict requires --format pseudo".into()); }
     if smt_prune && (output.format != Format::Pseudo || strict || index.index_out.is_some()) {
         return Err("--smt-prune requires --format pseudo without --pseudo-strict or indexing".into());
@@ -630,8 +636,11 @@ pub fn run(
     }
     let overlay = overlay.load(index.project.as_deref(), image.digest)?;
     if let Some(overlay) = &overlay { overlay.check_base(Some(0))?; }
+    let trace = trace_path.as_deref().map(|path| ir_index::trace::Trace::load(path, image.digest.ok_or("--trace requires image digest")?, 0)).transpose()?;
+    let classes = BTreeMap::new();
     let scan = Scan { image, project, rom, frame, bound: bound.as_ref(), proved: &proved,
-        index: matched.as_ref(), overlay: overlay.as_ref() };
+        index: matched.as_ref(), overlay: overlay.as_ref(),
+        trace: trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes }) };
     let mut roots = vec![root];
     if let Some(project) = project && (entry.is_none() || index.index_out.is_some()) {
         roots.extend(project.entries.keys().copied().filter(|&addr| addr != root));

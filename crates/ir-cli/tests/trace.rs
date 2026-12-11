@@ -1,0 +1,198 @@
+use std::{fs, path::{Path, PathBuf}};
+
+use ir_analysis::Pc;
+use ir_index::{Completeness, FunctionSummary, Header, Index, IndirectRecord, SiteKind, SiteOrigin};
+use serde_json::{Value, json};
+
+#[path = "support/eval_elf.rs"]
+#[allow(dead_code, reason = "this test uses the executable fixture and CLI runner")]
+mod fixture;
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        let parent = std::env::temp_dir();
+        Self((0..).map(|id| parent.join(format!("custom-ir-trace-{}-{id}", std::process::id())))
+            .find(|dir| match fs::create_dir(dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("create test workspace: {e}"),
+            }).expect("temporary directory"))
+    }
+}
+impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+fn path(p: &Path) -> &str { p.to_str().expect("UTF-8 path") }
+
+#[test]
+fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
+    let scratch = Scratch::new();
+    let index = scratch.0.join("sites.jsonl");
+    let trace = scratch.0.join("runtime.ndjson");
+    let sha = "f".repeat(40);
+    let site = |src: u64, completeness, reason: Option<&str>, targets: &[u64]| IndirectRecord {
+        block: None, source: Some(Pc(0, 0x5000 + src)), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
+        completeness, location: None, reason: reason.map(str::to_owned),
+        targets: targets.iter().map(|rva| Pc(0, 0x5000 + rva)).collect(), evidence: Default::default(),
+    };
+    use Completeness::{Corroborated, Exhaustive, Open};
+    let narrowed = |src| site(src, Corroborated, Some("receiver_scoped_readonly_dispatch_slot"), &[31]);
+    let mut truncated = narrowed(7);
+    truncated.evidence.writers_truncated = true;
+    let capped = |src, completeness, reason| {
+        let mut row = site(src, completeness, reason, &[30]);
+        row.evidence.writers_truncated = true;
+        row
+    };
+    let sites = vec![site(1, Exhaustive, None, &[30]), site(2, Corroborated, None, &[31]),
+        site(3, Open, None, &[]), capped(5, Exhaustive, None), narrowed(6), truncated,
+        capped(8, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_complete_scan")),
+        capped(9, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan")),
+        capped(10, Corroborated, Some("receiver_corroborated_leaf_vtable"))];
+    let mut archive = Index { header: Header { isa: "x86".into(), abi: "sysv".into(), sha1: sha.clone(), view: "canonical".into(),
+        contracts: vec!["test image at base 0x5000: mapped".into()] }, functions: vec![FunctionSummary {
+            name: "owner".into(), entry: Pc(0, 0x5000), indirect_sites: Some(sites), ..Default::default()
+        }, FunctionSummary {
+            name: "other_owner".into(), entry: Pc(0, 0x5010),
+            indirect_sites: Some(vec![site(1, Exhaustive, None, &[40])]), ..Default::default()
+        }], ..Default::default() };
+    let write = |archive: &Index| archive.write(fs::File::create(&index).expect("index")).expect("write index");
+    write(&archive);
+    let header = json!({"trace_version":1,"image_sha1":sha,"module_base":"0x9000"});
+    let mut rows = format!("{header}\n");
+    let edge = |src, dst, kind| format!("{}\n", json!({"kind":"edge","src_rva":src,"dst_rva":dst,"edge_kind":kind,"count":1}));
+    for (src, dst) in [(1, 30), (2, 31), (3, 32), (4, 33), (7, 35)] { rows += &edge(src, dst, "indirect_call"); }
+    rows += &edge(5, 33, "direct_call");
+    fs::write(&trace, &rows).expect("trace");
+    let args = ["trace-audit", path(&index), path(&trace), "--base", "0x5000", "--format", "json"];
+    let clean = fixture::invoke(&args);
+    assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
+    let report: Value = serde_json::from_slice(&clean.stdout).expect("audit JSON");
+    assert_eq!(report["counts"], json!({"matched_closed":1,"matched_corroborated":1,"newly_witnessed_open":2,
+        "unmatched_site":1,"discrepancies":0}));
+    let query = fixture::invoke(&["query", path(&index), "--indirect-sites", "--trace", path(&trace)]);
+    assert!(query.status.success(), "{}", String::from_utf8_lossy(&query.stderr));
+    let query = String::from_utf8(query.stdout).expect("query text");
+    assert!(query.contains("0x5003/ctx0 ComputedCall Field Open targets=0\n  Corroborated (observed-trace) -> 0x5020 hit 1×"), "{query}");
+    rows += &edge(5, 33, "indirect_call");
+    rows += &edge(6, 34, "indirect_call");
+    for (src, dst) in [(8, 35), (9, 36), (10, 37)] { rows += &edge(src, dst, "indirect_call"); }
+    fs::write(&trace, rows).expect("write contradictions");
+    let fail = fixture::invoke(&args[..5]);
+    assert_eq!(fail.status.code(), Some(1));
+    let text = String::from_utf8(fail.stdout).expect("audit text");
+    assert_eq!(text.matches("DISCREPANCY (observed-trace)").count(), 4, "{text}");
+    assert!(text.contains("Closed (Exhaustive)") && text.contains("RTTI/receiver-scoped"), "{text}");
+    archive.header.contracts.push(ir_index::whole::rtti::TRUNCATED_NOTE.into());
+    write(&archive);
+    let partial = fixture::invoke(&args);
+    let report: Value = serde_json::from_slice(&partial.stdout).expect("audit JSON");
+    assert_eq!(report["counts"]["discrepancies"], 4, "{report}");
+    assert_eq!(report["counts"]["newly_witnessed_open"], 3, "{report}");
+    for target in [0x5021, 0x5022, 0x5023, 0x5025] {
+        assert!(report["edges"].as_array().expect("edges").iter()
+            .any(|row| row["target"] == target && row["status"] == "discrepancy"), "{report}");
+    }
+}
+
+#[test]
+fn an_imported_register_hypothesis_can_be_refuted_by_check() {
+    use ir_index::overlay::{HypothesisStatus, Overlay, OverlayProvenance};
+    let scratch = Scratch::new();
+    let image = scratch.0.join("fixture.elf");
+    let trace = scratch.0.join("observations.json");
+    let overlay = scratch.0.join("overlay.json");
+    let bytes = fixture::image();
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&image, bytes).expect("image");
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{
+        "kind":"observation","entry_rva":"0x401180","site_rva":"0x401183","reg_ranges":{"rax":[11,19]},"non_null_regs":["rax"]
+    }]}).to_string()).expect("trace");
+    let args = ["overlay", "import-trace", "--trace", path(&trace), "--overlay", path(&overlay), "--image-sha1", &sha,
+        "--base", "0", "--overlay-base", "0"];
+    let import = fixture::invoke(&args);
+    assert!(import.status.success(), "{}", String::from_utf8_lossy(&import.stderr));
+    let second = fixture::invoke(&args);
+    assert!(String::from_utf8_lossy(&second.stdout).contains("imported 0 observed-hypothesis"));
+    let metadata = Overlay::read(&overlay).expect("imported overlay");
+    assert_eq!(metadata.hypotheses.len(), 2);
+    for hypothesis in &metadata.hypotheses {
+        assert_eq!(hypothesis.status, HypothesisStatus::Hypothesis);
+        assert_eq!(hypothesis.provenance, OverlayProvenance::ObservedHypothesis);
+        assert_eq!(hypothesis.claim["site"], "0x401183");
+        let reg = hypothesis.claim["reg"].as_str().expect("register");
+        let query = if hypothesis.kind == "non-null" { format!("return:{reg}!=0") } else {
+            let min = hypothesis.claim["min"].as_str().expect("min");
+            let max = hypothesis.claim["max"].as_str().expect("max");
+            format!("return:{reg}>={min} && {reg}<={max}")
+        };
+        let check = fixture::invoke(&["check", "--elf", path(&image), "--entry", &hypothesis.entry,
+            "--assert", &query, "--format", "json"]);
+        let report: Value = serde_json::from_slice(&check.stdout).expect("check JSON");
+        assert_eq!(check.status.code(), Some(1), "{report}");
+        assert_eq!(report["verdict"], "refuted", "{report}");
+    }
+}
+
+#[test]
+fn gba_trace_rva_base_does_not_bind_overlay_to_the_rom_window() {
+    let scratch = Scratch::new();
+    let rom = scratch.0.join("fixture.gba");
+    let trace = scratch.0.join("trace.json");
+    let overlay = scratch.0.join("overlay.json");
+    let mut bytes = vec![0; 0x104];
+    bytes[0x100..].copy_from_slice(&[0x2a, 0x20, 0x70, 0x47]);
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&rom, bytes).expect("ROM");
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":"0x08000000","records":[{
+        "kind":"observation","entry_rva":"0x100","reg_ranges":{},"non_null_regs":["r0"]
+    }]}).to_string()).expect("trace");
+    let common = ["overlay","import-trace","--trace",path(&trace),"--overlay",path(&overlay)];
+    for (extra, placement) in [
+        (&["--image-sha1",&sha,"--base","08000000","--overlay-base","0"][..], Some(0)),
+        (&["--real",path(&rom)][..], Some(0)),
+    ] {
+        let run = fixture::invoke(&[&common[..], extra].concat());
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let imported = ir_index::overlay::Overlay::read(&overlay).expect("overlay");
+        assert_eq!(imported.image_base, placement);
+        assert_eq!(imported.hypotheses[0].entry, "0x8000100");
+    }
+    for args in [
+        &["mcp","--real",path(&rom),"--overlay",path(&overlay)][..],
+        &["inspect","--rom",path(&rom),"--thumb","--entry","0x08000100","--format","pseudo","--overlay",path(&overlay)][..],
+    ] {
+        let run = fixture::invoke(args);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    }
+}
+
+#[test]
+fn sha_only_trace_import_cannot_mix_overlay_placements() {
+    let scratch = Scratch::new();
+    let trace = scratch.0.join("trace.json");
+    let overlay = scratch.0.join("overlay.json");
+    let sha = "a".repeat(40);
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":"0x9000","records":[{
+        "kind":"observation","entry_rva":"0x100","reg_ranges":{},"non_null_regs":["rax"]
+    }]}).to_string()).expect("trace");
+    let common = ["overlay","import-trace","--trace",path(&trace),"--overlay",path(&overlay),"--image-sha1",&sha];
+    let call = |extra: &[&str]| fixture::invoke(&[&common[..], extra].concat());
+    let missing = call(&["--base","5000"]);
+    assert!(!missing.status.success() && String::from_utf8_lossy(&missing.stderr).contains("--overlay-base HEX"));
+    assert!(!overlay.exists());
+    let first = call(&["--base","5000","--overlay-base","5000"]);
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    let before = fs::read(&overlay).expect("bound overlay");
+    for extra in [&["--base","6000"][..], &["--base","6000","--overlay-base","5000"][..],
+        &["--base","6000","--overlay-base","6000"][..], &["--base","6000","--overlay-base","0"][..]] {
+        let wrong = call(extra);
+        assert!(!wrong.status.success(), "mixed two placements: {extra:?}");
+        assert_eq!(fs::read(&overlay).expect("unchanged overlay"), before);
+    }
+    let same = call(&["--base","5000","--overlay-base","5000"]);
+    assert!(same.status.success(), "{}", String::from_utf8_lossy(&same.stderr));
+    let bound = ir_index::overlay::Overlay::read(&overlay).expect("bound overlay");
+    assert_eq!(bound.image_base, Some(0x5000));
+    assert_eq!(bound.hypotheses[0].entry, "0x5100");
+    assert_eq!(bound.hypotheses.len(), 1);
+}

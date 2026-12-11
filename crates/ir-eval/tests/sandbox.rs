@@ -134,7 +134,7 @@ fn win64_home_area_preserves_opaque_rbx() -> Result<(), String> {
         start: sp + 40,
         bytes: vec![0; 8],
         writable: true,
-        name: "ABI register home area".into(),
+        name: "adjacent writable mapping".into(),
     });
     let run = |offset, align| {
         let f = parse(&format!(
@@ -158,9 +158,12 @@ entry:
     assert_eq!(restored.state.memory.read_memory(sp + 8, 32), Some(&[0; 24][..]));
     assert_eq!(restored.state.memory.read_memory(sp + 32, 8), Some(&[][..]));
     assert_eq!(restored.state.memory.read_memory(sp + 40, 8), Some(&[0; 8][..]));
-    for (offset, align) in [(36, 1), (40, 8)] {
-        let rejected = run(offset, align)?;
-        assert!(matches!(rejected.verdict, Verdict::UnmodeledEvent { detail, .. } if detail.contains("--reg rbx=")));
+    for (offset, align, prefix) in [(36, 1, 28), (40, 8, 32)] {
+        let spill = run(offset, align)?;
+        assert_eq!(spill.verdict, Verdict::Returned);
+        assert!(!spill.state.registers.contains_key(&rbx));
+        assert_eq!(spill.state.memory.read_memory(sp + 8, 32), Some(&[0; 32][..prefix]));
+        assert_eq!(spill.state.memory.read_memory(sp + offset, 8), Some(&[][..]));
     }
     Ok(())
 }
@@ -462,6 +465,37 @@ done:
             }
         );
     }
+    Ok(())
+}
+
+#[test]
+fn bump_allocation_clears_opaque_spills_only_in_the_zeroed_range() -> Result<(), String> {
+    let f = parse(&format!("fn @f() -> () {{
+entry:
+    %saved: bv64 = read_reg[3, bv64]
+    write_mem[bv64, le, align=8] 0x4000:bv64, %saved
+    write_mem[bv64, le, align=8] 0x4010:bv64, %saved
+{}
+    call 3:bv32, 0x8000:bv64, done
+done:
+    %ptr: bv64 = read_reg[5, bv64]
+    %zero: bv64 = read_mem[bv64, le, align=8] %ptr
+    write_reg[4, bv64] %zero
+{}
+}}", call_setup(64, "alloc", 0x1004), machine_return(64)))?;
+    let mut config = abi(64);
+    config.callee_saved.insert(RegId(3), Width::B64);
+    config.initial_regs.insert(SIZE, bits(64, 8));
+    config.allocator = Some(BumpAllocatorConfig {
+        alloc_entries: vec![at(0x8000)], free_entries: vec![], size_arg_reg: SIZE,
+        result_reg: RESULT, heap_base: 0x4000, heap_size: 64,
+    });
+    let provenance = sites(&[(Site::Term(BlockId(0)), 0x1000)]);
+    let run = evaluate(&f, &provenance, at(0x1000), &config, &mut NoCallees)?;
+    assert_eq!(run.verdict, Verdict::Returned);
+    assert_eq!(run.state.registers[&OUTPUT], bits(64, 0));
+    assert_eq!(run.state.memory.read_memory(0x4000, 8), Some(&[0; 8][..]));
+    assert_eq!(run.state.memory.read_memory(0x4010, 8), Some(&[][..]));
     Ok(())
 }
 

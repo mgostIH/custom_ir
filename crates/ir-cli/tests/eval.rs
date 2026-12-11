@@ -457,3 +457,145 @@ fn batch_provenance_and_eligibility_are_visible_in_json_and_text() {
     assert!(output.lines().any(|line| line.contains("first_caller") && line.contains(&flags.to_string())
         && line.ends_with("call_args_truncated=true")), "{output}");
 }
+
+#[test]
+fn trace_snapshot_replays_stack_and_heap_but_never_fills_memory_holes() {
+    let fixture = Fixture::new(false);
+    let bytes = fixture::image();
+    let digest: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let path = fixture.dir.join("snapshot.json");
+    let write = |sha: &str| fs::write(&path, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{
+        "kind":"snapshot","id":"live","entry_rva":"0x4012a0","regs":{"rsp":"0x800008","rdi":"0x900000"},
+        "memory":[{"addr":"0x800008","bytes_hex":"1000400000000000","writable":true},
+                  {"addr":"0x900000","bytes_hex":"2a33","writable":false}]
+    }]}).to_string()).expect("write trace");
+    write(&digest);
+    let args = ["--snapshot", text(&path), "--snapshot-id", "live"];
+    let replay = fixture.checked(&args);
+    assert_eq!(replay["verdict"]["kind"], "Returned", "{replay}");
+    assert_eq!(replay["final_regs"]["rax"], "0x2a");
+    assert_eq!(replay["final_regs"]["rsp"], "0x800010");
+    let replay = fixture.checked(&[&args[..], &["--reg", "rdi=0x900001"]].concat());
+    assert_eq!(replay["final_regs"]["rax"], "0x33");
+    let replay = fixture.checked(&[&args[..], &["--reg", "rdi=0x900002"]].concat());
+    assert_eq!(replay["verdict"]["kind"], "UnmappedRead", "{replay}");
+    assert_eq!(replay["verdict"]["address"], 0x900002);
+    write(&"0".repeat(40));
+    let wrong = fixture.eval(&args);
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("image_sha1 mismatch"));
+}
+
+#[test]
+fn trace_snapshot_n64_uses_only_captured_mutable_boot_ram() {
+    let fixture = Fixture::new(false);
+    let rom = fixture.dir.join("snapshot.z64");
+    let trace = fixture.dir.join("snapshot.json");
+    let mut bytes = vec![0; 0x1010];
+    for (offset, word) in [(0, 0x8037_1240u32), (8, 0x8000_4200), (0x1000, 0x8c82_000c), // lw v0,12(a0)
+        (0x1004, 0x03e0_0008), (0x100c, 17)] {
+        bytes[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&rom, bytes).expect("ROM");
+    for (memory, kind) in [(json!([]), "UnmappedRead"), (json!([{
+        "addr":"0xffffffff8000420c","bytes_hex":"0000002a","writable":true
+    }]), "Returned")] {
+        fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{
+            "kind":"snapshot","id":"entry","entry_rva":"0xffffffff80004200","memory":memory,
+            "regs":{"a0":"0xffffffff80004200","sp":"0xffffffff80006000","ra":"0xffffffff80005000"}
+        }]}).to_string()).expect("trace");
+        let run = fixture::invoke(&["eval","--n64",text(&rom),"--snapshot",text(&trace),"--snapshot-id","entry","--format","json"]);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let result: Value = serde_json::from_slice(&run.stdout).expect("verdict");
+        assert_eq!(result["verdict"]["kind"], kind, "{result}");
+        if kind == "Returned" { assert_eq!(result["final_regs"]["$v0"], "0x2a", "{result}"); }
+        else { assert_eq!(result["verdict"]["address"], json!(0xffff_ffff_8000_420cu64)); }
+    }
+    let args = ["eval","--n64",text(&rom),"--snapshot",text(&trace),"--snapshot-id","entry","--format","json"];
+    for (insn, writable, valid) in [("8c82000c", false, true), ("24020063", false, false), ("8c82000c", true, false)] {
+        fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{
+            "kind":"snapshot","id":"entry","entry_rva":"0xffffffff80004200",
+            "memory":[{"addr":"0xffffffff80004200","bytes_hex":insn,"writable":writable},
+                {"addr":"0xffffffff8000420c","bytes_hex":"0000002a","writable":true}],
+            "regs":{"a0":"0xffffffff80004200","sp":"0xffffffff80006000","ra":"0xffffffff80005000"}
+        }]}).to_string()).expect("trace");
+        let run = fixture::invoke(&args);
+        assert_eq!(run.status.success(), valid, "{}", String::from_utf8_lossy(&run.stderr));
+        if valid {
+            let result: Value = serde_json::from_slice(&run.stdout).expect("verdict");
+            assert_eq!(result["final_regs"]["$v0"], "0x2a");
+        } else {
+            assert!(String::from_utf8_lossy(&run.stderr).contains("overlaps N64 executable code at 0xffffffff80004200"));
+        }
+    }
+}
+
+#[test]
+fn trace_snapshot_rejects_modified_and_writable_rwx_elf_code() {
+    let fixture = Fixture::new(false);
+    let trace = fixture.dir.join("snapshot.json");
+    let mut elf = fixture::image();
+    elf[68] = 7; // Read, write and execute on the first PT_LOAD.
+    elf[0x1150..0x1156].copy_from_slice(&[0xb8, 17, 0, 0, 0, 0xc3]); // mov eax,17; ret
+    let sha: String = arch_common::image_sha1(&elf).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&fixture.elf, elf).expect("ELF");
+    let args = ["--snapshot",text(&trace),"--snapshot-id","entry"];
+    for (insn, writable, valid) in [("b811000000c3", false, true), ("b82a000000c3", false, false), ("b811000000c3", true, false)] {
+        fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{
+            "kind":"snapshot","id":"entry","entry_rva":"0x401150","regs":{"rsp":"0x800008"},
+            "memory":[{"addr":"0x401150","bytes_hex":insn,"writable":writable},
+                {"addr":"0x800008","bytes_hex":"1000400000000000","writable":true}]
+        }]}).to_string()).expect("trace");
+        let run = fixture.eval(&args);
+        assert_eq!(run.status.success(), valid, "{}", String::from_utf8_lossy(&run.stderr));
+        if valid {
+            let result: Value = serde_json::from_slice(&run.stdout).expect("verdict");
+            assert_eq!(result["final_regs"]["rax"], "0x11");
+        } else {
+            assert!(String::from_utf8_lossy(&run.stderr).contains("overlaps executable code at 0x401150"));
+        }
+    }
+}
+
+#[test]
+fn opaque_snapshot_spill_respects_captured_stack_permissions() {
+    let fixture = Fixture::new(false);
+    let trace = fixture.dir.join("snapshot.json");
+    let mut elf = fixture::image();
+    elf[0x1180..0x1184].copy_from_slice(&[0x53, 0x5b, 0xc3, 0x90]); // push rbx; pop rbx; ret
+    let sha: String = arch_common::image_sha1(&elf).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&fixture.elf, elf).expect("ELF");
+    for (writable, kind) in [(false, "ReadOnlyWrite"), (true, "Returned")] {
+        fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{
+            "kind":"snapshot","id":"entry","entry_rva":"0x401180","regs":{"rsp":"0x800008"},
+            "memory":[{"addr":"0x800000","bytes_hex":"00000000000000001000400000000000","writable":writable}]
+        }]}).to_string()).expect("trace");
+        let result = fixture.checked(&["--snapshot",text(&trace),"--snapshot-id","entry"]);
+        assert_eq!(result["verdict"]["kind"], kind, "{result}");
+        if !writable { assert_eq!(result["verdict"]["address"], json!(0x800000)); }
+    }
+}
+
+#[test]
+fn trace_snapshot_thumb_mode_comes_from_effective_registers() {
+    let fixture = Fixture::new(false);
+    let rom = fixture.dir.join("snapshot.gba");
+    let trace = fixture.dir.join("snapshot.json");
+    let mut bytes = vec![0; 0x104];
+    bytes[0x100..].copy_from_slice(&[0x2a, 0x20, 0x70, 0x47]); // movs r0,#42; bx lr
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&rom, bytes).expect("ROM");
+    for (name, value, overrides) in [("T", "0x1", &[][..]), ("t", "0x0", &["--reg","t=1"][..])] {
+        fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":"0x8000000","records":[{
+            "kind":"snapshot","id":"entry","entry_rva":"0x100","memory":[],
+            "regs":{"sp":"0x3004000","lr":"0x8001001",(name):value}
+        }]}).to_string()).expect("trace");
+        let run = fixture::invoke(&[&["eval","--real",text(&rom),"--snapshot",text(&trace),"--snapshot-id","entry","--format","json"][..], overrides].concat());
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let result: Value = serde_json::from_slice(&run.stdout).expect("verdict");
+        assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
+        assert_eq!(result["entry"], json!([1,0x08000100]));
+        assert_eq!(result["final_regs"]["r0"], "0x2a", "{result}");
+    }
+}

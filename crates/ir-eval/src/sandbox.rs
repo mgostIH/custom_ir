@@ -62,6 +62,9 @@ pub struct SandboxConfig {
     pub register_name: Option<fn(RegId) -> Option<&'static str>>,
     pub link_reg: Option<RegId>,
     pub initial_regs: BTreeMap<RegId, Bits>,
+    /// Boundary of a captured invocation; use its SP and return pointer
+    /// instead of preparing a synthetic stack. The caller is never executed.
+    pub captured_return: Option<Address>,
     pub inputs: BTreeMap<u32, Bits>,
     pub arguments: Vec<Bits>,
     pub stack_size: usize,
@@ -101,6 +104,7 @@ impl Default for SandboxConfig {
             sp_reg: RegId(0),
             link_reg: None,
             initial_regs: BTreeMap::new(),
+            captured_return: None,
             callee_saved: BTreeMap::new(),
             result_regs: Vec::new(),
             observed_regs: Vec::new(),
@@ -471,12 +475,12 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
             abi.limit,
         )?;
     }
-    let return_to = Address {
+    let return_to = config.captured_return.unwrap_or(Address {
         context: entry.context,
         pc: abi.stack - ALIGN,
-    };
-    if entry == return_to || memory.locate(return_to.pc).is_some() {
-        return Err("sandbox return sentinel overlaps the entry or an image region".into());
+    });
+    if entry == return_to || config.captured_return.is_none() && memory.locate(return_to.pc).is_some() {
+        return Err("sandbox return boundary overlaps the entry or an image region".into());
     }
     let sentinel = Abi::pointer(config, return_to)?;
     let mut registers = config.initial_regs.clone();
@@ -499,32 +503,54 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
     if config.link_reg == Some(config.sp_reg) {
         return Err("sandbox SP and link register must be different".into());
     }
-    let mut stack = owned_mapping(config.stack_size, "sandbox stack");
-    let sp = if let Some(link) = config.link_reg {
-        bind_initial(&mut registers, link, Bits::from_u64(abi.width, sentinel))?;
-        abi.stack_top
+    if config.captured_return.is_some() {
+        if !config.buffers.is_empty() || !config.buffer_aliases.is_empty() || config.allocator.is_some() {
+            return Err("captured replay does not allow synthetic scratch or heap mappings".into());
+        }
+        let word = |reg| registers.get(&reg).filter(|bits| bits.width() == abi.width).map(Bits::low_u64);
+        let sp = word(config.sp_reg).filter(|&sp| config.contains_address_range(sp, sp))
+            .ok_or("captured snapshot requires a valid stack pointer")?;
+        let actual = if let Some(link) = config.link_reg {
+            word(link).ok_or("captured snapshot requires a link register")?
+        } else {
+            let mut slot = [0; 8];
+            let bytes = &mut slot[..abi.word];
+            memory.copy_span(sp, bytes).map_err(|_| "captured return slot is unmapped")?;
+            match config.endian {
+                Endian::Little => Bits::from_le_bytes(abi.width, bytes),
+                Endian::Big => Bits::from_be_bytes(abi.width, bytes),
+            }.low_u64()
+        };
+        if actual != sentinel {
+            return Err("captured return slot or link does not match the return boundary".into());
+        }
     } else {
-        let sp = abi.stack_top - abi.word as u64;
-        let off = (sp - abi.stack) as usize;
-        store_bytes(
-            &mut stack.bytes.to_mut()[off..off + abi.word],
-            &Bits::from_u64(abi.width, sentinel),
-            config.endian,
-        );
-        sp
-    };
-    memory.insert(abi.stack, stack, abi.limit)?;
-    if config.stack_home_size != 0 {
-        let size = usize::from(config.stack_home_size);
-        check_mapping_domain(config, abi.stack_top, size)?;
-        memory.insert(
-            abi.stack_top,
-            owned_mapping(size, "ABI register home area"),
-            abi.limit,
-        )?;
+        let mut stack = owned_mapping(config.stack_size, "sandbox stack");
+        let sp = if let Some(link) = config.link_reg {
+            bind_initial(&mut registers, link, Bits::from_u64(abi.width, sentinel))?;
+            abi.stack_top
+        } else {
+            let sp = abi.stack_top - abi.word as u64;
+            let off = (sp - abi.stack) as usize;
+            store_bytes(
+                &mut stack.bytes.to_mut()[off..off + abi.word],
+                &Bits::from_u64(abi.width, sentinel),
+                config.endian,
+            );
+            sp
+        };
+        memory.insert(abi.stack, stack, abi.limit)?;
+        if config.stack_home_size != 0 {
+            let size = usize::from(config.stack_home_size);
+            check_mapping_domain(config, abi.stack_top, size)?;
+            memory.insert(
+                abi.stack_top,
+                owned_mapping(size, "ABI register home area"),
+                abi.limit,
+            )?;
+        }
+        bind_initial(&mut registers, config.sp_reg, Bits::from_u64(abi.width, sp))?;
     }
-    bind_initial(&mut registers, config.sp_reg, Bits::from_u64(abi.width, sp))?;
-
     let mut next = abi.scratch;
     let mut buffers = BTreeMap::new();
     let mut backing = BTreeMap::new();
@@ -761,7 +787,7 @@ pub fn evaluate_with_registers<'a>(
     }
     let return_to = state.return_to;
     check_return_provenance(provenance, return_to, config.addr_bits)?;
-    if resolver.resolve(return_to)?.is_some() {
+    if config.captured_return.is_none() && resolver.resolve(return_to)?.is_some() {
         return Err("sandbox return sentinel collides with resolvable code".into());
     }
     let mut host = Host {
@@ -1206,10 +1232,16 @@ impl Host<'_> {
             .expect("validated heap");
 
         heap.bytes.to_mut()[start..end].fill(0);
+        let base = a.heap_base + start as u64;
+        let last = base + (size - 1) as u64;
+        while let Some((&at, _)) = self.opaque_stack.range(base..=last).next() {
+            heap.mark_initialized((at - a.heap_base) as usize, 1);
+            self.opaque_stack.remove(&at);
+        }
         self.heap_used = end;
         self.write_concrete_reg(
             a.result_reg,
-            Bits::from_u64(self.abi.width, a.heap_base + start as u64),
+            Bits::from_u64(self.abi.width, base),
         );
         Ok(true)
     }
@@ -1231,15 +1263,15 @@ impl Host<'_> {
     fn spill(&mut self, addr: u64, access: Access, token: Opaque) -> Run<()> {
         self.check_alignment(addr, access)?;
         let size = usize::from(access.width.bits() / 8);
-        let Some((base, off, count)) = self.state.memory.segment(addr, size) else {
-            return Err(self.opaque_use(token));
-        };
-        let abi_stack = base == self.abi.stack
-            || (base == self.abi.stack_top && self.config.stack_home_size != 0);
-        if !abi_stack || count != size || access.width != token.width {
-            return Err(self.opaque_use(token));
+        if access.width != token.width { return Err(self.opaque_use(token)); }
+        self.check_writable(addr, size)?;
+        let memory = &mut self.state.memory;
+        let mut offset = 0;
+        while offset < size {
+            let (base, off, count) = memory.segment(addr + offset as u64, size - offset).expect("validated span");
+            memory.mappings.get_mut(&base).expect("validated mapping").mark_opaque(off, count);
+            offset += count;
         }
-        self.state.memory.mappings.get_mut(&base).expect("mapped stack").mark_opaque(off, size);
         for i in 0..size {
             self.opaque_stack.insert(addr + i as u64, OpaqueByte { token, index: i, endian: access.endian });
         }
@@ -1274,15 +1306,13 @@ impl Host<'_> {
         })
     }
 
-    fn store(&mut self, addr: u64, access: Access, value: &Bits) -> Run<()> {
-        self.check_alignment(addr, access)?;
-        let size = usize::from(access.width.bits() / 8);
+    fn check_writable(&self, addr: u64, size: usize) -> Run<()> {
         let unmapped = || Verdict::UnmappedWrite {
             addr,
             size,
             pc: self.pc,
         };
-        let memory = &mut self.state.memory;
+        let memory = &self.state.memory;
         let mut offset = 0;
         let mut writable = true;
         while offset < size {
@@ -1300,6 +1330,14 @@ impl Host<'_> {
                 pc: self.pc,
             });
         }
+        Ok(())
+    }
+
+    fn store(&mut self, addr: u64, access: Access, value: &Bits) -> Run<()> {
+        self.check_alignment(addr, access)?;
+        let size = usize::from(access.width.bits() / 8);
+        self.check_writable(addr, size)?;
+        let memory = &mut self.state.memory;
         if !self.opaque_stack.is_empty() {
             for offset in 0..size { self.opaque_stack.remove(&(addr + offset as u64)); }
         }

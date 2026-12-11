@@ -14,7 +14,7 @@ mod overlay;
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir mcp [--index PATH [--cache PATH]] [(--pe|--elf|--real|--n64) PATH] [--max-output-bytes N]
-                     [--project PATH] [--overlay PATH [--writable-overlay]]
+                     [--project PATH] [--overlay PATH [--writable-overlay]] [--trace FILE]
 
 Serve one active, read-only index across MCP calls. Without --index, use
 open_index first. An explicit QIDX cache must match the source index.
@@ -23,6 +23,7 @@ eval_function, eval_call_sites, decompile_pseudo, export_ir and check_* use that
 same startup-bound image. Call-site evaluation also requires a matching active index.
 --project binds exact check receipts to a matched cartridge ELF and ROM at startup.
 Overlay tools write only with --overlay PATH and --writable-overlay at startup.
+Trace and snapshot reads use only --trace FILE from startup, bound to the guest image and index.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
 newlines inside strings as JSON escapes. Blank lines are ignored; lines over
 1 MiB are rejected and drained before the next request.
@@ -45,6 +46,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let (mut index, mut cache, mut cap) = (None, None, None);
     let mut project = None;
     let mut overlay_path = None;
+    let mut trace_path = None;
     let mut writable_overlay = false;
     let mut image = ImageOptions::default();
     let mut args = args.into_iter();
@@ -57,6 +59,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         let slot = match flag.as_str() {
             "--index" => &mut index,
             "--cache" => &mut cache,
+            "--trace" => &mut trace_path,
             "--overlay" => &mut overlay_path,
             "--project" => &mut project,
             "--max-output-bytes" => &mut cap,
@@ -96,6 +99,10 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         image, cartridge: cartridge.as_ref(), receipts: validated.as_ref(), project,
     });
     let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
+    let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_bound(path, image.as_ref(),
+        active.as_ref().map(|a| a.session.header()))).transpose()?;
+    let classes = image.as_ref().filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes).transpose()?;
+    let trace = trace.as_ref().zip(classes.as_ref()).map(|(trace, classes)| ir_report::pseudo::TracePresentation { trace, classes });
     let mut overlay = overlay::State::open(overlay_path.map(Into::into), writable_overlay, image.as_ref(),
         active.as_ref().map(|active| &active.session))?;
     let mut line = Vec::new();
@@ -111,7 +118,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         } else if line.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(&line, &mut active, bound.as_ref(), &mut overlay, cap)
+            respond(&line, &mut active, bound.as_ref(), &mut overlay, trace, cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
@@ -164,7 +171,9 @@ type InvalidParams = (i32, String);
 
 fn invalid(message: impl Into<String>) -> InvalidParams { (-32602, message.into()) }
 
-fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>, overlay: &mut overlay::State, cap: usize) -> Option<Value> {
+fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>, overlay: &mut overlay::State,
+    trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
+) -> Option<Value> {
     let mut request: Value = match serde_json::from_slice(line) {
         Ok(request) => request,
         Err(_) => return Some(rpc_error(Value::Null, -32700, "Parse error")),
@@ -189,7 +198,7 @@ fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'
         "ping" | "tools/list" if !params.is_object() => Err(invalid("params must be an object")),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tools(overlay.writable())),
-        "tools/call" => call(params, active, bound, overlay, cap),
+        "tools/call" => call(params, active, bound, overlay, trace, cap),
         _ => Err((-32601, "Method not found".into())),
     };
     Some(match result {
@@ -238,6 +247,10 @@ fn tools(writable: bool) -> Value {
                 "max_steps": count(eval::MAX_STEPS), "assume_default_mxcsr": boolean, "stop_at": literal,
                 "inspect_mem": {"type": "array", "items": string, "maxItems": eval::MAX_INSPECTIONS},
                 "smt_concretize": string, "include_initial_data": boolean}), &["entry"]),
+        tool("eval_snapshot", "Evaluate a captured invocation by ID from the trace bound at startup.",
+            json!({"snapshot_id": string, "regs": {"type": "object", "additionalProperties": literal},
+                "max_steps": count(eval::MAX_STEPS), "stop_at": literal,
+                "inspect_mem": {"type": "array", "items": string, "maxItems": eval::MAX_INSPECTIONS}}), &["snapshot_id"]),
         tool("eval_call_sites", "Evaluate paired direct call-site inputs from the active index in its matching startup-bound image.",
             json!({"target": string, "force": boolean, "max_steps": count(eval::MAX_STEPS),
                 "max_total_steps": count(eval::MAX_TOTAL_STEPS), "max_sites": count(eval::MAX_SITES),
@@ -411,18 +424,25 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
     serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
 }
 
-fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>, overlay: &mut overlay::State, cap: usize) -> Result<Value, InvalidParams> {
+fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>, overlay: &mut overlay::State,
+    trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
+) -> Result<Value, InvalidParams> {
     let image = bound.map(|bound| bound.image);
     let ToolCall { name, arguments, .. } = parse(params)?;
     let mut out = Bounded::new(cap);
     let mut query = |option: &str, arg: Option<&str>, format: Format| {
-        with_active(active, |active| active.session.query_with_overlay(option, arg, &mut out, format == Format::Json, overlay.value.as_ref()))
+        with_active(active, |active| active.session.query_with_trace(option, arg, &mut out, format == Format::Json,
+            overlay.value.as_ref(), trace.map(|t| t.trace)))
     };
     let result = match name.as_str() {
         "open_index" => {
             let Open { index_path, cache_path } = parse(arguments)?;
             Active::open(&index_path, cache_path.as_deref()).and_then(|next| {
                 overlay.check_index(&next.session)?;
+                if let Some(trace) = trace {
+                    trace.trace.check_image(&next.session.header().sha1)?;
+                    image.ok_or("no startup-bound guest image")?.check_index(next.session.header())?;
+                }
                 *active = Some(next);
                 Ok(())
             })
@@ -463,6 +483,14 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             image.ok_or_else(|| "no guest image was bound at MCP startup".into())
                 .and_then(|image| eval::single(image, active.as_mut().map(|active| &mut active.session), &request))
                 .and_then(|result| eval::write_json(&mut out, &result))
+        }
+        "eval_snapshot" => {
+            let request: eval::SnapshotOptions = parse(arguments)?;
+            match (image, trace) {
+                (Some(image), Some(trace)) => request.evaluate(image, active.as_mut().map(|a| &mut a.session), trace.trace)
+                    .and_then(|result| eval::write_json(&mut out, &result)),
+                _ => Err("no trace and guest image were bound at MCP startup".into()),
+            }
         }
         "eval_call_sites" => {
             let request: eval::BatchOptions = parse(arguments)?;
@@ -506,7 +534,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             selector(&target)?;
             image.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|image| {
                 let mut options = crate::inspect::bound::Options {
-                    target, format, strict, verbose, smt_prune, index: None, overlay: overlay.value.as_ref(),
+                    target, format, strict, verbose, smt_prune, index: None, overlay: overlay.value.as_ref(), trace,
                 };
                 let mut session = None;
                 if let Some(active) = active {

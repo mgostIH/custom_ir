@@ -77,7 +77,15 @@ impl WorkspaceSession {
     pub fn query_with_overlay(&mut self, option: &str, arg: Option<&str>, out: impl Write, json: bool,
         overlay: Option<&crate::overlay::Overlay>,
     ) -> Result<(), String> {
-        self.query_with_options(option, arg, out, None, None, QueryOptions { json, overlay, ..Default::default() })
+        self.query_with_trace(option, arg, out, json, overlay, None)
+    }
+
+    /// Query with image-bound, existential trace annotations.
+    pub fn query_with_trace(&mut self, option: &str, arg: Option<&str>, out: impl Write, json: bool,
+        overlay: Option<&crate::overlay::Overlay>, trace: Option<&crate::trace::Trace>,
+    ) -> Result<(), String> {
+        if let Some(trace) = trace { trace.check_image(&self.header().sha1)?; }
+        self.query_with_options(option, arg, out, None, None, QueryOptions { json, overlay, trace, ..Default::default() })
     }
 
     /// Resolve a live inspection target using the same selectors as index queries.

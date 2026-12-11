@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Capture selected x86-64 ELF branches/snapshots with GDB, or import perf brstack."""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+
+
+MAX_RECORDS = 1 << 17
+MAX_FILE = 16 << 20
+MAX_SITES = 256
+REGS = 'rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15'.split()
+FLAGS = dict(cf=0, pf=2, af=4, zf=6, sf=7, of=11)
+BRANCH = re.compile(r'^\s*([0-9a-f]+):\s+(?:(?:bnd|notrack)\s+)?(callq?|jmpq?)\s+(\*?)[^\s]')
+PERF = re.compile(r'(?:^|\s)(?:0x)?([0-9a-fA-F]+)/(?:0x)?([0-9a-fA-F]+)/\S+')
+
+
+def elf_layout(path):
+    with path.open('rb') as binary:
+        hdr = binary.read(64)
+        if len(hdr) != 64 or hdr[:7] != b'\x7fELF\x02\x01\x01':
+            raise ValueError('expected little-endian ELF64')
+        kind, machine = struct.unpack_from('<HH', hdr, 16)
+        phoff, = struct.unpack_from('<Q', hdr, 32)
+        entsize, num = struct.unpack_from('<HH', hdr, 54)
+        if kind not in (2, 3) or machine != 62 or entsize != 56 or not 1 <= num <= 4096:
+            raise ValueError('expected an x86-64 ELF executable with program headers')
+        binary.seek(phoff)
+        segments = [struct.unpack('<IIQQQQQQ', binary.read(56)) for _ in range(num)]
+    origin = min(vaddr & ~4095 for typ, _, off, vaddr, *_ in segments if typ == 1 and off < 4096)
+    code = [(vaddr, vaddr + size) for typ, flags, _, vaddr, _, size, _, _ in segments if typ == 1 and flags & 1]
+    return kind == 3, origin, code
+
+
+def instructions(text):
+    sites = {}
+    for line in text.splitlines():
+        if m := BRANCH.match(line):
+            pc, mnemonic, indirect = m.groups()
+            if mnemonic.startswith('call'):
+                sites[int(pc, 16)] = 'indirect_call' if indirect else 'direct_call'
+            elif indirect:
+                sites[int(pc, 16)] = 'indirect_jump'
+    return sites
+
+
+def digest_file(path):
+    with path.open('rb') as binary:
+        return hashlib.file_digest(binary, 'sha1').hexdigest()
+
+
+def trace_rows(hits, edges):
+    yield from (dict(kind='hit', rva=hex(pc), count=count) for pc, count in sorted(hits.items()))
+    for (src, dst, kind, vptr), count in sorted(edges.items(), key=lambda row: (*row[0][:3], row[0][3] is not None, row[0][3] or 0)):
+        row = dict(kind='edge', src_rva=hex(src), dst_rva=hex(dst), edge_kind=kind, count=count)
+        if vptr is not None:
+            row['vptr_rva'] = hex(vptr)
+        yield row
+
+
+def write_trace(path, sha, base, rows):
+    # Check before publishing; do not replace existing traces.
+    wire = [json.dumps(dict(trace_version=1, image_sha1=sha, module_base=hex(base)), separators=(',', ':'))]
+    size = len(wire[0]) + 1
+    for n, row in enumerate(rows):
+        line = json.dumps(row, separators=(',', ':'), sort_keys=True)
+        size += len(line) + 1
+        if n == MAX_RECORDS or len(line) > 3 << 20 or size > MAX_FILE:
+            raise ValueError('capture exceeds ir-trace bounds')
+        wire.append(line)
+    with open(path, 'x', encoding='utf-8', newline='\n') as out:
+        out.writelines(line + '\n' for line in wire)
+
+
+def import_perf(path, base, sites, code):
+    hits, edges = Counter(), Counter()
+    size = 0
+    with path.open('rb') as infile:
+        while line := infile.readline(MAX_FILE + 1):
+            size += len(line)
+            if size > MAX_FILE:
+                raise ValueError('perf text exceeds 16 MiB')
+            for m in PERF.finditer(line.decode('utf-8')):
+                src, dst = (int(value, 16) - base for value in m.groups())
+                if src in sites and any(lo <= dst < hi for lo, hi in code):
+                    hits[src] += 1
+                    edges[src, dst, sites[src], None] += 1
+                    if len(hits) + len(edges) > MAX_RECORDS:
+                        raise ValueError('perf input exceeds trace record cap')
+    return hits, edges
+
+
+def proc_maps(pid):
+    result = []
+    with open(f'/proc/{pid}/maps', encoding='utf-8') as mappings:
+        for line in mappings:
+            extent, mode, off, _, _, *label = line.rstrip('\n').split(maxsplit=5)
+            start, end = (int(s, 16) for s in extent.split('-'))
+            result.append((start, end, mode, int(off, 16), label[0] if label else ''))
+    return result
+
+
+def capture(config):
+    """Called in GDB's embedded Python. Bytes read only from selected inferior ranges."""
+    import gdb
+
+    def reg(name):
+        return int(gdb.parse_and_eval('$' + name)) & ((1 << 64) - 1)
+
+    def word(address):
+        return int.from_bytes(inferior.read_memory(address, 8), 'little')
+
+    def memory(pid, registers):
+        rsp = registers['rsp']
+        requests = [(max(0, rsp - config['stack_bytes']), rsp + 256)]
+        requests.extend((registers[name] & ~255, registers[name] + size) for name, size in config['memory'])
+        regions = []
+        for lo, hi, mode, _, label in proc_maps(pid):
+            if mode[0] != 'r' or mode[2] == 'x' or label.startswith('/'):
+                continue
+            spans = [(max(lo, a), min(hi, b)) for a, b in requests if a < hi and lo < b]
+            if label == '[heap]' and config['heap_bytes']:
+                spans.append((lo, min(hi, lo + config['heap_bytes'])))
+            for start, end in sorted(spans):
+                if regions and regions[-1][1] >= start and regions[-1][2] == (mode[1] == 'w'):
+                    old_start, old_end, writable = regions[-1]
+                    regions[-1] = (old_start, max(old_end, end), writable)
+                else:
+                    regions.append((start, end, mode[1] == 'w'))
+        if sum(end - start for start, end, _ in regions) > 1 << 20:
+            raise ValueError('requested snapshot exceeds 1 MiB')
+        return [dict(addr=hex(lo), bytes_hex=bytes(inferior.read_memory(lo, hi - lo)).hex(), writable=write)
+                for lo, hi, write in regions]
+
+    gdb.execute('set pagination off')
+    gdb.execute('set confirm off')
+    gdb.execute('set disable-randomization off')
+    gdb.execute('starti', to_string=True)
+    inferior = gdb.selected_inferior()
+    maps = proc_maps(inferior.pid)
+    path = config['image']
+    backing = [(lo, hi) for lo, hi, _, _, name in maps if name == path]
+    anchors = [lo for lo, _, _, off, name in maps if off == 0 and name == path]
+    if not anchors:
+        raise ValueError('image has no offset-zero mapping')
+    base = min(anchors) - config['origin'] if config['pie'] else 0
+    sites = {base + int(pc): kind for pc, kind in config['sites'].items()}
+    entry = None if config['entry'] is None else base + config['entry']
+    if any(not any(lo <= pc < hi for lo, hi in backing) for pc in (*sites, *([] if entry is None else [entry]))):
+        raise ValueError('requested breakpoint is not mapped in the image')
+    for pc in sorted(set(sites) | ({entry} if entry is not None else set())):
+        gdb.Breakpoint(f'*{pc:#x}', internal=True)
+    hits, edges = Counter(), Counter()
+    snapshot, observation, native = None, None, None
+    stop = None
+    steps = 0
+    ready = False
+    while gdb.selected_thread() is not None:
+        if not ready:
+            gdb.execute('continue', to_string=True)
+            if gdb.selected_thread() is None:
+                break
+        ready = False
+        pc = reg('pc')
+        steps += 1
+        if steps > config['max_stops']:
+            raise ValueError('GDB stop budget exhausted')
+        if stop and (pc, reg('rsp'), gdb.selected_thread().global_num) == stop[:3]:
+            native = reg('rax')
+            stop[3].delete()
+            stop = None
+        if pc == entry and snapshot is None:
+            registers = {name: reg(name) for name in REGS}
+            flags = reg('eflags')
+            values = {**registers, 'mxcsr': reg('mxcsr'), **{n: (flags >> bit) & 1 for n, bit in FLAGS.items()}}
+            for i in range(16):
+                n = f'xmm{i}'
+                values[n] = int(gdb.parse_and_eval(f'${n}.uint128')) & ((1 << 128) - 1)
+            snapshot = dict(kind='snapshot', id=config['snapshot_id'], entry_rva=hex(pc - base),
+                            regs={name: hex(value) for name, value in values.items()}, memory=memory(inferior.pid, registers))
+            if config['observe']:
+                observed = {n: values[n] for n in config['observe']}
+                observation = dict(kind='observation', entry_rva=hex(pc - base),
+                                   reg_ranges={n: [hex(v), hex(v)] for n, v in observed.items()},
+                                   non_null_regs=[n for n, v in observed.items() if v])
+            ret = word(registers['rsp'])
+            stop = (ret, registers['rsp'] + 8, gdb.selected_thread().global_num, gdb.Breakpoint(f'*{ret:#x}', internal=True))
+        if pc in sites:
+            hits[pc - base] += 1
+            try:
+                observed = word(reg(config['receiver']))
+                vptr = observed - base if any(lo <= observed < hi for lo, hi in backing) else None
+            except gdb.MemoryError:
+                vptr = None
+            gdb.execute('stepi', to_string=True)
+            if gdb.selected_thread() is None:
+                break
+            dst = reg('pc')
+            if any(lo <= dst - base < hi for lo, hi in config['code']):
+                edges[pc - base, dst - base, sites[pc], vptr] += 1
+            ready = dst != pc and (dst in sites or dst == entry or stop and dst == stop[0])
+        elif pc != entry and native is None and (not stop or pc != stop[0]):
+            raise ValueError(f'unexpected debugger stop at {pc:#x}')
+    if entry is not None and (snapshot is None or native is None):
+        raise ValueError('selected entry did not complete a native return')
+    rows = (row for row in (snapshot, observation) if row is not None)
+    from itertools import chain
+    write_trace(config['output'], config['image_sha1'], base, chain(rows, trace_rows(hits, edges)))
+    print(f'ir-trace module_base={base:#x} edges={len(edges)} edge_hits={sum(edges.values())} '
+          f'snapshot={config["snapshot_id"] if snapshot else "none"} native_rax={hex(native) if native is not None else "none"}')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--image', type=Path, required=True)
+    p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--perf-script', type=Path, help='text generated by perf script -F brstack')
+    p.add_argument('--module-base', type=lambda s: int(s, 16), help='required with --perf-script (0 for ET_EXEC)')
+    p.add_argument('--site', type=lambda s: int(s, 16), action='append', default=[], help='ELF virtual address/RVA (repeatable); default all indirect sites')
+    p.add_argument('--entry', type=lambda s: int(s, 16), help='ELF virtual address/RVA for one entry snapshot')
+    p.add_argument('--snapshot-id', default='entry')
+    p.add_argument('--stack-bytes', type=int, default=4096, help='bytes below SP, plus 256 above')
+    p.add_argument('--heap-bytes', type=int, default=0, help='maximum bytes from the start of [heap]')
+    p.add_argument('--memory', action='append', default=[], help='capture anonymous memory around REG:SIZE (decimal)')
+    p.add_argument('--observe', action='append', default=[], choices=REGS, help='record this captured register as a hypothesis')
+    p.add_argument('--receiver', choices=REGS, default='rdi', help='pointer to candidate vptr on an indirect branch')
+    p.add_argument('--max-stops', type=int, default=10000)
+    p.add_argument('args', nargs=argparse.REMAINDER, help='inferior arguments after --')
+    args = p.parse_args()
+    try:
+        path = args.image.resolve(strict=True)
+        pie, origin, code = elf_layout(path)
+        sha = digest_file(path)
+        dump = subprocess.run(['objdump', '-d', '--no-show-raw-insn', str(path)], text=True, capture_output=True, check=True, timeout=30)
+        sites = instructions(dump.stdout)
+        if args.perf_script:
+            if args.module_base is None or args.module_base < 0 or args.module_base >= 1 << 64 or not pie and args.module_base != 0:
+                raise ValueError('--perf-script requires a valid --module-base (0 for fixed ELF)')
+            if args.entry is not None or args.args:
+                raise ValueError('perf import cannot capture snapshots or run the image')
+            if args.site:
+                sites = {pc: sites[pc] for pc in args.site}
+            hits, edges = import_perf(args.perf_script, args.module_base, sites, code)
+            write_trace(args.output, sha, args.module_base, trace_rows(hits, edges))
+            return 0
+        if args.module_base is not None:
+            raise ValueError('GDB discovers module_base; --module-base is for --perf-script')
+        indirect = {pc: kind for pc, kind in sites.items() if kind != 'direct_call'}
+        selected = {pc: indirect[pc] for pc in args.site} if args.site else indirect
+        if len(selected) > MAX_SITES or not 1 <= args.max_stops <= MAX_RECORDS // 2:
+            raise ValueError('too many sites or invalid stop budget; use explicit --site values')
+        if not re.fullmatch(r'[!-~]{1,128}', args.snapshot_id):
+            raise ValueError('invalid snapshot ID')
+        memory = [item.split(':', 1) for item in args.memory]
+        memory = [(reg, int(size)) for reg, size in memory]
+        if len(memory) > 64 or any(reg not in REGS or not 1 <= size <= 1 << 20 for reg, size in memory) or \
+                not 0 <= args.stack_bytes <= 1 << 20 or not 0 <= args.heap_bytes <= 1 << 20:
+            raise ValueError('invalid stack/heap capture size or capture register')
+        config = dict(image=str(path), image_sha1=sha, output=str(args.output.resolve()), origin=origin, pie=pie, code=code,
+                      sites=selected, entry=args.entry, snapshot_id=args.snapshot_id, receiver=args.receiver, memory=memory,
+                      stack_bytes=args.stack_bytes, heap_bytes=args.heap_bytes, observe=args.observe, max_stops=args.max_stops)
+        script = str(Path(__file__).resolve()).encode().hex()
+        encoded = json.dumps(config).encode().hex()
+        cmd = f"import runpy, json; runpy.run_path(bytes.fromhex('{script}').decode())['capture'](json.loads(bytes.fromhex('{encoded}')))"
+        rest = args.args[1:] if args.args[:1] == ['--'] else args.args
+        subprocess.run(['gdb', '--batch', '-nx', '-iex', 'set auto-load off', '-ex', 'python ' + cmd,
+                        '--args', str(path), *rest], check=True, timeout=120)
+    except (OSError, ValueError, KeyError, struct.error, subprocess.SubprocessError) as err:
+        print(f'linux_trace: {err}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -229,6 +229,33 @@ struct Loaded<'a> {
     leaf_loader: Option<&'a pe::Executable>,
 }
 
+fn elf_rtti(image: &elf::Executable, readonly: &[(u64, &[u8])]) -> Result<ir_index::whole::rtti::RttiObjects, String> {
+    let immutable = ReadOnlyImage::new(readonly)?;
+    Ok(ir_index::whole::rtti::itanium_objects(&immutable, image.data_ranges(),
+        |at| image.code_end(at).is_some() || image.imports.contains_key(&at),
+        |slot, value| image.imported_typeinfo_vptr(slot, value)))
+}
+
+fn pe_rtti(image: &pe::Executable, readonly: &ReadOnlyImage<'_>, data_ranges: &[(u64, u64)]) -> ir_index::whole::rtti::RttiObjects {
+    ir_index::whole::rtti::msvc_objects(readonly, data_ranges, image.base,
+        |at| image.code_end(at).is_some() || image.imports.contains_key(&at), |at| image.initial_data(at))
+}
+
+fn trace_classes(objects: Vec<ObjectName>) -> BTreeMap<u64, String> {
+    objects.into_iter().filter(|o| o.provenance == Some(ir_index::ObjectProvenance::Rtti))
+        .map(|o| (o.base, o.name)).collect()
+}
+
+pub(crate) fn bound_trace_classes(image: &crate::image_bytes::Image) -> Result<BTreeMap<u64, String>, String> {
+    use crate::image_bytes::Image;
+    let objects = match image {
+        Image::Elf(image) => elf_rtti(image, &image.readonly())?.objects,
+        Image::Pe(image) => pe_rtti(image, &ReadOnlyImage::new(&image.readonly())?, &image.data_ranges()).objects,
+        Image::Real { .. } | Image::N64 { .. } => Vec::new(),
+    };
+    Ok(trace_classes(objects))
+}
+
 pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -246,12 +273,10 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 (!mappings.iter().any(|m| m.guest.pc < end && base < m.guest.pc + m.len)).then_some((base, end))
             }).collect();
             let data_ranges = image.data_ranges();
-            let rtti_truncated = if indexing {
-                let immutable = ReadOnlyImage::new(&readonly)?;
-                let rtti = ir_index::whole::rtti::itanium_objects(&immutable, data_ranges,
-                    |at| image.code_end(at).is_some() || image.imports.contains_key(&at),
-                    |slot, value| image.imported_typeinfo_vptr(slot, value));
-                objects.extend(rtti.objects);
+            let rtti_truncated = if indexing || options.trace_path.is_some() {
+                let rtti = elf_rtti(&image, &readonly)?;
+                if indexing { objects.extend(rtti.objects); }
+                else { options.trace_classes = trace_classes(rtti.objects); }
                 rtti.truncated
             } else { false };
             bind_receipts(options, kind.target(), &bytes, |entry, len| elf_body_bytes(&image, &bytes, &mappings, entry, len))?;
@@ -306,11 +331,13 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let data_ranges = image.data_ranges();
             let rtti_truncated = if indexing {
                 objects.extend(image.imports.iter().map(|(&base, name)| ObjectName { base, size: 0, name: name.clone(), provenance: Some(ir_index::ObjectProvenance::PeImport) }));
-                let rtti = ir_index::whole::rtti::msvc_objects(&decoder.readonly, &data_ranges, image.base,
-                    |at| image.code_end(at).is_some() || image.imports.contains_key(&at), |at| image.initial_data(at));
+                let rtti = pe_rtti(&image, &decoder.readonly, &data_ranges);
                 objects.extend(rtti.objects);
                 rtti.truncated
             } else { false };
+            if options.trace_path.is_some() {
+                options.trace_classes = trace_classes(pe_rtti(&image, &decoder.readonly, &data_ranges).objects);
+            }
             let exports = image.exports.iter().map(|export| ir_index::Export {
                 name: export.name.clone(), ordinal: Some(export.ordinal),
                 entry: match export.target { pe::ExportTarget::Address(pc) => Some(Address { context: LONG, pc }.into()), pe::ExportTarget::Forwarder(_) => None },
