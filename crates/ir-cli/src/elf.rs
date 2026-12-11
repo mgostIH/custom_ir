@@ -301,9 +301,10 @@ impl Executable {
             rtti_import_vptrs: BTreeMap::new(),
         };
         let (mut holes, slots, bind_now, external) = image.relocate(dynamic, end)?;
+        let declared_relro = relro.map(|(start, len)| (start, start + len));
         // The Linux loader protects through the last full page regardless of binding mode.
-        let relro = relro.and_then(|(start, len)| {
-            let end = (start + len) & !0xfff;
+        let relro = declared_relro.and_then(|(start, end)| {
+            let end = end & !0xfff;
             (start < end).then_some((start, end))
         });
         let eval_relro = relro.filter(|&(start, end)| interpreter && bind_now
@@ -323,7 +324,7 @@ impl Executable {
         // Static analysis models startup binding even for lazy PLT slots.
         readonly.extend(slots.iter().filter_map(|(&slot, (_, jump_slot))| {
             let end = slot.checked_add(8)?;
-            if !jump_slot || (!image.static_relro && relro.is_some_and(|(lo, hi)| slot < hi && lo < end)) {
+            if !jump_slot || (!image.static_relro && declared_relro.is_some_and(|(lo, hi)| slot < hi && lo < end)) {
                 return None;
             }
             Some((slot, end))
@@ -450,8 +451,8 @@ impl Executable {
             (false, _, false) => Some(if s.absolute { s.value } else { base.wrapping_add(s.value) }),
         };
         let mut holes = Vec::new();
-        // The loader writes resolver metadata without relocation records.
-        if let Some(pltgot) = tag(elf::DT_PLTGOT) {
+        // With lazy binding the loader writes resolver metadata without relocation records.
+        if !bind_now && rela[1].is_some() && let Some(pltgot) = tag(elf::DT_PLTGOT) {
             let pltgot = base.checked_add(pltgot).ok_or("DT_PLTGOT address overflows")?;
             let end = pltgot.checked_add(24).ok_or("DT_PLTGOT resolver metadata overflows")?;
             holes.push((pltgot + 8, end));
@@ -770,7 +771,8 @@ impl Executable {
         format!("Linux x86-64 ELF64 executable, {placement}: executable PT_LOAD bytes decodable; read-only PT_LOAD immutable{relro}; \
             {} dynamic relocations (relative ones, and symbol \
             ones whose symbol is defined or a strong import){imports}; {} relocations without one value (weak import, \
-            IFUNC, TLS, copy) and PT_DYNAMIC bytes are not immutable; PLT slots are modeled as already bound; roots from function symbols, linkage stubs named after their slot's \
+            IFUNC, TLS, copy) and PT_DYNAMIC bytes are not immutable; lazy PLTGOT resolver slots are mutable; \
+            PLT slots are modeled as already bound; roots from function symbols, linkage stubs named after their slot's \
             symbol, the entry point, init/fini arrays and unwind-table function starts; assumes 48-bit canonical \
             dynamic data spans and near control targets{mxcsr}",
             self.relocated, self.unresolved)
@@ -1013,16 +1015,17 @@ mod tests {
         bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
         bytes[56..58].copy_from_slice(&(3 + u16::from(interpreter)).to_le_bytes());
         let headers = [
-            (elf::PT_LOAD, 6u32, 0u64, 0x1000u64),
+            (elf::PT_LOAD, 6u32, 0u64, 0x1100u64),
             (elf::PT_DYNAMIC, 6, 0x100, 0x100),
-            (elf::PT_GNU_RELRO, 4, 0x300, 0xd00),
+            (elf::PT_GNU_RELRO, 4, 0x300, 0xe00),
             (elf::PT_INTERP, 4, 0x680, 4),
         ];
         for (i, (kind, flags, offset, size)) in headers.into_iter().enumerate() {
             let ph = phoff + i * 56;
             bytes[ph..ph + 4].copy_from_slice(&kind.0.to_le_bytes());
             bytes[ph + 4..ph + 8].copy_from_slice(&flags.to_le_bytes());
-            for (field, value) in [(8, offset), (16, offset), (32, size), (40, size), (48, 1)] {
+            let filesz = size.min(bytes.len() as u64 - offset);
+            for (field, value) in [(8, offset), (16, offset), (32, filesz), (40, size), (48, 1)] {
                 bytes[ph + field..ph + field + 8].copy_from_slice(&value.to_le_bytes());
             }
         }
@@ -1034,24 +1037,34 @@ mod tests {
     }
 
     #[test]
-    fn pltgot_resolver_metadata_is_not_readonly() -> Result<(), String> {
-        let words = tags(&[(elf::DT_PLTGOT, 0x320), (elf::DT_BIND_NOW, 0)]);
-        let loaded = Executable::load_bound(&relro_elf(true, &words), Some(BASE), false, None)?;
-        let expected = [(BASE + 0x300, BASE + 0x328), (BASE + 0x338, BASE + 0x1000)];
-        assert_eq!(loaded.readonly, expected);
-        assert_eq!(loaded.eval_readonly, expected);
+    fn pltgot_resolver_metadata_is_excluded_only_with_lazy_binding() -> Result<(), String> {
+        let mut dynamic = vec![(elf::DT_PLTGOT, 0x320), (elf::DT_JMPREL, 0x600), (elf::DT_PLTRELSZ, 0)];
+        let lazy = Executable::load_bound(&relro_elf(true, &tags(&dynamic)), Some(BASE), false, None)?;
+        assert_eq!(lazy.readonly, [(BASE + 0x300, BASE + 0x328), (BASE + 0x338, BASE + 0x1000)]);
+        assert_eq!(lazy.unverified_ranges, [(BASE + 0x100, BASE + 0x200), (BASE + 0x328, BASE + 0x338)]);
+
+        dynamic.push((elf::DT_BIND_NOW, 0));
+        let eager = Executable::load_bound(&relro_elf(true, &tags(&dynamic)), Some(BASE), false, None)?;
+        let expected = [(BASE + 0x300, BASE + 0x1000)];
+        assert_eq!(eager.readonly, expected);
+        assert_eq!(eager.eval_readonly, expected);
+
+        let no_plt = Executable::load_bound(&relro_elf(true, &tags(&dynamic[..1])), Some(BASE), false, None)?;
+        assert_eq!(no_plt.readonly, expected);
         Ok(())
     }
 
     #[test]
     fn interpreterless_entry_does_not_make_relro_jump_slot_readonly() -> Result<(), String> {
-        let mut words = tags(&[(elf::DT_JMPREL, 0x600), (elf::DT_PLTRELSZ, 48),
+        let mut words = tags(&[(elf::DT_JMPREL, 0x600), (elf::DT_PLTRELSZ, 72),
             (elf::DT_SYMTAB, 0x400), (elf::DT_STRTAB, 0x480), (elf::DT_STRSZ, 3)]);
         let info = 1 << 32 | u64::from(elf::R_X86_64_JUMP_SLOT.0);
         words.extend([(0x600, 0x320), (0x608, info), (0x618, 0x280), (0x620, info),
+            (0x630, 0x1020), (0x638, info),
             (0x418, 1 | (0x12 << 32) | (1 << 48)), (0x420, 0x500), (0x480, 0x6600)]);
         let loaded = Executable::load_bound(&relro_elf(false, &words), Some(BASE), false, None)?;
         assert_eq!(loaded.word(BASE + 0x320), Some(BASE + 0x500));
+        assert_eq!(loaded.word(BASE + 0x1020), Some(BASE + 0x500));
         assert_eq!(loaded.readonly, [(BASE + 0x280, BASE + 0x288)]);
         Ok(())
     }
