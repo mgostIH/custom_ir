@@ -277,7 +277,7 @@ fn mmio_policy_does_not_discover_a_tail_using_private_return_slot_isolation() ->
     let opted_in: Value = serde_json::from_slice(&stdout(&args))?;
     assert_eq!(opted_in["frame_contract"], "AbiPrivateLocals");
     assert_eq!(opted_in["memory_policy"], "generic");
-    assert_eq!(opted_in["opaque_sites"], plain["opaque_sites"]);
+    assert_eq!(opted_in["opaque_sites"], generic["opaque_sites"]);
     Ok(())
 }
 
@@ -302,14 +302,20 @@ fn raw_console_slice_preserves_eeprom_read_order() -> Result<(), Box<dyn std::er
 }
 
 #[test]
-fn read_before_jump_cannot_trigger_an_implicit_mmio_tail() -> Result<(), Box<dyn std::error::Error>> {
+fn strict_flat_memory_does_not_enable_an_mmio_read_tail() -> Result<(), Box<dyn std::error::Error>> {
     let scratch = fixture("mmio-read-tail")?;
     // mov rax,[rdi]; jmp to the independently named leaf at 0x401140.
     let image = synthetic_elf(&scratch, &[0x48,0x8b,0x07,0xe9,0xc8,0xfd,0xff,0xff], &[])?;
     write_manifest(&scratch, &image, "x86", "sysv", serde_json::json!([{"kind":"mmio","start":4096,"end":4100}]))?;
+    let manifest = scratch.0.join("manifest.json");
+    let mut explicit: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    explicit["contracts"] = serde_json::json!(["strict-flat-memory"]);
+    fs::write(manifest, serde_json::to_vec(&explicit)?)?;
     let result: Value = serde_json::from_slice(&stdout(&["inspect","--elf",image.to_str().ok_or("ELF path")?,
         "--project",scratch.0.to_str().ok_or("project path")?,"--entry","401370",
         "--slice-from","pc:0x401370","--format","json"]))?;
+    assert_eq!(result["frame_contract"], "StrictFlatMemory");
+    assert_eq!(result["memory_policy"], "generic");
     assert_eq!(result["opaque_sites"], serde_json::json!([]), "{result}");
     assert!(result["memory_reads"].as_array().is_some_and(|sites| sites.iter().any(|row|
         row["machine_pcs"][0]["pc"] == "0x401140")), "{result}");
@@ -324,10 +330,15 @@ fn raw_thumb_nonleaf_return_is_a_seed() -> Result<(), Box<dyn std::error::Error>
     // push {lr}; bl 0x0800010a; pop {pc}; nop; bx lr.
     bytes[0x100..].copy_from_slice(&[0,0xb5,0,0xf0,2,0xf8,0,0xbd,0xc0,0x46,0x70,0x47]);
     fs::write(&path, bytes)?;
-    let result: Value = serde_json::from_slice(&stdout(&["inspect","--rom",path.to_str().ok_or("ROM path")?,
-        "--entry","08000101","--thumb","--slice-to","return","--format","json"]))?;
-    assert_eq!(result["memory_policy"],"generic");
-    assert_eq!(result["frame_contract"],"AbiPrivateLocals");
-    assert_eq!(result["seed_sites"][0]["machine_pcs"][0]["pc"],"0x8000106");
+    let rom = path.to_str().ok_or("ROM path")?;
+    let args = ["inspect","--rom",rom,"--entry","08000101","--thumb","--slice-to","return","--format","json"];
+    write_manifest(&scratch, &path, "gba", "aapcs", serde_json::json!([]))?;
+    let project_args: Vec<_> = args.into_iter().chain(["--project",scratch.0.to_str().ok_or("project path")?]).collect();
+    for args in [args.as_slice(), project_args.as_slice()] {
+        let result: Value = serde_json::from_slice(&stdout(args))?;
+        assert_eq!(result["memory_policy"],"generic");
+        assert_eq!(result["frame_contract"],"AbiPrivateLocals");
+        assert_eq!(result["seed_sites"][0]["machine_pcs"][0]["pc"],"0x8000106");
+    }
     Ok(())
 }

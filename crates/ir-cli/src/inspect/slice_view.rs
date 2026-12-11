@@ -96,14 +96,28 @@ pub(crate) struct Body<'a> {
     pub(crate) non_ram: Option<&'static str>,
 }
 
+fn declares_mmio(project: Option<&Project>) -> bool {
+    project.is_some_and(|p| p.manifest.memory.iter().any(|r| r.kind == MemoryKind::Mmio))
+}
+
 pub(crate) fn non_ram(project: Option<&Project>, console: bool) -> Option<&'static str> {
-    if project.is_some_and(|p| p.manifest.memory.iter().any(|r| r.kind == MemoryKind::Mmio)) {
+    if declares_mmio(project) {
         Some("project declares MMIO ranges; ordinary memory operations may share device or bus state")
     } else { console.then_some("console address space; ordinary memory operations may access devices") }
 }
 
-pub(crate) fn implicit_generic(project: Option<&Project>, non_ram: Option<&str>, mem2reg: bool) -> bool {
-    non_ram.is_some() && !mem2reg && project.and_then(|p| p.manifest.frame_contract()).is_none()
+pub(crate) fn discovery_frame(frame: FrameContract, project: Option<&Project>, mem2reg: bool) -> FrameContract {
+    if declares_mmio(project) && !mem2reg && project.and_then(|p| p.manifest.frame_contract()).is_none() {
+        FrameContract::StrictFlatMemory
+    } else { frame }
+}
+
+pub(crate) fn generic_reason(non_ram: Option<&'static str>, frame: FrameContract, memory: MemoryContract) -> Option<&'static str> {
+    non_ram.or_else(|| {
+        if frame != FrameContract::AbiPrivateLocals { Some("strict flat memory") }
+        else if memory != MemoryContract::Normal { Some("non-normal memory contract") }
+        else { None }
+    })
 }
 
 #[derive(Serialize)]
@@ -172,11 +186,7 @@ fn seed_sites(f: &Function, v: ValueId) -> Option<Site> {
 
 pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, String> {
     let Body { entry, name, function, source, discovery, lifter, abi, view, frame, memory, image_contract, aligned_loads, non_ram } = body;
-    let generic_reason = non_ram.or_else(|| {
-        if frame != FrameContract::AbiPrivateLocals { Some("strict flat memory") }
-        else if memory != MemoryContract::Normal { Some("non-normal memory contract") }
-        else { None }
-    });
+    let generic_reason = generic_reason(non_ram, frame, memory);
     let private = generic_reason.is_none();
     let found_frame = frame::recover_at(function, abi, frame, entry.context)?;
     let (policy, memory_policy) = if private {

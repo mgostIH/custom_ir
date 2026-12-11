@@ -137,9 +137,9 @@ fn inspect_static(
     let mut tails_enabled = true;
     if options.direction_slice.is_some() {
         let project = options.project.as_ref();
-        tails_enabled = !slice_view::implicit_generic(project, slice_view::non_ram(project, matches!(target, Target::Gba)),
-            matches!(options.view, View::Clean { private_stack: true }));
-        if !tails_enabled && project.is_some() { frame = FrameContract::StrictFlatMemory; }
+        frame = slice_view::discovery_frame(frame, project, matches!(options.view, View::Clean { private_stack: true }));
+        tails_enabled = slice_view::generic_reason(slice_view::non_ram(project, matches!(target, Target::Gba)),
+            frame, MemoryContract::Normal).is_none();
     }
     let declared = options.declared.get_or_init(|| Declarations::new(
         options.project.as_ref().filter(|_| options.export_ir.is_none()), abi, target, &options.proved))
