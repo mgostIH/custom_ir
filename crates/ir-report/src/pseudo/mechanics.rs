@@ -204,8 +204,6 @@ impl<'a> Mechanics<'a> {
                         if primary.is_some_and(|&primary| primary != reg)
                             && value(&block.insts[i].args[0]).is_some_and(|id| primary_slice.contains(&id))
                             && !observed.is_some_and(|regs| regs.contains(&reg))
-                            && !input.supplements.index.is_some_and(|snapshot| snapshot.matches_canonical_register_contract(input)
-                                && snapshot.continuation_reads(entry).any(|lane| lane == reg.0))
                         { continue; }
                         results.push(ReturnValue::Expr(&block.insts[i].args[0]));
                         if elide && block.insts[i + 1..].iter().all(|other| {
@@ -305,14 +303,14 @@ impl<'a> Mechanics<'a> {
             }
         }
         if elide && !host_observed && let Some(frame) = frame {
-            plan.spills(input, entry, body, cfg, values, dead, frame, calls);
+            plan.spills(input, entry, body, cfg, values, dead, frame, calls, observed);
         }
         plan
     }
 
     #[allow(clippy::too_many_arguments, reason = "use the existing frame and CFG proofs")]
     fn spills(&mut self, input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg, values: &Values<'a>,
-        dead: &mut [Vec<bool>], frame: &ir_analysis::frame::Frame, calls: &[CallArgs]) {
+        dead: &mut [Vec<bool>], frame: &ir_analysis::frame::Frame, calls: &[CallArgs], observed: Option<&BTreeSet<RegId>>) {
         let inst = |site| match site {
             Site::Inst(b, i) => &body.blocks[index(b)].insts[i],
             Site::Term(_) => unreachable!("frame access site"),
@@ -429,7 +427,8 @@ impl<'a> Mechanics<'a> {
             if web.reads.iter().all(|&load| consumed.contains_key(&inst(load).results[0].id))
                 && consumed.iter().all(|(id, count)| uses.get(id) == Some(count))
                 && spill_reaches_exits(input, entry, body, cfg, frame, &self.tails, &restores, reg)
-                && (prologue || !observable_spill_writes(input, entry, body, cfg, values, dead, calls, &restores, reg))
+                && (prologue || !observable_spill_writes(input, entry, body, cfg, values, dead, calls, &restores, reg,
+                    observed.is_some_and(|regs| regs.contains(&reg))))
             {
                 dead[index(*block)][*i] = true;
                 self.spilled.insert(reg);
@@ -447,7 +446,7 @@ impl<'a> Mechanics<'a> {
 /// restore can disappear only with the architectural writes it cancels.
 #[allow(clippy::too_many_arguments, reason = "borrowed liveness and frame facts")]
 fn observable_spill_writes(input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg, values: &Values<'_>,
-    dead: &[Vec<bool>], calls: &[CallArgs], restores: &BTreeSet<Site>, reg: RegId) -> bool {
+    dead: &[Vec<bool>], calls: &[CallArgs], restores: &BTreeSet<Site>, reg: RegId, observed: bool) -> bool {
     let mut live = vec![false; body.blocks.len()];
     let mut work: std::collections::VecDeque<_> = (0..body.blocks.len()).rev().collect();
     while let Some(n) = work.pop_front() {
@@ -466,7 +465,9 @@ fn observable_spill_writes(input: &Input<'_>, entry: Address, body: &Function, c
             if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
                 if !restores.contains(&Site::Inst(BlockId(n as u32), i)) {
                     if demand { return true; }
-                    demand = false;
+                } else {
+                    // Removing this restore exposes the incoming value to callers.
+                    demand |= observed;
                 }
             } else {
                 demand |= matches!(inst.op, Op::ReadReg(r, _) if r == reg)

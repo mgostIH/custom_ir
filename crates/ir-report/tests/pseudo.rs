@@ -3667,7 +3667,7 @@ entry:
         &PseudoOptions::default(), MemoryContract::Normal, None, Some(&indexed_caller),
         (FrameContract::AbiPrivateLocals, &abi),
     );
-    assert!(indexed.contains("return (") && !indexed.contains("rdx:bv64 ="), "{indexed}");
+    assert!(!indexed.contains("return (") && indexed.contains("rdx:bv64 ="), "{indexed}");
     let mut f = Fixture::new("fn @caller() -> bv64 {
 entry:
     call 0:bv32, 0x2000:bv64, next
@@ -3933,10 +3933,12 @@ entry:
 done:
     ret
 }").unwrap());
-    for text in indexed.into_iter().chain([f.show(false)]) {
-        assert!(text.contains("rdx = producer("), "{text}");
-        assert!(text.lines().any(|line| line.contains("consumer(") && line.contains("arity unproved")), "{text}");
+    for text in indexed {
+        assert!(!text.contains("rdx = producer("), "{text}");
     }
+    let text = f.show(false);
+    assert!(text.contains("rdx = producer("), "{text}");
+    assert!(text.lines().any(|line| line.contains("consumer(") && line.contains("arity unproved")), "{text}");
 }
 
 #[test]
@@ -4105,7 +4107,7 @@ done(%restore: bv64):
 }
 
 #[test]
-fn exact_indexed_inputs_stay_direct_when_an_open_child_lists_the_same_lane() {
+fn open_indexed_child_demand_does_not_bind_preceding_call_outputs() {
     let mut f = Fixture::new("fn @caller() -> () {
 entry:
     call 0:bv32, 0x2000:bv64, next
@@ -4137,7 +4139,7 @@ entry:
         },
     ]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-    assert!(text.contains("(rcx, rdx) = producer("), "{text}");
+    assert!(text.contains("producer(") && !text.contains("= producer("), "{text}");
     assert!(text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
 }
 
@@ -4214,6 +4216,35 @@ entry:
     let open = f.show(false);
     assert!(open.contains("open call: arity unproved"), "{open}");
     assert!(spill_store_at(&open, "@0x1008") && open.contains("rbx:bv64 = %"), "{open}");
+}
+
+#[test]
+fn caller_observing_saved_lane_keeps_shared_restore_explicit() {
+    let mut f = Fixture::new("fn @callee(%slow: bv1) -> () {
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %old: bv64 = read_reg[3, bv64]
+    %slot: bv64 = sub %sp, 8:bv64
+    br_if %slow, save, done(%old)
+save:
+    write_mem[bv64, le, align=1] %slot, %old
+    write_reg[3, bv64] 77:bv64
+    %saved: bv64 = read_mem[bv64, le, align=1] %slot
+    jump done(%saved)
+done(%restore: bv64):
+    write_reg[3, bv64] %restore
+    ret
+}").pc(inst(1, 0), ENTRY.pc + 8);
+    assert!(!spill_store_at(&f.show(false), "@0x1008"));
+    f.functions.insert(CALLEE, parse("fn @caller() -> bv64 {
+entry:
+    call 0:bv32, 0x1000:bv64, done
+done:
+    %value: bv64 = read_reg[3, bv64]
+    ret %value
+}").unwrap());
+    let text = f.show(false);
+    assert!(spill_store_at(&text, "@0x1008") && text.contains("rbx:bv64 = %"), "{text}");
 }
 
 #[test]

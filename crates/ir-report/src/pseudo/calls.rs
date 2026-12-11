@@ -322,12 +322,12 @@ pub(super) fn call_evidence(
                 // A trap row can witness inputs without covering what its
                 // callback observes. Keep that argument contract open.
                 || !observes_host && indexed.is_some_and(|row| !row.effects.trap && index_registers_known(row)));
-        let mut witnessed = BTreeSet::new();
+        let mut displayed = BTreeSet::new();
         let mut extra_reads = BTreeSet::new();
         let mut direct_reads = BTreeSet::new();
         let mut candidate_reads = BTreeSet::new();
         let mut snapshot_args = None::<SnapshotArgs>;
-        let mut add = |addr, summary: Option<&FunctionSummary>, witnessed: &mut BTreeSet<RegId>,
+        let mut add = |addr, summary: Option<&FunctionSummary>, displayed: &mut BTreeSet<RegId>,
                        reads: &mut BTreeSet<RegId>, raw: &mut BTreeSet<RegId>| {
             if let Some(e) = effects.get(&addr) {
                 raw.extend(e.raw_register_inputs.iter().copied().filter(|&reg| {
@@ -350,36 +350,38 @@ pub(super) fn call_evidence(
                         })
                 }) {
                     reads.insert(reg);
-                    witnessed.insert(reg);
+                    displayed.insert(reg);
                 }
             } else if let Some(row) = summary {
                 reads.extend(row.inputs.iter().copied().map(RegId));
+                // A closed snapshot may spell arguments under its disclosed
+                // premises without witnessing a direct continuation read.
                 if index_registers_known(row) {
-                    witnessed.extend(row.inputs.iter().copied().map(RegId));
+                    displayed.extend(row.inputs.iter().copied().map(RegId));
                 }
                 snapshot_args.get_or_insert_with(Default::default).add(row);
             }
         };
         if let Some(callee) = callee {
-            let reads = if indexed.is_some_and(|row| !indexed_transfer(input, row)) {
+            let reads = if indexed.is_some_and(|row| !index_registers_known(row) || !indexed_transfer(input, row)) {
                 &mut candidate_reads
             } else {
                 &mut direct_reads
             };
-            add(callee, indexed, &mut witnessed, reads, &mut extra_reads);
+            add(callee, indexed, &mut displayed, reads, &mut extra_reads);
         }
         if !known {
             for addr in indirect_records(input, entry, block, tails[n])
                 .filter(|r| r.completeness != Completeness::Open)
                 .flat_map(|r| r.targets.iter().copied().map(Address::from))
             {
-                add(addr, indexed_callee(input, addr), &mut witnessed, &mut candidate_reads, &mut extra_reads);
+                add(addr, indexed_callee(input, addr), &mut displayed, &mut candidate_reads, &mut extra_reads);
             }
         }
         extra_reads.extend(direct_reads.iter().chain(&candidate_reads).copied());
         CallArgs {
             target: callee, known, observes_host, extra_reads, direct_reads, candidate_reads, snapshot_args,
-            regs: witnessed.into_iter().map(|reg| CallArg { reg, assignment: None, entry: None, live_after: false }).collect(),
+            regs: displayed.into_iter().map(|reg| CallArg { reg, assignment: None, entry: None, live_after: false }).collect(),
             ..CallArgs::default()
         }
     }).collect()
