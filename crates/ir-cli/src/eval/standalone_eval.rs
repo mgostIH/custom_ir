@@ -3,7 +3,7 @@ use super::*;
 use ir_core::{ast::{Function, Op, ValueId, Width}, text::Names};
 use serde::de::value::{BorrowedStrDeserializer, Error as DeError};
 
-use crate::{learn::wire::Abi as GuestAbi, standalone};
+use crate::{format::TextFormat, learn::wire::Abi as GuestAbi, standalone};
 
 fn argument(f: &Function, names: &Names, key: &str) -> Option<usize> {
     let id = if let Some(source) = key.strip_prefix('%') {
@@ -29,17 +29,58 @@ fn register(name: &str, abi: Option<GuestAbi>) -> Result<RegId, String> {
     })
 }
 
-pub(super) fn evaluate(path: &str, abi: Option<&str>, args: &BTreeMap<String, String>, opts: &SingleOptions) -> Result<Value, String> {
-    let abi = abi.map(|s| GuestAbi::deserialize(BorrowedStrDeserializer::<DeError>::new(s)))
-        .transpose().map_err(|_| "--abi expects sysv, win64, o32 or aapcs")?;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IrRequest {
+    ir: String,
+    #[serde(default, deserialize_with = "present")]
+    abi: Option<GuestAbi>,
+    #[serde(default)]
+    args: BTreeMap<String, Literal>,
+    #[serde(default)]
+    regs: BTreeMap<String, Literal>,
+    #[serde(default)]
+    buffers: BTreeMap<String, Buffer>,
+    #[serde(default)]
+    inspect_mem: Vec<String>,
+    #[serde(default = "default_steps")]
+    max_steps: usize,
+    #[serde(default)]
+    format: TextFormat,
+}
+
+impl IrRequest {
+    pub(crate) fn run(self) -> Result<(Value, TextFormat), String> {
+        let Self { ir, abi, args, regs, buffers, inspect_mem, max_steps, format } = self;
+        let input = standalone::inline(&ir)?;
+        evaluate(&input, abi, &args, SingleOptions { entry: Literal::Number(0), regs, buffers, inspect_mem,
+            max_steps, assume_default_mxcsr: false, stop_at: None, smt_concretize: None, include_initial_data: false })
+            .map(|report| (report, format))
+    }
+}
+
+pub(super) fn parse_abi(text: &str) -> Result<GuestAbi, String> {
+    GuestAbi::deserialize(BorrowedStrDeserializer::<DeError>::new(text))
+        .map_err(|_| "--abi expects sysv, win64, o32 or aapcs".into())
+}
+
+pub(super) fn evaluate(input: &(Function, Names), abi: Option<GuestAbi>, args: &BTreeMap<String, Literal>, mut opts: SingleOptions) -> Result<Value, String> {
     if args.len() > MAX_REGS { return Err(format!("at most {MAX_REGS} standalone arguments are allowed")); }
-    let (f, names) = standalone::load(std::path::Path::new(path))?;
+    if opts.regs.len() + opts.buffers.len() > MAX_REGS { return Err(format!("at most {MAX_REGS} combined register bindings are allowed")); }
+    opts.entry = Literal::Number(0);
+    opts.validate()?;
+    let (f, names) = input;
     let mut arguments = vec![None; f.params.len()];
     for (key, value) in args {
         name(key)?;
-        name(value)?;
-        let i = argument(&f, &names, key).ok_or_else(|| format!("{key:?} is not a function parameter"))?;
-        let bits = Bits::parse(f.params[i].width, value).map_err(|e| format!("argument {key}: {e}"))?;
+        value.validate()?;
+        let i = argument(f, names, key).ok_or_else(|| format!("{key:?} is not a function parameter"))?;
+        let width = f.params[i].width;
+        let bits = match value {
+            Literal::Text(text) => Bits::parse(width, text).map_err(|e| format!("argument {key}: {e}"))?,
+            Literal::Number(word) if width.bits() >= 64 || word >> width.bits() == 0 => Bits::from_u64(width, *word),
+            Literal::Number(_) => return Err(format!("argument {key} value exceeds {} bits", width.bits())),
+        };
         if arguments[i].replace(bits).is_some() { return Err(format!("duplicate binding for parameter p{i}")); }
     }
     let arguments = arguments.into_iter().enumerate().map(|(i, v)| v.ok_or_else(|| format!("missing --arg for parameter p{i}")))
@@ -89,7 +130,7 @@ pub(super) fn evaluate(path: &str, abi: Option<&str>, args: &BTreeMap<String, St
         observed_regs: inspections.iter().map(|&(id, _)| id).collect(),
         max_steps: opts.max_steps, ..SandboxConfig::default()
     };
-    let run = sandbox::evaluate_standalone(&f, &config)?;
+    let run = sandbox::evaluate_standalone(f, &config)?;
     let regs = |map: &BTreeMap<RegId, Bits>| map.iter()
         .map(|(&id, bits)| (spelling(id), bits_text(bits))).collect::<BTreeMap<_, _>>();
     let inspected: Vec<_> = inspections.into_iter().map(|(id, len)| memory(&run, id, &spelling(id), len, config.addr_bits)).collect();

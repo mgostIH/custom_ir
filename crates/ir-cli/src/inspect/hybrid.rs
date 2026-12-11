@@ -629,6 +629,7 @@ pub(super) fn run(
         target: Target::Gba, abi: &AAPCS, names: &program.names, roots: &roots,
         image, initial_data: &[], frame, index: callee_index.as_ref(), starts: &|_| false,
         local_tables: None,
+        resources: None,
     };
     if options.project.is_some() {
         // The project restricts an independent report, not what the capture

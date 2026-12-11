@@ -21,14 +21,25 @@ impl Query {
 
     pub(crate) fn add(&mut self, binding: &str) -> Result<(), String> {
         let bad = || format!("invalid --specialize binding {binding:?}; expected REG=DECIMAL or REG=0xHEX");
-        let (reg, value) = binding.split_once('=').ok_or_else(bad)?;
-        let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"));
-        if !super::slice_view::register_token(reg) || !hex.map_or_else(
-            || !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
-            |digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()),
-        ) { return Err(bad()); }
+        let (reg, value) = binding.split_once('=').filter(|(reg, value)| Self::valid_binding(reg, value)).ok_or_else(bad)?;
         self.values.push((reg.to_owned(), value.to_owned()));
         Ok(())
+    }
+
+    pub(crate) fn add_owned(&mut self, reg: String, value: String) -> Result<(), String> {
+        if !Self::valid_binding(&reg, &value) {
+            return Err(format!("invalid --specialize binding {reg}={value}; expected REG=DECIMAL or REG=0xHEX"));
+        }
+        self.values.push((reg, value));
+        Ok(())
+    }
+
+    fn valid_binding(reg: &str, value: &str) -> bool {
+        let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"));
+        super::slice_view::register_token(reg) && hex.map_or_else(
+            || !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+            |digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        )
     }
 
     pub(crate) fn bindings(&self, lifter: &dyn Lifter) -> Result<BTreeMap<RegId, Bits>, String> {
@@ -60,11 +71,12 @@ pub(crate) struct Context<'a> {
     pub(crate) frame: FrameContract,
     pub(crate) limits: Limits,
     pub(crate) aligned_loads: bool,
+    pub(crate) verbose: bool,
 }
 
 pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context: Context<'_>) -> Result<(), String> {
     let Context { entry, module, image, initial_data, target: (isa, abi_name), lifter, abi, discovery,
-        names, reg_names, frame, limits, aligned_loads } = context;
+        names, reg_names, frame, limits, aligned_loads, verbose } = context;
     if discovery.is_declared(entry) || discovery.is_proved_receipt(entry) {
         return Err("--specialize requires a lifted L1 body, not a declared or receipt replacement".into());
     }
@@ -150,7 +162,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
             report_roots: Some(&report_roots), residual_entry, ..Default::default() },
     };
     if format == Format::Pseudo {
-        return super::write_pseudo(out, &input, PseudoOptions::default(), None);
+        return super::write_pseudo(out, &input, PseudoOptions { verbose, ..Default::default() }, None);
     }
     let metadata = json!({
         "premise": premise,

@@ -74,7 +74,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
 
 
 #[derive(Clone, Copy, Default)]
-pub(super) enum View {
+pub(crate) enum View {
     #[default]
     Canonical,
     Guided,
@@ -82,7 +82,7 @@ pub(super) enum View {
 }
 
 #[derive(Default)]
-pub(super) struct Options {
+pub(crate) struct Options {
     pub format: Format,
     pub pseudo_strict: bool,
     pub smt_prune: bool,
@@ -110,7 +110,7 @@ pub(super) struct Options {
     pub index_file: Option<PathBuf>,
     pub project: Option<ir_analysis::project::Project>,
     /// Built after image validation, shared by independent reports for that image.
-    pub declared: OnceCell<Result<super::Declarations, String>>,
+    pub(super) declared: OnceCell<Result<super::Declarations, String>>,
     pub proved: ir_analysis::project::ProvedBodies,
     /// Explicit pokeemerald checkout; `--real` and `--hardware` otherwise read `POKEEMERALD_DIR`.
     pub checkout: Option<PathBuf>,
@@ -125,6 +125,10 @@ pub(super) struct Options {
 }
 
 impl Options {
+    pub(crate) fn bound(format: Format, assume_default_mxcsr: bool, assume_aligned_loads: bool) -> Self {
+        Self { format, assume_default_mxcsr, assume_aligned_loads, root_only: true, ..Self::default() }
+    }
+
     pub fn queries_elf(&self) -> bool {
         !self.symbols.is_empty() || !self.entries.is_empty() || self.mode.is_some()
     }
@@ -276,8 +280,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     validate_analysis_formats(options.format, directional, &options.specialize, options.index.index_out.is_some(), options.pseudo_strict)?;
     if options.directional_or_specialized() && (options.export_ir.is_some() || !options.slices.is_empty()
         || options.smt_prune || options.use_summaries || options.trace_path.is_some()
-        || options.overlay.path.is_some() || options.overlay.allow_mismatch || options.verbose
-        || directional && options.emit_ir || special && options.index_file.is_some())
+        || options.overlay.path.is_some() || options.overlay.allow_mismatch
+        || directional && (options.emit_ir || options.verbose) || special && options.index_file.is_some())
     {
         return Err("directional slicing and specialization require a separate inspection from other report transformations or annotations".into());
     }

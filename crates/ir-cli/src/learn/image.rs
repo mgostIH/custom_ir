@@ -62,7 +62,7 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
     Ok((p, setup, format))
 }
 
-fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: bool) -> Result<(Program, Setup), String> {
+pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: bool) -> Result<(Program, Setup), String> {
     if !c.bodies.is_empty() || c.table.is_some() && !c.handlers.is_empty() {
         return Err("image contracts use entry, handlers or table, not bodies or both handlers and table".into());
     }

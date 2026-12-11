@@ -186,7 +186,7 @@ pub(crate) struct Table {
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Contract {
+pub(super) struct Contract {
     #[serde(default)]
     abi: Option<wire::Abi>,
     #[serde(default)]
@@ -217,6 +217,48 @@ struct Contract {
     #[serde(default)]
     big_endian: bool,
 }
+
+pub(super) const MAX_INPUTS: usize = 8;
+pub(super) const MAX_VALUES: usize = 1024;
+pub(super) const MAX_RESETS: usize = 256;
+pub(super) const MAX_HANDLERS: usize = 64;
+pub(super) const MAX_HELPERS: usize = 128;
+pub(super) const MAX_INPUT_NAME_BYTES: usize = 128;
+const MAX_INLINE_TICK_CALLS: usize = 128;
+
+impl Contract {
+    pub(super) fn inline(value: serde_json::Value) -> Result<Self, String> {
+        let fields = value.as_object().ok_or("contract must be an object")?;
+        if fields.contains_key("bodies") {
+            return Err("inline contracts do not accept bodies or filesystem paths".into());
+        }
+        let contract: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        if contract.inputs.len() > MAX_INPUTS || contract.inputs.iter().any(|i| {
+            i.values.as_ref().is_some_and(|v| v.len() > MAX_VALUES)
+                || i.range.as_ref().is_some_and(|v| v.len() > 2)
+        }) {
+            return Err(format!("contract accepts at most {MAX_INPUTS} inputs and {MAX_VALUES} values per input"));
+        }
+        if contract.inputs.iter().any(|i| i.name.len() > MAX_INPUT_NAME_BYTES) {
+            return Err(format!("input names must be at most {MAX_INPUT_NAME_BYTES} UTF-8 bytes"));
+        }
+        if contract.memory.len() > MAX_RESETS || contract.registers.len() > crate::eval::MAX_REGS
+            || contract.handlers.len() > MAX_HANDLERS || contract.assume_disjoint.len() > MAX_HELPERS
+            || contract.table.as_ref().is_some_and(|table| !(1..=MAX_HANDLERS).contains(&table.count))
+        {
+            return Err("contract exceeds reset, register, handler, table or helper bounds".into());
+        }
+        Ok(contract)
+    }
+
+    pub(super) fn write_bound(mut self, out: &mut impl Write, image: &crate::image_bytes::Image,
+        assume_default_mxcsr: bool, include_initial_data: bool, format: crate::format::TextFormat,
+    ) -> Result<(), String> {
+        let (program, mut setup) = image::lift(image, &mut self, assume_default_mxcsr, include_initial_data)?;
+        setup.max_tick_calls = Some(MAX_INLINE_TICK_CALLS);
+        write(out, &self, &program, setup, format.name())
+    }
+}
 #[derive(Default)]
 pub(crate) struct Program {
     pub bodies: BTreeMap<u64, Function>,
@@ -233,6 +275,7 @@ struct Setup {
     initial_data: Vec<(u64, Vec<u8>)>,
     registers: BTreeMap<RegId, u64>,
     lifted: bool,
+    max_tick_calls: Option<usize>,
 }
 
 fn overlaps_span(cell: Cell, end: u64, base: u64, data: &[u8]) -> bool {
@@ -842,6 +885,9 @@ impl<'a> Machine<'a> {
                     } else {
                         None
                     };
+                    if self.setup.max_tick_calls.is_some_and(|max| events.len() >= max) {
+                        return Err("inline contract tick call budget exceeded".into());
+                    }
                     events.push(format!("call {dest:#x}"));
                     match self.mode.get(&dest).ok_or("unclassified helper")? {
                         Helper::Execute => {
@@ -904,7 +950,11 @@ pub(super) fn run(args: &[OsString], out: &mut impl Write) -> Result<(), String>
         serde_json::from_slice(&ir_core::io::read_file(path, 1 << 20).map_err(|e| e.to_string())?)
             .map_err(|e| format!("{}: {e}", path.display()))?;
     let (program, setup, format) = image::load(path, options, &mut c)?;
-    let m = Machine::with_setup(&c, &program, setup)?;
+    write(out, &c, &program, setup, format)
+}
+
+fn write(out: &mut impl Write, c: &Contract, program: &Program, setup: Setup, format: &str) -> Result<(), String> {
+    let m = Machine::with_setup(c, program, setup)?;
     let helpers: BTreeMap<_, _> = m
         .mode
         .iter()

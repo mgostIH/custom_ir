@@ -9,6 +9,16 @@ use ir_core::{ast::ContextId, provenance::Address};
 
 use super::{Inspection, options::Options, target::{Target, hex_digest}};
 
+pub(super) const ORIGIN: &str = "raw cartridge at 0x08000000; explicit roots and direct exits, or project-declared code; no ELF or reliable inferred code/data map; unconfirmed indirect targets and the cartridge header are not decoded; first 0x100 bytes are not folded";
+
+pub(super) fn label(path: &Path) -> String { format!("raw GBA ROM {}", path.display()) }
+
+pub(super) fn root_name(address: Address, project: Option<&ir_analysis::project::Project>) -> String {
+    let isa = if address.context == THUMB { "thumb" } else { "arm" };
+    project.and_then(|p| p.function_name(address))
+        .map_or_else(|| format!("{isa}_entry_{:08x}", address.pc), str::to_owned)
+}
+
 pub(super) struct Decoder<'a> {
     bytes: &'a [u8],
     mode: Option<ContextId>,
@@ -18,7 +28,7 @@ pub(super) struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub(super) fn for_root(bytes: &'a [u8], root: Address) -> Self {
-        Self { bytes, mode: None, admitted: BTreeSet::from([root]), project: None }
+        Self { bytes, mode: Some(root.context), admitted: BTreeSet::from([root]), project: None }
     }
 }
 
@@ -105,10 +115,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
         }
         if decoder.admitted.insert(address) {
             roots.push(address);
-            let isa = if address.context == THUMB { "thumb" } else { "arm" };
-            let name = options.project.as_ref().and_then(|p| p.function_name(address))
-                .map_or_else(|| format!("{isa}_entry_{:08x}", address.pc), str::to_owned);
-            names.insert(address, name);
+            names.insert(address, root_name(address, options.project.as_ref()));
         }
     }
     if roots.is_empty() { return Err("raw ROM requires an explicit entry or project code entry".into()); }
@@ -121,7 +128,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let aligned = assume_aligned_loads();
     let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &Gba };
     let image=Image {
-        origin: "raw cartridge at 0x08000000; explicit roots and direct exits, or project-declared code; no ELF or reliable inferred code/data map; unconfirmed indirect targets and the cartridge header are not decoded; first 0x100 bytes are not folded",
+        origin: ORIGIN,
         digest:Some(&digest),mappings:&mappings,readonly:&readonly,
     };
     if options.index.index_out.is_some() {
@@ -136,12 +143,13 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     }
     let callee_index = super::load_index(options, Target::Gba, image.digest)?;
     super::inspect(out, options, Inspection {
-        label: &format!("raw GBA ROM {}", path.display()), target: Target::Gba,
+        label: &label(path), target: Target::Gba,
         abi: &AAPCS, names: &names, roots: &roots, image, frame: FrameContract::AbiPrivateLocals,
         initial_data: &[],
         // The index's roots are the explicit entries: the same tail calls live.
         index: callee_index.as_ref(), starts: &|at| names.contains_key(&at)
             || options.project.as_ref().is_some_and(|p| p.entries.contains_key(&at)),
         local_tables: None,
+        resources: None,
     }, |address| decoder.decode(address, lifter), false)
 }

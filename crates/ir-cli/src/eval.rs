@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{eval_lift, eval_status as status, image_bytes::{self, Image, Options}, inspect::executable};
-mod standalone_eval;
+pub(super) mod standalone_eval;
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX]
@@ -44,7 +44,7 @@ pub(super) const MAX_SITES: usize = 256;
 pub(super) const MAX_BUFFER: usize = 64 << 10;
 pub(super) const MAX_BUFFERS: usize = 8;
 pub(super) const MAX_INSPECTIONS: usize = 8;
-const MAX_REGS: usize = 64;
+pub(super) const MAX_REGS: usize = 64;
 const MAX_MAPPED_BYTES: usize = 128 << 20;
 const MAX_INDEX_QUERY_BYTES: usize = 16 << 20;
 const MAX_NAME: usize = 1024;
@@ -77,6 +77,10 @@ impl Literal {
     fn validate(&self) -> Result<(), String> {
         if let Self::Text(text) = self { name(text)?; }
         Ok(())
+    }
+
+    pub(super) fn into_spelling(self) -> String {
+        match self { Self::Number(value) => value.to_string(), Self::Text(value) => value }
     }
 }
 
@@ -1331,7 +1335,7 @@ pub(super) fn write_json(out: &mut impl Write, value: &Value) -> Result<(), Stri
     writeln!(out).map_err(|err| err.to_string())
 }
 
-fn write_text(out: &mut impl Write, value: &Value) -> io::Result<()> {
+pub(super) fn write_text(out: &mut impl Write, value: &Value) -> io::Result<()> {
     if value["source"] == crate::standalone::SOURCE {
         writeln!(out, "Standalone IR {}", value["function"])?;
     } else {
@@ -1396,7 +1400,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--arg" => {
                 let pair = value()?;
                 let (name, value) = pair.split_once('=').ok_or("--arg expects NAME=VALUE")?;
-                if ssa_args.insert(name.to_owned(), value.to_owned()).is_some() {
+                if ssa_args.insert(name.to_owned(), Literal::Text(value.to_owned())).is_some() {
                     return Err(format!("duplicate argument {name:?}"));
                 }
             }
@@ -1429,12 +1433,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         if image.is_set() || seen.iter().any(|flag| !matches!(flag.as_str(), "--ir" | "--abi" | "--max-steps" | "--format")) {
             return Err("--ir cannot be combined with guest image or execution options".into());
         }
-        if single.regs.len().saturating_add(single.buffers.len()) > MAX_REGS {
-            return Err(format!("at most {MAX_REGS} combined register bindings are allowed"));
-        }
-        single.entry = Literal::Number(0);
-        single.validate()?;
-        let result = standalone_eval::evaluate(&path, abi.as_deref(), &ssa_args, &single)?;
+        let abi = abi.as_deref().map(standalone_eval::parse_abi).transpose()?;
+        let input = crate::standalone::load(std::path::Path::new(&path))?;
+        let result = standalone_eval::evaluate(&input, abi, &ssa_args, single)?;
         return if json { write_json(out, &result) } else { write_text(out, &result).map_err(|e| e.to_string()) };
     }
     if abi.is_some() || !ssa_args.is_empty() { return Err("--abi and --arg require --ir".into()); }
@@ -1615,7 +1616,7 @@ fn evaluated_utf16_does_not_relabel_analyst_comments() {
 #[cfg(test)]
 #[test]
 fn runtime_and_caller_analysis_share_the_lift_cap() -> Result<(), String> {
-    let image = Image::Real { bytes: Vec::new(), digest: String::new(), elf: None };
+    let image = Image::Real { bytes: Vec::new(), digest: String::new(), elf: None, path: Default::default() };
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver { guest: &guest, captured_code: None, functions: BTreeMap::new(), analysis: BTreeMap::new() };
     let at = |i| Address { context: arch_gba::ARM, pc: gba_image::ROM + 4 * i };
@@ -1636,7 +1637,7 @@ fn runtime_and_caller_analysis_share_the_lift_cap() -> Result<(), String> {
 fn thumb_native_call_covers_both_instruction_halfwords() -> Result<(), String> {
     let mut bytes = vec![0; (gba_image::HEADER_END - gba_image::ROM) as usize];
     bytes.extend([0xb510u16, 0x202a, 0xf000, 0xf803, 0xbc06, 0x4710, 0x46c0, 0x4770].into_iter().flat_map(u16::to_le_bytes));
-    let image = Image::Real { bytes, digest: String::new(), elf: None };
+    let image = Image::Real { bytes, digest: String::new(), elf: None, path: Default::default() };
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver { guest: &guest, captured_code: None, functions: BTreeMap::new(), analysis: BTreeMap::new() };
     let entry = Address { context: arch_gba::THUMB, pc: gba_image::HEADER_END };
@@ -1653,7 +1654,7 @@ fn gba_literal_pool_argument_is_verified_from_rom() -> Result<(), String> {
     let mut bytes = vec![0; (gba_image::FOLDABLE_START - gba_image::ROM) as usize];
     bytes.extend([0xb510u16, 0x4803, 0xf000, 0xf803, 0xbc06, 0x4710, 0x46c0, 0x4770].into_iter().flat_map(u16::to_le_bytes));
     bytes.extend(0x1234_5678u32.to_le_bytes());
-    let image = Image::Real { bytes, digest: String::new(), elf: None };
+    let image = Image::Real { bytes, digest: String::new(), elf: None, path: Default::default() };
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver { guest: &guest, captured_code: None, functions: BTreeMap::new(), analysis: BTreeMap::new() };
     let entry = Address { context: arch_gba::THUMB, pc: gba_image::FOLDABLE_START };
@@ -1685,7 +1686,7 @@ fn predecessor_lifts_stop_at_the_definition_and_preserve_execution_budget() -> R
     code.resize(0x60 / 2, 0x46c0);
     code.resize(0x76 / 2, 0x4770);
     bytes.extend(code.into_iter().flat_map(u16::to_le_bytes));
-    let image = Image::Real { bytes, digest: String::new(), elf: None };
+    let image = Image::Real { bytes, digest: String::new(), elf: None, path: Default::default() };
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver { guest: &guest, captured_code: None, functions: BTreeMap::new(), analysis: BTreeMap::new() };
     let at = |offset| Address { context: arch_gba::THUMB, pc: gba_image::FOLDABLE_START + offset };

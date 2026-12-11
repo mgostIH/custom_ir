@@ -368,7 +368,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
 }
 
 /// An index's known initial data must not overlap its immutable view.
-fn initial_for_index<'a>(mut initial: Vec<(u64, &'a [u8])>, readonly: &[(u64, &[u8])]) -> Vec<(u64, &'a [u8])> {
+pub(super) fn initial_for_index<'a>(mut initial: Vec<(u64, &'a [u8])>, readonly: &[(u64, &[u8])]) -> Vec<(u64, &'a [u8])> {
     let mut split = Vec::new();
     initial.retain_mut(|span| {
         let (base, bytes) = *span;
@@ -404,10 +404,7 @@ fn run_loaded(
     let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, initial_data, leaf_loader, rtti_truncated, local_tables } = loaded;
     let target = kind.target();
     let abi = target.abi();
-    let mut names: BTreeMap<Address, String> = functions.iter().map(|(&at, (name, _))| (at, name.clone())).collect();
-    for (&pc, name) in imports {
-        names.entry(Address { context: LONG, pc }).or_insert_with(|| name.clone());
-    }
+    let names = names(functions, imports);
     if options.index.index_out.is_some() {
         let label = |&at: &Address| (at, names.get(&at).cloned().unwrap_or_else(|| format!("{:#x}", at.pc)));
         let roots = if selected.is_empty() { starts.iter().map(label).collect() } else { selected.iter().map(label).collect() };
@@ -430,15 +427,28 @@ fn run_loaded(
     if callee_index.as_ref().is_some_and(|index| !index.has_contract(image.origin)) {
         return Err("the --index snapshot was built under another loader model, load base, or analysis contract of this executable".into());
     }
-    let mxcsr_note = if options.assume_default_mxcsr { elf::DEFAULT_MXCSR_NOTE } else { "" };
-    let label = format!("x86-64 {}{mxcsr_note}", kind.name());
+    let label = label(kind, options.assume_default_mxcsr);
     super::inspect_static(out, options, Inspection {
         label: &label, target, abi, names: &names, roots: &selected, image,
         initial_data: &initial_data,
         frame: FrameContract::AbiPrivateLocals, index: callee_index.as_ref(),
         starts: &|at| starts.contains(&at),
         local_tables,
+        resources: None,
     }, decode, true, false)
+}
+
+pub(super) fn label(kind: Kind, assume_default_mxcsr: bool) -> String {
+    let mxcsr_note = if assume_default_mxcsr { elf::DEFAULT_MXCSR_NOTE } else { "" };
+    format!("x86-64 {}{mxcsr_note}", kind.name())
+}
+
+pub(super) fn names(functions: &BTreeMap<Address, (String, u64)>, imports: &BTreeMap<u64, String>) -> BTreeMap<Address, String> {
+    let mut names: BTreeMap<_, _> = functions.iter().map(|(&at, (name, _))| (at, name.clone())).collect();
+    for (&pc, name) in imports {
+        names.entry(Address { context: LONG, pc }).or_insert_with(|| name.clone());
+    }
+    names
 }
 
 #[cfg(test)]

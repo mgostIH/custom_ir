@@ -8,11 +8,11 @@ use ir_analysis::{
 };
 use ir_core::{MemoryContract, ast::{BlockId, Function, Op, Operand, RegId, Term, ValueId}, provenance::{Address, Provenance, Site}};
 use ir_report::dossier::RegNameFn;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub(crate) const SELECTORS: &str = "return|indirect[@0xPC]|site:bbN:M|site:bbN:term|pc:0xPC|reg:NAME|store[@0xPC]|val:%N";
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Direction { Backward, Forward }
 
@@ -26,6 +26,8 @@ pub(crate) struct Query {
     direction: Direction,
     spec: String,
     selector: Selector,
+    pub(crate) strict_flat_memory: bool,
+    pub(crate) full_memory: bool,
 }
 
 fn decimal<T: std::str::FromStr>(s: &str) -> Option<T> {
@@ -76,7 +78,15 @@ pub(crate) fn register(lifter: &dyn Lifter, name: &str) -> Result<RegDesc, Strin
 impl Query {
     pub(crate) fn new(direction: Direction, spec: String) -> Result<Self, String> {
         let selector = parse(&spec).ok_or_else(|| format!("invalid slice selector {spec:?}; expected {SELECTORS}"))?;
-        Ok(Self { direction, spec, selector })
+        Ok(Self { direction, spec, selector, strict_flat_memory: false, full_memory: false })
+    }
+
+    pub(crate) fn frame(&self, frame: FrameContract, project: Option<&Project>, mem2reg: bool) -> FrameContract {
+        if self.strict_flat_memory { FrameContract::StrictFlatMemory } else { discovery_frame(frame, project, mem2reg) }
+    }
+
+    pub(crate) fn memory(&self) -> MemoryContract {
+        if self.full_memory { MemoryContract::PreciseFaults } else { MemoryContract::Normal }
     }
 }
 

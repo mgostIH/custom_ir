@@ -1,14 +1,18 @@
 //! Newline-delimited MCP stdio transport for an already built index.
-use std::{fs, io::{self, BufRead, Write}};
+use std::{collections::BTreeMap, fs, io::{self, BufRead, Write}};
 use std::path::Path;
 
+use ir_analysis::project::Project;
 use ir_index::{Header, WorkspaceSession};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::check::{BoundImage, BoundOptions};
 use crate::eval;
+use crate::format::{Format as InspectFormat, IrFormat, TextFormat as Format};
 use crate::image_bytes::{self, Image, Options as ImageOptions};
+use crate::inspect::{bound as inspection, options::{Options as InspectOptions, View}, slice_view};
+use crate::{learn, opt, standalone};
 
 mod overlay;
 
@@ -19,9 +23,14 @@ Usage: custom-ir mcp [--index PATH [--cache PATH]] [(--pe|--elf|--real|--n64) PA
 Serve one active, read-only index across MCP calls. Without --index, use
 open_index first. An explicit QIDX cache must match the source index.
 read_image_bytes reads only the guest image loaded at startup, if supplied.
-eval_function, eval_call_sites, decompile_pseudo, export_ir and check_* use that
-same startup-bound image. Call-site evaluation also requires a matching active index.
---project binds exact check receipts to a matched cartridge ELF and ROM at startup.
+eval_function, eval_call_sites, decompile_pseudo, export_ir, slice_function,
+specialize_function, learn_machine and check_* use only the startup-bound image.
+Call-site evaluation also requires a matching active index.
+Slice and specialization may consult only the index bound at startup, never an index opened by request.
+opt_ir and eval_ir accept verified inline L1 IR (up to 256 KiB) without an image
+or filesystem access. learn_machine accepts a bounded inline JSON contract;
+file-backed bodies are forbidden. These analysis tools accept no filesystem paths.
+--project binds the inspection project and exact check receipts to a matched cartridge ELF and ROM at startup.
 Overlay tools write only with --overlay PATH and --writable-overlay at startup.
 Trace and snapshot reads use only --trace FILE from startup, bound to the guest image and index.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
@@ -83,11 +92,15 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         _ => None,
     };
     let project = project.as_deref().map(Path::new);
+    let mut project_data = None;
     let receipts = if let Some(path) = project {
         let (Some(Image::Real { bytes, .. }), Some(cartridge)) = (image.as_ref(), cartridge.as_ref()) else {
             return Err("--project requires a startup --real directory with a matched ELF and ROM".into());
         };
-        Some(crate::check::load_summaries(path, cartridge, bytes, false)?)
+        let loaded = Project::load(path)?;
+        let receipts = crate::check::bind_summaries(&loaded, cartridge, bytes)?;
+        project_data = Some(loaded);
+        Some(receipts)
     } else { None };
     let readonly = receipts.as_ref().map(|view| ir_passes::ReadOnlyImage::new(view.ranges.as_ref())).transpose()?;
     let validated = match (&receipts, &readonly, image.as_ref()) {
@@ -98,13 +111,14 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let bound = image.as_ref().map(|image| BoundImage {
         image, cartridge: cartridge.as_ref(), receipts: validated.as_ref(), project,
     });
-    let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
+    let startup = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
     let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_bound(path, image.as_ref(),
-        active.as_ref().map(|a| a.session.header()))).transpose()?;
+        startup.as_ref().map(|a| a.session.header()))).transpose()?;
     let classes = image.as_ref().filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes).transpose()?;
     let trace = trace.as_ref().zip(classes.as_ref()).map(|(trace, classes)| ir_report::pseudo::TracePresentation { trace, classes });
     let mut overlay = overlay::State::open(overlay_path.map(Into::into), writable_overlay, image.as_ref(),
-        active.as_ref().map(|active| &active.session))?;
+        startup.as_ref().map(|active| &active.session))?;
+    let mut indexes = Indexes { startup, opened: None };
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -118,13 +132,18 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         } else if line.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(&line, &mut active, bound.as_ref(), &mut overlay, trace, cap)
+            respond(&line, &mut indexes, bound.as_ref(), project_data.as_ref(), &mut overlay, trace, cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
             out.write_all(b"\n").and_then(|()| out.flush()).map_err(|e| e.to_string())?;
         }
     }
+}
+
+struct Indexes {
+    startup: Option<Active>,
+    opened: Option<Active>,
 }
 
 struct Active {
@@ -171,7 +190,8 @@ type InvalidParams = (i32, String);
 
 fn invalid(message: impl Into<String>) -> InvalidParams { (-32602, message.into()) }
 
-fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>, overlay: &mut overlay::State,
+fn respond(line: &[u8], indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>,
+    project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
 ) -> Option<Value> {
     let mut request: Value = match serde_json::from_slice(line) {
@@ -198,7 +218,7 @@ fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'
         "ping" | "tools/list" if !params.is_object() => Err(invalid("params must be an object")),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tools(overlay.writable())),
-        "tools/call" => call(params, active, bound, overlay, trace, cap),
+        "tools/call" => call(params, indexes, bound, project, overlay, trace, cap),
         _ => Err((-32601, "Method not found".into())),
     };
     Some(match result {
@@ -225,8 +245,8 @@ fn function_tool(name: &str, description: &str, primary: &str, properties: Value
     let schema = &mut definition["inputSchema"];
     // Unicode White_Space, matching Rust's trim; ECMAScript \s has a different set.
     let non_blank = r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
-    schema["properties"][primary] = json!({"type": "string", "pattern": non_blank, "description": "Function selector."});
-    schema["properties"][alias] = json!({"type": "string", "pattern": non_blank, "description": format!("Alias for {primary}.")});
+    schema["properties"][primary] = json!({"type": "string", "maxLength": 1024, "pattern": non_blank, "description": "Function selector."});
+    schema["properties"][alias] = json!({"type": "string", "maxLength": 1024, "pattern": non_blank, "description": format!("Alias for {primary}.")});
     schema["oneOf"] = json!([{"required": [primary]}, {"required": [alias]}]);
     definition
 }
@@ -237,6 +257,13 @@ fn tools(writable: bool) -> Value {
     let boolean = json!({"type": "boolean"});
     let count = |max| json!({"type": "integer", "minimum": 1, "maximum": max});
     let literal = json!({"anyOf": [string, {"type": "integer", "minimum": 0}]});
+    let regs = json!({"type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal});
+    let buffers = json!({"type": "object", "maxProperties": eval::MAX_BUFFERS, "additionalProperties": {
+        "anyOf": [count(eval::MAX_BUFFER), {"type": "string", "maxLength": eval::MAX_BUFFER * 2}]}});
+    let inspections = json!({"type": "array", "items": string, "maxItems": eval::MAX_INSPECTIONS});
+    let ir_format = json!({"type": "string", "enum": ["ir", "pseudo", "ir-json"]});
+    let ir = json!({"type": "string", "minLength": 1, "maxLength": standalone::MAX_INLINE_IR_BYTES,
+        "description": "Verified L1 IR text, at most 262144 UTF-8 bytes."});
     let mut tools = vec![
         tool("open_index", "Open or replace the active index, optionally with a validated QIDX cache.",
             json!({"index_path": string, "cache_path": string}), &["index_path"]),
@@ -254,12 +281,9 @@ fn tools(writable: bool) -> Value {
             json!({"address": {"anyOf": [string, {"type": "integer", "minimum": 0}]},
                 "length": {"type": "integer", "minimum": 1, "maximum": image_bytes::MAX_LENGTH}}), &["address", "length"]),
         tool("eval_function", "Evaluate a function in the guest image bound at startup.",
-            json!({"entry": literal, "regs": {"type": "object", "additionalProperties": literal},
-                "buffers": {"type": "object", "maxProperties": eval::MAX_BUFFERS, "additionalProperties": {
-                    "anyOf": [count(eval::MAX_BUFFER), {"type": "string", "maxLength": eval::MAX_BUFFER * 2}]}},
+            json!({"entry": literal, "regs": regs, "buffers": buffers,
                 "max_steps": count(eval::MAX_STEPS), "assume_default_mxcsr": boolean, "stop_at": literal,
-                "inspect_mem": {"type": "array", "items": string, "maxItems": eval::MAX_INSPECTIONS},
-                "smt_concretize": string, "include_initial_data": boolean}), &["entry"]),
+                "inspect_mem": inspections, "smt_concretize": string, "include_initial_data": boolean}), &["entry"]),
         tool("eval_snapshot", "Evaluate a captured invocation by ID from the trace bound at startup.",
             json!({"snapshot_id": string, "regs": {"type": "object", "additionalProperties": literal},
                 "max_steps": count(eval::MAX_STEPS), "stop_at": literal,
@@ -269,9 +293,27 @@ fn tools(writable: bool) -> Value {
                 "max_total_steps": count(eval::MAX_TOTAL_STEPS), "max_sites": count(eval::MAX_SITES),
                 "assume_default_mxcsr": boolean, "include_initial_data": boolean}), &[]),
         function_tool("decompile_pseudo", "Render a function from the startup-bound guest image and active index/overlay.",
-            "target", json!({"strict": boolean, "verbose": boolean, "smt_prune": boolean}), &[]),
+            "target", json!({"strict": boolean, "verbose": boolean, "smt_prune": boolean, "assume_default_mxcsr": boolean}), &[]),
         function_tool("export_ir", "Export structured L1 JSON from the startup-bound guest image and optional matching index.",
-            "target", json!({}), &[]),
+            "target", json!({"assume_default_mxcsr": boolean}), &[]),
+        function_tool("slice_function", "Compute a directional slice from the startup-bound guest image.",
+            "target", json!({"direction": {"type": "string", "enum": ["backward", "forward"]},
+                "seed": {"type": "string", "minLength": 1, "maxLength": 1024, "description": slice_view::SELECTORS},
+                "format": format, "assume_default_mxcsr": boolean, "assume_aligned_loads": boolean,
+                "mem2reg": boolean, "strict_flat_memory": boolean, "full_memory": boolean}), &["direction", "seed"]),
+        function_tool("specialize_function", "Specialize one canonical L1 root from the startup-bound image.",
+            "target", json!({"regs": {"minProperties": 1, "type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal},
+                "format": ir_format, "include_initial_data": boolean, "verbose": boolean,
+                "assume_default_mxcsr": boolean, "assume_aligned_loads": boolean}), &["regs"]),
+        tool("opt_ir", "Optimize verified inline L1 IR without an image or disk access.",
+            json!({"ir": ir, "simplify": boolean, "cse": boolean, "saturate": boolean, "smt_prune": boolean,
+                "format": ir_format}), &["ir"]),
+        tool("eval_ir", "Evaluate verified inline L1 IR in the standalone scratch-memory sandbox.",
+            json!({"ir": ir, "abi": abi_schema(), "args": regs, "regs": regs, "buffers": buffers,
+                "inspect_mem": inspections, "max_steps": count(eval::MAX_STEPS), "format": format}), &["ir"]),
+        tool("learn_machine", "Learn a reset machine from the startup-bound image and a bounded inline contract; no bodies or paths.",
+            json!({"contract": learn_schema(&literal, &regs), "assume_default_mxcsr": boolean,
+                "include_initial_data": boolean, "format": format}), &["contract"]),
     ];
     let limits = ir_sat::path::Limits::default();
     for (name, description) in [
@@ -294,6 +336,32 @@ fn tools(writable: bool) -> Value {
     }
     if writable { tools.extend(overlay::tools()); }
     json!({"tools": tools})
+}
+
+fn abi_schema() -> Value { json!({"type": "string", "enum": ["sysv", "win64", "o32", "aapcs"]}) }
+
+fn learn_schema(literal: &Value, regs: &Value) -> Value {
+    let object = |properties, required: &[&str]| json!({"type": "object", "additionalProperties": false, "properties": properties, "required": required});
+    let list = |items: &Value, max| json!({"type": "array", "maxItems": max, "items": items});
+    let width = json!({"type": "integer", "minimum": 1, "maximum": 64});
+    let coordinates = json!({
+        "address": literal, "register": literal, "reg": literal, "width": width,
+        "offset": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+    });
+    let mut input = coordinates.clone();
+    input["name"] = json!({"type": "string", "maxLength": learn::MAX_INPUT_NAME_BYTES});
+    input["values"] = list(literal, learn::MAX_VALUES);
+    input["range"] = json!({"type": "array", "minItems": 2, "maxItems": 2, "items": literal});
+    input["domain"] = json!({"const": "full"});
+    object(json!({
+        "abi": abi_schema(), "initial": literal, "state": object(coordinates, &["width"]),
+        "entry": literal, "private_stack": {"type": "boolean"}, "big_endian": {"type": "boolean"},
+        "registers": regs, "result_register": literal, "link_register": literal,
+        "memory": list(&object(json!({"address": literal, "width": width, "value": literal}), &["address", "width", "value"]), learn::MAX_RESETS),
+        "inputs": list(&object(input, &["name", "width"]), learn::MAX_INPUTS),
+        "handlers": list(literal, learn::MAX_HANDLERS), "assume_disjoint": list(literal, learn::MAX_HELPERS),
+        "table": object(json!({"address": literal, "count": {"type": "integer", "minimum": 1, "maximum": learn::MAX_HANDLERS}}), &["address", "count"]),
+    }), &["initial", "state"])
 }
 
 #[derive(Deserialize)]
@@ -347,6 +415,137 @@ struct Decompile {
     verbose: bool,
     #[serde(default)]
     smt_prune: bool,
+    #[serde(default)]
+    assume_default_mxcsr: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Export {
+    #[serde(default, alias = "selector", deserialize_with = "present_string")]
+    target: Option<String>,
+    #[serde(default)]
+    assume_default_mxcsr: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Slice {
+    #[serde(default, alias = "selector", deserialize_with = "present_string")]
+    target: Option<String>,
+    direction: slice_view::Direction,
+    seed: String,
+    #[serde(default)]
+    format: Format,
+    #[serde(default)]
+    assume_default_mxcsr: bool,
+    #[serde(default)]
+    assume_aligned_loads: bool,
+    #[serde(default)]
+    mem2reg: bool,
+    #[serde(default)]
+    strict_flat_memory: bool,
+    #[serde(default)]
+    full_memory: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Specialize {
+    #[serde(default, alias = "selector", deserialize_with = "present_string")]
+    target: Option<String>,
+    regs: BTreeMap<String, eval::Literal>,
+    #[serde(default)]
+    format: IrFormat,
+    #[serde(default)]
+    include_initial_data: bool,
+    #[serde(default)]
+    assume_default_mxcsr: bool,
+    #[serde(default)]
+    assume_aligned_loads: bool,
+    #[serde(default)]
+    verbose: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptIr {
+    ir: String,
+    #[serde(default)]
+    format: IrFormat,
+    #[serde(default)]
+    simplify: bool,
+    #[serde(default)]
+    cse: bool,
+    #[serde(default)]
+    saturate: bool,
+    #[serde(default)]
+    smt_prune: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LearnMachine {
+    contract: Value,
+    #[serde(default)]
+    assume_default_mxcsr: bool,
+    #[serde(default)]
+    include_initial_data: bool,
+    #[serde(default)]
+    format: Format,
+}
+
+fn inspect_options(name: &str, arguments: Value) -> Result<(String, InspectOptions), InvalidParams> {
+    let (target, options) = match name {
+        "decompile_pseudo" => {
+            let Decompile { target, strict, verbose, smt_prune, assume_default_mxcsr } = parse(arguments)?;
+            if strict && smt_prune { return Err(invalid("smt_prune cannot be combined with strict")); }
+            let mut options = InspectOptions::bound(InspectFormat::Pseudo, assume_default_mxcsr, false);
+            options.pseudo_strict = strict;
+            options.verbose = verbose;
+            options.smt_prune = smt_prune;
+            (target, options)
+        }
+        "export_ir" => {
+            let Export { target, assume_default_mxcsr } = parse(arguments)?;
+            (target, InspectOptions::bound(InspectFormat::IrJson, assume_default_mxcsr, false))
+        }
+        "slice_function" => {
+            let Slice { target, direction, seed, format, assume_default_mxcsr, assume_aligned_loads, mem2reg,
+                strict_flat_memory, full_memory } = parse(arguments)?;
+            selector(&seed)?;
+            if mem2reg && (strict_flat_memory || full_memory) {
+                return Err(invalid("mem2reg requires ABI-private locals and normal memory"));
+            }
+            let mut query = slice_view::Query::new(direction, seed).map_err(invalid)?;
+            query.strict_flat_memory = strict_flat_memory;
+            query.full_memory = full_memory;
+            let format = if format == Format::Json { InspectFormat::Json } else { InspectFormat::Text };
+            let mut options = InspectOptions::bound(format, assume_default_mxcsr, assume_aligned_loads);
+            options.direction_slice = Some(query);
+            if mem2reg { options.view = View::Clean { private_stack: true }; }
+            (target, options)
+        }
+        "specialize_function" => {
+            let Specialize { target, regs, format, include_initial_data, assume_default_mxcsr, assume_aligned_loads, verbose } =
+                parse(arguments)?;
+            if !(1..=eval::MAX_REGS).contains(&regs.len()) {
+                return Err(invalid(format!("regs must have 1..={} bindings", eval::MAX_REGS)));
+            }
+            let mut options = InspectOptions::bound(format.into(), assume_default_mxcsr, assume_aligned_loads);
+            options.verbose = verbose;
+            options.specialize.include_initial_data = include_initial_data;
+            for (reg, literal) in regs {
+                let literal = literal.into_spelling();
+                selector(&reg)?;
+                selector(&literal)?;
+                options.specialize.add_owned(reg, literal).map_err(invalid)?;
+            }
+            (target, options)
+        }
+        _ => unreachable!("statically dispatched inspection tool"),
+    };
+    Ok((function_target(target)?, options))
 }
 
 const MAX_INLINE_DEPTH: usize = 2;
@@ -417,7 +616,9 @@ fn selector(target: &str) -> Result<(), InvalidParams> {
 }
 
 fn function_target(target: Option<String>) -> Result<String, InvalidParams> {
-    target.filter(|value| !value.trim().is_empty()).ok_or_else(|| invalid("expected exactly one nonempty target or selector"))
+    let target = target.ok_or_else(|| invalid("expected exactly one nonempty target or selector"))?;
+    selector(&target)?;
+    Ok(target)
 }
 
 #[derive(Deserialize)]
@@ -442,20 +643,24 @@ fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<S
     String::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Format { #[default] Text, Json }
 
 fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
     if !value.is_object() { return Err(invalid("expected an object")); }
     serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
 }
 
-fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>, overlay: &mut overlay::State,
+fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>,
+    project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let image = bound.map(|bound| bound.image);
     let ToolCall { name, arguments, .. } = parse(params)?;
+    let startup_only = matches!(name.as_str(), "slice_function" | "specialize_function");
+    let active = if startup_only || (name != "open_index" && indexes.opened.is_none()) {
+        &mut indexes.startup
+    } else {
+        &mut indexes.opened
+    };
     let mut out = Bounded::new(cap);
     let mut query = |option: &str, arg: Option<&str>, format: Format| {
         with_active(active, |active| active.session.query_with_trace(option, arg, &mut out, format == Format::Json,
@@ -532,7 +737,6 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             selector(&request.query)?;
             let settings = request.options()?;
             let target = function_target(request.target)?;
-            selector(&target)?;
             let flag = match name.as_str() {
                 "check_reach" => "--reach",
                 "check_bounds" => "--bounds",
@@ -549,35 +753,43 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             bound.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|bound|
                 bound.check(&mut out, &target, flag, query, settings).map(|_| ()))
         }
-        "decompile_pseudo" | "export_ir" => {
-            let (target, format, strict, verbose, smt_prune) = if name == "export_ir" {
-                let CallSites { target } = parse(arguments)?;
-                (target, crate::format::Format::IrJson, false, false, false)
-            } else {
-                let Decompile { target, strict, verbose, smt_prune } = parse(arguments)?;
-                if strict && smt_prune { return Err(invalid("smt_prune cannot be combined with strict")); }
-                (target, crate::format::Format::Pseudo, strict, verbose, smt_prune)
-            };
-            let target = function_target(target)?;
-            selector(&target)?;
+        "decompile_pseudo" | "export_ir" | "slice_function" | "specialize_function" => {
+            let (target, options) = inspect_options(&name, arguments)?;
             image.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|image| {
-                let mut options = crate::inspect::bound::Options {
-                    target, format, strict, verbose, smt_prune, index: None, overlay: overlay.value.as_ref(), trace,
-                };
+                let mut resources = inspection::Resources { index: None, project, overlay: overlay.value.as_ref(), trace };
                 let mut session = None;
                 if let Some(active) = active {
                     image.check_index(active.session.header())?;
-                    if active.callees.is_none() {
-                        let snapshot = active.session.report_snapshot()?;
-                        let header = &snapshot.header;
-                        active.callees = Some(ir_report::brief::CalleeIndex::from_snapshot(
-                            snapshot, image.digest(), &header.isa, &header.abi)?);
+                    if !options.directional_or_specialized() {
+                        if active.callees.is_none() {
+                            let snapshot = active.session.report_snapshot()?;
+                            let header = &snapshot.header;
+                            active.callees = Some(ir_report::brief::CalleeIndex::from_snapshot(
+                                snapshot, image.digest(), &header.isa, &header.abi)?);
+                        }
+                        resources.index = active.callees.as_ref();
                     }
-                    options.index = active.callees.as_ref();
                     session = Some(&mut active.session);
                 }
-                crate::inspect::bound::render(&mut out, image, session, options)
+                inspection::render(&mut out, image, session, &target, options, resources)
             })
+        }
+        "opt_ir" => {
+            let OptIr { ir, format, simplify, cse, saturate, smt_prune } = parse(arguments)?;
+            let (function, _) = standalone::inline(&ir).map_err(invalid)?;
+            opt::write(&mut out, function, format, opt::Passes { simplify, cse, saturate, smt_prune })
+        }
+        "eval_ir" => {
+            let request: eval::standalone_eval::IrRequest = parse(arguments)?;
+            let (report, format) = request.run().map_err(invalid)?;
+            if format == Format::Json { eval::write_json(&mut out, &report) }
+            else { eval::write_text(&mut out, &report).map_err(|e| e.to_string()) }
+        }
+        "learn_machine" => {
+            let LearnMachine { contract, assume_default_mxcsr, include_initial_data, format } = parse(arguments)?;
+            let contract = learn::Contract::inline(contract).map_err(invalid)?;
+            image.ok_or_else(|| "no guest image was bound at MCP startup".into())
+                .and_then(|image| contract.write_bound(&mut out, image, assume_default_mxcsr, include_initial_data, format))
         }
         "annotate_symbol" | "define_struct" | "add_site_note" => {
             overlay.write(&name, arguments, active.as_mut().map(|active| &mut active.session), image)?;
@@ -602,7 +814,11 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         out = Bounded::new(cap);
         out.extend(message.as_bytes());
     }
-    let metadata = (name != "read_image_bytes").then(|| active.as_ref().map(|active| active.session.header())).flatten();
+    let metadata = match name.as_str() {
+        "slice_function" | "specialize_function" => indexes.startup.as_ref(),
+        "read_image_bytes" | "opt_ir" | "eval_ir" | "learn_machine" => None,
+        _ => indexes.opened.as_ref().or(indexes.startup.as_ref()),
+    }.map(|active| active.session.header());
     let output = out.text();
     let text = serde_json::to_string(&ToolOutput {
         metadata, output, truncated: output.len() < out.original_bytes, original_bytes: out.original_bytes,

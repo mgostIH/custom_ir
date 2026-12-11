@@ -28,3 +28,23 @@ impl Format {
         }
     }
 }
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TextFormat { #[default] Text, Json }
+
+impl TextFormat {
+    pub(crate) const fn name(self) -> &'static str {
+        match self { Self::Text => "text", Self::Json => "json" }
+    }
+}
+
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum IrFormat { #[default] Ir, Pseudo, IrJson }
+
+impl From<IrFormat> for Format {
+    fn from(format: IrFormat) -> Self {
+        match format { IrFormat::Ir => Self::Ir, IrFormat::Pseudo => Self::Pseudo, IrFormat::IrJson => Self::IrJson }
+    }
+}

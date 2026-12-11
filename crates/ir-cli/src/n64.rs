@@ -74,6 +74,36 @@ struct Scan<'a> {
     trace: Option<ir_report::pseudo::TracePresentation<'a>>,
 }
 
+const BOOT_DECODE_ONLY: &str = "n64_rom_normalized_z64_boot_decode_only";
+
+pub(crate) fn inspect_bound(
+    out: &mut impl Write, rom: &image::Image, digest: &str, entry: Address,
+    options: crate::inspect::options::Options, resources: crate::inspect::bound::Resources<'_>,
+) -> Result<(), String> {
+    use crate::inspect::options::View;
+    let span = rom.kernel_range();
+    if entry.context != MIPS || !entry.pc.is_multiple_of(4) || !span.contains(&entry.pc) {
+        return Err("entry outside admitted boot code".into());
+    }
+    let aligned = options.assume_aligned_loads;
+    let view = match options.view {
+        View::Canonical => IrView::Canonical,
+        View::Guided => IrView::FactGuided,
+        View::Clean { private_stack } => IrView::Clean { private_stack, packs: RulePacks::for_mips() },
+    };
+    let mapping = ImageMapping { guest: rom.entry, file_offset: image::BOOT_START as u64, len: span.end - span.start };
+    inspect(out, &[entry], options.limits, Output {
+        format: options.format, view, emit_ir: false, export_ir: None, verbose: options.verbose,
+        strict: options.pseudo_strict, smt_prune: options.smt_prune, root_only: options.root_only, aligned,
+        slices: Vec::new(), slice_only: false, summary_only: false,
+        direction_slice: options.direction_slice, specialize: options.specialize,
+    }, Scan {
+        image: Image { origin: BOOT_DECODE_ONLY, digest: Some(digest), mappings: &[mapping], readonly: &[] },
+        project: resources.project, rom: Some(rom), frame: FrameContract::default(), bound: None,
+        proved: &Default::default(), index: resources.index, overlay: resources.overlay, trace: resources.trace,
+    }, |at| rom.decode_with_contract(at, None, aligned)).map_err(|e| e.to_string())
+}
+
 impl Scan<'_> {
     fn discover(
         &self,
@@ -227,11 +257,11 @@ fn inspect(
     let mut proved_receipt_contracts = Vec::new();
     driver::proved_receipt_contracts(scan.proved, &mut proved_receipt_contracts);
     let non_ram = slice_view::non_ram(scan.project, true);
-    let frame = if output.direction_slice.is_some() {
-        slice_view::discovery_frame(scan.frame, scan.project, matches!(output.view, IrView::Clean { private_stack: true, .. }))
+    let frame = if let Some(query) = &output.direction_slice {
+        query.frame(scan.frame, scan.project, matches!(output.view, IrView::Clean { private_stack: true, .. }))
     } else { scan.frame };
     let tails_enabled = output.direction_slice.is_none()
-        || slice_view::generic_reason(non_ram, frame, MemoryContract::Normal).is_none();
+        || output.direction_slice.as_ref().is_some_and(|query| slice_view::generic_reason(non_ram, frame, query.memory()).is_none());
     let tails = ir_analysis::discover::Tails { contract: frame, enabled: tails_enabled, ..ir_analysis::discover::Tails::REFUSED };
     let mut d = if let Some(project) = scan.project {
         project.discover_with_declared(roots, &O32, scan.image.readonly, limits,
@@ -264,14 +294,14 @@ fn inspect(
             let name = names.and_then(|m| m.get(&entry)).unwrap_or(&function.name);
             return Ok(slice_view::run(slice_view::Body {
                 entry, name, function, source, discovery: &d, lifter: &arch_mips::Vr4300, abi: &O32,
-                view, frame, memory: MemoryContract::Normal, image_contract: scan.image.origin, aligned_loads: output.aligned,
+                view, frame, memory: query.memory(), image_contract: scan.image.origin, aligned_loads: output.aligned,
                 non_ram,
             }, query)?.write(out, output.format == Format::Json)?);
         }
         return Ok(specialize_view::write(out, &output.specialize, output.format, specialize_view::Context {
             entry, module: dossier::MODULE, image: scan.image, initial_data: &[], target: (dossier::ISA, O32.name),
             lifter: &arch_mips::Vr4300, abi: &O32, discovery: &d, names, reg_names: &dossier::reg_name,
-            frame, limits, aligned_loads: output.aligned,
+            frame, limits, aligned_loads: output.aligned, verbose: output.verbose,
         })?);
     }
     let support=if indexed_roots { Default::default() } else { ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
@@ -509,7 +539,7 @@ pub fn run(
     let transform = directional || special;
     crate::inspect::options::validate_analysis_formats(output.format, directional, &output.specialize, index.index_out.is_some(), strict)?;
     if transform && (output.export_ir.is_some() || !output.slices.is_empty() || smt_prune || use_summaries
-        || trace_path.is_some() || overlay.path.is_some() || overlay.allow_mismatch || verbose || directional && emit_ir
+        || trace_path.is_some() || overlay.path.is_some() || overlay.allow_mismatch || directional && (verbose || emit_ir)
         || special && (index_file.is_some() || output.view != IrView::Canonical))
     {
         return Err("directional slicing and specialization require a separate inspection from other report transformations or annotations".into());
@@ -593,7 +623,7 @@ pub fn run(
             (Some(rom), ImageMapping {
                 guest: rom.entry, file_offset: image::BOOT_START as u64, len: span.end - span.start,
             }, rom_code.as_slice(), if immutable { fixture_readonly.as_slice() } else { &[][..] },
-             if immutable { "immutable_boot_payload" } else { "n64_rom_normalized_z64_boot_decode_only" }, Some(dossier::sha1_hex(rom.sha1)))
+             if immutable { "immutable_boot_payload" } else { BOOT_DECODE_ONLY }, Some(dossier::sha1_hex(rom.sha1)))
         }
     };
     let mut project = index.project.as_deref().map(Project::load).transpose()?;

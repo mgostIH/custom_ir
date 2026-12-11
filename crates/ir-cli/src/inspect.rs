@@ -51,6 +51,13 @@ struct Inspection<'a> {
     /// is a tail call, as in the index (see `discover::discover_scoped`).
     starts: &'a dyn Fn(Address) -> bool,
     local_tables: Option<ir_analysis::discover::LocalTables<'a>>,
+    resources: Option<bound::Resources<'a>>,
+}
+
+impl<'a> Inspection<'a> {
+    fn project(self, options: &'a Options) -> Option<&'a Project> {
+        self.resources.and_then(|r| r.project).or(options.project.as_ref())
+    }
 }
 
 fn load_index(options: &Options, target: Target, digest: Option<&str>) -> Result<Option<CalleeIndex>, String> {
@@ -118,7 +125,8 @@ fn inspect_static(
     let restricted;
     let mut image = image;
     let mut frame = frame;
-    if let Some(project) = &options.project {
+    let project = module.project(options);
+    if let Some(project) = project {
         let (isa, name) = target.identity();
         project.check_image(image.digest.ok_or("project requires image identity")?, isa, name)?;
         restricted = project.readonly(image.readonly);
@@ -136,14 +144,14 @@ fn inspect_static(
         }
     }
     let mut tails_enabled = true;
-    if options.direction_slice.is_some() {
-        let project = options.project.as_ref();
-        frame = slice_view::discovery_frame(frame, project, matches!(options.view, View::Clean { private_stack: true }));
+    if let Some(query) = &options.direction_slice {
+        let mem2reg = matches!(options.view, View::Clean { private_stack: true });
+        frame = query.frame(frame, project, mem2reg);
         tails_enabled = slice_view::generic_reason(slice_view::non_ram(project, matches!(target, Target::Gba)),
-            frame, MemoryContract::Normal).is_none();
+            frame, query.memory()).is_none();
     }
     let declared = options.declared.get_or_init(|| Declarations::new(
-        options.project.as_ref().filter(|_| options.export_ir.is_none()), abi, target, &options.proved))
+        project.filter(|_| options.export_ir.is_none()), abi, target, &options.proved))
         .as_ref().map_err(Clone::clone)?;
     let mut resolver = PathSatResolver::default();
     let indexed_roots = options.root_only && module.index.is_some() || options.directional_or_specialized();
@@ -154,7 +162,7 @@ fn inspect_static(
     };
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let tails = ir_analysis::discover::Tails { starts, contract: frame, enabled: tails_enabled, local_tables };
-    let mut discovered = if let Some(project) = &options.project {
+    let mut discovered = if let Some(project) = project {
         project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
     } else {
         discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
@@ -178,11 +186,12 @@ fn report_discovery(
     aligned: bool,
 ) -> Result<(), String> {
     let Inspection { label, target, abi, names, roots, image, frame, index: callee_index, .. } = module;
+    let project = module.project(options);
     let view = match options.view {
         View::Canonical => IrView::Canonical,
         View::Guided => IrView::FactGuided,
         View::Clean { private_stack } => IrView::Clean { private_stack,
-            packs: options.project.as_ref().and_then(|p| p.manifest.selected_rule_packs()).unwrap_or_else(|| target.rule_packs()) },
+            packs: project.and_then(|p| p.manifest.selected_rule_packs()).unwrap_or_else(|| target.rule_packs()) },
     };
     if options.directional_or_specialized() {
         let [entry] = *roots else { return Err("directional slicing and specialization require exactly one root".into()); };
@@ -199,20 +208,20 @@ fn report_discovery(
             }
             return slice_view::run(slice_view::Body {
                 entry, name: names.get(&entry).unwrap_or(&function.name), function, source, discovery: discovered,
-                lifter: target.lifter(), abi, view, frame, memory: MemoryContract::Normal, image_contract: image.origin,
+                lifter: target.lifter(), abi, view, frame, memory: query.memory(), image_contract: image.origin,
                 aligned_loads: aligned && matches!(target, Target::Gba),
-                non_ram: slice_view::non_ram(options.project.as_ref(), matches!(target, Target::Gba)),
+                non_ram: slice_view::non_ram(project, matches!(target, Target::Gba)),
             }, query)?.write(out, options.format == Format::Json);
         }
         return specialize_view::write(out, &options.specialize, options.format, specialize_view::Context {
             entry, module: label, image, initial_data: module.initial_data, target: target.identity(), lifter: target.lifter(),
             abi, discovery: discovered, names: Some(names), reg_names: target.reg_names(), frame, limits: options.limits,
-            aligned_loads: aligned && matches!(target, Target::Gba),
+            aligned_loads: aligned && matches!(target, Target::Gba), verbose: options.verbose,
         });
     }
     let bound=options.bound.as_ref();
     let support=if options.root_only && callee_index.is_some() { Default::default() } else { ir_analysis::view::support_inputs(discovered,abi,frame,bound,|entries,limits| {
-        let project=options.project.as_ref().filter(|p| !p.manifest.code.is_empty());
+        let project = project.filter(|p| !p.manifest.code.is_empty());
         discover_with_declared(entries,abi,image.readonly,limits,|root, at| {
             if project.is_some_and(|p| !p.admits_code(at,1)) {return Ok(None);}
             Ok(decode(root, at)?.filter(|u| project.is_none_or(|p|p.admits_code(at,u.len as u64))))
@@ -227,10 +236,10 @@ fn report_discovery(
         options.root_only.then_some(roots), smt_prune::Premises {
             declared: !declared.contracts.is_empty() || discovered.functions.keys().any(|&entry| discovered.is_declared(entry)),
             proved_receipts: !declared.proved_contracts.is_empty(),
-            empirical_receipts: options.project.as_ref().is_some_and(|project|
+            empirical_receipts: project.is_some_and(|project|
                 project.summaries.iter().any(|receipt| !receipt.verification.is_exact())),
         })).transpose()?;
-    let supplements = Supplements { names: Some(names), project: options.project.as_ref(),
+    let supplements = Supplements { names: Some(names), project,
         index: callee_index, summary:prepared.summary.as_ref(), declared_contracts: &declared.contracts,
         proved_receipt_contracts: &declared.proved_contracts, proved_receipts: Some(&options.proved.receipts),
         assume_aligned_loads: aligned && matches!(target, Target::Gba), ..Default::default() };
@@ -263,12 +272,13 @@ fn report_discovery(
         frame,
         limits: options.limits,
         supplements,
-    }, proofs.as_ref())
+    }, proofs.as_ref(), module.resources)
 }
 
 fn emit(
     out: &mut impl Write, options: &Options, target: Target, roots: &[Address], input: Input<'_>,
     proofs: Option<&BTreeMap<Address, ir_report::pseudo::FunctionProofs>>,
+    resources: Option<bound::Resources<'_>>,
 ) -> Result<(), String> {
     let supplements = Supplements {
         hardware: dossier::hardware_map(target),
@@ -280,6 +290,16 @@ fn emit(
         ..input.supplements
     };
     let input = Input { supplements, ..input };
+    if let Some(resources) = resources {
+        let input = Input { supplements: Supplements { trace: resources.trace, ..input.supplements }, ..input };
+        return match options.format {
+            Format::Pseudo => write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
+                strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()
+            }, resources.overlay),
+            Format::IrJson => ir_report::ir_json::write(out, &input).map_err(|error| error.to_string()),
+            Format::Text | Format::Brief | Format::Dossier | Format::Json | Format::Ir => Err("unsupported bound report format".into()),
+        };
+    }
     let mut queried = Vec::new();
     let mut unmatched = Vec::new();
     for seed in &options.slices {
@@ -492,6 +512,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                     index: callee_index.as_ref(),
                     starts: &|at| fixture.roots.contains(&at),
                     local_tables: None,
+                    resources: None,
                 }, |address| fixture.decode(address, lifter), true)
             })?;
             if multi_json { out.write_all(b"]}\n").map_err(|e| e.to_string())?; }

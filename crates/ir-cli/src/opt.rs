@@ -7,7 +7,7 @@ use ir_passes::{ReadOnlyImage, saturate, simplify};
 use ir_report::{dossier::{Image, Input, Supplements}, pseudo::{FunctionProofs, PseudoOptions}};
 use ir_sat::{check::Scope, prune::{self, Budget}};
 
-use crate::{image_bytes::value, standalone};
+use crate::{format::IrFormat as Format, image_bytes::value, standalone};
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir opt FILE.ir [--simplify] [--cse] [--saturate] [--smt-prune] [--format ir|pseudo|ir-json]
@@ -15,8 +15,13 @@ Verify one standalone L1 function. With no pass flags, print the input function 
 Passes run in this order: simplify, CSE, algebraic saturation, bounded SMT pruning. Unknown proofs do not rewrite IR.
 The default format is ir. Standalone IR has no image, external callee bodies, or ABI assumptions.";
 
-#[derive(Clone, Copy)]
-enum Format { Ir, Pseudo, IrJson }
+#[derive(Default)]
+pub(super) struct Passes {
+    pub simplify: bool,
+    pub cse: bool,
+    pub saturate: bool,
+    pub smt_prune: bool,
+}
 
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let mut args = args.into_iter();
@@ -38,17 +43,24 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         }
         if !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
     }
-    let (mut f, _) = standalone::load(Path::new(&path))?;
-    for (flag, pass) in [
-        ("--simplify", simplify::simplify as fn(&mut Function) -> Result<(), String>),
-        ("--cse", simplify::cse),
-        ("--saturate", |f| saturate::saturate(f).map(|_| ())),
+    let (f, _) = standalone::load(Path::new(&path))?;
+    write(out, f, format, Passes {
+        simplify: seen.contains("--simplify"), cse: seen.contains("--cse"),
+        saturate: seen.contains("--saturate"), smt_prune: seen.contains("--smt-prune"),
+    })
+}
+
+pub(super) fn write(out: &mut impl Write, mut f: Function, format: Format, passes: Passes) -> Result<(), String> {
+    for (enabled, flag, pass) in [
+        (passes.simplify, "--simplify", simplify::simplify as fn(&mut Function) -> Result<(), String>),
+        (passes.cse, "--cse", simplify::cse),
+        (passes.saturate, "--saturate", |f| saturate::saturate(f).map(|_| ())),
     ] {
-        if seen.contains(flag) {
+        if enabled {
             pass(&mut f).and_then(|()| verify(&f)).map_err(|error| format!("{flag}: {error}"))?;
         }
     }
-    let proofs = if seen.contains("--smt-prune") { prune(&mut f)? } else { FunctionProofs::default() };
+    let proofs = if passes.smt_prune { prune(&mut f)? } else { FunctionProofs::default() };
     match format {
         Format::Ir => writeln!(out, "// Contract: standalone-ir; verified L1, no image or ABI assumptions.\n{f}").map_err(|e| e.to_string()),
         Format::Pseudo | Format::IrJson => report(f, format, proofs, out),

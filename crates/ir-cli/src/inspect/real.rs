@@ -21,6 +21,9 @@ use object::{
 
 use super::{Inspection, options::Options, target::{Target, hex_digest}};
 
+pub(super) const QUERY_LABEL: &str = "Emerald ELF query";
+pub(super) const QUERY_ORIGIN: &str = "pokeemerald.gba; reachable code restricted to allocated executable ELF sections and ARM/Thumb mappings; data mappings and cartridge header not executable; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
+
 const SAVE_ROOTS: &[&str] = &["GetSaveValidStatus"];
 const SAVE_HELPERS: &[&str] = &["CalculateChecksum", "ReadFlashSector"];
 const SAVE_EXTERNAL: &str = "ReadFlash";
@@ -158,9 +161,9 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
         }
         let selection=selection.ok_or("project-only ELF inspection requires an entry or --symbol; use --index-all for all functions")?;
         return super::inspect(out, options, Inspection {
-            label: "Emerald ELF query", target: Target::Gba, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
+            label: QUERY_LABEL, target: Target::Gba, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
             image: Image {
-                origin: "pokeemerald.gba; reachable code restricted to allocated executable ELF sections and ARM/Thumb mappings; data mappings and cartridge header not executable; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
+                origin: QUERY_ORIGIN,
                 digest: Some(&digest), mappings: &mappings, readonly: cartridge.readonly(),
             },
             initial_data: &[],
@@ -168,6 +171,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             index: callee_index.as_ref(),
             starts: &|at| catalog.contains_key(&at),
             local_tables: None,
+            resources: None,
         }, |address| cartridge.decode(address, lifter), true);
     }
     let validated;
@@ -443,6 +447,7 @@ impl<'a> Program<'a> {
             index,
             starts: &|_| false,
             local_tables: None,
+            resources: None,
         }, |address| self.decode(address, lifter), true)
     }
 }

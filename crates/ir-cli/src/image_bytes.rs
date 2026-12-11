@@ -55,12 +55,12 @@ impl Options {
     }
 
     pub(super) fn load_bound(self, auto: bool, bind: Option<SnapshotBinding<'_>>) -> Result<Option<Image>, String> {
-        let Some((kind, path)) = self.image else {
+        let Some((kind, path_text)) = self.image else {
             return if self.base.is_some() { Err("--base requires --pe or --elf".into()) } else { Ok(None) };
         };
         if self.base.is_some() && !matches!(kind, Kind::Pe | Kind::Elf) { return Err("--base requires --pe or --elf".into()); }
         if auto && !matches!(kind, Kind::Pe | Kind::Elf) { return Err("--base auto requires a relocatable image".into()); }
-        let path = Path::new(&path);
+        let path = Path::new(&path_text);
         let meta = fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
         if !meta.is_file() && !(matches!(kind, Kind::Real) && meta.is_dir()) {
             return Err(format!("{}: expected a guest image file", path.display()));
@@ -81,7 +81,7 @@ impl Options {
                 if bytes.is_empty() { return Err("empty cartridge ROM".into()); }
                 let digest = digest(&bytes);
                 if let Some(bind) = bind { bind(&digest)?; }
-                Image::Real { digest, bytes, elf }
+                Image::Real { digest, bytes, elf, path: path_text.into() }
             }
             Kind::N64 => {
                 let image = crate::n64::image::Image::read(path)?;
@@ -97,7 +97,7 @@ impl Options {
 pub(crate) enum Image {
     Pe(crate::pe::Executable),
     Elf(crate::elf::Executable),
-    Real { bytes: Vec<u8>, digest: String, elf: Option<Vec<u8>> },
+    Real { bytes: Vec<u8>, digest: String, elf: Option<Vec<u8>>, path: std::path::PathBuf },
     N64 { image: crate::n64::image::Image, digest: String },
 }
 

@@ -44,6 +44,15 @@ fn cli_and_bound_pseudo_use_the_same_canonical_x86_decode() {
             assert!(bound.contains("canonical dynamic data spans and near control targets") && bound.contains("bv8"), "{bound}");
         }
         mcp.finish();
+
+        let flags = ["inspect", kind, image_path, "--symbol", target, "--root-only", "--assume-default-mxcsr"];
+        let mut mcp = Client::start(&[kind, image_path]);
+        for (tool, format) in [("decompile_pseudo", "pseudo"), ("export_ir", "ir-json")] {
+            let cli = cli_output(&[&flags[..], &["--format", format]].concat());
+            assert_tool_bytes(&mcp.tool(tool, json!({"target":target,"assume_default_mxcsr":true}), false), &cli);
+            assert!(cli.contains("default-mxcsr") || cli.contains("default MXCSR"), "{cli}");
+        }
+        mcp.finish();
     }
 }
 
@@ -295,8 +304,8 @@ fn ir_json_locates_indexed_sites_by_machine_address_in_cli_and_mcp() {
     let mut client = Client::start(&["--elf",elf,"--index",index]);
     let export = client.tool("export_ir", json!({"target":"0x401180"}), false);
     let exported: Value = serde_json::from_str(output(&export)).expect("MCP ir-json");
-    assert_eq!(exported["module"], "ELF64");
-    assert_eq!(exported["functions"], report["functions"]);
+    assert_eq!(exported, report);
+    assert_tool_bytes(&export, std::str::from_utf8(&cli.stdout).expect("CLI UTF-8"));
     client.finish();
 }
 
@@ -311,12 +320,25 @@ fn function_tools_accept_exactly_one_nonempty_selector_name() {
     let mut client = Client::start(&["--elf",elf,"--index",index]);
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().expect("tools");
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{}", tool["name"]);
+    }
+    for (name, required) in [("opt_ir", "ir"), ("eval_ir", "ir"), ("learn_machine", "contract")] {
+        let schema = &tools.iter().find(|t| t["name"] == name).expect("advertised tool")["inputSchema"];
+        assert_eq!(schema["required"], json!([required]));
+        assert!(schema.get("oneOf").is_none());
+    }
+    let contract = &tools.iter().find(|t| t["name"] == "learn_machine").expect("learn tool")["inputSchema"]["properties"]["contract"];
+    assert_eq!(contract["additionalProperties"], false);
+    assert!(contract["properties"].get("bodies").is_none());
     for (name, primary, alias, function, extra) in [
         ("query_function", "selector", "target", "decrypt", json!({"format":"json"})),
         ("query_call_sites", "target", "selector", "decrypt", json!({})),
         ("eval_call_sites", "target", "selector", "decrypt", json!({"max_sites":2})),
         ("decompile_pseudo", "target", "selector", "masked_result", json!({})),
         ("export_ir", "target", "selector", "masked_result", json!({})),
+        ("slice_function", "target", "selector", "masked_result", json!({"direction":"backward","seed":"return"})),
+        ("specialize_function", "target", "selector", "masked_result", json!({"regs":{"rdi":"12"}})),
         ("check_reach", "target", "selector", "masked_result", json!({"query":"return","private_stack":true})),
         ("check_bounds", "target", "selector", "masked_result", json!({"query":"return:rax","private_stack":true})),
         ("check_assert", "target", "selector", "masked_result", json!({"query":"return:rax<=31","private_stack":true})),
@@ -326,7 +348,12 @@ fn function_tools_accept_exactly_one_nonempty_selector_name() {
         let schema = &tool["inputSchema"];
         assert_eq!(schema["additionalProperties"], false);
         assert_eq!(schema["oneOf"], json!([{"required":[primary]},{"required":[alias]}]));
-        assert_eq!(schema["required"], if name.starts_with("check_") { json!(["query"]) } else { json!([]) });
+        assert_eq!(schema["required"], match name {
+            "slice_function" => json!(["direction", "seed"]),
+            "specialize_function" => json!(["regs"]),
+            _ if name.starts_with("check_") => json!(["query"]),
+            _ => json!([]),
+        });
         for field in [primary, alias] {
             assert_eq!(schema["properties"][field]["type"], "string");
             assert!(schema["properties"][field]["pattern"].as_str().expect("nonblank pattern").contains(r"\u0085"));
@@ -685,11 +712,20 @@ fn evaluation_uses_only_the_startup_image_and_matching_active_index() {
     assert_eq!(response["buffers"]["rcx"]["preview"]["hex"], "416c70686100");
     assert_eq!(response["inspected_memory"][0]["preview"]["utf8"], "Alpha");
 
-    let run: Value = serde_json::from_str(output(&client.tool("eval_call_sites", batch.clone(), false))).expect("batch JSON");
+    // The backing file was intentionally replaced. Run the CLI against an
+    // independent byte-identical copy, to preserve the bound-image assertion.
+    let cli_elf = dir.join("evaluate-original.elf");
+    fs::write(&cli_elf, eval_elf::image()).expect("original CLI image");
+    let cli = cli_output(&["eval","--elf",path_text(&cli_elf),"--index",index_path,"--eval-call-sites","decrypt",
+        "--max-sites","2","--format","json"]);
+    let batch_output = client.tool("eval_call_sites", batch.clone(), false);
+    assert_tool_bytes(&batch_output, &cli);
+    let run: Value = serde_json::from_str(output(&batch_output)).expect("batch JSON");
     assert_eq!(run["image_sha1"], response["image_sha1"]);
     assert_eq!(run["summary"]["returned"], 2);
     assert_eq!(run["summary"]["omitted"], 1);
     assert_eq!(run["call_sites"][1]["call_pc"], json!([0, 0x401057]));
+    assert_eq!(run["call_sites"][0]["preview"]["utf8"], "Alpha");
     assert_eq!(run["call_sites"][1]["preview"]["utf8"], "second!");
     for (name, args) in [
         ("eval_function", json!({"entry":"decrypt","path":elf})),
@@ -1023,4 +1059,271 @@ fn mcp_snapshot_and_trace_are_startup_bound() {
     let pseudo = mcp.tool("decompile_pseudo", json!({"target":"input_dependent", "strict":true}), false);
     assert!(output(&pseudo).contains("/* trace: hit 142× */"));
     mcp.finish();
+}
+
+fn cli_output(args: &[&str]) -> String {
+    let cli = eval_elf::invoke(args);
+    assert!(cli.status.success(), "{args:?}: {}", String::from_utf8_lossy(&cli.stderr));
+    String::from_utf8(cli.stdout).expect("CLI UTF-8")
+}
+
+fn assert_tool_bytes(tool: &Value, cli: &str) {
+    assert_eq!(tool["truncated"], false);
+    assert_eq!(tool["original_bytes"], cli.len());
+    assert_eq!(output(tool), cli);
+}
+
+#[test]
+fn slice_and_specialize_match_cli_without_reopening_the_image() {
+    let dir = TempDir::new();
+    let elf_path = dir.join("guest.elf");
+    let bound_path = dir.join("bound.elf");
+    for path in [&elf_path, &bound_path] { fs::write(path, eval_elf::image()).expect("ELF fixture"); }
+    let elf = path_text(&elf_path);
+    let mut mcp = Client::start(&["--elf", path_text(&bound_path), "--max-output-bytes", "4194304"]);
+    mcp.initialize("2025-11-25");
+    fs::remove_file(bound_path).expect("unlink startup image");
+    for (direction, flag, seed) in [("backward", "--slice-to", "return"), ("forward", "--slice-from", "reg:rdi")] {
+        for format in ["text", "json"] {
+            let cli = cli_output(&["inspect","--elf",elf,"--function","masked_result",flag,seed,"--format",format,
+                "--mem2reg","--assume-default-mxcsr"]);
+            let tool = mcp.tool("slice_function", json!({"target":"masked_result","direction":direction,"seed":seed,
+                "format":format,"mem2reg":true,"assume_default_mxcsr":true}), false);
+            assert_tool_bytes(&tool, &cli);
+        }
+    }
+    for format in ["ir", "pseudo", "ir-json"] {
+        let mut flags = vec!["inspect","--elf",elf,"--function","masked_result","--specialize","rdi=42","--format",format,
+            "--include-initial-data","--assume-default-mxcsr"];
+        if format == "pseudo" { flags.push("--verbose"); }
+        let cli = cli_output(&flags);
+        let tool = mcp.tool("specialize_function", json!({"selector":"masked_result","regs":{"rdi":42},"format":format,
+            "include_initial_data":true,"assume_default_mxcsr":true,"verbose":format == "pseudo"}), false);
+        assert_tool_bytes(&tool, &cli);
+    }
+    for (flag, reason) in [("strict_flat_memory", "strict flat memory"), ("full_memory", "non-normal memory contract")] {
+        let mut args = json!({"target":"masked_result","direction":"backward","seed":"reg:rax","format":"text"});
+        args[flag] = json!(true);
+        let body = mcp.tool("slice_function", args, false);
+        assert!(output(&body).contains(reason), "{}", output(&body));
+    }
+    mcp.finish();
+}
+
+const MBA: &str = "fn @workbench(%a: bv32, %7: bv32) -> bv32 {
+entry:
+    %x: bv32 = xor %a, %7
+    %y: bv32 = and %a, %7
+    %twice: bv32 = mul 2:bv32, %y
+    %sum: bv32 = add %x, %twice
+    %succ: bv32 = add %a, 1:bv32
+    %product: bv32 = mul %a, %succ
+    %low: bv32 = and %product, 1:bv32
+    %odd: bv1 = ne %low, 0:bv32
+    br_if %odd, dead, good
+dead:
+    ret 99:bv32
+good:
+    ret %sum
+}";
+
+#[test]
+fn inline_opt_and_eval_match_cli_before_and_after_pruning() {
+    let dir = TempDir::new();
+    let source = dir.join("original.ir");
+    let residual = dir.join("optimized.ir");
+    fs::write(&source, MBA).expect("original IR");
+    let mut mcp = Client::start(&[]);
+    let mut optimized = None;
+    for format in ["ir", "pseudo", "ir-json"] {
+        let cli = cli_output(&["opt",path_text(&source),"--simplify","--cse","--saturate","--smt-prune","--format",format]);
+        let tool = mcp.tool("opt_ir", json!({"ir":MBA,"simplify":true,"cse":true,"saturate":true,"smt_prune":true,"format":format}), false);
+        assert_tool_bytes(&tool, &cli);
+        if format == "ir" {
+            let f = ir_core::text::parse(output(&tool)).expect("optimized L1");
+            use ir_core::ast::{Binary, Op, Term};
+            assert!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| i.op == Op::Binary(Binary::Add)));
+            assert!(!f.blocks.iter().any(|b| matches!(b.term, Term::BranchIf { .. })));
+            assert!(!output(&tool).contains("xor"));
+            fs::write(&residual, &cli).expect("optimized IR");
+            optimized = Some(cli);
+        }
+    }
+    for (file, ir, arg) in [(&source, MBA, "%a"), (&residual, optimized.as_deref().expect("residual"), "p0")] {
+        for format in ["json", "text"] {
+            let cli = cli_output(&["eval","--ir",path_text(file),"--arg",&format!("{arg}=245"),"--arg","p1=0x80","--abi","sysv",
+                "--reg","rdi=0xbeef","--buf-hex","rsi=0501","--inspect-mem","rsi:2","--max-steps","1000","--format",format]);
+            let tool = mcp.tool("eval_ir", json!({"ir":ir,"args":{(arg):245,"p1":"0x80"},"abi":"sysv","regs":{"rdi":"0xbeef"},
+                "buffers":{"rsi":"0501"},"inspect_mem":["rsi:2"],"max_steps":1000,"format":format}), false);
+            assert_tool_bytes(&tool, &cli);
+            if format == "json" {
+                let result: Value = serde_json::from_str(output(&tool)).expect("eval result");
+                assert_eq!(result["return_values"], json!(["0x175"]));
+                assert_eq!(result["inspected_memory"][0]["preview"]["hex"], "0501");
+            }
+        }
+    }
+    mcp.finish();
+}
+
+fn machine_contract() -> Value {
+    json!({
+        "entry":"0x401360", "initial":0, "state":{"reg":"rdi","offset":-8,"width":32},"registers":{"rdi":"0x500008"},
+        "inputs":[{"name":"byte","register":"rsi","width":8,"domain":"full"}],
+    })
+}
+
+#[test]
+fn inline_machine_learning_matches_cli_symbolic_equivalence() {
+    let dir = TempDir::new();
+    let elf = dir.join("machine.elf");
+    let file = dir.join("machine.json");
+    let mut image = eval_elf::image();
+    let code = [0x31, 0xc0, 0x40, 0x80, 0xfe, 0x7e, 0x0f, 0x94, 0xc0, 0x89, 0x47, 0xf8, 0xc3];
+    image[0x1360..0x1360 + code.len()].copy_from_slice(&code); // state := sil == 0x7e
+    fs::write(&elf, image).expect("ELF fixture");
+    let elf = path_text(&elf);
+    let contract = machine_contract();
+    fs::write(&file, contract.to_string()).expect("CLI-only contract file");
+    let mut mcp = Client::start(&["--elf",elf]);
+    for format in ["json", "text"] {
+        let cli = cli_output(&["learn",path_text(&file),"--elf",elf,"--assume-default-mxcsr","--include-initial-data","--format",format]);
+        let tool = mcp.tool("learn_machine", json!({"contract":contract,"assume_default_mxcsr":true,
+            "include_initial_data":true,"format":format}), false);
+        assert_tool_bytes(&tool, &cli);
+        if format == "json" {
+            let result: Value = serde_json::from_str(output(&tool)).expect("learn result");
+            assert_eq!(result["equivalence"], "unsat-lifted-ir");
+            assert_eq!(result["machine"]["states"], json!([0,1]));
+        }
+    }
+    mcp.finish();
+}
+
+#[test]
+fn analysis_tools_reject_unsafe_request_shapes_and_unbound_images() {
+    let mut mcp = Client::start(&[]);
+    for (tool, arguments) in [
+        ("slice_function", json!({"target":"masked_result","direction":"backward","seed":"return"})),
+        ("specialize_function", json!({"target":"masked_result","regs":{"rdi":1}})),
+        ("learn_machine", json!({"contract":machine_contract()})),
+    ] {
+        assert!(output(&mcp.tool(tool, arguments, true)).contains("no guest image was bound at MCP startup"));
+    }
+    let mut rejected = |tool: &str, arguments: Value| {
+        let response = mcp.request("tools/call", json!({"name":tool,"arguments":arguments}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        response["error"]["message"].as_str().expect("diagnostic").to_owned()
+    };
+    for tool in ["opt_ir", "eval_ir"] {
+        for ir in ["".into(), "not IR".into(), "à".repeat(128 * 1024 + 1)] {
+            rejected(tool, json!({"ir":ir}));
+        }
+        let wrong_type = "fn @invalid() -> bv8 { entry:\n ret 1:bv32\n}";
+        rejected(tool, json!({"ir":wrong_type}));
+        rejected(tool, json!({"ir":MBA,"path":"/dev/null"}));
+    }
+    for max_steps in [0, 1_000_001] { rejected("eval_ir", json!({"ir":MBA,"max_steps":max_steps})); }
+    let regs: serde_json::Map<_, _> = (0..65).map(|id| (format!("r{id}"), json!(1))).collect();
+    let buffers: serde_json::Map<_, _> = (0..9).map(|id| (format!("r{id}"), json!(4))).collect();
+    rejected("eval_ir", json!({"ir":MBA,"regs":regs}));
+    rejected("eval_ir", json!({"ir":MBA,"args":regs}));
+    rejected("eval_ir", json!({"ir":MBA,"buffers":buffers}));
+    rejected("eval_ir", json!({"ir":MBA,"inspect_mem":vec!["r0:1"; 9]}));
+    rejected("specialize_function", json!({"target":"masked_result","regs":regs}));
+    for seed in ["", "\u{0085}", &"a".repeat(1025)] {
+        rejected("slice_function", json!({"target":"masked_result","direction":"forward","seed":seed}));
+    }
+    for bodies in [Value::Null, json!({}), json!({"0x401360":"/dev/null"})] {
+        let mut contract = machine_contract();
+        contract["bodies"] = bodies;
+        assert!(rejected("learn_machine", json!({"contract":contract})).contains("filesystem paths"));
+    }
+    let mut contract = machine_contract();
+    contract["state"]["path"] = json!("/dev/null");
+    rejected("learn_machine", json!({"contract":contract}));
+    let mut contract = machine_contract();
+    contract["inputs"] = Value::Array((0..9).map(|_| contract["inputs"][0].clone()).collect());
+    assert!(rejected("learn_machine", json!({"contract":contract})).contains("at most 8 inputs"));
+    mcp.finish();
+}
+
+#[test]
+fn each_new_analysis_renderer_obeys_the_output_byte_cap() {
+    let dir = TempDir::new();
+    let elf = dir.join("bounded.elf");
+    let mut image = eval_elf::image();
+    image[0x1360] = 0xc3; // identity state machine
+    fs::write(&elf, image).expect("ELF fixture");
+    let mut mcp = Client::start(&["--elf",path_text(&elf),"--max-output-bytes","32"]);
+    for (tool, arguments) in [
+        ("slice_function", json!({"target":"masked_result","direction":"backward","seed":"return"})),
+        ("specialize_function", json!({"target":"masked_result","regs":{"rdi":"0x42"}})),
+        ("opt_ir", json!({"ir":MBA})),
+        ("eval_ir", json!({"ir":MBA,"args":{"%a":2,"p1":4}})),
+        ("learn_machine", json!({"contract":machine_contract()})),
+    ] {
+        let body = mcp.tool(tool, arguments, false);
+        assert_eq!(body["truncated"], true, "{tool}: {body}");
+        assert_eq!(output(&body).len(), 32, "{tool}: {body}");
+        assert!(body["original_bytes"].as_u64().expect("reported size") > 32);
+    }
+    mcp.finish();
+}
+
+#[test]
+fn startup_console_images_match_native_slice_and_specialize() {
+    let dir = TempDir::new();
+    let gba = dir.join("raw.gba");
+    let n64 = dir.join("boot.z64");
+    let mut arm = vec![0; 0x108];
+    arm[0x100..0x104].copy_from_slice(&0xe280_0001u32.to_le_bytes()); // add r0, r0, #1
+    arm[0x104..].copy_from_slice(&0xe12f_ff1eu32.to_le_bytes()); // bx lr
+    fs::write(&gba, arm).expect("raw cartridge fixture");
+    let mut mips = vec![0; 0x100c];
+    for (offset, word) in [(0, 0x8037_1240u32), (8, 0x8000_4200), (0x1000, 0x2482_0001), (0x1004, 0x03e0_0008)] {
+        mips[offset..offset+4].copy_from_slice(&word.to_be_bytes()); // addiu v0, a0, 1; jr ra; nop
+    }
+    fs::write(&n64, mips).expect("boot payload fixture");
+    for (kind, path, entry, reg, cli) in [
+        ("--real", path_text(&gba), "0x08000100", "r0", vec!["inspect","--rom",path_text(&gba),"--arm"]),
+        ("--n64", path_text(&n64), "0x80004200", "$a0", vec!["n64","--rom",path_text(&n64)]),
+    ] {
+        let mut mcp = Client::start(&[kind, path]);
+        let seed = format!("reg:{reg}");
+        let slice = cli_output(&[&cli[..], &["--entry",entry,"--slice-from",&seed,"--format","json","--assume-aligned-loads"]].concat());
+        assert_tool_bytes(&mcp.tool("slice_function", json!({"target":entry,"direction":"forward","seed":seed,
+            "format":"json","assume_aligned_loads":true}), false), &slice);
+        let binding = format!("{reg}=12");
+        let spec = cli_output(&[&cli[..], &["--entry",entry,"--specialize",&binding,"--format","ir-json"]].concat());
+        assert_tool_bytes(&mcp.tool("specialize_function", json!({"target":entry,"regs":{(reg):12},"format":"ir-json"}), false), &spec);
+        mcp.finish();
+    }
+}
+
+#[test]
+fn sandboxed_transforms_keep_the_startup_index_after_open_index() {
+    let dir = TempDir::new();
+    let elf = dir.join("guest.elf");
+    let index = dir.join("startup.index");
+    let unrelated = dir.join("replacement.index");
+    let (elf, index) = (path_text(&elf), path_text(&index));
+    fs::write(elf, eval_elf::image()).expect("ELF fixture");
+    eval_elf::build_index(elf, index);
+    symbol_index(&unrelated, 'a', &["different_image"]);
+    for (startup, flags) in [(true, vec!["--elf",elf,"--index",index]), (false, vec!["--elf",elf])] {
+        let mut mcp = Client::start(&flags);
+        let requests = [
+            ("slice_function", json!({"target":"masked_result","direction":"backward","seed":"return"})),
+            ("specialize_function", json!({"target":"masked_result","regs":{"rdi":1}})),
+        ];
+        let before = requests.iter().map(|(tool, args)| mcp.tool(tool, args.clone(), false)).collect::<Vec<_>>();
+        let opened = mcp.tool("open_index", json!({"index_path":unrelated}), false);
+        assert_eq!(opened["metadata"]["sha1"], "a".repeat(40));
+        for ((tool, args), expected) in requests.into_iter().zip(before) {
+            assert_eq!(mcp.tool(tool, args, false), expected);
+            assert_eq!(expected["metadata"].is_object(), startup);
+        }
+        mcp.finish();
+    }
 }

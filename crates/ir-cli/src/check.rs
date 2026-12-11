@@ -835,6 +835,15 @@ pub(crate) fn exact_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, '
 pub(super) fn load_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, 'a>, rom: &'a [u8], required: bool)
     -> Result<ir_analysis::project::ReadonlySummaries<'a>, String> {
     let project = Project::load(dir)?;
+    let bound = bind_summaries(&project, cartridge, rom)?;
+    if required && bound.bound.is_empty() {
+        return Err(format!("{}: the project has no callee summary", dir.display()));
+    }
+    Ok(bound)
+}
+
+pub(super) fn bind_summaries<'a>(project: &Project, cartridge: &'a ExecutableRom<'_, 'a>, rom: &'a [u8])
+    -> Result<ir_analysis::project::ReadonlySummaries<'a>, String> {
     let catalog = cartridge.function_catalog();
     let bound = project.bind_summaries_with_readonly(rom, "gba", "aapcs", &AAPCS, cartridge.readonly(), |entry, len| {
         if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
@@ -848,9 +857,6 @@ pub(super) fn load_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, 'a
             "callee summary {name} is differential evidence ({:?}), not a proof; --callee-summary accepts only exact receipts",
             summary.record.verification
         ));
-    }
-    if required && bound.bound.is_empty() {
-        return Err(format!("{}: the project has no callee summary", dir.display()));
     }
     Ok(bound)
 }
