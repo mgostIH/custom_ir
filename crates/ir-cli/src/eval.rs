@@ -443,12 +443,49 @@ struct Resolver<'g, 'a, 'e> {
     guest: &'g Guest<'a, 'e>,
     captured_code: Option<&'g [ir_index::trace::Memory]>,
     functions: BTreeMap<Address, Option<ResolvedFunction>>,
+    analysis: BTreeMap<Address, Option<ResolvedFunction>>,
+}
+
+impl Resolver<'_, '_, '_> {
+    fn lift_count(&self) -> usize { self.functions.len() + self.analysis.len() }
+
+    fn analysis_body(&mut self, entry: Address) -> Option<ResolvedFunction> {
+        use ir_analysis::discover::{DiagnosticKind, Limits, Tails, discover_scoped};
+        use std::sync::Arc;
+        if let Some(body) = self.analysis.get(&entry) { return body.clone(); }
+        if self.lift_count() >= MAX_FUNCTIONS { return None; }
+        let readonly = match self.guest.image {
+            Image::Elf(image) => image.eval_readonly(),
+            Image::Pe(image) => image.eval_readonly(),
+            Image::Real { .. } | Image::N64 { .. } => Vec::new(),
+        };
+        let limits = Limits { max_functions: 1, ..Limits::default() };
+        let body = discover_scoped(&[entry], self.guest.abi, &readonly, limits, |root, at| {
+            // This reservation is for one body, not speculative callee probes.
+            if root != entry { return Ok(None); }
+            self.guest.decode_machine(root, at)
+        }, None, Tails::REFUSED).ok().and_then(|mut found| {
+            if found.diagnostics.iter().any(|d| d.function == entry
+                && !matches!(d.kind, DiagnosticKind::MachineReturn | DiagnosticKind::FunctionLimit | DiagnosticKind::MxcsrControlGuard))
+            {
+                return None;
+            }
+            let function = found.functions.remove(&entry)?;
+            if function.blocks.iter().any(|block| {
+                matches!(block.term, ir_core::ast::Term::Call { .. })
+                    && ir_analysis::extract::destination(&block.term).is_none()
+            }) { return None; }
+            Some(ResolvedFunction { function: Arc::new(function), provenance: Arc::new(found.provenance.remove(&entry)?) })
+        });
+        self.analysis.insert(entry, body.clone());
+        body
+    }
 }
 
 impl CalleeResolver for Resolver<'_, '_, '_> {
     fn resolve(&mut self, entry: Address) -> Result<Option<ResolvedFunction>, String> {
         if let Some(body) = self.functions.get(&entry) { return Ok(body.clone()); }
-        if self.functions.len() >= MAX_FUNCTIONS { return Ok(None); }
+        if self.lift_count() >= MAX_FUNCTIONS { return Ok(None); }
         // Do not fold memory: the sandbox must check every access against its own mappings.
         let resolved = eval_lift::body(entry, self.guest.abi.pointer_width, self.guest.x86(),
             |at| {
@@ -512,12 +549,11 @@ fn preview(bytes: &[u8], limit: usize, counted: bool) -> Value {
     let utf8_padding = utf8.is_some() && nul.is_some_and(|end| {
         (!counted || prefix.len() - end > 1) && end > 1 && prefix[end..].iter().all(|&b| b == 0)
     });
-    let utf16le = if utf8_padding { None } else {
-        match words.iter().position(|word| *word == [0, 0]) {
-            Some(end) => char::decode_utf16(words[..end].iter().copied().map(u16::from_le_bytes))
-                .collect::<Result<String, _>>().ok().filter(|s| safe(s)),
-            None => utf16le.filter(|s| safe(s)),
-        }
+    let utf16le = match words.iter().position(|word| *word == [0, 0]) {
+        Some(end) => char::decode_utf16(words[..end].iter().copied().map(u16::from_le_bytes))
+            .collect::<Result<String, _>>().ok().filter(|s| safe(s)),
+        None if utf8_padding => None,
+        None => utf16le.filter(|s| safe(s)),
     };
     json!({"hex":hex, "utf8":utf8, "utf16le":utf16le})
 }
@@ -567,6 +603,8 @@ fn memory(run: &SandboxResult<'_>, reg: RegId, name: &str, len: usize, addr_bits
 
 fn contracts(guest: &Guest<'_, '_>, config: &SandboxConfig, initial_data: bool) -> Value {
     json!({"abi":guest.abi.name, "immutable_image_bytes":IMMUTABLE,
+        "relro":matches!(guest.image, Image::Elf(image) if image.eval_relro)
+            .then_some("assumes dynamic linker enforces eager PT_GNU_RELRO"),
         "initial_code_bytes":(initial_data && config.has_delay_slots).then_some(INITIAL_CODE),
         "initial_data_bytes":(initial_data && guest.x86()).then_some(INITIAL),
         "initial_data_copy_on_write":initial_data && guest.x86(),
@@ -684,7 +722,7 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
     let concretize = opts.smt_concretize.as_deref().map(|reg| guest.register(reg)).transpose()?;
     cfg.observed_regs.extend(inspections.iter().map(|(reg, _)| reg.id));
     cfg.observed_regs.extend(concretize.iter().map(|reg| reg.id));
-    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(),
+    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(), analysis: BTreeMap::new(),
         captured_code: captured.map(|(snapshot, _)| snapshot.memory.as_slice()) };
     let body = resolver.resolve(entry)?.ok_or_else(|| format!("no executable body at {}", Pc::from(entry)))?;
     let run = sandbox::evaluate(&body.function, &body.provenance, entry, &cfg, &mut resolver)?;
@@ -926,7 +964,7 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         "max_bytes":MAX_BUFFER, "relative_offsets":"preserved", "coordinates":"conditional on the index's frame contract"});
     contracts["declared_index_evidence"] = json!("conditional on indexed declarations; execution uses guest bytes");
     let target_provenance = target.as_ref().map(|row| EvidenceProvenance::from(&row.function));
-    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(), captured_code: None };
+    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(), analysis: BTreeMap::new(), captured_code: None };
     let mut body = None;
     let lifted_inputs = if target.is_none() && !sites.call_sites.is_empty() {
         body = Some(resolver.resolve(entry)?);
@@ -945,15 +983,14 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         cfg.buffers.clear();
         cfg.buffer_aliases.clear();
         cfg.stack_buffer = None;
-        if caller_layout.as_ref().is_none_or(|(caller, _)| *caller != site.caller) {
-            caller_layout = Some((site.caller, None));
-        }
-        let (_, layout) = caller_layout.as_mut().expect("current caller");
-        if site.args.iter().any(|arg| matches!(arg.value, CallArgValue::Frame { .. })) && layout.is_none() {
-            *layout = Some(stack_layout(&guest, site.caller.into()).unwrap_or_default());
-        }
-        let layout = layout.as_ref().and_then(|sites| sites.get(&site.call_pc));
         cfg.max_steps = opts.max_steps.min(opts.max_total_steps - steps);
+        let layout = if cfg.max_steps != 0 && site.args.iter().any(|arg| matches!(arg.value, CallArgValue::Frame { .. })) {
+            if caller_layout.as_ref().is_none_or(|(caller, _)| *caller != site.caller) {
+                if body.is_none() { body = Some(resolver.resolve(entry)?); }
+                caller_layout = Some((site.caller, stack_layout(&mut resolver, site.caller.into()).unwrap_or_default()));
+            }
+            caller_layout.as_ref().and_then(|(_, sites)| sites.get(&site.call_pc))
+        } else { None };
         let provenance = match callers.entry(site.caller) {
             std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
             std::collections::btree_map::Entry::Vacant(slot) => {
@@ -1002,23 +1039,20 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         "target_provenance":target_provenance,
         "blocking_effects":blockers, "contracts":contracts, "call_sites":rows, "call_args_truncated":sites.call_args_truncated,
         "summary":{"returned":returned, "skipped":skipped, "failed":failed, "omitted":omitted, "steps":steps,
+            "lifted_functions":resolver.lift_count(),
             "max_steps":opts.max_steps, "max_total_steps":opts.max_total_steps, "max_sites":opts.max_sites}}))
 }
 
 type StackLayout = BTreeMap<RegId, (i64, usize)>;
 
 /// Exact writes of a closed leaf, including volatile guest registers.
-fn leaf_writes(guest: &Guest<'_, '_>, entry: Address) -> Option<BTreeSet<RegId>> {
-    use ir_analysis::frame::{FrameContract, recover_at};
-    use ir_core::ast::{BlockId, Op, Term, TrapReason};
+fn leaf_writes(resolver: &mut Resolver<'_, '_, '_>, entry: Address) -> Option<BTreeSet<RegId>> {
+    use ir_core::ast::{Op, Term, TrapReason};
     use ir_core::memory::{MemoryContract, RegisterEffect};
-    let body = eval_lift::body(entry, guest.abi.pointer_width, guest.x86(), |at| guest.decode_machine(entry, at)).ok()??;
-    let frame = recover_at(&body.function, guest.abi, FrameContract::AbiPrivateLocals, entry.context).ok()?;
+    let body = resolver.analysis_body(entry)?;
     let mut writes = BTreeSet::new();
-    for (n, block) in body.function.blocks.iter().enumerate() {
-        if matches!(block.term, Term::Call { .. } | Term::TrapExit(TrapReason::Unimplemented))
-            || matches!(block.term, Term::IndirectJump { .. }) && !frame.machine_returns.contains_key(&BlockId(n as u32))
-        { return None; }
+    for block in &body.function.blocks {
+        if matches!(block.term, Term::Call { .. } | Term::TrapExit(TrapReason::Unimplemented)) { return None; }
         for inst in &block.insts {
             if let Op::WriteReg(reg, _) = inst.op {
                 writes.insert(reg);
@@ -1030,15 +1064,15 @@ fn leaf_writes(guest: &Guest<'_, '_>, entry: Address) -> Option<BTreeSet<RegId>>
     Some(writes)
 }
 
-fn stack_layout(guest: &Guest<'_, '_>, entry: Address) -> Result<BTreeMap<Pc, StackLayout>, String> {
+fn stack_layout(resolver: &mut Resolver<'_, '_, '_>, entry: Address) -> Result<BTreeMap<Pc, StackLayout>, String> {
     use ir_analysis::{extract::destination, frame::recover_call_frame};
     use ir_core::{ast::{BlockId, Term}, provenance::Site};
     let mut sites = BTreeMap::new();
-    let Some(body) = eval_lift::body(entry, guest.abi.pointer_width, guest.x86(), |at| guest.decode_machine(entry, at))?
-        else { return Ok(sites) };
+    let Some(body) = resolver.analysis_body(entry) else { return Ok(sites) };
     let callees: BTreeSet<_> = body.function.blocks.iter().filter_map(|block| destination(&block.term))
         .filter(|&target| target != entry).take(MAX_FUNCTIONS).collect();
-    let writes: BTreeMap<_, _> = callees.into_iter().filter_map(|target| Some((target, leaf_writes(guest, target)?))).collect();
+    let writes: BTreeMap<_, _> = callees.into_iter().filter_map(|target| Some((target, leaf_writes(resolver, target)?))).collect();
+    let guest = resolver.guest;
     let kept = |term: &Term, reg| destination(term).and_then(|at| writes.get(&at)).is_some_and(|writes| !writes.contains(&reg));
     let frame = recover_call_frame(&body.function, guest.abi, entry.context, &kept)?;
     let adjust = i64::from(guest.abi.call_return_stack_adjust);
@@ -1370,7 +1404,7 @@ fn evaluated_utf16_does_not_relabel_analyst_comments() {
     assert!(record_overlay(&mut overlay, &result(&[0x2d, 0x4e, 0, 0])).expect("record ambiguous bytes"));
     let note = &overlay.site_notes["0x10@0x10"];
     assert_eq!(note.decoded_string.as_deref(), Some("-N"));
-    assert!(note.decoded_utf16le.is_none());
+    assert_eq!(note.decoded_utf16le.as_deref(), Some("中"));
     assert!(record_overlay(&mut overlay, &result(&[0x2d, 0x4e])).expect("record unterminated bytes"));
     assert_eq!(overlay.site_notes["0x10@0x10"].decoded_utf16le.as_deref(), Some("中"));
     let counted = result(&[0x41, 0x42, 0x43, 0]);
@@ -1378,9 +1412,28 @@ fn evaluated_utf16_does_not_relabel_analyst_comments() {
     assert!(record_overlay(&mut overlay, &counted).expect("record counted text"));
     assert_eq!(overlay.site_notes["0x10@0x10"].decoded_utf16le.as_deref(), Some("䉁C"));
     let padded = result(b"Alpha\0\0\0");
-    assert!(padded["inspected_memory"][0]["preview"]["utf16le"].is_null());
+    assert_eq!(padded["inspected_memory"][0]["preview"]["utf16le"], "汁桰a");
     assert!(record_overlay(&mut overlay, &padded).expect("record padded text"));
     let note = &overlay.site_notes["0x10@0x10"];
     assert_eq!(note.decoded_string.as_deref(), Some("Alpha"));
-    assert!(note.decoded_utf16le.is_none());
+    assert_eq!(note.decoded_utf16le.as_deref(), Some("汁桰a"));
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_and_caller_analysis_share_the_lift_cap() -> Result<(), String> {
+    let image = Image::Real { bytes: Vec::new(), digest: String::new(), elf: None };
+    let guest = Guest::new(&image, None)?;
+    let mut resolver = Resolver { guest: &guest, captured_code: None, functions: BTreeMap::new(), analysis: BTreeMap::new() };
+    let at = |i| Address { context: arch_gba::ARM, pc: gba_image::ROM + 4 * i };
+    for i in 0..(MAX_FUNCTIONS / 2) as u64 {
+        resolver.resolve(at(i))?;
+        resolver.analysis_body(at(i));
+    }
+    let extra = at(MAX_FUNCTIONS as u64);
+    resolver.resolve(extra)?;
+    resolver.analysis_body(extra);
+    assert_eq!(resolver.lift_count(), MAX_FUNCTIONS);
+    assert!(!resolver.functions.contains_key(&extra) && !resolver.analysis.contains_key(&extra));
+    Ok(())
 }

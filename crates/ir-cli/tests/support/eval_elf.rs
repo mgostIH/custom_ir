@@ -218,3 +218,41 @@ pub fn eager_relro(tag: u64, flag: u64, unresolved: bool) -> Vec<u8> {
     u64_at(&mut image, 0x20f0, TEXT);
     image
 }
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn relro_with_external_function() -> Vec<u8> {
+    let mut image = eager_relro(24, 0, false);
+    let dynamic = 64 + 4 * 56;
+    for field in [32, 40] { u64_at(&mut image, dynamic + field, 0xa0); }
+    u64_at(&mut image, 0x2098, RODATA + 0x300);
+    for (i, (tag, value)) in [(6, RODATA + 0x400), (5, RODATA + 0x440), (10, 3), (11, 24)].into_iter().enumerate() {
+        u64_at(&mut image, 0x20d0 + 16 * i, tag);
+        u64_at(&mut image, 0x20d8 + 16 * i, value);
+    }
+    image[0x2110..0x2120].fill(0);
+    u64_at(&mut image, 0x2300, RODATA + 0x70);
+    u64_at(&mut image, 0x2308, (1 << 32) | 6); // R_X86_64_GLOB_DAT.
+    u32_at(&mut image, 0x2418, 1);
+    image[0x241c] = 0x12; // Global undefined STT_FUNC.
+    image[0x2440..0x2443].copy_from_slice(b"\0f\0");
+    image
+}
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn image_with_split_stack_join() -> Vec<u8> {
+    let mut image = image();
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, 0x85, 0xf6, 0x74, 14, // allocate; optionally skip dispatch
+        0x83, 0xe0, 1, 0xff, 0x24, 0xc5, 0x40, 0x20, 0x40, 0, // jmp [rax*8+0x402040]
+        0x48, 0x83, 0xec, 0x10, // only slot 1 subtracts another 16
+    ];
+    let direct = caller(TEXT, DECRYPT, Some(RODATA), 6, 0x5a);
+    code.extend_from_slice(&direct[4..24]);
+    displacement(&mut code, TEXT, DECRYPT);
+    code.extend_from_slice(&direct[28..]);
+    image[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    u64_at(&mut image, 0x3600 + 24 + 16, code.len() as u64);
+    u64_at(&mut image, 0x2040, TEXT + 22);
+    u64_at(&mut image, 0x2048, TEXT + 18);
+    image
+}

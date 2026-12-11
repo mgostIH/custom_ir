@@ -64,6 +64,7 @@ pub struct Executable {
     /// Bytes that do not change once the executable is loaded.
     readonly: Vec<(u64, u64)>,
     eval_readonly: Vec<(u64, u64)>,
+    pub(crate) eval_relro: bool,
     /// Writable non-code spans with known initial bytes.
     initial_data: Vec<(u64, u64)>,
     /// Byte spans touched by dynamic relocations, irrespective of resolution.
@@ -289,27 +290,32 @@ impl Executable {
             initial_data: Vec::new(),
             relocation_spans: Vec::new(),
             eval_readonly: Vec::new(),
+            eval_relro: false,
             rtti_import_vptrs: BTreeMap::new(),
         };
-        let (mut holes, slots, bind_now) = image.relocate(dynamic, end)?;
-        let mut full_relro = None;
+        let (mut holes, slots, bind_now, external) = image.relocate(dynamic, end)?;
+        let mut static_relro = None;
         if let Some((start, len)) = relro
             // The Linux loader protects only through the last full page.
             && let end = (start + len) & !0xfff
             && start < end
-            && interpreter
             && bind_now
             && writable.iter().any(|&(lo, hi)| lo <= start && end <= hi)
             && !holes.iter().any(|&(lo, hi)| lo < start + len && start < hi)
         {
-            full_relro = Some((start, end));
+            static_relro = Some((start, end));
         }
         // The loader may update dynamic words without a relocation record.
         holes.extend(dynamic.map(|(start, len)| (start, start + len)));
-        writable_sections.extend(holes.iter().copied());
+        let eval_relro = static_relro.filter(|&(start, end)| interpreter
+            && !external.iter().any(|&(lo, hi)| lo < end && start < hi));
+        let concrete_holes: Vec<_> = holes.iter().chain(&external).copied().collect();
+        writable_sections.extend(concrete_holes.iter().copied());
+        let concrete_relro = immutable(eval_relro.into_iter().collect(), &concrete_holes);
+        image.eval_relro = !concrete_relro.is_empty();
         image.eval_readonly = immutable(immutable(readonly.clone(), &writable_sections)
-            .into_iter().chain(full_relro).collect(), &holes);
-        readonly.extend(full_relro);
+            .into_iter().chain(concrete_relro).collect(), &[]);
+        if pie || interpreter { readonly.extend(static_relro); }
         // The index has a separate startup-binding contract for PLT slots.
         // It must not bypass the admission rule for any byte in GNU_RELRO.
         readonly.extend(slots.iter().filter_map(|(&slot, (_, jump_slot))| {
@@ -318,7 +324,7 @@ impl Executable {
             relro.is_none_or(|(start, len)| end <= start || start + len <= slot).then_some((slot, end))
         }));
         image.readonly = immutable(readonly, &holes);
-        let unavailable = holes.into_iter().chain(full_relro)
+        let unavailable = concrete_holes.into_iter().chain(eval_relro)
             .chain(image.code.iter().map(|&(start, end, _)| (start, end))).collect::<Vec<_>>();
         image.initial_data = immutable(writable, &unavailable);
         image.relocation_spans = immutable(std::mem::take(&mut image.relocation_spans), &[]);
@@ -350,7 +356,7 @@ impl Executable {
     /// size or relocation type) refuses the executable.
     #[allow(clippy::type_complexity)]
     fn relocate(&mut self, dynamic: Option<(u64, u64)>, end: u64)
-        -> Result<(Vec<(u64, u64)>, BTreeMap<u64, (String, bool)>, bool), String>
+        -> Result<(Vec<(u64, u64)>, BTreeMap<u64, (String, bool)>, bool, Vec<(u64, u64)>), String>
     {
         let base = self.base;
         let mut tags = BTreeMap::new();
@@ -439,6 +445,7 @@ impl Executable {
             (false, _, false) => Some(if s.absolute { s.value } else { base.wrapping_add(s.value) }),
         };
         let mut holes = Vec::new();
+        let mut external = Vec::new();
         let mut slots = BTreeMap::new();
         for r in &relocations {
             let (value, extent) = match r.kind {
@@ -452,6 +459,9 @@ impl Executable {
                 other => return Err(format!("dynamic relocation type {:#x} at {:#x} is not modeled", other.0, r.slot)),
             };
             self.relocation_spans.push((r.slot, r.slot.saturating_add(extent)));
+            if r.symbol.as_ref().is_some_and(|s| s.undefined) {
+                external.push((r.slot, r.slot.saturating_add(extent)));
+            }
             if let (Some(_), Some(symbol), elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT) = (value, &r.symbol, r.kind) {
                 slots.insert(r.slot, (symbol.name.clone(), r.kind == elf::R_X86_64_JUMP_SLOT));
             }
@@ -499,7 +509,7 @@ impl Executable {
             }
         }
         self.imports = bound.into_iter().map(|(name, at)| (at, name)).collect();
-        Ok((holes, slots, bind_now))
+        Ok((holes, slots, bind_now, external))
     }
 
     /// Add the base to the link-time address the slot at `slot` holds.
@@ -652,12 +662,13 @@ impl Executable {
     }
 
     /// A table cannot be extended across another section or relocated word.
-    pub(crate) fn table_data_end(&self, base: u64) -> Option<u64> {
+    pub(crate) fn table_data_end(&self, base: u64, stop_at_relocation: bool) -> Option<u64> {
         if self.code_end(base).is_some() { return None; }
         let section = self.sections.partition_point(|&(start, ..)| start <= base).checked_sub(1)?;
         let (_, end, _) = self.sections[section];
         if base >= end { return None; }
         let end = self.sections.get(section + 1).map_or(end, |s| end.min(s.0));
+        if !stop_at_relocation { return Some(end); }
         let relocation = self.relocation_spans.partition_point(|&(_, past)| past <= base);
         Some(self.relocation_spans.get(relocation).map_or(end, |&(start, _)| end.min(start)))
     }
@@ -929,6 +940,7 @@ mod tests {
             function_aliases: BTreeSet::new(),
             initial_data: Vec::new(),
             eval_readonly: Vec::new(),
+            eval_relro: false,
             relocation_spans: Vec::new(),
             unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(),
             relocated: 0, unresolved: 0,
@@ -951,10 +963,11 @@ mod tests {
         let mut loaded = image(&[], &[]);
         loaded.sections.extend([(BASE + 0x200, BASE + 0x218, ".rodata".into()),
             (BASE + 0x218, BASE + 0x240, ".eh_frame_hdr".into())]);
-        assert_eq!(loaded.table_data_end(BASE + 0x200), Some(BASE + 0x218));
+        assert_eq!(loaded.table_data_end(BASE + 0x200, true), Some(BASE + 0x218));
         loaded.relocation_spans.push((BASE + 0x208, BASE + 0x210));
-        assert_eq!(loaded.table_data_end(BASE + 0x200), Some(BASE + 0x208));
-        assert_eq!(loaded.table_data_end(BASE + 0x20c), Some(BASE + 0x208));
+        assert_eq!(loaded.table_data_end(BASE + 0x200, false), Some(BASE + 0x218));
+        assert_eq!(loaded.table_data_end(BASE + 0x200, true), Some(BASE + 0x208));
+        assert_eq!(loaded.table_data_end(BASE + 0x20c, true), Some(BASE + 0x208));
     }
 
     fn tags(entries: &[(elf::DynamicTag, u64)]) -> Vec<(u64, u64)> {
@@ -968,7 +981,7 @@ mod tests {
         let mut words = tags(&[(elf::DT_RELR, 0x200), (elf::DT_RELRSZ, 16), (elf::DT_RELRENT, 8)]);
         words.extend([(0x200, 0x300), (0x208, 1 | 1 << 1 | 1 << 3), (0x300, 0x1000), (0x308, 0x2000), (0x310, 0x3000), (0x318, 0x4000)]);
         let mut loaded = image(&words, &[]);
-        let (holes, _, _) = loaded.relocate(Some((BASE + 0x100, 0x80)), BASE + 0x1000)?;
+        let (holes, _, _, _) = loaded.relocate(Some((BASE + 0x100, 0x80)), BASE + 0x1000)?;
         assert!(holes.is_empty());
         let at = |link: u64| loaded.word(BASE + link);
         assert_eq!([at(0x300), at(0x308), at(0x310), at(0x318)], [Some(BASE + 0x1000), Some(BASE + 0x2000), Some(0x3000), Some(BASE + 0x4000)]);
@@ -990,7 +1003,7 @@ mod tests {
         let symbol: [u8; 24] = [1, 0, 0, 0, 0x1a, 0, 1, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let rela = |kind: u64| { let mut words = tags(&table); words.extend([(0x600, 0x320), (0x608, 1 << 32 | kind), (0x610, 0)]); words };
         let mut loaded = image(&rela(u64::from(elf::R_X86_64_GLOB_DAT.0)), &[(0x418, &symbol), (0x480, b"\0f\0")]);
-        let (holes, slots, _) = loaded.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000)?;
+        let (holes, slots, _, _) = loaded.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000)?;
         assert_eq!((holes, slots.len(), loaded.word(BASE + 0x320)), (vec![(BASE + 0x320, BASE + 0x328)], 0, Some(0)));
         let mut unknown = image(&rela(u64::from(elf::R_X86_64_PC32.0)), &[(0x418, &symbol), (0x480, b"\0f\0")]);
         assert!(unknown.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("PC32").contains("not modeled"));
@@ -1020,7 +1033,7 @@ mod tests {
         absolute[6..8].copy_from_slice(&elf::SHN_ABS.0.to_le_bytes());
         absolute[8..16].copy_from_slice(&0x1234u64.to_le_bytes());
         let mut loaded = image(&words, &[(0x418, &ifunc), (0x430, &absolute), (0x480, b"\0f\0a\0")]);
-        let (holes, _, _) = loaded.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000)?;
+        let (holes, _, _, _) = loaded.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000)?;
         assert_eq!(holes, [(BASE + 0x320, BASE + 0x328)]);
         assert!(loaded.imports.is_empty());
         assert_eq!(loaded.word(BASE + 0x328), Some(0x1237));

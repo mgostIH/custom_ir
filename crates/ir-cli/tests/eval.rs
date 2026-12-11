@@ -197,6 +197,8 @@ fn evaluates_paired_call_arguments_and_reports_skips_and_budgets() {
     assert_eq!(limited["summary"]["omitted"], 1);
     assert_eq!(limited["call_sites"][0]["verdict"]["kind"], "StepLimit");
     assert_eq!(limited["call_sites"][1]["verdict"], json!({"kind":"Skipped", "reason":"total step budget exhausted"}));
+    let first_only = fixture.checked(&[&args[..], &["--max-total-steps", "7", "--max-sites", "1"]].concat());
+    assert_eq!(limited["summary"]["lifted_functions"], first_only["summary"]["lifted_functions"]);
 }
 
 #[test]
@@ -368,6 +370,7 @@ fn fully_bound_relro_requires_every_relocation_to_resolve() {
         fs::write(&fixture.elf, fixture::eager_relro(tag, flag, false)).expect("full RELRO ELF");
         let run = fixture.checked(&args);
         assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+        assert_eq!(run["contracts"]["relro"], "assumes dynamic linker enforces eager PT_GNU_RELRO");
         assert_eq!(run["buffers"]["rcx"]["preview"]["utf8"], "Alpha");
     }
     fs::write(&fixture.elf, fixture::eager_relro(24, 0, true)).expect("unresolved RELRO ELF");
@@ -416,6 +419,44 @@ fn full_relro_snapshot_merges_only_matching_bytes_and_never_advises_opt_in() {
     write("0x402000", "ff".into());
     let mismatch = fixture.eval(&args);
     assert!(!mismatch.status.success() && String::from_utf8_lossy(&mismatch.stderr).contains("modified bytes"));
+}
+
+#[test]
+fn eager_relro_external_function_word_is_taken_only_from_the_snapshot() {
+    let fixture = Fixture::new(false);
+    let bytes = fixture::relro_with_external_function();
+    fs::write(&fixture.elf, &bytes).expect("external-function PIE");
+    let run = fixture.checked(&["--base","0","--entry","read_frame","--reg","rdi=0x402070"]);
+    assert_eq!(run["verdict"]["kind"], "UnmappedRead");
+    assert!(run["contracts"]["relro"].is_null());
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let trace = fixture.dir.join("external.json");
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{
+        "kind":"snapshot","id":"live","entry_rva":"0x4012a0","regs":{"rsp":"0x800008","rdi":"0x402070"},"memory":[
+            {"addr":"0x402070","bytes_hex":"34b2a1ff437f0000","writable":false},
+            {"addr":"0x800008","bytes_hex":"1000400000000000","writable":true}
+        ]}]}).to_string()).expect("write runtime function word");
+    let replay = fixture.checked(&["--snapshot",text(&trace),"--snapshot-id","live"]);
+    assert_eq!(replay["verdict"]["kind"], "Returned", "{replay}");
+    assert_eq!(replay["final_regs"]["rax"], "0x34");
+}
+
+#[test]
+fn immutable_table_predecessor_invalidates_the_indexed_caller_stack_coordinate() {
+    let fixture = Fixture::new(false);
+    fs::write(&fixture.elf, fixture::image_with_split_stack_join()).expect("split-stack caller");
+    fixture::build_index(text(&fixture.elf), text(&fixture.index));
+    fixture.rewrite_index(|archive| {
+        let caller = archive.functions.iter_mut().find(|f| f.name == "first_caller").expect("first caller");
+        let call = caller.calls.iter_mut().find(|call| call.target.1 == fixture::DECRYPT).expect("decoder call");
+        call.args.retain(|arg| arg.register != 1);
+        call.args.insert(0, ir_index::CallSiteArg { register:1, value:ir_index::CallArgValue::Frame { off:-40 } });
+    });
+    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt"]);
+    let row = &run["call_sites"][0];
+    assert_eq!(row["caller_name"], "first_caller");
+    assert_eq!(row["verdict"]["kind"], "Skipped", "{row}");
+    assert!(row["verdict"]["reason"].as_str().expect("skip reason").contains("callee-SP-relative"), "{row}");
 }
 
 #[test]

@@ -80,10 +80,11 @@ impl<'a> Definitions<'a> {
         image: &ReadOnlyImage<'_>,
         context: &Operand,
         target: &Operand,
+        table_extent: Option<(ValueId, u64, u64)>,
     ) -> TargetSet {
         let mut query = Query {
             facts, block, image, defs: self, memo: HashMap::new(), budget: MAX_WORK,
-            results: Vec::new(),
+            results: Vec::new(), table_extent,
         };
         let context = query.eval(context, 0, Projection::Target);
         if context.values.is_empty() || context.values.len() > MAX_CONTEXTS {
@@ -148,7 +149,7 @@ impl<'a> Definitions<'a> {
         } else {
             return None;
         };
-        (step == bytes).then_some(LocalTable { context, base, access, bytes, relative, width })
+        (step == bytes).then_some(LocalTable { context, base, access, bytes, relative, width, load: load.results[0].id })
     }
 }
 
@@ -177,6 +178,7 @@ fn add_literal(inst: &Inst) -> Option<(&Operand, u64)> {
 pub(super) struct LocalTable {
     context: ContextId,
     pub(super) base: u64,
+    pub(super) load: ValueId,
     access: Access,
     bytes: u64,
     relative: Option<u64>,
@@ -220,6 +222,7 @@ struct Query<'a, 'f, 'i> {
     memo: HashMap<(ValueId, Projection), Rc<Values>>,
     budget: usize,
     results: Vec<AbsVal>,
+    table_extent: Option<(ValueId, u64, u64)>,
 }
 
 impl Query<'_, '_, '_> {
@@ -288,6 +291,13 @@ impl Query<'_, '_, '_> {
                 out.merge_status(&addresses);
                 let mut loaded = BTreeSet::new();
                 for &addr in &addresses.values {
+                    if self.table_extent.is_some_and(|(load, start, end)| load == inst.results[0].id
+                        && (addr < start || addr.checked_add(u64::from(access.width.bits() / 8)).is_none_or(|past| past > end)))
+                    {
+                        out.exhaustive = false;
+                        out.missing_memory = true;
+                        continue;
+                    }
                     if self.budget == 0 {
                         out.exhaustive = false;
                         out.truncated = true;

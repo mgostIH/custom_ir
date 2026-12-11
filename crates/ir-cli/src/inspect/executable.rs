@@ -296,7 +296,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             }).collect();
             let local_tables = ir_analysis::discover::LocalTables {
                 instruction_starts: &|root| image.local_instruction_starts(root),
-                data_end: &|base| image.table_data_end(base),
+                data_end: &|base, stop| image.table_data_end(base, stop),
             };
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
