@@ -3,5 +3,6 @@
 //! Rendering never feeds back into analysis or the index.
 pub mod brief;
 pub mod dossier;
+pub mod ir_json;
 pub mod pseudo;
 mod render;

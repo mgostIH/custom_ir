@@ -1,6 +1,6 @@
 //! Output formats shared by the GBA and N64 inspectors.
 
-/// Human text, L1 brief, pseudo-code or deterministic NDJSON dossier.
+/// Human text, L1 brief, pseudo-code, deterministic NDJSON dossier or L1 JSON.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Format {
     #[default]
@@ -8,6 +8,7 @@ pub enum Format {
     Brief,
     Pseudo,
     Dossier,
+    IrJson,
 }
 
 impl Format {
@@ -18,6 +19,7 @@ impl Format {
             "brief" => Some(Self::Brief),
             "pseudo" => Some(Self::Pseudo),
             "dossier" => Some(Self::Dossier),
+            "ir-json" => Some(Self::IrJson),
             _ => None,
         }
     }

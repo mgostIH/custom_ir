@@ -20,6 +20,7 @@ mod options;
 mod real;
 mod report;
 mod rom;
+pub(crate) mod smt_prune;
 pub mod target;
 
 use crate::format::Format;
@@ -170,11 +171,18 @@ fn report_discovery(
             Ok(decode(root, at)?.filter(|u| project.is_none_or(|p|p.admits_code(at,u.len as u64))))
         },None,&declared.bodies)
     }) };
-    let prepared = prepare_module(discovered,abi,frame,view,bound,support)?;
+    let mut prepared = prepare_module(discovered,abi,frame,view,bound,support)?;
     if let Some(path) = &options.export_ir {
         let [root] = roots else { return Err("--export-ir requires exactly one root".into()); };
         return crate::emit::export(path, *root, &prepared);
     }
+    let proofs = options.smt_prune.then(|| smt_prune::prepare(&mut prepared, abi, view, frame, image.readonly,
+        options.root_only.then_some(roots), smt_prune::Premises {
+            declared: !declared.contracts.is_empty() || discovered.functions.keys().any(|&entry| discovered.is_declared(entry)),
+            proved_receipts: !declared.proved_contracts.is_empty(),
+            empirical_receipts: options.project.as_ref().is_some_and(|project|
+                project.summaries.iter().any(|receipt| !receipt.verification.is_exact())),
+        })).transpose()?;
     let supplements = Supplements { names: Some(names), project: options.project.as_ref(),
         index: callee_index, summary:prepared.summary.as_ref(), declared_contracts: &declared.contracts,
         proved_receipt_contracts: &declared.proved_contracts, proved_receipts: Some(&options.proved.receipts),
@@ -208,11 +216,12 @@ fn report_discovery(
         frame,
         limits: options.limits,
         supplements,
-    })
+    }, proofs.as_ref())
 }
 
 fn emit(
     out: &mut impl Write, options: &Options, target: Target, roots: &[Address], input: Input<'_>,
+    proofs: Option<&BTreeMap<Address, ir_report::pseudo::FunctionProofs>>,
 ) -> Result<(), String> {
     let supplements = Supplements {
         hardware: dossier::hardware_map(target),
@@ -238,7 +247,10 @@ fn emit(
         overlay.check_base(base)?;
     }
     match options.format {
-        Format::Pseudo => write_pseudo(out, &input, options.pseudo_strict, options.verbose, overlay.as_ref())?,
+        Format::Pseudo => write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
+            strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()
+        }, overlay.as_ref())?,
+        Format::IrJson => ir_report::ir_json::write(out, &input).map_err(|error| error.to_string())?,
         Format::Dossier => {
             dossier::write(out, input)?;
             for seed in unmatched {
@@ -267,10 +279,9 @@ fn emit(
     Ok(())
 }
 
-pub(crate) fn write_pseudo(out: &mut impl Write, input: &Input<'_>, strict: bool, verbose: bool,
+pub(crate) fn write_pseudo(out: &mut impl Write, input: &Input<'_>, options: ir_report::pseudo::PseudoOptions<'_>,
     overlay: Option<&ir_index::overlay::Overlay>,
 ) -> Result<(), String> {
-    let options = ir_report::pseudo::PseudoOptions { strict, verbose, ..Default::default() };
     ir_report::pseudo::render_pseudo(out, input, &options, overlay.map(|o| o as &dyn ir_report::pseudo::PresentationOverlay))
         .and_then(|()| overlay.map_or(Ok(()), |overlay| write_overlay_notes(out, input, overlay)))
         .map_err(|e| e.to_string())
@@ -350,58 +361,73 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
     if matches!(source, Source::Hardware { .. }) && options.index.index_out.is_some() {
         return Err("--hardware does not build an index; use --real or --rom with --index-all/--index-out".into());
     }
+    if matches!(source, Source::Hardware { .. }) && options.format == Format::IrJson {
+        return Err("--format ir-json requires a static guest image inspection".into());
+    }
     if options.index.index_out.is_some() && (!matches!(options.view, View::Canonical)
         || options.assume_aligned_loads || options.emit_ir || !options.slices.is_empty() || options.format != Format::Text) {
         return Err("indexing uses canonical L1; display, slice and transformed-view flags require a separate inspection".into());
     }
     match source {
         Source::Help => writeln!(out, "{USAGE}\n  {INDEX_USAGE}").map_err(|error| error.to_string()),
-        Source::Fixture(mode) => fixture::visit(mode.as_deref(), |fixture, bytes| {
-            if options.index.index_out.is_some() && mode.is_none() {
-                return Err("select one fixture architecture per index (--fixture thumb|arm|x86)".into());
+        Source::Fixture(mode) => {
+            let multi_json = mode.is_none() && options.format == Format::IrJson;
+            if multi_json {
+                write!(out, "{{\"ir_json_version\":{},\"fixtures\":[", ir_report::ir_json::VERSION).map_err(|e| e.to_string())?;
             }
-            let aligned = arch_gba::assume_aligned_loads();
-            let lifter = if options.assume_aligned_loads && matches!(fixture.target, Target::Gba) {
-                &aligned as &dyn arch_common::Lifter
-            } else {
-                fixture.lifter
-            };
-            if options.use_summaries {
-                let p=options.project.as_ref().ok_or("--use-summaries requires --project")?;
-                let (isa,name)=fixture.target.identity();
-                options.bound=Some(p.bind_summaries(bytes,isa,name,fixture.abi,|at,len| {
-                    fixture.code_window(at).and_then(|b|b.get(..usize::try_from(len).ok()?))
-                        .ok_or_else(|| format!("summary outside admitted fixture code at {at:?}"))
-                })?);
-            }
-            let image = fixture.image();
-            if options.index.index_out.is_some() {
-                let roots = fixture.roots.iter().map(|&pc| (pc,fixture.names[&pc].clone())).collect();
-                let mut data_ranges: Vec<_> = fixture.readonly.iter().map(|&(start, bytes)| (start, start + bytes.len() as u64)).collect();
-                data_ranges.sort_unstable();
-                return index::build(out, &options, index::Input {target:fixture.target,abi:fixture.abi,
-                    image,roots,names:&fixture.names,objects:Vec::new(),start:std::time::Instant::now(),extent:(0,0),exports:Vec::new(),
-                    imports:Vec::new(),dispatch_data:&[],data_ranges:&data_ranges,initial_data:&[],leaf_vtables:None,rtti_truncated:false},
-                    true, |_, a| fixture.decode(a, lifter));
-            }
-            let callee_index = load_index(&options, fixture.target, image.digest)?;
-            inspect(out, &options, Inspection {
-                label: &format!("fixture {}", fixture.mode),
-                target: fixture.target,
-                abi: fixture.abi,
-                names: &fixture.names,
-                roots: &fixture.roots,
-                image: Image {
-                    origin: if options.assume_aligned_loads && matches!(fixture.target, Target::X86) {
-                        "embedded x86-64 fixture; assumes 48-bit canonical dynamic memory spans and near control targets; GBA alignment contract not applicable"
-                    } else { image.origin },
-                    ..image
-                },
-                frame: FrameContract::AbiPrivateLocals,
-                index: callee_index.as_ref(),
-                starts: &|at| fixture.roots.contains(&at),
-            }, |address| fixture.decode(address, lifter), true)
-        }),
+            let mut first = true;
+            fixture::visit(mode.as_deref(), |fixture, bytes| {
+                if multi_json && !std::mem::replace(&mut first, false) {
+                    out.write_all(b",").map_err(|e| e.to_string())?;
+                }
+                if options.index.index_out.is_some() && mode.is_none() {
+                    return Err("select one fixture architecture per index (--fixture thumb|arm|x86)".into());
+                }
+                let aligned = arch_gba::assume_aligned_loads();
+                let lifter = if options.assume_aligned_loads && matches!(fixture.target, Target::Gba) {
+                    &aligned as &dyn arch_common::Lifter
+                } else {
+                    fixture.lifter
+                };
+                if options.use_summaries {
+                    let p=options.project.as_ref().ok_or("--use-summaries requires --project")?;
+                    let (isa,name)=fixture.target.identity();
+                    options.bound=Some(p.bind_summaries(bytes,isa,name,fixture.abi,|at,len| {
+                        fixture.code_window(at).and_then(|b|b.get(..usize::try_from(len).ok()?))
+                            .ok_or_else(|| format!("summary outside admitted fixture code at {at:?}"))
+                    })?);
+                }
+                let image = fixture.image();
+                if options.index.index_out.is_some() {
+                    let roots = fixture.roots.iter().map(|&pc| (pc,fixture.names[&pc].clone())).collect();
+                    let mut data_ranges: Vec<_> = fixture.readonly.iter().map(|&(start, bytes)| (start, start + bytes.len() as u64)).collect();
+                    data_ranges.sort_unstable();
+                    return index::build(out, &options, index::Input {target:fixture.target,abi:fixture.abi,
+                        image,roots,names:&fixture.names,objects:Vec::new(),start:std::time::Instant::now(),extent:(0,0),exports:Vec::new(),
+                        imports:Vec::new(),dispatch_data:&[],data_ranges:&data_ranges,initial_data:&[],leaf_vtables:None,rtti_truncated:false},
+                        true, |_, a| fixture.decode(a, lifter));
+                }
+                let callee_index = load_index(&options, fixture.target, image.digest)?;
+                inspect(out, &options, Inspection {
+                    label: &format!("fixture {}", fixture.mode),
+                    target: fixture.target,
+                    abi: fixture.abi,
+                    names: &fixture.names,
+                    roots: &fixture.roots,
+                    image: Image {
+                        origin: if options.assume_aligned_loads && matches!(fixture.target, Target::X86) {
+                            "embedded x86-64 fixture; assumes 48-bit canonical dynamic memory spans and near control targets; GBA alignment contract not applicable"
+                        } else { image.origin },
+                        ..image
+                    },
+                    frame: FrameContract::AbiPrivateLocals,
+                    index: callee_index.as_ref(),
+                    starts: &|at| fixture.roots.contains(&at),
+                }, |address| fixture.decode(address, lifter), true)
+            })?;
+            if multi_json { out.write_all(b"]}\n").map_err(|e| e.to_string())?; }
+            Ok(())
+        }
         Source::Real => real::run(&gba_image::checkout(options.checkout.clone())?, &mut options, out),
         Source::RealPath(path) if path.is_dir() => real::run(&path, &mut options, out),
         Source::RealPath(path) => rom::run(&path, &mut options, out),

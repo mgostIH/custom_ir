@@ -1148,6 +1148,12 @@ pub fn recover_with_contract(
     recover_verified(f, abi, contract, None)
 }
 
+/// Recover a frame with the same entry-mode constraint as module analysis.
+pub fn recover_at(f: &Function, abi: &Abi<'_>, contract: FrameContract, context: ContextId) -> Result<Frame, String> {
+    verify(f)?;
+    recover_verified(f, abi, contract, Some(context))
+}
+
 fn stack_word_width(abi: &Abi<'_>) -> Result<Width, String> {
     if abi.pointer_width.bits() > 64 {
         return Err("stack pointer width exceeds 64 bits".into());

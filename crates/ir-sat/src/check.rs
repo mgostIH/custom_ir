@@ -149,14 +149,17 @@ pub struct GuardedCall {
 pub struct Scope<'a, 'i> {
     prepared: &'a PreparedFunction<'a, 'i>,
     limits: Limits,
+    pub(crate) budget: Option<&'a path::SolverBudget>,
     pub(crate) model_ram_values: bool,
     pub(crate) guarded_calls: Option<&'a BTreeMap<BlockId, GuardedCall>>,
     pub(crate) receipt_projection: bool,
+    pub(crate) replay_steps: Option<usize>,
 }
 
 impl<'a, 'i> Scope<'a, 'i> {
     pub fn new(prepared: &'a PreparedFunction<'a, 'i>, limits: Limits) -> Self {
-        Self { prepared, limits, model_ram_values: prepared.ordinary_ram(), guarded_calls: None, receipt_projection: false }
+        Self { prepared, limits, budget: None, model_ram_values: prepared.ordinary_ram(), guarded_calls: None,
+            receipt_projection: false, replay_steps: None }
     }
 
     /// Use validated, image-bound call relations for proofs only. A relation
@@ -177,6 +180,18 @@ impl<'a, 'i> Scope<'a, 'i> {
     /// The two-run dependence contract is independent of single-run projection.
     pub fn without_ram_values(mut self) -> Self {
         self.model_ram_values = false;
+        self
+    }
+
+    /// Also cap the concrete execution steps in each replay or witness sample.
+    pub fn with_replay_steps(mut self, steps: usize) -> Self {
+        self.replay_steps = Some(steps);
+        self
+    }
+
+    /// Share a request allowance with discovery and other observations.
+    pub fn with_solver_budget(mut self, budget: &'a path::SolverBudget) -> Self {
+        self.budget = Some(budget);
         self
     }
 
@@ -206,16 +221,25 @@ pub fn reach(scope: &Scope<'_, '_>, at: BlockId) -> Result<Verdict, String> {
 
 /// Includes the cutpoint certificate when unreachable was proved by induction.
 pub fn reach_report(scope: &Scope<'_, '_>, at: BlockId) -> Result<(Verdict, Option<LoopProof>), String> {
-    if scope.function().blocks.get(at.0 as usize).is_none() {
+    reach_site(scope, Site::Term(at))
+}
+
+/// Whether execution reaches a retained instruction or a block terminator.
+pub fn reach_site(scope: &Scope<'_, '_>, site: Site) -> Result<(Verdict, Option<LoopProof>), String> {
+    let at = match site { Site::Inst(at, _) | Site::Term(at) => at };
+    let Some(block) = scope.function().blocks.get(at.0 as usize) else {
         return Err(format!("block {} does not exist", at.0));
+    };
+    if matches!(site, Site::Inst(_, i) if i >= block.insts.len()) {
+        return Err(format!("instruction site {site:?} does not exist"));
     }
-    if !scope.facts().reachable(at) {
+    if matches!(site, Site::Term(_)) && !scope.facts().reachable(at) {
         return Ok((Verdict::Proved, None));
     }
     let params: Vec<Operand> = scope.function().params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<&Operand> = params.iter().collect();
     let mut proof = None;
-    let verdict = search(scope, at, &outputs, 0, &mut proof, |_, _| None)?;
+    let verdict = search(scope, site, &outputs, 0, &mut proof, |_, _| None)?;
     Ok((verdict, proof))
 }
 
@@ -265,7 +289,7 @@ pub fn assert_formula(scope: &Scope<'_, '_>, at: BlockId, clauses: &[Vec<Atom<'_
     }
     if !scope.facts().reachable(at) { return Ok((Verdict::Proved, None)); }
     let mut proof = None;
-    let verdict = search(scope, at, &outputs, outputs.len() - params.len(), &mut proof, |t, words| {
+    let verdict = search(scope, Site::Term(at), &outputs, outputs.len() - params.len(), &mut proof, |t, words| {
         let mut holds = t.ff();
         for clause in &formula {
             let mut arm = t.tt();
@@ -354,14 +378,14 @@ fn constant(t: &mut sat_smt::Terms, value: &BigInt, width: Width) -> Term {
 /// `checked` outputs), or for any execution if `bad` is `None`.
 fn search(
     scope: &Scope<'_, '_>,
-    at: BlockId,
+    site: Site,
     outputs: &[&Operand],
     checked: usize,
     proof: &mut Option<LoopProof>,
     bad: impl Fn(&mut sat_smt::Terms, &[Term]) -> Option<Term>,
 ) -> Result<Verdict, String> {
-    let site = Site::Term(at);
     let encoded = path::encode_site(scope, site, outputs, false, None)?;
+    let point = match site { Site::Inst(..) => replay::Point::Before(site), Site::Term(_) => replay::Point::Observe(site) };
     let selected = &outputs[outputs.len() - checked..];
     let sample = |looping| {
         const ZERO_RAM: &[(u64, u8)] = &[(0, 0), (1, 0), (u64::MAX, 0)];
@@ -370,18 +394,19 @@ fn search(
         let executable = Executable::new(scope.function()).ok()?;
         let mut t = sat_smt::Terms::new();
         ZERO_RAM.iter().chain(extra).find_map(|&(seed, fill)| {
-            let w = replay::sample(scope, &executable, site, selected, seed, fill)?;
+            let w = replay::sample(scope, &executable, point, selected, seed, fill)?;
             let values: Vec<_> = w.values.iter().map(|b| crate::word::constant(&mut t, b)).collect();
             let goal = bad(&mut t, &values);
             let violates = goal.is_none_or(|x| t.bool_value(x) == Some(true));
             // Validate discovered RAM bytes with the standard host (no sampling fill).
-            (violates && (fill == 0 || replay::at(scope, &executable, site, selected, &w).is_ok())).then_some(w)
+            (violates && (fill == 0 || replay::at_point(scope, &executable, point, selected, &w).is_ok())).then_some(w)
         })
     };
     if matches!(encoded, Encode::Loop) {
         if let Some(w) = sample(true) {
             return Ok(Verdict::Witnessed(w));
         }
+        let Site::Term(at) = site else { return Ok(Verdict::Unknown(Unknown::Loop)); };
         return match induction::prove(scope, at, selected, &bad)? {
             Ok(report) => { *proof = Some(report); Ok(Verdict::Proved) }
             Err(why) => Ok(Verdict::Unknown(why)),
@@ -407,7 +432,7 @@ fn search(
             let executable = Executable::new(scope.function())?;
             let observation = replay::Observation { scope, executable: &executable, site, operands: &outputs[params.len()..],
                 entry: &entry, inputs: &inputs, memory: &entry_memory, ram_reads: &ram_reads, params, words: values };
-            return Ok(match observation.validate(&q, &model) {
+            return Ok(match observation.validate_point(&q, &model, point) {
                 Ok(witness) => Verdict::Witnessed(witness),
                 Err(why) => Verdict::Unknown(why),
             });

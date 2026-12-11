@@ -29,20 +29,20 @@ fn function(params: Vec<Binding>, returns: Vec<Width>, blocks: Vec<Block>) -> Fu
 }
 
 /// The projection, if one was built.
-fn built(encoded: Encode) -> Option<Projection> {
+fn built(encoded: Encode<'_>) -> Option<Projection<'_>> {
     match encoded {
         Encode::Projected(projection) => Some(*projection),
         Encode::Unsupported | Encode::Loop | Encode::Limit(_) => None,
     }
 }
 
-fn projected(f: &Function, at: u32, args: &[&Operand]) -> Result<Projection, String> {
+fn projected(f: &Function, at: u32, args: &[&Operand]) -> Result<Projection<'static>, String> {
     built(encode(f, &analyze(f)?, BlockId(at), args, &ReadOnlyImage::new(&[])?, None, Limits::default())?)
         .ok_or_else(|| "expected a bounded projection".into())
 }
 
 /// The projection's queries, guard and outputs, after checking exactness.
-fn queries(p: Projection, exact: bool, calls: usize) -> (Queries, Expr, Vec<Expr>, Expr) {
+fn queries(p: Projection<'_>, exact: bool, calls: usize) -> (Queries<'static>, Expr, Vec<Expr>, Expr) {
     assert_eq!(p.exact, exact);
     (Queries::new(p.solver, calls, 1_000_000), p.guard, p.outputs, p.imprecise)
 }

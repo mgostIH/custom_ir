@@ -254,7 +254,7 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
     fs::create_dir(&root.0)?;
     let spec = root.0.join("bound.ir");
     let contract = root.0.join("contract.json");
-    let receipts = root.0.join("receipts");
+    let receipts = std::env::var_os("IR_TEST_GUARDED_RECEIPTS").map_or_else(|| root.0.join("receipts"), PathBuf::from);
     fs::write(&spec, "fn @bound(%n: bv32, %d: bv32) -> bv32 { entry: ret 1:bv32 }")?;
     let registers: Vec<_> = (0..=arch_gba::T.0).map(|id| {
         let init = match ir_core::ast::RegId(id) {
@@ -289,6 +289,30 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
     let check: Value = serde_json::from_slice(&result.stdout)?;
     assert_eq!(check["observations"][0]["outer"]["unsigned"], json!([0,24]), "{check}");
     assert!(!check["guarded_receipt_calls"].as_array().ok_or("missing guarded calls")?.is_empty(), "{check}");
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["mcp", "--real", path(&checkout), "--project", path(&receipts)])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
+    {
+        use std::io::Write;
+        let mut input = mcp.stdin.take().ok_or("MCP stdin")?;
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"check_bounds","arguments":{"target":"GetNatureFromPersonality","query":"return:r0"}}}))?;
+    }
+    let result = mcp.wait_with_output()?;
+    assert!(result.status.success(), "{result:?}");
+    let response: Value = serde_json::from_slice(&result.stdout)?;
+    let tool: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().ok_or("tool text")?)?;
+    let bounds: Value = serde_json::from_str(tool["output"].as_str().ok_or("tool output")?)?;
+    assert_eq!(bounds["observations"][0]["verdict"], "complete_bounds", "{bounds}");
+    assert_eq!(bounds["observations"][0]["outer"]["unsigned"], json!([0,24]));
+    assert_eq!(bounds["guarded_receipts"][0]["entry_divisor_min"], 4);
+    println!("Emerald MCP check_bounds: {bounds}");
+    let pseudo = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args([
+        "inspect", "--real", path(&checkout), "--symbol", "GetNatureFromPersonality",
+        "--project", path(&receipts), "--root-only", "--max-functions", "1", "--format", "pseudo", "--smt-prune",
+    ]).output()?;
+    assert!(pseudo.status.success(), "{}", String::from_utf8_lossy(&pseudo.stderr));
+    println!("Emerald guarded-receipt pseudo:\n{}", String::from_utf8(pseudo.stdout)?);
 
     let inspect = |out: &Path, project: Option<&Path>, jobs: &str| -> Result<()> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_custom-ir"));

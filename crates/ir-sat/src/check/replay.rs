@@ -13,6 +13,12 @@ use sat_smt::{Model, Term as Expr};
 use super::{Scope, Unknown, Witness, entry_witness};
 use crate::path::query::Queries;
 
+#[derive(Clone, Copy)]
+pub(super) enum Point {
+    Before(Site),
+    Observe(Site),
+}
+
 pub(crate) struct Observation<'a, 'f, 'i> {
     pub scope: &'a Scope<'f, 'i>,
     pub executable: &'a Executable<'f>,
@@ -28,6 +34,10 @@ pub(crate) struct Observation<'a, 'f, 'i> {
 
 impl Observation<'_, '_, '_> {
     pub(crate) fn validate(&self, q: &Queries, model: &Model) -> Result<Witness, Unknown> {
+        self.validate_point(q, model, Point::Observe(self.site))
+    }
+
+    pub(super) fn validate_point(&self, q: &Queries, model: &Model, point: Point) -> Result<Witness, Unknown> {
         let mut witness = entry_witness(q, model, self.entry, self.inputs, self.memory, self.params, self.words)
             .map_err(Unknown::Replay)?;
         for &(address, byte) in self.ram_reads {
@@ -36,7 +46,7 @@ impl Observation<'_, '_, '_> {
                 witness.memory.insert(address, q.value(model, byte) as u8);
             }
         }
-        at(self.scope, self.executable, self.site, self.operands, &witness).map_err(Unknown::Replay)?;
+        at_point(self.scope, self.executable, point, self.operands, &witness).map_err(Unknown::Replay)?;
         Ok(witness)
     }
 }
@@ -49,7 +59,14 @@ pub(crate) fn at(
     outputs: &[&Operand],
     witness: &Witness,
 ) -> Result<(), String> {
-    let actual = observe(scope, executable, site, outputs, witness, None, scope.receipt_projection)?;
+    at_point(scope, executable, Point::Observe(site), outputs, witness)
+}
+
+pub(super) fn at_point(
+    scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: &[&Operand], witness: &Witness,
+) -> Result<(), String> {
+    let (Point::Before(site) | Point::Observe(site)) = point;
+    let actual = observe(scope, executable, point, outputs, witness, None, scope.receipt_projection)?;
     if actual != witness.values {
         return Err(format!("replay at {site:?}: model {:?}, execution {actual:?}", witness.values));
     }
@@ -58,7 +75,7 @@ pub(crate) fn at(
 
 /// One concrete attempt, not a proof by testing. Never resume unknown calls.
 pub(super) fn sample(
-    scope: &Scope<'_, '_>, executable: &Executable<'_>, site: Site, outputs: &[&Operand], seed: u64, fill: u8,
+    scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: &[&Operand], seed: u64, fill: u8,
 ) -> Option<Witness> {
     let f = scope.function();
     let mut w = Witness { params: f.params.iter().map(|p| Bits::from_u64(p.width, seed)).collect(), ..Witness::default() };
@@ -71,16 +88,17 @@ pub(super) fn sample(
     }
     let mut initialized = BTreeMap::new();
     let ram = (fill != 0).then_some((fill, &mut initialized));
-    w.values = observe(scope, executable, site, outputs, &w, ram, false).ok()?;
+    w.values = observe(scope, executable, point, outputs, &w, ram, false).ok()?;
     w.memory = initialized;
     Some(w)
 }
 
 fn observe(
-    scope: &Scope<'_, '_>, executable: &Executable<'_>, site: Site, outputs: &[&Operand],
+    scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: &[&Operand],
     witness: &Witness, sampled_ram: Option<(u8, &mut BTreeMap<u64, u8>)>,
     ignore_havoc: bool,
 ) -> Result<Vec<Bits>, String> {
+    let (Point::Before(site) | Point::Observe(site)) = point;
     let inputs: HashMap<_, _> = witness.inputs.iter().map(|reply| (reply.site, reply)).collect();
     if inputs.len() != witness.inputs.len() {
         return Err("duplicate modeled input reply site".into());
@@ -105,8 +123,11 @@ fn observe(
     }
     let mut machine = executable.start(&witness.params)?;
     let mut entries = 0;
+    let mut remaining = scope.replay_steps.unwrap_or(usize::MAX);
     let mut observed = Vec::new();
     while let Some(current) = machine.site() {
+        if remaining == 0 { return Err(format!("replay exceeded step budget before {site:?}")); }
+        remaining -= 1;
         let entry = match current {
             Site::Inst(block, 0) => Some(block),
             Site::Inst(..) => None,
@@ -124,6 +145,7 @@ fn observe(
         let mut expected = None;
         if reached {
             for output in outputs { observed.push(value(&machine, output)?.clone()); }
+            if matches!(point, Point::Before(_)) { return Ok(observed); }
             match site {
                 Site::Inst(..) => host.accept_sink = true,
                 Site::Term(block) => {

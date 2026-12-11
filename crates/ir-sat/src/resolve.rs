@@ -33,6 +33,7 @@ pub struct PathSatResolver<'abi> {
     limits: Limits,
     plain_stack: Option<Abi<'abi>>,
     discovery: bool,
+    budget: Option<&'abi path::SolverBudget>,
 }
 
 /// SAT work per resolution by default. Discovery resolves every indirect branch, so it
@@ -51,6 +52,7 @@ impl<'abi> PathSatResolver<'abi> {
             limits,
             plain_stack: None,
             discovery: false,
+            budget: None,
         }
     }
 
@@ -60,6 +62,12 @@ impl<'abi> PathSatResolver<'abi> {
     /// concrete witnesses for each one.
     pub fn with_discovery_projection(mut self) -> Self {
         self.discovery = true;
+        self
+    }
+
+    /// Charge all indirect-site projections to the caller's request allowance.
+    pub fn with_solver_budget(mut self, budget: &'abi path::SolverBudget) -> Self {
+        self.budget = Some(budget);
         self
     }
 
@@ -75,7 +83,9 @@ impl<'abi> PathSatResolver<'abi> {
     /// Return the reason for an unresolved transfer as well as complete results.
     /// Like discovery, `request.readonly` must contain genuinely immutable bytes.
     pub fn resolve_with_status(&self, request: IndirectRequest<'_>) -> Result<Resolution, String> {
-        if self.limits.max_calls == 0 || self.limits.max_ticks == 0 {
+        if self.limits.max_calls == 0 || self.limits.max_ticks == 0
+            || self.budget.is_some_and(|budget| { let (calls, ticks) = budget.remaining(); calls == 0 || ticks == 0 })
+        {
             return Ok(Resolution::BudgetExhausted);
         }
         let facts = value::analyze(request.function)?;
@@ -85,11 +95,12 @@ impl<'abi> PathSatResolver<'abi> {
             .as_ref()
             .map(|abi| frame::recover(request.function, abi))
             .transpose()?;
-        let options = if self.discovery {
+        let mut options = if self.discovery {
             path::EncodeOptions::discovery(self.limits)
         } else {
             self.limits.into()
         };
+        options.budget = self.budget;
         let Projection { solver, query_budget, guard, outputs, exact, imprecise, capped, uncapped, .. } = match path::encode(
             request.function,
             &facts,

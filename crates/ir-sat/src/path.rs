@@ -18,6 +18,7 @@ use sat_smt::{Config, Solver, Term as Expr, Terms};
 use crate::word;
 use crate::check::{GuardedCall, Scope};
 use query::QueryBudget;
+pub use query::SolverBudget;
 
 mod cfg;
 mod constraints;
@@ -53,10 +54,10 @@ impl Default for Limits {
     }
 }
 
-pub(crate) struct Projection {
+pub(crate) struct Projection<'a> {
     /// The projection's terms; queries solve over it.
     pub solver: Solver,
-    pub query_budget: QueryBudget,
+    pub query_budget: QueryBudget<'a>,
     pub guard: Expr,
     pub outputs: Vec<Expr>,
     /// If true, every output tuple under `guard` has a successful execution
@@ -213,14 +214,14 @@ impl std::fmt::Display for Unknown {
     }
 }
 
-pub(crate) enum Encode {
-    Projected(Box<Projection>),
+pub(crate) enum Encode<'a> {
+    Projected(Box<Projection<'a>>),
     Unsupported,
     Loop,
     Limit(Budget),
 }
 
-impl Encode {
+impl Encode<'_> {
     /// Why no projection was built, if none was.
     pub(crate) fn unknown(&self) -> Option<Unknown> {
         match self {
@@ -241,21 +242,22 @@ enum Stop {
 
 type ResultOf<T> = Result<T, Stop>;
 
-pub(crate) struct EncodeOptions {
+pub(crate) struct EncodeOptions<'a> {
     limits: Limits,
     discovery: bool,
     coupled_ram: bool,
+    pub(crate) budget: Option<&'a SolverBudget>,
 }
 
-impl EncodeOptions {
+impl EncodeOptions<'_> {
     pub(crate) fn discovery(limits: Limits) -> Self {
-        Self { limits, discovery: true, coupled_ram: false }
+        Self { limits, discovery: true, coupled_ram: false, budget: None }
     }
 }
 
-impl From<Limits> for EncodeOptions {
+impl From<Limits> for EncodeOptions<'_> {
     fn from(limits: Limits) -> Self {
-        Self { limits, discovery: false, coupled_ram: false }
+        Self { limits, discovery: false, coupled_ram: false, budget: None }
     }
 }
 
@@ -286,13 +288,13 @@ struct Inputs<'a, 'i> {
 
 /// Use the same path encoder at a concrete instruction (before its effect), or
 /// resume it for the second half of a dependence query in the same SMT solver.
-pub(crate) fn encode_site(
-    scope: &Scope<'_, '_>,
+pub(crate) fn encode_site<'a>(
+    scope: &Scope<'a, '_>,
     site: Site,
     outputs: &[&Operand],
     coupled_ram: bool,
-    resume: Option<(Solver, QueryBudget)>,
-) -> Result<Encode, String> {
+    resume: Option<(Solver, QueryBudget<'a>)>,
+) -> Result<Encode<'a>, String> {
     let (block, before) = match site {
         Site::Inst(block, index) => (block, Some(index)),
         Site::Term(block) => (block, None),
@@ -300,7 +302,7 @@ pub(crate) fn encode_site(
     if scope.function().blocks.get(block.0 as usize).is_none_or(|body| before.is_some_and(|i| i >= body.insts.len())) {
         return Err(format!("invalid projection site {site:?}"));
     }
-    let options = EncodeOptions { coupled_ram, ..scope.limits().into() };
+    let options = EncodeOptions { coupled_ram, budget: scope.budget, ..scope.limits().into() };
     let inputs = Inputs {
         function: scope.function(), facts: scope.facts(), readonly: scope.readonly(),
         frame: scope.frame(), ordinary_ram: scope.ordinary_ram() && (coupled_ram || scope.model_ram_values), check_completion: true,
@@ -313,27 +315,27 @@ pub(crate) fn encode_site(
 /// `f` must be verified, and `facts` and `frame` must describe this exact IR.
 /// Supplying a private frame asserts the stack and ordinary RAM contracts of
 /// `Frame`; the encoder cannot validate these against an arbitrary caller/host.
-pub(crate) fn encode(
+pub(crate) fn encode<'a>(
     f: &Function,
     facts: &ValueAnalysis,
     at: BlockId,
     outputs: &[&Operand],
     readonly: &ReadOnlyImage<'_>,
     frame: Option<&Frame>,
-    options: impl Into<EncodeOptions>,
-) -> Result<Encode, String> {
+    options: impl Into<EncodeOptions<'a>>,
+) -> Result<Encode<'a>, String> {
     let options = options.into();
     let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, guarded_calls: None,
         receipt_projection: false };
     encode_target(inputs, Target { block: at, before: None, outputs }, options, None)
 }
 
-fn encode_target(
+fn encode_target<'a>(
     inputs: Inputs<'_, '_>,
     target: Target<'_>,
-    options: EncodeOptions,
-    resume: Option<(Solver, QueryBudget)>,
-) -> Result<Encode, String> {
+    options: EncodeOptions<'a>,
+    resume: Option<(Solver, QueryBudget<'a>)>,
+) -> Result<Encode<'a>, String> {
     match build(inputs, &target, options, resume) {
         Ok(projection) => Ok(Encode::Projected(Box::new(projection))),
         Err(Stop::Unsupported) => Ok(Encode::Unsupported),
@@ -353,14 +355,19 @@ impl Work {
     }
 }
 
-fn build(
+fn build<'a>(
     inputs: Inputs<'_, '_>,
     target: &Target<'_>,
-    options: EncodeOptions,
-    resume: Option<(Solver, QueryBudget)>,
-) -> ResultOf<Projection> {
+    options: EncodeOptions<'a>,
+    resume: Option<(Solver, QueryBudget<'a>)>,
+) -> ResultOf<Projection<'a>> {
     let Inputs { function: f, facts, readonly, frame, ordinary_ram, check_completion, guarded_calls, receipt_projection } = inputs;
-    let EncodeOptions { limits, discovery, coupled_ram } = options;
+    let EncodeOptions { limits, discovery, coupled_ram, budget } = options;
+    if let Some(budget) = budget {
+        let (calls, ticks) = budget.remaining();
+        if calls == 0 { return Err(Stop::Limit(Budget::Calls)); }
+        if ticks == 0 { return Err(Stop::Limit(Budget::Ticks)); }
+    }
     let mut memory = memory::Memory::new(readonly, frame, limits);
     let at = target.block;
     if let Some(budget) = memory.exhausted() {
@@ -395,7 +402,7 @@ fn build(
     };
     let (mut s, query_budget) = resume.unwrap_or_else(|| {
         let config = Config { gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX), ..Config::default() };
-        (Solver::with_config(config), QueryBudget::new(limits.max_calls, limits.max_ticks))
+        (Solver::with_config(config), QueryBudget::new(limits.max_calls, limits.max_ticks).with_shared(budget))
     });
     // A resumed encoding (the second run of a dependence query) shares the first
     // one's ROM table budget: the solver keeps both runs' tables.
@@ -690,9 +697,9 @@ pub(crate) fn terminal_trap(body: &Block, index: usize) -> bool {
             (Op::Trap(event), Term::TrapExit(exit)) if event == exit)
 }
 
-struct Encoder<'a, 'i> {
+struct Encoder<'a, 'i, 'b> {
     s: Solver,
-    query_budget: QueryBudget,
+    query_budget: QueryBudget<'b>,
     discovery: bool,
     work: Work,
     remaining_ops: Work,
@@ -723,7 +730,7 @@ struct Encoder<'a, 'i> {
     prefix_of: Option<BlockId>,
 }
 
-impl Encoder<'_, '_> {
+impl<'b> Encoder<'_, '_, 'b> {
     fn fresh(&mut self, width: Width) -> ResultOf<Expr> {
         self.work.charge(usize::from(width.bits()))?;
         self.fresh += 1;
@@ -742,7 +749,7 @@ impl Encoder<'_, '_> {
         plan: &cfg::Plan<'_>,
         needed: &Slice,
         guarded_calls: Option<&BTreeMap<BlockId, GuardedCall>>,
-    ) -> ResultOf<Projection> {
+    ) -> ResultOf<Projection<'b>> {
         let at = target.block;
         let mut exits: Vec<Option<Exit>> = (0..f.blocks.len()).map(|_| None).collect();
         for &block in &plan.order {
@@ -1614,7 +1621,7 @@ impl Encoder<'_, '_> {
         facts: &ValueAnalysis,
         target: &Target<'_>,
         guard: Expr,
-    ) -> ResultOf<Projection> {
+    ) -> ResultOf<Projection<'b>> {
         // Frame metadata doesn't encode the caller's concrete ABI-valid stack
         // pointer domain. Independence from that pointer permits an ABI-valid
         // realization of the modeled private storage, not a witness for an

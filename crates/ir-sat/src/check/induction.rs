@@ -153,8 +153,8 @@ struct Observation {
     words: Vec<Term>,
 }
 
-struct InductiveProjection {
-    query: Queries,
+struct InductiveProjection<'a> {
+    query: Queries<'a>,
     observations: Vec<Observation>,
     invariants: Vec<String>,
     ranking: Option<(BlockId, Term, Vec<Segment>)>,
@@ -162,17 +162,17 @@ struct InductiveProjection {
 
 type Stopped = (Unknown, usize);
 
-pub(crate) struct ScalarProjection {
-    pub query: Queries,
+pub(crate) struct ScalarProjection<'a> {
+    pub query: Queries<'a>,
     pub guard: Term,
     pub word: Term,
 }
 
 /// A guarded scalar over all certified cut-to-observation paths. Its models
 /// overapproximate executions and must not be used as concrete witnesses.
-pub(crate) fn project_scalar(
-    scope: &Scope<'_, '_>, at: BlockId, target: &Operand, width: Width,
-) -> Result<Result<ScalarProjection, Stopped>, String> {
+pub(crate) fn project_scalar<'a>(
+    scope: &Scope<'a, '_>, at: BlockId, target: &Operand, width: Width,
+) -> Result<Result<ScalarProjection<'a>, Stopped>, String> {
     let InductiveProjection { mut query, observations, .. } = match build(scope, at, &[target], false)? {
         Ok(projection) => projection,
         Err(stopped) => return Ok(Err(stopped)),
@@ -231,9 +231,9 @@ pub(super) fn prove(
     Ok(Ok(LoopProof { invariants, increasing, calls: query.calls() }))
 }
 
-fn build(
-    scope: &Scope<'_, '_>, at: BlockId, outputs: &[&Operand], proof: bool,
-) -> Result<Result<InductiveProjection, Stopped>, String> {
+fn build<'a>(
+    scope: &Scope<'a, '_>, at: BlockId, outputs: &[&Operand], proof: bool,
+) -> Result<Result<InductiveProjection<'a>, Stopped>, String> {
     let stopped = |why| Ok(Err((why, 0)));
     let limits = scope.limits();
     let f = scope.function();
@@ -327,7 +327,7 @@ fn build(
         gate_limit: limits.max_gates as u64,
         ..Config::default()
     });
-    let mut q = Queries::from_budget(solver, QueryBudget::new(limits.max_calls, limits.max_ticks));
+    let mut q = Queries::from_budget(solver, QueryBudget::new(limits.max_calls, limits.max_ticks).with_shared(scope.budget));
     let t = q.terms();
     let mut start = BTreeMap::new();
     let mut segments = Vec::new();

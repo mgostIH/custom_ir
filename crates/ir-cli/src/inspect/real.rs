@@ -44,7 +44,7 @@ pub(super) fn bind_summaries(
 }
 
 /// Cartridge file-to-address identity for the modes the ELF admits.
-fn cartridge_mappings(cartridge: &ExecutableRom<'_, '_>) -> Vec<ImageMapping> {
+pub(super) fn cartridge_mappings(cartridge: &ExecutableRom<'_, '_>) -> Vec<ImageMapping> {
     cartridge.code_contexts().into_iter().map(|context| ImageMapping {
         guest: Address { context, pc: ROM }, file_offset: 0, len: cartridge.rom_len(),
     }).collect()
@@ -173,8 +173,14 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
     let field = Program::new(&elf, &rom, &symbols, FIELD_ROOTS, &[], &[])?;
     let origin = "pokeemerald.gba; code restricted to selected ELF symbol extents and ARM/Thumb mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
     let index = callee_index.as_ref();
-    save.inspect(out, options, "Emerald save", Image { origin, digest: Some(&digest), mappings: &[], readonly }, index)?;
-    field.inspect(out, options, "Emerald camera/field", Image { origin, digest: Some(&digest), mappings: &[], readonly }, index)
+    let image = Image { origin, digest: Some(&digest), mappings: &[], readonly };
+    let json = options.format == crate::format::Format::IrJson;
+    if json { write!(out, "{{\"ir_json_version\":{},\"modules\":[", ir_report::ir_json::VERSION).map_err(|e| e.to_string())?; }
+    save.inspect(out, options, "Emerald save", image, index)?;
+    if json { out.write_all(b",").map_err(|e| e.to_string())?; }
+    field.inspect(out, options, "Emerald camera/field", image, index)?;
+    if json { out.write_all(b"]}\n").map_err(|e| e.to_string())?; }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

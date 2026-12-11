@@ -1,10 +1,12 @@
 //! Newline-delimited MCP stdio transport for an already built index.
 use std::{fs, io::{self, BufRead, Write}};
+use std::path::Path;
 
 use ir_index::{Header, WorkspaceSession};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+use crate::check::{BoundImage, BoundOptions};
 use crate::eval;
 use crate::image_bytes::{self, Image, Options as ImageOptions};
 
@@ -12,13 +14,14 @@ mod overlay;
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir mcp [--index PATH [--cache PATH]] [(--pe|--elf|--real|--n64) PATH] [--max-output-bytes N]
-                     [--overlay PATH [--writable-overlay]]
+                     [--project PATH] [--overlay PATH [--writable-overlay]]
 
 Serve one active, read-only index across MCP calls. Without --index, use
 open_index first. An explicit QIDX cache must match the source index.
 read_image_bytes reads only the guest image loaded at startup, if supplied.
-eval_function, eval_call_sites and decompile_pseudo use that same startup-bound
-image. Call-site evaluation also requires a matching active index.
+eval_function, eval_call_sites, decompile_pseudo, export_ir and check_* use that
+same startup-bound image. Call-site evaluation also requires a matching active index.
+--project binds exact check receipts to a matched cartridge ELF and ROM at startup.
 Overlay tools write only with --overlay PATH and --writable-overlay at startup.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
 newlines inside strings as JSON escapes. Blank lines are ignored; lines over
@@ -40,6 +43,7 @@ const QUERY_OPTIONS: &[&str] = &[
 
 pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Write) -> Result<(), String> {
     let (mut index, mut cache, mut cap) = (None, None, None);
+    let mut project = None;
     let mut overlay_path = None;
     let mut writable_overlay = false;
     let mut image = ImageOptions::default();
@@ -54,6 +58,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             "--index" => &mut index,
             "--cache" => &mut cache,
             "--overlay" => &mut overlay_path,
+            "--project" => &mut project,
             "--max-output-bytes" => &mut cap,
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         };
@@ -69,6 +74,27 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let cap = cap.as_deref().map_or(Ok(DEFAULT_OUTPUT), str::parse::<usize>)
         .map_err(|_| "--max-output-bytes expects a nonnegative byte count")?.min(MAX_OUTPUT);
     let image = image.load()?;
+    let elf = image.as_ref().map(eval::cartridge_elf).transpose()?.flatten();
+    let cartridge = match (image.as_ref(), elf.as_ref()) {
+        (Some(Image::Real { bytes, .. }), Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
+        _ => None,
+    };
+    let project = project.as_deref().map(Path::new);
+    let receipts = if let Some(path) = project {
+        let (Some(Image::Real { bytes, .. }), Some(cartridge)) = (image.as_ref(), cartridge.as_ref()) else {
+            return Err("--project requires a startup --real directory with a matched ELF and ROM".into());
+        };
+        Some(crate::check::load_summaries(path, cartridge, bytes, false)?)
+    } else { None };
+    let readonly = receipts.as_ref().map(|view| ir_passes::ReadOnlyImage::new(view.ranges.as_ref())).transpose()?;
+    let validated = match (&receipts, &readonly, image.as_ref()) {
+        (Some(view), Some(readonly), Some(Image::Real { bytes, .. })) =>
+            Some(ir_analysis::view::ValidatedSummaries::new(&view.bound, readonly, bytes)?),
+        _ => None,
+    };
+    let bound = image.as_ref().map(|image| BoundImage {
+        image, cartridge: cartridge.as_ref(), receipts: validated.as_ref(), project,
+    });
     let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
     let mut overlay = overlay::State::open(overlay_path.map(Into::into), writable_overlay, image.as_ref(),
         active.as_ref().map(|active| &active.session))?;
@@ -85,7 +111,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         } else if line.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(&line, &mut active, image.as_ref(), &mut overlay, cap)
+            respond(&line, &mut active, bound.as_ref(), &mut overlay, cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
@@ -138,7 +164,7 @@ type InvalidParams = (i32, String);
 
 fn invalid(message: impl Into<String>) -> InvalidParams { (-32602, message.into()) }
 
-fn respond(line: &[u8], active: &mut Option<Active>, image: Option<&Image>, overlay: &mut overlay::State, cap: usize) -> Option<Value> {
+fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>, overlay: &mut overlay::State, cap: usize) -> Option<Value> {
     let mut request: Value = match serde_json::from_slice(line) {
         Ok(request) => request,
         Err(_) => return Some(rpc_error(Value::Null, -32700, "Parse error")),
@@ -163,7 +189,7 @@ fn respond(line: &[u8], active: &mut Option<Active>, image: Option<&Image>, over
         "ping" | "tools/list" if !params.is_object() => Err(invalid("params must be an object")),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tools(overlay.writable())),
-        "tools/call" => call(params, active, image, overlay, cap),
+        "tools/call" => call(params, active, bound, overlay, cap),
         _ => Err((-32601, "Method not found".into())),
     };
     Some(match result {
@@ -217,8 +243,29 @@ fn tools(writable: bool) -> Value {
                 "max_total_steps": count(eval::MAX_TOTAL_STEPS), "max_sites": count(eval::MAX_SITES),
                 "assume_default_mxcsr": boolean, "include_initial_data": boolean}), &["target"]),
         tool("decompile_pseudo", "Render a function from the startup-bound guest image and active index/overlay.",
-            json!({"target": string, "strict": boolean, "verbose": boolean}), &["target"]),
+            json!({"target": string, "strict": boolean, "verbose": boolean, "smt_prune": boolean}), &["target"]),
+        tool("export_ir", "Export structured L1 JSON from the startup-bound guest image and optional matching index.",
+            json!({"target": string}), &["target"]),
     ];
+    let limits = ir_sat::path::Limits::default();
+    for (name, description) in [
+        ("check_reach", "Check reachability: query is bbN, return, or 0xPC."),
+        ("check_bounds", "Check bounds and known bits: query is BLOCK:OPERAND."),
+        ("check_assert", "Prove or refute a bit-vector formula: query is BLOCK:FORMULA."),
+        ("check_depends_on", "Check dependence: query is BLOCK:OPERAND:INPUT."),
+    ] {
+        tools.push(tool(name, description, json!({
+            "target": string, "query": string, "block": string,
+            "max_steps": count(MAX_CHECK_STEPS),
+            "max_blocks": count(limits.max_blocks), "max_ops": count(limits.max_ops),
+            "max_gates": count(limits.max_gates), "max_calls": count(limits.max_calls),
+            "max_ticks": {"type": "integer", "minimum": 1, "maximum": limits.max_ticks},
+            "max_table_bytes": count(limits.max_table_cells),
+            "inline_depth": {"type": "integer", "minimum": 0, "maximum": MAX_INLINE_DEPTH},
+            "private_stack": boolean, "ram": boolean,
+            "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
+        }), &["target", "query"]));
+    }
     if writable { tools.extend(overlay::tools()); }
     json!({"tools": tools})
 }
@@ -263,6 +310,74 @@ struct Decompile {
     strict: bool,
     #[serde(default)]
     verbose: bool,
+    #[serde(default)]
+    smt_prune: bool,
+}
+
+const MAX_INLINE_DEPTH: usize = 2;
+const MAX_CHECK_STEPS: usize = 8192;
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Check {
+    target: String,
+    query: String,
+    #[serde(default, deserialize_with = "present_string")]
+    block: Option<String>,
+    max_steps: usize,
+    max_blocks: usize,
+    max_ops: usize,
+    max_gates: usize,
+    max_calls: usize,
+    max_ticks: u64,
+    max_table_bytes: usize,
+    inline_depth: usize,
+    private_stack: bool,
+    ram: bool,
+    assume_aligned_loads: bool,
+    assume_default_mxcsr: bool,
+}
+
+impl Default for Check {
+    fn default() -> Self {
+        let limits = ir_sat::path::Limits::default();
+        Self { target: String::new(), query: String::new(), block: None, max_steps: MAX_CHECK_STEPS, max_blocks: limits.max_blocks,
+            max_ops: limits.max_ops, max_gates: limits.max_gates, max_calls: limits.max_calls, max_ticks: limits.max_ticks,
+            max_table_bytes: limits.max_table_cells, inline_depth: 0, private_stack: false, ram: false,
+            assume_aligned_loads: false, assume_default_mxcsr: false }
+    }
+}
+
+impl Check {
+    fn options(&self) -> Result<BoundOptions, InvalidParams> {
+        let caps = Self::default();
+        for (name, requested, cap) in [
+            ("max_steps", self.max_steps, caps.max_steps),
+            ("max_blocks", self.max_blocks, caps.max_blocks), ("max_ops", self.max_ops, caps.max_ops),
+            ("max_gates", self.max_gates, caps.max_gates), ("max_calls", self.max_calls, caps.max_calls),
+            ("max_table_bytes", self.max_table_bytes, caps.max_table_bytes),
+        ] {
+            if !(1..=cap).contains(&requested) { return Err(invalid(format!("{name} must be in 1..={cap}"))); }
+        }
+        if !(1..=caps.max_ticks).contains(&self.max_ticks) {
+            return Err(invalid(format!("max_ticks must be in 1..={}", caps.max_ticks)));
+        }
+        if self.inline_depth > MAX_INLINE_DEPTH { return Err(invalid(format!("inline_depth must be at most {MAX_INLINE_DEPTH}"))); }
+        Ok(BoundOptions {
+            limits: ir_sat::path::Limits { max_blocks: self.max_blocks, max_ops: self.max_ops, max_gates: self.max_gates,
+                max_calls: self.max_calls, max_ticks: self.max_ticks, max_table_cells: self.max_table_bytes },
+            replay_steps: self.max_steps,
+            inline_depth: self.inline_depth, private_stack: self.private_stack, ordinary_ram: self.ram,
+            aligned: self.assume_aligned_loads, mxcsr: self.assume_default_mxcsr,
+        })
+    }
+}
+
+fn selector(target: &str) -> Result<(), InvalidParams> {
+    if target.trim().is_empty() || target.len() > 1024 || !target.chars().all(image_bytes::printable) {
+        return Err(invalid("expected a printable nonempty selector up to 1024 bytes"));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -296,7 +411,8 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
     serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
 }
 
-fn call(params: Value, active: &mut Option<Active>, image: Option<&Image>, overlay: &mut overlay::State, cap: usize) -> Result<Value, InvalidParams> {
+fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>, overlay: &mut overlay::State, cap: usize) -> Result<Value, InvalidParams> {
+    let image = bound.map(|bound| bound.image);
     let ToolCall { name, arguments, .. } = parse(params)?;
     let mut out = Bounded::new(cap);
     let mut query = |option: &str, arg: Option<&str>, format: Format| {
@@ -357,13 +473,41 @@ fn call(params: Value, active: &mut Option<Active>, image: Option<&Image>, overl
                     eval::write_json(&mut out, &result)
                 }))
         }
-        "decompile_pseudo" => {
-            let Decompile { target, strict, verbose } = parse(arguments)?;
-            if target.trim().is_empty() || target.len() > 1024 || !target.chars().all(image_bytes::printable) {
-                return Err(invalid("expected a printable nonempty function selector up to 1024 bytes"));
-            }
+        "check_reach" | "check_bounds" | "check_assert" | "check_depends_on" => {
+            let request: Check = parse(arguments)?;
+            selector(&request.target)?;
+            selector(&request.query)?;
+            let settings = request.options()?;
+            let flag = match name.as_str() {
+                "check_reach" => "--reach",
+                "check_bounds" => "--bounds",
+                "check_assert" => "--assert",
+                _ => "--depends-on",
+            };
+            let full;
+            let query = if let Some(block) = &request.block {
+                selector(block)?;
+                if flag == "--reach" || block.contains(':') { return Err(invalid("use query alone for reach, or a single block selector")); }
+                full = format!("{block}:{}", request.query);
+                &full
+            } else { &request.query };
+            bound.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|bound|
+                bound.check(&mut out, &request.target, flag, query, settings).map(|_| ()))
+        }
+        "decompile_pseudo" | "export_ir" => {
+            let (target, format, strict, verbose, smt_prune) = if name == "export_ir" {
+                let CallSites { target } = parse(arguments)?;
+                (target, crate::format::Format::IrJson, false, false, false)
+            } else {
+                let Decompile { target, strict, verbose, smt_prune } = parse(arguments)?;
+                if strict && smt_prune { return Err(invalid("smt_prune cannot be combined with strict")); }
+                (target, crate::format::Format::Pseudo, strict, verbose, smt_prune)
+            };
+            selector(&target)?;
             image.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|image| {
-                let mut options = crate::inspect::bound::Options { target, strict, verbose, index: None, overlay: overlay.value.as_ref() };
+                let mut options = crate::inspect::bound::Options {
+                    target, format, strict, verbose, smt_prune, index: None, overlay: overlay.value.as_ref(),
+                };
                 let mut session = None;
                 if let Some(active) = active {
                     image.check_index(active.session.header())?;

@@ -151,6 +151,25 @@ impl<'a, 'i> PreparedFunction<'a, 'i> {
     pub fn into_function(self) -> Function { self.function.into_owned() }
 }
 
+/// Receipt validation tied to this exact immutable image and mapping. Repeated
+/// subjects can reuse the validation, but cannot attach it to a different image.
+pub struct ValidatedSummaries<'a, 'i> {
+    bound: &'a BoundSummaries,
+    image: &'a ReadOnlyImage<'i>,
+    bytes: &'i [u8],
+}
+
+impl<'a, 'i> ValidatedSummaries<'a, 'i> {
+    pub fn new(bound: &'a BoundSummaries, image: &'a ReadOnlyImage<'i>, bytes: &'i [u8]) -> Result<Self, String> {
+        bound.check_proof_image(bytes, image)?;
+        Ok(Self { bound, image, bytes })
+    }
+
+    pub fn image(&self) -> &'a ReadOnlyImage<'i> { self.image }
+
+    pub fn bound(&self) -> &'a BoundSummaries { self.bound }
+}
+
 /// Canonical IR for proof use, retaining the very ranges passed to discovery.
 /// A report-only PreparedModule cannot be converted into a proof using a
 /// replacement image, even if the replacement has the same address layout.
@@ -189,14 +208,19 @@ impl<'a, 'i> CheckDiscovery<'a, 'i> {
     /// with a known machine value or havoc. An empty bank keeps the ABI projection.
     /// A nonempty bank requires discovery with terminator observation enabled.
     pub fn proof_function<'m>(&'m self, entry: Address, limit: usize,
-        bound: Option<&'m BoundSummaries>, contract: CheckContract<'_>, mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>)
+        validated: Option<&ValidatedSummaries<'m, 'i>>, contract: CheckContract<'_>, mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>)
         -> Result<DiscoveredProof<'m,'a,'i>, String> {
         let CheckContract { frame, ordinary_ram, registers } = contract;
         if !registers.is_empty() && !self.observe_terminators {
             return Err("register proofs require discovery with terminator observation enabled".into());
         }
         let abi = self.abi;
-        if let Some(set) = bound { set.check_proof_image(self.bytes, self.image)?; }
+        let bound = if let Some(set) = validated {
+            if !std::ptr::eq(self.bytes, set.bytes) || !std::ptr::eq(self.image, set.image) {
+                return Err("validated receipts were bound to a different proof image or mapping".into());
+            }
+            Some(set.bound)
+        } else { None };
         let support = support_inputs_with_outputs(&self.body, abi, frame, bound, registers, |roots, limits|
             discover(roots, abi, self.image.ranges(), limits, &mut decode, None));
         // Check can observe registers outside the ABI result set, at any block.

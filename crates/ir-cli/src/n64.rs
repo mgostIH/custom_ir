@@ -24,7 +24,7 @@ pub mod image;
 pub(crate) mod learning;
 mod report;
 
-pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier | --dossier] [--emit-ir] \
+pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-json | --dossier] [--emit-ir] \
                      [--view canonical|guided|clean] [--mem2reg] [--use-summaries --project DIR] \
                      [--rom PATH | --fixture] [--entry HEX] [--max-functions N]\n\
                      --help, -h: print usage.\n\
@@ -34,6 +34,7 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier | --d
                      --index FILE: annotate brief or pseudo from a matched index (report only).\n\
                      --root-only: print only root bodies; with --index, do not lift nonroot bodies.\n\
                      --pseudo-strict: retain L1 statements and control flow in pseudo output.\n\
+                     --smt-prune: prove dead branches and constant values in non-strict pseudo only.\n\
                      --overlay PATH: presentation-only names and notes (default: project overlay.json).\n\
                      --allow-sha1-mismatch: explicitly accept an overlay for a different image.\n\
                      --immutable-boot-payload: assume mapped payload bytes never change (ROM input only).\n\
@@ -103,6 +104,7 @@ struct Output {
     export_ir: Option<PathBuf>,
     verbose: bool,
     strict: bool,
+    smt_prune: bool,
     root_only: bool,
     aligned: bool,
     slices: Vec<String>,
@@ -149,11 +151,16 @@ fn boot_subranges<'a>(project: Option<&Project>, rom: Option<&'a image::Image>) 
 /// Prepare the same canonical root as inspection, without admitting mutable
 /// boot payload as a constant table or following calls into other functions.
 pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std::path::Path>, aligned: bool)
-    -> Result<(ir_core::ast::Function, Address, String), String> {
-    let root = address(at)?;
+    -> Result<(ir_core::ast::Function, Address, String, ir_core::provenance::Provenance), String> {
     let image = image::Image::read(path)?;
-    let digest = dossier::sha1_hex(image.sha1);
     let project = project.map(Project::load).transpose()?;
+    check_loaded_root(&image, at, project.as_ref(), aligned, Limits { max_functions: 1, ..Limits::default() })
+}
+
+pub(crate) fn check_loaded_root(image: &image::Image, at: &str, project: Option<&Project>, aligned: bool, limits: Limits)
+    -> Result<(ir_core::ast::Function, Address, String, ir_core::provenance::Provenance), String> {
+    let root = address(at)?;
+    let digest = dossier::sha1_hex(image.sha1);
     let span = image.kernel_range();
     let ranges = [CodeRange { context: MIPS.0, start: span.start, end: span.end }];
     let clipped = if let Some(p) = &project {
@@ -161,7 +168,7 @@ pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std:
         if p.manifest.memory_contract() == Some(MemoryContract::PreciseFaults) {
             return Err("unsupported precise-faults project contract".into());
         }
-        if boot_subranges(Some(p), Some(&image))?.is_some() {
+        if boot_subranges(Some(p), Some(image))?.is_some() {
             return Err("check --n64 does not model an immutable boot-RAM contract".into());
         }
         Some(p.intersect_code(&ranges))
@@ -171,13 +178,12 @@ pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std:
     let decode = |addr| match code_end(code, addr) {
         Some(end) => image.decode_with_contract(addr, Some(end), aligned), None => Ok(None),
     };
-    let limits = Limits { max_functions: 1, ..Limits::default() };
     let mut discovery = match project {
         Some(p) => p.discover(&[root], &O32, &[], limits, decode, None)?,
         None => discover(&[root], &O32, &[], limits, decode, None)?,
     };
     let function = discovery.functions.remove(&root).ok_or("no lifted root function")?;
-    Ok((function, root, digest))
+    Ok((function, root, digest, discovery.provenance.remove(&root).unwrap_or_default()))
 }
 
 fn inspect(
@@ -230,10 +236,17 @@ fn inspect(
     let view = output.view;
     let support=if indexed_roots { Default::default() } else { ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
         |entries,limits|discover_with_declared(entries,&O32,scan.image.readonly,limits,|_, at| decode(at),None,&bodies)) };
-    let prepared=prepare_module(&d,&O32,frame,view,scan.bound,support)?;
+    let mut prepared=prepare_module(&d,&O32,frame,view,scan.bound,support)?;
     if let Some(path) = &output.export_ir {
         return Ok(crate::emit::export(path, entry, &prepared)?);
     }
+    let proofs = output.smt_prune.then(|| crate::inspect::smt_prune::prepare(&mut prepared, &O32, view, frame,
+        scan.image.readonly, output.root_only.then_some(roots), crate::inspect::smt_prune::Premises {
+            declared: !declared_contracts.is_empty() || d.functions.keys().any(|&entry| d.is_declared(entry)),
+            proved_receipts: !proved_receipt_contracts.is_empty(),
+            empirical_receipts: scan.project.is_some_and(|project|
+                project.summaries.iter().any(|receipt| !receipt.verification.is_exact())),
+        })).transpose()?;
     let supplements = ir_report::dossier::Supplements {
         names: scan.project.map(|p| &p.entries), project: scan.project, declared_contracts: &declared_contracts,
         proved_receipt_contracts: &proved_receipt_contracts, proved_receipts: Some(&scan.proved.receipts),
@@ -262,7 +275,9 @@ fn inspect(
         input.module = &compact;
     }
     match output.format {
-        Format::Pseudo => crate::inspect::write_pseudo(out, &input, output.strict, output.verbose, scan.overlay)?,
+        Format::Pseudo => crate::inspect::write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
+            strict: output.strict, verbose: output.verbose, proofs: proofs.as_ref(), ..Default::default()
+        }, scan.overlay)?,
         Format::Text => {
             report::show(out, &input)?;
             if output.emit_ir {
@@ -286,6 +301,7 @@ fn inspect(
                 writeln!(out, "Focus {seed}: no matching site in the reported L1")?;
             }
         }
+        Format::IrJson => ir_report::ir_json::write(out, &input)?,
         Format::Dossier => {
             let header = scan.rom.map(|rom| {
                 (rom.order.name(), serde_json::json!({
@@ -324,6 +340,7 @@ pub fn run(
     let (mut symbol, mut index_file, mut export_ir) = (None, None, None);
     let (mut verbose, mut immutable) = (false, false);
     let (mut strict, mut root_only) = (false, false);
+    let mut smt_prune = false;
     let mut overlay = crate::overlay::Options::default();
     let mut seed_parameter_tables = false;
     let mut aligned = false;
@@ -344,13 +361,14 @@ pub fn run(
             Some("--dossier") if format.is_none() => format = Some(Format::Dossier),
             Some("--format") if format.is_none() => {
                 format = Some(args.next().as_deref().and_then(|value| value.to_str()).and_then(Format::parse)
-                    .ok_or("--format needs text, brief, pseudo or dossier")?);
+                    .ok_or("--format needs text, brief, pseudo, dossier or ir-json")?);
             }
             Some("--emit-ir") if !emit_ir => emit_ir = true,
             Some("--export-ir") if export_ir.is_none() => export_ir = Some(PathBuf::from(args.next().ok_or("--export-ir requires a path")?)),
             Some("--index") if index_file.is_none() => index_file = Some(PathBuf::from(args.next().ok_or("--index requires a path")?)),
             Some("--verbose") if !verbose => verbose = true,
             Some("--pseudo-strict") if !strict => strict = true,
+            Some("--smt-prune") if !smt_prune => smt_prune = true,
             Some("--root-only") if !root_only => root_only = true,
             Some("--overlay") if overlay.path.is_none() => overlay.path = Some(args.next().ok_or("--overlay requires a path")?.into()),
             Some("--allow-sha1-mismatch") if !overlay.allow_mismatch => overlay.allow_mismatch = true,
@@ -424,7 +442,7 @@ pub fn run(
         },
         emit_ir,
         export_ir, verbose, aligned,
-        strict, root_only,
+        strict, root_only, smt_prune,
         slices,
         slice_only,
         summary_only,
@@ -434,10 +452,19 @@ pub fn run(
         return Err("--index-seed-parameter-tables requires --index-all, --rom and a project with code and immutable-boot-ranges".into());
     }
     if symbol.is_some() && (entry.is_some() || index.project.is_none()) { return Err("--symbol needs --project and cannot accompany --entry".into()); }
-    if (verbose || root_only || index_file.is_some()) && !matches!(output.format, Format::Brief | Format::Pseudo) {
-        return Err("--verbose, --root-only and --index require --format brief or pseudo".into());
+    if verbose && !matches!(output.format, Format::Brief | Format::Pseudo) {
+        return Err("--verbose requires --format brief or pseudo".into());
+    }
+    if (root_only || index_file.is_some()) && !matches!(output.format, Format::Brief | Format::Pseudo | Format::IrJson) {
+        return Err("--root-only and --index require --format brief, pseudo or ir-json".into());
     }
     if strict && output.format != Format::Pseudo { return Err("--pseudo-strict requires --format pseudo".into()); }
+    if smt_prune && (output.format != Format::Pseudo || strict || index.index_out.is_some()) {
+        return Err("--smt-prune requires --format pseudo without --pseudo-strict or indexing".into());
+    }
+    if output.format == Format::IrJson && (emit_ir || !output.slices.is_empty()) {
+        return Err("--format ir-json does not take --emit-ir or --slice".into());
+    }
     if output.format == Format::Pseudo && emit_ir { return Err("--format pseudo does not take --emit-ir".into()); }
     if output.export_ir.is_some() && output.view != IrView::Canonical {
         return Err("--export-ir requires --view canonical; standalone IR cannot encode view assumptions".into());

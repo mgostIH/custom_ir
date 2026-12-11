@@ -25,8 +25,9 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 that call it (an export table after the rows)
   --link NAME=INDEX             ELF/PE only (repeatable): take the exports INDEX records for calls bound to
                                 library NAME (PE: the DLL name; ELF: any name, symbols match by name)
-  --format text|brief|pseudo|dossier   Output format (default: text; --dossier is an alias)
+  --format text|brief|pseudo|dossier|ir-json   Output format (default: text; --dossier is an alias)
   --pseudo-strict               Keep the selected L1 statements and control flow verbatim
+  --smt-prune                   Prove dead branches and constant values in non-strict pseudo only
   --verbose                     Full brief details or full pseudo modeled-callee lists
   --overlay PATH                Presentation-only names and notes (default: project overlay.json)
   --allow-sha1-mismatch         Explicitly accept an overlay for a different image
@@ -72,6 +73,7 @@ pub(super) enum View {
 pub(super) struct Options {
     pub format: Format,
     pub pseudo_strict: bool,
+    pub smt_prune: bool,
     pub overlay: crate::overlay::Options,
     pub verbose: bool,
     pub view: View,
@@ -154,7 +156,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--format" | "--dossier" => {
                 let selected = if arg == "--dossier" { Format::Dossier } else {
                     let name = value()?;
-                    Format::parse(&name).ok_or_else(|| format!("unknown output format {name:?}; expected text, brief, pseudo or dossier"))?
+                    Format::parse(&name).ok_or_else(|| format!("unknown output format {name:?}; expected text, brief, pseudo, dossier or ir-json"))?
                 };
                 if format.replace(selected).is_some_and(|old| old != selected) {
                     return Err("conflicting --format/--dossier options".into());
@@ -163,6 +165,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             }
             "--verbose" => options.verbose = true,
             "--pseudo-strict" => options.pseudo_strict = true,
+            "--smt-prune" => options.smt_prune = true,
             "--view" => {
                 let selected = match value()?.as_str() {
                     "canonical" => View::Canonical,
@@ -241,8 +244,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         return Err("--summary-only requires --format brief".into());
     }
     let presentation = matches!(options.format, Format::Brief | Format::Pseudo);
-    if options.root_only && (!presentation || options.index.index_out.is_some()) {
-        return Err("--root-only requires live inspection with --format brief or pseudo".into());
+    let live_export = presentation || options.format == Format::IrJson;
+    if options.root_only && (!live_export || options.index.index_out.is_some()) {
+        return Err("--root-only requires live inspection with --format brief, pseudo or ir-json".into());
     }
     if options.verbose && !presentation && source.as_deref() != Some("--help") {
         return Err("--verbose requires --format brief or pseudo".into());
@@ -250,8 +254,14 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if options.pseudo_strict && options.format != Format::Pseudo {
         return Err("--pseudo-strict requires --format pseudo".into());
     }
+    if options.smt_prune && (options.format != Format::Pseudo || options.pseudo_strict || options.index.index_out.is_some()) {
+        return Err("--smt-prune requires --format pseudo without --pseudo-strict or indexing".into());
+    }
     if options.format == Format::Pseudo && (options.emit_ir || !options.slices.is_empty()) {
         return Err("--format pseudo does not take --emit-ir or --slice".into());
+    }
+    if options.format == Format::IrJson && (options.emit_ir || !options.slices.is_empty()) {
+        return Err("--format ir-json does not take --emit-ir or --slice".into());
     }
     if options.index_file.is_some() {
         if options.index.index_out.is_some() {
@@ -260,8 +270,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         if source.as_deref() == Some("--help") {
             return Err("--index requires live inspection; not available with --help".into());
         }
-        if !presentation {
-            return Err("--index requires --format brief or pseudo".into());
+        if !live_export {
+            return Err("--index requires --format brief, pseudo or ir-json".into());
         }
     }
     if options.use_summaries && (options.project.is_none() || options.index.index_out.is_some()) {

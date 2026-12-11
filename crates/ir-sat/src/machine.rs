@@ -123,7 +123,7 @@ struct Return {
     calls: Vec<u64>,
 }
 pub struct Oracle {
-    q: Queries,
+    q: Queries<'static>,
     axes: Vec<Term>,
     ends: Vec<Return>,
     hints: BTreeSet<Predicate>,

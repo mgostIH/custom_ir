@@ -55,7 +55,7 @@ pub(super) struct Dispatch<'a> {
 pub(super) struct Listing<'a, 'i, 'o> {
     pub input: &'a Input<'i>,
     pub entry: Address,
-    pub opts: &'a PseudoOptions,
+    pub opts: &'a PseudoOptions<'a>,
     pub overlay: Option<&'o dyn PresentationOverlay>,
     pub provenance: Option<&'i Provenance>,
     pub effects: &'a BTreeMap<Address, Effects>,
@@ -190,6 +190,9 @@ pub(super) fn function<'i>(
         listing.fold();
     }
     listing.header(out, elided)?;
+    if let Some(proofs) = listing.proofs() {
+        for note in &proofs.branches { writeln!(out, "  // {}", note_text(note))?; }
+    }
     let mut emitted = vec![false; body.blocks.len()];
     for (n, &guard) in listing.guards.iter().enumerate() {
         if let Some((kind, trap, _, resumes)) = guard {
@@ -672,18 +675,28 @@ impl Listing<'_, '_, '_> {
             .map_or_else(|| Cow::Owned(format!("r#{}", reg.0)), Cow::Borrowed)
     }
 
+    fn proofs(&self) -> Option<&super::FunctionProofs> {
+        if self.opts.strict { return None; }
+        self.opts.proofs?.get(&self.entry)
+    }
+
     pub fn operand(&self, out: &mut impl Write, arg: &Operand, address: bool) -> io::Result<()> {
         match arg {
             Operand::Imm(bits) => self.literal(out, bits, address),
-            Operand::Value(id) if self.folded.contains_key(id) => {
-                let def = self.values.def(arg).expect("a folded SSA definition");
-                if let Op::Const(bits) = &def.inst.op {
-                    self.literal(out, bits, address)
+            Operand::Value(id) => {
+                if let Some(proofs) = self.proofs() && let Some(bits) = proofs.constants.get(id) {
+                    self.literal(out, bits, address)?;
+                    if proofs.receipt_premises.is_empty() { return write!(out, " /* proved by sat-smt */"); }
+                    return write!(out, " /* proved by sat-smt under {} */", note_text(&proofs.receipt_premises));
+                }
+                if self.folded.contains_key(id) {
+                    let def = self.values.def(arg).expect("a folded SSA definition");
+                    if let Op::Const(bits) = &def.inst.op { self.literal(out, bits, address) }
+                    else { self.expression(out, def.inst, Some(def.site)) }
                 } else {
-                    self.expression(out, def.inst, Some(def.site))
+                    write!(out, "%{}", id.0)
                 }
             }
-            Operand::Value(id) => write!(out, "%{}", id.0),
         }
     }
 

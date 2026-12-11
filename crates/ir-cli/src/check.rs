@@ -19,7 +19,7 @@ use ir_analysis::{
     l3::{Application, RetainedCall},
     project::{BoundSummaries, Project, SummaryStack},
     value::AbsVal,
-    view::{CheckContract, CheckDiscovery, PreparedFunction},
+    view::{CheckContract, CheckDiscovery, PreparedFunction, ValidatedSummaries},
 };
 use ir_core::{
     ast::{Binary, Binding, BlockId, Bits, ContextId, Function, Inst, Op, Operand, RegId, Term, ValueId},
@@ -31,13 +31,14 @@ use ir_passes::ReadOnlyImage;
 use ir_sat::{
     check::{self, BigInt, Cmp, GuardedCall, Rhs, Scope, Verdict, Witness},
     dep,
-    path::Limits,
+    path::{Limits, SolverBudget},
     resolve::PathSatResolver,
     sink,
     symabs::{self, Status},
 };
 
 use crate::inspect::executable::{self, Kind, PeDecoder};
+use crate::image_bytes::Image;
 
 pub const USAGE: &str = "\
 Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR] | --n64 --rom FILE --entry ADDR
@@ -63,7 +64,7 @@ function whose name contains it; --entry takes an absolute loaded address.
 reserved MXCSR bits clear at each modeled SSE instruction; RC and flags stay dynamic.
 
 Queries (repeatable):
-  --reach bbN              reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
+  --reach bbN|0xPC         reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
   --bounds bbN:%V          proved unsigned/signed bounds and known bits of %V (exit 0),
                            unreachable (exit 1), or no projection (exit 2; value-analysis facts only)
                            Loop bounds are outer only: they do not supply witnesses.
@@ -170,12 +171,41 @@ enum Source<'a> {
     Real { checkout: Option<PathBuf>, root: ElfRoot<'a>, project: Option<&'a Path> },
     N64 { rom: &'a Path, entry: &'a str, project: Option<&'a Path>, aligned: bool },
     Executable { kind: Kind, path: &'a Path, root: ElfRoot<'a>, base: Option<u64>, assume_default_mxcsr: bool },
+    Bound { image: &'a Image, target: &'a str, project: Option<&'a Path>, aligned: bool, mxcsr: bool },
+}
+
+impl Source<'_> {
+    fn abi(&self) -> Option<&'static arch_common::Abi<'static>> {
+        match self {
+            Self::Ir(_) => None,
+            Self::Real { .. } | Self::Bound { image: Image::Real { .. }, .. } => Some(&AAPCS),
+            Self::N64 { .. } | Self::Bound { image: Image::N64 { .. }, .. } => Some(&O32),
+            Self::Executable { kind, .. } => Some(kind.target().abi()),
+            Self::Bound { image: Image::Elf(_), .. } => Some(Kind::Elf.target().abi()),
+            Self::Bound { image: Image::Pe(_), .. } => Some(Kind::Pe.target().abi()),
+        }
+    }
+
+    fn arch(&self) -> Option<&'static dyn Lifter> {
+        match self {
+            Self::Ir(_) => None,
+            Self::Real { .. } | Self::Bound { image: Image::Real { .. }, .. } => Some(&Gba),
+            Self::N64 { .. } | Self::Bound { image: Image::N64 { .. }, .. } => Some(&Vr4300),
+            Self::Executable { .. } | Self::Bound { image: Image::Elf(_) | Image::Pe(_), .. } => Some(&arch_x86::X86),
+        }
+    }
+
+    fn aligned(&self) -> bool {
+        matches!(self, Self::N64 { aligned: true, .. } | Self::Bound { aligned: true, .. })
+    }
 }
 
 struct Options<'a> {
     source: Source<'a>,
     queries: Vec<Query<'a>>,
     limits: Limits,
+    budget: Option<&'a SolverBudget>,
+    replay_steps: Option<usize>,
     emit_ir: bool,
     json: bool,
     private_stack: bool,
@@ -188,8 +218,10 @@ struct Options<'a> {
 /// `--ir`, its source names.
 pub(crate) struct Subject<'a, 'i> {
     pub(crate) label: String,
+    entry: Option<Address>,
     pub(crate) prepared: PreparedFunction<'a, 'i>,
     names: Option<Names>,
+    provenance: Provenance,
     trampolines: BTreeMap<BlockId, (RegId, String)>,
     /// Callees inlined into `function`, in inlining order.
     inlined: Vec<String>,
@@ -200,12 +232,23 @@ pub(crate) struct Subject<'a, 'i> {
     /// private windows below SP at each call).
     pub(crate) windows: Vec<Range<i64>>,
     guarded_calls: BTreeMap<BlockId, GuardedCall>,
+    receipts: Vec<ReceiptIdentity>,
 }
 
 impl Subject<'_, '_> {
     fn uses_receipts(&self) -> bool {
         !self.summarized.is_empty() || !self.guarded_calls.is_empty()
     }
+}
+
+#[derive(serde::Serialize)]
+struct ReceiptIdentity {
+    entry: ir_analysis::Pc,
+    image_sha1: String,
+    body_sha1: String,
+    spec_sha1: String,
+    receipt_sha1: String,
+    verification: ir_analysis::project::Verification,
 }
 
 #[derive(serde::Serialize)]
@@ -256,6 +299,8 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
         return Ok(Outcome::Holds);
     };
+    let budget = SolverBudget::new(options.limits.max_calls, options.limits.max_ticks);
+    let options = Options { budget: Some(&budget), ..options };
     let result = run_prepared(&options, out);
     if options.json && let Err(reason) = &result {
         write_error(args, out, reason)?;
@@ -282,6 +327,7 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let subject = Subject {
                 label, prepared, names: Some(names), inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
+                entry: None, provenance: Provenance::new(), receipts: Vec::new(),
                 windows: Vec::new(),
                 guarded_calls: BTreeMap::new(),
                 trampolines: BTreeMap::new(),
@@ -289,47 +335,16 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
             report(out, options, &subject)
         }
         Source::N64 { rom, entry, project, aligned } => {
-            let (f, root, digest) = crate::n64::check_root(rom, entry, *project, *aligned)?;
-            let image = ReadOnlyImage::new(&[])?;
-            let prepared = PreparedFunction::new(Cow::Owned(f), &image, options.private_stack.then_some(&O32), options.ordinary_ram)?;
-            let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
-                prepared, names: None, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
-                windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new() };
-            report(out, options, &subject)
+            let (f, root, digest, provenance) = crate::n64::check_root(rom, entry, *project, *aligned)?;
+            report_n64(out, options, f, root, &digest, provenance)
         }
         Source::Executable { kind, path, root, base, assume_default_mxcsr } => {
             let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let abi = kind.target().abi();
-            let mxcsr_note = if *assume_default_mxcsr { crate::elf::DEFAULT_MXCSR_NOTE } else { "" };
-            let label = |entry: Address, functions: &BTreeMap<Address, (String, u64)>, digest: &str| {
-                let name = functions.get(&entry)
-                    .map_or_else(|| Cow::Owned(format!("{:#x}", entry.pc)), |(name, _)| Cow::Borrowed(name.as_str()));
-                format!("x86-64 {} {name}@{:#x} sha1={digest}{mxcsr_note}", kind.name(), entry.pc)
-            };
             match kind {
-                Kind::Elf => {
-                    let image = crate::elf::Executable::load(&bytes, *base)?;
-                    let entry = match *root {
-                        ElfRoot::Symbol(name) => executable::elf_symbol(&image, name)?,
-                        ElfRoot::Entry(pc) => executable::code_entry(pc, |pc| image.code_end(pc))?,
-                    };
-                    let spans = image.readonly();
-                    let lifter = crate::elf::analysis_lifter(*assume_default_mxcsr);
-                    report_executable(out, options, entry, abi, &spans, label(entry, &image.functions, &image.digest),
-                        |root, at| executable::elf_decode(&image, root, at, &lifter))
-                }
-                Kind::Pe => {
-                    let image = crate::pe::Executable::load(&bytes, *base)?;
-                    let entry = match *root {
-                        ElfRoot::Symbol(name) => executable::pe_symbol(&image, name)?,
-                        ElfRoot::Entry(pc) => executable::code_entry(pc, |pc| image.code_end(pc))?,
-                    };
-                    let spans = image.readonly();
-                    let lifter = crate::pe::analysis_lifter(*assume_default_mxcsr);
-                    let decoder = PeDecoder::new(&image, &spans, &lifter, None)?;
-                    report_executable(out, options, entry, abi, &spans, label(entry, &image.functions, &image.digest),
-                        |root, at| decoder.decode(root, at))
-                }
+                Kind::Elf => report_loaded_executable(out, options, *root, *assume_default_mxcsr,
+                    LoadedExecutable::Elf(&crate::elf::Executable::load(&bytes, *base)?)),
+                Kind::Pe => report_loaded_executable(out, options, *root, *assume_default_mxcsr,
+                    LoadedExecutable::Pe(&crate::pe::Executable::load(&bytes, *base)?)),
             }
         }
         Source::Real { checkout: dir, root, project } => {
@@ -346,11 +361,131 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
             };
             let indirect = options.queries.iter().any(|query| matches!(query, Query::Sink("indirect")));
             let image = ReadOnlyImage::new(bound.as_ref().map_or_else(|| cartridge.readonly(), |view| view.ranges.as_ref()))?;
+            let validated = bound.as_ref().map(|view| ValidatedSummaries::new(&view.bound, &image, &rom)).transpose()?;
             let memory = Memory { readonly: &image, private_stack: options.private_stack, ordinary_ram: options.ordinary_ram };
             let subject = lift_with_receipts(&cartridge, *root, memory, options.inline_depth,
-                bound.as_ref().map(|view| &view.bound), indirect,
-                if project.is_some() { ReceiptUse::Project } else { ReceiptUse::Check })?;
+                validated.as_ref(), indirect,
+                LiftMode { receipts: if project.is_some() { ReceiptUse::Project } else { ReceiptUse::Check },
+                    solver: options.budget.map(|budget| (options.limits, budget)), bounded: false })?;
             report(out, options, &subject)
+        }
+        Source::Bound { .. } => unreachable!("MCP uses the startup-bound runner"),
+    }
+}
+
+fn report_n64(out: &mut impl Write, options: &Options<'_>, f: Function, root: Address, digest: &str,
+    provenance: Provenance,
+) -> Result<Outcome, String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Owned(f), &image, options.private_stack.then_some(&O32), options.ordinary_ram)?;
+    let aligned = options.source.aligned();
+    let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
+        entry: Some(root), prepared, names: None, provenance, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
+        windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new(), receipts: Vec::new() };
+    report(out, options, &subject)
+}
+
+/// Immutable resources already opened and validated by the MCP server.
+pub(super) struct BoundImage<'a, 'elf> {
+    pub image: &'a Image,
+    pub cartridge: Option<&'a ExecutableRom<'elf, 'a>>,
+    pub receipts: Option<&'a ValidatedSummaries<'a, 'a>>,
+    pub project: Option<&'a Path>,
+}
+
+#[derive(Default)]
+pub(super) struct BoundOptions {
+    pub limits: Limits,
+    pub replay_steps: usize,
+    pub inline_depth: usize,
+    pub private_stack: bool,
+    pub ordinary_ram: bool,
+    pub aligned: bool,
+    pub mxcsr: bool,
+}
+
+impl BoundImage<'_, '_> {
+    pub(super) fn check(&self, out: &mut impl Write, target: &str, flag: &str, query: &str,
+        settings: BoundOptions,
+    ) -> Result<Outcome, String> {
+        let BoundOptions { limits, replay_steps, inline_depth, private_stack, ordinary_ram, aligned, mxcsr } = settings;
+        if mxcsr && !matches!(self.image, Image::Elf(_) | Image::Pe(_)) {
+            return Err("assume_default_mxcsr requires an ELF or PE image".into());
+        }
+        if aligned && !matches!(self.image, Image::N64 { .. }) {
+            return Err("assume_aligned_loads requires an N64 image".into());
+        }
+        if inline_depth != 0 && (self.project.is_some() || !matches!(self.image, Image::Real { .. })) {
+            return Err("inlining requires a cartridge image without a startup project".into());
+        }
+        let budget = SolverBudget::new(limits.max_calls, limits.max_ticks);
+        let options = Options {
+            source: Source::Bound { image: self.image, target, project: self.project, aligned, mxcsr },
+            queries: vec![parse_query(flag, query)?], limits, budget: Some(&budget), replay_steps: Some(replay_steps), emit_ir: false, json: true,
+            private_stack: private_stack || self.receipts.is_some(), ordinary_ram, inline_depth, summaries: None,
+        };
+        let root = crate::image_bytes::parse_address(target).filter(|_| target.starts_with("0x"))
+            .map_or(ElfRoot::Symbol(target), ElfRoot::Entry);
+        match self.image {
+            Image::Elf(image) => report_loaded_executable(out, &options, root, mxcsr, LoadedExecutable::Elf(image)),
+            Image::Pe(image) => report_loaded_executable(out, &options, root, mxcsr, LoadedExecutable::Pe(image)),
+            Image::Real { .. } => {
+                let cartridge = self.cartridge.ok_or("check tools require a matched ELF and ROM for a cartridge")?;
+                let fallback_image;
+                let readonly = if let Some(receipts) = self.receipts { receipts.image() } else {
+                    fallback_image = ReadOnlyImage::new(cartridge.readonly())?;
+                    &fallback_image
+                };
+                let memory = Memory { readonly, private_stack: options.private_stack, ordinary_ram };
+                let subject = lift_with_receipts(cartridge, root, memory, inline_depth, self.receipts, false,
+                    LiftMode { receipts: if self.receipts.is_some() { ReceiptUse::Project } else { ReceiptUse::Check },
+                        solver: Some((limits, &budget)), bounded: true })?;
+                report(out, &options, &subject)
+            }
+            Image::N64 { image, .. } => {
+                let (f, root, digest, provenance) = crate::n64::check_loaded_root(image, target, None, aligned, discovery_limits(true))?;
+                report_n64(out, &options, f, root, &digest, provenance)
+            }
+        }
+    }
+}
+
+enum LoadedExecutable<'a> {
+    Elf(&'a crate::elf::Executable),
+    Pe(&'a crate::pe::Executable),
+}
+
+fn report_loaded_executable(out: &mut impl Write, options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bool,
+    loaded: LoadedExecutable<'_>,
+) -> Result<Outcome, String> {
+    let mxcsr_note = if mxcsr { crate::elf::DEFAULT_MXCSR_NOTE } else { "" };
+    let label = |kind: Kind, entry: Address, functions: &BTreeMap<Address, (String, u64)>, digest: &str| {
+        let name = functions.get(&entry)
+            .map_or_else(|| Cow::Owned(format!("{:#x}", entry.pc)), |(name, _)| Cow::Borrowed(name.as_str()));
+        format!("x86-64 {} {name}@{:#x} sha1={digest}{mxcsr_note}", kind.name(), entry.pc)
+    };
+    match loaded {
+        LoadedExecutable::Elf(image) => {
+            let entry = match root {
+                ElfRoot::Symbol(name) => executable::elf_symbol(image, name)?,
+                ElfRoot::Entry(pc) => executable::code_entry(pc, |pc| image.code_end(pc))?,
+            };
+            let spans = image.readonly();
+            let lifter = crate::elf::analysis_lifter(mxcsr);
+            report_executable(out, options, entry, Kind::Elf.target().abi(), &spans,
+                label(Kind::Elf, entry, &image.functions, &image.digest),
+                |root, at| executable::elf_decode(image, root, at, &lifter))
+        }
+        LoadedExecutable::Pe(image) => {
+            let entry = match root {
+                ElfRoot::Symbol(name) => executable::pe_symbol(image, name)?,
+                ElfRoot::Entry(pc) => executable::code_entry(pc, |pc| image.code_end(pc))?,
+            };
+            let spans = image.readonly();
+            let lifter = crate::pe::analysis_lifter(mxcsr);
+            let decoder = PeDecoder::new(image, &spans, &lifter, None)?;
+            report_executable(out, options, entry, Kind::Pe.target().abi(), &spans,
+                label(Kind::Pe, entry, &image.functions, &image.digest), |root, at| decoder.decode(root, at))
         }
     }
 }
@@ -360,14 +495,15 @@ fn report_executable(
     spans: &[(u64, &[u8])], label: String,
     decode: impl FnMut(Address, Address) -> Result<Option<arch_common::Lifted>, String>,
 ) -> Result<Outcome, String> {
-    let limits = discover::Limits { max_functions: 1, ..discover::Limits::default() };
+    let limits = discovery_limits(matches!(options.source, Source::Bound { .. }));
     let mut discovered = discover::discover_scoped(&[entry], abi, spans, limits, decode, None, discover::Tails::REFUSED)?;
     let f = discovered.functions.remove(&entry).ok_or("no lifted root function")?;
+    let provenance = discovered.provenance.remove(&entry).unwrap_or_default();
     let readonly = ReadOnlyImage::new(spans)?;
     let prepared = PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(abi), options.ordinary_ram)?;
     let subject = Subject {
-        label, prepared, names: None, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
-        windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new(),
+        entry: Some(entry), label, prepared, names: None, provenance, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
+        windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new(), receipts: Vec::new(),
     };
     report(out, options, &subject)
 }
@@ -387,15 +523,61 @@ fn inlined_size(caller: &Function, callee: &Function) -> (usize, usize) {
     (caller.blocks.len() + callee.blocks.len() + returns, insts(caller) + insts(callee) + 3 * returns)
 }
 
+fn discovery_limits(bounded: bool) -> discover::Limits {
+    let mut limits = discover::Limits { max_functions: 1, ..discover::Limits::default() };
+    if bounded {
+        limits.max_blocks_per_function = INLINE_MAX_TOTAL_BLOCKS;
+        limits.max_indirect_targets = 32;
+    }
+    limits
+}
+
+struct DiscoveryBudget<'a> {
+    lifts_left: usize,
+    projections_left: usize,
+    resolver: PathSatResolver<'a>,
+}
+
+impl<'a> DiscoveryBudget<'a> {
+    fn new((limits, budget): (Limits, &'a SolverBudget), bounded: bool) -> Self {
+        let projections_left = 8;
+        // Keep the per-site discovery cap, but let small budgets spend at least
+        // one call on discovery. The request-wide allowance still takes priority.
+        let resolver = PathSatResolver::new(Limits {
+            max_calls: limits.max_calls.div_ceil(projections_left),
+            max_ticks: limits.max_ticks.div_ceil(projections_left as u64),
+            ..limits
+        }).with_solver_budget(budget);
+        Self { lifts_left: if bounded { 16 } else { usize::MAX }, projections_left, resolver }
+    }
+}
+
+impl discover::IndirectResolver for DiscoveryBudget<'_> {
+    fn resolve(&mut self, request: discover::IndirectRequest<'_>) -> Result<discover::IndirectTargets, String> {
+        if self.projections_left == 0 {
+            return Ok(discover::IndirectTargets { stopped: Some(discover::ResolverStop::BudgetExhausted), ..Default::default() });
+        }
+        self.projections_left -= 1;
+        discover::IndirectResolver::resolve(&mut self.resolver, request)
+    }
+
+    fn proof_kind(&self) -> discover::ResolverProofKind { discover::IndirectResolver::proof_kind(&self.resolver) }
+}
+
 /// Discover the function at `entry` alone, with its provenance. Receipt checks
 /// also keep the caller's register writes visible at intermediate terminators.
 fn discover_one<'a, 'i>(cartridge: &ExecutableRom<'_, 'i>, entry: Address, readonly: &'a ReadOnlyImage<'i>,
-    observe_terminators: bool) -> Result<(CheckDiscovery<'a,'i>, Function, Provenance), String> {
-    let limits = discover::Limits { max_functions: 1, ..discover::Limits::default() };
-    let mut resolver = PathSatResolver::default();
-    let discovered =
-        CheckDiscovery::new(entry, &AAPCS, readonly, cartridge.image_bytes(), limits, |at| cartridge.decode(at, &Gba),
-            Some(&mut resolver), observe_terminators)?;
+    observe_terminators: bool, budget: Option<&mut DiscoveryBudget<'_>>, bounded: bool,
+) -> Result<(CheckDiscovery<'a,'i>, Function, Provenance), String> {
+    let limits = discovery_limits(bounded);
+    let mut default = PathSatResolver::default();
+    let resolver: &mut dyn discover::IndirectResolver = if let Some(budget) = budget {
+        if budget.lifts_left == 0 { return Err("callees kept: discovery budget".into()); }
+        budget.lifts_left -= 1;
+        budget
+    } else { &mut default };
+    let discovered = CheckDiscovery::new(entry, &AAPCS, readonly, cartridge.image_bytes(), limits,
+        |at| cartridge.decode(at, &Gba), Some(resolver), observe_terminators)?;
     let function = discovered.discovery().functions.get(&entry).ok_or("discovery did not lift the function")?.clone();
     let provenance = discovered.discovery().provenance.get(&entry).cloned().unwrap_or_default();
     Ok((discovered, function, provenance))
@@ -430,22 +612,34 @@ pub(crate) fn lift<'a, 'i>(
     summaries: Option<&BoundSummaries>,
     trampolines: bool,
 ) -> Result<Subject<'a, 'i>, String> {
-    lift_with_receipts(cartridge, selector, memory, inline_depth, summaries, trampolines, ReceiptUse::AbiComposition)
+    let validated = summaries.map(|bound| ValidatedSummaries::new(bound, memory.readonly, cartridge.image_bytes())).transpose()?;
+    lift_with_receipts(cartridge, selector, memory, inline_depth, validated.as_ref(), trampolines,
+        LiftMode { receipts: ReceiptUse::AbiComposition, solver: None, bounded: false })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReceiptUse { AbiComposition, Check, Project }
+
+struct LiftMode<'a> {
+    receipts: ReceiptUse,
+    solver: Option<(Limits, &'a SolverBudget)>,
+    bounded: bool,
+}
 
 fn lift_with_receipts<'a, 'i>(
     cartridge: &ExecutableRom<'_, 'i>,
     selector: ElfRoot<'_>,
     memory: Memory<'a, 'i>,
     inline_depth: usize,
-    summaries: Option<&BoundSummaries>,
+    validated: Option<&ValidatedSummaries<'_, 'i>>,
     trampolines: bool,
-    receipt_use: ReceiptUse,
+    mode: LiftMode<'_>,
 ) -> Result<Subject<'a, 'i>, String> {
     let Memory { readonly, private_stack, ordinary_ram } = memory;
+    let summaries = validated.map(ValidatedSummaries::bound);
+    let receipt_use = mode.receipts;
+    let mut budget = mode.solver.map(|solver| DiscoveryBudget::new(solver, mode.bounded));
+    let mut discover = |at, observe| discover_one(cartridge, at, readonly, observe, budget.as_mut(), mode.bounded);
     let selection = match selector {
         ElfRoot::Symbol(name) => cartridge.select(&[name.to_owned()], &[], None)?,
         ElfRoot::Entry(raw) => cartridge.select(&[], &[raw], None)?,
@@ -453,9 +647,11 @@ fn lift_with_receipts<'a, 'i>(
     let &[root] = selection.roots.as_slice() else { return Err("select one executable entry".into()); };
     let symbol = selection.names.get(&root).map_or("entry", String::as_str);
     let observe_terminators = summaries.is_some() && receipt_use != ReceiptUse::AbiComposition;
-    let (discovered, mut function, provenance) = discover_one(cartridge, root, readonly, observe_terminators)?;
-    let mut pending: VecDeque<_> = direct_calls(&function, &provenance).into_iter()
-        .map(|(at, callee, back, pc)| (at, callee, back, pc, 1)).collect();
+    let (discovered, mut function, mut provenance) = discover(root, observe_terminators)?;
+    let mut pending = VecDeque::new();
+    if inline_depth != 0 {
+        pending.extend(direct_calls(&function, &provenance).into_iter().map(|(at, callee, back, pc)| (at, callee, back, pc, 1)));
+    }
     let mut callees: BTreeMap<Address, Option<(Function, Provenance)>> = BTreeMap::new();
     let mut inlined = Vec::new();
     let mut over_budget = Vec::new();
@@ -464,7 +660,7 @@ fn lift_with_receipts<'a, 'i>(
             continue;
         }
         let body = callees.entry(callee).or_insert_with(|| {
-            discover_one(cartridge, callee, readonly, false).ok().map(|(_, f, p)| (f, p)).filter(|(f, _)| {
+            discover(callee, false).ok().map(|(_, f, p)| (f, p)).filter(|(f, _)| {
                 f.blocks.len() <= INLINE_MAX_BLOCKS
                     && is_acyclic(f)
                     && !f.blocks.iter().any(|b| matches!(b.term, Term::Return(_)))
@@ -480,6 +676,17 @@ fn lift_with_receipts<'a, 'i>(
             continue;
         }
         let next = inline_call(&function, at, body, CalleeReturn::Jump(back))?;
+        fn move_site(site: Site, remap: impl FnOnce(BlockId) -> Option<BlockId>) -> Option<Site> {
+            Some(match site {
+                Site::Inst(at, i) => Site::Inst(remap(at)?, i),
+                Site::Term(at) => Site::Term(remap(at)?),
+            })
+        }
+        provenance = std::mem::take(&mut provenance).into_iter().filter_map(|(site, bundle)| {
+            Some((move_site(site, |at| next.caller[at.0 as usize])?, bundle))
+        }).chain(body_provenance.iter().filter_map(|(&site, bundle)| {
+            Some((move_site(site, |at| Some(next.callee[at.0 as usize]))?, bundle.clone()))
+        })).collect();
         function = next.function;
         inlined.push(name);
         // Earlier call sites move with their blocks (or vanish when only this callee's
@@ -502,6 +709,7 @@ fn lift_with_receipts<'a, 'i>(
     };
     let (mut summarized, mut retained, mut windows) = (Vec::new(), over_budget, Vec::new());
     let mut guarded_calls = BTreeMap::new();
+    let final_source;
     let prepared = if let Some(bound) = summaries {
         let frame = if private_stack { FrameContract::AbiPrivateLocals } else { FrameContract::StrictFlatMemory };
         // GBA's physical register identifiers are dense. Verify composition
@@ -509,7 +717,7 @@ fn lift_with_receipts<'a, 'i>(
         let registers: Vec<_> = if receipt_use == ReceiptUse::AbiComposition { Vec::new() }
             else { (0..).map_while(|id| Gba.register(RegId(id))).collect() };
         let contract = CheckContract { frame, ordinary_ram, registers: &registers };
-        let (proof, source, log) = discovered.proof_function(root, 100_000, Some(bound), contract, |at| cartridge.decode(at, &Gba))?;
+        let (proof, source, log) = discovered.proof_function(root, 100_000, validated, contract, |at| cartridge.decode(at, &Gba))?;
         let log = log.ok_or("summary projection kept no log")?;
         let applied: Vec<Application> = log.applied.into_iter().map(|(_, application)| application).collect();
         let kept = log.retained.into_iter().map(|(_, call)| call);
@@ -546,7 +754,7 @@ fn lift_with_receipts<'a, 'i>(
             entry: call.callee.map(Into::into), pc: call.pc.map(Into::into), reason: call.reason,
             name: call.callee.map_or_else(|| "an indirect target".to_owned(), name),
         }).collect();
-        if receipt_use == ReceiptUse::Project {
+        let proof = if receipt_use == ReceiptUse::Project {
             let claims = bound.guarded_calls(proof.function(), &source, &AAPCS, frame)?;
             if claims.is_empty() {
                 proof
@@ -571,14 +779,18 @@ fn lift_with_receipts<'a, 'i>(
             }
         } else {
             proof
-        }
+        };
+        final_source = source;
+        proof
     } else if private_stack && inlined.is_empty() {
         // Under the frame contract the facts may also use values of proved private spills.
         let contract = CheckContract { frame: FrameContract::AbiPrivateLocals, ordinary_ram, registers: &[] };
-        discovered.proof_function(root, 100_000, None, contract, |at| cartridge.decode(at, &Gba))?.0
+        let (proof, source, _) = discovered.proof_function(root, 100_000, None, contract, |at| cartridge.decode(at, &Gba))?;
+        final_source = source;
+        proof
     } else {
-        // Without in-module analysis the projection handles immutable loads and
-        // any private stack recovered from the final, possibly inlined, body.
+        // The final body may have been inlined; keep its remapped sources.
+        final_source = provenance;
         PreparedFunction::new(Cow::Owned(function), readonly, private_stack.then_some(&AAPCS), ordinary_ram)?
     };
     // Block IDs refer to the final body, including surviving calls after inlining
@@ -593,7 +805,7 @@ fn lift_with_receipts<'a, 'i>(
             if let Some(Some((body, _))) = callees.get(&callee) {
                 recognize(body)
             } else {
-                discover_one(cartridge, callee, readonly, false).ok().and_then(|(_, body, _)| recognize(&body))
+                discover(callee, false).ok().and_then(|(_, body, _)| recognize(&body))
             }
         });
         if let Some(reg) = *register {
@@ -601,7 +813,17 @@ fn lift_with_receipts<'a, 'i>(
             recognized.insert(BlockId(index as u32), (reg, name));
         }
     }
-    Ok(Subject { label, prepared, names: None, inlined, summarized, retained, windows, trampolines: recognized, guarded_calls })
+    let receipts = if let Some(bound) = summaries {
+        let used: std::collections::BTreeSet<_> = summarized.iter().map(|call| call.entry).chain(guarded_calls.keys()
+            .filter_map(|site| destination(&prepared.function().blocks[site.0 as usize].term))).collect();
+        used.into_iter().filter_map(|entry| {
+            let record = &bound.get(&entry)?.record;
+            Some(ReceiptIdentity { entry: entry.into(), image_sha1: record.image_sha1.clone(), body_sha1: record.body_sha1.clone(),
+                spec_sha1: record.spec_sha1.clone(), receipt_sha1: record.receipt_sha1.clone(), verification: record.verification.clone() })
+        }).collect()
+    } else { Vec::new() };
+    Ok(Subject { entry: Some(root), label, prepared, names: None, provenance: final_source, inlined, summarized, retained, windows,
+        trampolines: recognized, guarded_calls, receipts })
 }
 
 /// The exact callee summaries of project `dir` bound to this cartridge image; a
@@ -611,7 +833,7 @@ pub(crate) fn exact_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, '
     load_summaries(dir, cartridge, rom, true)
 }
 
-fn load_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, 'a>, rom: &'a [u8], required: bool)
+pub(super) fn load_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, 'a>, rom: &'a [u8], required: bool)
     -> Result<ir_analysis::project::ReadonlySummaries<'a>, String> {
     let project = Project::load(dir)?;
     let catalog = cartridge.function_catalog();
@@ -777,12 +999,27 @@ fn summary_call(application: &Application, f: &Function, source: &Provenance, ca
         guarded: application.guarded, fallbacks }
 }
 
+/// Account for a repeated query without debiting the other queries' allowance.
+struct QueryWork<'a> {
+    budget: SolverBudget,
+    total: &'a mut (usize, u64),
+}
+
+impl Drop for QueryWork<'_> {
+    fn drop(&mut self) {
+        let (calls, ticks) = self.budget.work();
+        self.total.0 = self.total.0.saturating_add(calls);
+        self.total.1 = self.total.1.saturating_add(ticks);
+    }
+}
+
 fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>) -> Result<Outcome, String> {
-    if !options.json { return report_queries(out, options, subject, None, None); }
+    let mut extra_work = (0, 0);
+    if !options.json { return report_queries(out, options, subject, None, None, &mut extra_work); }
     let mut observations = Vec::new();
     let mut detail = Vec::new();
     let mut guards = Vec::new();
-    let result = report_queries(&mut detail, options, subject, Some(&mut observations), Some(&mut guards));
+    let result = report_queries(&mut detail, options, subject, Some(&mut observations), Some(&mut guards), &mut extra_work);
     let (source, entry, isa) = match &options.source {
         Source::Ir(p) => (json!(p), json!(subject.prepared.function().name), "ir"),
         Source::Real { checkout, root, project } => (json!({"checkout":checkout,"project":project}), match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, "gba"),
@@ -791,6 +1028,12 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
             let source = match kind { Kind::Elf => json!({"elf":path,"base":base}), Kind::Pe => json!({"pe":path,"base":base}) };
             (source, match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, kind.target().identity().0)
         }
+        Source::Bound { image, target, project, .. } => (json!({"startup_bound": true, "sha1": image.digest(), "project": project}),
+            json!(target), match image {
+                Image::Elf(_) | Image::Pe(_) => "x86",
+                Image::Real { .. } => "gba",
+                Image::N64 { .. } => "mips",
+            }),
     };
     let view = if subject.uses_receipts() { "summary_l1" }
         else if !subject.inlined.is_empty() { "inlined_l1" }
@@ -798,18 +1041,34 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
         else { "canonical_l1" };
     let callee_summary = match &options.source {
         Source::Real { project: Some(project), .. } if subject.uses_receipts() => Some(*project),
-        Source::Real { .. } | Source::Ir(_) | Source::N64 { .. } | Source::Executable { .. } => options.summaries,
+        Source::Bound { project, .. } if subject.uses_receipts() => *project,
+        Source::Real { .. } | Source::Ir(_) | Source::N64 { .. } | Source::Executable { .. } | Source::Bound { .. } => options.summaries,
     };
-    let record = json!({"format":"custom-ir-check-v2","subject":{"source":source,"label":subject.label,"entry":entry,"isa":isa},
+    let record = json!({"format":"custom-ir-check-v2","subject":{"source":source,"label":subject.label,"entry":entry,
+        "entry_address":subject.entry.map(ir_analysis::Pc::from),"isa":isa,"abi":options.source.abi().map(|abi|abi.name)},
         "view":view,
         "contract":{"bus":"ir_byte_addresses","readonly_tables":!subject.prepared.readonly().is_empty(),"private_stack":subject.prepared.frame().is_some(),
             "ordinary_ram":subject.prepared.ordinary_ram() || subject.prepared.frame().is_some(),
-            "aligned_loads":matches!(options.source,Source::N64{aligned:true,..}),
-            "assume_default_mxcsr":matches!(options.source,Source::Executable{assume_default_mxcsr:true,..}),
+            "aligned_loads":options.source.aligned(),
+            "assume_default_mxcsr":matches!(options.source,Source::Executable{assume_default_mxcsr:true,..} | Source::Bound{mxcsr:true,..}),
             "callee_summary":callee_summary},
+        "limits":{"blocks":options.limits.max_blocks,"ops":options.limits.max_ops,"gates":options.limits.max_gates,
+            "calls":options.limits.max_calls,"ticks":options.limits.max_ticks,"table_bytes":options.limits.max_table_cells,
+            "replay_steps":options.replay_steps,"inline_depth":options.inline_depth},
+        "solver_work":options.budget.map(|budget| {
+            let (calls, ticks) = budget.work();
+            json!({"calls":calls.saturating_add(extra_work.0),"ticks":ticks.saturating_add(extra_work.1)})
+        }),
         "receipt_applications":subject.summarized.iter().map(|c| json!({"name":c.callee, "entry":ir_analysis::Pc::from(c.entry),
             "pc":c.pc, "guarded":c.guarded, "fallback_blocks":c.fallbacks.iter().map(|b| b.0).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+        "receipts":subject.receipts,
         "guarded_receipt_calls":subject.guarded_calls.keys().map(|site|site.0).collect::<Vec<_>>(),
+        "guarded_receipts":subject.guarded_calls.iter().map(|(site, call)| json!({
+            "block":site.0, "pc":subject.provenance.get(&Site::Term(*site)).and_then(|b|b.last()).map(|i|ir_analysis::Pc::from(i.address)),
+            "callee_entry":destination(&subject.prepared.function().blocks[site.0 as usize].term).map(ir_analysis::Pc::from),
+            "result_register":call.result.0, "width":call.width.bits(), "entry_divisor_min":call.minimum,
+            "claim":"unsigned_result_below_entry_divisor_on_normal_return", "witness":false
+        })).collect::<Vec<_>>(),
         "guards":guards, "retained_calls":subject.retained,
         "observations":observations,"termination":"not_applicable",
         "verdict":match &result { Ok(Outcome::Holds)=>"holds", Ok(Outcome::Refuted)=>"refuted", Ok(Outcome::Unknown)=>"unknown", Err(_)=>"error" },
@@ -820,9 +1079,11 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
 }
 
 fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, mut records: Option<&mut Vec<Value>>,
-    mut guards: Option<&mut Vec<Value>>) -> Result<Outcome, String> {
+    mut guards: Option<&mut Vec<Value>>, extra_work: &mut (usize, u64)) -> Result<Outcome, String> {
     let Subject { label, prepared, names, inlined, summarized, retained, trampolines, .. } = subject;
     let scope = Scope::new(prepared, options.limits).with_guarded_calls(&subject.guarded_calls);
+    let scope = options.budget.map_or(scope, |budget| scope.with_solver_budget(budget));
+    let scope = options.replay_steps.map_or(scope, |steps| scope.with_replay_steps(steps));
     let scope = if summarized.is_empty() { scope } else { scope.with_receipt_projection() };
     let scope = if options.ordinary_ram { scope } else { scope.without_ram_values() };
     let (function, facts, readonly, frame) = (scope.function(), scope.facts(), scope.readonly(), scope.frame());
@@ -856,10 +1117,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
             site.0, register_name(Some(&Gba), call.result), call.minimum).map_err(w)?;
     }
     for call in retained { writeln!(out, "  {call}").map_err(w)?; }
-    let arch: Option<&dyn Lifter> = match options.source {
-        Source::Real { .. } => Some(&Gba), Source::N64 { .. } => Some(&Vr4300),
-        Source::Executable { .. } => Some(&arch_x86::X86), Source::Ir(_) => None,
-    };
+    let arch = options.source.arch();
     let entry = |w: &Witness| witness_entry(w, arch);
     if options.emit_ir {
         if let Some(lifter) = arch {
@@ -874,14 +1132,10 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         Query::Sink(s) => matches!(*s, "block:return" | "indirect"),
     });
     let strict_frame = if needs_returns && frame.is_none() {
-        let abi = match options.source {
-            Source::Real { .. } => Some(&AAPCS), Source::N64 { .. } => Some(&O32),
-            Source::Executable { kind, .. } => Some(kind.target().abi()), Source::Ir(_) => None,
-        };
-        abi.map(|abi| ir_analysis::frame::recover_with_contract(function, abi, ir_analysis::frame::FrameContract::StrictFlatMemory)).transpose()?
+        options.source.abi().map(|abi| ir_analysis::frame::recover_with_contract(function, abi, FrameContract::StrictFlatMemory)).transpose()?
     } else { None };
     let returns = frame.or(strict_frame.as_ref());
-    let resolve_query_block = |text: &str| {
+    let resolve_query_block = |scope: &Scope<'_, '_>, text: &str| {
         if text != "return" { return resolve_block(names, function.blocks.len(), text); }
         let mut exits = function.blocks.iter().enumerate().filter_map(|(n, b)| {
             let id = BlockId(n as u32);
@@ -896,7 +1150,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
             for (n, b) in function.blocks.iter().enumerate() {
                 let id = BlockId(n as u32);
                 if matches!(b.term, Term::IndirectJump { .. }) && !returns.is_some_and(|fr| fr.machine_returns.contains_key(&id))
-                    && (inlined.is_empty() || check::reach(&scope, id)? != Verdict::Proved) {
+                    && (inlined.is_empty() || check::reach(scope, id)? != Verdict::Proved) {
                     return Err("unclassified indirect exit; select an explicit bbN".to_owned());
                 }
             }
@@ -906,12 +1160,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         }
         Ok(at)
     };
-    let aligned = matches!(options.source, Source::N64 { aligned: true, .. });
-    let block = |text: &str| {
-        let id = resolve_query_block(text)?;
-        if aligned { check_alignment(&scope, [id])?; }
-        Ok::<_, String>(id)
-    };
+    let aligned = options.source.aligned();
     let mut outcome = Outcome::Holds;
     // A guarded summary's false edge keeps the original call: reaching it means the
     // precondition can fail there, and that path stays inexact (fail closed).
@@ -938,13 +1187,33 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
             outcome = outcome.max(result);
         }
     }
+    // Discovery and receipt fallbacks ran once. Each repeated CLI query pays
+    // the same preparation cost, but does not pay for the preceding queries.
+    // Single-query CLI and MCP keep using the original end-to-end ledger.
+    let allowance = options.budget.filter(|_| options.queries.len() > 1).map(SolverBudget::remaining);
     for query in &options.queries {
+        let work = allowance.map(|(calls, ticks)| QueryWork { budget: SolverBudget::new(calls, ticks), total: &mut *extra_work });
+        let scope = work.as_ref().map_or(scope, |work| scope.with_solver_budget(&work.budget));
+        let block = |text: &str| {
+            let id = resolve_query_block(&scope, text)?;
+            if aligned { check_alignment(&scope, [id])?; }
+            Ok::<_, String>(id)
+        };
         let mut data = records.as_ref().map(|_| json!({}));
         let mut decision = ("unknown", "inconclusive");
         let (line, result) = match query {
             Query::Reach(at_text) => {
-                let at = block(at_text)?;
-                let (text, result) = match check::reach_report(&scope, at)? {
+                let (at, site) = if at_text.starts_with("0x") {
+                    let pc = number(at_text, "PC")?;
+                    let (at, site) = pc_site(&subject.provenance, facts, pc)?;
+                    if aligned { check_alignment(&scope, [at])?; }
+                    if let Some(d) = &mut data { d["pc"] = json!(format!("{pc:#x}")); }
+                    (at, site)
+                } else {
+                    let at = block(at_text)?;
+                    (at, Site::Term(at))
+                };
+                let (text, result) = match check::reach_site(&scope, site)? {
                     // Reachability may be decided by abstract facts alone; don't call it SMT UNSAT.
                     (Verdict::Witnessed(witness), _) => { decision = ("reachable", "witness"); if let Some(d) = &mut data { d["witness"] = witness_json(&witness); } (format!("REACHABLE; witness {}", entry(&witness)), Outcome::Holds) }
                     (Verdict::Proved, Some(proof)) => {
@@ -1054,7 +1323,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     (Verdict::Proved, None) => { decision = ("proved","bounded_proof"); ("PROVED".to_owned(), Outcome::Holds) }
                     (Verdict::Witnessed(witness), _) => {
                         decision = ("refuted", "counterexample");
-                        if let Some(d) = &mut data { d["witness"] = witness_json(&witness); }
+                        if let Some(d) = &mut data { d["witness"] = witness_json(&witness); d["replayed"] = true.into(); }
                         let label = |operand: &Operand| match operand {
                             Operand::Value(id) => format!("%{}", id.0),
                             Operand::Imm(bits) => hex(bits),
@@ -1129,6 +1398,22 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         outcome = outcome.max(result);
     }
     Ok(outcome)
+}
+
+fn pc_site(provenance: &Provenance, facts: &ir_analysis::value::ValueAnalysis, pc: u64) -> Result<(BlockId, Site), String> {
+    let mut matching = BTreeMap::new();
+    for (&site, bundle) in provenance {
+        if !bundle.iter().any(|source| source.address.pc == pc) { continue; }
+        let at = match site { Site::Inst(at, _) | Site::Term(at) => at };
+        // Site orders instructions before terminators; keep the earliest within a block.
+        matching.entry(at).or_insert(site);
+    }
+    if matching.is_empty() { return Err(format!("no retained L1 site has PC {pc:#x}")); }
+    // One instruction may lift to several blocks (guards and the continuing arm).
+    // Its earliest retained dominating site is the boundary, not the last micro-op.
+    matching.iter().find(|&(at, _)| matching.keys().all(|other| facts.dominates(at.0 as usize, other.0 as usize)))
+        .map(|(&at, &site)| (at, site))
+        .ok_or_else(|| format!("PC {pc:#x} has multiple block sites; select a bbN"))
 }
 
 /// Verified CFGs are structurally reachable from entry. Reverse closure
@@ -1324,21 +1609,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
             }
             "--callee-summary" => summaries = Some(Path::new(value()?)),
             "--emit-ir" => emit_ir = true,
-            "--reach" => queries.push(Query::Reach(value()?)),
-            "--bounds" => {
-                let (at, rest) = site(value()?)?;
-                queries.push(Query::Bounds(at, rest));
-            }
-            "--assert" => {
-                let (at, rest) = site(value()?)?;
-                queries.push(assertion(at, rest)?);
-            }
-            "--sink" => queries.push(Query::Sink(value()?)),
-            "--depends-on" => {
-                let (at, rest) = site(value()?)?;
-                let (output, input) = rest.split_once(':').ok_or("expected BLOCK:%VALUE:INPUT")?;
-                queries.push(Query::DependsOn(at, output, input));
-            }
+            "--reach" | "--bounds" | "--assert" | "--sink" | "--depends-on" => queries.push(parse_query(flag, value()?)?),
             "--max-blocks" => limits.max_blocks = size(value()?, flag)?,
             "--max-ops" => limits.max_ops = size(value()?, flag)?,
             "--max-gates" => limits.max_gates = size(value()?, flag)?,
@@ -1405,7 +1676,22 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
     if queries.is_empty() && !emit_ir {
         return Err("no query: use --reach, --bounds, --assert, --sink or --depends-on (or --emit-ir)".into());
     }
-    Ok(Some(Options { source, queries, limits, emit_ir, json, private_stack, ordinary_ram, inline_depth, summaries }))
+    Ok(Some(Options { source, queries, limits, budget: None, replay_steps: None, emit_ir, json, private_stack, ordinary_ram, inline_depth, summaries }))
+}
+
+fn parse_query<'a>(flag: &str, text: &'a str) -> Result<Query<'a>, String> {
+    Ok(match flag {
+        "--reach" => Query::Reach(text),
+        "--bounds" => { let (at, operand) = site(text)?; Query::Bounds(at, operand) }
+        "--assert" => { let (at, formula) = site(text)?; return assertion(at, formula); }
+        "--sink" => Query::Sink(text),
+        "--depends-on" => {
+            let (at, rest) = site(text)?;
+            let (output, input) = rest.split_once(':').ok_or("expected BLOCK:%VALUE:INPUT")?;
+            Query::DependsOn(at, output, input)
+        }
+        _ => return Err(format!("unknown check query {flag:?}")),
+    })
 }
 
 /// `bbN` or, with source names, a block label. A label spelled like the printed number
@@ -1418,7 +1704,9 @@ fn resolve_block(names: Option<&Names>, blocks: usize, text: &str) -> Result<Blo
         (Some(number), Some(label)) if number != label && (number.0 as usize) < blocks => {
             Err(format!("ambiguous block {text:?}: the label of bb{}, or the printed block bb{}", label.0, number.0))
         }
-        (_, Some(id)) | (Some(id), None) => Ok(id),
+        (_, Some(id)) => Ok(id),
+        (Some(id), None) if (id.0 as usize) < blocks => Ok(id),
+        (Some(_), None) => Err(format!("block number {text:?} is out of range")),
         (None, None) if digits.is_some() => Err(format!("block number {text:?} is out of range")),
         (None, None) if names.is_some() => Err(format!("expected a block bbN or a block label, got {text:?}")),
         (None, None) => Err(format!("expected a block bbN, got {text:?}")),
@@ -1624,6 +1912,84 @@ fn size(text: &str, flag: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_fallback_checks_spend_the_verdicts_solver_allowance() -> Result<(), String> {
+        let image = ReadOnlyImage::new(&[])?;
+        let f = ir_core::text::parse("fn @guard(%p: bv1) -> () { entry:
+            br_if %p, fallback, continuation
+          fallback:
+            ret
+          continuation:
+            ret
+        }")?;
+        let subject = Subject {
+            entry: None, label: "guarded projection".into(),
+            prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
+            names: None, provenance: Provenance::new(), inlined: Vec::new(), retained: Vec::new(),
+            windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new(), receipts: Vec::new(),
+            summarized: vec![SummaryCall { entry: Address { context: ContextId(0), pc: 0x1000 },
+                line: "guarded callee".into(), callee: "guarded".into(), pc: None, guarded: true, fallbacks: vec![BlockId(1)] }],
+        };
+        let limits = Limits { max_calls: 1, ..Limits::default() };
+        let budget = SolverBudget::new(limits.max_calls, limits.max_ticks);
+        let options = Options {
+            source: Source::Ir(Path::new("fixture.ir")), queries: vec![Query::Reach("bb2")],
+            limits, budget: Some(&budget), replay_steps: None, emit_ir: false, json: true,
+            private_stack: false, ordinary_ram: false, inline_depth: 0, summaries: None,
+        };
+        let mut out = Vec::new();
+        report(&mut out, &options, &subject)?;
+        let result: Value = serde_json::from_slice(&out).map_err(|error| error.to_string())?;
+        assert_eq!(result["solver_work"]["calls"], 1, "{result}");
+        assert_eq!(result["guards"][0]["status"], "reachable", "{result}");
+        assert_eq!(result["observations"][0]["verdict"], "unknown", "{result}");
+        assert!(result["observations"][0]["detail"].as_str().is_some_and(|s| s.contains("call limit")), "{result}");
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_return_selectors_charge_their_own_dead_exit_proofs() -> Result<(), String> {
+        let image = ReadOnlyImage::new(&[])?;
+        // Model the leftover indirect fallback after inlining an always-returning callee.
+        let f = ir_core::text::parse("fn @caller(%x: bv32) -> () { entry:
+            %n: bv32 = add %x, 1:bv32
+            %p: bv32 = mul %x, %n
+            %odd: bv1 = trunc[bv1] %p
+            br_if %odd, fallback, done
+          fallback:
+            indirect_jump 1:bv32, %x
+          done:
+            ret
+        }")?;
+        let subject = Subject {
+            entry: None, label: "inlined caller".into(),
+            prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
+            names: None, provenance: Provenance::new(), inlined: vec!["callee".into()],
+            summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
+            trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new(), receipts: Vec::new(),
+        };
+        for (max_calls, expected) in [(1, "unknown"), (2, "reachable")] {
+            let limits = Limits { max_calls, ..Limits::default() };
+            let budget = SolverBudget::new(max_calls, limits.max_ticks);
+            let options = Options {
+                source: Source::Ir(Path::new("fixture.ir")), queries: vec![Query::Reach("return"), Query::Reach("return")],
+                limits, budget: Some(&budget), replay_steps: None, emit_ir: false, json: true,
+                private_stack: false, ordinary_ram: false, inline_depth: 1, summaries: None,
+            };
+            let mut out = Vec::new();
+            report(&mut out, &options, &subject)?;
+            let result: Value = serde_json::from_slice(&out).map_err(|error| error.to_string())?;
+            assert!(result["error"].is_null(), "{result}");
+            for n in 0..2 {
+                let row = &result["observations"][n];
+                assert_eq!(row["verdict"], expected, "{result}");
+                if max_calls == 1 { assert!(row["detail"].as_str().is_some_and(|s| s.contains("call limit")), "{result}"); }
+            }
+            assert_eq!(result["solver_work"]["calls"], max_calls * 2, "{result}");
+        }
+        Ok(())
+    }
 
     /// A caller stores a word below its SP, calls, then reads it back: the callee's
     /// private window covers that word, so erasing the call must not make it private.

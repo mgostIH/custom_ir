@@ -7,24 +7,34 @@ mod predicate;
 mod render;
 
 use crate::{brief::indexed, dossier::Input};
-use ir_core::{ast::{BlockId, Term}, provenance::Address};
+use ir_core::{ast::{Bits, BlockId, Term, ValueId}, provenance::Address};
 use ir_passes::ReadOnlyImage;
-use std::io::{self, Write};
+use std::{collections::BTreeMap, io::{self, Write}};
+
+/// Annotations for the exact body supplied to the renderer.
+#[derive(Debug, Default)]
+pub struct FunctionProofs {
+    pub constants: BTreeMap<ValueId, Bits>,
+    pub branches: Vec<String>,
+    pub receipt_premises: String,
+}
 
 #[derive(Clone, Copy, Debug)]
-pub struct PseudoOptions {
+pub struct PseudoOptions<'a> {
     /// Keep statements, flag writes, branch conditions, and trap blocks verbatim.
     pub strict: bool,
     pub verbose: bool,
     pub max_inline_callees: usize,
+    pub proofs: Option<&'a BTreeMap<Address, FunctionProofs>>,
 }
 
-impl Default for PseudoOptions {
+impl Default for PseudoOptions<'_> {
     fn default() -> Self {
         Self {
             strict: false,
             verbose: false,
             max_inline_callees: 8,
+            proofs: None,
         }
     }
 }

@@ -917,7 +917,22 @@ fn cartridge_fixture_with_code(dir: &Path, caller: &[u8], callee: &[u8]) -> Vec<
     let mut text_bytes = caller.to_vec();
     text_bytes.extend([0x30, 0x01, 0x00, 0x04]); // $d literal
     text_bytes.extend_from_slice(callee);
-    let strings = b"\0$t\0$d\0$t.2\0arbitrary_root\0odd_load\0pool_name\0";
+    write_cartridge_fixture(dir, &text_bytes, &[
+        ("$t", ROOT, 0, 0),
+        ("$d", pool, 0, 0),
+        ("$t.2", load, 0, 0),
+        ("arbitrary_root", ROOT | 1, caller.len() as u32, 0x12),
+        ("odd_load", load | 1, callee.len() as u32, 0x12),
+        ("pool_name", pool, 4, 0x11),
+    ])
+}
+
+fn write_cartridge_fixture(dir: &Path, text_bytes: &[u8], symbols: &[(&str, u32, u32, u8)]) -> Vec<u8> {
+    let mut strings = vec![0];
+    for (name, ..) in symbols {
+        strings.extend_from_slice(name.as_bytes());
+        strings.push(0);
+    }
     let section_names = b"\0.text\0.strtab\0.symtab\0.shstrtab\0";
     let offset = |buf: &[u8], name: &str| buf.split_inclusive(|&byte| byte == 0)
         .scan(0usize, |offset, word| { let n = *offset; *offset += word.len(); Some((n, word)) })
@@ -936,22 +951,15 @@ fn cartridge_fixture_with_code(dir: &Path, caller: &[u8], callee: &[u8]) -> Vec<
     u16(&mut elf, 48, 5);
     u16(&mut elf, 50, 4);
     let text = elf.len() as u32;
-    elf.extend_from_slice(&text_bytes);
+    elf.extend_from_slice(text_bytes);
     let strtab = elf.len() as u32;
-    elf.extend_from_slice(strings);
+    elf.extend_from_slice(&strings);
     elf.resize(elf.len().next_multiple_of(4), 0);
     let symtab = elf.len() as u32;
     elf.extend_from_slice(&[0; 16]);
-    for (name, value, size, info) in [
-        ("$t", ROOT, 0, 0),
-        ("$d", pool, 0, 0),
-        ("$t.2", load, 0, 0),
-        ("arbitrary_root", ROOT | 1, caller.len() as u32, 0x12),
-        ("odd_load", load | 1, callee.len() as u32, 0x12),
-        ("pool_name", pool, 4, 0x11),
-    ] {
+    for &(name, value, size, info) in symbols {
         let mut sym = [0; 16];
-        u32(&mut sym, 0, offset(strings, name));
+        u32(&mut sym, 0, offset(&strings, name));
         u32(&mut sym, 4, value);
         u32(&mut sym, 8, size);
         sym[12] = info;
@@ -977,7 +985,7 @@ fn cartridge_fixture_with_code(dir: &Path, caller: &[u8], callee: &[u8]) -> Vec<
         elf.extend_from_slice(&section);
     }
     let mut rom = vec![0; 0x100];
-    rom.extend_from_slice(&text_bytes);
+    rom.extend_from_slice(text_bytes);
     fs::write(dir.join("pokeemerald.elf"), elf).expect("write fixture ELF");
     fs::write(dir.join("pokeemerald.gba"), &rom).expect("write fixture cartridge");
     rom
@@ -1085,6 +1093,43 @@ fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<
         let result: Value = serde_json::from_slice(&out.stdout)?;
         assert_eq!(result["observations"][0]["verdict"], "unknown", "{result}");
     }
+    let request = |name, query| serde_json::json!({"jsonrpc":"2.0","id":name,"method":"tools/call",
+        "params":{"name":name,"arguments":{"target":"arbitrary_root","query":query}}});
+    let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["mcp","--real",dir.path(),"--project",dir.path()])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
+    use std::io::{BufRead, BufReader, Write};
+    let mut input = child.stdin.take().ok_or("MCP stdin")?;
+    let mut output = BufReader::new(child.stdout.take().ok_or("MCP stdout")?);
+    let read = |output: &mut BufReader<_>| -> Result<Value, Box<dyn std::error::Error>> {
+        let mut line = String::new();
+        output.read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    };
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":"ready","method":"ping"}))?;
+    assert_eq!(read(&mut output)?["id"], "ready");
+    // The active receipt is a startup capability, not a path re-opened on the first or later request.
+    fs::remove_dir_all(dir.0.join("facts"))?;
+    fs::remove_file(dir.0.join("manifest.json"))?;
+    let mut checks: Vec<Value> = Vec::new();
+    for (name, query) in [
+        ("check_bounds", "return:r0"), ("check_assert", "return:r2 == 9"), ("check_depends_on", "return:r0:r3"),
+    ] {
+        writeln!(input, "{}", request(name, query))?;
+        let response = read(&mut output)?;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let tool: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().ok_or("tool text")?)?;
+        checks.push(serde_json::from_str(tool["output"].as_str().ok_or("tool output")?)?);
+    }
+    drop(input);
+    assert!(child.wait()?.success());
+    let [bounds, assertion, dependence] = checks.as_slice() else { return Err("expected three MCP check results".into()); };
+    assert_eq!(bounds["receipt_applications"][0]["entry"], serde_json::to_value(entry)?);
+    assert_eq!(bounds["observations"][0]["verdict"], "complete_bounds", "{bounds}");
+    assert_eq!(bounds["observations"][0]["outer"]["unsigned"], json!([9,9]));
+    assert_eq!(assertion["observations"][0]["replayed"], true, "{assertion}");
+    assert_eq!(assertion["observations"][0]["witness"]["values"], json!(["0x5"]));
+    assert_eq!(dependence["observations"][0]["verdict"], "independent", "{dependence}");
     Ok(())
 }
 
@@ -1854,5 +1899,162 @@ end\n")).map_err(|e| e.to_string())?;
         save_receipt(&seal(wrong_body)?)?;
         assert!(run(&project_args).expect_err("invalid summary project").contains(diagnostic), "{diagnostic}");
     }
+    Ok(())
+}
+
+#[test]
+fn ir_json_is_deterministic_and_preserves_defs_uses_and_provenance() -> Result<(), Box<dyn std::error::Error>> {
+    let args = ["--fixture", "thumb", "--format", "ir-json", "--root-only"];
+    let bytes = run(&args)?;
+    let ir: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(serde_json::from_slice::<Value>(&serde_json::to_vec(&ir)?)?, ir);
+    assert_eq!(run(&args)?, bytes);
+    assert_eq!(ir["ir_json_version"], 1);
+    assert_eq!(ir["contracts"]["view"], "Canonical");
+    let functions = ir["functions"].as_array().ok_or("missing functions")?;
+    let mut use_count = 0;
+    let mut source_count = 0;
+    for function in functions {
+        let blocks = function["blocks"].as_array().ok_or("missing blocks")?;
+        let mut widths = std::collections::BTreeMap::new();
+        let mut record = |binding: &Value| {
+            assert!(widths.insert(binding["id"].as_u64().expect("SSA ID"), binding["width_bits"].as_u64().expect("width")).is_none());
+        };
+        for binding in function["parameters"].as_array().ok_or("missing params")? { record(binding); }
+        for block in blocks {
+            for binding in block["parameters"].as_array().ok_or("missing block params")? { record(binding); }
+            for inst in block["instructions"].as_array().ok_or("missing insts")? {
+                for binding in inst["results"].as_array().ok_or("missing results")? { record(binding); }
+            }
+        }
+        for block in blocks {
+            for inst in block["instructions"].as_array().ok_or("missing insts")? {
+                for arg in inst["args"].as_array().ok_or("missing operands")? {
+                    if arg["kind"] == "value" {
+                        assert_eq!(widths.get(&arg["id"].as_u64().expect("use SSA ID")).copied(), arg["width_bits"].as_u64());
+                        use_count += 1;
+                    }
+                }
+                for original in inst["provenance"].as_array().ok_or("missing provenance")? {
+                    let pc = original["pc"].as_str().ok_or("missing PC")?;
+                    assert!(u64::from_str_radix(pc.trim_start_matches("0x"), 16)? != 0);
+                    assert_eq!(original["bytes_hex"].as_str().ok_or("missing bytes")?.len(), 4);
+                    source_count += 1;
+                }
+            }
+        }
+    }
+    assert!(use_count > 0 && source_count > 0);
+    Ok(())
+}
+
+#[test]
+fn all_architecture_fixture_ir_json_is_one_document() -> Result<(), Box<dyn std::error::Error>> {
+    let all: Value = serde_json::from_slice(&run(&["--fixture", "--format", "ir-json"])?)?;
+    assert_eq!(all["ir_json_version"], 1);
+    let fixtures = all["fixtures"].as_array().ok_or("missing fixture array")?;
+    assert_eq!(fixtures.len(), 3);
+    for mode in ["arm", "thumb", "x86"] {
+        let one: Value = serde_json::from_slice(&run(&["--fixture", mode, "--format", "ir-json"])?)?;
+        assert!(fixtures.contains(&one), "missing {mode} fixture");
+    }
+    Ok(())
+}
+
+#[test]
+fn default_real_roots_ir_json_is_one_document() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new();
+    let mut symbols = vec![("$t", ROOT, 0, 0)];
+    let mut code = Vec::new();
+    for name in ["GetSaveValidStatus", "CalculateChecksum", "ReadFlashSector",
+        "GetCameraCoords", "SetCameraCoords", "GetBackgroundEventAtPosition"]
+    {
+        symbols.push((name, (ROOT + code.len() as u32) | 1, 2, 0x12));
+        code.extend([0x70, 0x47]); // bx lr
+    }
+    write_cartridge_fixture(&dir.0, &code, &symbols);
+    let all: Value = serde_json::from_slice(&run(&["--real", dir.path(), "--format", "ir-json"])?)?;
+    assert_eq!(all["ir_json_version"], 1);
+    let modules = all["modules"].as_array().ok_or("missing modules")?;
+    assert_eq!(modules.len(), 2);
+    let names = |obj: &Value| obj["functions"].as_array().expect("functions").iter()
+        .map(|row| row["name"].clone()).collect::<Vec<_>>();
+    assert_eq!(names(&modules[0]), ["GetSaveValidStatus"]);
+    assert_eq!(names(&modules[1]), ["GetCameraCoords", "SetCameraCoords", "GetBackgroundEventAtPosition"]);
+    Ok(())
+}
+
+#[test]
+fn ir_json_does_not_count_a_project_hint_for_bl_as_an_indirect_edge() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new();
+    let rom = cartridge_fixture_with_callee(&dir.0, [0x05, 0x20, 0x70, 0x47]);
+    let sha1: String = arch_common::image_sha1(&rom).iter().map(|b| format!("{b:02x}")).collect();
+    fs::create_dir(dir.0.join("facts"))?;
+    fs::write(dir.0.join("manifest.json"), serde_json::json!({"version":1,"isa":"gba","abi":"aapcs","sha1":sha1}).to_string())?;
+    fs::write(dir.0.join("facts/targets.jsonl"), serde_json::json!({
+        "source":[1, ROOT + 4],"target":[1, LOAD],"origin":"human","kind":"call"
+    }).to_string())?;
+    let args = ["--real", dir.path(), "--symbol", "arbitrary_root", "--project", dir.path()];
+    let dossier = rows(&run(&[args.as_slice(), &["--format", "dossier"]].concat())?);
+    assert!(dossier.iter().any(|row| row["kind"] == "edge" && row["evidence"] == "project_hint"), "{dossier:?}");
+    let ir: Value = serde_json::from_slice(&run(&[args.as_slice(), &["--format", "ir-json", "--root-only"]].concat())?)?;
+    assert_eq!(ir["functions"][0]["live_indirect_edges"], serde_json::json!([]));
+    Ok(())
+}
+
+#[test]
+fn check_reach_pc_keeps_caller_provenance_after_inlining() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new();
+    cartridge_fixture_with_callee(&dir.0, [0x01, 0x20, 0x70, 0x47]);
+    let caller_pc = format!("{ROOT:#x}");
+    let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args([
+        "check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root", "--inline-depth", "1",
+        "--private-stack", "--format", "json", "--reach", &caller_pc,
+    ]).output()?;
+    assert!(out.status.success(), "stdout={} stderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let checks: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(checks["view"], "inlined_l1", "{checks}");
+    assert_eq!(checks["observations"][0]["pc"], caller_pc);
+    assert_eq!(checks["observations"][0]["verdict"], "reachable", "{checks}");
+    Ok(())
+}
+
+#[test]
+fn check_solver_calls_are_shared_with_indirect_discovery() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let dir = TestDir::new();
+    // movs r2,#5; bx r0: the computed exit needs discovery search, but the
+    // verdict only needs to reach the original site's block terminator.
+    cartridge_fixture_with_code(&dir.0, &[0x05, 0x22, 0x00, 0x47], &[0x70, 0x47]);
+    let cli = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args([
+        "check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
+        "--max-calls", "1", "--format", "json", "--reach", "bb0",
+    ]).output()?;
+    assert_eq!(cli.status.code(), Some(2), "{cli:?}");
+    let cli: Value = serde_json::from_slice(&cli.stdout)?;
+    assert_eq!(cli["solver_work"]["calls"], 1, "{cli}");
+    assert_eq!(cli["observations"][0]["verdict"], "unknown", "{cli}");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["mcp", "--real", dir.path()]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
+    {
+        let mut input = child.stdin.take().ok_or("MCP stdin")?;
+        for max_calls in [1, 128] {
+            writeln!(input, "{}", serde_json::json!({"jsonrpc":"2.0","id":max_calls,"method":"tools/call",
+                "params":{"name":"check_reach","arguments":{"target":"arbitrary_root","query":"bb0","max_calls":max_calls}}}))?;
+        }
+    }
+    let run = child.wait_with_output()?;
+    assert!(run.status.success(), "{run:?}");
+    let records = rows(&run.stdout);
+    let check = |n: usize| -> Result<Value, Box<dyn std::error::Error>> {
+        let payload: Value = serde_json::from_str(records[n]["result"]["content"][0]["text"].as_str().ok_or("tool text")?)?;
+        Ok(serde_json::from_str(payload["output"].as_str().ok_or("tool output")?)?)
+    };
+    let limited = check(0)?;
+    assert_eq!(limited["solver_work"]["calls"], 1, "{limited}");
+    assert_eq!(limited["observations"][0]["verdict"], "unknown", "{limited}");
+    assert!(limited["observations"][0]["detail"].as_str().is_some_and(|s| s.contains("call limit")), "{limited}");
+    let ample = check(1)?;
+    assert_eq!(ample["observations"][0]["verdict"], "reachable", "{ample}");
     Ok(())
 }

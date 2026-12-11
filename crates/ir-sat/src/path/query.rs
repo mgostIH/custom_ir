@@ -1,5 +1,6 @@
 //! A bounded family of incremental queries over one projection's terms. Exhaustion
 //! is neither UNSAT nor a counterexample.
+use std::cell::Cell;
 use ir_core::ast::Bits;
 use sat_smt::{BvVal, Model, Reason, SolveResult, Solver, Term, Terms};
 
@@ -7,6 +8,7 @@ use super::{Budget, Unknown};
 
 /// Largest input domain a single query may enumerate instead of solving.
 const EXHAUSTIVE_POINTS: u128 = 1 << 16;
+const TICKS_PER_GATE: u64 = 4;
 
 #[derive(Debug)]
 pub(crate) enum Answer {
@@ -16,28 +18,53 @@ pub(crate) enum Answer {
     Unknown(Unknown),
 }
 
-pub(crate) struct Queries {
+/// One request's solver allowance across independently encoded projections.
+/// Track work separately from remaining allowance: the backend can report a
+/// limit at a term boundary after charging that term's gates.
+pub struct SolverBudget {
+    max_calls: usize,
+    max_ticks: u64,
+    calls: Cell<usize>,
+    ticks: Cell<u64>,
+}
+
+impl SolverBudget {
+    pub fn new(calls: usize, ticks: u64) -> Self {
+        Self { max_calls: calls, max_ticks: ticks, calls: Cell::new(0), ticks: Cell::new(0) }
+    }
+
+    pub fn remaining(&self) -> (usize, u64) {
+        (self.max_calls - self.calls.get(), self.max_ticks.saturating_sub(self.ticks.get()))
+    }
+
+    pub fn work(&self) -> (usize, u64) { (self.calls.get(), self.ticks.get()) }
+}
+
+pub(crate) struct Queries<'a> {
     solver: Solver,
-    budget: QueryBudget,
+    budget: QueryBudget<'a>,
 }
 
 /// Shared by table-bound proofs during encoding and the final target queries.
-pub(crate) struct QueryBudget {
+pub(crate) struct QueryBudget<'a> {
     calls: usize,
     max_calls: usize,
     /// Work for the whole family: CDCL ticks plus four per bit-blasted gate.
     max_ticks: u64,
+    shared: Option<&'a SolverBudget>,
+    gate_limit_is_tick_bound: bool,
+    engine_used: bool,
     /// ROM table bytes the family's encodings left (`None` before the first).
     table_bytes_left: Option<usize>,
 }
 
-impl Queries {
+impl<'a> Queries<'a> {
     #[cfg(test)]
     pub(crate) fn new(solver: Solver, max_calls: usize, max_ticks: u64) -> Self {
         Self { solver, budget: QueryBudget::new(max_calls, max_ticks) }
     }
 
-    pub(crate) fn from_budget(solver: Solver, budget: QueryBudget) -> Self {
+    pub(crate) fn from_budget(solver: Solver, budget: QueryBudget<'a>) -> Self {
         Self { solver, budget }
     }
 
@@ -75,9 +102,15 @@ impl Queries {
     }
 }
 
-impl QueryBudget {
+impl<'a> QueryBudget<'a> {
     pub(crate) fn new(max_calls: usize, max_ticks: u64) -> Self {
-        Self { calls: 0, max_calls, max_ticks, table_bytes_left: None }
+        Self { calls: 0, max_calls, max_ticks, shared: None, gate_limit_is_tick_bound: false,
+            engine_used: false, table_bytes_left: None }
+    }
+
+    pub(crate) fn with_shared(mut self, shared: Option<&'a SolverBudget>) -> Self {
+        self.shared = shared;
+        self
     }
 
     pub(crate) fn table_bytes_left(&self) -> Option<usize> {
@@ -92,34 +125,62 @@ impl QueryBudget {
     fn used(solver: &Solver) -> u64 {
         let stats = solver.stats();
         let points = u64::try_from(stats.exhaustive_points).unwrap_or(u64::MAX);
-        stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(4)).saturating_add(points)
+        stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(TICKS_PER_GATE)).saturating_add(points)
     }
 
     pub(crate) fn solve(&mut self, solver: &mut Solver, assumptions: &[Term]) -> Result<Answer, String> {
-        let remaining = self.max_ticks.saturating_sub(Self::used(solver));
-        if self.calls == self.max_calls {
+        let before = Self::used(solver);
+        let (shared_calls, shared_ticks) = self.shared.map_or((usize::MAX, u64::MAX), SolverBudget::remaining);
+        let remaining = self.max_ticks.saturating_sub(before).min(shared_ticks);
+        if self.calls == self.max_calls || shared_calls == 0 {
             return Ok(Answer::Unknown(Unknown::Budget(Budget::Calls)));
         }
-        if remaining == 0 {
+        let affordable_gates = remaining / TICKS_PER_GATE;
+        if affordable_gates == 0 {
+            return Ok(Answer::Unknown(Unknown::Budget(Budget::Ticks)));
+        }
+        // The incremental engine snapshots its lifetime gate cap on creation.
+        // Cap it before the first check, and decline later checks rather than
+        // let the existing engine start with a gate allowance we cannot fund.
+        let gate_limit = solver.config().gate_limit;
+        if !self.engine_used {
+            self.gate_limit_is_tick_bound |= affordable_gates < gate_limit;
+            solver.config_mut().gate_limit = gate_limit.min(affordable_gates);
+        } else if gate_limit.saturating_sub(solver.stats().gates) > affordable_gates {
             return Ok(Answer::Unknown(Unknown::Budget(Budget::Ticks)));
         }
         self.calls += 1;
+        if let Some(budget) = self.shared { budget.calls.set(budget.calls.get() + 1); }
         solver.set_tick_limit(Some(remaining));
         solver.set_exhaustive_limit(EXHAUSTIVE_POINTS.min(u128::from(remaining)));
-        let answer = match solver.check_sat_assuming(assumptions) {
+        let result = solver.check_sat_assuming(assumptions);
+        // Word-level SAT/UNSAT can finish without ever creating the engine.
+        // An early engine failure may have happened even before its first gate.
+        self.engine_used |= solver.stats().sat_calls != 0 || solver.stats().gates != 0
+            || matches!(&result, SolveResult::Unknown(Reason::Internal(_) | Reason::TermLimit));
+        let spent = Self::used(solver).saturating_sub(before);
+        if let Some(budget) = self.shared { budget.ticks.set(budget.ticks.get().saturating_add(spent)); }
+        self.finish(result, spent, remaining)
+    }
+
+    fn finish(&self, result: SolveResult, spent: u64, remaining: u64) -> Result<Answer, String> {
+        // The locked sat_solver checks its budgets at term/refinement boundaries,
+        // not at each gate. Charge the actual work, but discard *every* verdict
+        // past the allowance, including a SAT witness or an UNSAT proof.
+        if spent > remaining {
+            return Ok(Answer::Unknown(Unknown::Budget(Budget::Ticks)));
+        }
+        Ok(match result {
             SolveResult::Sat(model) => Answer::Sat(model),
             SolveResult::Unsat(_) => Answer::Unsat,
             SolveResult::Unknown(Reason::Internal(error)) => return Err(format!("sat-smt: {error}")),
             SolveResult::Unknown(Reason::TickLimit) => Answer::Unknown(Unknown::Budget(Budget::Ticks)),
             SolveResult::Unknown(Reason::RefinementLimit) => Answer::Unknown(Unknown::Budget(Budget::Refinements)),
+            SolveResult::Unknown(Reason::GateLimit) if self.gate_limit_is_tick_bound => Answer::Unknown(Unknown::Budget(Budget::Ticks)),
             SolveResult::Unknown(Reason::GateLimit) => Answer::Unknown(Unknown::Budget(Budget::Gates)),
             SolveResult::Unknown(Reason::TermLimit) => Answer::Unknown(Unknown::Budget(Budget::Terms)),
             SolveResult::Unknown(Reason::Incomplete(why)) => Answer::Unknown(Unknown::Incomplete(why)),
-        };
-        if Self::used(solver) > self.max_ticks {
-            return Ok(Answer::Unknown(Unknown::Budget(Budget::Ticks)));
-        }
-        Ok(answer)
+        })
     }
 }
 
@@ -164,6 +225,54 @@ mod tests {
             }
         }
         solver
+    }
+
+    #[test]
+    fn exhausted_shared_ticks_prevent_solving_in_a_fresh_projection() -> Result<(), String> {
+        let budget = SolverBudget::new(4, 200);
+        let mut first = Queries::from_budget(pigeons(sat_smt::Config::default()),
+            QueryBudget::new(4, 10_000_000).with_shared(Some(&budget)));
+        assert!(matches!(first.solve(&[])?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
+        assert_eq!(budget.work(), (1, QueryBudget::used(&first.solver)));
+        assert_eq!(budget.remaining(), (3, 0));
+        let mut second = Queries::from_budget(Solver::new(), QueryBudget::new(4, 10_000_000).with_shared(Some(&budget)));
+        assert!(matches!(second.solve(&[])?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
+        assert_eq!(second.calls(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn backend_overrun_discards_both_sat_and_unsat() -> Result<(), String> {
+        let mut sat = Solver::new();
+        let bit = sat.declare_bool("input");
+        let result = sat.check_sat_assuming(&[bit]);
+        assert!(matches!(result, SolveResult::Sat(_)));
+        let mut unsat = pigeons(sat_smt::Config::default());
+        let contradiction = unsat.check_sat();
+        assert!(matches!(contradiction, SolveResult::Unsat(_)));
+        let budget = QueryBudget::new(1, u64::MAX);
+        for (result, spent) in [(result, QueryBudget::used(&sat)), (contradiction, QueryBudget::used(&unsat))] {
+            assert!(spent > 0);
+            assert!(matches!(budget.finish(result, spent, spent - 1)?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
+        }
+        // Exercise an actual gate-encoding overrun in the locked backend too.
+        let mut query = Queries::new(pigeons(sat_smt::Config::default()), 1, 200);
+        assert!(matches!(query.solve(&[])?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
+        assert!(QueryBudget::used(&query.solver) > 200);
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_remaining_tick_never_starts_bit_blasting() -> Result<(), String> {
+        let budget = SolverBudget::new(4, 1);
+        let mut query = Queries::from_budget(pigeons(sat_smt::Config::default()),
+            QueryBudget::new(4, 10_000_000).with_shared(Some(&budget)));
+        assert!(matches!(query.solve(&[])?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
+        assert_eq!(query.solver.stats().checks, 0);
+        assert_eq!(query.solver.stats().gates, 0);
+        assert_eq!(budget.work(), (0, 0));
+        assert_eq!(budget.remaining(), (4, 1));
+        Ok(())
     }
 
     #[test]

@@ -92,6 +92,11 @@ pub fn image() -> Vec<u8> {
         code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
         code
     };
+    let opaque_call = TEXT + 0x320;
+    let mut conditional = vec![0x8d, 0x47, 0x01, 0x0f, 0xaf, 0xc7, 0xa8, 1, 0x75, 6,
+        0xb8, 42, 0, 0, 0, 0xc3, 0x48, 0x83, 0xec, 8, 0xe8]; // if x*(x+1) is odd, call consume
+    displacement(&mut conditional, opaque_call, noop);
+    conditional.extend([0x48, 0x83, 0xc4, 8, 0xc3]);
 
     let functions = [
         (TEXT, "first_caller", caller(TEXT, DECRYPT, Some(RODATA), 6, 0x5a)),
@@ -116,6 +121,8 @@ pub fn image() -> Vec<u8> {
         (TEXT + 0x2c0, "caller_alias_frame", frame_caller(TEXT + 0x2c0, frame_alias)),
         (TEXT + 0x2e0, "caller_read_frame", frame_caller(TEXT + 0x2e0, frame_read)),
         (TEXT + 0x300, "backward_stop", vec![0xeb, 4, 0x48, 0x83, 0xc0, 1, 0xeb, 0xfa]),
+        (opaque_call, "opaque_call", conditional),
+        (TEXT + 0x350, "masked_result", vec![0x89, 0xf8, 0x83, 0xe0, 31, 0xc3]), // eax = edi & 31
     ];
     let mut strings = vec![0];
     let mut symbols = vec![0; 24];

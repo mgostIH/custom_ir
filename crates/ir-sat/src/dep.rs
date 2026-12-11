@@ -48,7 +48,7 @@ struct Run {
 }
 
 impl Run {
-    fn split(p: Projection) -> (Self, sat_smt::Solver, path::query::QueryBudget) {
+    fn split(p: Projection<'_>) -> (Self, sat_smt::Solver, path::query::QueryBudget<'_>) {
         let Projection { mut solver, query_budget, guard, outputs, imprecise, capped, uncapped, entry, inputs, entry_memory, losses, .. } = p;
         let precise = solver.not(imprecise);
         (Self { guard, precise, capped, uncapped, outputs, entry, inputs, memory: entry_memory, losses }, solver, query_budget)

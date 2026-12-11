@@ -49,6 +49,17 @@ miss:
 }";
 
 #[test]
+fn repeated_cli_queries_get_independent_solver_budgets() {
+    let fixture = Fixture::new("repeated-reach", "fn @f() -> () { entry: ret }");
+    let output = fixture.check(&["--format", "json", "--reach", "bb0", "--reach", "bb0", "--max-calls", "1"], 0);
+    let verdict: serde_json::Value = serde_json::from_str(&output).expect("JSON verdict");
+    let queries = verdict["observations"].as_array().expect("queries");
+    assert_eq!(queries.len(), 2);
+    assert!(queries.iter().all(|q| q["verdict"] == "reachable"), "{verdict}");
+    assert_eq!(verdict["solver_work"]["calls"], 2);
+}
+
+#[test]
 fn return_selector_uses_the_unique_current_exit() {
     let fixture = Fixture::new("one-return", "fn @f() -> () { entry: jump done\n done: write_reg[0,bv8] 7:bv8\n ret }");
     let r = fixture.check(&["--format","json","--assert","return:reg0 == 7"], 0);

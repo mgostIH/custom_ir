@@ -1,4 +1,4 @@
-//! Pseudo rendering over an already loaded guest; no request-time file opens.
+//! Rendering over an already loaded guest; no request-time file opens.
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, io::Write};
 
 use ir_analysis::{
@@ -7,14 +7,17 @@ use ir_analysis::{
 };
 use ir_core::provenance::Address;
 use ir_index::{WorkspaceSession, overlay::{Overlay, parse_pc}};
-use ir_report::{brief::CalleeIndex, dossier::{Image as ReportImage, Input, Supplements}};
+use ir_report::{brief::CalleeIndex, dossier::{Image as ReportImage, ImageMapping, Input, Supplements}};
 
 use crate::{eval::{Guest, Literal, cartridge_elf}, image_bytes::Image};
+use crate::format::Format;
 
 pub(crate) struct Options<'a> {
     pub target: String,
+    pub format: Format,
     pub strict: bool,
     pub verbose: bool,
+    pub smt_prune: bool,
     pub index: Option<&'a CalleeIndex>,
     pub overlay: Option<&'a Overlay>,
 }
@@ -77,6 +80,8 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, mut session: Option<&m
         Image::Pe(image) => Cow::Owned(image.origin(false)),
         Image::Elf(image) => Cow::Owned(image.origin(false)),
         Image::Real { .. } => Cow::Borrowed("startup-bound cartridge; immutable ROM except the header"),
+        Image::N64 { image, .. } if options.format == Format::IrJson => Cow::Owned(format!(
+            "startup-bound boot payload ({}, file offsets refer to normalized z64 bytes); no immutable RAM assumption", image.order)),
         Image::N64 { .. } => Cow::Borrowed("startup-bound mapped boot payload; no immutable RAM assumption"),
     };
     let pe_lifter = crate::pe::analysis_lifter(false);
@@ -90,7 +95,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, mut session: Option<&m
     let frame = FrameContract::AbiPrivateLocals;
     let roots = [entry];
     let indexed = options.index.is_some();
-    let limits = Limits { max_functions: if indexed { 1 } else { 16 }, ..Limits::default() };
+    let limits = Limits { max_functions: if indexed || options.format == Format::IrJson { 1 } else { 16 }, ..Limits::default() };
     let named = |at: Address| match image {
         Image::Pe(image) => image.functions.get(&at).map(|(name, _)| name.as_str()).or_else(|| image.imports.get(&at.pc).map(String::as_str)),
         Image::Elf(image) => image.functions.get(&at).map(|(name, _)| name.as_str()).or_else(|| image.imports.get(&at.pc).map(String::as_str)),
@@ -109,20 +114,44 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, mut session: Option<&m
         return Err(format!("no executable body at {}: {:?}", Pc::from(entry), reason.map(|d| &d.kind)));
     }
     let view = IrView::Canonical;
-    let prepared = prepare_module(&discovery, guest.abi, frame, view, None, Default::default())?;
+    let mut prepared = prepare_module(&discovery, guest.abi, frame, view, None, Default::default())?;
+    let proofs = options.smt_prune.then(|| super::smt_prune::prepare(&mut prepared, guest.abi, view, frame, &readonly,
+        Some(&roots), Default::default())).transpose()?;
     let (analysis, _) = prepared.analyze_for_report(guest.abi, 100_000, frame, &readonly)?;
     let mut names = BTreeMap::new();
     for &at in discovery.functions.keys().chain(discovery.edges().iter().map(|edge| &edge.target)) {
         if let Some(name) = named(at) { names.entry(at).or_insert_with(|| name.to_owned()); }
     }
     let reg = |id| guest.lifter.register(id).map(|desc| desc.name);
+    let mappings = if options.format == Format::IrJson {
+        match image {
+            Image::Pe(image) => image.mappings(),
+            Image::Elf(image) => image.mappings(),
+            Image::Real { bytes, .. } => {
+                if let Some(cartridge) = &guest.cartridge { super::real::cartridge_mappings(cartridge) }
+                else {
+                    [arch_gba::ARM, arch_gba::THUMB].into_iter().map(|context| ImageMapping {
+                        guest: Address { context, pc: gba_image::ROM }, file_offset: 0, len: bytes.len() as u64,
+                    }).collect()
+                }
+            }
+            Image::N64 { image, .. } => {
+                let span = image.kernel_range();
+                vec![ImageMapping { guest: image.entry, file_offset: crate::n64::image::BOOT_START as u64,
+                    len: span.end - span.start }]
+            }
+        }
+    } else { Vec::new() };
     let input = Input {
         module, isa, abi_name: guest.abi.name, abi: guest.abi,
-        image: ReportImage { origin: &origin, digest: Some(image.digest()), mappings: &[], readonly: &readonly },
+        image: ReportImage { origin: &origin, digest: Some(image.digest()), mappings: &mappings, readonly: &readonly },
         discovery: &discovery, view, functions: &prepared.functions, provenance: &prepared.provenance, analysis: &analysis,
         memory: ir_passes::MemoryContract::Normal, frame, limits,
         supplements: Supplements { names: Some(&names), reg_names: Some(&reg), index: options.index,
             report_roots: Some(&roots), ..Default::default() },
     };
-    super::write_pseudo(out, &input, options.strict, options.verbose, options.overlay)
+    if options.format == Format::IrJson { return ir_report::ir_json::write(out, &input).map_err(|e| e.to_string()); }
+    super::write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
+        strict: options.strict, verbose: options.verbose, proofs: proofs.as_ref(), ..Default::default()
+    }, options.overlay)
 }

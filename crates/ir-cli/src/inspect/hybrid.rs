@@ -642,6 +642,7 @@ pub(super) fn run(
             |_, address| program.decode(address, &Gba), false)?;
     }
     match options.format {
+        Format::IrJson => Ok(()),
         Format::Dossier => structured::write(out, &captures, &digest, &discovered, &observations, &module, &memory)
             .map_err(io_err),
         Format::Brief | Format::Pseudo => writeln!(out, "Recorded hardware evidence (capture-correlated canonical GBA L1): {} CPU bus events, {} correlated; {} DMA transactions; IRQ enter/return {}/{}",

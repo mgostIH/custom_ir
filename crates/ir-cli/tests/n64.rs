@@ -122,6 +122,28 @@ fn fixture_bounds_code_and_preserves_jal_slot() -> Result<(), String> {
 }
 
 #[test]
+fn ir_json_exports_live_exhaustive_switch_targets_without_index() -> Result<(), Box<dyn std::error::Error>> {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["n64", "--fixture", "--root-only", "--format", "ir-json"]).output()?;
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let ir: Value = serde_json::from_slice(&run.stdout)?;
+    let root = &ir["functions"][0];
+    assert!(root["indexed_indirect_sites"].is_null());
+    let dispatch_pc = format!("{:#x}", DISPATCH.pc);
+    let to = CASES.map(|target| json!({"pc":format!("{:#x}", target.pc),"context":target.context.0}));
+    let jump = root["live_indirect_jumps"].as_array().ok_or("no live jump inventory")?.iter()
+        .find(|jump| jump["source"]["pc"] == dispatch_pc).ok_or("missing switch site")?;
+    assert_eq!(jump["exhaustive_targets"], json!(to));
+    assert!(jump["canonical_residual_block"].is_null());
+    let targets = root["live_indirect_edges"].as_array().ok_or("no live edges")?.iter()
+        .filter(|edge| edge["source"]["pc"] == dispatch_pc).collect::<Vec<_>>();
+    for target in to {
+        assert!(targets.iter().any(|edge| edge["target"] == target && edge["evidence"]["kind"] == "rom_static"));
+    }
+    Ok(())
+}
+
+#[test]
 fn readonly_bytes_bound_discovered_switch_cases() -> Result<(), String> {
     let bytes = image();
     let readonly = [(CODE, bytes.as_slice())];

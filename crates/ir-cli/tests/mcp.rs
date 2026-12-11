@@ -149,6 +149,89 @@ fn path_text(path: &Path) -> &str { path.to_str().expect("UTF-8 path") }
 fn output(body: &Value) -> &str { body["output"].as_str().expect("query output") }
 
 #[test]
+fn check_tools_export_ir_and_smt_prune_in_one_session() {
+    let dir = TempDir::new();
+    let elf = dir.join("session.elf");
+    fs::write(&elf, eval_elf::image()).expect("write fixture");
+    let elf = path_text(&elf);
+    let mut client = Client::start(&["--elf", elf, "--max-output-bytes", "262144"]);
+    client.initialize("2025-11-25");
+    let mut check = |tool: &str, query: &str| {
+        let response = client.tool(tool, json!({"target":"masked_result","query":query,"private_stack":true}), false);
+        assert_eq!(response["truncated"], false);
+        let json: Value = serde_json::from_str(output(&response)).expect("check verdict");
+        assert_eq!(json["format"], "custom-ir-check-v2");
+        json
+    };
+    let bounds = check("check_bounds", "return:rax");
+    assert_eq!(bounds["observations"][0]["verdict"], "complete_bounds", "{bounds}");
+    assert_eq!(bounds["observations"][0]["outer"]["unsigned"], json!([0,31]));
+    let depends = check("check_depends_on", "return:rax:rcx");
+    assert_eq!(depends["observations"][0]["verdict"], "independent", "{depends}");
+    // AND has an undefined flag read in L1, so the two-run proof (not the
+    // unread-register shortcut) establishes independence.
+    assert_eq!(depends["observations"][0]["evidence_kind"], "bounded_proof");
+    let refuted = check("check_assert", "return:rax == 0");
+    let witness = &refuted["observations"][0];
+    assert_eq!(witness["verdict"], "refuted", "{refuted}");
+    assert_eq!(witness["replayed"], true);
+    assert_ne!(witness["witness"]["values"][0], "0x0");
+    let reach = check("check_reach", "0x401355");
+    assert_eq!(reach["observations"][0]["verdict"], "reachable", "{reach}");
+    let invalid = check("check_reach", "bb999999");
+    assert_eq!(invalid["verdict"], "error", "{invalid}");
+
+    let exported = client.tool("export_ir", json!({"target":"masked_result"}), false);
+    let ir: Value = serde_json::from_str(output(&exported)).expect("L1 JSON");
+    assert_eq!(ir["ir_json_version"], 1);
+    assert_eq!(ir["functions"][0]["entry"]["pc"], "0x401350");
+    let mappings = ir["contracts"]["image"]["mappings"].as_array().expect("ELF mappings");
+    let source = ir["functions"][0]["blocks"].as_array().expect("blocks").iter()
+        .flat_map(|b| b["instructions"].as_array().expect("instructions"))
+        .flat_map(|inst| inst["provenance"].as_array().expect("provenance"))
+        .find(|src| src["pc"] == "0x401352").expect("source for and eax,31");
+    let mapping = mappings.iter().find(|m| m["address"]["pc"] == "0x401000"
+        && m["address"]["context"] == source["context"]).expect("file-backed executable PT_LOAD");
+    let file_offset = mapping["file_offset"].as_u64().expect("file offset") as usize + 0x352;
+    assert!(mapping["length"].as_u64().expect("segment length") >= 0x355);
+    let raw = fs::read(elf).expect("fixture ELF bytes");
+    let instruction = &raw[file_offset..file_offset + 3];
+    assert_eq!(source["bytes_hex"], format!("{:02x}{:02x}{:02x}", instruction[0], instruction[1], instruction[2]));
+    assert_eq!(instruction, &[0x83, 0xe0, 0x1f]);
+    assert_eq!(client.tool("export_ir", json!({"target":"masked_result"}), false), exported);
+    let ordinary = client.tool("decompile_pseudo", json!({"target":"opaque_call"}), false);
+    let pruned = client.tool("decompile_pseudo", json!({"target":"opaque_call","smt_prune":true}), false);
+    assert!(output(&ordinary).contains("consume("), "{}", output(&ordinary));
+    assert!(output(&pruned).contains("sat-smt pruned: branch @0x") && !output(&pruned).contains("consume("), "{}", output(&pruned));
+    let cli = eval_elf::invoke(&["inspect","--elf",elf,"--symbol","opaque_call","--root-only","--format","pseudo","--smt-prune"]);
+    assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+    let cli = String::from_utf8(cli.stdout).expect("pseudo UTF-8");
+    assert!(cli.contains("sat-smt pruned") && !cli.contains("consume("), "{cli}");
+    for flags in [&["--format", "brief"][..], &["--format", "pseudo", "--pseudo-strict"][..]] {
+        let mut args = vec!["inspect","--elf",elf,"--symbol","opaque_call","--smt-prune"];
+        args.extend_from_slice(flags);
+        let error = eval_elf::invoke(&args);
+        assert!(!error.status.success() && String::from_utf8_lossy(&error.stderr).contains("--smt-prune requires"), "{error:?}");
+    }
+
+    for (name, arguments) in [
+        ("check_bounds", json!({"target":"masked_result","query":"return:rax","project":elf})),
+        ("check_bounds", json!({"target":"masked_result","query":"rax","block":null})),
+        ("check_reach", json!({"target":"","query":"bb0"})),
+        ("check_reach", json!({"target":"masked_result","query":"bb0","max_ticks":u64::MAX})),
+        ("decompile_pseudo", json!({"target":"opaque_call","strict":true,"smt_prune":true})),
+    ] {
+        assert_eq!(client.request("tools/call", json!({"name":name,"arguments":arguments}))["error"]["code"], -32602);
+    }
+    client.finish();
+
+    let mut no_image = Client::start(&[]);
+    let error = no_image.tool("check_reach", json!({"target":"masked_result","query":"bb0"}), true);
+    assert!(output(&error).contains("no guest image was bound at MCP startup"));
+    no_image.finish();
+}
+
+#[test]
 fn lifecycle_and_queries_match_between_archive_and_qidx() {
     let dir = TempDir::new();
     let archive = dir.join("thumb.index");
