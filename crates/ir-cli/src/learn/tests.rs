@@ -464,12 +464,37 @@ fn o32_call_uses_same_canonical_destination_in_both_engines() -> Result<(), Stri
 }
 
 #[test]
+fn o32_call_prefers_exact_body_key_before_trying_either_alias() -> Result<(), String> {
+    let c = contract(json!({"abi":"o32","initial":0,"state":{"address":16,"width":8}}))?;
+    let raw = 0x8000_0400u64;
+    let signed = 0xffff_ffff_8000_0400u64;
+    let mut p = Program { handlers: vec![0], bodies: BTreeMap::from([
+        (0, function("call 0:bv32, 0x80000400:bv32, next\n next:\n ret")?),
+        (raw, function("write_mem[bv8, le, align=1] 16:bv32, 1:bv8\n ret")?),
+        (signed, function("write_mem[bv8, le, align=1] 16:bv32, 2:bv8\n ret")?),
+    ]), ..Default::default() };
+    for (target, dest, state) in [(raw, raw, 1), (signed, signed, 2), (signed, raw, 1)] {
+        p.bodies.insert(0, function(&format!("call 0:bv32, {target:#x}:bv64, next\n next:\n ret"))?);
+        if dest != target { p.bodies.remove(&target); }
+        let m = Machine::new(&c, &p)?;
+        assert_eq!(m.step(0, &[])?.emits, [format!("call {dest:#x}")]);
+        assert_eq!(m.step(0, &[])?.next, state);
+        assert_eq!(proved_states(&m)?, json!([0,state]));
+    }
+    Ok(())
+}
+
+#[test]
 fn relative_cells_validate_pointer_domain_and_serialize_offset_limits() -> Result<(), String> {
     let p = Program { handlers: vec![0], bodies: BTreeMap::from([(0, function("ret")?)]), ..Default::default() };
     for (abi, base, offset, width) in [
         ("aapcs", "0xffffffff", 1, 8), ("aapcs", "0xffffffff", 0, 16),
         ("aapcs", "0x100000000", -1, 8), ("o32", "0xffffffffffffffff", 0, 16),
         ("o32", "0x7fffffff", 0, 16),
+        ("o32", "0x7fffffff", 1, 8), ("o32", "0x80000000", -1, 8),
+        ("o32", "0xffffffff80000000", -1, 8), ("o32", "0x180000000", 0, 8),
+        ("sysv", "0x00007fffffffffff", 0, 16), ("sysv", "0x00007fffffffffff", 1, 8),
+        ("win64", "0x0000800000000000", -1, 8), ("win64", "0xffff800000000000", -1, 8),
     ] {
         let c = contract(json!({"abi":abi,"initial":0,"state":{"reg":1,"offset":offset,"width":width},"registers":{"1":base}}))?;
         let error = Machine::new(&c, &p).err().ok_or("out-of-domain relative cell was accepted")?;
@@ -489,6 +514,16 @@ fn relative_cells_validate_pointer_domain_and_serialize_offset_limits() -> Resul
 }
 
 #[test]
+fn x86_relative_ranges_accept_both_canonical_halves_up_to_their_last_byte() -> Result<(), String> {
+    let p = Program { handlers: vec![0], bodies: BTreeMap::from([(0, function(STACK_POP)?)]), ..Default::default() };
+    for (abi, base) in [("sysv", 0x0000_7fff_ffff_fffeu64), ("win64", u64::MAX - 1)] {
+        let c = contract(json!({"abi":abi,"initial":7,"state":{"reg":"rdi","offset":0,"width":16},"registers":{"rdi":base}}))?;
+        assert_eq!(Machine::new(&c, &p)?.step(7, &[])?.next, 7);
+    }
+    Ok(())
+}
+
+#[test]
 fn large_rom_charges_only_the_window_reachable_by_a_symbolic_load() -> Result<(), String> {
     let c = contract(json!({
         "initial":0,"link_register":2,"result_register":0,"state":{"address":16,"width":8},
@@ -502,6 +537,28 @@ fn large_rom_charges_only_the_window_reachable_by_a_symbolic_load() -> Result<()
     let m = Machine::new(&c, &p)?;
     assert_eq!(m.step(0, &[0x7d])?.next, 1);
     assert_eq!(m.step(1, &[0x81])?.next, 0);
+    assert_eq!(proved_states(&m)?, json!([0,1]));
+    Ok(())
+}
+
+#[test]
+fn wide_symbolic_load_reuses_admission_for_a_full_64k_rom() -> Result<(), String> {
+    let c = contract(json!({
+        "initial":0,"link_register":2,"result_register":0,"state":{"address":16,"width":8},
+        "inputs":[{"name":"page","register":1,"width":6,"domain":"full"}]
+    }))?;
+    // One word per 1 KiB window keeps the solver exercise small while every
+    // byte of the word would separately traverse the entire admission tree.
+    let f = function("%i: bv64 = read_reg[1, bv64]\n %page: bv64 = shl %i, 10:bv64\n %ptr: bv64 = add %page, 0x400000:bv64\n \
+        %word: bv64 = read_mem[bv64, le, align=1] %ptr\n \
+        %full: bv1 = eq %word, 0x0101010101010101:bv64\n %next: bv8 = select %full, 1:bv8, 0:bv8\n \
+        write_mem[bv8, le, align=1] 16:bv64, %next\n ret")?;
+    let mut rom = vec![1; 0x1_0000];
+    rom[0xfc07] = 0;
+    let p = Program { handlers: vec![0], bodies: BTreeMap::from([(0, f)]), immutable: vec![(0x400000, rom)] };
+    let m = Machine::new(&c, &p)?;
+    assert_eq!(m.step(0, &[62])?.next, 1);
+    assert_eq!(m.step(1, &[63])?.next, 0);
     assert_eq!(proved_states(&m)?, json!([0,1]));
     Ok(())
 }

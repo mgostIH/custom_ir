@@ -393,6 +393,31 @@ fn initial_n64_bytes_cannot_be_modified_as_executable_code() {
 }
 
 #[test]
+fn guest_n64_register_and_buffer_budgets_are_separate() {
+    use arch_common::Lifter;
+    use ir_core::ast::RegId;
+
+    let fixture = Fixture::new(false);
+    let rom = fixture.dir.join("fixture.z64");
+    let mut bytes = vec![0; 0x1010];
+    for (offset, word) in [(0, 0x8037_1240u32), (8, 0x8000_4200),
+        (0x1000, 0x03e0_0008), (0x1004, 0x9082_0000)] { // jr $ra; lbu $v0,0($a0)
+        bytes[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    fs::write(&rom, bytes).expect("N64 fixture");
+    let bindings: Vec<_> = (0..68).filter(|id| ![4, 29, 31, 34].contains(id)) // buffer, SP, LR, PC
+        .map(|id| format!("{}=0", arch_mips::Vr4300.register(RegId(id)).expect("O32 register").name))
+        .collect();
+    let args: Vec<_> = ["eval", "--n64", text(&rom), "--entry", "0x80004200", "--buf-hex", "a0=2a", "--format", "json"]
+        .into_iter().chain(bindings.iter().flat_map(|b| ["--reg", b.as_str()])).collect();
+    let run = fixture::invoke(&args);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let result: Value = serde_json::from_slice(&run.stdout).expect("N64 verdict");
+    assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
+    assert_eq!(result["final_regs"]["$v0"], "0x2a", "{result}");
+}
+
+#[test]
 fn forced_target_without_summary_uses_lifted_inputs_and_skips_unknown_arguments() {
     let fixture = Fixture::new(true);
     fixture.rewrite_index(|archive| {

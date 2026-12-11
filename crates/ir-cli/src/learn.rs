@@ -78,21 +78,29 @@ fn resolve_cell(coords: Coordinates<'_>, width: u16, abi: Option<wire::Abi>, reg
             let base = *regs.get(&id).ok_or("relative cell requires an explicit initial value in registers")?;
             let a = abi.map(wire::Abi::frame);
             let word = a.map_or(Width::B64, |a| a.pointer_displacement.word_width(a.pointer_width));
-            if base > mask(word) && !(abi == Some(wire::Abi::O32) && sign_extend_word(base) == base) {
+            let o32 = abi == Some(wire::Abi::O32);
+            if base > mask(word) && !(o32 && sign_extend_word(base) == base) {
                 return Err("relative cell base exceeds the ABI pointer width".into());
             }
-            let encoded = u64::try_from(i128::from(base & mask(word)) + offset)
-                .map_err(|_| "relative cell address overflows")?;
-            let end = Cell { address: encoded, width }.end()?;
-            if end > mask(word) {
+            let start = u64::try_from(i128::from(base) + offset)
+                .map_err(|_| "relative cell address overflows the ABI address space")?;
+            let end = Cell { address: start, width }.end().map_err(|_| "relative cell extent overflows the ABI address space")?;
+            if o32 {
+                // The lifter adds the displacement to the actual 64-bit GPR.
+                // Keep its zero- or sign-extended representation unchanged.
+                if base >> 31 != start >> 31 || start >> 31 != end >> 31 {
+                    return Err("relative cell crosses the ABI address gap or exceeds the ABI pointer width".into());
+                }
+            } else if matches!(abi, Some(wire::Abi::Sysv | wire::Abi::Win64)) {
+                if ![base, start, end].into_iter().all(arch_x86::canonical)
+                    || base >> 47 != start >> 47 || start >> 47 != end >> 47
+                {
+                    return Err("relative cell exceeds the ABI canonical address range".into());
+                }
+            } else if end > mask(word) {
                 return Err("relative cell exceeds the ABI pointer width".into());
             }
-            if abi == Some(wire::Abi::O32) {
-                if (encoded ^ end) & 0x8000_0000 != 0 { return Err("relative cell crosses the ABI address gap".into()); }
-                sign_extend_word(encoded)
-            } else {
-                encoded
-            }
+            start
         }
         (None, None, None, Some(reg)) => {
             let id = RegId(reg.resolve(abi)?);
@@ -471,6 +479,14 @@ fn call_address(abi: Option<wire::Abi>, mut addr: Address) -> Address {
     addr
 }
 
+fn call_alias(abi: Option<wire::Abi>, addr: Address) -> Option<Address> {
+    if abi != Some(wire::Abi::O32) { return None; }
+    let signed = sign_extend_word(addr.pc);
+    let unsigned = u64::from(addr.pc as u32);
+    let alias = if addr.pc == unsigned { signed } else if addr.pc == signed { unsigned } else { return None; };
+    (alias != addr.pc).then_some(Address { pc: alias, ..addr })
+}
+
 fn key(abi: Option<wire::Abi>, addr: Address) -> u64 {
     if abi == Some(wire::Abi::Aapcs) {
         addr.pc | u64::from(addr.context == arch_gba::THUMB)
@@ -540,8 +556,7 @@ impl<'a> Machine<'a> {
         }
         if setup.targets.is_empty() {
             for &pc in p.bodies.keys() {
-                let at = call_address(c.abi, Address { pc, context: ContextId(0) });
-                if setup.targets.insert(at, pc).is_some() { return Err("duplicate ABI code address".into()); }
+                setup.targets.insert(Address { pc, context: ContextId(0) }, pc);
             }
             if setup.entry.is_some() {
                 setup.tails.extend(p.handlers.iter().map(|&pc| (Address { pc, context: ContextId(0) }, pc)));
@@ -551,7 +566,7 @@ impl<'a> Machine<'a> {
             let addr = if setup.lifted {
                 c.abi.and_then(|a| (a.frame().code_pointer)(pc)).unwrap_or(Address { pc, context: ContextId(0) })
             } else {
-                call_address(c.abi, Address { pc, context: ContextId(0) })
+                Address { pc, context: ContextId(0) }
             };
             setup.targets.entry(addr).or_insert(pc);
         }
@@ -609,7 +624,7 @@ impl<'a> Machine<'a> {
             }
             let start = *registers.entry(stack.sp).or_insert(STACK_SP);
             stack.after(start)?;
-            if setup.targets.keys().any(|at| at.pc == STACK_RETURN)
+            if p.bodies.contains_key(&STACK_RETURN) || setup.targets.keys().any(|at| at.pc == STACK_RETURN)
                 || p.immutable.iter().chain(&setup.initial_data)
                     .any(|(b, d)| overlaps_span(Cell { address: STACK_RETURN, width: 8 }, STACK_RETURN, *b, d))
             {
@@ -674,8 +689,8 @@ impl<'a> Machine<'a> {
                     open.insert(format!("indirect at {pc:#x} bb{n}"));
                     continue;
                 };
-                let addr = call_address(c.abi, addr);
-                let Some(&dest) = setup.targets.get(&addr) else {
+                let Some(&dest) = setup.targets.get(&addr)
+                    .or_else(|| call_alias(c.abi, addr).and_then(|alias| setup.targets.get(&alias))) else {
                     open.insert(format!("{:#x}", key(c.abi, addr)));
                     continue;
                 };

@@ -279,6 +279,8 @@ fn store(t: &mut Terms, mut ram: Term, addr: Term, data: Term, endian: Endian) -
 struct Rom<'a> {
     spans: &'a [(u64, Vec<u8>)],
     windows: BTreeMap<(usize, usize, usize), RomId>,
+    complete: BTreeSet<(usize, usize, usize)>,
+    overlaps: BTreeMap<Term, bool>,
     remaining: usize,
 }
 
@@ -370,36 +372,55 @@ impl Oracle {
         let mut byte = t.select(p.ram, addr);
         // Only windows intersecting this path's actual load addresses are
         // charged. Writes check complete span bounds without materializing ROM.
-        for (index, (base, data)) in rom.spans.iter().enumerate().rev() {
-            if data.is_empty() { continue; }
-            let mut work = vec![(0, data.len())];
-            while let Some((start, len)) = work.pop() {
-                let at = base + start as u64;
-                let t = self.q.terms();
-                let inside = in_span(t, addr, at, len);
-                let key = (index, start, len);
-                if let Some(&table) = rom.windows.get(&key) {
-                    let v = t.rom_read(table, addr, 1, sat_smt::Endian::Little);
-                    byte = t.ite(inside, v, byte);
-                    continue;
-                }
-                let reaches = t.and2(p.guard, inside);
-                if !self.feasible(reaches)? { continue; }
-                if len > 1024 {
-                    let half = len / 2;
-                    work.push((start + half, len - half));
-                    work.push((start, half));
-                    continue;
-                }
-                rom.remaining = rom.remaining.checked_sub(len).ok_or("immutable byte budget exceeded")?;
-                let t = self.q.terms();
-                let table = t.add_rom(RomTable::new(at, &data[start..start + len]));
-                rom.windows.insert(key, table);
-                let v = t.rom_read(table, addr, 1, sat_smt::Endian::Little);
-                byte = t.ite(inside, v, byte);
+        for (index, (_, data)) in rom.spans.iter().enumerate().rev() {
+            if !data.is_empty() {
+                self.overlay_rom(p.guard, addr, rom, (index, 0, data.len()), &mut byte)?;
             }
         }
         Ok(byte)
+    }
+
+    // A fully materialized subtree needs no more admission queries, even at
+    // different load addresses. For partial trees, reuse the exact overlap
+    // query (including the path guard).
+    fn overlay_rom(&mut self, guard: Term, addr: Term, rom: &mut Rom<'_>,
+        key: (usize, usize, usize), byte: &mut Term,
+    ) -> Result<bool, String> {
+        let (index, start, len) = key;
+        let (base, data) = &rom.spans[index];
+        let at = base + start as u64;
+        let t = self.q.terms();
+        if let Some(&table) = rom.windows.get(&key) {
+            let inside = in_span(t, addr, at, len);
+            let v = t.rom_read(table, addr, 1, sat_smt::Endian::Little);
+            *byte = t.ite(inside, v, *byte);
+            return Ok(true);
+        }
+        if !rom.complete.contains(&key) {
+            let inside = in_span(t, addr, at, len);
+            let reaches = t.and2(guard, inside);
+            let hit = if let Some(&hit) = rom.overlaps.get(&reaches) { hit } else {
+                let hit = self.feasible(reaches)?;
+                rom.overlaps.insert(reaches, hit);
+                hit
+            };
+            if !hit { return Ok(false); }
+        }
+        if len <= 1024 {
+            rom.remaining = rom.remaining.checked_sub(len).ok_or("immutable byte budget exceeded")?;
+            let t = self.q.terms();
+            let table = t.add_rom(RomTable::new(at, &data[start..start + len]));
+            rom.windows.insert(key, table);
+            let inside = in_span(t, addr, at, len);
+            let v = t.rom_read(table, addr, 1, sat_smt::Endian::Little);
+            *byte = t.ite(inside, v, *byte);
+            return Ok(true);
+        }
+        let half = len / 2;
+        let left = self.overlay_rom(guard, addr, rom, (index, start, half), byte)?;
+        let right = self.overlay_rom(guard, addr, rom, (index, start + half, len - half), byte)?;
+        if left && right { rom.complete.insert(key); }
+        Ok(left && right)
     }
 
     fn stack_entry(&mut self, abi: StackReturn, p: &Path, expected: u64, rom: &mut Rom<'_>)
@@ -518,7 +539,13 @@ impl Oracle {
                 return Err("immutable image range wraps".into());
             }
         }
-        let mut rom = Rom { spans: c.immutable, windows: BTreeMap::new(), remaining: limits.max_table_cells };
+        let mut rom = Rom {
+            spans: c.immutable,
+            windows: BTreeMap::new(),
+            complete: BTreeSet::new(),
+            overlaps: BTreeMap::new(),
+            remaining: limits.max_table_cells,
+        };
         let zero = t.bv_u64(0, 64);
         let frame = Frame {
             pc: c.entry,

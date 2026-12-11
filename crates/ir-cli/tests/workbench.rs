@@ -231,6 +231,25 @@ fn learn_initial_image_data_is_opt_in_and_resets_each_tick() {
 }
 
 #[test]
+fn learn_reserves_stack_sentinel_even_in_unadmitted_image_segments() {
+    let dir = Temp::new();
+    let machine = dir.write("state.json", json!({
+        "initial":0, "entry":"mutate_initial", "state":{"register":"rax","width":8}
+    }).to_string());
+    for (flags, name) in [(7u32, "rwx.elf"), (6, "rw.elf"), (1, "x.elf")] {
+        let mut elf = fixture::image();
+        let header = 64 + 56; // Move the unrelated second PT_LOAD to just below the sentinel.
+        let pc = 0x7fff_ff00_0000u64 - 0x1000;
+        elf[header + 4..header + 8].copy_from_slice(&flags.to_le_bytes());
+        elf[header + 16..header + 24].copy_from_slice(&pc.to_le_bytes());
+        elf[header + 24..header + 32].copy_from_slice(&pc.to_le_bytes());
+        elf[header + 40..header + 48].copy_from_slice(&0x2000u64.to_le_bytes()); // Sentinel in zero fill.
+        let elf = dir.write(name, elf);
+        rejected(&["learn", path(&machine), "--elf", path(&elf)], "sentinel overlaps the mapped image");
+    }
+}
+
+#[test]
 fn learn_raw_boot_image_infers_o32_and_executes_return_delay_slot() {
     let dir = Temp::new();
     let mut rom = vec![0; 0x1008];
@@ -247,6 +266,26 @@ fn learn_raw_boot_image_infers_o32_and_executes_return_delay_slot() {
     assert_eq!(learned["contract"]["abi"], "o32");
     assert_eq!(learned["equivalence"], "unsat-lifted-ir");
     assert_eq!(learned["machine"]["states"], json!([0,1]));
+}
+
+#[test]
+fn learn_o32_relative_cell_uses_the_lifted_memory_address() {
+    let dir = Temp::new();
+    let mut rom = vec![0; 0x1010];
+    for (at, word) in [(0, 0x8037_1240u32), (8, 0x8000_0400), (0x1000, 0x30a2_0001), // andi $v0,$a1,1
+        (0x1004, 0x03e0_0008), (0x1008, 0xa082_0001)] { // jr $ra; sb $v0,1($a0)
+        rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    let rom = dir.write("fixture.z64", rom);
+    for base in ["0x80000400", "0xffffffff80000400"] {
+        let machine = dir.write("relative.json", json!({
+            "initial":0, "entry":"0x80000400", "state":{"reg":"a0","offset":1,"width":8},
+            "registers":{"a0":base}, "inputs":[{"name":"byte","register":"a1","width":8,"range":[0,1]}]
+        }).to_string());
+        let learned = json_output(&["learn", path(&machine), "--n64", path(&rom), "--format", "json"]);
+        assert_eq!(learned["equivalence"], "unsat-lifted-ir");
+        assert_eq!(learned["machine"]["states"], json!([0,1]));
+    }
 }
 
 #[test]

@@ -75,6 +75,12 @@ fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: bool) -> Res
     if c.abi.is_some_and(|declared| declared != abi) { return Err(format!("image requires ABI {}", abi.frame().name)); }
     c.abi = Some(abi);
     c.big_endian |= abi == wire::Abi::O32;
+    let sentinel_mapped = match image {
+        Image::Elf(exe) => exe.bytes(STACK_RETURN).is_some(),
+        Image::Pe(exe) => exe.byte_span(STACK_RETURN).is_some(),
+        Image::Real { .. } | Image::N64 { .. } => false,
+    };
+    if sentinel_mapped { return Err("stack return sentinel overlaps the mapped image".into()); }
     let elf = eval::cartridge_elf(image)?;
     let guest = Guest::new(image, elf.as_ref())?;
     let mut config = guest.config(10_000, mxcsr, initial_data)?;

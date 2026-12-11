@@ -138,8 +138,8 @@ impl SingleOptions {
     pub(super) fn validate(&self) -> Result<(), String> {
         self.entry.validate()?;
         bounded("max_steps", self.max_steps, MAX_STEPS)?;
-        if self.regs.len().saturating_add(self.buffers.len()) > MAX_REGS || self.buffers.len() > MAX_BUFFERS || self.inspect_mem.len() > MAX_INSPECTIONS {
-            return Err(format!("at most {MAX_REGS} combined register bindings, {MAX_BUFFERS} buffers, and {MAX_INSPECTIONS} memory inspections are allowed"));
+        if self.regs.len() > MAX_REGS || self.buffers.len() > MAX_BUFFERS || self.inspect_mem.len() > MAX_INSPECTIONS {
+            return Err(format!("at most {MAX_REGS} registers, {MAX_BUFFERS} buffers, and {MAX_INSPECTIONS} memory inspections are allowed"));
         }
         for (reg, value) in &self.regs { name(reg)?; value.validate()?; }
         for (reg, buffer) in &self.buffers { name(reg)?; buffer.size()?; }
@@ -1094,6 +1094,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     if let Some(path) = ir {
         if image.is_set() || seen.iter().any(|flag| !matches!(flag.as_str(), "--ir" | "--abi" | "--max-steps" | "--format")) {
             return Err("--ir cannot be combined with guest image or execution options".into());
+        }
+        if single.regs.len().saturating_add(single.buffers.len()) > MAX_REGS {
+            return Err(format!("at most {MAX_REGS} combined register bindings are allowed"));
         }
         single.entry = Literal::Number(0);
         single.validate()?;
