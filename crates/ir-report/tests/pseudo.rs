@@ -1166,8 +1166,30 @@ fn observer_site(source: u64, kind: SiteKind, targets: &[Address]) -> IndirectRe
 }
 
 #[test]
-fn snapshot_only_relay_cycle_keeps_saved_rbx_and_carry_when_it_reaches_a_barrier() {
-    let fixture = Fixture::new("fn @caller() -> () {
+fn snapshot_only_trap_preserves_caller_spill_and_carry_only_without_abi_elisions() {
+    let fixture = indexed_spill_caller();
+    let index = observer_index(vec![FunctionSummary {
+        entry: CALLEE.into(),
+        effects: ir_index::EffectFlags { trap: true, ..Default::default() },
+        ..Default::default()
+    }]);
+    for (frame, strict, keep) in [
+        (FrameContract::AbiPrivateLocals, false, false),
+        (FrameContract::StrictFlatMemory, false, true),
+        (FrameContract::AbiPrivateLocals, true, true),
+    ] {
+        let text = fixture.render_frame(
+            &PseudoOptions { strict, ..PseudoOptions::default() },
+            MemoryContract::Normal, None, Some(&index), frame,
+        );
+        assert_eq!(text.lines().any(|line| line.contains("*(bv64*)(") && line.contains("@0x1008")), keep, "{text}");
+        let carry = if strict { "write_reg[cf, bv1] 1:bv1;" } else { "cf:bv1 = 0x1:bv1;" };
+        assert_eq!(text.contains(carry), keep, "{text}");
+    }
+}
+
+fn indexed_spill_caller() -> Fixture {
+    Fixture::new("fn @caller() -> () {
 entry:
     %sp: bv64 = read_reg[4, bv64]
     %slot: bv64 = add %sp, 16:bv64
@@ -1184,7 +1206,12 @@ done:
     %pop: bv64 = add %sp, 8:bv64
     write_reg[4, bv64] %pop
     indirect_jump 0:bv32, %ret
-}").pc(inst(0, 3), 0x1008);
+}").pc(inst(0, 3), 0x1008)
+}
+
+#[test]
+fn snapshot_only_relay_cycle_keeps_saved_rbx_and_carry_when_it_reaches_a_barrier() {
+    let fixture = indexed_spill_caller();
     let relay = address(0x2100);
     let leaf = address(0x2200);
     for barrier in [false, true] {

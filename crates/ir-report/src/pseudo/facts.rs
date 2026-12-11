@@ -371,7 +371,10 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
         while let Some(entry) = work.pop() {
             let Some(row) = index.summary(entry) else { continue; };
             let e = &row.effects;
-            if e.barrier || e.device_read || e.device_write || e.trap {
+            // Under the ABI premise, a callee's machine fault does not observe
+            // the caller's private frame or volatile flags. Barriers and device
+            // accesses remain observers; outside that premise traps do too.
+            if e.barrier || e.device_read || e.device_write || (!abi_elisions(input) && e.trap) {
                 observers.insert(entry);
                 continue;
             }
