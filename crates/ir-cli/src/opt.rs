@@ -50,7 +50,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     }
     let proofs = if seen.contains("--smt-prune") { prune(&mut f)? } else { FunctionProofs::default() };
     match format {
-        Format::Ir => writeln!(out, "{f}").map_err(|e| e.to_string()),
+        Format::Ir => writeln!(out, "// Contract: standalone-ir; verified L1, no image or ABI assumptions.\n{f}").map_err(|e| e.to_string()),
         Format::Pseudo | Format::IrJson => report(f, format, proofs, out),
     }
 }
@@ -79,8 +79,11 @@ fn prune(f: &mut Function) -> Result<FunctionProofs, String> {
             block.term.visit_operands_mut(replace);
         }
     }
-    if !branches.is_empty() || !plan.constants.is_empty() { simplify::simplify(f)?; }
     verify(f)?;
+    if !branches.is_empty() || !plan.constants.is_empty() {
+        simplify::simplify(f)?;
+        verify(f)?;
+    }
     Ok(FunctionProofs { branches, ..Default::default() })
 }
 

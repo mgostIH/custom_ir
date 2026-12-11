@@ -82,6 +82,7 @@ fn opt_rewrites_mba_and_prunes_opaque_branch_with_identical_eval() {
     f.blocks[2].insts = relifted;
     let input = dir.write("input.ir", f.to_string());
     let original = checked(&["opt", path(&input)]);
+    assert!(original.starts_with(b"// Contract: standalone-ir; verified L1"));
     let parse = |bytes| ir_core::text::parse(std::str::from_utf8(bytes).expect("output UTF-8")).expect("output IR");
     assert_eq!(parse(&original), f);
     let simplified = checked(&["opt", path(&input), "--simplify", "--cse", "--saturate", "--smt-prune"]);
@@ -292,8 +293,8 @@ fn learn_matched_cartridge_infers_aapcs_and_handles_thumb_interwork() {
     ].into_iter().enumerate() {
         for (j, value) in section.into_iter().enumerate() { word(&mut elf, 0x190 + (i + 1) * 40 + j * 4, value); }
     }
-    let mut rom = vec![0; 0x104];
-    rom[0x100..].copy_from_slice(&code);
+    let mut rom = vec![0; 0x2_0000];
+    rom[0x100..0x104].copy_from_slice(&code);
     dir.write("pokeemerald.elf", elf);
     dir.write("pokeemerald.gba", rom);
     let machine = dir.write("state.json", json!({
@@ -304,4 +305,74 @@ fn learn_matched_cartridge_infers_aapcs_and_handles_thumb_interwork() {
     assert_eq!(learned["contract"]["abi"], "aapcs");
     assert_eq!(learned["equivalence"], "unsat-lifted-ir");
     assert_eq!(learned["machine"]["states"], json!([0,1]));
+}
+
+#[test]
+fn learn_decimal_entry_string_matches_numeric_entry_in_both_source_modes() {
+    let dir = Temp::new();
+    let elf = dir.write("fixture.elf", fixture::image());
+    dir.write("tick.ir", "fn @tick() -> () { entry:\n write_mem[bv8, le, align=1] 16:bv64, 1:bv8\n ret\n}");
+    for (c, source) in [
+        (json!({"initial":0, "state":{"register":"rax","width":8}}), vec!["--elf", path(&elf)]),
+        (json!({"initial":0,"state":{"address":16,"width":8},"link_register":1,"result_register":0,"bodies":{"4198976":"tick.ir"}}), Vec::new()),
+    ] {
+        let run = |entry| {
+            let mut cfg = c.clone();
+            cfg["entry"] = entry;
+            let machine = dir.write("decimal.json", cfg.to_string());
+            let out = json_output(&[&["learn", path(&machine), "--format", "json"], source.as_slice()].concat());
+            out["machine"].clone()
+        };
+        assert_eq!(run(json!(4198976)), run(json!("4198976")));
+    }
+}
+
+#[test]
+fn eval_standalone_has_no_guest_return_boundary_or_stack() {
+    let dir = Temp::new();
+    for (ir, verdict) in [
+        ("fn @jump() -> () { entry:\n indirect_jump 0:bv32, 0x7ffefffffff0:bv64\n}", "UnmodeledCall"),
+        ("fn @stack() -> bv64 { entry:\n %x: bv64 = read_mem[bv64, le, align=8] 0x7fff00000008:bv64\n ret %x\n}", "UnmappedRead"),
+    ] {
+        let file = dir.write("boundary.ir", ir);
+        assert_eq!(json_output(&["eval","--ir",path(&file),"--format","json"])["verdict"]["kind"], verdict);
+    }
+}
+
+#[test]
+fn eval_standalone_position_has_precedence_and_bindings_share_the_register_cap() {
+    let dir = Temp::new();
+    let f = dir.write("args.ir", "fn @params(%p1: bv8, %p0: bv8) -> bv8 { entry:\n ret %p1\n}");
+    let prefix = ["eval","--ir",path(&f),"--format","json"];
+    for (keys, first) in [(["p0=1","p1=2"], "0x1"), (["0=1","1=2"], "0x1"), (["%p0=1","%p1=2"], "0x2")] {
+        assert_eq!(json_output(&[&prefix[..], &["--arg",keys[0],"--arg",keys[1]]].concat())["return_values"], json!([first]));
+    }
+    let f = dir.write("bindings.ir", "fn @f() -> () { entry:\n write_reg[5, bv8] 1:bv8\n ret\n}");
+    rejected(&["eval","--ir",path(&f),"--reg","r5=256"], "register r5:");
+    rejected(&["eval","--ir",path(&f),"--buf","r5=1"], "requires a 32- or 64-bit pointer register");
+    let bindings: Vec<_> = (0..64).map(|id| format!("r{id}=0")).collect();
+    let args: Vec<_> = ["eval","--ir",path(&f),"--buf","r64=1"].into_iter()
+        .chain(bindings.iter().flat_map(|b| ["--reg",b.as_str()])).collect();
+    rejected(&args, "64 combined register bindings");
+}
+
+#[test]
+fn opt_smt_prune_alone_preserves_surviving_join_arguments_and_emits_verified_l1() {
+    let dir = Temp::new();
+    let f = dir.write("join.ir", "fn @join(%x: bv8) -> bv8 { entry:
+        %y: bv8 = add %x, 1:bv8
+        %p: bv8 = mul %x, %y
+        %odd: bv1 = trunc[bv1] %p
+        br_if %odd, join(99:bv8), live
+    live:
+        jump join(%x)
+    join(%v: bv8):
+        ret %v
+    }");
+    let optimized = checked(&["opt",path(&f),"--smt-prune"]);
+    let body = ir_core::text::parse(std::str::from_utf8(&optimized).expect("IR text")).expect("parse output");
+    ir_core::verify::verify(&body).expect("verify output");
+    assert!(!body.blocks.iter().any(|b| matches!(b.term, Term::BranchIf { .. })));
+    let output = dir.write("pruned.ir", optimized);
+    assert_eq!(json_output(&["eval","--ir",path(&output),"--arg","p0=5","--format","json"])["return_values"], json!(["0x5"]));
 }

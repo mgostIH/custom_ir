@@ -514,7 +514,7 @@ fn source(site: Site, at: Address) -> Provenance {
 #[test]
 fn symbolic_sentinel_cannot_name_code_or_readonly_image() -> Result<(), String> {
     let sandbox = abi(32);
-    let sentinel = ir_eval::sandbox::initial_state(&sandbox, ENTRY)?.return_to;
+    let sentinel = ir_eval::sandbox::initial_state(&sandbox, ENTRY)?.return_to.ok_or("missing guest sentinel")?;
     let f = parse(
         "fn @returned() -> () { entry:\n write_reg[3, bv32] 1:bv32\n %lr: bv32 = read_reg[14, bv32]\n indirect_jump 3:bv32, %lr\n }",
     )?;
@@ -789,7 +789,7 @@ fn stop_detects_delay_slot_wrapping_in_the_address_width() -> Result<(), String>
 #[test]
 fn sentinel_is_reserved_against_half_open_instruction_byte_ranges() -> Result<(), String> {
     let sandbox = abi(32);
-    let sentinel = ir_eval::sandbox::initial_state(&sandbox, ENTRY)?.return_to;
+    let sentinel = ir_eval::sandbox::initial_state(&sandbox, ENTRY)?.return_to.ok_or("missing guest sentinel")?;
     let f = parse(
         "fn @returned() -> () { entry:\n write_reg[3, bv32] 1:bv32\n %lr: bv32 = read_reg[14, bv32]\n indirect_jump 3:bv32, %lr\n }",
     )?;

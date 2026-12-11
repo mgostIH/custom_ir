@@ -505,12 +505,12 @@ fn encode(
     let mut fixed = config.fixed_regs.clone();
     let abi = match (&initial, config.abi) {
         (Some(state), Some((abi, _))) => {
-            sandbox::check_return_provenance(provenance, state.return_to, abi.addr_bits)?;
+            let target = state.return_to.ok_or("missing sandbox return boundary")?;
+            let pointer = state.return_pointer.ok_or("missing sandbox return pointer")?;
+            sandbox::check_return_provenance(provenance, target, abi.addr_bits)?;
             if config.readonly.is_some_and(|image| {
                 image.ranges().iter().any(|&(base, bytes)| {
-                    state
-                        .return_to
-                        .pc
+                    target.pc
                         .checked_sub(base)
                         .is_some_and(|offset| offset < bytes.len() as u64)
                 })
@@ -526,11 +526,7 @@ fn encode(
                 }
                 fixed.insert(reg, bits.clone());
             }
-            Some(ReturnAbi {
-                config: abi,
-                target: state.return_to,
-                pointer: state.return_pointer,
-            })
+            Some(ReturnAbi { config: abi, target, pointer })
         }
         _ => None,
     };

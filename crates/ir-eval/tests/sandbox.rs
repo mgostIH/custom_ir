@@ -729,7 +729,7 @@ fault:
 fn rejects_a_sentinel_that_resolves_to_code() -> Result<(), String> {
     let config = abi(32);
     let entry = at(0x1000);
-    let sentinel = initial_state(&config, entry)?.return_to;
+    let sentinel = initial_state(&config, entry)?.return_to.ok_or("missing guest sentinel")?;
     let function = parse(&format!(
         "fn @jump() -> () {{\nentry:\n indirect_jump 3:bv32, {}:bv32\n}}",
         sentinel.pc
@@ -789,7 +789,7 @@ entry:
     assert_eq!(run.verdict, Verdict::Returned);
     assert_eq!(run.state.registers[&SP], start.registers[&SP]);
     let slot = start.registers[&SP].low_u64() - 16;
-    let raw = (start.return_pointer as u32).to_be_bytes();
+    let raw = (start.return_pointer.ok_or("missing guest return pointer")? as u32).to_be_bytes();
     assert_eq!(run.state.memory.read_memory(slot, 4), Some(raw.as_slice()));
     Ok(())
 }
@@ -979,7 +979,7 @@ fn prepared_bindings_reject_conflicting_initial_registers() -> Result<(), String
 fn resolved_callee_cannot_contain_the_reserved_sentinel() -> Result<(), String> {
     let config = abi(32);
     let entry = at(0x1000);
-    let sentinel = initial_state(&config, entry)?.return_to;
+    let sentinel = initial_state(&config, entry)?.return_to.ok_or("missing guest sentinel")?;
     let callee = ResolvedFunction {
         function: Arc::new(parse(&format!(
             "fn @callee() -> () {{ entry:\n indirect_jump 3:bv32, {}:bv32\n }}",

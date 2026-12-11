@@ -111,7 +111,36 @@ pub enum Location {
 pub enum ReturnAddress {
     Link(RegId),
     Interwork { reg: RegId, arm: ContextId, thumb: ContextId },
-    Stack { sp: RegId, width: Width, endian: Endian, context: ContextId },
+    Stack(StackReturn),
+}
+
+#[derive(Clone, Copy)]
+pub struct StackReturn {
+    pub sp: RegId,
+    pub width: Width,
+    pub endian: Endian,
+    pub context: ContextId,
+    pub adjust: u16,
+    pub alignment: u16,
+    pub sentinel: u64,
+}
+
+impl StackReturn {
+    fn validate(self) -> Result<(), String> {
+        if self.width != Width::B64 || self.adjust < self.width.bits() / 8 || !self.alignment.is_power_of_two() {
+            return Err("unsupported ABI stack return configuration".into());
+        }
+        Ok(())
+    }
+
+    pub fn after(self, entry: u64) -> Result<u64, String> {
+        self.validate()?;
+        let after = entry.checked_add(u64::from(self.adjust)).ok_or("ABI stack pointer wraps on return")?;
+        if !after.is_multiple_of(u64::from(self.alignment)) {
+            return Err("misaligned ABI stack entry".into());
+        }
+        Ok(after)
+    }
 }
 
 impl ReturnAddress {
@@ -121,26 +150,21 @@ impl ReturnAddress {
             Self::Link(_) => Address { pc: token, context },
             Self::Interwork { arm, .. } if token & 1 == 0 => Address { pc: token & !3, context: arm },
             Self::Interwork { thumb, .. } => Address { pc: token & !1, context: thumb },
-            Self::Stack { context, .. } => Address { pc: token, context },
+            Self::Stack(stack) => Address { pc: token, context: stack.context },
         }
     }
 
-    fn token(self, t: &mut Terms, p: &Path, rom: &[RomId]) -> Term {
-        let zero = t.bv_u64(0, 64);
+    fn link_token(self, regs: &BTreeMap<RegId, Term>, zero: Term) -> Term {
         match self {
-            Self::Link(reg) | Self::Interwork { reg, .. } => *p.regs.get(&reg).unwrap_or(&zero),
-            Self::Stack { sp, width, endian, .. } => {
-                let addr = *p.regs.get(&sp).unwrap_or(&zero);
-                let word = load(t, p.ram, addr, width, endian, rom);
-                resize(t, word, 64)
-            }
+            Self::Link(reg) | Self::Interwork { reg, .. } => regs.get(&reg).copied().unwrap_or(zero),
+            Self::Stack(_) => unreachable!("a verified stack boundary supplies its own token"),
         }
     }
 
     fn matches(self, t: &mut Terms, frame: &Frame, context: Term, target: Term) -> Term {
         let (mode, pc) = match self {
             Self::Link(_) => (t.bv_u64(frame.context.0.into(), 32), frame.token),
-            Self::Stack { context, .. } => (t.bv_u64(context.0.into(), 32), frame.token),
+            Self::Stack(stack) => (t.bv_u64(stack.context.0.into(), 32), frame.token),
             Self::Interwork { arm, thumb, .. } => {
                 let bit = t.extract(frame.token, 0, 0);
                 let is_thumb = word::is_set(t, bit);
@@ -166,7 +190,8 @@ pub struct Tick<'a> {
     pub results: &'a BTreeMap<(u64, BlockId), usize>,
     pub return_address: ReturnAddress,
     pub entry_context: ContextId,
-    pub targets: &'a BTreeMap<Address, u64>,
+    pub calls: &'a BTreeMap<(u64, BlockId), (u64, ContextId)>,
+    pub continuations: &'a BTreeMap<(u64, BlockId), u64>,
     pub tails: &'a BTreeMap<Address, u64>,
     pub result: RegId,
     pub registers: &'a BTreeMap<RegId, u64>,
@@ -197,6 +222,7 @@ struct Frame {
     at: BlockId,
     context: ContextId,
     token: Term,
+    stack: Option<(Term, Term)>,
     values: HashMap<ValueId, Term>,
 }
 impl Frame {
@@ -250,20 +276,19 @@ fn store(t: &mut Terms, mut ram: Term, addr: Term, data: Term, endian: Endian) -
     }
     ram
 }
-fn load(t: &mut Terms, ram: Term, addr: Term, w: Width, endian: Endian, rom: &[RomId]) -> Term {
-    let n = u32::from(w.bits()) / 8;
-    let mut value = None;
-    for i in 0..n {
-        let a = offset(t, addr, if endian == Endian::Big { i } else { n - 1 - i });
-        let mut b = t.select(ram, a);
-        for &r in rom.iter().rev() {
-            let inside = t.rom_in_bounds(r, a, 1);
-            let v = t.rom_read(r, a, 1, sat_smt::Endian::Little);
-            b = t.ite(inside, v, b);
-        }
-        value = Some(value.map_or(b, |hi| t.concat(hi, b)));
-    }
-    value.expect("validated byte width")
+struct Rom<'a> {
+    spans: &'a [(u64, Vec<u8>)],
+    windows: BTreeMap<(usize, usize, usize), RomId>,
+    remaining: usize,
+}
+
+fn in_span(t: &mut Terms, addr: Term, base: u64, len: usize) -> Term {
+    if len == 0 { return t.ff(); }
+    let first = t.bv_u64(base, 64);
+    let last = t.bv_u64(base + (len - 1) as u64, 64);
+    let above = t.bvule(first, addr);
+    let below = t.bvule(addr, last);
+    t.and2(above, below)
 }
 fn bytes(w: Width) -> Result<u32, String> {
     match w.bits() {
@@ -317,6 +342,99 @@ impl Oracle {
         let bad = t.and2(guard, bad);
         if self.feasible(bad)? {
             return Err(format!("incomplete tick projection: {why}"));
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, p: &Path, addr: Term, width: Width, endian: Endian, rom: &mut Rom<'_>) -> Result<Term, String> {
+        let n = bytes(width)?;
+        let mut value = None;
+        for i in 0..n {
+            let a = offset(self.q.terms(), addr, if endian == Endian::Big { i } else { n - 1 - i });
+            let byte = self.load_byte(p, a, rom)?;
+            value = Some(value.map_or(byte, |hi| self.q.terms().concat(hi, byte)));
+        }
+        value.ok_or_else(|| "empty machine load".into())
+    }
+
+    fn load_byte(&mut self, p: &Path, addr: Term, rom: &mut Rom<'_>) -> Result<Term, String> {
+        let t = self.q.terms();
+        if let Some(at) = t.bv_value(addr).map(|v| v.low_u64()) {
+            if let Some(&v) = rom.spans.iter().find_map(|(base, data)| {
+                data.get(usize::try_from(at.checked_sub(*base)?).ok()?)
+            }) {
+                return Ok(t.bv_u64(v.into(), 8));
+            }
+            return Ok(t.select(p.ram, addr));
+        }
+        let mut byte = t.select(p.ram, addr);
+        // Only windows intersecting this path's actual load addresses are
+        // charged. Writes check complete span bounds without materializing ROM.
+        for (index, (base, data)) in rom.spans.iter().enumerate().rev() {
+            if data.is_empty() { continue; }
+            let mut work = vec![(0, data.len())];
+            while let Some((start, len)) = work.pop() {
+                let at = base + start as u64;
+                let t = self.q.terms();
+                let inside = in_span(t, addr, at, len);
+                let key = (index, start, len);
+                if let Some(&table) = rom.windows.get(&key) {
+                    let v = t.rom_read(table, addr, 1, sat_smt::Endian::Little);
+                    byte = t.ite(inside, v, byte);
+                    continue;
+                }
+                let reaches = t.and2(p.guard, inside);
+                if !self.feasible(reaches)? { continue; }
+                if len > 1024 {
+                    let half = len / 2;
+                    work.push((start + half, len - half));
+                    work.push((start, half));
+                    continue;
+                }
+                rom.remaining = rom.remaining.checked_sub(len).ok_or("immutable byte budget exceeded")?;
+                let t = self.q.terms();
+                let table = t.add_rom(RomTable::new(at, &data[start..start + len]));
+                rom.windows.insert(key, table);
+                let v = t.rom_read(table, addr, 1, sat_smt::Endian::Little);
+                byte = t.ite(inside, v, byte);
+            }
+        }
+        Ok(byte)
+    }
+
+    fn stack_entry(&mut self, abi: StackReturn, p: &Path, expected: u64, rom: &mut Rom<'_>)
+        -> Result<(Term, Term, Term), String>
+    {
+        let t = self.q.terms();
+        let zero = t.bv_u64(0, 64);
+        let sp = p.regs.get(&abi.sp).copied().unwrap_or(zero);
+        let adjust = t.bv_u64(abi.adjust.into(), 64);
+        let max = t.bv_u64(u64::MAX - u64::from(abi.adjust), 64);
+        let after = t.bvadd(sp, adjust);
+        let no_wrap = t.bvule(sp, max);
+        let aligned = t.aligned(after, u64::from(abi.alignment));
+        let ok = t.and2(no_wrap, aligned);
+        self.require(p.guard, ok, "misaligned or wrapping ABI stack entry")?;
+        if let Some((parent, _)) = p.frame.stack {
+            let t = self.q.terms();
+            let ok = if expected == abi.sentinel { t.ff() } else { t.bvule(after, parent) };
+            self.require(p.guard, ok, "ABI stack slot does not hold a pushed continuation return PC")?;
+        }
+        let actual = self.load(p, sp, abi.width, abi.endian, rom)?;
+        let t = self.q.terms();
+        let token = t.bv_u64(expected, 64);
+        let ok = t.eq(actual, token);
+        self.require(p.guard, ok, "ABI stack slot does not hold the expected continuation return PC")?;
+        Ok((sp, after, token))
+    }
+
+    fn check_sp(&mut self, c: &Tick<'_>, p: &Path, guard: Term, tail: bool) -> Result<(), String> {
+        if let (ReturnAddress::Stack(abi), Some((entry, after))) = (c.return_address, p.frame.stack) {
+            let t = self.q.terms();
+            let zero = t.bv_u64(0, 64);
+            let actual = p.regs.get(&abi.sp).copied().unwrap_or(zero);
+            let ok = t.eq(actual, if tail { entry } else { after });
+            self.require(guard, ok, "ABI stack pointer mismatch at return or tail transfer")?;
         }
         Ok(())
     }
@@ -395,20 +513,19 @@ impl Oracle {
         for (i, &cell) in c.cells.iter().enumerate() {
             write_cell(t, &mut ram, &mut regs, cell, me.axes[i], c.endian)?;
         }
-        if c.immutable.iter().map(|(_, d)| d.len()).sum::<usize>() > limits.max_table_cells {
-            return Err("immutable byte budget exceeded".into());
+        for (base, data) in c.immutable {
+            if !data.is_empty() && base.checked_add((data.len() - 1) as u64).is_none() {
+                return Err("immutable image range wraps".into());
+            }
         }
-        let rom: Vec<_> = c
-            .immutable
-            .iter()
-            .map(|(base, data)| t.add_rom(RomTable::new(*base, data.as_slice())))
-            .collect();
+        let mut rom = Rom { spans: c.immutable, windows: BTreeMap::new(), remaining: limits.max_table_cells };
         let zero = t.bv_u64(0, 64);
         let frame = Frame {
             pc: c.entry,
             at: BlockId(0),
             context: c.entry_context,
             token: zero,
+            stack: None,
             values: HashMap::new(),
         };
         let mut initial = Path {
@@ -420,7 +537,14 @@ impl Oracle {
             callers: vec![],
             fuel: 10_000,
         };
-        initial.frame.token = c.return_address.token(t, &initial, &rom);
+        if let ReturnAddress::Stack(stack) = c.return_address {
+            stack.validate()?;
+            let (entry, after, token) = me.stack_entry(stack, &initial, stack.sentinel, &mut rom)?;
+            initial.frame.stack = Some((entry, after));
+            initial.frame.token = token;
+        } else {
+            initial.frame.token = c.return_address.link_token(&initial.regs, zero);
+        }
         let mut pending = vec![initial];
         let mut work = 0;
         while let Some(mut p) = pending.pop() {
@@ -466,15 +590,15 @@ impl Oracle {
                         let fits = t.bvule(a, max);
                         let ok = t.and2(aligned, fits);
                         me.require(p.guard, ok, "misaligned or wrapping memory access")?;
-                        let t = me.q.terms();
                         if args.len() == 1 {
-                            vec![load(t, p.ram, a, access.width, access.endian, &rom)]
+                            vec![me.load(&p, a, access.width, access.endian, &mut rom)?]
                         } else {
+                            let t = me.q.terms();
                             let mut hit = t.ff();
                             for i in 0..n {
                                 let addr = offset(t, a, i);
-                                for &r in &rom {
-                                    let inside = t.rom_in_bounds(r, addr, 1);
+                                for (base, data) in rom.spans {
+                                    let inside = in_span(t, addr, *base, data.len());
                                     hit = t.or2(hit, inside);
                                 }
                             }
@@ -571,23 +695,21 @@ impl Oracle {
                     }
                 }
                 Exit::Jump(e) => p.frame.enter(t, f, e),
-                Exit::Call {
-                    context,
-                    target,
-                    continuation,
-                } => {
-                    let (Operand::Imm(ctx), Operand::Imm(dest)) = (context, target) else {
-                        return Err("open indirect call".into());
+                Exit::Call { continuation, .. } => {
+                    let &(dest, context) = c.calls.get(&(pc, at)).ok_or("open call context or target")?;
+                    let (stack, token) = if let ReturnAddress::Stack(abi) = c.return_address {
+                        let resume = *c.continuations.get(&(pc, at)).ok_or("stack call requires continuation PC provenance")?;
+                        let (entry, after, token) = me.stack_entry(abi, &p, resume, &mut rom)?;
+                        (Some((entry, after)), token)
+                    } else {
+                        (None, c.return_address.link_token(&p.regs, zero))
                     };
-                    let address = Address { context: ContextId(ctx.low_u64() as u32), pc: dest.low_u64() };
-                    let dest = *c.targets.get(&address).ok_or("open call context or target")?;
+                    let t = me.q.terms();
                     p.calls.push(dest);
                     p.frame.enter(t, f, continuation);
                     if c.abstract_calls.contains(&dest) {
-                        if let ReturnAddress::Stack { sp, width, .. } = c.return_address {
-                            let before = *p.regs.get(&sp).unwrap_or(&zero);
-                            let word = t.bv_u64(u64::from(width.bits() / 8), 64);
-                            p.regs.insert(sp, t.bvadd(before, word));
+                        if let (ReturnAddress::Stack(abi), Some((_, after))) = (c.return_address, stack) {
+                            p.regs.insert(abi.sp, after);
                         }
                         if let Some(&j) = c.results.get(&(pc, at)) {
                             let x = *me.axes.get(j).ok_or("invalid call return axis")?;
@@ -600,8 +722,9 @@ impl Oracle {
                         let callee = Frame {
                             pc: dest,
                             at: BlockId(0),
-                            context: address.context,
-                            token: c.return_address.token(t, &p, &rom),
+                            context,
+                            token,
+                            stack,
                             values: HashMap::new(),
                         };
                         p.callers.push(std::mem::replace(&mut p.frame, callee));
@@ -630,6 +753,7 @@ impl Oracle {
                             let guard = t.and2(p.guard, edge);
                             covered = t.or2(covered, same);
                             if me.feasible(guard)? {
+                                me.check_sp(c, &p, guard, true)?;
                                 let mut next = p.clone();
                                 next.guard = guard;
                                 next.frame.pc = entry;
@@ -643,6 +767,7 @@ impl Oracle {
                         if !me.feasible(guard)? { continue; }
                         p.guard = guard;
                     }
+                    me.check_sp(c, &p, p.guard, false)?;
                     if let Some(caller) = p.callers.pop() {
                         p.frame = caller;
                     } else {
@@ -652,13 +777,12 @@ impl Oracle {
                             let valid = word::is_set(t, bit);
                             me.require(p.guard, valid, "undefined architectural state at tick return")?;
                         }
-                        let t = me.q.terms();
                         let state = match c.state.0 {
                             Location::Ram(addr) => {
-                                let a = t.bv_u64(addr, 64);
-                                load(t, p.ram, a, c.state.1, c.endian, &rom)
+                                let a = me.q.terms().bv_u64(addr, 64);
+                                me.load(&p, a, c.state.1, c.endian, &mut rom)?
                             }
-                            Location::Register(reg) => resize(t, *p.regs.get(&reg).unwrap_or(&zero), c.state.1.bits().into()),
+                            Location::Register(reg) => resize(me.q.terms(), *p.regs.get(&reg).unwrap_or(&zero), c.state.1.bits().into()),
                         };
                         me.ends.push(Return {
                             guard: p.guard,

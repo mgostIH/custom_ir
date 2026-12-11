@@ -39,7 +39,9 @@ pub(super) fn optional_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<
         Offset::Signed(n) => i128::from(n),
         Offset::Text(s) => {
             let (sign, digits) = s.strip_prefix('-').map_or((1, s.as_str()), |n| (-1, n));
-            i128::from(integer(digits).map_err(D::Error::custom)?) * sign
+            let value = i128::from(integer(digits).map_err(D::Error::custom)?) * sign;
+            if value < i128::from(i64::MIN) { return Err(D::Error::custom("negative offset is below i64::MIN")); }
+            value
         }
     };
     Ok(Some(value))

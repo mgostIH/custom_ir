@@ -125,7 +125,7 @@ fn private_slot_is_not_a_proof_about_a_reloaded_pointer() -> Result<(), String> 
     let store = "%sp: bv32 = read_reg[13, bv32]\n %slot: bv32 = sub %sp, 4:bv32\n write_mem[bv32, le, align=4] %slot, 16:bv32";
     assert!(matches!(
         classify(&function(&format!("{store}\n ret"))?, &c)?,
-        Helper::Private
+        Helper::Execute
     ));
     let alias = function(&format!(
         "{store}\n %alias: bv32 = read_mem[bv32, le, align=4] %slot\n write_mem[bv8, le, align=1] %alias, 1:bv8\n ret"
@@ -305,7 +305,7 @@ fn finite_and_symbolic_cells_preserve_register_high_bits_and_accept_signed_offse
          %x: bv8 = read_mem[bv8, le, align=1] 0x1000:bv64\n\
          %yes: bv1 = eq %b, 17:bv64\n %high: bv1 = ule 0xab00:bv64, %a\n\
          %both: bv1 = and %yes, %high\n %n: bv8 = select %both, %x, 0:bv8\n\
-         %word: bv64 = zext[bv64] %n\n write_reg[{rax}, bv64] %word\n ret"
+         %word: bv64 = zext[bv64] %n\n write_reg[{rax}, bv64] %word\n {STACK_POP}"
     ))?;
     let p = Program { handlers: vec![10], bodies: BTreeMap::from([(10, f)]), ..Default::default() };
     let finite = Machine::new(&c, &p)?;
@@ -346,5 +346,162 @@ fn invalid_cells_fail_before_running_handler() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     assert!(Machine::new(&c, &p).err().is_some_and(|e| e.contains("overlapping register")));
     assert!(parse(json!({"address":0,"width":8}), json!({"name":"byte","address":4,"width":8,"values":[0],"unknown":0})).is_err());
+    Ok(())
+}
+
+const STACK_POP: &str = "%sp_in: bv64 = read_reg[4, bv64]\n %sp_out: bv64 = add %sp_in, 8:bv64\n write_reg[4, bv64] %sp_out\n ret";
+
+fn contract(value: serde_json::Value) -> Result<Contract, String> {
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+fn proved_states(machine: &Machine<'_>) -> Result<serde_json::Value, String> {
+    let mut out = Vec::new();
+    symbolic::run(machine, BTreeMap::new(), "json", &mut out)?;
+    let result: serde_json::Value = serde_json::from_slice(&out).map_err(|e| e.to_string())?;
+    assert_eq!(result["equivalence"], "unsat-lifted-ir");
+    Ok(result["machine"]["states"].clone())
+}
+
+#[test]
+fn stack_boundaries_reject_overflow_misalignment_and_bad_return_sp() -> Result<(), String> {
+    let make = |registers| contract(json!({"abi":"sysv", "initial":0, "state":{"address":16,"width":8}, "registers":registers}));
+    let c = make(json!({"rsp":"0xfffffffffffffff8"}))?;
+    let mut program = Program { handlers: vec![0], bodies: BTreeMap::from([(0, function(STACK_POP)?)]), ..Default::default() };
+    assert!(Machine::new(&c, &program).err().is_some_and(|e| e.contains("wraps")));
+    let c = make(json!({}))?;
+    program.bodies.insert(1, function(STACK_POP)?);
+    for (body, reason) in [
+        ("write_reg[4, bv64] 0:bv64\n ret".to_owned(), "ABI stack pointer mismatch"),
+        (format!("%sp: bv64 = read_reg[4, bv64]\n %slot: bv64 = sub %sp, 8:bv64\n\
+            write_mem[bv64, le, align=8] %slot, 99:bv64\n write_reg[4, bv64] %slot\n call 0:bv32, 1:bv64, next\n next:\n {STACK_POP}"), "ABI stack entry"),
+        (format!("write_mem[bv64, le, align=8] 0xfffffffffffffff8:bv64, 99:bv64\n\
+            write_reg[4, bv64] 0xfffffffffffffff8:bv64\n call 0:bv32, 1:bv64, next\n next:\n {STACK_POP}"), "ABI stack"),
+    ] {
+        program.bodies.insert(0, function(&body)?);
+        let m = Machine::with_setup(&c, &program, Setup {
+            continuations: BTreeMap::from([((0, BlockId(0)), 99)]), ..Default::default()
+        })?;
+        assert!(m.step(0, &[]).err().is_some_and(|e| e.contains(reason)));
+        assert!(proved_states(&m).err().is_some_and(|e| e.contains(reason)));
+    }
+    Ok(())
+}
+
+#[test]
+fn stack_calls_require_a_pushed_exact_continuation() -> Result<(), String> {
+    let c = contract(json!({"abi":"win64", "initial":0, "state":{"address":16,"width":8}}))?;
+    let mut p = Program { handlers: vec![0], bodies: BTreeMap::from([(1, function(STACK_POP)?)]), ..Default::default() };
+    for (prefix, has_metadata, reason) in [
+        (String::new(), false, "continuation PC provenance"),
+        (String::new(), true, "pushed continuation"),
+        ("%sp: bv64 = read_reg[4, bv64]\n %slot: bv64 = sub %sp, 16:bv64\n\
+          write_mem[bv64, le, align=8] %slot, 100:bv64\n write_reg[4, bv64] %slot\n".into(), true, "continuation return PC"),
+    ] {
+        p.bodies.insert(0, function(&format!("{prefix}call 0:bv32, 1:bv64, next\n next:\n {STACK_POP}"))?);
+        let mut setup = Setup::default();
+        if has_metadata { setup.continuations.insert((0, BlockId(0)), 99); }
+        let m = Machine::with_setup(&c, &p, setup)?;
+        assert!(m.step(0, &[]).err().is_some_and(|e| e.contains(reason)));
+        assert!(proved_states(&m).err().is_some_and(|e| e.contains(reason)));
+    }
+    Ok(())
+}
+
+#[test]
+fn private_local_writes_execute_when_the_callee_sp_can_alias_state() -> Result<(), String> {
+    let helper = function("%sp: bv32 = read_reg[13, bv32]\n %slot: bv32 = sub %sp, 4:bv32\n write_mem[bv8, le, align=1] %slot, 16:bv8\n ret")?;
+    for (state, setup_sp) in [
+        (json!({"reg":"sp","offset":-4,"width":8}), ""),
+        (json!({"address":"0xff8","width":8}), "write_reg[13, bv32] 0xffc:bv32\n"),
+    ] {
+        let c = contract(json!({"abi":"aapcs","private_stack":true,"initial":0,"state":state,"registers":{"sp":"0x1000"}}))?;
+        let f = function(&format!("{setup_sp}call 0:bv32, 20:bv32, next\n next:\n ret"))?;
+        let p = Program { handlers: vec![10], bodies: BTreeMap::from([(10, f), (20, helper.clone())]), ..Default::default() };
+        let m = Machine::new(&c, &p)?;
+        assert_eq!(m.step(0, &[])?.next, 16);
+        assert_eq!(proved_states(&m)?, json!([0,16]));
+    }
+    Ok(())
+}
+
+#[test]
+fn abstract_helper_result_must_not_replace_register_state() -> Result<(), String> {
+    let mut c = contract(json!({"abi":"aapcs","initial":7,"state":{"register":"r0","width":8}}))?;
+    let mut p = Program { handlers: vec![0], bodies: BTreeMap::from([
+        (0, function("call 0:bv32, 20:bv32, next\n next:\n ret")?), (20, function("ret")?),
+    ]), ..Default::default() };
+    let m = Machine::new(&c, &p)?;
+    assert_eq!(m.step(7, &[])?.next, 7);
+    assert_eq!(proved_states(&m)?, json!([7]));
+    p.bodies.remove(&20);
+    c.assume_disjoint.insert(20);
+    assert!(Machine::new(&c, &p).err().is_some_and(|e| e.contains("cannot overwrite the state register")));
+    Ok(())
+}
+
+#[test]
+fn legacy_aapcs_return_keeps_exact_link_bits() -> Result<(), String> {
+    let c = contract(json!({"abi":"aapcs","initial":0,"state":{"address":16,"width":8},"registers":{"lr":2}}))?;
+    let p = Program { handlers: vec![0], bodies: BTreeMap::from([(0, function("indirect_jump 0:bv32, 2:bv32")?)]), ..Default::default() };
+    let m = Machine::new(&c, &p)?;
+    assert_eq!(m.step(0, &[])?.next, 0);
+    assert_eq!(proved_states(&m)?, json!([0]));
+    Ok(())
+}
+
+#[test]
+fn o32_call_uses_same_canonical_destination_in_both_engines() -> Result<(), String> {
+    let c = contract(json!({"abi":"o32","initial":0,"state":{"address":16,"width":8}}))?;
+    let p = Program { handlers: vec![0], bodies: BTreeMap::from([
+        (0, function("call 0:bv32, 0x80000400:bv32, next\n next:\n ret")?),
+        (0xffff_ffff_8000_0400, function("write_mem[bv8, le, align=1] 16:bv32, 1:bv8\n ret")?),
+    ]), ..Default::default() };
+    let m = Machine::new(&c, &p)?;
+    assert_eq!(m.step(0, &[])?.emits, ["call 0xffffffff80000400"]);
+    assert_eq!(proved_states(&m)?, json!([0,1]));
+    Ok(())
+}
+
+#[test]
+fn relative_cells_validate_pointer_domain_and_serialize_offset_limits() -> Result<(), String> {
+    let p = Program { handlers: vec![0], bodies: BTreeMap::from([(0, function("ret")?)]), ..Default::default() };
+    for (abi, base, offset, width) in [
+        ("aapcs", "0xffffffff", 1, 8), ("aapcs", "0xffffffff", 0, 16),
+        ("aapcs", "0x100000000", -1, 8), ("o32", "0xffffffffffffffff", 0, 16),
+        ("o32", "0x7fffffff", 0, 16),
+    ] {
+        let c = contract(json!({"abi":abi,"initial":0,"state":{"reg":1,"offset":offset,"width":width},"registers":{"1":base}}))?;
+        let error = Machine::new(&c, &p).err().ok_or("out-of-domain relative cell was accepted")?;
+        assert!(error.contains("ABI"), "{abi} {base} {offset} {width}: {error}");
+    }
+    assert!(contract(json!({"initial":0,"state":{"reg":1,"offset":"-0x8000000000000001","width":8}}))
+        .err().is_some_and(|e| e.contains("i64::MIN")));
+    for (offset, base, expect) in [
+        ("-0x8000000000000000", "0x8000000000000005", json!(i64::MIN)),
+        ("0xffffffffffffffff", "0", json!(u64::MAX)),
+    ] {
+        let c = contract(json!({"initial":0,"link_register":2,"result_register":0,"state":{"reg":1,"offset":offset,"width":8},"registers":{"1":base}}))?;
+        assert_eq!(json!(&c)["state"]["offset"], expect);
+        assert_eq!(proved_states(&Machine::new(&c, &p)?)?, json!([0]));
+    }
+    Ok(())
+}
+
+#[test]
+fn large_rom_charges_only_the_window_reachable_by_a_symbolic_load() -> Result<(), String> {
+    let c = contract(json!({
+        "initial":0,"link_register":2,"result_register":0,"state":{"address":16,"width":8},
+        "inputs":[{"name":"byte","register":1,"width":8,"domain":"full"}]
+    }))?;
+    let f = function("%i: bv64 = read_reg[1, bv64]\n %good: bv64 = add %i, 0x41ff80:bv64\n \
+        %x: bv8 = read_mem[bv8, le, align=1] %good\n write_mem[bv8, le, align=1] 16:bv64, %x\n ret")?;
+    let mut rom = vec![0; 0x2_0000];
+    rom[0x1_fffd] = 1;
+    let p = Program { handlers: vec![0], bodies: BTreeMap::from([(0, f)]), immutable: vec![(0x400000, rom)] };
+    let m = Machine::new(&c, &p)?;
+    assert_eq!(m.step(0, &[0x7d])?.next, 1);
+    assert_eq!(m.step(1, &[0x81])?.next, 0);
+    assert_eq!(proved_states(&m)?, json!([0,1]));
     Ok(())
 }

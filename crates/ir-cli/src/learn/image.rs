@@ -125,6 +125,7 @@ fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: bool) -> Res
         c.handlers.iter().copied().map(select).collect::<Result<_, _>>()?
     };
     let explicit_entry = c.entry.as_ref().map(|value| {
+        if let Ok(word) = value.address() { return select(word); }
         let value = match value {
             wire::Entry::Address(n) => Literal::Text(format!("{n:#x}")),
             wire::Entry::Text(s) => Literal::Text(s.clone()),
@@ -170,15 +171,24 @@ fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: bool) -> Res
             continue;
         };
         let f = std::sync::Arc::unwrap_or_clone(body.function);
-        for b in &f.blocks {
-            if let Term::Call { context, target, .. } = &b.term
-                && let Some(at) = direct_target(context, target)
-                && !c.assume_disjoint.contains(&key(c.abi, at))
-            {
-                pending.push(at);
+        let pc = key(c.abi, root);
+        for (n, b) in f.blocks.iter().enumerate() {
+            if let Term::Call { context, target, .. } = &b.term {
+                if matches!(abi, wire::Abi::Sysv | wire::Abi::Win64) {
+                    let at = BlockId(n as u32);
+                    let source = body.provenance.get(&Site::Term(at)).and_then(|b| b.last())
+                        .filter(|s| !s.bytes.is_empty()).ok_or("stack call requires continuation PC provenance")?;
+                    let resume = source.address.pc.checked_add(source.bytes.len() as u64).ok_or("call continuation PC wraps")?;
+                    setup.continuations.insert((pc, at), resume);
+                }
+                if let Some(at) = direct_target(context, target).map(|a| call_address(c.abi, a)) {
+                    let dest = key(c.abi, at);
+                    let assumed = c.assume_disjoint.contains(&dest)
+                        || abi == wire::Abi::O32 && c.assume_disjoint.contains(&u64::from(dest as u32));
+                    if !assumed { pending.push(at); }
+                }
             }
         }
-        let pc = key(c.abi, root);
         setup.targets.insert(root, pc);
         if p.bodies.insert(pc, f).is_some() { return Err(format!("ambiguous code context at {pc:#x}")); }
     }

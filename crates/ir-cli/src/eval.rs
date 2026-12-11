@@ -26,9 +26,9 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
     [--arg NAME=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--inspect-mem REG[:LEN]]... [--max-steps N] [--format text|json]
 
-For standalone IR, bind every SSA parameter by its name (%name), ID (%N), or position (N or pN).
-Registers use numeric IDs (N or rN), or architectural names with --abi. No image or external
-callees are mapped. Buffers bind pointer-valued registers, not SSA parameters.
+For standalone IR, use %name or %N for SSA names or IDs, and N or pN for positions.
+Positions take precedence over bare SSA names. Registers use numeric IDs (N or rN), or
+architectural names with --abi. Only scratch buffers are mapped; they bind registers, not SSA parameters.
 
 Common options: --max-steps N --assume-default-mxcsr --include-initial-data --format text|json --write-overlay PATH
 Default: 100000 IR steps/run, 2000000 steps/batch, at most 256 sites. Buffers: 64 KiB each.
@@ -138,8 +138,8 @@ impl SingleOptions {
     pub(super) fn validate(&self) -> Result<(), String> {
         self.entry.validate()?;
         bounded("max_steps", self.max_steps, MAX_STEPS)?;
-        if self.regs.len() > MAX_REGS || self.buffers.len() > MAX_BUFFERS || self.inspect_mem.len() > MAX_INSPECTIONS {
-            return Err(format!("at most {MAX_REGS} registers, {MAX_BUFFERS} buffers, and {MAX_INSPECTIONS} memory inspections are allowed"));
+        if self.regs.len().saturating_add(self.buffers.len()) > MAX_REGS || self.buffers.len() > MAX_BUFFERS || self.inspect_mem.len() > MAX_INSPECTIONS {
+            return Err(format!("at most {MAX_REGS} combined register bindings, {MAX_BUFFERS} buffers, and {MAX_INSPECTIONS} memory inspections are allowed"));
         }
         for (reg, value) in &self.regs { name(reg)?; value.validate()?; }
         for (reg, buffer) in &self.buffers { name(reg)?; buffer.size()?; }

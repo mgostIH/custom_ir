@@ -346,8 +346,8 @@ pub struct SandboxState<'a> {
     pub registers: BTreeMap<RegId, Bits>,
     pub buffers: BTreeMap<&'a str, ScratchBuffer>,
     pub memory: MemorySnapshot<'a>,
-    pub return_to: Address,
-    pub return_pointer: u64,
+    pub return_to: Option<Address>,
+    pub return_pointer: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -454,8 +454,11 @@ fn owned_mapping(size: usize, name: &str) -> Mapping<'_> {
 /// Construct the exact initial ABI state, including the reserved return pointer.
 /// Its byte regions can also be supplied to a read-only symbolic model.
 pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxState<'_>, String> {
-    let abi = Abi::new(config)?;
-    if !config.contains_address_range(entry.pc, entry.pc) {
+    prepare_state(config, Some(entry), Abi::new(config)?)
+}
+
+fn prepare_state(config: &SandboxConfig, entry: Option<Address>, abi: Abi) -> Result<SandboxState<'_>, String> {
+    if entry.is_some_and(|at| !config.contains_address_range(at.pc, at.pc)) {
         return Err("entry exceeds the address space".into());
     }
     if config.max_steps > MAX_STEPS || config.max_call_depth > MAX_DEPTH {
@@ -475,14 +478,13 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
             abi.limit,
         )?;
     }
-    let return_to = config.captured_return.unwrap_or(Address {
-        context: entry.context,
-        pc: abi.stack - ALIGN,
-    });
-    if entry == return_to || config.captured_return.is_none() && memory.locate(return_to.pc).is_some() {
-        return Err("sandbox return boundary overlaps the entry or an image region".into());
-    }
-    let sentinel = Abi::pointer(config, return_to)?;
+    let boundary = entry.map(|entry| {
+        let target = config.captured_return.unwrap_or(Address { context: entry.context, pc: abi.stack - ALIGN });
+        if entry == target || config.captured_return.is_none() && memory.locate(target.pc).is_some() {
+            return Err("sandbox return boundary overlaps the entry or an image region".into());
+        }
+        Ok::<_, String>((target, Abi::pointer(config, target)?))
+    }).transpose()?;
     let mut registers = config.initial_regs.clone();
     if config.assume_default_mxcsr {
         // The lifter branches on MXCSR bits; seed its actual input, never waive a trap.
@@ -503,7 +505,7 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
     if config.link_reg == Some(config.sp_reg) {
         return Err("sandbox SP and link register must be different".into());
     }
-    if config.captured_return.is_some() {
+    if let Some((_, sentinel)) = boundary.filter(|_| config.captured_return.is_some()) {
         if !config.buffers.is_empty() || !config.buffer_aliases.is_empty() || config.allocator.is_some() {
             return Err("captured replay does not allow synthetic scratch or heap mappings".into());
         }
@@ -524,7 +526,7 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
         if actual != sentinel {
             return Err("captured return slot or link does not match the return boundary".into());
         }
-    } else {
+    } else if let Some((_, sentinel)) = boundary {
         let mut stack = owned_mapping(config.stack_size, "sandbox stack");
         let sp = if let Some(link) = config.link_reg {
             bind_initial(&mut registers, link, Bits::from_u64(abi.width, sentinel))?;
@@ -602,7 +604,7 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
         }
         let mut entries = std::collections::BTreeSet::new();
         if a.alloc_entries.iter().chain(&a.free_entries).any(|&entry| {
-            entry == return_to
+            boundary.is_some_and(|(target, _)| entry == target)
                 || !config.contains_address_range(entry.pc, entry.pc)
                 || !entries.insert(entry)
         }) {
@@ -614,7 +616,7 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
             owned_mapping(a.heap_size, "sandbox heap"),
             abi.limit,
         )?;
-        if memory.locate(return_to.pc).is_some() {
+        if boundary.is_some_and(|(target, _)| memory.locate(target.pc).is_some()) {
             return Err("sandbox heap overlaps the return sentinel".into());
         }
     }
@@ -622,8 +624,8 @@ pub fn initial_state(config: &SandboxConfig, entry: Address) -> Result<SandboxSt
         registers,
         buffers,
         memory,
-        return_to,
-        return_pointer: sentinel,
+        return_to: boundary.map(|(at, _)| at),
+        return_pointer: boundary.map(|(_, pointer)| pointer),
     })
 }
 
@@ -753,6 +755,19 @@ pub fn evaluate<'a>(
     )
 }
 
+/// Run verified standalone L1 with scratch buffers but no guest stack or return boundary.
+/// Only an explicit IR return can finish normally; external transfers are unmodeled.
+pub fn evaluate_standalone<'a>(function: &Function, config: &'a SandboxConfig) -> Result<SandboxResult<'a>, String> {
+    if !config.regions.is_empty() || config.allocator.is_some() || config.captured_return.is_some() {
+        return Err("standalone IR does not admit image regions, a heap, or a captured return".into());
+    }
+    let executable = Executable::new(function)?;
+    let machine = executable.start(&config.arguments)?;
+    let abi = Abi::new(config)?;
+    let state = prepare_state(config, None, abi)?;
+    run_prepared(machine, &Provenance::new(), config, abi, state, &mut NoCallees)
+}
+
 /// Evaluate with supplemental entry registers. `required_prepared` bindings
 /// must already exist in the prepared sandbox state, before adding any inputs.
 pub fn evaluate_with_registers<'a>(
@@ -767,7 +782,7 @@ pub fn evaluate_with_registers<'a>(
     let executable = Executable::new(function)?;
     let machine = executable.start(&config.arguments)?;
     let abi = Abi::new(config)?;
-    let mut state = initial_state(config, entry)?;
+    let mut state = prepare_state(config, Some(entry), abi)?;
     for (reg, expected) in required_prepared {
         if state.registers.get(reg) != Some(expected) {
             return Err(format!(
@@ -785,11 +800,19 @@ pub fn evaluate_with_registers<'a>(
         }
         state.registers.entry(reg).or_insert_with(|| bits.clone());
     }
-    let return_to = state.return_to;
+    let return_to = state.return_to.ok_or("missing guest return boundary")?;
     check_return_provenance(provenance, return_to, config.addr_bits)?;
     if config.captured_return.is_none() && resolver.resolve(return_to)?.is_some() {
         return Err("sandbox return sentinel collides with resolvable code".into());
     }
+    run_prepared(machine, provenance, config, abi, state, resolver)
+}
+
+fn run_prepared<'a>(
+    machine: crate::Machine<'_>, provenance: &Provenance, config: &'a SandboxConfig, abi: Abi,
+    state: SandboxState<'a>, resolver: &mut impl CalleeResolver,
+) -> Result<SandboxResult<'a>, String> {
+    let return_to = state.return_to;
     let mut host = Host {
         opaque_regs: config.callee_saved.iter()
             .filter(|(reg, _)| !state.registers.contains_key(reg))
@@ -858,7 +881,7 @@ impl Host<'_> {
         &mut self,
         machine: crate::Machine<'_>,
         provenance: &Provenance,
-        return_to: Address,
+        return_to: Option<Address>,
         depth: usize,
         resolver: &mut impl CalleeResolver,
     ) -> Run<Vec<Bits>> {
@@ -867,7 +890,7 @@ impl Host<'_> {
             match transfer {
                 Transfer::Returned(values) => return Ok(values),
                 Transfer::Tail(target) => {
-                    if self.is_allocator_entry(target) {
+                    if let Some(return_to) = return_to.filter(|_| self.is_allocator_entry(target)) {
                         self.check_return(return_to)?;
                         self.allocator_call(target)?;
                         self.check_outputs(&self.config.result_regs)?;
@@ -888,7 +911,7 @@ impl Host<'_> {
         &mut self,
         mut machine: crate::Machine<'_>,
         provenance: &Provenance,
-        return_to: Address,
+        return_to: Option<Address>,
         depth: usize,
         resolver: &mut impl CalleeResolver,
     ) -> Run<Transfer> {
@@ -929,7 +952,7 @@ impl Host<'_> {
                 Step::Exit(Exit::Return(values)) => {
                     self.check_outputs(&self.config.result_regs)?;
                     if depth == 0 { self.check_outputs(&self.config.observed_regs)?; }
-                    self.finish_return(return_to)?;
+                    if let Some(return_to) = return_to { self.finish_return(return_to)?; }
                     return Ok(Transfer::Returned(values));
                 }
                 Step::Exit(Exit::Trap(reason)) => {
@@ -938,13 +961,14 @@ impl Host<'_> {
                         pc: self.pc,
                     });
                 }
-                Step::Exit(Exit::IndirectJump(target)) if target == return_to => {
+                Step::Exit(Exit::IndirectJump(target)) if Some(target) == return_to => {
                     self.check_outputs(&self.config.result_regs)?;
                     if depth == 0 { self.check_outputs(&self.config.observed_regs)?; }
                     return Ok(Transfer::Returned(Vec::new()));
                 }
                 Step::Exit(Exit::IndirectJump(target)) => return Ok(Transfer::Tail(target)),
                 Step::Exit(Exit::Call(target)) => {
+                    if return_to.is_none() { return Err(Verdict::UnmodeledCall { target, pc: self.pc }); }
                     if !self.config.implicit_call_setup && linked_tail(&machine, provenance, site) {
                         return Ok(Transfer::Tail(target));
                     }
@@ -977,7 +1001,7 @@ impl Host<'_> {
                             "call return pointer has no matching continuation provenance",
                         )
                     })?;
-                    if resume == self.state.return_to {
+                    if Some(resume) == self.state.return_to {
                         return Err(self.unmodeled(
                             "call continuation collides with the sandbox return sentinel",
                         ));
@@ -987,7 +1011,7 @@ impl Host<'_> {
                     }
                     if let Some(callee) = resolved {
                         let child = self.start(&callee.function)?;
-                        self.run(child, &callee.provenance, resume, next_depth, resolver)?;
+                        self.run(child, &callee.provenance, Some(resume), next_depth, resolver)?;
                     } else {
                         self.allocator_call(target)?;
                         self.finish_return(resume)?;
@@ -1105,7 +1129,7 @@ impl Host<'_> {
             pc: self.pc,
         };
         if !self.config.contains_address_range(target.pc, target.pc)
-            || target == self.state.return_to
+            || Some(target) == self.state.return_to
         {
             return Err(unknown());
         }
@@ -1113,12 +1137,10 @@ impl Host<'_> {
             .resolve(target)
             .map_err(|e| self.unmodeled(e))?
             .ok_or_else(unknown)?;
-        check_return_provenance(
-            &callee.provenance,
-            self.state.return_to,
-            self.config.addr_bits,
-        )
-        .map_err(|e| self.unmodeled(e))?;
+        if let Some(return_to) = self.state.return_to {
+            check_return_provenance(&callee.provenance, return_to, self.config.addr_bits)
+                .map_err(|e| self.unmodeled(e))?;
+        }
         Ok(callee)
     }
 
