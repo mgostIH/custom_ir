@@ -12,6 +12,7 @@ pub(super) struct Mechanics<'a> {
     pub call_stack: Vec<Option<(&'a Operand, i64)>>,
     pub reads: BTreeSet<Site>,
     pub spilled: BTreeSet<RegId>,
+    pub implicit_restores: BTreeSet<RegId>,
     pub tails: Vec<bool>,
 }
 
@@ -154,6 +155,7 @@ impl<'a> Mechanics<'a> {
             call_stack: vec![None; body.blocks.len()],
             reads: BTreeSet::new(),
             spilled: BTreeSet::new(),
+            implicit_restores: BTreeSet::new(),
             tails,
         };
         let frame = input.analysis.frames.get(&entry);
@@ -199,11 +201,11 @@ impl<'a> Mechanics<'a> {
                 for reg in abi.all_result_registers().filter(|&reg| Some(reg) != ret.scratch) {
                     if let Some((i, _)) = result_write(input, block, reg) {
                         let primary = if abi.results.contains(&reg) { abi.results.first() } else { abi.fp_results.first() };
-                        if let Some(&primary) = primary.filter(|&&primary| primary != reg)
+                        if primary.is_some_and(|&primary| primary != reg)
                             && value(&block.insts[i].args[0]).is_some_and(|id| primary_slice.contains(&id))
                             && !observed.is_some_and(|regs| regs.contains(&reg))
                             && !input.supplements.index.is_some_and(|snapshot| snapshot.matches_canonical_register_contract(input)
-                                && snapshot.selective_result_read(entry, reg.0, primary.0))
+                                && snapshot.continuation_reads(entry).any(|lane| lane == reg.0))
                         { continue; }
                         results.push(ReturnValue::Expr(&block.insts[i].args[0]));
                         if elide && block.insts[i + 1..].iter().all(|other| {
@@ -417,7 +419,7 @@ impl<'a> Mechanics<'a> {
             }
             // A prologue can cross a block boundary, e.g. the success edge
             // of a lifted stack-alignment guard.
-            let prologue = || body.blocks.iter().enumerate().all(|(n, b)| {
+            let prologue = body.blocks.iter().enumerate().all(|(n, b)| {
                 let returns = matches!(b.term, Term::Return(_)) || self.tails[n]
                     || frame.machine_returns.contains_key(&BlockId(n as u32));
                 !returns || cfg.dominates(index(*block), n)
@@ -427,10 +429,11 @@ impl<'a> Mechanics<'a> {
             if web.reads.iter().all(|&load| consumed.contains_key(&inst(load).results[0].id))
                 && consumed.iter().all(|(id, count)| uses.get(id) == Some(count))
                 && spill_reaches_exits(input, entry, body, cfg, frame, &self.tails, &restores, reg)
-                && (prologue() || !observable_spill_writes(input, body, cfg, values, dead, calls, &restores, reg))
+                && (prologue || !observable_spill_writes(input, entry, body, cfg, values, dead, calls, &restores, reg))
             {
                 dead[index(*block)][*i] = true;
                 self.spilled.insert(reg);
+                if prologue { self.implicit_restores.insert(reg); }
                 self.reads.extend(web.reads.iter().copied());
                 for restore in restores {
                     if let Site::Inst(b, i) = restore { dead[index(b)][i] = true; }
@@ -443,12 +446,19 @@ impl<'a> Mechanics<'a> {
 /// Shrink-wrapped saves have no function-wide prologue convention. Their
 /// restore can disappear only with the architectural writes it cancels.
 #[allow(clippy::too_many_arguments, reason = "borrowed liveness and frame facts")]
-fn observable_spill_writes(input: &Input<'_>, body: &Function, cfg: &Cfg, values: &Values<'_>,
+fn observable_spill_writes(input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg, values: &Values<'_>,
     dead: &[Vec<bool>], calls: &[CallArgs], restores: &BTreeSet<Site>, reg: RegId) -> bool {
     let mut live = vec![false; body.blocks.len()];
     let mut work: std::collections::VecDeque<_> = (0..body.blocks.len()).rev().collect();
     while let Some(n) = work.pop_front() {
         let b = &body.blocks[n];
+        // A call can leave a clobber even if no continuation reads it before
+        // the restore. Unlike a dead WriteReg, the call itself remains.
+        if matches!(b.term, Term::Call { .. })
+            && call_preservation(input, entry, BlockId(n as u32), &b.term, reg) != Preservation::Proved
+        {
+            return true;
+        }
         let mut demand = matches!(b.term, Term::Call { .. }) && calls[n].reads(input, reg)
             || b.term.edges().any(|e| live[index(e.block)]);
         for (i, inst) in b.insts.iter().enumerate().rev() {

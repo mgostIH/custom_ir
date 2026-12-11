@@ -227,7 +227,7 @@ fn modeled_fp_guard_leaf(input: &Input<'_>, entry: Address, body: &Function) -> 
             Term::Call { .. } => return false,
             Term::TrapExit(TrapReason::FpControlState) => {
                 return matches!(cfg.pred[n].as_slice(), [p] if matches!(matcher.guard(*p),
-                    Some((super::predicate::Guard::Mxcsr(_), trap, _, _)) if index(trap.block) == n));
+                    Some((super::predicate::Guard::Mxcsr(_), trap, _, None)) if index(trap.block) == n));
             }
             Term::TrapExit(_) => return false,
             Term::Return(_) | Term::IndirectJump { .. } | Term::Jump(_) | Term::BranchIf { .. } => {}
@@ -367,21 +367,6 @@ pub(super) fn call_evidence(
                 &mut direct_reads
             };
             add(callee, indexed, &mut witnessed, reads, &mut extra_reads);
-        }
-        if let Some(row) = indexed.filter(|row| row.effects.unknown_call || row.effects.unresolved_indirect) {
-            // V19 merges transitive inputs (including inferred open-call
-            // ports) into this exact row. Where the same ABI lane is demanded
-            // by an open child, the row alone does not witness a concrete
-            // read. Protect its preparation without binding an output.
-            for child in row.calls.iter().map(|edge| Address::from(edge.target))
-                .chain(row.indirect_sites.iter().flatten().flat_map(|site| site.targets.iter().copied().map(Address::from)))
-                .filter_map(|addr| indexed_callee(input, addr))
-                .filter(|child| child.effects.unknown_call || child.effects.unresolved_indirect)
-            {
-                for reg in child.inputs.iter().copied().map(RegId).filter(|&reg| input.abi.is_arg_register(reg)) {
-                    if direct_reads.remove(&reg) { candidate_reads.insert(reg); }
-                }
-            }
         }
         if !known {
             for addr in indirect_records(input, entry, block, tails[n])

@@ -77,16 +77,6 @@ impl CalleeIndex {
         self.continuation_reads.get(&target.into()).into_iter().flatten().copied()
     }
 
-    // V19 may-reads can include a whole bank forwarded through a return.
-    // A selective continuation can shape a tuple, but never delete a lane.
-    pub(crate) fn selective_result_read(&self, target: Address, reg: u16, primary: u16) -> bool {
-        let target = target.into();
-        self.functions.iter().flat_map(|f| &f.calls).any(|edge| {
-            edge.target == target && edge.kind == ir_index::EdgeKind::Direct && edge.reads.as_ref()
-                .is_some_and(|reads| reads.contains(&reg) && !reads.contains(&primary))
-        })
-    }
-
     pub(crate) fn summary(&self, target: Address) -> Option<&FunctionSummary> {
         self.functions.binary_search_by_key(&target.into(), |f| f.entry).ok().map(|n| &self.functions[n])
     }

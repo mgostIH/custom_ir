@@ -252,8 +252,7 @@ impl CallFlagReads {
                     input, entry, body, values: &values, cfg: cfg.get_or_init(|| Cfg::new(body)),
                 }, n);
                 if explicit_exit { sites.insert(Site::Term(id)); }
-                // Compact ABI MXCSR guards omit the terminating machine
-                // snapshot. Other callbacks still observe architectural state.
+                // A guard spelling does not remove its callback.
                 if trap_exit && !explicit_exit && cfg.get().is_some_and(|cfg| {
                     let matcher = Match { input, entry, body, values: &values, cfg };
                     omitted_trap_arm(&matcher, n)
@@ -479,9 +478,7 @@ fn mxcsr_status_captures(values: &Values<'_>, body: &Function, reg: RegId) -> Ha
 fn omitted_trap_arm(matcher: &Match<'_, '_>, n: usize) -> bool {
     matcher.cfg.pred[n].iter().any(|&p| {
         matcher.guard(p).is_some_and(|(guard, trap, _, _)| index(trap.block) == n
-            && (matches!(guard, Guard::Alignment { proved: true, .. })
-                || abi_elisions(matcher.input) && matches!(guard, Guard::Mxcsr(_))
-                    && matches!(matcher.body.blocks[n].term, Term::TrapExit(_))))
+            && matches!(guard, Guard::Alignment { proved: true, .. }))
     })
 }
 
@@ -788,10 +785,8 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
         while let Some(entry) = work.pop() {
             let Some(row) = index.summary(entry) else { continue; };
             let e = &row.effects;
-            // Snapshot trap flags do not encode the reason or an observer.
-            // Under compact ABI premises, do not infer a caller-state
-            // observer from a snapshot-only machine fault.
-            if e.barrier || e.device_read || e.device_write || !abi_elisions(input) && e.trap {
+            // V19 does not distinguish a bare exit from a host callback.
+            if e.barrier || e.device_read || e.device_write || e.trap {
                 observers.insert(entry);
             }
             let sites = row.indirect_sites.iter().flatten().filter(|site| {

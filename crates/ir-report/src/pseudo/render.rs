@@ -585,7 +585,8 @@ impl<'a> Listing<'a, '_, '_> {
                     Some((Site::Inst(block, user), 1)) => {
                         *block == id && !matches!(b.insts[*user].op, Op::Fp(_))
                     }
-                    Some((Site::Term(block), 1)) => *block == id,
+                    Some((Site::Term(block), 1)) => *block == id
+                        && (!matches!(inst.op, Op::ReadReg(..)) || !self.capture_before_guard(n, result.id)),
                     _ => false,
                 };
                 if can_fold {
@@ -611,6 +612,7 @@ impl<'a> Listing<'a, '_, '_> {
                             { next = binding.id; } else { break Some(use_site); }
                         }
                         Site::Term(bid) if bid == block => {
+                            if self.capture_before_guard(n, next) { break None; }
                             // Continuation bindings are printed after the call, but
                             // their L1 operands capture values before the transfer.
                             if let Term::Call { continuation, .. } = &b.term
@@ -633,6 +635,13 @@ impl<'a> Listing<'a, '_, '_> {
                 }
             }
         }
+    }
+
+    fn capture_before_guard(&self, n: usize, id: ValueId) -> bool {
+        self.guards[n].is_some_and(|(_, trap, go, callback)| {
+            callback.is_some() && matches!(self.body.blocks[index(trap.block)].term, Term::Jump(_))
+                && self.edge_args(go).any(|arg| value(resolve_alias(&self.aliases, arg)) == Some(id))
+        })
     }
 
     fn header(&self, out: &mut impl Write, elided: bool) -> io::Result<()> {
@@ -701,14 +710,9 @@ impl<'a> Listing<'a, '_, '_> {
                 "  // ABI-dead flags elided (assumes ABI-conforming callers)"
             )?;
         }
-        let mut restored = self.mechanics.spilled.iter().filter(|&&reg| {
-            self.body.blocks.iter().enumerate().any(|(n, b)| b.insts.iter().enumerate().any(|(i, inst)| {
-                !self.dead[n][i] && matches!(inst.op, Op::WriteReg(r, _) if r == reg)
-            }))
-        }).peekable();
-        if restored.peek().is_some() {
+        if !self.mechanics.implicit_restores.is_empty() {
             write!(out, "  // Prologue saves and exit restores are implicit for:")?;
-            for &reg in restored { write!(out, " {}", self.reg(reg))?; }
+            for &reg in &self.mechanics.implicit_restores { write!(out, " {}", self.reg(reg))?; }
             writeln!(out)?;
         }
         if let Some(anchor) = self.local_anchor {
@@ -1646,8 +1650,7 @@ impl<'a> Listing<'a, '_, '_> {
             else if let Some(i) = resumes && let Op::Trap(reason) = trap_block.insts[i].op { reason }
             else { unreachable!("recognized guard") };
         if matches!(guard, Guard::Alignment { proved: true, .. }) { return Ok(()); }
-        let explicit_callback = resumes.is_some()
-            && !(abi_elisions(self.input) && matches!(guard, Guard::Mxcsr(_)) && mode == "exits");
+        let explicit_callback = resumes.is_some();
         indent(out, depth)?;
         match guard {
             Guard::Alignment { ptr, bytes, .. } => {
