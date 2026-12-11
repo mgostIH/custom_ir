@@ -81,6 +81,12 @@ fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: bool) -> Res
         Image::Real { .. } | Image::N64 { .. } => false,
     };
     if sentinel_mapped { return Err("stack return sentinel overlaps the mapped image".into()); }
+    let sentinel_import = match image {
+        Image::Elf(exe) => exe.imports.contains_key(&STACK_RETURN),
+        Image::Pe(exe) => exe.imports.contains_key(&STACK_RETURN),
+        Image::Real { .. } | Image::N64 { .. } => false,
+    };
+    if sentinel_import { return Err("stack return sentinel overlaps a loader-bound import".into()); }
     let elf = eval::cartridge_elf(image)?;
     let guest = Guest::new(image, elf.as_ref())?;
     let mut config = guest.config(10_000, mxcsr, initial_data)?;

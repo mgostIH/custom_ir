@@ -514,6 +514,16 @@ fn relative_cells_validate_pointer_domain_and_serialize_offset_limits() -> Resul
 }
 
 #[test]
+fn relative_ram_preserves_the_invalid_width_diagnostic() -> Result<(), String> {
+    for offset in [0, 1] {
+        let c = contract(json!({"initial":0,"state":{"reg":1,"offset":offset,"width":7}}))?;
+        let regs = BTreeMap::from([(RegId(1), u64::MAX)]);
+        assert_eq!(c.state.resolve(None, &regs).expect_err("invalid RAM width"), "cell width must be 8, 16, 32 or 64");
+    }
+    Ok(())
+}
+
+#[test]
 fn x86_relative_ranges_accept_both_canonical_halves_up_to_their_last_byte() -> Result<(), String> {
     let p = Program { handlers: vec![0], bodies: BTreeMap::from([(0, function(STACK_POP)?)]), ..Default::default() };
     for (abi, base) in [("sysv", 0x0000_7fff_ffff_fffeu64), ("win64", u64::MAX - 1)] {
@@ -542,23 +552,43 @@ fn large_rom_charges_only_the_window_reachable_by_a_symbolic_load() -> Result<()
 }
 
 #[test]
-fn wide_symbolic_load_reuses_admission_for_a_full_64k_rom() -> Result<(), String> {
+fn wide_symbolic_load_admits_sparse_rom_windows_once() -> Result<(), String> {
     let c = contract(json!({
         "initial":0,"link_register":2,"result_register":0,"state":{"address":16,"width":8},
         "inputs":[{"name":"page","register":1,"width":6,"domain":"full"}]
     }))?;
-    // One word per 1 KiB window keeps the solver exercise small while every
-    // byte of the word would separately traverse the entire admission tree.
-    let f = function("%i: bv64 = read_reg[1, bv64]\n %page: bv64 = shl %i, 10:bv64\n %ptr: bv64 = add %page, 0x400000:bv64\n \
+    // Sparse words across 256 KiB leave three quarters of admission windows
+    // unmaterialized even after the first byte. Per-byte admission exhausts SAT.
+    let f = function("%i: bv64 = read_reg[1, bv64]\n %page: bv64 = shl %i, 12:bv64\n %ptr: bv64 = add %page, 0x400000:bv64\n \
         %word: bv64 = read_mem[bv64, le, align=1] %ptr\n \
         %full: bv1 = eq %word, 0x0101010101010101:bv64\n %next: bv8 = select %full, 1:bv8, 0:bv8\n \
         write_mem[bv8, le, align=1] 16:bv64, %next\n ret")?;
-    let mut rom = vec![1; 0x1_0000];
-    rom[0xfc07] = 0;
+    let mut rom = vec![1; 0x4_0000];
+    rom[0x3f007] = 0;
     let p = Program { handlers: vec![0], bodies: BTreeMap::from([(0, f)]), immutable: vec![(0x400000, rom)] };
     let m = Machine::new(&c, &p)?;
     assert_eq!(m.step(0, &[62])?.next, 1);
     assert_eq!(m.step(1, &[63])?.next, 0);
     assert_eq!(proved_states(&m)?, json!([0,1]));
+    Ok(())
+}
+
+#[test]
+fn wide_symbolic_load_can_start_in_ram_and_end_in_rom() -> Result<(), String> {
+    let c = contract(json!({
+        "initial":0,"link_register":2,"result_register":0,"state":{"address":16,"width":8},
+        "inputs":[{"name":"byte","register":1,"width":1,"domain":"full"}]
+    }))?;
+    for (endian, target) in [("le", "0x4200000000000000"), ("be", "0x42")] {
+        let f = function(&format!("%i: bv64 = read_reg[1, bv64]\n %ptr: bv64 = add %i, 0x3ffff8:bv64\n \
+            %word: bv64 = read_mem[bv64, {endian}, align=1] %ptr\n \
+            %hit: bv1 = eq %word, {target}:bv64\n %next: bv8 = select %hit, 1:bv8, 0:bv8\n \
+            write_mem[bv8, le, align=1] 16:bv64, %next\n ret"))?;
+        let p = Program { handlers: vec![0], bodies: BTreeMap::from([(0, f)]), immutable: vec![(0x400000, vec![0x42; 2048])] };
+        let m = Machine::new(&c, &p)?;
+        assert_eq!(m.step(0, &[0])?.next, 0);
+        assert_eq!(m.step(0, &[1])?.next, 1);
+        assert_eq!(proved_states(&m)?, json!([0,1]));
+    }
     Ok(())
 }

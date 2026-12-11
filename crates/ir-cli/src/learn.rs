@@ -74,6 +74,7 @@ fn resolve_cell(coords: Coordinates<'_>, width: u16, abi: Option<wire::Abi>, reg
     let address = match coords {
         (Some(addr), None, None, None) => addr,
         (None, Some(reg), Some(offset), None) => {
+            let last_byte = Cell::last_byte_offset(width)?;
             let id = RegId(reg.resolve(abi)?);
             let base = *regs.get(&id).ok_or("relative cell requires an explicit initial value in registers")?;
             let a = abi.map(wire::Abi::frame);
@@ -84,7 +85,7 @@ fn resolve_cell(coords: Coordinates<'_>, width: u16, abi: Option<wire::Abi>, reg
             }
             let start = u64::try_from(i128::from(base) + offset)
                 .map_err(|_| "relative cell address overflows the ABI address space")?;
-            let end = Cell { address: start, width }.end().map_err(|_| "relative cell extent overflows the ABI address space")?;
+            let end = start.checked_add(last_byte).ok_or("relative cell extent overflows the ABI address space")?;
             if o32 {
                 // The lifter adds the displacement to the actual 64-bit GPR.
                 // Keep its zero- or sign-extended representation unchanged.
@@ -124,13 +125,15 @@ struct Cell {
     width: u16,
 }
 impl Cell {
-    fn end(self) -> Result<u64, String> {
-        if !matches!(self.width, 8 | 16 | 32 | 64) {
+    fn last_byte_offset(width: u16) -> Result<u64, String> {
+        if !matches!(width, 8 | 16 | 32 | 64) {
             return Err("cell width must be 8, 16, 32 or 64".into());
         }
-        self.address
-            .checked_add(u64::from(self.width / 8) - 1)
-            .ok_or_else(|| "cell wraps".into())
+        Ok(u64::from(width / 8) - 1)
+    }
+
+    fn end(self) -> Result<u64, String> {
+        self.address.checked_add(Self::last_byte_offset(self.width)?).ok_or_else(|| "cell wraps".into())
     }
     fn overlaps(self, other: Self) -> Result<bool, String> {
         Ok(self.address <= other.end()? && other.address <= self.end()?)

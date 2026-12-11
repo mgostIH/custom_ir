@@ -306,6 +306,20 @@ fn learn_rebased_pe_infers_win64_and_returns_via_stack() {
 }
 
 #[test]
+fn learn_rejects_a_loader_bound_import_at_the_stack_sentinel() {
+    let dir = Temp::new();
+    let image = pe_fixture::fixture(false);
+    let size = u32::from_le_bytes(image[0x98 + 56..0x98 + 60].try_into().expect("PE SizeOfImage"));
+    // The PE loader puts its first eager import just after SizeOfImage.
+    let base = format!("{:#x}", 0x7fff_ff00_0000u64 - u64::from(size));
+    let pe = dir.write("fixture.exe", image);
+    let machine = dir.write("state.json", json!({
+        "initial":0, "entry":"entry_probe", "state":{"register":"rax","width":8}
+    }).to_string());
+    rejected(&["learn", path(&machine), "--pe", path(&pe), "--base", &base], "sentinel overlaps a loader-bound import");
+}
+
+#[test]
 fn learn_matched_cartridge_infers_aapcs_and_handles_thumb_interwork() {
     let dir = Temp::new();
     let mut elf = vec![0; 0x258];

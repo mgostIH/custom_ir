@@ -350,75 +350,82 @@ impl Oracle {
 
     fn load(&mut self, p: &Path, addr: Term, width: Width, endian: Endian, rom: &mut Rom<'_>) -> Result<Term, String> {
         let n = bytes(width)?;
-        let mut value = None;
-        for i in 0..n {
-            let a = offset(self.q.terms(), addr, if endian == Endian::Big { i } else { n - 1 - i });
-            let byte = self.load_byte(p, a, rom)?;
-            value = Some(value.map_or(byte, |hi| self.q.terms().concat(hi, byte)));
-        }
-        value.ok_or_else(|| "empty machine load".into())
-    }
-
-    fn load_byte(&mut self, p: &Path, addr: Term, rom: &mut Rom<'_>) -> Result<Term, String> {
         let t = self.q.terms();
-        if let Some(at) = t.bv_value(addr).map(|v| v.low_u64()) {
-            if let Some(&v) = rom.spans.iter().find_map(|(base, data)| {
-                data.get(usize::try_from(at.checked_sub(*base)?).ok()?)
-            }) {
-                return Ok(t.bv_u64(v.into(), 8));
-            }
-            return Ok(t.select(p.ram, addr));
+        let mut bytes = [(addr, addr); 8];
+        let bytes = &mut bytes[..n as usize];
+        let concrete = t.bv_value(addr).is_some();
+        for (i, (at, byte)) in bytes.iter_mut().enumerate() {
+            *at = offset(t, addr, i as u32);
+            *byte = if let Some(at) = t.bv_value(*at).map(|v| v.low_u64())
+                && let Some(&v) = rom.spans.iter().find_map(|(base, data)| {
+                    data.get(usize::try_from(at.checked_sub(*base)?).ok()?)
+                })
+            {
+                t.bv_u64(v.into(), 8)
+            } else {
+                t.select(p.ram, *at)
+            };
         }
-        let mut byte = t.select(p.ram, addr);
-        // Only windows intersecting this path's actual load addresses are
-        // charged. Writes check complete span bounds without materializing ROM.
-        for (index, (_, data)) in rom.spans.iter().enumerate().rev() {
-            if !data.is_empty() {
-                self.overlay_rom(p.guard, addr, rom, (index, 0, data.len()), &mut byte)?;
+        if !concrete {
+            // Admit windows once for all bytes; each byte still selects ROM or
+            // RAM separately. Reverse order preserves priority of earlier spans.
+            for (index, (_, data)) in rom.spans.iter().enumerate().rev() {
+                if !data.is_empty() {
+                    self.overlay_rom(p.guard, rom, (index, 0, data.len()), bytes)?;
+                }
             }
         }
-        Ok(byte)
+        let t = self.q.terms();
+        (0..n as usize).map(|i| bytes[if endian == Endian::Big { i } else { n as usize - 1 - i }].1)
+            .reduce(|hi, byte| t.concat(hi, byte)).ok_or_else(|| "empty machine load".into())
     }
 
     // A fully materialized subtree needs no more admission queries, even at
     // different load addresses. For partial trees, reuse the exact overlap
     // query (including the path guard).
-    fn overlay_rom(&mut self, guard: Term, addr: Term, rom: &mut Rom<'_>,
-        key: (usize, usize, usize), byte: &mut Term,
+    fn overlay_rom(&mut self, guard: Term, rom: &mut Rom<'_>,
+        key: (usize, usize, usize), bytes: &mut [(Term, Term)],
     ) -> Result<bool, String> {
         let (index, start, len) = key;
         let (base, data) = &rom.spans[index];
         let at = base + start as u64;
-        let t = self.q.terms();
-        if let Some(&table) = rom.windows.get(&key) {
-            let inside = in_span(t, addr, at, len);
-            let v = t.rom_read(table, addr, 1, sat_smt::Endian::Little);
-            *byte = t.ite(inside, v, *byte);
-            return Ok(true);
-        }
-        if !rom.complete.contains(&key) {
-            let inside = in_span(t, addr, at, len);
-            let reaches = t.and2(guard, inside);
-            let hit = if let Some(&hit) = rom.overlaps.get(&reaches) { hit } else {
-                let hit = self.feasible(reaches)?;
-                rom.overlaps.insert(reaches, hit);
-                hit
-            };
-            if !hit { return Ok(false); }
-        }
-        if len <= 1024 {
-            rom.remaining = rom.remaining.checked_sub(len).ok_or("immutable byte budget exceeded")?;
+        let table = if let Some(&table) = rom.windows.get(&key) { Some(table) } else {
+            if !rom.complete.contains(&key) {
+                let t = self.q.terms();
+                // Loads have already been checked not to wrap. A window is
+                // touched if the first byte lies at most n-1 bytes before it
+                // or anywhere within it.
+                let first = at.saturating_sub((bytes.len() - 1) as u64);
+                let inside = in_span(t, bytes[0].0, first, len + (at - first) as usize);
+                let reaches = t.and2(guard, inside);
+                let hit = if let Some(&hit) = rom.overlaps.get(&reaches) { hit } else {
+                    let hit = self.feasible(reaches)?;
+                    rom.overlaps.insert(reaches, hit);
+                    hit
+                };
+                if !hit { return Ok(false); }
+            }
+            if len <= 1024 {
+                rom.remaining = rom.remaining.checked_sub(len).ok_or("immutable byte budget exceeded")?;
+                let table = self.q.terms().add_rom(RomTable::new(at, &data[start..start + len]));
+                rom.windows.insert(key, table);
+                Some(table)
+            } else {
+                None
+            }
+        };
+        if let Some(table) = table {
             let t = self.q.terms();
-            let table = t.add_rom(RomTable::new(at, &data[start..start + len]));
-            rom.windows.insert(key, table);
-            let inside = in_span(t, addr, at, len);
-            let v = t.rom_read(table, addr, 1, sat_smt::Endian::Little);
-            *byte = t.ite(inside, v, *byte);
+            for (addr, byte) in bytes {
+                let inside = in_span(t, *addr, at, len);
+                let v = t.rom_read(table, *addr, 1, sat_smt::Endian::Little);
+                *byte = t.ite(inside, v, *byte);
+            }
             return Ok(true);
         }
         let half = len / 2;
-        let left = self.overlay_rom(guard, addr, rom, (index, start, half), byte)?;
-        let right = self.overlay_rom(guard, addr, rom, (index, start + half, len - half), byte)?;
+        let left = self.overlay_rom(guard, rom, (index, start, half), bytes)?;
+        let right = self.overlay_rom(guard, rom, (index, start + half, len - half), bytes)?;
         if left && right { rom.complete.insert(key); }
         Ok(left && right)
     }
