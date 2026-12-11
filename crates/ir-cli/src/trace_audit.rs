@@ -91,12 +91,11 @@ impl Counts {
 
 fn excludes_unlisted(site: &IndirectRecord) -> bool {
     if site.completeness == Completeness::Exhaustive { return true; }
-    if site.completeness != Completeness::Corroborated { return false; }
+    if site.completeness != Completeness::Corroborated || site.evidence.conditions.open_call_preservation { return false; }
     match site.reason.as_deref() {
         Some("receiver_scoped_readonly_dispatch_slot_complete_scan" | "receiver_corroborated_leaf_vtable") => true,
         // Older indexes did not distinguish writer display caps from scan budgets.
-        Some("receiver_scoped_readonly_dispatch_slot" | "receiver_corroborated_leaf_vtable_assuming_vptr_unchanged") =>
-            !site.evidence.writers_truncated,
+        Some("receiver_scoped_readonly_dispatch_slot") => !site.evidence.writers_truncated,
         _ => false,
     }
 }

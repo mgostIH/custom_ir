@@ -1706,8 +1706,8 @@ fn resolve_block(names: Option<&Names>, blocks: usize, text: &str) -> Result<Blo
         }
         (_, Some(id)) => Ok(id),
         (Some(id), None) if (id.0 as usize) < blocks => Ok(id),
-        (Some(_), None) => Err(format!("block number {text:?} is out of range")),
-        (None, None) if digits.is_some() => Err(format!("block number {text:?} is out of range")),
+        (Some(id), None) => Err(format!("block {} does not exist", id.0)),
+        (None, None) if let Some(digits) = digits => Err(format!("block {digits} does not exist")),
         (None, None) if names.is_some() => Err(format!("expected a block bbN or a block label, got {text:?}")),
         (None, None) => Err(format!("expected a block bbN, got {text:?}")),
     }

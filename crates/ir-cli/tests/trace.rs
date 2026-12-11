@@ -43,11 +43,14 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
         row.evidence.writers_truncated = true;
         row
     };
+    let conditional_leaf = site(11, Corroborated, Some("receiver_corroborated_leaf_vtable_assuming_vptr_unchanged"), &[30]);
+    let mut conditional_scan = site(12, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_complete_scan"), &[30]);
+    conditional_scan.evidence.conditions.open_call_preservation = true;
     let sites = vec![site(1, Exhaustive, None, &[30]), site(2, Corroborated, None, &[31]),
         site(3, Open, None, &[]), capped(5, Exhaustive, None), narrowed(6), truncated,
         capped(8, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_complete_scan")),
         capped(9, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan")),
-        capped(10, Corroborated, Some("receiver_corroborated_leaf_vtable"))];
+        capped(10, Corroborated, Some("receiver_corroborated_leaf_vtable")), conditional_leaf, conditional_scan];
     let mut archive = Index { header: Header { isa: "x86".into(), abi: "sysv".into(), sha1: sha.clone(), view: "canonical".into(),
         contracts: vec!["test image at base 0x5000: mapped".into()] }, functions: vec![FunctionSummary {
             name: "owner".into(), entry: Pc(0, 0x5000), indirect_sites: Some(sites), ..Default::default()
@@ -60,15 +63,21 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let header = json!({"trace_version":1,"image_sha1":sha,"module_base":"0x9000"});
     let mut rows = format!("{header}\n");
     let edge = |src, dst, kind| format!("{}\n", json!({"kind":"edge","src_rva":src,"dst_rva":dst,"edge_kind":kind,"count":1}));
-    for (src, dst) in [(1, 30), (2, 31), (3, 32), (4, 33), (7, 35)] { rows += &edge(src, dst, "indirect_call"); }
+    for (src, dst) in [(1, 30), (2, 31), (3, 32), (4, 33), (7, 35), (11, 38), (12, 39)] {
+        rows += &edge(src, dst, "indirect_call");
+    }
     rows += &edge(5, 33, "direct_call");
     fs::write(&trace, &rows).expect("trace");
     let args = ["trace-audit", path(&index), path(&trace), "--base", "0x5000", "--format", "json"];
     let clean = fixture::invoke(&args);
     assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
     let report: Value = serde_json::from_slice(&clean.stdout).expect("audit JSON");
-    assert_eq!(report["counts"], json!({"matched_closed":1,"matched_corroborated":1,"newly_witnessed_open":2,
+    assert_eq!(report["counts"], json!({"matched_closed":1,"matched_corroborated":1,"newly_witnessed_open":4,
         "unmatched_site":1,"discrepancies":0}));
+    for source in [0x500b, 0x500c] {
+        assert!(report["edges"].as_array().expect("edges").iter()
+            .any(|row| row["source"] == source && row["status"] == "newly_witnessed_open"), "{report}");
+    }
     let query = fixture::invoke(&["query", path(&index), "--indirect-sites", "--trace", path(&trace)]);
     assert!(query.status.success(), "{}", String::from_utf8_lossy(&query.stderr));
     let query = String::from_utf8(query.stdout).expect("query text");
@@ -87,7 +96,7 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let partial = fixture::invoke(&args);
     let report: Value = serde_json::from_slice(&partial.stdout).expect("audit JSON");
     assert_eq!(report["counts"]["discrepancies"], 4, "{report}");
-    assert_eq!(report["counts"]["newly_witnessed_open"], 3, "{report}");
+    assert_eq!(report["counts"]["newly_witnessed_open"], 5, "{report}");
     for target in [0x5021, 0x5022, 0x5023, 0x5025] {
         assert!(report["edges"].as_array().expect("edges").iter()
             .any(|row| row["target"] == target && row["status"] == "discrepancy"), "{report}");
