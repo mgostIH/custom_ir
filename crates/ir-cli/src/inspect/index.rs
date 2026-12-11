@@ -382,7 +382,7 @@ pub(super) fn build(
         let mut resolver = sat_indirect.then(|| PathSatResolver::new(sat_limits).with_discovery_projection());
         let resolver = resolver.as_mut().map(|resolver| resolver as &mut dyn IndirectResolver);
         let starts = |at: Address| roots.contains_key(&at);
-        let tails = ir_analysis::discover::Tails { starts: &starts, contract: frame, ..ir_analysis::discover::Tails::REFUSED };
+        let tails = ir_analysis::discover::Tails { starts: &starts, contract: frame };
         let d = if let Some(p) = project {
             p.discover_with_declared(&[root], abi, readonly, one, &mut decoder, resolver, proved_bodies, tails)?
         } else {

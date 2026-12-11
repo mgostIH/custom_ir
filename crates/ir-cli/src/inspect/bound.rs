@@ -109,7 +109,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, mut session: Option<&m
             else if let Image::Elf(image) = image { image.decode(at, None, &elf_lifter) }
             else if let Some(raw) = &mut raw { raw.decode(at, guest.lifter) }
             else { guest.decode_machine(root, at) }
-        }, None, Tails { starts: &starts, contract: frame, ..Tails::REFUSED })?;
+        }, None, Tails { starts: &starts, contract: frame })?;
     if !discovery.functions.contains_key(&entry) {
         let reason = discovery.diagnostics.iter().find(|d| d.function == entry);
         return Err(format!("no executable body at {}: {:?}", Pc::from(entry), reason.map(|d| &d.kind)));

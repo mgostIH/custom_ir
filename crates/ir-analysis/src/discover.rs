@@ -330,14 +330,11 @@ struct Inputs<'a, 'i, 'r, 'o, D> {
 pub struct Tails<'a> {
     pub starts: &'a dyn Fn(Address) -> bool,
     pub contract: frame::FrameContract,
-    /// Do not admit a different known entry as a computed local branch target.
-    /// Direct edges and call continuations still use the ordinary admission rules.
-    pub separate_indirect_entries: bool,
 }
 
 impl Tails<'_> {
     /// Only transfers to an address the decoder refuses, under the ABI-private frame contract.
-    pub const REFUSED: Tails<'static> = Tails { starts: &|_| false, contract: frame::FrameContract::AbiPrivateLocals, separate_indirect_entries: false };
+    pub const REFUSED: Tails<'static> = Tails { starts: &|_| false, contract: frame::FrameContract::AbiPrivateLocals };
 }
 
 /// The entries a project declares a body for.
@@ -1288,7 +1285,6 @@ impl Local {
         let mut remaining = input.limits.max_blocks_per_function.saturating_sub(self.blocks);
         let mut staged = Vec::new();
         for &target in &targets {
-            if self.separate_indirect_entry(input.tails, target) { return Ok(false); }
             if input.observed.is_external(exit.source, target) {
                 return Ok(false);
             }
@@ -1380,7 +1376,6 @@ impl Local {
     where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     {
         let origin = (exit.location.0, exit.dispatch.origin);
-        if self.separate_indirect_entry(input.tails, target) { return Ok(false); }
         if exit.dispatch.accepted.contains(&target) {
             self.record(origin, exit.source, target, evidence);
             if evidence == EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) {
@@ -1432,10 +1427,6 @@ impl Local {
             self.report(exit.source, Some(target), DiagnosticKind::ObservedGuard);
         }
         Ok(true)
-    }
-
-    fn separate_indirect_entry(&self, tails: Tails<'_>, target: Address) -> bool {
-        tails.separate_indirect_entries && target != self.entry && !self.units.contains_key(&target) && (tails.starts)(target)
     }
 
     fn add_guard(&mut self, round: &mut Round, exit: &mut Exit, target: Address) -> Result<(), String> {

@@ -226,8 +226,8 @@ fn inspect(
     }
     let mut proved_receipt_contracts = Vec::new();
     driver::proved_receipt_contracts(scan.proved, &mut proved_receipt_contracts);
-    let non_ram = slice_view::non_ram(scan.project);
-    let frame = if output.direction_slice.is_some() && non_ram.is_some() { FrameContract::StrictFlatMemory } else { scan.frame };
+    let non_ram = slice_view::non_ram(scan.project, true);
+    let frame = scan.frame;
     let mut d = if let Some(project) = scan.project {
         project.discover_with_declared(roots, &O32, scan.image.readonly, limits,
             |root, at| {

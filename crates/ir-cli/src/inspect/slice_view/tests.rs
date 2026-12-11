@@ -259,3 +259,22 @@ fn dynamic_context_keeps_an_immediate_target_indirect() -> Result<(), String> {
     assert_eq!(r.params, BTreeSet::from([f.params[0].id]));
     Ok(())
 }
+
+#[test]
+fn forward_terminator_discloses_memory_from_a_sibling_edge_operand() -> Result<(), String> {
+    let f = parse("fn @edge(%a:bv8, %address:bv64) -> bv8 {
+        bb0:
+          %loaded:bv8 = read_mem[bv8, le, align=1] %address
+          jump bb1(%a, %loaded)
+        bb1(%arg:bv8, %unused:bv8):
+          ret %arg
+    }")?;
+    let q = Query::new(Direction::Forward, format!("val:%{}", f.params[0].id.0))?;
+    let d = Discovery::default();
+    let source = Provenance::new();
+    let r = report(&f, &source, &d, &q, FrameContract::StrictFlatMemory, MemoryContract::Normal)?;
+    assert!(r.entry_memory && r.entry_host_state);
+    assert_eq!(locations(&r.retained_sites), ["bb0:term", "bb1:term"]);
+    assert!(r.memory_reads.is_empty());
+    Ok(())
+}

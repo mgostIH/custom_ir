@@ -96,10 +96,10 @@ pub(crate) struct Body<'a> {
     pub(crate) non_ram: Option<&'static str>,
 }
 
-pub(crate) fn non_ram(project: Option<&Project>) -> Option<&'static str> {
+pub(crate) fn non_ram(project: Option<&Project>, console: bool) -> Option<&'static str> {
     if project.is_some_and(|p| p.manifest.memory.iter().any(|r| r.kind == MemoryKind::Mmio)) {
-        Some("project declares MMIO; ordinary memory operations may share device or bus state")
-    } else { None }
+        Some("project declares MMIO ranges; ordinary memory operations may share device or bus state")
+    } else { console.then_some("console address space; ordinary memory operations may access devices") }
 }
 
 #[derive(Serialize)]
@@ -173,7 +173,6 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
         else { None }
     });
     let private = generic_reason.is_none();
-    let frame = if private { frame } else { FrameContract::StrictFlatMemory };
     let found_frame = frame::recover_at(function, abi, frame, entry.context)?;
     let (policy, memory_policy) = if private {
         (MemoryPolicy::PlainRam { frame: Some(&found_frame) }, "plain_ram")
@@ -264,11 +263,13 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
         }
     }
     if seeds.is_empty() { return Err(format!("slice selector {:?} matches no sites in {name}", query.spec)); }
+    let edge_args = |site| {
+        let body = if let Site::Term(block) = site { function.blocks.get(block.0 as usize) } else { None };
+        body.into_iter().flat_map(|b| b.term.edges()).flat_map(|edge| edge.args.iter().map(Seed::Operand))
+    };
     if backward && matches!(query.selector, Selector::Pc(_) | Selector::Site(_)) {
         for &site in &sites {
-            if let Site::Term(block) = site && let Some(body) = function.blocks.get(block.0 as usize) {
-                seeds.extend(body.term.edges().flat_map(|edge| edge.args.iter().map(Seed::Operand)));
-            }
+            seeds.extend(edge_args(site));
         }
     }
     let graph = SliceGraph::with_policy_and_seeds(function, policy, &seeds)?;
@@ -277,7 +278,8 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
     if !backward {
         // Disclose the other entry state these observations may depend on,
         // without adding incoming sites to the forward slice itself.
-        let inputs = graph.backward_all(slice.sites.iter().copied().map(Seed::Site))?;
+        let inputs = graph.backward_all(slice.sites.iter().copied()
+            .flat_map(|site| std::iter::once(Seed::Site(site)).chain(edge_args(site))))?;
         slice.entry_memory |= inputs.entry_memory;
         slice.other_input_regs |= inputs.other_input_regs;
         slice.entry_host_state |= inputs.entry_host_state;
