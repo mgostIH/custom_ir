@@ -1259,6 +1259,121 @@ fn immediate_call_to_indexed_trampoline_keeps_carry() {
 }
 
 #[test]
+fn shared_call_provenance_does_not_supply_fixed_call_arguments() {
+    let mut fixture = Fixture::new("fn @caller(%p: bv1, %target: bv64) -> () {
+entry:
+    br_if %p, taken, skipped
+taken:
+    call 0:bv32, %target, done
+skipped:
+    call 0:bv32, 0x3000:bv64, done
+done:
+    ret
+}");
+    let source = address(0x1010);
+    let fixed = address(0x3000);
+    let veneer = address(0x4000);
+    let bundle = Arc::from([SourceInst { address: source, bytes: [].into() }]);
+    fixture.provenance.insert(ENTRY, [(term(1), Arc::clone(&bundle)), (term(2), bundle)].into());
+    let index = observer_index(vec![
+        FunctionSummary {
+            entry: ENTRY.into(),
+            calls: vec![ir_index::CallEdge {
+                target: fixed.into(), kind: ir_index::EdgeKind::Direct, source: source.into(),
+                reads: None, location: None, args: vec![],
+            }],
+            indirect_sites: Some(vec![
+                observer_site(source.pc, SiteKind::ComputedCall, &[CALLEE]),
+                observer_site(source.pc, SiteKind::TrampolineCall, &[veneer]),
+            ]),
+            ..Default::default()
+        },
+        FunctionSummary { entry: CALLEE.into(), inputs: vec![2], linked_library: true, ..Default::default() },
+        FunctionSummary { entry: veneer.into(), inputs: vec![1], linked_library: true, ..Default::default() },
+    ]);
+    let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    let computed = text.lines().find(|line| line.contains("indirect(")).unwrap();
+    assert!(computed.contains("rdx") && computed.contains("linked-library") && !computed.contains("rcx"), "{text}");
+    let fixed = text.lines().find(|line| line.contains("sub_3000(")).unwrap();
+    assert!(fixed.contains("sub_3000();") && !fixed.contains("linked-library"), "{text}");
+}
+
+#[test]
+fn renumbered_computed_call_keeps_indexed_arguments_and_corroboration() {
+    let mut fixture = Fixture::new("fn @caller(%p: bv1, %target: bv64) -> () {
+entry:
+    jump taken
+taken:
+    call 0:bv32, %target, done
+done:
+    ret
+}").pc(term(1), 0x1010);
+    fixture.discovery.functions.insert(ENTRY, parse("fn @caller(%p: bv1, %target: bv64) -> () {
+entry:
+    br_if %p, taken, skipped
+skipped:
+    call 0:bv32, 0x3000:bv64, done
+taken:
+    call 0:bv32, %target, done
+done:
+    ret
+}").unwrap());
+    // SMT pruning removes `skipped`, remapping the computed call to block 1.
+    let bundle = &fixture.provenance[&ENTRY][&term(1)];
+    fixture.discovery.provenance.insert(ENTRY, [(term(1), bundle.clone()), (term(2), bundle.clone())].into());
+    let index = observer_index(vec![
+        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+            observer_site(0x1010, SiteKind::ComputedCall, &[CALLEE]),
+        ]), ..Default::default() },
+        FunctionSummary { entry: CALLEE.into(), inputs: vec![2], linked_library: true, ..Default::default() },
+    ]);
+    let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    let call = text.lines().find(|line| line.contains("indirect(")).unwrap();
+    assert!(call.contains("rdx = entry_rdx") && call.contains("linked-library")
+        && call.contains("corroborated: 1 table targets"), "{text}");
+}
+
+#[test]
+fn renumbered_trampoline_call_keeps_indexed_arguments_and_corroboration() {
+    let mut fixture = Fixture::new("fn @caller(%p: bv1) -> () {
+entry:
+    jump taken
+taken:
+    call 0:bv32, 0x3000:bv64, done
+done:
+    ret
+}").pc(term(1), 0x1010);
+    fixture.discovery.functions.insert(ENTRY, parse("fn @caller(%p: bv1) -> () {
+entry:
+    br_if %p, taken, skipped
+skipped:
+    ret
+taken:
+    call 0:bv32, 0x3000:bv64, done
+done:
+    ret
+}").unwrap());
+    let bundle = fixture.provenance[&ENTRY][&term(1)].clone();
+    fixture.discovery.provenance.insert(ENTRY, [(term(2), bundle)].into());
+    let index = observer_index(vec![
+        FunctionSummary {
+            entry: ENTRY.into(),
+            calls: vec![ir_index::CallEdge {
+                target: address(0x3000).into(), kind: ir_index::EdgeKind::Direct, source: address(0x1010).into(),
+                reads: None, location: None, args: vec![],
+            }],
+            indirect_sites: Some(vec![observer_site(0x1010, SiteKind::TrampolineCall, &[CALLEE])]),
+            ..Default::default()
+        },
+        FunctionSummary { entry: CALLEE.into(), inputs: vec![2], linked_library: true, ..Default::default() },
+    ]);
+    let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    let call = text.lines().find(|line| line.contains("sub_3000(")).unwrap();
+    assert!(call.contains("rdx = entry_rdx") && call.contains("linked-library")
+        && call.contains("corroborated: 1 table targets"), "{text}");
+}
+
+#[test]
 fn immediate_call_to_edge_only_indexed_trampoline_keeps_carry() {
     use ir_index::EdgeKind::{IndirectField, StaticCall};
 
@@ -2643,6 +2758,26 @@ entry:
 }
 
 #[test]
+fn unresolved_jump_after_call_keeps_the_producer_mxcsr_status() {
+    let mut fixture = Fixture::new("fn @observer(%target: bv64) -> () {
+entry:
+    call 0:bv32, 0x2000:bv64, done
+done:
+    indirect_jump 0:bv32, %target
+}");
+    fixture.functions.insert(CALLEE, parse("fn @producer() -> () {
+entry:
+    %state: bv32 = read_reg[23, bv32]
+    %merged: bv32 = or %state, 1:bv32
+    write_reg[23, bv32] %merged
+    ret
+}").unwrap());
+    let text = fixture.show(false);
+    assert!(text.contains("jump_indirect(") && text.contains("mxcsr = producer(")
+        && text.contains("mxcsr:bv32 = "), "{text}");
+}
+
+#[test]
 fn a_table_jump_at_entry_sp_does_not_imply_a_function_transfer() {
     let text = Fixture::new("fn @dispatch(%idx: bv64) -> () {
 entry:
@@ -3375,6 +3510,15 @@ done:
 
 #[test]
 fn returning_clobber_walk_includes_the_path_before_a_preserving_tail() {
+    check_returning_clobber_before_tail(true);
+}
+
+#[test]
+fn returning_clobber_walk_includes_the_path_before_an_open_tail() {
+    check_returning_clobber_before_tail(false);
+}
+
+fn check_returning_clobber_before_tail(named_tail: bool) {
     let mut f = Fixture::new("fn @caller() -> bv64 {
 entry:
     call 0:bv32, 0x2000:bv64, done
@@ -3399,16 +3543,46 @@ done:
     for (owner, block) in [(CALLEE, 1), (thunk, 0)] {
         f.provenance.entry(owner).or_default().insert(term(block), Arc::from([SourceInst { address: owner, bytes: [].into() }]));
     }
-    let index = observer_index(vec![
-        FunctionSummary { entry: CALLEE.into(), indirect_sites: Some(vec![
-            observer_site(CALLEE.pc, SiteKind::IndirectJump, &[preserve]),
-        ]), ..Default::default() },
+    let mut rows = vec![
         FunctionSummary { entry: thunk.into(), indirect_sites: Some(vec![
             observer_site(thunk.pc, SiteKind::IndirectJump, &[clobber]),
         ]), ..Default::default() },
         FunctionSummary { entry: clobber.into(), outputs: vec![3], ..Default::default() },
-        FunctionSummary { entry: preserve.into(), preserved: vec![3], ..Default::default() },
-    ]);
+    ];
+    if named_tail {
+        rows.extend([
+            FunctionSummary { entry: CALLEE.into(), indirect_sites: Some(vec![
+                observer_site(CALLEE.pc, SiteKind::IndirectJump, &[preserve]),
+            ]), ..Default::default() },
+            FunctionSummary { entry: preserve.into(), preserved: vec![3], ..Default::default() },
+        ]);
+    }
+    let index = observer_index(rows);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-    assert!(text.contains("rbx = wrapper("), "{text}");
+    assert!(text.contains("rbx = wrapper(") && text.contains("jump_indirect("), "{text}");
+}
+
+#[test]
+fn uncertified_virtual_tail_exposes_the_resident_callees_own_clobber() {
+    let mut fixture = Fixture::new("fn @caller() -> bv64 {
+entry:
+    call 0:bv32, 0x2000:bv64, done
+done:
+    %saved: bv64 = read_reg[3, bv64]
+    ret %saved
+}");
+    fixture.functions.insert(CALLEE, parse(&format!("fn @wrapper() -> () {{
+entry:
+    write_reg[3, bv64] 5:bv64
+    {TAIL_DISPATCH}
+}}")).unwrap());
+    let leaf = address(0x3000);
+    fixture.functions.insert(leaf, parse("fn @leaf() -> () { entry: ret }").unwrap());
+    fixture.provenance.entry(CALLEE).or_default().insert(term(0), Arc::from([SourceInst { address: CALLEE, bytes: [].into() }]));
+    let index = observer_index(vec![FunctionSummary { entry: CALLEE.into(), indirect_sites: Some(vec![
+        observer_site(CALLEE.pc, SiteKind::IndirectJump, &[leaf]),
+    ]), ..Default::default() }]);
+    let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(text.contains("rbx = wrapper(") && text.contains("jump_indirect(")
+        && !text.contains("assumed preserved: rbx") && !text.contains("return tail_call"), "{text}");
 }

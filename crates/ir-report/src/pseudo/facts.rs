@@ -489,9 +489,11 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
         let mut transfers = Vec::with_capacity(body.blocks.len());
         for (n, b) in body.blocks.iter().enumerate() {
             let id = BlockId(n as u32);
-            let returns = matches!(b.term, Term::Return(_)) || frame.is_some_and(|f| f.machine_returns.contains_key(&id))
-                || tails.get(n) == Some(&true);
-            let mut read = reads.snapshots[&entry].contains(&Site::Term(id));
+            let machine_return = frame.is_some_and(|f| f.machine_returns.contains_key(&id));
+            let tail = tails.get(n) == Some(&true);
+            let returns = matches!(b.term, Term::Return(_)) || machine_return || tail;
+            let mut read = reads.snapshots[&entry].contains(&Site::Term(id))
+                || status_readers.is_some() && matches!(b.term, Term::IndirectJump { .. }) && !tail && !machine_return;
             if matches!(b.term, Term::Call { .. }) || tails.get(n) == Some(&true) {
                 read |= status_readers.map_or_else(|| {
                     reads.observes_call(entry, id, call_target(input, entry, id, &b.term))

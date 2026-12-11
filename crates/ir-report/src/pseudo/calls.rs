@@ -89,16 +89,84 @@ pub(super) fn indexed_inputs<'a>(input: &'a Input<'_>, callee: Address) -> Optio
     indexed_callee(input, callee).filter(|row| index_registers_known(row))
 }
 
-pub(super) fn indirect_records<'a>(input: &'a Input<'_>, entry: Address, block: BlockId, tail: bool) -> impl Iterator<Item = &'a ir_index::IndirectRecord> {
+fn records_at<'a>(input: &'a Input<'_>, entry: Address, block: BlockId) -> impl Iterator<Item = &'a ir_index::IndirectRecord> {
     let source = input.provenance.get(&entry).and_then(|p| p.get(&Site::Term(block)))
-        .and_then(|b| b.first()).map(|s| s.address);
+        .and_then(|b| b.first()).map(|s| s.address.into());
     let row = (!input.discovery.is_declared(entry) && !input.discovery.is_proved_receipt(entry))
         .then(|| input.supplements.index?.summary(entry)).flatten();
-    row.and_then(|r| r.indirect_sites.as_deref()).unwrap_or_default().iter().filter(move |r| {
-        (matches!(r.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall)
-            || tail && r.kind == SiteKind::IndirectJump)
-            && source.is_some_and(|s| r.source == Some(s.into()))
+    row.and_then(|r| r.indirect_sites.as_deref()).unwrap_or_default().iter()
+        .filter(move |r| source.is_some() && r.source == source)
+}
+
+pub(super) fn indirect_records<'a>(input: &'a Input<'_>, entry: Address, block: BlockId, tail: bool) -> impl Iterator<Item = &'a ir_index::IndirectRecord> {
+    let mut computed = None;
+    let mut trampoline = None;
+    records_at(input, entry, block).filter(move |r| match r.kind {
+        SiteKind::ComputedCall => *computed.get_or_insert_with(|| indexed_call_matches(input, entry, block, false)),
+        SiteKind::TrampolineCall => *trampoline.get_or_insert_with(|| indexed_call_matches(input, entry, block, true)),
+        SiteKind::IndirectJump => tail,
     })
+}
+
+fn indexed_call_matches(input: &Input<'_>, entry: Address, block: BlockId, trampoline: bool) -> bool {
+    let Some(live) = input.functions.get(&entry) else { return false; };
+    let term = &live.blocks[index(block)].term;
+    if !matches!(term, Term::Call { .. }) { return false; }
+    let provenance = &input.provenance[&entry];
+    let bundle = &provenance[&Site::Term(block)];
+    let source = bundle[0].address;
+    let unique = |body: &Function, provenance: &ir_core::provenance::Provenance, pc, include: &dyn Fn(BlockId, &Term) -> bool| {
+        let mut blocks = body.blocks.iter().enumerate().filter_map(|(n, b)| {
+            let id = BlockId(n as u32);
+            (matches!(b.term, Term::Call { .. })
+                && include(id, &b.term)
+                && provenance.get(&Site::Term(id)).is_some_and(|bundle| bundle.iter().any(|inst| inst.address == pc)))
+                .then_some(id)
+        });
+        blocks.next().filter(|_| blocks.next().is_none())
+    };
+    let direct = destination(term);
+    if !trampoline && direct.is_none() {
+        // Pruning can renumber blocks without changing the canonical view.
+        // The live computed transfer and its source identify the record.
+        return unique(live, provenance, source, &|_, term| destination(term).is_none()) == Some(block);
+    }
+
+    let discovery = input.discovery;
+    let canonical_view = input.view == ir_analysis::view::IrView::Canonical && input.supplements.summary.is_none();
+    let (canonical, sources) = match discovery.functions.get(&entry).zip(discovery.provenance.get(&entry)) {
+        Some(pair) => pair,
+        None if canonical_view => (live, provenance),
+        None => return false,
+    };
+    let folded = |id| {
+        let sites = discovery.folded_computed_calls(entry);
+        sites.binary_search_by_key(&id, |&(site, _)| site).ok().map(|n| sites[n].1)
+    };
+    let all_calls = |_, _: &Term| true;
+    let Some(origin) = unique(canonical, sources, source, &|id, term| {
+        trampoline || destination(term).is_none() || folded(id).is_some()
+    }) else { return false; };
+    let unchanged = canonical_view && canonical.blocks.len() == live.blocks.len() && origin == block;
+    let uniquely_matched = || unique(live, provenance, source, &all_calls) == Some(block)
+        && unique(canonical, sources, source, &all_calls) == Some(origin)
+        && sources.get(&Site::Term(origin)).is_some_and(|original| original.as_ptr() == bundle.as_ptr());
+    if !trampoline {
+        return (unchanged && folded(origin) == direct) || uniquely_matched();
+    }
+    if !unchanged && !uniquely_matched() { return false; }
+    if !bundle.iter().all(|inst| unique(canonical, sources, inst.address, &all_calls) == Some(origin)
+        && unique(live, provenance, inst.address, &all_calls) == Some(block))
+    {
+        return false;
+    }
+    let Some(target) = direct else { return false; };
+    let Some(index) = input.supplements.index else { return false; };
+    let mut destinations = bundle.iter().flat_map(|inst| index.call_candidates_at(entry, inst.address))
+        .filter(|edge| matches!(edge.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal))
+        .map(|edge| edge.target);
+    let target = target.into();
+    destinations.next() == Some(target) && destinations.all(|at| at == target)
 }
 
 /// Architectural input demand is independent of which argument preparations
@@ -356,7 +424,12 @@ fn preparations(
 impl Listing<'_, '_, '_> {
 
     fn indirect_records(&self, n: usize) -> impl Iterator<Item = &ir_index::IndirectRecord> {
-        indirect_records(self.input, self.entry, BlockId(n as u32), !self.opts.strict && self.mechanics.tails[n])
+        let block = BlockId(n as u32);
+        let strict = self.opts.strict;
+        let tail = !strict && self.mechanics.tails[n];
+        records_at(self.input, self.entry, block)
+            .filter(move |r| strict && matches!(r.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall))
+            .chain((!strict).then(|| indirect_records(self.input, self.entry, block, tail)).into_iter().flatten())
     }
 
     fn plumbing(&self, reg: RegId) -> bool {

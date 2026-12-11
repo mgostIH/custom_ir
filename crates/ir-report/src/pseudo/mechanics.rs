@@ -28,19 +28,35 @@ impl<'a> ReturnValue<'a> {
 }
 
 pub(super) fn verified_tails(input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg, values: &Values<'_>) -> Vec<bool> {
-    verified_tails_with(input, entry, body, cfg, values, true)
-}
-
-fn verified_tails_with(input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg, values: &Values<'_>, follow_tails: bool) -> Vec<bool> {
     let mut tails = vec![false; body.blocks.len()];
     let Some(frame) = input.analysis.frames.get(&entry) else { return tails; };
-    let Some(ranges) = input.analysis.ranges.get(&entry) else { return tails; };
+    for site in frame_ready_tail_sites(input, entry, body, frame) {
+        let n = index(site.block);
+        let Term::IndirectJump { target, .. } = &body.blocks[n].term else { continue; };
+        // A recognized load is not enough: distinguish a receiver-relative
+        // dispatch from a one-level jump table or arbitrary loaded address.
+        let transfer = matches!(site.origin, Some(codeptr::Origin::Constant(addr)) if known_tail_target(input, entry, addr))
+            || receiver_dispatch(input, body, cfg, values, n, target);
+        if transfer {
+            tails[n] = input.abi.callee_saved.iter().copied().filter(|&reg| reg != input.abi.stack_pointer).all(|reg| {
+                tail_preserves(input, entry, body, cfg, values, frame, n, reg)
+            });
+        }
+    }
+    tails
+}
+
+fn known_tail_target(input: &Input<'_>, entry: Address, addr: Address) -> bool {
+    addr != entry && (input.functions.contains_key(&addr) || super::calls::indexed_callee(input, addr).is_some())
+}
+
+fn frame_ready_tail_sites(input: &Input<'_>, entry: Address, body: &Function, frame: &ir_analysis::frame::Frame) -> Vec<codeptr::IndirectSite> {
+    let Some(ranges) = input.analysis.ranges.get(&entry) else { return Vec::new(); };
     if !body.blocks.iter().enumerate().any(|(n, b)| {
         matches!(b.term, Term::IndirectJump { .. }) && !frame.machine_returns.contains_key(&BlockId(n as u32))
-    }) { return tails; }
-    let known = |addr| addr != entry && (input.functions.contains_key(&addr)
-        || input.supplements.index.and_then(|idx| idx.summary(addr)).is_some_and(|row| row.failure.is_none()));
-    let facts = codeptr::collect(body, ranges, &codeptr::Context {
+    }) { return Vec::new(); }
+    let known = |addr| known_tail_target(input, entry, addr);
+    codeptr::collect(body, ranges, &codeptr::Context {
         abi: input.abi,
         image: None,
         entry: &known,
@@ -52,22 +68,7 @@ fn verified_tails_with(input: &Input<'_>, entry: Address, body: &Function, cfg: 
         indexed: &|_| None,
         constant: &|_| None,
         dispatch_loads: None,
-    });
-    for site in facts.tail_sites {
-        let n = index(site.block);
-        let Term::IndirectJump { target, .. } = &body.blocks[n].term else { continue; };
-        // A recognized load is not enough: distinguish a receiver-relative
-        // dispatch from a one-level jump table or arbitrary loaded address.
-        let transfer = matches!(site.origin, Some(codeptr::Origin::Constant(addr)) if known(addr))
-            || receiver_dispatch(input, body, cfg, values, n, target);
-        if transfer {
-            // Tail readiness already proves the entry stack pointer.
-            tails[n] = input.abi.callee_saved.iter().copied().filter(|&reg| reg != input.abi.stack_pointer).all(|reg| {
-                tail_preserves(input, entry, body, cfg, values, frame, n, reg, follow_tails)
-            });
-        }
-    }
-    tails
+    }).tail_sites
 }
 
 fn receiver_dispatch(input: &Input<'_>, body: &Function, cfg: &Cfg, values: &Values<'_>, n: usize, target: &Operand) -> bool {
@@ -92,10 +93,10 @@ fn receiver_dispatch(input: &Input<'_>, body: &Function, cfg: &Cfg, values: &Val
 /// frame web is a restore only when the stored value is that register at entry.
 #[allow(clippy::too_many_arguments, reason = "borrowed per-site frame and CFG facts")]
 fn tail_preserves(input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg, values: &Values<'_>,
-    frame: &ir_analysis::frame::Frame, n: usize, reg: RegId, follow_tails: bool,
+    frame: &ir_analysis::frame::Frame, n: usize, reg: RegId,
 ) -> bool {
     let ranges = input.analysis.ranges.get(&entry);
-    let preserves = |block, term: &Term| matches!(call_preservation_with(input, entry, block, term, reg, follow_tails),
+    let preserves = |block, term: &Term| matches!(call_preservation(input, entry, block, term, reg),
         Preservation::Proved | Preservation::Assumed);
     let entry_capture = |arg: &Operand| values.def(arg).filter(|def| {
         matches!(def.inst.op, Op::ReadReg(r, _) if r == reg)
@@ -423,10 +424,6 @@ fn corroborated_targets(input: &Input<'_>, entry: Address, block: BlockId) -> im
 }
 
 pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockId, term: &Term, reg: RegId) -> Preservation {
-    call_preservation_with(input, entry, block, term, reg, true)
-}
-
-fn call_preservation_with(input: &Input<'_>, entry: Address, block: BlockId, term: &Term, reg: RegId, follow_tails: bool) -> Preservation {
     let target = destination(term).or_else(|| input.analysis.calls.get(&(entry, block)).and_then(|call| call.target));
     if let Some(callee) = target {
         if input.analysis.preserves_at_call(callee, reg) { return Preservation::Proved; }
@@ -441,7 +438,7 @@ fn call_preservation_with(input: &Input<'_>, entry: Address, block: BlockId, ter
         if !seen.insert(callee) || input.analysis.preserves_at_call(callee, reg) { continue; }
         if input.analysis.closed_writes.contains_key(&callee) { return Preservation::Clobbered; }
         if let Some(body) = input.functions.get(&callee) {
-            if returning_clobber(input, callee, body, reg, &mut pending, follow_tails) { return Preservation::Clobbered; }
+            if returning_clobber(input, callee, body, reg, &mut pending) { return Preservation::Clobbered; }
         } else if super::calls::indexed_inputs(input, callee).is_some_and(|row| {
             // Open rows' write sets do not separate restores from clobbers.
             !row.preserved.contains(&reg.0) && (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0))
@@ -452,35 +449,34 @@ fn call_preservation_with(input: &Input<'_>, entry: Address, block: BlockId, ter
     Preservation::Assumed
 }
 
-fn returning_clobber(input: &Input<'_>, entry: Address, body: &Function, reg: RegId, calls: &mut Vec<Address>, follow_tails: bool) -> bool {
+fn returning_clobber(input: &Input<'_>, entry: Address, body: &Function, reg: RegId, calls: &mut Vec<Address>) -> bool {
     let frame = input.analysis.frames.get(&entry);
     let ranges = input.analysis.ranges.get(&entry);
     let reachable = |n| ranges.is_none_or(|ranges| ranges.reachable(BlockId(n as u32)));
-    // The nested frame check does not follow further tail exits; the outer
-    // target worklist follows them with its cycle guard.
     let values = std::cell::OnceCell::new();
-    let cfg = std::cell::OnceCell::new();
-    let tails = (follow_tails && body.blocks.iter().enumerate().any(|(n, b)| {
-        matches!(b.term, Term::IndirectJump { .. })
-            && !frame.is_some_and(|f| f.machine_returns.contains_key(&BlockId(n as u32)))
-    })).then(|| verified_tails_with(input, entry, body, cfg.get_or_init(|| Cfg::new(body)),
-        values.get_or_init(|| Values::new(body)), false));
     let mut work: Vec<_> = body.blocks.iter().enumerate().filter_map(|(n, b)| {
-        if reachable(n) && tails.as_ref().is_some_and(|tails| tails[n])
-            && let Term::IndirectJump { context, target } = &b.term
-        {
-            let id = BlockId(n as u32);
-            calls.extend(super::facts::tail_target(input, entry, id, context, target));
+        let id = BlockId(n as u32);
+        (reachable(n) && (matches!(b.term, Term::Return(_))
+            || frame.is_some_and(|frame| frame.machine_returns.contains_key(&id)))).then_some(n)
+    }).collect();
+    // A clobber can be the reason this exit failed tail certification.
+    // Even an open tail can return; walk its prefix without target evidence.
+    if let Some(frame) = frame {
+        for site in frame_ready_tail_sites(input, entry, body, frame) {
+            let id = site.block;
+            let n = index(id);
+            if !reachable(n) || frame.machine_returns.contains_key(&id) { continue; }
+            let Term::IndirectJump { context, target } = &body.blocks[n].term else { continue; };
+            calls.extend(super::facts::tail_target(input, entry, id, context, target)
+                .filter(|&addr| known_tail_target(input, entry, addr)));
             calls.extend(super::calls::indirect_records(input, entry, id, true)
                 .filter(|row| row.kind == ir_index::SiteKind::IndirectJump && row.completeness != ir_index::Completeness::Open)
                 .flat_map(|row| row.targets.iter().copied().map(Address::from)));
-            return Some(n);
+            work.push(n);
         }
-        (reachable(n) && (matches!(b.term, Term::Return(_))
-            || frame.is_some_and(|frame| frame.machine_returns.contains_key(&BlockId(n as u32))))).then_some(n)
-    }).collect();
+    }
     if work.is_empty() { return false; }
-    let cfg = cfg.get_or_init(|| Cfg::new(body));
+    let cfg = &Cfg::new(body);
     let mut seen = vec![false; body.blocks.len()];
     while let Some(n) = work.pop() {
         if std::mem::replace(&mut seen[n], true) { continue; }
