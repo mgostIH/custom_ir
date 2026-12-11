@@ -12,6 +12,7 @@ pub(super) struct Mechanics<'a> {
     pub call_stack: Vec<Option<(&'a Operand, i64)>>,
     pub reads: BTreeSet<Site>,
     pub spilled: BTreeSet<RegId>,
+    pub implicit_restores: BTreeSet<RegId>,
     pub tails: Vec<bool>,
 }
 
@@ -146,12 +147,15 @@ fn restores_entry<'a>(
 impl<'a> Mechanics<'a> {
     #[allow(clippy::too_many_arguments, reason = "borrowed frame and rendering facts")]
     pub fn plan(input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg,
-        values: &Values<'a>, dead: &mut [Vec<bool>], host_observed: bool, tails: Vec<bool>, calls: &[CallArgs]) -> Self {
+        values: &Values<'a>, dead: &mut [Vec<bool>], host_observed: bool, tails: Vec<bool>, calls: &[CallArgs],
+        observed: Option<&BTreeSet<RegId>>,
+    ) -> Self {
         let mut plan = Self {
             returns: vec![None; body.blocks.len()],
             call_stack: vec![None; body.blocks.len()],
             reads: BTreeSet::new(),
             spilled: BTreeSet::new(),
+            implicit_restores: BTreeSet::new(),
             tails,
         };
         let frame = input.analysis.frames.get(&entry);
@@ -178,8 +182,29 @@ impl<'a> Mechanics<'a> {
             let returning = frame.and_then(|f| f.machine_returns.get(&id));
             if let Some(ret) = returning {
                 let mut results = Vec::new();
+                // Declining to promote a consumed lane never deletes its
+                // architectural write.
+                let mut primary_slice = BTreeSet::new();
+                if elide && (abi.results.len() > 1 || abi.fp_results.len() > 1) {
+                    let mut work: Vec<_> = abi.results.first().into_iter().chain(abi.fp_results.first())
+                        .filter_map(|&reg| result_write(input, block, reg))
+                        .map(|(i, _)| &block.insts[i].args[0]).collect();
+                    while let Some(arg) = work.pop() {
+                        if let Some(id) = value(arg) && primary_slice.insert(id) && let Some(def) = values.def(arg) {
+                            if let Op::ReadReg(reg, width) = def.inst.op
+                                && let Some(source) = super::facts::reaching(input, body, cfg, def.site, reg, width)
+                            { work.push(source); }
+                            work.extend(&def.inst.args);
+                        }
+                    }
+                }
                 for reg in abi.all_result_registers().filter(|&reg| Some(reg) != ret.scratch) {
                     if let Some((i, _)) = result_write(input, block, reg) {
+                        let primary = if abi.results.contains(&reg) { abi.results.first() } else { abi.fp_results.first() };
+                        if primary.is_some_and(|&primary| primary != reg)
+                            && value(&block.insts[i].args[0]).is_some_and(|id| primary_slice.contains(&id))
+                            && !observed.is_some_and(|regs| regs.contains(&reg))
+                        { continue; }
                         results.push(ReturnValue::Expr(&block.insts[i].args[0]));
                         if elide && block.insts[i + 1..].iter().all(|other| {
                             !matches!(other.op, Op::ReadReg(r, _) if r == reg)
@@ -278,31 +303,35 @@ impl<'a> Mechanics<'a> {
             }
         }
         if elide && !host_observed && let Some(frame) = frame {
-            plan.spills(input, entry, body, cfg, values, dead, frame, calls);
+            plan.spills(input, entry, body, cfg, values, dead, frame, calls, observed);
         }
         plan
     }
 
     #[allow(clippy::too_many_arguments, reason = "use the existing frame and CFG proofs")]
     fn spills(&mut self, input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg, values: &Values<'a>,
-        dead: &mut [Vec<bool>], frame: &ir_analysis::frame::Frame, calls: &[CallArgs]) {
+        dead: &mut [Vec<bool>], frame: &ir_analysis::frame::Frame, calls: &[CallArgs], observed: Option<&BTreeSet<RegId>>) {
         let inst = |site| match site {
             Site::Inst(b, i) => &body.blocks[index(b)].insts[i],
             Site::Term(_) => unreachable!("frame access site"),
         };
-        let mut uses = HashMap::<ValueId, (usize, Option<Site>)>::new();
-        let mut note_use = |arg: &Operand, site| {
-            if let Some(id) = value(arg) {
-                uses.entry(id).and_modify(|u| u.0 += 1).or_insert((1, site));
-            }
+        let mut uses = HashMap::<ValueId, usize>::new();
+        let mut params = HashMap::new();
+        let mut writes = HashMap::<_, Vec<Site>>::new();
+        let mut note_use = |arg: &Operand| {
+            if let Some(id) = value(arg) { *uses.entry(id).or_default() += 1; }
         };
-        for (n,b) in body.blocks.iter().enumerate() {
-            let id = BlockId(n as u32);
+        for (n, b) in body.blocks.iter().enumerate() {
+            let block = BlockId(n as u32);
+            for (i, p) in b.params.iter().enumerate() { params.insert(p.id, (n, i)); }
             for (i, inst) in b.insts.iter().enumerate().filter(|(i, _)| !dead[n][*i]) {
-                for arg in &inst.args { note_use(arg, Some(Site::Inst(id, i))); }
+                if let Op::WriteReg(reg, width) = inst.op {
+                    writes.entry((reg, width)).or_default().push(Site::Inst(block, i));
+                }
+                inst.args.iter().for_each(&mut note_use);
             }
-            b.term.visit_operands(|arg| note_use(arg, None));
-            for arg in self.returns[n].iter().flatten().filter_map(|r| r.operand()) { note_use(arg, None); }
+            b.term.visit_operands(&mut note_use);
+            self.returns[n].iter().flatten().filter_map(|r| r.operand()).for_each(&mut note_use);
         }
         for web in &frame.scoped {
             let [save @ Site::Inst(block, i)] = web.writes.as_slice() else { continue; };
@@ -324,37 +353,199 @@ impl<'a> Mechanics<'a> {
                 ReturnAddress::None | ReturnAddress::Stack { .. } => None,
             };
             if width != web.width || !(input.abi.callee_saved.contains(&reg) || Some(reg) == link)
-                || !(frame.preserved_registers.contains(&reg) || self.tails.iter().any(|&tail| tail))
                 || !entry_read_through(input, body, cfg, def.site, reg, |block, term| {
                     call_preserves(input, entry, block, term, reg)
                 })
             { continue; }
-            let restore = |load| {
-                let load = inst(load);
-                let Op::ReadMem(load_access) = load.op else { return None; };
-                if load_access != store_access { return None; }
-                let (1, Some(site @ Site::Inst(b, i))) = *uses.get(&load.results[0].id)? else { return None; };
-                // A restore can precede a shared epilogue, but cannot supply
-                // an actual architectural read anywhere on that corridor.
-                (matches!(inst(site).op, Op::WriteReg(r, w) if r == reg && w == width)
-                    && cfg.dominates(index(*block), index(b))
-                    && restore_reaches_exit(input, entry, body, frame, &self.tails, calls, b, i + 1, reg)).then_some(site)
+            let web_load = |load: Def<'_>| matches!(load.site, Site::Inst(b, _)
+                if load.inst.op == Op::ReadMem(store_access) && web.reads.contains(&load.site)
+                    && cfg.dominates(index(*block), index(b)));
+            let at_entry = |site| {
+                let Site::Inst(b, i) = site else { return false; };
+                let source = &body.blocks[index(b)];
+                (i != source.insts.len() || !matches!(source.term, Term::Call { .. })
+                    || call_preserves(input, entry, b, &source.term, reg))
+                    && entry_read_through(input, body, cfg, site, reg, |block, term| {
+                        call_preserves(input, entry, block, term, reg)
+                    })
             };
-            if web.reads.iter().copied().all(|load| restore(load).is_some()) {
+            let mut restores = BTreeSet::new();
+            let mut consumed = HashMap::<ValueId, usize>::new();
+            for &site in writes.get(&(reg, width)).into_iter().flatten() {
+                let Site::Inst(block, i) = site else { unreachable!() };
+                let mut local = HashMap::<ValueId, usize>::new();
+                let mut work = vec![(&inst(site).args[0], site, true)];
+                let mut read_slot = false;
+                let mut proved = true;
+                let mut fuel = 128usize;
+                while let Some((arg, site, untouched)) = work.pop() {
+                    let Some(id) = value(arg).filter(|_| fuel != 0) else { proved = false; break; };
+                    fuel -= 1;
+                    if let Some(def) = values.def(arg) {
+                        if web_load(def) {
+                            *local.entry(id).or_default() += 1;
+                            read_slot = true;
+                        } else if !untouched || def.inst.op != Op::ReadReg(reg, width) || !at_entry(def.site) || !at_entry(site) {
+                            proved = false;
+                            break;
+                        }
+                    } else if let Some(&(dest, lane)) = params.get(&id) {
+                        let count = local.entry(id).or_default();
+                        *count += 1;
+                        if *count > 1 { proved = false; break; }
+                        // Following a phi backwards changes the use site to an
+                        // incoming edge. Carry the proof for the skipped suffix;
+                        // an entry-value operand is not an implicit restore.
+                        let untouched = untouched && untouched_from_param(input, body, cfg, dest, site, reg,
+                            |block, term| call_preserves(input, entry, block, term, reg));
+                        work.extend(cfg.pred[dest].iter().flat_map(|&p| {
+                            let pred = &body.blocks[p];
+                            pred.term.edges().filter(move |edge| index(edge.block) == dest)
+                                .map(move |edge| (&edge.args[lane], Site::Inst(BlockId(p as u32), pred.insts.len()), untouched))
+                        }));
+                    } else {
+                        proved = false;
+                        break;
+                    }
+                }
+                if proved && read_slot
+                    && restore_reaches_exit(input, entry, body, values, frame, &self.tails, calls, block, i + 1, reg)
+                {
+                    restores.insert(site);
+                    for (id, count) in local { *consumed.entry(id).or_default() += count; }
+                }
+            }
+            // A prologue can cross a block boundary, e.g. the success edge
+            // of a lifted stack-alignment guard.
+            let prologue = body.blocks.iter().enumerate().all(|(n, b)| {
+                let returns = matches!(b.term, Term::Return(_)) || self.tails[n]
+                    || frame.machine_returns.contains_key(&BlockId(n as u32));
+                !returns || cfg.dominates(index(*block), n)
+            });
+            // A slot reload or phi reaching another consumer cannot be
+            // removed. Check untouched paths and all returning edges too.
+            if web.reads.iter().all(|&load| consumed.contains_key(&inst(load).results[0].id))
+                && consumed.iter().all(|(id, count)| uses.get(id) == Some(count))
+                && spill_reaches_exits(input, entry, body, cfg, frame, &self.tails, &restores, reg)
+                && (prologue || !observable_spill_writes(input, entry, body, cfg, values, dead, calls, &restores, reg,
+                    observed.is_some_and(|regs| regs.contains(&reg))))
+            {
                 dead[index(*block)][*i] = true;
                 self.spilled.insert(reg);
-                for load in web.reads.iter().copied() {
-                    self.reads.insert(load);
-                    if let Some(Site::Inst(b, i)) = restore(load) { dead[index(b)][i] = true; }
+                if prologue { self.implicit_restores.insert(reg); }
+                self.reads.extend(web.reads.iter().copied());
+                for restore in restores {
+                    if let Site::Inst(b, i) = restore { dead[index(b)][i] = true; }
                 }
             }
         }
     }
 }
 
+/// Shrink-wrapped saves have no function-wide prologue convention. Their
+/// restore can disappear only with the architectural writes it cancels.
+#[allow(clippy::too_many_arguments, reason = "borrowed liveness and frame facts")]
+fn observable_spill_writes(input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg, values: &Values<'_>,
+    dead: &[Vec<bool>], calls: &[CallArgs], restores: &BTreeSet<Site>, reg: RegId, observed: bool) -> bool {
+    let mut live = vec![false; body.blocks.len()];
+    let mut work: std::collections::VecDeque<_> = (0..body.blocks.len()).rev().collect();
+    while let Some(n) = work.pop_front() {
+        let b = &body.blocks[n];
+        // A call can leave a clobber even if no continuation reads it before
+        // the restore. Unlike a dead WriteReg, the call itself remains.
+        if matches!(b.term, Term::Call { .. })
+            && call_preservation(input, entry, BlockId(n as u32), &b.term, reg) != Preservation::Proved
+        {
+            return true;
+        }
+        let mut demand = matches!(b.term, Term::Call { .. }) && calls[n].reads(input, reg)
+            || b.term.edges().any(|e| live[index(e.block)]);
+        for (i, inst) in b.insts.iter().enumerate().rev() {
+            if dead[n][i] { continue; }
+            if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
+                if !restores.contains(&Site::Inst(BlockId(n as u32), i)) {
+                    if demand { return true; }
+                } else {
+                    // Removing this restore exposes the incoming value to callers.
+                    demand |= observed;
+                }
+            } else {
+                demand |= matches!(inst.op, Op::ReadReg(r, _) if r == reg)
+                    || super::facts::observes_snapshot(input, values, inst);
+            }
+        }
+        if demand && !std::mem::replace(&mut live[n], true) { work.extend(&cfg.pred[n]); }
+    }
+    false
+}
+
+fn untouched_from_param(
+    input: &Input<'_>, body: &Function, cfg: &Cfg, parameter: usize, site: Site, reg: RegId,
+    preserves: impl Fn(BlockId, &Term) -> bool,
+) -> bool {
+    let Site::Inst(end, at) = site else { return false; };
+    if !cfg.dominates(parameter, index(end)) { return false; }
+    let mut work = vec![(index(end), at)];
+    let mut seen = BTreeSet::new();
+    while let Some((n, end)) = work.pop() {
+        if !seen.insert((n, end)) { continue; }
+        let b = &body.blocks[n];
+        if b.insts[..end].iter().any(|inst| {
+            matches!(inst.op, Op::WriteReg(r, _) if r == reg)
+                || input.memory.register_effect(&inst.op) == RegisterEffect::Clobber
+        }) || end == b.insts.len() && matches!(b.term, Term::Call { .. })
+            && !preserves(BlockId(n as u32), &b.term)
+        {
+            return false;
+        }
+        if n != parameter {
+            work.extend(cfg.pred[n].iter().map(|&p| (p, body.blocks[p].insts.len())));
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments, reason = "borrowed frame and corridor facts")]
+fn spill_reaches_exits(
+    input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg, frame: &ir_analysis::frame::Frame,
+    tails: &[bool], restores: &BTreeSet<Site>, reg: RegId,
+) -> bool {
+    let mut work = Vec::new();
+    for (n, b) in body.blocks.iter().enumerate() {
+        let id = BlockId(n as u32);
+        match b.term {
+            Term::Return(_) => work.push(n),
+            Term::IndirectJump { .. } if tails[n] || frame.machine_returns.contains_key(&id) => work.push(n),
+            Term::IndirectJump { .. } => return false,
+            Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } | Term::TrapExit(_) => {}
+        }
+    }
+    if work.is_empty() { return false; }
+    let mut seen = vec![false; body.blocks.len()];
+    while let Some(n) = work.pop() {
+        if std::mem::replace(&mut seen[n], true) { continue; }
+        let id = BlockId(n as u32);
+        if let Some(i) = body.blocks[n].insts.iter().rposition(|inst| {
+            matches!(inst.op, Op::WriteReg(r, _) if r == reg)
+                || input.memory.register_effect(&inst.op) == RegisterEffect::Clobber
+        }) {
+            if !restores.contains(&Site::Inst(id, i)) { return false; }
+            continue;
+        }
+        for &p in &cfg.pred[n] {
+            let term = &body.blocks[p].term;
+            if matches!(term, Term::Call { .. }) && !call_preserves(input, entry, BlockId(p as u32), term, reg) {
+                return false;
+            }
+            work.push(p);
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments, reason = "borrowed frame and corridor facts")]
 fn restore_reaches_exit(
-    input: &Input<'_>, entry: Address, body: &Function, frame: &ir_analysis::frame::Frame,
+    input: &Input<'_>, entry: Address, body: &Function, values: &Values<'_>, frame: &ir_analysis::frame::Frame,
     tails: &[bool], calls: &[CallArgs], start: BlockId, after: usize, reg: RegId,
 ) -> bool {
     let mut work = vec![(start, after)];
@@ -364,17 +555,17 @@ fn restore_reaches_exit(
         if !seen.insert((id, from)) { continue; }
         let block = &body.blocks[index(id)];
         if block.insts[from..].iter().any(|other| {
-            matches!(other.op, Op::ReadReg(r, _) if r == reg)
-                || input.memory.register_effect(&other.op) != RegisterEffect::Preserve
+            matches!(other.op, Op::ReadReg(r, _) | Op::WriteReg(r, _) if r == reg)
+                || super::facts::observes_snapshot(input, values, other)
         }) {
             return false;
         }
         match block.term {
-            Term::Return(_) if frame.preserved_registers.contains(&reg) => returns = true,
+            Term::Return(_) => returns = true,
             Term::IndirectJump { .. } if tails[index(id)] && !calls[index(id)].reads(input, reg)
-                || frame.machine_returns.contains_key(&id) && frame.preserved_registers.contains(&reg) => returns = true,
+                || frame.machine_returns.contains_key(&id) => returns = true,
             Term::Call { .. } if calls[index(id)].reads(input, reg) || !call_preserves(input, entry, id, &block.term, reg) => return false,
-            Term::TrapExit(_) | Term::IndirectJump { .. } | Term::Return(_) => return false,
+            Term::TrapExit(_) | Term::IndirectJump { .. } => return false,
             Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } => {
                 work.extend(block.term.edges().map(|edge| (edge.block, 0)));
             }
@@ -428,6 +619,12 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
     if let Some(callee) = target {
         if input.analysis.preserves_at_call(callee, reg) { return Preservation::Proved; }
         if input.analysis.closed_writes.contains_key(&callee) { return Preservation::Clobbered; }
+        if !input.functions.contains_key(&callee) && abi_elisions(input)
+            && let Some(row) = super::calls::indexed_callee(input, callee)
+            && snapshot_preserves(input, row, reg)
+        {
+            return Preservation::Proved;
+        }
     }
     if !abi_elisions(input) || !input.abi.callee_saved.contains(&reg) { return Preservation::Unknown; }
     let mut seen = BTreeSet::new();
@@ -439,14 +636,34 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
         if input.analysis.closed_writes.contains_key(&callee) { return Preservation::Clobbered; }
         if let Some(body) = input.functions.get(&callee) {
             if returning_clobber(input, callee, body, reg, &mut pending) { return Preservation::Clobbered; }
-        } else if super::calls::indexed_inputs(input, callee).is_some_and(|row| {
-            // Open rows' write sets do not separate restores from clobbers.
-            !row.preserved.contains(&reg.0) && (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0))
-        }) {
-            return Preservation::Clobbered;
+        } else if let Some(row) = super::calls::indexed_callee(input, callee) {
+            if snapshot_preserves(input, row, reg) { continue; }
+            if super::calls::indexed_inputs(input, callee).is_some()
+                && (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0)) {
+                return Preservation::Clobbered;
+            }
+            // A wrapper's frame-restore set can hide the child write even
+            // from its signature. Scan the known callees for contradictions
+            // before conceding the ABI preservation assumption.
+            pending.extend(row.calls.iter().map(|edge| Address::from(edge.target)));
+            pending.extend(row.indirect_sites.iter().flatten()
+                .filter(|site| site.completeness != ir_index::Completeness::Open)
+                .flat_map(|site| site.targets.iter().copied().map(Address::from)));
         }
     }
     Preservation::Assumed
+}
+
+fn snapshot_preserves(input: &Input<'_>, row: &ir_index::FunctionSummary, reg: RegId) -> bool {
+    // V19 serializes the ABI-based local frame restore set, not the
+    // interprocedural returning-write proof. Only a closed leaf with a full
+    // transfer inventory avoids assuming that an intervening call preserves
+    // a register. A stack return also has no hidden return-token scratch lane.
+    super::calls::indexed_closed_transfer(input, row)
+        && matches!(input.abi.return_address, ReturnAddress::Stack { .. })
+        && reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter
+        && row.machine_returns != 0
+        && !row.outputs.contains(&reg.0) && !row.must_write_regs.contains(&reg.0)
 }
 
 fn returning_clobber(input: &Input<'_>, entry: Address, body: &Function, reg: RegId, calls: &mut Vec<Address>) -> bool {

@@ -9,7 +9,7 @@ pub(super) struct Cfg {
 
 pub(super) struct NaturalLoop {
     pub latch: usize,
-    pub size: usize,
+    pub members: Vec<usize>,
 }
 
 impl Cfg {
@@ -79,17 +79,18 @@ impl Cfg {
                     multiple[header] = true;
                     continue;
                 }
-                let mut size = 1;
+                let mut region = vec![header];
                 members[header] = header;
                 work.push(latch);
                 while let Some(i) = work.pop() {
                     if members[i] != header && dom.dominates(header, i) {
                         members[i] = header;
-                        size += 1;
+                        region.push(i);
                         work.extend(&pred[i]);
                     }
                 }
-                loops[header] = Some(NaturalLoop { latch, size });
+                region.sort_unstable();
+                loops[header] = Some(NaturalLoop { latch, members: region });
             }
         }
         Self {

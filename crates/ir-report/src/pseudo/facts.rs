@@ -201,12 +201,12 @@ impl Transfer {
     }
 }
 
-fn inst_transfer(input: &Input<'_>, inst: &Inst) -> Transfer {
+fn inst_transfer(input: &Input<'_>, values: &Values<'_>, inst: &Inst) -> Transfer {
     if let Op::ReadReg(r, w) = inst.op {
         Transfer { reads: flag(input, r, w), kills: 0 }
     } else if let Op::WriteReg(r, w) = inst.op {
         Transfer { reads: 0, kills: flag(input, r, w) }
-    } else if input.memory.register_effect(&inst.op) != RegisterEffect::Preserve {
+    } else if observes_snapshot(input, values, inst) {
         Transfer::OPAQUE
     } else {
         Transfer::default()
@@ -247,11 +247,16 @@ impl CallFlagReads {
             let mut sites = HashSet::new();
             for (n, b) in body.blocks.iter().enumerate() {
                 let id = BlockId(n as u32);
-                if matches!(b.term, Term::TrapExit(_)) && terminal_snapshot(&Match {
+                let trap_exit = matches!(b.term, Term::TrapExit(_));
+                let explicit_exit = trap_exit && terminal_snapshot(&Match {
                     input, entry, body, values: &values, cfg: cfg.get_or_init(|| Cfg::new(body)),
-                }, n) {
-                    sites.insert(Site::Term(id));
-                }
+                }, n);
+                if explicit_exit { sites.insert(Site::Term(id)); }
+                // A guard spelling does not remove its callback.
+                if trap_exit && !explicit_exit && cfg.get().is_some_and(|cfg| {
+                    let matcher = Match { input, entry, body, values: &values, cfg };
+                    omitted_trap_arm(&matcher, n)
+                }) { continue; }
                 sites.extend(b.insts.iter().enumerate().filter_map(|(i, inst)| {
                     observes_snapshot(input, &values, inst).then_some(Site::Inst(id, i))
                 }));
@@ -313,6 +318,15 @@ impl CallFlagReads {
             || target.is_some_and(|target| self.host_observers.contains(&target))
     }
 
+    pub fn observes_at(&self, owner: Address, site: Site) -> bool {
+        self.snapshots.get(&owner).is_some_and(|sites| sites.contains(&site))
+    }
+
+    pub fn hidden_callback(&self, owner: Address, block: BlockId, insts: &[Inst]) -> bool {
+        insts.iter().enumerate().any(|(i, inst)| matches!(inst.op, Op::Trap(_))
+            && self.observes_at(owner, Site::Inst(block, i)))
+    }
+
     pub fn observes_mxcsr_status(&self, owner: Address, block: BlockId, callee: Option<Address>) -> bool {
         callee.is_some_and(|callee| self.status_readers.contains(&callee))
             || self.candidates.get(&(owner, block)).is_some_and(|targets| {
@@ -359,6 +373,17 @@ impl CallFlagReads {
             }
         }
         let mut returns = BTreeMap::<_, BTreeSet<_>>::new();
+        // V19 continuation reads include implicit ABI exit lanes and
+        // opaque-call demands. In the compact ABI view they are not direct
+        // observations of an independently returned value.
+        if !abi_elisions(input) && let Some(snapshot) = input.supplements.index {
+            for &entry in input.functions.keys() {
+                let observed = snapshot.continuation_reads(entry).map(RegId)
+                    .filter(|&reg| flag(input, reg, Width::B1) == 0 && !mxcsr(input, reg)
+                        && reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter);
+                returns.entry(entry).or_default().extend(observed);
+            }
+        }
         for (reg, width) in regs {
             let mask = flag(input, reg, width);
             if mask != 0 {
@@ -448,6 +473,13 @@ fn mxcsr_status_captures(values: &Values<'_>, body: &Function, reg: RegId) -> Ha
         }
     }
     captures
+}
+
+fn omitted_trap_arm(matcher: &Match<'_, '_>, n: usize) -> bool {
+    matcher.cfg.pred[n].iter().any(|&p| {
+        matcher.guard(p).is_some_and(|(guard, trap, _, _)| index(trap.block) == n
+            && matches!(guard, Guard::Alignment { proved: true, .. }))
+    })
 }
 
 // Inline terminating guards disclose that their trap snapshots are omitted.
@@ -697,13 +729,12 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
                 |ranges| ranges.reachable(BlockId(n as u32)));
             let id = BlockId(n as u32);
             if reachable && !(local_observer && cross_call) {
-                let proved_alignment = matches!(block.term, Term::TrapExit(_)) && {
+                let omitted = matches!(block.term, Term::TrapExit(_)) && {
                     let cfg = cfg.get_or_init(|| Cfg::new(body));
                     let matcher = Match { values: values.get_or_init(|| Values::new(body)), body, cfg, input, entry };
-                    matches!(cfg.pred[n].as_slice(), [p] if matches!(matcher.guard(*p),
-                        Some((Guard::Alignment { proved: true, .. }, trap, _, _)) if trap.block == id))
+                    omitted_trap_arm(&matcher, n)
                 };
-                if !proved_alignment {
+                if !omitted {
                     // A lifted machine fault can observe its own frame, but is
                     // not evidence the callee can inspect its caller's private frame.
                     let explicit_trap = |site| !abi_elisions(input) || term_bundle(provenance, site).is_empty();
@@ -711,19 +742,18 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
                         local_observer = true;
                         cross_call |= explicit_trap(Site::Term(id));
                     }
-                    for (i, inst) in block.insts.iter().enumerate() {
-                        if let Op::Fp(fp) = inst.op {
+                    for inst in &block.insts {
+                        if matches!(inst.op, Op::Fp(_)) {
                             let values = values.get_or_init(|| Values::new(body));
-                            let invalid_mode = inst.args.last().filter(|mode| values.width(mode).bits() > 2)
-                                .map(|mode| values.small(mode));
-                            let observes = fp.policy.trap_subnormal
-                                || invalid_mode.is_some_and(|mode| mode.is_none_or(|m| m > 3));
+                            let observes = observes_snapshot(input, values, inst);
+                            let invalid_mode = inst.args.last().and_then(|mode| values.small(mode)).is_some_and(|mode| mode > 3);
                             local_observer |= observes;
-                            cross_call |= invalid_mode.flatten().is_some_and(|m| m > 3)
-                                || !abi_elisions(input) && observes;
+                            cross_call |= invalid_mode || !abi_elisions(input) && observes;
                         } else if input.memory.register_effect(&inst.op) != RegisterEffect::Preserve {
                             local_observer = true;
-                            cross_call |= !matches!(inst.op, Op::Trap(_)) || explicit_trap(Site::Inst(id, i));
+                            // Unlike a bare lifted TrapExit, Op::Trap invokes
+                            // the host, even for an FP control-state check.
+                            cross_call = true;
                         }
                     }
                 }
@@ -755,12 +785,9 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
         while let Some(entry) = work.pop() {
             let Some(row) = index.summary(entry) else { continue; };
             let e = &row.effects;
-            // Under the ABI premise, a callee's machine fault does not observe
-            // the caller's private frame or volatile flags. Barriers and device
-            // accesses remain observers; outside that premise traps do too.
-            if e.barrier || e.device_read || e.device_write || (!abi_elisions(input) && e.trap) {
+            // V19 does not distinguish a bare exit from a host callback.
+            if e.barrier || e.device_read || e.device_write || e.trap {
                 observers.insert(entry);
-                continue;
             }
             let sites = row.indirect_sites.iter().flatten().filter(|site| {
                 matches!(site.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall)
@@ -846,6 +873,7 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
         let frame = input.analysis.frames.get(&owner);
         let provenance = input.provenance.get(&owner);
         let has_calls = body.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }));
+        let values = has_calls.then(|| Values::new(body));
         let mut calls = Vec::new();
         let (mut transfers, mut exits) = (Vec::new(), Vec::new());
         let mut pred = if has_calls { vec![Vec::new(); body.blocks.len()] } else { Vec::new() };
@@ -889,7 +917,7 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
             if has_calls {
                 for edge in b.term.edges() { pred[index(edge.block)].push(n); }
                 transfers.push(b.insts.iter().enumerate().rev().fold(transfer, |acc, (i, inst)| {
-                    let mut value = inst_transfer(input, inst);
+                    let mut value = inst_transfer(input, values.as_ref().expect("call body"), inst);
                     if value.reads == ALL_FLAGS && !reads.snapshots[&owner].contains(&Site::Inst(id, i)) {
                         value.reads = 0;
                     }
@@ -971,11 +999,12 @@ pub(super) fn flag_writes(
     body: &Function,
     input: &Input<'_>,
     cfg: &Cfg,
+    values: &Values<'_>,
     effects: &BTreeMap<Address, Effects>,
     entry: Address,
     observations: FlagObservations<'_>,
     hidden: &[bool],
-    tails: &[bool], calls: &[CallArgs],
+    callbacks: &[bool], tails: &[bool], calls: &[CallArgs],
 ) -> Vec<Vec<bool>> {
     let pass = Transfer::default();
     let abi_return = Transfer {
@@ -987,7 +1016,7 @@ pub(super) fn flag_writes(
         kills: 0,
     };
     let abi_return = if abi_elisions(input) { Transfer { reads: observations.callers, kills: 0 } } else { abi_return };
-    let inst_transfer = |inst: &Inst| inst_transfer(input, inst);
+    let inst_transfer = |inst: &Inst| inst_transfer(input, values, inst);
     let terms: Vec<_> = body
         .blocks
         .iter()
@@ -1019,11 +1048,10 @@ pub(super) fn flag_writes(
     let transfers: Vec<_> = body
         .blocks
         .iter()
-        .zip(&terms).zip(hidden)
-        .map(|((b, &term), &hidden)| {
-            if hidden { term } else {
-                b.insts.iter().rev().fold(term, |acc, inst| inst_transfer(inst).then(acc))
-            }
+        .zip(&terms).zip(hidden.iter().zip(callbacks))
+        .map(|((b, &term), (&hidden, &callback))| {
+            if hidden && !callback { term }
+            else { b.insts.iter().rev().fold(term, |acc, inst| inst_transfer(inst).then(acc)) }
         })
         .collect();
     let successors = |n: usize, live: &[u8]| {
@@ -1054,7 +1082,9 @@ pub(super) fn flag_writes(
         .iter()
         .enumerate()
         .map(|(n, b)| {
-            if hidden[n] { return vec![true; b.insts.len()]; }
+            if hidden[n] && !callbacks[n] {
+                return vec![true; b.insts.len()];
+            }
             let mut after = terms[n].before(successors(n, &live));
             let mut dead = vec![false; b.insts.len()];
             for (i, inst) in b.insts.iter().enumerate().rev() {
@@ -1067,33 +1097,6 @@ pub(super) fn flag_writes(
         .collect()
 }
 
-/// Mark block parameters that feed an emitted operation, including uses
-/// through chains and cycles of parallel edge bindings.
-pub(super) fn live_params(
-    body: &Function, dead: &[Vec<bool>], rendered: &[Vec<&Operand>],
-) -> HashSet<ValueId> {
-    let mut incoming = vec![Vec::new(); body.blocks.len()];
-    let mut params = HashMap::new();
-    for (n, b) in body.blocks.iter().enumerate() {
-        for (i, p) in b.params.iter().enumerate() { params.insert(p.id, (n, i)); }
-        for edge in b.term.edges() { incoming[index(edge.block)].push(edge); }
-    }
-    if params.is_empty() { return HashSet::new(); }
-    let mut work = Vec::new();
-    for (n, b) in body.blocks.iter().enumerate() {
-        for (inst, &dead) in b.insts.iter().zip(&dead[n]) {
-            if !dead { work.extend(inst.args.iter().filter_map(value)); }
-        }
-        work.extend(rendered[n].iter().copied().filter_map(value));
-    }
-    let mut live = HashSet::new();
-    while let Some(id) = work.pop() {
-        if let Some(&(n, i)) = params.get(&id) && live.insert(id) {
-            work.extend(incoming[n].iter().filter_map(|edge| value(&edge.args[i])));
-        }
-    }
-    live
-}
 
 pub(super) fn x86_flag_input_elisions(input: &Input<'_>) -> bool {
     abi_elisions(input) && input.isa == "x86"
@@ -1156,59 +1159,61 @@ fn flag_only_inputs(
     inputs
 }
 
-/// Remove total producers that feed only omitted statements or replaced operands.
-/// Memory and input reads stay unless separately discharged by a specific proof.
+/// Sweep unused producers and block parameters together. A cycle of
+/// parallel edge bindings is live only when an emitted operation needs it.
+/// Memory and input reads are roots unless separately discharged.
 #[allow(clippy::too_many_arguments, reason = "borrowed rendering and def-use facts")]
-pub(super) fn elide_producers<'a>(
+pub(super) fn elide_producers<'a, A: Iterator<Item = &'a Operand>>(
     body: &'a Function,
     values: &Values<'a>,
     dead: &mut [Vec<bool>],
     rendered: &[Vec<&'a Operand>],
     aliases: &HashMap<ValueId, &'a Operand>,
+    args: impl Fn(Site, &'a Inst) -> A,
     removable_read: impl Fn(Def<'_>) -> bool,
     flag_input: impl Fn(Def<'_>) -> bool,
     flag_write: impl Fn(RegId, Width) -> bool,
-) {
-    let mut uses = HashMap::<_, usize>::new();
+) -> HashSet<ValueId> {
     let flag_inputs = flag_only_inputs(body, values, dead, flag_input, flag_write);
-    let id = |arg: &'a Operand| value(resolve_alias(aliases, arg));
-    let mut add = |arg: &'a Operand| {
-        if let Some(id) = id(arg) {
-            *uses.entry(id).or_default() += 1;
+    let removable = |site, inst| inst_is_removable(site, inst, &removable_read, &flag_inputs);
+    let mut incoming = vec![Vec::new(); body.blocks.len()];
+    let mut params = HashMap::new();
+    let mut work = Vec::new();
+    for (n, b) in body.blocks.iter().enumerate() {
+        let block = BlockId(n as u32);
+        for (i, p) in b.params.iter().enumerate() { params.insert(p.id, (n, i)); }
+        for edge in b.term.edges() { incoming[index(edge.block)].push(edge); }
+        for (i, inst) in b.insts.iter().enumerate() {
+            let site = Site::Inst(block, i);
+            if !dead[n][i] && !removable(site, inst) { work.extend(args(site, inst)); }
         }
-    };
-    for (n, block) in body.blocks.iter().enumerate() {
-        for (i, inst) in block.insts.iter().enumerate() {
-            if !dead[n][i] { inst.args.iter().for_each(&mut add); }
-        }
-        rendered[n].iter().copied().for_each(&mut add);
+        work.extend(rendered[n].iter().copied());
     }
-    let mut work: Vec<_> = body.blocks.iter().enumerate().flat_map(|(n, block)| {
-        block.insts.iter().zip(&dead[n]).filter_map(|(inst, &dead)| (!dead).then(|| inst.results.first()).flatten())
-    }).map(|b| b.id).filter(|id| !uses.contains_key(id)).collect();
-    while let Some(next) = work.pop() {
-        let Some(&def) = values.defs.get(&next) else { continue };
-        let Site::Inst(block, i) = def.site else {
-            unreachable!()
-        };
-        if dead[index(block)][i]
-            || !(def.inst.op.is_total_pure() || removable_read(def) || flag_inputs.contains(&def.site))
-            || def
-                .inst
-                .results
-                .iter()
-                .any(|b| uses.get(&b.id).is_some_and(|&n| n != 0))
-        {
-            continue;
-        }
-        dead[index(block)][i] = true;
-        for arg in &def.inst.args {
-            if let Some(id) = id(arg) && let Some(count) = uses.get_mut(&id) {
-                *count -= 1;
-                if *count == 0 { work.push(id); }
-            }
+    let mut live = HashSet::new();
+    let mut live_params = HashSet::new();
+    while let Some(arg) = work.pop() {
+        let arg = resolve_alias(aliases, arg);
+        let Some(id) = value(arg).filter(|&id| live.insert(id)) else { continue; };
+        if let Some(&(n, i)) = params.get(&id) {
+            live_params.insert(id);
+            work.extend(incoming[n].iter().map(|edge| &edge.args[i]));
+        } else if let Some(def) = values.def(arg) {
+            work.extend(args(def.site, def.inst));
         }
     }
+    for (n, b) in body.blocks.iter().enumerate() {
+        for (i, inst) in b.insts.iter().enumerate() {
+            dead[n][i] |= inst.results.iter().all(|b| !live.contains(&b.id))
+                && removable(Site::Inst(BlockId(n as u32), i), inst);
+        }
+    }
+    live_params
+}
+
+fn inst_is_removable(
+    site: Site, inst: &Inst, removable_read: &impl Fn(Def<'_>) -> bool, flag_inputs: &HashSet<Site>,
+) -> bool {
+    inst.op.is_total_pure() || removable_read(Def { inst, site, lane: 0 }) || flag_inputs.contains(&site)
 }
 
 pub(super) fn resolve_alias<'a>(aliases: &HashMap<ValueId, &'a Operand>, mut arg: &'a Operand) -> &'a Operand {
