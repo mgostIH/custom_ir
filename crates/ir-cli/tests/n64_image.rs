@@ -194,3 +194,21 @@ fn check_cannot_project_away_the_alignment_precondition() -> Result<(), Box<dyn 
     assert_eq!(report["verdict"],"error"); assert_eq!(report["format"],"custom-ir-check-v2");
     Ok(())
 }
+
+#[test]
+fn inspect_n64_backward_return_includes_delay_slot_result_write() -> Result<(), Box<dyn std::error::Error>> {
+    let mut image = rom(HEADER_PC, BOOT + 8);
+    word(&mut image, BOOT, 0x03e0_0008); // jr $ra
+    word(&mut image, BOOT + 4, ADDIU); // delay slot writes $v0
+    let path = std::env::temp_dir().join(format!("n64-slice-{}.z64", std::process::id()));
+    std::fs::write(&path, &image)?;
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["inspect", "--n64",
+        path.to_str().ok_or("non-UTF8 ROM path")?, "--slice-to", "return", "--format", "json"]).output()?;
+    std::fs::remove_file(path)?;
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    let sites = report["retained_sites"].as_array().ok_or("missing sites")?;
+    assert!(sites.iter().any(|row| row["text"] == "write_reg[$v0, bv64] 0x0000000000001234:bv64"), "{report}");
+    assert_eq!(report["entry"]["pc"], format!("{ENTRY:#x}"));
+    Ok(())
+}

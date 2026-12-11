@@ -1,0 +1,315 @@
+//! Directional may-dependence reports over one selected L1 function.
+use std::{collections::BTreeSet, io::{self, Write}};
+
+use arch_common::{Abi, Lifter, RegDesc};
+use ir_analysis::{
+    discover::Discovery, extract::destination, frame::{self, FrameContract},
+    slice::{MemoryPolicy, Seed, Slice, SliceGraph}, view::IrView,
+};
+use ir_core::{MemoryContract, ast::{BlockId, Function, Op, RegId, Term, ValueId}, provenance::{Address, Provenance, Site}};
+use ir_report::dossier::RegNameFn;
+use serde::Serialize;
+
+pub(crate) const SELECTORS: &str = "return|indirect[@0xPC]|site:bbN:M|site:bbN:term|pc:0xPC|reg:NAME|store[@0xPC]|val:%N";
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Direction { Backward, Forward }
+
+impl Direction {
+    fn name(self) -> &'static str { match self { Self::Backward => "backward", Self::Forward => "forward" } }
+}
+
+enum Selector { Return, Indirect(Option<u64>), Site(Site), Pc(u64), Register(String), Store(Option<u64>), Value(ValueId) }
+
+pub(crate) struct Query {
+    direction: Direction,
+    spec: String,
+    selector: Selector,
+}
+
+fn decimal<T: std::str::FromStr>(s: &str) -> Option<T> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
+}
+
+fn hex(s: &str) -> Option<u64> {
+    let digits = s.strip_prefix("0x")?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+}
+
+fn parse(s: &str) -> Option<Selector> {
+    if let Some((kind, value)) = s.split_once(':') {
+        return Some(match kind {
+            "site" => {
+                let (block, point) = value.strip_prefix("bb")?.split_once(':')?;
+                let block = BlockId(decimal(block)?);
+                Selector::Site(if point == "term" { Site::Term(block) } else { Site::Inst(block, decimal(point)?) })
+            }
+            "pc" => Selector::Pc(hex(value)?),
+            "val" => Selector::Value(ValueId(decimal(value.strip_prefix('%')?)?)),
+            "reg" if register_token(value) => Selector::Register(value.to_owned()),
+            _ => return None,
+        });
+    }
+    let (kind, pc) = match s.split_once('@') {
+        Some((kind, pc)) => (kind, Some(hex(pc)?)),
+        None => (s, None),
+    };
+    match kind {
+        "return" if pc.is_none() => Some(Selector::Return),
+        "indirect" => Some(Selector::Indirect(pc)),
+        "store" => Some(Selector::Store(pc)),
+        _ => None,
+    }
+}
+
+pub(crate) fn register_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+}
+
+pub(crate) fn register(lifter: &dyn Lifter, name: &str) -> Result<RegDesc, String> {
+    // RegId is a small closed ID domain; do not assume target banks are dense.
+    (0..=u16::MAX).filter_map(|id| lifter.register(RegId(id))).find(|reg| reg.name == name)
+        .ok_or_else(|| format!("unknown architectural register {name:?}"))
+}
+
+impl Query {
+    pub(crate) fn new(direction: Direction, spec: String) -> Result<Self, String> {
+        let selector = parse(&spec).ok_or_else(|| format!("invalid slice selector {spec:?}; expected {SELECTORS}"))?;
+        Ok(Self { direction, spec, selector })
+    }
+}
+
+pub(crate) struct Body<'a> {
+    pub(crate) entry: Address,
+    pub(crate) name: &'a str,
+    pub(crate) function: &'a Function,
+    pub(crate) source: &'a Provenance,
+    pub(crate) discovery: &'a Discovery,
+    pub(crate) lifter: &'a dyn Lifter,
+    pub(crate) abi: &'a Abi<'a>,
+    pub(crate) view: IrView,
+    pub(crate) frame: FrameContract,
+    pub(crate) memory: MemoryContract,
+    pub(crate) image_contract: &'a str,
+    pub(crate) aligned_loads: bool,
+}
+
+#[derive(Serialize)]
+struct MachinePc { pc: String, context: u32 }
+
+impl From<Address> for MachinePc {
+    fn from(at: Address) -> Self { Self { pc: format!("{:#x}", at.pc), context: at.context.0 } }
+}
+
+#[derive(Serialize)]
+struct Location {
+    site: String,
+    block: u32,
+    instruction: Option<usize>,
+    machine_pcs: Vec<MachinePc>,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct Register { id: u16, name: Option<&'static str> }
+
+#[derive(Serialize)]
+struct BlockParam { block: u32, value: u32 }
+
+#[derive(Serialize)]
+pub(crate) struct Report<'a> {
+    entry: MachinePc,
+    function: &'a str,
+    direction: Direction,
+    seed: &'a str,
+    seed_sites: Vec<Location>,
+    memory_policy: &'static str,
+    memory_contract: String,
+    frame_contract: String,
+    image_contract: &'a str,
+    assume_aligned_loads: bool,
+    view: String,
+    total_blocks: usize,
+    total_sites: usize,
+    retained_blocks: Vec<u32>,
+    retained_sites: Vec<Location>,
+    input_regs: Vec<Register>,
+    params: BTreeSet<ValueId>,
+    block_params: Vec<BlockParam>,
+    memory_reads: Vec<Location>,
+    input_reads: Vec<Location>,
+    opaque_sites: Vec<Location>,
+    entry_memory: bool,
+    other_input_regs: bool,
+    entry_host_state: bool,
+}
+
+fn seed_sites(f: &Function, v: ValueId) -> Option<Site> {
+    for (n, b) in f.blocks.iter().enumerate() {
+        let block = BlockId(n as u32);
+        if let Some(idx) = b.insts.iter().position(|i| i.results.iter().any(|r| r.id == v)) { return Some(Site::Inst(block, idx)); }
+    }
+    // Function and block parameters are not instruction sites. Their SSA IDs
+    // are emitted in the corresponding parameter lists in the report.
+    None
+}
+
+pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, String> {
+    let Body { entry, name, function, source, discovery, lifter, abi, view, frame, memory, image_contract, aligned_loads } = body;
+    let private = frame == FrameContract::AbiPrivateLocals && memory == MemoryContract::Normal;
+    let frame = if private { frame } else { FrameContract::StrictFlatMemory };
+    let found_frame = frame::recover_at(function, abi, frame, entry.context)?;
+    let (policy, memory_policy) = if private {
+        (MemoryPolicy::PlainRam { frame: Some(&found_frame) }, "plain_ram")
+    } else { (MemoryPolicy::Generic, "generic") };
+    let returns = || function.blocks.iter().enumerate().filter_map(|(n, b)| {
+        let id = BlockId(n as u32);
+        (matches!(b.term, Term::Return(_)) || found_frame.machine_returns.contains_key(&id)).then_some(id)
+    });
+    let pc_matches = |site, at| source.get(&site).is_some_and(|bundle| bundle.iter().any(|inst| inst.address.pc == at));
+    let backward = query.direction == Direction::Backward;
+    let mut seeds = Vec::new();
+    let mut sites = BTreeSet::new();
+    let mut seed_site = |site, seed| { sites.insert(site); seeds.push(seed); };
+    let mut entry_reg = None;
+    match &query.selector {
+        Selector::Return => {
+            for id in returns() {
+                let site = Site::Term(id);
+                seed_site(site, Seed::Site(site));
+            }
+            if backward {
+                seeds.extend(returns().flat_map(|id| abi.all_result_registers().map(move |reg| Seed::RegisterAtExit(id, reg))));
+            }
+        }
+        Selector::Register(reg) => {
+            let reg = register(lifter, reg)?.id;
+            if backward {
+                for id in returns() { seed_site(Site::Term(id), Seed::RegisterAtExit(id, reg)); }
+            } else {
+                entry_reg = Some(reg);
+                seeds.push(Seed::EntryRegister(reg));
+            }
+        }
+        Selector::Indirect(pc) => {
+            let canonical = view == IrView::Canonical;
+            let folded = discovery.folded_computed_calls(entry);
+            let recovered: BTreeSet<_> = discovery.indirect_jumps(entry).iter()
+                .flat_map(|jump| jump.block.into_iter().chain(jump.residual)).collect();
+            for (n, b) in function.blocks.iter().enumerate() {
+                let id = BlockId(n as u32);
+                if found_frame.machine_returns.contains_key(&id) { continue; }
+                let site = Site::Term(id);
+                if pc.is_some_and(|at| !pc_matches(site, at)) { continue; }
+                let dynamic = destination(&b.term).is_none();
+                let target = match b.term {
+                    Term::IndirectJump { .. } => dynamic || canonical && recovered.contains(&id),
+                    Term::Call { .. } => dynamic || canonical && folded.binary_search_by_key(&id, |(block, _)| *block).is_ok(),
+                    Term::BranchIf { .. } | Term::Jump(_) | Term::Return(_) | Term::TrapExit(_) => false,
+                };
+                if target { seed_site(site, Seed::TransferTarget(id)); }
+                else if canonical && recovered.contains(&id) && matches!(b.term, Term::BranchIf { .. } | Term::Jump(_)) {
+                    seed_site(site, Seed::Site(site));
+                }
+            }
+        }
+        Selector::Store(pc) => {
+            for (n, b) in function.blocks.iter().enumerate() {
+                for (i, inst) in b.insts.iter().enumerate() {
+                    let site = Site::Inst(BlockId(n as u32), i);
+                    if matches!(inst.op, Op::WriteMem(_) | Op::DeviceWrite(..)) && pc.is_none_or(|at| pc_matches(site, at)) {
+                        seed_site(site, Seed::Site(site));
+                    }
+                }
+            }
+        }
+        Selector::Pc(at) => {
+            for &site in source.keys().filter(|&&site| pc_matches(site, *at)) { seed_site(site, Seed::Site(site)); }
+        }
+        Selector::Site(site) => seed_site(*site, Seed::Site(*site)),
+        Selector::Value(value) => {
+            sites.extend(seed_sites(function, *value));
+            seeds.push(Seed::Value(*value));
+        }
+    }
+    if seeds.is_empty() { return Err(format!("slice selector {:?} matches no sites in {name}", query.spec)); }
+    let graph = SliceGraph::with_policy_and_seeds(function, policy, &seeds)?;
+    let mut slice = if backward { graph.backward_all(seeds)? } else { graph.forward_all(seeds)? };
+    if let Some(reg) = entry_reg { sites = graph.entry_reads(reg)?; }
+    if !backward && !slice.opaque_sites.is_empty() {
+        // Forward edges identify affected observations. Disclose the extra
+        // entry-state dependencies of any affected opaque observation without
+        // adding unrelated predecessor sites to the forward slice.
+        let opaque = graph.backward_all(slice.opaque_sites.iter().copied().map(Seed::Site))?;
+        slice.entry_memory |= opaque.entry_memory;
+        slice.other_input_regs |= opaque.other_input_regs;
+        slice.entry_host_state |= opaque.entry_host_state;
+    }
+    let reg_name = |reg| lifter.register(reg).map(|d| d.name);
+    let locate = |sites: BTreeSet<Site>| {
+        let mut points: Vec<_> = sites.into_iter().map(|site| location(site, function, source, &reg_name)).collect();
+        points.sort_unstable_by_key(|point| (point.block, point.instruction.unwrap_or(usize::MAX)));
+        points
+    };
+    let Slice { sites: retained, blocks, input_regs, params, block_params, memory_reads, input_reads, opaque_sites,
+        entry_memory, other_input_regs, entry_host_state } = slice;
+    Ok(Report {
+        entry: entry.into(), function: name, direction: query.direction, seed: &query.spec,
+        seed_sites: locate(sites), frame_contract: format!("{frame:?}"), memory_policy, memory_contract: format!("{memory:?}"),
+        image_contract, assume_aligned_loads: aligned_loads, view: format!("{view:?}"),
+        total_blocks: function.blocks.len(),
+        total_sites: function.blocks.iter().map(|b| 1 + b.insts.len()).sum(),
+        retained_blocks: blocks.into_iter().map(|b| b.0).collect(), retained_sites: locate(retained),
+        input_regs: input_regs.into_iter().map(|r| Register { id: r.0, name: reg_name(r) }).collect(), params,
+        block_params: block_params.into_iter().map(|(b, v)| BlockParam { block: b.0, value: v.0 }).collect(),
+        memory_reads: locate(memory_reads), input_reads: locate(input_reads), opaque_sites: locate(opaque_sites),
+        entry_memory, other_input_regs, entry_host_state,
+    })
+}
+
+fn location(site: Site, function: &Function, source: &Provenance, reg_name: &RegNameFn<'_>) -> Location {
+    let (block, instruction, text) = match site {
+        Site::Inst(b, i) => (b, Some(i), ir_core::text::display_inst(&function.blocks[b.0 as usize].insts[i], Some(reg_name)).to_string()),
+        Site::Term(b) => (b, None, function.blocks[b.0 as usize].term.to_string()),
+    };
+    Location { site: super::report::slice_site(block, instruction), block: block.0, instruction, text,
+        machine_pcs: source.get(&site).into_iter().flat_map(|bundle| bundle.iter().map(|inst| inst.address.into())).collect() }
+}
+
+impl Report<'_> {
+    pub(crate) fn write(&self, out: &mut impl Write, json: bool) -> Result<(), String> {
+        if json {
+            serde_json::to_writer(&mut *out, self).map_err(|error| error.to_string())?;
+            return writeln!(out).map_err(|error| error.to_string());
+        }
+        self.text(out).map_err(|error| error.to_string())
+    }
+
+    fn text(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "Function {}@{}/ctx{}; {} slice; seed={}", self.function, self.entry.pc, self.entry.context, self.direction.name(), self.seed)?;
+        writeln!(out, "May-dependence on normal success at the seed, not executable IR or a reachability proof.")?;
+        writeln!(out, "view={}; memory_policy={}; memory_contract={}; frame_contract={}; aligned_loads={}",
+            self.view, self.memory_policy, self.memory_contract, self.frame_contract, self.assume_aligned_loads)?;
+        writeln!(out, "image_contract={}", self.image_contract)?;
+        writeln!(out, "scope: {} of {} blocks; {} of {} sites", self.retained_blocks.len(), self.total_blocks,
+            self.retained_sites.len(), self.total_sites)?;
+        writeln!(out, "retained_blocks: {:?}", self.retained_blocks)?;
+        writeln!(out, "input_regs: {}", self.input_regs.iter().map(|r| r.name.map_or_else(|| format!("r{}", r.id), str::to_owned)).collect::<Vec<_>>().join(", "))?;
+        writeln!(out, "params: {}", self.params.iter().map(|v| format!("%{}", v.0)).collect::<Vec<_>>().join(", "))?;
+        writeln!(out, "block_params: {}", self.block_params.iter().map(|v| format!("bb{}:%{}", v.block, v.value)).collect::<Vec<_>>().join(", "))?;
+        writeln!(out, "entry_memory: {}; other_input_regs: {}; entry_host_state: {}", self.entry_memory, self.other_input_regs, self.entry_host_state)?;
+        for (key, locations) in [("seed_sites", &self.seed_sites), ("memory_reads", &self.memory_reads),
+            ("input_reads", &self.input_reads), ("opaque_sites", &self.opaque_sites), ("retained_sites", &self.retained_sites)] {
+            writeln!(out, "{key} ({}):", locations.len())?;
+            for point in locations {
+                let pcs = point.machine_pcs.iter().map(|pc| format!("{}/ctx{}", pc.pc, pc.context)).collect::<Vec<_>>().join(", ");
+                writeln!(out, "  {}{}  {}", point.site, if pcs.is_empty() { String::new() } else { format!(" [{pcs}]") }, point.text)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

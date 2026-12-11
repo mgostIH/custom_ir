@@ -34,6 +34,13 @@ impl Target {
         }
     }
 
+    pub(crate) fn lifter(self) -> &'static dyn Lifter {
+        match self {
+            Self::Gba => &arch_gba::Gba,
+            Self::X86 | Self::Win64 => &arch_x86::X86,
+        }
+    }
+
     pub fn register_width(self, id: RegId) -> Option<ir_core::ast::Width> {
         match self {
             Self::Gba => arch_gba::Gba.register(id),

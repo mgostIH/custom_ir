@@ -56,6 +56,12 @@ pub enum Seed<'a> {
     /// An instruction (including a register or memory write), or a terminator. An
     /// ordinary terminator describes its explicit action, not an implicit state snapshot.
     Site(Site),
+    /// An indirect transfer's evaluated operands, before any opaque call effect.
+    TransferTarget(BlockId),
+    /// The external input cell, not a read reached after a local write.
+    EntryRegister(RegId),
+    /// Register state before the block terminator (not after a call).
+    RegisterAtExit(BlockId, RegId),
 }
 
 /// The nodes reached in the requested direction, projected to public IR locations and inputs.
@@ -81,6 +87,7 @@ pub struct Slice {
 #[derive(Clone, Copy, Debug)]
 enum SiteKind {
     Plain,
+    RegisterRead(RegId),
     MemoryRead,
     InputRead,
     Opaque,
@@ -119,6 +126,7 @@ struct BlockNodes {
     control: NodeId,
     branch: bool,
     call: bool,
+    target: Option<NodeId>,
 }
 
 /// An immutable graph reusable for both directions. Forward traversal follows exactly the
@@ -129,6 +137,8 @@ pub struct SliceGraph {
     links: Vec<Link>,
     values: HashMap<ValueId, NodeId>,
     blocks: Vec<BlockNodes>,
+    register_inputs: HashMap<RegId, NodeId>,
+    exit_registers: HashMap<(BlockId, RegId), NodeId>,
 }
 
 impl SliceGraph {
@@ -150,7 +160,14 @@ impl SliceGraph {
         policy: MemoryPolicy<'_>,
         max_work: usize,
     ) -> Result<Self, String> {
-        Builder::build(f, policy, Budget(max_work))
+        Builder::build(f, policy, &[], Budget(max_work))
+    }
+
+    /// Include additional register roots in the bounded graph. Other seeds need no preparation.
+    pub fn with_policy_and_seeds(
+        f: &Function, policy: MemoryPolicy<'_>, seeds: &[Seed<'_>],
+    ) -> Result<Self, String> {
+        Builder::build(f, policy, seeds, Budget(MAX_WORK))
     }
 
     pub fn backward(&self, seed: Seed<'_>) -> Result<Slice, String> {
@@ -159,12 +176,45 @@ impl SliceGraph {
 
     /// The union of the backward slices of `seeds`, in one walk over the graph.
     pub fn backward_all<'s>(&self, seeds: impl IntoIterator<Item = Seed<'s>>) -> Result<Slice, String> {
-        let roots = seeds.into_iter().map(|seed| self.root(seed)).collect::<Result<Vec<_>, _>>()?;
-        Ok(self.walk_roots(roots.into_iter().flatten().collect(), false))
+        self.walk_all(seeds, false)
     }
 
     pub fn forward(&self, seed: Seed<'_>) -> Result<Slice, String> {
         self.walk(seed, true)
+    }
+
+    /// The union of the forward slices of `seeds`, in one walk over the graph.
+    pub fn forward_all<'s>(&self, seeds: impl IntoIterator<Item = Seed<'s>>) -> Result<Slice, String> {
+        self.walk_all(seeds, true)
+    }
+
+    fn walk_all<'s>(&self, seeds: impl IntoIterator<Item = Seed<'s>>, forward: bool) -> Result<Slice, String> {
+        let roots = seeds.into_iter().map(|seed| self.root(seed)).collect::<Result<Vec<_>, _>>()?;
+        Ok(self.walk_roots(roots.into_iter().flatten().collect(), forward))
+    }
+
+    /// The first explicit reads directly reached by the external register value.
+    /// Stop at opaque effects and other instructions; their subsequent uses belong
+    /// in the slice, not in this list of resolved input-read sites.
+    pub fn entry_reads(&self, reg: RegId) -> Result<BTreeSet<Site>, String> {
+        let mut sites = BTreeSet::new();
+        let mut pending: Vec<_> = self.root(Seed::EntryRegister(reg))?.into_iter().collect();
+        let mut visited = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if !visited.insert(node) { continue; }
+            match self.nodes[node].label {
+                Label::Site(site, SiteKind::RegisterRead(read)) if read == reg => { sites.insert(site); }
+                Label::Input(_) | Label::Internal => {
+                    let mut link = self.nodes[node].users;
+                    while link != NONE {
+                        pending.push(self.links[link].user);
+                        link = self.links[link].next_user;
+                    }
+                }
+                Label::Site(..) | Label::Block(_) | Label::BlockParam(..) | Label::Param(_) => {}
+            }
+        }
+        Ok(sites)
     }
 
     fn root(&self, seed: Seed<'_>) -> Result<Option<NodeId>, String> {
@@ -172,6 +222,9 @@ impl SliceGraph {
             Seed::Operand(Operand::Imm(_)) => return Ok(None),
             Seed::Value(id) => self.values.get(&id).copied(),
             Seed::Operand(Operand::Value(id)) => self.values.get(id).copied(),
+            Seed::TransferTarget(block) => self.blocks.get(block.0 as usize).and_then(|b| b.target),
+            Seed::EntryRegister(reg) => self.register_inputs.get(&reg).copied(),
+            Seed::RegisterAtExit(block, reg) => self.exit_registers.get(&(block, reg)).copied(),
             Seed::BranchCondition(block) => self
                 .blocks
                 .get(block.0 as usize)
@@ -205,7 +258,7 @@ impl SliceGraph {
                         Site::Inst(block, _) | Site::Term(block) => block,
                     });
                     match kind {
-                        SiteKind::Plain => (),
+                        SiteKind::Plain | SiteKind::RegisterRead(_) => (),
                         SiteKind::MemoryRead => {
                             slice.memory_reads.insert(site);
                         }
@@ -467,6 +520,7 @@ impl Builder {
     fn build(
         f: &Function,
         policy: MemoryPolicy<'_>,
+        seeds: &[Seed<'_>],
         mut budget: Budget,
     ) -> Result<SliceGraph, String> {
         if f.blocks.is_empty() {
@@ -489,6 +543,8 @@ impl Builder {
                 links: Vec::new(),
                 values: HashMap::new(),
                 blocks: Vec::with_capacity(f.blocks.len()),
+                register_inputs: HashMap::new(),
+                exit_registers: HashMap::new(),
             },
             budget,
             writes: HashMap::new(),
@@ -509,7 +565,11 @@ impl Builder {
                     Opaque => SiteKind::Opaque,
                     ReadMem => SiteKind::MemoryRead,
                     ReadInput => SiteKind::InputRead,
-                    ReadReg(reg) | WriteReg(reg) => {
+                    ReadReg(reg) => {
+                        regs.insert(reg);
+                        SiteKind::RegisterRead(reg)
+                    }
+                    WriteReg(reg) => {
                         regs.insert(reg);
                         SiteKind::Plain
                     }
@@ -520,20 +580,32 @@ impl Builder {
             let (kind, branch, call) = match body.term {
                 Term::Call { .. } => (SiteKind::Opaque, false, true),
                 Term::BranchIf { .. } => (SiteKind::Plain, true, false),
-                Term::Jump(_) | Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => {
+                Term::TrapExit(_) => (SiteKind::Opaque, false, false),
+                Term::Jump(_) | Term::IndirectJump { .. } | Term::Return(_) => {
                     (SiteKind::Plain, false, false)
                 }
             };
             let term = b.node(Label::Site(Site::Term(block), kind))?;
             let control = b.node(Label::Block(block))?;
+            let target = if matches!(body.term, Term::Call { .. } | Term::IndirectJump { .. }) {
+                Some(b.node(Label::Site(Site::Term(block), SiteKind::Plain))?)
+            } else {
+                None
+            };
             b.graph.blocks.push(BlockNodes {
                 first,
                 term,
                 control,
                 branch,
                 call,
+                target,
             });
         }
+        regs.extend(seeds.iter().filter_map(|seed| match seed {
+            Seed::EntryRegister(reg) | Seed::RegisterAtExit(_, reg) => Some(*reg),
+            Seed::Value(_) | Seed::Operand(_) | Seed::BranchCondition(_) | Seed::Site(_)
+            | Seed::TransferTarget(_) => None,
+        }));
         for param in &f.params {
             let node = b.node(Label::Param(param.id))?;
             b.graph.values.insert(param.id, node);
@@ -584,7 +656,7 @@ impl Builder {
             b.edge(term, control)?;
         }
         for (block, body) in f.blocks.iter().enumerate() {
-            let BlockNodes { first, term, .. } = b.graph.blocks[block];
+            let BlockNodes { first, term, target: transfer, control, .. } = b.graph.blocks[block];
             let mut store_index = 0;
             for (point, inst) in body.insts.iter().enumerate() {
                 let node = first + point;
@@ -625,23 +697,23 @@ impl Builder {
                         }
                     }
                 }
-                Term::Call {
-                    context, target, ..
-                } => {
-                    b.operand(term, context)?;
-                    b.operand(term, target)?;
-                    b.opaque(term, block, body.insts.len(), &regs, host_cells)?;
-                }
-                Term::IndirectJump { context, target } => {
-                    b.operand(term, context)?;
-                    b.operand(term, target)?;
+                Term::Call { context, target, .. } | Term::IndirectJump { context, target } => {
+                    let transfer = transfer.expect("transfer node for target-bearing term");
+                    b.edge(term, transfer)?;
+                    b.edge(transfer, control)?;
+                    b.operand(transfer, context)?;
+                    b.operand(transfer, target)?;
+                    if matches!(body.term, Term::Call { .. }) {
+                        b.opaque(term, block, body.insts.len(), &regs, host_cells)?;
+                    }
                 }
                 Term::Return(args) => {
                     for arg in args {
                         b.operand(term, arg)?;
                     }
                 }
-                Term::Jump(_) | Term::TrapExit(_) => (),
+                Term::TrapExit(_) => b.opaque(term, block, body.insts.len(), &regs, host_cells)?,
+                Term::Jump(_) => (),
             }
             let selector = b.selector(block);
             for edge in body.term.edges() {
@@ -662,6 +734,24 @@ impl Builder {
                     // the arm contains no instructions and the join postdominates it.
                     b.edge(node, selector)?;
                 }
+            }
+        }
+        for &seed in seeds {
+            match seed {
+                Seed::EntryRegister(reg) => {
+                    let input = b.input(Cell::Reg(reg))?;
+                    b.graph.register_inputs.insert(reg, input);
+                }
+                Seed::RegisterAtExit(block, reg) => {
+                    let index = block.0 as usize;
+                    let body = f.blocks.get(index).ok_or("register seed names an unknown block")?;
+                    let state = b.node(Label::Site(Site::Term(block), SiteKind::Plain))?;
+                    b.observe(state, index, body.insts.len(), Cell::Reg(reg))?;
+                    b.edge(state, b.graph.blocks[index].control)?;
+                    b.graph.exit_registers.insert((block, reg), state);
+                }
+                Seed::Value(_) | Seed::Operand(_) | Seed::BranchCondition(_) | Seed::Site(_)
+                | Seed::TransferTarget(_) => {}
             }
         }
         while let Some((block, cell, entry)) = b.pending.pop() {

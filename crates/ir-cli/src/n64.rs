@@ -17,6 +17,7 @@ use std::{
 };
 
 use crate::format::Format;
+use crate::inspect::{slice_view, specialize_view};
 
 pub mod dossier;
 pub mod fixture;
@@ -47,6 +48,8 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-js
                      --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
                      --slice-only: non-executable L1 excerpt; requires --format brief and --slice (no match: no L1 body).\n\
                      --summary-only: brief evidence and function headers without L1 blocks; not with --slice-only.\n\
+                     --slice-to SPEC | --slice-from SPEC: one root, text or json; see inspect --help for selectors.\n\
+                     --specialize REG=VAL: verified residual L1, text|ir|pseudo|ir-json.\n\
                      Indexing follows entries and reachable code in the mapped boot payload only; it does not scan the ROM.";
 
 /// The full `custom-ir n64` usage, including the shared index flags.
@@ -112,6 +115,8 @@ struct Output {
     slices: Vec<String>,
     slice_only: bool,
     summary_only: bool,
+    direction_slice: Option<slice_view::Query>,
+    specialize: specialize_view::Query,
 }
 
 fn address(s: &str) -> Result<Address, String> {
@@ -197,10 +202,11 @@ fn inspect(
     decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
 ) -> Result<(), Box<dyn Error>> {
     let entry = roots[0];
-    let indexed_roots = output.root_only && scan.index.is_some();
+    let transform = output.direction_slice.is_some() || output.specialize.enabled();
+    let indexed_roots = output.root_only && scan.index.is_some() || transform;
     let limits = crate::inspect::root_limits(limits, roots, indexed_roots);
     let mut decode = decode;
-    if output.format == Format::Text {
+    if output.format == Format::Text && !transform {
         writeln!(
             out,
             "Root {:#018x}; limits: {} functions, {} lifted blocks/function, {} indirect targets/site",
@@ -220,22 +226,48 @@ fn inspect(
     }
     let mut proved_receipt_contracts = Vec::new();
     driver::proved_receipt_contracts(scan.proved, &mut proved_receipt_contracts);
+    let readonly = if output.specialize.enabled() { &[] } else { scan.image.readonly };
     let mut d = if let Some(project) = scan.project {
-        project.discover_with_declared(roots, &O32, scan.image.readonly, limits,
+        project.discover_with_declared(roots, &O32, readonly, limits,
             |root, at| {
                 if indexed_roots && !roots.contains(&root) { return Ok(None); }
                 decode(at)
             }, None, &bodies, ir_analysis::discover::Tails { contract: scan.frame, ..ir_analysis::discover::Tails::REFUSED })?
     } else if indexed_roots {
-        ir_analysis::discover::discover_scoped(roots, &O32, scan.image.readonly, limits,
+        ir_analysis::discover::discover_scoped(roots, &O32, readonly, limits,
             |root, at| {
                 if !roots.contains(&root) { return Ok(None); }
                 decode(at)
-            }, None, ir_analysis::discover::Tails::REFUSED)?
+            }, None, ir_analysis::discover::Tails { contract: scan.frame, ..ir_analysis::discover::Tails::REFUSED })?
     } else { scan.discover(roots, limits, &mut decode)? };
     d.mark_proved_receipts(scan.proved.receipts.keys().copied());
     let frame = scan.frame;
     let view = output.view;
+    if transform {
+        let function = d.functions.get(&entry).ok_or("no lifted root function")?;
+        let names = scan.project.map(|p| &p.entries);
+        if let Some(query) = &output.direction_slice {
+            if d.is_declared(entry) || d.is_proved_receipt(entry) {
+                return Err("directional slicing requires a lifted L1 body, not a declared or receipt replacement".into());
+            }
+            let source = d.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
+            let selected;
+            let (function, source) = if view == IrView::Canonical { (function, source) } else {
+                selected = ir_analysis::view::prepare(function, source, &O32, frame, view)?;
+                (&selected.0, &selected.1)
+            };
+            let name = names.and_then(|m| m.get(&entry)).unwrap_or(&function.name);
+            return Ok(slice_view::run(slice_view::Body {
+                entry, name, function, source, discovery: &d, lifter: &arch_mips::Vr4300, abi: &O32,
+                view, frame, memory: MemoryContract::Normal, image_contract: scan.image.origin, aligned_loads: output.aligned,
+            }, query)?.write(out, output.format == Format::Json)?);
+        }
+        return Ok(specialize_view::write(out, &output.specialize, output.format, specialize_view::Context {
+            entry, module: "N64 boot payload", image: scan.image, initial_data: &[], target: ("mips", "o32"),
+            lifter: &arch_mips::Vr4300, abi: &O32, discovery: &d, names, reg_names: &dossier::reg_name,
+            frame, limits, aligned_loads: output.aligned,
+        })?);
+    }
     let support=if indexed_roots { Default::default() } else { ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
         |entries,limits|discover_with_declared(entries,&O32,scan.image.readonly,limits,|_, at| decode(at),None,&bodies)) };
     let mut prepared=prepare_module(&d,&O32,frame,view,scan.bound,support)?;
@@ -305,6 +337,7 @@ fn inspect(
             }
         }
         Format::IrJson => ir_report::ir_json::write(out, &input)?,
+        Format::Json | Format::Ir => unreachable!("analysis-only format handled before ordinary reports"),
         Format::Dossier => {
             let header = scan.rom.map(|rom| {
                 (rom.order.name(), serde_json::json!({
@@ -349,6 +382,8 @@ pub fn run(
     let mut seed_parameter_tables = false;
     let mut aligned = false;
     let mut slices = Vec::new();
+    let mut direction_slice = None;
+    let mut specialize = specialize_view::Query::default();
     let mut slice_only = false;
     let mut summary_only = false;
     let mut view = None;
@@ -365,7 +400,7 @@ pub fn run(
             Some("--dossier") if format.is_none() => format = Some(Format::Dossier),
             Some("--format") if format.is_none() => {
                 format = Some(args.next().as_deref().and_then(|value| value.to_str()).and_then(Format::parse)
-                    .ok_or("--format needs text, brief, pseudo, dossier or ir-json")?);
+                    .ok_or("--format needs text, brief, pseudo, dossier, ir-json, json or ir")?);
             }
             Some("--emit-ir") if !emit_ir => emit_ir = true,
             Some("--export-ir") if export_ir.is_none() => export_ir = Some(PathBuf::from(args.next().ok_or("--export-ir requires a path")?)),
@@ -383,6 +418,15 @@ pub fn run(
             Some("--symbol") if symbol.is_none() => symbol = Some(args.next().and_then(|s| s.into_string().ok()).ok_or("--symbol needs a name")?),
             Some("--slice") => slices.push(args.next().and_then(|seed| seed.into_string().ok())
                 .filter(|seed| !seed.starts_with("--")).ok_or("--slice requires a selector")?),
+            Some(flag @ ("--slice-to" | "--slice-from")) => {
+                if direction_slice.is_some() { return Err("specify only one --slice-to or --slice-from".into()); }
+                let direction = if flag == "--slice-to" { slice_view::Direction::Backward } else { slice_view::Direction::Forward };
+                let spec = args.next().and_then(|v| v.into_string().ok()).filter(|v| !v.starts_with("--")).ok_or("slice requires a selector")?;
+                direction_slice = Some(slice_view::Query::new(direction, spec)?);
+            }
+            Some("--specialize") => specialize.add(&args.next().and_then(|v| v.into_string().ok())
+                .filter(|v| !v.starts_with("--")).ok_or("--specialize requires REG=VAL")?)?,
+            Some("--include-initial-data") => return Err("--include-initial-data requires ELF or PE specialization".into()),
             Some("--slice-only") => slice_only = true,
             Some("--summary-only") => summary_only = true,
             Some("--view") if view.is_none() => {
@@ -451,7 +495,19 @@ pub fn run(
         slices,
         slice_only,
         summary_only,
+        direction_slice,
+        specialize,
     };
+    let directional = output.direction_slice.is_some();
+    let special = output.specialize.enabled();
+    let transform = directional || special;
+    crate::inspect::options::validate_analysis_formats(output.format, directional, &output.specialize, index.index_out.is_some(), strict)?;
+    if transform && (output.export_ir.is_some() || !output.slices.is_empty() || smt_prune || use_summaries
+        || trace_path.is_some() || overlay.path.is_some() || overlay.allow_mismatch || verbose || directional && emit_ir
+        || special && (index_file.is_some() || output.view != IrView::Canonical))
+    {
+        return Err("directional slicing and specialization require a separate inspection from other report transformations or annotations".into());
+    }
     if immutable && fixture { return Err("--immutable-boot-payload requires --rom (fixture image already immutable)".into()); }
     if seed_parameter_tables && (index.index_out.is_none() || rom.is_none() || index.project.is_none() || immutable) {
         return Err("--index-seed-parameter-tables requires --index-all, --rom and a project with code and immutable-boot-ranges".into());
@@ -460,7 +516,8 @@ pub fn run(
     if verbose && !matches!(output.format, Format::Brief | Format::Pseudo) {
         return Err("--verbose requires --format brief or pseudo".into());
     }
-    if (root_only || index_file.is_some()) && !matches!(output.format, Format::Brief | Format::Pseudo | Format::IrJson) {
+    if (root_only || index_file.is_some()) && !directional && !matches!(output.format, Format::Brief | Format::Pseudo | Format::IrJson)
+        && !(root_only && special) {
         return Err("--root-only and --index require --format brief, pseudo or ir-json".into());
     }
     if trace_path.is_some() && output.format != Format::Pseudo { return Err("--trace requires --format pseudo".into()); }
@@ -645,6 +702,9 @@ pub fn run(
     if let Some(project) = project && (entry.is_none() || index.index_out.is_some()) {
         roots.extend(project.entries.keys().copied().filter(|&addr| addr != root));
     }
+    if transform && roots.len() != 1 {
+        return Err("directional slicing and specialization require exactly one root (--function or --entry)".into());
+    }
     let decode = |addr| {
         let ceiling = if declared_code.is_some() {
             let Some(end) = code_end(code, addr) else { return Ok(None) };
@@ -757,7 +817,7 @@ pub fn run(
         index.publish(&snapshot, &profile, timing, out)?;
         return Ok(());
     }
-    if (output.format == Format::Text || output.format == Format::Brief && verbose) && output.export_ir.is_none() {
+    if !transform && (output.format == Format::Text || output.format == Format::Brief && verbose) && output.export_ir.is_none() {
         if let Some(rom) = rom {
             let digest = image.digest.ok_or("missing ROM digest")?;
             writeln!(out, "ROM order: {}; normalized .z64 SHA-1: {digest}", rom.order)?;

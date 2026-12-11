@@ -1,0 +1,141 @@
+//! Bounded L1 specialization and premises for live inspection.
+use std::{collections::BTreeMap, io::Write};
+
+use arch_common::{Abi, Lifter};
+use ir_analysis::{discover::{Discovery, Limits}, frame::FrameContract, view::IrView};
+use ir_core::{MemoryContract, ast::{Bits, RegId}, provenance::Address};
+use ir_passes::{ReadOnlyImage, specialize::{self, Budget}};
+use ir_report::{dossier::{Image, Input, RegNameFn, Supplements}, pseudo::PseudoOptions};
+use serde_json::json;
+
+use crate::format::Format;
+
+#[derive(Default)]
+pub(crate) struct Query {
+    values: Vec<(String, String)>,
+    pub(crate) include_initial_data: bool,
+}
+
+impl Query {
+    pub(crate) fn enabled(&self) -> bool { !self.values.is_empty() }
+
+    pub(crate) fn add(&mut self, binding: &str) -> Result<(), String> {
+        let bad = || format!("invalid --specialize binding {binding:?}; expected REG=DECIMAL or REG=0xHEX");
+        let (reg, value) = binding.split_once('=').ok_or_else(bad)?;
+        let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"));
+        if !super::slice_view::register_token(reg) || !hex.map_or_else(
+            || !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+            |digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        ) { return Err(bad()); }
+        self.values.push((reg.to_owned(), value.to_owned()));
+        Ok(())
+    }
+
+    pub(crate) fn bindings(&self, lifter: &dyn Lifter) -> Result<BTreeMap<RegId, Bits>, String> {
+        let mut out = BTreeMap::new();
+        for (reg, raw) in &self.values {
+            let desc = super::slice_view::register(lifter, reg)?;
+            let value = Bits::parse(desc.width, raw).map_err(|why| format!("--specialize {reg}: {why}"))?;
+            match out.entry(desc.id) {
+                std::collections::btree_map::Entry::Vacant(slot) => { slot.insert(value); }
+                std::collections::btree_map::Entry::Occupied(slot) if slot.get() == &value => {}
+                std::collections::btree_map::Entry::Occupied(_) => return Err(format!("conflicting --specialize bindings for {reg}")),
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) struct Context<'a> {
+    pub(crate) entry: Address,
+    pub(crate) module: &'a str,
+    pub(crate) image: Image<'a>,
+    pub(crate) initial_data: &'a [(u64, &'a [u8])],
+    pub(crate) target: (&'a str, &'a str),
+    pub(crate) lifter: &'a dyn Lifter,
+    pub(crate) abi: &'a Abi<'a>,
+    pub(crate) discovery: &'a Discovery,
+    pub(crate) names: Option<&'a BTreeMap<Address, String>>,
+    pub(crate) reg_names: &'a RegNameFn<'a>,
+    pub(crate) frame: FrameContract,
+    pub(crate) limits: Limits,
+    pub(crate) aligned_loads: bool,
+}
+
+pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context: Context<'_>) -> Result<(), String> {
+    let Context { entry, module, image, initial_data, target: (isa, abi_name), lifter, abi, discovery,
+        names, reg_names, frame, limits, aligned_loads } = context;
+    if discovery.is_declared(entry) || discovery.is_proved_receipt(entry) {
+        return Err("--specialize requires a lifted L1 body, not a declared or receipt replacement".into());
+    }
+    let f = discovery.functions.get(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
+    let source = discovery.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
+    let bindings = query.bindings(lifter)?;
+    let merged;
+    let ranges = if query.include_initial_data {
+        merged = image.readonly.iter().chain(initial_data).copied().collect::<Vec<_>>();
+        merged.as_slice()
+    } else { image.readonly };
+    let readonly = ReadOnlyImage::new(ranges)?;
+    let memory = MemoryContract::Normal;
+    let budget = Budget::default();
+    let residual = specialize::specialize(f, source, &bindings, &readonly, memory, budget)?;
+    let stats = residual.stats;
+    let mut retained_original = vec![false; f.blocks.len()];
+    for block in &residual.blocks { retained_original[block.0 as usize] = true; }
+    let removed = retained_original.into_iter().filter(|retained| !retained).count();
+    let premise = "Specified registers and byte spans match at function entry; ordinary memory is byte RAM within admitted spans, and disjoint ordinary accesses cannot change them. Original read events and faults are retained; opaque effects and possibly aliasing writes invalidate byte facts.";
+    let render_regs = || bindings.iter().map(|(&reg, value)| {
+        (reg_names(reg).expect("binding was resolved by the target lifter"), value)
+    });
+    let spans = || readonly.ranges().iter().map(|&(start, bytes)| (start, bytes.len()));
+    let name = names.and_then(|m| m.get(&entry)).unwrap_or(&f.name);
+    if format != Format::IrJson {
+        writeln!(out, "// Specialization: {name} at {:#x}/ctx{} ({module})", entry.pc, entry.context.0).map_err(io_error)?;
+        writeln!(out, "// {premise}").map_err(io_error)?;
+        writeln!(out, "// image contract: {}; frame={frame:?}; memory={memory:?}; aligned_loads={aligned_loads}", image.origin).map_err(io_error)?;
+        writeln!(out, "// entry bindings: {}", render_regs().map(|(reg, bits)| format!("{reg}={bits}")).collect::<Vec<_>>().join(", ")).map_err(io_error)?;
+        writeln!(out, "// include_initial_data={}; admitted constant spans (start+length): {}", query.include_initial_data,
+            spans().map(|(start, len)| format!("{start:#x}+{len:#x}")).collect::<Vec<_>>().join(", ")).map_err(io_error)?;
+        writeln!(out, "// original_blocks={}; removed_original_blocks={removed}; specialized_blocks={}; general_blocks={}; folded_branches={}; folded_reads={}; folded_targets={}; budget_hit={}",
+            f.blocks.len(), stats.specialized_blocks, stats.general_blocks, stats.folded_branches, stats.folded_reads,
+            stats.folded_targets, stats.budget_hit).map_err(io_error)?;
+        for issue in discovery.diagnostics.iter().filter(|d| d.function == entry) {
+            writeln!(out, "// before specialization: {:?} at {:#x}/ctx{}", issue.kind, issue.source.pc, issue.source.context.0).map_err(io_error)?;
+        }
+        if matches!(format, Format::Text | Format::Ir) {
+            writeln!(out, "{}", residual.function).map_err(io_error)?;
+            return Ok(());
+        }
+    }
+    let functions = BTreeMap::from([(entry, residual.function)]);
+    let provenance = BTreeMap::from([(entry, residual.provenance)]);
+    // Do not feed entry-only bytes or the original CFG's computed-transfer
+    // evidence back into render-time analyses of the residual site IDs.
+    let analysis = ir_analysis::analyze_with_options(&functions, abi, 100_000, &provenance, frame)?;
+    let input = Input {
+        module, isa, abi_name, abi, image: Image { readonly: &[], ..image }, discovery: &Discovery::default(),
+        view: IrView::Canonical, functions: &functions, provenance: &provenance, analysis: &analysis, memory, frame, limits,
+        supplements: Supplements { names, reg_names: Some(reg_names), assume_aligned_loads: aligned_loads, ..Default::default() },
+    };
+    if format == Format::Pseudo {
+        return super::write_pseudo(out, &input, PseudoOptions::default(), None);
+    }
+    let metadata = json!({
+        "premise": premise,
+        "bindings": render_regs().map(|(reg, bits)| json!({"register":reg,"value":bits.to_string(),"width_bits":bits.width().bits()})).collect::<Vec<_>>(),
+        "include_initial_data": query.include_initial_data,
+        "admitted_constant_spans": spans().map(|(start, len)| json!({"start":format!("{start:#x}"),"length":len})).collect::<Vec<_>>(),
+        "original_blocks": f.blocks.len(), "specialized_blocks":stats.specialized_blocks, "general_blocks":stats.general_blocks,
+        "removed_original_blocks": removed,
+        "folded_branches":stats.folded_branches,"folded_reads":stats.folded_reads,"folded_targets":stats.folded_targets,
+        "budget_hit":stats.budget_hit,
+        "block_origins":residual.blocks,
+        "discovery_diagnostics":discovery.diagnostics.iter().filter(|d| d.function == entry).map(|d| json!({
+            "kind":format!("{:?}",d.kind),"source":format!("{:#x}",d.source.pc),"context":d.source.context.0,
+        })).collect::<Vec<_>>(),
+    });
+    ir_report::ir_json::write_specialized(out, &input, &metadata).map_err(io_error)
+}
+
+fn io_error(error: std::io::Error) -> String { error.to_string() }

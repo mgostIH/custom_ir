@@ -567,3 +567,17 @@ fn v19_pe_names_references_previews_and_paired_calls_survive_parallel_and_reuse(
     }
     Ok(())
 }
+
+#[test]
+fn pe_store_slice_reports_the_lifted_store() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new()?;
+    let image = scratch.0.join("fixture.exe");
+    fs::write(&image, fixture(true))?;
+    let entry = format!("{:#x}", IMAGE_BASE + u64::from(PRIMARY_RVA));
+    let output: Value = serde_json::from_str(&custom_ir(&["inspect", "--pe", path_arg(&image), "--entry", &entry,
+        "--slice-to", "store", "--format", "json"]))?;
+    let seed = output["seed_sites"].as_array().ok_or("missing stores")?;
+    assert!(seed.iter().any(|site| site["text"].as_str().is_some_and(|s| s.contains("write_mem") && s.contains("42:bv8"))), "{output}");
+    assert_eq!(output["entry"]["pc"], entry);
+    Ok(())
+}

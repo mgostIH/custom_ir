@@ -9,6 +9,8 @@ pub enum Format {
     Pseudo,
     Dossier,
     IrJson,
+    Json,
+    Ir,
 }
 
 impl Format {
@@ -20,6 +22,8 @@ impl Format {
             "pseudo" => Some(Self::Pseudo),
             "dossier" => Some(Self::Dossier),
             "ir-json" => Some(Self::IrJson),
+            "json" => Some(Self::Json),
+            "ir" => Some(Self::Ir),
             _ => None,
         }
     }

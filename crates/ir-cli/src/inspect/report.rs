@@ -61,6 +61,10 @@ pub(super) fn ir_site(site: Site) -> String {
     }
 }
 
+pub(super) fn slice_site(block: ir_core::ast::BlockId, instruction: Option<usize>) -> String {
+    instruction.map_or_else(|| format!("bb{}:term", block.0), |i| format!("bb{}:{i}", block.0))
+}
+
 fn off(offset: impl Into<i128>) -> String {
     let offset = offset.into();
     let sign = if offset < 0 { '-' } else { '+' };

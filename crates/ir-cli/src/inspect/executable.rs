@@ -297,7 +297,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
-                initial_data: if indexing { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
+                initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
             }, |root, at| {
                 if indexing { elf_decode(&image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
@@ -326,6 +326,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 restricted = project.readonly(&readonly);
                 restricted.as_slice()
             } else { &readonly };
+            let thunk_readonly = if options.specialize.enabled() { &[] } else { thunk_readonly };
             let decoder = PeDecoder::new(&image, thunk_readonly, &lifter, project)?;
             let mut objects = Vec::new();
             let data_ranges = image.data_ranges();
@@ -354,7 +355,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,
                 leaf_loader: leaf_enabled.then_some(&image), rtti_truncated,
-                initial_data: if indexing { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
+                initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
             }, |root, at| decoder.decode(root, at))
         }
     }
@@ -428,6 +429,7 @@ fn run_loaded(
     let label = format!("x86-64 {}{mxcsr_note}", kind.name());
     super::inspect_static(out, options, Inspection {
         label: &label, target, abi, names: &names, roots: &selected, image,
+        initial_data: &initial_data,
         frame: FrameContract::AbiPrivateLocals, index: callee_index.as_ref(),
         starts: &|at| starts.contains(&at),
     }, decode, true, false)

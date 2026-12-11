@@ -16,10 +16,12 @@ pub(crate) mod executable;
 pub mod fixture;
 mod hybrid;
 mod index;
-mod options;
+pub(crate) mod options;
 mod real;
 mod report;
 mod rom;
+pub(crate) mod slice_view;
+pub(crate) mod specialize_view;
 pub(crate) mod smt_prune;
 pub mod target;
 
@@ -42,6 +44,7 @@ struct Inspection<'a> {
     names: &'a BTreeMap<Address, String>,
     roots: &'a [Address],
     image: Image<'a>,
+    initial_data: &'a [(u64, &'a [u8])],
     frame: FrameContract,
     index: Option<&'a CalleeIndex>,
     /// The image's known function entries: a verified constant transfer to one
@@ -108,6 +111,9 @@ fn inspect_static(
     aligned: bool,
 ) -> Result<(), String> {
     let Inspection { target, abi, roots, image, frame, starts, .. } = module;
+    if options.directional_or_specialized() && roots.len() != 1 {
+        return Err("directional slicing and specialization require exactly one root (--function or --entry)".into());
+    }
     let restricted;
     let mut image = image;
     let mut frame = frame;
@@ -115,6 +121,13 @@ fn inspect_static(
         let (isa, name) = target.identity();
         project.check_image(image.digest.ok_or("project requires image identity")?, isa, name)?;
         restricted = project.readonly(image.readonly);
+        if options.specialize.include_initial_data && project.manifest.memory.iter()
+            .filter(|range| range.kind == ir_analysis::project::MemoryKind::Mmio)
+            .any(|range| module.initial_data.iter().any(|&(base, bytes)|
+                base < range.end && range.start < base.saturating_add(bytes.len() as u64)))
+        {
+            return Err("--include-initial-data overlaps project MMIO; those bytes cannot be assumed ordinary RAM".into());
+        }
         image.readonly = &restricted;
         frame = index::project_contract(project, frame)?;
         if options.export_ir.is_some() && roots.iter().any(|entry| project.contracts.contains_key(entry)) {
@@ -125,18 +138,20 @@ fn inspect_static(
         options.project.as_ref().filter(|_| options.export_ir.is_none()), abi, target, &options.proved))
         .as_ref().map_err(Clone::clone)?;
     let mut resolver = PathSatResolver::default();
-    let indexed_roots = options.root_only && module.index.is_some();
+    let indexed_roots = options.root_only && module.index.is_some() || options.directional_or_specialized();
     let limits = root_limits(options.limits, roots, indexed_roots);
     let mut discover_decode = |root, at| {
         if indexed_roots && !roots.contains(&root) { return Ok(None); }
         decode(root, at)
     };
-    let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
+    let specialization = options.specialize.enabled();
+    let discovery_readonly = if specialization { &[] } else { image.readonly };
+    let resolver = (resolve_indirect && !specialization).then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let tails = ir_analysis::discover::Tails { starts, contract: frame };
     let mut discovered = if let Some(project) = &options.project {
-        project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
+        project.discover_with_declared(roots, abi, discovery_readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
     } else {
-        discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
+        discover_scoped(roots, abi, discovery_readonly, limits, &mut discover_decode, resolver, tails)?
     };
     discovered.mark_proved_receipts(options.proved.bodies.keys().copied());
     report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, aligned)
@@ -163,6 +178,31 @@ fn report_discovery(
         View::Clean { private_stack } => IrView::Clean { private_stack,
             packs: options.project.as_ref().and_then(|p| p.manifest.selected_rule_packs()).unwrap_or_else(|| target.rule_packs()) },
     };
+    if options.directional_or_specialized() {
+        let [entry] = *roots else { return Err("directional slicing and specialization require exactly one root".into()); };
+        let function = discovered.functions.get(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
+        if let Some(query) = &options.direction_slice {
+            let source = discovered.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
+            let selected;
+            let (function, source) = if view == IrView::Canonical { (function, source) } else {
+                selected = ir_analysis::view::prepare(function, source, abi, frame, view)?;
+                (&selected.0, &selected.1)
+            };
+            if discovered.is_declared(entry) || discovered.is_proved_receipt(entry) {
+                return Err("directional slicing requires a lifted L1 body, not a declared or receipt replacement".into());
+            }
+            return slice_view::run(slice_view::Body {
+                entry, name: names.get(&entry).unwrap_or(&function.name), function, source, discovery: discovered,
+                lifter: target.lifter(), abi, view, frame, memory: MemoryContract::Normal, image_contract: image.origin,
+                aligned_loads: aligned && matches!(target, Target::Gba),
+            }, query)?.write(out, options.format == Format::Json);
+        }
+        return specialize_view::write(out, &options.specialize, options.format, specialize_view::Context {
+            entry, module: label, image, initial_data: module.initial_data, target: target.identity(), lifter: target.lifter(),
+            abi, discovery: discovered, names: Some(names), reg_names: target.reg_names(), frame, limits: options.limits,
+            aligned_loads: aligned && matches!(target, Target::Gba),
+        });
+    }
     let bound=options.bound.as_ref();
     let support=if options.root_only && callee_index.is_some() { Default::default() } else { ir_analysis::view::support_inputs(discovered,abi,frame,bound,|entries,limits| {
         let project=options.project.as_ref().filter(|p| !p.manifest.code.is_empty());
@@ -281,6 +321,7 @@ fn emit(
                 writeln!(out, "Focus {seed}: no matching site in the reported L1").map_err(|error| error.to_string())?;
             }
         }
+        Format::Json | Format::Ir => unreachable!("analysis-only format handled before ordinary reports"),
     }
     Ok(())
 }
@@ -334,7 +375,14 @@ pub(crate) fn write_overlay_notes(out: &mut impl Write, input: &Input<'_>, overl
 /// Run `custom-ir inspect` with its arguments (after the subcommand name).
 pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Result<(), String> {
     use ir_index::driver::{IndexOptions, USAGE as INDEX_USAGE};
-    let args: Vec<_> = args.collect();
+    let mut args: Vec<_> = args.collect();
+    let options = args.iter().take_while(|arg| *arg != "--");
+    let transform = options.clone().any(|arg| matches!(arg.as_str(), "--slice-to" | "--slice-from" | "--specialize"));
+    if transform && !options.clone().any(|arg| arg == "--query-index") {
+        for arg in args.iter_mut().take_while(|arg| *arg != "--") {
+            if arg == "--function" { "--symbol".clone_into(arg); }
+        }
+    }
     if args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--n64") {
         let mut options = true;
         return crate::n64::run(args.into_iter().map(|arg| {
@@ -432,6 +480,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                         } else { image.origin },
                         ..image
                     },
+                    initial_data: &[],
                     frame: FrameContract::AbiPrivateLocals,
                     index: callee_index.as_ref(),
                     starts: &|at| fixture.roots.contains(&at),

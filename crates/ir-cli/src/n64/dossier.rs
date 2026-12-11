@@ -13,7 +13,7 @@ use ir_passes::{saturate::saturate, simplify::simplify};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Write};
 
-fn reg_name(reg: RegId) -> Option<&'static str> {
+pub(super) fn reg_name(reg: RegId) -> Option<&'static str> {
     Vr4300.register(reg).map(|desc| desc.name)
 }
 

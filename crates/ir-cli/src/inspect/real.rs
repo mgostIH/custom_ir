@@ -161,6 +161,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 origin: "pokeemerald.gba; reachable code restricted to allocated executable ELF sections and ARM/Thumb mappings; data mappings and cartridge header not executable; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
                 digest: Some(&digest), mappings: &mappings, readonly: cartridge.readonly(),
             },
+            initial_data: &[],
             frame: FrameContract::AbiPrivateLocals,
             index: callee_index.as_ref(),
             starts: &|at| catalog.contains_key(&at),
@@ -174,6 +175,9 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
     let origin = "pokeemerald.gba; code restricted to selected ELF symbol extents and ARM/Thumb mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
     let index = callee_index.as_ref();
     let image = Image { origin, digest: Some(&digest), mappings: &[], readonly };
+    if options.directional_or_specialized() {
+        return Err("select one --function or --entry with --real for directional slicing or specialization".into());
+    }
     let json = options.format == crate::format::Format::IrJson;
     if json { write!(out, "{{\"ir_json_version\":{},\"modules\":[", ir_report::ir_json::VERSION).map_err(|e| e.to_string())?; }
     save.inspect(out, options, "Emerald save", image, index)?;
@@ -431,6 +435,7 @@ impl<'a> Program<'a> {
         super::inspect(out, options, Inspection {
             label, target: Target::Gba, abi: &AAPCS, names: &self.names, roots: &self.roots,
             image: Image { mappings: &mappings, ..image },
+            initial_data: &[],
             frame: FrameContract::AbiPrivateLocals,
             index,
             starts: &|_| false,

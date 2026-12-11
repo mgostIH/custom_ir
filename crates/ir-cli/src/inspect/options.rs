@@ -5,6 +5,7 @@ use ir_analysis::discover::Limits;
 use ir_core::ast::ContextId;
 
 use super::executable::Kind;
+use super::{slice_view, specialize_view};
 use crate::format::Format;
 
 pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|thumb|x86] | --real [PATH] | --rom PATH | --elf PATH | --pe PATH | --n64 PATH | --hardware TRACE...]
@@ -25,7 +26,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 that call it (an export table after the rows)
   --link NAME=INDEX             ELF/PE only (repeatable): take the exports INDEX records for calls bound to
                                 library NAME (PE: the DLL name; ELF: any name, symbols match by name)
-  --format text|brief|pseudo|dossier|ir-json   Output format (default: text; --dossier is an alias)
+  --format text|brief|pseudo|dossier|ir-json|json|ir   Output format (default: text; json is for directional slices, ir for specialization)
   --pseudo-strict               Keep the selected L1 statements and control flow verbatim
   --smt-prune                   Prove dead branches and constant values in non-strict pseudo only
   --trace FILE                   Image-bound runtime witnesses; requires --format pseudo (or --query-index)
@@ -34,6 +35,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --allow-sha1-mismatch         Explicitly accept an overlay for a different image
   --symbol NAME                 ELF function or code label (--real; repeatable); with --elf or --pe, an
                                 exact function symbol/export name or the one containing NAME
+  --function NAME               Alias for --symbol NAME with --slice-to, --slice-from or --specialize
   --entry HEX                   Absolute guest entry, not a file offset (repeatable); --elf and --pe
                                 entries are loaded addresses, base included
   --arm | --thumb               Require an ISA mode; ELF entries otherwise infer it from mappings
@@ -53,6 +55,15 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --slice return|reg:r0|mmio|site:bN:I|site:bN:term   Focus a slice (text/brief/dossier; repeatable)
   --slice-only                  Show a non-executable L1 excerpt; requires --format brief and --slice
                                 (no matching site: summary only, no L1 body)
+  --slice-to SPEC | --slice-from SPEC   Backward/forward may-dependence slice, one root, text or json
+      return | indirect[@0xPC] | site:bbN:M | site:bbN:term | pc:0xPC
+      reg:NAME | store[@0xPC] | val:%N   N and M are decimal; M is a zero-based instruction index
+      return includes ABI result registers backward; indirect observes the target before a call
+      reg selects final values at returns backward, and the external register value forward
+      --index may validate image identity but does not contribute dependencies
+  --specialize REG=VAL          Bind an entry register to an unsigned decimal or hex value (repeatable)
+                                One canonical root; outputs verified residual L1 (text|ir|pseudo|ir-json)
+  --include-initial-data        ELF/PE specialization only: also assume the loader's initial writable bytes
   --summary-only                Brief evidence and per-function signature/effect headers, no L1
                                 blocks; requires --format brief; not with --slice-only
   With --hardware, capture replay and bus correlation are separate from selected report views.
@@ -89,6 +100,8 @@ pub(super) struct Options {
     pub emit_ir: bool,
     pub export_ir: Option<PathBuf>,
     pub slices: Vec<String>,
+    pub direction_slice: Option<slice_view::Query>,
+    pub specialize: specialize_view::Query,
     pub slice_only: bool,
     pub summary_only: bool,
     pub root_only: bool,
@@ -114,6 +127,10 @@ pub(super) struct Options {
 impl Options {
     pub fn queries_elf(&self) -> bool {
         !self.symbols.is_empty() || !self.entries.is_empty() || self.mode.is_some()
+    }
+
+    pub fn directional_or_specialized(&self) -> bool {
+        self.direction_slice.is_some() || self.specialize.enabled()
     }
 }
 
@@ -159,7 +176,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--format" | "--dossier" => {
                 let selected = if arg == "--dossier" { Format::Dossier } else {
                     let name = value()?;
-                    Format::parse(&name).ok_or_else(|| format!("unknown output format {name:?}; expected text, brief, pseudo, dossier or ir-json"))?
+                    Format::parse(&name).ok_or_else(|| format!("unknown output format {name:?}; expected text, brief, pseudo, dossier, ir-json, json or ir"))?
                 };
                 if format.replace(selected).is_some_and(|old| old != selected) {
                     return Err("conflicting --format/--dossier options".into());
@@ -222,6 +239,13 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--emit-ir" => options.emit_ir = true,
             "--export-ir" if options.export_ir.is_none() => options.export_ir = Some(value()?.into()),
             "--slice" => options.slices.push(value()?),
+            "--slice-to" | "--slice-from" => {
+                if options.direction_slice.is_some() { return Err("specify only one --slice-to or --slice-from".into()); }
+                let direction = if arg == "--slice-to" { slice_view::Direction::Backward } else { slice_view::Direction::Forward };
+                options.direction_slice = Some(slice_view::Query::new(direction, value()?)?);
+            }
+            "--specialize" => options.specialize.add(&value()?)?,
+            "--include-initial-data" if !options.specialize.include_initial_data => options.specialize.include_initial_data = true,
             "--slice-only" => options.slice_only = true,
             "--summary-only" => options.summary_only = true,
             "--root-only" => options.root_only = true,
@@ -247,8 +271,18 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         return Err("--summary-only requires --format brief".into());
     }
     let presentation = matches!(options.format, Format::Brief | Format::Pseudo);
+    let directional = options.direction_slice.is_some();
+    let special = options.specialize.enabled();
+    validate_analysis_formats(options.format, directional, &options.specialize, options.index.index_out.is_some(), options.pseudo_strict)?;
+    if options.directional_or_specialized() && (options.export_ir.is_some() || !options.slices.is_empty()
+        || options.smt_prune || options.use_summaries || options.trace_path.is_some()
+        || options.overlay.path.is_some() || options.overlay.allow_mismatch || options.verbose
+        || directional && options.emit_ir || special && options.index_file.is_some())
+    {
+        return Err("directional slicing and specialization require a separate inspection from other report transformations or annotations".into());
+    }
     let live_export = presentation || options.format == Format::IrJson;
-    if options.root_only && (!live_export || options.index.index_out.is_some()) {
+    if options.root_only && (!(live_export || options.directional_or_specialized()) || options.index.index_out.is_some()) {
         return Err("--root-only requires live inspection with --format brief, pseudo or ir-json".into());
     }
     if options.verbose && !presentation && source.as_deref() != Some("--help") {
@@ -276,7 +310,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         if source.as_deref() == Some("--help") {
             return Err("--index requires live inspection; not available with --help".into());
         }
-        if !live_export {
+        if !(live_export || directional) {
             return Err("--index requires --format brief, pseudo or ir-json".into());
         }
     }
@@ -290,8 +324,14 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         (_, true) => View::Clean { private_stack: true },
         (selected, false) => selected.unwrap_or_default(),
     };
+    if special && !matches!(options.view, View::Canonical) {
+        return Err("--specialize requires --view canonical".into());
+    }
     let has_queries = !options.symbols.is_empty() || !options.entries.is_empty();
     let executable = matches!(source.as_deref(), Some("--elf" | "--pe"));
+    if options.specialize.include_initial_data && !executable {
+        return Err("--include-initial-data requires ELF or PE specialization".into());
+    }
     if options.base.is_some() && !executable {
         return Err("--base places an --elf or --pe executable".into());
     }
@@ -322,6 +362,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 }
                 fixture.get_or_insert_with(|| required.to_owned());
             }
+            if options.directional_or_specialized() && fixture.is_none() {
+                return Err("select one fixture architecture for directional slicing or specialization".into());
+            }
             if options.assume_aligned_loads && fixture.as_deref() == Some("x86") {
                 return Err("--assume-aligned-loads is a GBA-only contract, not available for the x86 fixture".into());
             }
@@ -331,6 +374,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             Source::Fixture(fixture)
         }
         Some("--real") => {
+            if options.directional_or_specialized() && !has_queries && options.project.is_none() {
+                return Err("select a --function or --entry with --real for directional slicing or specialization".into());
+            }
             if options.mode.is_some() && !has_queries {
                 return Err("--arm or --thumb with --real requires --entry or --symbol".into());
             }
@@ -357,6 +403,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             Source::Executable(if flag == "--elf" { Kind::Elf } else { Kind::Pe }, path)
         }
         Some("--hardware") => {
+            if options.directional_or_specialized() {
+                return Err("directional slicing and specialization require static inspection".into());
+            }
             let traces: Vec<_> = values.by_ref().map(PathBuf::from).collect();
             if traces.is_empty() { return Err(USAGE.into()); }
             if has_queries || options.mode.is_some() {
@@ -387,4 +436,27 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         return Err("--checkout selects the pokeemerald checkout for --real or --hardware".into());
     }
     Ok((source, options))
+}
+
+pub(crate) fn validate_analysis_formats(format: Format, directional: bool, specialize: &specialize_view::Query,
+    indexing: bool, strict: bool,
+) -> Result<(), String> {
+    if specialize.include_initial_data && !specialize.enabled() {
+        return Err("--include-initial-data requires --specialize".into());
+    }
+    if directional && specialize.enabled() {
+        return Err("--slice-to/--slice-from and --specialize are mutually exclusive".into());
+    }
+    if (directional || specialize.enabled()) && (indexing || strict) {
+        return Err("directional slicing and specialization cannot be combined with index building or --pseudo-strict".into());
+    }
+    if directional && !matches!(format, Format::Text | Format::Json) || !directional && format == Format::Json {
+        return Err("directional slicing takes --format text or json; json requires --slice-to or --slice-from".into());
+    }
+    if specialize.enabled() && !matches!(format, Format::Text | Format::Ir | Format::Pseudo | Format::IrJson)
+        || !specialize.enabled() && format == Format::Ir
+    {
+        return Err("specialization takes --format text, ir, pseudo or ir-json; ir requires --specialize".into());
+    }
+    Ok(())
 }

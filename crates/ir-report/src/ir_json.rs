@@ -13,11 +13,20 @@ pub const VERSION: u32 = 1;
 /// Write one object. Stream the functions and blocks so a bounded writer does not
 /// need to hold the full export in memory. All lists have a deterministic order.
 pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
+    write_with_header(out, input, None)
+}
+
+/// Add premises for a verified executable specialization, without changing ordinary exports.
+pub fn write_specialized(out: &mut impl Write, input: &Input<'_>, premises: &Value) -> io::Result<()> {
+    write_with_header(out, input, Some(premises))
+}
+
+fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Option<&Value>) -> io::Result<()> {
     indexed::validate(input)?;
     indexed::validate_pseudo_placement(input)?;
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     let reg = |id: RegId| json!({"id":id.0,"name":input.supplements.reg_names.and_then(|lookup|lookup(id))});
-    let header = json!({
+    let mut header = json!({
         "ir_json_version": VERSION, "module": input.module, "isa": input.isa, "abi": input.abi_name,
         "pointer_width_bits": input.abi.pointer_width.bits(),
         "abi_registers": {"argument_candidates":input.abi.all_arg_registers().map(reg).collect::<Vec<_>>(),
@@ -37,6 +46,9 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             })),
         },
     });
+    if let Some(premises) = specialization {
+        header["contracts"]["specialization"] = premises.clone();
+    }
     open_array(out, &header, "functions")?;
     let mut edges = input.discovery.edges().iter().peekable();
     let mut first = true;

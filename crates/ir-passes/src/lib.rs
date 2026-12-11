@@ -17,6 +17,7 @@ pub mod saturate;
 pub use saturate::{KnownBits, saturate_with_facts, saturate_with_facts_profiled};
 pub mod returns;
 pub mod simplify;
+pub mod specialize;
 
 /// Produce an independent analysis artifact. Neither L0 nor its byte provenance is mutated.
 pub fn canonicalize(l0: &Function) -> Result<Function, String> {
