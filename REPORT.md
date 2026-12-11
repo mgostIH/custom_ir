@@ -9,6 +9,142 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 27 freeze and live certification
+
+Final Rust freeze on `master`: `980ea1cfdd92221491618e2228c511c891ab752f`
+(quiet-host 52-build scaling, reuse, and paired A/B sweeps captured on
+`aba5da63786ec523eee309ada148f52fee6364ac`; `980ea1cfdd` touched only
+`crates/ir-report/src/pseudo/facts.rs` and `crates/ir-report/tests/pseudo.rs`,
+and a fresh `cpp_hard` j1 index spot-check matched `aba5da6378` byte-for-byte).
+Frozen `custom-ir` SHA-256:
+`70324e78e80b934c769d61066d22374382784994e62ebe132cfaa5d2ed76777f`.
+Baseline Round 26 CLI (`3c8635b355`) SHA-256:
+`848a8764f0dc3eb5656985c55fcd6026e5e1d78aa17ab67e7cc5843df89bf6ec`.
+Index schema V19 (`CURRENT_SCHEMA_VERSION = 19`) and QIDX v4 binary layout are
+unchanged (optional `#[serde(default)]` component-reuse fields follow Round 26's
+convention, with a bumped SCC global digest salt so stale R26 components
+reanalyze cleanly).
+Verified evidence archive:
+`~/.cache/custom_ir-round27-980ea1cfdd-evidence.tar.gz` (28,387,888 bytes;
+SHA-256 `262cf71395006d5361351f687152fc4e6b2898c528772a57ce491efc21d7b4b3`;
+931/931 manifest payloads verified on extraction; exactly four approved non-PE
+`j1` indexes — `cpp_hard`, `emerald`, `rust_hard`, `sm64-default` — and zero
+guest binaries or commercial PE indexes). See
+[PROFILE §29](PROFILE.md#29-round-27--scaling-determinism-reuse-paired-ab-and-kuna-re-benchmark).
+
+### Commit table
+
+| Commit | Track / scope | Summary |
+|---|---|---|
+| `1626c6d78a` | Track 1 (`ir-report`) | Positional ABI-bank open-call arguments (`PositionalPaired`/`Independent`/`LeadingFpPrefix`), disclosed volatile-flag/x86 undefined-flag input/balanced-spill elision, local structuring & safe single-use argument folding, lossless `--pseudo-strict` preserved. |
+| `f1ebf59a15` | Track 4 (`ir-analysis`, `ir-index`) | Bounded multi-predecessor runtime-head callback join (`sqlite3_sleep` `0x18000275f → 0x18000d3b0`), conditional cross-call callee-saved receiver tracking (`GeometryDash.exe` `0x140046310`), reuse-digest salt bump. |
+| `6d21d11c89` | Track 2 (`ir-cli`, `ir-sat`, `ir-report`) | Read-only MCP `check_reach`/`check_bounds`/`check_assert`/`check_depends_on` with startup-bound `--project` receipt validation, opt-in `--smt-prune` (`inspect` + MCP), and deterministic `--format ir-json` + MCP `export_ir`. |
+| `af58f86639` | Track 3 (`ir-index`, `ir-eval`, `ir-report`, `ir-cli`, `tools/trace`) | `ir-trace` v1 `image_sha1`-bound sidecar format, `--trace` existential corroboration & pseudo hit/RTTI overlay, `trace-audit`, `eval --snapshot` + startup-bound MCP `eval_snapshot`, `overlay import-trace` (`"observed-hypothesis"`), and thin Linux GDB/perf, mGBA, and Win64 Frida starter shims. |
+| `aba5da6378` | Freeze fixes (`ir-cli`) | Restored `block {n} does not exist` diagnostic in `check.rs` and classified unlisted targets at conditional-vptr leaf rows as `newly_witnessed_open` in `trace-audit`. |
+| `980ea1cfdd` | Indexed-pseudo fix (`ir-report`) | Applied default `pseudo`'s disclosed ABI premise consistently to snapshot-only indexed callee `e.trap` flags (keeping `barrier`/`device_*`, `StrictFlatMemory`, and `--pseudo-strict` conservative), dropping indexed `CCNode::update` from 99 → 41 lines. |
+
+### Certification matrix and hygiene
+
+All runs bounded by `systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0`.
+
+| Gate | Commit | Result | Wall s |
+|---|---|---|---:|
+| Release `custom-ir` build (`--locked`) | `980ea1cfdd` | Passed (`70324e78...777f`) | — |
+| Workspace Clippy (`--locked --all-targets -- -D warnings`) | `980ea1cfdd` | Passed (0 warnings) | — |
+| Unfiltered `cargo test --locked --workspace` | `980ea1cfdd` | Passed (1,863 passed, 0 failed, 33 ignored; `aba5da6378`: 1,862 passed in 130.60 s) | — |
+| Ignored Lean suite (`-p ir-lean -- --ignored`) | `af58f86639` | 17 passed, 0 failed; 0 proof escapes across 17 `.lean` files | 34.81 |
+| Ignored native x86 differential (`-p arch-x86`) | `af58f86639` | 1 passed; 248,200 native cases, 239,344 model runs, 0 mismatches | 9.40 |
+| Release fuzz oracles (`IR_FUZZ_CASES=256 IR_FUZZ_SEED=0xdee95eed`) | `af58f86639` | 44 passed, 0 failed, 2 ignored; 13/13 planted mutants killed | 18.82 |
+| `slot_join` / `codeptr` extended seeds (`0xdee95eed` @ 4,096; `0x1` & `0x5eed2121` @ 16,384) | `af58f86639` | All 6 passed (1 + 70 tests per seed) | 31.58 |
+| Opt-in `x86_benchmarks`, `emerald_receipt`, `link`, `mcp` | `af58f86639` | 2/2, 3/3, 11/11, 19/19 passed | 42.40 |
+| Python `contracts/runtime` & `tools/trace/test_adapters.py` | `af58f86639` | 3/3 + 3/3 passed | 0.14 |
+| Scaling & determinism (13 builds × `j1/j4/j8/j12` = 52 builds) | `aba5da6378` | **39/39** `cmp` byte-identical; `cpp_hard` j1 re-checked byte-identical on `980ea1cfdd` | — |
+| Incremental reuse (cold vs warm + cross-job) | `aba5da6378` | **9/9** `cmp` byte-identical; **15/15** profiles `reuse_fallback: false` | — |
+| Paired uncontended A/B vs R26 (`3c8635b`, 7 builds × `j1/j12`) | `aba5da6378` | **14/14** freeze indexes matched scaling; wall ratios `0.960×–1.020×` | — |
+
+- **Hygiene:** Zero new `unsafe` outside `crates/ir-cranelift/`; zero Lean proof escapes; zero target/game/symbol literals outside `#[cfg(test)]`; `Cargo.toml`, `Cargo.lock`, and sibling `../sat_solver` untouched; zero guest C/asm/header files read for Pokémon Emerald or SM64; all `/tmp/r27-*` scratch dirs, temporary worktrees, and temporary branches removed.
+- **Independent Sol review (`openai-codex/gpt-6.2-sol:max`):** Every track (`rev-t1`, `rev-t2`, `rev-t3-rust`, `rev-t4`) and both freeze checkpoints (`rev-freeze`, `rev-freeze-final`) reached `APPROVED (0 P1, 0 P2)`. Key catches closed during review included: O32 `(float, float, int)` slot separation, SysV variadic `%al` retention, non-return `IndirectJump` and synthetic `TrapReason::{Unimplemented, FpControlState}` fail-closed gates in `--smt-prune`, ELF RWX & N64 stale-code rejection on snapshot replay, writable-span checks & allocator zeroing for opaque spills, exhaustive-discovery precedence over callback joins, and per-edge ABI scoping in `--xrefs`.
+
+### Live Kuna re-benchmark (`gd-01eb2056`) & unedited `CCNode::update`
+
+Fresh single-function processes with matched indexes (`--root-only --index ... --format pseudo`, `--smt-prune`, `--pseudo-strict`) on `980ea1cfdd` vs Round 26 (`3c8635b`) and Kuna `gd-01eb2056`. MCP `decompile_pseudo` matched CLI byte-for-byte in all three modes on `CCNode::update` (`3,719 B` default/SMT, `12,179 B` strict).
+
+| Target | R26 pseudo (lines / B / s) | **R27 pseudo (lines / B / s)** | R27 `--smt-prune` | R27 `--pseudo-strict` | Kuna `gd-01eb2056` |
+|---|---:|---:|---:|---:|---:|
+| `CCNode::update` (`0x1800055d0`) | 105 / 5,637 / 0.48 | **41 / 3,719 / 0.47** | 41 / 3,719 / 0.45 | 253 / 12,179 / 0.46 | 16 / 513 / 0.85 |
+| `sqlite3_bind_double` (`0x18001d0b0`) | 109 / 5,671 / 0.11 | **43 / 3,289 / 0.11** | 43 / 3,289 / 0.12 | 256 / 10,934 / 0.12 | 17 / 421 / 0.47 |
+| `sqlite3_sleep` (`0x1800026e0`) | 161 / 8,105 / 0.11 | **76 / 5,124 / 0.12** | 76 / 5,124 / 0.12 | 377 / 17,598 / 0.11 | 32 / 609 / 0.49 |
+| `PushConstOp::exec` (`rust_hard.elf`) | 104 / 5,625 / 0.03 | **62 / 4,232 / 0.02** | 62 / 4,232 / 0.02 | 201 / 9,481 / 0.02 | 38 / 1,451 / 0.14 |
+
+Unedited `CCNode::update` output (`980ea1cfdd`, indexed default `--format pseudo`, 41 lines / 3,719 B):
+
+```text
+// x86 / win64; view=Canonical; frame=AbiPrivateLocals; memory=Normal
+// Windows x86-64 PE32+ at base 0x180000000; read-only relocated image and load-bound IAT; delay IAT and loader slots mutable; assumes 48-bit canonical dynamic data spans and near control targets
+// ABI-dead flags, proved returns and trap register snapshots may be elided. ABI-conforming callers/callees, aligned mapped private stack and return slots, callee-owned home space, no hidden stack arguments or aliases; synthetic PC/spills/call pushes may be elided. Dead x86 undefined-flag inputs (read_input[0, bv16]) may be elided under the x86 lifter convention. --pseudo-strict keeps all L1 effects verbatim; --verbose for contracts and callees.
+// Indexed evidence: matched image, ISA and ABI; snapshot view="canonical" (report only; --verbose for assumptions)
+// FunctionLimit at 0x1800055ea/ctx0 (function 0x1800055d0/ctx0, target 0x1800ba580/ctx0)
+// ResidualIndirect at 0x180005601/ctx0 (function 0x1800055d0/ctx0)
+// FunctionLimit at 0x180005610/ctx0 (function 0x1800055d0/ctx0, target 0x18009a1c0/ctx0)
+// ResidualIndirect at 0x180005626/ctx0 (function 0x1800055d0/ctx0)
+// indexed callees (snapshot evidence only): 2
+fn cocos2d::CCNode::update() { // @0x1800055d0 (ctx 0)
+  // ABI inputs: rcx xmm1
+  // ABI-dead flags elided (assumes ABI-conforming callers)
+  // proved: 16B stack alignment under win64 frame; bb0 trap bb1 @0x1800055e0 @0x1800055e0 @0x1800055e0
+  // proved: 16B stack alignment under win64 frame; bb10 trap bb11 @0x180005629 @0x180005629 @0x180005629
+  bb0:
+    %18: bv32 = rcx->field_128 /* +0x128:bv32 (Retypd); base=%122 */; // @0x1800055d6
+    if (u32(%18) != u32(0x0:bv32)) { // @0x1800055e8
+      cocos2d::CCScriptEngineManager::sharedManager(); /* open call: arity unproved */ /* callee: 0x1800ba580 (ctx 0) */ /* unknown effects */ /* snapshot: unknown effects */ // @0x1800055ea
+      %44: bv64 = entry_rcx:bv64;
+      %46: bv32 = entry_rcx->field_128 /* +0x128:bv32 (Retypd); base=%44 */; // @0x1800055ef
+      %70: bv64 = *(bv64*)(rax:bv64); // @0x1800055fb
+      %97: bv64 = *(bv64*)(%70); // @0x1800055fe
+      %105: bv64 = %97->field_60 /* +0x60:bv64 (Retypd); base=%97 */; // @0x180005601
+      rax:bv64 = %97;
+      rdx:bv64 = zext64(%46);
+      r9:bv64 = %44;
+      xmm2:bv128 = entry_xmm1:bv128;
+      %105(rcx = %70, rdx, xmm2, r9); /* open call: arity unproved */ /* captured dispatch: %70->vtable->slot_60; vptr+0x0, slot+0x60; dispatch shape */ /* captured context=0x0:bv32, target=%105 */ /* corroborated: 21 table targets (slot=+0x60 vptr=+0x0), --verbose for list */ /* proved: rdx in [0, 4294967295] */ /* unknown effects */ // @0x180005601
+    }
+    %43: bv64 = entry_rcx->field_130 /* +0x130:bv64 (Retypd); base=%41 */; // @0x180005604
+    if (u64(%43) != u64(0x0:bv64)) { // @0x18000560e
+      cocos2d::CCComponentContainer::isEmpty(rcx = %43); /* callee: 0x18009a1c0 (ctx 0) */ /* snapshot arguments: index ABI/memory */ /* proved: rcx in [1, 18446744073709551615] */ /* unknown effects */ // @0x180005610
+      if (u8(extract<0, bv8>(rax:bv64)) == u8(0x0:bv8)) { // @0x180005617
+        %110: bv64 = entry_rcx->field_130 /* +0x130:bv64 (Retypd); base=%108 */; // @0x180005619
+        %116: bv64 = *(bv64*)(%110); // @0x180005623
+        %119: bv64 = %116->field_30 /* +0x30:bv64 (Retypd); base=%116 */; // @0x180005626
+        %119(rcx = %110, xmm1 = entry_xmm1:bv128); /* open call: arity unproved */ /* captured dispatch: %110->vtable->slot_30; vptr+0x0, slot+0x30; dispatch shape */ /* captured context=0x0:bv32, target=%119 */ /* corroborated: 10 table targets (slot=+0x30 vptr=+0x0), --verbose for list */ /* unknown effects */ // @0x180005626
+      }
+    }
+    return; // @0x180005633
+}
+```
+
+### Live neuro-symbolic, dynamic trace, and static precision excerpts
+
+- **MCP `check_bounds` on Emerald `GetNatureFromPersonality` (startup-bound `--project` with exact guarded `__umodsi3` receipt):**
+  `verdict: "holds"`, `observations[0].verdict: "complete_bounds"`, `unsigned: [0, 24]`, `signed: [0, 24]`, `known_bits_zero_one: [4294967264, 0]`, 12 solver calls (13 total including discovery).
+- **Opt-in `--smt-prune`:** On the synthetic `((x * (x + 1)) & 1) != 0` opaque predicate, `dead()` is eliminated with `// sat-smt pruned: branch @0x401008 -> pre-prune bb2 @0x401010 unreachable (UNSAT under Canonical, AbiPrivateLocals, admitted immutable image ranges)` in 0.00 s; on `CCNode::update`, output stays byte-identical to default in 0.45 s with 0 false prunes.
+- **Live Linux `tools/trace/linux_trace.py` → `trace-audit` → `eval --snapshot` (`cpp_hard.elf`):**
+  Captured 3 indirect targets across 4 transfers (`0x555555559e12 → {0x555555558240, 0x555555558280, 0x5555555584e0}` with RTTI `SpatialMixin`, `ScriptMixin`, `SceneObject`); `trace-audit` reported `discrepancies=0, newly_witnessed_open=3`; offline snapshot replay of `ScriptMixin::run_hook` returned `verdict: "Returned"`, `steps: 122`, `rax: "0x22"` matching native `0x22`. (Honest limit: capturing `SceneRegistry::eval_all` stopped at step 267 with `UnmappedRead` because `eval_all` walks heap nodes outside the bounded capture window.)
+- **Live `sqlite3_sleep` `0x18000275f` callback recovery (`sqlite3.alone`):**
+  ```text
+  sqlite3_sleep@0x1800026e0/ctx0 bb14 0x18000275f/ctx0 ComputedCall TableRun Corroborated targets=1 ABI-conditional (open-call preservation); initial_data_section_not_exhaustive (candidate from writable initial data section) slot=+0x70 vptr=? reason=initial_data_callback_table_slot 0x18000d3b0/ctx0
+    slot candidate 0x18000d3b0/ctx0 from table 0x1800ee0d0 stored by sqlite3_os_init@0x1800b26f0/ctx0 bb36.1 at 0x1800b27ab/ctx0; read at slot 0x1800ee140
+  ```
+  Plus all four writable `.data` VFS tables (`0x1800ee0d0`, `0x1800ee180`, `0x1800ee230`, `0x1800ee2e0`) and `--xrefs 0x18000d3b0` tagging `[indirect:initial_data]`. Across the A/B sweep, Track 4 gained +1 corroborated site on `sqlite3.alone`, +1 on `fmod.alone`, and +12 on both `GeometryDash.alone` and `GeometryDash.linked` (zero regressions on `libcocos2d.alone`, `rust_hard`, `emerald`).
+- **Live `GeometryDash.exe` `0x140046310`:**
+  Site #1 (`0x14004631e`, `+0x3e0`) corroborates `0x1406750ce` from `0x1407077b8` (`CCBlockLayer`). Sites #2 (`0x14004632a`, `+0x460`) and #3 (`0x14004633d`, `+0x440`) now retain conditional cross-call receiver evidence (`open_call_preservation: true, stack_frame: true`), yet honestly remain `Open` because vtable `0x1407077b8` hits an unvalidated local virtual-tail thunk at `+0x438` (`0x140046350`) before slots `+0x440`/`+0x460` (a leaf-prefix validation boundary, not receiver loss or budget cap).
+
+### Narrowed/deferred items & Round 28 directions
+
+- **Optional mangled-signature `// symbol-hint:` comment (Track 1 item 4):** Deferred to keep `pseudo` focused on machine-proved facts; easy additive follow-up in `ir-index::symbol`.
+- **Win64/Proton Frida shim (`tools/trace/win64_frida.js`):** Syntax-checked and permission-tested, not executed against live Proton/Win64 `GeometryDash.exe`.
+- **Leaf-prefix virtual-tail thunks (`GeometryDash.exe` `+0x438`):** Recognizing bounded virtual-tail forwarding stubs (`mov rax,[rcx]; jmp [rax+off]`) as valid PE leaf-vtable entries is a clean Round 28 static-precision target.
+- **Snapshot capture ergonomics (`SceneRegistry::eval_all`):** Adding pointer-chasing depth-1/2 heap page capture in `tools/trace/linux_trace.py` would let deeper C++ container methods replay to completion offline.
+
 ## Round 26 freeze and live certification
 
 Rust freeze on `master`: `3c8635b355821d5b482fae4c7eb54234eb6f568a`.

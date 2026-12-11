@@ -2705,3 +2705,126 @@ MCP `decompile_pseudo` matched the CLI byte-for-byte for `CCNode::update`:
 105 lines / 5,637 bytes in default mode; 253 lines / 12,179 bytes in strict
 mode. `PushConstOp::exec` was skipped because no prebuilt `rust_hard` was
 available in the checked paths.
+
+## 29. Round 27 — scaling, determinism, reuse, paired A/B, and Kuna re-benchmark
+
+Final Rust freeze `980ea1cfdd92221491618e2228c511c891ab752f` (release SHA-256
+`70324e78e80b934c769d61066d22374382784994e62ebe132cfaa5d2ed76777f`); 52-build
+scaling, incremental reuse, and paired A/B sweeps ran on
+`aba5da63786ec523eee309ada148f52fee6364ac` (baseline R26 `3c8635b355`, SHA-256
+`848a8764f0dc3eb5656985c55fcd6026e5e1d78aa17ab67e7cc5843df89bf6ec`), and
+`980ea1cfdd` touched only `crates/ir-report/` (verified byte-identical on a
+fresh `cpp_hard` j1 spot-check). Serial processes under
+`systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0`, GNU `time -v`.
+Archive: `~/.cache/custom_ir-round27-980ea1cfdd-evidence.tar.gz` (28,387,888 B,
+SHA-256 `262cf71395006d5361351f687152fc4e6b2898c528772a57ce491efc21d7b4b3`,
+931/931 manifest payloads verified, 4 approved non-PE `j1` indexes).
+
+### Scaling and archive determinism (52 builds, 39/39 `cmp` byte-identical)
+
+| Build | Jobs | Wall s | Peak RSS KiB | Index bytes | Functions | Speedup vs j1 |
+|---|---:|---:|---:|---:|---:|---:|
+| `sm64-default` | 1 | 23.66 | 378,432 | 681,972 | 2,301 | 1.000× |
+| `sm64-default` | 4 | 7.34 | 857,576 | 681,972 | 2,301 | 3.223× |
+| `sm64-default` | 8 | 4.74 | 1,247,488 | 681,972 | 2,301 | 4.992× |
+| `sm64-default` | 12 | 3.62 | 1,438,584 | 681,972 | 2,301 | 6.536× |
+| `emerald` | 1 | 65.24 | 641,944 | 4,256,980 | 15,913 | 1.000× |
+| `emerald` | 4 | 18.46 | 908,476 | 4,256,980 | 15,913 | 3.534× |
+| `emerald` | 8 | 10.48 | 1,326,132 | 4,256,980 | 15,913 | 6.225× |
+| `emerald` | 12 | 7.68 | 1,602,248 | 4,256,980 | 15,913 | 8.495× |
+| `cpp_hard` | 1 | 0.17 | 40,868 | 18,699 | 103 | 1.000× |
+| `cpp_hard` | 4 | 0.06 | 46,204 | 18,699 | 103 | 2.833× |
+| `cpp_hard` | 8 | 0.05 | 53,276 | 18,699 | 103 | 3.400× |
+| `cpp_hard` | 12 | 0.06 | 59,984 | 18,699 | 103 | 2.833× |
+| `rust_hard` | 1 | 24.07 | 307,280 | 236,838 | 621 | 1.000× |
+| `rust_hard` | 4 | 9.53 | 607,900 | 236,838 | 621 | 2.526× |
+| `rust_hard` | 8 | 7.66 | 719,336 | 236,838 | 621 | 3.142× |
+| `rust_hard` | 12 | 7.33 | 1,234,908 | 236,838 | 621 | 3.284× |
+| `zlib1.alone` | 1 | 5.05 | 201,212 | 205,272 | 185 | 1.000× |
+| `zlib1.alone` | 4 | 1.76 | 321,452 | 205,272 | 185 | 2.869× |
+| `zlib1.alone` | 8 | 1.40 | 498,428 | 205,272 | 185 | 3.607× |
+| `zlib1.alone` | 12 | 1.36 | 596,796 | 205,272 | 185 | 3.713× |
+| `libExtensions.alone` | 1 | 1.67 | 85,100 | 790,858 | 976 | 1.000× |
+| `libExtensions.alone` | 4 | 0.51 | 127,548 | 790,858 | 976 | 3.275× |
+| `libExtensions.alone` | 8 | 0.37 | 164,948 | 790,858 | 976 | 4.514× |
+| `libExtensions.alone` | 12 | 0.31 | 196,148 | 790,858 | 976 | 5.387× |
+| `libcocos2d.alone` | 1 | 24.29 | 851,224 | 10,779,923 | 5,360 | 1.000× |
+| `libcocos2d.alone` | 4 | 7.61 | 1,053,900 | 10,779,923 | 5,360 | 3.192× |
+| `libcocos2d.alone` | 8 | 4.66 | 1,257,660 | 10,779,923 | 5,360 | 5.212× |
+| `libcocos2d.alone` | 12 | 3.55 | 1,388,092 | 10,779,923 | 5,360 | 6.842× |
+| `sqlite3.alone` | 1 | 55.68 | 423,340 | 1,730,906 | 1,611 | 1.000× |
+| `sqlite3.alone` | 4 | 19.95 | 940,336 | 1,730,906 | 1,611 | 2.791× |
+| `sqlite3.alone` | 8 | 14.74 | 1,956,352 | 1,730,906 | 1,611 | 3.777× |
+| `sqlite3.alone` | 12 | 13.59 | 2,481,060 | 1,730,906 | 1,611 | 4.097× |
+| `fmod.alone` | 1 | 182.81 | 1,323,952 | 4,650,190 | 3,873 | 1.000× |
+| `fmod.alone` | 4 | 52.50 | 1,672,952 | 4,650,190 | 3,873 | 3.482× |
+| `fmod.alone` | 8 | 29.44 | 2,370,564 | 4,650,190 | 3,873 | 6.210× |
+| `fmod.alone` | 12 | 21.56 | 2,960,344 | 4,650,190 | 3,873 | 8.479× |
+| `GeometryDash.alone` | 1 | 205.16 | 941,284 | 5,773,742 | 15,911 | 1.000× |
+| `GeometryDash.alone` | 4 | 61.58 | 1,503,052 | 5,773,742 | 15,911 | 3.332× |
+| `GeometryDash.alone` | 8 | 35.95 | 2,387,364 | 5,773,742 | 15,911 | 5.707× |
+| `GeometryDash.alone` | 12 | 26.98 | 2,952,108 | 5,773,742 | 15,911 | 7.604× |
+| `libcocos2d.linked` | 1 | 24.55 | 858,104 | 10,843,642 | 5,360 | 1.000× |
+| `libcocos2d.linked` | 4 | 7.67 | 1,058,216 | 10,843,642 | 5,360 | 3.201× |
+| `libcocos2d.linked` | 8 | 4.70 | 1,308,876 | 10,843,642 | 5,360 | 5.223× |
+| `libcocos2d.linked` | 12 | 3.56 | 1,443,844 | 10,843,642 | 5,360 | 6.896× |
+| `libExtensions.linked` | 1 | 2.63 | 316,824 | 1,801,072 | 998 | 1.000× |
+| `libExtensions.linked` | 4 | 1.18 | 326,296 | 1,801,072 | 998 | 2.229× |
+| `libExtensions.linked` | 8 | 0.99 | 355,976 | 1,801,072 | 998 | 2.657× |
+| `libExtensions.linked` | 12 | 0.93 | 400,076 | 1,801,072 | 998 | 2.828× |
+| `GeometryDash.linked` | 1 | 277.29 | 1,146,648 | 5,983,255 | 15,911 | 1.000× |
+| `GeometryDash.linked` | 4 | 85.19 | 1,787,892 | 5,983,255 | 15,911 | 3.255× |
+| `GeometryDash.linked` | 8 | 47.77 | 2,447,268 | 5,983,255 | 15,911 | 5.805× |
+| `GeometryDash.linked` | 12 | 35.53 | 3,054,204 | 5,983,255 | 15,911 | 7.804× |
+
+### Incremental reuse (9/9 `cmp` byte-identical, 15/15 `reuse_fallback: false`)
+
+| Run | Wall s | Peak RSS KiB | Reused SCCs | Reanalyzed SCCs | Reuse fallback |
+|---|---:|---:|---:|---:|---|
+| `GeometryDash.linked-cold-j1` | 268.51 | 1,270,328 | 0 | 15,888 | false |
+| `GeometryDash.linked-cold-j12` | 38.77 | 3,206,928 | 0 | 15,888 | false |
+| `GeometryDash.linked-warm-j1` | 52.87 | 976,372 | 15,690 | 198 | false |
+| `GeometryDash.linked-warm-j12` | 12.95 | 1,233,000 | 15,690 | 198 | false |
+| `emerald-default-cold` | 11.63 | 1,724,604 | 0 | 15,903 | false |
+| `emerald-proved-cold` | 11.13 | 1,561,524 | 0 | 15,903 | false |
+| `emerald-proved-warm` | 11.05 | 1,822,508 | 9,680 | 6,223 | false |
+| `emerald-guarded-cold` | 10.91 | 1,584,536 | 0 | 15,903 | false |
+| `emerald-guarded-warm` | 11.35 | 1,828,356 | 0 | 15,903 | false |
+| `sm64-default-cold-j1` | 23.79 | 381,464 | 0 | 2,300 | false |
+| `sm64-default-cold-j12` | 3.78 | 1,398,060 | 0 | 2,300 | false |
+| `sm64-default-warm-j1` | 4.69 | 192,152 | 2,300 | 0 | false |
+| `sm64-default-warm-j12` | 0.86 | 393,168 | 2,300 | 0 | false |
+| `sqlite3.alone-cold-j12` | 13.68 | 2,648,008 | 0 | 1,466 | false |
+| `sqlite3.alone-warm-j12` | 1.23 | 465,900 | 1,466 | 0 | false |
+
+### Paired uncontended A/B vs Round 26 (`3c8635b` vs `aba5da6378`)
+
+14/14 freeze indexes matched scaling. Peak CPU PSI some (10/60/300 s) across 42 snapshots: `0.00% / 0.03% / 0.01%`.
+
+| Build | Jobs | R26 s | R27 s | R26/R27 | R26 RSS KiB | R27 RSS KiB | R26 bytes | R27 bytes | Scorecard indirect delta |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `sqlite3.alone` | 1 | 55.78 | 55.74 | 1.001× | 445,180 | 433,064 | 1,731,092 | 1,730,906 | +1 partial, -1 open (+1 corroborated slot) |
+| `sqlite3.alone` | 12 | 13.31 | 13.42 | 0.992× | 2,388,172 | 2,556,708 | 1,731,092 | 1,730,906 | +1 partial, -1 open (+1 corroborated slot) |
+| `fmod.alone` | 1 | 179.32 | 180.19 | 0.995× | 1,330,484 | 1,326,512 | 4,649,976 | 4,650,190 | +1 partial, -1 open (+2 corroborated slots) |
+| `fmod.alone` | 12 | 21.43 | 21.41 | 1.001× | 3,068,972 | 3,127,348 | 4,649,976 | 4,650,190 | +1 partial, -1 open (+2 corroborated slots) |
+| `GeometryDash.alone` | 1 | 199.55 | 207.81 | 0.960× | 895,432 | 939,624 | 5,772,005 | 5,773,742 | +12 partial, -12 open (+12 corroborated slots) |
+| `GeometryDash.alone` | 12 | 26.25 | 26.90 | 0.976× | 2,961,428 | 2,997,164 | 5,772,005 | 5,773,742 | +12 partial, -12 open (+12 corroborated slots) |
+| `GeometryDash.linked` | 1 | 271.17 | 277.94 | 0.976× | 1,198,628 | 1,138,364 | 5,982,127 | 5,983,255 | +12 partial, -12 open (+12 corroborated slots) |
+| `GeometryDash.linked` | 12 | 34.81 | 35.64 | 0.977× | 3,212,536 | 3,162,384 | 5,982,127 | 5,983,255 | +12 partial, -12 open (+12 corroborated slots) |
+| `libcocos2d.alone` | 1 | 24.03 | 24.26 | 0.991× | 850,672 | 851,808 | 10,778,377 | 10,779,923 | 0 delta |
+| `libcocos2d.alone` | 12 | 3.52 | 3.60 | 0.978× | 1,418,056 | 1,392,048 | 10,778,377 | 10,779,923 | 0 delta |
+| `rust_hard` | 1 | 24.13 | 24.64 | 0.979× | 307,960 | 310,404 | 236,886 | 236,838 | 0 delta |
+| `rust_hard` | 12 | 7.72 | 7.57 | 1.020× | 1,056,532 | 1,028,472 | 236,886 | 236,838 | 0 delta |
+| `emerald` | 1 | 66.12 | 65.37 | 1.011× | 643,276 | 637,696 | 4,257,132 | 4,256,980 | 0 delta |
+| `emerald` | 12 | 7.84 | 7.72 | 1.016× | 1,603,936 | 1,611,448 | 4,257,132 | 4,256,980 | 0 delta |
+
+### Single-function CLI/MCP vs Kuna `gd-01eb2056` (`980ea1cfdd`)
+
+Cells are `lines / bytes / wall s`. MCP `decompile_pseudo` matched CLI byte-for-byte on `CCNode::update` in all three modes (`3,719 B` default/SMT, `12,179 B` strict).
+
+| Target | R26 pseudo | **R27 pseudo** | R27 `--smt-prune` | R27 `--pseudo-strict` | Kuna `gd-01eb2056` |
+|---|---:|---:|---:|---:|---:|
+| `CCNode::update` (`0x1800055d0`) | 105 / 5,637 / 0.48 | **41 / 3,719 / 0.47** | 41 / 3,719 / 0.45 | 253 / 12,179 / 0.46 | 16 / 513 / 0.85 |
+| `sqlite3_bind_double` (`0x18001d0b0`) | 109 / 5,671 / 0.11 | **43 / 3,289 / 0.11** | 43 / 3,289 / 0.12 | 256 / 10,934 / 0.12 | 17 / 421 / 0.47 |
+| `sqlite3_sleep` (`0x1800026e0`) | 161 / 8,105 / 0.11 | **76 / 5,124 / 0.12** | 76 / 5,124 / 0.12 | 377 / 17,598 / 0.11 | 32 / 609 / 0.49 |
+| `PushConstOp::exec` (`rust_hard.elf`) | 104 / 5,625 / 0.03 | **62 / 4,232 / 0.02** | 62 / 4,232 / 0.02 | 201 / 9,481 / 0.02 | 38 / 1,451 / 0.14 |
