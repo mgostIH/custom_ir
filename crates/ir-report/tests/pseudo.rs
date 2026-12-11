@@ -3934,7 +3934,7 @@ done:
     ret
 }").unwrap());
     for text in indexed {
-        assert!(!text.contains("rdx = producer("), "{text}");
+        assert!(text.contains("rdx = producer("), "{text}");
     }
     let text = f.show(false);
     assert!(text.contains("rdx = producer("), "{text}");
@@ -4107,7 +4107,7 @@ done(%restore: bv64):
 }
 
 #[test]
-fn open_indexed_child_demand_does_not_bind_preceding_call_outputs() {
+fn exact_indexed_inputs_stay_direct_when_an_open_child_lists_the_same_lane() {
     let mut f = Fixture::new("fn @caller() -> () {
 entry:
     call 0:bv32, 0x2000:bv64, next
@@ -4139,7 +4139,7 @@ entry:
         },
     ]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-    assert!(text.contains("producer(") && !text.contains("= producer("), "{text}");
+    assert!(text.contains("(rcx, rdx) = producer("), "{text}");
     assert!(text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
 }
 

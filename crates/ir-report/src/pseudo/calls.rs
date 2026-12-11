@@ -363,7 +363,9 @@ pub(super) fn call_evidence(
             }
         };
         if let Some(callee) = callee {
-            let reads = if indexed.is_some_and(|row| !index_registers_known(row) || !indexed_transfer(input, row)) {
+            // V19 cannot separate concrete inputs from inherited ABI demand.
+            // Preserve positive reads of the exact matched callee.
+            let reads = if indexed.is_some_and(|row| !indexed_transfer(input, row)) {
                 &mut candidate_reads
             } else {
                 &mut direct_reads
