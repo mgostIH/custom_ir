@@ -65,7 +65,7 @@ fn select(image: &Image, guest: &Guest<'_, '_>, target: &str, mut session: Optio
     }
 }
 
-pub(crate) fn render(out: &mut impl Write, image: &Image, mut session: Option<&mut WorkspaceSession>,
+pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut WorkspaceSession>,
     target: &str, options: Options, resources: Resources<'_>,
 ) -> Result<(), String> {
     let mxcsr = options.assume_default_mxcsr;
@@ -80,8 +80,8 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, mut session: Option<&m
         Image::Pe(image) => Some(image.origin(mxcsr)),
         Image::Real { .. } | Image::N64 { .. } => None,
     };
-    if let Some(index) = session.as_deref_mut() {
-        let header = &index.report_snapshot()?.header;
+    if let Some(index) = session.as_ref() {
+        let header = index.header();
         let has = |contract: &str| header.contracts.iter().any(|c| c == contract);
         if let Some(origin) = &origin {
             executable::check_index_contract(has(origin))?;

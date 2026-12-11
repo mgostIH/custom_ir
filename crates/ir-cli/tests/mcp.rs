@@ -1117,6 +1117,31 @@ fn slice_and_specialize_match_cli_without_reopening_the_image() {
     mcp.finish();
 }
 
+#[test]
+fn pc_only_inspection_does_not_load_qidx_source_rows() {
+    let dir = TempDir::new();
+    let elf_path = dir.join("guest.elf");
+    let archive = dir.join("source.index");
+    let cache = dir.join("source.qidx");
+    fs::write(&elf_path, eval_elf::image()).expect("ELF fixture");
+    let elf = path_text(&elf_path);
+    cli_output(&["inspect","--elf",elf,"--index-all","--index-out",path_text(&archive)]);
+    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("QIDX");
+    let mut mcp = Client::start(&["--elf",elf]);
+    mcp.tool("open_index", json!({"index_path":archive,"cache_path":cache}), false);
+    // Keep the validated header, but make an eager full load fail.
+    let source = fs::read(&archive).expect("archive");
+    let first = source.iter().position(|&b| b == b'\n').expect("header line");
+    fs::write(&archive, &source[..=first]).expect("truncate archive in place");
+    let target = "0x4010c0";
+    let slice = mcp.tool("slice_function", json!({"target":target,"direction":"backward","seed":"return"}), false);
+    assert_tool_bytes(&slice, &cli_output(&["inspect","--elf",elf,"--entry",target,"--slice-to","return"]));
+    let specialize = mcp.tool("specialize_function", json!({"target":target,"regs":{"rdi":42}}), false);
+    assert_tool_bytes(&specialize, &cli_output(&["inspect","--elf",elf,"--entry",target,"--specialize","rdi=42"]));
+    mcp.tool("export_ir", json!({"target":target}), true);
+    mcp.finish();
+}
+
 const MBA: &str = "fn @workbench(%a: bv32, %7: bv32) -> bv32 {
 entry:
     %x: bv32 = xor %a, %7

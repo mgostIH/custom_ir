@@ -105,8 +105,8 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             eligible.summaries.retain(|receipt| !check_only_receipt(receipt));
             std::borrow::Cow::Owned(eligible)
         } else { std::borrow::Cow::Borrowed(&loaded) };
-        let proved = if inspection.summaries.is_empty() { ProvedBodies::default() }
-            else { crate::inspect::prove_cartridge_bodies(&inspection, bytes, cartridge, &cartridge.function_catalog())? };
+        let proved = if inspection.summaries.is_empty() { Ok(ProvedBodies::default()) }
+            else { crate::inspect::prove_cartridge_bodies(&inspection, bytes, cartridge, &cartridge.function_catalog()) };
         project_data = Some((loaded, proved));
         Some(receipts)
     } else { None };
@@ -203,7 +203,7 @@ type InvalidParams = (i32, String);
 fn invalid(message: impl Into<String>) -> InvalidParams { (-32602, message.into()) }
 
 fn respond(line: &[u8], indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>,
-    project: Option<&(Project, ProvedBodies)>, overlay: &mut overlay::State,
+    project: Option<&(Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
 ) -> Option<Value> {
     let mut request: Value = match serde_json::from_slice(line) {
@@ -669,7 +669,7 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
 }
 
 fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>,
-    project: Option<&(Project, ProvedBodies)>, overlay: &mut overlay::State,
+    project: Option<&(Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let image = bound.map(|bound| bound.image);
@@ -775,13 +775,14 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
         "decompile_pseudo" | "export_ir" | "slice_function" | "specialize_function" => {
             let (target, options) = inspect_options(&name, arguments)?;
             image.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|image| {
+                let proved = project.map(|(_, proved)| proved.as_ref()).transpose().map_err(Clone::clone)?;
                 let mut resources = inspection::Resources {
-                    index: None, project: project.map(|(project, _)| project), proved: project.map(|(_, proved)| proved),
+                    index: None, project: project.map(|(project, _)| project), proved,
                     overlay: overlay.value.as_ref(), trace,
                 };
                 let mut session = None;
                 if let Some(active) = active {
-                    image.check_index(&active.session.report_snapshot()?.header)?;
+                    image.check_index(active.session.header())?;
                     if !options.directional_or_specialized() {
                         if active.callees.is_none() {
                             let snapshot = active.session.report_snapshot()?;

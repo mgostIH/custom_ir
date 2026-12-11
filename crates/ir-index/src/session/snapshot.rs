@@ -69,8 +69,15 @@ impl Snapshot {
             .filter(|_| (PREFIX_LEN..=PREFIX_LEN + MAX_INDEX_BYTES as u64).contains(&offset))
             .ok_or_else(|| invalid("invalid query directory offset or size"))?;
         let mut reader = DigestReader::new(&mut archive);
-        io::copy(&mut reader, &mut io::sink())?;
+        let source_metadata = {
+            let mut input = BufReader::new(&mut reader);
+            let header = Index::read_header(&mut input);
+            // Fingerprint the entire raw archive, but decode only its header.
+            io::copy(&mut input, &mut io::sink())?;
+            header
+        };
         if reader.finish() != archive_digest { return Err(invalid("query cache source SHA-256 mismatch")); }
+        let (source_version, source_header) = source_metadata.map_err(invalid)?;
         cache.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; length];
         cache.read_exact(&mut bytes)?;
@@ -81,6 +88,9 @@ impl Snapshot {
         let json_size = usize::try_from(u64::from_le_bytes(*size)).map_err(invalid)?;
         let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
         let Directory { header, annotations, objects, selectors, stats } = serde_json::from_slice(json)?;
+        if version != source_version || header != source_header {
+            return Err(invalid("query cache directory header disagrees with source archive"));
+        }
         selectors.validate().map_err(invalid)?;
         let (rows, extra) = rows.as_chunks::<ROW_ENTRY_LEN>();
         if !extra.is_empty() || rows.len() != selectors.body_count() { return Err(invalid("query directory row count mismatch")); }
@@ -247,6 +257,25 @@ mod tests {
         File::options().write(true).open(&cache)?.write_all(b"IRQIDX\x01\0")?;
         let error = WorkspaceSession::open_with_cache(&source, &cache).err().expect("old cache format");
         assert!(error.contains("not a supported query cache"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn cache_with_matching_digests_cannot_override_the_source_header() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("archive");
+        let cache = dir.path().join("cache");
+        let mut index = Index {
+            header: Header { sha1: "a".repeat(40), isa: "x86".into(), abi: "win64".into(), view: "canonical".into(), contracts: vec![] },
+            ..Default::default()
+        };
+        let mut archive = Vec::new();
+        index.write(&mut archive)?;
+        std::fs::write(&source, &archive)?;
+        index.header.contracts.push("different contract".into());
+        write_snapshot(index, digest(&archive), &mut File::create(&cache)?)?;
+        let error = WorkspaceSession::open_with_cache(&source, &cache).err().expect("mismatched header rejected");
+        assert!(error.contains("directory header disagrees with source archive"), "{error}");
         Ok(())
     }
 

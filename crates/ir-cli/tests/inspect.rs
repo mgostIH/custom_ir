@@ -2147,5 +2147,30 @@ fn bound_cartridge_reports_use_proved_receipts_and_neutral_identity() -> Result<
             assert!(output.contains("receipt replacement") && failure.contains(output), "{failure}: {output}");
         }
     }
+    let mut footprint = receipt.footprint;
+    footprint.memory_writes.push(ir_analysis::project::ByteRange { start: 0x0200_0000, end: 0x0200_0004 });
+    let receipt = VerifiedSummary::seal(ir_analysis::Pc(1, u64::from(LOAD)), &rom, &rom[0x10c..0x110],
+        "specs/constant.ir".into(), spec, receipt.contract, Verification::ExactSmtUnsat, footprint, &AAPCS)?;
+    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_string(&receipt)?)?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["mcp","--real",dir.path(),"--project",dir.path()])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    {
+        let mut input = child.stdin.take().ok_or("MCP stdin")?;
+        for (i, (name, args)) in [
+            ("check_reach", json!({"target":"odd_load","query":"bb0"})),
+            ("export_ir", json!({"target":"odd_load"})),
+        ].into_iter().enumerate() {
+            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":i,"method":"tools/call",
+                "params":{"name":name,"arguments":args}}))?;
+        }
+    }
+    let result = child.wait_with_output()?;
+    assert!(result.status.success(), "{result:?}");
+    let records = rows(&result.stdout);
+    assert_eq!(records[0]["result"]["isError"], false, "{}", records[0]);
+    assert_eq!(records[1]["result"]["isError"], true, "{}", records[1]);
+    let failure = records[1]["result"]["content"][0]["text"].as_str().ok_or("inspection error")?;
+    assert!(failure.contains("nonprivate memory or observable effects"), "{failure}");
     Ok(())
 }

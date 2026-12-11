@@ -1804,6 +1804,21 @@ impl Index {
         }
     }
 
+    fn read_header(mut input: impl BufRead) -> Result<(u32, Header), String> {
+        fn first(input: impl BufRead) -> Result<(u32, Header), String> {
+            let Some((Record::Header { version, header, .. }, _)) = Records::new(input).next()? else {
+                return Err("missing index header".into());
+            };
+            check_schema_version(version)?;
+            Ok((version, header))
+        }
+        if input.fill_buf().map_err(|e| e.to_string())?.first() == Some(&0x1f) {
+            first(std::io::BufReader::new(flate2::bufread::MultiGzDecoder::new(input)))
+        } else {
+            first(input)
+        }
+    }
+
     fn read_jsonl(input: impl BufRead) -> Result<Self, String> {
         let mut records = Records::new(input);
         let within_rows = |remaining: usize| {
