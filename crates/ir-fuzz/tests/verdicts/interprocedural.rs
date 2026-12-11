@@ -330,7 +330,7 @@ fn publish_replacements(code: &Module, abi: &Abi<'_>, private_stack_values: bool
         &mut |function, summary: &Effects| { effects.insert(function, summary.clone()); },
         // The module's functions are the entries: a jump to one may be a tail call.
         |entry| discover_scoped(&[entry], abi, &[], limits, |_, a| Ok(lifted(a).map(|f| Lifted::new(f, BTreeMap::new(), 4))), None,
-            ir_analysis::discover::Tails { starts: &|a| code.contains_key(&a), contract: Default::default() }))?;
+            ir_analysis::discover::Tails { starts: &|a| code.contains_key(&a), ..ir_analysis::discover::Tails::REFUSED }))?;
     functions.sort_unstable_by_key(|f| f.entry);
     let mut contracts = if private_stack_values { vec![whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned()] } else { vec![] };
     if declared.is_some() {
@@ -367,7 +367,7 @@ fn exported(library: &Module, abi: &Abi<'_>) -> Result<ExportSummary, String> {
     let options = whole::BuildOptions { exports: Some(&exports), ..Default::default() };
     let (_, _, mut summaries) = whole::build_exporting(&entries, abi, &[], Limits::default(), options,
         |entry| discover_scoped(&[entry], abi, &[], limits, |_, a| Ok(library.get(&a).cloned().map(|f| Lifted::new(f, BTreeMap::new(), 4))), None,
-            ir_analysis::discover::Tails { starts: &|a| library.contains_key(&a), contract: Default::default() }))?;
+            ir_analysis::discover::Tails { starts: &|a| library.contains_key(&a), ..ir_analysis::discover::Tails::REFUSED }))?;
     let (_, summary) = summaries.exports.pop_first().ok_or("the library exported nothing")?;
     Ok(summary)
 }
@@ -383,7 +383,7 @@ fn publish_linked(code: &Module, abi: &Abi<'_>, linked: &BTreeMap<Address, (Expo
     let (mut functions, profile) = whole::build_audited(&entries, abi, &[], Limits::default(), options,
         &mut |function, summary: &Effects| { effects.insert(function, summary.clone()); },
         |entry| discover_scoped(&[entry], abi, &[], limits, |_, a| Ok(entries.contains_key(&a).then(|| code[&a].clone()).map(|f| Lifted::new(f, BTreeMap::new(), 4))), None,
-            ir_analysis::discover::Tails { starts: &|a| entries.contains_key(&a), contract: Default::default() }))?;
+            ir_analysis::discover::Tails { starts: &|a| entries.contains_key(&a), ..ir_analysis::discover::Tails::REFUSED }))?;
     functions.sort_unstable_by_key(|f| f.entry);
     let placement = linked.values().next().and_then(|(_, places)| places.first().copied()).ok_or("nothing linked")?;
     let line = whole::LinkedLibrary { name: "library".into(), sha1: "cd".repeat(20), bound: linked.len(), placement }.line();
@@ -3344,7 +3344,7 @@ fn build_reusing(code: &Module, abi: &Abi<'_>, private_stack_values: bool, decla
     };
     let (rows, profile, products) = whole::build_products(&entries, abi, &[], Limits::default(), options, None,
         |entry| discover_scoped(&[entry], abi, &[], limits, |_, a| Ok(lifted(a).map(|f| Lifted::new(f, BTreeMap::new(), 4))), None,
-            ir_analysis::discover::Tails { starts: &|a| code.contains_key(&a), contract: Default::default() }))?;
+            ir_analysis::discover::Tails { starts: &|a| code.contains_key(&a), ..ir_analysis::discover::Tails::REFUSED }))?;
     Ok((rows, profile, products.components))
 }
 

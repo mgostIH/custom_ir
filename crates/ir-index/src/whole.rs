@@ -1721,7 +1721,7 @@ fn build_once(
             // Variants live as long as their generic scheme: a caller finds every
             // variant its callee built, whatever else ran before it.
             let mut global = format!(
-                "{fingerprint}\nvariants: scheme lifetime\nreference witnesses: local operands only\ncallback joins: path-specific call and spill premises\nentry receivers: separate register and vptr preservation\nopaque entry-register observations; bounded register joins and call premises; metered register CFG edges\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
+                "{fingerprint}\nvariants: scheme lifetime\nreference witnesses: local operands only\ncallback joins: path-specific call and spill premises\nentry receivers: separate register and vptr preservation\nopaque entry-register observations; bounded register joins and call premises; metered register CFG edges\nbounded local table corroboration; eager RELRO; call-site ABI frame coordinates\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
                  {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.stack_pointer, abi.program_counter, abi.stack_alignment, abi.call_return_stack_adjust, abi.call_stack_home,
                 abi.pointer_width, abi.pointer_displacement, abi.return_address, abi.args, abi.results, abi.callee_saved,
@@ -2090,7 +2090,8 @@ fn build_once(
                                     && let Some(block) = edge.site.filter(|&b| ranges.reachable(b))
                                 {
                                     let places = region.arguments.get(&(a, block)).map_or(&[][..], Vec::as_slice);
-                                    edge.wire.args = record::call_site_args(ranges, block, places, &arg_registers, abi);
+                                    let frame = analysis.frames[&a].call_stack_arguments(block);
+                                    edge.wire.args = record::call_site_args(ranges, block, places, frame, &arg_registers, abi);
                                 }
                                 if edge.wire.kind.is_call()
                                     && let Some(regs) = edge.site.and_then(|b| reads.get(&b)) {

@@ -45,6 +45,7 @@ pub(super) struct Input<'a> {
     pub initial_data: &'a [(u64, &'a [u8])],
     pub leaf_vtables: Option<whole::LeafVtables<'a>>,
     pub rtti_truncated: bool,
+    pub local_tables: Option<ir_analysis::discover::LocalTables<'a>>,
 }
 
 /// One import: the address its calls are bound to, the library that must
@@ -257,6 +258,7 @@ pub(super) fn build(
         initial_data,
         leaf_vtables,
         rtti_truncated,
+        local_tables,
     } = input;
     let sha1 = image.digest.ok_or("index requires an image digest")?;
     let (isa, abi_name) = target.identity();
@@ -382,7 +384,7 @@ pub(super) fn build(
         let mut resolver = sat_indirect.then(|| PathSatResolver::new(sat_limits).with_discovery_projection());
         let resolver = resolver.as_mut().map(|resolver| resolver as &mut dyn IndirectResolver);
         let starts = |at: Address| roots.contains_key(&at);
-        let tails = ir_analysis::discover::Tails { starts: &starts, contract: frame };
+        let tails = ir_analysis::discover::Tails { starts: &starts, contract: frame, local_tables };
         let d = if let Some(p) = project {
             p.discover_with_declared(&[root], abi, readonly, one, &mut decoder, resolver, proved_bodies, tails)?
         } else {

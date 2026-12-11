@@ -163,6 +163,7 @@ pub struct Frame {
     /// Sites that may be the first call exposed to the caller's local addresses.
     /// Separately from def-use webs; each needs the complete callee footprint.
     pub(crate) out_loans: BTreeMap<BlockId, i64>,
+    call_stack_arguments: BTreeMap<BlockId, Vec<(RegId, i64)>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -184,6 +185,12 @@ impl Frame {
     /// Alias and ABI assumptions used to recover this function's frame.
     pub fn contract(&self) -> FrameContract {
         self.contract
+    }
+
+    /// Outgoing pointers relative to entry SP under the nominal ABI call-frame
+    /// contract. These establish addresses, not contents or callee effects.
+    pub fn call_stack_arguments(&self, block: BlockId) -> &[(RegId, i64)] {
+        self.call_stack_arguments.get(&block).map_or(&[], Vec::as_slice)
     }
 
     /// ABI stack register used for recovery; absent in a default, unrecovered frame.
@@ -1527,6 +1534,15 @@ fn recover_pass(
                     exposure.publish_arguments(&regs, abi, contract);
                     if exposure.arguments.len() != before {
                         loan_calls.push((block, call_stack_floor(&regs, abi, contract)));
+                        if let Some(sp) = stack_at_exit[block] {
+                            let floor = sp.saturating_add(i64::from(abi.call_return_stack_adjust));
+                            let args: Vec<_> = abi.args.iter().filter_map(|&reg| {
+                                let Some(Fact::Stack(address)) = regs.get(&reg) else { return None };
+                                let off = address.displacement(abi, contract)?;
+                                (floor..0).contains(&off).then_some((reg, off))
+                            }).collect();
+                            if !args.is_empty() { frame.call_stack_arguments.insert(BlockId(block as u32), args); }
+                        }
                     }
                 } else {
                     exposure.all |= abi.all_arg_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()));

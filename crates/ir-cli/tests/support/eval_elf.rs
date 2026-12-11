@@ -162,3 +162,48 @@ pub fn image() -> Vec<u8> {
     }
     image
 }
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn image_after_opaque_call() -> Vec<u8> {
+    let mut image = image();
+    let mut code = caller(TEXT, DECRYPT, Some(RODATA), 6, 0x5a);
+    let mut opaque = vec![0xe8];
+    displacement(&mut opaque, TEXT + 4, 0x406000);
+    code.splice(4..4, opaque);
+    let call = 0x1c;
+    code.truncate(call + 1);
+    displacement(&mut code, TEXT, DECRYPT);
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    image[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    u64_at(&mut image, 0x3600 + 24 + 16, code.len() as u64);
+    image
+}
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn eager_relro(tag: u64, flag: u64, unresolved: bool) -> Vec<u8> {
+    let mut image = image();
+    image[56..58].copy_from_slice(&5u16.to_le_bytes());
+    let segment = 64 + 56;
+    u32_at(&mut image, segment + 4, 6);
+    u64_at(&mut image, segment + 32, 0x1000);
+    u64_at(&mut image, segment + 40, 0x1000);
+    u64_at(&mut image, 0x3488, 3);
+    for (i, kind, file, pc, size) in [(3, 0x6474_e552, 0x2000, RODATA, 0x1000),
+        (4, 2, 0x2080, RODATA + 0x80, 0x50)]
+    {
+        let at = 64 + i * 56;
+        u32_at(&mut image, at, kind);
+        u64_at(&mut image, at + 8, file);
+        u64_at(&mut image, at + 16, pc);
+        u64_at(&mut image, at + 32, size);
+        u64_at(&mut image, at + 40, size);
+    }
+    for (i, (kind, value)) in [(tag, flag), (7, RODATA + 0xe0), (8, 24), (9, 24)].into_iter().enumerate() {
+        u64_at(&mut image, 0x2080 + i * 16, kind);
+        u64_at(&mut image, 0x2088 + i * 16, value);
+    }
+    u64_at(&mut image, 0x20e0, RODATA + 0x70);
+    u64_at(&mut image, 0x20e8, if unresolved { 37 } else { 8 });
+    u64_at(&mut image, 0x20f0, TEXT);
+    image
+}

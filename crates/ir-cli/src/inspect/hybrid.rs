@@ -628,6 +628,7 @@ pub(super) fn run(
         label: "Emerald hardware — exact-load report (trace target hints are non-exhaustive)",
         target: Target::Gba, abi: &AAPCS, names: &program.names, roots: &roots,
         image, frame, index: callee_index.as_ref(), starts: &|_| false,
+        local_tables: None,
     };
     if options.project.is_some() {
         // The project restricts an independent report, not what the capture

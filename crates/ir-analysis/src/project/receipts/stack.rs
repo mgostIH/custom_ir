@@ -38,7 +38,7 @@ impl StackReturnEvidence {
             let Some(window) = at.pc.checked_sub(entry.pc).and_then(|off| usize::try_from(off).ok())
                 .and_then(|off| bytes.get(off..)).filter(|window| !window.is_empty()) else { return Ok(None); };
             lifter.lift(Window { address: at, bytes: window }).map(Some)
-        }, None, Tails { starts: &|_| false, contract: FrameContract::StrictFlatMemory })?;
+        }, None, Tails { contract: FrameContract::StrictFlatMemory, ..Tails::REFUSED })?;
         let body = found.functions.get(&entry).ok_or("missing original stack-return body")?;
         let frame = check_stack_return(body, abi)?;
         let adjust = abi.call_return_stack_adjust;

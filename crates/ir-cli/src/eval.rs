@@ -413,6 +413,18 @@ impl<'a, 'e> Guest<'a, 'e> {
         }
         Ok(config)
     }
+
+    fn verdict(&self, verdict: &Verdict, initial_data: bool) -> Value {
+        let mut result = declared_verdict(verdict);
+        if !initial_data
+            && let Verdict::UnmappedRead { addr, size, .. } = verdict
+            && let Image::Elf(image) = self.image
+            && image.has_initial_data(*addr, *size)
+        {
+            result["detail"] = json!("initial writable image data (including RELRO not admitted as immutable) is unmapped by default; use --include-initial-data to map a private copy");
+        }
+        result
+    }
 }
 
 fn interwork_return(at: Address) -> Option<u64> {
@@ -493,7 +505,8 @@ fn preview(bytes: &[u8], limit: usize) -> Value {
     let prefix = &bytes[..bytes.len().min(limit)];
     let BytePreview { hex, utf8, utf16le } = BytePreview::new(prefix, limit);
     let safe = |text: &str| !text.is_empty() && text.chars().all(image_bytes::printable);
-    let utf8 = match prefix.iter().position(|&b| b == 0) {
+    let nul = prefix.iter().position(|&b| b == 0);
+    let utf8 = match nul {
         Some(end) => std::str::from_utf8(&prefix[..end]).ok().filter(|s| safe(s)).map(str::to_owned),
         None => utf8.filter(|s| safe(s)),
     };
@@ -501,6 +514,9 @@ fn preview(bytes: &[u8], limit: usize) -> Value {
     let utf16le = match words.iter().position(|word| *word == [0, 0]) {
         Some(end) => char::decode_utf16(words[..end].iter().copied().map(u16::from_le_bytes))
             .collect::<Result<String, _>>().ok().filter(|s| safe(s)),
+        // A complete NUL-terminated UTF-8 string is not also an unterminated
+        // UTF-16 observation just because pairs of its bytes are printable.
+        None if utf8.is_some() && nul == prefix.len().checked_sub(1) => None,
         None => utf16le.filter(|s| safe(s)),
     };
     json!({"hex":hex, "utf8":utf8, "utf16le":utf16le})
@@ -679,7 +695,7 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
     }).collect::<Vec<_>>()});
     let inspected: Vec<_> = inspections.into_iter().map(|(reg, len)| memory(&run, reg.id, reg.name, len, cfg.addr_bits)).collect();
     let mut result = json!({"image_sha1":image.digest(), "entry":Pc::from(entry), "inputs":inputs, "steps":run.steps,
-        "verdict":declared_verdict(&run.verdict), "final_regs":registrations(&guest, &run.state.registers), "buffers":buffers(&run),
+        "verdict":guest.verdict(&run.verdict, opts.include_initial_data), "final_regs":registrations(&guest, &run.state.registers), "buffers":buffers(&run),
         "inspected_memory":inspected, "contracts":contracts(&guest, &cfg, opts.include_initial_data), "smt_concretization":checked});
     // The stopping address is reported only when execution reached it.
     if run.verdict == Verdict::StoppedAtPc { result["stop_pc"] = json!(cfg.stop_at.map(Pc::from)); }
@@ -877,7 +893,7 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
     let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data)?;
     let mut contracts = contracts(&guest, &cfg, opts.include_initial_data);
     contracts["caller_frame"] = json!({"initial_contents":"unknown", "bytes_after_last_pointer":FRAME_BUFFER,
-        "max_bytes":MAX_BUFFER, "relative_offsets":"preserved"});
+        "max_bytes":MAX_BUFFER, "relative_offsets":"preserved", "coordinates":"conditional on the index's frame contract"});
     contracts["declared_index_evidence"] = json!("conditional on indexed declarations; execution uses guest bytes");
     let target_provenance = target.as_ref().map(|row| EvidenceProvenance::from(&row.function));
     let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(), captured_code: None };
@@ -929,7 +945,7 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
                 steps += run.steps;
                 returned += usize::from(run.verdict == Verdict::Returned);
                 row["steps"] = json!(run.steps);
-                row["verdict"] = declared_verdict(&run.verdict);
+                row["verdict"] = guest.verdict(&run.verdict, opts.include_initial_data);
                 row["output_regs"] = json!(registrations(&guest, &run.state.registers));
                 let buffers = buffers(&run);
                 if let Some(buffer) = buffers.values().next() { row["preview"] = buffer["preview"].clone(); }

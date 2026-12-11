@@ -264,6 +264,8 @@ fn mutable_image_data_requires_explicit_private_copy() {
     let args = ["--entry", "mutate_initial"];
     let unmapped = fixture.checked(&args);
     assert_eq!(unmapped["verdict"]["kind"], "UnmappedRead", "{unmapped}");
+    let detail = unmapped["verdict"]["detail"].as_str().expect("unmapped initial-data detail");
+    assert!(detail.contains("initial writable image data") && detail.contains("--include-initial-data"), "{detail}");
     let initial = [&args[..], &["--include-initial-data"]].concat();
     let copied = fixture.checked(&initial);
     assert_eq!(copied["verdict"]["kind"], "Returned", "{copied}");
@@ -353,10 +355,48 @@ fn writable_elf_relro_is_initial_data_not_default_immutable_memory() {
     let args = ["--entry", "decrypt", "--reg", "rdi=0x402000", "--reg", "rsi=6", "--reg", "rdx=0x5a", "--buf", "rcx=6"];
     let default = fixture.checked(&args);
     assert_eq!(default["verdict"]["kind"], "UnmappedRead", "{default}");
+    let detail = default["verdict"]["detail"].as_str().expect("partial RELRO detail");
+    assert!(detail.contains("RELRO") && detail.contains("--include-initial-data"), "{detail}");
     let opted_in = fixture.checked(&[&args[..], &["--include-initial-data"]].concat());
     assert_eq!(opted_in["verdict"]["kind"], "Returned", "{opted_in}");
     assert_eq!(opted_in["contracts"]["initial_data_bytes"], "initial-data-bytes");
     assert_eq!(opted_in["buffers"]["rcx"]["preview"]["utf8"], "Alpha");
+}
+
+#[test]
+fn fully_bound_relro_requires_every_relocation_to_resolve() {
+    let fixture = Fixture::new(false);
+    let args = ["--entry", "decrypt", "--reg", "rdi=0x402000", "--reg", "rsi=6", "--reg", "rdx=0x5a", "--buf", "rcx=6"];
+    for (tag, flag) in [(24, 0), (30, 8), (0x6fff_fffb, 1)] {
+        fs::write(&fixture.elf, fixture::eager_relro(tag, flag, false)).expect("full RELRO ELF");
+        let run = fixture.checked(&args);
+        assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+        assert_eq!(run["buffers"]["rcx"]["preview"]["utf8"], "Alpha");
+    }
+    fs::write(&fixture.elf, fixture::eager_relro(24, 0, true)).expect("unresolved RELRO ELF");
+    let run = fixture.checked(&args);
+    assert_eq!(run["verdict"]["kind"], "UnmappedRead", "{run}");
+    let run = fixture.checked(&[&args[..], &["--include-initial-data"]].concat());
+    assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+}
+
+#[test]
+fn pairs_local_buffer_with_constants_after_opaque_caller_continuation() {
+    let fixture = Fixture::new(false);
+    fs::write(&fixture.elf, fixture::image_after_opaque_call()).expect("caller after opaque call");
+    fixture::build_index(text(&fixture.elf), text(&fixture.index));
+    let overlay = fixture.dir.join("evaluated.json");
+    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt",
+        "--write-overlay", text(&overlay)]);
+    let site = &run["call_sites"][0];
+    assert_eq!(site["caller_name"], "first_caller");
+    assert_eq!(site["call_pc"], json!([0, 0x40101c]));
+    assert_eq!(site["verdict"]["kind"], "Returned", "{site}");
+    assert_eq!(site["preview"]["utf8"], "Alpha");
+    assert!(site["preview"]["utf16le"].is_null(), "{site}");
+    let saved: Value = serde_json::from_slice(&fs::read(overlay).expect("overlay")).expect("overlay JSON");
+    assert_eq!(saved["site_notes"]["0x401000@0x40101c"]["decoded_string"], "Alpha", "{saved}");
+    assert!(saved["site_notes"]["0x401000@0x40101c"]["decoded_utf16le"].is_null(), "{saved}");
 }
 
 #[test]

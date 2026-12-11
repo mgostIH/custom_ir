@@ -227,6 +227,7 @@ struct Loaded<'a> {
     data_ranges: &'a [(u64, u64)],
     initial_data: Vec<(u64, &'a [u8])>,
     leaf_loader: Option<&'a pe::Executable>,
+    local_tables: Option<ir_analysis::discover::LocalTables<'a>>,
 }
 
 fn elf_rtti(image: &elf::Executable, readonly: &[(u64, &[u8])]) -> Result<ir_index::whole::rtti::RttiObjects, String> {
@@ -293,15 +294,17 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let import_refs = image.imports.iter().map(|(&pc, name)| ImportRef {
                 at: Address { context: LONG, pc }, library: None, name: Some(name.clone()), ordinal: None,
             }).collect();
+            let local_tables = ir_analysis::discover::LocalTables {
+                instruction_starts: &|root| image.local_instruction_starts(root),
+                data_end: &|base| image.table_data_end(base),
+            };
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
                 initial_data: if indexing { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
-            }, |root, at| {
-                if indexing { elf_decode(&image, root, at, &lifter) }
-                else { image.decode(at, None, &lifter) }
-            })
+                local_tables: Some(local_tables),
+            }, |root, at| elf_decode(&image, root, at, &lifter))
         }
         Kind::Pe => {
             let mut image = pe::Executable::load(&bytes, options.base)?;
@@ -353,6 +356,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,
+                local_tables: None,
                 leaf_loader: leaf_enabled.then_some(&image), rtti_truncated,
                 initial_data: if indexing { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
             }, |root, at| decoder.decode(root, at))
@@ -360,8 +364,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
     }
 }
 
-/// Eval includes writable RELRO and eager IAT bytes only with its private-copy
-/// opt-in. The index already models those exact intervals as immutable.
+/// An index's known initial data must not overlap its immutable view.
 fn initial_for_index<'a>(mut initial: Vec<(u64, &'a [u8])>, readonly: &[(u64, &[u8])]) -> Vec<(u64, &'a [u8])> {
     let mut split = Vec::new();
     initial.retain_mut(|span| {
@@ -395,7 +398,7 @@ fn run_loaded(
     out: &mut impl Write, options: &Options, loaded: Loaded<'_>,
     decode: impl Fn(Address, Address) -> Result<Option<Lifted>, String> + Sync,
 ) -> Result<(), String> {
-    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, initial_data, leaf_loader, rtti_truncated } = loaded;
+    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, initial_data, leaf_loader, rtti_truncated, local_tables } = loaded;
     let target = kind.target();
     let abi = target.abi();
     let mut names: BTreeMap<Address, String> = functions.iter().map(|(&at, (name, _))| (at, name.clone())).collect();
@@ -410,7 +413,7 @@ fn run_loaded(
         let leaf_vtables = leaf_loader.map(|_| ir_index::whole::LeafVtables { word: &word, leaf_end: &leaf_end });
         return super::index::build(out, options, super::index::Input {
             target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs,
-            dispatch_data: &dispatch_data, data_ranges, initial_data: &initial_data, leaf_vtables, rtti_truncated,
+            dispatch_data: &dispatch_data, data_ranges, initial_data: &initial_data, leaf_vtables, rtti_truncated, local_tables,
         }, true, decode);
     }
     if selected.is_empty() {
@@ -430,6 +433,7 @@ fn run_loaded(
         label: &label, target, abi, names: &names, roots: &selected, image,
         frame: FrameContract::AbiPrivateLocals, index: callee_index.as_ref(),
         starts: &|at| starts.contains(&at),
+        local_tables,
     }, decode, true, false)
 }
 
