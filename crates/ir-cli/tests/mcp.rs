@@ -1127,8 +1127,8 @@ fn pc_only_inspection_does_not_load_qidx_source_rows() {
     let elf = path_text(&elf_path);
     cli_output(&["inspect","--elf",elf,"--index-all","--index-out",path_text(&archive)]);
     ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("QIDX");
-    let mut mcp = Client::start(&["--elf",elf]);
-    mcp.tool("open_index", json!({"index_path":archive,"cache_path":cache}), false);
+    let mut mcp = Client::start(&["--elf",elf,"--index",path_text(&archive),"--cache",path_text(&cache)]);
+    mcp.initialize("2025-11-25");
     // Keep the validated header, but make an eager full load fail.
     let source = fs::read(&archive).expect("archive");
     let first = source.iter().position(|&b| b == b'\n').expect("header line");
