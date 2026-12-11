@@ -450,12 +450,20 @@ fn concrete_readonly(image: &Image) -> Vec<(u64, &[u8])> {
     }
 }
 
-fn overlaps_unverified_loader_bytes(image: &Image, at: Address, unit: &Lifted) -> bool {
+fn overlaps_unverified_loader_bytes(image: &Image, at: Address, len: usize) -> bool {
     match image {
-        Image::Elf(image) => image.overlaps_unverified_bytes(at.pc, unit.len),
-        Image::Pe(image) => image.overlaps_import_slot(at.pc, unit.len),
+        Image::Elf(image) => image.overlaps_unverified_bytes(at.pc, len),
+        Image::Pe(image) => image.overlaps_import_slot(at.pc, len),
         Image::Real { .. } | Image::N64 { .. } => false,
     }
+}
+
+fn unverified_instruction(bundle: ir_core::provenance::Bundle, len: usize) -> Lifted {
+    use ir_core::ast::{Block, Function, Inst, Op, TrapReason};
+    Lifted::new(Function { name: String::new(), params: Vec::new(), returns: Vec::new(), blocks: vec![Block {
+        params: Vec::new(), insts: vec![Inst { results: Vec::new(), op: Op::Trap(TrapReason::Unimplemented), args: Vec::new() }],
+        term: Term::TrapExit(TrapReason::Unimplemented),
+    }] }, BTreeMap::from([(IrSite::Term(BlockId(0)), bundle)]), len)
 }
 
 fn verified_instruction(image: &Image, at: Address, unit: &Lifted) -> bool {
@@ -532,17 +540,19 @@ impl CalleeResolver for Resolver<'_, '_, '_> {
         // Do not fold memory: the sandbox must check every access against its own mappings.
         let resolved = eval_lift::body(entry, self.guest.abi.pointer_width, self.guest.x86(),
             |at| {
-                let mut unit = self.guest.decode(entry, at)?;
-                if let Some(unit) = &mut unit && overlaps_unverified_loader_bytes(self.guest.image, at, unit) {
-                    use ir_core::ast::{Block, Inst, Op, TrapReason};
+                if overlaps_unverified_loader_bytes(self.guest.image, at, 1) {
+                    let span = match self.guest.image {
+                        Image::Elf(image) => image.byte_span(at.pc),
+                        Image::Pe(image) => image.byte_span(at.pc),
+                        Image::Real { .. } | Image::N64 { .. } => None,
+                    }.ok_or("unverified instruction has no backing byte")?;
+                    let point = ir_core::provenance::SourceInst { address: at, bytes: span.bytes[..1].into() };
+                    return Ok(Some(unverified_instruction([point].into(), 1)));
+                }
+                let unit = self.guest.decode(entry, at)?;
+                if let Some(unit) = &unit && overlaps_unverified_loader_bytes(self.guest.image, at, unit.len) {
                     let bundle = unit.provenance.values().next().cloned().ok_or("relocated instruction has no provenance")?;
-                    unit.provenance.clear();
-                    unit.provenance.insert(IrSite::Term(BlockId(0)), bundle);
-                    unit.function.blocks = vec![Block { params: Vec::new(), insts: vec![Inst {
-                        results: Vec::new(), op: Op::Trap(TrapReason::Unimplemented), args: Vec::new(),
-                    }], term: Term::TrapExit(TrapReason::Unimplemented) }];
-                    unit.direct_call = None;
-                    unit.computed_call = None;
+                    return Ok(Some(unverified_instruction(bundle, unit.len)));
                 }
                 if let (Some(regions), Image::N64 { image, .. }, Some(unit)) =
                     (self.captured_code, self.guest.image, &unit)
@@ -1226,6 +1236,9 @@ fn preceding_calls(f: &ir_core::ast::Function, site: BlockId, registers: &[RegId
     while let Some(state @ (i, reg)) = pending.pop() {
         if !visited.insert(state) { continue; }
         if let Some((i, reg)) = before(i, reg) {
+            // An incoming register value can be refined by a branch even
+            // when its copied source is never assigned in this function.
+            if i == 0 { definitions.push(state); }
             for &pred in &predecessors[i] {
                 let prior = (pred, reg);
                 forward.entry(prior).or_default().push(state);

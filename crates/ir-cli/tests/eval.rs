@@ -424,12 +424,19 @@ fn executable_zero_entry_pie_does_not_get_dso_relro() {
         bytes[header + field..header + field + 8].copy_from_slice(&value.to_le_bytes());
     }
     for field in [32, 40] { bytes[header + field..header + field + 8].copy_from_slice(&0x100u64.to_le_bytes()); }
-    bytes[0x12a0..0x12a8].copy_from_slice(&[0x0f, 0xb6, 0x05, 0x59, 0x0d, 0, 0, 0xc3]);
-    fs::write(&fixture.elf, bytes).expect("executable zero-entry PIE");
-    let ir = fixture.dir.join("zero-entry.ir");
-    let out = fixture::invoke(&["elf", text(&fixture.elf), "--base", "0", "--symbol", "read_frame", "--export-ir", text(&ir)]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(fs::read_to_string(ir).expect("zero-entry IR").contains("read_mem"));
+    let admits_relro = || {
+        fixture::build_index(text(&fixture.elf), text(&fixture.index));
+        let index = ir_index::Index::read(BufReader::new(fs::File::open(&fixture.index).expect("fixture index")))
+            .expect("index");
+        index.header.contracts.iter().any(|contract| contract.contains("assumes dynamic linker enforces PT_GNU_RELRO"))
+    };
+    fs::write(&fixture.elf, &bytes).expect("executable zero-entry PIE");
+    assert!(!admits_relro());
+    for (field, value) in [(8, 0x2000u64), (16, 0x2000), (48, 0x200000)] {
+        bytes[header + field..header + field + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    fs::write(&fixture.elf, bytes).expect("DSO with a large-alignment executable segment");
+    assert!(admits_relro());
 }
 
 #[test]
@@ -449,15 +456,27 @@ fn runtime_never_executes_an_external_relocation_in_an_instruction() {
     let run = fixture.checked(&["--base", "0", "--entry", "decrypt", "--reg", "rdi=1"]);
     assert_eq!(run["verdict"]["kind"], "Trapped", "{run}");
     assert!(run["final_regs"]["rax"].is_null(), "{run}");
+    let mut bytes = fs::read(&fixture.elf).expect("ELF fixture");
+    bytes[0x2300..0x2308].copy_from_slice(&(fixture::DECRYPT + 10).to_le_bytes());
+    bytes[0x2308..0x2310].copy_from_slice(&37u64.to_le_bytes()); // R_X86_64_IRELATIVE.
+    bytes[0x10ca] = 0x06; // Invalid opcode in long mode.
+    fs::write(&fixture.elf, bytes).expect("unresolved text relocation");
+    let run = fixture.checked(&["--base", "0", "--entry", "decrypt", "--reg", "rdi=0"]);
+    assert_eq!(run["final_regs"]["rax"], "0x2a");
+    assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+    let run = fixture.checked(&["--base", "0", "--entry", "decrypt", "--reg", "rdi=1"]);
+    assert_eq!(run["verdict"]["kind"], "Trapped", "{run}");
 }
 
 #[test]
 fn copied_argument_follows_the_source_register_across_a_native_call() {
-    let fixture = Fixture::new(false);
-    fs::write(&fixture.elf, fixture::image_with_copied_argument()).expect("caller copying a volatile register");
-    fixture::build_index(text(&fixture.elf), text(&fixture.index));
-    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt", "--max-sites", "1"]);
-    assert_eq!(run["call_sites"][0]["preview"]["utf8"], "Alpha", "{run}");
+    for refined in [false, true] {
+        let fixture = Fixture::new(false);
+        fs::write(&fixture.elf, fixture::image_with_copied_argument(refined)).expect("caller copying a volatile register");
+        fixture::build_index(text(&fixture.elf), text(&fixture.index));
+        let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt", "--max-sites", "1"]);
+        assert_eq!(run["call_sites"][0]["preview"]["utf8"], "Alpha", "{run}");
+    }
 }
 
 #[test]
