@@ -134,10 +134,12 @@ fn inspect_static(
             return Err("standalone IR export cannot encode a declared body assumption".into());
         }
     }
+    let mut tails_enabled = true;
     if options.direction_slice.is_some() {
         let project = options.project.as_ref();
-        frame = slice_view::discovery_frame(frame, project, slice_view::non_ram(project, matches!(target, Target::Gba)),
+        tails_enabled = !slice_view::implicit_generic(project, slice_view::non_ram(project, matches!(target, Target::Gba)),
             matches!(options.view, View::Clean { private_stack: true }));
+        if !tails_enabled && project.is_some() { frame = FrameContract::StrictFlatMemory; }
     }
     let declared = options.declared.get_or_init(|| Declarations::new(
         options.project.as_ref().filter(|_| options.export_ir.is_none()), abi, target, &options.proved))
@@ -150,7 +152,7 @@ fn inspect_static(
         decode(root, at)
     };
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
-    let tails = ir_analysis::discover::Tails { starts, contract: frame };
+    let tails = ir_analysis::discover::Tails { starts, contract: frame, enabled: tails_enabled };
     let mut discovered = if let Some(project) = &options.project {
         project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
     } else {

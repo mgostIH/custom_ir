@@ -102,10 +102,8 @@ pub(crate) fn non_ram(project: Option<&Project>, console: bool) -> Option<&'stat
     } else { console.then_some("console address space; ordinary memory operations may access devices") }
 }
 
-pub(crate) fn discovery_frame(frame: FrameContract, project: Option<&Project>, non_ram: Option<&str>, mem2reg: bool) -> FrameContract {
-    if non_ram.is_some() && !mem2reg && project.and_then(|p| p.manifest.frame_contract()).is_none() {
-        FrameContract::StrictFlatMemory
-    } else { frame }
+pub(crate) fn implicit_generic(project: Option<&Project>, non_ram: Option<&str>, mem2reg: bool) -> bool {
+    non_ram.is_some() && !mem2reg && project.and_then(|p| p.manifest.frame_contract()).is_none()
 }
 
 #[derive(Serialize)]
@@ -309,8 +307,8 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
             Site::Inst(..) => None,
         }).collect(),
         seed_sites: locate(sites), frame_contract: format!("{frame:?}"), memory_policy, memory_contract: format!("{memory:?}"),
-        private_stack_mem2reg: matches!(view, IrView::Clean { private_stack: true, .. }).then_some(
-            "--mem2reg promotes proved private stack slots assuming they are non-faulting and unobservable to other memory accesses or host state."),
+        private_stack_mem2reg: matches!(view, IrView::Clean { private_stack: true, .. })
+            .then_some(ir_analysis::view::PRIVATE_STACK_CONTRACT),
         image_contract, assume_aligned_loads: aligned_loads, view: format!("{view:?}"),
         total_blocks: function.blocks.len(),
         total_sites: function.blocks.iter().map(|b| 1 + b.insts.len()).sum(),

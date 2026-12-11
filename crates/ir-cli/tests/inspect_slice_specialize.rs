@@ -210,7 +210,7 @@ fn raw_project_selects_single_root_and_escapes_ir_header() -> Result<(), Box<dyn
     assert!(result["memory_policy_reason"].as_str().is_some_and(|reason| reason.starts_with("project declares MMIO ranges")));
     assert!(result["view"].as_str().is_some_and(|view| view.contains("private_stack: true")));
     let premise = result["private_stack_mem2reg"].as_str().ok_or("missing mem2reg premise")?;
-    assert!(premise.contains("non-faulting and unobservable to other memory accesses or host state"));
+    assert_eq!(premise, ir_analysis::view::PRIVATE_STACK_CONTRACT);
     let slice_text = String::from_utf8(stdout(&["inspect","--rom",path,"--project",project,"--function","selected",
         "--mem2reg","--slice-to","return"]))?;
     assert!(slice_text.lines().any(|line| line == premise), "{slice_text}");
@@ -293,10 +293,41 @@ fn raw_console_slice_preserves_eeprom_read_order() -> Result<(), Box<dyn std::er
         "--entry","08000101","--thumb","--slice-to","pc:0x8000104","--format","json"]))?;
     assert_eq!(result["memory_policy"],"generic");
     assert!(result["memory_policy_reason"].as_str().is_some_and(|reason| reason.starts_with("console address space")));
-    assert_eq!(result["frame_contract"],"StrictFlatMemory");
+    assert_eq!(result["frame_contract"],"AbiPrivateLocals");
     let reads = result["memory_reads"].as_array().ok_or("missing reads")?;
     for pc in ["0x8000102", "0x8000104"] {
         assert!(reads.iter().any(|row| row["machine_pcs"][0]["pc"] == pc), "{result}");
     }
+    Ok(())
+}
+
+#[test]
+fn read_before_jump_cannot_trigger_an_implicit_mmio_tail() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("mmio-read-tail")?;
+    // mov rax,[rdi]; jmp to the independently named leaf at 0x401140.
+    let image = synthetic_elf(&scratch, &[0x48,0x8b,0x07,0xe9,0xc8,0xfd,0xff,0xff], &[])?;
+    write_manifest(&scratch, &image, "x86", "sysv", serde_json::json!([{"kind":"mmio","start":4096,"end":4100}]))?;
+    let result: Value = serde_json::from_slice(&stdout(&["inspect","--elf",image.to_str().ok_or("ELF path")?,
+        "--project",scratch.0.to_str().ok_or("project path")?,"--entry","401370",
+        "--slice-from","pc:0x401370","--format","json"]))?;
+    assert_eq!(result["opaque_sites"], serde_json::json!([]), "{result}");
+    assert!(result["memory_reads"].as_array().is_some_and(|sites| sites.iter().any(|row|
+        row["machine_pcs"][0]["pc"] == "0x401140")), "{result}");
+    Ok(())
+}
+
+#[test]
+fn raw_thumb_nonleaf_return_is_a_seed() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("nonleaf")?;
+    let path = scratch.0.join("wrapper.gba");
+    let mut bytes = vec![0; 0x10c];
+    // push {lr}; bl 0x0800010a; pop {pc}; nop; bx lr.
+    bytes[0x100..].copy_from_slice(&[0,0xb5,0,0xf0,2,0xf8,0,0xbd,0xc0,0x46,0x70,0x47]);
+    fs::write(&path, bytes)?;
+    let result: Value = serde_json::from_slice(&stdout(&["inspect","--rom",path.to_str().ok_or("ROM path")?,
+        "--entry","08000101","--thumb","--slice-to","return","--format","json"]))?;
+    assert_eq!(result["memory_policy"],"generic");
+    assert_eq!(result["frame_contract"],"AbiPrivateLocals");
+    assert_eq!(result["seed_sites"][0]["machine_pcs"][0]["pc"],"0x8000106");
     Ok(())
 }

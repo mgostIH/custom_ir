@@ -330,11 +330,13 @@ struct Inputs<'a, 'i, 'r, 'o, D> {
 pub struct Tails<'a> {
     pub starts: &'a dyn Fn(Address) -> bool,
     pub contract: frame::FrameContract,
+    /// Permit tail rewrites, including transfers to refused decode addresses.
+    pub enabled: bool,
 }
 
 impl Tails<'_> {
     /// Only transfers to an address the decoder refuses, under the ABI-private frame contract.
-    pub const REFUSED: Tails<'static> = Tails { starts: &|_| false, contract: frame::FrameContract::AbiPrivateLocals };
+    pub const REFUSED: Tails<'static> = Tails { starts: &|_| false, contract: frame::FrameContract::AbiPrivateLocals, enabled: true };
 }
 
 /// The entries a project declares a body for.
@@ -996,7 +998,7 @@ impl Local {
             }
             // Another function's entry waits for the tail-call check in `recover`.
             if target != self.entry && !self.resumes.contains(&site) && !self.units.contains_key(&target)
-                && (input.tails.starts)(target)
+                && input.tails.enabled && (input.tails.starts)(target)
             {
                 self.deferred.insert(site, target);
                 continue;
@@ -1033,8 +1035,8 @@ impl Local {
             let mut returns = None;
             // Tail calls are judged under the frame contract the caller analyzes with.
             let mut tail_frame = None;
-            let (abi, contract, mode) = (input.abi, input.tails.contract, self.entry.context);
-            let mut tail_ready = |linked: &Linked, id: BlockId| abi.return_address != arch_common::ReturnAddress::None
+            let (abi, contract, mode, enabled) = (input.abi, input.tails.contract, self.entry.context, input.tails.enabled);
+            let mut tail_ready = |linked: &Linked, id: BlockId| enabled && abi.return_address != arch_common::ReturnAddress::None
                 && tail_frame.get_or_insert_with(|| frame::recover_verified(&linked.function, &abi, contract, Some(mode)).ok())
                     .as_ref().is_some_and(|frame| frame.tail_ready.contains(&id));
             // Tail calls made in earlier rounds must still be ones in this graph:
