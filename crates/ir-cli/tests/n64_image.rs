@@ -204,11 +204,17 @@ fn inspect_n64_backward_return_includes_delay_slot_result_write() -> Result<(), 
     std::fs::write(&path, &image)?;
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["inspect", "--n64",
         path.to_str().ok_or("non-UTF8 ROM path")?, "--slice-to", "return", "--format", "json"]).output()?;
+    let specialized = std::process::Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["inspect", "--n64",
+        path.to_str().ok_or("non-UTF8 ROM path")?, "--specialize", "$a0=1", "--format", "ir-json"]).output()?;
     std::fs::remove_file(path)?;
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
     let sites = report["retained_sites"].as_array().ok_or("missing sites")?;
     assert!(sites.iter().any(|row| row["text"] == "write_reg[$v0, bv64] 0x0000000000001234:bv64"), "{report}");
     assert_eq!(report["entry"]["pc"], format!("{ENTRY:#x}"));
+    assert!(specialized.status.success(), "{}", String::from_utf8_lossy(&specialized.stderr));
+    let result: serde_json::Value = serde_json::from_slice(&specialized.stdout)?;
+    assert_eq!((&result["module"], &result["isa"], &result["abi"]),
+        (&serde_json::json!("n64"), &serde_json::json!("mips"), &serde_json::json!("o32")));
     Ok(())
 }

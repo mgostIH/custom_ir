@@ -27,6 +27,9 @@ pub fn sha1_hex(digest: [u8; 20]) -> String {
     hex
 }
 
+pub(super) const MODULE: &str = "n64";
+pub(super) const ISA: &str = "mips";
+
 pub fn input<'a>(
     discovery: &'a Discovery,
     analysis: &'a Analysis,
@@ -34,9 +37,9 @@ pub fn input<'a>(
     image: Image<'a>,
 ) -> Input<'a> {
     Input {
-        module: "n64",
-        isa: "mips",
-        abi_name: "o32",
+        module: MODULE,
+        isa: ISA,
+        abi_name: O32.name,
         abi: &O32,
         image,
         discovery,

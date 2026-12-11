@@ -100,3 +100,122 @@ fn conflicting_or_malformed_cli_requests_fail_closed() -> Result<(), Box<dyn std
     }
     Ok(())
 }
+
+fn synthetic_elf(scratch: &Scratch, code: &[u8], data: &[(usize, u64)]) -> std::io::Result<PathBuf> {
+    let path = scratch.0.join("fixture.elf");
+    let mut bytes = image();
+    bytes[0x1370..0x1370 + code.len()].copy_from_slice(code);
+    for &(offset, value) in data { bytes[offset..offset+8].copy_from_slice(&value.to_le_bytes()); }
+    fs::write(&path, bytes)?;
+    Ok(path)
+}
+
+fn write_manifest(scratch: &Scratch, path: &std::path::Path, isa: &str, abi: &str, memory: Value) -> Result<(), Box<dyn std::error::Error>> {
+    let digest = ir_cli::inspect::target::hex_digest(arch_common::image_sha1(&fs::read(path)?));
+    fs::write(scratch.0.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+        "version":1,"sha1":digest,"isa":isa,"abi":abi,"memory":memory,
+    }))?)?;
+    Ok(())
+}
+
+#[test]
+fn project_mmio_retains_prior_fifo_read() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("fifo")?;
+    let path = synthetic_elf(&scratch, &[0x8b, 0x07, 0x8b, 0x07, 0xc3], &[])?;
+    write_manifest(&scratch, &path, "x86", "sysv", serde_json::json!([{"kind":"mmio","start":4096,"end":4100}]))?;
+    let result: Value = serde_json::from_slice(&stdout(&["inspect","--elf",path.to_str().ok_or("ELF path")?,
+        "--project",scratch.0.to_str().ok_or("project path")?,"--entry","401370","--slice-to","pc:0x401372","--format","json"]))?;
+    assert_eq!(result["memory_policy"],"generic");
+    assert!(result["memory_policy_reason"].as_str().is_some_and(|s| s.contains("project declares MMIO")));
+    let reads = result["memory_reads"].as_array().ok_or("missing reads")?;
+    assert!(reads.iter().any(|r| r["machine_pcs"][0]["pc"] == "0x401370"), "{result}");
+    assert!(reads.iter().any(|r| r["machine_pcs"][0]["pc"] == "0x401372"), "{result}");
+    assert_eq!(result["entry_host_state"], true);
+    Ok(())
+}
+
+#[test]
+fn specialization_keeps_readonly_switch_cases_local() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("local-switch")?;
+    // cmp edi,1; ja default; mov edi,edi; jmp [rdi*8 + table]; three cases.
+    let path = synthetic_elf(&scratch, &[0x83,0xff,1,0x77,0x15,0x89,0xff,0xff,0x24,0xfd,0x40,0x20,0x40,0,
+        0xb8,101,0,0,0,0xc3,0xb8,202,0,0,0,0xc3,0xb8,0x2f,1,0,0,0xc3],
+        &[(0x2040,0x40137e),(0x2048,0x401384)])?;
+    let text = String::from_utf8(stdout(&["inspect","--elf",path.to_str().ok_or("ELF path")?,
+        "--entry","401370","--specialize","rdi=1","--format","ir"]))?;
+    let f = ir_core::text::parse(&text)?;
+    ir_core::verify::verify(&f)?;
+    assert!(text.contains("202:bv64") && !text.contains("101:bv64") && !text.contains("303:bv64"), "{text}");
+    assert!(f.blocks.iter().all(|b| !matches!(b.term, ir_core::ast::Term::BranchIf { .. })), "{text}");
+    Ok(())
+}
+
+#[test]
+fn guided_slice_matches_folded_call_by_source() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("folded-call")?;
+    // mov eax, consume; call rax; ret
+    let path = synthetic_elf(&scratch, &[0xb8,0x40,0x11,0x40,0,0xff,0xd0,0xc3], &[])?;
+    for view in ["guided", "clean"] {
+        let report: Value = serde_json::from_slice(&stdout(&["inspect","--elf",path.to_str().ok_or("ELF path")?,
+            "--entry","401370","--view",view,"--slice-to","indirect@0x401375","--format","json"]))?;
+        assert_eq!(report["seed_sites"][0]["machine_pcs"][0]["pc"], "0x401375");
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_specialization_uses_the_generic_base_case() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("self-call")?;
+    // test edi,edi; je base; xor edi,edi; call entry; ret; base: mov rax,rsi; ret
+    let path = synthetic_elf(&scratch, &[0x85,0xff,0x74,8,0x31,0xff,0xe8,0xf5,0xff,0xff,0xff,0xc3,0x48,0x89,0xf0,0xc3], &[])?;
+    let path = path.to_str().ok_or("ELF path")?;
+    let result: Value = serde_json::from_slice(&stdout(&["inspect","--elf",path,"--entry","401370",
+        "--specialize","rdi=1","--format","ir-json"]))?;
+    let functions = result["functions"].as_array().ok_or("missing functions")?;
+    assert_eq!(functions.len(),1);
+    assert_eq!(functions[0]["entry"]["pc"],"0x401370");
+    let pseudo = String::from_utf8(stdout(&["inspect","--elf",path,"--entry","401370",
+        "--specialize","rdi=1","--format","pseudo"]))?;
+    assert!(pseudo.contains("rsi") && pseudo.contains("@0x401370"), "{pseudo}");
+    assert!(!pseudo.contains("@0xffffffffffffffff"), "{pseudo}");
+    Ok(())
+}
+
+#[test]
+fn raw_project_selects_single_root_and_escapes_ir_header() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("raw")?;
+    let path = scratch.0.join("test\r\nrom.gba");
+    let mut bytes = vec![0; 0x108];
+    bytes[0x100..0x104].copy_from_slice(&[7,0x20,0x70,0x47]);
+    bytes[0x104..0x108].copy_from_slice(&[9,0x20,0x70,0x47]);
+    fs::write(&path, bytes)?;
+    write_manifest(&scratch, &path, "gba", "aapcs", serde_json::json!([]))?;
+    let facts = scratch.0.join("facts");
+    fs::create_dir(&facts)?;
+    let context = arch_gba::THUMB.0;
+    fs::write(facts.join("entries.jsonl"), format!(
+        "{{\"address\":[{context},134217984],\"name\":\"selected\"}}\n{{\"address\":[{context},134217988],\"name\":\"other\"}}\n"))?;
+    let path = path.to_str().ok_or("ROM path")?;
+    let project = scratch.0.to_str().ok_or("project path")?;
+    let result: Value = serde_json::from_slice(&stdout(&["inspect","--rom",path,"--project",project,"--function","selected",
+        "--slice-to","return","--format","json"]))?;
+    assert_eq!(result["function"],"selected");
+    let text = String::from_utf8(stdout(&["inspect","--rom",path,"--project",project,"--entry","08000101",
+        "--specialize","r0=3","--format","ir"]))?;
+    ir_core::verify::verify(&ir_core::text::parse(&text)?)?;
+    assert!(text.contains("7:bv32") && !text.contains("9:bv32"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn specialization_keeps_known_external_switch_targets_as_transfers() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("external-switch")?;
+    let path = synthetic_elf(&scratch, &[0x83,0xff,1,0x77,9,0x89,0xff,0xff,0x24,0xfd,0x40,0x20,0x40,0,0xc3],
+        &[(0x2040,0x401140),(0x2048,0x401180)])?;
+    let text = String::from_utf8(stdout(&["inspect","--elf",path.to_str().ok_or("ELF path")?,
+        "--entry","401370","--specialize","rdi=1","--format","ir"]))?;
+    let f = ir_core::text::parse(&text)?;
+    ir_core::verify::verify(&f)?;
+    assert!(text.contains("indirect_jump 0:bv32, 0x0000000000401180:bv64"), "{text}");
+    Ok(())
+}

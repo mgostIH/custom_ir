@@ -226,15 +226,14 @@ fn inspect(
     }
     let mut proved_receipt_contracts = Vec::new();
     driver::proved_receipt_contracts(scan.proved, &mut proved_receipt_contracts);
-    let readonly = if output.specialize.enabled() { &[] } else { scan.image.readonly };
     let mut d = if let Some(project) = scan.project {
-        project.discover_with_declared(roots, &O32, readonly, limits,
+        project.discover_with_declared(roots, &O32, scan.image.readonly, limits,
             |root, at| {
                 if indexed_roots && !roots.contains(&root) { return Ok(None); }
                 decode(at)
             }, None, &bodies, ir_analysis::discover::Tails { contract: scan.frame, ..ir_analysis::discover::Tails::REFUSED })?
     } else if indexed_roots {
-        ir_analysis::discover::discover_scoped(roots, &O32, readonly, limits,
+        ir_analysis::discover::discover_scoped(roots, &O32, scan.image.readonly, limits,
             |root, at| {
                 if !roots.contains(&root) { return Ok(None); }
                 decode(at)
@@ -251,19 +250,22 @@ fn inspect(
                 return Err("directional slicing requires a lifted L1 body, not a declared or receipt replacement".into());
             }
             let source = d.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
+            let non_ram = slice_view::non_ram(scan.project, scan.rom.map(|_| "address space may contain devices"));
+            let view_frame = if non_ram.is_some() { FrameContract::StrictFlatMemory } else { frame };
             let selected;
             let (function, source) = if view == IrView::Canonical { (function, source) } else {
-                selected = ir_analysis::view::prepare(function, source, &O32, frame, view)?;
+                selected = ir_analysis::view::prepare(function, source, &O32, view_frame, view)?;
                 (&selected.0, &selected.1)
             };
             let name = names.and_then(|m| m.get(&entry)).unwrap_or(&function.name);
             return Ok(slice_view::run(slice_view::Body {
                 entry, name, function, source, discovery: &d, lifter: &arch_mips::Vr4300, abi: &O32,
                 view, frame, memory: MemoryContract::Normal, image_contract: scan.image.origin, aligned_loads: output.aligned,
+                non_ram,
             }, query)?.write(out, output.format == Format::Json)?);
         }
         return Ok(specialize_view::write(out, &output.specialize, output.format, specialize_view::Context {
-            entry, module: "N64 boot payload", image: scan.image, initial_data: &[], target: ("mips", "o32"),
+            entry, module: dossier::MODULE, image: scan.image, initial_data: &[], target: (dossier::ISA, O32.name),
             lifter: &arch_mips::Vr4300, abi: &O32, discovery: &d, names, reg_names: &dossier::reg_name,
             frame, limits, aligned_loads: output.aligned,
         })?);

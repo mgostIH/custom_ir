@@ -3,10 +3,10 @@ use std::{collections::BTreeSet, io::{self, Write}};
 
 use arch_common::{Abi, Lifter, RegDesc};
 use ir_analysis::{
-    discover::Discovery, extract::destination, frame::{self, FrameContract},
+    discover::Discovery, frame::{self, FrameContract}, project::{MemoryKind, Project},
     slice::{MemoryPolicy, Seed, Slice, SliceGraph}, view::IrView,
 };
-use ir_core::{MemoryContract, ast::{BlockId, Function, Op, RegId, Term, ValueId}, provenance::{Address, Provenance, Site}};
+use ir_core::{MemoryContract, ast::{BlockId, Function, Op, Operand, RegId, Term, ValueId}, provenance::{Address, Provenance, Site}};
 use ir_report::dossier::RegNameFn;
 use serde::Serialize;
 
@@ -93,6 +93,13 @@ pub(crate) struct Body<'a> {
     pub(crate) memory: MemoryContract,
     pub(crate) image_contract: &'a str,
     pub(crate) aligned_loads: bool,
+    pub(crate) non_ram: Option<&'static str>,
+}
+
+pub(crate) fn non_ram(project: Option<&Project>, fallback: Option<&'static str>) -> Option<&'static str> {
+    if project.is_some_and(|p| p.manifest.memory.iter().any(|r| r.kind == MemoryKind::Mmio)) {
+        Some("project declares MMIO; ordinary memory operations may share device or bus state")
+    } else { fallback }
 }
 
 #[derive(Serialize)]
@@ -126,6 +133,8 @@ pub(crate) struct Report<'a> {
     seed_sites: Vec<Location>,
     memory_policy: &'static str,
     memory_contract: String,
+    memory_policy_reason: &'static str,
+    fixed_return_link_bits: Vec<(BlockId, bool)>,
     frame_contract: String,
     image_contract: &'a str,
     assume_aligned_loads: bool,
@@ -156,16 +165,22 @@ fn seed_sites(f: &Function, v: ValueId) -> Option<Site> {
 }
 
 pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, String> {
-    let Body { entry, name, function, source, discovery, lifter, abi, view, frame, memory, image_contract, aligned_loads } = body;
-    let private = frame == FrameContract::AbiPrivateLocals && memory == MemoryContract::Normal;
+    let Body { entry, name, function, source, discovery, lifter, abi, view, frame, memory, image_contract, aligned_loads, non_ram } = body;
+    let generic_reason = non_ram.or_else(|| {
+        if frame != FrameContract::AbiPrivateLocals { Some("strict flat memory") }
+        else if memory != MemoryContract::Normal { Some("non-normal memory contract") }
+        else { None }
+    });
+    let private = generic_reason.is_none();
     let frame = if private { frame } else { FrameContract::StrictFlatMemory };
     let found_frame = frame::recover_at(function, abi, frame, entry.context)?;
     let (policy, memory_policy) = if private {
         (MemoryPolicy::PlainRam { frame: Some(&found_frame) }, "plain_ram")
     } else { (MemoryPolicy::Generic, "generic") };
+    let machine_return = |id| found_frame.machine_returns.contains_key(&id) || found_frame.fixed_return_link_bit(id).is_some();
     let returns = || function.blocks.iter().enumerate().filter_map(|(n, b)| {
         let id = BlockId(n as u32);
-        (matches!(b.term, Term::Return(_)) || found_frame.machine_returns.contains_key(&id)).then_some(id)
+        (matches!(b.term, Term::Return(_)) || machine_return(id)).then_some(id)
     });
     let pc_matches = |site, at| source.get(&site).is_some_and(|bundle| bundle.iter().any(|inst| inst.address.pc == at));
     let backward = query.direction == Direction::Backward;
@@ -194,18 +209,23 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
         }
         Selector::Indirect(pc) => {
             let canonical = view == IrView::Canonical;
-            let folded = discovery.folded_computed_calls(entry);
+            let original_source = discovery.provenance.get(&entry);
             let recovered: BTreeSet<_> = discovery.indirect_jumps(entry).iter()
                 .flat_map(|jump| jump.block.into_iter().chain(jump.residual)).collect();
+            let folded = discovery.folded_computed_calls(entry);
+            let folded_sources: BTreeSet<_> = folded.iter().filter_map(|&(id, _)| {
+                original_source?.get(&Site::Term(id)).map(|bundle| bundle.as_ptr())
+            }).collect();
             for (n, b) in function.blocks.iter().enumerate() {
                 let id = BlockId(n as u32);
-                if found_frame.machine_returns.contains_key(&id) { continue; }
+                if machine_return(id) { continue; }
                 let site = Site::Term(id);
                 if pc.is_some_and(|at| !pc_matches(site, at)) { continue; }
-                let dynamic = destination(&b.term).is_none();
-                let target = match b.term {
-                    Term::IndirectJump { .. } => dynamic || canonical && recovered.contains(&id),
-                    Term::Call { .. } => dynamic || canonical && folded.binary_search_by_key(&id, |(block, _)| *block).is_ok(),
+                let target = match &b.term {
+                    Term::IndirectJump { target, .. } => !matches!(target, Operand::Imm(_)) || canonical && recovered.contains(&id),
+                    Term::Call { target, context, .. } => !matches!((target, context), (Operand::Imm(_), Operand::Imm(_)))
+                        || if canonical { folded.binary_search_by_key(&id, |(block, _)| *block).is_ok() }
+                           else { source.get(&site).is_some_and(|bundle| folded_sources.contains(&bundle.as_ptr())) },
                     Term::BranchIf { .. } | Term::Jump(_) | Term::Return(_) | Term::TrapExit(_) => false,
                 };
                 if target { seed_site(site, Seed::TransferTarget(id)); }
@@ -226,6 +246,9 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
         }
         Selector::Pc(at) => {
             for &site in source.keys().filter(|&&site| pc_matches(site, *at)) { seed_site(site, Seed::Site(site)); }
+            if seeds.is_empty() {
+                return Err(format!("no surviving L1 site has PC provenance for {at:#x} in {name}; pure and canonicalized operations may lack per-instruction PC provenance"));
+            }
         }
         Selector::Site(site) => seed_site(*site, Seed::Site(*site)),
         Selector::Value(value) => {
@@ -234,17 +257,23 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
         }
     }
     if seeds.is_empty() { return Err(format!("slice selector {:?} matches no sites in {name}", query.spec)); }
+    if backward && matches!(query.selector, Selector::Pc(_) | Selector::Site(_)) {
+        for &site in &sites {
+            if let Site::Term(block) = site && let Some(body) = function.blocks.get(block.0 as usize) {
+                seeds.extend(body.term.edges().flat_map(|edge| edge.args.iter().map(Seed::Operand)));
+            }
+        }
+    }
     let graph = SliceGraph::with_policy_and_seeds(function, policy, &seeds)?;
     let mut slice = if backward { graph.backward_all(seeds)? } else { graph.forward_all(seeds)? };
     if let Some(reg) = entry_reg { sites = graph.entry_reads(reg)?; }
-    if !backward && !slice.opaque_sites.is_empty() {
-        // Forward edges identify affected observations. Disclose the extra
-        // entry-state dependencies of any affected opaque observation without
-        // adding unrelated predecessor sites to the forward slice.
-        let opaque = graph.backward_all(slice.opaque_sites.iter().copied().map(Seed::Site))?;
-        slice.entry_memory |= opaque.entry_memory;
-        slice.other_input_regs |= opaque.other_input_regs;
-        slice.entry_host_state |= opaque.entry_host_state;
+    if !backward {
+        // Disclose the other entry state these observations may depend on,
+        // without adding incoming sites to the forward slice itself.
+        let inputs = graph.backward_all(slice.sites.iter().copied().map(Seed::Site))?;
+        slice.entry_memory |= inputs.entry_memory;
+        slice.other_input_regs |= inputs.other_input_regs;
+        slice.entry_host_state |= inputs.entry_host_state;
     }
     let reg_name = |reg| lifter.register(reg).map(|d| d.name);
     let locate = |sites: BTreeSet<Site>| {
@@ -256,6 +285,11 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
         entry_memory, other_input_regs, entry_host_state } = slice;
     Ok(Report {
         entry: entry.into(), function: name, direction: query.direction, seed: &query.spec,
+        memory_policy_reason: generic_reason.unwrap_or("ABI-private locals and ordinary RAM"),
+        fixed_return_link_bits: sites.iter().filter_map(|site| match *site {
+            Site::Term(block) => found_frame.fixed_return_link_bit(block).map(|bit| (block, bit)),
+            Site::Inst(..) => None,
+        }).collect(),
         seed_sites: locate(sites), frame_contract: format!("{frame:?}"), memory_policy, memory_contract: format!("{memory:?}"),
         image_contract, assume_aligned_loads: aligned_loads, view: format!("{view:?}"),
         total_blocks: function.blocks.len(),
@@ -291,6 +325,10 @@ impl Report<'_> {
         writeln!(out, "May-dependence on normal success at the seed, not executable IR or a reachability proof.")?;
         writeln!(out, "view={}; memory_policy={}; memory_contract={}; frame_contract={}; aligned_loads={}",
             self.view, self.memory_policy, self.memory_contract, self.frame_contract, self.assume_aligned_loads)?;
+        writeln!(out, "memory_policy_reason={}", self.memory_policy_reason)?;
+        for &(block, bit) in &self.fixed_return_link_bits {
+            writeln!(out, "bb{} return premise: incoming link bit = {}", block.0, u8::from(bit))?;
+        }
         writeln!(out, "image_contract={}", self.image_contract)?;
         writeln!(out, "scope: {} of {} blocks; {} of {} sites", self.retained_blocks.len(), self.total_blocks,
             self.retained_sites.len(), self.total_sites)?;

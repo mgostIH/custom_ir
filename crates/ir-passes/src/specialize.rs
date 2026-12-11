@@ -337,7 +337,9 @@ fn imm(arg: &Operand) -> Option<&Bits> {
 
 fn disjoint_store(image: &ReadOnlyImage<'_>, addr: &Bits, access: Access) -> bool {
     let start = addr.low_u64();
-    let Some(last) = start.checked_add(u64::from(access.width.bits() / 8) - 1) else { return false };
+    let width = u64::from(access.width.bits() / 8);
+    if !start.is_multiple_of(width) || !start.is_multiple_of(u64::from(access.align)) { return false; }
+    let Some(last) = start.checked_add(width - 1) else { return false };
     if addr.width().bits() < 64 && last >> addr.width().bits() != 0 { return false; }
     let ranges = image.ranges();
     let i = ranges.partition_point(|&(base, bytes)| base + (bytes.len() as u64 - 1) < start);

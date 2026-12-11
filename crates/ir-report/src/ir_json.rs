@@ -142,7 +142,7 @@ fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Op
                 "window_site":edge.site,"canonical_site":edge.analysis_site,"evidence":evidence(edge.evidence)
             })).collect::<Vec<_>>();
         let function = json!({
-            "entry":address(entry), "name":input.supplements.project.and_then(|p|p.function_name(entry))
+            "entry":address(input.supplements.display_entry(entry)), "name":input.supplements.project.and_then(|p|p.function_name(entry))
                 .or_else(|| input.supplements.names?.get(&entry).map(String::as_str)).unwrap_or(&f.name),
             "ir_name":f.name, "entry_block":0, "abi_signature":signature,
             "parameters":f.params.iter().map(|p|binding(p, None)).collect::<Vec<_>>(),

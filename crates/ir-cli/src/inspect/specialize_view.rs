@@ -79,11 +79,15 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     let readonly = ReadOnlyImage::new(ranges)?;
     let memory = MemoryContract::Normal;
     let budget = Budget::default();
-    let residual = specialize::specialize(f, source, &bindings, &readonly, memory, budget)?;
+    let mut residual = specialize::specialize(f, source, &bindings, &readonly, memory, budget)?;
+    let origins: std::collections::BTreeSet<_> = residual.blocks.iter().copied().collect();
+    let removed = f.blocks.len() - origins.len();
+    ir_core::verify::verify(&residual.function)?;
+    let cleanup = ir_passes::cleanup_with_sources(&mut residual.function, &residual.provenance)?;
+    ir_core::verify::verify(&residual.function)?;
+    residual.provenance = cleanup.provenance;
+    residual.blocks = cleanup.terminators.into_iter().map(|origin| residual.blocks[origin.0 as usize]).collect();
     let stats = residual.stats;
-    let mut retained_original = vec![false; f.blocks.len()];
-    for block in &residual.blocks { retained_original[block.0 as usize] = true; }
-    let removed = retained_original.into_iter().filter(|retained| !retained).count();
     let premise = "Specified registers and byte spans match at function entry; ordinary memory is byte RAM within admitted spans, and disjoint ordinary accesses cannot change them. Original read events and faults are retained; opaque effects and possibly aliasing writes invalidate byte facts.";
     let render_regs = || bindings.iter().map(|(&reg, value)| {
         (reg_names(reg).expect("binding was resolved by the target lifter"), value)
@@ -91,9 +95,9 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     let spans = || readonly.ranges().iter().map(|&(start, bytes)| (start, bytes.len()));
     let name = names.and_then(|m| m.get(&entry)).unwrap_or(&f.name);
     if format != Format::IrJson {
-        writeln!(out, "// Specialization: {name} at {:#x}/ctx{} ({module})", entry.pc, entry.context.0).map_err(io_error)?;
+        writeln!(out, "// Specialization: {} at {:#x}/ctx{} ({})", comment(name), entry.pc, entry.context.0, comment(module)).map_err(io_error)?;
         writeln!(out, "// {premise}").map_err(io_error)?;
-        writeln!(out, "// image contract: {}; frame={frame:?}; memory={memory:?}; aligned_loads={aligned_loads}", image.origin).map_err(io_error)?;
+        writeln!(out, "// image contract: {}; frame={frame:?}; memory={memory:?}; aligned_loads={aligned_loads}", comment(image.origin)).map_err(io_error)?;
         writeln!(out, "// entry bindings: {}", render_regs().map(|(reg, bits)| format!("{reg}={bits}")).collect::<Vec<_>>().join(", ")).map_err(io_error)?;
         writeln!(out, "// include_initial_data={}; admitted constant spans (start+length): {}", query.include_initial_data,
             spans().map(|(start, len)| format!("{start:#x}+{len:#x}")).collect::<Vec<_>>().join(", ")).map_err(io_error)?;
@@ -108,15 +112,42 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
             return Ok(());
         }
     }
-    let functions = BTreeMap::from([(entry, residual.function)]);
-    let provenance = BTreeMap::from([(entry, residual.provenance)]);
+    let direct_calls = |body: &ir_core::ast::Function| -> std::collections::BTreeSet<_> {
+        body.blocks.iter().filter_map(|block| ir_analysis::extract::destination(&block.term)).collect()
+    };
+    let calls = direct_calls(&residual.function);
+    let mut functions = BTreeMap::new();
+    let mut provenance = BTreeMap::new();
+    let separate_names;
+    let possible_self_call = calls.contains(&entry) || residual.function.blocks.iter().any(|b| {
+        matches!(b.term, ir_core::ast::Term::Call { .. }) && ir_analysis::extract::destination(&b.term).is_none()
+    });
+    let (render_entry, render_names, residual_entry) = if possible_self_call {
+        // The private analysis key must not satisfy a direct call in either body.
+        // It is never used as a machine destination or printed as the entry PC.
+        let generic_calls = direct_calls(f);
+        let pc = (0..=u64::MAX).rev().find(|&pc| {
+            let key = Address { pc, ..entry };
+            key != entry && !calls.contains(&key) && !generic_calls.contains(&key)
+        }).expect("finite L1 leaves an unused analysis key");
+        let key = Address { pc, ..entry };
+        functions.insert(entry, f.clone());
+        provenance.insert(entry, source.clone());
+        separate_names = names.cloned().unwrap_or_default().into_iter()
+            .chain([(key, name.clone()), (entry, name.clone())]).collect();
+        (key, Some(&separate_names), Some((key, entry)))
+    } else { (entry, names, None) };
+    functions.insert(render_entry, residual.function);
+    provenance.insert(render_entry, residual.provenance);
+    let report_roots = [render_entry];
     // Do not feed entry-only bytes or the original CFG's computed-transfer
     // evidence back into render-time analyses of the residual site IDs.
     let analysis = ir_analysis::analyze_with_options(&functions, abi, 100_000, &provenance, frame)?;
     let input = Input {
         module, isa, abi_name, abi, image: Image { readonly: &[], ..image }, discovery: &Discovery::default(),
         view: IrView::Canonical, functions: &functions, provenance: &provenance, analysis: &analysis, memory, frame, limits,
-        supplements: Supplements { names, reg_names: Some(reg_names), assume_aligned_loads: aligned_loads, ..Default::default() },
+        supplements: Supplements { names: render_names, reg_names: Some(reg_names), assume_aligned_loads: aligned_loads,
+            report_roots: Some(&report_roots), residual_entry, ..Default::default() },
     };
     if format == Format::Pseudo {
         return super::write_pseudo(out, &input, PseudoOptions::default(), None);
@@ -139,3 +170,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
 }
 
 fn io_error(error: std::io::Error) -> String { error.to_string() }
+
+fn comment(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains(['\r', '\n']) { s.replace(['\r', '\n'], " ").into() } else { s.into() }
+}

@@ -72,6 +72,8 @@ pub struct Supplements<'a> {
     pub summary_only: bool,
     /// Brief-only presentation scope; analysis and callee evidence are unchanged.
     pub report_roots: Option<&'a [Address]>,
+    /// Presentation identity of a residual analyzed separately from its original callee.
+    pub residual_entry: Option<(Address, Address)>,
     /// Type-analysis fallback diagnostics, independent of discovery.
     pub type_notice: Option<&'a str>,
     pub hardware: Option<&'a HardwareLookup<'a>>,
@@ -83,6 +85,10 @@ pub struct Supplements<'a> {
 }
 
 impl Supplements<'_> {
+    pub(crate) fn display_entry(&self, entry: Address) -> Address {
+        self.residual_entry.filter(|&(residual, _)| residual == entry).map_or(entry, |(_, original)| original)
+    }
+
     /// Evidence for a live declared body, independent of any snapshot evidence.
     pub fn declared_evidence(&self, discovery: &Discovery, entry: Address) -> Option<&str> {
         if !discovery.is_declared(entry) { return None; }

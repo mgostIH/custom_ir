@@ -30,7 +30,9 @@ impl MachineEnv for Host {
                 let bytes: Vec<_> = (0..u64::from(access.width.bits() / 8)).map(|n| self.ram.get(&(addr + n)).copied().unwrap_or(0)).collect();
                 Some(Bits::from_le_bytes(access.width, &bytes))
             }
-            Event::WriteMem(addr, _, val) => {
+            Event::WriteMem(addr, access, val) => {
+                let width = u64::from(access.width.bits() / 8);
+                let addr = addr - addr % width;
                 for (i, byte) in val.to_le_bytes().into_iter().enumerate() { self.ram.insert(addr + i as u64, byte); }
                 None
             }
@@ -158,5 +160,24 @@ fn writes_preserve_only_disjoint_facts_and_opaque_effects_kill_facts() -> Result
             assert_eq!(replay(&residual.function, host.clone(), &[u64_bits(addr)])?, replay(&f, host.clone(), &[u64_bits(addr)])?, "{effect}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn unaligned_bus_store_can_overwrite_bytes_below_its_nominal_address() -> Result<(), String> {
+    let f = parse("fn @rounded() -> bv8 {
+        bb0:
+          write_mem[bv32, le, align=1] 0x02000001:bv32, 0x78:bv32
+          %v:bv8 = read_mem[bv8, le, align=1] 0x02000000:bv32
+          ret %v
+    }")?;
+    let spans = [(0x02000000, &[1][..])];
+    let image = ReadOnlyImage::new(&spans)?;
+    let residual = specialize(&f, &Provenance::new(), &BTreeMap::new(), &image, MemoryContract::Normal, Budget::default())?;
+    let host = Host { ram: BTreeMap::from([(0x02000000, 1)]), ..Default::default() };
+    assert_eq!(residual.stats.folded_reads, 0);
+    let expected = replay(&f, host.clone(), &[])?;
+    assert_eq!(expected.0, Exit::Return(vec![Bits::from_u64(Width::B8, 0x78)]));
+    assert_eq!(replay(&residual.function, host, &[])?, expected);
     Ok(())
 }

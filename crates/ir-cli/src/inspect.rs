@@ -144,14 +144,12 @@ fn inspect_static(
         if indexed_roots && !roots.contains(&root) { return Ok(None); }
         decode(root, at)
     };
-    let specialization = options.specialize.enabled();
-    let discovery_readonly = if specialization { &[] } else { image.readonly };
-    let resolver = (resolve_indirect && !specialization).then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
+    let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let tails = ir_analysis::discover::Tails { starts, contract: frame };
     let mut discovered = if let Some(project) = &options.project {
-        project.discover_with_declared(roots, abi, discovery_readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
+        project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
     } else {
-        discover_scoped(roots, abi, discovery_readonly, limits, &mut discover_decode, resolver, tails)?
+        discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
     };
     discovered.mark_proved_receipts(options.proved.bodies.keys().copied());
     report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, aligned)
@@ -183,9 +181,12 @@ fn report_discovery(
         let function = discovered.functions.get(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
         if let Some(query) = &options.direction_slice {
             let source = discovered.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
+            let non_ram = slice_view::non_ram(options.project.as_ref(), matches!(target, Target::Gba)
+                .then_some("address space may contain devices"));
+            let view_frame = if non_ram.is_some() { FrameContract::StrictFlatMemory } else { frame };
             let selected;
             let (function, source) = if view == IrView::Canonical { (function, source) } else {
-                selected = ir_analysis::view::prepare(function, source, abi, frame, view)?;
+                selected = ir_analysis::view::prepare(function, source, abi, view_frame, view)?;
                 (&selected.0, &selected.1)
             };
             if discovered.is_declared(entry) || discovered.is_proved_receipt(entry) {
@@ -195,6 +196,7 @@ fn report_discovery(
                 entry, name: names.get(&entry).unwrap_or(&function.name), function, source, discovery: discovered,
                 lifter: target.lifter(), abi, view, frame, memory: MemoryContract::Normal, image_contract: image.origin,
                 aligned_loads: aligned && matches!(target, Target::Gba),
+                non_ram,
             }, query)?.write(out, options.format == Format::Json);
         }
         return specialize_view::write(out, &options.specialize, options.format, specialize_view::Context {

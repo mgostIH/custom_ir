@@ -8,7 +8,7 @@ fn report<'a>(f: &'a Function, source: &'a Provenance, discovery: &'a Discovery,
     run(Body {
         entry: Address { context: ContextId(0), pc: 0x4000 }, name: &f.name, function: f, source, discovery,
         lifter: &arch_x86::X86, abi: &arch_x86::SYSV, view: IrView::Canonical, frame, memory,
-        image_contract: "synthetic", aligned_loads: false,
+        image_contract: "synthetic", aligned_loads: false, non_ram: None,
     }, query)
 }
 
@@ -159,5 +159,82 @@ fn traps_and_ordered_input_expose_entry_host_state() -> Result<(), String> {
     assert_eq!(locations(&r.input_reads), ["bb0:0"]);
     assert_eq!(locations(&r.retained_sites), ["bb0:0", "bb0:1", "bb0:term"]);
     assert!(r.entry_memory && r.other_input_regs && r.entry_host_state);
+    Ok(())
+}
+
+#[test]
+fn full_terminator_seeds_observe_edge_arguments_and_explain_missing_pcs() -> Result<(), String> {
+    let f = parse("fn @edge(%a:bv64) -> bv64 {
+        bb0:
+          %v:bv64 = add %a, 1:bv64
+          jump bb1(%v)
+        bb1(%arg:bv64):
+          ret %arg
+    }")?;
+    let at = Address { context: ContextId(0), pc: 0x4008 };
+    let source = Provenance::from([(Site::Term(BlockId(0)), [SourceInst { address: at, bytes: Box::new([0xab]) }].into())]);
+    let d = Discovery::default();
+    for spec in ["site:bb0:term", "pc:0x4008"] {
+        let q = Query::new(Direction::Backward, spec.into())?;
+        let r = report(&f, &source, &d, &q, FrameContract::AbiPrivateLocals, MemoryContract::Normal)?;
+        assert_eq!(locations(&r.retained_sites), ["bb0:0", "bb0:term"]);
+    }
+    let q = Query::new(Direction::Backward, "pc:0x4000".into())?;
+    assert!(matches!(report(&f, &source, &d, &q, FrameContract::AbiPrivateLocals, MemoryContract::Normal),
+        Err(message) if message.contains("may lack per-instruction PC provenance")));
+    Ok(())
+}
+
+#[test]
+fn forward_bus_disclosure_needs_no_opaque_sites() -> Result<(), String> {
+    let f = parse("fn @load(%a:bv64) -> bv8 {
+        bb0:
+          %v:bv8 = read_mem[bv8, le, align=1] %a
+          ret %v
+    }")?;
+    let q = Query::new(Direction::Forward, "site:bb0:0".into())?;
+    let d = Discovery::default();
+    let source = Provenance::new();
+    let r = report(&f, &source, &d, &q, FrameContract::StrictFlatMemory, MemoryContract::Normal)?;
+    assert!(r.opaque_sites.is_empty() && r.entry_memory && r.entry_host_state);
+    Ok(())
+}
+
+#[test]
+fn fixed_thumb_returns_seed_register_writes_and_disclose_link_bit() -> Result<(), String> {
+    let f = parse(&format!("fn @fixed() -> () {{
+        bb0:
+          write_reg[0, bv32] 7:bv32
+          %lr:bv32 = read_reg[14, bv32]
+          %pc:bv32 = and %lr, 0xfffffffe:bv32
+          indirect_jump {}:bv32, %pc
+    }}", arch_gba::THUMB.0))?;
+    let d = Discovery::default();
+    let source = Provenance::new();
+    for spec in ["return", "reg:r0"] {
+        let q = Query::new(Direction::Backward, spec.into())?;
+        let r = run(Body {
+            entry: Address { context: arch_gba::THUMB, pc: 0x4000 }, name: &f.name, function: &f, source: &source,
+            discovery: &d, lifter: &arch_gba::Gba, abi: &arch_gba::AAPCS, view: IrView::Canonical,
+            frame: FrameContract::StrictFlatMemory, memory: MemoryContract::Normal, image_contract: "synthetic",
+            aligned_loads: false, non_ram: None,
+        }, &q)?;
+        assert_eq!(r.fixed_return_link_bits, [(BlockId(0), true)]);
+        assert!(locations(&r.retained_sites).contains(&"bb0:0"));
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_direct_jump_is_not_an_indirect_seed() -> Result<(), String> {
+    let f = parse("fn @direct() -> () {
+        bb0:
+          indirect_jump 0:bv32, 0x8000:bv64
+    }")?;
+    let d = Discovery::default();
+    let source = Provenance::new();
+    let q = Query::new(Direction::Backward, "indirect".into())?;
+    assert!(matches!(report(&f, &source, &d, &q, FrameContract::StrictFlatMemory, MemoryContract::Normal),
+        Err(message) if message.contains("matches no sites")));
     Ok(())
 }

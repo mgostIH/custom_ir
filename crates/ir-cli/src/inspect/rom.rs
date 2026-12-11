@@ -75,7 +75,21 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let mut decoder = Decoder { bytes: &bytes, mode, admitted: BTreeSet::new(), project:options.project.as_ref() };
     let mut names = BTreeMap::new();
     let mut roots = Vec::new();
-    if let Some(project)=options.project.as_ref().filter(|_| options.export_ir.is_none()) {
+    let selected = options.directional_or_specialized() && (!options.entries.is_empty() || !options.symbols.is_empty());
+    let mut entries = options.entries.iter().map(|&tagged| {
+        let mode = mode.or((tagged & 1 != 0).then_some(THUMB))
+            .ok_or("an untagged raw --entry needs --thumb or --arm")?;
+        entry_address(tagged, mode)
+    }).collect::<Result<Vec<_>, String>>()?;
+    for symbol in &options.symbols {
+        let project = options.project.as_ref().filter(|_| selected).ok_or("raw ROM --function requires an inspection project")?;
+        let mut matches = project.entries.keys().copied().filter(|&at| project.function_name(at) == Some(symbol));
+        let at = matches.next().ok_or_else(|| format!("unknown project entry {symbol:?}"))?;
+        if matches.next().is_some() { return Err(format!("ambiguous project entry {symbol:?}")); }
+        if mode.is_some_and(|mode| mode != at.context) { return Err(format!("wrong mode for project entry {symbol:?}")); }
+        entries.push(at);
+    }
+    if let Some(project)=options.project.as_ref().filter(|_| options.export_ir.is_none() && !selected) {
         for (&address,name) in &project.entries {
             if decoder.window(address).is_none() || (!project.manifest.code.is_empty() && !project.admits_code(address,1)) {
                 return Err(format!("project entry outside admitted raw ROM code: {address:?}"));
@@ -85,17 +99,16 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
             names.insert(address,name.clone());
         }
     }
-    for &tagged in &options.entries {
-        let mode=mode.or((tagged & 1 != 0).then_some(THUMB))
-            .ok_or("an untagged raw --entry needs --thumb or --arm")?;
-        let address = entry_address(tagged, mode)?;
+    for address in entries {
         if decoder.window(address).is_none() {
-            return Err(format!("entry {tagged:#010x} is outside file-backed raw ROM code for the selected mode (absolute Game Pak addresses only, no cartridge header)"));
+            return Err(format!("entry {:#010x} is outside file-backed raw ROM code for the selected mode (absolute Game Pak addresses only, no cartridge header)", address.pc));
         }
         if decoder.admitted.insert(address) {
             roots.push(address);
-            let isa = if mode == THUMB { "thumb" } else { "arm" };
-            names.insert(address, format!("{isa}_entry_{:08x}", address.pc));
+            let isa = if address.context == THUMB { "thumb" } else { "arm" };
+            let name = options.project.as_ref().and_then(|p| p.function_name(address))
+                .map_or_else(|| format!("{isa}_entry_{:08x}", address.pc), str::to_owned);
+            names.insert(address, name);
         }
     }
     if roots.is_empty() { return Err("raw ROM requires an explicit entry or project code entry".into()); }
@@ -127,6 +140,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
         abi: &AAPCS, names: &names, roots: &roots, image, frame: FrameContract::AbiPrivateLocals,
         initial_data: &[],
         // The index's roots are the explicit entries: the same tail calls live.
-        index: callee_index.as_ref(), starts: &|at| names.contains_key(&at),
+        index: callee_index.as_ref(), starts: &|at| names.contains_key(&at)
+            || options.project.as_ref().is_some_and(|p| p.entries.contains_key(&at)),
     }, |address| decoder.decode(address, lifter), false)
 }

@@ -387,8 +387,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             }
         }
         Some("--rom") => {
-            if !options.symbols.is_empty() {
-                return Err("--rom has no symbol table; use --entry or select --real for --symbol".into());
+            if !options.symbols.is_empty() && !(options.project.is_some() && options.directional_or_specialized()) {
+                return Err("--rom has no symbol table; use --entry or select a project --function for directional slicing or specialization".into());
             }
             if (options.entries.is_empty() || options.mode.is_none()) && options.project.is_none() {
                 return Err("--rom requires at least one absolute --entry HEX and an explicit --arm or --thumb mode".into());

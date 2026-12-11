@@ -667,10 +667,11 @@ impl<'a> Listing<'a, '_, '_> {
             }
             write!(out, ")")?;
         }
+        let display_entry = self.input.supplements.display_entry(self.entry);
         write!(
             out,
             " {{ // @{:#x} (ctx {})",
-            self.entry.pc, self.entry.context.0
+            display_entry.pc, display_entry.context.0
         )?;
         self.runtime_notes(out, self.entry)?;
         writeln!(out)?;

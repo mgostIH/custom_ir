@@ -186,6 +186,11 @@ impl Frame {
         self.contract
     }
 
+    /// A return proved only if the incoming interworking link bit has this value.
+    pub fn fixed_return_link_bit(&self, block: BlockId) -> Option<bool> {
+        self.fixed_returns.get(&block).copied()
+    }
+
     /// ABI stack register used for recovery; absent in a default, unrecovered frame.
     pub fn stack_pointer(&self) -> Option<RegId> {
         self.entry_stack.map(|entry| entry.reg)
