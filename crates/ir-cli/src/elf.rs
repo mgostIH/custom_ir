@@ -322,8 +322,11 @@ impl Executable {
         }
         // Static analysis models startup binding even for lazy PLT slots.
         readonly.extend(slots.iter().filter_map(|(&slot, (_, jump_slot))| {
-            if !jump_slot { return None; }
-            Some((slot, slot.checked_add(8)?))
+            let end = slot.checked_add(8)?;
+            if !jump_slot || (!image.static_relro && relro.is_some_and(|(lo, hi)| slot < hi && lo < end)) {
+                return None;
+            }
+            Some((slot, end))
         }));
         image.readonly = immutable(readonly, &holes);
         let unavailable = image.unverified_ranges.iter().copied().chain(eval_relro)
@@ -447,6 +450,12 @@ impl Executable {
             (false, _, false) => Some(if s.absolute { s.value } else { base.wrapping_add(s.value) }),
         };
         let mut holes = Vec::new();
+        // The loader writes resolver metadata without relocation records.
+        if let Some(pltgot) = tag(elf::DT_PLTGOT) {
+            let pltgot = base.checked_add(pltgot).ok_or("DT_PLTGOT address overflows")?;
+            let end = pltgot.checked_add(24).ok_or("DT_PLTGOT resolver metadata overflows")?;
+            holes.push((pltgot + 8, end));
+        }
         let mut external = Vec::new();
         let mut slots = BTreeMap::new();
         for r in &relocations {
@@ -989,6 +998,62 @@ mod tests {
 
     fn tags(entries: &[(elf::DynamicTag, u64)]) -> Vec<(u64, u64)> {
         entries.iter().enumerate().flat_map(|(n, &(tag, value))| [(0x100 + 16 * n as u64, tag.0 as u64), (0x108 + 16 * n as u64, value)]).collect()
+    }
+
+    fn relro_elf(interpreter: bool, words: &[(u64, u64)]) -> Vec<u8> {
+        let mut bytes = vec![0; 0x1000];
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        bytes[16..18].copy_from_slice(&elf::ET_DYN.0.to_le_bytes());
+        bytes[18..20].copy_from_slice(&elf::EM_X86_64.0.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&0x500u64.to_le_bytes()); // nonzero entry, not a DSO
+        let phoff = 0x700;
+        bytes[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&(3 + u16::from(interpreter)).to_le_bytes());
+        let headers = [
+            (elf::PT_LOAD, 6u32, 0u64, 0x1000u64),
+            (elf::PT_DYNAMIC, 6, 0x100, 0x100),
+            (elf::PT_GNU_RELRO, 4, 0x300, 0xd00),
+            (elf::PT_INTERP, 4, 0x680, 4),
+        ];
+        for (i, (kind, flags, offset, size)) in headers.into_iter().enumerate() {
+            let ph = phoff + i * 56;
+            bytes[ph..ph + 4].copy_from_slice(&kind.0.to_le_bytes());
+            bytes[ph + 4..ph + 8].copy_from_slice(&flags.to_le_bytes());
+            for (field, value) in [(8, offset), (16, offset), (32, size), (40, size), (48, 1)] {
+                bytes[ph + field..ph + field + 8].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        bytes[0x680..0x684].copy_from_slice(b"/ld\0");
+        for &(at, word) in words {
+            bytes[at as usize..at as usize + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn pltgot_resolver_metadata_is_not_readonly() -> Result<(), String> {
+        let words = tags(&[(elf::DT_PLTGOT, 0x320), (elf::DT_BIND_NOW, 0)]);
+        let loaded = Executable::load_bound(&relro_elf(true, &words), Some(BASE), false, None)?;
+        let expected = [(BASE + 0x300, BASE + 0x328), (BASE + 0x338, BASE + 0x1000)];
+        assert_eq!(loaded.readonly, expected);
+        assert_eq!(loaded.eval_readonly, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn interpreterless_entry_does_not_make_relro_jump_slot_readonly() -> Result<(), String> {
+        let mut words = tags(&[(elf::DT_JMPREL, 0x600), (elf::DT_PLTRELSZ, 48),
+            (elf::DT_SYMTAB, 0x400), (elf::DT_STRTAB, 0x480), (elf::DT_STRSZ, 3)]);
+        let info = 1 << 32 | u64::from(elf::R_X86_64_JUMP_SLOT.0);
+        words.extend([(0x600, 0x320), (0x608, info), (0x618, 0x280), (0x620, info),
+            (0x418, 1 | (0x12 << 32) | (1 << 48)), (0x420, 0x500), (0x480, 0x6600)]);
+        let loaded = Executable::load_bound(&relro_elf(false, &words), Some(BASE), false, None)?;
+        assert_eq!(loaded.word(BASE + 0x320), Some(BASE + 0x500));
+        assert_eq!(loaded.readonly, [(BASE + 0x280, BASE + 0x288)]);
+        Ok(())
     }
 
     /// Packed relative relocations add the base to the slots their address and
