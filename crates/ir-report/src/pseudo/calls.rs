@@ -93,12 +93,12 @@ pub(super) fn indexed_inputs<'a>(input: &'a Input<'_>, callee: Address) -> Optio
 /// Do not use a replacement or a different decode as an unconditional
 /// register transfer fact about an out-of-scope image body.
 fn indexed_transfer(input: &Input<'_>, row: &FunctionSummary) -> bool {
-    abi_elisions(input) && input.supplements.index.is_some_and(|index| index.matches_canonical_register_contract(input))
+    input.supplements.index.is_some_and(|index| index.matches_canonical_register_contract(input))
         && !row.declared && !row.declared_here && !row.proved_receipt && !row.proved_receipt_here && !row.linked_library
 }
 
 pub(super) fn indexed_closed_transfer(input: &Input<'_>, row: &FunctionSummary) -> bool {
-    indexed_transfer(input, row) && index_registers_known(row) && !row.local_unresolved
+    abi_elisions(input) && indexed_transfer(input, row) && index_registers_known(row) && !row.local_unresolved
         && row.effects_mode.is_none() && row.returns_mode.is_none()
         && !row.effects.guarded && !row.effects.range_specialized
         && !row.effects.trap && !row.effects.barrier && !row.effects.device_read && !row.effects.device_write
@@ -227,7 +227,7 @@ fn modeled_fp_guard_leaf(input: &Input<'_>, entry: Address, body: &Function) -> 
             Term::Call { .. } => return false,
             Term::TrapExit(TrapReason::FpControlState) => {
                 return matches!(cfg.pred[n].as_slice(), [p] if matches!(matcher.guard(*p),
-                    Some((super::predicate::Guard::Mxcsr(_), trap, _, None)) if index(trap.block) == n));
+                    Some((super::predicate::Guard::Mxcsr(_), trap, _, _)) if index(trap.block) == n));
             }
             Term::TrapExit(_) => return false,
             Term::Return(_) | Term::IndirectJump { .. } | Term::Jump(_) | Term::BranchIf { .. } => {}
@@ -321,7 +321,7 @@ pub(super) fn call_evidence(
                     && callee.zip(resident).is_some_and(|(addr, body)| modeled_fp_guard_leaf(input, addr, body)))
                 // A trap row can witness inputs without covering what its
                 // callback observes. Keep that argument contract open.
-                || !observes_host && indexed.is_some_and(index_registers_known));
+                || !observes_host && indexed.is_some_and(|row| !row.effects.trap && index_registers_known(row)));
         let mut witnessed = BTreeSet::new();
         let mut extra_reads = BTreeSet::new();
         let mut direct_reads = BTreeSet::new();
@@ -367,6 +367,21 @@ pub(super) fn call_evidence(
                 &mut direct_reads
             };
             add(callee, indexed, &mut witnessed, reads, &mut extra_reads);
+        }
+        if let Some(row) = indexed.filter(|row| row.effects.unknown_call || row.effects.unresolved_indirect) {
+            // V19 merges transitive inputs (including inferred open-call
+            // ports) into this exact row. Where the same ABI lane is demanded
+            // by an open child, the row alone does not witness a concrete
+            // read. Protect its preparation without binding an output.
+            for child in row.calls.iter().map(|edge| Address::from(edge.target))
+                .chain(row.indirect_sites.iter().flatten().flat_map(|site| site.targets.iter().copied().map(Address::from)))
+                .filter_map(|addr| indexed_callee(input, addr))
+                .filter(|child| child.effects.unknown_call || child.effects.unresolved_indirect)
+            {
+                for reg in child.inputs.iter().copied().map(RegId).filter(|&reg| input.abi.is_arg_register(reg)) {
+                    if direct_reads.remove(&reg) { candidate_reads.insert(reg); }
+                }
+            }
         }
         if !known {
             for addr in indirect_records(input, entry, block, tails[n])

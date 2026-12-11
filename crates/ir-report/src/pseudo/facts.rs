@@ -252,12 +252,11 @@ impl CallFlagReads {
                     input, entry, body, values: &values, cfg: cfg.get_or_init(|| Cfg::new(body)),
                 }, n);
                 if explicit_exit { sites.insert(Site::Term(id)); }
-                // A `require` spelling hides the arm, not its callback.
-                // Only an independently discharged guard is unreachable.
+                // Compact ABI MXCSR guards omit the terminating machine
+                // snapshot. Other callbacks still observe architectural state.
                 if trap_exit && !explicit_exit && cfg.get().is_some_and(|cfg| {
                     let matcher = Match { input, entry, body, values: &values, cfg };
-                    cfg.pred[n].iter().any(|&p| matches!(matcher.guard(p),
-                        Some((Guard::Alignment { proved: true, .. }, trap, _, _)) if trap.block == id))
+                    omitted_trap_arm(&matcher, n)
                 }) { continue; }
                 sites.extend(b.insts.iter().enumerate().filter_map(|(i, inst)| {
                     observes_snapshot(input, &values, inst).then_some(Site::Inst(id, i))
@@ -475,6 +474,15 @@ fn mxcsr_status_captures(values: &Values<'_>, body: &Function, reg: RegId) -> Ha
         }
     }
     captures
+}
+
+fn omitted_trap_arm(matcher: &Match<'_, '_>, n: usize) -> bool {
+    matcher.cfg.pred[n].iter().any(|&p| {
+        matcher.guard(p).is_some_and(|(guard, trap, _, _)| index(trap.block) == n
+            && (matches!(guard, Guard::Alignment { proved: true, .. })
+                || abi_elisions(matcher.input) && matches!(guard, Guard::Mxcsr(_))
+                    && matches!(matcher.body.blocks[n].term, Term::TrapExit(_))))
+    })
 }
 
 // Inline terminating guards disclose that their trap snapshots are omitted.
@@ -724,13 +732,12 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
                 |ranges| ranges.reachable(BlockId(n as u32)));
             let id = BlockId(n as u32);
             if reachable && !(local_observer && cross_call) {
-                let proved_alignment = matches!(block.term, Term::TrapExit(_)) && {
+                let omitted = matches!(block.term, Term::TrapExit(_)) && {
                     let cfg = cfg.get_or_init(|| Cfg::new(body));
                     let matcher = Match { values: values.get_or_init(|| Values::new(body)), body, cfg, input, entry };
-                    matches!(cfg.pred[n].as_slice(), [p] if matches!(matcher.guard(*p),
-                        Some((Guard::Alignment { proved: true, .. }, trap, _, _)) if trap.block == id))
+                    omitted_trap_arm(&matcher, n)
                 };
-                if !proved_alignment {
+                if !omitted {
                     // A lifted machine fault can observe its own frame, but is
                     // not evidence the callee can inspect its caller's private frame.
                     let explicit_trap = |site| !abi_elisions(input) || term_bundle(provenance, site).is_empty();
@@ -781,8 +788,10 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
         while let Some(entry) = work.pop() {
             let Some(row) = index.summary(entry) else { continue; };
             let e = &row.effects;
-            // V19 does not distinguish an opaque callback from a bare exit.
-            if e.barrier || e.device_read || e.device_write || e.trap {
+            // Snapshot trap flags do not encode the reason or an observer.
+            // Under compact ABI premises, do not infer a caller-state
+            // observer from a snapshot-only machine fault.
+            if e.barrier || e.device_read || e.device_write || !abi_elisions(input) && e.trap {
                 observers.insert(entry);
             }
             let sites = row.indirect_sites.iter().flatten().filter(|site| {

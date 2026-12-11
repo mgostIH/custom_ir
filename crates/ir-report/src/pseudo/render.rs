@@ -161,7 +161,7 @@ pub(super) fn function<'i>(
         Mechanics::default()
     } else {
         Mechanics::plan(input, entry, body, &cfg, &values, &mut dead, observations.reads.observes_host(entry),
-            tails, &call_args)
+            tails, &call_args, observations.registers)
     };
     let rendered = if opts.strict { Vec::new() } else {
         body.blocks.iter().enumerate().map(|(n, b)| {
@@ -700,6 +700,16 @@ impl<'a> Listing<'a, '_, '_> {
                 out,
                 "  // ABI-dead flags elided (assumes ABI-conforming callers)"
             )?;
+        }
+        let mut restored = self.mechanics.spilled.iter().filter(|&&reg| {
+            self.body.blocks.iter().enumerate().any(|(n, b)| b.insts.iter().enumerate().any(|(i, inst)| {
+                !self.dead[n][i] && matches!(inst.op, Op::WriteReg(r, _) if r == reg)
+            }))
+        }).peekable();
+        if restored.peek().is_some() {
+            write!(out, "  // Prologue saves and exit restores are implicit for:")?;
+            for &reg in restored { write!(out, " {}", self.reg(reg))?; }
+            writeln!(out)?;
         }
         if let Some(anchor) = self.local_anchor {
             writeln!(out, "  // local_N: entry {}{} + hex byte offset N", self.reg(self.input.abi.stack_pointer), Offset(anchor.into()))?;
@@ -1636,7 +1646,8 @@ impl<'a> Listing<'a, '_, '_> {
             else if let Some(i) = resumes && let Op::Trap(reason) = trap_block.insts[i].op { reason }
             else { unreachable!("recognized guard") };
         if matches!(guard, Guard::Alignment { proved: true, .. }) { return Ok(()); }
-        let explicit_callback = trap_block.insts.len() > 1 && resumes.is_some();
+        let explicit_callback = resumes.is_some()
+            && !(abi_elisions(self.input) && matches!(guard, Guard::Mxcsr(_)) && mode == "exits");
         indent(out, depth)?;
         match guard {
             Guard::Alignment { ptr, bytes, .. } => {
@@ -1665,7 +1676,9 @@ impl<'a> Listing<'a, '_, '_> {
             self.guard_trace(out, n, trap, resumes, true)?;
             writeln!(out)?;
             self.instructions(out, index(trap.block), depth + 1)?;
-            self.term(out, index(trap.block), depth + 1)?;
+            if matches!(trap_block.term, Term::TrapExit(_)) {
+                self.term(out, index(trap.block), depth + 1)?;
+            }
             indent(out, depth)?;
             return writeln!(out, "}}");
         }

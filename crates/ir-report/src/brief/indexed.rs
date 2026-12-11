@@ -64,13 +64,27 @@ impl CalleeIndex {
         input.view == ir_analysis::view::IrView::Canonical && self.header.view == "canonical"
             && input.supplements.summary.is_none() && !input.supplements.assume_aligned_loads
             && self.header.contracts.first().is_some_and(|origin| origin == input.image.origin)
-            && self.header.contracts.get(1).is_some_and(|c| {
-                c == "frame=AbiPrivateLocals; memory=Normal; discovery machine-return recognition is ABI-conditional"
+            && input.memory == ir_core::memory::MemoryContract::Normal
+            && self.header.contracts.get(1).is_some_and(|c| match input.frame {
+                ir_analysis::frame::FrameContract::AbiPrivateLocals =>
+                    c == "frame=AbiPrivateLocals; memory=Normal; discovery machine-return recognition is ABI-conditional",
+                ir_analysis::frame::FrameContract::StrictFlatMemory =>
+                    c == "frame=StrictFlatMemory; memory=Normal; discovery machine-return recognition is ABI-conditional",
             })
     }
 
     pub(crate) fn continuation_reads(&self, target: Address) -> impl Iterator<Item = u16> + '_ {
         self.continuation_reads.get(&target.into()).into_iter().flatten().copied()
+    }
+
+    // V19 may-reads can include a whole bank forwarded through a return.
+    // A selective continuation can shape a tuple, but never delete a lane.
+    pub(crate) fn selective_result_read(&self, target: Address, reg: u16, primary: u16) -> bool {
+        let target = target.into();
+        self.functions.iter().flat_map(|f| &f.calls).any(|edge| {
+            edge.target == target && edge.kind == ir_index::EdgeKind::Direct && edge.reads.as_ref()
+                .is_some_and(|reads| reads.contains(&reg) && !reads.contains(&primary))
+        })
     }
 
     pub(crate) fn summary(&self, target: Address) -> Option<&FunctionSummary> {

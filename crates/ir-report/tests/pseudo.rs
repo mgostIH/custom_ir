@@ -1155,10 +1155,14 @@ fn observer_index(functions: Vec<FunctionSummary>) -> CalleeIndex {
 }
 
 fn observer_index_with_contract(view: &str, origin: &str, functions: Vec<FunctionSummary>) -> CalleeIndex {
+    observer_index_with_frame(view, origin, FrameContract::AbiPrivateLocals, functions)
+}
+
+fn observer_index_with_frame(view: &str, origin: &str, frame: FrameContract, functions: Vec<FunctionSummary>) -> CalleeIndex {
     let snapshot = Index {
         header: Header {
             sha1: DIGEST.into(), isa: "x86".into(), abi: "win64".into(), view: view.into(),
-            contracts: vec![origin.into(), "frame=AbiPrivateLocals; memory=Normal; discovery machine-return recognition is ABI-conditional".into()],
+            contracts: vec![origin.into(), format!("frame={frame:?}; memory=Normal; discovery machine-return recognition is ABI-conditional")],
         },
         functions,
         ..Default::default()
@@ -1183,18 +1187,18 @@ fn snapshot_only_trap_can_observe_caller_spill_and_carry_without_callback_covera
         effects: ir_index::EffectFlags { trap: true, ..Default::default() },
         ..Default::default()
     }]);
-    for (frame, strict) in [
-        (FrameContract::AbiPrivateLocals, false),
-        (FrameContract::StrictFlatMemory, false),
-        (FrameContract::AbiPrivateLocals, true),
+    for (frame, strict, observed) in [
+        (FrameContract::AbiPrivateLocals, false, false),
+        (FrameContract::StrictFlatMemory, false, true),
+        (FrameContract::AbiPrivateLocals, true, true),
     ] {
         let text = fixture.render_frame(
             &PseudoOptions { strict, ..PseudoOptions::default() },
             MemoryContract::Normal, None, Some(&index), frame,
         );
-        assert!(spill_store_at(&text, "@0x1008"), "{text}");
+        assert_eq!(spill_store_at(&text, "@0x1008"), observed, "{text}");
         let carry = if strict { "write_reg[cf, bv1] 1:bv1;" } else { "cf:bv1 = 0x1:bv1;" };
-        assert!(text.contains(carry), "{text}");
+        assert_eq!(text.contains(carry), observed, "{text}");
         if !strict { assert!(text.contains("open call: arity unproved"), "{text}"); }
     }
 }
@@ -3650,10 +3654,10 @@ entry:
 }";
     let render = |f: &Fixture| f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
         (FrameContract::AbiPrivateLocals, &abi));
-    for src in ["%secondary", "%x"] {
+    for (src, tuple) in [("%secondary", false), ("%x", true)] {
         let text = render(&Fixture::new(&body.replace("SOURCE", src)));
-        assert!(text.lines().any(|line| line.trim_start().starts_with("return (") && line.contains(", ")), "{text}");
-        assert!(!text.contains("rdx:bv64 ="), "{text}");
+        assert_eq!(text.lines().any(|line| line.trim_start().starts_with("return (")), tuple, "{text}");
+        assert_eq!(text.contains("rdx:bv64 ="), !tuple, "{text}");
     }
     let indexed_caller = observer_index(vec![FunctionSummary { entry: CALLEE.into(), calls: vec![
         ir_index::CallEdge { target: ENTRY.into(), kind: ir_index::EdgeKind::Direct, source: CALLEE.into(),
@@ -3682,7 +3686,8 @@ next:
     ret %first
 }").unwrap());
     let text = render(&f);
-    assert!(!text.contains("rdx = callee(") && text.contains("return ("), "{text}");
+    let (_, callee) = text.split_once("fn callee(").unwrap();
+    assert!(!text.contains("rdx = callee(") && callee.contains("rdx:bv64 =") && !callee.contains("return ("), "{text}");
 }
 
 #[test]
@@ -3823,20 +3828,23 @@ next:
     ret %saved
 }");
     let child = address(0x3000);
-    let index = observer_index(vec![
-        FunctionSummary {
-            entry: CALLEE.into(), name: "wrapper".into(), preserved: vec![3],
-            machine_returns: 1, indirect_sites: Some(vec![]), calls: vec![ir_index::CallEdge {
-                target: child.into(), kind: ir_index::EdgeKind::Direct, source: CALLEE.into(),
-                reads: None, location: None, args: vec![],
-            }], ..Default::default()
-        },
-        FunctionSummary {
-            entry: child.into(), outputs: vec![3], must_write_regs: vec![3], ..Default::default()
-        },
-    ]);
-    let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-    assert!(text.contains("rbx = wrapper(") && !text.contains("assumed preserved: rbx"), "{text}");
+    for (unknown_call, unresolved_indirect) in [(false, false), (true, false), (false, true)] {
+        let index = observer_index(vec![
+            FunctionSummary {
+                entry: CALLEE.into(), name: "wrapper".into(), preserved: vec![3],
+                effects: ir_index::EffectFlags { unknown_call, unresolved_indirect, ..Default::default() },
+                machine_returns: 1, indirect_sites: Some(vec![]), calls: vec![ir_index::CallEdge {
+                    target: child.into(), kind: ir_index::EdgeKind::Direct, source: CALLEE.into(),
+                    reads: None, location: None, args: vec![],
+                }], ..Default::default()
+            },
+            FunctionSummary {
+                entry: child.into(), outputs: vec![3], must_write_regs: vec![3], ..Default::default()
+            },
+        ]);
+        let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+        assert!(text.contains("rbx = wrapper(") && !text.contains("assumed preserved: rbx"), "{text}");
+    }
 }
 
 #[test]
@@ -3885,6 +3893,7 @@ done:
 }}")).unwrap());
         let text = f.show(false);
         assert!(text.contains("require("), "{text}");
+        assert_eq!(text.contains("trap[7]();"), observes, "{text}");
         for observed in ["cf = producer(", "cf:bv1 = ", "= read_input[0, bv16]()"] {
             assert_eq!(text.contains(observed), observes, "{text}");
         }
@@ -3907,12 +3916,14 @@ entry:
     ret
 }").unwrap());
     let consumer = address(0x3000);
-    let index = observer_index(vec![FunctionSummary {
-        entry: consumer.into(), name: "consumer".into(), inputs: vec![2],
-        effects: ir_index::EffectFlags { unknown_call: true, ..Default::default() },
-        ..Default::default()
-    }]);
-    let indexed = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    let indexed: Vec<_> = [FrameContract::AbiPrivateLocals, FrameContract::StrictFlatMemory].into_iter().map(|frame| {
+        let index = observer_index_with_frame("canonical", "fixture", frame, vec![FunctionSummary {
+            entry: consumer.into(), name: "consumer".into(), inputs: vec![2],
+            effects: ir_index::EffectFlags { unknown_call: true, ..Default::default() },
+            ..Default::default()
+        }]);
+        f.render_frame(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index), frame)
+    }).collect();
     f.functions.insert(consumer, parse("fn @consumer(%target: bv64) -> () {
 entry:
     %payload: bv64 = read_reg[2, bv64]
@@ -3922,7 +3933,7 @@ entry:
 done:
     ret
 }").unwrap());
-    for text in [indexed, f.show(false)] {
+    for text in indexed.into_iter().chain([f.show(false)]) {
         assert!(text.contains("rdx = producer("), "{text}");
         assert!(text.lines().any(|line| line.contains("consumer(") && line.contains("arity unproved")), "{text}");
     }
@@ -4050,15 +4061,22 @@ loop:
 step:
     jump loop
 fault:
+    write_reg[17, bv1] 1:bv1
+    trap[fp_control_state]
     trap_exit[fp_control_state]
 }").show(false);
     assert!(text.contains("require_default_mxcsr(") && text.contains("goto bb1;"), "{text}");
+    assert!(text.contains("require_default_mxcsr();") && !text.contains("trap[fp_control_state]()"), "{text}");
     assert!(!text.contains("while (") && !text.contains("goto bb3;"), "{text}");
 }
 
 #[test]
 fn overwrite_after_bypass_phi_keeps_shared_spill_restore() {
-    for (overwrite, keep) in [("", false), ("write_reg[3, bv64] 65:bv64", true)] {
+    for (overwrite, slow_observer, keep) in [
+        ("", "", false),
+        ("write_reg[3, bv64] 65:bv64", "", true),
+        ("", "%computed: bv64 = read_reg[3, bv64]\n    write_mem[bv64, le, align=1] %out, %computed", true),
+    ] {
         let f = Fixture::new(&format!("fn @shrink(%slow: bv1, %out: bv64) -> () {{
 entry:
     %sp: bv64 = read_reg[4, bv64]
@@ -4073,6 +4091,7 @@ fast(%entry_value: bv64):
 slow:
     write_mem[bv64, le, align=1] %slot, %old
     write_reg[3, bv64] 77:bv64
+    {slow_observer}
     %saved: bv64 = read_mem[bv64, le, align=1] %slot
     jump done(%saved)
 done(%restore: bv64):
@@ -4081,8 +4100,65 @@ done(%restore: bv64):
 }}")).pc(inst(2, 0), ENTRY.pc + 8);
         let text = f.show(false);
         assert_eq!(spill_store_at(&text, "@0x1008"), keep, "{text}");
-        if keep {
-            assert!(text.contains("rbx:bv64 = 0x41:bv64;") && text.contains("rbx:bv64 = %"), "{text}");
-        }
+        if keep { assert!(text.contains("rbx:bv64 = %"), "{text}"); }
     }
+}
+
+#[test]
+fn open_indexed_child_inputs_do_not_turn_inferred_ports_into_direct_reads() {
+    let mut f = Fixture::new("fn @caller() -> () {
+entry:
+    call 0:bv32, 0x2000:bv64, next
+next:
+    call 0:bv32, 0x3000:bv64, done
+done:
+    ret
+}");
+    f.functions.insert(CALLEE, parse("fn @producer() -> () {
+entry:
+    write_reg[1, bv64] 8:bv64
+    write_reg[2, bv64] 9:bv64
+    ret
+}").unwrap());
+    let consumer = address(0x3000);
+    let child = address(0x4000);
+    let index = observer_index(vec![
+        FunctionSummary {
+            entry: consumer.into(), name: "consumer".into(), inputs: vec![1, 2],
+            effects: ir_index::EffectFlags { unknown_call: true, ..Default::default() },
+            calls: vec![ir_index::CallEdge { target: child.into(), kind: ir_index::EdgeKind::Direct,
+                source: consumer.into(), reads: None, location: None, args: vec![] }],
+            ..Default::default()
+        },
+        FunctionSummary {
+            entry: child.into(), inputs: vec![2],
+            effects: ir_index::EffectFlags { unknown_call: true, ..Default::default() },
+            ..Default::default()
+        },
+    ]);
+    let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(text.contains("rcx = producer("), "{text}");
+    assert!(text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
+}
+
+#[test]
+fn split_prologue_can_hide_a_save_that_dominates_every_return() {
+    let text = Fixture::new("fn @split(%out: bv64) -> () {
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %old: bv64 = read_reg[3, bv64]
+    %slot: bv64 = sub %sp, 8:bv64
+    jump save
+save:
+    write_mem[bv64, le, align=1] %slot, %old
+    write_reg[3, bv64] 77:bv64
+    %value: bv64 = read_reg[3, bv64]
+    write_mem[bv64, le, align=1] %out, %value
+    %saved: bv64 = read_mem[bv64, le, align=1] %slot
+    write_reg[3, bv64] %saved
+    ret
+}").pc(inst(1, 0), ENTRY.pc + 8).show(false);
+    assert!(!spill_store_at(&text, "@0x1008"), "{text}");
+    assert!(text.contains("Prologue saves and exit restores are implicit for: rbx"), "{text}");
+    assert!(text.contains("rbx:bv64 = 0x4d:bv64;"), "{text}");
 }

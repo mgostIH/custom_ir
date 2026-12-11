@@ -147,6 +147,7 @@ impl<'a> Mechanics<'a> {
     #[allow(clippy::too_many_arguments, reason = "borrowed frame and rendering facts")]
     pub fn plan(input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg,
         values: &Values<'a>, dead: &mut [Vec<bool>], host_observed: bool, tails: Vec<bool>, calls: &[CallArgs],
+        observed: Option<&BTreeSet<RegId>>,
     ) -> Self {
         let mut plan = Self {
             returns: vec![None; body.blocks.len()],
@@ -179,8 +180,31 @@ impl<'a> Mechanics<'a> {
             let returning = frame.and_then(|f| f.machine_returns.get(&id));
             if let Some(ret) = returning {
                 let mut results = Vec::new();
+                // Declining to promote a consumed lane never deletes its
+                // architectural write.
+                let mut primary_slice = BTreeSet::new();
+                if elide && (abi.results.len() > 1 || abi.fp_results.len() > 1) {
+                    let mut work: Vec<_> = abi.results.first().into_iter().chain(abi.fp_results.first())
+                        .filter_map(|&reg| result_write(input, block, reg))
+                        .map(|(i, _)| &block.insts[i].args[0]).collect();
+                    while let Some(arg) = work.pop() {
+                        if let Some(id) = value(arg) && primary_slice.insert(id) && let Some(def) = values.def(arg) {
+                            if let Op::ReadReg(reg, width) = def.inst.op
+                                && let Some(source) = super::facts::reaching(input, body, cfg, def.site, reg, width)
+                            { work.push(source); }
+                            work.extend(&def.inst.args);
+                        }
+                    }
+                }
                 for reg in abi.all_result_registers().filter(|&reg| Some(reg) != ret.scratch) {
                     if let Some((i, _)) = result_write(input, block, reg) {
+                        let primary = if abi.results.contains(&reg) { abi.results.first() } else { abi.fp_results.first() };
+                        if let Some(&primary) = primary.filter(|&&primary| primary != reg)
+                            && value(&block.insts[i].args[0]).is_some_and(|id| primary_slice.contains(&id))
+                            && !observed.is_some_and(|regs| regs.contains(&reg))
+                            && !input.supplements.index.is_some_and(|snapshot| snapshot.matches_canonical_register_contract(input)
+                                && snapshot.selective_result_read(entry, reg.0, primary.0))
+                        { continue; }
                         results.push(ReturnValue::Expr(&block.insts[i].args[0]));
                         if elide && block.insts[i + 1..].iter().all(|other| {
                             !matches!(other.op, Op::ReadReg(r, _) if r == reg)
@@ -391,11 +415,19 @@ impl<'a> Mechanics<'a> {
                     for (id, count) in local { *consumed.entry(id).or_default() += count; }
                 }
             }
+            // A prologue can cross a block boundary, e.g. the success edge
+            // of a lifted stack-alignment guard.
+            let prologue = || body.blocks.iter().enumerate().all(|(n, b)| {
+                let returns = matches!(b.term, Term::Return(_)) || self.tails[n]
+                    || frame.machine_returns.contains_key(&BlockId(n as u32));
+                !returns || cfg.dominates(index(*block), n)
+            });
             // A slot reload or phi reaching another consumer cannot be
             // removed. Check untouched paths and all returning edges too.
             if web.reads.iter().all(|&load| consumed.contains_key(&inst(load).results[0].id))
                 && consumed.iter().all(|(id, count)| uses.get(id) == Some(count))
                 && spill_reaches_exits(input, entry, body, cfg, frame, &self.tails, &restores, reg)
+                && (prologue() || !observable_spill_writes(input, body, cfg, values, dead, calls, &restores, reg))
             {
                 dead[index(*block)][*i] = true;
                 self.spilled.insert(reg);
@@ -406,6 +438,34 @@ impl<'a> Mechanics<'a> {
             }
         }
     }
+}
+
+/// Shrink-wrapped saves have no function-wide prologue convention. Their
+/// restore can disappear only with the architectural writes it cancels.
+#[allow(clippy::too_many_arguments, reason = "borrowed liveness and frame facts")]
+fn observable_spill_writes(input: &Input<'_>, body: &Function, cfg: &Cfg, values: &Values<'_>,
+    dead: &[Vec<bool>], calls: &[CallArgs], restores: &BTreeSet<Site>, reg: RegId) -> bool {
+    let mut live = vec![false; body.blocks.len()];
+    let mut work: std::collections::VecDeque<_> = (0..body.blocks.len()).rev().collect();
+    while let Some(n) = work.pop_front() {
+        let b = &body.blocks[n];
+        let mut demand = matches!(b.term, Term::Call { .. }) && calls[n].reads(input, reg)
+            || b.term.edges().any(|e| live[index(e.block)]);
+        for (i, inst) in b.insts.iter().enumerate().rev() {
+            if dead[n][i] { continue; }
+            if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
+                if !restores.contains(&Site::Inst(BlockId(n as u32), i)) {
+                    if demand { return true; }
+                    demand = false;
+                }
+            } else {
+                demand |= matches!(inst.op, Op::ReadReg(r, _) if r == reg)
+                    || super::facts::observes_snapshot(input, values, inst);
+            }
+        }
+        if demand && !std::mem::replace(&mut live[n], true) { work.extend(&cfg.pred[n]); }
+    }
+    false
 }
 
 fn untouched_from_param(
@@ -565,9 +625,10 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
         if input.analysis.closed_writes.contains_key(&callee) { return Preservation::Clobbered; }
         if let Some(body) = input.functions.get(&callee) {
             if returning_clobber(input, callee, body, reg, &mut pending) { return Preservation::Clobbered; }
-        } else if let Some(row) = super::calls::indexed_inputs(input, callee) {
+        } else if let Some(row) = super::calls::indexed_callee(input, callee) {
             if snapshot_preserves(input, row, reg) { continue; }
-            if row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0) {
+            if super::calls::indexed_inputs(input, callee).is_some()
+                && (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0)) {
                 return Preservation::Clobbered;
             }
             // A wrapper's frame-restore set can hide the child write even
