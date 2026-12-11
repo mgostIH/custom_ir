@@ -178,7 +178,12 @@ fn full_terminator_seeds_observe_edge_arguments_and_explain_missing_pcs() -> Res
         let q = Query::new(Direction::Backward, spec.into())?;
         let r = report(&f, &source, &d, &q, FrameContract::AbiPrivateLocals, MemoryContract::Normal)?;
         assert_eq!(locations(&r.retained_sites), ["bb0:0", "bb0:term"]);
+        assert_eq!(r.pc_provenance_note.is_some(), spec.starts_with("pc:"));
     }
+    let value = f.blocks[0].insts[0].results[0].id.0;
+    let q = Query::new(Direction::Forward, format!("val:%{value}"))?;
+    let forward = report(&f, &source, &d, &q, FrameContract::AbiPrivateLocals, MemoryContract::Normal)?;
+    assert_eq!(locations(&forward.retained_sites), ["bb0:0", "bb0:term", "bb1:term"]);
     let q = Query::new(Direction::Backward, "pc:0x4000".into())?;
     assert!(matches!(report(&f, &source, &d, &q, FrameContract::AbiPrivateLocals, MemoryContract::Normal),
         Err(message) if message.contains("may lack per-instruction PC provenance")));
@@ -211,7 +216,7 @@ fn fixed_thumb_returns_seed_register_writes_and_disclose_link_bit() -> Result<()
     }}", arch_gba::THUMB.0))?;
     let d = Discovery::default();
     let source = Provenance::new();
-    for spec in ["return", "reg:r0"] {
+    for spec in ["return", "reg:r0", "indirect"] {
         let q = Query::new(Direction::Backward, spec.into())?;
         let r = run(Body {
             entry: Address { context: arch_gba::THUMB, pc: 0x4000 }, name: &f.name, function: &f, source: &source,
@@ -220,7 +225,8 @@ fn fixed_thumb_returns_seed_register_writes_and_disclose_link_bit() -> Result<()
             aligned_loads: false, non_ram: None,
         }, &q)?;
         assert_eq!(r.fixed_return_link_bits, [(BlockId(0), true)]);
-        assert!(locations(&r.retained_sites).contains(&"bb0:0"));
+        assert_eq!(locations(&r.seed_sites), ["bb0:term"]);
+        assert_eq!(locations(&r.retained_sites).contains(&"bb0:0"), spec != "indirect");
     }
     Ok(())
 }
@@ -236,5 +242,20 @@ fn fixed_direct_jump_is_not_an_indirect_seed() -> Result<(), String> {
     let q = Query::new(Direction::Backward, "indirect".into())?;
     assert!(matches!(report(&f, &source, &d, &q, FrameContract::StrictFlatMemory, MemoryContract::Normal),
         Err(message) if message.contains("matches no sites")));
+    Ok(())
+}
+
+#[test]
+fn dynamic_context_keeps_an_immediate_target_indirect() -> Result<(), String> {
+    let f = parse("fn @mode(%mode:bv32) -> () {
+        bb0:
+          indirect_jump %mode, 0x8000:bv64
+    }")?;
+    let d = Discovery::default();
+    let source = Provenance::new();
+    let q = Query::new(Direction::Backward, "indirect".into())?;
+    let r = report(&f, &source, &d, &q, FrameContract::StrictFlatMemory, MemoryContract::Normal)?;
+    assert_eq!(locations(&r.seed_sites), ["bb0:term"]);
+    assert_eq!(r.params, BTreeSet::from([f.params[0].id]));
     Ok(())
 }

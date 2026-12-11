@@ -179,13 +179,12 @@ pub fn render_pseudo(
             .any(|b| matches!(b.term, ir_core::ast::Term::Call { .. })
                 || !opts.strict && matches!(b.term, ir_core::ast::Term::IndirectJump { .. }))
     }) {
-        ir_analysis::effects::summarize_with_memory(
-            input.functions,
-            input.analysis,
-            input.abi,
-            input.memory,
-        )
-        .unwrap_or_default()
+        let summarized = if let Some((detached, _)) = input.supplements.residual_entry {
+            ir_analysis::effects::summarize_detached(input.functions, input.analysis, input.abi, input.memory, detached)
+        } else {
+            ir_analysis::effects::summarize_with_memory(input.functions, input.analysis, input.abi, input.memory)
+        };
+        summarized.unwrap_or_default()
     } else {
         Default::default()
     };

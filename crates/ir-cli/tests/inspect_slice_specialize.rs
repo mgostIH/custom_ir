@@ -141,6 +141,11 @@ fn specialization_keeps_readonly_switch_cases_local() -> Result<(), Box<dyn std:
     let path = synthetic_elf(&scratch, &[0x83,0xff,1,0x77,0x15,0x89,0xff,0xff,0x24,0xfd,0x40,0x20,0x40,0,
         0xb8,101,0,0,0,0xc3,0xb8,202,0,0,0,0xc3,0xb8,0x2f,1,0,0,0xc3],
         &[(0x2040,0x40137e),(0x2048,0x401384)])?;
+    for view in ["guided", "clean"] {
+        let report: Value = serde_json::from_slice(&stdout(&["inspect","--elf",path.to_str().ok_or("ELF path")?,
+            "--entry","401370","--view",view,"--slice-to","indirect@0x401377","--format","json"]))?;
+        assert_eq!(report["seed_sites"][0]["machine_pcs"][0]["pc"], "0x401377");
+    }
     let text = String::from_utf8(stdout(&["inspect","--elf",path.to_str().ok_or("ELF path")?,
         "--entry","401370","--specialize","rdi=1","--format","ir"]))?;
     let f = ir_core::text::parse(&text)?;
@@ -198,8 +203,10 @@ fn raw_project_selects_single_root_and_escapes_ir_header() -> Result<(), Box<dyn
     let path = path.to_str().ok_or("ROM path")?;
     let project = scratch.0.to_str().ok_or("project path")?;
     let result: Value = serde_json::from_slice(&stdout(&["inspect","--rom",path,"--project",project,"--function","selected",
-        "--slice-to","return","--format","json"]))?;
+        "--mem2reg","--slice-to","return","--format","json"]))?;
     assert_eq!(result["function"],"selected");
+    assert_eq!(result["memory_policy"],"plain_ram");
+    assert!(result["view"].as_str().is_some_and(|view| view.contains("private_stack: true")));
     let text = String::from_utf8(stdout(&["inspect","--rom",path,"--project",project,"--entry","08000101",
         "--specialize","r0=3","--format","ir"]))?;
     ir_core::verify::verify(&ir_core::text::parse(&text)?)?;
@@ -217,5 +224,42 @@ fn specialization_keeps_known_external_switch_targets_as_transfers() -> Result<(
     let f = ir_core::text::parse(&text)?;
     ir_core::verify::verify(&f)?;
     assert!(text.contains("indirect_jump 0:bv32, 0x0000000000401180:bv64"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn specialization_lifts_a_call_resume_at_a_second_function_symbol() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("symbolic-resume")?;
+    let path = scratch.0.join("fixture.elf");
+    let mut image = image();
+    // At 0x40113b: call forward to the separate leaf at 0x401180.
+    // The following PC 0x401140 is itself a symbol, whose body writes the result.
+    image[0x113b..0x1146].copy_from_slice(&[0xe8, 0x40, 0, 0, 0, 0xb8, 71, 0, 0, 0, 0xc3]);
+    fs::write(&path, image)?;
+    let text = String::from_utf8(stdout(&["inspect","--elf",path.to_str().ok_or("ELF path")?,
+        "--entry","40113b","--specialize","rdi=1","--format","ir"]))?;
+    let f = ir_core::text::parse(&text)?;
+    ir_core::verify::verify(&f)?;
+    assert!(text.contains("call 0:bv32, 0x0000000000401180:bv64") && text.contains("71:bv64"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn mmio_policy_is_active_when_discovering_tail_transfers() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("mmio-tail")?;
+    // mov [rdi],rsi; jmp to the independently named leaf at 0x401140.
+    let image = synthetic_elf(&scratch, &[0x48,0x89,0x37,0xe9,0xc8,0xfd,0xff,0xff], &[])?;
+    let path = image.to_str().ok_or("ELF path")?;
+    let args = ["inspect","--elf",path,"--entry","401370","--slice-from","store","--format","json"];
+    let plain: Value = serde_json::from_slice(&stdout(&args))?;
+    assert!(plain["opaque_sites"].as_array().is_some_and(|s| s.iter().any(|row|
+        row["text"].as_str().is_some_and(|text| text.starts_with("call ")))), "{plain}");
+    write_manifest(&scratch, &image, "x86", "sysv", serde_json::json!([{"kind":"mmio","start":4096,"end":4100}]))?;
+    let args: Vec<_> = args.into_iter().chain(["--project",scratch.0.to_str().ok_or("project path")?]).collect();
+    let generic: Value = serde_json::from_slice(&stdout(&args))?;
+    assert_eq!(generic["frame_contract"], "StrictFlatMemory");
+    assert_eq!(generic["opaque_sites"], serde_json::json!([]), "{generic}");
+    assert!(generic["memory_reads"].as_array().is_some_and(|sites| sites.iter().any(|row|
+        row["machine_pcs"][0]["pc"] == "0x401140")), "{generic}");
     Ok(())
 }

@@ -226,21 +226,22 @@ fn inspect(
     }
     let mut proved_receipt_contracts = Vec::new();
     driver::proved_receipt_contracts(scan.proved, &mut proved_receipt_contracts);
+    let non_ram = slice_view::non_ram(scan.project);
+    let frame = if output.direction_slice.is_some() && non_ram.is_some() { FrameContract::StrictFlatMemory } else { scan.frame };
     let mut d = if let Some(project) = scan.project {
         project.discover_with_declared(roots, &O32, scan.image.readonly, limits,
             |root, at| {
                 if indexed_roots && !roots.contains(&root) { return Ok(None); }
                 decode(at)
-            }, None, &bodies, ir_analysis::discover::Tails { contract: scan.frame, ..ir_analysis::discover::Tails::REFUSED })?
+            }, None, &bodies, ir_analysis::discover::Tails { contract: frame, ..ir_analysis::discover::Tails::REFUSED })?
     } else if indexed_roots {
         ir_analysis::discover::discover_scoped(roots, &O32, scan.image.readonly, limits,
             |root, at| {
                 if !roots.contains(&root) { return Ok(None); }
                 decode(at)
-            }, None, ir_analysis::discover::Tails { contract: scan.frame, ..ir_analysis::discover::Tails::REFUSED })?
+            }, None, ir_analysis::discover::Tails { contract: frame, ..ir_analysis::discover::Tails::REFUSED })?
     } else { scan.discover(roots, limits, &mut decode)? };
     d.mark_proved_receipts(scan.proved.receipts.keys().copied());
-    let frame = scan.frame;
     let view = output.view;
     if transform {
         let function = d.functions.get(&entry).ok_or("no lifted root function")?;
@@ -250,11 +251,9 @@ fn inspect(
                 return Err("directional slicing requires a lifted L1 body, not a declared or receipt replacement".into());
             }
             let source = d.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
-            let non_ram = slice_view::non_ram(scan.project, scan.rom.map(|_| "address space may contain devices"));
-            let view_frame = if non_ram.is_some() { FrameContract::StrictFlatMemory } else { frame };
             let selected;
             let (function, source) = if view == IrView::Canonical { (function, source) } else {
-                selected = ir_analysis::view::prepare(function, source, &O32, view_frame, view)?;
+                selected = ir_analysis::view::prepare(function, source, &O32, frame, view)?;
                 (&selected.0, &selected.1)
             };
             let name = names.and_then(|m| m.get(&entry)).unwrap_or(&function.name);

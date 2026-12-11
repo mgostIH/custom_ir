@@ -134,6 +134,9 @@ fn inspect_static(
             return Err("standalone IR export cannot encode a declared body assumption".into());
         }
     }
+    if options.direction_slice.is_some() && slice_view::non_ram(options.project.as_ref()).is_some() {
+        frame = FrameContract::StrictFlatMemory;
+    }
     let declared = options.declared.get_or_init(|| Declarations::new(
         options.project.as_ref().filter(|_| options.export_ir.is_none()), abi, target, &options.proved))
         .as_ref().map_err(Clone::clone)?;
@@ -145,7 +148,8 @@ fn inspect_static(
         decode(root, at)
     };
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
-    let tails = ir_analysis::discover::Tails { starts, contract: frame };
+    let tails = ir_analysis::discover::Tails { starts, contract: frame,
+        separate_indirect_entries: options.specialize.enabled() && matches!(target, Target::X86) };
     let mut discovered = if let Some(project) = &options.project {
         project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
     } else {
@@ -181,12 +185,9 @@ fn report_discovery(
         let function = discovered.functions.get(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
         if let Some(query) = &options.direction_slice {
             let source = discovered.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
-            let non_ram = slice_view::non_ram(options.project.as_ref(), matches!(target, Target::Gba)
-                .then_some("address space may contain devices"));
-            let view_frame = if non_ram.is_some() { FrameContract::StrictFlatMemory } else { frame };
             let selected;
             let (function, source) = if view == IrView::Canonical { (function, source) } else {
-                selected = ir_analysis::view::prepare(function, source, abi, view_frame, view)?;
+                selected = ir_analysis::view::prepare(function, source, abi, frame, view)?;
                 (&selected.0, &selected.1)
             };
             if discovered.is_declared(entry) || discovered.is_proved_receipt(entry) {
@@ -196,7 +197,7 @@ fn report_discovery(
                 entry, name: names.get(&entry).unwrap_or(&function.name), function, source, discovery: discovered,
                 lifter: target.lifter(), abi, view, frame, memory: MemoryContract::Normal, image_contract: image.origin,
                 aligned_loads: aligned && matches!(target, Target::Gba),
-                non_ram,
+                non_ram: slice_view::non_ram(options.project.as_ref()),
             }, query)?.write(out, options.format == Format::Json);
         }
         return specialize_view::write(out, &options.specialize, options.format, specialize_view::Context {

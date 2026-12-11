@@ -13,6 +13,33 @@ use ir_core::provenance::Address;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
+fn a_branch_refined_machine_call_cannot_resolve_to_a_detached_body() -> Result<(), String> {
+    use ir_core::text::parse;
+    let entry = Address { context: ContextId(0), pc: 0x4000 };
+    let detached = Address { pc: u64::MAX, ..entry };
+    let caller = parse("fn @caller(%target:bv64) -> () {
+        bb0:
+          %eq:bv1 = eq %target, 0xffffffffffffffff:bv64
+          br_if %eq, bb1, bb2
+        bb1:
+          call 0:bv32, %target, bb2
+        bb2:
+          ret
+    }")?;
+    let leaf = parse("fn @residual() -> () {
+        bb0:
+          ret
+    }")?;
+    let functions = BTreeMap::from([(entry, caller), (detached, leaf)]);
+    let analysis = crate::analyze(&functions, &arch_x86::SYSV)?;
+    let results = super::summarize_detached(&functions, &analysis, &arch_x86::SYSV, ir_core::MemoryContract::Normal, detached)?;
+    assert!(results[&entry].direct_callees.contains(&detached), "the branch must refine the machine target");
+    assert!(results[&entry].unknown_call);
+    assert!(!results[&detached].unknown_call);
+    Ok(())
+}
+
+#[test]
 fn bounded_sum_keeps_the_native_congruence_and_hull() {
     let anchor = Location::new(RegionBase::Register(RegId(0)), Width::B32).shift(-32);
     let rows = Location { step: 12, bounds: Some((1, 3)), ..anchor };

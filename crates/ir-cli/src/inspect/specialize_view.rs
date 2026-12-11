@@ -123,8 +123,8 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         matches!(b.term, ir_core::ast::Term::Call { .. }) && ir_analysis::extract::destination(&b.term).is_none()
     });
     let (render_entry, render_names, residual_entry) = if possible_self_call {
-        // The private analysis key must not satisfy a direct call in either body.
-        // It is never used as a machine destination or printed as the entry PC.
+        // Type analysis resolves literal call operands. Keep this key out of that
+        // set; the report also excludes it from abstract machine-target lookup.
         let generic_calls = direct_calls(f);
         let pc = (0..=u64::MAX).rev().find(|&pc| {
             let key = Address { pc, ..entry };

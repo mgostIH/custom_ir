@@ -293,7 +293,6 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let import_refs = image.imports.iter().map(|(&pc, name)| ImportRef {
                 at: Address { context: LONG, pc }, library: None, name: Some(name.clone()), ordinal: None,
             }).collect();
-            let specializing = options.specialize.enabled();
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
@@ -301,8 +300,6 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
             }, |root, at| {
                 if indexing { elf_decode(&image, root, at, &lifter) }
-                // Other known entries are external transfers, not local switch cases.
-                else if specializing && at != root && starts.contains(&at) { Ok(None) }
                 else { image.decode(at, None, &lifter) }
             })
         }

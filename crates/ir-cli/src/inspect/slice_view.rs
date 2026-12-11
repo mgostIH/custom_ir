@@ -96,10 +96,10 @@ pub(crate) struct Body<'a> {
     pub(crate) non_ram: Option<&'static str>,
 }
 
-pub(crate) fn non_ram(project: Option<&Project>, fallback: Option<&'static str>) -> Option<&'static str> {
+pub(crate) fn non_ram(project: Option<&Project>) -> Option<&'static str> {
     if project.is_some_and(|p| p.manifest.memory.iter().any(|r| r.kind == MemoryKind::Mmio)) {
         Some("project declares MMIO; ordinary memory operations may share device or bus state")
-    } else { fallback }
+    } else { None }
 }
 
 #[derive(Serialize)]
@@ -131,6 +131,7 @@ pub(crate) struct Report<'a> {
     direction: Direction,
     seed: &'a str,
     seed_sites: Vec<Location>,
+    pc_provenance_note: Option<&'static str>,
     memory_policy: &'static str,
     memory_contract: String,
     memory_policy_reason: &'static str,
@@ -212,24 +213,30 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
             let original_source = discovery.provenance.get(&entry);
             let recovered: BTreeSet<_> = discovery.indirect_jumps(entry).iter()
                 .flat_map(|jump| jump.block.into_iter().chain(jump.residual)).collect();
+            let recovered_sources: BTreeSet<_> = recovered.iter().filter_map(|&id| {
+                original_source?.get(&Site::Term(id)).map(|bundle| bundle.as_ptr())
+            }).collect();
             let folded = discovery.folded_computed_calls(entry);
             let folded_sources: BTreeSet<_> = folded.iter().filter_map(|&(id, _)| {
                 original_source?.get(&Site::Term(id)).map(|bundle| bundle.as_ptr())
             }).collect();
             for (n, b) in function.blocks.iter().enumerate() {
                 let id = BlockId(n as u32);
-                if machine_return(id) { continue; }
+                if found_frame.machine_returns.contains_key(&id) { continue; }
                 let site = Site::Term(id);
                 if pc.is_some_and(|at| !pc_matches(site, at)) { continue; }
+                let recovered = if canonical { recovered.contains(&id) } else {
+                    source.get(&site).is_some_and(|bundle| recovered_sources.contains(&bundle.as_ptr()))
+                };
                 let target = match &b.term {
-                    Term::IndirectJump { target, .. } => !matches!(target, Operand::Imm(_)) || canonical && recovered.contains(&id),
+                    Term::IndirectJump { context, target } => !matches!((context, target), (Operand::Imm(_), Operand::Imm(_))) || recovered,
                     Term::Call { target, context, .. } => !matches!((target, context), (Operand::Imm(_), Operand::Imm(_)))
                         || if canonical { folded.binary_search_by_key(&id, |(block, _)| *block).is_ok() }
                            else { source.get(&site).is_some_and(|bundle| folded_sources.contains(&bundle.as_ptr())) },
                     Term::BranchIf { .. } | Term::Jump(_) | Term::Return(_) | Term::TrapExit(_) => false,
                 };
                 if target { seed_site(site, Seed::TransferTarget(id)); }
-                else if canonical && recovered.contains(&id) && matches!(b.term, Term::BranchIf { .. } | Term::Jump(_)) {
+                else if recovered && matches!(b.term, Term::BranchIf { .. } | Term::Jump(_)) {
                     seed_site(site, Seed::Site(site));
                 }
             }
@@ -285,6 +292,8 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
         entry_memory, other_input_regs, entry_host_state } = slice;
     Ok(Report {
         entry: entry.into(), function: name, direction: query.direction, seed: &query.spec,
+        pc_provenance_note: matches!(query.selector, Selector::Pc(_)).then_some(
+            "PC selection uses surviving memory, control and effect provenance; pure operations and register accesses from that instruction may have no separate PC mapping."),
         memory_policy_reason: generic_reason.unwrap_or("ABI-private locals and ordinary RAM"),
         fixed_return_link_bits: sites.iter().filter_map(|site| match *site {
             Site::Term(block) => found_frame.fixed_return_link_bit(block).map(|bit| (block, bit)),
@@ -326,8 +335,9 @@ impl Report<'_> {
         writeln!(out, "view={}; memory_policy={}; memory_contract={}; frame_contract={}; aligned_loads={}",
             self.view, self.memory_policy, self.memory_contract, self.frame_contract, self.assume_aligned_loads)?;
         writeln!(out, "memory_policy_reason={}", self.memory_policy_reason)?;
+        if let Some(note) = self.pc_provenance_note { writeln!(out, "{note}")?; }
         for &(block, bit) in &self.fixed_return_link_bits {
-            writeln!(out, "bb{} return premise: incoming link bit = {}", block.0, u8::from(bit))?;
+            writeln!(out, "bb{} is a return only if the incoming link bit is {}", block.0, u8::from(bit))?;
         }
         writeln!(out, "image_contract={}", self.image_contract)?;
         writeln!(out, "scope: {} of {} blocks; {} of {} sites", self.retained_blocks.len(), self.total_blocks,

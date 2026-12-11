@@ -716,6 +716,9 @@ impl Builder {
                 Term::Jump(_) => (),
             }
             let selector = b.selector(block);
+            // Passing a value is a use at the transfer itself, but does not
+            // make sibling edge arguments dependencies of a branch condition.
+            let mut edge_use = None;
             for edge in body.term.edges() {
                 let dest = edge.block.0 as usize;
                 if !reaches_exit[dest] {
@@ -730,6 +733,17 @@ impl Builder {
                 for (param, arg) in params.iter().zip(&edge.args) {
                     let node = b.graph.values[&param.id];
                     b.operand(node, arg)?;
+                    if matches!(arg, Operand::Value(_)) {
+                        let observation = match edge_use {
+                            Some(id) => id,
+                            None => {
+                                let id = b.node(Label::Site(Site::Term(BlockId(block as u32)), SiteKind::Plain))?;
+                                edge_use = Some(id);
+                                id
+                            }
+                        };
+                        b.operand(observation, arg)?;
+                    }
                     // Selecting this argument depends on the predecessor edge, even if
                     // the arm contains no instructions and the join postdominates it.
                     b.edge(node, selector)?;

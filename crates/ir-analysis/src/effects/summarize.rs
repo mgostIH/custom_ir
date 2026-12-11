@@ -330,6 +330,15 @@ pub fn summarize_with_memory(
         .map(|run| run.effects)
 }
 
+/// Summarize a report view whose detached body is an observation root, never a
+/// machine callee. The original, callable entry remains a separate body.
+pub fn summarize_detached(
+    functions: &BTreeMap<Address, Function>, analysis: &Analysis, abi: &Abi<'_>, memory: MemoryContract, detached: Address,
+) -> Result<BTreeMap<Address, Effects>, String> {
+    summarize_bodies(functions, analysis, abi, None, &Transfers::default(), None, (memory, Some(detached)))
+        .map(|run| run.effects)
+}
+
 pub(super) struct Run<'a> {
     pub(super) effects: BTreeMap<Address, Effects>,
     pub(super) calls: Vec<Vec<Call<'a>>>,
@@ -346,12 +355,25 @@ pub(super) fn summarize_impl<'a>(
     sources: Option<&BTreeMap<Address, Provenance>>,
     memory: MemoryContract,
 ) -> Result<Run<'a>, String> {
+    summarize_bodies(functions, analysis, abi, imports, transfers, sources, (memory, None))
+}
+
+fn summarize_bodies<'a>(
+    functions: &BTreeMap<Address, Function>,
+    analysis: &'a Analysis,
+    abi: &Abi<'_>,
+    imports: Option<Imports<'_>>,
+    transfers: &Transfers,
+    sources: Option<&BTreeMap<Address, Provenance>>,
+    (memory, detached): (MemoryContract, Option<Address>),
+) -> Result<Run<'a>, String> {
     let keep_origins = imports.is_none();
     let may_project = !analysis.declared_noreturn.is_empty() || imports.is_some_and(Imports::has_pruned_footprints);
     if abi.pointer_width.bits() > 64 {
         return Err("effect summary pointer width exceeds 64 bits".into());
     }
-    let indices: BTreeMap<_, _> = functions.keys().copied().zip(0..).collect();
+    let indices: BTreeMap<_, _> = functions.keys().copied().enumerate()
+        .filter_map(|(i, key)| (Some(key) != detached).then_some((key, i))).collect();
     let mut budget = Budget(MAX_WORK);
     for (&key, f) in functions {
         ir_core::verify::verify(f).map_err(|e| format!("{key:?}: {e}"))?;

@@ -2956,7 +2956,7 @@ fn x86_build(code: &[(u64, &[u8])], roots: &[(u64, &str)]) -> Result<Vec<Functio
         discover_scoped(&[entry], &arch_x86::SYSV, &[], limits, |_, at| {
             let Some(&(_, bytes)) = code.iter().find(|(pc, _)| x86(*pc) == at) else { return Ok(None) };
             lifter.lift(Window { address: at, bytes }).map(Some)
-        }, None, ir_analysis::discover::Tails { starts: &starts, contract: Default::default() })
+        }, None, ir_analysis::discover::Tails { starts: &starts, ..ir_analysis::discover::Tails::REFUSED })
     })?;
     Ok(functions)
 }

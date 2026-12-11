@@ -820,7 +820,8 @@ pub(super) fn tail_target(input: &Input<'_>, entry: Address, id: BlockId, contex
             (lo == hi).then_some(lo)
         }
     };
-    Some(Address { context: ContextId(u32::try_from(constant(context)?).ok()?), pc: constant(target)? })
+    let address = Address { context: ContextId(u32::try_from(constant(context)?).ok()?), pc: constant(target)? };
+    input.supplements.residual_entry.is_none_or(|(detached, _)| address != detached).then_some(address)
 }
 
 fn call_transfer(
