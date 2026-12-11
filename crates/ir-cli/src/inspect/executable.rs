@@ -304,7 +304,10 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
                 initial_data: if indexing { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
                 local_tables: Some(local_tables),
-            }, |root, at| elf_decode(&image, root, at, &lifter))
+            }, |root, at| {
+                if indexing { elf_decode(&image, root, at, &lifter) }
+                else { image.decode(at, None, &lifter) }
+            })
         }
         Kind::Pe => {
             let mut image = pe::Executable::load(&bytes, options.base)?;

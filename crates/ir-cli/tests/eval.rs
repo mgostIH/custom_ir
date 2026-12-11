@@ -297,20 +297,22 @@ fn frame_arguments_share_offsets_without_fabricating_contents() {
 
     fixture.rewrite_index(|archive| {
         let caller = archive.functions.iter_mut().find(|f| f.name == "caller_alias_frame").expect("alias caller");
-        let arg = caller.calls[0].args.iter_mut().find(|arg| arg.register == 6).expect("rsi evidence");
+        let call = caller.calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
+        let arg = call.args.iter_mut().find(|arg| arg.register == 6).expect("rsi evidence");
         arg.value = ir_index::CallArgValue::Frame { off: 1 << 20 };
     });
     let wide = run("alias_frame");
     assert_eq!(wide["call_sites"][0]["verdict"]["kind"], "Skipped");
-    assert!(wide["call_sites"][0]["verdict"]["reason"].as_str().expect("skip reason").contains("shared scratch buffer cap"));
+    assert!(wide["call_sites"][0]["verdict"]["reason"].as_str().expect("skip reason").contains("callee-SP-relative"));
 }
 
 #[test]
-fn frame_arguments_preserve_caller_entry_stack_alignment_residue() {
+fn frame_arguments_with_unverified_offsets_are_skipped() {
     let fixture = Fixture::new(true);
     fixture.rewrite_index(|archive| {
         let caller = archive.functions.iter_mut().find(|f| f.name == "caller_alias_frame").expect("alias caller");
-        for arg in &mut caller.calls[0].args {
+        let call = caller.calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
+        for arg in &mut call.args {
             if let ir_index::CallArgValue::Frame { off } = &mut arg.value {
                 *off = if arg.register == arch_x86::SYSV.args[0].0 { -7 } else { 9 };
             }
@@ -318,13 +320,8 @@ fn frame_arguments_preserve_caller_entry_stack_alignment_residue() {
     });
     let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "alias_frame"]);
     let row = &run["call_sites"][0];
-    assert_eq!(row["verdict"]["kind"], "Returned", "{row}");
-    let address = |name| row["buffers"][name]["address"].as_u64().expect("frame argument address");
-    let (a, b) = (address("frame_arg_rdi"), address("frame_arg_rsi"));
-    assert_eq!(b - a, 16);
-    assert_eq!((a + 7) % 16, 8);
-    assert_eq!((b - 9) % 16, 8);
-    assert_eq!(row["buffers"]["frame_arg_rsi"]["preview"]["hex"], "37");
+    assert_eq!(row["verdict"]["kind"], "Skipped", "{row}");
+    assert!(row["verdict"]["reason"].as_str().expect("skip reason").contains("callee-SP-relative"));
 }
 
 #[test]
@@ -366,7 +363,7 @@ fn writable_elf_relro_is_initial_data_not_default_immutable_memory() {
 #[test]
 fn fully_bound_relro_requires_every_relocation_to_resolve() {
     let fixture = Fixture::new(false);
-    let args = ["--entry", "decrypt", "--reg", "rdi=0x402000", "--reg", "rsi=6", "--reg", "rdx=0x5a", "--buf", "rcx=6"];
+    let args = ["--base", "0", "--entry", "decrypt", "--reg", "rdi=0x402000", "--reg", "rsi=6", "--reg", "rdx=0x5a", "--buf", "rcx=6"];
     for (tag, flag) in [(24, 0), (30, 8), (0x6fff_fffb, 1)] {
         fs::write(&fixture.elf, fixture::eager_relro(tag, flag, false)).expect("full RELRO ELF");
         let run = fixture.checked(&args);
@@ -378,6 +375,61 @@ fn fully_bound_relro_requires_every_relocation_to_resolve() {
     assert_eq!(run["verdict"]["kind"], "UnmappedRead", "{run}");
     let run = fixture.checked(&[&args[..], &["--include-initial-data"]].concat());
     assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+}
+
+#[test]
+fn interpreterless_eager_elf_does_not_promote_relro() {
+    let fixture = Fixture::new(false);
+    for kind in [2, 3] {
+        let mut bytes = fixture::eager_relro(0x6fff_fffb, 1, false);
+        bytes[16] = kind;
+        bytes[56] = 5;
+        fs::write(&fixture.elf, bytes).expect("interpreterless fixture");
+        let mut args = vec!["--entry", "read_frame", "--reg", "rdi=0x402000"];
+        if kind == 3 { args.extend(["--base", "0"]); }
+        assert_eq!(fixture.checked(&args)["verdict"]["kind"], "UnmappedRead");
+    }
+}
+
+#[test]
+fn full_relro_snapshot_merges_only_matching_bytes_and_never_advises_opt_in() {
+    let fixture = Fixture::new(false);
+    let bytes = fixture::eager_relro(24, 0, false);
+    fs::write(&fixture.elf, &bytes).expect("PIE fixture");
+    let default = fixture.checked(&["--base", "0", "--entry", "read_frame", "--reg", "rdi=0x4020c8"]);
+    assert_eq!(default["verdict"]["kind"], "UnmappedRead", "on-disk DT_DEBUG must not be used: {default}");
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let trace = fixture.dir.join("relro.json");
+    let args = ["--snapshot", text(&trace), "--snapshot-id", "live"];
+    let write = |pointer: &str, data: String| fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,
+        "module_base":0,"records":[{"kind":"snapshot","id":"live","entry_rva":"0x4012a0",
+        "regs":{"rsp":"0x800008","rdi":pointer},"memory":[
+            {"addr":"0x402000","bytes_hex":data,"writable":false},
+            {"addr":"0x800008","bytes_hex":"1000400000000000","writable":true}
+        ]}]}).to_string()).expect("write trace");
+    write("0x402000", format!("{:02x}", bytes[0x2000]));
+    assert_eq!(fixture.checked(&args)["final_regs"]["rax"], format!("{:#x}", bytes[0x2000]));
+    write("0x403000", format!("{:02x}", bytes[0x2000]));
+    let missing = fixture.checked(&args);
+    assert_eq!(missing["verdict"]["kind"], "UnmappedRead");
+    assert!(missing["verdict"]["detail"].is_null(), "{missing}");
+    write("0x402000", "ff".into());
+    let mismatch = fixture.eval(&args);
+    assert!(!mismatch.status.success() && String::from_utf8_lossy(&mismatch.stderr).contains("modified bytes"));
+}
+
+#[test]
+fn ordinary_elf_inspection_follows_direct_cold_paths() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    bytes[0x1000..0x1009].copy_from_slice(&[0x48, 0x83, 0xec, 8, 0xe9, 0x77, 3, 0, 0]);
+    bytes[0x1380..0x138a].copy_from_slice(&[0xb8, 42, 0, 0, 0, 0x48, 0x83, 0xc4, 8, 0xc3]);
+    fs::write(&fixture.elf, bytes).expect("cold fragment");
+    let ir = fixture.dir.join("cold.ir");
+    let out = fixture::invoke(&["elf", text(&fixture.elf), "--symbol", "first_caller", "--export-ir", text(&ir)]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = fs::read_to_string(ir).expect("lifted cold fragment");
+    assert!(ir.contains("write_reg[0, bv64] 42:bv64"), "{ir}");
 }
 
 #[test]

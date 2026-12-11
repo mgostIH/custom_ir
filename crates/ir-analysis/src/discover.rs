@@ -1150,35 +1150,32 @@ impl Local {
                         }
                         let scan = input.tails.local_tables.and_then(|policy| {
                             let table = defs.local_table(context, target, input.abi.pointer_width)?;
-                            let starts = instruction_starts.get_or_insert_with(|| (policy.instruction_starts)(self.entry));
+                            let starts = instruction_starts.get_or_insert_with(|| (policy.instruction_starts)(self.entry)).as_ref()?;
+                            let end = (policy.data_end)(table.base)?;
                             let is_local = |at: Address| at.context == self.entry.context
-                                && starts.as_ref().is_some_and(|pcs| pcs.binary_search(&at.pc).is_ok())
+                                && starts.binary_search(&at.pc).is_ok()
                                 && (at == self.entry || !(input.tails.starts)(at));
-                            (!found.exhaustive || !found.targets.iter().copied().all(is_local)).then_some((policy, table))
+                            (!found.exhaustive || !found.targets.iter().copied().all(is_local)).then_some((starts, end, table))
                         });
-                        if let Some((policy, table)) = scan {
+                        if let Some((starts, end, table)) = scan {
                             let others = table_bases.get_or_insert_with(|| {
                                 linked.function.blocks.iter().filter_map(|block| {
                                     let Term::IndirectJump { context, target } = &block.term else { return None };
                                     Some(defs.local_table(context, target, input.abi.pointer_width)?.base)
                                 }).collect::<BTreeSet<_>>()
                             });
-                            if let Some(starts) = instruction_starts.as_ref().and_then(Option::as_ref)
-                                && let Some(end) = (policy.data_end)(table.base)
-                            {
-                                use std::ops::Bound::{Excluded, Unbounded};
-                                let end = others.range((Excluded(table.base), Unbounded)).next().map_or(end, |&next| end.min(next));
-                                // Keep the original computed transfer for every value not guarded.
-                                // Never infer a bound from where the physical prefix stops.
-                                for slot in table.slots(&input.image, end) {
-                                    let Some(target) = table.target(&input.image, slot).filter(|at| {
-                                        at.context == self.entry.context && starts.binary_search(&at.pc).is_ok()
-                                            && (*at == self.entry || !(input.tails.starts)(*at))
-                                            && !input.observed.is_external(source, *at)
-                                    }) else { break };
-                                    if !self.candidate(input, &mut round, &mut exit, target, EdgeEvidence::RomStatic { exhaustive: false })? {
-                                        break;
-                                    }
+                            use std::ops::Bound::{Excluded, Unbounded};
+                            let end = others.range((Excluded(table.base), Unbounded)).next().map_or(end, |&next| end.min(next));
+                            // Keep the original computed transfer for every value not guarded.
+                            // Never infer a bound from where the physical prefix stops.
+                            for slot in table.slots(&input.image, end) {
+                                let Some(target) = table.target(&input.image, slot).filter(|at| {
+                                    at.context == self.entry.context && starts.binary_search(&at.pc).is_ok()
+                                        && (*at == self.entry || !(input.tails.starts)(*at))
+                                        && !input.observed.is_external(source, *at)
+                                }) else { break };
+                                if !self.candidate(input, &mut round, &mut exit, target, EdgeEvidence::RomStatic { exhaustive: false })? {
+                                    break;
                                 }
                             }
                         } else {
@@ -1580,7 +1577,7 @@ fn signed_relative_table_requires_a_selector_bound_for_exhaustive_evidence() -> 
     use arch_common::Lifter;
     let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
     let lifter = arch_x86::assume_canonical_memory_and_control_targets();
-    for bounded in [false, true] {
+    for (bounded, extent_known) in [(false, true), (true, true), (true, false)] {
         let mut bytes = vec![0x48, 0x8d, 0x15, 0xf9, 0x0f, 0, 0]; // lea rdx,[0x2000]
         if bounded { bytes.extend([0x83, 0xe0, 1]); } // and eax,1
         bytes.extend([0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xd0, 0xff, 0xe0]); // signed load, add, jmp
@@ -1594,7 +1591,7 @@ fn signed_relative_table_requires_a_selector_bound_for_exhaustive_evidence() -> 
             lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
         }, None, Tails {
             local_tables: Some(LocalTables {
-                instruction_starts: &|_| Some(arch_x86::instruction_starts(&bytes, entry.pc).collect()),
+                instruction_starts: &|_| extent_known.then(|| arch_x86::instruction_starts(&bytes, entry.pc).collect()),
                 data_end: &|_| Some(0x2008),
             }),
             ..Tails::REFUSED

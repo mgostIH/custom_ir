@@ -84,10 +84,15 @@ pub fn image() -> Vec<u8> {
     displacement(&mut mutation, mutate, DATA);
     mutation.push(0xc3);
     let frame_read = TEXT + 0x2a0;
-    let frame_alias = TEXT + 0x2b0;
+    let frame_alias = TEXT + 0x370;
     let frame_caller = |pc: u64, target: u64| {
         let mut code = vec![0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0x3c, 0x24, // sub rsp,40; lea rdi,[rsp]
-            0x48, 0x8d, 0x74, 0x24, 0x10, 0xe8]; // lea rsi,[rsp+16]; call rel32
+            0x48, 0x8d, 0x74, 0x24, 0x10]; // lea rsi,[rsp+16]
+        if target == frame_alias {
+            code.push(0xe8);
+            displacement(&mut code, pc, noop); // Preserve both volatile argument registers.
+        }
+        code.push(0xe8);
         displacement(&mut code, pc, target);
         code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
         code
@@ -117,7 +122,9 @@ pub fn image() -> Vec<u8> {
         (TEXT + 0x280, "undefined_branch", vec![0x0f, 0xaf, 0xc7, 0x74, 1, 0xc3, 0xc3]), // imul makes ZF undefined
         (frame_read, "read_frame", vec![0x0f, 0xb6, 0x07, 0xc3]), // movzx eax,byte [rdi]; ret
         (frame_read, "load_frame_alias", vec![]),
-        (frame_alias, "alias_frame", vec![0xc6, 0x47, 0x10, 0x37, 0x0f, 0xb6, 0x06, 0x48, 0x29, 0xfe, 0xc3]),
+        (frame_alias, "alias_frame", vec![
+            0x48, 0x8d, 0x44, 0x24, 0x18, 0x48, 0x39, 0xc6, 0x75, 0x0a, // require rsi == entry rsp+24
+            0xc6, 0x47, 0x10, 0x37, 0x0f, 0xb6, 0x06, 0x48, 0x29, 0xfe, 0xc3]),
         (TEXT + 0x2c0, "caller_alias_frame", frame_caller(TEXT + 0x2c0, frame_alias)),
         (TEXT + 0x2e0, "caller_read_frame", frame_caller(TEXT + 0x2e0, frame_read)),
         (TEXT + 0x300, "backward_stop", vec![0xeb, 4, 0x48, 0x83, 0xc0, 1, 0xeb, 0xfa]),
@@ -182,14 +189,17 @@ pub fn image_after_opaque_call() -> Vec<u8> {
 #[allow(dead_code, reason = "only the eval integration suite uses this variant")]
 pub fn eager_relro(tag: u64, flag: u64, unresolved: bool) -> Vec<u8> {
     let mut image = image();
-    image[56..58].copy_from_slice(&5u16.to_le_bytes());
+    image[16] = 3; // ET_DYN
+    image[56..58].copy_from_slice(&6u16.to_le_bytes());
     let segment = 64 + 56;
     u32_at(&mut image, segment + 4, 6);
     u64_at(&mut image, segment + 32, 0x1000);
     u64_at(&mut image, segment + 40, 0x1000);
     u64_at(&mut image, 0x3488, 3);
+    let interpreter = b"/lib64/ld-linux-x86-64.so.2\0";
     for (i, kind, file, pc, size) in [(3, 0x6474_e552, 0x2000, RODATA, 0x1000),
-        (4, 2, 0x2080, RODATA + 0x80, 0x50)]
+        (4, 2, 0x2080, RODATA + 0x80, 0x60),
+        (5, 3, 0x2200, RODATA + 0x200, interpreter.len() as u64)]
     {
         let at = 64 + i * 56;
         u32_at(&mut image, at, kind);
@@ -198,7 +208,8 @@ pub fn eager_relro(tag: u64, flag: u64, unresolved: bool) -> Vec<u8> {
         u64_at(&mut image, at + 32, size);
         u64_at(&mut image, at + 40, size);
     }
-    for (i, (kind, value)) in [(tag, flag), (7, RODATA + 0xe0), (8, 24), (9, 24)].into_iter().enumerate() {
+    image[0x2200..0x2200 + interpreter.len()].copy_from_slice(interpreter);
+    for (i, (kind, value)) in [(tag, flag), (7, RODATA + 0xe0), (8, 24), (9, 24), (21, 0)].into_iter().enumerate() {
         u64_at(&mut image, 0x2080 + i * 16, kind);
         u64_at(&mut image, 0x2088 + i * 16, value);
     }

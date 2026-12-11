@@ -109,6 +109,7 @@ struct Relocation {
 struct DynamicSymbol {
     name: String,
     undefined: bool,
+    absolute: bool,
     weak: bool,
     /// An indirect function: the loader writes what its resolver returns.
     indirect: bool,
@@ -188,6 +189,7 @@ impl Executable {
         let mut writable = Vec::new();
         let mut relro = None;
         let mut dynamic = None;
+        let mut interpreter = false;
         let mut unwind_header = None;
         for ph in ph {
             let (vaddr, memsz, filesz) = (ph.p_vaddr(endian), ph.p_memsz(endian), ph.p_filesz(endian));
@@ -228,6 +230,10 @@ impl Executable {
                 }
                 elf::PT_GNU_RELRO if memsz != 0 => relro = Some((place(vaddr, memsz)?, memsz)),
                 elf::PT_DYNAMIC if memsz != 0 => dynamic = Some((place(vaddr, memsz)?, memsz)),
+                elf::PT_INTERP => {
+                    let name = ph.data(endian, bytes).map_err(|_| "ELF interpreter is outside the file")?;
+                    interpreter = name.strip_suffix(&[0]).is_some_and(|s| !s.is_empty() && !s.contains(&0));
+                }
                 elf::PT_GNU_EH_FRAME if memsz != 0 => unwind_header = Some((place(vaddr, memsz)?, memsz)),
                 _ => {}
             }
@@ -285,21 +291,24 @@ impl Executable {
             eval_readonly: Vec::new(),
             rtti_import_vptrs: BTreeMap::new(),
         };
-        let (holes, slots, bind_now) = image.relocate(dynamic, end)?;
+        let (mut holes, slots, bind_now) = image.relocate(dynamic, end)?;
         let mut full_relro = None;
         if let Some((start, len)) = relro
             // The Linux loader protects only through the last full page.
             && let end = (start + len) & !0xfff
             && start < end
+            && interpreter
             && bind_now
             && writable.iter().any(|&(lo, hi)| lo <= start && end <= hi)
             && !holes.iter().any(|&(lo, hi)| lo < start + len && start < hi)
         {
             full_relro = Some((start, end));
         }
+        // The loader may update dynamic words without a relocation record.
+        holes.extend(dynamic.map(|(start, len)| (start, start + len)));
         writable_sections.extend(holes.iter().copied());
         image.eval_readonly = immutable(immutable(readonly.clone(), &writable_sections)
-            .into_iter().chain(full_relro).collect(), &[]);
+            .into_iter().chain(full_relro).collect(), &holes);
         readonly.extend(full_relro);
         // The index has a separate startup-binding contract for PLT slots.
         // It must not bypass the admission rule for any byte in GNU_RELRO.
@@ -397,6 +406,7 @@ impl Executable {
             Ok(Some(DynamicSymbol {
                 name: name.to_owned(),
                 undefined: section == u64::from(elf::SHN_UNDEF.0),
+                absolute: section == u64::from(elf::SHN_ABS.0),
                 weak: info >> 4 == elf::STB_WEAK.0,
                 indirect: info & 0xf == elf::STT_GNU_IFUNC.0,
                 value: field(8..16),
@@ -416,7 +426,7 @@ impl Executable {
         }
         // Strong imports, each at an address of its own above the image, by name.
         let names: BTreeSet<&str> = relocations.iter().filter_map(|r| r.symbol.as_ref())
-            .filter(|s| s.undefined && !s.weak && !s.name.is_empty()).map(|s| s.name.as_str()).collect();
+            .filter(|s| s.undefined && !s.weak && !s.indirect && !s.name.is_empty()).map(|s| s.name.as_str()).collect();
         let first = end.checked_add(1 << 20).map(|a| a & !((1 << 20) - 1)).ok_or("no room above the image for imports")?;
         let bound: BTreeMap<String, u64> = names.into_iter().zip(0..).map(|(name, n)| (name.to_owned(), first + n * IMPORT_STRIDE)).collect();
         if bound.values().next_back().is_some_and(|&last| !arch_x86::canonical(last + IMPORT_STRIDE)) {
@@ -424,9 +434,9 @@ impl Executable {
         }
         // A weak import may be null; an indirect function's slot holds what its resolver returns.
         let address = |s: &DynamicSymbol| match (s.undefined, s.weak, s.indirect) {
-            (true, false, _) => bound.get(&s.name).copied(),
-            (false, _, false) => Some(base.wrapping_add(s.value)),
-            (true, true, _) | (false, _, true) => None,
+            (_, _, true) | (true, true, false) => None,
+            (true, false, false) => bound.get(&s.name).copied(),
+            (false, _, false) => Some(if s.absolute { s.value } else { base.wrapping_add(s.value) }),
         };
         let mut holes = Vec::new();
         let mut slots = BTreeMap::new();
@@ -991,6 +1001,29 @@ mod tests {
         assert!(binary.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("not UTF-8").contains("not UTF-8"));
         let mut rel = image(&tags(&[(elf::DT_REL, 0x600), (elf::DT_RELSZ, 16)]), &[]);
         assert!(rel.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("REL").contains("REL relocation tables"));
+        Ok(())
+    }
+
+    #[test]
+    fn undefined_ifunc_is_not_synthesized_and_absolute_symbol_is_not_rebased() -> Result<(), String> {
+        let mut words = tags(&[(elf::DT_RELA, 0x600), (elf::DT_RELASZ, 48), (elf::DT_RELAENT, 24),
+            (elf::DT_SYMTAB, 0x400), (elf::DT_STRTAB, 0x480), (elf::DT_STRSZ, 5), (elf::DT_SYMENT, 24)]);
+        let kind = u64::from(elf::R_X86_64_64.0);
+        words.extend([(0x600, 0x320), (0x608, (1 << 32) | kind), (0x610, 3),
+            (0x618, 0x328), (0x620, (2 << 32) | kind), (0x628, 3)]);
+        let mut ifunc = [0; 24];
+        ifunc[0] = 1;
+        ifunc[4] = 0x1a;
+        let mut absolute = [0; 24];
+        absolute[0] = 3;
+        absolute[4] = 0x11;
+        absolute[6..8].copy_from_slice(&elf::SHN_ABS.0.to_le_bytes());
+        absolute[8..16].copy_from_slice(&0x1234u64.to_le_bytes());
+        let mut loaded = image(&words, &[(0x418, &ifunc), (0x430, &absolute), (0x480, b"\0f\0a\0")]);
+        let (holes, _, _) = loaded.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000)?;
+        assert_eq!(holes, [(BASE + 0x320, BASE + 0x328)]);
+        assert!(loaded.imports.is_empty());
+        assert_eq!(loaded.word(BASE + 0x328), Some(0x1237));
         Ok(())
     }
 

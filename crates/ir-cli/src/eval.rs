@@ -50,9 +50,6 @@ const MAX_INDEX_QUERY_BYTES: usize = 16 << 20;
 const MAX_NAME: usize = 1024;
 const MAX_FUNCTIONS: usize = 64;
 const FRAME_BUFFER: usize = 256;
-// Sandbox scratch backing starts at a 16-byte aligned address. The private
-// binding leaves architectural argument registers free for interior views.
-const SCRATCH_ALIGNMENT: u64 = 16;
 const FRAME_BACKING: RegId = RegId(u16::MAX);
 const FRAME_BACKING_NAME: &str = "caller_frame_backing";
 const IMMUTABLE: &str = "immutable-image-bytes";
@@ -414,9 +411,9 @@ impl<'a, 'e> Guest<'a, 'e> {
         Ok(config)
     }
 
-    fn verdict(&self, verdict: &Verdict, initial_data: bool) -> Value {
+    fn verdict(&self, verdict: &Verdict, can_opt_in: bool) -> Value {
         let mut result = declared_verdict(verdict);
-        if !initial_data
+        if can_opt_in
             && let Verdict::UnmappedRead { addr, size, .. } = verdict
             && let Image::Elf(image) = self.image
             && image.has_initial_data(*addr, *size)
@@ -501,7 +498,8 @@ fn declared_verdict(v: &Verdict) -> Value {
     }
 }
 
-fn preview(bytes: &[u8], limit: usize) -> Value {
+fn preview(bytes: &[u8], limit: usize, counted: bool) -> Value {
+    let counted = counted && bytes.len() <= limit;
     let prefix = &bytes[..bytes.len().min(limit)];
     let BytePreview { hex, utf8, utf16le } = BytePreview::new(prefix, limit);
     let safe = |text: &str| !text.is_empty() && text.chars().all(image_bytes::printable);
@@ -511,13 +509,15 @@ fn preview(bytes: &[u8], limit: usize) -> Value {
         None => utf8.filter(|s| safe(s)),
     };
     let words = prefix.as_chunks::<2>().0;
-    let utf16le = match words.iter().position(|word| *word == [0, 0]) {
-        Some(end) => char::decode_utf16(words[..end].iter().copied().map(u16::from_le_bytes))
-            .collect::<Result<String, _>>().ok().filter(|s| safe(s)),
-        // A complete NUL-terminated UTF-8 string is not also an unterminated
-        // UTF-16 observation just because pairs of its bytes are printable.
-        None if utf8.is_some() && nul == prefix.len().checked_sub(1) => None,
-        None => utf16le.filter(|s| safe(s)),
+    let utf8_padding = utf8.is_some() && nul.is_some_and(|end| {
+        (!counted || prefix.len() - end > 1) && end > 1 && prefix[end..].iter().all(|&b| b == 0)
+    });
+    let utf16le = if utf8_padding { None } else {
+        match words.iter().position(|word| *word == [0, 0]) {
+            Some(end) => char::decode_utf16(words[..end].iter().copied().map(u16::from_le_bytes))
+                .collect::<Result<String, _>>().ok().filter(|s| safe(s)),
+            None => utf16le.filter(|s| safe(s)),
+        }
     };
     json!({"hex":hex, "utf8":utf8, "utf16le":utf16le})
 }
@@ -530,7 +530,7 @@ fn buffers<'a>(run: &SandboxResult<'a>) -> BTreeMap<&'a str, Value> {
         Some((name, json!({"address":buffer.addr, "size":buffer.size,
             "length":bytes.len().min(image_bytes::MAX_LENGTH), "truncated":truncated,
             "stopped_at_uninitialized_byte": !truncated && bytes.len() < buffer.size,
-            "preview":preview(bytes, image_bytes::MAX_LENGTH)})))
+            "preview":preview(bytes, image_bytes::MAX_LENGTH, bytes.len() == buffer.size)})))
     }).collect()
 }
 
@@ -562,7 +562,7 @@ fn memory(run: &SandboxResult<'_>, reg: RegId, name: &str, len: usize, addr_bits
     let bytes = if additional.is_empty() { first } else { &additional };
     json!({"register":name, "address":address, "requested_length":len, "length":bytes.len(),
         "truncated":bytes.len() < len, "stopped_at_uninitialized_byte":stopped_at_uninitialized_byte,
-        "preview":preview(bytes, len)})
+        "preview":preview(bytes, len, bytes.len() == len)})
 }
 
 fn contracts(guest: &Guest<'_, '_>, config: &SandboxConfig, initial_data: bool) -> Value {
@@ -690,12 +690,12 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
     let run = sandbox::evaluate(&body.function, &body.provenance, entry, &cfg, &mut resolver)?;
     let checked = concretize.map(|reg| smt(&guest, &body, entry, &cfg, reg, &mut resolver));
     let inputs = json!({"registers":registrations(&guest, &cfg.initial_regs), "buffers":cfg.buffers.iter().map(|(_, buffer)| {
-        json!({"name":buffer.name, "size":buffer.size, "initial":preview(&buffer.initial_bytes, image_bytes::MAX_LENGTH),
+        json!({"name":buffer.name, "size":buffer.size, "initial":preview(&buffer.initial_bytes, image_bytes::MAX_LENGTH, true),
             "initial_length":buffer.initial_bytes.len()})
     }).collect::<Vec<_>>()});
     let inspected: Vec<_> = inspections.into_iter().map(|(reg, len)| memory(&run, reg.id, reg.name, len, cfg.addr_bits)).collect();
     let mut result = json!({"image_sha1":image.digest(), "entry":Pc::from(entry), "inputs":inputs, "steps":run.steps,
-        "verdict":guest.verdict(&run.verdict, opts.include_initial_data), "final_regs":registrations(&guest, &run.state.registers), "buffers":buffers(&run),
+        "verdict":guest.verdict(&run.verdict, captured.is_none() && !opts.include_initial_data), "final_regs":registrations(&guest, &run.state.registers), "buffers":buffers(&run),
         "inspected_memory":inspected, "contracts":contracts(&guest, &cfg, opts.include_initial_data), "smt_concretization":checked});
     // The stopping address is reported only when execution reached it.
     if run.verdict == Verdict::StoppedAtPc { result["stop_pc"] = json!(cfg.stop_at.map(Pc::from)); }
@@ -783,10 +783,40 @@ fn prepare_capture(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, capture: &ir_
         }
     };
     cfg.captured_return = Some(guest.code_pc(raw, None)?);
+    let mut image_only = Vec::new();
+    for mut image in std::mem::take(&mut cfg.regions) {
+        let base = image.start;
+        let end = base + image.bytes.len() as u64;
+        let first = capture.memory.partition_point(|r| r.addr + r.bytes.len() as u64 <= base);
+        let mut cursor = base;
+        for region in capture.memory[first..].iter().take_while(|r| r.addr < end) {
+            let start = region.addr.max(base);
+            let past = end.min(region.addr + region.bytes.len() as u64);
+            if region.writable || region.bytes[(start - region.addr) as usize..(past - region.addr) as usize]
+                != image.bytes[(start - base) as usize..(past - base) as usize]
+            {
+                return Err(format!("snapshot memory overlaps immutable image at {start:#x} with writable or modified bytes"));
+            }
+            if cursor < start {
+                image_only.push(MemoryRegion { start: cursor,
+                    bytes: image.bytes[(cursor - base) as usize..(start - base) as usize].to_vec(),
+                    writable: image.writable, name: image.name.clone() });
+            }
+            cursor = past;
+        }
+        if cursor < end {
+            if cursor != base {
+                image.bytes.drain(..(cursor - base) as usize);
+                image.start = cursor;
+            }
+            image_only.push(image);
+        }
+    }
+    cfg.regions = image_only;
     let mut remaining = MAX_MAPPED_BYTES - cfg.regions.iter().map(|r| r.bytes.len()).sum::<usize>();
     for region in &capture.memory {
         remaining = remaining.checked_sub(region.bytes.len()).ok_or("snapshot and image exceed the 128 MiB eval cap")?;
-        // The sandbox rejects overlaps, including any attempt to replace immutable bytes.
+        // Matching immutable bytes were removed above, not overridden.
         cfg.regions.push(MemoryRegion { start: region.addr, bytes: region.bytes.clone(), writable: region.writable,
             name: "captured-memory".into() });
     }
@@ -909,10 +939,20 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
     let (mut steps, mut returned, mut skipped) = (0, 0, 0);
     sites.call_sites.sort_by_key(|s| (s.caller, s.call_pc));
     let omitted = sites.call_sites.len().saturating_sub(opts.max_sites);
+    let mut caller_layout = None;
     for site in sites.call_sites.into_iter().take(opts.max_sites) {
         cfg.initial_regs.retain(|id, _| guest.lifter.register(*id).is_none());
         cfg.buffers.clear();
         cfg.buffer_aliases.clear();
+        cfg.stack_buffer = None;
+        if caller_layout.as_ref().is_none_or(|(caller, _)| *caller != site.caller) {
+            caller_layout = Some((site.caller, None));
+        }
+        let (_, layout) = caller_layout.as_mut().expect("current caller");
+        if site.args.iter().any(|arg| matches!(arg.value, CallArgValue::Frame { .. })) && layout.is_none() {
+            *layout = Some(stack_layout(&guest, site.caller.into()).unwrap_or_default());
+        }
+        let layout = layout.as_ref().and_then(|sites| sites.get(&site.call_pc));
         cfg.max_steps = opts.max_steps.min(opts.max_total_steps - steps);
         let provenance = match callers.entry(site.caller) {
             std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
@@ -927,10 +967,10 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         let eligibility = if cfg.max_steps == 0 {
             Err("total step budget exhausted".into())
         } else if let Some(target) = &target {
-            site_inputs(&guest, &mut cfg, &target.function.inputs, &site)
+            site_inputs(&guest, &mut cfg, &target.function.inputs, &site, layout)
         } else {
             match &lifted_inputs {
-                Some(Ok(inputs)) => site_inputs(&guest, &mut cfg, inputs, &site),
+                Some(Ok(inputs)) => site_inputs(&guest, &mut cfg, inputs, &site, layout),
                 Some(Err(error)) => Err(format!("cannot establish required arguments: {error}")),
                 None => Ok(()),
             }
@@ -945,7 +985,7 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
                 steps += run.steps;
                 returned += usize::from(run.verdict == Verdict::Returned);
                 row["steps"] = json!(run.steps);
-                row["verdict"] = guest.verdict(&run.verdict, opts.include_initial_data);
+                row["verdict"] = guest.verdict(&run.verdict, !opts.include_initial_data);
                 row["output_regs"] = json!(registrations(&guest, &run.state.registers));
                 let buffers = buffers(&run);
                 if let Some(buffer) = buffers.values().next() { row["preview"] = buffer["preview"].clone(); }
@@ -965,7 +1005,60 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
             "max_steps":opts.max_steps, "max_total_steps":opts.max_total_steps, "max_sites":opts.max_sites}}))
 }
 
-fn site_inputs(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, required: &[u16], site: &Site) -> Result<(), String> {
+type StackLayout = BTreeMap<RegId, (i64, usize)>;
+
+/// Exact writes of a closed leaf, including volatile guest registers.
+fn leaf_writes(guest: &Guest<'_, '_>, entry: Address) -> Option<BTreeSet<RegId>> {
+    use ir_analysis::frame::{FrameContract, recover_at};
+    use ir_core::ast::{BlockId, Op, Term, TrapReason};
+    use ir_core::memory::{MemoryContract, RegisterEffect};
+    let body = eval_lift::body(entry, guest.abi.pointer_width, guest.x86(), |at| guest.decode_machine(entry, at)).ok()??;
+    let frame = recover_at(&body.function, guest.abi, FrameContract::AbiPrivateLocals, entry.context).ok()?;
+    let mut writes = BTreeSet::new();
+    for (n, block) in body.function.blocks.iter().enumerate() {
+        if matches!(block.term, Term::Call { .. } | Term::TrapExit(TrapReason::Unimplemented))
+            || matches!(block.term, Term::IndirectJump { .. }) && !frame.machine_returns.contains_key(&BlockId(n as u32))
+        { return None; }
+        for inst in &block.insts {
+            if let Op::WriteReg(reg, _) = inst.op {
+                writes.insert(reg);
+            } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber
+                && !(matches!(inst.op, Op::Trap(_)) && matches!(block.term, Term::TrapExit(_)))
+            { return None; }
+        }
+    }
+    Some(writes)
+}
+
+fn stack_layout(guest: &Guest<'_, '_>, entry: Address) -> Result<BTreeMap<Pc, StackLayout>, String> {
+    use ir_analysis::{extract::destination, frame::recover_call_frame};
+    use ir_core::{ast::{BlockId, Term}, provenance::Site};
+    let mut sites = BTreeMap::new();
+    let Some(body) = eval_lift::body(entry, guest.abi.pointer_width, guest.x86(), |at| guest.decode_machine(entry, at))?
+        else { return Ok(sites) };
+    let callees: BTreeSet<_> = body.function.blocks.iter().filter_map(|block| destination(&block.term))
+        .filter(|&target| target != entry).take(MAX_FUNCTIONS).collect();
+    let writes: BTreeMap<_, _> = callees.into_iter().filter_map(|target| Some((target, leaf_writes(guest, target)?))).collect();
+    let kept = |term: &Term, reg| destination(term).and_then(|at| writes.get(&at)).is_some_and(|writes| !writes.contains(&reg));
+    let frame = recover_call_frame(&body.function, guest.abi, entry.context, &kept)?;
+    let adjust = i64::from(guest.abi.call_return_stack_adjust);
+    for (n, block) in body.function.blocks.iter().enumerate() {
+        if !matches!(block.term, Term::Call { .. }) { continue; }
+        let id = BlockId(n as u32);
+        let Some(sp) = frame.call_stack_pointer(id) else { continue };
+        if sp.wrapping_add(2 * adjust).rem_euclid(i64::from(guest.abi.stack_alignment)) != 0 { continue; }
+        let Some(at) = body.provenance.get(&Site::Term(id)).and_then(|bundle| bundle.last()) else { continue };
+        let args = frame.call_stack_arguments(id).iter().filter_map(|&(reg, off)| {
+            let delta = off.checked_sub(sp)?.checked_sub(adjust)?;
+            Some((reg, (off, usize::try_from(delta).ok()?)))
+        }).collect();
+        sites.entry(Pc::from(at.address)).and_modify(|args: &mut StackLayout| args.clear()).or_insert(args);
+    }
+    Ok(sites)
+}
+
+fn site_inputs(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, required: &[u16], site: &Site,
+    layout: Option<&StackLayout>) -> Result<(), String> {
     for id in required.iter().copied().map(RegId).filter(|&id| guest.abi.is_arg_register(id)) {
         if !site.args.iter().any(|arg| arg.register == id.0) {
             return Err(format!("missing indexed value for required argument {}", guest.reg_name(id)?));
@@ -978,7 +1071,10 @@ fn site_inputs(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, required: &[u16],
         match arg.value {
             CallArgValue::Const { v } => { cfg.initial_regs.insert(reg.id, number(reg, v)?); }
             CallArgValue::Frame { off } if guest.abi.args.contains(&reg.id) => {
-                frames.push((off, reg));
+                let delta = layout.and_then(|args| args.get(&reg.id)).filter(|&&(actual, _)| actual == off)
+                    .map(|&(_, delta)| delta)
+                    .ok_or_else(|| format!("no exact callee-SP-relative placement for caller-frame argument {}", reg.name))?;
+                frames.push((delta, reg));
             }
             value @ (CallArgValue::Frame { .. } | CallArgValue::GlobalWord { .. } | CallArgValue::Param { .. }) => {
                 if required.contains(&reg.id.0) {
@@ -987,21 +1083,16 @@ fn site_inputs(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, required: &[u16],
             }
         }
     }
-    frames.sort_unstable_by_key(|&(off, reg)| (off, reg.id));
-    if let Some(&(base, _)) = frames.first() {
-        let end = frames.last().expect("nonempty caller frame").0;
-        let adjust = u64::from(guest.abi.call_return_stack_adjust);
-        let align = u64::from(guest.abi.stack_alignment).max(SCRATCH_ALIGNMENT).max(adjust * 2);
-        let entry_residue = (align - adjust) % align;
-        let padding = (entry_residue as i64).wrapping_add(base).rem_euclid(align as i64) as usize;
-        let delta = usize::try_from(end.abs_diff(base)).ok().filter(|&delta| delta <= MAX_BUFFER - FRAME_BUFFER - padding)
-            .ok_or("caller-frame argument span exceeds the shared scratch buffer cap")?;
+    if let Some(end) = frames.iter().map(|&(delta, _)| delta).max() {
+        let size = end.checked_add(FRAME_BUFFER).filter(|&size| size <= MAX_BUFFER)
+            .ok_or("caller-frame argument span exceeds the shared stack buffer cap")?;
+        cfg.stack_buffer = Some(FRAME_BACKING);
         cfg.buffers.push((FRAME_BACKING, ScratchBufferSpec { name: FRAME_BACKING_NAME.into(), initial_bytes: Vec::new(),
-            size: padding + delta + FRAME_BUFFER, uninitialized: true }));
-        for (off, alias) in frames {
+            size: size.max(usize::from(cfg.stack_home_size)), uninitialized: true }));
+        for (delta, alias) in frames {
             cfg.buffer_aliases.push((alias.id, ScratchBufferAlias {
                 name: format!("frame_arg_{}", alias.name.trim_start_matches('$')),
-                buffer_reg: FRAME_BACKING, offset: padding + off.abs_diff(base) as usize,
+                buffer_reg: FRAME_BACKING, offset: delta,
             }));
         }
     }
@@ -1268,7 +1359,7 @@ fn evaluated_utf16_does_not_relabel_analyst_comments() {
         comment: Some("reviewed site".into()), ..Default::default()
     });
     let result = |bytes: &[u8]| json!({"entry":[0,16],"verdict":{"kind":"Returned"},
-        "inspected_memory":[{"preview":preview(bytes, bytes.len())}]});
+        "inspected_memory":[{"preview":preview(bytes, bytes.len(), true)}]});
     let first = result(&[0x41, 0, 0x2d, 0x4e, 0, 0]);
     assert!(record_overlay(&mut overlay, &first).expect("record evaluated bytes"));
     let note = &overlay.site_notes["0x10@0x10"];
@@ -1279,7 +1370,17 @@ fn evaluated_utf16_does_not_relabel_analyst_comments() {
     assert!(record_overlay(&mut overlay, &result(&[0x2d, 0x4e, 0, 0])).expect("record ambiguous bytes"));
     let note = &overlay.site_notes["0x10@0x10"];
     assert_eq!(note.decoded_string.as_deref(), Some("-N"));
-    assert_eq!(note.decoded_utf16le.as_deref(), Some("中"));
+    assert!(note.decoded_utf16le.is_none());
     assert!(record_overlay(&mut overlay, &result(&[0x2d, 0x4e])).expect("record unterminated bytes"));
     assert_eq!(overlay.site_notes["0x10@0x10"].decoded_utf16le.as_deref(), Some("中"));
+    let counted = result(&[0x41, 0x42, 0x43, 0]);
+    assert_eq!(counted["inspected_memory"][0]["preview"]["utf16le"], "䉁C");
+    assert!(record_overlay(&mut overlay, &counted).expect("record counted text"));
+    assert_eq!(overlay.site_notes["0x10@0x10"].decoded_utf16le.as_deref(), Some("䉁C"));
+    let padded = result(b"Alpha\0\0\0");
+    assert!(padded["inspected_memory"][0]["preview"]["utf16le"].is_null());
+    assert!(record_overlay(&mut overlay, &padded).expect("record padded text"));
+    let note = &overlay.site_notes["0x10@0x10"];
+    assert_eq!(note.decoded_string.as_deref(), Some("Alpha"));
+    assert!(note.decoded_utf16le.is_none());
 }

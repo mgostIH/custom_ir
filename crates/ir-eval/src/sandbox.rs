@@ -73,6 +73,9 @@ pub struct SandboxConfig {
     pub stack_home_size: u16,
     pub buffers: Vec<(RegId, ScratchBufferSpec)>,
     pub buffer_aliases: Vec<(RegId, ScratchBufferAlias)>,
+    /// Back this scratch buffer at the aligned stack top, above the return slot.
+    /// Its bytes replace the synthetic ABI home mapping and start unknown.
+    pub stack_buffer: Option<RegId>,
     pub regions: Vec<MemoryRegion>,
     pub allocator: Option<BumpAllocatorConfig>,
     pub max_steps: usize,
@@ -115,6 +118,7 @@ impl Default for SandboxConfig {
             stack_home_size: 0,
             buffers: Vec::new(),
             buffer_aliases: Vec::new(),
+            stack_buffer: None,
             regions: Vec::new(),
             allocator: None,
             max_steps: 100_000,
@@ -542,7 +546,7 @@ fn prepare_state(config: &SandboxConfig, entry: Option<Address>, abi: Abi) -> Re
             sp
         };
         memory.insert(abi.stack, stack, abi.limit)?;
-        if config.stack_home_size != 0 {
+        if config.stack_home_size != 0 && config.stack_buffer.is_none() {
             let size = usize::from(config.stack_home_size);
             check_mapping_domain(config, abi.stack_top, size)?;
             memory.insert(
@@ -557,7 +561,15 @@ fn prepare_state(config: &SandboxConfig, entry: Option<Address>, abi: Abi) -> Re
     let mut buffers = BTreeMap::new();
     let mut backing = BTreeMap::new();
     for (reg, spec) in &config.buffers {
-        let addr = next;
+        let on_stack = config.stack_buffer == Some(*reg);
+        let addr = if on_stack {
+            if boundary.is_none() || config.captured_return.is_some() || !spec.uninitialized
+                || spec.size < usize::from(config.stack_home_size) || spec.size > MAX_PRIVATE
+            {
+                return Err("invalid caller stack buffer".into());
+            }
+            abi.stack_top
+        } else { next };
         if spec.size == 0
             || spec.initial_bytes.len() > spec.size
             || buffers.contains_key(spec.name.as_str())
@@ -567,12 +579,14 @@ fn prepare_state(config: &SandboxConfig, entry: Option<Address>, abi: Abi) -> Re
                 spec.name
             ));
         }
-        next = next
-            .checked_add(spec.size as u64)
-            .and_then(|n| n.checked_add(ALIGN - 1))
-            .map(|n| n & !(ALIGN - 1))
-            .filter(|n| *n - abi.scratch <= MAX_PRIVATE as u64)
-            .ok_or("scratch buffers exceed the sandbox memory cap")?;
+        if !on_stack {
+            next = next
+                .checked_add(spec.size as u64)
+                .and_then(|n| n.checked_add(ALIGN - 1))
+                .map(|n| n & !(ALIGN - 1))
+                .filter(|n| *n - abi.scratch <= MAX_PRIVATE as u64)
+                .ok_or("scratch buffers exceed the sandbox memory cap")?;
+        }
         let mut mapping = owned_mapping(spec.size, &spec.name);
         if spec.uninitialized {
             mapping.initialized = Some(vec![0; spec.size.div_ceil(64)]);

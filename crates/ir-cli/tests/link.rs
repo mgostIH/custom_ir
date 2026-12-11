@@ -485,7 +485,21 @@ fn a_library_reached_twice_takes_one_window_and_an_image_never_links_itself() ->
 #[test]
 fn elf_ops_table_library_lends_slots_structure_and_out_writes() -> Result<()> {
     let scratch = Scratch::new()?;
-    let (library, host) = (fixture("libshape.so"), fixture("shape_host.elf"));
+    let (library, host) = (scratch.path("shape-with-loader.elf"), fixture("shape_host.elf"));
+    // The test requires an interpreter-protected table. A freestanding DSO
+    // inspected in isolation does not supply that loader premise.
+    let mut bytes = fs::read(fixture("libshape.so"))?;
+    let interpreter = b"/lib64/ld-linux-x86-64.so.2\0";
+    let offset = bytes.len() as u64;
+    let ph = bytes[64..64 + 8 * 56].as_chunks_mut::<56>().0.iter_mut()
+        .find(|h| h[..4] == 0x6474_e551u32.to_le_bytes()).expect("fixture GNU_STACK");
+    ph[..4].copy_from_slice(&3u32.to_le_bytes());
+    ph[4..8].copy_from_slice(&4u32.to_le_bytes());
+    ph[8..16].copy_from_slice(&offset.to_le_bytes());
+    ph[32..40].copy_from_slice(&(interpreter.len() as u64).to_le_bytes());
+    ph[40..48].copy_from_slice(&(interpreter.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(interpreter);
+    fs::write(&library, bytes)?;
     let lib_index = scratch.path("libshape.index");
     custom_ir(&["elf", &library, "--index-all", "--index-exports", "--index-out", &lib_index]);
     let lib = read(&lib_index)?;
