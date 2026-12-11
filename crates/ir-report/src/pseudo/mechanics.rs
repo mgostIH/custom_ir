@@ -1,7 +1,8 @@
 use super::{cfg::{Cfg, index}, facts::{Def, Values, abi_elisions, entry_read_through, register_unchanged, value}};
+use super::calls::CallArgs;
 use crate::dossier::Input;
 use arch_common::ReturnAddress;
-use ir_analysis::{extract::destination, frame::{SlotKind, SlotLifetime}};
+use ir_analysis::{codeptr, extract::destination, frame::{SlotKind, SlotLifetime}};
 use ir_core::{ast::*, memory::RegisterEffect, provenance::{Address, Site}};
 use std::collections::{BTreeSet, HashMap};
 
@@ -11,6 +12,7 @@ pub(super) struct Mechanics<'a> {
     pub call_stack: Vec<Option<(&'a Operand, i64)>>,
     pub reads: BTreeSet<Site>,
     pub spilled: BTreeSet<RegId>,
+    pub tails: Vec<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -25,14 +27,131 @@ impl<'a> ReturnValue<'a> {
     }
 }
 
+pub(super) fn verified_tails(input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg, values: &Values<'_>) -> Vec<bool> {
+    verified_tails_with(input, entry, body, cfg, values, true)
+}
+
+fn verified_tails_with(input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg, values: &Values<'_>, follow_tails: bool) -> Vec<bool> {
+    let mut tails = vec![false; body.blocks.len()];
+    let Some(frame) = input.analysis.frames.get(&entry) else { return tails; };
+    let Some(ranges) = input.analysis.ranges.get(&entry) else { return tails; };
+    if !body.blocks.iter().enumerate().any(|(n, b)| {
+        matches!(b.term, Term::IndirectJump { .. }) && !frame.machine_returns.contains_key(&BlockId(n as u32))
+    }) { return tails; }
+    let known = |addr| addr != entry && (input.functions.contains_key(&addr)
+        || input.supplements.index.and_then(|idx| idx.summary(addr)).is_some_and(|row| row.failure.is_none()));
+    let facts = codeptr::collect(body, ranges, &codeptr::Context {
+        abi: input.abi,
+        image: None,
+        entry: &known,
+        entry_pc: &|pc| (input.abi.code_pointer)(pc).is_some_and(known),
+        trampolines: &codeptr::Evaluations::new(&Default::default(), 0),
+        frame: Some(frame),
+        closed_writes: &input.analysis.closed_writes,
+        returns: &|_| None,
+        indexed: &|_| None,
+        constant: &|_| None,
+        dispatch_loads: None,
+    });
+    for site in facts.tail_sites {
+        let n = index(site.block);
+        let Term::IndirectJump { target, .. } = &body.blocks[n].term else { continue; };
+        // A recognized load is not enough: distinguish a receiver-relative
+        // dispatch from a one-level jump table or arbitrary loaded address.
+        let transfer = matches!(site.origin, Some(codeptr::Origin::Constant(addr)) if known(addr))
+            || receiver_dispatch(input, body, cfg, values, n, target);
+        if transfer {
+            // Tail readiness already proves the entry stack pointer.
+            tails[n] = input.abi.callee_saved.iter().copied().filter(|&reg| reg != input.abi.stack_pointer).all(|reg| {
+                tail_preserves(input, entry, body, cfg, values, frame, n, reg, follow_tails)
+            });
+        }
+    }
+    tails
+}
+
+fn receiver_dispatch(input: &Input<'_>, body: &Function, cfg: &Cfg, values: &Values<'_>, n: usize, target: &Operand) -> bool {
+    let Some(&receiver) = input.abi.args.first() else { return false; };
+    let load_base = |arg| {
+        let def = values.def(arg)?;
+        let Op::ReadMem(access) = def.inst.op else { return None; };
+        if access.width != input.abi.pointer_width { return None; }
+        let ptr = &def.inst.args[0];
+        Some(values.base_offset(ptr).map_or(ptr, |(base, _)| base))
+    };
+    let Some(base) = load_base(target).and_then(load_base) else { return false; };
+    if let Some((i, _)) = result_write(input, &body.blocks[n], receiver) {
+        return &body.blocks[n].insts[i].args[0] == base;
+    }
+    let Some(def) = values.def(base) else { return false; };
+    def.inst.op == Op::ReadReg(receiver, input.abi.pointer_width)
+        && register_unchanged(input, body, cfg, def.site, Site::Term(BlockId(n as u32)), receiver)
+}
+
+/// Check the reaching value on every incoming path. A private, single-store
+/// frame web is a restore only when the stored value is that register at entry.
+#[allow(clippy::too_many_arguments, reason = "borrowed per-site frame and CFG facts")]
+fn tail_preserves(input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg, values: &Values<'_>,
+    frame: &ir_analysis::frame::Frame, n: usize, reg: RegId, follow_tails: bool,
+) -> bool {
+    let ranges = input.analysis.ranges.get(&entry);
+    let preserves = |block, term: &Term| matches!(call_preservation_with(input, entry, block, term, reg, follow_tails),
+        Preservation::Proved | Preservation::Assumed);
+    let entry_capture = |arg: &Operand| values.def(arg).filter(|def| {
+        matches!(def.inst.op, Op::ReadReg(r, _) if r == reg)
+            && entry_read_through(input, body, cfg, def.site, reg, preserves)
+    });
+    let restored = |arg, width| restores_entry(body, values, Some(frame), arg, width, entry_capture);
+    let mut seen = BTreeSet::new();
+    let mut work = vec![n];
+    while let Some(k) = work.pop() {
+        if !seen.insert(k) { continue; }
+        let relevant = body.blocks[k].insts.iter().rev().find(|inst| {
+            matches!(inst.op, Op::WriteReg(r, _) if r == reg)
+                || input.memory.register_effect(&inst.op) == RegisterEffect::Clobber
+        });
+        if let Some(inst) = relevant {
+            if !matches!(inst.op, Op::WriteReg(_, width) if restored(&inst.args[0], width)) { return false; }
+            continue;
+        }
+        for &p in &cfg.pred[k] {
+            let term = &body.blocks[p].term;
+            let id = BlockId(p as u32);
+            if ranges.is_some_and(|ranges| !term.edges().enumerate()
+                .any(|(i, e)| index(e.block) == k && ranges.reachable_edge(body, id, i))) { continue; }
+            if matches!(term, Term::Call { .. }) && !preserves(id, term) { return false; }
+            work.push(p);
+        }
+    }
+    true
+}
+
+fn restores_entry<'a>(
+    body: &Function, values: &Values<'a>, frame: Option<&ir_analysis::frame::Frame>,
+    arg: &Operand, width: Width, entry_capture: impl Fn(&Operand) -> Option<Def<'a>>,
+) -> bool {
+    if entry_capture(arg).is_some_and(|def| matches!(def.inst.op, Op::ReadReg(_, w) if w == width)) { return true; }
+    let Some(load) = values.def(arg) else { return false; };
+    let Op::ReadMem(access) = load.inst.op else { return false; };
+    frame.into_iter().flat_map(|frame| &frame.scoped).any(|web| {
+        let [Site::Inst(block, i)] = web.writes.as_slice() else { return false; };
+        if web.has_entry || web.width != width || !web.reads.contains(&load.site) { return false; }
+        let save = &body.blocks[index(*block)].insts[*i];
+        save.op == Op::WriteMem(access)
+            && entry_capture(&save.args[1]).is_some_and(|def| matches!(def.inst.op, Op::ReadReg(_, w) if w == width))
+    })
+}
+
 impl<'a> Mechanics<'a> {
+    #[allow(clippy::too_many_arguments, reason = "borrowed frame and rendering facts")]
     pub fn plan(input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg,
-        values: &Values<'a>, dead: &mut [Vec<bool>], host_observed: bool) -> Self {
+        values: &Values<'a>, dead: &mut [Vec<bool>], host_observed: bool, tails: Vec<bool>, calls: &[CallArgs]) -> Self {
         let mut plan = Self {
             returns: vec![None; body.blocks.len()],
             call_stack: vec![None; body.blocks.len()],
             reads: BTreeSet::new(),
             spilled: BTreeSet::new(),
+            tails,
         };
         let frame = input.analysis.frames.get(&entry);
         let provenance = input.provenance.get(&entry);
@@ -40,6 +159,7 @@ impl<'a> Mechanics<'a> {
         let elide = abi_elisions(input);
         let fetch = abi.program_counter.filter(|&reg| elide && input.isa == "x86"
             && !host_observed
+            && !calls.iter().any(|call| call.extra_reads.contains(&reg))
             && !body.blocks.iter().zip(dead.iter()).any(|(b, dead)| b.insts.iter().zip(dead).any(|(inst, &dead)| {
                 !dead && matches!(inst.op, Op::ReadReg(r, _) if r == reg)
             })));
@@ -114,6 +234,14 @@ impl<'a> Mechanics<'a> {
                     }
                 }
             }
+            if elide && !host_observed && plan.tails[n]
+                && !calls[n].extra_reads.contains(&abi.stack_pointer)
+                && let Some(i) = block.insts.iter().rposition(|i| matches!(i.op, Op::WriteReg(r, _) if r == abi.stack_pointer))
+                && block.insts[i + 1..].iter().all(|i| {
+                    !matches!(i.op, Op::ReadReg(r, _) if r == abi.stack_pointer)
+                        && input.memory.register_effect(&i.op) == RegisterEffect::Preserve
+                })
+            { dead[n][i] = true; }
             if elide && input.isa == "x86" {
                 if let Some(reg) = fetch {
                     for (i, inst) in block.insts.iter().enumerate() {
@@ -121,6 +249,7 @@ impl<'a> Mechanics<'a> {
                     }
                 }
                 if matches!(block.term, Term::Call { .. })
+                    && !calls[n].extra_reads.contains(&abi.stack_pointer)
                     && frame.is_some_and(|f| f.stack_pointer() == Some(abi.stack_pointer))
                     && let Some(source) = provenance.and_then(|p| p.get(&Site::Term(id))).and_then(|b| b.first())
                     && let Some(next) = source.address.pc.checked_add(source.bytes.len() as u64)
@@ -148,14 +277,14 @@ impl<'a> Mechanics<'a> {
             }
         }
         if elide && !host_observed && let Some(frame) = frame {
-            plan.spills(input, entry, body, cfg, values, dead, frame);
+            plan.spills(input, entry, body, cfg, values, dead, frame, calls);
         }
         plan
     }
 
     #[allow(clippy::too_many_arguments, reason = "use the existing frame and CFG proofs")]
     fn spills(&mut self, input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg, values: &Values<'a>,
-        dead: &mut [Vec<bool>], frame: &ir_analysis::frame::Frame) {
+        dead: &mut [Vec<bool>], frame: &ir_analysis::frame::Frame, calls: &[CallArgs]) {
         let inst = |site| match site {
             Site::Inst(b, i) => &body.blocks[index(b)].insts[i],
             Site::Term(_) => unreachable!("frame access site"),
@@ -194,7 +323,7 @@ impl<'a> Mechanics<'a> {
                 ReturnAddress::None | ReturnAddress::Stack { .. } => None,
             };
             if width != web.width || !(input.abi.callee_saved.contains(&reg) || Some(reg) == link)
-                || !frame.preserved_registers.contains(&reg)
+                || !(frame.preserved_registers.contains(&reg) || self.tails.iter().any(|&tail| tail))
                 || !entry_read_through(input, body, cfg, def.site, reg, |block, term| {
                     call_preserves(input, entry, block, term, reg)
                 })
@@ -208,7 +337,7 @@ impl<'a> Mechanics<'a> {
                 // an actual architectural read anywhere on that corridor.
                 (matches!(inst(site).op, Op::WriteReg(r, w) if r == reg && w == width)
                     && cfg.dominates(index(*block), index(b))
-                    && restore_reaches_return(input, body, frame, b, i + 1, reg)).then_some(site)
+                    && restore_reaches_exit(input, entry, body, frame, &self.tails, calls, b, i + 1, reg)).then_some(site)
             };
             if web.reads.iter().copied().all(|load| restore(load).is_some()) {
                 dead[index(*block)][*i] = true;
@@ -222,9 +351,10 @@ impl<'a> Mechanics<'a> {
     }
 }
 
-fn restore_reaches_return(
-    input: &Input<'_>, body: &Function, frame: &ir_analysis::frame::Frame,
-    start: BlockId, after: usize, reg: RegId,
+#[allow(clippy::too_many_arguments, reason = "borrowed frame and corridor facts")]
+fn restore_reaches_exit(
+    input: &Input<'_>, entry: Address, body: &Function, frame: &ir_analysis::frame::Frame,
+    tails: &[bool], calls: &[CallArgs], start: BlockId, after: usize, reg: RegId,
 ) -> bool {
     let mut work = vec![(start, after)];
     let mut seen = BTreeSet::new();
@@ -239,10 +369,11 @@ fn restore_reaches_return(
             return false;
         }
         match block.term {
-            Term::Return(_) => returns = true,
-            Term::IndirectJump { .. } if frame.machine_returns.contains_key(&id) => returns = true,
-            Term::Call { .. } if input.abi.is_arg_register(reg) => return false,
-            Term::TrapExit(_) | Term::IndirectJump { .. } => return false,
+            Term::Return(_) if frame.preserved_registers.contains(&reg) => returns = true,
+            Term::IndirectJump { .. } if tails[index(id)] && !calls[index(id)].reads(input, reg)
+                || frame.machine_returns.contains_key(&id) && frame.preserved_registers.contains(&reg) => returns = true,
+            Term::Call { .. } if calls[index(id)].reads(input, reg) || !call_preserves(input, entry, id, &block.term, reg) => return false,
+            Term::TrapExit(_) | Term::IndirectJump { .. } | Term::Return(_) => return false,
             Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } => {
                 work.extend(block.term.edges().map(|edge| (edge.block, 0)));
             }
@@ -282,11 +413,108 @@ fn inherited_result(input: &Input<'_>, entry: Address, body: &Function, cfg: &Cf
     rest.iter().all(|p| from(p, fuel) == Some(width)).then_some(width)
 }
 
-pub(super) fn call_preserves(input: &Input<'_>, entry: Address, block: BlockId, term: &Term, reg: RegId) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Preservation { Proved, Assumed, Clobbered, Unknown }
+
+fn corroborated_targets(input: &Input<'_>, entry: Address, block: BlockId) -> impl Iterator<Item = Address> {
+    super::calls::indirect_records(input, entry, block, false)
+        .filter(|row| row.completeness != ir_index::Completeness::Open)
+        .flat_map(|row| row.targets.iter().copied().map(Address::from))
+}
+
+pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockId, term: &Term, reg: RegId) -> Preservation {
+    call_preservation_with(input, entry, block, term, reg, true)
+}
+
+fn call_preservation_with(input: &Input<'_>, entry: Address, block: BlockId, term: &Term, reg: RegId, follow_tails: bool) -> Preservation {
     let target = destination(term).or_else(|| input.analysis.calls.get(&(entry, block)).and_then(|call| call.target));
     if let Some(callee) = target {
-        if input.analysis.preserves_at_call(callee, reg) { return true; }
-        if input.analysis.closed_writes.contains_key(&callee) { return false; }
+        if input.analysis.preserves_at_call(callee, reg) { return Preservation::Proved; }
+        if input.analysis.closed_writes.contains_key(&callee) { return Preservation::Clobbered; }
     }
-    abi_elisions(input) && input.abi.callee_saved.contains(&reg)
+    if !abi_elisions(input) || !input.abi.callee_saved.contains(&reg) { return Preservation::Unknown; }
+    let mut seen = BTreeSet::new();
+    let mut pending = Vec::new();
+    pending.extend(target);
+    pending.extend(corroborated_targets(input, entry, block));
+    while let Some(callee) = pending.pop() {
+        if !seen.insert(callee) || input.analysis.preserves_at_call(callee, reg) { continue; }
+        if input.analysis.closed_writes.contains_key(&callee) { return Preservation::Clobbered; }
+        if let Some(body) = input.functions.get(&callee) {
+            if returning_clobber(input, callee, body, reg, &mut pending, follow_tails) { return Preservation::Clobbered; }
+        } else if super::calls::indexed_inputs(input, callee).is_some_and(|row| {
+            // Open rows' write sets do not separate restores from clobbers.
+            !row.preserved.contains(&reg.0) && (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0))
+        }) {
+            return Preservation::Clobbered;
+        }
+    }
+    Preservation::Assumed
+}
+
+fn returning_clobber(input: &Input<'_>, entry: Address, body: &Function, reg: RegId, calls: &mut Vec<Address>, follow_tails: bool) -> bool {
+    let frame = input.analysis.frames.get(&entry);
+    let ranges = input.analysis.ranges.get(&entry);
+    let reachable = |n| ranges.is_none_or(|ranges| ranges.reachable(BlockId(n as u32)));
+    // The nested frame check does not follow further tail exits; the outer
+    // target worklist follows them with its cycle guard.
+    let values = std::cell::OnceCell::new();
+    let cfg = std::cell::OnceCell::new();
+    let tails = (follow_tails && body.blocks.iter().enumerate().any(|(n, b)| {
+        matches!(b.term, Term::IndirectJump { .. })
+            && !frame.is_some_and(|f| f.machine_returns.contains_key(&BlockId(n as u32)))
+    })).then(|| verified_tails_with(input, entry, body, cfg.get_or_init(|| Cfg::new(body)),
+        values.get_or_init(|| Values::new(body)), false));
+    let mut work: Vec<_> = body.blocks.iter().enumerate().filter_map(|(n, b)| {
+        if reachable(n) && tails.as_ref().is_some_and(|tails| tails[n])
+            && let Term::IndirectJump { context, target } = &b.term
+        {
+            let id = BlockId(n as u32);
+            calls.extend(super::facts::tail_target(input, entry, id, context, target));
+            calls.extend(super::calls::indirect_records(input, entry, id, true)
+                .filter(|row| row.kind == ir_index::SiteKind::IndirectJump && row.completeness != ir_index::Completeness::Open)
+                .flat_map(|row| row.targets.iter().copied().map(Address::from)));
+            return Some(n);
+        }
+        (reachable(n) && (matches!(b.term, Term::Return(_))
+            || frame.is_some_and(|frame| frame.machine_returns.contains_key(&BlockId(n as u32))))).then_some(n)
+    }).collect();
+    if work.is_empty() { return false; }
+    let cfg = cfg.get_or_init(|| Cfg::new(body));
+    let mut seen = vec![false; body.blocks.len()];
+    while let Some(n) = work.pop() {
+        if std::mem::replace(&mut seen[n], true) { continue; }
+        let b = &body.blocks[n];
+        if let Some(inst) = b.insts.iter().rev().find(|inst| matches!(inst.op, Op::WriteReg(r, _) if r == reg)
+            || input.memory.register_effect(&inst.op) == RegisterEffect::Clobber)
+        {
+            let Op::WriteReg(_, width) = inst.op else { return true; };
+            let values = values.get_or_init(|| Values::new(body));
+            let capture = |arg: &Operand| values.def(arg).filter(|def| {
+                matches!(def.inst.op, Op::ReadReg(r, _) if r == reg)
+                    && entry_read_through(input, body, cfg, def.site, reg, |id, term| {
+                        destination(term).or_else(|| input.analysis.calls.get(&(entry, id))?.target)
+                            .is_some_and(|target| input.analysis.preserves_at_call(target, reg))
+                    })
+            });
+            if !restores_entry(body, values, frame, &inst.args[0], width, capture) { return true; }
+            continue;
+        }
+        for &p in &cfg.pred[n] {
+            let id = BlockId(p as u32);
+            let term = &body.blocks[p].term;
+            if !reachable(p) || ranges.is_some_and(|ranges| !term.edges().enumerate()
+                .any(|(i, e)| index(e.block) == n && ranges.reachable_edge(body, id, i))) { continue; }
+            if matches!(term, Term::Call { .. }) {
+                calls.extend(destination(term).or_else(|| input.analysis.calls.get(&(entry, id))?.target));
+                calls.extend(corroborated_targets(input, entry, id));
+            }
+            work.push(p);
+        }
+    }
+    false
+}
+
+pub(super) fn call_preserves(input: &Input<'_>, entry: Address, block: BlockId, term: &Term, reg: RegId) -> bool {
+    matches!(call_preservation(input, entry, block, term, reg), Preservation::Proved | Preservation::Assumed)
 }

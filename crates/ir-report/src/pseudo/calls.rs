@@ -2,20 +2,22 @@ use super::{
     PresentationOverlay,
     cfg::{Cfg, index},
     facts::{CallFlagReads, abi_elisions},
-    mechanics::call_preserves,
+    mechanics::{call_preservation, call_preserves, Preservation},
     render::Listing,
+    facts::{FlagObservations, flag, mxcsr, tail_target},
 };
 use crate::dossier::Input;
 use arch_common::{Abi, ArgBankLayout};
 use ir_analysis::extract::destination;
 use ir_core::{
-    ast::{BlockId, Function, Op, RegId, Term, TrapReason},
+    ast::{BlockId, Function, Op, Operand, RegId, Term, TrapReason, Width},
     memory::RegisterEffect,
     provenance::{Address, Site},
 };
 use ir_index::{Completeness, FunctionSummary, SiteKind, SiteOrigin, display::Offset, symbol};
 use std::{
     borrow::Cow,
+    collections::{BTreeSet, VecDeque},
     io::{self, Write},
 };
 
@@ -54,11 +56,204 @@ pub(super) fn name<'a>(
 
 #[derive(Default)]
 pub(super) struct CallArgs {
+    pub target: Option<Address>,
     pub known: bool,
-    /// Ordered ABI ports, with an optional same-block assignment folded at the call.
-    pub regs: Vec<(RegId, Option<usize>)>,
+    pub regs: Vec<CallArg>,
     pub observes_host: bool,
-    pub extra_reads: std::collections::BTreeSet<RegId>,
+    pub extra_reads: BTreeSet<RegId>,
+    pub outputs: Vec<RegId>,
+    assumed_preserved: Vec<RegId>,
+    snapshot_args: Option<SnapshotArgs>,
+}
+
+#[derive(Default)]
+struct SnapshotArgs {
+    declared: bool,
+    receipt: bool,
+    linked: bool,
+}
+
+impl SnapshotArgs {
+    fn add(&mut self, row: &FunctionSummary) {
+        self.declared |= row.declared || row.declared_here;
+        self.receipt |= row.proved_receipt || row.proved_receipt_here;
+        self.linked |= row.linked_library;
+    }
+}
+
+pub(super) fn indexed_callee<'a>(input: &'a Input<'_>, callee: Address) -> Option<&'a FunctionSummary> {
+    input.supplements.index?.summary(callee).filter(|r| r.failure.is_none())
+}
+
+pub(super) fn indexed_inputs<'a>(input: &'a Input<'_>, callee: Address) -> Option<&'a FunctionSummary> {
+    indexed_callee(input, callee).filter(|row| index_registers_known(row))
+}
+
+pub(super) fn indirect_records<'a>(input: &'a Input<'_>, entry: Address, block: BlockId, tail: bool) -> impl Iterator<Item = &'a ir_index::IndirectRecord> {
+    let source = input.provenance.get(&entry).and_then(|p| p.get(&Site::Term(block)))
+        .and_then(|b| b.first()).map(|s| s.address);
+    let row = (!input.discovery.is_declared(entry) && !input.discovery.is_proved_receipt(entry))
+        .then(|| input.supplements.index?.summary(entry)).flatten();
+    row.and_then(|r| r.indirect_sites.as_deref()).unwrap_or_default().iter().filter(move |r| {
+        (matches!(r.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall)
+            || tail && r.kind == SiteKind::IndirectJump)
+            && source.is_some_and(|s| r.source == Some(s.into()))
+    })
+}
+
+/// Architectural input demand is independent of which argument preparations
+/// can be spelled at the call site.
+impl CallArgs {
+    pub fn assume_preserved(&mut self, reg: RegId) {
+        if let Err(i) = self.assumed_preserved.binary_search(&reg) { self.assumed_preserved.insert(i, reg); }
+    }
+    pub fn reads(&self, input: &Input<'_>, reg: RegId) -> bool {
+        let abi = input.abi;
+        self.observes_host || self.extra_reads.contains(&reg) || self.regs.iter().any(|arg| arg.reg == reg)
+            || !self.known && (abi.is_arg_register(reg)
+                // SysV AMD64 passes the variadic vector-register count in AL.
+                || input.isa == "x86" && abi.name == "sysv" && abi.pointer_width == Width::B64
+                    && abi.results.first() == Some(&reg))
+    }
+}
+
+/// A stack read used solely in frame addressing is not an explicit input.
+/// Semantic roots include returned values, stored data, and control predicates.
+pub(super) struct SemanticPorts {
+    frame_sites: BTreeSet<Site>,
+    lanes: Vec<(RegId, bool)>,
+}
+
+impl SemanticPorts {
+    fn new(frame: Option<&ir_analysis::frame::Frame>) -> Self {
+        Self {
+            frame_sites: frame.into_iter().flat_map(|f| f.slots.values().chain(f.realigned_slots.values()))
+                .flat_map(|slot| slot.reads.iter().chain(&slot.writes).copied()).collect(),
+            lanes: Vec::new(),
+        }
+    }
+}
+
+fn semantic_plumbing(input: &Input<'_>, callee: Address, body: &Function, reg: RegId, return_flags: u8,
+    frame_sites: &BTreeSet<Site>) -> bool {
+    let values = super::facts::Values::new(body);
+    let frame = input.analysis.frames.get(&callee);
+    let mut work = Vec::new();
+    for (n, b) in body.blocks.iter().enumerate() {
+        let block = BlockId(n as u32);
+        let machine_return = frame.is_some_and(|f| f.machine_returns.contains_key(&block));
+        for (i, inst) in b.insts.iter().enumerate() {
+            let frame_access = || frame_sites.contains(&Site::Inst(block, i));
+            if let Op::WriteReg(r, width) = inst.op {
+                if r == reg || Some(r) == input.abi.program_counter { continue; }
+                let bit = flag(input, r, width);
+                if machine_return && bit != 0 && bit & return_flags == 0
+                    && b.insts[i + 1..].iter().all(|other| !matches!(other.op, Op::ReadReg(read, _) if read == r)
+                        && input.memory.register_effect(&other.op) == RegisterEffect::Preserve)
+                { continue; }
+                if frame.is_some_and(|f| f.preserved_registers.contains(&r))
+                    && values.def(&inst.args[0]).is_some_and(|def| matches!(def.inst.op, Op::ReadMem(_)))
+                { continue; }
+            }
+            if matches!(inst.op, Op::ReadMem(_)) && frame_access() { continue; }
+            if matches!(inst.op, Op::WriteMem(_)) && frame_access() {
+                work.push(&inst.args[1]);
+            } else if !inst.op.is_pure() {
+                work.extend(&inst.args);
+            }
+        }
+        if !machine_return {
+            work.extend(super::facts::term_operands(&b.term));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    while let Some(arg) = work.pop() {
+        if !super::facts::value(arg).is_some_and(|id| seen.insert(id)) { continue; }
+        if let Some(def) = values.def(arg) {
+            if matches!(def.inst.op, Op::ReadReg(r, _) if r == reg) { return true; }
+            work.extend(&def.inst.args);
+        }
+    }
+    false
+}
+
+pub(super) fn call_evidence(
+    input: &Input<'_>, entry: Address, body: &Function, effects: &std::collections::BTreeMap<Address, ir_analysis::effects::Effects>,
+    observers: &CallFlagReads, tails: &[bool],
+) -> Vec<CallArgs> {
+    let mut plumbing = observers.semantic_ports.borrow_mut();
+    body.blocks.iter().enumerate().map(|(n, b)| {
+        let block = BlockId(n as u32);
+        let callee = match &b.term {
+            Term::Call { .. } => destination(&b.term).or_else(|| input.analysis.calls.get(&(entry, block))?.target),
+            Term::IndirectJump { context, target } if tails[n] => tail_target(input, entry, block, context, target)
+                .filter(|&addr| addr != entry && (input.functions.contains_key(&addr) || indexed_callee(input, addr).is_some())),
+            Term::IndirectJump { .. } | Term::Jump(_) | Term::BranchIf { .. }
+            | Term::Return(_) | Term::TrapExit(_) => return CallArgs::default(),
+        };
+        let live = callee.and_then(|c| effects.get(&c));
+        let resident = callee.and_then(|c| input.functions.get(&c));
+        let indexed = callee.filter(|_| resident.is_none()).and_then(|c| indexed_callee(input, c));
+        let known = callee.is_none_or(|c| !input.analysis.unmodeled.contains(&c))
+            && (live.is_some_and(|e| e.register_transfer_safe()) || indexed.is_some_and(index_registers_known));
+        let mut witnessed = BTreeSet::new();
+        let mut extra_reads = BTreeSet::new();
+        let mut snapshot_args = None::<SnapshotArgs>;
+        let mut add = |addr, summary: Option<&FunctionSummary>| {
+            if let Some(e) = effects.get(&addr) {
+                extra_reads.extend(e.raw_register_inputs.iter().copied().filter(|&reg| {
+                    reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter
+                }));
+                witnessed.extend(e.register_inputs.iter().copied().filter(|&reg| {
+                    !abi_elisions(input) || reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter
+                        || std::iter::once(addr).chain(e.transitive_callees.iter().copied()).any(|target| {
+                            effects.get(&target).is_some_and(|summary| summary.register_inputs.contains(&reg))
+                                && input.functions.get(&target).is_none_or(|body| {
+                                    let ports = plumbing.entry(target).or_insert_with(|| SemanticPorts::new(input.analysis.frames.get(&target)));
+                                    if let Some(&(_, semantic)) = ports.lanes.iter().find(|&&(lane, _)| lane == reg) {
+                                        semantic
+                                    } else {
+                                        let semantic = semantic_plumbing(input, target, body, reg, observers.flags_at_return(target), &ports.frame_sites);
+                                        ports.lanes.push((reg, semantic));
+                                        semantic
+                                    }
+                                })
+                        })
+                }));
+            } else if let Some(row) = summary {
+                // Open rows supply positive demand, not a complete argument list.
+                if index_registers_known(row) {
+                    witnessed.extend(row.inputs.iter().copied().map(RegId));
+                } else {
+                    extra_reads.extend(row.inputs.iter().copied().map(RegId));
+                }
+                snapshot_args.get_or_insert_with(Default::default).add(row);
+            }
+        };
+        if let Some(callee) = callee { add(callee, indexed); }
+        if !known {
+            for addr in indirect_records(input, entry, block, tails[n])
+                .filter(|r| r.completeness != Completeness::Open)
+                .flat_map(|r| r.targets.iter().copied().map(Address::from))
+            {
+                add(addr, indexed_callee(input, addr));
+            }
+        }
+        extra_reads.extend(witnessed.iter().copied());
+        CallArgs {
+            target: callee, known, observes_host: observers.observes_call(entry, block, callee),
+            extra_reads, snapshot_args,
+            regs: witnessed.into_iter().map(|reg| CallArg { reg, assignment: None, entry: None, live_after: false }).collect(),
+            ..CallArgs::default()
+        }
+    }).collect()
+}
+
+pub(super) struct CallArg {
+    pub reg: RegId,
+    pub assignment: Option<usize>,
+    entry: Option<RegId>,
+    live_after: bool,
 }
 
 fn ordered_args(abi: &Abi<'_>, mut included: impl FnMut(RegId) -> bool) -> Vec<RegId> {
@@ -81,25 +276,32 @@ fn ordered_args(abi: &Abi<'_>, mut included: impl FnMut(RegId) -> bool) -> Vec<R
     regs
 }
 
-fn grouped_slot(abi: &Abi<'_>, args: &[(RegId, Option<usize>)], reg: RegId) -> Option<usize> {
+fn grouped_slot(abi: &Abi<'_>, args: &[CallArg], reg: RegId) -> Option<usize> {
     if abi.arg_banks != ArgBankLayout::PositionalPaired { return None; }
     let slot = abi.fp_args.iter().position(|&r| r == reg)
         .or_else(|| abi.args.iter().position(|&r| r == reg))?;
     let fp = *abi.fp_args.get(slot)?;
-    args.iter().any(|&(r, _)| r == fp).then_some(slot)
+    args.iter().any(|arg| arg.reg == fp).then_some(slot)
 }
 
-/// An argument port must be prepared on every feasible path into the call.
-/// Search backwards for a path to entry or a clobber without a preparation.
-fn prepared_args(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preparation { Local, Entry, Unproved }
+
+/// A port can reach the transfer through local writes, entry, or a clobber.
+/// Only claim an entry binding if every feasible path carries that value.
+fn preparations(
     input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg, n: usize,
     dead: &[Vec<bool>],
-) -> Vec<RegId> {
+) -> Vec<(RegId, Preparation)> {
     let ranges = input.analysis.ranges.get(&entry);
     if ranges.is_some_and(|r| !r.reachable(BlockId(n as u32))) { return Vec::new(); }
     let mut seen = vec![false; body.blocks.len()];
     let mut work = Vec::new();
-    ordered_args(input.abi, |reg| {
+    let mut ports = Vec::new();
+    for reg in input.abi.all_arg_registers() {
+        let mut local = false;
+        let mut incoming = false;
+        let mut clobber = false;
         seen.fill(false);
         work.clear();
         work.push(n);
@@ -107,14 +309,18 @@ fn prepared_args(
         while let Some(k) = work.pop() {
             let block = &body.blocks[k];
             let last = block.insts.iter().zip(&dead[k]).rev().find(|&(inst, dead)| {
-                !*dead && (matches!(inst.op, Op::WriteReg(r, _) if r == reg)
-                    || input.memory.register_effect(&inst.op) == RegisterEffect::Clobber)
-            });
-            if let Some((inst, _)) = last {
-                if !matches!(inst.op, Op::WriteReg(r, _) if r == reg) { return false; }
+                !*dead && matches!(inst.op, Op::WriteReg(r, _) if r == reg)
+                    || input.memory.register_effect(&inst.op) == RegisterEffect::Clobber
+            }).map(|(inst, _)| inst);
+            if let Some(inst) = last {
+                if !matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
+                    clobber = true;
+                    break;
+                }
+                local = true;
                 continue;
             }
-            if k == 0 { return false; }
+            if k == 0 { incoming = true; }
             let mut has_pred = false;
             for &p in &cfg.pred[k] {
                 let term = &body.blocks[p].term;
@@ -124,81 +330,231 @@ fn prepared_args(
                 {
                     has_pred = true;
                     if matches!(term, Term::Call { .. }) && !call_preserves(input, entry, from, term, reg) {
-                        return false;
+                        clobber = true;
+                        break;
                     }
                     if seen[p] { continue; }
                     seen[p] = true;
                     work.push(p);
                 }
             }
-            if !has_pred { return false; }
+            if clobber || k != 0 && !has_pred {
+                clobber = true;
+                break;
+            }
         }
-        true
-    })
+        let preparation = match (clobber, local, incoming) {
+            (false, true, false) => Preparation::Local,
+            (false, false, true) => Preparation::Entry,
+            _ => Preparation::Unproved,
+        };
+        ports.push((reg, preparation));
+    }
+    ports
 }
 
 impl Listing<'_, '_, '_> {
-    pub(super) fn plan_calls(&mut self, observers: &CallFlagReads) {
+
+    fn indirect_records(&self, n: usize) -> impl Iterator<Item = &ir_index::IndirectRecord> {
+        indirect_records(self.input, self.entry, BlockId(n as u32), !self.opts.strict && self.mechanics.tails[n])
+    }
+
+    fn plumbing(&self, reg: RegId) -> bool {
+        abi_elisions(self.input)
+            && (reg == self.input.abi.stack_pointer || Some(reg) == self.input.abi.program_counter)
+    }
+
+    pub(super) fn plan_calls(&mut self) {
         for (n, b) in self.body.blocks.iter().enumerate() {
-            let term = &b.term;
-            if !matches!(term, Term::Call { .. }) { continue; }
+            let target = match &b.term {
+                Term::Call { target, .. } => target,
+                Term::IndirectJump { target, .. } if self.mechanics.tails[n] => target,
+                Term::IndirectJump { .. } | Term::Jump(_) | Term::BranchIf { .. }
+                | Term::Return(_) | Term::TrapExit(_) => continue,
+            };
             let block = BlockId(n as u32);
-            let direct = destination(term);
-            let callee = direct.or_else(|| self.input.analysis.calls.get(&(self.entry, block))?.target);
-            let effects = callee.and_then(|c| self.effects.get(&c));
-            let live = effects.filter(|e| e.register_transfer_safe());
-            let indexed = direct.and_then(|c| self.input.supplements.index?.summary(c))
-                .filter(|r| r.failure.is_none() && !r.unmodeled && !r.unmodeled_here
-                    && !r.effects.unknown_call && !r.effects.unresolved_indirect);
-            let resident = callee.and_then(|c| self.input.functions.get(&c));
-            let indexed = indexed.filter(|_| resident.is_none());
-            let resident_unmodeled = resident.is_some_and(|body| body.blocks.iter().any(|b| {
-                matches!(b.term, Term::TrapExit(TrapReason::Unimplemented))
-                    || b.insts.iter().any(|i| i.op == Op::Trap(TrapReason::Unimplemented))
-            }));
-            let known = !resident_unmodeled
-                && callee.is_none_or(|c| !self.input.analysis.unmodeled.contains(&c))
-                && (live.is_some() || resident.is_none() && indexed.is_some());
-            let regs = if known {
-                ordered_args(self.input.abi, |reg| {
-                    live.is_some_and(|e| e.register_inputs.contains(&reg))
-                        || indexed.is_some_and(|r| r.inputs.contains(&reg.0))
-                })
-            } else {
-                prepared_args(self.input, self.entry, self.body, self.cfg, n, &self.dead)
+            let call = &self.call_args[n];
+            let known = call.known;
+            let witnessed = &call.regs;
+            let preparations = preparations(self.input, self.entry, self.body, self.cfg, n, &self.dead);
+            let prep = |reg| preparations.iter().find(|&&(r, _)| r == reg).map(|&(_, p)| p);
+            let abi = self.input.abi;
+            let later = |bank: &[RegId], slot| bank.iter().skip(slot + 1).any(|&r| prep(r) == Some(Preparation::Local));
+            let before_preparation = |reg| {
+                let integer = abi.args.iter().position(|&r| r == reg);
+                let fp = abi.fp_args.iter().position(|&r| r == reg);
+                // In paired banks, an untouched FP lane is not evidence that
+                // the earlier slot carries FP. Prefer the earlier integer lane
+                // unless that slot already has a locally prepared FP lane.
+                match abi.arg_banks {
+                    ArgBankLayout::PositionalPaired => integer.is_some_and(|slot| {
+                        abi.fp_args.get(slot).is_none_or(|&r| prep(r) != Some(Preparation::Local))
+                            && (later(abi.args, slot) || later(abi.fp_args, slot))
+                    }),
+                    ArgBankLayout::Independent | ArgBankLayout::LeadingFpPrefix =>
+                        integer.is_some_and(|slot| later(abi.args, slot)) || fp.is_some_and(|slot| later(abi.fp_args, slot)),
+                }
             };
-            let observes_host = observers.observes_call(self.entry, block, callee);
-            let extra_reads = effects.into_iter().flat_map(|e| &e.raw_register_inputs)
-                .chain(callee.and_then(|c| self.input.analysis.signatures.get(&c))
-                    .into_iter().flat_map(|s| s.inputs.keys()))
-                .copied().chain(indexed.into_iter().flat_map(|r| r.inputs.iter().copied().map(RegId)))
-                .collect();
-            self.call_args[n] = CallArgs {
-                known,
-                observes_host,
-                extra_reads,
-                regs: regs.into_iter().map(|reg| (reg, None)).collect(),
-            };
+            let receiver = call.target.is_none().then(|| self.dispatch(target, Site::Term(block), None))
+                .flatten().and_then(|dispatch| self.entry_param(dispatch.base));
+            let mut regs = ordered_args(abi, |r| {
+                witnessed.iter().any(|arg| arg.reg == r) || !known && match prep(r) {
+                    Some(Preparation::Local) => true,
+                    Some(Preparation::Entry) => receiver == Some(r) || before_preparation(r),
+                    Some(Preparation::Unproved) | None => false,
+                }
+            });
+            regs.extend(witnessed.iter().map(|arg| arg.reg).filter(|&r| !abi.is_arg_register(r)));
+            self.call_args[n].regs = regs.into_iter().map(|reg| CallArg {
+                reg, assignment: None, entry: (prep(reg) == Some(Preparation::Entry)).then_some(reg),
+                live_after: false,
+            }).collect();
+        }
+    }
+
+    pub(super) fn plan_call_outputs(&mut self, observations: FlagObservations<'_>, hidden: &[bool]) {
+        if !self.body.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })) { return; }
+        // Distinguish witnessed continuation reads from requirements inferred
+        // solely from an open input ABI. Both block unsafe folding, but only
+        // witnessed reads or a modeled may-write justify an output binding.
+        const WITNESSED: u8 = 1;
+        const IMPLICIT: u8 = 2;
+        let observed = |reg| observations.registers.is_some_and(|regs| regs.contains(&reg))
+            || observations.callers & flag(self.input, reg, Width::B1) != 0
+            || mxcsr(self.input, reg) && observations.reads.observes_mxcsr_return(self.entry);
+        let snapshots = self.call_args.iter().any(|call| call.observes_host) || self.body.blocks.iter().enumerate().any(|(n, b)| {
+            !hidden[n] && matches!(b.term, Term::TrapExit(_))
+                || b.insts.iter().any(|inst| super::facts::observes_snapshot(self.input, self.values, inst))
+        });
+        let regs: BTreeSet<_> = self.body.blocks.iter().enumerate().flat_map(|(n, b)| {
+            b.insts.iter().zip(&self.dead[n]).filter_map(|(inst, &dead)| {
+                if !dead && let Op::ReadReg(r, _) = inst.op { Some(r) } else { None }
+            }).chain(self.call_args[n].regs.iter().map(|a| a.reg))
+                .chain(self.call_args[n].extra_reads.iter().copied())
+                .chain(self.mechanics.returns[n].iter().flatten().filter_map(|r| match r {
+                    super::mechanics::ReturnValue::Reg(r, _) => Some(*r),
+                    _ => None,
+                }))
+        }).chain(observations.registers.into_iter().flatten().copied())
+            .chain(self.call_args.iter().enumerate().filter(|_| snapshots).flat_map(|(n, call)| {
+                call.target.into_iter().chain(observations.reads.candidates_at(self.entry, BlockId(n as u32)))
+            }).flat_map(|target| {
+                self.effects.get(&target).into_iter().flat_map(|e| e.register_outputs.iter().copied())
+                    .chain(observations.reads.indexed_writes(target))
+            })).filter(|&r| !self.plumbing(r)).collect();
+        let len = self.body.blocks.len();
+        let mut live = vec![0; len];
+        let mut queued = vec![false; len];
+        let mut work = VecDeque::new();
+        let ranges = self.input.analysis.ranges.get(&self.entry);
+        let feasible = |n, edge| ranges.is_none_or(|r| r.reachable_edge(self.body, BlockId(n as u32), edge));
+        for reg in regs {
+            live.fill(0);
+            queued.fill(true);
+            work.extend((0..len).rev());
+            let transfer: Vec<_> = self.body.blocks.iter().enumerate().map(|(n, b)| {
+                let call = &self.call_args[n];
+                let transfer = matches!(b.term, Term::Call { .. }) || self.mechanics.tails[n];
+                let target = call.target;
+                let kill = matches!(b.term, Term::Call { .. }) && target.is_some_and(|target| {
+                    self.effects.get(&target).is_some_and(|e| e.must_write_regs.contains(&reg))
+                        || !self.input.functions.contains_key(&target)
+                            && indexed_callee(self.input, target).is_some_and(|r| index_registers_known(r) && r.must_write_regs.contains(&reg.0))
+                });
+                let returns = matches!(b.term, Term::Return(_)) || self.mechanics.returns[n].is_some();
+                let tail_passes = self.mechanics.tails[n] && !target.is_some_and(|target| {
+                    self.effects.get(&target).is_some_and(|e| e.must_write_regs.contains(&reg))
+                        || !self.input.functions.contains_key(&target)
+                            && indexed_inputs(self.input, target).is_some_and(|row| row.must_write_regs.contains(&reg.0))
+                });
+                let read = !hidden[n] && ((returns || tail_passes) && observed(reg)
+                    || self.mechanics.returns[n].iter().flatten().any(|r| matches!(r, super::mechanics::ReturnValue::Reg(r, _) if *r == reg))
+                    || transfer && (call.extra_reads.contains(&reg) || call.observes_host || call.regs.iter().any(|a| a.reg == reg)
+                        || mxcsr(self.input, reg) && observations.reads.observes_mxcsr_status(self.entry, BlockId(n as u32), target))
+                    || matches!(b.term, Term::TrapExit(_))
+                    || matches!(b.term, Term::IndirectJump { .. }) && !returns && !self.mechanics.tails[n]);
+                let read = if read { WITNESSED } else if transfer && call.reads(self.input, reg) { IMPLICIT } else { 0 };
+                let mut state = (read, kill);
+                for (inst, &dead) in b.insts.iter().zip(&self.dead[n]).rev() {
+                    if dead && !(matches!(b.term, Term::Jump(_)) && matches!(inst.op, Op::Trap(_))) { continue; }
+                    if matches!(inst.op, Op::ReadReg(r, _) if r == reg) {
+                        state.0 = WITNESSED;
+                    } else if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
+                        state = (0, true);
+                    } else if super::facts::observes_snapshot(self.input, self.values, inst) {
+                        state.0 |= WITNESSED;
+                    }
+                }
+                state
+            }).collect();
+            while let Some(n) = work.pop_front() {
+                queued[n] = false;
+                let (read, kill) = transfer[n];
+                let before = if kill { read } else {
+                    self.body.blocks[n].term.edges().enumerate().filter(|(i, _)| feasible(n, *i))
+                        .fold(read, |mask, (_, edge)| mask | live[index(edge.block)])
+                };
+                if std::mem::replace(&mut live[n], before) == before { continue; }
+                for &p in &self.cfg.pred[n] {
+                    if !std::mem::replace(&mut queued[p], true) { work.push_back(p); }
+                }
+            }
+            for (n, b) in self.body.blocks.iter().enumerate() {
+                let Term::Call { continuation, .. } = &b.term else { continue; };
+                let demand = live[index(continuation.block)];
+                if !feasible(n, 0) || demand == 0 { continue; }
+                let target = self.call_args[n].target;
+                let preservation = call_preservation(self.input, self.entry, BlockId(n as u32), &b.term, reg);
+                let proved = preservation == Preservation::Proved
+                    || target.is_some_and(|target| self.effects.get(&target).is_some_and(|e| e.preserves(reg)));
+                let closed = target.is_some_and(|target| self.input.analysis.closed_writes.contains_key(&target)
+                    || self.effects.get(&target).is_some_and(|e| e.returning_writes.is_some()));
+                // An inlined argument still writes the register at the call.
+                // Keep a standalone assignment when that value is witnessed
+                // later or the call is known or assumed to carry it through.
+                if (demand & WITNESSED != 0 || closed || proved || preservation == Preservation::Assumed)
+                    && let Some(arg) = self.call_args[n].regs.iter_mut().find(|arg| arg.reg == reg)
+                {
+                    arg.live_after = true;
+                }
+                if proved { continue; }
+                if demand & WITNESSED == 0 && !closed && preservation != Preservation::Clobbered { continue; }
+                if preservation == Preservation::Assumed {
+                    self.call_args[n].assume_preserved(reg);
+                } else {
+                    self.call_args[n].outputs.push(reg);
+                }
+            }
+        }
+        for call in &mut self.call_args {
+            // Architectural data registers precede one-bit status lanes.
+            call.outputs.sort_by_key(|&r| (super::facts::flag(self.input, r, Width::B1) != 0, r));
         }
     }
 
     pub(super) fn fold_call_assignments(&mut self) {
         if !abi_elisions(self.input) { return; }
-        for (n, CallArgs { regs, observes_host, .. }) in self.call_args.iter_mut().enumerate() {
-            if *observes_host { continue; }
+        for n in 0..self.call_args.len() {
+            if self.call_args[n].observes_host { continue; }
             let b = &self.body.blocks[n];
-            let Term::Call { continuation, .. } = &b.term else { continue; };
-            for (reg, assignment) in regs {
-                if self.live_regs_in[index(continuation.block)].contains(reg) { continue; }
+            if !matches!(b.term, Term::Call { .. }) && !self.mechanics.tails[n] { continue; }
+            for lane in 0..self.call_args[n].regs.len() {
+                let reg = self.call_args[n].regs[lane].reg;
+                if self.call_args[n].regs[lane].live_after { continue; }
                 for (i, inst) in b.insts.iter().enumerate().rev() {
                     if self.dead[n][i] { continue; }
                     if self.input.memory.register_effect(&inst.op) != RegisterEffect::Preserve
-                        || matches!(inst.op, Op::ReadReg(r, _) if r == *reg)
+                        || matches!(inst.op, Op::ReadReg(r, _) if r == reg)
                     { break; }
-                    if matches!(inst.op, Op::WriteReg(r, _) if r == *reg) {
-                        *assignment = Some(i);
+                    if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
+                        let entry = self.entry_param(&inst.args[0]);
+                        let arg = &mut self.call_args[n].regs[lane];
+                        arg.entry = entry;
+                        if entry.is_none() {
+                            arg.assignment = Some(i);
+                            self.rendered[n].push(&inst.args[0]);
+                        }
                         self.dead[n][i] = true;
-                        self.rendered[n].push(&inst.args[0]);
                         break;
                     }
                 }
@@ -209,11 +565,9 @@ impl Listing<'_, '_, '_> {
 
 impl Listing<'_, '_, '_> {
     pub fn call(&self, out: &mut impl Write, n: usize, term: &Term) -> io::Result<()> {
-        let Term::Call {
-            context, target, ..
-        } = term
-        else {
-            unreachable!()
+        let (context, target) = match term {
+            Term::Call { context, target, .. } | Term::IndirectJump { context, target } => (context, target),
+            Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => unreachable!(),
         };
         let block = BlockId(n as u32);
         let site = Site::Term(block);
@@ -228,15 +582,7 @@ impl Listing<'_, '_, '_> {
             && !self.input.discovery.is_proved_receipt(self.entry))
         .then(|| index?.summary(self.entry))
         .flatten();
-        let records = || {
-            row.and_then(|r| r.indirect_sites.as_deref())
-                .unwrap_or_default()
-                .iter()
-                .filter(|r| {
-                    matches!(r.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall)
-                        && source.is_some_and(|s| r.source == Some(s.into()))
-                })
-        };
+        let records = || self.indirect_records(n);
         let legacy = || {
             source
                 .filter(|_| row.is_some())
@@ -249,7 +595,8 @@ impl Listing<'_, '_, '_> {
         };
         let direct = destination(term);
         let call = self.input.analysis.calls.get(&(self.entry, block));
-        let callee = direct.or_else(|| call.and_then(|c| c.target));
+        let callee = direct.or_else(|| call.and_then(|c| c.target))
+            .or_else(|| (!self.opts.strict).then(|| self.call_args[n].target).flatten());
         let indexed = callee
             .and_then(|c| index?.summary(c))
             .filter(|r| r.failure.is_none());
@@ -260,6 +607,17 @@ impl Listing<'_, '_, '_> {
         } else {
             None
         };
+        if !self.opts.strict {
+            let args = &self.call_args[n];
+            if self.mechanics.tails[n] { write!(out, "return tail_call ")?; }
+            if args.outputs.len() > 1 { write!(out, "(")?; }
+            for (i, &reg) in args.outputs.iter().enumerate() {
+                if i != 0 { write!(out, ", ")?; }
+                write!(out, "{}", self.reg(reg))?;
+            }
+            if args.outputs.len() > 1 { write!(out, ")")?; }
+            if !args.outputs.is_empty() { write!(out, " = ")?; }
+        }
         if let Some(direct) = direct {
             write!(out, "{}", name(self.input, self.overlay, direct))?;
         } else if let Some(dispatch) = &dispatch {
@@ -322,13 +680,13 @@ impl Listing<'_, '_, '_> {
             write!(out, ");")?;
         } else {
             let args = &self.call_args[n];
-            for (i, &(reg, assignment)) in args.regs.iter().enumerate() {
+            for (i, &CallArg { reg, assignment, entry, .. }) in args.regs.iter().enumerate() {
                 if i != 0 { write!(out, ", ")?; }
                 // Win64 may prepare both lanes of one slot (e.g. varargs).
                 // Keep both pieces of evidence without inventing a second slot.
                 let slot = |reg| grouped_slot(self.input.abi, &args.regs, reg);
                 let group = slot(reg);
-                let grouped = |other: usize| group.is_some() && args.regs.get(other).is_some_and(|&(r, _)| slot(r) == group);
+                let grouped = |other: usize| group.is_some() && args.regs.get(other).is_some_and(|arg| slot(arg.reg) == group);
                 let before = i != 0 && grouped(i - 1);
                 let after = grouped(i + 1);
                 if !before && after { write!(out, "{{")?; }
@@ -336,6 +694,8 @@ impl Listing<'_, '_, '_> {
                 if let Some(i) = assignment {
                     write!(out, " = ")?;
                     self.operand(out, &self.body.blocks[n].insts[i].args[0], false)?;
+                } else if let Some(origin) = entry {
+                    write!(out, " = entry_{}", self.reg(origin))?;
                 } else if let Some((lo, hi)) = ranges.and_then(|r| r.register(block, reg)).and_then(|v| v.unsigned())
                     && lo == hi && self.has_address_label(lo)
                 {
@@ -345,7 +705,24 @@ impl Listing<'_, '_, '_> {
                 if before && !after { write!(out, "}}")?; }
             }
             write!(out, ");")?;
-            if !args.known { write!(out, " /* open call: arity unproved */")?; }
+            if !args.known || !args.assumed_preserved.is_empty() || self.mechanics.tails[n] {
+                write!(out, " /* ")?;
+                if self.mechanics.tails[n] {
+                    let proven = args.target.is_some() || records().any(|r| r.kind == SiteKind::IndirectJump && r.completeness == Completeness::Exhaustive
+                        && !r.targets.is_empty() && r.targets.iter().copied().map(Address::from).all(|target| {
+                            target != self.entry && (self.input.functions.contains_key(&target) || indexed_callee(self.input, target).is_some())
+                        }));
+                    if proven { write!(out, "frame-verified; ")?; }
+                    else { write!(out, "frame-ready; open dispatch target (tail transfer assumed under ABI); ")?; }
+                }
+                if !args.known { write!(out, "open call: arity unproved; ")?; }
+                write!(out, "suspected {}", self.input.abi_name)?;
+                if !args.assumed_preserved.is_empty() {
+                    write!(out, "; assumed preserved:")?;
+                    for &reg in &args.assumed_preserved { write!(out, " {}", self.reg(reg))?; }
+                }
+                write!(out, " */")?;
+            }
         }
         if self.opts.strict {
             write!(out, " /* L1: {term} */")?;
@@ -358,11 +735,15 @@ impl Listing<'_, '_, '_> {
                 self.dispatch_details(out, dispatch)?;
                 write!(out, " */")?;
             }
-            write!(out, " /* captured context=")?;
-            self.operand(out, context, false)?;
-            write!(out, ", target=")?;
-            self.operand(out, target, false)?;
-            write!(out, " */")?;
+            if self.opts.verbose || self.opts.strict
+                || !matches!(context, Operand::Imm(bits) if bits.low_u64() == u64::from(self.entry.context.0))
+            {
+                write!(out, " /* captured context=")?;
+                self.operand(out, context, false)?;
+                write!(out, ", target=")?;
+                self.operand(out, target, false)?;
+                write!(out, " */")?;
+            }
         }
         if let Some(callee) = callee {
             write!(
@@ -377,15 +758,12 @@ impl Listing<'_, '_, '_> {
             }
             write!(out, " */")?;
         }
-        if !self.opts.strict && !self.opts.verbose && direct.is_some() && resident.is_none()
-            && self.call_args[n].known
-            && let Some(row) = indexed
-        {
+        if !self.opts.strict && let Some(premises) = &self.call_args[n].snapshot_args {
             write!(out, " /* snapshot arguments: index ABI/memory")?;
             for (applies, premise) in [
-                (row.declared || row.declared_here, "declared-contract"),
-                (row.proved_receipt || row.proved_receipt_here, "proved-receipt"),
-                (row.linked_library, "linked-library"),
+                (premises.declared, "declared-contract"),
+                (premises.receipt, "proved-receipt"),
+                (premises.linked, "linked-library"),
             ] {
                 if applies { write!(out, "; {premise}")?; }
             }
@@ -472,7 +850,7 @@ impl Listing<'_, '_, '_> {
         }
         if let Some(ranges) = ranges {
             for reg in self.input.abi.all_arg_registers().filter(|&r| {
-                if self.opts.strict { live_arg(r) } else { self.call_args[n].regs.iter().any(|&(reg, _)| reg == r) }
+                if self.opts.strict { live_arg(r) } else { self.call_args[n].regs.iter().any(|arg| arg.reg == r) }
             }) {
                 if let Some((lo, hi)) = ranges.register(block, reg).and_then(|v| v.unsigned())
                     && lo != hi
@@ -484,15 +862,15 @@ impl Listing<'_, '_, '_> {
                 }
             }
         }
-        if live.is_none_or(|e| {
+        let unknown = live.is_none_or(|e| {
             e.unknown_call
                 || e.unresolved_indirect
                 || e.unknown_memory_read
                 || e.unknown_memory_write
-        }) {
-            write!(out, " /* unknown effects */")?;
-        }
-        if indexed.is_some_and(index_unknown) {
+        });
+        let snapshot_unknown = indexed.is_some_and(index_unknown);
+        if unknown { write!(out, " /* unknown effects */")?; }
+        if snapshot_unknown && (!unknown || self.opts.strict || self.opts.verbose) {
             write!(out, " /* snapshot: unknown effects */")?;
         }
         Ok(())
@@ -524,6 +902,10 @@ impl Listing<'_, '_, '_> {
         }
         Ok(())
     }
+}
+
+fn index_registers_known(row: &FunctionSummary) -> bool {
+    !row.unmodeled && !row.unmodeled_here && !row.effects.unknown_call && !row.effects.unresolved_indirect
 }
 
 fn index_unknown(row: &FunctionSummary) -> bool {
@@ -595,8 +977,10 @@ mod tests {
         check(ArgBankLayout::LeadingFpPrefix, &ints, &fps, &["$f12", "$f14", "$a2"], "($f12, $f14, $a2)");
         let abi = Abi { args: &[RegId(0), RegId(1), RegId(2), RegId(3)],
             fp_args: &[RegId(4), RegId(5)], ..arch_mips::O32 };
-        let args = [(RegId(4), None), (RegId(5), None), (RegId(2), None)];
-        assert_eq!(args.map(|(r, _)| grouped_slot(&abi, &args, r)), [None; 3]);
+        let args = [RegId(4), RegId(5), RegId(2)].map(|reg| CallArg {
+            reg, assignment: None, entry: None, live_after: false,
+        });
+        assert!(args.iter().all(|arg| grouped_slot(&abi, &args, arg.reg).is_none()));
     }
 }
 

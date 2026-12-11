@@ -2,6 +2,7 @@ use super::cfg::{Cfg, index};
 use crate::dossier::Input;
 use super::predicate::{Guard, Match};
 use ir_analysis::{discover::EdgeEvidence, effects::Effects, extract::destination};
+use super::{calls::CallArgs, mechanics::verified_tails};
 use ir_core::{
     ast::*,
     memory::RegisterEffect,
@@ -114,6 +115,31 @@ impl<'a> Values<'a> {
             None
         }
     }
+
+    pub fn sticky_or(&self, arg: &Operand) -> Option<&'a Operand> {
+        let Def { inst, lane: 0, .. } = self.def(arg)? else { return None; };
+        let (Op::Binary(Binary::Or), [a, b]) = (&inst.op, inst.args.as_slice()) else { return None; };
+        [ (a, b), (b, a) ].into_iter().find_map(|(base, status)| {
+            let low_bits = self.small(status).is_some_and(|bits| bits & !63 == 0)
+                || self.def(status).is_some_and(|def| def.inst.op == Op::ZExt(Width::B32)
+                    && self.width(&def.inst.args[0]).bits() <= 6);
+            (self.width(base) == Width::B32 && low_bits).then_some(base)
+        })
+    }
+
+    pub fn mxcsr_base(&self, mut arg: &'a Operand, reg: RegId) -> Option<&'a Operand> {
+        while let Some(base) = self.sticky_or(arg) { arg = base; }
+        (self.def(arg)?.inst.op == Op::ReadReg(reg, Width::B32)).then_some(arg)
+    }
+
+    fn mxcsr_control_operand<'b>(&self, inst: &'b Inst) -> Option<&'b Operand> {
+        match (&inst.op, inst.args.as_slice()) {
+            (Op::Extract { lo, .. }, [a]) if *lo >= 6 => Some(a),
+            (Op::Binary(Binary::And), [a, b]) if self.small(b).is_some_and(|m| m & 63 == 0) => Some(a),
+            (Op::Binary(Binary::And), [a, b]) if self.small(a).is_some_and(|m| m & 63 == 0) => Some(b),
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn value(arg: &Operand) -> Option<ValueId> {
@@ -149,6 +175,10 @@ pub(super) fn flag(input: &Input<'_>, reg: RegId, width: Width) -> u8 {
         ("x86", Some("af")) => 32,
         _ => 0,
     }
+}
+
+pub(super) fn mxcsr(input: &Input<'_>, reg: RegId) -> bool {
+    input.isa == "x86" && input.supplements.reg_names.and_then(|name| name(reg)) == Some("mxcsr")
 }
 
 const ALL_FLAGS: u8 = 63;
@@ -193,16 +223,85 @@ pub(super) struct CallFlagReads {
     host_observers: BTreeSet<Address>,
     local_observers: BTreeSet<Address>,
     host_call_sites: BTreeSet<(Address, BlockId)>,
+    candidates: CallTargets,
+    status_readers: BTreeSet<Address>,
+    status_returns: BTreeSet<Address>,
+    flag_returns: BTreeMap<Address, u8>,
+    tails: BTreeMap<Address, Vec<bool>>,
+    snapshots: BTreeMap<Address, HashSet<Site>>,
+    indexed_writes: BTreeMap<Address, BTreeSet<RegId>>,
+    pub semantic_ports: std::cell::RefCell<BTreeMap<Address, super::calls::SemanticPorts>>,
 }
 
 impl CallFlagReads {
-    pub fn new(input: &Input<'_>) -> Self {
+    pub fn new(input: &Input<'_>, effects: &BTreeMap<Address, Effects>) -> Self {
         let candidates = candidate_call_targets(input);
         let (local_observers, host_observers) = host_observers(input, &candidates);
-        let host_call_sites = candidates.into_iter().filter_map(|(site, targets)| {
-            targets.into_iter().any(|target| host_observers.contains(&target)).then_some(site)
+        let host_call_sites = candidates.iter().filter_map(|(&site, targets)| {
+            targets.iter().any(|target| host_observers.contains(target)).then_some(site)
         }).collect();
-        Self { local_observers, host_observers, host_call_sites }
+        let status_readers = mxcsr_status_readers(input, &candidates);
+        let snapshots = input.functions.iter().map(|(&entry, body)| {
+            let values = Values::new(body);
+            let cfg = std::cell::OnceCell::new();
+            let mut sites = HashSet::new();
+            for (n, b) in body.blocks.iter().enumerate() {
+                let id = BlockId(n as u32);
+                if matches!(b.term, Term::TrapExit(_)) && terminal_snapshot(&Match {
+                    input, entry, body, values: &values, cfg: cfg.get_or_init(|| Cfg::new(body)),
+                }, n) {
+                    sites.insert(Site::Term(id));
+                }
+                sites.extend(b.insts.iter().enumerate().filter_map(|(i, inst)| {
+                    observes_snapshot(input, &values, inst).then_some(Site::Inst(id, i))
+                }));
+            }
+            (entry, sites)
+        }).collect();
+        let tails = input.functions.iter().filter(|(_, body)| body.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. })))
+            .filter_map(|(&entry, body)| {
+                let tails = verified_tails(input, entry, body, &Cfg::new(body), &Values::new(body));
+                tails.iter().any(|&tail| tail).then_some((entry, tails))
+            }).collect();
+        let indexed_writes = transitive_indexed_writes(input, &candidates, &tails);
+        let mut reads = Self {
+            local_observers, host_observers, host_call_sites, candidates, status_readers, status_returns: BTreeSet::new(), tails,
+            flag_returns: BTreeMap::new(), snapshots, indexed_writes, semantic_ports: Default::default(),
+        };
+        reads.status_returns = mxcsr_register(input).map_or_else(BTreeSet::new, |reg| {
+            observed_register_returns(input, effects, &reads, reg, Some(&reads.status_readers))
+        });
+        reads.flag_returns = caller_flags(input, effects, &reads);
+        reads
+    }
+
+    pub fn tails(&self, owner: Address) -> &[bool] {
+        self.tails.get(&owner).map_or(&[], Vec::as_slice)
+    }
+
+    fn tail_candidates(&self, owner: Address, block: BlockId) -> &[Address] {
+        if self.tails(owner).get(index(block)) == Some(&true) {
+            self.candidates.get(&(owner, block)).map_or(&[], Vec::as_slice)
+        } else { &[] }
+    }
+
+    pub fn indexed_writes(&self, callee: Address) -> impl Iterator<Item = RegId> + '_ {
+        self.indexed_writes.get(&callee).into_iter().flatten().copied()
+    }
+
+    pub fn candidates_at(&self, owner: Address, block: BlockId) -> impl Iterator<Item = Address> + '_ {
+        self.candidates.get(&(owner, block)).into_iter().flatten().copied()
+    }
+
+    fn inputs<'a>(&'a self, input: &'a Input<'_>, effects: &'a BTreeMap<Address, Effects>,
+        owner: Address, block: BlockId, target: Option<Address>) -> impl Iterator<Item = RegId> + 'a
+    {
+        target.into_iter().chain(self.candidates.get(&(owner, block)).into_iter().flatten().copied())
+            .flat_map(move |callee| {
+                effects.get(&callee).into_iter().flat_map(|e| e.register_inputs.union(&e.raw_register_inputs).copied())
+                    .chain(super::calls::indexed_callee(input, callee).filter(|_| !input.functions.contains_key(&callee))
+                        .into_iter().flat_map(|row| row.inputs.iter().copied().map(RegId)))
+            })
     }
 
     pub fn observes_host(&self, entry: Address) -> bool {
@@ -213,9 +312,283 @@ impl CallFlagReads {
         self.host_call_sites.contains(&(entry, block))
             || target.is_some_and(|target| self.host_observers.contains(&target))
     }
+
+    pub fn observes_mxcsr_status(&self, owner: Address, block: BlockId, callee: Option<Address>) -> bool {
+        callee.is_some_and(|callee| self.status_readers.contains(&callee))
+            || self.candidates.get(&(owner, block)).is_some_and(|targets| {
+                targets.iter().any(|target| self.status_readers.contains(target))
+            })
+    }
+
+    pub fn observes_mxcsr_return(&self, owner: Address) -> bool {
+        self.status_returns.contains(&owner)
+    }
+
+    pub fn flags_at_return(&self, owner: Address) -> u8 {
+        self.flag_returns.get(&owner).copied().unwrap_or_default()
+    }
+
+    pub fn register_returns(&self, input: &Input<'_>, effects: &BTreeMap<Address, Effects>) -> BTreeMap<Address, BTreeSet<RegId>> {
+        let mut regs: BTreeMap<_, _> = input.functions.values().flat_map(|f| &f.blocks).flat_map(|b| &b.insts)
+            .filter_map(|inst| {
+                if let Op::ReadReg(reg, width) = inst.op
+                    && reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter
+                { Some((reg, width)) } else { None }
+            }).collect();
+        let mut host_snapshot = false;
+        for (&entry, body) in input.functions {
+            for (n, b) in body.blocks.iter().enumerate() {
+                if !matches!(b.term, Term::Call { .. }) && self.tails(entry).get(n) != Some(&true) { continue; }
+                let id = BlockId(n as u32);
+                let target = call_target(input, entry, id, &b.term);
+                host_snapshot |= self.observes_call(entry, id, target);
+                for reg in self.inputs(input, effects, entry, id, target) {
+                    if reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter {
+                        regs.entry(reg).or_insert(Width::B1);
+                    }
+                }
+            }
+        }
+        if host_snapshot || self.snapshots.values().any(|sites| !sites.is_empty()) {
+            for reg in effects.values().flat_map(|e| e.register_outputs.iter().copied())
+                .chain(self.indexed_writes.values().flatten().copied())
+            {
+                if reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter {
+                    regs.entry(reg).or_insert(Width::B1);
+                }
+            }
+        }
+        let mut returns = BTreeMap::<_, BTreeSet<_>>::new();
+        for (reg, width) in regs {
+            let mask = flag(input, reg, width);
+            if mask != 0 {
+                for (&entry, &live) in &self.flag_returns {
+                    if live & mask != 0 { returns.entry(entry).or_default().insert(reg); }
+                }
+            } else if mxcsr(input, reg) {
+                for &entry in &self.status_returns { returns.entry(entry).or_default().insert(reg); }
+            } else {
+                for entry in observed_register_returns(input, effects, self, reg, None) {
+                    returns.entry(entry).or_default().insert(reg);
+                }
+            }
+        }
+        returns
+    }
+}
+
+// Only closed snapshot rows supply may-writes. Propagate those lanes through
+// resident call edges without treating the union as a closed write proof.
+fn transitive_indexed_writes(input: &Input<'_>, candidates: &CallTargets, tails: &BTreeMap<Address, Vec<bool>>)
+    -> BTreeMap<Address, BTreeSet<RegId>>
+{
+    if input.supplements.index.is_none() { return BTreeMap::new(); }
+    let mut callers = BTreeMap::<Address, BTreeSet<Address>>::new();
+    let mut writes = BTreeMap::<Address, BTreeSet<RegId>>::new();
+    for (&owner, body) in input.functions {
+        for (n, b) in body.blocks.iter().enumerate() {
+            let id = BlockId(n as u32);
+            let direct = match &b.term {
+                Term::Call { .. } => call_target(input, owner, id, &b.term),
+                Term::IndirectJump { context, target } if tails.get(&owner).is_some_and(|tail| tail[n]) =>
+                    tail_target(input, owner, id, context, target),
+                Term::Jump(_) | Term::BranchIf { .. } | Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => continue,
+            };
+            for target in direct.into_iter().chain(candidates.get(&(owner, id)).into_iter().flatten().copied()) {
+                callers.entry(target).or_default().insert(owner);
+                if !input.functions.contains_key(&target)
+                    && let Some(row) = super::calls::indexed_inputs(input, target)
+                    && !row.outputs.is_empty()
+                {
+                    writes.entry(target).or_insert_with(|| row.outputs.iter().copied().map(RegId).collect());
+                }
+            }
+        }
+    }
+    let mut work: Vec<_> = writes.iter().flat_map(|(&entry, regs)| regs.iter().map(move |&reg| (entry, reg))).collect();
+    while let Some((entry, reg)) = work.pop() {
+        for &caller in callers.get(&entry).into_iter().flatten() {
+            if writes.entry(caller).or_default().insert(reg) { work.push((caller, reg)); }
+        }
+    }
+    writes
 }
 
 type CallTargets = BTreeMap<(Address, BlockId), Vec<Address>>;
+
+
+fn mxcsr_register(input: &Input<'_>) -> Option<RegId> {
+    if !x86_flag_input_elisions(input) { return None; }
+    input.functions.values().flat_map(|f| &f.blocks).flat_map(|b| &b.insts).find_map(|inst| {
+        if let Op::ReadReg(reg, _) | Op::WriteReg(reg, _) = inst.op && mxcsr(input, reg) { Some(reg) } else { None }
+    })
+}
+
+fn mxcsr_status_captures(values: &Values<'_>, body: &Function, reg: RegId) -> HashSet<ValueId> {
+    let mut captures = HashSet::new();
+    let mut observe = |arg: &Operand| {
+        let root = values.mxcsr_base(arg, reg).or_else(|| {
+            values.def(arg).filter(|def| matches!(def.inst.op, Op::ReadReg(r, _) if r == reg)).and(Some(arg))
+        });
+        if let Some(id) = root.and_then(value) { captures.insert(id); }
+    };
+    for b in &body.blocks {
+        term_operands(&b.term).for_each(&mut observe);
+        for inst in &b.insts {
+            if inst.op == Op::WriteReg(reg, Width::B32)
+                && values.sticky_or(&inst.args[0]).is_some()
+                && values.mxcsr_base(&inst.args[0], reg).is_some()
+            { continue; }
+            let control = values.mxcsr_control_operand(inst);
+            let sticky_base = inst.results.first().and_then(|result| values.sticky_or(&Operand::Value(result.id)));
+            inst.args.iter().filter(|arg| {
+                !control.is_some_and(|control| std::ptr::eq(*arg, control))
+                    && !sticky_base.is_some_and(|base| std::ptr::eq(*arg, base))
+            }).for_each(&mut observe);
+        }
+    }
+    captures
+}
+
+// Inline terminating guards disclose that their trap snapshots are omitted.
+// A resuming trap still runs a callback on a path that rejoins the listing.
+fn terminal_snapshot(matcher: &Match<'_, '_>, n: usize) -> bool {
+    matches!(matcher.body.blocks[n].term, Term::TrapExit(_))
+        && !matcher.cfg.pred[n].iter().any(|&p| {
+            matcher.guard(p).is_some_and(|(_, trap, _, _)| index(trap.block) == n)
+        })
+}
+
+/// Seed a modeled callee from actual continuation reads, and forward an
+/// observed return through a wrapper only along paths with no definite kill.
+fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effects>, reads: &CallFlagReads, reg: RegId,
+    status_readers: Option<&BTreeSet<Address>>,
+) -> BTreeSet<Address> {
+    let mut observed = BTreeSet::new();
+    let mut forwarding = BTreeMap::<Address, Vec<Address>>::new();
+    for (&entry, body) in input.functions {
+        let tails = reads.tails(entry);
+        for (n, b) in body.blocks.iter().enumerate() {
+            let id = BlockId(n as u32);
+            if tails.get(n) == Some(&true) && let Term::IndirectJump { context, target } = &b.term {
+                forwarding.entry(entry).or_default().extend(
+                    tail_target(input, entry, id, context, target).into_iter().chain(reads.tail_candidates(entry, id).iter().copied())
+                );
+            }
+        }
+        if !body.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })) { continue; }
+        let values = status_readers.map(|_| Values::new(body));
+        let captures = values.as_ref().map(|values| mxcsr_status_captures(values, body, reg));
+        let frame = input.analysis.frames.get(&entry);
+        let ranges = input.analysis.ranges.get(&entry);
+        let targets = |n: usize| {
+            call_target(input, entry, BlockId(n as u32), &body.blocks[n].term).into_iter()
+                .chain(reads.candidates.get(&(entry, BlockId(n as u32))).into_iter().flatten().copied())
+        };
+        let mut pred = vec![Vec::new(); body.blocks.len()];
+        let mut transfers = Vec::with_capacity(body.blocks.len());
+        for (n, b) in body.blocks.iter().enumerate() {
+            let id = BlockId(n as u32);
+            let returns = matches!(b.term, Term::Return(_)) || frame.is_some_and(|f| f.machine_returns.contains_key(&id))
+                || tails.get(n) == Some(&true);
+            let mut read = reads.snapshots[&entry].contains(&Site::Term(id));
+            if matches!(b.term, Term::Call { .. }) || tails.get(n) == Some(&true) {
+                read |= status_readers.map_or_else(|| {
+                    reads.observes_call(entry, id, call_target(input, entry, id, &b.term))
+                        || reads.inputs(input, effects, entry, id, call_target(input, entry, id, &b.term)).any(|input| input == reg)
+                }, |readers| targets(n).any(|target| readers.contains(&target)
+                    || !input.functions.contains_key(&target) && super::calls::indexed_callee(input, target).is_some_and(|row| row.inputs.contains(&reg.0)))
+                    || reads.observes_call(entry, id, call_target(input, entry, id, &b.term)));
+            }
+            let mut kills = false;
+            for (i, inst) in b.insts.iter().enumerate().rev() {
+                read |= reads.snapshots[&entry].contains(&Site::Inst(id, i));
+                if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
+                    let sticky = values.as_ref().is_some_and(|values| {
+                        values.sticky_or(&inst.args[0]).is_some() && values.mxcsr_base(&inst.args[0], reg).is_some()
+                    });
+                    if !sticky { read = false; kills = true; }
+                }
+                if matches!(inst.op, Op::ReadReg(r, _) if r == reg) {
+                    read |= captures.as_ref().is_none_or(|ids| ids.contains(&inst.results[0].id));
+                }
+            }
+            transfers.push((read, kills, returns));
+            for (i, edge) in b.term.edges().enumerate() {
+                if ranges.is_none_or(|r| r.reachable_edge(body, id, i)) { pred[index(edge.block)].push(n); }
+            }
+        }
+        let mut live: Vec<_> = transfers.iter().map(|&(read, kills, returns)| (read, returns && !kills)).collect();
+        let mut work: VecDeque<_> = live.iter().enumerate().filter_map(|(n, &(read, forward))| (read || forward).then_some(n)).collect();
+        while let Some(n) = work.pop_front() {
+            for &p in &pred[n] {
+                let (_, kills, _) = transfers[p];
+                if kills { continue; }
+                let next = (live[p].0 || live[n].0, live[p].1 || live[n].1);
+                if std::mem::replace(&mut live[p], next) != next { work.push_back(p); }
+            }
+        }
+        for (n, b) in body.blocks.iter().enumerate() {
+            let Term::Call { continuation, .. } = &b.term else { continue; };
+            if ranges.is_some_and(|r| !r.reachable_edge(body, BlockId(n as u32), 0)) { continue; }
+            let (read, forward) = live[index(continuation.block)];
+            for target in targets(n).filter(|target| input.functions.contains_key(target)) {
+                if read { observed.insert(target); }
+                if forward { forwarding.entry(entry).or_default().push(target); }
+            }
+        }
+    }
+    let mut work: Vec<_> = observed.iter().copied().collect();
+    while let Some(entry) = work.pop() {
+        for &target in forwarding.get(&entry).into_iter().flatten() {
+            if observed.insert(target) { work.push(target); }
+        }
+    }
+    observed
+}
+/// A whole-register input summary cannot distinguish a status read from a
+/// control check. Classify uses of the captured word before following calls.
+fn mxcsr_status_readers(input: &Input<'_>, candidates: &CallTargets) -> BTreeSet<Address> {
+    let mut readers = BTreeSet::new();
+    let Some(reg) = mxcsr_register(input) else { return readers; };
+    let mut callers = BTreeMap::<Address, Vec<Address>>::new();
+    for (&entry, body) in input.functions {
+        let values = Values::new(body);
+        let cfg = std::cell::OnceCell::new();
+        if body.blocks.iter().enumerate().any(|(n, b)| {
+            b.insts.iter().any(|inst| observes_snapshot(input, &values, inst))
+                || matches!(b.term, Term::TrapExit(_)) && terminal_snapshot(&Match {
+                    input, entry, body, cfg: cfg.get_or_init(|| Cfg::new(body)), values: &values,
+                }, n)
+        })
+            || !mxcsr_status_captures(&values, body, reg).is_empty()
+        { readers.insert(entry); }
+        for (n, b) in body.blocks.iter().enumerate() {
+            let block = BlockId(n as u32);
+            let target = match &b.term {
+                Term::Call { .. } => call_target(input, entry, block, &b.term),
+                Term::IndirectJump { context, target } => tail_target(input, entry, block, context, target),
+                Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => None,
+            };
+            for callee in target.into_iter().chain(candidates.get(&(entry, block)).into_iter().flatten().copied()) {
+                if input.functions.contains_key(&callee) {
+                    callers.entry(callee).or_default().push(entry);
+                } else if super::calls::indexed_callee(input, callee)
+                    .is_some_and(|row| row.inputs.contains(&reg.0))
+                {
+                    readers.insert(entry);
+                }
+            }
+        }
+    }
+    let mut work: Vec<_> = readers.iter().copied().collect();
+    while let Some(callee) = work.pop() {
+        for &caller in callers.get(&callee).into_iter().flatten() {
+            if readers.insert(caller) { work.push(caller); }
+        }
+    }
+    readers
+}
 
 fn call_target(input: &Input<'_>, entry: Address, block: BlockId, term: &Term) -> Option<Address> {
     destination(term).or_else(|| input.analysis.calls.get(&(entry, block)).and_then(|call| call.target))
@@ -257,10 +630,19 @@ fn candidate_call_targets(input: &Input<'_>) -> CallTargets {
         let sites = row.and_then(|row| row.indirect_sites.as_deref()).unwrap_or_default();
         let unsourced = unsourced_discovery.get(&entry).map_or(&[][..], Vec::as_slice);
         for (n, b) in body.blocks.iter().enumerate() {
-            if !matches!(b.term, Term::Call { .. }) { continue; }
+            let tail_candidate = matches!(b.term, Term::IndirectJump { .. });
+            if !tail_candidate && !matches!(b.term, Term::Call { .. }) { continue; }
             let immediate = destination(&b.term).is_some();
             let block = BlockId(n as u32);
             let bundle = term_bundle(provenance, Site::Term(block));
+            if tail_candidate {
+                let targets: Vec<_> = sites.iter().filter(|row| row.kind == SiteKind::IndirectJump
+                    && row.completeness != ir_index::Completeness::Open
+                    && row.source.is_some_and(|pc| bundle.iter().any(|inst| inst.address == pc.into())))
+                    .flat_map(|row| row.targets.iter().copied().map(Address::from)).collect();
+                if !targets.is_empty() { candidates.insert((entry, block), targets); }
+                continue;
+            }
             let recovered = bundle.iter().filter(|_| !immediate)
                 .filter_map(|inst| discovery.get(&(entry, inst.address)))
                 .flatten().copied();
@@ -399,7 +781,7 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
     (local, observers)
 }
 
-fn tail_target(input: &Input<'_>, entry: Address, id: BlockId, context: &Operand, target: &Operand) -> Option<Address> {
+pub(super) fn tail_target(input: &Input<'_>, entry: Address, id: BlockId, context: &Operand, target: &Operand) -> Option<Address> {
     let ranges = input.analysis.ranges.get(&entry);
     let constant = |arg: &Operand| match arg {
         Operand::Imm(bits) if bits.width().bits() <= 64 => Some(bits.low_u64()),
@@ -422,10 +804,13 @@ fn call_transfer(
         return Transfer::OPAQUE;
     }
     if abi_elisions(input) {
-        let reads = target.and_then(|target| effects.get(&target))
-            .filter(|e| e.register_transfer_safe())
-            .map_or(0, |e| flag_mask(input, &e.raw_register_inputs) | flag_mask(input, &e.register_inputs));
-        return Transfer { reads, kills: ALL_FLAGS };
+        if let Some(e) = target.and_then(|target| effects.get(&target)).filter(|e| e.register_transfer_safe()) {
+            return Transfer {
+                reads: flag_mask(input, &e.raw_register_inputs) | flag_mask(input, &e.register_inputs),
+                kills: flag_mask(input, &e.must_write_regs),
+            };
+        }
+        return Transfer { reads: 0, kills: 0 };
     }
     let mask = |regs| flag_mask(input, regs);
     let Some(e) = target.and_then(|target| effects.get(&target)) else {
@@ -445,14 +830,12 @@ pub(super) fn abi_elisions(input: &Input<'_>) -> bool {
 /// Conservative return-observation masks for the supplied module. Each edge
 /// carries only the output flags that can survive to the owner's caller.
 pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effects>, reads: &CallFlagReads) -> BTreeMap<Address, u8> {
-    if abi_elisions(input) {
-        return BTreeMap::new();
-    }
+    let abi = abi_elisions(input);
     let mut masks = BTreeMap::<Address, u8>::new();
     let mut all = 0;
     let mut edges = BTreeMap::<Address, Vec<(Option<Address>, u8)>>::new();
     for (&owner, body) in input.functions {
-        if let Some(index) = input.supplements.index {
+        if !abi && let Some(index) = input.supplements.index {
             let outputs = index.summary(owner).into_iter().flat_map(|row| row.outputs.iter().copied());
             let bits = outputs.chain(index.continuation_reads(owner))
                 .fold(0, |m, r| m | flag(input, RegId(r), Width::B1));
@@ -469,31 +852,46 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
             let (mut transfer, mut exit) = (Transfer::default(), 0);
             match &b.term {
                 Term::Return(_) => exit = ALL_FLAGS,
-                Term::IndirectJump { .. } if frame.is_some_and(|f| f.machine_returns.contains_key(&id)) => exit = ALL_FLAGS,
+                Term::IndirectJump { .. } if frame.is_some_and(|f| f.machine_returns.contains_key(&id)) =>
+                    exit = ALL_FLAGS,
                 Term::IndirectJump { context, target } => {
                     let target = tail_target(input, owner, id, context, target);
                     edges.entry(owner).or_default().push((target, ALL_FLAGS));
+                    edges.entry(owner).or_default().extend(reads.tail_candidates(owner, id).iter().map(|&target| (Some(target), ALL_FLAGS)));
                     transfer = call_transfer(input, effects, target, reads, None);
+                    transfer.reads |= reads.inputs(input, effects, owner, id, target)
+                        .fold(0, |mask, reg| mask | flag(input, reg, Width::B1));
                     exit = ALL_FLAGS;
                 }
                 Term::Call { continuation, .. } => {
                     let target = call_target(input, owner, id, &b.term);
                     transfer = call_transfer(input, effects, target, reads, Some((owner, id)));
+                    if abi && transfer.reads == ALL_FLAGS && !reads.observes_call(owner, id, target) {
+                        transfer.reads = target.and_then(|target| effects.get(&target))
+                            .map_or(0, |e| flag_mask(input, &e.register_inputs));
+                    }
+                    transfer.reads |= reads.inputs(input, effects, owner, id, target)
+                        .fold(0, |mask, reg| mask | flag(input, reg, Width::B1));
                     let continuation_id = continuation.block;
                     let resume = &body.blocks[index(continuation_id)];
                     let linked_tail = resume.insts.is_empty()
                         && matches!(&resume.term, Term::Return(values) if values.is_empty())
                         && provenance.and_then(|p| p.get(&Site::Term(id)))
                             .is_some_and(|bundle| provenance.and_then(|p| p.get(&Site::Term(continuation_id))) == Some(bundle));
-                    calls.push((target, index(continuation_id), linked_tail));
+                    calls.push((id, target, index(continuation_id), linked_tail));
                 }
-                Term::TrapExit(_) => transfer = Transfer::OPAQUE,
+                Term::TrapExit(_) if !abi || reads.snapshots[&owner].contains(&Site::Term(id)) => transfer = Transfer::OPAQUE,
+                Term::TrapExit(_) => {}
                 Term::Jump(_) | Term::BranchIf { .. } => {}
             }
             if has_calls {
                 for edge in b.term.edges() { pred[index(edge.block)].push(n); }
-                transfers.push(b.insts.iter().rev().fold(transfer, |acc, inst| {
-                    inst_transfer(input, inst).then(acc)
+                transfers.push(b.insts.iter().enumerate().rev().fold(transfer, |acc, (i, inst)| {
+                    let mut value = inst_transfer(input, inst);
+                    if value.reads == ALL_FLAGS && !reads.snapshots[&owner].contains(&Site::Inst(id, i)) {
+                        value.reads = 0;
+                    }
+                    value.then(acc)
                 }));
                 exits.push(exit);
             }
@@ -519,14 +917,19 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
                 if !std::mem::replace(&mut queued[p], true) { work.push_back(p); }
             }
         }
-        for (target, continuation, linked_tail) in calls {
+        for (block, target, continuation, linked_tail) in calls {
             let (observed, passes) = if linked_tail { (0, ALL_FLAGS) } else { live[continuation] };
             // Inferred call outputs are possible writes, not evidence that
             // the caller actually observes them.
-            if passes != 0 { edges.entry(owner).or_default().push((target, passes)); }
-            if observed != 0 {
-                if let Some(target) = target { *masks.entry(target).or_default() |= observed; }
-                else { all |= observed; }
+            let candidates = if abi && target.is_none() {
+                reads.candidates.get(&(owner, block)).map_or(&[][..], Vec::as_slice)
+            } else { &[] };
+            for target in candidates.iter().copied().map(Some).chain(candidates.is_empty().then_some(target)) {
+                if passes != 0 { edges.entry(owner).or_default().push((target, passes)); }
+                if observed != 0 {
+                    if let Some(target) = target { *masks.entry(target).or_default() |= observed; }
+                    else if !abi { all |= observed; }
+                }
             }
         }
     }
@@ -543,7 +946,7 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
                     *mask |= carried;
                     work.push_back(target);
                 }
-            } else {
+            } else if !abi {
                 all |= carried;
             }
         }
@@ -557,9 +960,11 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
 #[derive(Clone, Copy)]
 pub(super) struct FlagObservations<'a> {
     pub callers: u8,
+    pub registers: Option<&'a BTreeSet<RegId>>,
     pub reads: &'a CallFlagReads,
 }
 
+#[allow(clippy::too_many_arguments, reason = "borrowed CFG, frame and observation facts")]
 pub(super) fn flag_writes(
     body: &Function,
     input: &Input<'_>,
@@ -568,6 +973,7 @@ pub(super) fn flag_writes(
     entry: Address,
     observations: FlagObservations<'_>,
     hidden: &[bool],
+    tails: &[bool], calls: &[CallArgs],
 ) -> Vec<Vec<bool>> {
     let pass = Transfer::default();
     let abi_return = Transfer {
@@ -578,7 +984,7 @@ pub(super) fn flag_writes(
             .fold(observations.callers, |m, r| m | flag(input, r, Width::B1)),
         kills: 0,
     };
-    let abi_return = if abi_elisions(input) { pass } else { abi_return };
+    let abi_return = if abi_elisions(input) { Transfer { reads: observations.callers, kills: 0 } } else { abi_return };
     let inst_transfer = |inst: &Inst| inst_transfer(input, inst);
     let terms: Vec<_> = body
         .blocks
@@ -596,7 +1002,14 @@ pub(super) fn flag_writes(
             }
             Term::Call { .. } => {
                 let id = BlockId(n as u32);
-                call_transfer(input, effects, call_target(input, entry, id, &b.term), observations.reads, Some((entry, id)))
+                let mut transfer = call_transfer(input, effects, call_target(input, entry, id, &b.term), observations.reads, Some((entry, id)));
+                transfer.reads |= flag_mask(input, &calls[n].extra_reads);
+                transfer
+            }
+            Term::IndirectJump { .. } if tails[n] => {
+                let read = if calls[n].observes_host || !abi_elisions(input) { ALL_FLAGS }
+                    else { flag_mask(input, &calls[n].extra_reads) | observations.callers };
+                Transfer { reads: read, kills: 0 }
             }
             Term::IndirectJump { .. } | Term::TrapExit(_) => Transfer::OPAQUE,
         }})
@@ -717,6 +1130,15 @@ fn flag_only_inputs(
         }
     }
     let mut inputs = HashSet::new();
+    // Canonical L1 can already have discarded every projection of this
+    // machine-origin input; the ordered input itself remains in the body.
+    for (n, b) in body.blocks.iter().enumerate() {
+        for (i, inst) in b.insts.iter().enumerate() {
+            let [result] = inst.results.as_slice() else { continue; };
+            let def = Def { inst, site: Site::Inst(BlockId(n as u32), i), lane: 0 };
+            if !pending.contains_key(&result.id) && flag_input(def) { inputs.insert(def.site); }
+        }
+    }
     while let Some(arg) = work.pop() {
         let Some(id) = value(arg) else { continue; };
         let Some(remaining) = pending.get_mut(&id) else { continue; };
@@ -734,36 +1156,36 @@ fn flag_only_inputs(
 
 /// Remove total producers that feed only omitted statements or replaced operands.
 /// Memory and input reads stay unless separately discharged by a specific proof.
+#[allow(clippy::too_many_arguments, reason = "borrowed rendering and def-use facts")]
 pub(super) fn elide_producers<'a>(
     body: &'a Function,
     values: &Values<'a>,
     dead: &mut [Vec<bool>],
     rendered: &[Vec<&'a Operand>],
+    aliases: &HashMap<ValueId, &'a Operand>,
     removable_read: impl Fn(Def<'_>) -> bool,
     flag_input: impl Fn(Def<'_>) -> bool,
     flag_write: impl Fn(RegId, Width) -> bool,
 ) {
     let mut uses = HashMap::<_, usize>::new();
     let flag_inputs = flag_only_inputs(body, values, dead, flag_input, flag_write);
-    let mut add = |arg: &Operand| {
-        if let Some(id) = value(arg) {
+    let id = |arg: &'a Operand| value(resolve_alias(aliases, arg));
+    let mut add = |arg: &'a Operand| {
+        if let Some(id) = id(arg) {
             *uses.entry(id).or_default() += 1;
         }
     };
-    let mut work = Vec::new();
     for (n, block) in body.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
-            if dead[n][i] {
-                work.extend(&inst.args);
-            } else {
-                inst.args.iter().for_each(&mut add);
-            }
+            if !dead[n][i] { inst.args.iter().for_each(&mut add); }
         }
-        work.extend(term_operands(&block.term));
         rendered[n].iter().copied().for_each(&mut add);
     }
-    while let Some(arg) = work.pop() {
-        let Some(def) = values.def(arg) else { continue };
+    let mut work: Vec<_> = body.blocks.iter().enumerate().flat_map(|(n, block)| {
+        block.insts.iter().zip(&dead[n]).filter_map(|(inst, &dead)| (!dead).then(|| inst.results.first()).flatten())
+    }).map(|b| b.id).filter(|id| !uses.contains_key(id)).collect();
+    while let Some(next) = work.pop() {
+        let Some(&def) = values.defs.get(&next) else { continue };
         let Site::Inst(block, i) = def.site else {
             unreachable!()
         };
@@ -779,21 +1201,162 @@ pub(super) fn elide_producers<'a>(
         }
         dead[index(block)][i] = true;
         for arg in &def.inst.args {
-            if let Some(count) = value(arg).and_then(|id| uses.get_mut(&id)) {
+            if let Some(id) = id(arg) && let Some(count) = uses.get_mut(&id) {
                 *count -= 1;
+                if *count == 0 { work.push(id); }
             }
         }
-        work.extend(&def.inst.args);
     }
+}
+
+pub(super) fn resolve_alias<'a>(aliases: &HashMap<ValueId, &'a Operand>, mut arg: &'a Operand) -> &'a Operand {
+    while let Some(base) = value(arg).and_then(|id| aliases.get(&id)) { arg = base; }
+    arg
+}
+
+pub(super) fn observes_snapshot(input: &Input<'_>, values: &Values<'_>, inst: &Inst) -> bool {
+    if let Op::Fp(fp) = inst.op {
+        let mode = inst.args.last().expect("FP rounding operand");
+        let valid_mode = values.small(mode).is_some_and(|bits| bits <= 3)
+            || values.width(mode).bits() <= 2
+            || values.def(mode).is_some_and(|def| matches!(def.inst.op, Op::Concat)
+                && values.small(&def.inst.args[0]) == Some(0) && values.width(&def.inst.args[1]).bits() <= 2);
+        return fp.policy.trap_subnormal || !valid_mode;
+    }
+    input.memory.register_effect(&inst.op) != RegisterEffect::Preserve
+}
+
+/// Elide only updates of bits 0..5 that leave the current control word intact.
+/// A full-word save, status projection, or observed host call keeps the chain.
+#[allow(clippy::too_many_arguments, reason = "borrowed CFG, ABI and rendering facts")]
+pub(super) fn mxcsr_status<'a>(
+    input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg, values: &Values<'a>,
+    dead: &mut [Vec<bool>], rendered: &[Vec<&'a Operand>], guard_controls: &[Option<&'a Operand>],
+    observes: impl Fn(usize, RegId) -> bool,
+    tails: &[bool], hidden: &[bool], observes_return: bool,
+) -> (HashMap<ValueId, &'a Operand>, bool) {
+    let mut aliases = HashMap::new();
+    if !abi_elisions(input) || input.discovery.is_declared(entry) || input.discovery.is_proved_receipt(entry) {
+        return (aliases, false);
+    }
+    let reg = body.blocks.iter().flat_map(|b| &b.insts).find_map(|inst| {
+        if let Op::WriteReg(reg, Width::B32) = inst.op && mxcsr(input, reg) { Some(reg) } else { None }
+    });
+    let Some(reg) = reg else { return (aliases, false); };
+    let mut updates = HashMap::new();
+    let observes_status = |inst: &Inst| observes_snapshot(input, values, inst);
+    let mut candidates = HashMap::new();
     for (n, b) in body.blocks.iter().enumerate() {
         for (i, inst) in b.insts.iter().enumerate() {
-            if matches!(inst.op, Op::ReadReg(..))
-                && inst.results.iter().all(|binding| uses.get(&binding.id).copied().unwrap_or(0) == 0)
-            {
-                dead[n][i] = true;
+            if dead[n][i] || inst.op != Op::WriteReg(reg, Width::B32) { continue; }
+            let mut arg = &inst.args[0];
+            let Some(root) = values.mxcsr_base(arg, reg) else { continue; };
+            if values.sticky_or(arg).is_none() { continue; }
+            let Some(Def { site: Site::Inst(origin, capture), .. }) = values.def(root) else { continue; };
+            let mut end = i;
+            let mut block = n;
+            let current = loop {
+                let start = if block == index(origin) { capture + 1 } else { 0 };
+                if start > end || body.blocks[block].insts[start..end].iter().any(|other| {
+                    if matches!(other.op, Op::WriteReg(r, _) if r == reg) {
+                        values.mxcsr_base(&other.args[0], reg) != Some(root)
+                    } else {
+                        input.memory.register_effect(&other.op) == RegisterEffect::Clobber
+                    }
+                }) { break false; }
+                if block == index(origin) { break true; }
+                let [pred] = cfg.pred[block].as_slice() else { break false; };
+                if !cfg.dominates(index(origin), *pred) || cfg.dominates(block, *pred)
+                    || matches!(body.blocks[*pred].term, Term::Call { .. }) { break false; }
+                block = *pred;
+                end = body.blocks[block].insts.len();
+            };
+            if !current { continue; }
+            updates.insert((n, i), arg);
+            while let Some(base) = values.sticky_or(arg) {
+                let def = values.def(arg).expect("sticky update has a definition");
+                candidates.insert(def.inst.results[0].id, (base, def.site));
+                arg = base;
             }
         }
     }
+    if updates.is_empty() { return (aliases, false); }
+
+    let mut work = Vec::new();
+    for (n, b) in body.blocks.iter().enumerate() {
+        work.extend(rendered[n].iter().copied().filter(|arg| !guard_controls[n].is_some_and(|control| std::ptr::eq(*arg, control))));
+        for (i, inst) in b.insts.iter().enumerate() {
+            if dead[n][i] || updates.contains_key(&(n, i))
+                || inst.results.first().is_some_and(|b| candidates.contains_key(&b.id)) { continue; }
+            let control = values.mxcsr_control_operand(inst);
+            work.extend(inst.args.iter().filter(|arg| !control.is_some_and(|control| std::ptr::eq(*arg, control))));
+        }
+    }
+    let mut full = HashSet::new();
+    let mut reads = HashSet::new();
+    let mut live = vec![false; body.blocks.len()];
+    let mut kept = HashSet::new();
+    loop {
+        while let Some(arg) = work.pop() {
+            let Some(id) = value(arg) else { continue; };
+            if !full.insert(id) { continue; }
+            if let Some(&(base, _)) = candidates.get(&id) { work.push(base); }
+            else if let Some(def) = values.def(arg) && matches!(def.inst.op, Op::ReadReg(r, _) if r == reg) {
+                reads.insert(def.site);
+            }
+        }
+        let before = |n: usize, live: &[bool], kept: &mut HashSet<_>, work: &mut Vec<_>| {
+            let b = &body.blocks[n];
+            let machine_return = input.analysis.frames.get(&entry)
+                .is_some_and(|f| f.machine_returns.contains_key(&BlockId(n as u32)));
+            let mut status = b.term.edges().any(|edge| live[index(edge.block)])
+                || observes(n, reg) || !hidden[n] && matches!(b.term, Term::TrapExit(_))
+                || observes_return && (matches!(b.term, Term::Return(_)) || machine_return || tails[n])
+                || matches!(b.term, Term::IndirectJump { .. }) && !tails[n] && !machine_return;
+            for (i, inst) in b.insts.iter().enumerate().rev() {
+                if dead[n][i] {
+                    // A rendered resuming guard still executes its callback.
+                    status |= matches!(b.term, Term::Jump(_)) && matches!(inst.op, Op::Trap(_)) && observes_status(inst);
+                    continue;
+                }
+                if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
+                    if let Some(&arg) = updates.get(&(n, i)) && status && kept.insert((n, i)) { work.push(arg); }
+                    status = false;
+                } else {
+                    status |= reads.contains(&Site::Inst(BlockId(n as u32), i))
+                        || observes_status(inst);
+                }
+            }
+            status
+        };
+        let mut queued = vec![true; live.len()];
+        let mut blocks: VecDeque<_> = (0..live.len()).rev().collect();
+        while let Some(n) = blocks.pop_front() {
+            queued[n] = false;
+            if before(n, &live, &mut kept, &mut work) == live[n] { continue; }
+            live[n] = !live[n];
+            for &p in &cfg.pred[n] {
+                if !std::mem::replace(&mut queued[p], true) { blocks.push_back(p); }
+            }
+        }
+        if work.is_empty() { break; }
+    }
+    let mut elided = false;
+    for (n, i) in updates.into_keys() {
+        if !kept.contains(&(n, i)) {
+            dead[n][i] = true;
+            elided = true;
+        }
+    }
+    for (id, (base, site)) in candidates {
+        if !full.contains(&id) && let Site::Inst(block, i) = site {
+            // Record the exact replacement used by control-only operands.
+            aliases.insert(id, base);
+            // Peel the unused status operand in the regular producer sweep.
+            dead[index(block)][i] = true;
+        }
+    }
+    (aliases, elided)
 }
 
 /// A read's exact reaching register value through a single-predecessor chain.

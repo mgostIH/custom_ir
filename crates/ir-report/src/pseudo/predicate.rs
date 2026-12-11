@@ -376,12 +376,11 @@ impl<'a> Match<'a, '_> {
             return None;
         }
         [(a, b), (b, a)].into_iter().find_map(|(arg, mask)| {
-            let Op::ReadReg(reg, Width::B32) = self.values.def(arg)?.inst.op else {
-                return None;
-            };
-            (self.values.small(mask) == Some(0xffff_9fc0)
-                && self.input.supplements.reg_names.and_then(|name| name(reg)) == Some("mxcsr"))
-            .then_some(arg)
+            if self.values.small(mask) != Some(0xffff_9fc0) { return None; }
+            let mut base = arg;
+            while let Some(previous) = self.values.sticky_or(base) { base = previous; }
+            let Op::ReadReg(reg, Width::B32) = self.values.def(base)?.inst.op else { return None; };
+            super::facts::mxcsr(self.input, reg).then_some(arg)
         })
     }
 

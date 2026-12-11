@@ -3,9 +3,9 @@ use super::{
     cfg::{Cfg, index},
     facts::{
         Def, FlagObservations, Values, abi_elisions, elide_producers, entry_read, flag_writes,
-        live_params, register_unchanged, unchanged_between, undefined_flags, value,
+        live_params, mxcsr_status, register_unchanged, resolve_alias, unchanged_between, undefined_flags, value,
     },
-    mechanics::{Mechanics, ReturnValue, call_preserves},
+    mechanics::{Mechanics, Preservation, ReturnValue, call_preservation, call_preserves},
     predicate::{Guard, Match, Predicate},
 };
 use crate::dossier::Input;
@@ -34,6 +34,7 @@ struct BranchShape {
 enum RegionNode {
     Linear(usize),
     Branch(BranchShape),
+    Guard(usize),
 }
 
 type GuardEdges<'a> = (Guard<'a>, &'a Edge, &'a Edge, Option<usize>);
@@ -45,7 +46,7 @@ struct FieldLabel<'a> {
 }
 
 pub(super) struct Dispatch<'a> {
-    base: &'a Operand,
+    pub(super) base: &'a Operand,
     vptr: Option<i64>,
     offset: i64,
     field: Option<FieldLabel<'a>>,
@@ -62,17 +63,18 @@ pub(super) struct Listing<'a, 'i, 'o> {
     image: &'a ReadOnlyImage<'i>,
     pub(super) body: &'a Function,
     pub(super) cfg: &'a Cfg,
-    values: &'a Values<'a>,
+    pub(super) values: &'a Values<'a>,
     pub(super) dead: Vec<Vec<bool>>,
     folded: HashMap<ValueId, u8>,
     uses: HashMap<ValueId, (Site, usize)>,
     comparisons: Vec<Option<Predicate<'a>>>,
     guards: Vec<Option<GuardEdges<'a>>>,
-    mechanics: Mechanics<'a>,
+    pub(super) mechanics: Mechanics<'a>,
     pub(super) rendered: Vec<Vec<&'a Operand>>,
     pub(super) call_args: Vec<calls::CallArgs>,
-    pub(super) live_regs_in: Vec<BTreeSet<RegId>>,
     live_params: HashSet<ValueId>,
+    aliases: HashMap<ValueId, &'a Operand>,
+    elided_mxcsr_status: bool,
     noted_sites: RefCell<HashSet<Address>>,
     trace_sites: RefCell<HashSet<Address>>,
 }
@@ -106,10 +108,29 @@ pub(super) fn function<'i>(
         .collect();
     let mut hidden = vec![false; body.blocks.len()];
     for (_, trap, _, _) in guards.iter().flatten() { hidden[index(trap.block)] = true; }
+    // A terminating fault is an additional loop exit even when it is
+    // displayed as a require. Only proved or resuming checks can be folded
+    // onto the continuing edge when deciding whether to structure a loop.
+    let folded_loop_guard = |n: usize| guards[n].is_some_and(|(guard, trap, _, _)| {
+        matches!(guard, Guard::Alignment { proved: true, .. })
+            || matches!(body.blocks[index(trap.block)].term, Term::Jump(_))
+    });
+    let loop_cfg = (!opts.strict && cfg.loops.iter().any(Option::is_some)
+        && (0..body.blocks.len()).any(folded_loop_guard))
+        .then(|| Cfg::with_edges(body, |n, i| {
+            !folded_loop_guard(n) || guards[n].is_some_and(|(_, _, go, _)| {
+                body.blocks[n].term.edges().nth(i).is_some_and(|e| std::ptr::eq(e, go))
+            })
+        }));
+    let tails = if opts.strict { Vec::new() } else {
+        let sites = observations.reads.tails(entry);
+        if sites.is_empty() { vec![false; body.blocks.len()] } else { sites.to_vec() }
+    };
+    let call_args = if opts.strict { Vec::new() } else { calls::call_evidence(input, entry, body, effects, observations.reads, &tails) };
     let mut dead = if opts.strict {
         body.blocks.iter().map(|b| vec![false; b.insts.len()]).collect()
     } else {
-        flag_writes(body, input, &cfg, effects, entry, observations, &hidden)
+        flag_writes(body, input, &cfg, effects, entry, observations, &hidden, &tails, &call_args)
     };
     let elided = !opts.strict && body.blocks.iter().enumerate().any(|(n, block)| {
         !hidden[n] && block.insts.iter().zip(&dead[n]).any(|(i, &dead)| dead && matches!(i.op, Op::WriteReg(..)))
@@ -122,7 +143,7 @@ pub(super) fn function<'i>(
     let mechanics = if opts.strict {
         Mechanics::default()
     } else {
-        Mechanics::plan(input, entry, body, &cfg, &values, &mut dead, observations.reads.observes_host(entry))
+        Mechanics::plan(input, entry, body, &cfg, &values, &mut dead, observations.reads.observes_host(entry), tails, &call_args)
     };
     let rendered = if opts.strict { Vec::new() } else {
         body.blocks.iter().enumerate().map(|(n, b)| {
@@ -168,23 +189,42 @@ pub(super) fn function<'i>(
         effects,
         mechanics,
         rendered,
-        call_args: if opts.strict { Vec::new() } else {
-            std::iter::repeat_with(calls::CallArgs::default).take(body.blocks.len()).collect()
-        },
-        live_regs_in: Vec::new(),
+        call_args,
         live_params: HashSet::new(),
+        aliases: HashMap::new(),
+        elided_mxcsr_status: false,
         noted_sites: RefCell::default(),
         trace_sites: RefCell::default(),
     };
     if !opts.strict {
-        listing.plan_calls(observations.reads);
+        listing.plan_calls();
         listing.clean_producers(&hidden);
+        if input.isa == "x86" && abi_elisions(input) {
+            let controls: Vec<_> = listing.guards.iter().map(|g| match g {
+                Some((Guard::Mxcsr(control), ..)) => Some(*control),
+                _ => None,
+            }).collect();
+            let calls = &listing.call_args;
+            (listing.aliases, listing.elided_mxcsr_status) = mxcsr_status(input, entry, body, &cfg, &values, &mut listing.dead,
+                &listing.rendered, &controls, |n, reg| {
+                    let call = &calls[n];
+                    call.observes_host || observations.reads.observes_mxcsr_status(entry, BlockId(n as u32), call.target)
+                        || call.target.is_none_or(|target| !input.functions.contains_key(&target))
+                            && call.extra_reads.contains(&reg)
+                },
+                &listing.mechanics.tails, &hidden, observations.reads.observes_mxcsr_return(entry));
+            if listing.elided_mxcsr_status || !listing.aliases.is_empty() { listing.clean_producers_again(&hidden); }
+        }
         if abi_elisions(input) {
-            listing.elide_register_writes(&hidden);
+            listing.elide_register_writes(&hidden, observations.registers);
+            listing.clean_producers_again(&hidden);
+            listing.plan_call_outputs(observations, &hidden);
             listing.fold_call_assignments();
             listing.clean_producers_again(&hidden);
             listing.elide_stack_setup(observations.reads.observes_host(entry));
             listing.clean_producers_again(&hidden);
+        } else {
+            listing.plan_call_outputs(observations, &hidden);
         }
         for (n, arg) in listing.mechanics.call_stack.iter().enumerate() {
             if let Some((base, _)) = arg { listing.rendered[n].push(base); }
@@ -220,7 +260,7 @@ pub(super) fn function<'i>(
         if emitted[n] {
             continue;
         }
-        if !opts.strict && listing.loop_at(out, n, &mut emitted)? {
+        if !opts.strict && listing.loop_at(out, loop_cfg.as_ref().unwrap_or(&cfg), n, &mut emitted, &mut fallthrough)? {
             continue;
         }
         if fallthrough == Some(n) {
@@ -291,7 +331,7 @@ impl Listing<'_, '_, '_> {
         let undef = |def: Def<'_>| undefined_flags(self.input, self.entry, &def.inst.op)
             && self.provenance.and_then(|p| p.get(&def.site))
                 .is_some_and(|b| b.iter().any(|src| !src.bytes.is_empty()));
-        elide_producers(self.body, self.values, &mut self.dead, &self.rendered, |def| {
+        elide_producers(self.body, self.values, &mut self.dead, &self.rendered, &self.aliases, |def| {
             self.mechanics.reads.contains(&def.site) || matches!(def.inst.op, Op::ReadReg(..))
         }, undef, |reg, width| super::facts::flag(self.input, reg, width) != 0);
         for (n, arg) in self.mechanics.call_stack.iter().enumerate() {
@@ -299,13 +339,13 @@ impl Listing<'_, '_, '_> {
         }
     }
 
-    fn elide_register_writes(&mut self, hidden: &[bool]) {
+    fn elide_register_writes(&mut self, hidden: &[bool], observed: Option<&BTreeSet<RegId>>) {
         let abi = self.input.abi;
         let mut regs: BTreeSet<_> = abi.all_arg_registers().chain(abi.all_result_registers())
             .filter(|r| !abi.callee_saved.contains(r)).collect();
         regs.extend(&self.mechanics.spilled);
+        let exposed = |reg| observed.is_some_and(|outputs| outputs.contains(&reg));
         let len = self.body.blocks.len();
-        let mut live_regs_in = vec![BTreeSet::new(); len];
         let mut writes = Vec::new();
         let mut live_in = vec![false; len];
         let mut queued = vec![false; len];
@@ -319,20 +359,14 @@ impl Listing<'_, '_, '_> {
                 let after = b.term.edges().any(|e| live_in[index(e.block)]);
                 if hidden[n] { return after; }
                 match &b.term {
-                    Term::Call { .. } => {
-                        let call = &self.call_args[n];
-                        // SysV AMD64 passes the variadic vector-register count in AL.
-                        let vector_count = !call.known && self.input.isa == "x86"
-                            && abi.name == "sysv" && abi.pointer_width == Width::B64
-                            && abi.results.first() == Some(&reg);
-                        // The caller can observe a lane if the callee returns it unchanged.
-                        after || call.observes_host || vector_count || call.extra_reads.contains(&reg)
-                            || !call.known && abi.is_arg_register(reg)
-                            || call.regs.iter().any(|&(r, _)| r == reg)
-                    }
+                    Term::Call { .. } => after || self.call_args[n].reads(self.input, reg),
                     Term::IndirectJump { .. } if self.mechanics.returns[n].is_some() =>
-                        self.mechanics.returns[n].iter().flatten().any(|r| matches!(r, ReturnValue::Reg(r, _) if *r == reg)),
-                    Term::Return(_) => abi.is_result_register(reg),
+                        !abi.is_result_register(reg) && exposed(reg)
+                            || self.mechanics.returns[n].iter().flatten().any(|r| matches!(r, ReturnValue::Reg(r, _) if *r == reg)),
+                    Term::IndirectJump { .. } if self.mechanics.tails[n] => {
+                        self.call_args[n].reads(self.input, reg) || exposed(reg)
+                    }
+                    Term::Return(_) => abi.is_result_register(reg) || exposed(reg),
                     Term::TrapExit(_) | Term::IndirectJump { .. } => true,
                     Term::Jump(_) | Term::BranchIf { .. } => after,
                 }
@@ -359,18 +393,17 @@ impl Listing<'_, '_, '_> {
                     if !std::mem::replace(&mut queued[p], true) { work.push_back(p); }
                 }
             }
-            for (n, &live) in live_in.iter().enumerate() {
-                if live { live_regs_in[n].insert(reg); }
+            for n in 0..len {
                 transfer(n, before_term(n, &live_in), Some(&mut writes));
             }
         }
         for (n, i) in writes { self.dead[n][i] = true; }
-        self.live_regs_in = live_regs_in;
     }
 
     fn elide_stack_setup(&mut self, host_observed: bool) {
         let abi = self.input.abi;
         let sp = abi.stack_pointer;
+        if self.call_args.iter().any(|call| call.extra_reads.contains(&sp)) { return; }
         let Some(frame) = self.input.analysis.frames.get(&self.entry) else { return; };
         if host_observed || frame.stack_pointer() != Some(sp) { return; }
         let mut writes = Vec::new();
@@ -381,7 +414,7 @@ impl Listing<'_, '_, '_> {
         { return; }
         for (n, b) in self.body.blocks.iter().enumerate() {
             match b.term {
-                Term::IndirectJump { .. } if self.mechanics.returns[n].is_none() => return,
+                Term::IndirectJump { .. } if self.mechanics.returns[n].is_none() && !self.mechanics.tails[n] => return,
                 Term::IndirectJump { .. } => has_return = true,
                 Term::Return(_) if !frame.preserved_registers.contains(&sp) => return,
                 Term::Return(_) => has_return = true,
@@ -415,7 +448,7 @@ impl Listing<'_, '_, '_> {
 
     fn fold(&mut self) {
         let mut note_use = |arg: &Operand, site| {
-            if let Some(id) = value(arg) {
+            if let Some(id) = value(resolve_alias(&self.aliases, arg)) {
                 self.uses
                     .entry(id)
                     .and_modify(|(_, c)| *c += 1)
@@ -473,6 +506,7 @@ impl Listing<'_, '_, '_> {
                 if width == Width::B1 || self.dead[n][i] || self.folded.contains_key(&result.id) { continue; }
                 let site = Site::Inst(block, i);
                 let mut next = result.id;
+                let mut assumed = false;
                 let use_site = loop {
                     let Some(&(use_site, 1)) = self.uses.get(&next) else { break None; };
                     match use_site {
@@ -486,9 +520,12 @@ impl Listing<'_, '_, '_> {
                             // their L1 operands capture values before the transfer.
                             if let Term::Call { continuation, .. } = &b.term
                                 && self.edge_args(continuation).any(|arg| value(arg) == Some(next))
-                                && !call_preserves(self.input, self.entry, block, &b.term, reg)
                             {
-                                break None;
+                                match call_preservation(self.input, self.entry, block, &b.term, reg) {
+                                    Preservation::Proved => {}
+                                    Preservation::Assumed => assumed = true,
+                                    Preservation::Clobbered | Preservation::Unknown => break None,
+                                }
                             }
                             break Some(use_site);
                         }
@@ -497,6 +534,7 @@ impl Listing<'_, '_, '_> {
                 };
                 if use_site.is_some_and(|to| register_unchanged(self.input, self.body, self.cfg, site, to, reg)) {
                     self.folded.insert(result.id, 1);
+                    if assumed { self.call_args[n].assume_preserved(reg); }
                 }
             }
         }
@@ -567,6 +605,9 @@ impl Listing<'_, '_, '_> {
                 out,
                 "  // ABI-dead flags elided (assumes ABI-conforming callers)"
             )?;
+        }
+        if self.elided_mxcsr_status {
+            writeln!(out, "  // Unobserved MXCSR sticky-status updates elided; control checks and rounding kept (opaque ABI calls do not observe incoming status).")?;
         }
         let targets = self.effects.get(&self.entry).map(|e| &e.transitive_callees);
         let local;
@@ -685,6 +726,7 @@ impl Listing<'_, '_, '_> {
     }
 
     pub fn operand(&self, out: &mut impl Write, arg: &Operand, address: bool) -> io::Result<()> {
+        let arg = resolve_alias(&self.aliases, arg);
         match arg {
             Operand::Imm(bits) => self.literal(out, bits, address),
             Operand::Value(id) => {
@@ -920,7 +962,7 @@ impl Listing<'_, '_, '_> {
         Ok(())
     }
 
-    fn entry_param(&self, base: &Operand) -> Option<RegId> {
+    pub(super) fn entry_param(&self, base: &Operand) -> Option<RegId> {
         if self.values.width(base) != self.input.abi.pointer_width { return None; }
         let Def { inst, site, .. } = self.values.def(base)?;
         self.param_origin(inst, site)
@@ -1414,6 +1456,11 @@ impl Listing<'_, '_, '_> {
             Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => {}
         }
         indent(out, depth)?;
+        if !self.opts.strict && self.mechanics.tails[n] {
+            self.call(out, n, term)?;
+            self.trace(out, site, false)?;
+            return writeln!(out);
+        }
         if !self.opts.strict && let Some(results) = &self.mechanics.returns[n] {
             write!(out, "return")?;
             if let [arg] = results.as_slice() {
@@ -1477,7 +1524,10 @@ impl Listing<'_, '_, '_> {
             }
             Guard::Mxcsr(captured) => {
                 write!(out, "require_default_mxcsr(")?;
-                if !self.register_current(captured, site) { self.operand(out, captured, false)?; }
+                let base = resolve_alias(&self.aliases, captured);
+                if self.values.def(base).is_none_or(|d| !matches!(d.inst.op, Op::ReadReg(..)))
+                    || !self.register_current(base, site)
+                { self.operand(out, base, false)?; }
                 write!(out, "); // fp_control_state ({mode})")?;
             }
             Guard::Fault { cond, trap_on_true, reason } => {
@@ -1606,20 +1656,33 @@ impl Listing<'_, '_, '_> {
     }
 
     fn region(
-        &self, mut from: usize, mut n: usize, end: usize, claimed: &mut [bool], nesting: u8,
+        &self, cfg: &Cfg, mut from: usize, mut n: usize, end: usize, claimed: &mut [bool], nesting: u8,
     ) -> Option<Vec<RegionNode>> {
         let mut nodes = Vec::new();
         let mut merge = false;
         while n != end {
-            let has_external_input = if merge {
-                self.cfg.pred[n].iter().any(|&p| !claimed[p] || !self.cfg.dominates(from, p))
+            let root = nodes.is_empty() && n == from;
+            let has_external_input = if root {
+                false
+            } else if merge {
+                cfg.pred[n].iter().any(|&p| !claimed[p] || !cfg.dominates(from, p))
             } else {
-                self.cfg.pred[n].as_slice() != [from]
+                cfg.pred[n].as_slice() != [from]
             };
-            if n == 0 || claimed[n] || has_external_input || self.guards[n].is_some() {
+            if n == 0 && !root || claimed[n] || has_external_input {
                 return None;
             }
             claimed[n] = true;
+            if let Some((guard, trap, go, _)) = self.guards[n] {
+                if std::ptr::eq(cfg, self.cfg) || !(matches!(guard, Guard::Alignment { proved: true, .. })
+                    || matches!(self.body.blocks[index(trap.block)].term, Term::Jump(_)))
+                { return None; }
+                nodes.push(RegionNode::Guard(n));
+                from = n;
+                n = index(go.block);
+                merge = false;
+                continue;
+            }
             match &self.body.blocks[n].term {
                 Term::Jump(edge) | Term::Call { continuation: edge, .. } => {
                     nodes.push(RegionNode::Linear(n));
@@ -1628,12 +1691,12 @@ impl Listing<'_, '_, '_> {
                     merge = false;
                 }
                 Term::BranchIf { yes, no, .. } if yes.block != no.block && nesting != 0 => {
-                    let join = self.cfg.join(n)?;
-                    if join != end && !self.cfg.dominates(n, join) { return None; }
+                    let join = cfg.join(n)?;
+                    if join != end && !cfg.dominates(n, join) { return None; }
                     nodes.push(RegionNode::Branch(BranchShape {
                         block: n,
-                        yes: self.region(n, index(yes.block), join, claimed, nesting - 1)?,
-                        no: self.region(n, index(no.block), join, claimed, nesting - 1)?,
+                        yes: self.region(cfg, n, index(yes.block), join, claimed, nesting - 1)?,
+                        no: self.region(cfg, n, index(no.block), join, claimed, nesting - 1)?,
                     }));
                     from = n;
                     n = join;
@@ -1670,7 +1733,7 @@ impl Listing<'_, '_, '_> {
             RegionNode::Linear(n) if !self.has_visible_instructions(n) => {
                 matches!(&self.body.blocks[n].term, Term::Jump(edge) if self.edge_args(edge).next().is_none())
             }
-            RegionNode::Linear(_) | RegionNode::Branch(_) => false,
+            RegionNode::Linear(_) | RegionNode::Branch(_) | RegionNode::Guard(_) => false,
         })
     }
 
@@ -1705,6 +1768,10 @@ impl Listing<'_, '_, '_> {
 
     fn region_arm(&self, out: &mut impl Write, edge: &Edge, nodes: &[RegionNode], depth: usize, emitted: &mut [bool]) -> io::Result<()> {
         self.bind(out, edge, depth, None)?;
+        self.region_nodes(out, nodes, depth, emitted)
+    }
+
+    fn region_nodes(&self, out: &mut impl Write, nodes: &[RegionNode], depth: usize, emitted: &mut [bool]) -> io::Result<()> {
         for node in nodes {
             match node {
                 RegionNode::Linear(n) => {
@@ -1716,6 +1783,13 @@ impl Listing<'_, '_, '_> {
                     emitted[shape.block] = true;
                     let depth = self.region_instructions(out, shape.block, depth)?;
                     self.region_branch(out, shape, depth, emitted)?;
+                }
+                RegionNode::Guard(n) => {
+                    emitted[*n] = true;
+                    let depth = self.region_instructions(out, *n, depth)?;
+                    let guard @ (_, _, go, _) = self.guards[*n].expect("checked guard");
+                    self.render_guard(out, *n, depth, guard)?;
+                    self.bind(out, go, depth, None)?;
                 }
             }
         }
@@ -1745,8 +1819,8 @@ impl Listing<'_, '_, '_> {
         };
         if !self.opts.verbose && yes.block != no.block {
             let mut claimed = emitted.to_vec();
-            if let Some(y) = self.region(n, index(yes.block), join, &mut claimed, 24)
-                && let Some(z) = self.region(n, index(no.block), join, &mut claimed, 24)
+            if let Some(y) = self.region(self.cfg, n, index(yes.block), join, &mut claimed, 24)
+                && let Some(z) = self.region(self.cfg, n, index(no.block), join, &mut claimed, 24)
             {
                 // No separately emitted edge may enter the join. Keep its label
                 // when it is needed by a parallel SSA binding or a loop.
@@ -1835,64 +1909,40 @@ impl Listing<'_, '_, '_> {
         Ok(true)
     }
 
-    fn loop_at(&self, out: &mut impl Write, n: usize, emitted: &mut [bool]) -> io::Result<bool> {
-        let Some(lp) = &self.cfg.loops[n] else {
-            return Ok(false);
+    fn loop_at(&self, out: &mut impl Write, cfg: &Cfg, n: usize, emitted: &mut [bool], fallthrough: &mut Option<usize>) -> io::Result<bool> {
+        let Some(lp) = &cfg.loops[n] else { return Ok(false); };
+        let latch = lp.latch;
+        if self.guards[n].is_some() || self.guards[latch].is_some() { return Ok(false); }
+        let complete = |claimed: &[bool], emitted: &[bool], exit: &Edge| {
+            let exit = index(exit.block);
+            exit != n && (!claimed[exit] || emitted[exit])
+                && claimed.iter().zip(emitted).filter(|&(now, before)| *now && !*before).count() == lp.size
         };
-        if self.guards[n].is_some() || self.guards[lp.latch].is_some() {
-            return Ok(false);
-        }
-        if lp.latch != n
+        let condition = |cond: &Operand| self.values.small(cond).is_none();
+        if latch != n && !self.has_visible_instructions(n)
             && let Term::BranchIf { cond, yes, no } = &self.body.blocks[n].term
+            && condition(cond)
         {
             for (enter, exit, inverted) in [(yes, no, false), (no, yes, true)] {
-                let Some(chain) = self.cfg.chain(self.body, n, index(enter.block), n) else {
-                    continue;
-                };
-                if chain.len() + 1 != lp.size
-                    || chain.last() != Some(&lp.latch)
-                    || chain.iter().any(|&i| emitted[i])
-                    || index(exit.block) == n
-                    || chain.contains(&index(exit.block))
-                {
-                    continue;
-                }
+                if enter.block == exit.block || index(enter.block) == n { continue; }
+                let mut claimed = emitted.to_vec();
+                claimed[n] = true;
+                let Some(nodes) = self.region(cfg, n, index(enter.block), n, &mut claimed, 24) else { continue; };
+                if !complete(&claimed, emitted, exit) || !claimed[latch] || emitted[latch] { continue; }
+                self.loop_header(out, cfg, n, latch)?;
                 emitted[n] = true;
-                self.label(out, n, 1)?;
-                let site = Site::Term(BlockId(n as u32));
-                let b = &self.body.blocks[n];
-                let header_has_code = b
-                    .insts
-                    .iter()
-                    .enumerate()
-                    .any(|(i, inst)| self.visible(n, i, inst));
-                if header_has_code || !exit.args.is_empty() {
-                    writeln!(out, "    while (true) {{")?;
-                    self.instructions(out, n, 3)?;
-                    write!(out, "      if (")?;
-                    self.condition(out, n, cond, !inverted)?;
-                    write!(out, ") {{")?;
-                    self.trace(out, site, false)?;
-                    writeln!(out)?;
-                    self.bind(out, exit, 4, None)?;
-                    writeln!(out, "        break;\n      }}")?;
-                } else {
-                    write!(out, "    while (")?;
-                    self.condition(out, n, cond, inverted)?;
-                    write!(out, ") {{")?;
-                    self.trace(out, site, false)?;
-                    writeln!(out)?;
-                }
-                self.bind(out, enter, 3, None)?;
-                self.chain(out, &chain, 3, emitted)?;
-                writeln!(out, "    }}\n    goto bb{};", exit.block.0)?;
+                write!(out, "    while (")?;
+                self.condition(out, n, cond, inverted)?;
+                write!(out, ") {{")?;
+                self.trace(out, Site::Term(BlockId(n as u32)), false)?;
+                writeln!(out)?;
+                self.region_arm(out, enter, &nodes, 3, emitted)?;
+                writeln!(out, "    }}")?;
+                self.loop_exit(out, n, n, exit, emitted, fallthrough)?;
                 return Ok(true);
             }
         }
-        let latch = lp.latch;
-        let Term::BranchIf { cond, yes, no } = &self.body.blocks[latch].term else {
-            return Ok(false);
-        };
+        let Term::BranchIf { cond, yes, no } = &self.body.blocks[latch].term else { return Ok(false); };
         let (back, exit, inverted) = if index(yes.block) == n {
             (yes, no, false)
         } else if index(no.block) == n {
@@ -1900,47 +1950,46 @@ impl Listing<'_, '_, '_> {
         } else {
             return Ok(false);
         };
-        if !back.args.is_empty() || index(exit.block) == n {
-            return Ok(false);
-        }
-        let tail = if latch == n {
-            None
-        } else {
-            let Term::Jump(edge) = &self.body.blocks[n].term else {
-                return Ok(false);
-            };
-            let Some(chain) = self.cfg.chain(self.body, n, index(edge.block), latch) else {
-                return Ok(false);
-            };
-            let previous = chain.last().copied().unwrap_or(n);
-            if self.cfg.pred[latch].as_slice() != [previous]
-                || chain.len() + 2 != lp.size
-                || emitted[latch]
-                || chain.iter().any(|&i| emitted[i])
-                || chain.contains(&index(exit.block))
-                || index(exit.block) == latch
-            {
-                return Ok(false);
-            }
-            Some((edge, chain))
-        };
-        emitted[n] = true;
-        self.label(out, n, 1)?;
+        if emitted[latch] || !condition(cond) || index(exit.block) == latch
+            || self.edge_args(back).next().is_some()
+        { return Ok(false); }
+        let mut claimed = emitted.to_vec();
+        let Some(nodes) = self.region(cfg, n, n, latch, &mut claimed, 24) else { return Ok(false); };
+        if n != latch && cfg.pred[latch].iter().any(|&p| !claimed[p] || emitted[p]) { return Ok(false); }
+        claimed[latch] = true;
+        if !complete(&claimed, emitted, exit) { return Ok(false); }
+        self.loop_header(out, cfg, n, latch)?;
         writeln!(out, "    do {{")?;
-        self.instructions(out, n, 3)?;
-        if let Some((edge, chain)) = tail {
-            self.bind(out, edge, 3, Some(Site::Term(BlockId(n as u32))))?;
-            self.chain(out, &chain, 3, emitted)?;
-            emitted[latch] = true;
-            self.block(out, latch, 3)?;
-        }
+        self.region_nodes(out, &nodes, 3, emitted)?;
+        emitted[latch] = true;
+        if latch == n { self.instructions(out, n, 3)?; }
+        else { self.region_instructions(out, latch, 3)?; }
         write!(out, "    }} while (")?;
         self.condition(out, latch, cond, inverted)?;
         write!(out, ");")?;
         self.trace(out, Site::Term(BlockId(latch as u32)), false)?;
         writeln!(out)?;
-        self.goto(out, exit, 2, None)?;
+        self.loop_exit(out, n, latch, exit, emitted, fallthrough)?;
         Ok(true)
+    }
+
+    fn loop_header(&self, out: &mut impl Write, cfg: &Cfg, n: usize, latch: usize) -> io::Result<()> {
+        if self.opts.verbose || cfg.pred[n].iter().any(|&p| p != latch)
+            || self.body.blocks[n].params.iter().any(|p| self.live_params.contains(&p.id))
+        { self.label(out, n, 1)?; }
+        Ok(())
+    }
+
+    fn loop_exit(&self, out: &mut impl Write, header: usize, test: usize, exit: &Edge, emitted: &[bool], fallthrough: &mut Option<usize>) -> io::Result<()> {
+        let n = index(exit.block);
+        if !self.opts.verbose && self.cfg.pred[n].as_slice() == [test] && self.edge_args(exit).next().is_none()
+            && (header + 1..emitted.len()).find(|&i| !emitted[i]) == Some(n)
+        {
+            *fallthrough = Some(n);
+            Ok(())
+        } else {
+            self.goto(out, exit, 2, None)
+        }
     }
 
     fn switch(&self, out: &mut impl Write, n: usize, emitted: &mut [bool]) -> io::Result<bool> {

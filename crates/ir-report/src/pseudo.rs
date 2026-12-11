@@ -150,12 +150,12 @@ pub fn render_pseudo(
     }
     if !opts.strict {
         let frame = if facts::abi_elisions(input) {
-            " ABI-conforming callers/callees, aligned mapped private stack and return slots, callee-owned home space, no hidden stack arguments or aliases; synthetic PC/spills/call pushes may be elided."
+            " ABI-conforming callers/callees, aligned mapped private stack and return slots, callee-owned home space, no hidden stack arguments or aliases; synthetic PC/spills/call pushes and balanced tail epilogues may be elided."
         } else { "" };
         let flags = if facts::x86_flag_input_elisions(input) {
             " Dead x86 undefined-flag inputs (read_input[0, bv16]) may be elided under the x86 lifter convention."
         } else { "" };
-        writeln!(out, "// ABI-dead flags, proved returns and trap register snapshots may be elided.{frame}{flags} --pseudo-strict keeps all L1 effects verbatim; --verbose for contracts and callees.")?;
+        writeln!(out, "// ABI-dead flags, proved returns and trap register snapshots may be elided.{frame}{flags} Call argument assignments set registers before transfer; outputs are continuation-live may-writes. --pseudo-strict keeps all L1 effects verbatim; --verbose for contracts and callees.")?;
     }
     if input.supplements.assume_aligned_loads { writeln!(out, "// Contract: assumes naturally aligned loads")?; }
     let mut notes = Comments { out, start: true };
@@ -173,7 +173,8 @@ pub fn render_pseudo(
     let effects = if input.functions.values().any(|f| {
         f.blocks
             .iter()
-            .any(|b| matches!(b.term, ir_core::ast::Term::Call { .. }))
+            .any(|b| matches!(b.term, ir_core::ast::Term::Call { .. })
+                || !opts.strict && matches!(b.term, ir_core::ast::Term::IndirectJump { .. }))
     }) {
         ir_analysis::effects::summarize_with_memory(
             input.functions,
@@ -185,12 +186,8 @@ pub fn render_pseudo(
     } else {
         Default::default()
     };
-    let flag_reads = if opts.strict { Default::default() } else { facts::CallFlagReads::new(input) };
-    let caller_flags = if opts.strict {
-        Default::default()
-    } else {
-        facts::caller_flags(input, &effects, &flag_reads)
-    };
+    let flag_reads = if opts.strict { Default::default() } else { facts::CallFlagReads::new(input, &effects) };
+    let caller_registers = if opts.strict { Default::default() } else { flag_reads.register_returns(input, &effects) };
     let selected = |entry| input.supplements.report_roots.is_none_or(|roots| roots.contains(&entry));
     for diagnostic in input.discovery.diagnostics.iter().filter(|d| selected(d.function)
         && (detailed || !matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn | ir_analysis::discover::DiagnosticKind::MxcsrControlGuard))) {
@@ -255,7 +252,11 @@ pub fn render_pseudo(
                 overlay,
                 &image,
                 &effects,
-                facts::FlagObservations { callers: caller_flags.get(&entry).copied().unwrap_or_default(), reads: &flag_reads },
+                facts::FlagObservations {
+                    callers: flag_reads.flags_at_return(entry),
+                    registers: caller_registers.get(&entry),
+                    reads: &flag_reads,
+                },
             )?;
         }
     }

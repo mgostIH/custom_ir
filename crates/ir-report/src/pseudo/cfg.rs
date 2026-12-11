@@ -14,6 +14,10 @@ pub(super) struct NaturalLoop {
 
 impl Cfg {
     pub fn new(body: &Function) -> Self {
+        Self::with_edges(body, |_, _| true)
+    }
+
+    pub fn with_edges(body: &Function, keep: impl Fn(usize, usize) -> bool) -> Self {
         let n = body.blocks.len();
         let mut pred = vec![vec![]; n];
         let succ: Vec<Vec<_>> = body
@@ -24,7 +28,9 @@ impl Cfg {
                 block
                     .term
                     .edges()
-                    .map(|edge| {
+                    .enumerate()
+                    .filter(|&(i, _)| keep(from, i))
+                    .map(|(_, edge)| {
                         let to = index(edge.block);
                         pred[to].push(from);
                         to
