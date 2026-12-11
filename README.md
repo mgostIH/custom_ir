@@ -173,12 +173,13 @@ effects; a possible clobber is not a definite result.
 - `read-bytes` reports initial mapped image bytes and decoded previews; it
   does not read live process memory.
 - `eval` runs sandboxed IR with explicit inputs. `--eval-call-sites` uses
-  indexed call-site inputs, `--snapshot TRACE --snapshot-id ID` replays an
-  `ir-trace` v1 snapshot (with optional `--reg` overrides, failing closed on
-  unmapped reads and stale code overlap), `--stop-at` observes an intermediate
-  PC, `--smt-concretize` attempts to resolve symbolic outputs, and
-  `--write-overlay` saves presentation findings. A stopped or unmodeled run is
-  not a return.
+  indexed call-site inputs; `--snapshot TRACE --snapshot-id ID` replays an
+  `ir-trace` v1 snapshot (optional `--reg` overrides, failing closed on
+  unmapped reads and stale code overlap). Snapshot base is adopted by default;
+  use `--base auto` explicitly or supply a base to override. `--stop-at`
+  observes an intermediate PC, `--smt-concretize` attempts to resolve
+  symbolic outputs, and `--write-overlay` saves presentation findings. A
+  stopped or unmodeled run is not a return.
 - `overlay init` creates a sidecar; `overlay import-c`, `overlay import-dwarf`,
   and `overlay import-trace` (tagging dynamic observations strictly as
   `"observed-hypothesis"`, never proof premises) bring in declarations and
@@ -187,8 +188,9 @@ effects; a possible clobber is not a definite result.
 - `trace-audit INDEX TRACE` compares `image_sha1`-bound `ir-trace` v1 runtime
   edges against indexed `indirect_sites`, flagging any target excluded by an
   `Exhaustive` site or complete receiver narrowing as a `DISCREPANCY`. Thin
-  starter shims live in `tools/trace/` (`linux_trace.py`, `mgba_to_ir_trace.py`,
-  `win64_frida.js`).
+  starter shims live in `tools/trace/` (`linux_trace.py` supports graceful
+  `--max-stops` flushing with `truncated=true` and opt-in `--keep-aslr`,
+  `mgba_to_ir_trace.py`, `win64_frida.js`).
 - `inspect --format pseudo` renders structured, contract-scoped pseudocode
   (eliding ABI-dead flags, balanced private spills and synthetic PC bookkeeping
   under its disclosed ABI premise, with `--pseudo-strict` preserved as the 1:1
@@ -196,17 +198,20 @@ effects; a possible clobber is not a definite result.
   dead-branch pruning and proved-constant annotation on exact projections;
   `--trace FILE` overlays existential `observed-trace` hit counts and RTTI
   witnesses. `--format ir-json` exports deterministic machine-readable L1 IR
-  JSON (`ir_json_version: 1`). `--root-only` limits printed bodies to the
-  requested roots; field-budget fallback retains lifted IR and effects with
-  partial types. MXCSR-control guards are separate from unmodeled instructions;
-  `--assume-default-mxcsr` omits those guards under the default-control
-  precondition.
+  JSON (`ir_json_version: 1`), attaching indirect-site evidence to blocks.
+  Multi-return calls render dataflow-derived multi-register outputs, and
+  frame-ready open virtual tails lower as tail calls when sound.
+  `--root-only` limits printed bodies to the requested roots; field-budget
+  fallback retains lifted IR and effects with partial types. MXCSR-control
+  guards are separate from unmodeled instructions; `--assume-default-mxcsr`
+  omits those guards under the default-control precondition.
 - `mcp` serves a retained archive or QIDX v4 session over stdio. Bind the
   guest image, optional `--project` receipts, and optional `--trace` sidecar
   strictly at startup (no request-supplied file paths on image/check/trace
   tools); exposes `check_reach`, `check_bounds`, `check_assert`,
   `check_depends_on`, `decompile_pseudo` (with opt-in `smt_prune`), `export_ir`,
-  and `eval_snapshot`. Overlay writes require opt-in `--writable-overlay`; it
+  and `eval_snapshot`. MCP `selector` and `target` are aliases with parity.
+  Overlay writes require opt-in `--writable-overlay`; it
   enables `annotate_symbol`, `define_struct` and `add_site_note` against the
   bound sidecar.
 

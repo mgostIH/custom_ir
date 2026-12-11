@@ -9,6 +9,95 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 28 freeze and live certification
+
+Final Rust freeze on `master`: `b9ba70c513ba9c612d592c2de0eb78ae6b6379a2`
+(scaling, reuse, and paired A/B sweeps captured on pre-freeze
+`2bf4359dda4abe322318f696aa99c3996dd519c5`; its release `custom-ir`
+SHA-256 was `a807dcdfdb531f6115a91ee54b0b1c7f8dc0c556c41118f0291ac90ac58239cc`;
+the frozen release SHA-256 is
+`28df65081128530a4672d2bbe94409e779ad0aec918895239a78983731555741`.
+R27 baseline `980ea1cfdd` release SHA-256:
+`70324e78e80b934c769d61066d22374382784994e62ebe132cfaa5d2ed76777f`.
+Schema V19 (`CURRENT_SCHEMA_VERSION = 19`) and QIDX v4 are unchanged.
+`ir-trace` v1 adds optional `#[serde(default)] truncated: bool`, compatible
+with named and positional v1 traces. The SCC global digest salt was bumped so
+R27 V19 indexes reanalyze cleanly: `0/577` stale SCCs replayed and
+`reuse_fallback: false`.
+
+Verified evidence archive:
+`~/.cache/custom_ir-round28-b9ba70c513-evidence.tar.gz` (21,526,200 bytes;
+SHA-256 `c6e22585ff749e6ff1db32db12b97179c4257e81ccaafaaa183534c2761a781f`;
+638 tar entries and verified `contents.sha256`; only four approved non-PE
+indexes — `cpp_hard`, `emerald`, `rust_hard`, `sm64-default` — and zero guest
+binaries or commercial PE indexes). See [PROFILE §30](PROFILE.md#30-round-28--scaling-determinism-reuse-paired-ab-and-kuna-re-benchmark).
+
+### Commit table
+
+| Commit | Track / scope | Summary |
+|---|---|---|
+| `c90dd269ba` | Track 1 | Opaque entry-register reachability and callee-saved vptr joins. |
+| `76f9599d14` | Track 3 | Trace truncation/ASLR defaults, snapshot base auto-adoption, `ir-json` block sites, and MCP selector/target parity. |
+| `2bf4359dda` | Track 2 | Dataflow-first multi-return call outputs, entry-argument recovery, MXCSR/flag cleanup, frame-ready tail lowering, and natural loops. |
+| `b9ba70c513` | Freeze fixes | Unresolved-jump MXCSR liveness, open-tail clobber walk, and SMT-prune transfer rebinding. |
+
+### Certification matrix and hygiene
+
+All bounded Rust gates used `systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0`.
+
+| Gate | Commit | Result | Wall s |
+|---|---|---|---:|
+| Release `custom-ir` build (`--locked`) | `2bf4359dda` | Passed (`a807dcdf...39cc`); frozen release `b9ba70c513`: `28df6508...5741` | 101 |
+| Workspace Clippy (`--locked --all-targets -- -D warnings`) | `2bf4359dda` | Passed (0 warnings) | 10 |
+| Unfiltered `cargo test --locked --workspace` | `2bf4359dda` | 1,931 passed, 0 failed, 33 ignored | 151 |
+| Ignored Lean suite (`-p ir-lean -- --ignored`) | `2bf4359dda` | 17 passed, 0 failed | 33 |
+| Ignored native x86 differential | `2bf4359dda` | 1 passed | 9 |
+| Release fuzz oracles (`IR_FUZZ_CASES=256`, seed `0xdee95eed`) | `2bf4359dda` | 44 passed, 0 failed, 2 ignored | 79 |
+| Extended `slot_join` / `codeptr` seeds | `2bf4359dda` | All six runs passed (1 + 75 tests per seed) | 32 |
+| Opt-in x86 benchmarks / Emerald receipt / link / MCP | `2bf4359dda` | 2/2, 3/3, 11/11, 21/21 passed | 37 |
+| Python runtime contracts / trace adapters | `2bf4359dda` | 3/3 + 5/5 passed | 1 |
+| Scaling & determinism (13 targets × j1/j4/j8/j12) | `2bf4359dda` | **39/39** `cmp` byte-identical; 0.00% peak startup CPU PSI | — |
+| Incremental reuse | `2bf4359dda` | **8/8** byte-identical; all `reuse_fallback: false` | — |
+| Paired A/B vs R27 (12 jobs) | `2bf4359dda` | Paired outputs and scorecard recorded; 0.11% peak startup CPU PSI | — |
+| Post-freeze release and freeze gates | `b9ba70c513` | Passed; frozen binary SHA-256 `28df6508...5741` | — |
+
+- **Hygiene:** no guest binaries or commercial PE indexes in the evidence archive;
+  the four approved index payloads are non-PE only.
+- **Independent Sol review:** `rev-t1`, `rev-t2`, `rev-t3`, and `rev-freeze`
+  each reported `0 P1, 0 P2, 0 P3`. Direct coordinator audit also covered
+  `tools/trace/linux_trace.py`.
+
+### Live Kuna re-benchmark (`gd-01eb2056`)
+
+Unedited stdout line / byte counts; representations are not claimed equivalent.
+
+| Function | R27 | R28 | Kuna | Observed difference |
+|---|---:|---:|---:|---|
+| `CCNode::update` | 41 / 3,719 | 48 / 4,389 | 16 / 513 | R28 retains register outputs and indexed dispatch evidence. |
+| `sqlite3_bind_double` | 43 / 3,289 | 43 / 3,648 | 17 / 421 | R28 retains indexed callee evidence and ABI/memory model. |
+| `GeometryDash` `0x140046310` | 44 / 3,270 | 22 / 2,950 | 7 / 170 | Frame-ready open tail call; first dispatch carries linked evidence. |
+| `Vm::run` | 162 / 9,770 | 157 / 10,072 | 88 / 2,678 | Preserves dispatch provenance, including 21 conditional candidates at `0x55555556d6ff`. |
+| `SceneRegistry::eval_all` | 206 / 12,630 | 230 / 14,058 | 39 / 1,516 | Exposes candidates, call clobbers and live MXCSR rather than assuming its default. |
+
+Track 1B corroborated `Vm::run` at `0x55555556d6ff`: 21 candidates,
+`slot=+0x28 vptr=+0x8`, classified `ABI-conditional (open-call preservation)`.
+Sol's P1 soundness fixes tightened five Win64 linked GeometryDash slots by
+excluding `RSP` across open calls and distinguishing parameter joins across
+arms. Track 2 added dataflow-first multi-register outputs and restored
+`entry_rcx` pass-through (`sqlite3_bind_double`,
+`GeometryDash 0x140046310`). Frame-ready open virtual-tail lowering reduced
+GeometryDash `0x140046310` from 44 to 22 lines / 9 body statements. Dead
+`read_input[0, bv16]` and dead MXCSR sticky-status reads are elided; indexed
+`SceneRegistry::eval_all` honestly retains MXCSR where corroborated loop
+targets read it. Loop sugar is natural-only; multi-exit or parameterized loops
+such as `Vm::run` and `eval_all` retain honest `goto`s.
+
+Track 3 live verification: `linux_trace.py --max-stops 40` flushes gracefully
+with `truncated=true`; default capture disables ASLR and `--keep-aslr` opts in.
+`eval --snapshot` adopts the base automatically, while an indexed image-base
+mismatch is rejected. `ir-json` attaches indirect-site evidence to blocks.
+MCP `selector` and `target` aliases have parity.
+
 ## Round 27 freeze and live certification
 
 Final Rust freeze on `master`: `980ea1cfdd92221491618e2228c511c891ab752f`
