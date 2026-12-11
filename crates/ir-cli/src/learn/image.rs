@@ -62,16 +62,25 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
     Ok((p, setup, format))
 }
 
-pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: bool) -> Result<(Program, Setup), String> {
-    if !c.bodies.is_empty() || c.table.is_some() && !c.handlers.is_empty() {
-        return Err("image contracts use entry, handlers or table, not bodies or both handlers and table".into());
-    }
-    let abi = match image {
+pub(super) fn abi(image: &Image) -> wire::Abi {
+    match image {
         Image::Elf(_) => wire::Abi::Sysv,
         Image::Pe(_) => wire::Abi::Win64,
         Image::Real { .. } => wire::Abi::Aapcs,
         Image::N64 { .. } => wire::Abi::O32,
-    };
+    }
+}
+
+fn guarded_decode(image: &Image, at: Address, decode: impl FnOnce() -> Result<Option<arch_common::Lifted>, String>)
+    -> Result<Option<arch_common::Lifted>, String> {
+    eval::guard_loader_bytes(image, at, decode, |_, _| Err(format!("unverified loader bytes at {:#x}", at.pc)))
+}
+
+pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: bool) -> Result<(Program, Setup), String> {
+    if !c.bodies.is_empty() || c.table.is_some() && !c.handlers.is_empty() {
+        return Err("image contracts use entry, handlers or table, not bodies or both handlers and table".into());
+    }
+    let abi = abi(image);
     if c.abi.is_some_and(|declared| declared != abi) { return Err(format!("image requires ABI {}", abi.frame().name)); }
     c.abi = Some(abi);
     c.big_endian |= abi == wire::Abi::O32;
@@ -158,13 +167,13 @@ pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: b
         let x86 = crate::elf::analysis_lifter(mxcsr);
         let discovered = discover::discover_scoped(&[entry], guest.abi, &spans,
             Limits { max_functions: 1, max_indirect_targets: 64, ..Limits::default() },
-            |root, at| match image {
+            |root, at| guarded_decode(image, at, || match image {
                 // Candidate discovery may follow a table outside the dispatcher's symbol extent.
                 // The execution lift below still scopes each admitted body independently.
                 Image::Elf(image) => image.decode(at, None, &x86),
                 Image::Pe(image) => image.decode(at, None, &x86),
                 Image::Real { .. } | Image::N64 { .. } => guest.decode_machine(root, at),
-            }, Some(&mut resolver), Tails::REFUSED)?;
+            }), Some(&mut resolver), Tails::REFUSED)?;
         tails.extend(discovered.indirect_jumps(entry).iter().filter_map(|j| j.exhaustive_targets.as_ref()).flatten().copied());
         tails.extend(discovered.edges().iter().filter(|edge| {
             matches!(edge.evidence, EdgeEvidence::RomStatic { .. } | EdgeEvidence::SatExhaustive)
@@ -175,10 +184,20 @@ pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: b
     let required: BTreeSet<_> = handlers.into_iter().chain(explicit_entry).chain(tails).collect();
     let mut pending: Vec<_> = required.iter().copied().collect();
     let mut seen = BTreeSet::new();
+    let mut decoded = BTreeMap::<u64, usize>::new();
     while let Some(root) = pending.pop() {
         if !seen.insert(root) { continue; }
         if seen.len() > 128 { return Err("learn transitive body budget (128) exhausted".into()); }
-        let Some(body) = eval_lift::body(root, guest.abi.pointer_width, config.mxcsr_reg.is_some(), |at| guest.decode(root, at))? else {
+        let Some(body) = eval_lift::body(root, guest.abi.pointer_width, config.mxcsr_reg.is_some(), |at| {
+            let unit = guarded_decode(image, at, || guest.decode(root, at))?;
+            if matches!(image, Image::N64 { .. }) && let Some(unit) = &unit {
+                for pc in [at.pc, u64::from(at.pc as u32)] {
+                    let len = decoded.entry(pc).or_default();
+                    *len = (*len).max(unit.len);
+                }
+            }
+            Ok(unit)
+        })? else {
             if required.contains(&root) { return Err(format!("no admitted body at {:#x}", root.pc)); }
             continue;
         };
@@ -203,6 +222,17 @@ pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: b
         }
         setup.targets.insert(root, pc);
         if p.bodies.insert(pc, f).is_some() { return Err(format!("ambiguous code context at {pc:#x}")); }
+    }
+    // Keep write protection separate from readable data: decoding does not
+    // opt the caller into reset-time boot payload reads.
+    for (pc, len) in decoded {
+        if let Some((base, size)) = setup.protected_code.last_mut()
+            && let Some(offset) = pc.checked_sub(*base).and_then(|n| usize::try_from(n).ok()).filter(|n| *n <= *size)
+        {
+            *size = (*size).max(offset + len);
+        } else {
+            setup.protected_code.push((pc, len));
+        }
     }
     Ok((p, setup))
 }

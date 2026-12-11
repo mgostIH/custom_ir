@@ -70,6 +70,13 @@ pub(super) fn evaluate(input: &(Function, Names), abi: Option<GuestAbi>, args: &
     opts.entry = Literal::Number(0);
     opts.validate()?;
     let (f, names) = input;
+    const MAX_RETURNS: usize = 64;
+    const MAX_RETURN_BITS: usize = 65_536;
+    if f.returns.len() > MAX_RETURNS
+        || f.returns.iter().map(|width| usize::from(width.bits())).sum::<usize>() > MAX_RETURN_BITS
+    {
+        return Err(format!("standalone eval allows at most {MAX_RETURNS} return values and {MAX_RETURN_BITS} total return bits"));
+    }
     let mut arguments = vec![None; f.params.len()];
     for (key, value) in args {
         name(key)?;

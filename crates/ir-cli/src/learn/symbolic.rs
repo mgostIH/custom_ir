@@ -184,6 +184,7 @@ fn learn<'a>(m: &'a Machine<'_>) -> Result<Learned<'a>, String> {
             initial_data: &m.setup.initial_data,
             axes: &m.axes,
             immutable: &m.program.immutable,
+            protected_code: &m.setup.protected_code,
         })
         .map_err(|e| format!("state {state} handler {entry:#x}: {e}"))?;
         let mut rows: Vec<Sample> = Vec::new();

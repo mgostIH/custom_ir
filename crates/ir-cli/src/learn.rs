@@ -177,6 +177,29 @@ struct Input {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     domain: Option<String>,
 }
+
+enum InputDomain<'a> {
+    Values(&'a [u64]),
+    Range(u64, u64),
+}
+
+impl Input {
+    fn resolve(&self, abi: Option<wire::Abi>, regs: &BTreeMap<RegId, u64>) -> Result<(Location, Width), String> {
+        resolve_cell((self.address, self.reg.as_ref(), self.offset, self.register.as_ref()), self.width, abi, regs)
+            .map_err(|e| format!("input {}: {e}", self.name))
+    }
+
+    fn domain(&self, width: Width) -> Result<InputDomain<'_>, String> {
+        let max = mask(width);
+        match (&self.values, self.range.as_deref(), self.domain.as_deref()) {
+            (Some(v), None, None) if !v.is_empty() && v.iter().all(|n| *n <= max) => Ok(InputDomain::Values(v)),
+            (None, Some([lo, hi]), None) if lo <= hi && *hi <= max => Ok(InputDomain::Range(*lo, *hi)),
+            (None, None, Some("full")) => Ok(InputDomain::Range(0, max)),
+            _ => Err(format!("{}: specify exactly one nonempty in-width values, inclusive range, or domain \"full\"", self.name)),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Table {
@@ -227,10 +250,23 @@ pub(super) const MAX_INPUT_NAME_BYTES: usize = 128;
 const MAX_INLINE_TICK_CALLS: usize = 128;
 
 impl Contract {
-    pub(super) fn inline(value: serde_json::Value) -> Result<Self, String> {
+    pub(super) fn inline(value: serde_json::Value, guest: Option<&crate::image_bytes::Image>) -> Result<Self, String> {
         let fields = value.as_object().ok_or("contract must be an object")?;
         if fields.contains_key("bodies") {
             return Err("inline contracts do not accept bodies or filesystem paths".into());
+        }
+        for field in ["abi", "result_register", "link_register", "entry", "table"] {
+            if fields.get(field).is_some_and(serde_json::Value::is_null) {
+                return Err(format!("contract {field} must not be null"));
+            }
+        }
+        if fields.get("assume_disjoint").and_then(serde_json::Value::as_array).is_some_and(|items| items.len() > MAX_HELPERS) {
+            return Err(format!("assume_disjoint accepts at most {MAX_HELPERS} items"));
+        }
+        if fields.get("inputs").and_then(serde_json::Value::as_array)
+            .is_some_and(|inputs| inputs.iter().any(|i| i.get("domain").is_some_and(serde_json::Value::is_null)))
+        {
+            return Err("input domain must not be null".into());
         }
         let contract: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
         if contract.inputs.len() > MAX_INPUTS || contract.inputs.iter().any(|i| {
@@ -243,12 +279,54 @@ impl Contract {
             return Err(format!("input names must be at most {MAX_INPUT_NAME_BYTES} UTF-8 bytes"));
         }
         if contract.memory.len() > MAX_RESETS || contract.registers.len() > crate::eval::MAX_REGS
-            || contract.handlers.len() > MAX_HANDLERS || contract.assume_disjoint.len() > MAX_HELPERS
+            || contract.handlers.len() > MAX_HANDLERS
             || contract.table.as_ref().is_some_and(|table| !(1..=MAX_HANDLERS).contains(&table.count))
         {
             return Err("contract exceeds reset, register, handler, table or helper bounds".into());
         }
+        contract.validate_inline_cells(guest)?;
         Ok(contract)
+    }
+
+    fn reset_registers(&self, abi: Option<wire::Abi>) -> Result<BTreeMap<RegId, u64>, String> {
+        let mut registers = BTreeMap::new();
+        for (name, &value) in &self.registers {
+            if registers.insert(RegId(wire::register(name, abi)?), value).is_some() {
+                return Err("duplicate reset register".into());
+            }
+        }
+        Ok(registers)
+    }
+
+    fn validate_inline_cells(&self, guest: Option<&crate::image_bytes::Image>) -> Result<(), String> {
+        if self.table.is_some() && !self.handlers.is_empty() {
+            return Err("image contracts use either handlers or table, not both".into());
+        }
+        Cell::last_byte_offset(self.state.width).map_err(|e| format!("state: {e}"))?;
+        fits(self.initial, Width::new(self.state.width).ok_or("invalid state width")?)?;
+        let mut names = BTreeSet::new();
+        for input in &self.inputs {
+            if input.name.is_empty() || input.name.starts_with("call_ret@") || !names.insert(&input.name) {
+                return Err("empty or duplicate input dimension".into());
+            }
+            let width = Width::new(input.width).filter(|w| w.bits() <= 64).ok_or("input width must be in 1..=64")?;
+            if input.register.is_none() { Cell::last_byte_offset(input.width)?; }
+            input.domain(width)?;
+        }
+        for reset in &self.memory {
+            Cell { address: reset.address, width: reset.width }.end()?;
+            fits(reset.value, Width::new(reset.width).ok_or("invalid reset width")?)?;
+        }
+        let inferred = guest.map(image::abi);
+        if let (Some(declared), Some(inferred)) = (self.abi, inferred) && declared != inferred {
+            return Err(format!("image requires ABI {}", inferred.frame().name));
+        }
+        if let Some(abi) = inferred.or(self.abi) {
+            let regs = self.reset_registers(Some(abi))?;
+            self.state.resolve(Some(abi), &regs).map_err(|e| format!("state: {e}"))?;
+            for input in &self.inputs { input.resolve(Some(abi), &regs)?; }
+        }
+        Ok(())
     }
 
     pub(super) fn write_bound(mut self, out: &mut impl Write, image: &crate::image_bytes::Image,
@@ -273,6 +351,7 @@ struct Setup {
     continuations: BTreeMap<(u64, BlockId), u64>,
     entry: Option<u64>,
     initial_data: Vec<(u64, Vec<u8>)>,
+    protected_code: Vec<(u64, usize)>,
     registers: BTreeMap<RegId, u64>,
     lifted: bool,
     max_tick_calls: Option<usize>,
@@ -280,6 +359,10 @@ struct Setup {
 
 fn overlaps_span(cell: Cell, end: u64, base: u64, data: &[u8]) -> bool {
     !data.is_empty() && base <= end && cell.address.saturating_sub(base) < data.len() as u64
+}
+
+fn overlaps_code(cell: Cell, end: u64, spans: &[(u64, usize)]) -> bool {
+    spans.iter().any(|&(base, len)| base <= end && cell.address.saturating_sub(base) < len as u64)
 }
 
 fn mask(width: Width) -> u64 { u64::MAX >> (64 - width.bits()) }
@@ -339,6 +422,7 @@ struct Bus<'a> {
     host: &'a mut Host,
     immutable: &'a [(u64, Vec<u8>)],
     initial_data: &'a [(u64, Vec<u8>)],
+    protected_code: &'a [(u64, usize)],
 }
 impl Bus<'_> {
     fn read(&self, c: Cell, endian: Endian) -> Result<u64, String> {
@@ -385,6 +469,9 @@ impl MachineEnv for Bus<'_> {
             Event::WriteMem(a, access, v) => {
                 let c = cell(a, access)?;
                 let end = c.end()?;
+                if overlaps_code(c, end, self.protected_code) {
+                    return Err("write to decoded boot code".into());
+                }
                 if self
                     .immutable
                     .iter()
@@ -586,15 +673,7 @@ impl<'a> Machine<'a> {
         };
         let result = c.result_register.as_ref().map(|r| r.resolve(c.abi).map(RegId)).transpose()?
             .or_else(|| abi.and_then(|a| a.results.first().copied())).ok_or("result_register or an ABI is required")?;
-        let mut registers = BTreeMap::new();
-        for (name, &v) in &c.registers {
-            if registers
-                .insert(RegId(wire::register(name, c.abi)?), v)
-                .is_some()
-            {
-                return Err("duplicate reset register".into());
-            }
-        }
+        let mut registers = c.reset_registers(c.abi)?;
         let state = c.state.resolve(c.abi, &registers).map_err(|e| format!("state: {e}"))?;
         fits(c.initial, state.1)?;
         if setup.entry.is_none() {
@@ -632,25 +711,16 @@ impl<'a> Machine<'a> {
             if i.name.is_empty() || !names.insert(&i.name) || i.name.starts_with("call_ret@") {
                 return Err("empty or duplicate input dimension".into());
             }
-            let cell = resolve_cell((i.address, i.reg.as_ref(), i.offset, i.register.as_ref()), i.width, c.abi, &registers)
-                .map_err(|e| format!("input {}: {e}", i.name))?;
+            let cell = i.resolve(c.abi, &registers)?;
             let width = cell.1;
-            let max = mask(width);
-            let set = match (&i.values, i.range.as_deref(), i.domain.as_deref()) {
-                (Some(v), None, None) if !v.is_empty() && v.iter().all(|n| *n <= max) => {
-                    let mut vs = v.clone();
-                    vs.sort_unstable();
-                    vs.dedup();
-                    Domain::Values(vs)
+            let set = match i.domain(width)? {
+                InputDomain::Values(values) => {
+                    let mut values = values.to_vec();
+                    values.sort_unstable();
+                    values.dedup();
+                    Domain::Values(values)
                 }
-                (None, Some([lo, hi]), None) if lo <= hi && *hi <= max => Domain::Range(*lo, *hi),
-                (None, None, Some("full")) => Domain::Range(0, max),
-                _ => {
-                    return Err(format!(
-                        "{}: specify exactly one nonempty in-width values, inclusive range, or domain \"full\"",
-                        i.name
-                    ));
-                }
+                InputDomain::Range(lo, hi) => Domain::Range(lo, hi),
             };
             axes.push((width, set));
             axis_names.push(i.name.clone());
@@ -699,6 +769,9 @@ impl<'a> Machine<'a> {
             }
             if p.immutable.iter().any(|(b, d)| overlaps_span(cell, end, *b, d)) {
                 return Err("declared mutable cell overlaps immutable bytes".into());
+            }
+            if overlaps_code(cell, end, &setup.protected_code) {
+                return Err("declared mutable cell overlaps decoded boot code".into());
             }
             ram.push(cell);
         }
@@ -923,6 +996,7 @@ impl<'a> Machine<'a> {
             host: &mut host,
             immutable: &self.program.immutable,
             initial_data: &self.setup.initial_data,
+            protected_code: &self.setup.protected_code,
         };
         let stack = self.stack_frame(&bus, STACK_RETURN, None)?;
         self.invoke(

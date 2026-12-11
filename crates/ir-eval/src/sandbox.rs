@@ -890,6 +890,34 @@ enum Transfer {
 
 type Run<T> = Result<T, Verdict>;
 
+// Standalone programs can choose operand widths and edge arity. Charge before
+// dispatch so a final oversized operation cannot run on the remaining fuel.
+fn standalone_work(machine: &crate::Machine<'_>, site: Site) -> usize {
+    let words = |width: Width| usize::from(width.bits().div_ceil(64));
+    let operand = |value: &Operand| words(crate::get(&machine.values, value).width());
+    match site {
+        Site::Inst(block, index) => {
+            let inst = &machine.function.blocks[block.0 as usize].insts[index];
+            let work = inst.args.iter().map(operand).chain(inst.results.iter().map(|r| words(r.width)))
+                .max().unwrap_or(1);
+            if let Op::LaneMap { lane, .. } = inst.op {
+                work.max(usize::from(inst.results[0].width.bits() / lane.bits()))
+            } else { work }
+        }
+        Site::Term(block) => {
+            let term = &machine.function.blocks[block.0 as usize].term;
+            let edge_work = |edge: &Edge| edge.args.iter().map(operand).sum::<usize>();
+            // A call cannot run in the standalone sandbox.
+            match term {
+                Term::Jump(edge) => edge_work(edge).max(1),
+                Term::BranchIf { yes, no, .. } => edge_work(yes).max(edge_work(no)).max(1),
+                Term::Return(values) => values.iter().map(operand).sum::<usize>().max(1),
+                Term::Call { .. } | Term::IndirectJump { .. } | Term::TrapExit(_) => 1,
+            }
+        }
+    }
+}
+
 impl Host<'_> {
     fn run(
         &mut self,
@@ -956,10 +984,11 @@ impl Host<'_> {
                     StopMatch::No => {}
                 }
             }
-            if self.steps >= self.config.max_steps {
+            let work = if return_to.is_none() { standalone_work(&machine, site) } else { 1 };
+            if work > self.config.max_steps.saturating_sub(self.steps) {
                 return Err(Verdict::StepLimit { pc: self.pc });
             }
-            self.steps += 1;
+            self.steps = self.steps.saturating_add(work);
             let step = self.step(&mut machine, site, &mut opaque, &mut edge_tokens)?;
             match step {
                 Step::Advanced(_) => {}

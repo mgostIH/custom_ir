@@ -2,9 +2,11 @@
 use std::path::Path;
 
 use arch_common::{Abi, ArgBankLayout, PointerDisplacement, ReturnAddress};
-use ir_core::{ast::{ContextId, Function, RegId, Width}, provenance::Address, text::{Names, parse_with_names}};
+use ir_core::{ast::{ContextId, Function, Op, Operand, RegId, Width}, provenance::Address, text::{Names, parse_with_names}};
 
 pub(super) const MAX_INLINE_IR_BYTES: usize = 256 * 1024;
+const MAX_INLINE_WIDTH: u16 = 1024;
+const MAX_INLINE_LANES: u16 = 256;
 pub(super) const SOURCE: &str = "standalone-ir";
 pub(super) const ENTRY: Address = Address { pc: 0, context: ContextId(0) };
 
@@ -36,5 +38,31 @@ pub(super) fn inline(text: &str) -> Result<(Function, Names), String> {
     if !(1..=MAX_INLINE_IR_BYTES).contains(&text.len()) {
         return Err(format!("ir must contain 1..={MAX_INLINE_IR_BYTES} UTF-8 bytes"));
     }
-    parse(text)
+    let (function, names) = parse_with_names(text)?;
+    let width_ok = |width: Width| width.bits() <= MAX_INLINE_WIDTH;
+    let operand_ok = |op: &Operand| !matches!(op, Operand::Imm(bits) if !width_ok(bits.width()));
+    if !function.params.iter().map(|p| p.width).chain(function.returns.iter().copied()).all(width_ok) {
+        return Err(format!("inline IR bit width exceeds {MAX_INLINE_WIDTH}"));
+    }
+    for block in &function.blocks {
+        let mut operands_ok = true;
+        block.term.visit_operands(|operand| operands_ok &= operand_ok(operand));
+        if !operands_ok || block.params.iter().any(|p| !width_ok(p.width)) {
+            return Err(format!("inline IR bit width exceeds {MAX_INLINE_WIDTH}"));
+        }
+        for inst in &block.insts {
+            if !inst.args.iter().all(operand_ok) || inst.results.iter().any(|r| !width_ok(r.width))
+                || matches!(&inst.op, Op::Const(bits) if !width_ok(bits.width()))
+            {
+                return Err(format!("inline IR bit width exceeds {MAX_INLINE_WIDTH}"));
+            }
+            if let Op::LaneMap { lane, .. } = inst.op
+                && inst.results.first().is_some_and(|r| r.width.bits() / lane.bits() > MAX_INLINE_LANES)
+            {
+                return Err(format!("inline IR lane count exceeds {MAX_INLINE_LANES}"));
+            }
+        }
+    }
+    ir_core::verify::verify(&function)?;
+    Ok((function, names))
 }

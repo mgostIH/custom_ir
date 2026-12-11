@@ -2,7 +2,7 @@
 use std::{collections::BTreeMap, fs, io::{self, BufRead, Write}};
 use std::path::Path;
 
-use ir_analysis::project::Project;
+use ir_analysis::project::{Project, ProvedBodies};
 use ir_index::{Header, WorkspaceSession};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -99,7 +99,9 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         };
         let loaded = Project::load(path)?;
         let receipts = crate::check::bind_summaries(&loaded, cartridge, bytes)?;
-        project_data = Some(loaded);
+        let proved = if loaded.summaries.is_empty() { ProvedBodies::default() }
+            else { crate::inspect::prove_cartridge_bodies(&loaded, bytes, cartridge, &cartridge.function_catalog())? };
+        project_data = Some((loaded, proved));
         Some(receipts)
     } else { None };
     let readonly = receipts.as_ref().map(|view| ir_passes::ReadOnlyImage::new(view.ranges.as_ref())).transpose()?;
@@ -191,7 +193,7 @@ type InvalidParams = (i32, String);
 fn invalid(message: impl Into<String>) -> InvalidParams { (-32602, message.into()) }
 
 fn respond(line: &[u8], indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>,
-    project: Option<&Project>, overlay: &mut overlay::State,
+    project: Option<&(Project, ProvedBodies)>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
 ) -> Option<Value> {
     let mut request: Value = match serde_json::from_slice(line) {
@@ -238,15 +240,18 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     }})
 }
 
+// Unicode White_Space, matching Rust's trim; ECMAScript \s has a different set.
+const NON_BLANK: &str = r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
+const SELECTOR_BYTES: usize = 1024;
+
 fn function_tool(name: &str, description: &str, primary: &str, properties: Value, required: &[&str]) -> Value {
     let alias = if primary == "target" { "selector" } else { "target" };
     let mut definition = tool(name, &format!("{description} Supply either {primary} or {alias}, not both."),
         properties, required);
     let schema = &mut definition["inputSchema"];
-    // Unicode White_Space, matching Rust's trim; ECMAScript \s has a different set.
-    let non_blank = r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
-    schema["properties"][primary] = json!({"type": "string", "maxLength": 1024, "pattern": non_blank, "description": "Function selector."});
-    schema["properties"][alias] = json!({"type": "string", "maxLength": 1024, "pattern": non_blank, "description": format!("Alias for {primary}.")});
+    schema["properties"][primary] = json!({"type": "string", "pattern": NON_BLANK,
+        "description": format!("Printable function selector, at most {SELECTOR_BYTES} UTF-8 bytes.")});
+    schema["properties"][alias] = schema["properties"][primary].clone();
     schema["oneOf"] = json!([{"required": [primary]}, {"required": [alias]}]);
     definition
 }
@@ -298,7 +303,8 @@ fn tools(writable: bool) -> Value {
             "target", json!({"assume_default_mxcsr": boolean}), &[]),
         function_tool("slice_function", "Compute a directional slice from the startup-bound guest image.",
             "target", json!({"direction": {"type": "string", "enum": ["backward", "forward"]},
-                "seed": {"type": "string", "minLength": 1, "maxLength": 1024, "description": slice_view::SELECTORS},
+                "seed": {"type": "string", "pattern": NON_BLANK,
+                    "description": format!("Printable slice selector, at most {SELECTOR_BYTES} UTF-8 bytes: {}", slice_view::SELECTORS)},
                 "format": format, "assume_default_mxcsr": boolean, "assume_aligned_loads": boolean,
                 "mem2reg": boolean, "strict_flat_memory": boolean, "full_memory": boolean}), &["direction", "seed"]),
         function_tool("specialize_function", "Specialize one canonical L1 root from the startup-bound image.",
@@ -353,8 +359,10 @@ fn learn_schema(literal: &Value, regs: &Value) -> Value {
     input["values"] = list(literal, learn::MAX_VALUES);
     input["range"] = json!({"type": "array", "minItems": 2, "maxItems": 2, "items": literal});
     input["domain"] = json!({"const": "full"});
+    let mut state = coordinates;
+    state["width"] = json!({"type": "integer", "enum": [8, 16, 32, 64]});
     object(json!({
-        "abi": abi_schema(), "initial": literal, "state": object(coordinates, &["width"]),
+        "abi": abi_schema(), "initial": literal, "state": object(state, &["width"]),
         "entry": literal, "private_stack": {"type": "boolean"}, "big_endian": {"type": "boolean"},
         "registers": regs, "result_register": literal, "link_register": literal,
         "memory": list(&object(json!({"address": literal, "width": width, "value": literal}), &["address", "width", "value"]), learn::MAX_RESETS),
@@ -609,8 +617,8 @@ impl Check {
 }
 
 fn selector(target: &str) -> Result<(), InvalidParams> {
-    if target.trim().is_empty() || target.len() > 1024 || !target.chars().all(image_bytes::printable) {
-        return Err(invalid("expected a printable nonempty selector up to 1024 bytes"));
+    if target.trim().is_empty() || target.len() > SELECTOR_BYTES || !target.chars().all(image_bytes::printable) {
+        return Err(invalid(format!("expected a printable nonempty selector up to {SELECTOR_BYTES} bytes")));
     }
     Ok(())
 }
@@ -650,7 +658,7 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
 }
 
 fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>,
-    project: Option<&Project>, overlay: &mut overlay::State,
+    project: Option<&(Project, ProvedBodies)>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let image = bound.map(|bound| bound.image);
@@ -756,7 +764,10 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
         "decompile_pseudo" | "export_ir" | "slice_function" | "specialize_function" => {
             let (target, options) = inspect_options(&name, arguments)?;
             image.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|image| {
-                let mut resources = inspection::Resources { index: None, project, overlay: overlay.value.as_ref(), trace };
+                let mut resources = inspection::Resources {
+                    index: None, project: project.map(|(project, _)| project), proved: project.map(|(_, proved)| proved),
+                    overlay: overlay.value.as_ref(), trace,
+                };
                 let mut session = None;
                 if let Some(active) = active {
                     image.check_index(active.session.header())?;
@@ -787,7 +798,7 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
         }
         "learn_machine" => {
             let LearnMachine { contract, assume_default_mxcsr, include_initial_data, format } = parse(arguments)?;
-            let contract = learn::Contract::inline(contract).map_err(invalid)?;
+            let contract = learn::Contract::inline(contract, image).map_err(invalid)?;
             image.ok_or_else(|| "no guest image was bound at MCP startup".into())
                 .and_then(|image| contract.write_bound(&mut out, image, assume_default_mxcsr, include_initial_data, format))
         }

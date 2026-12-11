@@ -2058,3 +2058,70 @@ fn check_solver_calls_are_shared_with_indirect_discovery() -> Result<(), Box<dyn
     assert_eq!(ample["observations"][0]["verdict"], "reachable", "{ample}");
     Ok(())
 }
+
+#[test]
+fn bound_cartridge_reports_use_proved_receipts_and_neutral_identity() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{io::Write, process::Stdio};
+    use arch_gba::AAPCS;
+    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
+    use serde_json::json;
+
+    let dir = TestDir::new();
+    let rom = cartridge_fixture_with_callee(&dir.0, [0x05, 0x20, 0x70, 0x47]); // movs r0,#5; bx lr
+    let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
+    let receipt = VerifiedSummary::seal(ir_analysis::Pc(1, u64::from(LOAD)), &rom, &rom[0x10c..0x110],
+        "specs/constant.ir".into(), spec, SummaryContract {
+            domain: "constant result".into(), test_domain: "fixture".into(), parameters: vec![],
+            results: vec![RegisterBinding { register: 0, width: 32 }],
+            preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
+            clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
+        }, Verification::ExactSmtUnsat,
+        SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?;
+    fs::create_dir_all(dir.0.join("facts/specs"))?;
+    fs::write(dir.0.join("manifest.json"), json!({"version":1,"sha1":receipt.image_sha1,"isa":"gba","abi":"aapcs"}).to_string())?;
+    fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
+    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_string(&receipt)?)?;
+    let base = ["--real", dir.path(), "--symbol", "odd_load", "--project", dir.path()];
+    let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["mcp","--real",dir.path(),"--project",dir.path()])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let tools = [
+        ("decompile_pseudo", json!({"target":"odd_load","verbose":true})),
+        ("export_ir", json!({"target":"odd_load"})),
+        ("slice_function", json!({"target":"odd_load","direction":"backward","seed":"return"})),
+        ("specialize_function", json!({"target":"odd_load","regs":{"r0":42}})),
+    ];
+    {
+        let mut input = child.stdin.take().ok_or("MCP stdin")?;
+        for (i, (name, args)) in tools.iter().enumerate() {
+            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":i,"method":"tools/call",
+                "params":{"name":name,"arguments":args}}))?;
+        }
+    }
+    let result = child.wait_with_output()?;
+    assert!(result.status.success(), "{result:?}");
+    let records = rows(&result.stdout);
+    for (i, flags) in [&["--root-only","--format","pseudo","--verbose"][..], &["--root-only","--format","ir-json"],
+        &["--slice-to","return"], &["--specialize","r0=42"]].into_iter().enumerate()
+    {
+        let result = &records[i]["result"];
+        let payload: Value = serde_json::from_str(result["content"][0]["text"].as_str().ok_or("tool text")?)?;
+        let output = payload["output"].as_str().ok_or("tool output")?;
+        if i < 2 {
+            assert_eq!(result["isError"], false, "{output}");
+            assert_eq!(output.as_bytes(), run(&[&base[..], flags].concat())?);
+            assert!(output.contains("proved-receipt") || output.contains("\"proved_receipt\":"), "{output}");
+            if i == 1 {
+                let report: Value = serde_json::from_str(output)?;
+                assert_eq!(report["module"], "GBA cartridge ELF");
+                assert!(report["functions"][0]["proved_receipt"].is_string(), "{report}");
+                assert!(!output.to_ascii_lowercase().contains("emerald"), "{output}");
+            }
+        } else {
+            let failure = run(&[&base[..], flags].concat()).expect_err("receipt is not a lifted body");
+            assert_eq!(result["isError"], true, "{output}");
+            assert!(output.contains("receipt replacement") && failure.contains(output), "{failure}: {output}");
+        }
+    }
+    Ok(())
+}

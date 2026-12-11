@@ -331,6 +331,13 @@ fn function_tools_accept_exactly_one_nonempty_selector_name() {
     let contract = &tools.iter().find(|t| t["name"] == "learn_machine").expect("learn tool")["inputSchema"]["properties"]["contract"];
     assert_eq!(contract["additionalProperties"], false);
     assert!(contract["properties"].get("bodies").is_none());
+    let slice = &tools.iter().find(|t| t["name"] == "slice_function").expect("slice tool")["inputSchema"]["properties"];
+    for field in ["target", "selector", "seed"] {
+        assert_eq!(slice[field]["pattern"], slice["target"]["pattern"], "{field}");
+        assert!(slice[field]["pattern"].as_str().expect("nonblank pattern").contains(r"\u0085"));
+        assert!(slice[field].get("maxLength").is_none());
+        assert!(slice[field]["description"].as_str().expect("selector description").contains("1024 UTF-8 bytes"));
+    }
     for (name, primary, alias, function, extra) in [
         ("query_function", "selector", "target", "decrypt", json!({"format":"json"})),
         ("query_call_sites", "target", "selector", "decrypt", json!({})),
@@ -1234,6 +1241,11 @@ fn analysis_tools_reject_unsafe_request_shapes_and_unbound_images() {
     for seed in ["", "\u{0085}", &"a".repeat(1025)] {
         rejected("slice_function", json!({"target":"masked_result","direction":"forward","seed":seed}));
     }
+    for field in ["target", "seed"] {
+        let mut args = json!({"target":"masked_result","direction":"backward","seed":"return"});
+        args[field] = json!("é".repeat(513));
+        assert!(rejected("slice_function", args).contains("1024 bytes"));
+    }
     for bodies in [Value::Null, json!({}), json!({"0x401360":"/dev/null"})] {
         let mut contract = machine_contract();
         contract["bodies"] = bodies;
@@ -1326,4 +1338,184 @@ fn sandboxed_transforms_keep_the_startup_index_after_open_index() {
         }
         mcp.finish();
     }
+}
+
+#[test]
+fn inline_eval_meters_lane_work_and_bounds_inline_width() {
+    let dir = TempDir::new();
+    let file = dir.join("lanes.ir");
+    let ir = "fn @lanes() -> () { entry:\n jump again\n again:\n %v: bv128 = lane_map[bv1, xor] 1:bv128, 2:bv128\n jump again\n}";
+    fs::write(&file, ir).expect("lane work fixture");
+    let cli = cli_output(&["eval","--ir",path_text(&file),"--max-steps","140","--format","json"]);
+    let mut mcp = Client::start(&[]);
+    let tool = mcp.tool("eval_ir", json!({"ir":ir,"max_steps":140,"format":"json"}), false);
+    assert_tool_bytes(&tool, &cli);
+    let run: Value = serde_json::from_str(output(&tool)).expect("eval result");
+    assert_eq!(run["verdict"]["kind"], "StepLimit");
+    assert_eq!(run["steps"], 130); // entry and backedge plus one 128-lane map
+    for (width, diagnostic) in [(65535, "bit width"), (512, "lane count")] {
+        let large = ir.replace("128", &width.to_string());
+        for tool in ["opt_ir", "eval_ir"] {
+            let reply = mcp.request("tools/call", json!({"name":tool,"arguments":{"ir":large}}));
+            assert_eq!(reply["error"]["code"], -32602, "{reply}");
+            assert!(reply["error"]["message"].as_str().expect("diagnostic").contains(diagnostic), "{reply}");
+        }
+    }
+    mcp.finish();
+}
+
+#[test]
+fn inline_eval_rejects_amplified_return_signatures() {
+    let mut mcp = Client::start(&[]);
+    let returns = "bv1024,".repeat(19_999) + "bv1024";
+    let values = "%v,".repeat(19_999) + "%v";
+    let wide_return = format!("fn @amplified(%v: bv1024) -> ({returns}) {{ entry:\n ret {values}\n}}");
+    assert!(wide_return.len() < 256 * 1024);
+    let reply = mcp.request("tools/call", json!({"name":"eval_ir","arguments":{"ir":wide_return,"args":{"p0":"0xffff"}}}));
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    assert!(reply["error"]["message"].as_str().expect("diagnostic").contains("64 return values"), "{reply}");
+    mcp.finish();
+}
+
+#[test]
+fn invalid_inline_learning_contracts_fail_before_image_lifting() {
+    let dir = TempDir::new();
+    let elf_path = dir.join("validation.elf");
+    fs::write(&elf_path, eval_elf::image()).expect("fixture");
+    let mut mcp = Client::start(&["--elf",path_text(&elf_path)]);
+    for (path, value, reason) in [
+        ("/abi", Value::Null, "abi must not be null"),
+        ("/assume_disjoint", json!(vec![16; 129]), "128 items"),
+        ("/state/width", json!(0), "state: cell width"),
+        ("/state/offset", json!("0xffffffffffffffff"), "overflows"),
+        ("/inputs/0/width", json!(0), "input width"),
+        ("/inputs/0/domain", json!("not_full"), "specify exactly one"),
+        ("/inputs/0/domain", Value::Null, "domain must not be null"),
+    ] {
+        let mut contract = machine_contract();
+        contract["entry"] = json!("missing_image_symbol");
+        if let Some(slot) = contract.pointer_mut(path) { *slot = value; }
+        else { contract[&path[1..]] = value; }
+        let reply = mcp.request("tools/call", json!({"name":"learn_machine","arguments":{"contract":contract}}));
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert!(reply["error"]["message"].as_str().expect("diagnostic").contains(reason), "{reply}");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn learning_refuses_elf_relocations_before_and_after_decoding() {
+    let dir = TempDir::new();
+    let file = dir.join("relocated.elf");
+    let contract_path = dir.join("contract.json");
+    let contract = json!({"initial":0,"entry":"decrypt","state":{"register":"rax","width":8}});
+    fs::write(&contract_path, contract.to_string()).expect("contract");
+    for (offset, first) in [(0, 0x06), (2, 0x48)] {
+        let mut bytes = eval_elf::relro_with_external_function();
+        bytes[0x2300..0x2308].copy_from_slice(&(eval_elf::DECRYPT + offset).to_le_bytes());
+        bytes[0x2308..0x2310].copy_from_slice(&37u64.to_le_bytes()); // unresolved IRELATIVE
+        bytes[0x10c0..0x10cb].copy_from_slice(&[first, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3]);
+        fs::write(&file, bytes).expect("text relocation fixture");
+        let file = path_text(&file);
+        let cli = eval_elf::invoke(&["learn",path_text(&contract_path),"--elf",file,"--base","0"]);
+        assert!(!cli.status.success() && String::from_utf8_lossy(&cli.stderr).contains("unverified loader bytes"), "{cli:?}");
+        let mut mcp = Client::start(&["--elf",file,"--base","0"]);
+        let result = mcp.tool("learn_machine", json!({"contract":contract}), true);
+        assert!(output(&result).contains("unverified loader bytes"), "{result}");
+        mcp.finish();
+    }
+}
+
+fn boot_payload(words: &[u32]) -> Vec<u8> {
+    let mut image = vec![0; 0x1000];
+    image[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+    image[8..12].copy_from_slice(&0x8000_4200u32.to_be_bytes());
+    image.extend(words.iter().flat_map(|word| word.to_be_bytes()));
+    image
+}
+
+#[test]
+fn learning_rejects_resets_and_finite_or_symbolic_stores_into_cached_boot_code() {
+    let dir = TempDir::new();
+    let rom = dir.join("boot.z64");
+    let file = dir.join("contract.json");
+    // sw a1,0(a0); jr ra; nop. Write to a decoded delay-slot byte rather than the entry word.
+    fs::write(&rom, boot_payload(&[0xac85_0000, 0x03e0_0008, 0])).expect("fixture");
+    let rom = path_text(&rom);
+    let mut mcp = Client::start(&["--n64",rom]);
+    let contract = json!({"entry":"0x80004200","initial":0,"state":{"register":"v0","width":8},
+        "registers":{"a0":"0xffffffff80004208"}});
+    let mut reset = contract.clone();
+    reset["memory"] = json!([{"address":"0x80004204","width":8,"value":0}]);
+    let mut symbolic = contract.clone();
+    symbolic["inputs"] = json!([{"name":"byte","register":"a1","width":8,"domain":"full"}]);
+    for (contract, reason) in [(reset,"overlaps decoded boot code"), (contract,"write to decoded boot code"),
+        (symbolic,"write to immutable bytes or decoded boot code")] {
+        fs::write(&file, contract.to_string()).expect("contract");
+        let cli = eval_elf::invoke(&["learn",path_text(&file),"--n64",rom]);
+        assert!(!cli.status.success() && String::from_utf8_lossy(&cli.stderr).contains(reason), "{cli:?}");
+        let result = mcp.tool("learn_machine", json!({"contract":contract}), true);
+        assert!(output(&result).contains(reason), "{result}");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn bound_reports_reject_mismatched_mxcsr_and_n64_immutability_contracts() {
+    let dir = TempDir::new();
+    let elf = dir.join("image.elf");
+    let elf_idx = dir.join("image.index");
+    let assumed_idx = dir.join("assumed.index");
+    let (elf, elf_idx, assumed_idx) = (path_text(&elf), path_text(&elf_idx), path_text(&assumed_idx));
+    fs::write(elf, eval_elf::image()).expect("ELF fixture");
+    eval_elf::build_index(elf, elf_idx);
+    cli_output(&["inspect","--elf",elf,"--assume-default-mxcsr","--index-all","--index-out",assumed_idx]);
+    for (index, request_mxcsr) in [(elf_idx, true), (assumed_idx, false)] {
+        let mut mcp = Client::start(&["--elf",elf,"--index",index]);
+        for tool in ["decompile_pseudo", "export_ir"] {
+            let body = mcp.tool(tool, json!({"target":"masked_result","assume_default_mxcsr":request_mxcsr}), true);
+            assert!(output(&body).contains("another loader model, load base, or analysis contract"), "{body}");
+        }
+        mcp.finish();
+    }
+    let rom = dir.join("boot.z64");
+    let index = dir.join("immutable.index");
+    let (rom, index) = (path_text(&rom), path_text(&index));
+    fs::write(rom, boot_payload(&[0x03e0_0008, 0])).expect("N64 fixture");
+    cli_output(&["n64","--rom",rom,"--immutable-boot-payload","--index-all","--index-out",index]);
+    let mut mcp = Client::start(&["--n64",rom,"--index",index]);
+    for (tool, args) in [
+        ("decompile_pseudo", json!({"target":"0x80004200"})),
+        ("export_ir", json!({"target":"0x80004200"})),
+        ("slice_function", json!({"target":"0x80004200","direction":"backward","seed":"return"})),
+    ] {
+        let body = mcp.tool(tool, args, true);
+        assert!(output(&body).contains("snapshot immutable boot payload contract differs from the live view"), "{body}");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn n64_mcp_respects_the_cli_function_discovery_limit() {
+    let dir = TempDir::new();
+    let rom = dir.join("many_calls.z64");
+    let mut words = vec![0; 0x240 / 4];
+    words[0] = 0x03e0_802d; // daddu s0,ra,zero
+    for i in 0..20 {
+        let target = 0x8000_4400 + 8 * i as u32;
+        // Keep the targets in the normalized boot payload, beyond this root.
+        words[1 + 2 * i] = 0x0c00_0000 | ((target >> 2) & 0x03ff_ffff);
+    }
+    words[41..44].copy_from_slice(&[0x0200_f82d, 0x03e0_0008, 0]); // restore ra; return
+    words.resize(0x200 / 4 + 40, 0);
+    for i in 0..20 { words[0x200 / 4 + 2 * i] = 0x03e0_0008; }
+    fs::write(&rom, boot_payload(&words)).expect("N64 call chain");
+    let rom = path_text(&rom);
+    let args = ["n64","--rom",rom,"--root-only","--format","pseudo","--verbose"];
+    let cli = cli_output(&args);
+    let wide = cli_output(&[&args[..], &["--max-functions","256"]].concat());
+    assert_ne!(cli, wide, "fixture should expose the nominated discovery limit");
+    let mut mcp = Client::start(&["--n64",rom]);
+    assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target":"0x80004200","verbose":true}), false), &cli);
+    mcp.finish();
 }

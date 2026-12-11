@@ -1,7 +1,7 @@
 //! Present the CLI inspection pipeline over resources opened before the request.
 use std::{collections::{BTreeMap, BTreeSet}, io::Write};
 
-use ir_analysis::{discover::LocalTables, frame::FrameContract, project::Project};
+use ir_analysis::{discover::LocalTables, frame::FrameContract, project::{Project, ProvedBodies}};
 use ir_core::provenance::Address;
 use ir_index::{WorkspaceSession, overlay::{Overlay, parse_pc}};
 use ir_report::{brief::CalleeIndex, dossier::{Image as ReportImage, ImageMapping}, pseudo::TracePresentation};
@@ -13,6 +13,7 @@ use super::{Inspection, executable::{self, Kind, PeDecoder}, options::Options, r
 pub(crate) struct Resources<'a> {
     pub index: Option<&'a CalleeIndex>,
     pub project: Option<&'a Project>,
+    pub proved: Option<&'a ProvedBodies>,
     pub overlay: Option<&'a Overlay>,
     pub trace: Option<TracePresentation<'a>>,
 }
@@ -74,6 +75,19 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
         return Err("assume_default_mxcsr and specialization include_initial_data require ELF or PE".into());
     }
     if x86 && aligned { return Err("assume_aligned_loads is not available for ELF or PE".into()); }
+    let origin = match image {
+        Image::Elf(image) => Some(image.origin(mxcsr)),
+        Image::Pe(image) => Some(image.origin(mxcsr)),
+        Image::Real { .. } | Image::N64 { .. } => None,
+    };
+    if let Some(index) = session.as_ref() {
+        let has = |contract: &str| index.header().contracts.iter().any(|c| c == contract);
+        if let Some(origin) = &origin {
+            executable::check_index_contract(has(origin))?;
+        } else if matches!(image, Image::N64 { .. }) {
+            crate::n64::check_index_contracts(has, false, None)?;
+        }
+    }
     let elf = cartridge_elf(image)?;
     let guest = Guest::new(image, elf.as_ref())?;
     let entry = select(image, &guest, target, session, resources)?;
@@ -86,7 +100,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
             let readonly = image.readonly();
             let mappings = image.mappings();
-            let origin = image.origin(mxcsr);
+            let origin = origin.as_deref().expect("ELF origin");
             let names = executable::names(&image.functions, &image.imports);
             let lifter = crate::elf::analysis_lifter(mxcsr);
             let initial_data = if options.specialize.include_initial_data {
@@ -94,8 +108,8 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             } else { Vec::new() };
             super::inspect_static(out, &options, Inspection {
                 label: &executable::label(Kind::Elf, mxcsr), target: Target::X86, abi: guest.abi,
-                names: &names, roots: &roots, image: ReportImage { origin: &origin, digest, mappings: &mappings, readonly: &readonly },
-                initial_data: &initial_data, frame, index: resources.index.filter(|i| i.has_contract(&origin)),
+                names: &names, roots: &roots, image: ReportImage { origin, digest, mappings: &mappings, readonly: &readonly },
+                initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.code_end(at.pc).is_some() && (image.functions.contains_key(&at) || at == image.entry
                     || (at.context == arch_x86::LONG && (image.constructors.contains(&at.pc) || image.unwind.contains_key(&at.pc)))),
                 local_tables: Some(LocalTables {
@@ -108,7 +122,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
             let readonly = image.readonly();
             let mappings = image.mappings();
-            let origin = image.origin(mxcsr);
+            let origin = origin.as_deref().expect("PE origin");
             let names = executable::names(&image.functions, &image.imports);
             let lifter = crate::pe::analysis_lifter(mxcsr);
             let decoder = PeDecoder::new(image, &readonly, &lifter, None)?;
@@ -117,8 +131,8 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             } else { Vec::new() };
             super::inspect_static(out, &options, Inspection {
                 label: &executable::label(Kind::Pe, mxcsr), target: Target::Win64, abi: guest.abi,
-                names: &names, roots: &roots, image: ReportImage { origin: &origin, digest, mappings: &mappings, readonly: &readonly },
-                initial_data: &initial_data, frame, index: resources.index.filter(|i| i.has_contract(&origin)),
+                names: &names, roots: &roots, image: ReportImage { origin, digest, mappings: &mappings, readonly: &readonly },
+                initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.roots.contains(&at), local_tables: None, resources: resources_opt,
             }, |root, at| decoder.decode(root, at), true, false)
         }

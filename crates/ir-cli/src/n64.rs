@@ -76,6 +76,22 @@ struct Scan<'a> {
 
 const BOOT_DECODE_ONLY: &str = "n64_rom_normalized_z64_boot_decode_only";
 
+fn discovery_limits(max_functions: Option<usize>, indexing: bool) -> Limits {
+    // O32 alignment checks split a load or store across multiple blocks.
+    Limits { max_functions: max_functions.unwrap_or(if indexing { usize::MAX } else { 16 }),
+        max_indirect_targets: 32, ..Limits::default() }
+}
+
+pub(crate) fn check_index_contracts(has: impl Fn(&str) -> bool, immutable: bool, range_key: Option<&str>) -> Result<(), String> {
+    if has("immutable_boot_payload") != immutable {
+        return Err("snapshot immutable boot payload contract differs from the live view".into());
+    }
+    if has("project:immutable-boot-ranges") != range_key.is_some() || range_key.is_some_and(|key| !has(key)) {
+        return Err("snapshot immutable boot ranges differ from the live view".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn inspect_bound(
     out: &mut impl Write, rom: &image::Image, digest: &str, entry: Address,
     options: crate::inspect::options::Options, resources: crate::inspect::bound::Resources<'_>,
@@ -92,7 +108,7 @@ pub(crate) fn inspect_bound(
         View::Clean { private_stack } => IrView::Clean { private_stack, packs: RulePacks::for_mips() },
     };
     let mapping = ImageMapping { guest: rom.entry, file_offset: image::BOOT_START as u64, len: span.end - span.start };
-    inspect(out, &[entry], options.limits, Output {
+    inspect(out, &[entry], discovery_limits(None, false), Output {
         format: options.format, view, emit_ir: false, export_ir: None, verbose: options.verbose,
         strict: options.pseudo_strict, smt_prune: options.smt_prune, root_only: options.root_only, aligned,
         slices: Vec::new(), slice_only: false, summary_only: false,
@@ -509,13 +525,7 @@ pub fn run(
             _ => return Err(USAGE.into()),
         }
     }
-    // The discovery default, as `inspect` uses: an O32 load or store lifts to
-    // about three blocks (its alignment check), so mid-sized bodies need it.
-    let limits = Limits {
-        max_functions: max_functions.unwrap_or(if index.index_out.is_some() { usize::MAX } else { 16 }),
-        max_indirect_targets: 32,
-        ..Limits::default()
-    };
+    let limits = discovery_limits(max_functions, index.index_out.is_some());
     let mut output = Output {
         format: format.unwrap_or(Format::Text),
         view: match (view, mem2reg) {
@@ -719,13 +729,8 @@ pub fn run(
         Ok(brief::CalleeIndex::read(std::io::BufReader::new(fs::File::open(path)?),
             image.digest.ok_or("index requires image digest")?, "mips", "o32")?)
     }).transpose()?;
-    if matched.as_ref().is_some_and(|s| s.has_contract("immutable_boot_payload") != immutable) {
-        return Err("snapshot immutable boot payload contract differs from the live view".into());
-    }
-    if let Some(snapshot) = &matched
-        && (snapshot.has_contract("project:immutable-boot-ranges") != subranges.is_some()
-            || range_key.as_deref().is_some_and(|key| !snapshot.has_contract(key))) {
-        return Err("snapshot immutable boot ranges differ from the live view".into());
+    if let Some(snapshot) = &matched {
+        check_index_contracts(|name| snapshot.has_contract(name), immutable, range_key.as_deref())?;
     }
     let overlay = overlay.load(index.project.as_deref(), image.digest)?;
     if let Some(overlay) = &overlay { overlay.check_base(Some(0))?; }

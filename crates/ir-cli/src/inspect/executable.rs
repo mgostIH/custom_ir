@@ -423,10 +423,7 @@ fn run_loaded(
         return Err("--link and project linked libraries apply to index builds (--index-all/--index-out)".into());
     }
     let callee_index = super::load_index(options, target, image.digest)?;
-    // Absolute placement and the analysis preconditions must both match.
-    if callee_index.as_ref().is_some_and(|index| !index.has_contract(image.origin)) {
-        return Err("the --index snapshot was built under another loader model, load base, or analysis contract of this executable".into());
-    }
+    if let Some(index) = &callee_index { check_index_contract(index.has_contract(image.origin))?; }
     let label = label(kind, options.assume_default_mxcsr);
     super::inspect_static(out, options, Inspection {
         label: &label, target, abi, names: &names, roots: &selected, image,
@@ -436,6 +433,13 @@ fn run_loaded(
         local_tables,
         resources: None,
     }, decode, true, false)
+}
+
+pub(super) fn check_index_contract(matched: bool) -> Result<(), String> {
+    if !matched {
+        return Err("the --index snapshot was built under another loader model, load base, or analysis contract of this executable".into());
+    }
+    Ok(())
 }
 
 pub(super) fn label(kind: Kind, assume_default_mxcsr: bool) -> String {

@@ -277,7 +277,7 @@ fn learn_o32_relative_cell_uses_the_lifted_memory_address() {
         rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
     }
     let rom = dir.write("fixture.z64", rom);
-    for base in ["0x80000400", "0xffffffff80000400"] {
+    for base in ["0x80000500", "0xffffffff80000500"] {
         let machine = dir.write("relative.json", json!({
             "initial":0, "entry":"0x80000400", "state":{"reg":"a0","offset":1,"width":8},
             "registers":{"a0":base}, "inputs":[{"name":"byte","register":"a1","width":8,"range":[0,1]}]

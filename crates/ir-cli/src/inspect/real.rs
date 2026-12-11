@@ -21,8 +21,8 @@ use object::{
 
 use super::{Inspection, options::Options, target::{Target, hex_digest}};
 
-pub(super) const QUERY_LABEL: &str = "Emerald ELF query";
-pub(super) const QUERY_ORIGIN: &str = "pokeemerald.gba; reachable code restricted to allocated executable ELF sections and ARM/Thumb mappings; data mappings and cartridge header not executable; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
+pub(super) const QUERY_LABEL: &str = "GBA cartridge ELF";
+pub(super) const QUERY_ORIGIN: &str = "matched GBA cartridge ROM; reachable code restricted to allocated executable ELF sections and ARM/Thumb mappings; data mappings and cartridge header not executable; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
 
 const SAVE_ROOTS: &[&str] = &["GetSaveValidStatus"];
 const SAVE_HELPERS: &[&str] = &["CalculateChecksum", "ReadFlashSector"];
@@ -69,6 +69,25 @@ fn runtime_data(flags: object::SectionFlags, file_backed: bool) -> bool {
         && (file_backed || sh_flags & object::elf::SHF_WRITE == object::elf::SHF_WRITE)
 }
 
+pub(crate) fn prove_cartridge_bodies(
+    project: &ir_analysis::project::Project, rom: &[u8], cartridge: &ExecutableRom<'_, '_>,
+    catalog: &BTreeMap<Address, (String, u64)>,
+) -> Result<ir_analysis::project::ProvedBodies, String> {
+    let frame = super::index::project_contract(project, FrameContract::AbiPrivateLocals)?;
+    let registers = (0..=arch_gba::T.0).map(ir_core::ast::RegId)
+        .filter_map(|reg| Some((reg, Target::Gba.register_width(reg)?)));
+    ir_index::driver::proved_bodies(Some(project), rom, Target::Gba.identity(), &AAPCS, frame,
+        registers, cartridge.readonly(), |entry, len| {
+            if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
+                return Err(format!("receipt extent does not match executable ELF function {entry:?}"));
+            }
+            if !project.manifest.code.is_empty() && !project.admits_code(entry, len) {
+                return Err(format!("receipt extent excluded by project code ranges at {entry:?}"));
+            }
+            rom_bytes(rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
+        })
+}
+
 pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
@@ -83,21 +102,9 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
         .then(|| ExecutableRom::new(&elf, &rom)).transpose()?;
     let catalog = cartridge.as_ref().filter(|_| query || receipt_project.is_some()).map(|cart| cart.function_catalog());
     if let Some(project) = receipt_project {
-        let frame = super::index::project_contract(project, FrameContract::AbiPrivateLocals)?;
         let cartridge = cartridge.as_ref().expect("receipt requires matched image");
         let catalog = catalog.as_ref().expect("receipt requires function extents");
-        let registers = (0..=arch_gba::T.0).map(ir_core::ast::RegId)
-            .filter_map(|reg| Some((reg, Target::Gba.register_width(reg)?)));
-        options.proved = ir_index::driver::proved_bodies(Some(project), &rom, Target::Gba.identity(), &AAPCS, frame,
-            registers, cartridge.readonly(), |entry, len| {
-                if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
-                    return Err(format!("receipt extent does not match executable ELF function {entry:?}"));
-                }
-                if !project.manifest.code.is_empty() && !project.admits_code(entry, len) {
-                    return Err(format!("receipt extent excluded by project code ranges at {entry:?}"));
-                }
-                rom_bytes(&rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
-            })?;
+        options.proved = prove_cartridge_bodies(project, &rom, cartridge, catalog)?;
     }
     let digest = if options.use_summaries {
         let project=options.project.as_ref().ok_or("--use-summaries requires --project")?;

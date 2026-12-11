@@ -462,6 +462,29 @@ fn overlaps_unverified_loader_bytes(image: &Image, at: Address, len: usize) -> b
     }
 }
 
+/// Do not ask the lifter to decode an unknown first byte, and do not accept a
+/// decoded instruction that consumed any unverified loader byte.
+pub(super) fn guard_loader_bytes(
+    image: &Image, at: Address, decode: impl FnOnce() -> Result<Option<Lifted>, String>,
+    unverified: impl FnOnce(ir_core::provenance::Bundle, usize) -> Result<Option<Lifted>, String>,
+) -> Result<Option<Lifted>, String> {
+    if overlaps_unverified_loader_bytes(image, at, 1) {
+        let span = match image {
+            Image::Elf(image) => image.byte_span(at.pc),
+            Image::Pe(image) => image.byte_span(at.pc),
+            Image::Real { .. } | Image::N64 { .. } => None,
+        }.ok_or("unverified instruction has no backing byte")?;
+        let point = ir_core::provenance::SourceInst { address: at, bytes: span.bytes[..1].into() };
+        return unverified([point].into(), 1);
+    }
+    let unit = decode()?;
+    if let Some(unit) = &unit && overlaps_unverified_loader_bytes(image, at, unit.len) {
+        let bundle = unit.provenance.values().next().cloned().ok_or("relocated instruction has no provenance")?;
+        return unverified(bundle, unit.len);
+    }
+    Ok(unit)
+}
+
 fn unverified_instruction(bundle: ir_core::provenance::Bundle, len: usize) -> Lifted {
     use ir_core::ast::{Block, Function, Inst, Op, TrapReason};
     Lifted::new(Function { name: String::new(), params: Vec::new(), returns: Vec::new(), blocks: vec![Block {
@@ -544,20 +567,8 @@ impl CalleeResolver for Resolver<'_, '_, '_> {
         // Do not fold memory: the sandbox must check every access against its own mappings.
         let resolved = eval_lift::body(entry, self.guest.abi.pointer_width, self.guest.x86(),
             |at| {
-                if overlaps_unverified_loader_bytes(self.guest.image, at, 1) {
-                    let span = match self.guest.image {
-                        Image::Elf(image) => image.byte_span(at.pc),
-                        Image::Pe(image) => image.byte_span(at.pc),
-                        Image::Real { .. } | Image::N64 { .. } => None,
-                    }.ok_or("unverified instruction has no backing byte")?;
-                    let point = ir_core::provenance::SourceInst { address: at, bytes: span.bytes[..1].into() };
-                    return Ok(Some(unverified_instruction([point].into(), 1)));
-                }
-                let unit = self.guest.decode(entry, at)?;
-                if let Some(unit) = &unit && overlaps_unverified_loader_bytes(self.guest.image, at, unit.len) {
-                    let bundle = unit.provenance.values().next().cloned().ok_or("relocated instruction has no provenance")?;
-                    return Ok(Some(unverified_instruction(bundle, unit.len)));
-                }
+                let unit = guard_loader_bytes(self.guest.image, at, || self.guest.decode(entry, at),
+                    |bundle, len| Ok(Some(unverified_instruction(bundle, len))))?;
                 if let (Some(regions), Image::N64 { image, .. }, Some(unit)) =
                     (self.captured_code, self.guest.image, &unit)
                 {

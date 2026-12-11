@@ -18,6 +18,7 @@ mod hybrid;
 mod index;
 pub(crate) mod options;
 mod real;
+pub(crate) use real::prove_cartridge_bodies;
 mod report;
 mod rom;
 pub(crate) mod slice_view;
@@ -57,6 +58,10 @@ struct Inspection<'a> {
 impl<'a> Inspection<'a> {
     fn project(self, options: &'a Options) -> Option<&'a Project> {
         self.resources.and_then(|r| r.project).or(options.project.as_ref())
+    }
+
+    fn proved(self, options: &'a Options) -> &'a ir_analysis::project::ProvedBodies {
+        self.resources.and_then(|r| r.proved).unwrap_or(&options.proved)
     }
 }
 
@@ -150,8 +155,9 @@ fn inspect_static(
         tails_enabled = slice_view::generic_reason(slice_view::non_ram(project, matches!(target, Target::Gba)),
             frame, query.memory()).is_none();
     }
+    let proved = module.proved(options);
     let declared = options.declared.get_or_init(|| Declarations::new(
-        project.filter(|_| options.export_ir.is_none()), abi, target, &options.proved))
+        project.filter(|_| options.export_ir.is_none()), abi, target, proved))
         .as_ref().map_err(Clone::clone)?;
     let mut resolver = PathSatResolver::default();
     let indexed_roots = options.root_only && module.index.is_some() || options.directional_or_specialized();
@@ -167,7 +173,7 @@ fn inspect_static(
     } else {
         discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
     };
-    discovered.mark_proved_receipts(options.proved.bodies.keys().copied());
+    discovered.mark_proved_receipts(proved.bodies.keys().copied());
     report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, aligned)
 }
 
@@ -241,7 +247,7 @@ fn report_discovery(
         })).transpose()?;
     let supplements = Supplements { names: Some(names), project,
         index: callee_index, summary:prepared.summary.as_ref(), declared_contracts: &declared.contracts,
-        proved_receipt_contracts: &declared.proved_contracts, proved_receipts: Some(&options.proved.receipts),
+        proved_receipt_contracts: &declared.proved_contracts, proved_receipts: Some(&module.proved(options).receipts),
         assume_aligned_loads: aligned && matches!(target, Target::Gba), ..Default::default() };
     if options.emit_ir && options.format == Format::Text && options.slices.is_empty() {
         writeln!(out, "// {label}; view={view:?}; aligned loads={aligned}").map_err(|e| e.to_string())?;

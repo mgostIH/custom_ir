@@ -204,6 +204,9 @@ pub struct Tick<'a> {
     pub initial_data: &'a [(u64, Vec<u8>)],
     pub axes: &'a [(Width, Domain)],
     pub immutable: &'a [(u64, Vec<u8>)],
+    /// Write-only restrictions for cached decoded instructions. Do not supply
+    /// read values or overlay them on the symbolic RAM.
+    pub protected_code: &'a [(u64, usize)],
 }
 struct Return {
     guard: Term,
@@ -546,6 +549,11 @@ impl Oracle {
                 return Err("immutable image range wraps".into());
             }
         }
+        for &(base, len) in c.protected_code {
+            if len != 0 && base.checked_add((len - 1) as u64).is_none() {
+                return Err("decoded code range wraps".into());
+            }
+        }
         let mut rom = Rom {
             spans: c.immutable,
             windows: BTreeMap::new(),
@@ -635,9 +643,13 @@ impl Oracle {
                                     let inside = in_span(t, addr, *base, data.len());
                                     hit = t.or2(hit, inside);
                                 }
+                                for &(base, len) in c.protected_code {
+                                    let inside = in_span(t, addr, base, len);
+                                    hit = t.or2(hit, inside);
+                                }
                             }
                             let mutable = t.not(hit);
-                            me.require(p.guard, mutable, "write to immutable bytes")?;
+                            me.require(p.guard, mutable, "write to immutable bytes or decoded boot code")?;
                             p.ram = store(me.q.terms(), p.ram, a, args[1], access.endian);
                             continue;
                         }
