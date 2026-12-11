@@ -365,7 +365,7 @@ fn writable_elf_relro_is_initial_data_not_default_immutable_memory() {
 }
 
 #[test]
-fn fully_bound_relro_requires_every_relocation_to_resolve() {
+fn eager_relro_admits_a_relative_slot_beside_an_unresolved_slot() {
     let fixture = Fixture::new(false);
     let args = ["--base", "0", "--entry", "decrypt", "--reg", "rdi=0x402000", "--reg", "rsi=6", "--reg", "rdx=0x5a", "--buf", "rcx=6"];
     for (tag, flag) in [(24, 0), (30, 8), (0x6fff_fffb, 1)] {
@@ -377,9 +377,37 @@ fn fully_bound_relro_requires_every_relocation_to_resolve() {
     }
     fs::write(&fixture.elf, fixture::eager_relro(24, 0, true)).expect("unresolved RELRO ELF");
     let run = fixture.checked(&args);
+    assert_eq!(run["buffers"]["rcx"]["preview"]["utf8"], "Alpha");
+    let slot = |reg| fixture.checked(&["--base", "0", "--entry", "read_frame", "--reg", reg]);
+    let resolved = slot("rdi=0x402070");
+    assert_eq!(resolved["verdict"]["kind"], "Returned", "{resolved}");
+    assert_eq!(resolved["final_regs"]["rax"], "0x12", "{resolved}");
+    let unresolved = slot("rdi=0x402078");
+    assert_eq!(unresolved["verdict"]["kind"], "UnmappedRead", "{unresolved}");
+    assert!(unresolved["verdict"]["detail"].is_null(), "{unresolved}");
+}
+
+#[test]
+fn partial_relro_is_available_statically_but_not_to_default_eval() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::eager_relro(30, 0, true); // DT_FLAGS without DF_BIND_NOW.
+    for (displacement, immutable) in [(0xdc9u32, true), (0xdd1, false), (0xe21, false)] {
+        // movzx eax, byte [rip+disp32]; ret: read RELATIVE, IRELATIVE or PT_DYNAMIC.
+        bytes[0x12a0..0x12a8].copy_from_slice(&[0x0f, 0xb6, 0x05, 0, 0, 0, 0, 0xc3]);
+        bytes[0x12a3..0x12a7].copy_from_slice(&displacement.to_le_bytes());
+        fs::write(&fixture.elf, &bytes).expect("partial RELRO fixture");
+        let ir = fixture.dir.join("partial.ir");
+        let out = fixture::invoke(&["elf", text(&fixture.elf), "--base", "0", "--symbol",
+            "read_frame", "--export-ir", text(&ir)]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let body = fs::read_to_string(ir).expect("partial RELRO IR");
+        let expected = if immutable { "write_reg[0, bv64] 18:bv64" } else { "write_reg[0, bv64] %" };
+        assert!(body.contains(expected), "{body}");
+    }
+    let run = fixture.checked(&["--base", "0", "--entry", "decrypt", "--reg", "rdi=0x402000",
+        "--reg", "rsi=6", "--reg", "rdx=0x5a", "--buf", "rcx=6"]);
     assert_eq!(run["verdict"]["kind"], "UnmappedRead", "{run}");
-    let run = fixture.checked(&[&args[..], &["--include-initial-data"]].concat());
-    assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+    assert!(run["verdict"]["detail"].as_str().is_some_and(|detail| detail.contains("--include-initial-data")), "{run}");
 }
 
 #[test]
@@ -513,7 +541,7 @@ fn eager_relro_external_function_word_is_taken_only_from_the_snapshot() {
     fs::write(&fixture.elf, &bytes).expect("external-function PIE");
     let run = fixture.checked(&["--base","0","--entry","read_frame","--reg","rdi=0x402070"]);
     assert_eq!(run["verdict"]["kind"], "UnmappedRead");
-    assert!(run["contracts"]["relro"].is_null());
+    assert_eq!(run["contracts"]["relro"], "assumes dynamic linker enforces eager PT_GNU_RELRO");
     let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     let trace = fixture.dir.join("external.json");
     fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{

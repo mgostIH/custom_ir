@@ -12,8 +12,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --help                        Print this help; -- ends option parsing after a source selector
   --checkout DIR                pokeemerald checkout for --real/--hardware (default: $POKEEMERALD_DIR)
   --elf PATH                    A Linux x86-64 ELF64 executable (also: custom-ir elf PATH ...): executable segments
-                                decodable; read-only segments and fully resolved, eagerly bound RELRO immutable,
-                                each strong import bound to an address of its own above the image
+                                decodable; read-only segments and known RELRO bytes on loader-protected pages immutable;
+                                PLT slots modeled as bound, each strong import given its own address above the image
   --pe PATH                     A Windows x86-64 PE32+ EXE or DLL (also: custom-ir pe PATH ...):
                                 roots from the exception table, entry, exports and callbacks;
                                 imports bound to distinct external addresses in immutable IAT slots;

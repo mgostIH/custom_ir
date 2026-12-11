@@ -76,3 +76,20 @@ fn rust_hard_v0_inherent_and_trait_impl_methods_resolve_at_the_scoped_tier() {
         assert!(value["function"].get("failure").is_none(), "{value}");
     }
 }
+
+#[test]
+#[ignore = "requires the held-out x86-64 benchmark executables in IR_BENCHMARKS_DIR"]
+fn rust_eh_personality_indexes_after_local_table_discovery() {
+    let scratch = Scratch(env::temp_dir().join(format!("custom-ir-personality-{}", std::process::id())));
+    fs::create_dir_all(&scratch.0).expect("scratch directory");
+    let image = bin("rust_hard.elf");
+    let snapshot = scratch.0.join("personality.index");
+    let snapshot = snapshot.to_str().expect("UTF-8 path");
+    let symbol = "rust_eh_personality";
+    custom_ir(&["elf", image.to_str().expect("UTF-8 path"), "--index-all",
+        "--max-functions", "1", "--symbol", symbol, "--index-out", snapshot]);
+    let row = custom_ir(&["query", snapshot, "--function", symbol, "--format", "json"]);
+    let value: serde_json::Value = serde_json::from_str(&row).expect("function row");
+    assert_eq!(value["function"]["name"], symbol);
+    assert!(value["function"]["failure"].is_null(), "{row}");
+}

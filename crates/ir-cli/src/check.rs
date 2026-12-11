@@ -55,8 +55,8 @@ at the terminator of bbN: regN, or an architecture register name with --real, --
 or in its single non-call predecessors; otherwise the query fails, naming the register.
 --emit-ir prints the checked function (with --real, --n64, --elf or --pe, register accesses carry ABI names).
 --elf checks one function of a Linux x86-64 ELF64 executable under the loader model of
-custom-ir elf (relocated read-only and RELRO bytes are immutable tables; --base places a
-position-independent executable; --symbol takes an exact name or the one name containing it).
+custom-ir elf (known read-only and loader-protected RELRO bytes are immutable tables;
+--base places a position-independent executable; --symbol takes an exact or unique partial name).
 --pe checks one function of a Windows x86-64 PE32+ EXE or DLL under the loader model of
 custom-ir pe. --base optionally rebases it; --symbol takes an exact export or the one
 function whose name contains it; --entry takes an absolute loaded address.

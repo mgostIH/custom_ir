@@ -209,13 +209,19 @@ pub fn eager_relro(tag: u64, flag: u64, unresolved: bool) -> Vec<u8> {
         u64_at(&mut image, at + 40, size);
     }
     image[0x2200..0x2200 + interpreter.len()].copy_from_slice(interpreter);
-    for (i, (kind, value)) in [(tag, flag), (7, RODATA + 0xe0), (8, 24), (9, 24), (21, 0)].into_iter().enumerate() {
+    let rela_size = if unresolved { 48 } else { 24 };
+    for (i, (kind, value)) in [(tag, flag), (7, RODATA + 0xe0), (8, rela_size), (9, 24), (21, 0)].into_iter().enumerate() {
         u64_at(&mut image, 0x2080 + i * 16, kind);
         u64_at(&mut image, 0x2088 + i * 16, value);
     }
     u64_at(&mut image, 0x20e0, RODATA + 0x70);
-    u64_at(&mut image, 0x20e8, if unresolved { 37 } else { 8 });
-    u64_at(&mut image, 0x20f0, TEXT);
+    u64_at(&mut image, 0x20e8, 8); // R_X86_64_RELATIVE.
+    u64_at(&mut image, 0x20f0, TEXT + 0x12);
+    if unresolved {
+        u64_at(&mut image, 0x20f8, RODATA + 0x78);
+        u64_at(&mut image, 0x2100, 37); // R_X86_64_IRELATIVE.
+        u64_at(&mut image, 0x2108, TEXT);
+    }
     image
 }
 

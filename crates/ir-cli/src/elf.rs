@@ -6,9 +6,10 @@
 //! symbol's address. A symbol the executable does not define (an import) is
 //! bound to an address of its own above the image, so a call through its
 //! slot is a call to that one external address. Executable segments are
-//! decodable. Only eagerly bound GNU_RELRO spans with no unresolved
-//! relocation are immutable after relocation. The index separately models
-//! PLT slots outside RELRO as already bound.
+//! decodable. Static analysis assumes the Linux loader protects GNU_RELRO
+//! through its last full page (including under lazy binding) and models PLT
+//! slots as already bound. Concrete eval requires eager binding and excludes
+//! bytes whose runtime values are not known.
 //! Function symbols, the entry point, init/fini arrays and the unwind
 //! table's function starts name or seed roots. Procedure linkage stubs
 //! are named after the symbol of the slot they jump through.
@@ -300,21 +301,15 @@ impl Executable {
             rtti_import_vptrs: BTreeMap::new(),
         };
         let (mut holes, slots, bind_now, external) = image.relocate(dynamic, end)?;
-        let mut static_relro = None;
-        if let Some((start, len)) = relro
-            // The Linux loader protects only through the last full page.
-            && let end = (start + len) & !0xfff
-            && start < end
-            && bind_now
-            && writable.iter().any(|&(lo, hi)| lo <= start && end <= hi)
-            && !holes.iter().any(|&(lo, hi)| lo < start + len && start < hi)
-        {
-            static_relro = Some((start, end));
-        }
+        // The Linux loader protects through the last full page regardless of binding mode.
+        let relro = relro.and_then(|(start, len)| {
+            let end = (start + len) & !0xfff;
+            (start < end).then_some((start, end))
+        });
+        let eval_relro = relro.filter(|&(start, end)| interpreter && bind_now
+            && writable.iter().any(|&(lo, hi)| lo <= start && end <= hi));
         // The loader may update dynamic words without a relocation record.
         holes.extend(dynamic.map(|(start, len)| (start, start + len)));
-        let eval_relro = static_relro.filter(|&(start, end)| interpreter
-            && !external.iter().any(|&(lo, hi)| lo < end && start < hi));
         image.unverified_ranges = immutable(holes.iter().chain(&external).copied().collect(), &[]);
         writable_sections.extend(image.unverified_ranges.iter().copied());
         let concrete_relro = immutable(eval_relro.into_iter().collect(), &image.unverified_ranges);
@@ -322,15 +317,13 @@ impl Executable {
         image.eval_readonly = immutable(immutable(readonly.clone(), &writable_sections)
             .into_iter().chain(concrete_relro).collect(), &[]);
         if interpreter || (pie && header.e_entry(endian) == 0 && !executable_at_zero) {
-            image.static_relro = static_relro.is_some();
-            readonly.extend(static_relro);
+            image.static_relro = relro.is_some();
+            readonly.extend(relro);
         }
-        // The index has a separate startup-binding contract for PLT slots.
-        // It must not bypass the admission rule for any byte in GNU_RELRO.
+        // Static analysis models startup binding even for lazy PLT slots.
         readonly.extend(slots.iter().filter_map(|(&slot, (_, jump_slot))| {
             if !jump_slot { return None; }
-            let end = slot.checked_add(8)?;
-            relro.is_none_or(|(start, len)| end <= start || start + len <= slot).then_some((slot, end))
+            Some((slot, slot.checked_add(8)?))
         }));
         image.readonly = immutable(readonly, &holes);
         let unavailable = image.unverified_ranges.iter().copied().chain(eval_relro)
@@ -763,12 +756,12 @@ impl Executable {
              (exceptions masked, DAZ and FTZ off, reserved bits clear; MXCSR.RC and sticky flags remain dynamic)"
         } else { "" };
         let relro = if self.static_relro {
-            "; assumes dynamic linker enforces PT_GNU_RELRO for fully resolved, eagerly bound spans (including loader-managed DSOs)"
+            "; assumes dynamic linker enforces PT_GNU_RELRO through the last full page (including loader-managed DSOs and lazy binding)"
         } else { "" };
         format!("Linux x86-64 ELF64 executable, {placement}: executable PT_LOAD bytes decodable; read-only PT_LOAD immutable{relro}; \
             {} dynamic relocations (relative ones, and symbol \
             ones whose symbol is defined or a strong import){imports}; {} relocations without one value (weak import, \
-            IFUNC, TLS, copy) are not immutable; PLT slots outside RELRO are modeled as already bound; roots from function symbols, linkage stubs named after their slot's \
+            IFUNC, TLS, copy) and PT_DYNAMIC bytes are not immutable; PLT slots are modeled as already bound; roots from function symbols, linkage stubs named after their slot's \
             symbol, the entry point, init/fini arrays and unwind-table function starts; assumes 48-bit canonical \
             dynamic data spans and near control targets{mxcsr}",
             self.relocated, self.unresolved)

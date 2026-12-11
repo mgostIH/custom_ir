@@ -448,9 +448,13 @@ records: `PT_LOAD` segments at their link addresses, a position-independent
 executable at `--base` (default `0x555555554000`); the dynamic relocations of
 `PT_DYNAMIC` applied (RELA, JMPREL, packed RELR; a REL table or an unmodeled
 relocation type refuses the image); each strong import bound to an address
-of its own above the image; weak, IFUNC, TLS and copy slots left mutable; a
-lazily bound slot taken as bound; read-only segments and `PT_GNU_RELRO`
-immutable after relocation. Roots are the function symbols, the entry point,
+of its own above the image; weak, IFUNC, TLS and copy slots and `PT_DYNAMIC`
+bytes excluded from immutable memory. Static analysis takes lazy PLT slots
+as bound and treats the remaining read-only bytes and loader-managed
+`PT_GNU_RELRO` bytes through the last full page as immutable, even under
+partial RELRO. Concrete `eval` only maps RELRO by default for ELF images
+with an interpreter and eager binding, excluding external imports and
+other unverified bytes. Roots are the function symbols, the entry point,
 init/fini arrays and the unwind table's function starts, so a stripped
 executable keeps its functions; linkage stubs are named `NAME@plt`. A call to
 an import is a direct external edge, and its effects stay unknown. Scalar SSE

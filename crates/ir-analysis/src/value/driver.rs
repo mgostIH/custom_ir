@@ -140,14 +140,15 @@ pub(super) fn analyze_verified_with(
     f: &Function,
     assumptions: Assumptions<'_, '_>,
 ) -> Result<ValueAnalysis, String> {
-    // A snapshot may contain every dominating definition. A fixed allowance
-    // for the whole graph used to reject ordinary, branch-heavy functions
-    // just for copying/joining their environments. Allow several complete
-    // sweeps proportional to the input, with an absolute denial-of-work cap.
-    let size = f.blocks.iter().fold(f.params.len(), |n, b| {
-        n.saturating_add(b.params.len()).saturating_add(b.insts.len())
+    // Each sweep copies a state per block and may scan another one per edge.
+    // Scale with both; branch-heavy loops need more work than a straight line
+    // with the same number of definitions. Keep the absolute cap.
+    let (size, edges) = f.blocks.iter().fold((f.params.len(), 0usize), |(size, edges), b| {
+        (size.saturating_add(b.params.len()).saturating_add(b.insts.len()),
+            edges.saturating_add(b.term.edges().count()))
     });
-    let work = f.blocks.len().saturating_mul(size).saturating_mul(12).clamp(MIN_WORK, MAX_WORK);
+    let work = f.blocks.len().saturating_add(edges)
+        .saturating_mul(size).saturating_mul(12).clamp(MIN_WORK, MAX_WORK);
     analyze_with_budget(f, Budget(work), assumptions)
 }
 
