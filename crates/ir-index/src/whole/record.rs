@@ -591,9 +591,8 @@ pub(super) fn summarize(
     sources: &BTreeMap<Address, Provenance>,
     analysis: &Analysis,
     region: &RegionEffects,
-    abi: &Abi<'_>,
+    pointer: Width,
 ) -> Result<BTreeMap<Address, FunctionSummary>, String> {
-    let pointer = abi.pointer_width;
     let mut roots = Vec::new();
     let (layout, layout_budget) = if analysis.types.is_empty() {
         (Layout::without_types(analysis), None)
@@ -645,24 +644,6 @@ pub(super) fn summarize(
         // With an unmodeled instruction in the body or below it, the frame's
         // restorations rest on a stack pointer nothing proves kept.
         let unmodeled = analysis.unmodeled.contains(&entry);
-        let mut preserved = BTreeSet::new();
-        if !unmodeled {
-            preserved.extend(local.preserved_registers.iter().map(|r| r.0));
-            // Closed leaves can keep volatile arguments without a save/restore web.
-            if f.blocks.iter().enumerate().all(|(id, block)| {
-                !matches!(block.term, Term::Call { .. })
-                    && (!matches!(block.term, Term::IndirectJump { .. })
-                        || frame.machine_returns.contains_key(&BlockId(id as u32)))
-                    && block.insts.iter().all(|inst| MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Clobber
-                        || matches!(inst.op, Op::Trap(_)) && matches!(block.term, Term::TrapExit(_)))
-            }) {
-                let mut untouched = abi.args.iter().map(|r| r.0).collect::<BTreeSet<_>>();
-                for inst in f.blocks.iter().flat_map(|block| &block.insts) {
-                    if let Op::WriteReg(reg, _) = inst.op { untouched.remove(&reg.0); }
-                }
-                preserved.extend(untouched);
-            }
-        }
         let exported = local.export_omits();
         if exported != 0 {
             diagnostics.push(format!("{VIA_CALL_TRUNCATED}: callers see {} of {} parameter witnesses \
@@ -715,7 +696,7 @@ pub(super) fn summarize(
             outputs: sig.outputs.keys().map(|r| r.0).collect(),
             input_types,
             output_types,
-            preserved: preserved.into_iter().collect(),
+            preserved: local.preserved_registers.iter().filter(|_| !unmodeled).map(|r| r.0).collect(),
             must_write_regs: local.must_write_regs.iter().map(|r| r.0).collect(),
             machine_returns: count(frame.machine_returns.len()),
             machine_return_sites,

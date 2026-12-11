@@ -79,7 +79,7 @@ fn global_witnesses_stay_with_the_memory_operation_across_calls() -> Result<(), 
     ]);
     let analysis = analyze_with_provenance(&fs, &AAPCS, &sources)?;
     let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &sources, Default::default())?;
-    let records = summarize(&fs, &sources, &analysis, &region, &AAPCS)?;
+    let records = summarize(&fs, &sources, &analysis, &region, AAPCS.pointer_width)?;
     let [first, second] = [&records[&a], &records[&b]];
     assert_eq!(first.accesses.len(), 4);
     assert_eq!(second.accesses.len(), 4);
@@ -220,7 +220,7 @@ fn sign_extension_and_logical_field_are_independent_wire_facts() -> Result<(), S
     ]))]);
     let analysis = analyze_with_provenance(&fs, &O32, &provenance)?;
     let region = effects::summarize_region(&fs, &analysis, &O32, &BTreeMap::new(), &effects::Transfers::default(), &provenance, Default::default())?;
-    let records = summarize(&fs, &provenance, &analysis, &region, &O32)?;
+    let records = summarize(&fs, &provenance, &analysis, &region, O32.pointer_width)?;
     let record = &records[&entry];
     let [table] = record.accesses.as_slice() else { panic!("expected one table access") };
     assert_eq!((table.base, table.offset, table.field_offset, table.stride, table.address_bits),
@@ -259,7 +259,7 @@ fn summary_schema_contains_only_interface_reachable_shapes() -> Result<(), Strin
         assert!(!a.frames[&entry].scoped.is_empty(), "fixture includes a real frame web");
         let sources = BTreeMap::new();
         let region = effects::summarize_region(fs, &a, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &sources, Default::default())?;
-        summarize(fs, &sources, &a, &region, &AAPCS)
+        summarize(fs, &sources, &a, &region, AAPCS.pointer_width)
     };
     let baseline = analyze_records(&fs)?;
     fs.insert(at(0x1000), parse("fn @unrelated() -> () {
@@ -309,7 +309,7 @@ fn recursive_register_pointee_uses_a_back_reference() -> Result<(), String> {
     let analysis = analyze(&fs, &AAPCS)?;
     let sources = BTreeMap::new();
     let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &sources, Default::default())?;
-    let records = summarize(&fs, &sources, &analysis, &region, &AAPCS)?;
+    let records = summarize(&fs, &sources, &analysis, &region, AAPCS.pointer_width)?;
     let record = &records[&entry];
     assert_eq!(record.input_types[&0], "ptr -> S0");
     assert_eq!(record.shapes, ["S0 recursive { +0 bv32 R:ptr -> S0; }"]);

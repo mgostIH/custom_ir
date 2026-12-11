@@ -3,7 +3,7 @@ use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 use arch_common::{Abi, Lifted, Lifter, PointerDisplacement, RegDesc, ReturnAddress, Window};
 use ir_analysis::Pc;
-use ir_core::{ast::{Bits, Endian, RegId}, provenance::Address};
+use ir_core::{ast::{Bits, BlockId, Endian, RegId, Term}, provenance::{Address, Site as IrSite}};
 use ir_eval::sandbox::{self, BumpAllocatorConfig, BytePreview, CalleeResolver, MemoryRegion, ResolvedFunction, SandboxConfig, SandboxResult, ScratchBufferAlias, ScratchBufferSpec, Verdict};
 use ir_index::{CallArgValue, CallSiteArg, FunctionSummary, WorkspaceSession};
 use ir_sat::deobf::{self, ConcretizeConfig, ConcretizeVerdict};
@@ -439,6 +439,14 @@ pub(crate) fn cartridge_elf(image: &Image) -> Result<Option<gba_image::Elf<'_>>,
     }
 }
 
+fn concrete_readonly(image: &Image) -> Vec<(u64, &[u8])> {
+    match image {
+        Image::Elf(image) => image.eval_readonly(),
+        Image::Pe(image) => image.eval_readonly(),
+        Image::Real { .. } | Image::N64 { .. } => Vec::new(),
+    }
+}
+
 struct Resolver<'g, 'a, 'e> {
     guest: &'g Guest<'a, 'e>,
     captured_code: Option<&'g [ir_index::trace::Memory]>,
@@ -454,13 +462,10 @@ impl Resolver<'_, '_, '_> {
         use std::sync::Arc;
         if let Some(body) = self.analysis.get(&entry) { return body.clone(); }
         if self.lift_count() >= MAX_FUNCTIONS { return None; }
-        let readonly = match self.guest.image {
-            Image::Elf(image) => image.eval_readonly(),
-            Image::Pe(image) => image.eval_readonly(),
-            Image::Real { .. } | Image::N64 { .. } => Vec::new(),
-        };
+        let readonly = concrete_readonly(self.guest.image);
+        let bytes = ir_passes::ReadOnlyImage::new(&readonly).ok()?;
         let limits = Limits { max_functions: 1, ..Limits::default() };
-        let mut native_calls = BTreeSet::new();
+        let mut native_calls = BTreeMap::new();
         let body = discover_scoped(&[entry], self.guest.abi, &readonly, limits, |root, at| {
             // This reservation is for one body, not speculative callee probes.
             if root != entry { return Ok(None); }
@@ -469,8 +474,23 @@ impl Resolver<'_, '_, '_> {
                 Image::Pe(image) => image.decode(at, None, self.guest.lifter),
                 Image::Real { .. } | Image::N64 { .. } => self.guest.decode_machine(root, at),
             }?;
-            if unit.as_ref().is_some_and(|unit| unit.direct_call.is_some() || unit.computed_call.is_some()) {
-                native_calls.insert(at);
+            if self.guest.x86() && let Some(unit) = &unit {
+                let ranges = bytes.ranges();
+                let range = ranges.partition_point(|&(start, _)| start <= at.pc).checked_sub(1)
+                    .and_then(|i| ranges.get(i));
+                if range.is_none_or(|&(start, data)| {
+                    (at.pc - start).checked_add(unit.len as u64).is_none_or(|past| past > data.len() as u64)
+                }) { return Ok(None); }
+            }
+            if let Some(unit) = &unit
+                && let Some(block) = unit.direct_call.map(|call| call.block).or(unit.computed_call.map(|call| call.block))
+                && let Some(bundle) = unit.provenance.get(&IrSite::Term(block))
+                && let Some(point) = bundle.last()
+                && let Some(end) = at.pc.checked_add(unit.len as u64)
+                && point.address.context == at.context
+                && (at.pc..end).contains(&point.address.pc)
+            {
+                native_calls.insert(point.address, Arc::clone(bundle));
             }
             Ok(unit)
         }, None, Tails::REFUSED).ok().and_then(|mut found| {
@@ -482,10 +502,10 @@ impl Resolver<'_, '_, '_> {
             let function = found.functions.remove(&entry)?;
             let provenance = found.provenance.remove(&entry)?;
             if function.blocks.iter().enumerate().any(|(id, block)| {
-                matches!(block.term, ir_core::ast::Term::Call { .. })
+                matches!(block.term, Term::Call { .. })
                     && (ir_analysis::extract::destination(&block.term).is_none()
-                        || !provenance.get(&ir_core::provenance::Site::Term(ir_core::ast::BlockId(id as u32)))
-                            .and_then(|bundle| bundle.last()).is_some_and(|point| native_calls.contains(&point.address)))
+                        || !provenance.get(&IrSite::Term(BlockId(id as u32)))
+                            .is_some_and(|bundle| bundle.last().is_some_and(|point| native_calls.get(&point.address) == Some(bundle))))
             }) { return None; }
             Some(ResolvedFunction { function: Arc::new(function), provenance: Arc::new(provenance) })
         });
@@ -968,8 +988,9 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
     let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data)?;
     let mut contracts = contracts(&guest, &cfg, opts.include_initial_data);
     contracts["caller_frame"] = json!({"initial_contents":"unknown", "bytes_after_last_pointer":FRAME_BUFFER,
-        "max_bytes":MAX_BUFFER, "relative_offsets":"preserved", "coordinates":"conditional on the index's frame contract"});
+        "max_bytes":MAX_BUFFER, "relative_offsets":"preserved", "coordinates":"re-lifted caller under the ABI frame contract"});
     contracts["declared_index_evidence"] = json!("conditional on indexed declarations; execution uses guest bytes");
+    contracts["call_site_arguments"] = json!("constants and frame offsets re-verified from guest code and concrete immutable bytes");
     let target_provenance = target.as_ref().map(|row| EvidenceProvenance::from(&row.function));
     let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(), analysis: BTreeMap::new(), captured_code: None };
     let mut body = None;
@@ -991,12 +1012,12 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         cfg.buffer_aliases.clear();
         cfg.stack_buffer = None;
         cfg.max_steps = opts.max_steps.min(opts.max_total_steps - steps);
-        let layout = if cfg.max_steps != 0 && site.args.iter().any(|arg| matches!(arg.value, CallArgValue::Frame { .. })) {
+        let proof = if cfg.max_steps != 0 && site.args.iter().any(|arg| matches!(arg.value, CallArgValue::Frame { .. } | CallArgValue::Const { .. })) {
             if caller_layout.as_ref().is_none_or(|(caller, _)| *caller != site.caller) {
                 if body.is_none() { body = Some(resolver.resolve(entry)?); }
-                caller_layout = Some((site.caller, stack_layout(&mut resolver, index, site.caller.into()).unwrap_or_default()));
+                caller_layout = Some((site.caller, CallerFacts::new(&mut resolver, site.caller.into()).ok()));
             }
-            caller_layout.as_ref().and_then(|(_, sites)| sites.get(&site.call_pc))
+            caller_layout.as_mut().and_then(|(_, caller)| caller.as_mut()?.prove(&mut resolver, entry, &site))
         } else { None };
         let provenance = match callers.entry(site.caller) {
             std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
@@ -1011,10 +1032,10 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         let eligibility = if cfg.max_steps == 0 {
             Err("total step budget exhausted".into())
         } else if let Some(target) = &target {
-            site_inputs(&guest, &mut cfg, &target.function.inputs, &site, layout)
+            site_inputs(&guest, &mut cfg, &target.function.inputs, &site, proof)
         } else {
             match &lifted_inputs {
-                Some(Ok(inputs)) => site_inputs(&guest, &mut cfg, inputs, &site, layout),
+                Some(Ok(inputs)) => site_inputs(&guest, &mut cfg, inputs, &site, proof),
                 Some(Err(error)) => Err(format!("cannot establish required arguments: {error}")),
                 None => Ok(()),
             }
@@ -1050,42 +1071,120 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
             "max_steps":opts.max_steps, "max_total_steps":opts.max_total_steps, "max_sites":opts.max_sites}}))
 }
 
-type StackLayout = BTreeMap<RegId, (i64, usize)>;
+struct CallerFacts {
+    entry: Address,
+    body: ResolvedFunction,
+    sites: BTreeMap<Pc, Option<BlockId>>,
+    // Unknown or non-leaf bodies also occupy a cache entry.
+    writes: BTreeMap<Address, Option<BTreeSet<RegId>>>,
+    values: ir_analysis::value::ValueAnalysis,
+    frame: ir_analysis::frame::Frame,
+}
 
-fn stack_layout(resolver: &mut Resolver<'_, '_, '_>, index: &mut WorkspaceSession, entry: Address) -> Result<BTreeMap<Pc, StackLayout>, String> {
-    use ir_analysis::{extract::destination, frame::recover_call_frame};
-    use ir_core::{ast::{BlockId, Term}, provenance::Site};
-    let mut sites = BTreeMap::new();
-    let Some(body) = resolver.analysis_body(entry) else { return Ok(sites) };
-    let guest = resolver.guest;
-    let mut preserved = BTreeMap::new();
-    for target in body.function.blocks.iter().filter_map(|block| destination(&block.term)) {
-        if target != entry {
-            preserved.entry(target).or_insert_with(|| indexed_function(index, &Pc::from(target).to_string())
-                .ok().map_or_else(Vec::new, |row| row.function.preserved));
+impl CallerFacts {
+    fn new(resolver: &mut Resolver<'_, '_, '_>, entry: Address) -> Result<Self, String> {
+        let body = resolver.analysis_body(entry).ok_or("no closed native caller body")?;
+        let mut sites = BTreeMap::new();
+        for (n, block) in body.function.blocks.iter().enumerate() {
+            if !matches!(block.term, Term::Call { .. }) { continue; }
+            let id = BlockId(n as u32);
+            if let Some(at) = body.provenance.get(&IrSite::Term(id)).and_then(|bundle| bundle.last()) {
+                sites.entry(Pc::from(at.address)).and_modify(|slot| *slot = None).or_insert(Some(id));
+            }
+        }
+        let writes = BTreeMap::new();
+        let (values, frame) = caller_values(resolver.guest, entry, &body, &writes)?;
+        Ok(Self { entry, body, sites, writes, values, frame })
+    }
+
+    fn prove(&mut self, resolver: &mut Resolver<'_, '_, '_>, target: Address, site: &Site)
+        -> Option<(&Self, BlockId)> {
+        use ir_analysis::extract::destination;
+        let block = self.sites.get(&site.call_pc).copied().flatten()?;
+        if destination(&self.body.function.blocks[block.0 as usize].term) != Some(target) {
+            return None;
+        }
+        if !site.args.iter().all(|arg| match arg.value {
+            CallArgValue::Const { v } => self.constant(block, RegId(arg.register)) == Some(v),
+            CallArgValue::Frame { off } => self.frame_delta(resolver.guest.abi, block, RegId(arg.register), off).is_some(),
+            CallArgValue::GlobalWord { .. } | CallArgValue::Param { .. } => true,
+        }) {
+            // Only prove calls on paths to this site, and only if ABI facts
+            // were insufficient. The site's own outgoing call does not count
+            // unless a backedge can reach this site again after it returns.
+            let blocks = &self.body.function.blocks;
+            let mut predecessors = vec![Vec::new(); blocks.len()];
+            for (i, body) in blocks.iter().enumerate() {
+                for edge in body.term.edges() { predecessors[edge.block.0 as usize].push(i); }
+            }
+            let mut pending = predecessors[block.0 as usize].clone();
+            let mut visited = vec![false; blocks.len()];
+            let mut added = false;
+            while let Some(i) = pending.pop() {
+                if std::mem::replace(&mut visited[i], true) { continue; }
+                pending.extend(&predecessors[i]);
+                if let Some(at) = destination(&blocks[i].term).filter(|&at| at != self.entry)
+                    && let std::collections::btree_map::Entry::Vacant(slot) = self.writes.entry(at)
+                {
+                    let proof = concrete_leaf_writes(resolver, at);
+                    added |= proof.is_some();
+                    slot.insert(proof);
+                }
+            }
+            if added {
+                (self.values, self.frame) = caller_values(resolver.guest, self.entry, &self.body, &self.writes).ok()?;
+            }
+        }
+        Some((self, block))
+    }
+
+    fn constant(&self, block: BlockId, reg: RegId) -> Option<u64> {
+        let (lo, hi) = self.values.register(block, reg)?.unsigned()?;
+        (lo == hi).then_some(lo)
+    }
+
+    fn frame_delta(&self, abi: &Abi<'_>, block: BlockId, reg: RegId, off: i64) -> Option<usize> {
+        let sp = self.frame.call_stack_pointer(block)?;
+        let adjust = i64::from(abi.call_return_stack_adjust);
+        if sp.wrapping_add(2 * adjust).rem_euclid(i64::from(abi.stack_alignment)) != 0
+            || !self.frame.call_stack_arguments(block).contains(&(reg, off))
+        { return None; }
+        usize::try_from(off.checked_sub(sp)?.checked_sub(adjust)?).ok()
+    }
+}
+
+fn caller_values(guest: &Guest<'_, '_>, entry: Address, body: &ResolvedFunction,
+    writes: &BTreeMap<Address, Option<BTreeSet<RegId>>>)
+    -> Result<(ir_analysis::value::ValueAnalysis, ir_analysis::frame::Frame), String> {
+    let keeps = |term: &Term, reg| ir_analysis::extract::destination(term)
+        .and_then(|at| writes.get(&at)?.as_ref()).is_some_and(|writes| !writes.contains(&reg));
+    let readonly = concrete_readonly(guest.image);
+    let image = ir_passes::ReadOnlyImage::new(&readonly)?;
+    let values = ir_analysis::value::analyze_call_registers(&body.function, &image,
+        &|term, reg| reg != guest.abi.stack_pointer && (guest.abi.callee_saved.contains(&reg) || keeps(term, reg)))?;
+    let frame = ir_analysis::frame::recover_call_frame(&body.function, guest.abi, entry.context, &keeps)?;
+    Ok((values, frame))
+}
+
+fn concrete_leaf_writes(resolver: &mut Resolver<'_, '_, '_>, entry: Address) -> Option<BTreeSet<RegId>> {
+    use ir_core::{ast::Op, memory::{MemoryContract, RegisterEffect}};
+    let body = resolver.analysis_body(entry)?;
+    let mut writes = BTreeSet::new();
+    for block in &body.function.blocks {
+        if matches!(block.term, Term::Call { .. }) { return None; }
+        for inst in &block.insts {
+            if let Op::WriteReg(reg, _) = inst.op {
+                writes.insert(reg);
+            } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber
+                && !(matches!(inst.op, Op::Trap(_)) && matches!(block.term, Term::TrapExit(_)))
+            { return None; }
         }
     }
-    let kept = |term: &Term, reg: RegId| destination(term).and_then(|at| preserved.get(&at))
-        .is_some_and(|regs| regs.contains(&reg.0));
-    let frame = recover_call_frame(&body.function, guest.abi, entry.context, &kept)?;
-    let adjust = i64::from(guest.abi.call_return_stack_adjust);
-    for (n, block) in body.function.blocks.iter().enumerate() {
-        if !matches!(block.term, Term::Call { .. }) { continue; }
-        let id = BlockId(n as u32);
-        let Some(sp) = frame.call_stack_pointer(id) else { continue };
-        if sp.wrapping_add(2 * adjust).rem_euclid(i64::from(guest.abi.stack_alignment)) != 0 { continue; }
-        let Some(at) = body.provenance.get(&Site::Term(id)).and_then(|bundle| bundle.last()) else { continue };
-        let args = frame.call_stack_arguments(id).iter().filter_map(|&(reg, off)| {
-            let delta = off.checked_sub(sp)?.checked_sub(adjust)?;
-            Some((reg, (off, usize::try_from(delta).ok()?)))
-        }).collect();
-        sites.entry(Pc::from(at.address)).and_modify(|args: &mut StackLayout| args.clear()).or_insert(args);
-    }
-    Ok(sites)
+    Some(writes)
 }
 
 fn site_inputs(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, required: &[u16], site: &Site,
-    layout: Option<&StackLayout>) -> Result<(), String> {
+    proof: Option<(&CallerFacts, BlockId)>) -> Result<(), String> {
     for id in required.iter().copied().map(RegId).filter(|&id| guest.abi.is_arg_register(id)) {
         if !site.args.iter().any(|arg| arg.register == id.0) {
             return Err(format!("missing indexed value for required argument {}", guest.reg_name(id)?));
@@ -1103,11 +1202,13 @@ fn site_inputs(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, required: &[u16],
                     Image::Real { .. } | Image::N64 { .. } => false,
                 };
                 if synthetic { return Err(format!("indexed argument {} is a synthetic import address", reg.name)); }
+                if proof.and_then(|(caller, block)| caller.constant(block, reg.id)) != Some(v) {
+                    return Err(format!("indexed constant argument {} is not verified by the concrete caller", reg.name));
+                }
                 cfg.initial_regs.insert(reg.id, number(reg, v)?);
             }
             CallArgValue::Frame { off } if guest.abi.args.contains(&reg.id) => {
-                let delta = layout.and_then(|args| args.get(&reg.id)).filter(|&&(actual, _)| actual == off)
-                    .map(|&(_, delta)| delta)
+                let delta = proof.and_then(|(caller, block)| caller.frame_delta(guest.abi, block, reg.id, off))
                     .ok_or_else(|| format!("no exact callee-SP-relative placement for caller-frame argument {}", reg.name))?;
                 frames.push((delta, reg));
             }
@@ -1436,5 +1537,21 @@ fn runtime_and_caller_analysis_share_the_lift_cap() -> Result<(), String> {
     resolver.analysis_body(extra);
     assert_eq!(resolver.lift_count(), MAX_FUNCTIONS);
     assert!(!resolver.functions.contains_key(&extra) && !resolver.analysis.contains_key(&extra));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn thumb_native_call_covers_both_instruction_halfwords() -> Result<(), String> {
+    let mut bytes = vec![0; (gba_image::HEADER_END - gba_image::ROM) as usize];
+    bytes.extend([0xb510u16, 0x202a, 0xf000, 0xf803, 0xbc06, 0x4710, 0x46c0, 0x4770].into_iter().flat_map(u16::to_le_bytes));
+    let image = Image::Real { bytes, digest: String::new(), elf: None };
+    let guest = Guest::new(&image, None)?;
+    let mut resolver = Resolver { guest: &guest, captured_code: None, functions: BTreeMap::new(), analysis: BTreeMap::new() };
+    let entry = Address { context: arch_gba::THUMB, pc: gba_image::HEADER_END };
+    let caller = CallerFacts::new(&mut resolver, entry)?;
+    let second_halfword = Pc::from(Address { pc: entry.pc + 6, ..entry });
+    let block = caller.sites[&second_halfword].expect("one native BL");
+    assert_eq!(caller.constant(block, RegId(0)), Some(42));
     Ok(())
 }

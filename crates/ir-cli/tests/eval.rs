@@ -287,8 +287,8 @@ fn frame_arguments_share_offsets_without_fabricating_contents() {
     assert_eq!(failed["verdict"]["detail"], "read of uninitialized caller-frame buffer");
     assert_eq!(failed["buffers"]["frame_arg_rdi"]["preview"]["hex"], "");
     let aliases = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "alias_frame", "--max-sites", "1"]);
-    // One caller analysis and two execution resolver entries; no preparation lift of consume.
-    assert_eq!(aliases["summary"]["lifted_functions"], 3, "{aliases}");
+    // The necessary predecessor leaf is proved from bytes; no other preparation lifts.
+    assert_eq!(aliases["summary"]["lifted_functions"], 4, "{aliases}");
     let aliases = &aliases["call_sites"][0];
     assert_eq!(aliases["verdict"]["kind"], "Returned", "{aliases}");
     assert_eq!(aliases["output_regs"]["rax"], "0x37");
@@ -385,8 +385,13 @@ fn fully_bound_relro_requires_every_relocation_to_resolve() {
 #[test]
 fn interpreterless_eager_elf_does_not_promote_relro() {
     let fixture = Fixture::new(false);
-    for kind in [2, 3] {
-        let mut bytes = fixture::eager_relro(0x6fff_fffb, 1, false);
+    for (kind, soname) in [(2, false), (3, false), (3, true)] {
+        let mut bytes = if soname { fixture::relro_with_external_function() }
+            else { fixture::eager_relro(0x6fff_fffb, 1, false) };
+        if soname {
+            bytes[0x20c0..0x20c8].copy_from_slice(&14u64.to_le_bytes()); // DT_SONAME
+            bytes[0x20c8..0x20d0].copy_from_slice(&1u64.to_le_bytes()); // points to the printable dynamic string
+        }
         bytes[16] = kind;
         bytes[56] = 5;
         bytes[24..32].copy_from_slice(&0x401000u64.to_le_bytes());
@@ -470,6 +475,42 @@ fn indexed_import_address_is_not_a_concrete_argument() {
     let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt"]);
     assert_eq!(run["call_sites"][0]["verdict"], json!({
         "kind":"Skipped", "reason":"indexed argument rdi is a synthetic import address"
+    }));
+}
+
+#[test]
+fn comparison_of_synthetic_imports_does_not_verify_an_indexed_constant() {
+    let fixture = Fixture::new(false);
+    fs::write(&fixture.elf, fixture::relro_import_comparison(false)).expect("GOT comparison in caller");
+    fixture::build_index(text(&fixture.elf), text(&fixture.index));
+    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt"]);
+    let site = &run["call_sites"][0];
+    assert_eq!(site["caller_name"], "first_caller");
+    assert!(site["inputs"].as_array().expect("indexed arguments").contains(&json!({"register":2,"value":{"k":"const","v":1}})), "{site}");
+    assert_eq!(site["verdict"], json!({
+        "kind":"Skipped", "reason":"indexed constant argument rdx is not verified by the concrete caller"
+    }));
+}
+
+#[test]
+fn symbolic_import_pruning_does_not_prove_volatile_buffer_preservation() {
+    let fixture = Fixture::new(false);
+    fs::write(&fixture.elf, fixture::relro_import_comparison(true)).expect("GOT comparison in predecessor");
+    fixture::build_index(text(&fixture.elf), text(&fixture.index));
+    fixture.rewrite_index(|archive| {
+        let leaf = archive.functions.iter_mut().find(|f| f.name == "consume").expect("predecessor leaf");
+        leaf.preserved.extend([6, 7]);
+        leaf.preserved.sort_unstable();
+        leaf.preserved.dedup();
+        let caller = archive.functions.iter_mut().find(|f| f.name == "caller_alias_frame").expect("alias caller");
+        let call = caller.calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
+        call.args = [ (6, -24), (7, -40) ].into_iter().map(|(register, off)| ir_index::CallSiteArg {
+            register, value: ir_index::CallArgValue::Frame { off },
+        }).collect();
+    });
+    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "alias_frame"]);
+    assert_eq!(run["call_sites"][0]["verdict"], json!({
+        "kind":"Skipped", "reason":"no exact callee-SP-relative placement for caller-frame argument rsi"
     }));
 }
 

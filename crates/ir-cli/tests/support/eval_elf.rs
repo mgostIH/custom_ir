@@ -239,6 +239,44 @@ pub fn relro_with_external_function() -> Vec<u8> {
 }
 
 #[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn relro_import_comparison(in_leaf: bool) -> Vec<u8> {
+    let mut image = relro_with_external_function();
+    image[16] = 2;
+    u64_at(&mut image, 0x20a8, 48); // Two RELA entries.
+    u64_at(&mut image, 0x20f8, 5);
+    u64_at(&mut image, 0x2318, RODATA + 0x78);
+    u64_at(&mut image, 0x2320, (2 << 32) | 6);
+    u32_at(&mut image, 0x2430, 3);
+    image[0x2434] = 0x12;
+    image[0x2443..0x2445].copy_from_slice(b"g\0");
+    let compare = |code: &mut Vec<u8>, pc| {
+        code.extend_from_slice(&[0x48, 0x8b, 0x05]); // mov rax,[rip+GOT(f)]
+        displacement(code, pc, RODATA + 0x70);
+        code.extend_from_slice(&[0x48, 0x3b, 0x05]); // cmp rax,[rip+GOT(g)]
+        displacement(code, pc, RODATA + 0x78);
+    };
+    if in_leaf {
+        let mut code = Vec::new();
+        compare(&mut code, TEXT + 0x140);
+        code.extend([0x75, 2, 0x31, 0xf6, 0xc3]); // unequal: preserve rsi; equal: overwrite it.
+        image[0x1140..0x1140 + code.len()].copy_from_slice(&code);
+        u64_at(&mut image, 0x3600 + 6 * 24 + 16, code.len() as u64);
+    } else {
+        let direct = caller(TEXT, DECRYPT, Some(RODATA), 6, 0);
+        let mut code = direct[..14].to_vec();
+        code.extend([0x31, 0xd2]); // xor edx,edx
+        compare(&mut code, TEXT);
+        code.extend([0x0f, 0x95, 0xc2]); // setne dl
+        code.extend_from_slice(&direct[19..24]);
+        displacement(&mut code, TEXT, DECRYPT);
+        code.extend_from_slice(&direct[28..]);
+        image[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+        u64_at(&mut image, 0x3600 + 24 + 16, code.len() as u64);
+    }
+    image
+}
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
 pub fn image_with_split_stack_join() -> Vec<u8> {
     let mut image = image();
     let mut code = vec![

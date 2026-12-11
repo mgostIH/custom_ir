@@ -385,9 +385,17 @@ impl Executable {
     }
 
     pub(crate) fn eval_readonly(&self) -> Vec<(u64, &[u8])> {
-        self.memory_spans(self.readonly.iter().copied().filter(|&(start, _)| {
+        let holes: Vec<_> = self.import_table.iter().map(|import| {
+            let rva = (import.slot - self.base) as u32;
+            (rva, rva + 8)
+        }).collect();
+        let mut spans = Vec::new();
+        for span in self.readonly.iter().copied().filter(|&(start, _)| {
             self.section(start).is_some_and(|section| section.flags & WRITE == 0)
-        }))
+        }) {
+            append_without_holes(&mut spans, span, &holes);
+        }
+        self.memory_spans(spans.into_iter())
     }
 
     pub(crate) fn executable_bytes(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
@@ -441,6 +449,9 @@ impl Executable {
         let Some(rva) = self.rva(address) else { return false; };
         let Some(end) = u64::from(rva).checked_add(len as u64) else { return false };
         if !self.section(rva).is_some_and(|s| s.flags & WRITE == 0 && end <= u64::from(s.end())) { return false; }
+        if self.import_table.get(self.import_table.partition_point(|import| import.slot + 8 <= address))
+            .is_some_and(|import| import.slot < self.base + end)
+        { return false; }
         self.readonly.partition_point(|&(start, _)| start <= rva).checked_sub(1)
             .is_some_and(|i| end <= u64::from(self.readonly[i].1))
     }
@@ -632,8 +643,9 @@ impl Executable {
         self.readonly = self.immutable(&eager, &holes);
         // Eager IAT bindings remain useful to analysis, but a writable section
         // must never become part of the default runtime memory contract.
+        let concrete_holes = merge(holes.iter().copied().chain(eager.iter().map(|slot| (slot.rva, slot.rva + 8))).collect());
         for section in self.sections.iter().filter(|s| s.flags & (WRITE | EXECUTE) == WRITE) {
-            append_without_holes(&mut self.initial_data, (section.start, section.end()), &holes);
+            append_without_holes(&mut self.initial_data, (section.start, section.end()), &concrete_holes);
         }
         self.bind(eager, size)?;
         self.delay_imports = delayed;
@@ -1165,23 +1177,24 @@ mod tests {
     }
 
     #[test]
-    fn an_eager_import_is_immutable_even_in_a_writable_section() -> Result<(), String> {
+    fn eager_imports_are_only_immutable_in_static_analysis() -> Result<(), String> {
         const SECTION_TABLE: usize = 0x98 + 0xf0;
         let mut bytes = fixture(false);
         let flags = bytes[SECTION_TABLE..].as_chunks::<40>().0.iter().position(|section| &section[..8] == b".rdata\0\0")
             .expect("fixture .rdata section") * 40 + SECTION_TABLE + 36;
+        let slot = IMAGE_BASE + u64::from(NAMED_IAT_RVA);
+        let readonly_image = Executable::load(&bytes, None)?;
+        assert!(readonly_image.readonly().iter().any(|(start, bytes)| (*start..*start + bytes.len() as u64).contains(&slot)));
+        assert!(!readonly_image.immutable_bytes(slot, 8));
+        assert!(readonly_image.eval_readonly().iter().all(|(start, bytes)| !(*start..*start + bytes.len() as u64).contains(&slot)));
         let writable = u32_at(&bytes, flags) | WRITE;
         bytes[flags..flags + 4].copy_from_slice(&writable.to_le_bytes());
         let image = Executable::load(&bytes, None)?;
         assert!(image.readonly.iter().any(|&(start, end)| start == NAMED_IAT_RVA && end == start + 8));
         assert!(!image.readonly.iter().any(|&(start, end)| (start..end).contains(&(NAMED_IAT_RVA + 8))));
         assert!(!image.immutable_bytes(IMAGE_BASE + u64::from(NAMED_IAT_RVA), 8));
-        let slot = IMAGE_BASE + u64::from(NAMED_IAT_RVA);
         assert!(image.eval_readonly().iter().all(|(start, bytes)| !(*start..*start + bytes.len() as u64).contains(&slot)));
-        let expected = image.import_table[0].address.to_le_bytes();
-        assert!(image.initial_data_spans().iter().any(|(start, bytes)| {
-            slot.checked_sub(*start).and_then(|offset| bytes.get(offset as usize..offset as usize + 8)) == Some(&expected)
-        }));
+        assert!(image.initial_data_spans().iter().all(|(start, bytes)| !(*start..*start + bytes.len() as u64).contains(&slot)));
         Ok(())
     }
 

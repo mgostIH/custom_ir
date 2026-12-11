@@ -83,6 +83,14 @@ pub fn analyze(f: &Function) -> Result<ValueAnalysis, String> {
     analyze_verified(f)
 }
 
+/// Register values before control transfers, using only the supplied immutable
+/// bytes and register preservation independently proved at each call.
+pub fn analyze_call_registers(f: &Function, image: &ReadOnlyImage<'_>,
+    preserves: &dyn Fn(&Term, RegId) -> bool) -> Result<ValueAnalysis, String> {
+    verify(f)?;
+    analyze_registers(f, Some(image), None, CallFacts { preserves: Some(preserves), returns: None })
+}
+
 /// An explicit conditional premise: one naturally aligned, live cell in
 /// ordinary byte-addressed RAM, without mirrors, concurrent writes or
 /// side-effecting reads. The address is constant or a function entry parameter.

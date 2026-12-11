@@ -295,7 +295,7 @@ impl Executable {
             static_relro: false,
             rtti_import_vptrs: BTreeMap::new(),
         };
-        let (mut holes, slots, (bind_now, soname), external) = image.relocate(dynamic, end)?;
+        let (mut holes, slots, bind_now, external) = image.relocate(dynamic, end)?;
         let mut static_relro = None;
         if let Some((start, len)) = relro
             // The Linux loader protects only through the last full page.
@@ -317,7 +317,7 @@ impl Executable {
         image.eval_relro = !concrete_relro.is_empty();
         image.eval_readonly = immutable(immutable(readonly.clone(), &writable_sections)
             .into_iter().chain(concrete_relro).collect(), &[]);
-        if interpreter || (pie && (header.e_entry(endian) == 0 || soname)) {
+        if interpreter || (pie && header.e_entry(endian) == 0) {
             image.static_relro = static_relro.is_some();
             readonly.extend(static_relro);
         }
@@ -361,7 +361,7 @@ impl Executable {
     /// size or relocation type) refuses the executable.
     #[allow(clippy::type_complexity)]
     fn relocate(&mut self, dynamic: Option<(u64, u64)>, end: u64)
-        -> Result<(Vec<(u64, u64)>, BTreeMap<u64, (String, bool)>, (bool, bool), Vec<(u64, u64)>), String>
+        -> Result<(Vec<(u64, u64)>, BTreeMap<u64, (String, bool)>, bool, Vec<(u64, u64)>), String>
     {
         let base = self.base;
         let mut tags = BTreeMap::new();
@@ -514,7 +514,7 @@ impl Executable {
             }
         }
         self.imports = bound.into_iter().map(|(name, at)| (at, name)).collect();
-        Ok((holes, slots, (bind_now, tag(elf::DT_SONAME).is_some()), external))
+        Ok((holes, slots, bind_now, external))
     }
 
     /// Add the base to the link-time address the slot at `slot` holds.
