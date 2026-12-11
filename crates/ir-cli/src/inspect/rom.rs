@@ -128,7 +128,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
         // Each root's discovery admits only that root: one discovery at a time.
         let decoder = std::sync::Mutex::new(&mut decoder);
         return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
-            image,roots:names.clone(),names:&names,objects:Vec::new(),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&[],initial_data:&[],leaf_vtables:None,rtti_truncated:false},false,|root, at| {
+            image,roots:names.clone(),names:&names,objects:Vec::new(),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&[],initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},false,|root, at| {
             let mut decoder = decoder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if root==at { decoder.admitted.clear(); decoder.admitted.insert(root); }
             decoder.decode(at,lifter)
@@ -142,5 +142,6 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
         // The index's roots are the explicit entries: the same tail calls live.
         index: callee_index.as_ref(), starts: &|at| names.contains_key(&at)
             || options.project.as_ref().is_some_and(|p| p.entries.contains_key(&at)),
+        local_tables: None,
     }, |address| decoder.decode(address, lifter), false)
 }

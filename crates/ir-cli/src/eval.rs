@@ -3,7 +3,7 @@ use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 use arch_common::{Abi, Lifted, Lifter, PointerDisplacement, RegDesc, ReturnAddress, Window};
 use ir_analysis::Pc;
-use ir_core::{ast::{Bits, Endian, RegId}, provenance::Address};
+use ir_core::{ast::{Bits, BlockId, Endian, RegId, Term}, provenance::{Address, Site as IrSite}};
 use ir_eval::sandbox::{self, BumpAllocatorConfig, BytePreview, CalleeResolver, MemoryRegion, ResolvedFunction, SandboxConfig, SandboxResult, ScratchBufferAlias, ScratchBufferSpec, Verdict};
 use ir_index::{CallArgValue, CallSiteArg, FunctionSummary, WorkspaceSession};
 use ir_sat::deobf::{self, ConcretizeConfig, ConcretizeVerdict};
@@ -49,10 +49,9 @@ const MAX_MAPPED_BYTES: usize = 128 << 20;
 const MAX_INDEX_QUERY_BYTES: usize = 16 << 20;
 const MAX_NAME: usize = 1024;
 const MAX_FUNCTIONS: usize = 64;
+const MAX_PREDECESSOR_LIFTS: usize = 8;
+const RESERVED_EXECUTION_LIFTS: usize = 8;
 const FRAME_BUFFER: usize = 256;
-// Sandbox scratch backing starts at a 16-byte aligned address. The private
-// binding leaves architectural argument registers free for interior views.
-const SCRATCH_ALIGNMENT: u64 = 16;
 const FRAME_BACKING: RegId = RegId(u16::MAX);
 const FRAME_BACKING_NAME: &str = "caller_frame_backing";
 const IMMUTABLE: &str = "immutable-image-bytes";
@@ -387,10 +386,9 @@ impl<'a, 'e> Guest<'a, 'e> {
             }
         }
         let (immutable, initial) = match self.image {
-            Image::Pe(image) => (image.eval_readonly(), if initial_data { image.initial_data_spans() } else { Vec::new() }),
-            Image::Elf(image) => (image.eval_readonly(), if initial_data { image.initial_data_spans() } else { Vec::new() }),
-            Image::Real { bytes, .. } => (bytes.get((gba_image::FOLDABLE_START - gba_image::ROM) as usize..)
-                .map_or_else(Vec::new, |data| vec![(gba_image::FOLDABLE_START, data)]), Vec::new()),
+            Image::Pe(image) => (concrete_readonly(self.image), if initial_data { image.initial_data_spans() } else { Vec::new() }),
+            Image::Elf(image) => (concrete_readonly(self.image), if initial_data { image.initial_data_spans() } else { Vec::new() }),
+            Image::Real { .. } => (concrete_readonly(self.image), Vec::new()),
             Image::N64 { image, .. } => {
                 if initial_data {
                     // This entire boot span is decodable. Writes would invalidate
@@ -413,6 +411,18 @@ impl<'a, 'e> Guest<'a, 'e> {
         }
         Ok(config)
     }
+
+    fn verdict(&self, verdict: &Verdict, can_opt_in: bool) -> Value {
+        let mut result = declared_verdict(verdict);
+        if can_opt_in
+            && let Verdict::UnmappedRead { addr, size, .. } = verdict
+            && let Image::Elf(image) = self.image
+            && image.has_initial_data(*addr, *size)
+        {
+            result["detail"] = json!("initial writable image data (including RELRO not admitted as immutable) is unmapped by default; use --include-initial-data to map a private copy");
+        }
+        result
+    }
 }
 
 fn interwork_return(at: Address) -> Option<u64> {
@@ -430,20 +440,120 @@ pub(crate) fn cartridge_elf(image: &Image) -> Result<Option<gba_image::Elf<'_>>,
     }
 }
 
+fn concrete_readonly(image: &Image) -> Vec<(u64, &[u8])> {
+    match image {
+        Image::Elf(image) => image.eval_readonly(),
+        Image::Pe(image) => image.eval_readonly(),
+        Image::Real { bytes, .. } => bytes.get((gba_image::FOLDABLE_START - gba_image::ROM) as usize..)
+            .filter(|data| !data.is_empty()).map_or_else(Vec::new, |data| vec![(gba_image::FOLDABLE_START, data)]),
+        Image::N64 { .. } => Vec::new(),
+    }
+}
+
+fn overlaps_unverified_loader_bytes(image: &Image, at: Address, len: usize) -> bool {
+    match image {
+        Image::Elf(image) => image.overlaps_unverified_bytes(at.pc, len),
+        Image::Pe(image) => image.overlaps_import_slot(at.pc, len),
+        Image::Real { .. } | Image::N64 { .. } => false,
+    }
+}
+
+fn unverified_instruction(bundle: ir_core::provenance::Bundle, len: usize) -> Lifted {
+    use ir_core::ast::{Block, Function, Inst, Op, TrapReason};
+    Lifted::new(Function { name: String::new(), params: Vec::new(), returns: Vec::new(), blocks: vec![Block {
+        params: Vec::new(), insts: vec![Inst { results: Vec::new(), op: Op::Trap(TrapReason::Unimplemented), args: Vec::new() }],
+        term: Term::TrapExit(TrapReason::Unimplemented),
+    }] }, BTreeMap::from([(IrSite::Term(BlockId(0)), bundle)]), len)
+}
+
+fn verified_instruction(image: &Image, at: Address, unit: &Lifted) -> bool {
+    match image {
+        Image::Elf(image) => image.immutable_bytes(at.pc, unit.len),
+        Image::Pe(image) => image.immutable_bytes(at.pc, unit.len),
+        Image::Real { .. } | Image::N64 { .. } => true,
+    }
+}
+
 struct Resolver<'g, 'a, 'e> {
     guest: &'g Guest<'a, 'e>,
     captured_code: Option<&'g [ir_index::trace::Memory]>,
     functions: BTreeMap<Address, Option<ResolvedFunction>>,
+    analysis: BTreeMap<Address, Option<ResolvedFunction>>,
+}
+
+impl Resolver<'_, '_, '_> {
+    fn lift_count(&self) -> usize { self.functions.len() + self.analysis.len() }
+
+    fn analysis_body(&mut self, entry: Address) -> Option<ResolvedFunction> {
+        use ir_analysis::discover::{DiagnosticKind, Limits, Tails, discover_scoped};
+        use std::sync::Arc;
+        if let Some(body) = self.analysis.get(&entry) { return body.clone(); }
+        if self.lift_count() >= MAX_FUNCTIONS { return None; }
+        let readonly = concrete_readonly(self.guest.image);
+        let limits = Limits { max_functions: 1, ..Limits::default() };
+        let mut native_calls = BTreeMap::new();
+        let body = discover_scoped(&[entry], self.guest.abi, &readonly, limits, |root, at| {
+            // This reservation is for one body, not speculative callee probes.
+            if root != entry { return Ok(None); }
+            let unit = match self.guest.image {
+                Image::Elf(image) => image.decode(at, None, self.guest.lifter),
+                Image::Pe(image) => image.decode(at, None, self.guest.lifter),
+                Image::Real { .. } | Image::N64 { .. } => self.guest.decode_machine(root, at),
+            }?;
+            if unit.as_ref().is_some_and(|unit| !verified_instruction(self.guest.image, at, unit)) { return Ok(None); }
+            if let Some(unit) = &unit
+                && let Some(block) = unit.direct_call.map(|call| call.block).or(unit.computed_call.map(|call| call.block))
+                && let Some(bundle) = unit.provenance.get(&IrSite::Term(block))
+                && let Some(point) = bundle.last()
+                && let Some(end) = at.pc.checked_add(unit.len as u64)
+                && point.address.context == at.context
+                && (at.pc..end).contains(&point.address.pc)
+            {
+                native_calls.insert(point.address, Arc::clone(bundle));
+            }
+            Ok(unit)
+        }, None, Tails::REFUSED).ok().and_then(|mut found| {
+            if found.diagnostics.iter().any(|d| d.function == entry
+                && !matches!(d.kind, DiagnosticKind::MachineReturn | DiagnosticKind::FunctionLimit | DiagnosticKind::MxcsrControlGuard))
+            {
+                return None;
+            }
+            let function = found.functions.remove(&entry)?;
+            let provenance = found.provenance.remove(&entry)?;
+            if function.blocks.iter().enumerate().any(|(id, block)| {
+                matches!(block.term, Term::Call { .. })
+                    && (ir_analysis::extract::destination(&block.term).is_none()
+                        || !provenance.get(&IrSite::Term(BlockId(id as u32)))
+                            .is_some_and(|bundle| bundle.last().is_some_and(|point| native_calls.get(&point.address) == Some(bundle))))
+            }) { return None; }
+            Some(ResolvedFunction { function: Arc::new(function), provenance: Arc::new(provenance) })
+        });
+        self.analysis.insert(entry, body.clone());
+        body
+    }
 }
 
 impl CalleeResolver for Resolver<'_, '_, '_> {
     fn resolve(&mut self, entry: Address) -> Result<Option<ResolvedFunction>, String> {
         if let Some(body) = self.functions.get(&entry) { return Ok(body.clone()); }
-        if self.functions.len() >= MAX_FUNCTIONS { return Ok(None); }
+        if self.lift_count() >= MAX_FUNCTIONS { return Ok(None); }
         // Do not fold memory: the sandbox must check every access against its own mappings.
         let resolved = eval_lift::body(entry, self.guest.abi.pointer_width, self.guest.x86(),
             |at| {
+                if overlaps_unverified_loader_bytes(self.guest.image, at, 1) {
+                    let span = match self.guest.image {
+                        Image::Elf(image) => image.byte_span(at.pc),
+                        Image::Pe(image) => image.byte_span(at.pc),
+                        Image::Real { .. } | Image::N64 { .. } => None,
+                    }.ok_or("unverified instruction has no backing byte")?;
+                    let point = ir_core::provenance::SourceInst { address: at, bytes: span.bytes[..1].into() };
+                    return Ok(Some(unverified_instruction([point].into(), 1)));
+                }
                 let unit = self.guest.decode(entry, at)?;
+                if let Some(unit) = &unit && overlaps_unverified_loader_bytes(self.guest.image, at, unit.len) {
+                    let bundle = unit.provenance.values().next().cloned().ok_or("relocated instruction has no provenance")?;
+                    return Ok(Some(unverified_instruction(bundle, unit.len)));
+                }
                 if let (Some(regions), Image::N64 { image, .. }, Some(unit)) =
                     (self.captured_code, self.guest.image, &unit)
                 {
@@ -493,7 +603,8 @@ fn preview(bytes: &[u8], limit: usize) -> Value {
     let prefix = &bytes[..bytes.len().min(limit)];
     let BytePreview { hex, utf8, utf16le } = BytePreview::new(prefix, limit);
     let safe = |text: &str| !text.is_empty() && text.chars().all(image_bytes::printable);
-    let utf8 = match prefix.iter().position(|&b| b == 0) {
+    let nul = prefix.iter().position(|&b| b == 0);
+    let utf8 = match nul {
         Some(end) => std::str::from_utf8(&prefix[..end]).ok().filter(|s| safe(s)).map(str::to_owned),
         None => utf8.filter(|s| safe(s)),
     };
@@ -551,6 +662,8 @@ fn memory(run: &SandboxResult<'_>, reg: RegId, name: &str, len: usize, addr_bits
 
 fn contracts(guest: &Guest<'_, '_>, config: &SandboxConfig, initial_data: bool) -> Value {
     json!({"abi":guest.abi.name, "immutable_image_bytes":IMMUTABLE,
+        "relro":matches!(guest.image, Image::Elf(image) if image.eval_relro)
+            .then_some("assumes dynamic linker enforces eager PT_GNU_RELRO"),
         "initial_code_bytes":(initial_data && config.has_delay_slots).then_some(INITIAL_CODE),
         "initial_data_bytes":(initial_data && guest.x86()).then_some(INITIAL),
         "initial_data_copy_on_write":initial_data && guest.x86(),
@@ -668,7 +781,7 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
     let concretize = opts.smt_concretize.as_deref().map(|reg| guest.register(reg)).transpose()?;
     cfg.observed_regs.extend(inspections.iter().map(|(reg, _)| reg.id));
     cfg.observed_regs.extend(concretize.iter().map(|reg| reg.id));
-    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(),
+    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(), analysis: BTreeMap::new(),
         captured_code: captured.map(|(snapshot, _)| snapshot.memory.as_slice()) };
     let body = resolver.resolve(entry)?.ok_or_else(|| format!("no executable body at {}", Pc::from(entry)))?;
     let run = sandbox::evaluate(&body.function, &body.provenance, entry, &cfg, &mut resolver)?;
@@ -679,7 +792,7 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
     }).collect::<Vec<_>>()});
     let inspected: Vec<_> = inspections.into_iter().map(|(reg, len)| memory(&run, reg.id, reg.name, len, cfg.addr_bits)).collect();
     let mut result = json!({"image_sha1":image.digest(), "entry":Pc::from(entry), "inputs":inputs, "steps":run.steps,
-        "verdict":declared_verdict(&run.verdict), "final_regs":registrations(&guest, &run.state.registers), "buffers":buffers(&run),
+        "verdict":guest.verdict(&run.verdict, captured.is_none() && !opts.include_initial_data), "final_regs":registrations(&guest, &run.state.registers), "buffers":buffers(&run),
         "inspected_memory":inspected, "contracts":contracts(&guest, &cfg, opts.include_initial_data), "smt_concretization":checked});
     // The stopping address is reported only when execution reached it.
     if run.verdict == Verdict::StoppedAtPc { result["stop_pc"] = json!(cfg.stop_at.map(Pc::from)); }
@@ -767,10 +880,40 @@ fn prepare_capture(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, capture: &ir_
         }
     };
     cfg.captured_return = Some(guest.code_pc(raw, None)?);
+    let mut image_only = Vec::new();
+    for mut image in std::mem::take(&mut cfg.regions) {
+        let base = image.start;
+        let end = base + image.bytes.len() as u64;
+        let first = capture.memory.partition_point(|r| r.addr + r.bytes.len() as u64 <= base);
+        let mut cursor = base;
+        for region in capture.memory[first..].iter().take_while(|r| r.addr < end) {
+            let start = region.addr.max(base);
+            let past = end.min(region.addr + region.bytes.len() as u64);
+            if region.writable || region.bytes[(start - region.addr) as usize..(past - region.addr) as usize]
+                != image.bytes[(start - base) as usize..(past - base) as usize]
+            {
+                return Err(format!("snapshot memory overlaps immutable image at {start:#x} with writable or modified bytes"));
+            }
+            if cursor < start {
+                image_only.push(MemoryRegion { start: cursor,
+                    bytes: image.bytes[(cursor - base) as usize..(start - base) as usize].to_vec(),
+                    writable: image.writable, name: image.name.clone() });
+            }
+            cursor = past;
+        }
+        if cursor < end {
+            if cursor != base {
+                image.bytes.drain(..(cursor - base) as usize);
+                image.start = cursor;
+            }
+            image_only.push(image);
+        }
+    }
+    cfg.regions = image_only;
     let mut remaining = MAX_MAPPED_BYTES - cfg.regions.iter().map(|r| r.bytes.len()).sum::<usize>();
     for region in &capture.memory {
         remaining = remaining.checked_sub(region.bytes.len()).ok_or("snapshot and image exceed the 128 MiB eval cap")?;
-        // The sandbox rejects overlaps, including any attempt to replace immutable bytes.
+        // Matching immutable bytes were removed above, not overridden.
         cfg.regions.push(MemoryRegion { start: region.addr, bytes: region.bytes.clone(), writable: region.writable,
             name: "captured-memory".into() });
     }
@@ -877,10 +1020,11 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
     let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data)?;
     let mut contracts = contracts(&guest, &cfg, opts.include_initial_data);
     contracts["caller_frame"] = json!({"initial_contents":"unknown", "bytes_after_last_pointer":FRAME_BUFFER,
-        "max_bytes":MAX_BUFFER, "relative_offsets":"preserved"});
+        "max_bytes":MAX_BUFFER, "relative_offsets":"preserved", "coordinates":"re-lifted caller under the ABI frame contract"});
     contracts["declared_index_evidence"] = json!("conditional on indexed declarations; execution uses guest bytes");
+    contracts["call_site_arguments"] = json!("constants and frame offsets re-verified from guest code and concrete immutable bytes");
     let target_provenance = target.as_ref().map(|row| EvidenceProvenance::from(&row.function));
-    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(), captured_code: None };
+    let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(), analysis: BTreeMap::new(), captured_code: None };
     let mut body = None;
     let lifted_inputs = if target.is_none() && !sites.call_sites.is_empty() {
         body = Some(resolver.resolve(entry)?);
@@ -893,11 +1037,21 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
     let (mut steps, mut returned, mut skipped) = (0, 0, 0);
     sites.call_sites.sort_by_key(|s| (s.caller, s.call_pc));
     let omitted = sites.call_sites.len().saturating_sub(opts.max_sites);
+    let mut caller_layout = None;
+    let mut predecessor_budget = MAX_PREDECESSOR_LIFTS;
     for site in sites.call_sites.into_iter().take(opts.max_sites) {
         cfg.initial_regs.retain(|id, _| guest.lifter.register(*id).is_none());
         cfg.buffers.clear();
         cfg.buffer_aliases.clear();
+        cfg.stack_buffer = None;
         cfg.max_steps = opts.max_steps.min(opts.max_total_steps - steps);
+        let proof = if cfg.max_steps != 0 && site.args.iter().any(|arg| matches!(arg.value, CallArgValue::Frame { .. } | CallArgValue::Const { .. })) {
+            if caller_layout.as_ref().is_none_or(|(caller, _)| *caller != site.caller) {
+                if body.is_none() { body = Some(resolver.resolve(entry)?); }
+                caller_layout = Some((site.caller, CallerFacts::new(&mut resolver, site.caller.into()).ok()));
+            }
+            caller_layout.as_mut().and_then(|(_, caller)| caller.as_mut()?.prove(&mut resolver, entry, &site, &mut predecessor_budget))
+        } else { None };
         let provenance = match callers.entry(site.caller) {
             std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
             std::collections::btree_map::Entry::Vacant(slot) => {
@@ -911,10 +1065,10 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         let eligibility = if cfg.max_steps == 0 {
             Err("total step budget exhausted".into())
         } else if let Some(target) = &target {
-            site_inputs(&guest, &mut cfg, &target.function.inputs, &site)
+            site_inputs(&guest, &mut cfg, &target.function.inputs, &site, proof)
         } else {
             match &lifted_inputs {
-                Some(Ok(inputs)) => site_inputs(&guest, &mut cfg, inputs, &site),
+                Some(Ok(inputs)) => site_inputs(&guest, &mut cfg, inputs, &site, proof),
                 Some(Err(error)) => Err(format!("cannot establish required arguments: {error}")),
                 None => Ok(()),
             }
@@ -929,7 +1083,7 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
                 steps += run.steps;
                 returned += usize::from(run.verdict == Verdict::Returned);
                 row["steps"] = json!(run.steps);
-                row["verdict"] = declared_verdict(&run.verdict);
+                row["verdict"] = guest.verdict(&run.verdict, !opts.include_initial_data);
                 row["output_regs"] = json!(registrations(&guest, &run.state.registers));
                 let buffers = buffers(&run);
                 if let Some(buffer) = buffers.values().next() { row["preview"] = buffer["preview"].clone(); }
@@ -946,10 +1100,182 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         "target_provenance":target_provenance,
         "blocking_effects":blockers, "contracts":contracts, "call_sites":rows, "call_args_truncated":sites.call_args_truncated,
         "summary":{"returned":returned, "skipped":skipped, "failed":failed, "omitted":omitted, "steps":steps,
+            "lifted_functions":resolver.lift_count(),
             "max_steps":opts.max_steps, "max_total_steps":opts.max_total_steps, "max_sites":opts.max_sites}}))
 }
 
-fn site_inputs(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, required: &[u16], site: &Site) -> Result<(), String> {
+struct CallerFacts {
+    entry: Address,
+    body: ResolvedFunction,
+    sites: BTreeMap<Pc, Option<BlockId>>,
+    // Unknown or non-leaf bodies also occupy a cache entry.
+    writes: BTreeMap<Address, Option<BTreeSet<RegId>>>,
+    values: ir_analysis::value::ValueAnalysis,
+    frame: ir_analysis::frame::Frame,
+}
+
+impl CallerFacts {
+    fn new(resolver: &mut Resolver<'_, '_, '_>, entry: Address) -> Result<Self, String> {
+        let body = resolver.analysis_body(entry).ok_or("no closed native caller body")?;
+        let mut sites = BTreeMap::new();
+        for (n, block) in body.function.blocks.iter().enumerate() {
+            if !matches!(block.term, Term::Call { .. }) { continue; }
+            let id = BlockId(n as u32);
+            if let Some(at) = body.provenance.get(&IrSite::Term(id)).and_then(|bundle| bundle.last()) {
+                sites.entry(Pc::from(at.address)).and_modify(|slot| *slot = None).or_insert(Some(id));
+            }
+        }
+        let writes = BTreeMap::new();
+        let (values, frame) = caller_values(resolver.guest, entry, &body, &writes)?;
+        Ok(Self { entry, body, sites, writes, values, frame })
+    }
+
+    fn prove(&mut self, resolver: &mut Resolver<'_, '_, '_>, target: Address, site: &Site, budget: &mut usize)
+        -> Option<(&Self, BlockId)> {
+        use ir_analysis::extract::destination;
+        let block = self.sites.get(&site.call_pc).copied().flatten()?;
+        if destination(&self.body.function.blocks[block.0 as usize].term) != Some(target) {
+            return None;
+        }
+        let missing: Vec<_> = site.args.iter().filter_map(|arg| {
+            let reg = RegId(arg.register);
+            let verified = match arg.value {
+                CallArgValue::Const { v } => self.constant(block, reg) == Some(v),
+                CallArgValue::Frame { off } => self.frame_delta(resolver.guest.abi, block, reg, off).is_some(),
+                CallArgValue::GlobalWord { .. } | CallArgValue::Param { .. } => true,
+            };
+            (!verified).then_some(reg)
+        }).collect();
+        if !missing.is_empty() {
+            let mut added = false;
+            for at in preceding_calls(&self.body.function, block, &missing) {
+                if at == self.entry || self.writes.contains_key(&at) { continue; }
+                if !resolver.analysis.contains_key(&at) {
+                    // Across the entire batch, leave room for runtime bodies.
+                    if *budget == 0 || resolver.lift_count() >= MAX_FUNCTIONS - RESERVED_EXECUTION_LIFTS { continue; }
+                    *budget -= 1;
+                }
+                let proof = concrete_leaf_writes(resolver, at);
+                added |= proof.is_some();
+                self.writes.insert(at, proof);
+            }
+            if added {
+                (self.values, self.frame) = caller_values(resolver.guest, self.entry, &self.body, &self.writes).ok()?;
+            }
+        }
+        Some((self, block))
+    }
+
+    fn constant(&self, block: BlockId, reg: RegId) -> Option<u64> {
+        let (lo, hi) = self.values.register(block, reg)?.unsigned()?;
+        (lo == hi).then_some(lo)
+    }
+
+    fn frame_delta(&self, abi: &Abi<'_>, block: BlockId, reg: RegId, off: i64) -> Option<usize> {
+        let sp = self.frame.call_stack_pointer(block)?;
+        let adjust = i64::from(abi.call_return_stack_adjust);
+        if sp.wrapping_add(2 * adjust).rem_euclid(i64::from(abi.stack_alignment)) != 0
+            || !self.frame.call_stack_arguments(block).contains(&(reg, off))
+        { return None; }
+        usize::try_from(off.checked_sub(sp)?.checked_sub(adjust)?).ok()
+    }
+}
+
+fn caller_values(guest: &Guest<'_, '_>, entry: Address, body: &ResolvedFunction,
+    writes: &BTreeMap<Address, Option<BTreeSet<RegId>>>)
+    -> Result<(ir_analysis::value::ValueAnalysis, ir_analysis::frame::Frame), String> {
+    let keeps = |term: &Term, reg| ir_analysis::extract::destination(term)
+        .and_then(|at| writes.get(&at)?.as_ref()).is_some_and(|writes| !writes.contains(&reg));
+    let readonly = concrete_readonly(guest.image);
+    let image = ir_passes::ReadOnlyImage::new(&readonly)?;
+    let values = ir_analysis::value::analyze_call_registers(&body.function, &image,
+        &|term, reg| reg != guest.abi.stack_pointer && (guest.abi.callee_saved.contains(&reg) || keeps(term, reg)))?;
+    let frame = ir_analysis::frame::recover_call_frame(&body.function, guest.abi, entry.context, &keeps)?;
+    Ok((values, frame))
+}
+
+/// At a direct write, an older value of that register is no longer a
+/// preservation candidate. Do not speculate about dependencies of the new
+/// value: if the local analyses cannot recover it, the site is declined.
+fn preceding_calls(f: &ir_core::ast::Function, site: BlockId, registers: &[RegId]) -> BTreeSet<Address> {
+    use ir_core::ast::{Op, Operand};
+    let blocks = &f.blocks;
+    let mut predecessors = vec![Vec::new(); blocks.len()];
+    for (i, body) in blocks.iter().enumerate() {
+        for edge in body.term.edges() { predecessors[edge.block.0 as usize].push(i); }
+    }
+    // Trace an in-block write through scalar copies to the source register,
+    // then continue before its read. Other expressions terminate this slice.
+    let definitions: BTreeMap<_, _> = blocks.iter().enumerate().flat_map(|(i, block)|
+        block.insts.iter().enumerate().flat_map(move |(j, inst)| inst.results.iter()
+            .map(move |binding| (binding.id, (i, j, &inst.op, inst.args.as_slice()))))).collect();
+    let before = |mut i: usize, mut reg| {
+        let mut end = blocks[i].insts.len();
+        loop {
+            let Some(write) = blocks[i].insts[..end].iter().rfind(|inst|
+                matches!(inst.op, Op::WriteReg(dst, _) if dst == reg))
+            else { return Some((i, reg)); };
+            let [source] = write.args.as_slice() else { return None };
+            let mut source = source;
+            loop {
+                let Operand::Value(id) = source else { return None };
+                let &(block, index, op, args) = definitions.get(id)?;
+                match (op, args) {
+                    (Op::ReadReg(src, _), _) => { i = block; end = index; reg = *src; break; }
+                    (Op::Extract { lo: 0, .. } | Op::ZExt(_) | Op::Trunc(_) | Op::SExt(_), [value]) => source = value,
+                    _ => return None,
+                }
+            }
+        }
+    };
+    let mut calls = BTreeSet::new();
+    let mut pending: Vec<_> = registers.iter().map(|&reg| (site.0 as usize, reg)).collect();
+    let mut forward = BTreeMap::<_, Vec<_>>::new();
+    let mut visited = BTreeSet::new();
+    let mut definitions = Vec::new();
+    while let Some(state @ (i, reg)) = pending.pop() {
+        if !visited.insert(state) { continue; }
+        if let Some((i, reg)) = before(i, reg) {
+            // An incoming register value can be refined by a branch even
+            // when its copied source is never assigned in this function.
+            if i == 0 { definitions.push(state); }
+            for &pred in &predecessors[i] {
+                let prior = (pred, reg);
+                forward.entry(prior).or_default().push(state);
+                pending.push(prior);
+            }
+        } else {
+            definitions.push(state);
+        }
+    }
+    while let Some(state @ (i, _)) = definitions.pop() {
+        if let Some(next) = forward.remove(&state) {
+            calls.extend(ir_analysis::extract::destination(&blocks[i].term));
+            definitions.extend(next);
+        }
+    }
+    calls
+}
+
+fn concrete_leaf_writes(resolver: &mut Resolver<'_, '_, '_>, entry: Address) -> Option<BTreeSet<RegId>> {
+    use ir_core::{ast::Op, memory::{MemoryContract, RegisterEffect}};
+    let body = resolver.analysis_body(entry)?;
+    let mut writes = BTreeSet::new();
+    for block in &body.function.blocks {
+        if matches!(block.term, Term::Call { .. }) { return None; }
+        for inst in &block.insts {
+            if let Op::WriteReg(reg, _) = inst.op {
+                writes.insert(reg);
+            } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber
+                && !(matches!(inst.op, Op::Trap(_)) && matches!(block.term, Term::TrapExit(_)))
+            { return None; }
+        }
+    }
+    Some(writes)
+}
+
+fn site_inputs(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, required: &[u16], site: &Site,
+    proof: Option<(&CallerFacts, BlockId)>) -> Result<(), String> {
     for id in required.iter().copied().map(RegId).filter(|&id| guest.abi.is_arg_register(id)) {
         if !site.args.iter().any(|arg| arg.register == id.0) {
             return Err(format!("missing indexed value for required argument {}", guest.reg_name(id)?));
@@ -960,9 +1286,22 @@ fn site_inputs(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, required: &[u16],
         let reg = guest.lifter.register(RegId(arg.register)).filter(|reg| guest.abi.is_arg_register(reg.id))
             .ok_or("indexed argument is not an ABI register")?;
         match arg.value {
-            CallArgValue::Const { v } => { cfg.initial_regs.insert(reg.id, number(reg, v)?); }
+            CallArgValue::Const { v } => {
+                let synthetic = match guest.image {
+                    Image::Elf(image) => image.synthetic_import(v),
+                    Image::Pe(image) => image.synthetic_import(v),
+                    Image::Real { .. } | Image::N64 { .. } => false,
+                };
+                if synthetic { return Err(format!("indexed argument {} is a synthetic import address", reg.name)); }
+                if proof.and_then(|(caller, block)| caller.constant(block, reg.id)) != Some(v) {
+                    return Err(format!("indexed constant argument {} is not verified by the concrete caller", reg.name));
+                }
+                cfg.initial_regs.insert(reg.id, number(reg, v)?);
+            }
             CallArgValue::Frame { off } if guest.abi.args.contains(&reg.id) => {
-                frames.push((off, reg));
+                let delta = proof.and_then(|(caller, block)| caller.frame_delta(guest.abi, block, reg.id, off))
+                    .ok_or_else(|| format!("no exact callee-SP-relative placement for caller-frame argument {}", reg.name))?;
+                frames.push((delta, reg));
             }
             value @ (CallArgValue::Frame { .. } | CallArgValue::GlobalWord { .. } | CallArgValue::Param { .. }) => {
                 if required.contains(&reg.id.0) {
@@ -971,21 +1310,16 @@ fn site_inputs(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, required: &[u16],
             }
         }
     }
-    frames.sort_unstable_by_key(|&(off, reg)| (off, reg.id));
-    if let Some(&(base, _)) = frames.first() {
-        let end = frames.last().expect("nonempty caller frame").0;
-        let adjust = u64::from(guest.abi.call_return_stack_adjust);
-        let align = u64::from(guest.abi.stack_alignment).max(SCRATCH_ALIGNMENT).max(adjust * 2);
-        let entry_residue = (align - adjust) % align;
-        let padding = (entry_residue as i64).wrapping_add(base).rem_euclid(align as i64) as usize;
-        let delta = usize::try_from(end.abs_diff(base)).ok().filter(|&delta| delta <= MAX_BUFFER - FRAME_BUFFER - padding)
-            .ok_or("caller-frame argument span exceeds the shared scratch buffer cap")?;
+    if let Some(end) = frames.iter().map(|&(delta, _)| delta).max() {
+        let size = end.checked_add(FRAME_BUFFER).filter(|&size| size <= MAX_BUFFER)
+            .ok_or("caller-frame argument span exceeds the shared stack buffer cap")?;
+        cfg.stack_buffer = Some(FRAME_BACKING);
         cfg.buffers.push((FRAME_BACKING, ScratchBufferSpec { name: FRAME_BACKING_NAME.into(), initial_bytes: Vec::new(),
-            size: padding + delta + FRAME_BUFFER, uninitialized: true }));
-        for (off, alias) in frames {
+            size: size.max(usize::from(cfg.stack_home_size)), uninitialized: true }));
+        for (delta, alias) in frames {
             cfg.buffer_aliases.push((alias.id, ScratchBufferAlias {
                 name: format!("frame_arg_{}", alias.name.trim_start_matches('$')),
-                buffer_reg: FRAME_BACKING, offset: padding + off.abs_diff(base) as usize,
+                buffer_reg: FRAME_BACKING, offset: delta,
             }));
         }
     }
@@ -1266,4 +1600,104 @@ fn evaluated_utf16_does_not_relabel_analyst_comments() {
     assert_eq!(note.decoded_utf16le.as_deref(), Some("中"));
     assert!(record_overlay(&mut overlay, &result(&[0x2d, 0x4e])).expect("record unterminated bytes"));
     assert_eq!(overlay.site_notes["0x10@0x10"].decoded_utf16le.as_deref(), Some("中"));
+    let counted = result(&[0x41, 0x42, 0x43, 0]);
+    assert_eq!(counted["inspected_memory"][0]["preview"]["utf16le"], "䉁C");
+    assert!(record_overlay(&mut overlay, &counted).expect("record counted text"));
+    assert_eq!(overlay.site_notes["0x10@0x10"].decoded_utf16le.as_deref(), Some("䉁C"));
+    let padded = result(b"Alpha\0\0\0");
+    assert_eq!(padded["inspected_memory"][0]["preview"]["utf16le"], "汁桰a");
+    assert!(record_overlay(&mut overlay, &padded).expect("record padded text"));
+    let note = &overlay.site_notes["0x10@0x10"];
+    assert_eq!(note.decoded_string.as_deref(), Some("Alpha"));
+    assert_eq!(note.decoded_utf16le.as_deref(), Some("汁桰a"));
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_and_caller_analysis_share_the_lift_cap() -> Result<(), String> {
+    let image = Image::Real { bytes: Vec::new(), digest: String::new(), elf: None };
+    let guest = Guest::new(&image, None)?;
+    let mut resolver = Resolver { guest: &guest, captured_code: None, functions: BTreeMap::new(), analysis: BTreeMap::new() };
+    let at = |i| Address { context: arch_gba::ARM, pc: gba_image::ROM + 4 * i };
+    for i in 0..(MAX_FUNCTIONS / 2) as u64 {
+        resolver.resolve(at(i))?;
+        resolver.analysis_body(at(i));
+    }
+    let extra = at(MAX_FUNCTIONS as u64);
+    resolver.resolve(extra)?;
+    resolver.analysis_body(extra);
+    assert_eq!(resolver.lift_count(), MAX_FUNCTIONS);
+    assert!(!resolver.functions.contains_key(&extra) && !resolver.analysis.contains_key(&extra));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn thumb_native_call_covers_both_instruction_halfwords() -> Result<(), String> {
+    let mut bytes = vec![0; (gba_image::HEADER_END - gba_image::ROM) as usize];
+    bytes.extend([0xb510u16, 0x202a, 0xf000, 0xf803, 0xbc06, 0x4710, 0x46c0, 0x4770].into_iter().flat_map(u16::to_le_bytes));
+    let image = Image::Real { bytes, digest: String::new(), elf: None };
+    let guest = Guest::new(&image, None)?;
+    let mut resolver = Resolver { guest: &guest, captured_code: None, functions: BTreeMap::new(), analysis: BTreeMap::new() };
+    let entry = Address { context: arch_gba::THUMB, pc: gba_image::HEADER_END };
+    let caller = CallerFacts::new(&mut resolver, entry)?;
+    let second_halfword = Pc::from(Address { pc: entry.pc + 6, ..entry });
+    let block = caller.sites[&second_halfword].expect("one native BL");
+    assert_eq!(caller.constant(block, RegId(0)), Some(42));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn gba_literal_pool_argument_is_verified_from_rom() -> Result<(), String> {
+    let mut bytes = vec![0; (gba_image::FOLDABLE_START - gba_image::ROM) as usize];
+    bytes.extend([0xb510u16, 0x4803, 0xf000, 0xf803, 0xbc06, 0x4710, 0x46c0, 0x4770].into_iter().flat_map(u16::to_le_bytes));
+    bytes.extend(0x1234_5678u32.to_le_bytes());
+    let image = Image::Real { bytes, digest: String::new(), elf: None };
+    let guest = Guest::new(&image, None)?;
+    let mut resolver = Resolver { guest: &guest, captured_code: None, functions: BTreeMap::new(), analysis: BTreeMap::new() };
+    let entry = Address { context: arch_gba::THUMB, pc: gba_image::FOLDABLE_START };
+    let caller = CallerFacts::new(&mut resolver, entry)?;
+    let site = Site { caller: entry.into(), caller_name: String::new(),
+        call_pc: Address { pc: entry.pc + 6, ..entry }.into(),
+        args: vec![CallSiteArg { register: 0, value: CallArgValue::Const { v: 0x1234_5678 } }], call_args_truncated: false };
+    let mut cfg = guest.config(128, false, false)?;
+    site_inputs(&guest, &mut cfg, &[0], &site, Some((&caller, caller.sites[&site.call_pc].expect("one native BL"))))?;
+    assert_eq!(cfg.initial_regs[&RegId(0)].low_u64(), 0x1234_5678);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn predecessor_lifts_stop_at_the_definition_and_preserve_execution_budget() -> Result<(), String> {
+    let mut bytes = vec![0; (gba_image::FOLDABLE_START - gba_image::ROM) as usize];
+    let mut code = vec![0xb510u16];
+    let bl = |code: &mut Vec<u16>, target: usize| {
+        let next = code.len() * 2 + 4;
+        code.extend([0xf000, 0xf800 | ((target - next) / 2) as u16]);
+    };
+    bl(&mut code, 0x60); // Before the definition: must not spend any proof budget here.
+    code.push(0x202a);
+    for pc in (0x62..0x74).step_by(2) { bl(&mut code, pc); }
+    bl(&mut code, 0x74);
+    let call_offset = (code.len() * 2 - 2) as u64;
+    code.extend([0xbc06, 0x4710]);
+    code.resize(0x60 / 2, 0x46c0);
+    code.resize(0x76 / 2, 0x4770);
+    bytes.extend(code.into_iter().flat_map(u16::to_le_bytes));
+    let image = Image::Real { bytes, digest: String::new(), elf: None };
+    let guest = Guest::new(&image, None)?;
+    let mut resolver = Resolver { guest: &guest, captured_code: None, functions: BTreeMap::new(), analysis: BTreeMap::new() };
+    let at = |offset| Address { context: arch_gba::THUMB, pc: gba_image::FOLDABLE_START + offset };
+    let mut caller = CallerFacts::new(&mut resolver, at(0))?;
+    let site = Site { caller: at(0).into(), caller_name: String::new(), call_pc: at(call_offset).into(),
+        args: vec![CallSiteArg { register: 0, value: CallArgValue::Const { v: 42 } }], call_args_truncated: false };
+    let mut budget = 8;
+    let (facts, block) = caller.prove(&mut resolver, at(0x74), &site, &mut budget).expect("native call");
+    assert_eq!(budget, 0);
+    assert_eq!(facts.constant(block, RegId(0)), None); // The ninth predecessor is unproved.
+    assert_eq!(resolver.analysis.len(), 9);
+    assert!(!resolver.analysis.contains_key(&at(0x60)));
+    assert!(resolver.resolve(at(0x74))?.is_some());
+    Ok(())
 }

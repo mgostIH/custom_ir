@@ -17,6 +17,13 @@ mod strings;
 
 pub use leaf::{LeafExit, win64_leaf};
 
+/// Consecutive long-mode instruction starts from a trusted function entry.
+/// Stop on invalid encodings; do not resynchronize at a guessed destination.
+pub fn instruction_starts(bytes: &[u8], entry: u64) -> impl Iterator<Item = u64> + '_ {
+    Decoder::with_ip(64, bytes, entry, DecoderOptions::NONE).into_iter()
+        .map_while(|inst| (!inst.is_invalid()).then(|| inst.ip()))
+}
+
 /// Lossless x86-64 lifter. Use this to retain the original L0 and byte provenance.
 pub struct X86;
 

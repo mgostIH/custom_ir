@@ -163,6 +163,7 @@ pub struct Frame {
     /// Sites that may be the first call exposed to the caller's local addresses.
     /// Separately from def-use webs; each needs the complete callee footprint.
     pub(crate) out_loans: BTreeMap<BlockId, i64>,
+    call_stack_arguments: BTreeMap<BlockId, (i64, Vec<(RegId, i64)>)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,6 +190,17 @@ impl Frame {
     /// A return proved only if the incoming interworking link bit has this value.
     pub fn fixed_return_link_bit(&self, block: BlockId) -> Option<bool> {
         self.fixed_returns.get(&block).copied()
+    }
+
+    /// Outgoing pointers relative to entry SP under the nominal ABI call-frame
+    /// contract. These establish addresses, not contents or callee effects.
+    pub fn call_stack_arguments(&self, block: BlockId) -> &[(RegId, i64)] {
+        self.call_stack_arguments.get(&block).map_or(&[], |(_, args)| args.as_slice())
+    }
+
+    /// Caller entry-relative SP displacement after the machine call setup.
+    pub fn call_stack_pointer(&self, block: BlockId) -> Option<i64> {
+        self.call_stack_arguments.get(&block).map(|&(sp, _)| sp)
     }
 
     /// ABI stack register used for recovery; absent in a default, unrecovered frame.
@@ -1159,6 +1171,14 @@ pub fn recover_at(f: &Function, abi: &Abi<'_>, contract: FrameContract, context:
     recover_verified(f, abi, contract, Some(context))
 }
 
+/// Recover a caller's ABI frame with additional callee register preservation.
+pub fn recover_call_frame(f: &Function, abi: &Abi<'_>, context: ContextId,
+    preserved: &dyn Fn(&Term, RegId) -> bool) -> Result<Frame, String> {
+    verify(f)?;
+    let keeps = |term: &Term, reg| reg == abi.stack_pointer || abi.callee_saved.contains(&reg) || preserved(term, reg);
+    recover_inner(f, abi, FrameContract::AbiPrivateLocals, Some(context), Some(&keeps))
+}
+
 fn stack_word_width(abi: &Abi<'_>) -> Result<Width, String> {
     if abi.pointer_width.bits() > 64 {
         return Err("stack pointer width exceeds 64 bits".into());
@@ -1532,6 +1552,15 @@ fn recover_pass(
                     exposure.publish_arguments(&regs, abi, contract);
                     if exposure.arguments.len() != before {
                         loan_calls.push((block, call_stack_floor(&regs, abi, contract)));
+                        if let Some(sp) = stack_at_exit[block] {
+                            let floor = sp.saturating_add(i64::from(abi.call_return_stack_adjust));
+                            let args: Vec<_> = abi.args.iter().filter_map(|&reg| {
+                                let Some(Fact::Stack(address)) = regs.get(&reg) else { return None };
+                                let off = address.displacement(abi, contract)?;
+                                (floor..0).contains(&off).then_some((reg, off))
+                            }).collect();
+                            if !args.is_empty() { frame.call_stack_arguments.insert(BlockId(block as u32), (sp, args)); }
+                        }
                     }
                 } else {
                     exposure.all |= abi.all_arg_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()));

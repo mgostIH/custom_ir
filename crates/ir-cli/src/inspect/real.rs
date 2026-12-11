@@ -148,7 +148,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 else { spans.push((start, end)); }
             }
             return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
-                image,roots,names:&catalog_names,objects:object_names(cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&spans,initial_data:&[],leaf_vtables:None,rtti_truncated:false},true,|root, at| {
+                image,roots,names:&catalog_names,objects:object_names(cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&spans,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},true,|root, at| {
                 let extent=catalog.get(&root).map(|(_,size)|*size).filter(|&size|size!=0);
                 if extent.is_some_and(|size|at.pc.wrapping_sub(root.pc)>=size) {return Ok(None);}
                 let unit=cartridge.decode(at,lifter)?;
@@ -167,6 +167,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             frame: FrameContract::AbiPrivateLocals,
             index: callee_index.as_ref(),
             starts: &|at| catalog.contains_key(&at),
+            local_tables: None,
         }, |address| cartridge.decode(address, lifter), true);
     }
     let validated;
@@ -441,6 +442,7 @@ impl<'a> Program<'a> {
             frame: FrameContract::AbiPrivateLocals,
             index,
             starts: &|_| false,
+            local_tables: None,
         }, |address| self.decode(address, lifter), true)
     }
 }

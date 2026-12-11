@@ -197,6 +197,8 @@ fn evaluates_paired_call_arguments_and_reports_skips_and_budgets() {
     assert_eq!(limited["summary"]["omitted"], 1);
     assert_eq!(limited["call_sites"][0]["verdict"]["kind"], "StepLimit");
     assert_eq!(limited["call_sites"][1]["verdict"], json!({"kind":"Skipped", "reason":"total step budget exhausted"}));
+    let first_only = fixture.checked(&[&args[..], &["--max-total-steps", "7", "--max-sites", "1"]].concat());
+    assert_eq!(limited["summary"]["lifted_functions"], first_only["summary"]["lifted_functions"]);
 }
 
 #[test]
@@ -264,6 +266,8 @@ fn mutable_image_data_requires_explicit_private_copy() {
     let args = ["--entry", "mutate_initial"];
     let unmapped = fixture.checked(&args);
     assert_eq!(unmapped["verdict"]["kind"], "UnmappedRead", "{unmapped}");
+    let detail = unmapped["verdict"]["detail"].as_str().expect("unmapped initial-data detail");
+    assert!(detail.contains("initial writable image data") && detail.contains("--include-initial-data"), "{detail}");
     let initial = [&args[..], &["--include-initial-data"]].concat();
     let copied = fixture.checked(&initial);
     assert_eq!(copied["verdict"]["kind"], "Returned", "{copied}");
@@ -282,7 +286,9 @@ fn frame_arguments_share_offsets_without_fabricating_contents() {
     assert_eq!(failed["verdict"]["kind"], "UnmodeledEvent", "{failed}");
     assert_eq!(failed["verdict"]["detail"], "read of uninitialized caller-frame buffer");
     assert_eq!(failed["buffers"]["frame_arg_rdi"]["preview"]["hex"], "");
-    let aliases = run("alias_frame");
+    let aliases = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "alias_frame", "--max-sites", "1"]);
+    // The necessary predecessor leaf is proved from bytes; no other preparation lifts.
+    assert_eq!(aliases["summary"]["lifted_functions"], 4, "{aliases}");
     let aliases = &aliases["call_sites"][0];
     assert_eq!(aliases["verdict"]["kind"], "Returned", "{aliases}");
     assert_eq!(aliases["output_regs"]["rax"], "0x37");
@@ -295,20 +301,22 @@ fn frame_arguments_share_offsets_without_fabricating_contents() {
 
     fixture.rewrite_index(|archive| {
         let caller = archive.functions.iter_mut().find(|f| f.name == "caller_alias_frame").expect("alias caller");
-        let arg = caller.calls[0].args.iter_mut().find(|arg| arg.register == 6).expect("rsi evidence");
+        let call = caller.calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
+        let arg = call.args.iter_mut().find(|arg| arg.register == 6).expect("rsi evidence");
         arg.value = ir_index::CallArgValue::Frame { off: 1 << 20 };
     });
     let wide = run("alias_frame");
     assert_eq!(wide["call_sites"][0]["verdict"]["kind"], "Skipped");
-    assert!(wide["call_sites"][0]["verdict"]["reason"].as_str().expect("skip reason").contains("shared scratch buffer cap"));
+    assert!(wide["call_sites"][0]["verdict"]["reason"].as_str().expect("skip reason").contains("callee-SP-relative"));
 }
 
 #[test]
-fn frame_arguments_preserve_caller_entry_stack_alignment_residue() {
+fn frame_arguments_with_unverified_offsets_are_skipped() {
     let fixture = Fixture::new(true);
     fixture.rewrite_index(|archive| {
         let caller = archive.functions.iter_mut().find(|f| f.name == "caller_alias_frame").expect("alias caller");
-        for arg in &mut caller.calls[0].args {
+        let call = caller.calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
+        for arg in &mut call.args {
             if let ir_index::CallArgValue::Frame { off } = &mut arg.value {
                 *off = if arg.register == arch_x86::SYSV.args[0].0 { -7 } else { 9 };
             }
@@ -316,13 +324,8 @@ fn frame_arguments_preserve_caller_entry_stack_alignment_residue() {
     });
     let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "alias_frame"]);
     let row = &run["call_sites"][0];
-    assert_eq!(row["verdict"]["kind"], "Returned", "{row}");
-    let address = |name| row["buffers"][name]["address"].as_u64().expect("frame argument address");
-    let (a, b) = (address("frame_arg_rdi"), address("frame_arg_rsi"));
-    assert_eq!(b - a, 16);
-    assert_eq!((a + 7) % 16, 8);
-    assert_eq!((b - 9) % 16, 8);
-    assert_eq!(row["buffers"]["frame_arg_rsi"]["preview"]["hex"], "37");
+    assert_eq!(row["verdict"]["kind"], "Skipped", "{row}");
+    assert!(row["verdict"]["reason"].as_str().expect("skip reason").contains("callee-SP-relative"));
 }
 
 #[test]
@@ -353,10 +356,280 @@ fn writable_elf_relro_is_initial_data_not_default_immutable_memory() {
     let args = ["--entry", "decrypt", "--reg", "rdi=0x402000", "--reg", "rsi=6", "--reg", "rdx=0x5a", "--buf", "rcx=6"];
     let default = fixture.checked(&args);
     assert_eq!(default["verdict"]["kind"], "UnmappedRead", "{default}");
+    let detail = default["verdict"]["detail"].as_str().expect("partial RELRO detail");
+    assert!(detail.contains("RELRO") && detail.contains("--include-initial-data"), "{detail}");
     let opted_in = fixture.checked(&[&args[..], &["--include-initial-data"]].concat());
     assert_eq!(opted_in["verdict"]["kind"], "Returned", "{opted_in}");
     assert_eq!(opted_in["contracts"]["initial_data_bytes"], "initial-data-bytes");
     assert_eq!(opted_in["buffers"]["rcx"]["preview"]["utf8"], "Alpha");
+}
+
+#[test]
+fn fully_bound_relro_requires_every_relocation_to_resolve() {
+    let fixture = Fixture::new(false);
+    let args = ["--base", "0", "--entry", "decrypt", "--reg", "rdi=0x402000", "--reg", "rsi=6", "--reg", "rdx=0x5a", "--buf", "rcx=6"];
+    for (tag, flag) in [(24, 0), (30, 8), (0x6fff_fffb, 1)] {
+        fs::write(&fixture.elf, fixture::eager_relro(tag, flag, false)).expect("full RELRO ELF");
+        let run = fixture.checked(&args);
+        assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+        assert_eq!(run["contracts"]["relro"], "assumes dynamic linker enforces eager PT_GNU_RELRO");
+        assert_eq!(run["buffers"]["rcx"]["preview"]["utf8"], "Alpha");
+    }
+    fs::write(&fixture.elf, fixture::eager_relro(24, 0, true)).expect("unresolved RELRO ELF");
+    let run = fixture.checked(&args);
+    assert_eq!(run["verdict"]["kind"], "UnmappedRead", "{run}");
+    let run = fixture.checked(&[&args[..], &["--include-initial-data"]].concat());
+    assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+}
+
+#[test]
+fn interpreterless_eager_elf_does_not_promote_relro() {
+    let fixture = Fixture::new(false);
+    for (kind, soname) in [(2, false), (3, false), (3, true)] {
+        let mut bytes = if soname { fixture::relro_with_external_function() }
+            else { fixture::eager_relro(0x6fff_fffb, 1, false) };
+        if soname {
+            bytes[0x20c0..0x20c8].copy_from_slice(&14u64.to_le_bytes()); // DT_SONAME
+            bytes[0x20c8..0x20d0].copy_from_slice(&1u64.to_le_bytes()); // points to the printable dynamic string
+        }
+        bytes[16] = kind;
+        bytes[56] = 5;
+        bytes[24..32].copy_from_slice(&0x401000u64.to_le_bytes());
+        let concrete = bytes.clone();
+        // movzx eax, byte [rip + 0xd59]; ret: read RELRO at 0x402000.
+        bytes[0x12a0..0x12a8].copy_from_slice(&[0x0f, 0xb6, 0x05, 0x59, 0x0d, 0, 0, 0xc3]);
+        fs::write(&fixture.elf, bytes).expect("interpreterless fixture");
+        let ir = fixture.dir.join("freestanding.ir");
+        let mut args = vec!["elf", text(&fixture.elf), "--symbol", "read_frame", "--export-ir", text(&ir)];
+        if kind == 3 { args.extend(["--base", "0"]); }
+        let out = fixture::invoke(&args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(fs::read_to_string(ir).expect("freestanding IR").contains("read_mem"));
+        fs::write(&fixture.elf, concrete).expect("restore concrete read fixture");
+        let mut args = vec!["--entry", "read_frame", "--reg", "rdi=0x402000"];
+        if kind == 3 { args.extend(["--base", "0"]); }
+        assert_eq!(fixture.checked(&args)["verdict"]["kind"], "UnmappedRead");
+    }
+}
+
+#[test]
+fn executable_zero_entry_pie_does_not_get_dso_relro() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::eager_relro(24, 0, false);
+    bytes[24..32].fill(0);
+    let header = 64 + 5 * 56; // Replace PT_INTERP with a file-backed RX load at zero.
+    bytes[header..header + 56].fill(0);
+    bytes[header..header + 8].copy_from_slice(&[1, 0, 0, 0, 5, 0, 0, 0]);
+    for (field, value) in [(8, 0x1100u64), (16, 0x100), (48, 0x1000)] {
+        bytes[header + field..header + field + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    for field in [32, 40] { bytes[header + field..header + field + 8].copy_from_slice(&0x100u64.to_le_bytes()); }
+    let admits_relro = || {
+        fixture::build_index(text(&fixture.elf), text(&fixture.index));
+        let index = ir_index::Index::read(BufReader::new(fs::File::open(&fixture.index).expect("fixture index")))
+            .expect("index");
+        index.header.contracts.iter().any(|contract| contract.contains("assumes dynamic linker enforces PT_GNU_RELRO"))
+    };
+    fs::write(&fixture.elf, &bytes).expect("executable zero-entry PIE");
+    assert!(!admits_relro());
+    for (field, value) in [(8, 0x2000u64), (16, 0x2000), (48, 0x200000)] {
+        bytes[header + field..header + field + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    fs::write(&fixture.elf, bytes).expect("DSO with a large-alignment executable segment");
+    assert!(admits_relro());
+}
+
+#[test]
+fn runtime_never_executes_an_external_relocation_in_an_instruction() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::relro_with_external_function();
+    bytes[0x2300..0x2308].copy_from_slice(&(fixture::DECRYPT + 12).to_le_bytes());
+    bytes[0x2308..0x2310].copy_from_slice(&((1u64 << 32) | 1).to_le_bytes()); // R_X86_64_64.
+    bytes[0x10c0..0x10d5].copy_from_slice(&[
+        0x85, 0xff, 0x75, 6, 0xb8, 42, 0, 0, 0, 0xc3, // test edi,edi; jne relocated; return 42.
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3,
+    ]);
+    fs::write(&fixture.elf, bytes).expect("external text relocation");
+    let run = fixture.checked(&["--base", "0", "--entry", "decrypt", "--reg", "rdi=0"]);
+    assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+    assert_eq!(run["final_regs"]["rax"], "0x2a");
+    let run = fixture.checked(&["--base", "0", "--entry", "decrypt", "--reg", "rdi=1"]);
+    assert_eq!(run["verdict"]["kind"], "Trapped", "{run}");
+    assert!(run["final_regs"]["rax"].is_null(), "{run}");
+    let mut bytes = fs::read(&fixture.elf).expect("ELF fixture");
+    bytes[0x2300..0x2308].copy_from_slice(&(fixture::DECRYPT + 10).to_le_bytes());
+    bytes[0x2308..0x2310].copy_from_slice(&37u64.to_le_bytes()); // R_X86_64_IRELATIVE.
+    bytes[0x10ca] = 0x06; // Invalid opcode in long mode.
+    fs::write(&fixture.elf, bytes).expect("unresolved text relocation");
+    let run = fixture.checked(&["--base", "0", "--entry", "decrypt", "--reg", "rdi=0"]);
+    assert_eq!(run["final_regs"]["rax"], "0x2a");
+    assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
+    let run = fixture.checked(&["--base", "0", "--entry", "decrypt", "--reg", "rdi=1"]);
+    assert_eq!(run["verdict"]["kind"], "Trapped", "{run}");
+}
+
+#[test]
+fn copied_argument_follows_the_source_register_across_a_native_call() {
+    for refined in [false, true] {
+        let fixture = Fixture::new(false);
+        fs::write(&fixture.elf, fixture::image_with_copied_argument(refined)).expect("caller copying a volatile register");
+        fixture::build_index(text(&fixture.elf), text(&fixture.index));
+        let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt", "--max-sites", "1"]);
+        assert_eq!(run["call_sites"][0]["preview"]["utf8"], "Alpha", "{run}");
+    }
+}
+
+#[test]
+fn full_relro_snapshot_merges_only_matching_bytes_and_never_advises_opt_in() {
+    let fixture = Fixture::new(false);
+    let bytes = fixture::eager_relro(24, 0, false);
+    fs::write(&fixture.elf, &bytes).expect("PIE fixture");
+    let default = fixture.checked(&["--base", "0", "--entry", "read_frame", "--reg", "rdi=0x4020c8"]);
+    assert_eq!(default["verdict"]["kind"], "UnmappedRead", "on-disk DT_DEBUG must not be used: {default}");
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let trace = fixture.dir.join("relro.json");
+    let args = ["--snapshot", text(&trace), "--snapshot-id", "live"];
+    let write = |pointer: &str, data: String| fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,
+        "module_base":0,"records":[{"kind":"snapshot","id":"live","entry_rva":"0x4012a0",
+        "regs":{"rsp":"0x800008","rdi":pointer},"memory":[
+            {"addr":"0x402000","bytes_hex":data,"writable":false},
+            {"addr":"0x800008","bytes_hex":"1000400000000000","writable":true}
+        ]}]}).to_string()).expect("write trace");
+    write("0x402000", format!("{:02x}", bytes[0x2000]));
+    assert_eq!(fixture.checked(&args)["final_regs"]["rax"], format!("{:#x}", bytes[0x2000]));
+    write("0x403000", format!("{:02x}", bytes[0x2000]));
+    let missing = fixture.checked(&args);
+    assert_eq!(missing["verdict"]["kind"], "UnmappedRead");
+    assert!(missing["verdict"]["detail"].is_null(), "{missing}");
+    write("0x402000", "ff".into());
+    let mismatch = fixture.eval(&args);
+    assert!(!mismatch.status.success() && String::from_utf8_lossy(&mismatch.stderr).contains("modified bytes"));
+}
+
+#[test]
+fn eager_relro_external_function_word_is_taken_only_from_the_snapshot() {
+    let fixture = Fixture::new(false);
+    let bytes = fixture::relro_with_external_function();
+    fs::write(&fixture.elf, &bytes).expect("external-function PIE");
+    let run = fixture.checked(&["--base","0","--entry","read_frame","--reg","rdi=0x402070"]);
+    assert_eq!(run["verdict"]["kind"], "UnmappedRead");
+    assert!(run["contracts"]["relro"].is_null());
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let trace = fixture.dir.join("external.json");
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{
+        "kind":"snapshot","id":"live","entry_rva":"0x4012a0","regs":{"rsp":"0x800008","rdi":"0x402070"},"memory":[
+            {"addr":"0x402070","bytes_hex":"34b2a1ff437f0000","writable":false},
+            {"addr":"0x800008","bytes_hex":"1000400000000000","writable":true}
+        ]}]}).to_string()).expect("write runtime function word");
+    let replay = fixture.checked(&["--snapshot",text(&trace),"--snapshot-id","live"]);
+    assert_eq!(replay["verdict"]["kind"], "Returned", "{replay}");
+    assert_eq!(replay["final_regs"]["rax"], "0x34");
+}
+
+#[test]
+fn indexed_import_address_is_not_a_concrete_argument() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::relro_with_external_function();
+    bytes[16] = 2; // Fixed placement for the synthetic import namespace.
+    fs::write(&fixture.elf, bytes).expect("ELF with external function");
+    fixture::build_index(text(&fixture.elf), text(&fixture.index));
+    fixture.rewrite_index(|archive| {
+        let caller = archive.functions.iter_mut().find(|f| f.name == "first_caller").expect("first caller");
+        let call = caller.calls.iter_mut().find(|call| call.target.1 == fixture::DECRYPT).expect("decoder call");
+        call.args.iter_mut().find(|arg| arg.register == 7).expect("source argument").value =
+            ir_index::CallArgValue::Const { v: 0x500008 };
+    });
+    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt"]);
+    assert_eq!(run["call_sites"][0]["verdict"], json!({
+        "kind":"Skipped", "reason":"indexed argument rdi is a synthetic import address"
+    }));
+}
+
+#[test]
+fn comparison_of_synthetic_imports_does_not_verify_an_indexed_constant() {
+    let fixture = Fixture::new(false);
+    fs::write(&fixture.elf, fixture::relro_import_comparison(false)).expect("GOT comparison in caller");
+    fixture::build_index(text(&fixture.elf), text(&fixture.index));
+    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt"]);
+    let site = &run["call_sites"][0];
+    assert_eq!(site["caller_name"], "first_caller");
+    assert!(site["inputs"].as_array().expect("indexed arguments").contains(&json!({"register":2,"value":{"k":"const","v":1}})), "{site}");
+    assert_eq!(site["verdict"], json!({
+        "kind":"Skipped", "reason":"indexed constant argument rdx is not verified by the concrete caller"
+    }));
+}
+
+#[test]
+fn symbolic_import_pruning_does_not_prove_volatile_buffer_preservation() {
+    let fixture = Fixture::new(false);
+    fs::write(&fixture.elf, fixture::relro_import_comparison(true)).expect("GOT comparison in predecessor");
+    fixture::build_index(text(&fixture.elf), text(&fixture.index));
+    fixture.rewrite_index(|archive| {
+        let leaf = archive.functions.iter_mut().find(|f| f.name == "consume").expect("predecessor leaf");
+        leaf.preserved.extend([6, 7]);
+        leaf.preserved.sort_unstable();
+        leaf.preserved.dedup();
+        let caller = archive.functions.iter_mut().find(|f| f.name == "caller_alias_frame").expect("alias caller");
+        let call = caller.calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
+        call.args = [ (6, -24), (7, -40) ].into_iter().map(|(register, off)| ir_index::CallSiteArg {
+            register, value: ir_index::CallArgValue::Frame { off },
+        }).collect();
+    });
+    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "alias_frame"]);
+    assert_eq!(run["call_sites"][0]["verdict"], json!({
+        "kind":"Skipped", "reason":"no exact callee-SP-relative placement for caller-frame argument rsi"
+    }));
+}
+
+#[test]
+fn immutable_table_predecessor_invalidates_the_indexed_caller_stack_coordinate() {
+    let fixture = Fixture::new(false);
+    fs::write(&fixture.elf, fixture::image_with_split_stack_join()).expect("split-stack caller");
+    fixture::build_index(text(&fixture.elf), text(&fixture.index));
+    fixture.rewrite_index(|archive| {
+        let caller = archive.functions.iter_mut().find(|f| f.name == "first_caller").expect("first caller");
+        let call = caller.calls.iter_mut().find(|call| call.target.1 == fixture::DECRYPT).expect("decoder call");
+        call.args.retain(|arg| arg.register != 1);
+        call.args.insert(0, ir_index::CallSiteArg { register:1, value:ir_index::CallArgValue::Frame { off:-40 } });
+    });
+    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt"]);
+    let row = &run["call_sites"][0];
+    assert_eq!(row["caller_name"], "first_caller");
+    assert_eq!(row["verdict"]["kind"], "Skipped", "{row}");
+    assert!(row["verdict"]["reason"].as_str().expect("skip reason").contains("callee-SP-relative"), "{row}");
+}
+
+#[test]
+fn ordinary_elf_inspection_follows_direct_cold_paths() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    bytes[0x1000..0x1009].copy_from_slice(&[0x48, 0x83, 0xec, 8, 0xe9, 0x77, 3, 0, 0]);
+    bytes[0x1380..0x138a].copy_from_slice(&[0xb8, 42, 0, 0, 0, 0x48, 0x83, 0xc4, 8, 0xc3]);
+    fs::write(&fixture.elf, bytes).expect("cold fragment");
+    let ir = fixture.dir.join("cold.ir");
+    let out = fixture::invoke(&["elf", text(&fixture.elf), "--symbol", "first_caller", "--export-ir", text(&ir)]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = fs::read_to_string(ir).expect("lifted cold fragment");
+    assert!(ir.contains("write_reg[0, bv64] 42:bv64"), "{ir}");
+}
+
+#[test]
+fn pairs_local_buffer_with_constants_after_opaque_caller_continuation() {
+    let fixture = Fixture::new(false);
+    fs::write(&fixture.elf, fixture::image_after_opaque_call()).expect("caller after opaque call");
+    fixture::build_index(text(&fixture.elf), text(&fixture.index));
+    let overlay = fixture.dir.join("evaluated.json");
+    let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt",
+        "--write-overlay", text(&overlay)]);
+    let site = &run["call_sites"][0];
+    assert_eq!(site["caller_name"], "first_caller");
+    assert_eq!(site["call_pc"], json!([0, 0x40101c]));
+    assert_eq!(site["verdict"]["kind"], "Returned", "{site}");
+    assert_eq!(site["preview"]["utf8"], "Alpha");
+    assert_eq!(site["preview"]["utf16le"], "汁桰a", "{site}");
+    let saved: Value = serde_json::from_slice(&fs::read(overlay).expect("overlay")).expect("overlay JSON");
+    assert_eq!(saved["site_notes"]["0x401000@0x40101c"]["decoded_string"], "Alpha", "{saved}");
+    assert_eq!(saved["site_notes"]["0x401000@0x40101c"]["decoded_utf16le"], "汁桰a", "{saved}");
 }
 
 #[test]

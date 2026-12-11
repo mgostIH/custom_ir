@@ -146,7 +146,7 @@ fn direct_site_arguments_keep_exact_frame_loaded_word_and_forwarded_register_ori
     let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(),
         &BTreeMap::new(), Default::default())?;
     let block = BlockId(0);
-    let args = call_site_args(&analysis.ranges[&a], block, &region.arguments[&(a, block)], AAPCS.args, &AAPCS);
+    let args = call_site_args(&analysis.ranges[&a], block, &region.arguments[&(a, block)], &[], AAPCS.args, &AAPCS);
     assert_eq!(args, [
         CallSiteArg { register: 0, value: CallArgValue::Frame { off: 16 } },
         CallSiteArg { register: 1, value: CallArgValue::GlobalWord { base: 8192, off: 8 } },

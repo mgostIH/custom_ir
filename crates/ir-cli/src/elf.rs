@@ -6,14 +6,12 @@
 //! symbol's address. A symbol the executable does not define (an import) is
 //! bound to an address of its own above the image, so a call through its
 //! slot is a call to that one external address. Executable segments are
-//! decodable; read-only segments and the RELRO span are immutable once
-//! relocated, except bytes whose relocation has no single value: a weak
-//! import (it may be null), an IFUNC, thread-local or copy relocation. A
-//! lazily bound slot is taken as already bound to its symbol, and as
-//! immutable from then on. Function symbols, the entry point, init/fini
-//! arrays and the unwind table's function starts name or seed roots, and a
-//! procedure linkage stub is named after the symbol of the slot it jumps
-//! through; nothing here scans for code outside those stub sections.
+//! decodable. Only eagerly bound GNU_RELRO spans with no unresolved
+//! relocation are immutable after relocation. The index separately models
+//! PLT slots outside RELRO as already bound.
+//! Function symbols, the entry point, init/fini arrays and the unwind
+//! table's function starts name or seed roots. Procedure linkage stubs
+//! are named after the symbol of the slot they jump through.
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Lifted, Lifter, Window, image_sha1};
@@ -66,8 +64,13 @@ pub struct Executable {
     /// Bytes that do not change once the executable is loaded.
     readonly: Vec<(u64, u64)>,
     eval_readonly: Vec<(u64, u64)>,
+    pub(crate) eval_relro: bool,
+    static_relro: bool,
     /// Writable non-code spans with known initial bytes.
     initial_data: Vec<(u64, u64)>,
+    /// Byte spans touched by dynamic relocations, irrespective of resolution.
+    relocation_spans: Vec<(u64, u64)>,
+    unverified_ranges: Vec<(u64, u64)>,
     /// Defined function symbols: name and size (zero when unsized).
     pub functions: BTreeMap<Address, (String, u64)>,
     pub(crate) function_aliases: BTreeSet<(String, Address)>,
@@ -109,6 +112,7 @@ struct Relocation {
 struct DynamicSymbol {
     name: String,
     undefined: bool,
+    absolute: bool,
     weak: bool,
     /// An indirect function: the loader writes what its resolver returns.
     indirect: bool,
@@ -188,6 +192,8 @@ impl Executable {
         let mut writable = Vec::new();
         let mut relro = None;
         let mut dynamic = None;
+        let mut interpreter = false;
+        let mut executable_at_zero = false;
         let mut unwind_header = None;
         for ph in ph {
             let (vaddr, memsz, filesz) = (ph.p_vaddr(endian), ph.p_memsz(endian), ph.p_filesz(endian));
@@ -201,6 +207,7 @@ impl Executable {
                     data.resize(memsz as usize, 0);
                     let flags = ph.p_flags(endian);
                     if flags.0 & elf::PF_X.0 != 0 {
+                        executable_at_zero |= vaddr < 0x1000;
                         executable_segments.push(start);
                         if filesz != 0 {
                             code.push((start, start + filesz, ph.p_offset(endian)));
@@ -228,6 +235,10 @@ impl Executable {
                 }
                 elf::PT_GNU_RELRO if memsz != 0 => relro = Some((place(vaddr, memsz)?, memsz)),
                 elf::PT_DYNAMIC if memsz != 0 => dynamic = Some((place(vaddr, memsz)?, memsz)),
+                elf::PT_INTERP => {
+                    let name = ph.data(endian, bytes).map_err(|_| "ELF interpreter is outside the file")?;
+                    interpreter = name.strip_suffix(&[0]).is_some_and(|s| !s.is_empty() && !s.contains(&0));
+                }
                 elf::PT_GNU_EH_FRAME if memsz != 0 => unwind_header = Some((place(vaddr, memsz)?, memsz)),
                 _ => {}
             }
@@ -281,21 +292,51 @@ impl Executable {
             function_aliases: BTreeSet::new(),
             constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
             initial_data: Vec::new(),
+            relocation_spans: Vec::new(),
+            unverified_ranges: Vec::new(),
             eval_readonly: Vec::new(),
+            eval_relro: false,
+            static_relro: false,
             rtti_import_vptrs: BTreeMap::new(),
         };
-        let (holes, slots) = image.relocate(dynamic, end)?;
-        // RELRO and eager/lazy binding knowledge belong to index analysis.
-        // Runtime opt-in is based on actual section and segment write flags.
-        writable_sections.extend(holes.iter().copied());
-        image.eval_readonly = immutable(readonly.clone(), &writable_sections);
-        if let Some((start, len)) = relro {
-            readonly.push((start, start + len));
+        let (mut holes, slots, bind_now, external) = image.relocate(dynamic, end)?;
+        let mut static_relro = None;
+        if let Some((start, len)) = relro
+            // The Linux loader protects only through the last full page.
+            && let end = (start + len) & !0xfff
+            && start < end
+            && bind_now
+            && writable.iter().any(|&(lo, hi)| lo <= start && end <= hi)
+            && !holes.iter().any(|&(lo, hi)| lo < start + len && start < hi)
+        {
+            static_relro = Some((start, end));
         }
-        readonly.extend(slots.iter().filter(|(_, (_, lazy))| *lazy).map(|(&slot, _)| (slot, slot + 8)));
+        // The loader may update dynamic words without a relocation record.
+        holes.extend(dynamic.map(|(start, len)| (start, start + len)));
+        let eval_relro = static_relro.filter(|&(start, end)| interpreter
+            && !external.iter().any(|&(lo, hi)| lo < end && start < hi));
+        image.unverified_ranges = immutable(holes.iter().chain(&external).copied().collect(), &[]);
+        writable_sections.extend(image.unverified_ranges.iter().copied());
+        let concrete_relro = immutable(eval_relro.into_iter().collect(), &image.unverified_ranges);
+        image.eval_relro = !concrete_relro.is_empty();
+        image.eval_readonly = immutable(immutable(readonly.clone(), &writable_sections)
+            .into_iter().chain(concrete_relro).collect(), &[]);
+        if interpreter || (pie && header.e_entry(endian) == 0 && !executable_at_zero) {
+            image.static_relro = static_relro.is_some();
+            readonly.extend(static_relro);
+        }
+        // The index has a separate startup-binding contract for PLT slots.
+        // It must not bypass the admission rule for any byte in GNU_RELRO.
+        readonly.extend(slots.iter().filter_map(|(&slot, (_, jump_slot))| {
+            if !jump_slot { return None; }
+            let end = slot.checked_add(8)?;
+            relro.is_none_or(|(start, len)| end <= start || start + len <= slot).then_some((slot, end))
+        }));
         image.readonly = immutable(readonly, &holes);
-        let unavailable = holes.into_iter().chain(image.code.iter().map(|&(start, end, _)| (start, end))).collect::<Vec<_>>();
+        let unavailable = image.unverified_ranges.iter().copied().chain(eval_relro)
+            .chain(image.code.iter().map(|&(start, end, _)| (start, end))).collect::<Vec<_>>();
         image.initial_data = immutable(writable, &unavailable);
+        image.relocation_spans = immutable(std::mem::take(&mut image.relocation_spans), &[]);
         image.symbols(&file)?;
         image.linkage_stubs(&file, &slots);
         if let Some((at, len)) = unwind_header {
@@ -319,12 +360,12 @@ impl Executable {
     /// Apply the dynamic relocations the loader applies: the tables
     /// `PT_DYNAMIC` names (`DT_RELA`, `DT_JMPREL`, packed `DT_RELR`), not the
     /// section headers. Return the byte spans left without one value, and
-    /// each slot bound to a symbol: its name, and whether it is bound lazily.
+    /// each slot bound to a symbol, and whether eager binding was required.
     /// A table this model cannot account for (REL entries, an unknown entry
     /// size or relocation type) refuses the executable.
     #[allow(clippy::type_complexity)]
     fn relocate(&mut self, dynamic: Option<(u64, u64)>, end: u64)
-        -> Result<(Vec<(u64, u64)>, BTreeMap<u64, (String, bool)>), String>
+        -> Result<(Vec<(u64, u64)>, BTreeMap<u64, (String, bool)>, bool, Vec<(u64, u64)>), String>
     {
         let base = self.base;
         let mut tags = BTreeMap::new();
@@ -341,6 +382,9 @@ impl Executable {
             }
         }
         let tag = |t: elf::DynamicTag| tags.get(&t).copied();
+        let bind_now = tag(elf::DT_BIND_NOW).is_some()
+            || tag(elf::DT_FLAGS).is_some_and(|flags| flags & elf::DF_BIND_NOW.0 != 0)
+            || tag(elf::DT_FLAGS_1).is_some_and(|flags| flags & elf::DF_1_NOW.0 != 0);
         if tag(elf::DT_REL).is_some() || tag(elf::DT_RELSZ).is_some() {
             return Err("REL relocation tables are not modeled for x86-64".into());
         }
@@ -377,6 +421,7 @@ impl Executable {
             Ok(Some(DynamicSymbol {
                 name: name.to_owned(),
                 undefined: section == u64::from(elf::SHN_UNDEF.0),
+                absolute: section == u64::from(elf::SHN_ABS.0),
                 weak: info >> 4 == elf::STB_WEAK.0,
                 indirect: info & 0xf == elf::STT_GNU_IFUNC.0,
                 value: field(8..16),
@@ -396,7 +441,7 @@ impl Executable {
         }
         // Strong imports, each at an address of its own above the image, by name.
         let names: BTreeSet<&str> = relocations.iter().filter_map(|r| r.symbol.as_ref())
-            .filter(|s| s.undefined && !s.weak && !s.name.is_empty()).map(|s| s.name.as_str()).collect();
+            .filter(|s| s.undefined && !s.weak && !s.indirect && !s.name.is_empty()).map(|s| s.name.as_str()).collect();
         let first = end.checked_add(1 << 20).map(|a| a & !((1 << 20) - 1)).ok_or("no room above the image for imports")?;
         let bound: BTreeMap<String, u64> = names.into_iter().zip(0..).map(|(name, n)| (name.to_owned(), first + n * IMPORT_STRIDE)).collect();
         if bound.values().next_back().is_some_and(|&last| !arch_x86::canonical(last + IMPORT_STRIDE)) {
@@ -404,11 +449,12 @@ impl Executable {
         }
         // A weak import may be null; an indirect function's slot holds what its resolver returns.
         let address = |s: &DynamicSymbol| match (s.undefined, s.weak, s.indirect) {
-            (true, false, _) => bound.get(&s.name).copied(),
-            (false, _, false) => Some(base.wrapping_add(s.value)),
-            (true, true, _) | (false, _, true) => None,
+            (_, _, true) | (true, true, false) => None,
+            (true, false, false) => bound.get(&s.name).copied(),
+            (false, _, false) => Some(if s.absolute { s.value } else { base.wrapping_add(s.value) }),
         };
         let mut holes = Vec::new();
+        let mut external = Vec::new();
         let mut slots = BTreeMap::new();
         for r in &relocations {
             let (value, extent) = match r.kind {
@@ -421,6 +467,10 @@ impl Executable {
                 elf::R_X86_64_IRELATIVE | elf::R_X86_64_DTPMOD64 | elf::R_X86_64_DTPOFF64 | elf::R_X86_64_TPOFF64 => (None, 8),
                 other => return Err(format!("dynamic relocation type {:#x} at {:#x} is not modeled", other.0, r.slot)),
             };
+            self.relocation_spans.push((r.slot, r.slot.saturating_add(extent)));
+            if r.symbol.as_ref().is_some_and(|s| s.undefined) {
+                external.push((r.slot, r.slot.saturating_add(extent)));
+            }
             if let (Some(_), Some(symbol), elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT) = (value, &r.symbol, r.kind) {
                 slots.insert(r.slot, (symbol.name.clone(), r.kind == elf::R_X86_64_JUMP_SLOT));
             }
@@ -468,7 +518,7 @@ impl Executable {
             }
         }
         self.imports = bound.into_iter().map(|(name, at)| (at, name)).collect();
-        Ok((holes, slots))
+        Ok((holes, slots, bind_now, external))
     }
 
     /// Add the base to the link-time address the slot at `slot` holds.
@@ -480,6 +530,7 @@ impl Executable {
         if !value.is_some_and(|value| self.write(slot, value)) {
             return Err(format!("packed relocation slot {slot:#x} is outside the loaded image"));
         }
+        self.relocation_spans.push((slot, slot + 8));
         self.relocated += 1;
         Ok(())
     }
@@ -583,6 +634,10 @@ impl Executable {
         (at < end).then_some(end)
     }
 
+    pub(crate) fn synthetic_import(&self, address: u64) -> bool {
+        self.imports.range(..=address).next_back().is_some_and(|(&start, _)| address - start < IMPORT_STRIDE)
+    }
+
     /// Lift the instruction at `at`, no further than `limit` (exclusive) when given.
     pub fn decode(&self, at: Address, limit: Option<u64>, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
         if at.context != LONG { return Ok(None); }
@@ -614,6 +669,37 @@ impl Executable {
         self.memory_spans(&self.initial_data)
     }
 
+    pub(crate) fn has_initial_data(&self, address: u64, len: usize) -> bool {
+        self.initial_data.get(self.initial_data.partition_point(|&(_, end)| end <= address))
+            .is_some_and(|&(start, end)| start <= address && address.checked_add(len as u64).is_some_and(|past| past <= end))
+    }
+
+    /// A table cannot be extended across another section or relocated word.
+    pub(crate) fn table_data_end(&self, base: u64, stop_at_relocation: bool) -> Option<u64> {
+        if self.code_end(base).is_some() { return None; }
+        let section = self.sections.partition_point(|&(start, ..)| start <= base).checked_sub(1)?;
+        let (_, end, _) = self.sections[section];
+        if base >= end { return None; }
+        let end = self.sections.get(section + 1).map_or(end, |s| end.min(s.0));
+        if !stop_at_relocation { return Some(end); }
+        let relocation = self.relocation_spans.partition_point(|&(_, past)| past <= base);
+        Some(self.relocation_spans.get(relocation).map_or(end, |&(start, _)| end.min(start)))
+    }
+
+    pub(crate) fn local_instruction_starts(&self, entry: Address) -> Option<Vec<u64>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        const MAX_CODE_BYTES: u64 = 64 * 1024;
+        if entry.context != LONG { return None; }
+        let len = self.unwind.get(&entry.pc).copied().filter(|&len| len != 0).or_else(|| self.extent(entry))?;
+        let section = self.sections.partition_point(|&(start, ..)| start <= entry.pc).checked_sub(1)?;
+        let mut end = entry.pc.checked_add(len.min(MAX_CODE_BYTES))?
+            .min(self.code_end(entry.pc)?).min(self.sections[section].1);
+        if let Some((&next, _)) = self.unwind.range((Excluded(entry.pc), Unbounded)).next() { end = end.min(next); }
+        if let Some((&next, _)) = self.functions.range((Excluded(entry), Unbounded)).next() { end = end.min(next.pc); }
+        let bytes = self.bytes(entry.pc)?.get(..usize::try_from(end.checked_sub(entry.pc)?).ok()?)?;
+        Some(arch_x86::instruction_starts(bytes, entry.pc).collect())
+    }
+
     fn memory_spans(&self, spans: &[(u64, u64)]) -> Vec<(u64, &[u8])> {
         spans.iter().flat_map(|&(start, end)| self.memory.iter().filter_map(move |(at, data)| {
             let (low, high) = (start.max(*at), end.min(at + data.len() as u64));
@@ -635,6 +721,12 @@ impl Executable {
             (*segment, end, "PT_LOAD")
         }, |(start, end, name)| ((*start).max(*segment), (*end).min(segment_end), name.as_str()));
         Some(crate::image_bytes::Span { name, start, end, bytes: &bytes[..(end - address) as usize] })
+    }
+
+    pub(crate) fn overlaps_unverified_bytes(&self, address: u64, len: usize) -> bool {
+        address.checked_add(len as u64).is_none_or(|end|
+            self.unverified_ranges.get(self.unverified_ranges.partition_point(|&(_, end)| end <= address))
+                .is_some_and(|&(start, _)| start < end))
     }
 
     pub(crate) fn immutable_bytes(&self, address: u64, len: usize) -> bool {
@@ -670,12 +762,15 @@ impl Executable {
             "; assumes default MXCSR controls at every modeled scalar SSE instruction \
              (exceptions masked, DAZ and FTZ off, reserved bits clear; MXCSR.RC and sticky flags remain dynamic)"
         } else { "" };
-        format!("Linux x86-64 ELF64 executable, {placement}: executable PT_LOAD bytes decodable; read-only PT_LOAD and \
-            PT_GNU_RELRO bytes immutable after {} dynamic relocations (relative ones, and symbol ones whose symbol is defined \
-            or a strong import){imports}; {} relocations without one value (weak import, IFUNC, TLS, copy) leave their bytes \
-            mutable; lazily bound slots are taken as bound and immutable; roots from function symbols, linkage stubs named \
-            after their slot's symbol, the entry point, init/fini arrays and unwind-table function starts; assumes 48-bit \
-            canonical dynamic data spans and near control targets{mxcsr}",
+        let relro = if self.static_relro {
+            "; assumes dynamic linker enforces PT_GNU_RELRO for fully resolved, eagerly bound spans (including loader-managed DSOs)"
+        } else { "" };
+        format!("Linux x86-64 ELF64 executable, {placement}: executable PT_LOAD bytes decodable; read-only PT_LOAD immutable{relro}; \
+            {} dynamic relocations (relative ones, and symbol \
+            ones whose symbol is defined or a strong import){imports}; {} relocations without one value (weak import, \
+            IFUNC, TLS, copy) are not immutable; PLT slots outside RELRO are modeled as already bound; roots from function symbols, linkage stubs named after their slot's \
+            symbol, the entry point, init/fini arrays and unwind-table function starts; assumes 48-bit canonical \
+            dynamic data spans and near control targets{mxcsr}",
             self.relocated, self.unresolved)
     }
 
@@ -867,6 +962,10 @@ mod tests {
             function_aliases: BTreeSet::new(),
             initial_data: Vec::new(),
             eval_readonly: Vec::new(),
+            eval_relro: false,
+            static_relro: false,
+            relocation_spans: Vec::new(),
+            unverified_ranges: Vec::new(),
             unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(),
             relocated: 0, unresolved: 0,
             rtti_import_vptrs: BTreeMap::new(),
@@ -883,6 +982,18 @@ mod tests {
         assert_eq!((data.name, data.bytes.len()), (".rodata", 0x20));
     }
 
+    #[test]
+    fn unchecked_table_boundaries_include_section_edges_and_overlapping_relocations() {
+        let mut loaded = image(&[], &[]);
+        loaded.sections.extend([(BASE + 0x200, BASE + 0x218, ".rodata".into()),
+            (BASE + 0x218, BASE + 0x240, ".eh_frame_hdr".into())]);
+        assert_eq!(loaded.table_data_end(BASE + 0x200, true), Some(BASE + 0x218));
+        loaded.relocation_spans.push((BASE + 0x208, BASE + 0x210));
+        assert_eq!(loaded.table_data_end(BASE + 0x200, false), Some(BASE + 0x218));
+        assert_eq!(loaded.table_data_end(BASE + 0x200, true), Some(BASE + 0x208));
+        assert_eq!(loaded.table_data_end(BASE + 0x20c, true), Some(BASE + 0x208));
+    }
+
     fn tags(entries: &[(elf::DynamicTag, u64)]) -> Vec<(u64, u64)> {
         entries.iter().enumerate().flat_map(|(n, &(tag, value))| [(0x100 + 16 * n as u64, tag.0 as u64), (0x108 + 16 * n as u64, value)]).collect()
     }
@@ -894,7 +1005,7 @@ mod tests {
         let mut words = tags(&[(elf::DT_RELR, 0x200), (elf::DT_RELRSZ, 16), (elf::DT_RELRENT, 8)]);
         words.extend([(0x200, 0x300), (0x208, 1 | 1 << 1 | 1 << 3), (0x300, 0x1000), (0x308, 0x2000), (0x310, 0x3000), (0x318, 0x4000)]);
         let mut loaded = image(&words, &[]);
-        let (holes, _) = loaded.relocate(Some((BASE + 0x100, 0x80)), BASE + 0x1000)?;
+        let (holes, _, _, _) = loaded.relocate(Some((BASE + 0x100, 0x80)), BASE + 0x1000)?;
         assert!(holes.is_empty());
         let at = |link: u64| loaded.word(BASE + link);
         assert_eq!([at(0x300), at(0x308), at(0x310), at(0x318)], [Some(BASE + 0x1000), Some(BASE + 0x2000), Some(0x3000), Some(BASE + 0x4000)]);
@@ -916,7 +1027,7 @@ mod tests {
         let symbol: [u8; 24] = [1, 0, 0, 0, 0x1a, 0, 1, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let rela = |kind: u64| { let mut words = tags(&table); words.extend([(0x600, 0x320), (0x608, 1 << 32 | kind), (0x610, 0)]); words };
         let mut loaded = image(&rela(u64::from(elf::R_X86_64_GLOB_DAT.0)), &[(0x418, &symbol), (0x480, b"\0f\0")]);
-        let (holes, slots) = loaded.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000)?;
+        let (holes, slots, _, _) = loaded.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000)?;
         assert_eq!((holes, slots.len(), loaded.word(BASE + 0x320)), (vec![(BASE + 0x320, BASE + 0x328)], 0, Some(0)));
         let mut unknown = image(&rela(u64::from(elf::R_X86_64_PC32.0)), &[(0x418, &symbol), (0x480, b"\0f\0")]);
         assert!(unknown.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("PC32").contains("not modeled"));
@@ -927,6 +1038,29 @@ mod tests {
         assert!(binary.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("not UTF-8").contains("not UTF-8"));
         let mut rel = image(&tags(&[(elf::DT_REL, 0x600), (elf::DT_RELSZ, 16)]), &[]);
         assert!(rel.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("REL").contains("REL relocation tables"));
+        Ok(())
+    }
+
+    #[test]
+    fn undefined_ifunc_is_not_synthesized_and_absolute_symbol_is_not_rebased() -> Result<(), String> {
+        let mut words = tags(&[(elf::DT_RELA, 0x600), (elf::DT_RELASZ, 48), (elf::DT_RELAENT, 24),
+            (elf::DT_SYMTAB, 0x400), (elf::DT_STRTAB, 0x480), (elf::DT_STRSZ, 5), (elf::DT_SYMENT, 24)]);
+        let kind = u64::from(elf::R_X86_64_64.0);
+        words.extend([(0x600, 0x320), (0x608, (1 << 32) | kind), (0x610, 3),
+            (0x618, 0x328), (0x620, (2 << 32) | kind), (0x628, 3)]);
+        let mut ifunc = [0; 24];
+        ifunc[0] = 1;
+        ifunc[4] = 0x1a;
+        let mut absolute = [0; 24];
+        absolute[0] = 3;
+        absolute[4] = 0x11;
+        absolute[6..8].copy_from_slice(&elf::SHN_ABS.0.to_le_bytes());
+        absolute[8..16].copy_from_slice(&0x1234u64.to_le_bytes());
+        let mut loaded = image(&words, &[(0x418, &ifunc), (0x430, &absolute), (0x480, b"\0f\0a\0")]);
+        let (holes, _, _, _) = loaded.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000)?;
+        assert_eq!(holes, [(BASE + 0x320, BASE + 0x328)]);
+        assert!(loaded.imports.is_empty());
+        assert_eq!(loaded.word(BASE + 0x328), Some(0x1237));
         Ok(())
     }
 

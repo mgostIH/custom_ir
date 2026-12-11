@@ -80,10 +80,11 @@ impl<'a> Definitions<'a> {
         image: &ReadOnlyImage<'_>,
         context: &Operand,
         target: &Operand,
+        table_extent: Option<(ValueId, u64, u64)>,
     ) -> TargetSet {
         let mut query = Query {
             facts, block, image, defs: self, memo: HashMap::new(), budget: MAX_WORK,
-            results: Vec::new(),
+            results: Vec::new(), table_extent,
         };
         let context = query.eval(context, 0, Projection::Target);
         if context.values.is_empty() || context.values.len() > MAX_CONTEXTS {
@@ -114,6 +115,97 @@ impl<'a> Definitions<'a> {
         }
         out
     }
+
+    fn producer(&self, operand: &Operand) -> Option<&'a Inst> {
+        let Operand::Value(id) = operand else { return None };
+        let (inst, result) = self.0.get(id)?.producer?;
+        (result == 0).then_some(inst)
+    }
+
+    /// A native-width target from a densely indexed absolute or signed relative table.
+    pub(super) fn local_table(&self, context: &Operand, target: &Operand, width: Width) -> Option<LocalTable> {
+        let context = ContextId(immediate(context)? as u32);
+        if self.width(target) != width || width.bits() > 64 { return None; }
+        let target = self.producer(target)?;
+        let (load, relative) = if let Some((offset, base)) = add_literal(target) {
+            let ext = self.producer(offset)?;
+            if ext.op != Op::SExt(width) { return None; }
+            (self.producer(&ext.args[0])?, Some(base))
+        } else {
+            (target, None)
+        };
+        let Op::ReadMem(access) = load.op else { return None };
+        if relative.is_none() && access.width != width { return None; }
+        if self.width(&load.args[0]) != width { return None; }
+        let (scaled, base) = add_literal(self.producer(&load.args[0])?)?;
+        if relative.is_some_and(|origin| origin != base) { return None; }
+        if !matches!(access.width.bits(), 8 | 16 | 32 | 64) { return None; }
+        let bytes = u64::from(access.width.bits() / 8);
+        let scale = self.producer(scaled)?;
+        let step = if scale.op == Op::Binary(Binary::Shl) && matches!(scale.args[0], Operand::Value(_)) {
+            1u64.checked_shl(u32::try_from(immediate(&scale.args[1])?).ok()?)?
+        } else if scale.op == Op::Binary(Binary::Mul) {
+            literal_pair(&scale.args)?.1
+        } else {
+            return None;
+        };
+        (step == bytes).then_some(LocalTable { context, base, access, bytes, relative, width, load: load.results[0].id })
+    }
+}
+
+fn immediate(operand: &Operand) -> Option<u64> {
+    let Operand::Imm(bits) = operand else { return None };
+    (bits.width().bits() <= 64).then(|| bits.low_u64())
+}
+
+fn literal_pair(args: &[Operand]) -> Option<(&Operand, u64)> {
+    match args {
+        [v @ Operand::Value(_), imm] | [imm, v @ Operand::Value(_)] => Some((v, immediate(imm)?)),
+        _ => None,
+    }
+}
+
+fn add_literal(inst: &Inst) -> Option<(&Operand, u64)> {
+    if inst.op == Op::Binary(Binary::Add) {
+        literal_pair(&inst.args)
+    } else if inst.op == Op::Adc && immediate(&inst.args[2]) == Some(0) {
+        literal_pair(&inst.args[..2])
+    } else {
+        None
+    }
+}
+
+pub(super) struct LocalTable {
+    context: ContextId,
+    pub(super) base: u64,
+    pub(super) load: ValueId,
+    access: Access,
+    bytes: u64,
+    relative: Option<u64>,
+    width: Width,
+}
+
+impl LocalTable {
+    /// A physical prefix, not a proof of which indices the machine may select.
+    pub(super) fn slots(&self, image: &ReadOnlyImage<'_>, end: u64) -> impl Iterator<Item = u64> + use<> {
+        let ranges = image.ranges();
+        let span_end = ranges.partition_point(|&(base, _)| base <= self.base).checked_sub(1)
+            .and_then(|i| ranges[i].0.checked_add(ranges[i].1.len() as u64)).unwrap_or(self.base);
+        let count = ((end.min(span_end).saturating_sub(self.base)) / self.bytes)
+            .min(crate::codeptr::MAX_TABLE_WORDS);
+        let (base, bytes) = (self.base, self.bytes);
+        (0..count).map(move |i| base + i * bytes)
+    }
+
+    pub(super) fn target(&self, image: &ReadOnlyImage<'_>, slot: u64) -> Option<Address> {
+        let bits = image.read(slot, self.access)?.low_u64();
+        let pc = if let Some(origin) = self.relative {
+            let shift = 64 - self.access.width.bits();
+            origin.wrapping_add_signed(((bits << shift) as i64) >> shift)
+                & (u64::MAX >> (64 - self.width.bits()))
+        } else { bits };
+        Some(Address { context: self.context, pc })
+    }
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -130,6 +222,7 @@ struct Query<'a, 'f, 'i> {
     memo: HashMap<(ValueId, Projection), Rc<Values>>,
     budget: usize,
     results: Vec<AbsVal>,
+    table_extent: Option<(ValueId, u64, u64)>,
 }
 
 impl Query<'_, '_, '_> {
@@ -198,6 +291,13 @@ impl Query<'_, '_, '_> {
                 out.merge_status(&addresses);
                 let mut loaded = BTreeSet::new();
                 for &addr in &addresses.values {
+                    if self.table_extent.is_some_and(|(load, _, end)| load == inst.results[0].id
+                        && addr.checked_add(u64::from(access.width.bits() / 8)).is_none_or(|past| past > end))
+                    {
+                        out.exhaustive = false;
+                        out.missing_memory = true;
+                        continue;
+                    }
                     if self.budget == 0 {
                         out.exhaustive = false;
                         out.truncated = true;

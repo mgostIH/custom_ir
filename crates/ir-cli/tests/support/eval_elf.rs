@@ -84,10 +84,15 @@ pub fn image() -> Vec<u8> {
     displacement(&mut mutation, mutate, DATA);
     mutation.push(0xc3);
     let frame_read = TEXT + 0x2a0;
-    let frame_alias = TEXT + 0x2b0;
+    let frame_alias = TEXT + 0x370;
     let frame_caller = |pc: u64, target: u64| {
         let mut code = vec![0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0x3c, 0x24, // sub rsp,40; lea rdi,[rsp]
-            0x48, 0x8d, 0x74, 0x24, 0x10, 0xe8]; // lea rsi,[rsp+16]; call rel32
+            0x48, 0x8d, 0x74, 0x24, 0x10]; // lea rsi,[rsp+16]
+        if target == frame_alias {
+            code.push(0xe8);
+            displacement(&mut code, pc, noop); // Preserve both volatile argument registers.
+        }
+        code.push(0xe8);
         displacement(&mut code, pc, target);
         code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
         code
@@ -117,7 +122,9 @@ pub fn image() -> Vec<u8> {
         (TEXT + 0x280, "undefined_branch", vec![0x0f, 0xaf, 0xc7, 0x74, 1, 0xc3, 0xc3]), // imul makes ZF undefined
         (frame_read, "read_frame", vec![0x0f, 0xb6, 0x07, 0xc3]), // movzx eax,byte [rdi]; ret
         (frame_read, "load_frame_alias", vec![]),
-        (frame_alias, "alias_frame", vec![0xc6, 0x47, 0x10, 0x37, 0x0f, 0xb6, 0x06, 0x48, 0x29, 0xfe, 0xc3]),
+        (frame_alias, "alias_frame", vec![
+            0x48, 0x8d, 0x44, 0x24, 0x18, 0x48, 0x39, 0xc6, 0x75, 0x0a, // require rsi == entry rsp+24
+            0xc6, 0x47, 0x10, 0x37, 0x0f, 0xb6, 0x06, 0x48, 0x29, 0xfe, 0xc3]),
         (TEXT + 0x2c0, "caller_alias_frame", frame_caller(TEXT + 0x2c0, frame_alias)),
         (TEXT + 0x2e0, "caller_read_frame", frame_caller(TEXT + 0x2e0, frame_read)),
         (TEXT + 0x300, "backward_stop", vec![0xeb, 4, 0x48, 0x83, 0xc0, 1, 0xeb, 0xfa]),
@@ -160,5 +167,156 @@ pub fn image() -> Vec<u8> {
         u64_at(&mut image, at + 48, align);
         u64_at(&mut image, at + 56, entsize);
     }
+    image
+}
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn image_after_opaque_call() -> Vec<u8> {
+    let mut image = image();
+    let mut code = caller(TEXT, DECRYPT, Some(RODATA), 6, 0x5a);
+    let mut opaque = vec![0xe8];
+    displacement(&mut opaque, TEXT + 4, 0x406000);
+    code.splice(4..4, opaque);
+    let call = 0x1c;
+    code.truncate(call + 1);
+    displacement(&mut code, TEXT, DECRYPT);
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    image[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    u64_at(&mut image, 0x3600 + 24 + 16, code.len() as u64);
+    image
+}
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn eager_relro(tag: u64, flag: u64, unresolved: bool) -> Vec<u8> {
+    let mut image = image();
+    image[16] = 3; // ET_DYN
+    image[56..58].copy_from_slice(&6u16.to_le_bytes());
+    let segment = 64 + 56;
+    u32_at(&mut image, segment + 4, 6);
+    u64_at(&mut image, segment + 32, 0x1000);
+    u64_at(&mut image, segment + 40, 0x1000);
+    u64_at(&mut image, 0x3488, 3);
+    let interpreter = b"/lib64/ld-linux-x86-64.so.2\0";
+    for (i, kind, file, pc, size) in [(3, 0x6474_e552, 0x2000, RODATA, 0x1000),
+        (4, 2, 0x2080, RODATA + 0x80, 0x60),
+        (5, 3, 0x2200, RODATA + 0x200, interpreter.len() as u64)]
+    {
+        let at = 64 + i * 56;
+        u32_at(&mut image, at, kind);
+        u64_at(&mut image, at + 8, file);
+        u64_at(&mut image, at + 16, pc);
+        u64_at(&mut image, at + 32, size);
+        u64_at(&mut image, at + 40, size);
+    }
+    image[0x2200..0x2200 + interpreter.len()].copy_from_slice(interpreter);
+    for (i, (kind, value)) in [(tag, flag), (7, RODATA + 0xe0), (8, 24), (9, 24), (21, 0)].into_iter().enumerate() {
+        u64_at(&mut image, 0x2080 + i * 16, kind);
+        u64_at(&mut image, 0x2088 + i * 16, value);
+    }
+    u64_at(&mut image, 0x20e0, RODATA + 0x70);
+    u64_at(&mut image, 0x20e8, if unresolved { 37 } else { 8 });
+    u64_at(&mut image, 0x20f0, TEXT);
+    image
+}
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn relro_with_external_function() -> Vec<u8> {
+    let mut image = eager_relro(24, 0, false);
+    let dynamic = 64 + 4 * 56;
+    for field in [32, 40] { u64_at(&mut image, dynamic + field, 0xa0); }
+    u64_at(&mut image, 0x2098, RODATA + 0x300);
+    for (i, (tag, value)) in [(6, RODATA + 0x400), (5, RODATA + 0x440), (10, 3), (11, 24)].into_iter().enumerate() {
+        u64_at(&mut image, 0x20d0 + 16 * i, tag);
+        u64_at(&mut image, 0x20d8 + 16 * i, value);
+    }
+    image[0x2110..0x2120].fill(0);
+    u64_at(&mut image, 0x2300, RODATA + 0x70);
+    u64_at(&mut image, 0x2308, (1 << 32) | 6); // R_X86_64_GLOB_DAT.
+    u32_at(&mut image, 0x2418, 1);
+    image[0x241c] = 0x12; // Global undefined STT_FUNC.
+    image[0x2440..0x2443].copy_from_slice(b"\0f\0");
+    image
+}
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn relro_import_comparison(in_leaf: bool) -> Vec<u8> {
+    let mut image = relro_with_external_function();
+    image[16] = 2;
+    u64_at(&mut image, 0x20a8, 48); // Two RELA entries.
+    u64_at(&mut image, 0x20f8, 5);
+    u64_at(&mut image, 0x2318, RODATA + 0x78);
+    u64_at(&mut image, 0x2320, (2 << 32) | 6);
+    u32_at(&mut image, 0x2430, 3);
+    image[0x2434] = 0x12;
+    image[0x2443..0x2445].copy_from_slice(b"g\0");
+    let compare = |code: &mut Vec<u8>, pc| {
+        code.extend_from_slice(&[0x48, 0x8b, 0x05]); // mov rax,[rip+GOT(f)]
+        displacement(code, pc, RODATA + 0x70);
+        code.extend_from_slice(&[0x48, 0x3b, 0x05]); // cmp rax,[rip+GOT(g)]
+        displacement(code, pc, RODATA + 0x78);
+    };
+    if in_leaf {
+        let mut code = Vec::new();
+        compare(&mut code, TEXT + 0x140);
+        code.extend([0x75, 2, 0x31, 0xf6, 0xc3]); // unequal: preserve rsi; equal: overwrite it.
+        image[0x1140..0x1140 + code.len()].copy_from_slice(&code);
+        u64_at(&mut image, 0x3600 + 6 * 24 + 16, code.len() as u64);
+    } else {
+        let direct = caller(TEXT, DECRYPT, Some(RODATA), 6, 0);
+        let mut code = direct[..14].to_vec();
+        code.extend([0x31, 0xd2]); // xor edx,edx
+        compare(&mut code, TEXT);
+        code.extend([0x0f, 0x95, 0xc2]); // setne dl
+        code.extend_from_slice(&direct[19..24]);
+        displacement(&mut code, TEXT, DECRYPT);
+        code.extend_from_slice(&direct[28..]);
+        image[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+        u64_at(&mut image, 0x3600 + 24 + 16, code.len() as u64);
+    }
+    image
+}
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn image_with_copied_argument(refined: bool) -> Vec<u8> {
+    let mut image = image();
+    let mut code = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp,40
+    let skip = if refined {
+        code.extend([0x4c, 0x89, 0xd6, 0x48, 0x83, 0xfe, 6, 0x75, 0]); // mov rsi,r10; cmp rsi,6; jne exit
+        Some(code.len() - 1)
+    } else {
+        code.extend([0x41, 0xba, 6, 0, 0, 0]); // mov r10d,6
+        None
+    };
+    code.push(0xe8);
+    displacement(&mut code, TEXT, TEXT + 0x140);
+    if !refined { code.extend([0x44, 0x89, 0xd6]); } // mov esi,r10d
+    let direct = caller(TEXT, DECRYPT, Some(RODATA), 6, 0x5a);
+    code.extend_from_slice(&direct[4..9]);
+    code.extend_from_slice(&direct[14..24]);
+    displacement(&mut code, TEXT, DECRYPT);
+    if let Some(skip) = skip { code[skip] = (code.len() - skip - 1) as u8; }
+    code.extend_from_slice(&direct[28..]);
+    image[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    u64_at(&mut image, 0x3600 + 24 + 16, code.len() as u64);
+    image
+}
+
+#[allow(dead_code, reason = "only the eval integration suite uses this variant")]
+pub fn image_with_split_stack_join() -> Vec<u8> {
+    let mut image = image();
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, 0x85, 0xf6, 0x74, 14, // allocate; optionally skip dispatch
+        0x83, 0xe0, 1, 0xff, 0x24, 0xc5, 0x40, 0x20, 0x40, 0, // jmp [rax*8+0x402040]
+        0xeb, 0x24, 0x90, 0x90, // path through an out-of-extent cold fragment
+    ];
+    let direct = caller(TEXT, DECRYPT, Some(RODATA), 6, 0x5a);
+    code.extend_from_slice(&direct[4..24]);
+    displacement(&mut code, TEXT, DECRYPT);
+    code.extend_from_slice(&direct[28..]);
+    image[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    image[0x1038..0x103e].copy_from_slice(&[0x48, 0x83, 0xec, 0x10, 0xeb, 0xd8]); // sub rsp,16; jump back to setup
+    u64_at(&mut image, 0x3600 + 24 + 16, code.len() as u64);
+    u64_at(&mut image, 0x2040, TEXT + 22);
+    u64_at(&mut image, 0x2048, TEXT + 18);
     image
 }

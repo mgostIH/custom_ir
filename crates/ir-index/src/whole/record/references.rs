@@ -7,7 +7,8 @@ use ir_core::{ast::{BlockId, Function, Op, Operand, RegId}, provenance::{Provena
 use crate::{CallArgValue, CallSiteArg, DataRef, MAX_CALL_SITE_ARGS, MAX_DATA_REFS};
 
 pub(in crate::whole) fn call_site_args(
-    ranges: &ValueAnalysis, block: BlockId, places: &[(RegId, Place)], registers: &[RegId], abi: &Abi<'_>,
+    ranges: &ValueAnalysis, block: BlockId, places: &[(RegId, Place)], frame: &[(RegId, i64)],
+    registers: &[RegId], abi: &Abi<'_>,
 ) -> Vec<CallSiteArg> {
     registers.iter().filter_map(|&reg| {
         let value = ranges.register(block, reg);
@@ -29,6 +30,8 @@ pub(in crate::whole) fn call_site_args(
                 RegionBase::Register(reg) if abi.is_arg_register(reg) => Some(CallArgValue::Param { reg: reg.0, off }),
                 RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_) => None,
             }
+        }).or_else(|| {
+            frame.iter().find(|&&(at, _)| at == reg).map(|&(_, off)| CallArgValue::Frame { off })
         })?;
         Some(CallSiteArg { register: reg.0, value })
     }).take(MAX_CALL_SITE_ARGS).collect()

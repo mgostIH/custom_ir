@@ -50,6 +50,7 @@ struct Inspection<'a> {
     /// The image's known function entries: a verified constant transfer to one
     /// is a tail call, as in the index (see `discover::discover_scoped`).
     starts: &'a dyn Fn(Address) -> bool,
+    local_tables: Option<ir_analysis::discover::LocalTables<'a>>,
 }
 
 fn load_index(options: &Options, target: Target, digest: Option<&str>) -> Result<Option<CalleeIndex>, String> {
@@ -110,7 +111,7 @@ fn inspect_static(
     resolve_indirect: bool,
     aligned: bool,
 ) -> Result<(), String> {
-    let Inspection { target, abi, roots, image, frame, starts, .. } = module;
+    let Inspection { target, abi, roots, image, frame, starts, local_tables, .. } = module;
     if options.directional_or_specialized() && roots.len() != 1 {
         return Err("directional slicing and specialization require exactly one root (--function or --entry)".into());
     }
@@ -152,7 +153,7 @@ fn inspect_static(
         decode(root, at)
     };
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
-    let tails = ir_analysis::discover::Tails { starts, contract: frame, enabled: tails_enabled };
+    let tails = ir_analysis::discover::Tails { starts, contract: frame, enabled: tails_enabled, local_tables };
     let mut discovered = if let Some(project) = &options.project {
         project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
     } else {
@@ -470,7 +471,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                     data_ranges.sort_unstable();
                     return index::build(out, &options, index::Input {target:fixture.target,abi:fixture.abi,
                         image,roots,names:&fixture.names,objects:Vec::new(),start:std::time::Instant::now(),extent:(0,0),exports:Vec::new(),
-                        imports:Vec::new(),dispatch_data:&[],data_ranges:&data_ranges,initial_data:&[],leaf_vtables:None,rtti_truncated:false},
+                        imports:Vec::new(),dispatch_data:&[],data_ranges:&data_ranges,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},
                         true, |_, a| fixture.decode(a, lifter));
                 }
                 let callee_index = load_index(&options, fixture.target, image.digest)?;
@@ -490,6 +491,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                     frame: FrameContract::AbiPrivateLocals,
                     index: callee_index.as_ref(),
                     starts: &|at| fixture.roots.contains(&at),
+                    local_tables: None,
                 }, |address| fixture.decode(address, lifter), true)
             })?;
             if multi_json { out.write_all(b"]}\n").map_err(|e| e.to_string())?; }

@@ -332,11 +332,26 @@ pub struct Tails<'a> {
     pub contract: frame::FrameContract,
     /// Permit tail rewrites, including transfers to refused decode addresses.
     pub enabled: bool,
+    /// Optional image bounds for corroborating dense local jump tables without an index bound.
+    pub local_tables: Option<LocalTables<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct LocalTables<'a> {
+    /// Sorted instruction starts independently decoded from this function's entry.
+    /// `None` if the function extent is unknown.
+    pub instruction_starts: &'a (dyn Fn(Address) -> Option<Vec<u64>> + Sync),
+    /// End of the non-code section containing the table base, capped at any
+    /// intervening relocations or other image-owned table boundary.
+    /// With the second argument true, additionally stop at the first relocation.
+    pub data_end: &'a (dyn Fn(u64, bool) -> Option<u64> + Sync),
 }
 
 impl Tails<'_> {
     /// Only transfers to an address the decoder refuses, under the ABI-private frame contract.
-    pub const REFUSED: Tails<'static> = Tails { starts: &|_| false, contract: frame::FrameContract::AbiPrivateLocals, enabled: true };
+    pub const REFUSED: Tails<'static> = Tails {
+        starts: &|_| false, contract: frame::FrameContract::AbiPrivateLocals, enabled: true, local_tables: None,
+    };
 }
 
 /// The entries a project declares a body for.
@@ -567,7 +582,7 @@ fn discover_inner(
                     let facts = analysis.get_or_insert_with(|| value::analyze_verified(&linked.function));
                     let found = match facts {
                         Ok(facts) => Some(definitions.get_or_insert_with(|| Definitions::new(&linked.function))
-                            .targets(facts, BlockId(index as u32), &input.image, context, target)),
+                            .targets(facts, BlockId(index as u32), &input.image, context, target, None)),
                         Err(message) => {
                             local.report(source, None, DiagnosticKind::ValueAnalysisFailed(message.clone()));
                             None
@@ -1027,6 +1042,7 @@ impl Local {
     fn recover<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>) -> Result<Linked, String>
     where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     {
+        let mut instruction_starts = None;
         loop {
             let linked = self.link(&input.image, input.observe_terminators)?;
             let mut round = Round::default();
@@ -1049,6 +1065,7 @@ impl Local {
                 for site in stale { self.untail(input, site); }
                 continue;
             }
+            let mut table_bases = None;
             for (index, block) in linked.function.blocks.iter().enumerate() {
                 let site = linked.terminators[index];
                 let id = BlockId(index as u32);
@@ -1127,17 +1144,60 @@ impl Local {
                 match facts {
                     Ok(facts) if facts.operand(id, target).is_none() => exhaustive = true,
                     Ok(facts) => {
-                        let found = defs.targets(facts, id, &input.image, context, target);
+                        let table = input.tails.local_tables.and_then(|policy| {
+                            Some((policy, defs.local_table(context, target, input.abi.pointer_width)?))
+                        });
+                        let extent = table.as_ref().and_then(|(policy, table)| {
+                            Some((table.load, table.base, (policy.data_end)(table.base, false)?))
+                        });
+                        let mut found = defs.targets(facts, id, &input.image, context, target, extent);
                         if found.missing_memory {
                             self.report(source, None, DiagnosticKind::ReadOnlyBytesUnavailable);
                         }
                         if found.truncated {
                             self.report(source, None, DiagnosticKind::IndirectAnalysisLimit);
                         }
-                        exhaustive = self.candidates(
-                            input, &mut round, &mut exit, found.targets, found.exhaustive,
-                            EdgeEvidence::RomStatic { exhaustive: found.exhaustive },
-                        )?;
+                        let scan = table.and_then(|(policy, table)| {
+                            let starts = instruction_starts.get_or_insert_with(|| (policy.instruction_starts)(self.entry)).as_ref()?;
+                            let end = (policy.data_end)(table.base, true)?;
+                            let is_local = |at: Address| at.context == self.entry.context
+                                && starts.binary_search(&at.pc).is_ok()
+                                && (at == self.entry || !(input.tails.starts)(at));
+                            let complete = found.exhaustive && found.targets.iter().copied().all(is_local);
+                            if complete { return None; }
+                            found.targets.retain(|&at| is_local(at));
+                            Some((starts, end, table))
+                        });
+                        if let Some((starts, end, table)) = scan {
+                            // Independent in-section cells need not be a contiguous prefix.
+                            self.candidates(input, &mut round, &mut exit, found.targets, false,
+                                EdgeEvidence::RomStatic { exhaustive: false })?;
+                            let others = table_bases.get_or_insert_with(|| {
+                                linked.function.blocks.iter().filter_map(|block| {
+                                    let Term::IndirectJump { context, target } = &block.term else { return None };
+                                    Some(defs.local_table(context, target, input.abi.pointer_width)?.base)
+                                }).collect::<BTreeSet<_>>()
+                            });
+                            use std::ops::Bound::{Excluded, Unbounded};
+                            let end = others.range((Excluded(table.base), Unbounded)).next().map_or(end, |&next| end.min(next));
+                            // Keep the original computed transfer for every value not guarded.
+                            // Never infer a bound from where the physical prefix stops.
+                            for slot in table.slots(&input.image, end) {
+                                let Some(target) = table.target(&input.image, slot).filter(|at| {
+                                    at.context == self.entry.context && starts.binary_search(&at.pc).is_ok()
+                                        && (*at == self.entry || !(input.tails.starts)(*at))
+                                        && !input.observed.is_external(source, *at)
+                                }) else { break };
+                                if !self.candidate(input, &mut round, &mut exit, target, EdgeEvidence::RomStatic { exhaustive: false })? {
+                                    break;
+                                }
+                            }
+                        } else {
+                            exhaustive = self.candidates(
+                                input, &mut round, &mut exit, found.targets, found.exhaustive,
+                                EdgeEvidence::RomStatic { exhaustive: found.exhaustive },
+                            )?;
+                        }
                     }
                     Err(message) => {
                         round.issues.push((source, None, DiagnosticKind::ValueAnalysisFailed(message.clone())));
@@ -1485,6 +1545,83 @@ fn strict_discovery_keeps_a_clobberable_home_space_return_residual() -> Result<(
             lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
         }, None, Tails { contract, ..Tails::REFUSED })?;
         assert_eq!(found.indirect_jumps(entry).iter().any(|jump| jump.residual.is_some()), !private);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn unchecked_local_table_stops_at_first_untrusted_word_without_closing_jump() -> Result<(), String> {
+    use arch_common::Lifter;
+    let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+    // jmp [rax*8+0x2000]; mov eax,1; ret; mov eax,2; ret.
+    let bytes = [0xff, 0x24, 0xc5, 0, 0x20, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3];
+    let lifter = arch_x86::assume_canonical_memory_and_control_targets();
+    let starts = |_| Some(arch_x86::instruction_starts(&bytes, entry.pc).collect());
+    for (barrier, end, other) in [
+        (0x2000u64, 0x2020, 0), // Non-code address.
+        (0x1008, 0x2020, 0), // Inside the first arm's instruction.
+        (0x1013, 0x2020, 0), // Past the function and code section end.
+        (0x100d, 0x2020, 0x100d), // Another function start.
+        (0x100d, 0x2008, 0), // Competing data boundary before the second word.
+    ] {
+        let data: Vec<_> = [0x1007u64, barrier, 0x100d].into_iter().flat_map(u64::to_le_bytes).collect();
+        let found = discover_scoped(&[entry], &arch_x86::SYSV, &[(0x2000, &data)], Limits::default(), |_, address| {
+            let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|off| bytes.get(off as usize..))
+                .filter(|slice| !slice.is_empty()) else { return Ok(None) };
+            lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
+        }, None, Tails {
+            starts: &|at| at.pc == other,
+            local_tables: Some(LocalTables { instruction_starts: &starts, data_end: &|_, _| Some(end) }),
+            ..Tails::REFUSED
+        })?;
+        assert!(found.indirect_jumps(entry).iter().any(|jump| jump.residual.is_some() && jump.exhaustive_targets.is_none()));
+        let targets: Vec<_> = found.edges().iter().filter_map(|edge| {
+            let EdgeEvidence::RomStatic { exhaustive } = edge.evidence else { return None };
+            Some((edge.target.pc, exhaustive))
+        }).collect();
+        assert_eq!(targets, [(0x1007, false)], "barrier {barrier:#x} end {end:#x}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn signed_relative_table_requires_a_selector_bound_for_exhaustive_evidence() -> Result<(), String> {
+    use arch_common::Lifter;
+    let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+    let lifter = arch_x86::assume_canonical_memory_and_control_targets();
+    for (bounded, extent_known, hole, negative) in [
+        (false, true, false, false), (true, true, false, false), (true, false, false, false),
+        (true, true, true, false), (true, true, false, true),
+    ] {
+        let mut bytes = vec![0x48, 0x8d, 0x15, if negative { 0xfd } else { 0xf9 }, 0x0f, 0, 0];
+        if bounded { bytes.extend([0x83, 0xe0, 1]); }
+        if negative { bytes.extend([0x48, 0x83, 0xe8, 1]); }
+        bytes.extend([0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xd0, 0xff, 0xe0]); // signed load, add, jmp
+        let first = entry.pc + bytes.len() as u64;
+        bytes.extend([0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3]);
+        let data: Vec<_> = [first, first + 6].into_iter()
+            .flat_map(|pc| ((pc as i32) - if negative { 0x2004 } else { 0x2000 }).to_le_bytes()).collect();
+        let readonly = if hole { [(0x2004, &data[4..])] } else { [(0x2000, data.as_slice())] };
+        let found = discover_scoped(&[entry], &arch_x86::SYSV, &readonly, Limits::default(), |_, address| {
+            let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|off| bytes.get(off as usize..))
+                .filter(|slice| !slice.is_empty()) else { return Ok(None) };
+            lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
+        }, None, Tails {
+            local_tables: Some(LocalTables {
+                instruction_starts: &|_| extent_known.then(|| arch_x86::instruction_starts(&bytes, entry.pc).collect()),
+                data_end: &|_, scan| Some(if hole && scan { 0x2000 } else { 0x2008 }),
+            }),
+            ..Tails::REFUSED
+        })?;
+        let jump = found.indirect_jumps(entry).iter().find(|j| j.source.is_some_and(|at| at.pc == first - 2))
+            .expect("computed jump");
+        assert_eq!(jump.exhaustive_targets.is_some(), bounded && !hole);
+        assert_eq!(jump.residual.is_some(), !bounded || hole);
+        let arms: BTreeSet<_> = found.edges().iter().filter(|edge| Some(edge.source) == jump.source)
+            .map(|edge| edge.target.pc).collect();
+        assert_eq!(arms, if hole { BTreeSet::from([first + 6]) } else { BTreeSet::from([first, first + 6]) });
     }
     Ok(())
 }
