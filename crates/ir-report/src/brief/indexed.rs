@@ -58,6 +58,17 @@ impl CalleeIndex {
 
     pub fn has_contract(&self, name: &str) -> bool { self.header.contracts.iter().any(|c| c == name) }
 
+    /// Proofs used to change compact register dataflow require the same
+    /// decoding, frame and fault contracts, not only an image/ABI match.
+    pub(crate) fn matches_canonical_register_contract(&self, input: &Input<'_>) -> bool {
+        input.view == ir_analysis::view::IrView::Canonical && self.header.view == "canonical"
+            && input.supplements.summary.is_none() && !input.supplements.assume_aligned_loads
+            && self.header.contracts.first().is_some_and(|origin| origin == input.image.origin)
+            && self.header.contracts.get(1).is_some_and(|c| {
+                c == "frame=AbiPrivateLocals; memory=Normal; discovery machine-return recognition is ABI-conditional"
+            })
+    }
+
     pub(crate) fn continuation_reads(&self, target: Address) -> impl Iterator<Item = u16> + '_ {
         self.continuation_reads.get(&target.into()).into_iter().flatten().copied()
     }

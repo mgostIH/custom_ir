@@ -47,7 +47,7 @@ struct FieldLabel<'a> {
 
 enum MemoryAddress<'a> {
     Field(&'a Operand, i64),
-    Slot { offset: i64, private: bool },
+    Local(i64),
 }
 
 fn emitted_operands<'a>(addresses: &HashMap<Site, MemoryAddress<'a>>, site: Site, inst: &'a Inst)
@@ -58,11 +58,11 @@ fn emitted_operands<'a>(addresses: &HashMap<Site, MemoryAddress<'a>>, site: Site
     base.into_iter().chain(inst.args.iter().skip(usize::from(address.is_some())))
 }
 
-pub(super) struct Dispatch<'a> {
-    pub(super) base: &'a Operand,
+pub(super) struct Dispatch<'body, 'label> {
+    pub(super) base: &'body Operand,
     vptr: Option<i64>,
     offset: i64,
-    field: Option<FieldLabel<'a>>,
+    field: Option<FieldLabel<'label>>,
     pub inline: bool,
 }
 
@@ -123,6 +123,9 @@ pub(super) fn function<'i>(
         .collect();
     let mut hidden = vec![false; body.blocks.len()];
     for (_, trap, _, _) in guards.iter().flatten() { hidden[index(trap.block)] = true; }
+    let callbacks: Vec<_> = body.blocks.iter().enumerate().map(|(n, b)| {
+        hidden[n] && observations.reads.hidden_callback(entry, BlockId(n as u32), &b.insts)
+    }).collect();
     // Inline terminal MXCSR guards are not additional normal loop exits.
     // Other terminating branches keep their original CFG geometry.
     let folded_loop_guard = |n: usize| guards[n].is_some_and(|(guard, trap, _, _)| {
@@ -144,7 +147,7 @@ pub(super) fn function<'i>(
     let mut dead = if opts.strict {
         body.blocks.iter().map(|b| vec![false; b.insts.len()]).collect()
     } else {
-        flag_writes(body, input, &cfg, &values, effects, entry, observations, &hidden, &tails, &call_args)
+        flag_writes(body, input, &cfg, &values, effects, entry, observations, &hidden, &callbacks, &tails, &call_args)
     };
     let elided = !opts.strict && body.blocks.iter().enumerate().any(|(n, block)| {
         !hidden[n] && block.insts.iter().zip(&dead[n]).any(|(i, &dead)| dead && matches!(i.op, Op::WriteReg(..)))
@@ -158,7 +161,7 @@ pub(super) fn function<'i>(
         Mechanics::default()
     } else {
         Mechanics::plan(input, entry, body, &cfg, &values, &mut dead, observations.reads.observes_host(entry),
-            tails, &call_args, observations.registers)
+            tails, &call_args)
     };
     let rendered = if opts.strict { Vec::new() } else {
         body.blocks.iter().enumerate().map(|(n, b)| {
@@ -215,6 +218,11 @@ pub(super) fn function<'i>(
     };
     if !opts.strict {
         listing.plan_memory_addresses();
+        for (n, b) in body.blocks.iter().enumerate() {
+            if let Some(base) = listing.call_dispatch(n, &b.term).map(|dispatch| dispatch.base) {
+                listing.rendered[n].push(base);
+            }
+        }
         listing.plan_calls();
         listing.clean_producers(&hidden);
         if input.isa == "x86" && abi_elisions(input) {
@@ -227,7 +235,7 @@ pub(super) fn function<'i>(
             (listing.aliases, listing.elided_mxcsr_status) = mxcsr_status(input, entry, body, &cfg, &values, &mut listing.dead,
                 &listing.rendered, &controls, |n, reg| {
                     let call = &calls[n];
-                    call.observes_host || observations.reads.observes_mxcsr_status(entry, BlockId(n as u32), call.target)
+                    callbacks[n] || call.observes_host || observations.reads.observes_mxcsr_status(entry, BlockId(n as u32), call.target)
                         || call.target.is_none_or(|target| !input.functions.contains_key(&target))
                             && call.extra_reads.contains(&reg)
                 },
@@ -236,15 +244,15 @@ pub(super) fn function<'i>(
             if listing.elided_mxcsr_status || !listing.aliases.is_empty() { listing.clean_producers(&hidden); }
         }
         if abi_elisions(input) {
-            listing.elide_register_writes(&hidden, observations.registers);
+            listing.elide_register_writes(&hidden, &callbacks, observations.registers);
             listing.clean_producers(&hidden);
-            listing.plan_call_outputs(observations, &hidden);
+            listing.plan_call_outputs(observations, &hidden, &callbacks);
             listing.fold_call_assignments();
             listing.clean_producers(&hidden);
             listing.elide_stack_setup(observations.reads.observes_host(entry));
             listing.clean_producers(&hidden);
         } else {
-            listing.plan_call_outputs(observations, &hidden);
+            listing.plan_call_outputs(observations, &hidden, &callbacks);
         }
         for (n, arg) in listing.mechanics.call_stack.iter().enumerate() {
             if let Some((base, _)) = arg { listing.rendered[n].push(base); }
@@ -252,7 +260,7 @@ pub(super) fn function<'i>(
         listing.push_live_edges(&hidden);
         listing.fold();
         listing.local_anchor = listing.addresses.iter().filter_map(|(&site, address)| {
-            let (Site::Inst(block, i), MemoryAddress::Slot { offset, .. }) = (site, address) else { return None; };
+            let (Site::Inst(block, i), MemoryAddress::Local(offset)) = (site, address) else { return None; };
             listing.visible(index(block), i, &body.blocks[index(block)].insts[i]).then_some(*offset)
         }).min();
     }
@@ -361,11 +369,14 @@ impl<'a> Listing<'a, '_, '_> {
                     work.extend(self.body.blocks[n].term.edges().map(|edge| index(edge.block)));
                 }
             }
-            for slot in frame.slots.values().filter(|slot| slot.kind == SlotKind::Local) {
-                let private = slot.lifetime == SlotLifetime::NonEscaping;
+            for slot in frame.slots.values().filter(|slot| {
+                let bytes = i64::from(slot.width.bits().div_ceil(8));
+                slot.kind == SlotKind::Local && slot.lifetime == SlotLifetime::NonEscaping
+                    && slot.offset.checked_add(bytes).is_some_and(|end| end <= 0)
+            }) {
                 for &site in slot.reads.iter().chain(&slot.writes) {
                     if let Site::Inst(block, _) = site && !adrift[index(block)] {
-                        self.addresses.insert(site, MemoryAddress::Slot { offset: slot.offset, private });
+                        self.addresses.insert(site, MemoryAddress::Local(slot.offset));
                     }
                 }
             }
@@ -420,64 +431,44 @@ impl<'a> Listing<'a, '_, '_> {
     }
 }
 
-impl Listing<'_, '_, '_> {
+impl<'a> Listing<'a, '_, '_> {
 
-    fn elide_register_writes(&mut self, hidden: &[bool], observed: Option<&BTreeSet<RegId>>) {
+    fn elide_register_writes(&mut self, hidden: &[bool], callbacks: &[bool], observed: Option<&BTreeSet<RegId>>) {
         let abi = self.input.abi;
         let mut regs: BTreeSet<_> = abi.all_arg_registers().chain(abi.all_result_registers())
             .filter(|r| !abi.callee_saved.contains(r)).collect();
         regs.extend(&self.mechanics.spilled);
         let exposed = |reg| observed.is_some_and(|outputs| outputs.contains(&reg));
         let len = self.body.blocks.len();
-        let synthetic_return: Vec<_> = self.body.blocks.iter().enumerate().map(|(n, b)| {
-            let Some(provenance) = self.provenance else { return false; };
-            matches!(&b.term, Term::Return(values) if values.is_empty()) && b.insts.is_empty()
-                && !self.cfg.pred[n].is_empty() && self.cfg.pred[n].iter().all(|&p| {
-                    matches!(self.body.blocks[p].term, Term::Call { .. })
-                        && provenance.get(&Site::Term(BlockId(n as u32))).is_some_and(|bundle| {
-                            bundle.iter().any(|source| !source.bytes.is_empty())
-                                && provenance.get(&Site::Term(BlockId(p as u32))) == Some(bundle)
-                        })
-                })
-        }).collect();
         let mut writes = Vec::new();
         let mut live_in = vec![false; len];
         let mut queued = vec![false; len];
         let mut work = VecDeque::new();
         for reg in regs {
-            // The index's conservative may-use set can keep a machine write
-            // visible, but does not by itself establish a return tuple lane.
-            let possible_result = abi.is_result_register(reg)
-                && abi.results.first() != Some(&reg) && abi.fp_results.first() != Some(&reg)
-                && self.input.supplements.index.is_some_and(|snapshot| {
-                    snapshot.continuation_reads(self.entry).any(|r| r == reg.0)
-                });
             live_in.fill(false);
             queued.fill(true);
             work.extend((0..len).rev());
             let before_term = |n: usize, live_in: &[bool]| {
                 let b = &self.body.blocks[n];
                 let after = b.term.edges().any(|e| live_in[index(e.block)]);
-                if hidden[n] { return after; }
+                if hidden[n] { return callbacks[n] || after; }
                 match &b.term {
                     Term::Call { .. } => self.call_args[n].reads(self.input, reg) || after && !self.call_kills(n, reg),
                     Term::IndirectJump { .. } if self.mechanics.returns[n].is_some() =>
-                        possible_result && self.mechanics.scratch_results.contains(&(BlockId(n as u32), reg))
-                            || !abi.is_result_register(reg) && exposed(reg)
-                            || self.mechanics.returns[n].iter().flatten().any(|r| matches!(r, ReturnValue::Reg(r, _) if *r == reg)),
+                        abi.is_result_register(reg) || exposed(reg),
                     Term::IndirectJump { .. } if self.mechanics.tails[n] => {
-                        self.call_args[n].reads(self.input, reg) || exposed(reg)
+                        self.call_args[n].reads(self.input, reg)
+                            || (abi.is_result_register(reg) || exposed(reg)) && !self.call_kills(n, reg)
                     }
-                    Term::Return(_) => exposed(reg) || possible_result || abi.is_result_register(reg)
-                        && (!synthetic_return[n] || abi.results.first() == Some(&reg) || abi.fp_results.first() == Some(&reg)),
+                    Term::Return(_) => exposed(reg) || abi.is_result_register(reg),
                     Term::TrapExit(_) | Term::IndirectJump { .. } => true,
                     Term::Jump(_) | Term::BranchIf { .. } => after,
                 }
             };
             let transfer = |n: usize, mut live: bool, mut dead_write: Option<&mut Vec<(usize, usize)>>| {
                 let b = &self.body.blocks[n];
-                for (i, inst) in self.body.blocks[n].insts.iter().enumerate().rev() {
-                    if self.dead[n][i] && !(matches!(b.term, Term::Jump(_)) && matches!(inst.op, Op::Trap(_))) { continue; }
+                for (i, inst) in b.insts.iter().enumerate().rev() {
+                    if self.dead[n][i] { continue; }
                     if let Op::ReadReg(r, _) = inst.op && r == reg {
                         live |= self.param_origin(inst, Site::Inst(BlockId(n as u32), i)).is_none();
                     } else if let Op::WriteReg(r, _) = inst.op && r == reg {
@@ -711,8 +702,7 @@ impl Listing<'_, '_, '_> {
             )?;
         }
         if let Some(anchor) = self.local_anchor {
-            writeln!(out, "  // local_N / frame_N: entry {}{} + hex byte offset N; frame_N may alias",
-                self.reg(self.input.abi.stack_pointer), Offset(anchor.into()))?;
+            writeln!(out, "  // local_N: entry {}{} + hex byte offset N", self.reg(self.input.abi.stack_pointer), Offset(anchor.into()))?;
         }
         if self.elided_mxcsr_status {
             writeln!(out, "  // Unobserved MXCSR sticky-status updates elided; control checks and rounding kept (opaque ABI calls do not observe incoming status).")?;
@@ -1046,11 +1036,10 @@ impl Listing<'_, '_, '_> {
             endian,
             align,
         } = access;
-        if let Some(MemoryAddress::Slot { offset, private }) = site.and_then(|site| self.addresses.get(&site)) {
+        if let Some(MemoryAddress::Local(offset)) = site.and_then(|site| self.addresses.get(&site)) {
             let displacement = offset.abs_diff(self.local_anchor.expect("known local anchor"));
             if store { write!(out, "{width} ")?; }
-            let prefix = if *private { "local" } else { "frame" };
-            write!(out, "{prefix}_{displacement:x}")?;
+            write!(out, "local_{displacement:x}")?;
         } else if let Some(&MemoryAddress::Field(base, offset)) = site.and_then(|site| self.addresses.get(&site)) {
             let field = self.field(base, offset).expect("planned field spelling");
             self.object(out, base, site)?;
@@ -1231,12 +1220,12 @@ impl Listing<'_, '_, '_> {
 
     /// The captured loads remain separate L1 statements. Only use the direct
     /// field spelling when a reload at the call cannot pick a different target.
-    pub fn dispatch<'a>(
-        &'a self,
-        target: &'a Operand,
+    pub fn dispatch(
+        &self,
+        target: &Operand,
         site: Site,
         slot: Option<ir_index::DispatchSlot>,
-    ) -> Option<Dispatch<'a>> {
+    ) -> Option<Dispatch<'a, '_>> {
         if self.opts.strict {
             return None;
         }
@@ -1292,13 +1281,13 @@ impl Listing<'_, '_, '_> {
     pub fn dispatch_name(
         &self,
         out: &mut impl Write,
-        dispatch: &Dispatch<'_>,
+        dispatch: &Dispatch<'_, '_>,
         site: Site,
     ) -> io::Result<()> {
         if dispatch.inline || self.entry_param(dispatch.base).is_some() {
             self.object(out, dispatch.base, Some(site))?;
         } else {
-            self.exact_value(out, dispatch.base)?;
+            self.operand(out, dispatch.base, false)?;
         }
         if let Some(vptr) = dispatch.vptr {
             if vptr == 0 {
@@ -1316,7 +1305,7 @@ impl Listing<'_, '_, '_> {
     pub fn dispatch_details(
         &self,
         out: &mut impl Write,
-        dispatch: &Dispatch<'_>,
+        dispatch: &Dispatch<'_, '_>,
     ) -> io::Result<()> {
         let offset = Offset(dispatch.offset.into());
         if let Some(vptr) = dispatch.vptr {
@@ -1331,7 +1320,7 @@ impl Listing<'_, '_, '_> {
         }
     }
 
-    fn loaded_field<'a>(&'a self, target: &'a Operand) -> Option<(&'a Operand, i64, Site)> {
+    fn loaded_field(&self, target: &Operand) -> Option<(&'a Operand, i64, Site)> {
         let Def {
             inst,
             lane: 0,
@@ -1647,12 +1636,13 @@ impl Listing<'_, '_, '_> {
             else if let Some(i) = resumes && let Op::Trap(reason) = trap_block.insts[i].op { reason }
             else { unreachable!("recognized guard") };
         if matches!(guard, Guard::Alignment { proved: true, .. }) { return Ok(()); }
+        let explicit_callback = trap_block.insts.len() > 1 && resumes.is_some();
         indent(out, depth)?;
         match guard {
             Guard::Alignment { ptr, bytes, .. } => {
                 write!(out, "require_aligned(")?;
                 self.operand(out, ptr, false)?;
-                write!(out, ", {bytes}); // trap[{reason}] ({mode})")?;
+                write!(out, ", {bytes})")?;
             }
             Guard::Mxcsr(captured) => {
                 write!(out, "require_default_mxcsr(")?;
@@ -1660,16 +1650,27 @@ impl Listing<'_, '_, '_> {
                 if self.values.def(base).is_none_or(|d| !matches!(d.inst.op, Op::ReadReg(..)))
                     || !self.register_current(base, site)
                 { self.operand(out, base, false)?; }
-                write!(out, "); // fp_control_state ({mode})")?;
+                write!(out, ")")?;
             }
-            Guard::Fault { cond, trap_on_true, reason } => {
+            Guard::Fault { cond, trap_on_true } => {
                 write!(out, "require(")?;
                 if trap_on_true { write!(out, "!(")?; }
                 self.operand(out, cond, false)?;
                 if trap_on_true { write!(out, ")")?; }
-                write!(out, "); // trap[{reason}] ({mode})")?;
+                write!(out, ")")?;
             }
         }
+        if explicit_callback {
+            write!(out, " else {{ // trap[{reason}] ({mode})")?;
+            self.guard_trace(out, n, trap, resumes, true)?;
+            writeln!(out)?;
+            self.instructions(out, index(trap.block), depth + 1)?;
+            self.term(out, index(trap.block), depth + 1)?;
+            indent(out, depth)?;
+            return writeln!(out, "}}");
+        }
+        if matches!(guard, Guard::Mxcsr(_)) { write!(out, "; // fp_control_state ({mode})")?; }
+        else { write!(out, "; // trap[{reason}] ({mode})")?; }
         self.guard_trace(out, n, trap, resumes, true)?;
         writeln!(out)
     }
@@ -2106,7 +2107,7 @@ impl Listing<'_, '_, '_> {
                 && claimed.iter().zip(emitted).filter(|&(now, before)| *now && !*before).count() == lp.members.len()
         };
         let condition = |cond: &Operand| self.values.small(cond).is_none();
-        if latch != n && !self.has_visible_instructions(n)
+        if latch != n && self.guards[n].is_none() && !self.has_visible_instructions(n)
             && let Term::BranchIf { cond, yes, no } = &self.body.blocks[n].term
             && condition(cond)
         {

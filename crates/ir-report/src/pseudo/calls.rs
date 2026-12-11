@@ -90,6 +90,23 @@ pub(super) fn indexed_callee<'a>(input: &'a Input<'_>, callee: Address) -> Optio
 pub(super) fn indexed_inputs<'a>(input: &'a Input<'_>, callee: Address) -> Option<&'a FunctionSummary> {
     indexed_callee(input, callee).filter(|row| index_registers_known(row))
 }
+/// Do not use a replacement or a different decode as an unconditional
+/// register transfer fact about an out-of-scope image body.
+fn indexed_transfer(input: &Input<'_>, row: &FunctionSummary) -> bool {
+    abi_elisions(input) && input.supplements.index.is_some_and(|index| index.matches_canonical_register_contract(input))
+        && !row.declared && !row.declared_here && !row.proved_receipt && !row.proved_receipt_here && !row.linked_library
+}
+
+pub(super) fn indexed_closed_transfer(input: &Input<'_>, row: &FunctionSummary) -> bool {
+    indexed_transfer(input, row) && index_registers_known(row) && !row.local_unresolved
+        && row.effects_mode.is_none() && row.returns_mode.is_none()
+        && !row.effects.guarded && !row.effects.range_specialized
+        && !row.effects.trap && !row.effects.barrier && !row.effects.device_read && !row.effects.device_write
+        // A caller's row need not identify the premises of a transitive
+        // must-write inherited from a replacement. Certify live bodies or
+        // image leaves with a complete transfer inventory.
+        && row.calls.is_empty() && row.indirect_sites.as_ref().is_some_and(Vec::is_empty)
+}
 
 fn records_at<'a>(input: &'a Input<'_>, entry: Address, block: BlockId) -> impl Iterator<Item = &'a ir_index::IndirectRecord> {
     let source = input.provenance.get(&entry).and_then(|p| p.get(&Site::Term(block)))
@@ -190,7 +207,9 @@ impl CallArgs {
         self.target.is_some_and(|target| {
             effects.get(&target).is_some_and(|e| e.must_write_regs.contains(&reg))
                 || !input.functions.contains_key(&target)
-                    && indexed_inputs(input, target).is_some_and(|row| row.must_write_regs.contains(&reg.0))
+                    && indexed_callee(input, target).is_some_and(|row| {
+                        indexed_closed_transfer(input, row) && row.must_write_regs.contains(&reg.0)
+                    })
         })
     }
 }
@@ -208,7 +227,7 @@ fn modeled_fp_guard_leaf(input: &Input<'_>, entry: Address, body: &Function) -> 
             Term::Call { .. } => return false,
             Term::TrapExit(TrapReason::FpControlState) => {
                 return matches!(cfg.pred[n].as_slice(), [p] if matches!(matcher.guard(*p),
-                    Some((super::predicate::Guard::Mxcsr(_), trap, _, _)) if index(trap.block) == n));
+                    Some((super::predicate::Guard::Mxcsr(_), trap, _, None)) if index(trap.block) == n));
             }
             Term::TrapExit(_) => return false,
             Term::Return(_) | Term::IndirectJump { .. } | Term::Jump(_) | Term::BranchIf { .. } => {}
@@ -300,7 +319,9 @@ pub(super) fn call_evidence(
                 || abi_elisions(input) && !observes_host && e.trap && !e.unknown_call
                     && !e.unresolved_indirect && e.fixed_return.is_none()
                     && callee.zip(resident).is_some_and(|(addr, body)| modeled_fp_guard_leaf(input, addr, body)))
-                || indexed.is_some_and(index_registers_known));
+                // A trap row can witness inputs without covering what its
+                // callback observes. Keep that argument contract open.
+                || !observes_host && indexed.is_some_and(index_registers_known));
         let mut witnessed = BTreeSet::new();
         let mut extra_reads = BTreeSet::new();
         let mut direct_reads = BTreeSet::new();
@@ -339,7 +360,14 @@ pub(super) fn call_evidence(
                 snapshot_args.get_or_insert_with(Default::default).add(row);
             }
         };
-        if let Some(callee) = callee { add(callee, indexed, &mut witnessed, &mut direct_reads, &mut extra_reads); }
+        if let Some(callee) = callee {
+            let reads = if indexed.is_some_and(|row| !indexed_transfer(input, row)) {
+                &mut candidate_reads
+            } else {
+                &mut direct_reads
+            };
+            add(callee, indexed, &mut witnessed, reads, &mut extra_reads);
+        }
         if !known {
             for addr in indirect_records(input, entry, block, tails[n])
                 .filter(|r| r.completeness != Completeness::Open)
@@ -461,7 +489,7 @@ fn preparations(
     ports
 }
 
-impl Listing<'_, '_, '_> {
+impl<'a> Listing<'a, '_, '_> {
 
     fn indirect_records(&self, n: usize) -> impl Iterator<Item = &ir_index::IndirectRecord> {
         let block = BlockId(n as u32);
@@ -470,6 +498,17 @@ impl Listing<'_, '_, '_> {
         records_at(self.input, self.entry, block)
             .filter(move |r| strict && matches!(r.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall))
             .chain((!strict).then(|| indirect_records(self.input, self.entry, block, tail)).into_iter().flatten())
+    }
+
+    pub(super) fn call_dispatch(&self, n: usize, term: &Term) -> Option<super::render::Dispatch<'a, '_>> {
+        let target = match term {
+            Term::Call { target, .. } if destination(term).is_none() => target,
+            Term::IndirectJump { target, .. } if self.mechanics.tails.get(n) == Some(&true) => target,
+            Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } | Term::IndirectJump { .. }
+            | Term::Return(_) | Term::TrapExit(_) => return None,
+        };
+        let slot = self.indirect_records(n).find_map(|r| r.evidence.slot);
+        self.dispatch(target, Site::Term(BlockId(n as u32)), slot)
     }
 
     fn plumbing(&self, reg: RegId) -> bool {
@@ -529,7 +568,7 @@ impl Listing<'_, '_, '_> {
         self.call_args[n].kills(self.input, self.effects, reg)
     }
 
-    pub(super) fn plan_call_outputs(&mut self, observations: FlagObservations<'_>, hidden: &[bool]) {
+    pub(super) fn plan_call_outputs(&mut self, observations: FlagObservations<'_>, hidden: &[bool], callbacks: &[bool]) {
         if !self.body.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })) { return; }
         // Candidate ports and suspected ABI lanes keep preparations live,
         // but do not claim that a preceding call produced those values.
@@ -547,6 +586,10 @@ impl Listing<'_, '_, '_> {
             b.insts.iter().zip(&self.dead[n]).filter_map(|(inst, &dead)| {
                 if !dead && let Op::ReadReg(r, _) = inst.op { Some(r) } else { None }
             }).chain(self.call_args[n].regs.iter().map(|a| a.reg))
+                // Open exact callees can have positive input witnesses even
+                // when their rendered argument list is incomplete.
+                .chain(self.call_args[n].direct_reads.iter().copied())
+                // Raw demand includes candidate-only and hidden input lanes.
                 .chain(self.call_args[n].extra_reads.iter().copied())
                 .chain(self.mechanics.returns[n].iter().flatten().filter_map(|r| match r {
                     super::mechanics::ReturnValue::Reg(r, _) => Some(*r),
@@ -576,20 +619,20 @@ impl Listing<'_, '_, '_> {
                 let kill = matches!(b.term, Term::Call { .. }) && call.kills(self.input, self.effects, reg);
                 let returns = matches!(b.term, Term::Return(_)) || self.mechanics.returns[n].is_some();
                 let tail_passes = self.mechanics.tails[n] && !call.kills(self.input, self.effects, reg);
-                let read = !hidden[n] && ((returns || tail_passes) && observed(reg)
+                let read = callbacks[n] || !hidden[n] && ((returns || tail_passes) && observed(reg)
                     || self.mechanics.returns[n].iter().flatten().any(|r| matches!(r, super::mechanics::ReturnValue::Reg(r, _) if *r == reg))
-                    || transfer && (call.known && call.direct_reads.contains(&reg) || call.observes_host
+                    || transfer && (call.direct_reads.contains(&reg) || call.observes_host
                         || mxcsr(self.input, reg) && target.is_some()
                             && observations.reads.observes_mxcsr_status(self.entry, BlockId(n as u32), target))
                     || matches!(b.term, Term::TrapExit(_))
                     || matches!(b.term, Term::IndirectJump { .. }) && !returns && !self.mechanics.tails[n]);
                 let read = if read { DIRECT_WITNESSED }
-                    else if transfer && (call.candidate_reads.contains(&reg) || call.direct_reads.contains(&reg)) { CANDIDATE_WITNESSED }
+                    else if transfer && call.candidate_reads.contains(&reg) { CANDIDATE_WITNESSED }
                     else if transfer && call.reads(self.input, reg) { IMPLICIT }
                     else { 0 };
                 let mut state = (read, kill);
                 for (inst, &dead) in b.insts.iter().zip(&self.dead[n]).rev() {
-                    if dead && !(matches!(b.term, Term::Jump(_)) && matches!(inst.op, Op::Trap(_))) { continue; }
+                    if dead { continue; }
                     if matches!(inst.op, Op::ReadReg(r, _) if r == reg) {
                         state.0 = DIRECT_WITNESSED;
                     } else if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
@@ -598,27 +641,14 @@ impl Listing<'_, '_, '_> {
                         state.0 |= DIRECT_WITNESSED;
                     }
                 }
-                let preservation = if matches!(b.term, Term::Call { .. }) {
-                    call_preservation(self.input, self.entry, BlockId(n as u32), &b.term, reg)
-                } else { Preservation::Proved };
-                (state.0, state.1, preservation)
+                state
             }).collect();
             while let Some(n) = work.pop_front() {
                 queued[n] = false;
-                let (read, kill, preservation) = transfer[n];
+                let (read, kill) = transfer[n];
                 let before = if kill { read } else {
                     self.body.blocks[n].term.edges().enumerate().filter(|(i, _)| feasible(n, *i))
-                        .fold(read, |mask, (_, edge)| {
-                            let next = live[index(edge.block)];
-                            // A later may-clobber can supply the observed value
-                            // itself. Retain the older value's possible demand
-                            // without promoting it to a direct output witness.
-                            mask | if matches!(preservation, Preservation::Proved | Preservation::Assumed) {
-                                next
-                            } else if next & DIRECT_WITNESSED != 0 {
-                                (next & !DIRECT_WITNESSED) | CANDIDATE_WITNESSED
-                            } else { next }
-                        })
+                        .fold(read, |mask, (_, edge)| mask | live[index(edge.block)])
                 };
                 if std::mem::replace(&mut live[n], before) == before { continue; }
                 for &p in &self.cfg.pred[n] {
@@ -630,7 +660,7 @@ impl Listing<'_, '_, '_> {
                 let demand = live[index(continuation.block)];
                 if !feasible(n, 0) || demand == 0 { continue; }
                 let target = self.call_args[n].target;
-                let preservation = transfer[n].2;
+                let preservation = call_preservation(self.input, self.entry, BlockId(n as u32), &b.term, reg);
                 let proved = preservation == Preservation::Proved
                     || target.is_some_and(|target| self.effects.get(&target).is_some_and(|e| e.preserves(reg)));
                 // A folded assignment still writes the register at the call.
@@ -728,11 +758,7 @@ impl Listing<'_, '_, '_> {
             .filter(|r| r.failure.is_none());
         let signature = call.map(|c| &c.signature);
         let live = callee.and_then(|c| self.effects.get(&c));
-        let dispatch = if direct.is_none() {
-            self.dispatch(target, site, records().find_map(|r| r.evidence.slot))
-        } else {
-            None
-        };
+        let dispatch = self.call_dispatch(n, term);
         if !self.opts.strict {
             let args = &self.call_args[n];
             if self.mechanics.tails[n] { write!(out, "return tail_call ")?; }

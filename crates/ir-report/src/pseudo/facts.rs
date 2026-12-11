@@ -252,11 +252,13 @@ impl CallFlagReads {
                     input, entry, body, values: &values, cfg: cfg.get_or_init(|| Cfg::new(body)),
                 }, n);
                 if explicit_exit { sites.insert(Site::Term(id)); }
-                if trap_exit && !explicit_exit {
-                    // This terminal guard omits its register snapshot, including
-                    // a bundled trap instruction. A resuming guard still observes.
-                    continue;
-                }
+                // A `require` spelling hides the arm, not its callback.
+                // Only an independently discharged guard is unreachable.
+                if trap_exit && !explicit_exit && cfg.get().is_some_and(|cfg| {
+                    let matcher = Match { input, entry, body, values: &values, cfg };
+                    cfg.pred[n].iter().any(|&p| matches!(matcher.guard(p),
+                        Some((Guard::Alignment { proved: true, .. }, trap, _, _)) if trap.block == id))
+                }) { continue; }
                 sites.extend(b.insts.iter().enumerate().filter_map(|(i, inst)| {
                     observes_snapshot(input, &values, inst).then_some(Site::Inst(id, i))
                 }));
@@ -316,6 +318,15 @@ impl CallFlagReads {
     pub fn observes_call(&self, entry: Address, block: BlockId, target: Option<Address>) -> bool {
         self.host_call_sites.contains(&(entry, block))
             || target.is_some_and(|target| self.host_observers.contains(&target))
+    }
+
+    pub fn observes_at(&self, owner: Address, site: Site) -> bool {
+        self.snapshots.get(&owner).is_some_and(|sites| sites.contains(&site))
+    }
+
+    pub fn hidden_callback(&self, owner: Address, block: BlockId, insts: &[Inst]) -> bool {
+        insts.iter().enumerate().any(|(i, inst)| matches!(inst.op, Op::Trap(_))
+            && self.observes_at(owner, Site::Inst(block, i)))
     }
 
     pub fn observes_mxcsr_status(&self, owner: Address, block: BlockId, callee: Option<Address>) -> bool {
@@ -727,7 +738,7 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
                         local_observer = true;
                         cross_call |= explicit_trap(Site::Term(id));
                     }
-                    for (i, inst) in block.insts.iter().enumerate() {
+                    for inst in &block.insts {
                         if matches!(inst.op, Op::Fp(_)) {
                             let values = values.get_or_init(|| Values::new(body));
                             let observes = observes_snapshot(input, values, inst);
@@ -736,7 +747,9 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
                             cross_call |= invalid_mode || !abi_elisions(input) && observes;
                         } else if input.memory.register_effect(&inst.op) != RegisterEffect::Preserve {
                             local_observer = true;
-                            cross_call |= !matches!(inst.op, Op::Trap(_)) || explicit_trap(Site::Inst(id, i));
+                            // Unlike a bare lifted TrapExit, Op::Trap invokes
+                            // the host, even for an FP control-state check.
+                            cross_call = true;
                         }
                     }
                 }
@@ -768,12 +781,9 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
         while let Some(entry) = work.pop() {
             let Some(row) = index.summary(entry) else { continue; };
             let e = &row.effects;
-            // Under the ABI premise, a callee's machine fault does not observe
-            // the caller's private frame or volatile flags. Barriers and device
-            // accesses remain observers; outside that premise traps do too.
-            if e.barrier || e.device_read || e.device_write || (!abi_elisions(input) && e.trap) {
+            // V19 does not distinguish an opaque callback from a bare exit.
+            if e.barrier || e.device_read || e.device_write || e.trap {
                 observers.insert(entry);
-                continue;
             }
             let sites = row.indirect_sites.iter().flatten().filter(|site| {
                 matches!(site.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall)
@@ -990,7 +1000,7 @@ pub(super) fn flag_writes(
     entry: Address,
     observations: FlagObservations<'_>,
     hidden: &[bool],
-    tails: &[bool], calls: &[CallArgs],
+    callbacks: &[bool], tails: &[bool], calls: &[CallArgs],
 ) -> Vec<Vec<bool>> {
     let pass = Transfer::default();
     let abi_return = Transfer {
@@ -1034,11 +1044,10 @@ pub(super) fn flag_writes(
     let transfers: Vec<_> = body
         .blocks
         .iter()
-        .zip(&terms).zip(hidden)
-        .map(|((b, &term), &hidden)| {
-            if hidden { term } else {
-                b.insts.iter().rev().fold(term, |acc, inst| inst_transfer(inst).then(acc))
-            }
+        .zip(&terms).zip(hidden.iter().zip(callbacks))
+        .map(|((b, &term), (&hidden, &callback))| {
+            if hidden && !callback { term }
+            else { b.insts.iter().rev().fold(term, |acc, inst| inst_transfer(inst).then(acc)) }
         })
         .collect();
     let successors = |n: usize, live: &[u8]| {
@@ -1069,7 +1078,9 @@ pub(super) fn flag_writes(
         .iter()
         .enumerate()
         .map(|(n, b)| {
-            if hidden[n] { return vec![true; b.insts.len()]; }
+            if hidden[n] && !callbacks[n] {
+                return vec![true; b.insts.len()];
+            }
             let mut after = terms[n].before(successors(n, &live));
             let mut dead = vec![false; b.insts.len()];
             for (i, inst) in b.insts.iter().enumerate().rev() {

@@ -13,7 +13,6 @@ pub(super) struct Mechanics<'a> {
     pub reads: BTreeSet<Site>,
     pub spilled: BTreeSet<RegId>,
     pub tails: Vec<bool>,
-    pub scratch_results: BTreeSet<(BlockId, RegId)>,
 }
 
 #[derive(Clone, Copy)]
@@ -148,7 +147,6 @@ impl<'a> Mechanics<'a> {
     #[allow(clippy::too_many_arguments, reason = "borrowed frame and rendering facts")]
     pub fn plan(input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg,
         values: &Values<'a>, dead: &mut [Vec<bool>], host_observed: bool, tails: Vec<bool>, calls: &[CallArgs],
-        observed: Option<&BTreeSet<RegId>>,
     ) -> Self {
         let mut plan = Self {
             returns: vec![None; body.blocks.len()],
@@ -156,7 +154,6 @@ impl<'a> Mechanics<'a> {
             reads: BTreeSet::new(),
             spilled: BTreeSet::new(),
             tails,
-            scratch_results: BTreeSet::new(),
         };
         let frame = input.analysis.frames.get(&entry);
         let provenance = input.provenance.get(&entry);
@@ -182,35 +179,8 @@ impl<'a> Mechanics<'a> {
             let returning = frame.and_then(|f| f.machine_returns.get(&id));
             if let Some(ret) = returning {
                 let mut results = Vec::new();
-                // A last write is not by itself evidence for a second result.
-                // In particular, register promotion can leave the same SSA
-                // value both in a scratch lane and in the primary result slice.
-                let mut primary_slice = BTreeSet::new();
-                let mut work = Vec::new();
-                if elide && (abi.results.len() > 1 || abi.fp_results.len() > 1) {
-                    work.extend(abi.results.first().into_iter().chain(abi.fp_results.first())
-                        .filter_map(|&reg| result_write(input, block, reg))
-                        .map(|(i, _)| &block.insts[i].args[0]));
-                }
-                while let Some(arg) = work.pop() {
-                    if let Some(id) = value(arg) && primary_slice.insert(id) && let Some(def) = values.def(arg) {
-                        if let Op::ReadReg(reg, width) = def.inst.op
-                            && let Some(source) = super::facts::reaching(input, body, cfg, def.site, reg, width)
-                        {
-                            work.push(source);
-                        }
-                        work.extend(&def.inst.args);
-                    }
-                }
                 for reg in abi.all_result_registers().filter(|&reg| Some(reg) != ret.scratch) {
                     if let Some((i, _)) = result_write(input, block, reg) {
-                        let secondary = abi.results.first() != Some(&reg) && abi.fp_results.first() != Some(&reg);
-                        if elide && secondary && !observed.is_some_and(|regs| regs.contains(&reg))
-                            && value(&block.insts[i].args[0]).is_some_and(|id| primary_slice.contains(&id))
-                        {
-                            plan.scratch_results.insert((id, reg));
-                            continue;
-                        }
                         results.push(ReturnValue::Expr(&block.insts[i].args[0]));
                         if elide && block.insts[i + 1..].iter().all(|other| {
                             !matches!(other.op, Op::ReadReg(r, _) if r == reg)
@@ -380,18 +350,18 @@ impl<'a> Mechanics<'a> {
             for &site in writes.get(&(reg, width)).into_iter().flatten() {
                 let Site::Inst(block, i) = site else { unreachable!() };
                 let mut local = HashMap::<ValueId, usize>::new();
-                let mut work = vec![(&inst(site).args[0], site)];
+                let mut work = vec![(&inst(site).args[0], site, true)];
                 let mut read_slot = false;
                 let mut proved = true;
                 let mut fuel = 128usize;
-                while let Some((arg, site)) = work.pop() {
+                while let Some((arg, site, untouched)) = work.pop() {
                     let Some(id) = value(arg).filter(|_| fuel != 0) else { proved = false; break; };
                     fuel -= 1;
                     if let Some(def) = values.def(arg) {
                         if web_load(def) {
                             *local.entry(id).or_default() += 1;
                             read_slot = true;
-                        } else if def.inst.op != Op::ReadReg(reg, width) || !at_entry(def.site) || !at_entry(site) {
+                        } else if !untouched || def.inst.op != Op::ReadReg(reg, width) || !at_entry(def.site) || !at_entry(site) {
                             proved = false;
                             break;
                         }
@@ -399,10 +369,15 @@ impl<'a> Mechanics<'a> {
                         let count = local.entry(id).or_default();
                         *count += 1;
                         if *count > 1 { proved = false; break; }
+                        // Following a phi backwards changes the use site to an
+                        // incoming edge. Carry the proof for the skipped suffix;
+                        // an entry-value operand is not an implicit restore.
+                        let untouched = untouched && untouched_from_param(input, body, cfg, dest, site, reg,
+                            |block, term| call_preserves(input, entry, block, term, reg));
                         work.extend(cfg.pred[dest].iter().flat_map(|&p| {
                             let pred = &body.blocks[p];
                             pred.term.edges().filter(move |edge| index(edge.block) == dest)
-                                .map(move |edge| (&edge.args[lane], Site::Inst(BlockId(p as u32), pred.insts.len())))
+                                .map(move |edge| (&edge.args[lane], Site::Inst(BlockId(p as u32), pred.insts.len()), untouched))
                         }));
                     } else {
                         proved = false;
@@ -431,6 +406,32 @@ impl<'a> Mechanics<'a> {
             }
         }
     }
+}
+
+fn untouched_from_param(
+    input: &Input<'_>, body: &Function, cfg: &Cfg, parameter: usize, site: Site, reg: RegId,
+    preserves: impl Fn(BlockId, &Term) -> bool,
+) -> bool {
+    let Site::Inst(end, at) = site else { return false; };
+    if !cfg.dominates(parameter, index(end)) { return false; }
+    let mut work = vec![(index(end), at)];
+    let mut seen = BTreeSet::new();
+    while let Some((n, end)) = work.pop() {
+        if !seen.insert((n, end)) { continue; }
+        let b = &body.blocks[n];
+        if b.insts[..end].iter().any(|inst| {
+            matches!(inst.op, Op::WriteReg(r, _) if r == reg)
+                || input.memory.register_effect(&inst.op) == RegisterEffect::Clobber
+        }) || end == b.insts.len() && matches!(b.term, Term::Call { .. })
+            && !preserves(BlockId(n as u32), &b.term)
+        {
+            return false;
+        }
+        if n != parameter {
+            work.extend(cfg.pred[n].iter().map(|&p| (p, body.blocks[p].insts.len())));
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments, reason = "borrowed frame and corridor facts")]
@@ -564,30 +565,32 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
         if input.analysis.closed_writes.contains_key(&callee) { return Preservation::Clobbered; }
         if let Some(body) = input.functions.get(&callee) {
             if returning_clobber(input, callee, body, reg, &mut pending) { return Preservation::Clobbered; }
-        } else if super::calls::indexed_inputs(input, callee).is_some_and(|row| {
-            // Open rows' write sets do not separate restores from clobbers.
-            !row.preserved.contains(&reg.0) && (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0))
-        }) {
-            return Preservation::Clobbered;
+        } else if let Some(row) = super::calls::indexed_inputs(input, callee) {
+            if snapshot_preserves(input, row, reg) { continue; }
+            if row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0) {
+                return Preservation::Clobbered;
+            }
+            // A wrapper's frame-restore set can hide the child write even
+            // from its signature. Scan the known callees for contradictions
+            // before conceding the ABI preservation assumption.
+            pending.extend(row.calls.iter().map(|edge| Address::from(edge.target)));
+            pending.extend(row.indirect_sites.iter().flatten()
+                .filter(|site| site.completeness != ir_index::Completeness::Open)
+                .flat_map(|site| site.targets.iter().copied().map(Address::from)));
         }
     }
     Preservation::Assumed
 }
 
 fn snapshot_preserves(input: &Input<'_>, row: &ir_index::FunctionSummary, reg: RegId) -> bool {
-    if row.unmodeled || row.unmodeled_here { return false; }
-    if row.preserved.contains(&reg.0) { return true; }
-    // V19 lists proved restores, not all untouched lanes. Only a closed,
-    // effect-free leaf with a proved stack return has a complete data
-    // may-write set: no opaque event can clear it and the return excludes
-    // no data scratch register. A trap bit alone cannot distinguish
-    // terminal machine guards from resuming register-clobbering callbacks.
-    matches!(input.abi.return_address, ReturnAddress::Stack { .. })
+    // V19 serializes the ABI-based local frame restore set, not the
+    // interprocedural returning-write proof. Only a closed leaf with a full
+    // transfer inventory avoids assuming that an intervening call preserves
+    // a register. A stack return also has no hidden return-token scratch lane.
+    super::calls::indexed_closed_transfer(input, row)
+        && matches!(input.abi.return_address, ReturnAddress::Stack { .. })
         && reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter
-        && row.machine_returns != 0 && row.calls.is_empty()
-        && row.indirect_sites.as_ref().is_some_and(Vec::is_empty)
-        && !row.effects.trap && !row.effects.barrier && !row.effects.device_read && !row.effects.device_write
-        && !row.effects.unknown_call && !row.effects.unresolved_indirect
+        && row.machine_returns != 0
         && !row.outputs.contains(&reg.0) && !row.must_write_regs.contains(&reg.0)
 }
 

@@ -571,10 +571,11 @@ last:
     );
     assert!(
         !flat.contains("proved: 16B")
-            && flat.contains("require_aligned(") && flat.contains(", 16); // trap[2] (exits)"),
+            && flat.contains("require_aligned(") && flat.contains(", 16) else { // trap[2] (exits)"),
         "{flat}"
     );
     assert!(flat.contains("@0x1010 @0x1011"), "{flat}");
+    assert!(flat.contains("cf:bv1 = 0x1:bv1;\n      trap[2]();\n      trap_exit[2];"), "{flat}");
     let strict = fixture.show(true);
     assert!(!strict.contains("require_") && !strict.contains("proved: 16B"));
     assert!(
@@ -1150,8 +1151,15 @@ fn computed_call_to_snapshot_only_host_observer_keeps_carry() {
 }
 
 fn observer_index(functions: Vec<FunctionSummary>) -> CalleeIndex {
+    observer_index_with_contract("canonical", "fixture", functions)
+}
+
+fn observer_index_with_contract(view: &str, origin: &str, functions: Vec<FunctionSummary>) -> CalleeIndex {
     let snapshot = Index {
-        header: Header { sha1: DIGEST.into(), isa: "x86".into(), abi: "win64".into(), ..Default::default() },
+        header: Header {
+            sha1: DIGEST.into(), isa: "x86".into(), abi: "win64".into(), view: view.into(),
+            contracts: vec![origin.into(), "frame=AbiPrivateLocals; memory=Normal; discovery machine-return recognition is ABI-conditional".into()],
+        },
         functions,
         ..Default::default()
     };
@@ -1168,25 +1176,26 @@ fn observer_site(source: u64, kind: SiteKind, targets: &[Address]) -> IndirectRe
 }
 
 #[test]
-fn snapshot_only_trap_preserves_caller_spill_and_carry_only_without_abi_elisions() {
+fn snapshot_only_trap_can_observe_caller_spill_and_carry_without_callback_coverage() {
     let fixture = indexed_spill_caller();
     let index = observer_index(vec![FunctionSummary {
         entry: CALLEE.into(),
         effects: ir_index::EffectFlags { trap: true, ..Default::default() },
         ..Default::default()
     }]);
-    for (frame, strict, keep) in [
-        (FrameContract::AbiPrivateLocals, false, false),
-        (FrameContract::StrictFlatMemory, false, true),
-        (FrameContract::AbiPrivateLocals, true, true),
+    for (frame, strict) in [
+        (FrameContract::AbiPrivateLocals, false),
+        (FrameContract::StrictFlatMemory, false),
+        (FrameContract::AbiPrivateLocals, true),
     ] {
         let text = fixture.render_frame(
             &PseudoOptions { strict, ..PseudoOptions::default() },
             MemoryContract::Normal, None, Some(&index), frame,
         );
-        assert_eq!(spill_store_at(&text, "@0x1008"), keep, "{text}");
+        assert!(spill_store_at(&text, "@0x1008"), "{text}");
         let carry = if strict { "write_reg[cf, bv1] 1:bv1;" } else { "cf:bv1 = 0x1:bv1;" };
-        assert_eq!(text.contains(carry), keep, "{text}");
+        assert!(text.contains(carry), "{text}");
+        if !strict { assert!(text.contains("open call: arity unproved"), "{text}"); }
     }
 }
 
@@ -3596,7 +3605,7 @@ fn spill_store_at(text: &str, pc: &str) -> bool {
 }
 
 #[test]
-fn snapshot_can_prove_a_volatile_lane_preserved_even_if_it_traps() {
+fn indexed_leaf_preservation_requires_closed_nonobserving_coverage() {
     let f = Fixture::new("fn @caller() -> bv64 {
 entry:
     call 0:bv32, 0x2000:bv64, next
@@ -3604,27 +3613,28 @@ next:
     %x: bv64 = read_reg[1, bv64]
     ret %x
 }");
-    for (saved, unmodeled, failure, keeps_entry) in [
-        (true, false, false, true), (true, true, false, false),
-        (true, false, true, false), (false, false, false, false),
+    for (trap, unmodeled, failure, keeps_entry) in [
+        (false, false, false, true), (true, false, false, false),
+        (false, true, false, false), (false, false, true, false),
     ] {
         let index = observer_index(vec![FunctionSummary {
             entry: CALLEE.into(), name: "target".into(),
             failure: failure.then(|| "failed".into()), unmodeled,
-            preserved: if saved { vec![1] } else { vec![] },
+            preserved: vec![1],
             machine_returns: 1, indirect_sites: Some(vec![]),
-            effects: ir_index::EffectFlags { trap: true, ..Default::default() },
+            effects: ir_index::EffectFlags { trap, ..Default::default() },
             ..Default::default()
         }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("ABI inputs: rcx"), keeps_entry, "{text}");
         assert_eq!(text.contains("return (entry_rcx:bv64);"), keeps_entry, "{text}");
         assert_eq!(text.lines().any(|line| line.trim_start().starts_with("rcx = ")), !keeps_entry, "{text}");
+        if keeps_entry { assert!(text.contains("rest on the matched canonical snapshot"), "{text}"); }
     }
 }
 
 #[test]
-fn secondary_return_requires_an_independent_value_or_a_caller_witness() {
+fn secondary_return_remains_a_lane_even_when_it_feeds_the_primary_result() {
     let abi = Abi { results: &[RegId(0), RegId(2)], ..ABI };
     let body = "fn @callee(%x: bv64) -> () {
 entry:
@@ -3640,9 +3650,9 @@ entry:
 }";
     let render = |f: &Fixture| f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
         (FrameContract::AbiPrivateLocals, &abi));
-    for (src, tuple) in [("%secondary", false), ("%x", true)] {
+    for src in ["%secondary", "%x"] {
         let text = render(&Fixture::new(&body.replace("SOURCE", src)));
-        assert_eq!(text.contains("return ("), tuple, "{text}");
+        assert!(text.lines().any(|line| line.trim_start().starts_with("return (") && line.contains(", ")), "{text}");
         assert!(!text.contains("rdx:bv64 ="), "{text}");
     }
     let indexed_caller = observer_index(vec![FunctionSummary { entry: CALLEE.into(), calls: vec![
@@ -3653,7 +3663,7 @@ entry:
         &PseudoOptions::default(), MemoryContract::Normal, None, Some(&indexed_caller),
         (FrameContract::AbiPrivateLocals, &abi),
     );
-    assert!(indexed.contains("rdx:bv64 =") && !indexed.contains("return ("), "{indexed}");
+    assert!(indexed.contains("return (") && !indexed.contains("rdx:bv64 ="), "{indexed}");
     let mut f = Fixture::new("fn @caller() -> bv64 {
 entry:
     call 0:bv32, 0x2000:bv64, next
@@ -3664,6 +3674,15 @@ next:
     f.functions.insert(CALLEE, parse(&body.replace("SOURCE", "%secondary")).unwrap());
     let text = render(&f);
     assert!(text.contains("rdx = callee(") && text.contains("return ("), "{text}");
+    f.functions.insert(ENTRY, parse("fn @caller() -> bv64 {
+entry:
+    call 0:bv32, 0x2000:bv64, next
+next:
+    %first: bv64 = read_reg[0, bv64]
+    ret %first
+}").unwrap());
+    let text = render(&f);
+    assert!(!text.contains("rdx = callee(") && text.contains("return ("), "{text}");
 }
 
 #[test]
@@ -3791,5 +3810,279 @@ done(%restore: bv64):
 }}")).pc(inst(2, 0), ENTRY.pc + 8).show(false);
         assert_eq!(spill_store_at(&text, "@0x1008"), !elides, "{text}");
         assert_eq!(text.contains("rbx:bv64 ="), !elides, "{text}");
+    }
+}
+
+#[test]
+fn indexed_wrapper_local_restore_cannot_disprove_a_child_clobber() {
+    let f = Fixture::new("fn @caller() -> bv64 {
+entry:
+    call 0:bv32, 0x2000:bv64, next
+next:
+    %saved: bv64 = read_reg[3, bv64]
+    ret %saved
+}");
+    let child = address(0x3000);
+    let index = observer_index(vec![
+        FunctionSummary {
+            entry: CALLEE.into(), name: "wrapper".into(), preserved: vec![3],
+            machine_returns: 1, indirect_sites: Some(vec![]), calls: vec![ir_index::CallEdge {
+                target: child.into(), kind: ir_index::EdgeKind::Direct, source: CALLEE.into(),
+                reads: None, location: None, args: vec![],
+            }], ..Default::default()
+        },
+        FunctionSummary {
+            entry: child.into(), outputs: vec![3], must_write_regs: vec![3], ..Default::default()
+        },
+    ]);
+    let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(text.contains("rbx = wrapper(") && !text.contains("assumed preserved: rbx"), "{text}");
+}
+
+#[test]
+fn synthesized_tail_return_keeps_secondary_lane_unless_definitely_overwritten() {
+    let abi = Abi { results: &[RegId(0), RegId(2)], ..ABI };
+    let mut f = Fixture::new("fn @wrapper() -> () {
+entry:
+    write_reg[2, bv64] 9:bv64
+    call 0:bv32, 0x2000:bv64, done
+done:
+    ret
+}").source(term(0), ENTRY.pc, &[0xeb, 0]).source(term(1), ENTRY.pc, &[0xeb, 0]);
+    for (second_write, keep) in [("", true), ("write_reg[2, bv64] 12:bv64", false)] {
+        f.functions.insert(CALLEE, parse(&format!("fn @tail() -> () {{
+entry:
+    write_reg[0, bv64] 42:bv64
+    {second_write}
+    ret
+}}")).unwrap());
+        let text = f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
+            (FrameContract::AbiPrivateLocals, &abi));
+        assert_eq!(text.contains("rdx:bv64 = 0x9:bv64;"), keep, "{text}");
+    }
+}
+
+#[test]
+fn folded_terminal_callback_observes_callee_flag_and_undefined_input() {
+    let mut f = Fixture::new("fn @producer() -> () {
+entry:
+    %u: bv16 = read_input[0, bv16]
+    %bit: bv1 = extract[0, bv1] %u
+    write_reg[17, bv1] %bit
+    ret
+}").source(inst(0, 0), ENTRY.pc, &[0x85, 0xc0]);
+    for (callback, observes) in [("trap[7]", true), ("", false)] {
+        f.functions.insert(CALLEE, parse(&format!("fn @caller(%bad: bv1) -> () {{
+entry:
+    call 0:bv32, 0x1000:bv64, test
+test:
+    br_if %bad, fault, done
+fault:
+    {callback}
+    trap_exit[7]
+done:
+    ret
+}}")).unwrap());
+        let text = f.show(false);
+        assert!(text.contains("require("), "{text}");
+        for observed in ["cf = producer(", "cf:bv1 = ", "= read_input[0, bv16]()"] {
+            assert_eq!(text.contains(observed), observes, "{text}");
+        }
+    }
+}
+
+#[test]
+fn exact_open_callee_witness_binds_preceding_output_in_live_and_indexed_bodies() {
+    let mut f = Fixture::new("fn @caller() -> () {
+entry:
+    call 0:bv32, 0x2000:bv64, next
+next:
+    call 0:bv32, 0x3000:bv64, done
+done:
+    ret
+}");
+    f.functions.insert(CALLEE, parse("fn @producer() -> () {
+entry:
+    write_reg[2, bv64] 9:bv64
+    ret
+}").unwrap());
+    let consumer = address(0x3000);
+    let index = observer_index(vec![FunctionSummary {
+        entry: consumer.into(), name: "consumer".into(), inputs: vec![2],
+        effects: ir_index::EffectFlags { unknown_call: true, ..Default::default() },
+        ..Default::default()
+    }]);
+    let indexed = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    f.functions.insert(consumer, parse("fn @consumer(%target: bv64) -> () {
+entry:
+    %payload: bv64 = read_reg[2, bv64]
+    %addr: bv64 = read_reg[1, bv64]
+    write_mem[bv64, le, align=1] %addr, %payload
+    call 0:bv32, %target, done
+done:
+    ret
+}").unwrap());
+    for text in [indexed, f.show(false)] {
+        assert!(text.contains("rdx = producer("), "{text}");
+        assert!(text.lines().any(|line| line.contains("consumer(") && line.contains("arity unproved")), "{text}");
+    }
+}
+
+#[test]
+fn only_definite_call_overwrite_kills_direct_continuation_demand() {
+    let mut f = Fixture::new("fn @caller() -> bv64 {
+entry:
+    call 0:bv32, 0x2000:bv64, next
+next:
+    call 0:bv32, 0x3000:bv64, done
+done:
+    %result: bv64 = read_reg[2, bv64]
+    ret %result
+}");
+    f.functions.insert(CALLEE, parse("fn @producer() -> () {
+entry:
+    write_reg[2, bv64] 9:bv64
+    ret
+}").unwrap());
+    for (other, possible_forward) in [("", true), ("write_reg[2, bv64] 17:bv64", false)] {
+        f.functions.insert(address(0x3000), parse(&format!("fn @relay(%sometimes: bv1) -> () {{
+entry:
+    br_if %sometimes, overwrite, other
+overwrite:
+    write_reg[2, bv64] 42:bv64
+    ret
+other:
+    {other}
+    ret
+}}")).unwrap());
+        let text = f.show(false);
+        assert_eq!(text.contains("rdx = producer("), possible_forward, "{text}");
+        assert!(text.contains("rdx = relay("), "{text}");
+    }
+}
+
+#[test]
+fn indexed_overwrite_cannot_elide_live_preparation_under_mismatched_premises() {
+    let f = Fixture::new("fn @caller() -> bv64 {
+entry:
+    write_reg[1, bv64] 9:bv64
+    call 0:bv32, 0x2000:bv64, done
+done:
+    %value: bv64 = read_reg[1, bv64]
+    ret %value
+}");
+    for (replacement, view, origin, keep) in [
+        (0, "canonical", "fixture", false),
+        (1, "canonical", "fixture", true),
+        (2, "canonical", "fixture", true),
+        (3, "canonical", "fixture", true),
+        (4, "canonical", "fixture", true),
+        (5, "canonical", "fixture", true),
+        (0, "clean", "fixture", true),
+        (0, "canonical", "different decode assumptions", true),
+    ] {
+        let index = observer_index_with_contract(view, origin, vec![FunctionSummary {
+            entry: CALLEE.into(), must_write_regs: vec![1], outputs: vec![1],
+            indirect_sites: Some(vec![]),
+            declared: replacement == 1, declared_here: replacement == 2,
+            proved_receipt: replacement == 3, proved_receipt_here: replacement == 4,
+            linked_library: replacement == 5,
+            ..Default::default()
+        }]);
+        let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+        assert_eq!(text.contains("rcx:bv64 = 0x9:bv64;"), keep, "{text}");
+    }
+}
+
+#[test]
+fn named_private_vtable_load_does_not_orphan_its_captured_dispatch_base() {
+    let text = Fixture::new("fn @vcall(%out: bv64) -> () {
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %slot: bv64 = sub %sp, 8:bv64
+    %table: bv64 = read_mem[bv64, le, align=1] %slot
+    %method: bv64 = add %table, 16:bv64
+    %target: bv64 = read_mem[bv64, le, align=1] %method
+    write_mem[bv64, le, align=1] %out, 1:bv64
+    call 0:bv32, %target, done
+done:
+    ret
+}").show(false);
+    assert!(text.contains("= local_0;"), "{text}");
+    let (_, annotated) = text.split_once("captured dispatch: ").unwrap();
+    let (base, _) = annotated.split_once("->vtable_m8").unwrap();
+    assert!(if base.starts_with('%') { text.contains(&format!("{base}: bv64 =")) } else { base == "rsp:bv64" },
+        "{text}");
+}
+
+#[test]
+fn only_wholly_private_nonescaping_stack_bytes_get_slot_names() {
+    for (offset, transfer, private) in [
+        (8, "", true),
+        (1, "", false),
+        (8, "write_reg[1, bv64] %slot\n    call 0:bv32, 0x2000:bv64, done\ndone:", false),
+    ] {
+        let text = Fixture::new(&format!("fn @slot() -> bv64 {{
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %slot: bv64 = sub %sp, {offset}:bv64
+    write_mem[bv64, le, align=1] %slot, 42:bv64
+    {transfer}
+    %value: bv64 = read_mem[bv64, le, align=1] %slot
+    ret %value
+}}")).show(false);
+        assert_eq!(text.contains("local_0"), private, "{text}");
+        assert!(!text.contains("frame_0"), "{text}");
+        if !private { assert!(text.contains("*(bv64*)("), "{text}"); }
+    }
+}
+
+#[test]
+fn guarded_header_with_unconditional_backedge_never_branches_to_hidden_trap() {
+    let text = Fixture::new("fn @walk() -> () {
+entry:
+    jump loop
+loop:
+    %state: bv32 = read_reg[23, bv32]
+    %mask: bv32 = and %state, 0xffff9fc0:bv32
+    %ok: bv1 = eq %mask, 0x1f80:bv32
+    br_if %ok, step, fault
+step:
+    jump loop
+fault:
+    trap_exit[fp_control_state]
+}").show(false);
+    assert!(text.contains("require_default_mxcsr(") && text.contains("goto bb1;"), "{text}");
+    assert!(!text.contains("while (") && !text.contains("goto bb3;"), "{text}");
+}
+
+#[test]
+fn overwrite_after_bypass_phi_keeps_shared_spill_restore() {
+    for (overwrite, keep) in [("", false), ("write_reg[3, bv64] 65:bv64", true)] {
+        let f = Fixture::new(&format!("fn @shrink(%slow: bv1, %out: bv64) -> () {{
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %old: bv64 = read_reg[3, bv64]
+    %slot: bv64 = sub %sp, 8:bv64
+    br_if %slow, slow, fast(%old)
+fast(%entry_value: bv64):
+    {overwrite}
+    %visible: bv64 = read_reg[3, bv64]
+    write_mem[bv64, le, align=1] %out, %visible
+    jump done(%entry_value)
+slow:
+    write_mem[bv64, le, align=1] %slot, %old
+    write_reg[3, bv64] 77:bv64
+    %saved: bv64 = read_mem[bv64, le, align=1] %slot
+    jump done(%saved)
+done(%restore: bv64):
+    write_reg[3, bv64] %restore
+    ret
+}}")).pc(inst(2, 0), ENTRY.pc + 8);
+        let text = f.show(false);
+        assert_eq!(spill_store_at(&text, "@0x1008"), keep, "{text}");
+        if keep {
+            assert!(text.contains("rbx:bv64 = 0x41:bv64;") && text.contains("rbx:bv64 = %"), "{text}");
+        }
     }
 }

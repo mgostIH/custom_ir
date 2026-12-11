@@ -94,7 +94,7 @@ pub(super) enum Guard<'a> {
         proved: bool,
     },
     Mxcsr(&'a Operand),
-    Fault { cond: &'a Operand, trap_on_true: bool, reason: TrapReason },
+    Fault { cond: &'a Operand, trap_on_true: bool },
 }
 
 pub(super) struct Match<'a, 'f> {
@@ -312,7 +312,7 @@ impl<'a> Match<'a, '_> {
                 if resumes && matches!(guard, Guard::Alignment { proved: true, .. }) { continue; }
                 return Some((guard, trap, go, trap_inst));
             }
-            fallback.get_or_insert((Guard::Fault { cond, trap_on_true, reason }, trap, go, trap_inst));
+            fallback.get_or_insert((Guard::Fault { cond, trap_on_true }, trap, go, trap_inst));
         }
         fallback
     }
