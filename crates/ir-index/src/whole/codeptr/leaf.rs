@@ -68,6 +68,7 @@ pub(super) struct Answer {
     pub conditions: CodePtrConditions,
     pub(super) reason: &'static str,
     pub relay: Option<Relay>,
+    pub unchecked_membership: bool,
 }
 
 impl Runs {
@@ -262,8 +263,11 @@ impl Runs {
             && facts.register_only_receivers.binary_search(&site.block).is_err()
         {
             CONDITIONAL_REASON
-        } else if unchecked_membership { MIXED_REASON } else { REASON };
-        Some(Answer { target, writer: witness(writer, slot, target), conditions, reason, relay: from })
+        } else if receiver == DispatchReceiver::Entry {
+            // Observed stores do not pin the vptr passed by an external caller.
+            MIXED_REASON
+        } else { REASON };
+        Some(Answer { target, writer: witness(writer, slot, target), conditions, reason, relay: from, unchecked_membership })
     }
 }
 
@@ -362,7 +366,7 @@ mod tests {
             for (i, (site, target)) in sites.iter().zip([thunk, later, later]).enumerate() {
                 if admitted && i < 2 {
                     assert_eq!(site.completeness, Completeness::Corroborated);
-                    assert_eq!(site.reason.as_deref(), Some(REASON));
+                    assert_eq!(site.reason.as_deref(), Some(MIXED_REASON));
                     assert_eq!(site.targets, [target.into()]);
                 } else {
                     assert_eq!(site.completeness, Completeness::Open);
@@ -418,12 +422,43 @@ mod tests {
                     &known_pc, Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
                 let [site] = joined.records[&owner].as_slice() else { return Err("expected one dispatch".into()); };
                 assert_eq!(site.completeness, Completeness::Corroborated);
-                assert_eq!(site.reason.as_deref(), Some(if tables.len() == 1 { REASON } else { MIXED_REASON }));
+                assert_eq!(site.reason.as_deref(), Some(MIXED_REASON));
                 let mut expected = vec![thunk.into()];
                 if tables.len() == 2 && let Some(catalog) = second_slot { expected.push(catalog.into()); }
                 assert_eq!(site.targets, expected);
             }
         }
+        let other_table = [owner.pc, catalog.pc].map(u64::to_le_bytes).concat();
+        let spans = [(a, base_table.as_slice()), (b, other_table.as_slice())];
+        let image = ir_passes::ReadOnlyImage::new(&spans)?;
+        let mut pinned = installer(&[a, b]);
+        pinned.facts.sites.clone_from(&reader.facts.sites);
+        pinned.facts.dispatch_receivers.truncate(1);
+        let installer_pc = at(0x100);
+        let loader = LeafVtables {
+            word: &|slot| [(a, owner), (a + 8, thunk), (b, owner), (b + 8, catalog)]
+                .into_iter().find_map(|(at, target)| (slot == at).then_some(target)),
+            leaf_end: &|entry| (entry == thunk).then_some(entry.pc + thunk_code.len() as u64),
+        };
+        let joined = super::super::join(&BTreeMap::from([(installer_pc, pinned)]),
+            &Evaluations::new(&BTreeMap::new(), 0), &known, &known_pc, Some(&image),
+            &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
+        let [site] = joined.records[&installer_pc].as_slice() else { return Err("expected pinned dispatch".into()); };
+        assert_eq!(site.reason.as_deref(), Some(REASON));
+        assert_eq!(site.targets, [thunk.into()]);
+
+        let relay_reader = collected(installer_pc, reader.facts);
+        let relay = collected(owner, Facts {
+            receiver_arguments: vec![(installer_pc, BlockId(0), Default::default())],
+            ..Default::default()
+        });
+        let items = BTreeMap::from([(at(0x90), installer(&[a])), (owner, relay), (installer_pc, relay_reader)]);
+        let joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0), &known, &known_pc,
+            Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
+        assert_eq!(joined.records[&installer_pc][0].reason.as_deref(), Some(MIXED_REASON));
+        assert_eq!(joined.records[&installer_pc][0].targets, [thunk.into()]);
+        assert_eq!(joined.leaf_relays[&installer_pc], ["pe-vtable-receiver-forward: block=0 member=0x110 call=0x110"]);
+        assert_eq!(joined.profile.leaf_vtable_sites, 1);
         Ok(())
     }
 
@@ -550,7 +585,7 @@ mod tests {
             if before.is_empty() {
                 let targets = [leaf.into(), other.into()];
                 assert_eq!(first.targets, &targets[..if competing { 2 } else { 1 }]);
-                assert_eq!(first.reason.as_deref(), Some(if competing { MIXED_REASON } else { REASON }));
+                assert_eq!(first.reason.as_deref(), Some(MIXED_REASON));
             } else {
                 assert_eq!(first.completeness, Completeness::Open);
             }

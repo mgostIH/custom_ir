@@ -46,7 +46,7 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let conditional_leaf = site(11, Corroborated, Some("receiver_corroborated_leaf_vtable_assuming_vptr_unchanged"), &[30]);
     let mut conditional_scan = site(12, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_complete_scan"), &[30]);
     conditional_scan.evidence.conditions.open_call_preservation = true;
-    let mixed_leaf = site(13, Corroborated, Some("receiver_corroborated_leaf_vtable_non_excluding"), &[30, 31]);
+    let mixed_leaf = site(13, Corroborated, Some("receiver_corroborated_leaf_vtable_non_excluding"), &[30]);
     let sites = vec![site(1, Exhaustive, None, &[30]), site(2, Corroborated, None, &[31]),
         site(3, Open, None, &[]), capped(5, Exhaustive, None), narrowed(6), truncated,
         capped(8, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_complete_scan")),
@@ -66,7 +66,7 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let header = json!({"trace_version":1,"image_sha1":sha,"module_base":"0x9000","truncated":true});
     let mut rows = format!("{header}\n");
     let edge = |src, dst, kind| format!("{}\n", json!({"kind":"edge","src_rva":src,"dst_rva":dst,"edge_kind":kind,"count":1}));
-    for (src, dst) in [(1, 30), (2, 31), (3, 32), (4, 33), (7, 35), (11, 38), (12, 39), (13, 31), (13, 40)] {
+    for (src, dst) in [(1, 30), (2, 31), (3, 32), (4, 33), (7, 35), (11, 38), (12, 39), (13, 30), (13, 31)] {
         rows += &edge(src, dst, "indirect_call");
     }
     rows += &edge(5, 33, "direct_call");

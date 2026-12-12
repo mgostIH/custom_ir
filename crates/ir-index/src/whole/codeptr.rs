@@ -990,7 +990,7 @@ pub(super) fn join(
                 // A competing membership (including one reached through a
                 // receiver relay) can be outside the owner's RTTI family.
                 if receiver == codeptr::DispatchReceiver::Entry
-                    && (leaf.as_ref().is_some_and(|answer| answer.reason == leaf::MIXED_REASON)
+                    && (leaf.as_ref().is_some_and(|answer| answer.unchecked_membership)
                         || conditions.open_call_preservation
                             && owner.1.facts.register_only_receivers.binary_search(&site.block).is_err())
                 { return None; }
@@ -1001,11 +1001,11 @@ pub(super) fn join(
                     .then_some((scope, conditions))
             });
             let mut answer = query_slot(site, offset, access, vptr, scope.map(|(scope, _)| scope), index, image);
-            if let Some((_, conditions)) = scope {
+            if let Some((scope, conditions)) = scope {
                 scoped = !answer.targets.is_empty();
                 if scoped {
                     join_conditions(&mut row.evidence.conditions, conditions.into());
-                } else if !answer.budget_capped {
+                } else if !(answer.budget_capped || leaf.is_some() && matches!(scope, receiver::Scope::Store(_))) {
                     answer = query_slot(site, offset, access, vptr, None, index, image);
                 }
             }
@@ -1046,7 +1046,7 @@ pub(super) fn join(
         }
         // A capped catalog scan cannot exclude targets, but it does not
         // invalidate a leaf already corroborated without an open-call premise.
-        if let Some(leaf::Answer { target, writer, conditions, reason, relay }) = leaf
+        if let Some(leaf::Answer { target, writer, conditions, reason, relay, .. }) = leaf
             && (!budget_empty || reason != leaf::CONDITIONAL_REASON)
             && fits(&targets, target)
             && let Some(merged) = union_targets(&targets, BTreeSet::from([target]), |work| callback_index.charge(work))
@@ -1576,7 +1576,7 @@ pub(super) fn join(
             let key = Some(block.0);
             let start = rows.partition_point(|row| row.block < key);
             if !rows[start..].iter().take_while(|row| row.block == key)
-                .any(|row| matches!(row.reason.as_deref(), Some(leaf::REASON | leaf::CONDITIONAL_REASON)))
+                .any(|row| matches!(row.reason.as_deref(), Some(leaf::REASON | leaf::CONDITIONAL_REASON | leaf::MIXED_REASON)))
             {
                 return None;
             }
