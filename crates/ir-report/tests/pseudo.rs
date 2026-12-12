@@ -4335,6 +4335,33 @@ entry:
     let caller = text.split("fn candidate(").next().unwrap();
     let load = caller.lines().find(|line| line.contains("= *(")).unwrap();
     assert!(load.contains("rsp:bv64") && !load.contains("entry_rsp") && !caller.contains("local_"), "{text}");
+
+    f.functions.insert(CALLEE, parse("fn @candidate() -> () {
+entry:
+    %incoming: bv64 = read_reg[4, bv64]
+    %push: bv64 = sub %incoming, 8:bv64
+    write_mem[bv64, le, align=1] %push, 0x2005:bv64
+    write_reg[4, bv64] %push
+    call 0:bv32, 0x2100:bv64, next
+next:
+    %sp: bv64 = read_reg[4, bv64]
+    %delta: bv64 = add %sp, 8:bv64
+    write_reg[4, bv64] %delta
+    ret
+}").unwrap());
+    for delta in [8, 24] {
+        f.functions.insert(address(0x2100), parse(&format!("fn @nested() -> () {{
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %delta: bv64 = add %sp, {delta}:bv64
+    write_reg[4, bv64] %delta
+    ret
+}}")).unwrap());
+        let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
+        let caller = text.split("fn candidate(").next().unwrap();
+        let load = caller.lines().find(|line| line.contains("= *(")).unwrap();
+        assert_eq!(load.contains("entry_rsp"), delta == 8, "{text}");
+    }
 }
 
 #[test]
