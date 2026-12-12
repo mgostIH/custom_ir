@@ -795,9 +795,14 @@ impl<'f> Query<'_, 'f, '_> {
                 if inputs.iter().all(|arg| arg.as_ref().is_some_and(|v| !v.values.is_empty())) {
                     // Try a bounded slice before spending the budget on an incomplete product.
                     if let Some((fact, slice)) = constraint.bound.zip(constraint.distinct)
-                        && out.can_fallback_to_slice(inputs.iter().flatten().fold(1_usize, |work, arg| {
-                            work.saturating_mul(arg.values.len())
-                        }) > self.budget)
+                        && out.can_fallback_to_slice({
+                            // Each recursive entry costs one unit, including the root.
+                            let (_, work) = inputs.iter().flatten().fold((1_usize, 1_usize), |(prefix, work), arg| {
+                                let prefix = prefix.saturating_mul(arg.values.len());
+                                (prefix, work.saturating_add(prefix))
+                            });
+                            work > self.budget
+                        })
                         && let Some((lo, hi)) = slice.bound.unsigned()
                         && hi - lo < MAX_CELLS.min(self.budget) as u64
                     {
@@ -1256,6 +1261,25 @@ mod tests {
             ret
         }";
         complete(query(text, &[]), &[(0, 2), (0, 3)]);
+    }
+
+    #[test]
+    fn dispatch_bounds_a_slice_when_recursive_entries_exceed_budget() {
+        let text = "fn @f(%x: bv10, %y: bv3) -> () {
+        entry:
+            %valid: bv1 = ult %x, 768:bv10
+            br_if %valid, dispatch, stop
+        dispatch:
+            %a: bv12 = zext[bv12] %x
+            %b: bv12 = zext[bv12] %y
+            %sum: bv12 = add %a, %b
+            %part: bv10 = trunc[bv10] %sum
+            %target: bv32 = zext[bv32] %part
+            indirect_jump 0:bv32, %target
+        stop:
+            ret
+        }";
+        complete(query(text, &[]), &(0..=774).map(|pc| (0, pc)).collect::<Vec<_>>());
     }
 
     #[test]
