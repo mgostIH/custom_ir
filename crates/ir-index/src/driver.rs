@@ -123,6 +123,7 @@ macro_rules! query_usage {
         --failures                 Failed functions grouped by failure reason\n    \
         --indirect-tables [SELECTOR] Code-pointer tables and fields, with owning callers and targets\n    \
         --indirect-sites [TARGET]   Indirect transfers by function; --open-only selects sites without candidates\n    \
+        --open-breakdown            Partition open indirect sites by recorded evidence (default 5 examples per bucket)\n    \
         --witness-limit N          Cap witnesses (default 3; --xrefs caps only possible unbounded overlaps, default 5)\n      \
         --all-witnesses            Show every witness (also with --xrefs and --indirect-tables)\n    \
         Further witness filters (only for --who-touches / --global-struct):\n      \
@@ -424,7 +425,8 @@ impl IndexOptions {
                         return Err(format!("repeated {flag}"));
                     }
                 }
-                "--stats" | "--failures" | "--unknown-causes" | "--list-functions" => result.queries.push((flag.into(), None)),
+                "--stats" | "--failures" | "--unknown-causes" | "--list-functions" | "--open-breakdown" =>
+                    result.queries.push((flag.into(), None)),
                 "--open-only" => result.witnesses.open_only = true,
                 "--indirect-tables" | "--indirect-sites" => {
                     let selector = if args.peek().is_some_and(|next| !next.to_string_lossy().starts_with('-')) {
@@ -535,7 +537,7 @@ impl IndexOptions {
                 rest.drain(at..at + 2);
                 if result.json && (result.queries.is_empty() || !result.queries.iter().all(|(flag, _)| supports_json(flag, result.witnesses))) {
                     return Err("--format json requires --function, --list-functions, --find, --explain-unknown, --xrefs, \
-                        --refs-from, --call-sites, --global-struct, or --who-touches with --selector-breakdown".into());
+                        --refs-from, --call-sites, --global-struct, --open-breakdown, or --who-touches with --selector-breakdown".into());
                 }
             }
             let indexing = [
@@ -596,7 +598,7 @@ impl IndexOptions {
         if result.max_depth.is_some() && !reach {
             return Err("--max-depth requires --transitive-effects or --call-paths".into());
         }
-        let tables = sites || reach || result.queries.iter().any(|(flag, _)| flag == "--indirect-tables");
+        let tables = sites || reach || result.queries.iter().any(|(flag, _)| matches!(flag.as_str(), "--indirect-tables" | "--open-breakdown"));
         let xrefs = result.queries.iter().any(|(flag, _)| flag == "--xrefs");
         if !globals && (result.witnesses.include_possible || result.witnesses.direction != Direction::Any
             || result.witnesses.offset.is_some() || result.witnesses.selector_breakdown) {
@@ -604,7 +606,7 @@ impl IndexOptions {
         }
         if !globals && !tables && !xrefs && (result.witnesses.all || result.witnesses.limit.is_some()) {
             return Err("--all-witnesses and --witness-limit require --who-touches, --global-struct, --indirect-tables, \
-                --transitive-effects, --call-paths or --xrefs".into());
+                --transitive-effects, --call-paths, --open-breakdown or --xrefs".into());
         }
         if result.witnesses.all && result.witnesses.limit.is_some() {
             return Err("--all-witnesses and --witness-limit are mutually exclusive".into());

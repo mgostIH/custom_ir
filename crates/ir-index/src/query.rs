@@ -13,6 +13,7 @@ mod selector_evidence;
 mod references;
 use crate::symbol;
 mod unknown;
+mod open_breakdown;
 pub(super) mod workspace;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -79,7 +80,7 @@ pub(super) struct QueryOptions<'a> {
 pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
     match option {
         "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown" | "--list-functions"
-        | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" => true,
+        | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--open-breakdown" => true,
         "--who-touches" => witnesses.selector_breakdown,
         _ => false,
     }
@@ -179,6 +180,12 @@ impl Index {
                     return Err("--unknown-causes takes no argument".into());
                 }
                 unknown::render(self, &names, &mut out)
+            }
+            "--open-breakdown" => {
+                if arg.is_some() {
+                    return Err("--open-breakdown takes no argument".into());
+                }
+                open_breakdown::write(self, options.witnesses.cap(5), options.json, &mut out)
             }
             "--explain-unknown" => {
                 let functions = names.indexed_functions();

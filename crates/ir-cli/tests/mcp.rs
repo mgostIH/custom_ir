@@ -531,6 +531,51 @@ fn list_functions_matches_cli_and_uses_overlay_names_in_archive_and_qidx() {
     }
 }
 
+#[test]
+fn open_breakdown_matches_cli_scorecard_and_mcp_in_archive_and_qidx() {
+    use ir_index::{Completeness, IndirectRecord, SiteKind, SiteOrigin};
+
+    let dir = TempDir::new();
+    let (source, cache) = (dir.join("sites.index"), dir.join("sites.qidx"));
+    let entry = Pc(0, 0x1000);
+    let index = Index { header: Header {
+        semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "x86", "sysv", Default::default()),
+        ..Header::default()
+    }, functions: vec![FunctionSummary { entry, name: "dispatcher".into(), blocks: 1,
+        indirect_sites: Some(vec![IndirectRecord { block: Some(0), source: Some(entry), kind: SiteKind::IndirectJump,
+            origin: SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
+            reason: Some("residual_indirect_jump".into()), targets: Vec::new(), evidence: Default::default() }]),
+        ..Default::default()
+    }], ..Index::default() };
+    index.write(File::create(&source).expect("fixture index")).expect("write index");
+    ir_index::WorkspaceSession::write_query_cache(&source, &cache).expect("write cache");
+    let (source, cache) = (path_text(&source), path_text(&cache));
+    let score: Value = serde_json::from_str(&cli_output(&["scorecard", source])).expect("score JSON");
+    let mut mcp_archive = Client::start(&["--index", source]);
+    let mut mcp_cache = Client::start(&["--index", source, "--cache", cache]);
+    for format in ["text", "json"] {
+        let args = ["query", source, "--open-breakdown", "--format", format];
+        let cli = cli_output(&args);
+        assert_eq!(cli, cli_output(&[&args[..], &["--cache", cache]].concat()));
+        for mcp in [&mut mcp_archive, &mut mcp_cache] {
+            let tool = mcp.tool("open_breakdown", json!({"format":format}), false);
+            assert_tool_bytes(&tool, &cli);
+            assert_eq!(tool, mcp.tool("query_index", json!({"option":"--open-breakdown","format":format}), false));
+        }
+        if format == "json" {
+            let breakdown: Value = serde_json::from_str(&cli).expect("breakdown JSON");
+            assert_eq!(breakdown["open_sites"], score["totals"]["open_indirect"]);
+            let buckets = breakdown["buckets"].as_array().expect("buckets");
+            assert_eq!(buckets.iter().map(|b| b["count"].as_u64().expect("count")).sum::<u64>(), 1);
+            assert_eq!(buckets[6]["examples"][0]["site_pc"], json!([0, 0x1000]));
+        } else {
+            assert!(cli.contains("opaque_external_or_non_vtable: 1 (100.00%)\n  0x1000/ctx0 dispatcher site=0x1000/ctx0"), "{cli}");
+        }
+    }
+    mcp_archive.finish();
+    mcp_cache.finish();
+}
+
 fn symbol_index(path: &Path, image: char, names: &[&str]) -> Header {
     let index = Index {
         header: Header {

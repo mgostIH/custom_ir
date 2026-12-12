@@ -52,7 +52,7 @@ const QUERY_OPTIONS: &[&str] = &[
     "--callers", "--callees", "--indirect-sites", "--indirect-tables", "--who-touches",
     "--global-struct", "--top-globals", "--address", "--symbol", "--call-paths",
     "--unknown-causes", "--explain-unknown", "--transitive-effects", "--failures",
-    "--xrefs", "--refs-from", "--call-sites", "--list-functions",
+    "--xrefs", "--refs-from", "--call-sites", "--list-functions", "--open-breakdown",
 ];
 
 pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Write) -> Result<(), String> {
@@ -302,6 +302,8 @@ fn tools(writable: bool) -> Value {
             "selector", json!({"format": format}), &[]),
         tool("query_index", "Run a read-only index query; --call-paths takes FROM and TO separated by a newline.",
             json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string, "format": format}), &["option"]),
+        tool("open_breakdown", "Partition the active index's open indirect sites by recorded evidence.",
+            json!({"format": format}), &[]),
         tool("index_scorecard", "Report deterministic index evaluation metrics as JSON.", json!({}), &[]),
         function_tool("query_call_sites", "Report paired arguments at known direct call sites of an indexed target.",
             "target", json!({}), &[]),
@@ -782,6 +784,13 @@ enum ImageAddress { Number(u64), Hex(String) }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OpenBreakdown {
+    #[serde(default)]
+    format: Format,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Query {
     option: String,
     #[serde(default, deserialize_with = "present_string")]
@@ -839,6 +848,10 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         "query_call_sites" => {
             let CallSites { target } = parse(arguments)?;
             query("--call-sites", Some(&function_target(target)?), Format::Json)
+        }
+        "open_breakdown" => {
+            let OpenBreakdown { format } = parse(arguments)?;
+            query("--open-breakdown", None, format)
         }
         "read_image_bytes" => {
             let ReadImageBytes { address, length } = parse(arguments)?;
@@ -1000,7 +1013,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 return Err(invalid("query option is not allowlisted"));
             }
             if format == Format::Json && !matches!(option.as_str(), "--address" | "--symbol" | "--explain-unknown"
-                | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--list-functions") {
+                | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--list-functions" | "--open-breakdown") {
                 return Err(invalid("query option does not support JSON"));
             }
             query(&option, arg.as_deref(), format)
