@@ -405,6 +405,17 @@ fn summarize_bodies<'a>(
     }
     let (mut effects, calls): (Vec<_>, Vec<_>) = done.into_iter().map(|walked| walked.expect("every function walked")).unzip();
     let mut register_graph = registers::Graph::default();
+    let register_target = |callee, token| {
+        let (target, open, mode_matches) = match callee {
+            Callee::Resident(i) => (registers::Target::Resident(i), false, effects[i].mode_matches(token)),
+            Callee::Imported(a, key) => {
+                let e = imports.expect("imported call").of(a, key);
+                (registers::Target::Imported(e), !e.inputs_closed_for(token), e.mode_matches(token))
+            }
+            Callee::Stateful(e) => (registers::Target::Footprint(e), true, true),
+        };
+        registers::CallTarget { target, open, mode_matches }
+    };
     for (i, ((&key, f), sites)) in functions.iter().zip(&calls).enumerate() {
         let mut sites = sites.iter().peekable();
         let dead = |block: BlockId| transfers.dead.contains(&(key, block));
@@ -416,43 +427,21 @@ fn summarize_bodies<'a>(
         register_graph.add_for_effects(f, Some(&analysis.ranges[&key]), Some(&analysis.frames[&key]),
             memory, exits, fixed_bit, |block| {
                 match sites.next_if(|call| call.block == block) {
-                    // Several targets: no one callee's register facts.
-                    Some(call) if !call.through.is_empty() => (registers::Target::Unknown, true),
-                    Some(call) => match call.callee {
-                        Callee::Resident(i) => (registers::Target::Resident(i), !effects[i].mode_matches(call.token)),
-                        Callee::Imported(a, key) => {
-                            let effects = imports.expect("imported call").of(a, key);
-                            (registers::Target::Imported(effects), !effects.inputs_closed_for(call.token))
-                        }
-                        Callee::Stateful(e) => (registers::Target::Footprint(e), true),
+                    Some(call) if !call.through.is_empty() => registers::Callees::Dispatch {
+                        targets: call.through.iter().map(move |&(_, callee)| register_target(callee, call.token)),
+                        pc: abi.program_counter,
                     },
-                    None => (registers::Target::Unknown, true),
+                    Some(call) => {
+                        let mut target = register_target(call.callee, call.token);
+                        target.open |= transfers.trampolines.contains_key(&(key, block));
+                        registers::Callees::Direct(target)
+                    }
+                    None => registers::Callees::Direct(registers::CallTarget::unconditioned(registers::Target::Unknown)),
                 }
             });
     }
-    let register_facts = register_graph.solve(false);
-    let policy = TransferPolicy { keep_origins, legacy_register_inputs: register_facts.is_none() };
-    if let Some(facts) = register_facts {
-        for (e, facts) in effects.iter_mut().zip(facts) {
-            e.register_inputs = facts.inputs;
-            e.direct_inputs = facts.direct_inputs;
-            e.register_inputs_open = facts.inputs_open;
-            e.raw_register_inputs = facts.raw_inputs;
-            e.must_write_regs = facts.kills;
-            e.can_return = facts.can_return;
-            e.register_observer |= facts.opaque;
-            e.opaque_overwritten_regs = facts.opaque_overwritten;
-        }
-    } else {
-        // Keep the original local-write-only may-input propagation, but do
-        // not let any streamed consumer apply a register transfer proof.
-        for e in &mut effects {
-            e.can_return = true;
-            e.register_observer = true;
-            e.direct_inputs.clone_from(&e.register_inputs);
-            e.register_inputs_open = true;
-        }
-    }
+    let legacy_register_inputs = apply_register_facts(&mut effects, register_graph.solve(false));
+    let policy = TransferPolicy { keep_origins, legacy_register_inputs };
     let limits: Vec<_> = effects
         .iter()
         .map(|e| {
@@ -556,4 +545,33 @@ fn summarize_bodies<'a>(
         }
     }
     Ok(Run { effects: functions.keys().copied().zip(effects).collect(), calls, components, component })
+}
+
+/// Returns whether legacy may-input propagation is needed.
+pub(super) fn apply_register_facts(effects: &mut [Effects], facts: Option<Vec<registers::Summary>>) -> bool {
+    if let Some(facts) = facts {
+        for (e, facts) in effects.iter_mut().zip(facts) {
+            e.register_inputs = facts.inputs;
+            e.direct_inputs = facts.direct_inputs;
+            e.direct_inputs_incomplete = facts.direct_inputs_incomplete;
+            e.register_inputs_open = facts.inputs_open;
+            e.raw_register_inputs = facts.raw_inputs;
+            e.must_write_regs = facts.kills;
+            e.can_return = facts.can_return;
+            e.register_observer |= facts.opaque;
+            e.opaque_overwritten_regs = facts.opaque_overwritten;
+        }
+        false
+    } else {
+        // Keep local witnesses and legacy may-input propagation. Neither is
+        // a complete direct-input analysis or a register transfer proof.
+        for e in effects {
+            e.can_return = true;
+            e.register_observer = true;
+            e.direct_inputs.clone_from(&e.register_inputs);
+            e.direct_inputs_incomplete = true;
+            e.register_inputs_open = true;
+        }
+        true
+    }
 }

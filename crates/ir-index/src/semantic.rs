@@ -1,5 +1,5 @@
 //! Machine-readable premises for an index. The snapshot schema versions this contract.
-use ir_analysis::{Pc, frame::FrameContract};
+use ir_analysis::{Pc, frame::FrameContract, project::CodeRange};
 use ir_core::memory::MemoryContract;
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +10,7 @@ use crate::{is_sha1, whole::LinkedLibrary};
 pub struct SemanticContract {
     pub sha1: String,
     pub placement: ImagePlacement,
+    pub admission: ImageAdmission,
     pub isa: String,
     pub execution_mode: ExecutionMode,
     pub abi: String,
@@ -40,6 +41,11 @@ impl SemanticContract {
         if self.execution_mode != self.placement.execution_mode() {
             return Err("index execution mode disagrees with image placement".into());
         }
+        if let ImagePlacement::MappedBoot { memory, .. } = self.placement
+            && (memory != BootMemory::Mutable) != self.admission.readonly_sha256.is_some()
+        {
+            return Err("index boot memory policy disagrees with effective readonly admission".into());
+        }
         for (label, identities) in [("declared", &self.declared), ("proved", &self.proved)] {
             if !identities.is_sorted_by(|a, b| a.entry < b.entry) || !identities.iter().all(|id| is_sha1(&id.sha1)) {
                 return Err(format!("invalid {label} identities in index header"));
@@ -48,6 +54,62 @@ impl SemanticContract {
         for library in &self.linked_exports { library.validate()?; }
         Ok(())
     }
+}
+
+/// Identities of effective admitted bytes and instruction ranges, after any
+/// project restriction. Boundaries are included because a decode or load
+/// spanning adjacent ranges need not be admitted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageAdmission {
+    pub readonly_sha256: Option<[u8; 32]>,
+    pub code_sha256: Option<[u8; 32]>,
+}
+
+impl ImageAdmission {
+    pub fn from_ranges(code: &[CodeRange], readonly: &[(u64, &[u8])]) -> Self {
+        use crate::session::sha256::Sha256;
+        use std::{borrow::Cow, io::Write as _};
+        let code = if code.is_sorted() { Cow::Borrowed(code) } else {
+            let mut sorted = code.to_vec();
+            sorted.sort_unstable();
+            Cow::Owned(sorted)
+        };
+        let readonly = if readonly.is_sorted_by_key(|&(start, _)| start) { Cow::Borrowed(readonly) } else {
+            let mut sorted = readonly.to_vec();
+            sorted.sort_unstable_by_key(|&(start, _)| start);
+            Cow::Owned(sorted)
+        };
+        let code_sha256 = (!code.is_empty()).then(|| {
+            let mut digest = Sha256::new();
+            for range in code.iter() {
+                digest.write_all(&range.context.to_le_bytes()).expect("hash write");
+                digest.write_all(&range.start.to_le_bytes()).expect("hash write");
+                digest.write_all(&range.end.to_le_bytes()).expect("hash write");
+            }
+            digest.finish()
+        });
+        let readonly_sha256 = readonly.iter().any(|(_, bytes)| !bytes.is_empty()).then(|| {
+            let mut digest = Sha256::new();
+            for &(start, bytes) in readonly.iter().filter(|(_, bytes)| !bytes.is_empty()) {
+                digest.write_all(&start.to_le_bytes()).expect("hash write");
+                digest.write_all(&(bytes.len() as u64).to_le_bytes()).expect("hash write");
+                digest.write_all(bytes).expect("hash write");
+            }
+            digest.finish()
+        });
+        Self { readonly_sha256, code_sha256 }
+    }
+}
+
+/// Ordinary-memory interaction with the host bus, independently of register
+/// visibility when an access faults.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryBusPolicy {
+    #[default]
+    PlainRam,
+    GenericBus,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -139,6 +201,7 @@ pub struct AnalysisAssumptions {
     /// Register visibility on faults; not an access bus or RAM policy.
     #[serde(with = "Memory")]
     pub memory: MemoryContract,
+    pub memory_bus: MemoryBusPolicy,
     pub assume_aligned_loads: bool,
     pub assume_default_mxcsr: MxcsrAssumption,
     pub private_stack_values: bool,

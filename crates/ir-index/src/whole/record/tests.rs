@@ -272,7 +272,8 @@ fn summary_schema_contains_only_interface_reachable_shapes() -> Result<(), Strin
     let padded = analyze_records(&fs)?;
     let a = &baseline[&entry];
     let b = &padded[&entry];
-    assert_eq!(a.inputs, [0]);
+    assert_eq!(a.inputs, [0, AAPCS.stack_pointer.0]);
+    assert!(!a.input_types.contains_key(&AAPCS.stack_pointer.0));
     assert_eq!(a.outputs, [0, 2]);
     assert_eq!(a.input_types, b.input_types);
     assert_eq!(a.output_types, b.output_types);

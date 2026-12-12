@@ -322,7 +322,8 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         let callee = summary(&index, CALLEE);
         assert!(callee.effects.unresolved_indirect);
         assert!(callee.effects.host_observer);
-        assert_eq!(callee.direct_inputs, [0, 2]);
+        assert_eq!(callee.direct_inputs, [0, 2, 14]);
+        assert!(!callee.input_types.contains_key(&14));
         // Closed at a call that establishes the even link bit, and only there.
         assert_eq!(callee.effects_mode, Some(ir_index::LinkModeEffects { bit: false, ..Default::default() }));
         // A snapshot keeps it; one whose row claims known effects beside it, or a
@@ -348,6 +349,28 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         assert_eq!(caller.direct_inputs.contains(&2), matched);
         assert_eq!(caller.delegated_accesses.iter().any(|d| d.access.offset == 4), matched);
     }
+    Ok(())
+}
+
+#[test]
+fn witnessed_post_barrier_input_is_published_without_a_type_port() -> Result<(), String> {
+    let program = "fn @after_barrier() -> () {
+        entry: %before: bv32 = read_reg[0, bv32]
+               write_mem[bv32, le, align=4] 16388:bv32, %before
+               barrier[fence]
+               %value: bv32 = read_reg[2, bv32]
+               write_mem[bv32, le, align=4] 16384:bv32, %value
+               ret
+    }";
+    let (rows, profile) = whole::build(&BTreeMap::from([named(MAIN, "after_barrier")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(MAIN, program)]))?;
+    assert_eq!(profile.failed_functions, 0);
+    let row = summary(&rows, MAIN);
+    assert!(row.effects.host_observer && row.effects.barrier);
+    assert_eq!(row.direct_inputs, [0, 2]);
+    assert!(row.inputs.contains(&2));
+    assert!(row.input_types.contains_key(&0));
+    assert!(!row.input_types.contains_key(&2));
     Ok(())
 }
 

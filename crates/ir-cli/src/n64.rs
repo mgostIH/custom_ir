@@ -5,7 +5,7 @@ use arch_common::Lifted;
 use arch_mips::{MIPS, O32};
 use ir_report::{brief, dossier::Image, dossier::ImageMapping, dossier::Input, dossier::query_focus};
 use ir_analysis::{view::IrView, discover::{Discovery, Limits, discover, discover_with_declared}, frame::FrameContract, project::{CodeRange, Project}, view::prepare_module};
-use ir_index::{AnalysisAssumptions, BootMemory, Header, ImagePlacement, Index, SemanticContract, driver::{self, DriverTiming, IndexOptions}, whole};
+use ir_index::{AnalysisAssumptions, BootMemory, Header, ImageAdmission, ImagePlacement, Index, SemanticContract, driver::{self, DriverTiming, IndexOptions}, whole};
 use ir_core::{memory::MemoryContract, provenance::Address};
 use ir_passes::saturate::RulePacks;
 use std::{
@@ -64,6 +64,7 @@ enum Boot {
 
 struct Scan<'a> {
     image: Image<'a>,
+    admission: ImageAdmission,
     project: Option<&'a Project>,
     rom: Option<&'a image::Image>,
     frame: FrameContract,
@@ -109,6 +110,9 @@ pub(crate) fn inspect_bound(
         View::Clean { private_stack } => IrView::Clean { private_stack, packs: RulePacks::for_mips() },
     };
     let mapping = ImageMapping { guest: rom.entry, file_offset: image::BOOT_START as u64, len: span.end - span.start };
+    let code = [CodeRange { context: MIPS.0, start: span.start, end: span.end }];
+    let restricted = resources.project.filter(|project| !project.manifest.code.is_empty()).map(|project| project.intersect_code(&code));
+    let code = restricted.as_deref().unwrap_or(&code);
     inspect(out, &[entry], discovery_limits(None, false), Output {
         format: options.format, view, emit_ir: false, export_ir: None, verbose: options.verbose,
         strict: options.pseudo_strict, smt_prune: options.smt_prune, root_only: options.root_only, aligned,
@@ -117,9 +121,13 @@ pub(crate) fn inspect_bound(
     }, Scan {
         image: Image { origin: BOOT_DECODE_ONLY, digest: Some(digest), mappings: &[mapping], readonly: &[],
             placement: ImagePlacement::MappedBoot { entry: rom.entry.pc, memory: BootMemory::Mutable } },
+        admission: ImageAdmission::from_ranges(code, &[]),
         project: resources.project, rom: Some(rom), frame: FrameContract::default(), bound: None,
         proved: &Default::default(), index: resources.index, overlay: resources.overlay, trace: resources.trace,
-    }, |at| rom.decode_with_contract(at, None, aligned)).map_err(|e| e.to_string())
+    }, |at| {
+        let Some(end) = code_end(code, at) else { return Ok(None) };
+        rom.decode_with_contract(at, Some(end), aligned)
+    }).map_err(|e| e.to_string())
 }
 
 impl Scan<'_> {
@@ -340,6 +348,7 @@ fn inspect(
         names: scan.project.map(|p| &p.entries), project: scan.project, declared_contracts: &declared_contracts,
         proved_receipt_contracts: &proved_receipt_contracts, proved_receipts: Some(&scan.proved.receipts),
         index: scan.index, assume_aligned_loads: output.aligned, emit_ir: output.emit_ir,
+        register_admission: Some(scan.admission),
         report_roots: output.root_only.then_some(roots),
         summary: prepared.summary.as_ref(),
         trace: scan.trace,
@@ -698,29 +707,34 @@ pub fn run(
     if immutable && subranges.is_some() {
         return Err("--immutable-boot-payload conflicts with the project's immutable-boot-ranges contract".into());
     }
-    let range_key = subranges.as_ref().map(|spans| {
+    let effective_readonly = subranges.as_deref().or(readonly.as_deref()).unwrap_or(base_readonly);
+    let full_payload = immutable && effective_readonly == base_readonly;
+    let restricted_boot = !effective_readonly.is_empty() && !full_payload;
+    let range_key = (rom.is_some() && restricted_boot).then(|| {
         use std::fmt::Write as _;
         let mut key = String::from("immutable_boot_ranges:");
-        for &(start, bytes) in spans {
+        for &(start, bytes) in effective_readonly {
             write!(key, "[{start:#x},{:#x})", start + bytes.len() as u64).expect("String write");
         }
         key
     });
     let origin = range_key.as_deref().unwrap_or(origin);
-    let boot_memory = if let Some(spans) = &subranges {
-        let geometry: Vec<_> = spans.iter().flat_map(|&(start, bytes)| {
+    let origin = if immutable && effective_readonly.is_empty() { BOOT_DECODE_ONLY } else { origin };
+    let boot_memory = if restricted_boot {
+        let geometry: Vec<_> = effective_readonly.iter().flat_map(|&(start, bytes)| {
             start.to_le_bytes().into_iter().chain((bytes.len() as u64).to_le_bytes())
         }).collect();
         BootMemory::ImmutableRanges { ranges_sha1: arch_common::image_sha1(&geometry) }
-    } else if immutable { BootMemory::ImmutablePayload } else { BootMemory::Mutable };
+    } else if full_payload { BootMemory::ImmutablePayload } else { BootMemory::Mutable };
     let placement = ImagePlacement::MappedBoot { entry: mapping.guest.pc, memory: boot_memory };
     let image = Image {
         origin,
         digest: digest.as_deref(),
         mappings: std::slice::from_ref(&mapping),
         placement,
-        readonly: subranges.as_deref().or(readonly.as_deref()).unwrap_or(base_readonly),
+        readonly: effective_readonly,
     };
+    let admission = ImageAdmission::from_ranges(code, effective_readonly);
     let bytes = match &boot { Boot::Fixture(bytes) => bytes.as_slice(), Boot::Rom(rom) => rom.normalized.as_slice() };
     let fetch = |addr: Address, len: u64| {
         let end = code_end(code, addr).ok_or("summary entry is not in mapped executable N64 code")?;
@@ -747,7 +761,7 @@ pub fn run(
     if let Some(overlay) = &overlay { overlay.check_base(Some(0))?; }
     let trace = trace_path.as_deref().map(|path| ir_index::trace::Trace::load(path, image.digest.ok_or("--trace requires image digest")?, 0)).transpose()?;
     let classes = BTreeMap::new();
-    let scan = Scan { image, project, rom, frame, bound: bound.as_ref(), proved: &proved,
+    let scan = Scan { image, admission, project, rom, frame, bound: bound.as_ref(), proved: &proved,
         index: matched.as_ref(), overlay: overlay.as_ref(),
         trace: trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes }) };
     let mut roots = vec![root];
@@ -823,6 +837,7 @@ pub fn run(
         let declared = driver::declared_bodies(project, &O32, &register_width, &mut contracts)?;
         driver::proved_receipt_contracts(&proved, &mut contracts);
         let mut semantic = SemanticContract::new(digest.as_deref().ok_or("missing index image digest")?, "mips", "o32", placement);
+        semantic.admission = admission;
         semantic.assumptions = AnalysisAssumptions {
             frame, assume_aligned_loads: aligned, private_stack_values: build.private_stack_values,
             seed_parameter_tables, ..Default::default()
@@ -892,7 +907,7 @@ pub fn run(
                 "Header entry: {:#018x}; boot payload [0x1000..{:#x}) mapped at [{:#018x}..{:#018x})",
                 rom.entry.pc, mapping.file_offset + mapping.len, rom.entry.pc, rom.entry.pc + mapping.len
             )?;
-            if immutable {
+            if full_payload {
                 writeln!(out, "Contract: immutable mapped boot payload (explicit); no DMA overlays or TLB aliases.")?;
             } else if let Some(key) = &range_key {
                 writeln!(out, "Contract: {key}; all other boot RAM remains mutable.")?;
@@ -1003,6 +1018,13 @@ mod tests {
         assert_eq!(first, fs::read(&path)?);
         let snapshot = Index::read(first.as_slice())?;
         assert_eq!((snapshot.header.semantic_contract.isa.as_str(), snapshot.header.semantic_contract.abi.as_str()), ("mips", "o32"));
+        assert!(matches!(snapshot.header.semantic_contract.placement,
+            ImagePlacement::MappedBoot { memory: BootMemory::ImmutableRanges { .. }, .. }));
+        assert!(snapshot.header.semantic_contract.admission.readonly_sha256.is_some());
+        let mut contradictory = snapshot.clone();
+        contradictory.header.semantic_contract.admission.readonly_sha256 = None;
+        assert!(contradictory.write(Vec::new()).expect_err("missing readonly admission")
+            .contains("boot memory policy disagrees"));
         assert_eq!(snapshot.functions.len(), 2);
         assert!(snapshot.functions.iter().all(|f| f.failure.is_none()));
         let (out, err) = cli(&[
@@ -1103,6 +1125,16 @@ mod tests {
         cli(&[paths.as_slice(), &["--index-all", "--index-out", index_path.to_str().ok_or("index path")?]].concat())?;
         let selected_index = Index::read(fs::read(&index_path)?.as_slice())?;
         assert!(selected_index.header.contracts.iter().any(|c| c.contains(&format!("[{:#x},{:#x})", root+40, root+44))));
+        settings["contracts"] = serde_json::json!([]);
+        settings["code"][0]["end"] = serde_json::json!(root + 32);
+        fs::write(&manifest, serde_json::to_vec(&settings)?)?;
+        cli(&[paths.as_slice(), &["--immutable-boot-payload", "--index-all", "--index-out",
+            index_path.to_str().ok_or("index path")?]].concat())?;
+        let clipped = Index::read(fs::read(&index_path)?.as_slice())?.header.semantic_contract;
+        assert!(matches!(clipped.placement, ImagePlacement::MappedBoot { memory: BootMemory::ImmutableRanges { .. }, .. }));
+        let code = [CodeRange { context: MIPS.0, start: root, end: root + 32 }];
+        assert_eq!(clipped.admission, ImageAdmission::from_ranges(&code, &selected));
+        assert_ne!(clipped.admission.code_sha256, selected_index.header.semantic_contract.admission.code_sha256);
         Ok(())
     }
 

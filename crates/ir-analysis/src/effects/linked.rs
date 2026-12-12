@@ -235,9 +235,14 @@ struct WireReturns {
 }
 
 macro_rules! effect_flags {
+    (@set $effects:ident, host_observer) => {
+        // The fixed-mode flag describes the matching mode.
+        $effects.host_observer_for($effects.out_write_mode())
+    };
+    (@set $effects:ident, $flag:ident) => { $effects.$flag };
     ($($flag:ident),+ $(,)?) => {
         fn export_flags(effects: &Effects) -> Vec<String> {
-            [$( (stringify!($flag), effects.$flag) ),+].into_iter()
+            [$( (stringify!($flag), effect_flags!(@set effects, $flag)) ),+].into_iter()
                 .filter(|&(_, set)| set).map(|(name, _)| name.to_owned()).collect()
         }
 
@@ -255,7 +260,7 @@ effect_flags! {
     unresolved_indirect, device_read, device_write, trap, barrier, read_input, trap_resumes,
     unknown_call, unknown_memory_read, unknown_memory_write, register_observer, can_return,
     nested_saved_clobber, guarded, range_specialized, declared, proved_receipt, normal_return_only,
-    may_retire, host_observer, register_inputs_open,
+    may_retire, host_observer, register_inputs_open, direct_inputs_incomplete,
 }
 
 fn regs(set: &BTreeSet<RegId>) -> Vec<u16> {
@@ -619,6 +624,12 @@ impl ExportSummary {
         {
             return Err("invalid direct inputs in linked summary".into());
         }
+        let has = |name: &str| wire.flags.iter().any(|flag| flag == name);
+        if !has("host_observer") && ["unknown_call", "device_read", "device_write", "barrier", "trap_resumes"]
+            .into_iter().any(has)
+        {
+            return Err("linked summary effects omit host observations".into());
+        }
         let returns = &self.returns;
         if !returns.remainder_claims.is_empty() && (returns.never || self.interface.unmodeled
             || !returns.remainder_claims.is_sorted_by(|a, b| a.register < b.register)
@@ -744,5 +755,55 @@ impl ExportSummary {
             structure.install(&mut scheme, hash)?;
         }
         Ok((effects, scheme))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_direct_inputs_round_trip_with_their_witnesses() -> Result<(), String> {
+        let scheme = Scheme::linked(Default::default(), Default::default());
+        let effects = Effects {
+            register_inputs: [RegId(1), RegId(2)].into(),
+            direct_inputs: [RegId(2)].into(),
+            direct_inputs_incomplete: true,
+            ..Default::default()
+        };
+        let export = ExportSummary::new(&effects, &scheme);
+        let bytes = serde_json::to_vec(&export).map_err(|error| error.to_string())?;
+        let received: ExportSummary = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        let (imported, _) = received.import(&[])?;
+        assert!(imported.direct_inputs_incomplete);
+        assert_eq!(imported.direct_inputs, effects.direct_inputs);
+        Ok(())
+    }
+
+    #[test]
+    fn linked_effects_cannot_omit_host_observations() -> Result<(), String> {
+        let scheme = Scheme::linked(Default::default(), Default::default());
+        for effects in [
+            Effects { unknown_call: true, ..Default::default() },
+            Effects { device_read: true, ..Default::default() },
+            Effects { device_write: true, ..Default::default() },
+            Effects { barrier: true, ..Default::default() },
+            Effects { trap: true, trap_resumes: true, ..Default::default() },
+        ] {
+            let mut export = ExportSummary::new(&effects, &scheme);
+            assert!(export.import(&[])?.0.host_observer);
+            export.effects.flags.retain(|flag| flag != "host_observer");
+            assert!(export.import(&[]).is_err_and(|error| error.contains("omit host observations")));
+        }
+        let effects = Effects {
+            trap: true,
+            unresolved_indirect: true,
+            fixed_return: Some(FixedReturnCoverage { bit: true, bounded: Some((false, false, false)) }),
+            ..Default::default()
+        };
+        let (imported, _) = ExportSummary::new(&effects, &scheme).import(&[])?;
+        assert!(!imported.host_observer_for(Some(true)));
+        assert!(imported.host_observer_for(Some(false)));
+        Ok(())
     }
 }

@@ -43,6 +43,21 @@ pub struct Image<'a> {
     pub readonly: &'a [(u64, &'a [u8])],
 }
 
+impl Image<'_> {
+    /// Decode spans from image mappings restricted by the project, and the
+    /// already restricted immutable bytes used by analysis.
+    pub fn admission(&self, project: Option<&ir_analysis::project::Project>) -> ir_index::ImageAdmission {
+        use ir_analysis::project::CodeRange;
+        let mut code: Vec<_> = self.mappings.iter().filter_map(|m| {
+            Some(CodeRange { context: m.guest.context.0, start: m.guest.pc, end: m.guest.pc.checked_add(m.len)? })
+        }).collect();
+        if let Some(project) = project.filter(|project| !project.manifest.code.is_empty()) {
+            code = project.intersect_code(&code);
+        }
+        ir_index::ImageAdmission::from_ranges(&code, self.readonly)
+    }
+}
+
 /// Architectural spelling of a physical IR register; `None` leaves it unnamed.
 pub type RegNameFn<'a> = dyn Fn(RegId) -> Option<&'static str> + 'a;
 
@@ -82,6 +97,10 @@ pub struct Supplements<'a> {
     /// Analysis-view precondition, not an assertion about the lossless lift.
     pub assume_aligned_loads: bool,
     pub assume_default_mxcsr: ir_index::MxcsrAssumption,
+    /// Image admission used to build the live body, required before importing
+    /// indexed register proofs. A report-only snapshot match does not supply it.
+    pub register_admission: Option<ir_index::ImageAdmission>,
+    pub memory_bus: ir_index::MemoryBusPolicy,
     /// Include annotated IR records in the dossier, in the same site namespace.
     pub emit_ir: bool,
 }

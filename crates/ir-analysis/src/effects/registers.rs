@@ -19,11 +19,66 @@ pub(crate) enum Target<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct CallTarget<'a> {
+    pub(super) target: Target<'a>,
+    pub(super) open: bool,
+    pub(super) mode_matches: bool,
+}
+
+impl<'a> CallTarget<'a> {
+    pub(super) const fn unconditioned(target: Target<'a>) -> Self {
+        Self { target, open: false, mode_matches: true }
+    }
+
+    fn control(self, graph: &Graph<'_>, control: &[Control]) -> Control {
+        let mut child = match self.target {
+            Target::Resident(callee) => control[graph.entries[callee]],
+            Target::Imported(e) => Control {
+                can_return: e.can_return,
+                opaque: !e.register_transfer_safe(),
+                inputs_open: self.open,
+                direct_inputs_incomplete: e.direct_inputs_incomplete,
+            },
+            Target::Footprint(_) | Target::Unknown => Control {
+                can_return: true,
+                opaque: true,
+                inputs_open: true,
+                ..Control::default()
+            },
+        };
+        if self.open && matches!(self.target, Target::Resident(_)) {
+            child.opaque = true;
+            child.inputs_open = true;
+        }
+        if !self.mode_matches {
+            child.can_return = false;
+            child.opaque = true;
+            child.inputs_open = true;
+            child.direct_inputs_incomplete = false;
+        }
+        child
+    }
+}
+
+pub(super) enum Callees<'a, T = std::iter::Empty<CallTarget<'a>>> {
+    Direct(CallTarget<'a>),
+    /// A proved transparent trampoline preserves entry lanes except the PC.
+    Dispatch { targets: T, pc: Option<RegId> },
+}
+
+impl<'a> Callees<'a> {
+    fn direct(target: CallTarget<'a>) -> Self {
+        Self::Direct(target)
+    }
+}
+
+#[derive(Clone, Copy)]
 enum End<'a> {
     Edges,
     NormalExit,
     OpaqueExit { open: bool },
-    Call(Target<'a>),
+    Call(CallTarget<'a>),
+    Dispatch { first: usize, last: usize, pc: Option<RegId> },
 }
 
 #[derive(Clone, Copy)]
@@ -38,13 +93,13 @@ struct Block<'a> {
     successors: [Option<usize>; 2],
     accesses: Range<usize>,
     end: End<'a>,
-    call_open: bool,
     local_open: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Graph<'a> {
     blocks: Vec<Block<'a>>,
+    dispatch_targets: Vec<CallTarget<'a>>,
     accesses: Vec<Access>,
     entries: Vec<usize>,
     predecessors: Vec<(usize, Option<usize>)>,
@@ -56,6 +111,7 @@ pub(crate) struct Graph<'a> {
 pub(crate) struct Summary {
     pub(crate) inputs: BTreeSet<RegId>,
     pub(crate) direct_inputs: BTreeSet<RegId>,
+    pub(crate) direct_inputs_incomplete: bool,
     pub(crate) inputs_open: bool,
     pub(crate) raw_inputs: BTreeSet<RegId>,
     pub(crate) kills: BTreeSet<RegId>,
@@ -64,11 +120,26 @@ pub(crate) struct Summary {
     pub(crate) opaque: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Control {
     can_return: bool,
     opaque: bool,
     inputs_open: bool,
+    direct_inputs_incomplete: bool,
+}
+
+impl Control {
+    /// Lack of a modeled return is conclusive only on closed paths.
+    fn can_continue(self) -> bool {
+        self.can_return || self.inputs_open
+    }
+
+    fn join(&mut self, other: Self) {
+        self.can_return |= other.can_return;
+        self.opaque |= other.opaque;
+        self.inputs_open |= other.inputs_open;
+        self.direct_inputs_incomplete |= other.direct_inputs_incomplete;
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -83,11 +154,12 @@ struct Local {
     reported_reads: u64,
     opaque: u64,
     pass: u64,
-    external_raw_reads: u64,
+    external_raw: Witnesses,
     external_reported_reads: u64,
     external_direct_reads: u64,
     external_pass: u64,
-    external_opaque: u64,
+    dispatch_pass: u64,
+    import_direct: bool,
 }
 
 struct Schedule {
@@ -119,14 +191,16 @@ impl<'a> Graph<'a> {
         &mut self, f: &Function, ranges: Option<&ValueAnalysis>, frame: Option<&Frame>,
         memory: MemoryContract, exits: Exits<'_>, mut target: impl FnMut(BlockId) -> Target<'a>,
     ) {
-        self.add_for_effects(f, ranges, frame, memory, exits, None, |id| (target(id), false));
+        self.add_for_effects(f, ranges, frame, memory, exits, None, |id| {
+            Callees::direct(CallTarget::unconditioned(target(id)))
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn add_for_effects(
+    pub(super) fn add_for_effects<T: IntoIterator<Item = CallTarget<'a>>>(
         &mut self, f: &Function, ranges: Option<&ValueAnalysis>, frame: Option<&Frame>,
         memory: MemoryContract, exits: Exits<'_>, fixed_bit: Option<bool>,
-        mut target: impl FnMut(BlockId) -> (Target<'a>, bool),
+        mut target: impl FnMut(BlockId) -> Callees<'a, T>,
     ) {
         if self.scanned > MAX_WORK { return; }
         self.scanned = f.blocks.iter().fold(self.scanned, |n, b| n.saturating_add(1 + b.insts.len()));
@@ -137,7 +211,6 @@ impl<'a> Graph<'a> {
             let id = BlockId(i as u32);
             let start = self.accesses.len();
             let mut local_open = i == 0 && exits.incomplete;
-            let mut call_open = false;
             if i == 0 && exits.incomplete { self.accesses.push(Access::Observe); }
             for (j, inst) in block.insts.iter().enumerate() {
                 local_open |= matches!(inst.op, Op::Trap(TrapReason::Unimplemented));
@@ -163,20 +236,29 @@ impl<'a> Graph<'a> {
                 Term::IndirectJump { .. } if frame.is_some_and(|frame| frame.machine_returns.contains_key(&id)) => End::NormalExit,
                 // A transfer proved to have no feasible target is never taken: no exit.
                 Term::IndirectJump { .. } if (exits.dead)(id) => End::Edges,
-                Term::IndirectJump { .. } => End::OpaqueExit { open: fixed_bit.is_none()
-                    || frame.and_then(|frame| frame.fixed_returns.get(&id)).copied() != fixed_bit },
+                Term::IndirectJump { .. } if fixed_bit.is_some()
+                    && frame.and_then(|frame| frame.fixed_returns.get(&id)).copied() == fixed_bit => End::NormalExit,
+                Term::IndirectJump { .. } => End::OpaqueExit { open: true },
                 Term::TrapExit(reason) => End::OpaqueExit { open: *reason == TrapReason::Unimplemented },
-                Term::Call { .. } => {
-                    let (callee, open) = target(id);
-                    call_open = open;
-                    if let Target::Imported(e) | Target::Footprint(e) = callee {
-                        self.bank.extend(&e.register_inputs);
-                        self.bank.extend(&e.raw_register_inputs);
-                        self.bank.extend(&e.must_write_regs);
-                        self.bank.extend(&e.opaque_overwritten_regs);
+                Term::Call { .. } => match target(id) {
+                    Callees::Direct(target) => {
+                        self.track_target(target);
+                        End::Call(target)
                     }
-                    End::Call(callee)
-                }
+                    Callees::Dispatch { targets, pc } => {
+                        let first = self.dispatch_targets.len();
+                        for target in targets {
+                            let Some(left) = remaining.checked_sub(1) else {
+                                self.scanned = MAX_WORK + 1;
+                                return;
+                            };
+                            remaining = left;
+                            self.track_target(target);
+                            self.dispatch_targets.push(target);
+                        }
+                        End::Dispatch { first, last: self.dispatch_targets.len(), pc }
+                    }
+                },
                 Term::BranchIf { .. } | Term::Jump(_) => End::Edges,
             };
             let taken = match &block.term {
@@ -204,9 +286,18 @@ impl<'a> Graph<'a> {
                     successors[which] = Some(entry + edge.block.0 as usize);
                 }
             }
-            self.blocks.push(Block { predecessors: None, successors, accesses: start..self.accesses.len(), end, call_open, local_open });
+            self.blocks.push(Block { predecessors: None, successors, accesses: start..self.accesses.len(), end, local_open });
         }
         self.scanned = MAX_WORK - remaining;
+    }
+
+    fn track_target(&mut self, target: CallTarget<'a>) {
+        if let Target::Imported(e) | Target::Footprint(e) = target.target {
+            self.bank.extend(&e.register_inputs);
+            self.bank.extend(&e.raw_register_inputs);
+            self.bank.extend(&e.must_write_regs);
+            self.bank.extend(&e.opaque_overwritten_regs);
+        }
     }
 
     fn predecessor(&mut self, node: usize, predecessor: usize) {
@@ -218,13 +309,21 @@ impl<'a> Graph<'a> {
         self.entries[body]..self.entries.get(body + 1).copied().unwrap_or(self.blocks.len())
     }
 
+    fn targets<'b>(&'b self, end: &'b End<'a>) -> &'b [CallTarget<'a>] {
+        match end {
+            End::Call(target) => std::slice::from_ref(target),
+            End::Dispatch { first, last, .. } => &self.dispatch_targets[*first..*last],
+            End::NormalExit | End::OpaqueExit { .. } | End::Edges => &[],
+        }
+    }
+
     fn schedule(&self) -> Schedule {
         let edges: Vec<Vec<_>> = (0..self.entries.len()).map(|body| {
-            self.body_blocks(body).filter_map(|n| match self.blocks[n].end {
-                End::Call(Target::Resident(callee)) => Some(callee),
-                End::Call(Target::Imported(_) | Target::Footprint(_) | Target::Unknown)
-                | End::NormalExit | End::OpaqueExit { .. } | End::Edges => None,
-            }).collect()
+            self.body_blocks(body).flat_map(|n| self.targets(&self.blocks[n].end))
+                .filter_map(|target| match target.target {
+                    Target::Resident(callee) => Some(callee),
+                    Target::Imported(_) | Target::Footprint(_) | Target::Unknown => None,
+                }).collect()
         }).collect();
         let components = callee_first(&edges);
         let mut owner = vec![0; self.blocks.len()];
@@ -241,8 +340,16 @@ impl<'a> Graph<'a> {
         let size = self.blocks.len();
         for n in 0..size {
             for next in self.blocks[n].successors.into_iter().flatten() { self.predecessor(next, n); }
-            if let End::Call(Target::Resident(callee)) = self.blocks[n].end {
-                self.predecessor(self.entries[callee], n);
+            match self.blocks[n].end {
+                End::Call(CallTarget { target: Target::Resident(callee), .. }) => self.predecessor(self.entries[callee], n),
+                End::Dispatch { first, last, .. } => {
+                    for t in first..last {
+                        if let Target::Resident(callee) = self.dispatch_targets[t].target {
+                            self.predecessor(self.entries[callee], n);
+                        }
+                    }
+                }
+                End::Call(_) | End::NormalExit | End::OpaqueExit { .. } | End::Edges => {}
             }
         }
         let mut work = Work::new(size);
@@ -251,9 +358,7 @@ impl<'a> Graph<'a> {
         self.propagate(&schedule, &mut work, &mut budget, |n, b| {
             let mut value = Control::default();
             for s in b.successors.into_iter().flatten() {
-                value.can_return |= control[s].can_return;
-                value.opaque |= control[s].opaque;
-                value.inputs_open |= control[s].inputs_open;
+                value.join(control[s]);
             }
             match b.end {
                 End::NormalExit => value.can_return = true,
@@ -261,30 +366,28 @@ impl<'a> Graph<'a> {
                     value.opaque = true;
                     value.inputs_open |= open;
                 }
-                End::Call(Target::Resident(callee)) => {
-                    let child = control[self.entries[callee]];
-                    value.can_return &= child.can_return;
-                    value.opaque = child.opaque || (child.can_return && value.opaque);
-                    value.inputs_open |= child.inputs_open;
-                }
-                End::Call(Target::Imported(e)) => {
-                    value.can_return &= e.can_return;
-                    value.opaque = !e.register_transfer_safe() || (e.can_return && value.opaque);
-                }
-                End::Call(Target::Unknown | Target::Footprint(_)) => {
-                    value.opaque = true;
-                    value.inputs_open = true;
+                End::Call(_) | End::Dispatch { .. } => {
+                    let mut children = Control::default();
+                    for target in self.targets(&b.end) {
+                        children.join(target.control(&self, &control));
+                    }
+                    if !children.can_continue() { value = Control::default(); }
+                    value.can_return &= children.can_return;
+                    value.opaque |= children.opaque || matches!(b.end, End::Dispatch { .. });
+                    value.inputs_open |= children.inputs_open;
+                    value.direct_inputs_incomplete |= children.direct_inputs_incomplete;
                 }
                 End::Edges => {}
             }
             value.opaque |= self.accesses[b.accesses.clone()].iter().any(|a| matches!(a, Access::Observe));
-            value.inputs_open = !opaque_reads && (value.inputs_open || b.local_open || b.call_open);
-            let old = std::mem::replace(&mut control[n], value);
-            old.can_return != value.can_return || old.opaque != value.opaque || old.inputs_open != value.inputs_open
+            value.inputs_open |= b.local_open;
+            std::mem::replace(&mut control[n], value) != value
         })?;
         let mut summaries: Vec<_> = self.entries.iter().map(|&entry| {
             Summary { can_return: control[entry].can_return, opaque: control[entry].opaque,
-                inputs_open: control[entry].inputs_open, ..Summary::default() }
+                inputs_open: !opaque_reads && control[entry].inputs_open,
+                direct_inputs_incomplete: !opaque_reads && control[entry].direct_inputs_incomplete,
+                ..Summary::default() }
         }).collect();
         let bank: Vec<_> = self.bank.iter().copied().collect();
         let mut raw = vec![Witnesses::default(); size];
@@ -295,7 +398,7 @@ impl<'a> Graph<'a> {
             let all = u64::MAX >> (u64::BITS as usize - slab.len());
             let opaque_bank = if opaque_reads { 0 } else { all };
             let bit = |reg| slab.binary_search(&reg).map_or(0, |i| 1u64 << i);
-            budget = budget.checked_sub(self.accesses.len() + size)?;
+            budget = budget.checked_sub(self.accesses.len() + size + self.dispatch_targets.len())?;
             local.clear();
             for b in &self.blocks {
                 let (mut reads, mut report, mut written, mut opaque) = (0, 0, 0, 0);
@@ -310,28 +413,53 @@ impl<'a> Graph<'a> {
                         Access::Observe => opaque |= all & !written,
                     }
                 }
-                let (call_raw, call_report, call_pass, call_opaque) = match b.end {
-                    End::Call(Target::Imported(e)) => {
-                        let safe = e.register_transfer_safe();
-                        (mask(&e.raw_register_inputs, slab), mask(&e.register_inputs, slab),
-                         if safe { all & !mask(&e.must_write_regs, slab) } else { all },
-                         if opaque_reads || safe { 0 } else { all & !mask(&e.opaque_overwritten_regs, slab) })
-                    }
-                    End::Call(Target::Footprint(e)) => (all, mask(&e.register_inputs, slab), all, opaque_bank),
-                    End::OpaqueExit { .. } | End::Call(Target::Unknown) => {
-                        let reads = if opaque_reads { all } else { 0 };
-                        (reads, reads, all, opaque_bank)
-                    }
-                    End::Call(Target::Resident(_)) | End::NormalExit | End::Edges => (0, 0, all, 0),
+                let targets = self.targets(&b.end);
+                let dispatch_pass = if let End::Dispatch { pc: Some(reg), .. } = b.end { all & !bit(reg) } else { all };
+                let import_direct = !opaque_reads && targets.iter().all(|target| !target.control(&self, &control).inputs_open);
+                let opaque_exit = matches!(b.end, End::OpaqueExit { .. });
+                let mut external_raw = Witnesses {
+                    reads: if opaque_exit && opaque_reads { all } else { 0 },
+                    unwritten: if targets.is_empty() { all } else { 0 },
+                    // Closed dispatch resolves the exit, but does not prove a
+                    // register transfer through the trampoline body itself.
+                    opaque: if opaque_exit || matches!(b.end, End::Dispatch { .. }) { opaque_bank } else { 0 },
                 };
+                let mut external_reported_reads = external_raw.reads;
+                let mut external_direct_reads = 0;
+                let mut external_pass = external_raw.unwritten;
+                for target in targets {
+                    let child = target.control(&self, &control);
+                    if !target.mode_matches || target.open && matches!(target.target, Target::Resident(_)) {
+                        external_raw.opaque |= opaque_bank;
+                    }
+                    let (raw, report, pass, opaque) = match target.target {
+                        Target::Imported(e) => {
+                            let safe = e.register_transfer_safe();
+                            (mask(&e.raw_register_inputs, slab), mask(&e.register_inputs, slab),
+                             if safe { all & !mask(&e.must_write_regs, slab) } else { all },
+                             if opaque_reads || safe { 0 } else { all & !mask(&e.opaque_overwritten_regs, slab) })
+                        }
+                        Target::Footprint(e) => (all, mask(&e.register_inputs, slab), all, opaque_bank),
+                        Target::Unknown => {
+                            let reads = if opaque_reads { all } else { 0 };
+                            (reads, reads, all, opaque_bank)
+                        }
+                        Target::Resident(_) => continue,
+                    };
+                    external_raw.reads |= raw & dispatch_pass;
+                    external_raw.opaque |= opaque & dispatch_pass;
+                    if child.can_return { external_raw.unwritten |= pass & dispatch_pass; }
+                    external_reported_reads |= report & dispatch_pass;
+                    if child.can_continue() { external_pass |= pass & dispatch_pass; }
+                    if import_direct && let Target::Imported(e) = target.target {
+                        external_direct_reads |= mask(&e.direct_inputs, slab) & dispatch_pass;
+                    }
+                }
                 local.push(Local {
                     raw_reads: reads, reported_reads: report | if opaque_reads { opaque } else { 0 },
                     pass: all & !written, opaque,
-                    external_raw_reads: call_raw, external_reported_reads: call_report,
-                    external_direct_reads: if let End::Call(Target::Imported(e)) = b.end
-                        && !opaque_reads && !b.call_open
-                    { mask(&e.direct_inputs, slab) } else { 0 },
-                    external_pass: call_pass, external_opaque: call_opaque,
+                    external_raw, external_reported_reads, external_direct_reads,
+                    external_pass, dispatch_pass, import_direct,
                 });
             }
             // Reads and opaque observations can occur on diverging paths.
@@ -351,17 +479,15 @@ impl<'a> Graph<'a> {
                     next.unwritten |= raw[s].unwritten;
                     if !opaque_reads { next.opaque |= raw[s].opaque; }
                 }
-                let child = match b.end {
-                    End::Call(Target::Resident(callee)) => raw[self.entries[callee]],
-                    End::Call(Target::Imported(_) | Target::Footprint(_) | Target::Unknown)
-                    | End::NormalExit | End::OpaqueExit { .. } | End::Edges => Witnesses {
-                        reads: local.external_raw_reads,
-                        unwritten: if matches!(b.end, End::Call(Target::Imported(e)) if !e.can_return) {
-                            0
-                        } else { local.external_pass },
-                        opaque: local.external_opaque,
-                    },
-                };
+                let mut child = local.external_raw;
+                for target in self.targets(&b.end) {
+                    if let Target::Resident(callee) = target.target {
+                        let facts = raw[self.entries[callee]];
+                        child.reads |= facts.reads & local.dispatch_pass;
+                        if target.mode_matches { child.unwritten |= facts.unwritten & local.dispatch_pass; }
+                        child.opaque |= facts.opaque & local.dispatch_pass;
+                    }
+                }
                 let value = Witnesses {
                     reads: local.raw_reads | (local.pass & (child.reads | (child.unwritten & next.reads))),
                     unwritten: local.pass & child.unwritten & next.unwritten,
@@ -385,14 +511,21 @@ impl<'a> Graph<'a> {
                 let (next, next_direct) = b.successors.into_iter().flatten().fold((0, 0), |(any, direct), s| {
                     (any | reported[s].0, direct | reported[s].1)
                 });
-                let (child_read, child_direct, child_pass) = if let End::Call(Target::Resident(callee)) = b.end {
-                    let entry = self.entries[callee];
-                    let (any, direct) = reported[entry];
-                    let direct = if b.call_open || control[entry].inputs_open { 0 } else { direct };
-                    (any, direct, all & !kills[callee])
-                } else {
-                    (local.external_reported_reads, local.external_direct_reads, local.external_pass)
-                };
+                let (mut child_read, mut child_direct, mut child_pass) = (
+                    local.external_reported_reads, local.external_direct_reads, local.external_pass,
+                );
+                for target in self.targets(&b.end) {
+                    if let Target::Resident(callee) = target.target {
+                        let entry = self.entries[callee];
+                        let (any, direct) = reported[entry];
+                        child_read |= any & local.dispatch_pass;
+                        if local.import_direct { child_direct |= direct & local.dispatch_pass; }
+                        if target.control(&self, &control).can_continue() {
+                            let killed = if target.mode_matches && !target.open { kills[callee] } else { 0 };
+                            child_pass |= local.dispatch_pass & !killed;
+                        }
+                    }
+                }
                 let direct = if opaque_reads { 0 } else {
                     local.reported_reads | (local.pass & (child_direct | (child_pass & next_direct)))
                 };
@@ -422,8 +555,9 @@ impl<'a> Graph<'a> {
                 for n in self.body_blocks(body).rev() { work.push(n); }
             }
             while let Some(n) = work.pop() {
-                *budget = budget.checked_sub(1)?;
                 let block = &self.blocks[n];
+                let extra = if let End::Dispatch { first, last, .. } = block.end { last - first } else { 0 };
+                *budget = budget.checked_sub(1 + extra)?;
                 if !update(n, block) { continue; }
                 let mut pred = block.predecessors;
                 while let Some(p) = pred {
@@ -464,7 +598,7 @@ fn l3_keeps_local_opaque_demand_with_a_budget_that_excludes_opaque_proof_propaga
 
 #[cfg(test)]
 #[test]
-fn edge_budget_exhaustion_abandons_the_register_proof() -> Result<(), String> {
+fn edge_budget_exhaustion_marks_published_direct_inputs_incomplete() -> Result<(), String> {
     let f = ir_core::text::parse("fn @branch() -> () {
         entry: jump done(0:bv32, 1:bv32, 2:bv32, 3:bv32, 4:bv32)
         done(%a: bv32, %b: bv32, %c: bv32, %d: bv32, %e: bv32): ret
@@ -473,6 +607,57 @@ fn edge_budget_exhaustion_abandons_the_register_proof() -> Result<(), String> {
     let mut graph = Graph { scanned: MAX_WORK - 7, ..Graph::default() };
     graph.add(&f, Some(&ranges), None, MemoryContract::Normal, Exits { incomplete: false, dead: &|_| false },
         |_| Target::Unknown);
-    assert!(graph.solve(false).is_none());
+    let local = BTreeSet::from([RegId(1)]);
+    let mut summaries = [Effects { register_inputs: local.clone(), ..Effects::default() }];
+    assert!(super::summarize::apply_register_facts(&mut summaries, graph.solve(false)));
+    let [effects] = summaries;
+    assert_eq!(effects.direct_inputs, local);
+    assert!(effects.for_import().direct_inputs_incomplete);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn reachable_calls_inherit_incomplete_direct_inputs_without_promoting_partial_reads() -> Result<(), String> {
+    let wrapper = ir_core::text::parse("fn @wrapper() -> () {
+        entry: call 0:bv32, 0:bv32, done
+        done: ret
+    }")?;
+    let blocked = ir_core::text::parse("fn @blocked() -> () {
+        entry: call 0:bv32, 0:bv32, then
+        then: call 0:bv32, 0:bv32, done
+        done: ret
+    }")?;
+    let imported = Effects {
+        register_inputs: BTreeSet::from([RegId(1)]),
+        direct_inputs: BTreeSet::from([RegId(1)]),
+        direct_inputs_incomplete: true,
+        register_inputs_open: true,
+        can_return: true,
+        ..Effects::default()
+    };
+    let fallback = CallTarget { target: Target::Imported(&imported), open: true, mode_matches: true };
+    let closed_sink = Effects { trap: true, ..Effects::default() };
+    let exits = Exits { incomplete: false, dead: &|_| false };
+    let memory = MemoryContract::Normal;
+    let mut graph = Graph::default();
+    graph.add_for_effects(&wrapper, None, None, memory, exits, None, |_| Callees::direct(fallback));
+    graph.add(&wrapper, None, None, memory, exits, |_| Target::Resident(0));
+    graph.add_for_effects(&wrapper, None, None, memory, exits, None, |_| {
+        Callees::direct(CallTarget { mode_matches: false, ..fallback })
+    });
+    graph.add_for_effects(&blocked, None, None, memory, exits, None, |block| {
+        let target = if block == BlockId(0) { CallTarget::unconditioned(Target::Imported(&closed_sink)) }
+            else { fallback };
+        Callees::direct(target)
+    });
+    let facts = graph.solve(false).ok_or("register graph exhausted its work budget")?;
+    for effects in &facts[..2] {
+        assert!(effects.direct_inputs_incomplete && effects.inputs_open);
+        assert!(effects.inputs.contains(&RegId(1)));
+        assert!(effects.direct_inputs.is_empty());
+    }
+    assert!(!facts[2].direct_inputs_incomplete && facts[2].inputs_open);
+    assert!(!facts[3].direct_inputs_incomplete && !facts[3].inputs_open);
     Ok(())
 }

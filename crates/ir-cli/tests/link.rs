@@ -8,7 +8,7 @@ mod pe_fixture;
 
 use std::{error::Error, fs, path::{Path, PathBuf}, process::{Command, Output}, sync::atomic::{AtomicUsize, Ordering}};
 
-use ir_index::{FunctionSummary, Index};
+use ir_index::{FunctionSummary, Index, MemoryBusPolicy};
 use pe_fixture::{CODE, Export, ExportTarget, ImportModule, ImportSymbol, PeBuilder, READ_ONLY, READ_WRITE, RuntimeFunction, Unwind};
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
@@ -159,6 +159,11 @@ fn linking_refuses_incompatible_duplicate_or_ambiguous_libraries() -> Result<()>
     let private = scratch.path("private.index");
     custom_ir(&["elf", &library, "--index-private-stack-values", "--index-all", "--index-exports", "--index-out", &private]);
     refuse(&["--link", &format!("libfill.so={private}")], "other frame, private-stack or MXCSR contracts");
+    let other_bus = scratch.path("other-bus.index");
+    let mut index = read(&lib_index)?;
+    index.header.semantic_contract.assumptions.memory_bus = MemoryBusPolicy::GenericBus;
+    index.write(fs::File::create(&other_bus)?)?;
+    refuse(&["--link", &format!("libfill.so={other_bus}")], "different memory bus policy");
     refuse(&["--link", &link, "--link", &format!("again.so={lib_index}")], "linked twice");
 
     // The same exports from an image with another digest: an ELF import by
@@ -458,6 +463,10 @@ fn a_library_reached_twice_takes_one_window_and_an_image_never_links_itself() ->
         fs::write(&dll, library_dll_at(base))?;
         let index = scratch.path(&format!("lib{n}.index"));
         let mut args = vec!["pe".to_owned(), dll, "--index-all".into(), "--index-exports".into(), "--index-out".into(), index.clone()];
+        if n == 2 {
+            // In this importer the first image goes in a different window.
+            args.extend(["--link".to_owned(), format!("middle.dll={}", indexes[1])]);
+        }
         if n != 0 {
             // Both later libraries link the first, binding none of its exports.
             args.extend(["--link".to_owned(), format!("first.dll={}", indexes[0])]);
@@ -467,11 +476,50 @@ fn a_library_reached_twice_takes_one_window_and_an_image_never_links_itself() ->
     }
     let first = read(&indexes[0])?.header.semantic_contract.sha1;
     let linked = scratch.path("linked.index");
-    custom_ir(&["pe", &exe, "--link", &format!("fill.dll={}", indexes[1]), "--link", &format!("other.dll={}", indexes[2]),
-        "--index-all", "--index-out", &linked]);
-    let lines: Vec<String> = linked_lines(&read(&linked)?).into_iter().map(str::to_owned).collect();
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    assert_eq!(lines.iter().filter(|line| line.contains(&first)).count(), 1, "{lines:?}");
+    let build = |earlier: &str, importer: &str, why: Option<&str>| {
+        let direct = format!("fill.dll={earlier}");
+        let other = format!("other.dll={importer}");
+        let args = ["pe", &exe, "--link", &direct, "--link", &other, "--index-all", "--index-out", &linked];
+        match why {
+            None => custom_ir(&args),
+            Some(why) => refused(&args, why),
+        }
+    };
+    let importer = read(&indexes[2])?;
+    let dependency = importer.header.semantic_contract.linked_exports.iter().position(|library| library.sha1 == first)
+        .expect("shared dependency");
+    assert_ne!(
+        read(&indexes[1])?.header.semantic_contract.linked_exports[0].placement.window,
+        importer.header.semantic_contract.linked_exports[dependency].placement.window,
+    );
+    for earlier in &indexes[..2] {
+        // The same image may come in directly or through the other importer.
+        build(earlier, &indexes[2], None);
+        let index = read(&linked)?;
+        let lines = linked_lines(&index);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines.iter().filter(|line| line.contains(&first)).count(), 1, "{lines:?}");
+    }
+
+    let incompatible = scratch.path("incompatible.index");
+    for wrong_exports in [true, false] {
+        let mut changed = importer.clone();
+        let dependency = &mut changed.header.semantic_contract.linked_exports[dependency];
+        let why = if wrong_exports {
+            let digit = if dependency.exports_sha256.starts_with('0') { "1" } else { "0" };
+            dependency.exports_sha256.replace_range(..1, digit);
+            "different export fingerprints"
+        } else {
+            // Keep the length and the importing window, but move the source.
+            dependency.placement.start += 0x1000;
+            dependency.placement.end += 0x1000;
+            "different source address ranges"
+        };
+        changed.write(fs::File::create(&incompatible)?)?;
+        for earlier in &indexes[..2] {
+            build(earlier, &incompatible, Some(why));
+        }
+    }
 
     let own = scratch.path("own.index");
     custom_ir(&["pe", &exe, "--index-all", "--index-exports", "--index-out", &own]);

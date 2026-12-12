@@ -14,7 +14,7 @@ pub mod overlay;
 mod query;
 pub mod scorecard;
 mod semantic;
-pub use semantic::{AnalysisAssumptions, BootMemory, ElfPlacement, EntryIdentity, ExecutionMode, ImagePlacement, MxcsrAssumption, PeLoaderModel, PltGotModel, RelroModel, SemanticContract, SnapshotView};
+pub use semantic::{AnalysisAssumptions, BootMemory, ElfPlacement, EntryIdentity, ExecutionMode, ImageAdmission, ImagePlacement, MemoryBusPolicy, MxcsrAssumption, PeLoaderModel, PltGotModel, RelroModel, SemanticContract, SnapshotView};
 mod session;
 pub use session::WorkspaceSession;
 pub mod symbol;
@@ -128,6 +128,9 @@ pub struct FunctionSummary {
     /// Sorted, distinct subset of `inputs` witnessed locally or through closed calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_inputs: Vec<u16>,
+    /// Analysis could not finish collecting direct input witnesses.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_inputs_incomplete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1050,6 +1053,9 @@ pub struct EffectFlags {
     pub barrier: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub trap: bool,
+    /// An explicit trap handler may resume execution.
+    #[serde(skip_serializing_if = "is_false")]
+    pub trap_resumes: bool,
     /// May expose host-visible state or reach an opaque transfer. A bare
     /// terminating fault does not imply this under the ABI-private normal contract.
     #[serde(skip_serializing_if = "is_false")]
@@ -1988,14 +1994,22 @@ impl FunctionSummary {
     }
 
     fn validate_input_observations(&self) -> Result<(), String> {
-        if !self.direct_inputs.is_empty() && (self.failure.is_some()
-            || !self.direct_inputs.is_sorted_by(|a, b| a < b) || !self.inputs.is_sorted()
-            || self.direct_inputs.iter().any(|reg| self.inputs.binary_search(reg).is_err()))
+        if self.failure.is_some() && (self.direct_inputs_incomplete || !self.direct_inputs.is_empty())
+            || !self.direct_inputs.is_empty() && (!self.direct_inputs.is_sorted_by(|a, b| a < b)
+                || !self.inputs.is_sorted() || self.direct_inputs.iter().any(|reg| self.inputs.binary_search(reg).is_err()))
         {
             return Err(format!("invalid direct inputs in {}", self.entry));
         }
         if self.effects_mode.is_some() && !self.effects.host_observer {
             return Err(format!("link-mode effects of {} omit opaque observations in other modes", self.entry));
+        }
+        let effects = &self.effects;
+        let observable = effects.unknown_call || effects.device_read || effects.device_write || effects.barrier || effects.trap_resumes;
+        if observable && !effects.host_observer {
+            return Err(format!("effects of {} omit host observations", self.entry));
+        }
+        if observable && self.effects_mode.is_some_and(|mode| !mode.host_observer) {
+            return Err(format!("link-mode effects of {} omit host observations", self.entry));
         }
         Ok(())
     }
@@ -2062,6 +2076,9 @@ impl FunctionSummary {
             && !semantic.has_declarations()
         {
             return Err(format!("declared-body mark on {} without the declared-body contract", function.entry));
+        }
+        if function.declared_here && semantic.declared.binary_search_by_key(&function.entry, |id| id.entry).is_err() {
+            return Err(format!("declared body {} without its declaration in the header", function.entry));
         }
         let receipt_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.proved_receipt
             || site.evidence.writers.iter().any(|writer| writer.conditions.proved_receipt));

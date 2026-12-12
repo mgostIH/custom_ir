@@ -633,6 +633,34 @@ fn entry_reads_pass_through_may_writes_but_not_proved_kills() -> Result<(), Stri
 }
 
 #[test]
+fn only_closed_noreturn_calls_stop_direct_reads_and_openness_at_the_continuation() -> Result<(), String> {
+    for (reason, open) in [("1", false), ("unimplemented", true)] {
+        let callee = format!("fn @callee() -> () {{
+            entry: %arg: bv32 = read_reg[1, bv32]
+                write_reg[0, bv32] %arg
+                trap_exit[{reason}]
+        }}");
+        let effects = run([
+            (4096, "fn @caller() -> bv32 {
+                entry: call 0:bv32, 8192:bv32, next
+                next: %arg: bv32 = read_reg[2, bv32]
+                    call 0:bv32, 32768:bv32, done
+                done: ret %arg
+            }"),
+            (8192, &callee),
+        ])?;
+        let caller = &effects[&at(4096)];
+        let expected = BTreeSet::from([RegId(if open { 2 } else { 1 })]);
+        assert_eq!(caller.direct_inputs, expected);
+        assert_eq!(caller.register_inputs.contains(&RegId(2)), open);
+        assert_eq!(caller.register_inputs_open, open);
+        assert!(!effects[&at(8192)].declared_noreturn);
+        assert!(!effects[&at(8192)].can_return);
+    }
+    Ok(())
+}
+
+#[test]
 fn precise_x86_faults_block_an_otherwise_known_register_kill() -> Result<(), String> {
     use arch_x86::{LONG, SYSV};
     use ir_analysis::effects::summarize_with_memory;

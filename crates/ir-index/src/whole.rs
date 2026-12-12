@@ -496,6 +496,7 @@ impl CatalogEntry {
         // A failed function certifies no register value and describes no body.
         self.wire.returns.clear();
         self.wire.direct_inputs.clear();
+        self.wire.direct_inputs_incomplete = false;
         self.wire.returns_mode = None;
         self.wire.return_origins.clear();
         self.wire.return_remainders.clear();

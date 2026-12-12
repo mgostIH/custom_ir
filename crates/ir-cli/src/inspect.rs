@@ -250,6 +250,7 @@ fn report_discovery(
         index: callee_index, summary:prepared.summary.as_ref(), declared_contracts: &declared.contracts,
         proved_receipt_contracts: &declared.proved_contracts, proved_receipts: Some(&module.proved(options).receipts),
         assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
+        register_admission: callee_index.filter(|_| options.format == Format::Pseudo).map(|_| image.admission(project)),
         assume_aligned_loads: aligned && matches!(target, Target::Gba), ..Default::default() };
     if options.emit_ir && options.format == Format::Text && options.slices.is_empty() {
         writeln!(out, "// {label}; view={view:?}; aligned loads={aligned}").map_err(|e| e.to_string())?;

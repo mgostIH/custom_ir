@@ -54,6 +54,7 @@ fn direct_inputs_wire_requires_sorted_subset_of_analyzed_inputs() -> Result<(), 
     let mut index = make_index();
     index.functions.push(FunctionSummary {
         inputs: vec![1, 2, 4], direct_inputs: vec![1, 4], effects: EffectFlags { host_observer: true, ..Default::default() },
+        direct_inputs_incomplete: true,
         ..function(Pc(0, 0x100), "reader", Vec::new())
     });
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
@@ -61,9 +62,59 @@ fn direct_inputs_wire_requires_sorted_subset_of_analyzed_inputs() -> Result<(), 
         index.functions[0].direct_inputs = invalid;
         assert!(index.write(Vec::new()).is_err_and(|error| error.contains("invalid direct inputs")));
     }
-    index.functions[0].direct_inputs = vec![1];
+    index.functions[0].direct_inputs.clear();
     index.functions[0].failure = Some("unavailable".into());
     assert!(index.write(Vec::new()).is_err_and(|error| error.contains("invalid direct inputs")));
+    Ok(())
+}
+
+#[test]
+fn host_observer_must_cover_visible_effects_in_each_mode() -> Result<(), String> {
+    let mut index = make_index();
+    index.functions.push(function(Pc(0, 0x100), "observer", Vec::new()));
+    for effects in [
+        EffectFlags { unknown_call: true, ..Default::default() },
+        EffectFlags { device_read: true, ..Default::default() },
+        EffectFlags { device_write: true, ..Default::default() },
+        EffectFlags { barrier: true, ..Default::default() },
+        EffectFlags { trap: true, trap_resumes: true, ..Default::default() },
+    ] {
+        index.functions[0].effects = effects;
+        assert!(index.write(Vec::new()).is_err_and(|error| error.contains("omit host observations")));
+    }
+    index.functions[0].effects = EffectFlags { trap: true, ..Default::default() };
+    assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
+
+    let row = &mut index.functions[0];
+    row.effects = EffectFlags { unresolved_indirect: true, unknown_read: true, unknown_write: true, barrier: true,
+        host_observer: true, ..Default::default() };
+    row.effects_mode = Some(LinkModeEffects { bit: true, ..Default::default() });
+    assert!(index.write(Vec::new()).is_err_and(|error| error.contains("link-mode effects")));
+    index.functions[0].effects_mode.as_mut().expect("fixed mode").host_observer = true;
+    assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
+    Ok(())
+}
+
+#[test]
+fn declared_here_requires_the_rows_own_local_declaration() -> Result<(), String> {
+    let mut index = make_index();
+    let entry = Pc(1, 0x100);
+    index.functions.push(FunctionSummary {
+        declared: true, declared_here: true, ..function(entry, "declared", Vec::new())
+    });
+    index.header.semantic_contract.declared.push(EntryIdentity { entry: Pc(0, entry.1), sha1: "ff".repeat(20) });
+    assert!(index.write(Vec::new()).is_err_and(|error| error.contains("without its declaration")));
+    index.header.semantic_contract.declared.clear();
+    index.header.semantic_contract.linked_exports.push(whole::LinkedLibrary {
+        name: "dependency".into(), sha1: "ab".repeat(20), exports_sha256: "ab".repeat(32), bound: 1, declared: true,
+        placement: ir_analysis::effects::Placement { start: 0x1000, end: 0x2000, window: 0x4000 },
+    });
+    assert!(index.write(Vec::new()).is_err_and(|error| error.contains("without its declaration")));
+    index.functions[0].declared_here = false;
+    assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
+    index.functions[0].declared_here = true;
+    index.header.semantic_contract.declared.push(EntryIdentity { entry, sha1: "ff".repeat(20) });
+    assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
     Ok(())
 }
 
@@ -1803,13 +1854,13 @@ fn call_graph() -> Index {
             ..function(pc(2), "Mid", vec![global(4, true)])
         },
         FunctionSummary {
-            effects: EffectFlags { device_write: true, ..EffectFlags::default() },
+            effects: EffectFlags { device_write: true, host_observer: true, ..EffectFlags::default() },
             indirect_sites: Some(vec![]),
             ..function(pc(3), "Leaf", vec![Access { cell: true, cell_width: Some(32), ..access(0x3020, 8, 16, true, None) }])
         },
         FunctionSummary {
             calls: vec![edge(4, 4, EdgeKind::Direct, pc(3))],
-            effects: EffectFlags { device_write: true, ..EffectFlags::default() },
+            effects: EffectFlags { device_write: true, host_observer: true, ..EffectFlags::default() },
             indirect_sites: Some(vec![]),
             ..function(pc(4), "Deep", vec![])
         },

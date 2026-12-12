@@ -369,6 +369,8 @@ pub struct Effects {
     pub register_inputs: BTreeSet<RegId>,
     /// Entry-value reads witnessed locally or imported through closed calls.
     pub direct_inputs: BTreeSet<RegId>,
+    /// The register graph exhausted its work budget here or in a reachable callee.
+    pub direct_inputs_incomplete: bool,
     /// An unmodeled transfer or exhausted analysis prevents closing the call paths.
     pub register_inputs_open: bool,
     /// Registers overwritten before any entry-value read on all normal returns.
@@ -572,9 +574,10 @@ impl Effects {
         self.fixed_return.is_none_or(|fixed| token == Some(fixed.bit))
     }
 
-    /// An incompatible or unknown mode can take an unmodeled transfer.
+    /// Opaque transfers and resumable or host-visible effects can expose machine state.
     pub fn host_observer_for(&self, token: Option<bool>) -> bool {
-        self.host_observer || self.unknown_call || !self.mode_matches(token)
+        self.host_observer || self.unknown_call || self.device_read || self.device_write
+            || self.barrier || self.trap_resumes || !self.mode_matches(token)
     }
 
     pub(super) fn inputs_closed_for(&self, token: Option<bool>) -> bool {
@@ -615,7 +618,7 @@ impl Effects {
     pub fn for_import(self) -> Self {
         let Self {
             register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
-            direct_inputs, register_inputs_open, host_observer,
+            direct_inputs, direct_inputs_incomplete, register_inputs_open, host_observer,
             returning_writes, returning_preserved,
             mut fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
@@ -643,7 +646,7 @@ impl Effects {
         }
         Self {
             register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
-            direct_inputs, register_inputs_open, host_observer,
+            direct_inputs, direct_inputs_incomplete, register_inputs_open, host_observer,
             returning_writes, returning_preserved,
             fixed_return,
             memory_reads, memory_writes, unresolved_indirect,

@@ -460,6 +460,66 @@ fn analyze_fixture(
 fn fixture_address(pc: u64) -> Address { Address { context: ContextId(0), pc } }
 
 #[test]
+fn exhaustive_trampoline_calls_import_only_closed_target_reads() -> Result<(), String> {
+    use super::{Transfers, summarize::summarize_impl};
+    use ir_core::{MemoryContract, ast::BlockId, text::parse};
+    use std::sync::Arc;
+
+    let abi = &arch_gba::AAPCS;
+    let [caller, trampoline, first, second] = [4096, 8192, 12288, 16384].map(fixture_address);
+    let functions = BTreeMap::from([
+        (caller, parse("fn @caller(%pick: bv1) -> bv32 {
+            entry: %target: bv32 = select %pick, 12288:bv32, 16384:bv32
+                write_reg[3, bv32] %target
+                write_reg[2, bv32] 17:bv32
+                call 0:bv32, 8192:bv32, done
+            done: %v: bv32 = read_reg[4, bv32]
+                ret %v
+        }")?),
+        (trampoline, parse("fn @trampoline() -> () {
+            entry: %target: bv32 = read_reg[3, bv32]
+                indirect_jump 0:bv32, %target
+        }")?),
+        (first, parse("fn @first() -> bv32 {
+            entry: %left: bv32 = read_reg[1, bv32]
+                %right: bv32 = read_reg[2, bv32]
+                %sum: bv32 = add %left, %right
+                ret %sum
+        }")?),
+    ]);
+    let imported = Effects {
+        register_inputs: BTreeSet::from([RegId(5)]),
+        direct_inputs: BTreeSet::from([RegId(5)]),
+        can_return: true,
+        ..Effects::default()
+    };
+    let transfers = Transfers {
+        trampolines: BTreeMap::from([((caller, BlockId(0)), vec![first, second])]),
+        ..Transfers::default()
+    };
+    let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), None)?;
+    for (target, closed) in [
+        (Some(imported.clone()), true),
+        (None, false),
+        (Some(Effects {
+            fixed_return: Some(FixedReturnCoverage { bit: true, bounded: Some((false, false, false)) }),
+            ..imported
+        }), false),
+    ] {
+        let imports = target.into_iter().map(|e| (second, Arc::new(e))).collect();
+        let summary = summarize_impl(&functions, &analysis, abi,
+            Some(super::local::Imports { generic: &imports, variants: None }), &transfers, None, MemoryContract::Normal)?;
+        let effects = &summary.effects[&caller];
+        let expected = if closed { BTreeSet::from([RegId(1), RegId(4), RegId(5)]) }
+            else { BTreeSet::from([RegId(4)]) };
+        assert_eq!(effects.direct_inputs, expected);
+        assert_eq!(effects.register_inputs_open, !closed);
+        if closed { assert!(!effects.unresolved_indirect); }
+    }
+    Ok(())
+}
+
+#[test]
 fn opaque_calls_observe_only_entry_registers_that_can_reach_them_unwritten() -> Result<(), String> {
     use ir_core::text::parse;
     let rcx = RegId(1);

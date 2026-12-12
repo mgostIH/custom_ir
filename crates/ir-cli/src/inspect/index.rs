@@ -91,7 +91,7 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
     }
     let (sha1, isa, abi) = (&semantic.sha1, semantic.isa.as_str(), semantic.abi.as_str());
     let assumptions = semantic.assumptions;
-    let mut libraries: Vec<(String, Index, Placement)> = Vec::new();
+    let mut libraries: Vec<(LinkedLibrary, Index)> = Vec::new();
     for (name, path) in links {
         let index = read_index(path)?;
         let header = &index.header.semantic_contract;
@@ -100,6 +100,9 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
             return Err(format!("{what}: indexed for {}/{}, not {isa}/{abi}", header.isa, header.abi));
         }
         let library = header.assumptions;
+        if library.memory_bus != assumptions.memory_bus {
+            return Err(format!("{what}: built under a different memory bus policy than this index"));
+        }
         if library.frame != assumptions.frame || library.memory != assumptions.memory
             || library.private_stack_values != assumptions.private_stack_values
             || library.assume_default_mxcsr != assumptions.assume_default_mxcsr
@@ -111,7 +114,7 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
         let Some(table) = &index.exports else {
             return Err(format!("{what}: the index has no export table (build it with --index-exports)"));
         };
-        if libraries.iter().any(|(other, held, _)| other.eq_ignore_ascii_case(name) || held.header.semantic_contract.sha1 == header.sha1) {
+        if libraries.iter().any(|(held, _)| held.name.eq_ignore_ascii_case(name) || held.sha1.eq_ignore_ascii_case(&header.sha1)) {
             return Err(format!("{what}: the library is linked twice"));
         }
         // This image's own addresses never move to a window.
@@ -124,27 +127,46 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
         if end > WINDOWS || end - start > WINDOW || libraries.len() as u64 >= MAX_WINDOWS {
             return Err(format!("{what}: no address window fits the library"));
         }
-        libraries.push((name.clone(), index, Placement { start, end, window }));
+        let library = LinkedLibrary {
+            name: name.clone(), sha1: header.sha1.clone(), exports_sha256: table.fingerprint()?,
+            bound: 0, declared: false, placement: Placement { start, end, window },
+        };
+        libraries.push((library, index));
     }
     // A library's own linked libraries keep their windows' contents: each
     // moves to the window that library has here, or to one of its own.
     let mut extra = Vec::new();
     let mut placements: Vec<Vec<Placement>> = Vec::new();
-    for (library, index, own) in &libraries {
-        let mut ranges = vec![*own];
+    for (library, index) in &libraries {
+        let name = &library.name;
+        let mut ranges = vec![library.placement];
         for nested in &index.header.semantic_contract.linked_exports {
             let size = nested.placement.end - nested.placement.start;
             // Windows this tool assigns: one per library, each its own slot.
             let slot = nested.placement.window.checked_sub(WINDOWS).filter(|offset| offset % WINDOW == 0).map(|offset| offset / WINDOW);
             if size > WINDOW || slot.is_none_or(|slot| slot >= MAX_WINDOWS) {
-                return Err(format!("linked library {library}: its own library {} has a window this tool does not assign", nested.name));
+                return Err(format!("linked library {name}: its own library {} has a window this tool does not assign", nested.name));
             }
-            // One library is one window, whichever path reaches it: two
-            // would give its globals two names.
-            let held = libraries.iter().find(|(_, held, _)| held.header.semantic_contract.sha1 == nested.sha1).map(|(_, _, placed)| placed.window)
-                .or_else(|| extra.iter().find(|other: &&LinkedLibrary| other.sha1 == nested.sha1).map(|other| other.placement.window));
+            // A shared image gets one window only if both paths import its
+            // same exports at the same source addresses. The old destination
+            // window belongs to each importer and need not agree.
+            let held = libraries.iter().map(|(library, _)| library).chain(&extra)
+                .find(|other| other.sha1.eq_ignore_ascii_case(&nested.sha1));
             let window = match held {
-                Some(window) => window,
+                Some(held) => {
+                    let conflict = if (held.placement.start, held.placement.end) != (nested.placement.start, nested.placement.end) {
+                        Some("source address ranges")
+                    } else if !held.exports_sha256.eq_ignore_ascii_case(&nested.exports_sha256) {
+                        Some("export fingerprints")
+                    } else {
+                        None
+                    };
+                    if let Some(conflict) = conflict {
+                        return Err(format!("linked library {name}: dependency {} conflicts with {} for image SHA-1 {}: different {conflict}",
+                            nested.name, held.name, nested.sha1));
+                    }
+                    held.placement.window
+                }
                 None => {
                     let slot = libraries.len() + extra.len();
                     let window = WINDOWS + slot as u64 * WINDOW;
@@ -159,7 +181,7 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
     }
     let mut linking = Linking::default();
     let mut conflicting = BTreeSet::new();
-    for ((name, index, _), ranges) in libraries.iter().zip(&placements) {
+    for ((library, index), ranges) in libraries.iter().zip(&placements) {
         let tables = &index.exports.as_ref().expect("checked export table").tables;
         if tables.is_empty() { continue; }
         // Transport only the dependency function entries that a published
@@ -174,7 +196,7 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
         }
         for table in tables {
             let placed = ranges.iter().find_map(|&range| table.placed(range))
-                .ok_or_else(|| format!("linked library {name}: dispatch table at {:#x} has no placement", table.base))?;
+                .ok_or_else(|| format!("linked library {}: dispatch table at {:#x} has no placement", library.name, table.base))?;
             if conflicting.contains(&placed.base) { continue; }
             match linking.tables.entry(placed.base) {
                 std::collections::btree_map::Entry::Vacant(slot) => { slot.insert(placed); }
@@ -204,12 +226,10 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
         extent = Some((table.base, end));
     }
     linking.tables.retain(|base, _| !conflicting.contains(base));
-    let mut bound = vec![0usize; libraries.len()];
-    let mut declared = vec![false; libraries.len()];
     for import in imports {
         let mut found = None;
-        for (n, (name, index, _)) in libraries.iter().enumerate() {
-            if import.library.as_ref().is_some_and(|library| !library.eq_ignore_ascii_case(name)) { continue; }
+        for (n, (library, index)) in libraries.iter().enumerate() {
+            if import.library.as_ref().is_some_and(|name| !name.eq_ignore_ascii_case(&library.name)) { continue; }
             let table = index.exports.as_ref().expect("checked export table");
             let export = table.symbols.iter().find(|export| match (&import.name, import.ordinal) {
                 (Some(wanted), _) => export.name.as_ref() == Some(wanted),
@@ -222,18 +242,14 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
         }
         if let Some((n, Export { summary: Some(summary), .. })) = found {
             linking.imports.insert(import.at, (summary.clone(), placements[n].clone()));
-            linking.sources.insert(import.at, libraries[n].1.header.semantic_contract.sha1.clone());
-            declared[n] |= summary.uses_declared_contract();
-            bound[n] += 1;
+            let uses_declared = summary.uses_declared_contract();
+            let (library, _) = &mut libraries[n];
+            linking.sources.insert(import.at, library.sha1.clone());
+            library.declared |= uses_declared;
+            library.bound += 1;
         }
     }
-    linking.libraries = libraries.iter().zip(bound).zip(declared).map(|(((name, index, placement), bound), declared)| {
-        let table = index.exports.as_ref().expect("checked export table");
-        Ok(LinkedLibrary {
-            name: name.clone(), sha1: index.header.semantic_contract.sha1.clone(),
-            exports_sha256: table.fingerprint()?, bound, declared, placement: *placement,
-        })
-    }).chain(extra.into_iter().map(Ok)).collect::<Result<_, String>>()?;
+    linking.libraries = libraries.into_iter().map(|(library, _)| library).chain(extra).collect();
     Ok(linking)
 }
 
@@ -321,6 +337,7 @@ pub(super) fn build(
     let high = imports.iter().map(|import| import.at.pc.saturating_add(1)).max().unwrap_or(0);
     let extent = (extent.0.min(low), extent.1.max(high));
     let mut semantic = SemanticContract::new(sha1, isa, abi_name, image.placement);
+    semantic.admission = Image { readonly, ..image }.admission(project);
     semantic.assumptions = AnalysisAssumptions {
         frame, assume_aligned_loads: options.assume_aligned_loads && matches!(target, Target::Gba),
         assume_default_mxcsr: super::executable::mxcsr(options.assume_default_mxcsr), private_stack_values: build.private_stack_values,

@@ -66,6 +66,9 @@ impl CalleeIndex {
         input.view == ir_analysis::view::IrView::Canonical && semantic.view == ir_index::SnapshotView::Canonical
             && input.supplements.summary.is_none() && !input.supplements.assume_aligned_loads
             && semantic.placement == input.image.placement
+            && input.supplements.register_admission == Some(semantic.admission)
+            && input.supplements.memory_bus == ir_index::MemoryBusPolicy::PlainRam
+            && assumptions.memory_bus == input.supplements.memory_bus
             && assumptions.assume_aligned_loads == input.supplements.assume_aligned_loads
             && assumptions.assume_default_mxcsr == input.supplements.assume_default_mxcsr
             && input.memory == ir_core::memory::MemoryContract::Normal

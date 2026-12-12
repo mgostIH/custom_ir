@@ -30,6 +30,7 @@ use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 const ENTRY: Address = address(0x1000);
 const CALLEE: Address = address(0x2000);
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const FIXTURE_READONLY: &[(u64, &[u8])] = &[(0x3000, b"immutable text\0")];
 const ABI: Abi<'static> = Abi {
     name: "win64",
     stack_pointer: RegId(4),
@@ -189,7 +190,7 @@ impl Fixture {
                     digest: Some(DIGEST),
                     placement: ir_index::ImagePlacement::Unmapped,
                     mappings: &[],
-                    readonly: &[(0x3000, b"immutable text\0")],
+                    readonly: FIXTURE_READONLY,
                 },
                 discovery: &self.discovery,
                 view: IrView::Canonical,
@@ -201,6 +202,7 @@ impl Fixture {
                 limits: Limits::default(),
                 supplements: Supplements {
                     reg_names: Some(&reg_name),
+                    register_admission: Some(ir_index::ImageAdmission::from_ranges(&[], FIXTURE_READONLY)),
                     index,
                     ..Supplements::default()
                 },
@@ -1161,9 +1163,14 @@ fn observer_index_with_contract(view: ir_index::SnapshotView, assumed_mxcsr: boo
 
 fn observer_index_with_frame(view: ir_index::SnapshotView, assumed_mxcsr: bool, prose: &str, frame: FrameContract, functions: Vec<FunctionSummary>) -> CalleeIndex {
     let mut semantic_contract = ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default());
+    semantic_contract.admission = ir_index::ImageAdmission::from_ranges(&[], FIXTURE_READONLY);
     semantic_contract.view = view;
     semantic_contract.assumptions.frame = frame;
     if assumed_mxcsr { semantic_contract.assumptions.assume_default_mxcsr = ir_index::MxcsrAssumption::DefaultControlsAtOpSites; }
+    observer_index_with_semantics(semantic_contract, prose, functions)
+}
+
+fn observer_index_with_semantics(semantic_contract: ir_index::SemanticContract, prose: &str, functions: Vec<FunctionSummary>) -> CalleeIndex {
     let snapshot = Index {
         header: Header {
             semantic_contract,
@@ -4005,6 +4012,39 @@ done:
         }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("rcx:bv64 = 0x9:bv64;"), keep, "{text}");
+    }
+}
+
+#[test]
+fn indexed_register_proofs_require_same_readonly_code_and_bus() {
+    use ir_analysis::project::CodeRange;
+    use ir_index::{ImageAdmission, MemoryBusPolicy, SemanticContract};
+    let fixture = Fixture::new("fn @caller() -> bv64 {
+entry:
+    write_reg[1, bv64] 9:bv64
+    call 0:bv32, 0x2000:bv64, done
+done:
+    %value: bv64 = read_reg[1, bv64]
+    ret %value
+}");
+    let same = ImageAdmission::from_ranges(&[], FIXTURE_READONLY);
+    let shorter = ImageAdmission::from_ranges(&[], &[(FIXTURE_READONLY[0].0, &FIXTURE_READONLY[0].1[..3])]);
+    let restricted = ImageAdmission::from_ranges(&[CodeRange { context: 0, start: 0x1000, end: 0x2004 }], FIXTURE_READONLY);
+    for (admission, bus, retain) in [
+        (same, MemoryBusPolicy::PlainRam, false),
+        (shorter, MemoryBusPolicy::PlainRam, true),
+        (restricted, MemoryBusPolicy::PlainRam, true),
+        (same, MemoryBusPolicy::GenericBus, true),
+    ] {
+        let mut semantic = SemanticContract::new(DIGEST, "x86", "win64", Default::default());
+        semantic.admission = admission;
+        semantic.assumptions.memory_bus = bus;
+        let index = observer_index_with_semantics(semantic, "fixture", vec![FunctionSummary {
+            entry: CALLEE.into(), must_write_regs: vec![1], outputs: vec![1],
+            indirect_sites: Some(vec![]), ..Default::default()
+        }]);
+        let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+        assert_eq!(text.contains("rcx:bv64 = 0x9:bv64;"), retain, "{text}");
     }
 }
 
