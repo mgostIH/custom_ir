@@ -12,15 +12,54 @@ const MAX_DEPTH: usize = 96;
 
 #[derive(Default)]
 pub(super) struct TargetSet {
-    pub(super) targets: BTreeSet<Address>,
+    /// Backed targets first, then speculative targets, each in address order.
+    pub(super) targets: Vec<Address>,
     pub(super) exhaustive: bool,
     pub(super) missing_memory: bool,
     pub(super) truncated: bool,
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Evidence {
+    Backed,
+    Speculative,
+}
+
+use Evidence::{Backed, Speculative};
+type Candidate = (Evidence, u64);
+
+enum Retention {
+    Kept,
+    Replaced,
+    Rejected,
+}
+
+fn insert_ranked<T: Copy + Ord>(values: &mut BTreeSet<(Evidence, T)>, entry: (Evidence, T)) -> Retention {
+    let (evidence, value) = entry;
+    if evidence == Speculative {
+        if values.contains(&(Backed, value)) { return Retention::Kept; }
+    } else if values.remove(&(Speculative, value)) {
+        values.insert(entry);
+        return Retention::Kept;
+    }
+    if values.len() < MAX_CELLS {
+        values.insert(entry);
+        return Retention::Kept;
+    }
+    if values.contains(&entry) { return Retention::Kept; }
+    if values.last().is_some_and(|&last| entry < last) {
+        values.pop_last();
+        values.insert(entry);
+        Retention::Replaced
+    } else {
+        Retention::Rejected
+    }
+}
+
 #[derive(Default)]
 struct Values {
-    values: Vec<u64>,
+    // Unique by value and ordered by evidence, then value.
+    values: Vec<Candidate>,
     exhaustive: bool,
     depends_on_memory: bool,
     missing_memory: bool,
@@ -29,7 +68,7 @@ struct Values {
 
 impl Values {
     fn singleton(value: u64) -> Self {
-        Self { values: vec![value], exhaustive: true, ..Self::default() }
+        Self { values: vec![(Backed, value)], exhaustive: true, ..Self::default() }
     }
 
     fn limited() -> Self {
@@ -43,19 +82,26 @@ impl Values {
         self.truncated |= rhs.truncated;
     }
 
-    fn cases(&self, boolean: bool) -> impl Iterator<Item = u64> + '_ {
-        let unseen: &[u64] = if !boolean || self.exhaustive {
+    fn cases(&self, boolean: bool) -> impl Iterator<Item = Candidate> + '_ {
+        let unseen: &[Candidate] = if !boolean || self.exhaustive {
             &[]
         } else {
             match self.values.as_slice() {
-                [] => &[0, 1],
-                [0] => &[1],
-                [1] => &[0],
+                [] => &[(Speculative, 0), (Speculative, 1)],
+                [(_, 0)] => &[(Speculative, 1)],
+                [(_, 1)] => &[(Speculative, 0)],
                 _ => &[],
             }
         };
         self.values.iter().chain(unseen).copied()
     }
+}
+
+struct Product<'a> {
+    inst: &'a Inst,
+    result: usize,
+    bound: Option<AbsVal>,
+    tuple: [AbsVal; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -253,6 +299,7 @@ struct Scope<'s, 'f> {
     block: BlockId,
     key: ScopeKey,
     assumptions: Option<&'s Assumption<'s, 'f>>,
+    evidence: Evidence,
 }
 
 impl<'s, 'f> Scope<'s, 'f> {
@@ -272,12 +319,17 @@ enum Split {
 
 struct Pairs {
     out: TargetSet,
+    ranked: BTreeSet<(Evidence, Address)>,
     contexts: BTreeSet<ContextId>,
 }
 
 impl Pairs {
     fn new() -> Self {
-        Self { out: TargetSet { exhaustive: true, ..TargetSet::default() }, contexts: BTreeSet::new() }
+        Self {
+            out: TargetSet { exhaustive: true, ..TargetSet::default() },
+            ranked: BTreeSet::new(),
+            contexts: BTreeSet::new(),
+        }
     }
 
     fn merge_status(&mut self, values: &Values) {
@@ -305,9 +357,10 @@ struct Query<'a, 'f, 'i> {
 
 impl<'f> Query<'_, 'f, '_> {
     fn targets(&mut self, block: BlockId, context: &Operand, target: &Operand) -> TargetSet {
-        let scope = Scope { block, key: ScopeKey::Plain(block), assumptions: None };
+        let scope = Scope { block, key: ScopeKey::Plain(block), assumptions: None, evidence: Backed };
         let mut pairs = Pairs::new();
         self.partition(scope, context, target, 0, &mut pairs);
+        pairs.out.targets = pairs.ranked.into_iter().map(|(_, address)| address).collect();
         pairs.out
     }
 
@@ -316,7 +369,8 @@ impl<'f> Query<'_, 'f, '_> {
         match split {
             Some(Split::Value(id, values)) => {
                 pairs.merge_status(&values);
-                for value in values.cases(self.defs.values[&id].width == Width::B1) {
+                for (evidence, value) in values.cases(self.defs.values[&id].width == Width::B1) {
+                    let scope = Scope { evidence: scope.evidence.max(evidence), ..scope };
                     if !self.branch(scope, Choice::Value(id, value), context, target, level, pairs) {
                         return false;
                     }
@@ -362,11 +416,11 @@ impl<'f> Query<'_, 'f, '_> {
     fn pair(&mut self, scope: Scope<'_, 'f>, context: &Operand, target: &Operand, pairs: &mut Pairs) -> bool {
         let contexts = self.eval(context, 0, Projection::Target, scope);
         pairs.merge_status(&contexts);
-        for &ctx in &contexts.values {
+        for &(_, ctx) in &contexts.values {
             // The verifier checks context width independently of pointer width.
             let context = ContextId(ctx as u32);
             if pairs.contexts.len() == MAX_CONTEXTS && !pairs.contexts.contains(&context) {
-                pairs.out.targets.clear();
+                pairs.ranked.clear();
                 pairs.truncate();
                 return false;
             }
@@ -375,15 +429,32 @@ impl<'f> Query<'_, 'f, '_> {
         if contexts.exhaustive && contexts.values.is_empty() { return true; }
         let targets = self.eval(target, 0, Projection::Target, scope);
         pairs.merge_status(&targets);
-        // Keep the preferred PCs ahead of speculative ones for every context.
-        for &pc in &targets.values {
-            for &ctx in &contexts.values {
-                let address = Address { context: ContextId(ctx as u32), pc };
-                if !self.spend() || (pairs.out.targets.len() == MAX_CELLS && !pairs.out.targets.contains(&address)) {
-                    pairs.truncate();
-                    return false;
+        let (backed_pcs, speculative_pcs) = targets.values.split_at(
+            targets.values.partition_point(|&(evidence, _)| evidence == Backed),
+        );
+        // Separate the two PC runs so each inner loop is ordered by address,
+        // even when a speculative context makes every pair speculative.
+        for evidence in [Backed, Speculative] {
+            for &(ctx_evidence, ctx) in &contexts.values {
+                for pcs in [backed_pcs, speculative_pcs] {
+                    let Some(&(pc_evidence, _)) = pcs.first() else { continue };
+                    if scope.evidence.max(ctx_evidence).max(pc_evidence) != evidence { continue; }
+                    for &(_, pc) in pcs {
+                        if !self.spend() {
+                            pairs.truncate();
+                            return false;
+                        }
+                        let address = Address { context: ContextId(ctx as u32), pc };
+                        match insert_ranked(&mut pairs.ranked, (evidence, address)) {
+                            Retention::Kept => {}
+                            Retention::Replaced => pairs.truncate(),
+                            Retention::Rejected => {
+                                pairs.truncate();
+                                break;
+                            }
+                        }
+                    }
                 }
-                pairs.out.targets.insert(address);
             }
         }
         true
@@ -466,7 +537,7 @@ impl<'f> Query<'_, 'f, '_> {
             let args = if inst.op == Op::Select {
                 let condition = self.eval(&inst.args[0], depth + 1, Projection::Target, scope);
                 match condition.values.as_slice() {
-                    [bit] if condition.exhaustive => &inst.args[if *bit == 0 { 2..3 } else { 1..2 }],
+                    [(_, bit)] if condition.exhaustive => &inst.args[if *bit == 0 { 2..3 } else { 1..2 }],
                     _ if include_arms => &inst.args,
                     _ => {
                         has_arms |= inst.args[1..].iter().any(|arg| matches!(arg, Operand::Value(_)));
@@ -542,19 +613,22 @@ impl<'f> Query<'_, 'f, '_> {
                 // A backedge evaluates its arguments in the previous execution.
                 // No destination assumptions may follow it to the predecessor.
                 let frame = incoming.condition.map(|(id, bit)| Assumption { choice: Choice::Value(id, bit), prior: None });
-                let pred = Scope { block: incoming.from, key: ScopeKey::Edge(incoming.from, incoming.index), assumptions: frame.as_ref() };
-                // Constrain the argument's result before enumerating its domain,
-                // without applying the destination fact to its inputs.
-                let bound = fact.filter(|&fact| fact != AbsVal::top(definition.width));
+                let pred = Scope {
+                    block: incoming.from, key: ScopeKey::Edge(incoming.from, incoming.index),
+                    assumptions: frame.as_ref(), evidence: Backed,
+                };
+                // Only the argument's result is constrained; its inputs use
+                // predecessor facts and constraints implied by the producer.
+                let bound = nontrivial(fact);
                 return self.eval_bounded(&incoming.edge.args[index], depth + 1, projection, pred, bound);
             }
             _ => None,
         };
         if let Some(selected) = selected {
-            return if let Some(fact) = fact && selected.values.iter().any(|&value| !fact.contains(value)) {
+            return if let Some(fact) = fact && selected.values.iter().any(|&(_, value)| !fact.contains(value)) {
                 let mut filtered = Values { exhaustive: true, ..Values::default() };
                 filtered.merge_status(&selected);
-                filtered.values.extend(selected.values.iter().copied().filter(|&value| fact.contains(value)));
+                filtered.values.extend(selected.values.iter().copied().filter(|&(_, value)| fact.contains(value)));
                 Rc::new(filtered)
             } else {
                 selected
@@ -564,7 +638,9 @@ impl<'f> Query<'_, 'f, '_> {
             return Rc::new(Values::singleton(lo));
         }
         let mut computed = definition.producer
-            .map_or_else(Values::default, |(inst, result)| self.produce(inst, result, depth + 1, projection, scope));
+            .map_or_else(Values::default, |(inst, result)| {
+                self.produce(inst, result, depth + 1, projection, scope, nontrivial(fact))
+            });
         if computed.exhaustive || computed.depends_on_memory || computed.truncated {
             // A narrow interval alone is not evidence that every value occurs in
             // a table. Prefer the actual checked projection, intersected with the
@@ -579,12 +655,16 @@ impl<'f> Query<'_, 'f, '_> {
                 let mut bounded = enumerate(fact, &mut self.budget);
                 if bounded.exhaustive {
                     bounded.merge_status(&computed);
+                    for candidate in &mut bounded.values {
+                        if computed.values.binary_search(candidate).is_err() { candidate.0 = Speculative; }
+                    }
+                    bounded.values.sort_unstable();
                     return Rc::new(bounded);
                 }
                 computed.truncated |= bounded.truncated;
             }
             if let Some(fact) = fact {
-                computed.values.retain(|&v| fact.contains(v));
+                computed.values.retain(|&(_, v)| fact.contains(v));
             }
             return Rc::new(computed);
         }
@@ -594,12 +674,15 @@ impl<'f> Query<'_, 'f, '_> {
                 return Rc::new(bounded);
             }
             computed.merge_status(&bounded);
-            computed.values.retain(|&v| fact.contains(v));
+            computed.values.retain(|&(_, v)| fact.contains(v));
         }
         Rc::new(computed)
     }
 
-    fn produce(&mut self, inst: &Inst, result: usize, depth: usize, projection: Projection, scope: Scope<'_, 'f>) -> Values {
+    fn produce(
+        &mut self, inst: &Inst, result: usize, depth: usize, projection: Projection, scope: Scope<'_, 'f>,
+        bound: Option<AbsVal>,
+    ) -> Values {
         match inst.op {
             Op::ReadMem(access) if access.width.bits() <= 64 => {
                 let addresses = self.eval(&inst.args[0], depth, Projection::LoadAddress, scope);
@@ -609,8 +692,8 @@ impl<'f> Query<'_, 'f, '_> {
                     ..Values::default()
                 };
                 out.merge_status(&addresses);
-                let mut loaded = HashSet::new();
-                for &addr in &addresses.values {
+                let mut loaded = BTreeSet::new();
+                for &(evidence, addr) in &addresses.values {
                     if !self.spend() {
                         out.exhaustive = false;
                         out.truncated = true;
@@ -625,29 +708,39 @@ impl<'f> Query<'_, 'f, '_> {
                     }
                     if let Some(bits) = self.image.read(addr, access) {
                         let value = bits.low_u64();
-                        if loaded.insert(value) { out.values.push(value); }
+                        let _ = insert_ranked(&mut loaded, (evidence, value));
                     } else {
                         out.exhaustive = false;
                         out.missing_memory = true;
                     }
                 }
+                out.values.extend(loaded);
                 out
             }
-            Op::Select => self.select(&inst.args, depth, projection, scope),
+            Op::Select => self.select(&inst.args, depth, projection, scope, bound),
             Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
             | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) => {
                 let mut inputs = [None, None, None];
                 let mut out = Values { exhaustive: true, ..Values::default() };
-                for (slot, arg) in inputs.iter_mut().zip(&inst.args) {
-                    let candidates = self.eval(arg, depth, projection, scope);
+                for (index, (slot, arg)) in inputs.iter_mut().zip(&inst.args).enumerate() {
+                    let input_bound = if let Some(bound) = bound {
+                        let Some(input) = self.input_bound(inst, result, index, bound, scope) else {
+                            return out;
+                        };
+                        nontrivial(Some(input))
+                    } else {
+                        None
+                    };
+                    let candidates = self.eval_bounded(arg, depth, projection, scope, input_bound);
                     out.merge_status(&candidates);
                     *slot = Some(candidates);
                 }
                 let inputs = &inputs[..inst.args.len()];
                 if inputs.iter().all(|arg| arg.as_ref().is_some_and(|v| !v.values.is_empty())) {
-                    let mut tuple = [AbsVal::top(Width::B1); 3];
-                    let mut values = HashSet::new();
-                    self.product(inputs, &mut tuple, inst, result, &mut out, &mut values);
+                    let mut product = Product { inst, result, bound, tuple: [AbsVal::top(Width::B1); 3] };
+                    let mut values = BTreeSet::new();
+                    self.product(inputs, &mut product, Backed, &mut out, &mut values);
+                    out.values.extend(values);
                 }
                 out
             }
@@ -657,58 +750,112 @@ impl<'f> Query<'_, 'f, '_> {
         }
     }
 
-    fn select(&mut self, args: &[Operand], depth: usize, projection: Projection, scope: Scope<'_, 'f>) -> Values {
+    /// A sound preimage for producers whose result bounds can prune their inputs.
+    #[expect(clippy::wildcard_enum_match_arm, reason = "only producers with a supported preimage constrain operands")]
+    fn input_bound(&mut self, inst: &Inst, result: usize, index: usize, bound: AbsVal, scope: Scope<'_, 'f>) -> Option<AbsVal> {
+        let arg = &inst.args[index];
+        let width = self.defs.width(arg);
+        let top = AbsVal::top(width);
+        let Some((lo, hi)) = bound.unsigned() else { return Some(top) };
+        if result != 0 || width.bits() > 64 || matches!(arg, Operand::Imm(_)) { return Some(top); }
+        let (zero, one) = bound.known_bits()?;
+        let mask = u64::MAX >> (64 - width.bits());
+        match inst.op {
+            Op::ZExt(_) => top.restrict_unsigned(lo, hi)?.restrict_known_bits(zero, one),
+            Op::SExt(_) => {
+                let (lo, hi) = bound.signed()?;
+                top.restrict_signed(lo, hi)?.restrict_known_bits(zero & mask, one & mask)
+            }
+            Op::Trunc(_) | Op::Extract { .. } => {
+                let shift = if let Op::Extract { lo, .. } = inst.op { lo } else { 0 };
+                let input = top.restrict_known_bits(zero << shift, one << shift)?;
+                let (first, last) = self.facts.operand(scope.block, arg).unwrap_or(top).unsigned()?;
+                let field_mask = u64::MAX >> (64 - bound.width().bits());
+                let tail_mask = (1u64 << shift) - 1;
+                let prefix_mask = !((field_mask << shift) | tail_mask);
+                let prefix = first & prefix_mask;
+                if last & prefix_mask == prefix {
+                    input.restrict_unsigned(prefix | (lo << shift), prefix | (hi << shift) | tail_mask)
+                } else {
+                    Some(input)
+                }
+            }
+            Op::Binary(Binary::Add | Binary::Sub) | Op::Adc | Op::Sbb if index < 2 => {
+                if inst.args.len() == 3 && immediate(&inst.args[2]) != Some(0) { return Some(top); }
+                let Some(literal) = immediate(&inst.args[1 - index]) else { return Some(top) };
+                let literal = AbsVal::constant(width, literal);
+                let (op, args) = if matches!(inst.op, Op::Binary(Binary::Add) | Op::Adc) {
+                    (Binary::Sub, [bound, literal])
+                } else if index == 0 {
+                    (Binary::Add, [bound, literal])
+                } else {
+                    (Binary::Sub, [literal, bound])
+                };
+                transfer_into(&Op::Binary(op), &args, &inst.results[..1], &mut self.results);
+                Some(self.results[0])
+            }
+            _ => Some(top),
+        }
+    }
+
+    fn select(
+        &mut self, args: &[Operand], depth: usize, projection: Projection, scope: Scope<'_, 'f>,
+        bound: Option<AbsVal>,
+    ) -> Values {
         let condition = self.eval(&args[0], depth, Projection::Target, scope);
         let mut out = Values { exhaustive: true, ..Values::default() };
         out.merge_status(&condition);
-        let mut values = HashSet::new();
-        for bit in condition.cases(true) {
-            let arm = self.eval(&args[if bit == 0 { 2 } else { 1 }], depth, projection, scope);
+        let mut values = BTreeSet::new();
+        for (predicate, bit) in condition.cases(true) {
+            let arm = self.eval_bounded(&args[if bit == 0 { 2 } else { 1 }], depth, projection, scope, bound);
             out.merge_status(&arm);
-            for &value in &arm.values {
-                if !self.spend() || (values.len() == MAX_CELLS && !values.contains(&value)) {
+            for &(evidence, value) in &arm.values {
+                if !self.spend() {
                     out.truncated = true;
                     out.exhaustive = false;
                     break;
                 }
-                if values.insert(value) { out.values.push(value); }
+                if !matches!(insert_ranked(&mut values, (predicate.max(evidence), value)), Retention::Kept) {
+                    out.truncated = true;
+                    out.exhaustive = false;
+                }
             }
         }
+        out.values.extend(values);
         out
     }
 
     fn product(
         &mut self,
         inputs: &[Option<Rc<Values>>],
-        tuple: &mut [AbsVal; 3],
-        inst: &Inst,
-        result: usize,
+        product: &mut Product<'_>,
+        evidence: Evidence,
         out: &mut Values,
-        values: &mut HashSet<u64>,
+        values: &mut BTreeSet<Candidate>,
     ) {
         if !self.spend() {
             out.exhaustive = false;
             out.truncated = true;
             return;
         }
-        let index = inst.args.len() - inputs.len();
+        let index = product.inst.args.len() - inputs.len();
         if let Some((slot, rest)) = inputs.split_first() {
-            let width = self.defs.width(&inst.args[index]);
+            let width = self.defs.width(&product.inst.args[index]);
             let Some(slot) = slot else { return };
-            for &v in &slot.values {
-                tuple[index] = AbsVal::constant(width, v);
-                self.product(rest, tuple, inst, result, out, values);
-                if out.truncated && (self.budget == 0 || values.len() == MAX_CELLS) { break; }
+            for &(support, v) in &slot.values {
+                product.tuple[index] = AbsVal::constant(width, v);
+                self.product(rest, product, evidence.max(support), out, values);
+                if out.truncated && self.budget == 0 { break; }
             }
         } else {
-            transfer_into(&inst.op, &tuple[..index], &inst.results, &mut self.results);
-            if let Some((lo, hi)) = self.results[result].unsigned() && lo == hi {
-                if values.len() == MAX_CELLS && !values.contains(&lo) {
+            transfer_into(&product.inst.op, &product.tuple[..index], &product.inst.results, &mut self.results);
+            if let Some((lo, hi)) = self.results[product.result].unsigned() && lo == hi {
+                if product.bound.is_none_or(|bound| bound.contains(lo))
+                    && !matches!(insert_ranked(values, (evidence, lo)), Retention::Kept)
+                {
                     out.exhaustive = false;
                     out.truncated = true;
-                    return;
                 }
-                if values.insert(lo) { out.values.push(lo); }
             } else {
                 out.exhaustive = false;
             }
@@ -719,6 +866,10 @@ impl<'f> Query<'_, 'f, '_> {
 fn projectable(op: &Op) -> bool {
     matches!(op, Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
         | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_))
+}
+
+fn nontrivial(fact: Option<AbsVal>) -> Option<AbsVal> {
+    fact.filter(|&fact| fact != AbsVal::top(fact.width()))
 }
 
 fn enumerate(value: AbsVal, budget: &mut usize) -> Values {
@@ -738,7 +889,7 @@ fn enumerate(value: AbsVal, budget: &mut usize) -> Values {
             return Values { values, truncated: true, ..Values::default() };
         }
         *budget -= 1;
-        values.push(next);
+        values.push((Backed, next));
         let Some(after) = next.checked_add(1) else { break };
         let Some((lo, _)) = value.restrict_unsigned(after, hi).and_then(AbsVal::unsigned) else { break };
         next = lo;
@@ -765,8 +916,12 @@ mod tests {
         pairs.iter().map(|&(context, pc)| Address { context: ContextId(context), pc }).collect()
     }
 
+    fn assert_targets(found: &TargetSet, pairs: &[(u32, u64)]) {
+        assert_eq!(found.targets.iter().copied().collect::<BTreeSet<_>>(), addresses(pairs));
+    }
+
     fn complete(found: TargetSet, pairs: &[(u32, u64)]) {
-        assert_eq!(found.targets, addresses(pairs));
+        assert_targets(&found, pairs);
         assert!(found.exhaustive && !found.missing_memory && !found.truncated);
     }
 
@@ -850,6 +1005,38 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_bounds_reach_pure_inputs_on_incoming_edges() {
+        for producer in [
+            "%arg: bv32 = zext[bv32] %x",
+            "%offset: bv11 = add %x, 17:bv11
+             %restored: bv11 = sub %offset, 17:bv11
+             %arg: bv32 = zext[bv32] %restored",
+            "%wide: bv12 = zext[bv12] %x
+             %narrow: bv11 = trunc[bv11] %wide
+             %arg: bv32 = zext[bv32] %narrow",
+        ] {
+            let text = format!("fn @f(%x: bv11) -> () {{
+            entry:
+                {producer}
+                %low: bv1 = ule %x, 2046:bv11
+                br_if %low, lower, upper
+            lower:
+                jump join(1:bv32, %arg)
+            upper:
+                jump join(2:bv32, %arg)
+            join(%ctx: bv32, %pc: bv32):
+                %valid: bv1 = ule 2046:bv32, %pc
+                br_if %valid, dispatch, stop
+            dispatch:
+                indirect_jump %ctx, %pc
+            stop:
+                ret
+            }}");
+            complete(query(&text, &[]), &[(1, 2046), (2, 2047)]);
+        }
+    }
+
+    #[test]
     fn predecessor_edge_arguments_exhaust_the_query_budget() {
         use std::fmt::Write as _;
 
@@ -930,7 +1117,7 @@ mod tests {
         let optional = text.replace("%pc: bv32 = select %c, %pc0, 300:bv32", "%pc: bv32 = add %pc0, 0:bv32");
         complete(query(&optional, &[(4096, &words)]), &[(0, 100), (1, 200), (3, 100), (3, 200)]);
         let found = query(text, &[(4096, &words[..4])]);
-        assert_eq!(found.targets, addresses(&[(0, 100), (3, 300)]));
+        assert_targets(&found, &[(0, 100), (3, 300)]);
         assert!(!found.exhaustive && found.missing_memory && !found.truncated);
     }
 
@@ -948,7 +1135,7 @@ mod tests {
             let first = 100u32.to_le_bytes();
             let second = 200u32.to_le_bytes();
             let found = query(&text, &[(4096, &first), (other, &second)]);
-            assert_eq!(found.targets, addresses(&[(0, 100), (0, 200)]));
+            assert_targets(&found, &[(0, 100), (0, 200)]);
             assert!(!found.exhaustive && found.missing_memory && !found.truncated);
         }
     }
@@ -968,7 +1155,7 @@ mod tests {
         }";
         for bytes in [&[][..], &[(4096, &[0][..])][..]] {
             let found = query(text, bytes);
-            assert_eq!(found.targets, addresses(&[(1, 100), (2, 200)]));
+            assert_targets(&found, &[(1, 100), (2, 200)]);
             assert!(!found.exhaustive && found.missing_memory && !found.truncated);
         }
     }
@@ -988,8 +1175,28 @@ mod tests {
             indirect_jump %ctx, %target
         }";
         let found = query(text, &[(4096, &[1])]);
-        assert!(addresses(&[(0, 8194), (1, 8194)]).is_subset(&found.targets));
+        for context in [ContextId(0), ContextId(1)] {
+            assert!(found.targets.contains(&Address { context, pc: 8194 }));
+        }
         assert_eq!(found.targets.len(), MAX_CELLS);
+        assert!(!found.exhaustive && found.missing_memory && found.truncated);
+    }
+
+    #[test]
+    fn speculative_context_does_not_displace_backed_pairs() {
+        let text = "fn @f(%i: bv1, %p: bv10) -> () {
+        entry:
+            %index: bv32 = zext[bv32] %i
+            %slot: bv32 = add 4096:bv32, %index
+            %byte: bv8 = read_mem[bv8, le, align=1] %slot
+            %bit: bv1 = extract[0, bv1] %byte
+            %ctx: bv32 = select %bit, 1:bv32, 2:bv32
+            %pc: bv32 = zext[bv32] %p
+            indirect_jump %ctx, %pc
+        }";
+        let found = query(text, &[(4096, &[1])]);
+        let expected = (0..1024).map(|pc| Address { context: ContextId(1), pc }).collect::<Vec<_>>();
+        assert_eq!(found.targets, expected);
         assert!(!found.exhaustive && found.missing_memory && found.truncated);
     }
 
@@ -1031,7 +1238,7 @@ mod tests {
                 indirect_jump %ctx, %pc
             }}");
             let found = query(&text, &[]);
-            assert_eq!(found.targets, addresses(&[(2, 200)]));
+            assert_targets(&found, &[(2, 200)]);
             assert!(!found.exhaustive);
             assert_eq!(found.missing_memory, missing);
             assert_eq!(found.truncated, truncated);

@@ -237,7 +237,6 @@ impl Trace<'_, '_, '_> {
                 for &pred in &self.pred[at.0 as usize] {
                     for (n, edge) in self.f.blocks[pred.0 as usize].term.edges().enumerate() {
                         budget = budget.checked_sub(1)?;
-                        if edge.block == at { budget = budget.checked_sub(edge.args.len())?; }
                         if edge.block == at && self.ranges.reachable_edge_metered(self.f, pred, n, &mut budget)? {
                             add_parent(&edge.args[i], pred, None, Conditions::default())?;
                         }

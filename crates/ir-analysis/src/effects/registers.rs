@@ -486,7 +486,7 @@ impl<'a> Graph<'a> {
             let mut successors = [None; 2];
             for (which, edge) in block.term.edges().enumerate() {
                 let reachable = if let Some(ranges) = ranges {
-                    let metered = remaining.checked_sub(1 + edge.args.len()).and_then(|left| {
+                    let metered = remaining.checked_sub(1).and_then(|left| {
                         remaining = left;
                         ranges.reachable_edge_metered(f, id, which, &mut remaining)
                     });

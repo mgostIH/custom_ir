@@ -91,10 +91,11 @@ impl ValueAnalysis {
         &self, f: &Function, from: ir_core::ast::BlockId, index: usize, steps: &mut usize,
     ) -> Option<bool> {
         let from = from.0 as usize;
-        if self.ended[from] { return Some(false); }
-        let Some(env) = &self.exits[from] else { return Some(false) };
         let term = &f.blocks[from].term;
         let edge = term.edges().nth(index)?;
+        *steps = steps.checked_sub(edge.args.len())?;
+        if self.ended[from] { return Some(false); }
+        let Some(env) = &self.exits[from] else { return Some(false) };
         let Term::BranchIf { cond, .. } = term else { return Some(true) };
         let Some(mut guard) = self.tested(f, env, cond, index == 0) else { return Some(false) };
         let reachable = !guard.values.iter().any(Option::is_some)
@@ -139,7 +140,6 @@ impl ValueAnalysis {
         let mut steps = DERIVE_STEPS;
         let mut results = Vec::new();
         for arg in edge {
-            if let Some(scan) = scan.as_deref_mut() { *scan = scan.checked_sub(1)?; }
             if let Operand::Value(id) = arg
                 && overridden(*id, facts).is_none()
             {

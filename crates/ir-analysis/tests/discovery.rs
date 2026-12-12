@@ -439,6 +439,41 @@ fn correlated_dispatch_only_explores_matching_context_and_pc() -> Result<(), Str
     Ok(())
 }
 
+#[test]
+fn backed_target_precedes_speculative_targets_under_the_discovery_cap() -> Result<(), String> {
+    let entry = at(ARM, 0x1000);
+    let backed = at(ARM, 0x9000);
+    for transfer in ["indirect_jump 0:bv32, %pc", "call 0:bv32, %pc, after\n after: ret"] {
+        let body = format!("fn @dispatch() -> () {{
+        entry:
+            %index: bv1 = read_input[0, bv1]
+            %offset: bv32 = zext[bv32] %index
+            %slot: bv32 = add 0x4000:bv32, %offset
+            %byte: bv8 = read_mem[bv8, le, align=1] %slot
+            %bit: bv1 = extract[0, bv1] %byte
+            %low: bv7 = read_input[1, bv7]
+            %wide: bv32 = zext[bv32] %low
+            %speculative: bv32 = add 0x2000:bv32, %wide
+            %pc: bv32 = select %bit, 0x9000:bv32, %speculative
+            {transfer}
+        }}");
+        let mut decoded = BTreeSet::new();
+        let limits = Limits { max_indirect_targets: 1, ..Limits::default() };
+        let result = discover(&[entry], &AAPCS, &[(0x4000, &[1])], limits, |address| {
+            decoded.insert(address);
+            if address == entry { return text_unit(&body); }
+            text_unit("fn @leaf() -> () {\n entry: ret\n}")
+        }, None)?;
+        assert_eq!(decoded, BTreeSet::from([entry, backed]));
+        assert_eq!(
+            result.edges().iter().filter(|e| e.source == entry).map(|e| (e.target, e.evidence)).collect::<Vec<_>>(),
+            [(backed, EdgeEvidence::RomStatic { exhaustive: false })],
+        );
+        assert!(result.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::IndirectLimit));
+    }
+    Ok(())
+}
+
 fn computed_decode(address: Address) -> Result<Option<Lifted>, String> {
     match address.pc {
         0x1000 => text_unit(COMPUTED_DISPATCH),

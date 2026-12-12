@@ -448,9 +448,7 @@ fn register_join_meters_infeasible_predecessor_edges() -> Result<(), String> {
 }
 
 #[test]
-fn callback_initializer_rejects_an_overwide_conditional_edge() -> Result<(), String> {
-    let tail = ", 0:bv64".repeat(32);
-    let params = (0..32).map(|i| format!(", %p{i}: bv64")).collect::<String>();
+fn callback_initializer_charges_conditional_arguments_once() -> Result<(), String> {
     let run = |tail: &str, params: &str| facts(&format!("fn @reader() -> () {{
         entry:
             %flag: bv1 = read_input[0, bv1]
@@ -462,8 +460,20 @@ fn callback_initializer_rejects_an_overwide_conditional_edge() -> Result<(), Str
             call 1:bv32, %target, done
         done: ret
     }}"), &[0]);
-    assert_eq!(run("", "")?.initial_dispatches.len(), 1);
-    assert!(run(&tail, &params)?.initial_dispatches.is_empty());
+    // Two visited nodes and two inspected edges leave 28 steps for arguments.
+    for (padding, expected) in [(0, true), (15, true), (27, true), (28, false)] {
+        let tail = ", 0:bv64".repeat(padding);
+        let params = (0..padding).map(|i| format!(", %p{i}: bv64")).collect::<String>();
+        let found = run(&tail, &params)?;
+        if expected {
+            let [(_, dispatch)] = found.initial_dispatches.as_slice() else {
+                return Err(format!("expected initializer path with {padding} padding arguments"));
+            };
+            assert_eq!(dispatch.target.offset, 4);
+        } else {
+            assert!(found.initial_dispatches.is_empty());
+        }
+    }
     Ok(())
 }
 

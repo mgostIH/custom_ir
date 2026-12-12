@@ -1076,9 +1076,8 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     fn reaches_successor(&self, from: BlockId, to: BlockId, budget: &mut usize) -> Option<bool> {
         for (i, edge) in self.f.blocks[from.0 as usize].term.edges().enumerate() {
             *budget = budget.checked_sub(1)?;
-            if edge.block == to {
-                *budget = budget.checked_sub(edge.args.len())?;
-                if self.ranges.reachable_edge_metered(self.f, from, i, budget)? { return Some(true); }
+            if edge.block == to && self.ranges.reachable_edge_metered(self.f, from, i, budget)? {
+                return Some(true);
             }
         }
         Some(false)
