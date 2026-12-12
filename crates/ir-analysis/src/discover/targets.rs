@@ -61,7 +61,6 @@ struct Values {
     // Unique by value and ordered by evidence, then value.
     values: Vec<Candidate>,
     exhaustive: bool,
-    speculative: bool,
     depends_on_memory: bool,
     missing_memory: bool,
     truncated: bool,
@@ -79,7 +78,6 @@ impl Values {
 
     fn merge_status(&mut self, rhs: &Self) {
         self.exhaustive &= rhs.exhaustive;
-        self.speculative |= rhs.speculative;
         self.depends_on_memory |= rhs.depends_on_memory;
         self.missing_memory |= rhs.missing_memory;
         self.truncated |= rhs.truncated;
@@ -87,12 +85,24 @@ impl Values {
     }
 
     fn rank_cover(&mut self, witnesses: &Self) {
-        self.speculative |= witnesses.speculative;
         for (rank, value) in &mut self.values {
             if witnesses.values.binary_search(&(Backed, *value)).is_err() {
                 *rank = Speculative;
-                self.speculative = true;
             }
+        }
+        self.values.sort_unstable();
+    }
+
+    fn has_speculative(&self) -> bool {
+        self.values.last().is_some_and(|&(rank, _)| rank == Speculative)
+    }
+
+    fn rank_slice_cover(&mut self, witnesses: &Self, slice: Slice<'_>) {
+        let project = |word| (word >> slice.lo) & (u64::MAX >> (64 - slice.bound.width().bits()));
+        let backed: BTreeSet<_> = witnesses.values.iter().take_while(|&&(rank, _)| rank == Backed)
+            .map(|&(_, word)| project(word)).collect();
+        for (rank, word) in &mut self.values {
+            if !backed.contains(&project(*word)) { *rank = Speculative; }
         }
         self.values.sort_unstable();
     }
@@ -711,7 +721,7 @@ impl<'f> Query<'_, 'f, '_> {
             && self.budget != 0 && let (Some(fact), Some(slice)) = (fact, distinct)
         {
             let mut sliced = self.enumerate_slice(fact, slice);
-            if computed.speculative { sliced.rank_cover(&computed); }
+            if computed.has_speculative() { sliced.rank_slice_cover(&computed, slice); }
             if sliced.exhaustive { return Rc::new(sliced); }
             Some(sliced)
         } else {
@@ -749,7 +759,7 @@ impl<'f> Query<'_, 'f, '_> {
         if let Some(fact) = fact {
             let bounded = sliced.unwrap_or_else(|| {
                 let mut bounded = enumerate(fact, &mut self.budget);
-                if computed.speculative { bounded.rank_cover(&computed); }
+                if computed.has_speculative() { bounded.rank_cover(&computed); }
                 bounded
             });
             if bounded.exhaustive || computed.values.is_empty() {
@@ -821,28 +831,38 @@ impl<'f> Query<'_, 'f, '_> {
                         });
                         work > self.budget
                     };
-                    // A blind cover cannot replace a mixed product with
-                    // backed tuples still available to witness some results.
-                    let can_skip = !out.speculative
-                        || inputs.iter().flatten().any(|arg| arg.values[0].0 == Speculative);
                     // Try a bounded slice before spending the budget on an incomplete product.
                     if let Some((fact, slice)) = constraint.bound.zip(constraint.distinct)
-                        && can_skip
                         && out.can_fallback_to_slice(over_budget())
                         && let Some((lo, hi)) = slice.bound.unsigned()
                         && hi - lo < MAX_CELLS.min(self.budget) as u64
                     {
                         let mut sliced = self.enumerate_slice(fact, slice);
-                        if out.speculative {
-                            sliced.speculative = true;
-                            for (rank, _) in &mut sliced.values { *rank = Speculative; }
+                        if inputs.iter().flatten().any(|arg| arg.has_speculative()) {
+                            let mask = u64::MAX >> (64 - slice.bound.width().bits());
+                            let mut tuple = [AbsVal::top(Width::B1); 3];
+                            let witness = inputs.iter().flatten().zip(&inst.args).zip(&mut tuple)
+                                .all(|((input, arg), value)| {
+                                    let (rank, word) = input.values[0];
+                                    *value = AbsVal::constant(self.defs.width(arg), word);
+                                    rank == Backed
+                                }).then(|| {
+                                    transfer_into(&inst.op, &tuple[..inputs.len()], &inst.results, &mut self.results);
+                                    self.results[result].unsigned().and_then(|(lo, hi)| {
+                                        let value = (lo >> slice.lo) & mask;
+                                        (lo == hi && fact.contains(lo) && slice.bound.contains(value)).then_some(value)
+                                    })
+                                }).flatten();
+                            for (rank, word) in &mut sliced.values {
+                                if witness != Some((*word >> slice.lo) & mask) { *rank = Speculative; }
+                            }
+                            sliced.values.sort_unstable();
                         }
                         return sliced;
                     }
                     // This product cannot reach the cell cap. If its tuple
                     // walk cannot finish, leave work for the finite address fact.
                     if projection == Projection::LoadAddress
-                        && can_skip
                         && over_budget()
                         && (bound.and_then(AbsVal::unsigned).is_some_and(|(lo, hi)| {
                             hi - lo < (MAX_CELLS - 1).min(self.budget) as u64
@@ -992,11 +1012,7 @@ impl<'f> Query<'_, 'f, '_> {
         // A complete boolean cover can prove the address set without
         // reading the predicate; each possible arm still needs a cover.
         let address_cover = projection == Projection::LoadAddress && self.defs.width(&args[0]) == Width::B1;
-        if address_cover {
-            out.speculative |= condition.speculative || !condition.exhaustive;
-        } else {
-            out.merge_status(&condition);
-        }
+        if !address_cover { out.merge_status(&condition); }
         let mut values = BTreeSet::new();
         for (predicate, bit) in condition.cases(true) {
             let arm = self.eval_bounded(&args[if bit == 0 { 2 } else { 1 }], depth, projection, scope,
@@ -1581,6 +1597,50 @@ mod tests {
         let found = query(text, &[(256, &[1]), (4096, &words)]);
         assert_eq!(found.targets.first(), Some(&Address { context: ContextId(0), pc: 200 }));
         complete(found, &[(0, 100), (0, 200)]);
+    }
+
+    #[test]
+    fn address_slice_ranks_different_representative_of_backed_bit() {
+        let text = "fn @f(%i: bv1, %x: bv11) -> () {
+        entry:
+            %input: bv32 = zext[bv32] %i
+            %slot: bv32 = add 256:bv32, %input
+            %selector: bv8 = read_mem[bv8, le, align=1] %slot
+            %p: bv1 = extract[0, bv1] %selector
+            %base: bv12 = select %p, 2050:bv12, 2048:bv12
+            %offset: bv12 = zext[bv12] %x
+            %sum: bv12 = add %base, %offset
+            %bit: bv1 = extract[11, bv1] %sum
+            %index: bv32 = zext[bv32] %bit
+            %off: bv32 = shl %index, 2:bv32
+            %addr: bv32 = add 4096:bv32, %off
+            %pc: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %pc
+        }";
+        let words = [100u32, 200].map(u32::to_le_bytes).concat();
+        let found = query(text, &[(256, &[1]), (4096, &words)]);
+        assert_eq!(found.targets, [Address { context: ContextId(0), pc: 200 }, Address { context: ContextId(0), pc: 100 }]);
+        complete(found, &[(0, 100), (0, 200)]);
+    }
+
+    #[test]
+    fn mixed_carry_does_not_exhaust_work_on_load_address_slice() {
+        let text = "fn @f(%x: bv9, %y: bv9, %i: bv11) -> () {
+        entry:
+            %p: bv1 = ult %i, 1024:bv11
+            %carry: bv1 = select %p, 1:bv1, 0:bv1
+            %lhs: bv11 = zext[bv11] %x
+            %rhs: bv11 = zext[bv11] %y
+            %sum: bv11, %flag: bv1, %overflow: bv1 = adc %lhs, %rhs, %carry
+            %bit: bv1 = extract[9, bv1] %sum
+            %index: bv32 = zext[bv32] %bit
+            %off: bv32 = shl %index, 2:bv32
+            %addr: bv32 = add 4096:bv32, %off
+            %pc: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %pc
+        }";
+        let words = [100u32, 200].map(u32::to_le_bytes).concat();
+        complete(query(text, &[(4096, &words)]), &[(0, 100), (0, 200)]);
     }
 
     #[test]
