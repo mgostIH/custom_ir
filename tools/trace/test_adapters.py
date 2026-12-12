@@ -1,3 +1,4 @@
+from io import StringIO
 import json
 from pathlib import Path
 import platform
@@ -76,7 +77,8 @@ class LinuxTraceTests(unittest.TestCase):
                     return None
 
                 rows, note = linux_trace.snapshot_memory(
-                    read_memory, maps, registers, dict(config, pointer_chase_depth=depth), image=__file__)
+                    read_memory, maps, registers, dict(config, pointer_chase_depth=depth),
+                    image=__file__, vm_flags={(0x1000, 0x2000): {'rd'}})
                 self.assertEqual([int(row['addr'], 16) for row in rows], addresses)
                 self.assertEqual(actual_reads, reads)
                 self.assertEqual([row['writable'] for row in rows], [addr != 0x1000 for addr in addresses])
@@ -127,9 +129,32 @@ class LinuxTraceTests(unittest.TestCase):
         real_stat = linux_trace.os.stat
         # Sysfs BARs can report a regular-file mode; a type check alone must not admit them.
         with patch.object(linux_trace.os, 'stat', side_effect=lambda path: real_stat(__file__ if path == sysfs else path)):
-            rows, _ = linux_trace.snapshot_memory(read_memory, maps, registers, config)
+            rows, _ = linux_trace.snapshot_memory(
+                read_memory, maps, registers, config, vm_flags={(lo, hi): {'rd', 'wr'} for lo, hi, *_ in maps})
         self.assertEqual(reads, [(0x1000, 0x1000), (0xc000, 0x1000)])
         self.assertEqual([row['addr'] for row in rows], ['0x1000', '0xc000'])
+
+    def test_snapshot_pointer_chase_skips_bind_mounted_io_and_missing_smaps(self):
+        header = f'2000-3000 rw-p 00000000 00:01 1 {__file__}\n'
+        maps = [(0x1000, 0x2000, 'rw-p', 0, '[stack]'), (0x2000, 0x3000, 'rw-p', 0, __file__),
+                (0x3000, 0x4000, 'rw-p', 0, '[heap]')]
+        registers = {'rsp': 0x1100, 'rdi': 0x2000, 'rsi': 0x3000}
+        config = dict(stack_bytes=0, heap_bytes=0, memory=[], pointer_chase_depth=1, pointer_chase_pages=1)
+        for vmflags, expected in [('rd wr mr mw me io pf', 0x3000), (None, 0x3000), ('rd wr mr mw me', 0x2000)]:
+            with self.subTest(vmflags=vmflags):
+                reads = []
+
+                def read_memory(addr, size):
+                    reads.append(addr)
+                    return bytes(size)
+
+                smaps = StringIO(f'{header}VmFlags: {vmflags}\n')
+                with patch.object(linux_trace, 'open', create=True, return_value=smaps,
+                                  side_effect=PermissionError if vmflags is None else None):
+                    flags = linux_trace.proc_vm_flags(123)
+                rows, _ = linux_trace.snapshot_memory(read_memory, maps, registers, config, vm_flags=flags)
+                self.assertEqual(reads, [0x1000, expected])
+                self.assertEqual([row['addr'] for row in rows], ['0x1000', hex(expected)])
 
     def test_snapshot_pointer_chase_skips_pages_overlapping_immutable_elf(self):
         phdrs = [
@@ -168,7 +193,8 @@ class LinuxTraceTests(unittest.TestCase):
 
                     config = dict(stack_bytes=0, heap_bytes=0, memory=[], pointer_chase_depth=1, pointer_chase_pages=1)
                     rows, _ = linux_trace.snapshot_memory(read_memory, maps, registers, config, image=str(image),
-                                                         immutable=[(base + lo, base + hi) for lo, hi in protected])
+                                                         immutable=[(base + lo, base + hi) for lo, hi in protected],
+                                                         vm_flags={(base + 0x1000, base + 0x5000): {'rd', 'wr'}})
                     allowed = base + (0x4000 if eager else 0x3000)
                     self.assertEqual(reads, [(0x1000, 0x1000), (allowed, 0x1000)])
                     self.assertEqual([row['addr'] for row in rows], ['0x1000', hex(allowed)])

@@ -154,17 +154,36 @@ def proc_maps(pid):
     return result
 
 
-def chase_mappings(maps, image, immutable):
+def proc_vm_flags(pid):
+    flags = {}
+    try:
+        with open(f'/proc/{pid}/smaps', encoding='utf-8', errors='surrogateescape') as smaps:
+            extent = None
+            for line in smaps:
+                header = re.match(r'^([0-9a-f]+)-([0-9a-f]+)\s', line)
+                if header:
+                    extent = tuple(int(value, 16) for value in header.groups())
+                elif extent is not None and line.startswith('VmFlags:'):
+                    flags[extent] = set(line.split()[1:])
+    except OSError:
+        return {}
+    return flags
+
+
+def chase_mappings(maps, image, immutable, vm_flags):
     """Keep private data VMAs and carve out any pages with immutable image bytes."""
     excluded = sorted((lo & -PAGE_SIZE, (hi + PAGE_SIZE - 1) & -PAGE_SIZE) for lo, hi in immutable)
     i = 0
     for lo, hi, mode, off, label in maps:
+        flags = vm_flags.get((lo, hi))
+        if flags is not None and not flags.isdisjoint(('io', 'pf')):
+            continue
         if mode not in ('r--p', 'rw-p'):
             continue
         if label.startswith('/'):
             # The main ELF's lazy RELRO is live data even though the loader made it read-only.
             blocked = ('/dev/', '/sys/', '/proc/')
-            if label.startswith(blocked) or (mode != 'rw-p' and label != image):
+            if flags is None or label.startswith(blocked) or (mode != 'rw-p' and label != image):
                 continue
             try:
                 path = os.path.realpath(label)
@@ -230,14 +249,14 @@ def chase_pointer_pages(read_memory, maps, registers, regions, depth, page_budge
             f'snapshot_bytes={seed_bytes + added * PAGE_SIZE}/{MAX_SNAPSHOT_BYTES}')
 
 
-def snapshot_memory(read_memory, maps, registers, config, *, image=None, immutable=()):
+def snapshot_memory(read_memory, maps, registers, config, *, image=None, immutable=(), vm_flags=None):
     """Read seed regions and optional chase pages. Unreadable probe pages return None."""
     rsp = registers['rsp']
     requests = [(max(0, rsp - config['stack_bytes']), rsp + 256)]
     requests.extend((registers[name] & ~255, registers[name] + size) for name, size in config['memory'])
     depth = config['pointer_chase_depth']
     if depth:
-        maps = list(chase_mappings(maps, image, immutable))
+        maps = list(chase_mappings(maps, image, immutable, vm_flags or {}))
     regions = []
     for lo, hi, mode, _, label in maps:
         if mode[0] != 'r' or mode[2] == 'x' or label.startswith('/'):
@@ -336,8 +355,11 @@ def capture(config):
             for i in range(16):
                 n = f'xmm{i}'
                 values[n] = int(gdb.parse_and_eval(f'${n}.uint128')) & ((1 << 128) - 1)
-            memory, note = snapshot_memory(read_memory, proc_maps(inferior.pid), registers, config, image=path,
-                                           immutable=[(base + lo, base + hi) for lo, hi in config['protected']])
+            pid = inferior.pid
+            memory, note = snapshot_memory(
+                read_memory, proc_maps(pid), registers, config, image=path,
+                immutable=[(base + lo, base + hi) for lo, hi in config['protected']],
+                vm_flags=proc_vm_flags(pid) if config['pointer_chase_depth'] else None)
             snapshot = dict(kind='snapshot', id=config['snapshot_id'], entry_rva=hex(pc - base),
                             regs={name: hex(value) for name, value in values.items()}, memory=memory)
             if note is not None:
