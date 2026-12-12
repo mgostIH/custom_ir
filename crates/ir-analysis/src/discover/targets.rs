@@ -61,6 +61,7 @@ struct Values {
     // Unique by value and ordered by evidence, then value.
     values: Vec<Candidate>,
     exhaustive: bool,
+    speculative: bool,
     depends_on_memory: bool,
     missing_memory: bool,
     truncated: bool,
@@ -78,6 +79,7 @@ impl Values {
 
     fn merge_status(&mut self, rhs: &Self) {
         self.exhaustive &= rhs.exhaustive;
+        self.speculative |= rhs.speculative;
         self.depends_on_memory |= rhs.depends_on_memory;
         self.missing_memory |= rhs.missing_memory;
         self.truncated |= rhs.truncated;
@@ -85,9 +87,11 @@ impl Values {
     }
 
     fn rank_cover(&mut self, witnesses: &Self) {
+        self.speculative |= witnesses.speculative;
         for (rank, value) in &mut self.values {
             if witnesses.values.binary_search(&(Backed, *value)).is_err() {
                 *rank = Speculative;
+                self.speculative = true;
             }
         }
         self.values.sort_unstable();
@@ -706,7 +710,8 @@ impl<'f> Query<'_, 'f, '_> {
         let sliced = if computed.can_fallback_to_slice(false)
             && self.budget != 0 && let (Some(fact), Some(slice)) = (fact, distinct)
         {
-            let sliced = self.enumerate_slice(fact, slice);
+            let mut sliced = self.enumerate_slice(fact, slice);
+            if computed.speculative { sliced.rank_cover(&computed); }
             if sliced.exhaustive { return Rc::new(sliced); }
             Some(sliced)
         } else {
@@ -731,7 +736,6 @@ impl<'f> Query<'_, 'f, '_> {
                     enumerate(fact, &mut self.budget)
                 };
                 if bounded.exhaustive {
-                    bounded.depends_on_memory |= computed.depends_on_memory;
                     bounded.rank_cover(&computed);
                     return Rc::new(bounded);
                 }
@@ -743,7 +747,11 @@ impl<'f> Query<'_, 'f, '_> {
             return computed;
         }
         if let Some(fact) = fact {
-            let bounded = sliced.unwrap_or_else(|| enumerate(fact, &mut self.budget));
+            let bounded = sliced.unwrap_or_else(|| {
+                let mut bounded = enumerate(fact, &mut self.budget);
+                if computed.speculative { bounded.rank_cover(&computed); }
+                bounded
+            });
             if bounded.exhaustive || computed.values.is_empty() {
                 return Rc::new(bounded);
             }
@@ -813,17 +821,28 @@ impl<'f> Query<'_, 'f, '_> {
                         });
                         work > self.budget
                     };
+                    // A blind cover cannot replace a mixed product with
+                    // backed tuples still available to witness some results.
+                    let can_skip = !out.speculative
+                        || inputs.iter().flatten().any(|arg| arg.values[0].0 == Speculative);
                     // Try a bounded slice before spending the budget on an incomplete product.
                     if let Some((fact, slice)) = constraint.bound.zip(constraint.distinct)
+                        && can_skip
                         && out.can_fallback_to_slice(over_budget())
                         && let Some((lo, hi)) = slice.bound.unsigned()
                         && hi - lo < MAX_CELLS.min(self.budget) as u64
                     {
-                        return self.enumerate_slice(fact, slice);
+                        let mut sliced = self.enumerate_slice(fact, slice);
+                        if out.speculative {
+                            sliced.speculative = true;
+                            for (rank, _) in &mut sliced.values { *rank = Speculative; }
+                        }
+                        return sliced;
                     }
                     // This product cannot reach the cell cap. If its tuple
                     // walk cannot finish, leave work for the finite address fact.
                     if projection == Projection::LoadAddress
+                        && can_skip
                         && over_budget()
                         && (bound.and_then(AbsVal::unsigned).is_some_and(|(lo, hi)| {
                             hi - lo < (MAX_CELLS - 1).min(self.budget) as u64
@@ -974,7 +993,7 @@ impl<'f> Query<'_, 'f, '_> {
         // reading the predicate; each possible arm still needs a cover.
         let address_cover = projection == Projection::LoadAddress && self.defs.width(&args[0]) == Width::B1;
         if address_cover {
-            out.depends_on_memory |= condition.depends_on_memory;
+            out.speculative |= condition.speculative || !condition.exhaustive;
         } else {
             out.merge_status(&condition);
         }
@@ -1561,6 +1580,59 @@ mod tests {
         let words = [100u32, 200].map(u32::to_le_bytes).concat();
         let found = query(text, &[(256, &[1]), (4096, &words)]);
         assert_eq!(found.targets.first(), Some(&Address { context: ContextId(0), pc: 200 }));
+        complete(found, &[(0, 100), (0, 200)]);
+    }
+
+    #[test]
+    fn speculative_carry_allows_a_complete_load_address_slice() {
+        let text = "fn @f(%x: bv10, %y: bv10) -> () {
+        entry:
+            %selector: bv8 = read_mem[bv8, le, align=1] 256:bv32
+            %p: bv1 = extract[0, bv1] %selector
+            %carry: bv1 = select %p, 1:bv1, 0:bv1
+            %lhs: bv12 = zext[bv12] %x
+            %rhs: bv12 = zext[bv12] %y
+            %sum: bv12, %flag: bv1, %overflow: bv1 = adc %lhs, %rhs, %carry
+            %bit: bv1 = extract[10, bv1] %sum
+            %index: bv32 = zext[bv32] %bit
+            %off: bv32 = shl %index, 2:bv32
+            %addr: bv32 = add 4096:bv32, %off
+            %pc: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %pc
+        }";
+        let words = [100u32, 200].map(u32::to_le_bytes).concat();
+        complete(query(text, &[(4096, &words)]), &[(0, 100), (0, 200)]);
+    }
+
+    #[test]
+    fn depth_limited_load_address_slice_keeps_backed_target_first() {
+        use std::fmt::Write as _;
+
+        let mut text = "fn @f(%c: bv1, %x: bv11, %v0: bv1".to_owned();
+        for i in 1..=MAX_DEPTH {
+            write!(text, ", %v{i}: bv1").expect("write fixture parameter");
+        }
+        text.push_str(") -> () {\nentry:\n");
+        let mut prior = "%v0".to_owned();
+        for i in 1..=MAX_DEPTH {
+            writeln!(text, "%deep{i}: bv1 = xor {prior}, %v{i}").expect("write fixture instruction");
+            prior = format!("%deep{i}");
+        }
+        writeln!(text, "%p: bv1 = select %c, 1:bv1, {prior}").expect("write fixture instruction");
+        text.push_str("
+            %base: bv12 = select %p, 2050:bv12, 0:bv12
+            %offset: bv12 = zext[bv12] %x
+            %sum: bv12 = add %base, %offset
+            %bit: bv1 = extract[11, bv1] %sum
+            %index: bv32 = zext[bv32] %bit
+            %off: bv32 = shl %index, 2:bv32
+            %addr: bv32 = add 4096:bv32, %off
+            %pc: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %pc
+        }");
+        let words = [100u32, 200].map(u32::to_le_bytes).concat();
+        let found = query(&text, &[(4096, &words)]);
+        assert_eq!(found.targets, [Address { context: ContextId(0), pc: 200 }, Address { context: ContextId(0), pc: 100 }]);
         complete(found, &[(0, 100), (0, 200)]);
     }
 
