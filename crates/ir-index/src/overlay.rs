@@ -133,6 +133,9 @@ pub enum HypothesisStatus { Hypothesis, ProvedReceipt, DeclaredContract, Refuted
 pub struct HypothesisEntry {
     pub id: String,
     pub entry: String,
+    /// Imported trace evidence omits execution context rather than asserting context zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub entry_mode_unknown: bool,
     pub kind: String,
     pub claim: serde_json::Value,
     pub status: HypothesisStatus,
@@ -267,7 +270,8 @@ impl Overlay {
             }
         }
         self.hypotheses.sort_by(|a, b| a.id.cmp(&b.id));
-        if self.hypotheses.iter().any(|h| !named(&h.id) || !canonical_pc(&h.entry) || !named(&h.kind) || h.claim.is_null())
+        if self.hypotheses.iter().any(|h| !named(&h.id) || !canonical_pc(&h.entry) || !named(&h.kind) || h.claim.is_null()
+            || h.entry_mode_unknown && (h.entry.contains("/ctx") || h.provenance != OverlayProvenance::ObservedHypothesis))
             || self.hypotheses.windows(2).any(|h| h[0].id == h[1].id)
         { return Err("invalid or duplicate overlay hypothesis".into()); }
         Ok(())

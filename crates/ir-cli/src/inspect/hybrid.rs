@@ -643,7 +643,7 @@ pub(super) fn run(
         }, |_, address| program.decode(address, &Gba), true, false)?;
     } else {
         report_discovery(out, options, exact, &discovered, &super::Declarations::default(),
-            |_, address| program.decode(address, &Gba), super::DiscoveryReport::Render { aligned: false })?;
+            |_, address| program.decode(address, &Gba), false)?;
     }
     match options.format {
         Format::IrJson => Ok(()),

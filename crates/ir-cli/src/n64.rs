@@ -97,7 +97,7 @@ pub(crate) fn check_index_contracts(indexed: ImagePlacement, live: ImagePlacemen
 pub(crate) fn inspect_bound(
     out: &mut impl Write, rom: &image::Image, digest: &str, entry: Address,
     options: crate::inspect::options::Options, resources: crate::inspect::bound::Resources<'_>,
-    audit: Option<crate::inspect::L3Audit<'_>>,
+    audit: Option<crate::inspect::l3_audit::Audit<'_>>,
 ) -> Result<(), String> {
     use crate::inspect::options::View;
     let span = rom.kernel_range();
@@ -127,11 +127,8 @@ pub(crate) fn inspect_bound(
             placement: ImagePlacement::MappedBoot { entry: rom.entry.pc, memory: BootMemory::Mutable } },
         admission: ImageAdmission::from_ranges(code, &[]),
         project: resources.project, rom: Some(rom),
-        frame: audit.as_ref().map_or_else(
-            || resources.project.and_then(|project| project.manifest.frame_contract()).unwrap_or_default(),
-            |audit| audit.frame,
-        ),
-        bound: audit.as_ref().map(|audit| audit.bound),
+        frame: resources.project.and_then(|project| project.manifest.frame_contract()).unwrap_or_default(),
+        bound: None,
         proved: &Default::default(), index: resources.index, overlay: resources.overlay, trace: resources.trace,
     }, |at| {
         let Some(end) = code_end(code, at) else { return Ok(None) };
@@ -220,17 +217,26 @@ fn boot_subranges<'a>(project: Option<&Project>, rom: Option<&'a image::Image>) 
     Ok(Some(admitted))
 }
 
+#[derive(Debug)]
+pub(crate) struct CheckRoot {
+    pub function: ir_core::ast::Function,
+    pub entry: Address,
+    pub digest: String,
+    pub provenance: ir_core::provenance::Provenance,
+    pub reentry_call: Option<ir_core::ast::BlockId>,
+}
+
 /// Prepare the same canonical root as inspection, without admitting mutable
 /// boot payload as a constant table or following calls into other functions.
 pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std::path::Path>, aligned: bool, limits: Limits)
-    -> Result<(ir_core::ast::Function, Address, String, ir_core::provenance::Provenance), String> {
+    -> Result<CheckRoot, String> {
     let image = image::Image::read(path)?;
     let project = project.map(Project::load).transpose()?;
     check_loaded_root(&image, at, project.as_ref(), aligned, limits, false)
 }
 
 pub(crate) fn check_loaded_root(image: &image::Image, at: &str, project: Option<&Project>, aligned: bool, limits: Limits, phase: bool)
-    -> Result<(ir_core::ast::Function, Address, String, ir_core::provenance::Provenance), String> {
+    -> Result<CheckRoot, String> {
     let root = match address(at) {
         Ok(root) => root,
         Err(error) => {
@@ -266,7 +272,8 @@ pub(crate) fn check_loaded_root(image: &image::Image, at: &str, project: Option<
         (false, None) => discover(&[root], &O32, &[], limits, decode, None)?,
     };
     let function = discovery.functions.remove(&root).ok_or("no lifted root function")?;
-    Ok((function, root, digest, discovery.provenance.remove(&root).unwrap_or_default()))
+    Ok(CheckRoot { function, entry: root, digest, provenance: discovery.provenance.remove(&root).unwrap_or_default(),
+        reentry_call: discovery.reentry_call(root) })
 }
 
 fn inspect(
@@ -276,7 +283,7 @@ fn inspect(
     output: Output,
     scan: Scan<'_>,
     decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
-    audit: Option<crate::inspect::L3Audit<'_>>,
+    audit: Option<crate::inspect::l3_audit::Audit<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     let entry = roots[0];
     let transform = output.direction_slice.is_some() || output.specialize.enabled();
@@ -311,6 +318,12 @@ fn inspect(
     let tails_enabled = output.direction_slice.is_none()
         || output.direction_slice.as_ref().is_some_and(|query| slice_view::generic_reason(non_ram, frame, query.memory()).is_none());
     let tails = ir_analysis::discover::Tails { contract: frame, enabled: tails_enabled, ..ir_analysis::discover::Tails::REFUSED };
+    if let Some(audit) = audit {
+        return Ok(audit.run(crate::inspect::l3_audit::Source {
+            entry, abi: &O32, view: output.view, readonly: scan.image.readonly, project: scan.project,
+            bodies: &bodies, limits, tails, resolve_indirect: false, restrict_support: false,
+        }, |_, at| decode(at))?);
+    }
     let mut d = if let Some(project) = scan.project {
         project.discover_with_declared(roots, &O32, scan.image.readonly, limits,
             |root, at| {
@@ -355,9 +368,6 @@ fn inspect(
     }
     let support=if indexed_roots { Default::default() } else { ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
         |entries,limits|discover_with_declared(entries,&O32,scan.image.readonly,limits,|_, at| decode(at),None,&bodies)) };
-    if let Some(audit) = audit {
-        return Ok(audit.explain(&d, entry, &O32, view, support, scan.image.readonly)?);
-    }
     let mut prepared=prepare_module(&d,&O32,frame,view,scan.bound,support)?;
     if let Some(path) = &output.export_ir {
         return Ok(crate::emit::export(path, entry, &prepared)?);

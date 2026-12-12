@@ -247,6 +247,8 @@ pub(crate) struct Subject<'a, 'i> {
     pub(crate) prepared: PreparedFunction<'a, 'i>,
     names: Option<Names>,
     pub(crate) provenance: Provenance,
+    /// In the original discovery graph, before any proof projection or inlining.
+    reentry_call: Option<BlockId>,
     trampolines: BTreeMap<BlockId, (RegId, String)>,
     /// Callees inlined into `function`, in inlining order.
     inlined: Vec<String>,
@@ -282,25 +284,48 @@ impl Subject<'_, '_> {
     }
 }
 
-/// A residual transfer can leave the lifted control-flow graph and later reach
-/// one of its PCs without traversing an explicit IR edge.
-pub(super) fn open_transfer(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>) -> Result<Option<BlockId>, String> {
-    let f = subject.prepared.function();
-    if let Some(n) = f.blocks.iter().position(|b| matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none()) {
-        return Ok(Some(BlockId(n as u32)));
+#[derive(Clone, Copy)]
+pub(super) struct OpenCfg {
+    pub block: BlockId,
+    pub reason: &'static str,
+}
+
+impl std::fmt::Display for OpenCfg {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "open CFG: {} at bb{}", self.reason, self.block.0)
     }
-    let mut jumps = f.blocks.iter().enumerate().filter_map(|(n, b)| {
-        matches!(b.term, Term::IndirectJump { .. }).then_some(BlockId(n as u32))
-    });
+}
+
+/// Behavior not represented by explicit edges can reach retained machine code.
+pub(super) fn open_transfer(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>) -> Result<Option<OpenCfg>, String> {
+    let f = subject.prepared.function();
+    let open = |n, reason| Some(OpenCfg { block: BlockId(n as u32), reason });
+    for (n, block) in f.blocks.iter().enumerate() {
+        if ir_sat::prune::synthetic_exit(block) {
+            return Ok(open(n, "synthetic lift exit"));
+        }
+        if matches!(block.term, Term::Call { .. }) && destination(&block.term).is_none() {
+            return Ok(open(n, "unresolved indirect call"));
+        }
+    }
+    if let Some(block) = subject.reentry_call {
+        return Ok(Some(OpenCfg { block, reason: "direct call into retained code" }));
+    }
+    let mut jumps = f.blocks.iter().enumerate().filter(|(_, b)| matches!(b.term, Term::IndirectJump { .. }));
     let Some(first) = jumps.next() else { return Ok(None); };
     let recovered;
     let frame = if let Some(frame) = subject.prepared.frame() {
         frame
     } else {
-        recovered = ir_analysis::frame::recover_with_contract(f, abi, FrameContract::StrictFlatMemory)?;
+        recovered = if let Some(entry) = subject.entry {
+            ir_analysis::frame::recover_at(f, abi, FrameContract::StrictFlatMemory, entry.context)?
+        } else {
+            ir_analysis::frame::recover_with_contract(f, abi, FrameContract::StrictFlatMemory)?
+        };
         &recovered
     };
-    Ok(std::iter::once(first).chain(jumps).find(|block| !frame.machine_returns.contains_key(block)))
+    Ok(std::iter::once(first).chain(jumps).find(|(n, _)| !frame.machine_returns.contains_key(&BlockId(*n as u32)))
+        .and_then(|(n, _)| open(n, "unresolved indirect jump")))
 }
 
 #[derive(serde::Serialize)]
@@ -348,8 +373,12 @@ pub(crate) struct SummaryCall {
 
 /// Run `custom-ir check` with its arguments (after the subcommand name).
 pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome, String> {
-    let options = match parse(args) {
-        Ok(options) => options,
+    let (mut options, raw_queries) = match parse(args) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => {
+            writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
+            return Ok(Outcome::Holds);
+        }
         Err(reason) => {
             if crate::wants_json(args.iter().map(|arg| Some(arg.as_ref()))) {
                 write_error(args, out, &reason)?;
@@ -357,9 +386,12 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             return Err(reason);
         }
     };
-    let Some(options) = options else {
-        writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
-        return Ok(Outcome::Holds);
+    options.queries = match raw_queries.into_iter().map(|(flag, query)| parse_query(flag, query)).collect::<Result<_, String>>() {
+        Ok(queries) => queries,
+        Err(reason) => {
+            if options.json { write_analysis_error(out, crate::format::TextFormat::Json, &reason)?; }
+            return Err(reason);
+        }
     };
     let budget = SolverBudget::new(options.limits.max_calls, options.limits.max_ticks);
     let options = Options { budget: Some(&budget), ..options };
@@ -368,16 +400,32 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         Ok(ReportStatus::QueryError(_)) if options.json => Ok(Outcome::Unknown),
         Ok(ReportStatus::QueryError(reason)) => Err(reason),
         Err(reason) => {
-            if options.json { write_error(args, out, &reason)?; }
+            if options.json { write_analysis_error(out, crate::format::TextFormat::Json, &reason)?; }
             Err(reason)
         }
     }
 }
 
 pub(crate) fn write_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, reason: &str) -> Result<(), String> {
-    let record = json!({"format":JSON_FORMAT,"arguments":args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+    write_json_error(out, reason, Some(json!(args.iter().map(AsRef::as_ref).collect::<Vec<_>>())))
+}
+
+pub(super) fn write_analysis_error(out: &mut impl Write, format: crate::format::TextFormat, reason: &str) -> Result<(), String> {
+    match format {
+        crate::format::TextFormat::Json => write_json_error(out, reason, None),
+        crate::format::TextFormat::Text => write_text_error(out, &reason).map_err(|e| e.to_string()),
+    }
+}
+
+pub(super) fn write_text_error(out: &mut impl Write, reason: &dyn std::fmt::Display) -> std::io::Result<()> {
+    writeln!(out, "custom-ir check: {reason}")
+}
+
+fn write_json_error(out: &mut impl Write, reason: &str, arguments: Option<Value>) -> Result<(), String> {
+    let mut record = json!({"format":JSON_FORMAT,
         "verdict":"error","termination":"not_applicable","evidence_kind":"inconclusive","error":reason,"observations":[],
         "receipt_applications":[],"guards":[],"retained_calls":[]});
+    if let Some(arguments) = arguments { record["arguments"] = arguments; }
     serde_json::to_writer(&mut *out, &record).map_err(|e| e.to_string())?;
     writeln!(out).map_err(|e| e.to_string())
 }
@@ -390,8 +438,8 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<ReportSta
         }
         Source::Ir(None) => unreachable!("inline IR is already parsed"),
         Source::N64 { rom, entry, project, aligned } => {
-            let (f, root, digest, provenance) = crate::n64::check_root(rom, entry, *project, *aligned, discovery_limits(true))?;
-            with_n64_subject(options, f, root, &digest, provenance, |subject| report(out, options, subject))
+            let root = crate::n64::check_root(rom, entry, *project, *aligned, discovery_limits(true))?;
+            with_n64_subject(options, root, |subject| report(out, options, subject))
         }
         Source::Executable { kind, path, root, base, assume_default_mxcsr } => {
             let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -435,6 +483,7 @@ fn report_standalone(out: &mut impl Write, options: &Options<'_>, function: Func
     let prepared = PreparedFunction::new(Cow::Owned(function), &image, None, options.ordinary_ram)?;
     let subject = Subject {
         label, prepared, names: Some(names), entry: None, image_sha1: None, provenance: Provenance::new(),
+        reentry_call: None,
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
         receipts: Vec::new(), guarded_calls: None, trampolines: BTreeMap::new(),
     };
@@ -454,14 +503,15 @@ pub(super) fn check_inline(out: &mut impl Write, (function, names): (Function, N
     report_standalone(out, &options, function, names)
 }
 
-fn with_n64_subject<T>(options: &Options<'_>, f: Function, root: Address, digest: &str,
-    provenance: Provenance, use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
+fn with_n64_subject<T>(options: &Options<'_>, root: crate::n64::CheckRoot,
+    use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
+    let crate::n64::CheckRoot { function: f, entry: root, digest, provenance, reentry_call } = root;
     let image = ReadOnlyImage::new(&[])?;
     let prepared = PreparedFunction::new(Cow::Owned(f), &image, options.private_stack.then_some(&O32), options.ordinary_ram)?;
     let aligned = options.source.aligned();
     let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
-        entry: Some(root), image_sha1: Some(digest.to_owned()), prepared, names: None, provenance,
+        entry: Some(root), image_sha1: Some(digest), prepared, names: None, provenance, reentry_call,
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
         trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new() };
     use_subject(&subject)
@@ -562,9 +612,8 @@ impl BoundImage<'_, '_> {
                 use_subject(&subject)
             }
             Image::N64 { image, .. } => {
-                let (f, root, digest, provenance) = crate::n64::check_loaded_root(image, target, self.project_data,
-                    aligned, discovery_limits(true), phase)?;
-                with_n64_subject(options, f, root, &digest, provenance, use_subject)
+                let root = crate::n64::check_loaded_root(image, target, self.project_data, aligned, discovery_limits(true), phase)?;
+                with_n64_subject(options, root, use_subject)
             }
         }
     }
@@ -638,6 +687,7 @@ fn with_executable_subject<T>(
     let prepared = PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(abi), options.ordinary_ram)?;
     let subject = Subject {
         entry: Some(entry), image_sha1: Some(digest.to_owned()), label, prepared, names: None, provenance,
+        reentry_call: discovered.reentry_call(entry),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
         windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new(),
     };
@@ -952,7 +1002,7 @@ fn lift_with_receipts<'a, 'i>(
         }).collect()
     } else { Vec::new() };
     Ok(Subject { entry: Some(root), image_sha1: None, label, prepared, names: None, provenance: final_source, inlined, summarized, retained, windows,
-        trampolines: recognized, guarded_calls, receipts })
+        reentry_call: discovered.discovery().reentry_call(root), trampolines: recognized, guarded_calls, receipts })
 }
 
 /// The exact callee summaries of project `dir` bound to this cartridge image; a
@@ -1832,7 +1882,9 @@ fn literal(cmp: Cmp, value: &BigInt) -> String {
     if signed || *value < BigInt::from(0u8) { value.to_string() } else { format!("{value:#x}") }
 }
 
-fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
+type Parsed<'a> = (Options<'a>, Vec<(&'a str, &'a str)>);
+
+fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     if args.is_empty() || matches!(args, [only] if matches!(only.as_ref(), "--help" | "-h")) {
         return Ok(None);
     }
@@ -1879,7 +1931,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
             "--emit-ir" => emit_ir = true,
             "--require-reachable" => require_reachable = true,
             "--max-steps" => replay_steps = Some(size(value()?, flag)?),
-            "--reach" | "--bounds" | "--assert" | "--sink" | "--depends-on" => queries.push(parse_query(flag, value()?)?),
+            "--reach" | "--bounds" | "--assert" | "--sink" | "--depends-on" => queries.push((flag, value()?)),
             "--max-blocks" => limits.max_blocks = size(value()?, flag)?,
             "--max-ops" => limits.max_ops = size(value()?, flag)?,
             "--max-gates" => limits.max_gates = size(value()?, flag)?,
@@ -1947,7 +1999,8 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
         return Err("no query: use --reach, --bounds, --assert, --sink or --depends-on (or --emit-ir)".into());
     }
     let replay_steps = Some(replay_steps.unwrap_or(DEFAULT_REPLAY_STEPS));
-    Ok(Some(Options { source, queries, limits, budget: None, replay_steps, emit_ir, require_reachable, json, private_stack, ordinary_ram, inline_depth, summaries }))
+    Ok(Some((Options { source, queries: Vec::new(), limits, budget: None, replay_steps, emit_ir, require_reachable,
+        json, private_stack, ordinary_ram, inline_depth, summaries }, queries)))
 }
 
 fn parse_query<'a>(flag: &str, text: &'a str) -> Result<Query<'a>, String> {
@@ -2198,6 +2251,7 @@ mod tests {
             entry: None, image_sha1: None, label: "guarded projection".into(),
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: Vec::new(), retained: Vec::new(),
+            reentry_call: None,
             windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new(),
             summarized: vec![SummaryCall { entry: Address { context: ContextId(0), pc: 0x1000 },
                 line: "guarded callee".into(), callee: "guarded".into(), pc: None, guarded: true, fallbacks: vec![BlockId(1)] }],
@@ -2237,6 +2291,7 @@ mod tests {
             entry: None, image_sha1: None, label: "inlined caller".into(),
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: vec!["callee".into()],
+            reentry_call: None,
             summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
             trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new(),
         };

@@ -3,16 +3,17 @@ use std::{borrow::Cow, io::Write};
 
 use arch_common::{Abi, Lifter};
 use ir_analysis::{Pc, extract::destination, frame::FrameContract, l3::Projection, project::{BoundSummaries, VerifiedSummary}, value::AbsVal};
-use ir_core::{ast::{BlockId, Function, RegId, Term}, provenance::{Address, Provenance, Site}};
+use ir_core::{ast::{BlockId, ContextId, Function, RegId, Term}, provenance::{Address, Provenance, Site}};
 use ir_index::WorkspaceSession;
 use ir_sat::{check::{self as sat_check, Scope, SiteReachability, Verdict}, prune, symabs::{self, ProjectionOrigin, Status, Unreachability}};
 use serde_json::{Value, json};
 
-use crate::{check::{self, BoundImage, BoundOptions, Subject}, format::TextFormat, guest, image_bytes::{Image, value}};
+use crate::{check::{self, BoundImage, BoundOptions, OpenCfg, Subject}, format::TextFormat, guest, image_bytes::{Image, value}};
 
 pub(crate) const USAGE: &str = "Usage: custom-ir why --kind guarded-return|l3-projection|smt-proof (--real [DIR] | --n64 [FILE] | --elf FILE | --pe FILE) \
 (--symbol NAME | --entry ADDR) [--project DIR] [--index FILE] [--site bbN|0xPC|return] [--value %N|REG] [--format text|json]\n\
-Aliases: --guarded-return, --l3-projection, --smt-prune, --bounds SITE:VALUE. Without a value, smt-proof explains pruning.";
+Aliases: --guarded-return, --l3-projection, --smt-prune, --bounds SITE:VALUE. Without a value, smt-proof explains pruning.\n\
+For L3, bbN refers to the ABI-private view and selects the corresponding machine call in both projections.";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind { GuardedReturn, L3, Smt }
@@ -128,7 +129,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let request = Request { kind: kind.ok_or("why requires --kind (or a kind alias)")?, site: site.as_deref(), value: operand.as_deref() };
     request.validate()?;
     let mut session = index.map(WorkspaceSession::open).transpose()?;
-    input.run(|image, target, settings, format| {
+    input.run(matches!(request.kind, Kind::L3), |image, target, settings, format| {
         write(out, &bound(image, session.as_mut(), target, request, settings)?, format)
     })
 }
@@ -188,7 +189,7 @@ pub(crate) fn bound(
                 "ordinary_ram":ordinary_ram, "immutable_image_reads":!subject.prepared.readonly().is_empty(),
                 "assume_aligned_loads":aligned, "assume_default_mxcsr":mxcsr,
                 "guarded_receipt_relations":subject.guarded_calls.is_some(), "scalar_receipt_projection":!subject.summarized.is_empty(),
-                "open_cfg_at":open.map(|at| at.0)},
+                "open_cfg_at":open.map(|cause| cause.block.0), "open_cfg_reason":open.map(|cause| cause.reason)},
             "pruning_policy": pruning_only.then(|| pruning_policy(limits, replay, at)),
             "observations":observations, "note":note}))
     })
@@ -234,7 +235,7 @@ fn register(arch: &dyn Lifter, reg: RegId) -> String {
 }
 
 fn guarded(subject: &Subject<'_, '_>, arch: &dyn Lifter, image: &BoundImage<'_, '_>, receipts: &BoundSummaries,
-    at: Option<BlockId>, open: Option<BlockId>,
+    at: Option<BlockId>, open: Option<OpenCfg>,
 ) -> Result<Vec<Value>, String> {
     if receipts.is_empty() { return Ok(Vec::new()); }
     let prepared = &subject.prepared;
@@ -279,33 +280,49 @@ fn guarded(subject: &Subject<'_, '_>, arch: &dyn Lifter, image: &BoundImage<'_, 
     }).collect())
 }
 
-fn l3_report(image: &BoundImage<'_, '_>, mut session: Option<&mut WorkspaceSession>, target: &str,
+fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>, target: &str,
     selector: Option<&str>, settings: &BoundOptions,
 ) -> Result<Value, String> {
-    use crate::inspect::{L3Audit, L3Explanation, bound::{Resources, render_with_audit}, options::Options};
+    use crate::inspect::{l3_audit::{Audit, Explanation}, bound::{Resources, render_with_audit}, options::Options};
 
     let (isa, abi_name) = abi_name(image.image);
-    let (mut summaries, mut entry, mut function, mut immutable) = (Vec::new(), None, None, false);
+    let (mut summaries, mut immutable) = (Vec::new(), false);
     let empty = BoundSummaries::default();
-    let receipts = image.bound_summaries.unwrap_or(&empty);
+    let receipts = crate::inspect::presentation_receipts(image.project_data, image.bound_summaries.unwrap_or(&empty));
     let resources = Resources { index: None, project: image.project_data, proved: None, overlay: None, trace: None };
     let mut rows = Vec::new();
     let catalog = image.cartridge.map(|cartridge| cartridge.function_catalog());
-    for (name, projection, frame) in [
-        ("no_private_stack", Projection::NoPrivateStack, FrameContract::StrictFlatMemory),
-        ("abi_private", Projection::AbiPrivate, FrameContract::AbiPrivateLocals),
+    let mut output = None;
+    let limits = settings.limits;
+    let solver = ir_sat::path::SolverBudget::new(limits.max_calls, limits.max_ticks);
+    let options = Options::bound(crate::format::Format::Json, settings.mxcsr, settings.aligned);
+    render_with_audit(&mut std::io::sink(), image.image, session, target, options, resources,
+        Some(Audit { bound: &receipts, solver: &solver, output: &mut output }))?;
+    let [strict, private] = output.ok_or("presentation did not produce both L3 projections")?;
+    let selected = selector.map(|text| l3_selector(&private, text)).transpose()?;
+    let function = private.function.name.clone();
+    let entry = Pc::from(private.entry);
+    for (name, projection, frame, explanation) in [
+        ("no_private_stack", Projection::NoPrivateStack, FrameContract::StrictFlatMemory, strict),
+        ("abi_private", Projection::AbiPrivate, FrameContract::AbiPrivateLocals, private),
     ] {
-        let mut output = None;
-        let options = Options::bound(crate::format::Format::Json, settings.mxcsr, settings.aligned);
-        render_with_audit(&mut std::io::sink(), image.image, session.as_deref_mut(), target, options, resources,
-            Some(L3Audit { frame, bound: receipts, output: &mut output }))?;
-        let L3Explanation { entry: root, function: body, source, eligible, retained, support, immutable_image_reads } =
-            output.ok_or("presentation did not produce an L3 explanation")?;
-        let at = selector.map(|site| operation_site(&body, &source, site, Operation::Call)).transpose()?;
-        entry = Some(Pc::from(root));
-        function = Some(body.name);
+        let Explanation { function: body, source, eligible, retained, support, immutable_image_reads, discovery_limited, .. } = explanation;
+        let mut matches = body.blocks.iter().enumerate().filter_map(|(n, block)| {
+            let at = BlockId(n as u32);
+            let (pc, context) = selected?;
+            (matches!(block.term, Term::Call { .. }) && source.get(&Site::Term(at)).is_some_and(|bundle|
+                bundle.iter().any(|inst| inst.address.pc == pc && context.is_none_or(|ctx| inst.address.context == ctx)))).then_some(at)
+        });
+        let at = matches.next();
+        let site_status = if selected.is_none() { "all" }
+            else if matches.next().is_some() { "ambiguous" }
+            else if at.is_some() { "matched" }
+            else if discovery_limited { "undetermined" }
+            else { "absent" };
         immutable |= immutable_image_reads;
         summaries.push(json!({"projection":name, "frame":format!("{frame:?}"),
+            "discovery_limited":discovery_limited, "site_status":site_status,
+            "site_block":at.filter(|_| site_status == "matched").map(|at| at.0),
             "support":{"scanned":support.scanned,"direct":support.direct.iter().map(|(at, regs)|
                 json!({"entry":Pc::from(*at),"register_ids":regs})).collect::<Vec<_>>(),
                 "limits":support.limits.map(|limits| json!({"max_functions":limits.max_functions,
@@ -316,7 +333,7 @@ fn l3_report(image: &BoundImage<'_, '_>, mut session: Option<&mut WorkspaceSessi
             .chain(retained.into_iter().map(|call| (call.site, call.pc, call.callee, "refused", call.reason, call.continuation)));
         for (site, source, callee, decision, reason, continuation) in calls {
             let block = site_block(site);
-            if at.is_some_and(|at| at != block) { continue; }
+            if selected.is_some() && (site_status != "matched" || at != Some(block)) { continue; }
             let symbol = callee.and_then(|at| match image.image {
                 Image::Elf(image) => image.functions.get(&at),
                 Image::Pe(image) => image.functions.get(&at),
@@ -333,17 +350,31 @@ fn l3_report(image: &BoundImage<'_, '_>, mut session: Option<&mut WorkspaceSessi
                 "footprint":record.map(|record| &record.footprint)}));
         }
     }
+    let (calls, ticks) = solver.work();
+    let (calls_left, ticks_left) = solver.remaining();
     Ok(json!({"schema":"custom-ir-why-v1","kind":Kind::L3.name(),"target":target,
         "function":function,"entry":entry,"image_sha1":image.image.digest(),
         "contract":{"isa":isa,"abi":abi_name,"frame":"per_projection",
             "view":"canonical_discovery_l1","ordinary_ram":false,"immutable_image_reads":immutable,
             "assume_aligned_loads":settings.aligned,"assume_default_mxcsr":settings.mxcsr,
             "guarded_receipt_relations":false,"scalar_receipt_projection":false},
+        "selected_source":selected.map(|(pc, context)| json!({"pc":format!("{pc:#x}"),"context":context.map(|ctx| ctx.0)})),
+        "discovery_solver":{"calls":calls,"ticks":ticks,"max_calls":limits.max_calls,"max_ticks":limits.max_ticks,
+            "budget_exhausted":calls_left == 0 || ticks_left == 0},
         "projections":summaries,"observations":rows,
         "note":"Eligibility uses the canonical presentation and its projection-specific support inputs, before CFG cleanup. A guarded application retains the original call unless cleanup removes the guard-failure path."}))
 }
 
-fn reachability(scope: &Scope<'_, '_>, at: BlockId, open: Option<BlockId>) -> Result<Value, String> {
+fn l3_selector(private: &crate::inspect::l3_audit::Explanation, text: &str) -> Result<(u64, Option<ContextId>), String> {
+    if let Some(pc) = pc_selector(text) { return Ok((pc, None)); }
+    let block = block_selector(text).ok_or("expected bbN or 0xPC")?;
+    let term = &private.function.blocks.get(block.0 as usize).ok_or_else(|| format!("block {} does not exist in the ABI-private view", block.0))?.term;
+    if !matches!(term, Term::Call { .. }) { return Err(format!("bb{} is not a call in the ABI-private view", block.0)); }
+    let at = private.source.get(&Site::Term(block)).and_then(|bundle| bundle.last()).ok_or("call has no machine source identity")?.address;
+    Ok((at.pc, Some(at.context)))
+}
+
+fn reachability(scope: &Scope<'_, '_>, at: BlockId, open: Option<OpenCfg>) -> Result<Value, String> {
     let report = sat_check::reach_site_report(scope, Site::Term(at))?;
     if let Some(open) = open && !matches!(report.verdict, Verdict::Witnessed(_)) {
         return Ok(open_reachability(open));
@@ -353,13 +384,13 @@ fn reachability(scope: &Scope<'_, '_>, at: BlockId, open: Option<BlockId>) -> Re
         "proof_class":match report.verdict { Verdict::Witnessed(_) => "replayed_witness", Verdict::Proved if report.loop_proof.is_some() => "inductive_proof", Verdict::Proved => "bounded_proof", Verdict::Unknown(_) => "inconclusive" }}))
 }
 
-fn open_reachability(open: BlockId) -> Value {
-    json!({"status":SiteReachability::Undetermined.as_str(),"reason":format!("open CFG at bb{}", open.0),
+fn open_reachability(open: OpenCfg) -> Value {
+    json!({"status":SiteReachability::Undetermined.as_str(),"reason":open.to_string(),
         "proof_class":"inconclusive_open_cfg"})
 }
 
 fn bounds(subject: &Subject<'_, '_>, arch: &dyn Lifter, scope: &Scope<'_, '_>, at: BlockId, selector: &str,
-    open: Option<BlockId>,
+    open: Option<OpenCfg>,
 ) -> Result<Value, String> {
     let (operand, shown) = check::resolve_operand(None, Some(arch), scope.function(), at, selector)?;
     let report = symabs::tighten(scope, at, &operand)?;
@@ -421,7 +452,7 @@ fn pruning_policy(limits: ir_sat::path::Limits, replay: usize, at: Option<BlockI
         "call_and_tick_budget_shared_with_subject_preparation":true})
 }
 
-fn pruning(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, abi: &Abi<'_>, at: Option<BlockId>, open: Option<BlockId>) -> Result<Vec<Value>, String> {
+fn pruning(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, abi: &Abi<'_>, at: Option<BlockId>, open: Option<OpenCfg>) -> Result<Vec<Value>, String> {
     if let Some(open) = open {
         return Ok(match at {
             Some(at) => vec![json!({"block":at.0,"pc":pc(&subject.provenance,at),
@@ -463,6 +494,7 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
         writeln!(out, "Why {}: {}", str_at("kind"), str_at("function"))?;
         writeln!(out, "Contract: {}", report["contract"])?;
         if !report["pruning_policy"].is_null() { writeln!(out, "Pruning policy: {}", report["pruning_policy"])?; }
+        if !report["discovery_solver"].is_null() { writeln!(out, "Discovery solver: {}", report["discovery_solver"])?; }
         if !report["projections"].is_null() { writeln!(out, "Projections: {}", report["projections"])?; }
         if let Some(rows) = report["observations"].as_array() {
             if rows.is_empty() { writeln!(out, "  No matching evidence.")?; }

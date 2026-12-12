@@ -138,6 +138,52 @@ fn l3_why_uses_the_real_presentation_support_inputs() {
     assert_eq!(actual, reg_sets(&live["read_sets"], "regs"));
     assert!(report["observations"].as_array().expect("calls").iter().any(|row|
         row["projection"] == "abi_private" && row["callee"] == "helper" && row["decision"] == "eligible"), "{report}");
+
+    // The declaration now owns the executed callee; the byte-bound receipt remains on disk.
+    use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory, DECLARED_CALLEE_CONTRACTS};
+    let manifest = project.join("manifest.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("project settings");
+    settings["contracts"] = json!([DECLARED_CALLEE_CONTRACTS]);
+    fs::write(manifest, settings.to_string()).expect("declare callee contract");
+    let helper = elf.symbol_by_name("helper").expect("helper symbol").address() & !1;
+    fs::write(project.join("facts/contracts.jsonl"), serde_json::to_string(&CalleeContract {
+        address: ir_analysis::Pc(arch_gba::THUMB.0, helper), evidence: "Declared fixture effects".into(),
+        reads: vec![], writes: vec![0], must_write: vec![], memory_reads: DeclaredMemory::Unknown,
+        memory_writes: DeclaredMemory::Unknown, returns: vec![], noreturn: false, allocator: None,
+    }).expect("declaration")).expect("write declaration");
+    let live = cli(&[&["inspect"][..], args.as_slice(), &["--use-summaries", "--format", "dossier"]].concat());
+    let header: Value = serde_json::from_slice(live.split(|&byte| byte == b'\n').next().expect("header")).expect("dossier header");
+    let report = why(&[args.as_slice(), &["--kind", "l3-projection"]].concat());
+    let rows = report["observations"].as_array().expect("calls");
+    let helper_calls: Vec<_> = rows.iter().filter(|row| row["callee"] == "helper").collect();
+    assert_eq!(helper_calls.len(), 2, "{report}");
+    assert!(helper_calls.iter().all(|row| row["decision"] == "refused" && row["receipt"].is_null()), "{report}");
+    let native = header["l3_callees"].as_array().expect("native L3 callees");
+    assert!(native.iter().all(|row| row["receipt"].is_null()), "{header}");
+}
+
+#[test]
+fn l3_pc_and_block_select_the_same_private_only_tail_call() {
+    let scratch = Scratch::new();
+    let rom = scratch.0.join("boot.z64");
+    let mut bytes = vec![0; 0x1000];
+    bytes[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+    bytes[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+    // Preserve the saved link across a non-frame store only under AbiPrivate.
+    let words: [u32; 7] = [0x67bd_fff0, 0xffbf_0008, 0xfc80_0000, 0xdfbf_0008, 0x67bd_0010, 0x0800_0500, 0];
+    bytes.extend(words.into_iter().flat_map(u32::to_be_bytes));
+    fs::write(&rom, bytes).expect("boot ROM");
+    let args = ["--n64", path(&rom), "--entry", "0xffffffff80000400", "--l3-projection", "--site"];
+    let by_pc = why(&[args.as_slice(), &["0xffffffff80000414"]].concat());
+    assert_eq!(by_pc["projections"][0]["site_status"], "absent", "{by_pc}");
+    assert_eq!(by_pc["projections"][1]["site_status"], "matched", "{by_pc}");
+    let observations = by_pc["observations"].as_array().expect("observations");
+    assert_eq!(observations.len(), 1, "{by_pc}");
+    assert_eq!(observations[0]["projection"], "abi_private");
+    let block = format!("bb{}", observations[0]["block"]);
+    let by_block = why(&[args.as_slice(), &[block.as_str()]].concat());
+    assert_eq!(by_block["projections"], by_pc["projections"]);
+    assert_eq!(by_block["observations"], by_pc["observations"]);
 }
 
 #[test]

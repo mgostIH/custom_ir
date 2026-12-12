@@ -102,9 +102,12 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         let project_data = bound.and_then(|bound| bound.project_data.map(|loaded| {
             let proved = if let (Image::Real { bytes, .. }, Some(cartridge)) = (bound.image, bound.cartridge) {
                 // Check-only preconditions are valid for scoped checks, not body replacement.
-                let inspection = if loaded.summaries.iter().any(check_only_receipt) {
+                let inspection = if loaded.summaries.iter().any(|receipt|
+                    check_only_receipt(receipt) || loaded.contracts.contains_key(&receipt.entry.into()))
+                {
                     let mut eligible = loaded.clone();
                     eligible.summaries.retain(|receipt| !check_only_receipt(receipt));
+                    crate::inspect::keep_unshadowed_summaries(&mut eligible);
                     std::borrow::Cow::Owned(eligible)
                 } else { std::borrow::Cow::Borrowed(loaded) };
                 if inspection.summaries.is_empty() { Ok(ProvedBodies::default()) }
@@ -880,11 +883,14 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             };
             match status {
                 Ok(crate::check::ReportStatus::Verdict(_)) => Ok(()),
-                Ok(crate::check::ReportStatus::QueryError(reason)) => {
+                Ok(crate::check::ReportStatus::QueryError(_)) if request.format == Format::Json => {
                     query_error = true;
-                    if request.format == Format::Json { Ok(()) } else { Err(reason) }
+                    Ok(())
                 }
-                Err(reason) => Err(reason),
+                Ok(crate::check::ReportStatus::QueryError(reason)) | Err(reason) => {
+                    query_error = true;
+                    crate::check::write_analysis_error(&mut out, request.format, &reason)
+                }
             }
         }
         "challenge_observation" => {

@@ -103,6 +103,39 @@ fn open_transfer_blocks_universal_claims_but_retains_replayed_refutations() {
 }
 
 #[test]
+fn incomplete_machine_cfgs_do_not_prove_universal_observations() {
+    let scratch = Scratch::new();
+    let image = scratch.0.join("incomplete.elf");
+    for (open, tail) in [
+        ("synthetic lift exit", &[0x0f, 0x05][..]), // syscall
+        ("direct call into retained code", &[0xe8, 0xf6, 0xff, 0xff, 0xff, 0xc3]), // call 0x401159; ret
+    ] {
+        let mut code = vec![
+            0xb8, 7, 0, 0, 0, // mov eax,7
+            0x85, 0xff, 0x75, 0x03, // test edi,edi; jne .open
+            0xb0, 9, 0xc3, // mov al,9 (0x401159); ret (0x40115b)
+            0xb0, 8, // .open: mov al,8
+        ];
+        code.extend(tail);
+        fs::write(&image, elf(&code)).expect("image");
+        let args = ["--elf", path(&image), "--entry", "0x401150", "--pc", "0x401159", "--require-reachable", "--claim"];
+        let result = challenge(&[args.as_slice(), &["rax == 7"]].concat(), 2);
+        assert_eq!(result["verdict"], "unknown", "{result}");
+        assert!(result["reason"].as_str().expect("reason").contains(open), "{result}");
+        assert_eq!(result["site_reachability"], "witnessed", "{result}");
+        let refuted = challenge(&[args.as_slice(), &["rax == 9"]].concat(), 1);
+        assert_eq!(refuted["counterexample"]["values"], json!(["0x7"]), "{refuted}");
+        let why = fixture::invoke(&["why", "--elf", path(&image), "--entry", "0x401150",
+            "--bounds", "0x40115b:rax", "--private-stack", "--format", "json"]);
+        assert!(why.status.success(), "{}", String::from_utf8_lossy(&why.stderr));
+        let why: Value = serde_json::from_slice(&why.stdout).expect("bounds explanation");
+        assert_eq!(why["contract"]["open_cfg_reason"], open, "{why}");
+        assert_eq!(why["observations"][0]["decision"], "open_cfg", "{why}");
+        assert!(why["observations"][0]["outer"].is_null(), "{why}");
+    }
+}
+
+#[test]
 fn thumb_mode_and_overlay_entry_identity_are_not_inferred_from_a_site_query() {
     let scratch = Scratch::new();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-analysis/tests/fixtures/two-build");
@@ -132,6 +165,32 @@ fn thumb_mode_and_overlay_entry_identity_are_not_inferred_from_a_site_query() {
     let matched = challenge(&[args.as_slice(), &["--pc", "0x8000402"]].concat(), 1);
     assert_eq!(matched["verdict"], "refuted", "{matched}");
     assert_eq!(matched["observation"]["payload"], thumb);
+}
+
+#[test]
+fn a_trace_observation_imported_to_an_overlay_keeps_its_unknown_mode() {
+    let scratch = Scratch::new();
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-analysis/tests/fixtures/two-build");
+    fs::copy(fixture_path.join("B.elf"), scratch.0.join("pokeemerald.elf")).expect("ELF");
+    let rom = fs::read(fixture_path.join("B.gba")).expect("ROM");
+    fs::write(scratch.0.join("pokeemerald.gba"), &rom).expect("ROM");
+    let trace = scratch.0.join("trace.json");
+    let overlay = scratch.0.join("observations.json");
+    let sha: String = arch_common::image_sha1(&rom).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0x0800_0000,"records":[
+        {"kind":"observation","entry_rva":"0x400","site_rva":"0x402","reg_ranges":{"r3":[4,4]},"non_null_regs":[]}
+    ]}).to_string()).expect("trace");
+    let import = fixture::invoke(&["overlay", "import-trace", "--real", path(&scratch.0),
+        "--trace", path(&trace), "--overlay", path(&overlay)]);
+    assert!(import.status.success(), "{}", String::from_utf8_lossy(&import.stderr));
+    let report = challenge(&["--real", path(&scratch.0), "--entry", "0x08000401",
+        "--overlay", path(&overlay), "--record", "0"], 1);
+    assert_eq!(report["verdict"], "refuted", "{report}");
+    assert_eq!(report["entry"]["context"], 1, "{report}");
+    let evidence = &report["observation"]["payload"];
+    assert_eq!(evidence["entry_mode_unknown"], true, "{evidence}");
+    assert_eq!(evidence["entry"], "0x8000400");
+    assert_eq!(evidence["provenance"], "observed-hypothesis");
 }
 
 #[test]

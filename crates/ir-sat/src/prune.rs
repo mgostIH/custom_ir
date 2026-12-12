@@ -186,6 +186,17 @@ pub fn plan_branch<'i, 'abi>(
     plan_selected(scope, provenance, abi, 1, context, Some(at))
 }
 
+/// An omitted machine behavior, not an architectural exit.
+pub fn synthetic_exit(block: &ir_core::ast::Block) -> bool {
+    let synthetic = |reason| match reason {
+        TrapReason::Unimplemented | TrapReason::FpControlState
+        | TrapReason::FpSubnormal | TrapReason::FpRoundingMode => true,
+        TrapReason::Arch(_) => false,
+    };
+    matches!(block.term, Term::TrapExit(reason) if synthetic(reason))
+        || block.insts.iter().any(|inst| matches!(inst.op, Op::Trap(reason) if synthetic(reason)))
+}
+
 fn plan_selected<'i, 'abi>(
     scope: &Scope<'_, 'i>, provenance: &Provenance, abi: &'abi Abi<'abi>, sites: usize, context: Option<ContextId>,
     branch: Option<BlockId>,
@@ -202,18 +213,11 @@ fn plan_selected<'i, 'abi>(
     let returns = scope.frame().or(strict_returns.as_ref());
     let mut proofs = Proofs { subject: scope.identity(), provenance: provenance.clone(), abi, context,
         branches: Vec::new(), constants: BTreeMap::new() };
-    let synthetic_bailout = |reason| match reason {
-        TrapReason::Unimplemented | TrapReason::FpControlState
-        | TrapReason::FpSubnormal | TrapReason::FpRoundingMode => true,
-        TrapReason::Arch(_) => false,
-    };
     let machine_return = |at| returns.is_some_and(|frame| frame.machine_returns.contains_key(&at));
     // A synthetic bailout is not a hardware exit. Like a non-return jump,
     // it may reach another lifted block with state absent from the projection.
     if f.blocks.iter().enumerate().any(|(n, block)| {
-        matches!(block.term, Term::TrapExit(reason) if synthetic_bailout(reason))
-            || (matches!(block.term, Term::IndirectJump { .. }) && !machine_return(BlockId(n as u32)))
-            || block.insts.iter().any(|inst| matches!(inst.op, Op::Trap(reason) if synthetic_bailout(reason)))
+        synthetic_exit(block) || (matches!(block.term, Term::IndirectJump { .. }) && !machine_return(BlockId(n as u32)))
     }) {
         return Ok(proofs);
     }

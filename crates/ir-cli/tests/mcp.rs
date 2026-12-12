@@ -958,6 +958,7 @@ fn evaluated_annotations_round_trip_without_becoming_proof_premises() {
     let mut overlay = Overlay::new(&overlay.image_sha1).expect("image digest");
     overlay.hypotheses.push(HypothesisEntry {
         id: "fake-effects".into(), entry: "0x401000".into(), kind: "effects".into(),
+        entry_mode_unknown: false,
         claim: json!({"unknown_call":false,"must_return":true}), status: HypothesisStatus::DeclaredContract,
         provenance: OverlayProvenance::Analyst, notes: None,
     });
@@ -1731,17 +1732,30 @@ fn challenge_and_why_match_cli_and_reject_request_paths() {
 }
 
 #[test]
-fn invalid_queries_are_marked_as_errors_independently_of_format() {
-    let mut mcp = Client::start(&[]);
+fn invalid_queries_preserve_cli_output_and_are_marked_as_errors() {
+    let dir = TempDir::new();
+    let ir_path = dir.join("fn.ir");
+    let elf_path = dir.join("guest.elf");
     let ir = "fn @id(%x: bv8) -> bv8 { entry: ret %x }";
+    fs::write(&ir_path, ir).expect("IR fixture");
+    fs::write(&elf_path, eval_elf::image()).expect("ELF fixture");
+    let elf = path_text(&elf_path);
+    let mut mcp = Client::start(&["--elf", elf]);
     for format in ["text", "json"] {
-        let body = mcp.tool("check_assert", json!({"ir":ir,"query":"bb31:%x == 0","format":format}), true);
-        assert!(output(&body).contains("block 31 does not exist"), "{body}");
-        if format == "json" {
-            let report: Value = serde_json::from_str(output(&body)).expect("structured query error");
-            assert_eq!(report["format"], "custom-ir-check-v3");
-            assert_eq!(report["verdict"], "error");
+        for (flag, tool, query, error) in [
+            ("--assert", "check_assert", "bb31:%x == 0", "block 31 does not exist"),
+            ("--assert", "check_assert", "bb0:%x ? 0", "expected an operator"),
+            ("--bounds", "check_bounds", "bb0", "BLOCK"),
+            ("--depends-on", "check_depends_on", "bb0:%x", "BLOCK"),
+        ] {
+            let cli = eval_elf::invoke(&["check", "--ir", path_text(&ir_path), flag, query, "--format", format]);
+            assert_eq!(cli.status.code(), Some(2), "{cli:?}");
+            let body = mcp.tool(tool, json!({"ir":ir,"query":query,"format":format}), true);
+            assert_check_failure(&body, cli, format, error);
         }
+        let cli = eval_elf::invoke(&["check","--elf",elf,"--symbol","missing_selector","--reach","bb0","--format",format]);
+        let body = mcp.tool("check_reach", json!({"target":"missing_selector","query":"bb0","format":format}), true);
+        assert_check_failure(&body, cli, format, "missing_selector");
     }
     for args in [
         json!({"target":"f","kind":"smt_proof","value":"rax"}),
@@ -1752,6 +1766,21 @@ fn invalid_queries_are_marked_as_errors_independently_of_format() {
         assert_eq!(response["error"]["code"], -32602, "{response}");
     }
     mcp.finish();
+}
+
+fn assert_check_failure(body: &Value, cli: std::process::Output, format: &str, error: &str) {
+    assert_eq!(cli.status.code(), Some(2), "{cli:?}");
+    let mut bytes = cli.stdout;
+    if format == "text" { bytes.extend(cli.stderr); }
+    let rendered = String::from_utf8(bytes).expect("CLI UTF-8");
+    assert_tool_bytes(body, &rendered);
+    assert!(rendered.contains(error), "{rendered}");
+    if format == "json" {
+        let report: Value = serde_json::from_str(&rendered).expect("structured query error");
+        assert_eq!(report["format"], "custom-ir-check-v3");
+        assert_eq!(report["verdict"], "error");
+        assert!(report["arguments"].is_null(), "{report}");
+    }
 }
 
 #[test]

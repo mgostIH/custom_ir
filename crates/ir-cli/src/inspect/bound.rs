@@ -72,7 +72,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
 }
 
 pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Option<&mut WorkspaceSession>,
-    target: &str, options: Options, resources: Resources<'_>, audit: Option<super::L3Audit<'_>>,
+    target: &str, options: Options, resources: Resources<'_>, audit: Option<super::l3_audit::Audit<'_>>,
 ) -> Result<(), String> {
     let mxcsr = options.assume_default_mxcsr;
     let aligned = options.assume_aligned_loads;
@@ -176,6 +176,20 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
             }
             let readonly = bytes.get((gba_image::FOLDABLE_START - gba_image::ROM) as usize..).filter(|b| !b.is_empty())
                 .map(|bytes| (gba_image::FOLDABLE_START, bytes));
+            if let Some(audit) = audit {
+                // Raw images admit successors as they are decoded. Keep the two
+                // projections' admission sets separate; only the work cap is shared.
+                let mut strict = rom::Decoder::for_root(bytes, entry);
+                let mut private = rom::Decoder::for_root(bytes, entry);
+                return audit.run_stateful(super::l3_audit::Source {
+                    entry, abi: guest.abi, view: ir_analysis::view::IrView::Canonical, readonly: readonly.as_slice(),
+                    project: None, bodies: &BTreeMap::new(), limits: options.limits, tails: ir_analysis::discover::Tails::REFUSED,
+                    resolve_indirect: false, restrict_support: false,
+                }, |frame, _, at| match frame {
+                    FrameContract::StrictFlatMemory => strict.decode(at, lifter),
+                    FrameContract::AbiPrivateLocals => private.decode(at, lifter),
+                });
+            }
             let mappings = [ImageMapping { guest: Address { context: entry.context, pc: gba_image::ROM }, file_offset: 0, len: bytes.len() as u64 }];
             let names = BTreeMap::from([(entry, rom::root_name(entry, resources.project))]);
             let mut decoder = rom::Decoder::for_root(bytes, entry);
@@ -187,7 +201,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                     .then(|| super::DecodeAdmission::ranges(&code)),
                 initial_data: &[], frame, index: resources.index,
                 starts: &|at| at == entry, local_tables: None, resources: resources_opt,
-            }, |_, at| decoder.decode(at, lifter), false, aligned, audit)
+            }, |_, at| decoder.decode(at, lifter), false, aligned, None)
         }
         Image::N64 { image, digest } => crate::n64::inspect_bound(out, image, digest, entry, options, resources, audit),
     }

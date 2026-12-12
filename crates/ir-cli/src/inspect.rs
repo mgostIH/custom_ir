@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, io::Write};
 
 use arch_common::{Abi, Lifted};
 use ir_report::{brief::CalleeIndex, dossier::{Image, Input, Supplements}};
-use ir_analysis::{discover::{discover_scoped, discover_with_declared}, view::IrView, frame::FrameContract, project::Project, view::prepare_module};
+use ir_analysis::{discover::discover_scoped, view::IrView, frame::FrameContract, project::Project, view::prepare_module};
 use ir_core::{ast::Function, provenance::Address};
 use ir_passes::MemoryContract;
 use ir_sat::resolve::PathSatResolver;
@@ -16,6 +16,7 @@ pub(crate) mod executable;
 pub mod fixture;
 mod hybrid;
 mod index;
+pub(crate) mod l3_audit;
 pub(crate) mod options;
 mod real;
 pub(crate) use real::prove_cartridge_bodies;
@@ -123,7 +124,20 @@ impl Declarations {
 
 /// Byte-bound receipts do not describe the body used at a declared entry.
 pub(crate) fn keep_unshadowed_summaries(project: &mut Project) {
-    project.summaries.retain(|summary| !project.contracts.contains_key(&summary.entry.into()));
+    project.summaries.retain(|summary| receipt_visible(&project.contracts, &summary.entry.into()));
+}
+
+fn receipt_visible(declarations: &BTreeMap<Address, ir_analysis::project::CalleeContract>, entry: &Address) -> bool {
+    !declarations.contains_key(entry)
+}
+
+pub(super) fn presentation_receipts<'a>(project: Option<&Project>, bound: &'a ir_analysis::project::BoundSummaries)
+    -> std::borrow::Cow<'a, ir_analysis::project::BoundSummaries>
+{
+    match project {
+        Some(project) => bound.filtered(|entry| receipt_visible(&project.contracts, entry)),
+        None => std::borrow::Cow::Borrowed(bound),
+    }
 }
 
 fn inspect(
@@ -134,42 +148,6 @@ fn inspect(
     resolve_indirect: bool,
 ) -> Result<(), String> {
     inspect_static(out, options, module, |_, at| decode(at), resolve_indirect, options.assume_aligned_loads)
-}
-
-pub(crate) struct L3Audit<'a> {
-    pub frame: FrameContract,
-    pub bound: &'a ir_analysis::project::BoundSummaries,
-    pub output: &'a mut Option<L3Explanation>,
-}
-
-pub(crate) struct L3Explanation {
-    pub entry: Address,
-    pub function: Function,
-    pub source: ir_core::provenance::Provenance,
-    pub eligible: Vec<ir_analysis::l3::Application>,
-    pub retained: Vec<ir_analysis::l3::RetainedCall>,
-    pub support: ir_analysis::view::SupportInputs,
-    pub immutable_image_reads: bool,
-}
-
-impl L3Audit<'_> {
-    pub(crate) fn explain(self, d: &ir_analysis::discover::Discovery, entry: Address,
-        abi: &Abi<'_>, view: IrView, support: ir_analysis::view::SupportInputs,
-        readonly: &[(u64, &[u8])],
-    ) -> Result<(), String> {
-        let canonical = d.functions.get(&entry).ok_or("no lifted root function")?;
-        let source = d.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
-        let ((function, source), (eligible, retained)) = if d.is_declared(entry) {
-            ((canonical.clone(), Default::default()), (Vec::new(), Vec::new()))
-        } else {
-            let (body, source) = ir_analysis::view::prepare(canonical, source, abi, self.frame, view)?;
-            let calls = support.explain(&body, &source, abi, self.bound, self.frame)?;
-            ((body, source), calls)
-        };
-        *self.output = Some(L3Explanation { entry, function, source, eligible, retained,
-            support, immutable_image_reads: !readonly.is_empty() });
-        Ok(())
-    }
 }
 
 fn inspect_static(
@@ -186,7 +164,7 @@ fn inspect_static(
 fn inspect_static_with_audit(
     out: &mut impl Write, options: &Options, module: Inspection<'_>,
     mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolve_indirect: bool, aligned: bool,
-    audit: Option<L3Audit<'_>>,
+    audit: Option<l3_audit::Audit<'_>>,
 ) -> Result<(), String> {
     let Inspection { target, abi, roots, image, frame, starts, local_tables, .. } = module;
     if options.directional_or_specialized() && roots.len() != 1 {
@@ -213,7 +191,6 @@ fn inspect_static_with_audit(
             return Err("standalone IR export cannot encode a declared body assumption".into());
         }
     }
-    if let Some(audit) = &audit { frame = audit.frame; }
     let mut tails_enabled = true;
     if let Some(query) = &options.direction_slice {
         let mem2reg = matches!(options.view, View::Clean { private_stack: true });
@@ -225,33 +202,32 @@ fn inspect_static_with_audit(
     let declared = options.declared.get_or_init(|| Declarations::new(
         project.filter(|_| options.export_ir.is_none()), abi, target, proved))
         .as_ref().map_err(Clone::clone)?;
-    let mut resolver = PathSatResolver::default();
     let indexed_roots = options.root_only && module.index.is_some() || options.directional_or_specialized();
     let limits = root_limits(options.limits, roots, indexed_roots);
+    let tails = ir_analysis::discover::Tails { starts, contract: frame, enabled: tails_enabled, local_tables };
+    if let Some(audit) = audit {
+        let [entry] = *roots else { return Err("L3 explanation requires exactly one root".into()); };
+        return audit.run(l3_audit::Source { entry, abi, view: IrView::Canonical, readonly: image.readonly,
+            project, bodies: &declared.bodies, limits, tails, resolve_indirect, restrict_support: true }, decode);
+    }
+    let mut resolver = PathSatResolver::default();
     let mut discover_decode = |root, at| {
         if indexed_roots && !roots.contains(&root) { return Ok(None); }
         decode(root, at)
     };
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
-    let tails = ir_analysis::discover::Tails { starts, contract: frame, enabled: tails_enabled, local_tables };
     let mut discovered = if let Some(project) = project {
         project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
     } else {
         discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
     };
     discovered.mark_proved_receipts(proved.bodies.keys().copied());
-    let report = audit.map_or(DiscoveryReport::Render { aligned }, DiscoveryReport::Audit);
-    report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, report)
+    report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, aligned)
 }
 
 pub(crate) fn root_limits(mut limits: ir_analysis::discover::Limits, roots: &[Address], indexed_roots: bool) -> ir_analysis::discover::Limits {
     if indexed_roots { limits.max_functions = limits.max_functions.min(roots.len()); }
     limits
-}
-
-enum DiscoveryReport<'a> {
-    Render { aligned: bool },
-    Audit(L3Audit<'a>),
 }
 
 fn report_discovery(
@@ -261,12 +237,8 @@ fn report_discovery(
     discovered: &ir_analysis::discover::Discovery,
     declared: &Declarations,
     mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
-    report: DiscoveryReport<'_>,
+    aligned: bool,
 ) -> Result<(), String> {
-    let (aligned, audit) = match report {
-        DiscoveryReport::Render { aligned } => (aligned, None),
-        DiscoveryReport::Audit(audit) => (false, Some(audit)),
-    };
     let Inspection { label, target, abi, names, roots, image, frame, index: callee_index, .. } = module;
     let project = module.project(options);
     let view = match options.view {
@@ -302,18 +274,11 @@ fn report_discovery(
             assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
         });
     }
-    let bound = audit.as_ref().map(|audit| audit.bound).or(options.bound.as_ref());
-    let support=if options.root_only && callee_index.is_some() { Default::default() } else { ir_analysis::view::support_inputs(discovered,abi,frame,bound,|entries,limits| {
-        let project = project.filter(|p| !p.manifest.code.is_empty());
-        discover_with_declared(entries,abi,image.readonly,limits,|root, at| {
-            if project.is_some_and(|p| !p.admits_code(at,1)) {return Ok(None);}
-            Ok(decode(root, at)?.filter(|u| project.is_none_or(|p|p.admits_code(at,u.len as u64))))
-        },None,&declared.bodies)
-    }) };
-    if let Some(audit) = audit {
-        let [entry] = *roots else { return Err("L3 explanation requires exactly one root".into()); };
-        return audit.explain(discovered, entry, abi, view, support, image.readonly);
-    }
+    let bound = options.bound.as_ref();
+    let support = if options.root_only && callee_index.is_some() { Default::default() } else {
+        ir_analysis::view::support_inputs(discovered, abi, frame, bound, |entries, limits|
+            l3_audit::support_discovery(entries, abi, image.readonly, limits, &mut decode, &declared.bodies, project))
+    };
     let mut prepared = prepare_module(discovered,abi,frame,view,bound,support)?;
     if let Some(path) = &options.export_ir {
         let [root] = roots else { return Err("--export-ir requires exactly one root".into()); };

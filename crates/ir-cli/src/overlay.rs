@@ -211,12 +211,18 @@ fn import_observations(overlay: &mut Overlay, trace: ir_index::trace::Trace) -> 
         let at = site.as_deref().unwrap_or("entry");
         let mut insert = |id: String, kind: &str, claim| -> Result<(), String> {
             let id = format!("trace-{entry}-{at}-{id}");
-            let h = HypothesisEntry { id: id.clone(), entry: entry.clone(), kind: kind.into(), claim,
+            let h = HypothesisEntry { id: id.clone(), entry: entry.clone(), entry_mode_unknown: true, kind: kind.into(), claim,
                 status: HypothesisStatus::Hypothesis, provenance: OverlayProvenance::ObservedHypothesis, notes: None };
             match existing.entry(id) {
                 std::collections::btree_map::Entry::Vacant(slot) => { slot.insert(h); }
                 std::collections::btree_map::Entry::Occupied(slot) if slot.get() == &h => {}
-                std::collections::btree_map::Entry::Occupied(slot) => return Err(format!("hypothesis id {:?} already exists", slot.key())),
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    // Upgrade the same record from an earlier import without duplicating it.
+                    let mut legacy = h;
+                    legacy.entry_mode_unknown = false;
+                    if slot.get() != &legacy { return Err(format!("hypothesis id {:?} already exists", slot.key())); }
+                    slot.get_mut().entry_mode_unknown = true;
+                }
             }
             Ok(())
         };

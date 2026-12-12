@@ -111,9 +111,9 @@ impl Pc {
     }
 }
 
-fn overlay_entry(text: &str, mips: bool) -> Result<Address, String> {
-    let at = Pc::parse(text)?.canonical(mips);
-    Ok(Address { pc: at.pc, context: at.context.unwrap_or(ContextId(0)) })
+fn overlay_entry(row: &HypothesisEntry, mips: bool) -> Result<Pc, String> {
+    let at = Pc::parse(&row.entry)?.canonical(mips);
+    Ok(if row.entry_mode_unknown { at } else { Pc { context: Some(at.context.unwrap_or(ContextId(0))), ..at } })
 }
 
 type Claim<'a> = (&'a str, Cmp, BigInt);
@@ -162,10 +162,7 @@ fn trace_claims(row: &trace::Observation, entry: Address, mips: bool) -> Result<
 
 fn overlay_pc(row: &HypothesisEntry, mips: bool) -> Result<Pc, String> {
     match row.claim.get("site") {
-        None | Some(Value::Null) => {
-            let entry = overlay_entry(&row.entry, mips)?;
-            Ok(Pc { pc: entry.pc, context: Some(entry.context) })
-        }
+        None | Some(Value::Null) => overlay_entry(row, mips),
         Some(Value::String(text)) => Pc::parse(text),
         Some(Value::Number(pc)) => pc.as_u64().map(Pc::address).ok_or_else(|| "invalid overlay observation site".into()),
         Some(_) => Err("invalid overlay observation site".into()),
@@ -174,7 +171,7 @@ fn overlay_pc(row: &HypothesisEntry, mips: bool) -> Result<Pc, String> {
 
 fn overlay_claims(row: &HypothesisEntry, entry: Address, mips: bool) -> Result<Vec<Claim<'_>>, String> {
     if row.provenance != OverlayProvenance::ObservedHypothesis { return Err("overlay record is not an observed-hypothesis".into()); }
-    if overlay_entry(&row.entry, mips)? != entry {
+    if !overlay_entry(row, mips)?.matches(entry) {
         return Err(format!("overlay observation belongs to {}, not the selected function", row.entry));
     }
     let integer = |key| -> Result<BigInt, String> {
@@ -230,7 +227,7 @@ fn select<'a>(obs: &'a Observation, evidence: Evidence<'a>, entry: Address, mips
             let pc = pc.as_deref().map(parse).transpose()?;
             let (i, row) = select_record(overlay.hypotheses.iter().enumerate(), *record, |row| {
                 row.provenance == OverlayProvenance::ObservedHypothesis
-                    && overlay_entry(&row.entry, mips).is_ok_and(|at| at == entry)
+                    && overlay_entry(row, mips).is_ok_and(|at| at.matches(entry))
                     && pc.is_some_and(|pc| overlay_pc(row, mips).is_ok_and(|at| pc.compatible(at.canonical(mips))))
             })?;
             let (resolved_pc, claims) = match overlay_pc(row, mips) {
@@ -427,7 +424,7 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: &str, request: Request, 
         let closure_issue = if matches!(&result.verdict, Verdict::Proved) || result.site_reachability == SiteReachability::Unreachable {
             match check::open_transfer(subject, image.abi()) {
                 Ok(None) => None,
-                Ok(Some(at)) => Some(format!("open CFG: unresolved machine transfer at bb{}", at.0)),
+                Ok(Some(open)) => Some(open.to_string()),
                 Err(reason) => Some(format!("could not establish machine CFG closure: {reason}")),
             }
         } else { None };
@@ -520,7 +517,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
     };
     let request = Request { observation, require_reachable };
     request.validate()?;
-    input.run(|bound_image, target, mut settings, format| {
+    input.run(false, |bound_image, target, mut settings, format| {
         settings.limits = limits;
         let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_bound(path, Some(bound_image.image), None)).transpose()?;
         let overlay = overlay_path.as_deref().map(Path::new).map(Overlay::read).transpose()?;

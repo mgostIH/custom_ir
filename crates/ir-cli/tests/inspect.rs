@@ -1436,6 +1436,13 @@ fn check_project_validates_and_applies_receipts_at_declared_entries() -> Result<
     fs::write(receipts, serde_json::to_string(&seal(&rom[0x108..0x10c])?)?)?;
     let error = custom_ir(&args).expect_err("receipt target bytes must be validated despite the declaration");
     assert!(error.contains("summary target SHA-1 mismatch"), "{error}");
+
+    let why = custom_ir(&["why", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
+        "--project", dir.path(), "--l3-projection", "--format", "json"])?;
+    let why: Value = serde_json::from_slice(&why)?;
+    let calls = why["observations"].as_array().ok_or("missing L3 explanation")?;
+    assert_eq!(calls.len(), 2, "{why}");
+    assert!(calls.iter().all(|row| row["decision"] == "refused" && row["receipt"].is_null()), "{why}");
     Ok(())
 }
 

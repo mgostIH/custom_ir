@@ -273,6 +273,6 @@ fn verify_failed(error: &dyn std::fmt::Display) -> ExitCode {
 }
 
 fn check_failed(error: &dyn std::fmt::Display) -> ExitCode {
-    eprintln!("custom-ir check: {error}");
+    let _ = check::write_text_error(&mut io::stderr().lock(), error);
     ExitCode::from(2)
 }
