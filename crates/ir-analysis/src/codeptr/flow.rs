@@ -108,12 +108,15 @@ enum Sp { Unreached, Exact(i64), Unknown }
 struct Stack {
     entry: Vec<Sp>,
     reads: BTreeMap<ValueId, (BlockId, i64)>,
+    outgoing: Vec<i64>,
 }
 
 impl Stack {
     fn recover(trace: &Local<'_>, order: &[BlockId]) -> Option<Self> {
         let abi = trace.abi;
-        let mut stack = Self { entry: vec![Sp::Unreached; trace.f.blocks.len()], reads: BTreeMap::new() };
+        let mut stack = Self {
+            entry: vec![Sp::Unreached; trace.f.blocks.len()], reads: BTreeMap::new(), outgoing: Vec::new(),
+        };
         // A displacement proves location, not isolation. Once an address
         // leaves this slice, a returned pointer can alias even a local.
         // Reject forwarded block arguments rather than assuming anything
@@ -177,6 +180,20 @@ impl Stack {
                 pending.push(dest);
             }
         }
+        // The continuation SP includes call_return_stack_adjust. Even
+        // with no explicit address argument, the callee can return a
+        // pointer into its home area. A conflicting join loses the proof.
+        if abi.call_stack_home != 0 {
+            for &id in order {
+                let term = &trace.f.blocks[id.0 as usize].term;
+                if !matches!(term, Term::Call { .. }) { continue; }
+                let next = term.edges().next()?.block;
+                let Sp::Exact(sp) = stack.entry[next.0 as usize] else { return None };
+                sp.checked_add(i64::from(abi.call_stack_home))?;
+                stack.outgoing.push(sp);
+            }
+            stack.outgoing.sort_unstable();
+        }
         Some(stack)
     }
 
@@ -186,6 +203,10 @@ impl Stack {
         let Some(start) = base.checked_add(displacement) else { return false };
         let Some(end) = start.checked_add(i64::from(width.bits().div_ceil(8))) else { return false };
         if trace.abi.pointer_width == Width::B32 && i32::try_from(start).is_err() { return false; }
+        // Equal-length intervals: only the last start before end can
+        // extend farther than all the earlier ones.
+        let n = self.outgoing.partition_point(|&sp| sp < end);
+        if n != 0 && start < self.outgoing[n - 1] + i64::from(trace.abi.call_stack_home) { return false; }
         let home = i64::from(trace.abi.call_return_stack_adjust);
         // The entire access must be local or inside the ABI-owned home
         // area. In particular Win64's first incoming argument is at +40.

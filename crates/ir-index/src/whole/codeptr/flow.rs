@@ -169,7 +169,8 @@ struct World<'a, 'i, 'data> {
     anchors: BTreeMap<u64, Vec<Anchor>>,
     rebound: BTreeSet<Address>,
     writes: BTreeMap<(Address, RegId), Vec<(i64, u16)>>,
-    static_writes: BTreeMap<Address, Vec<(u64, u16)>>,
+    // Missing = no modeled static writes. None = opaque or over cap.
+    static_writes: BTreeMap<Address, Option<BTreeSet<(u64, u16)>>>,
     heap: heap::Heap,
     publications: BTreeMap<u64, Vec<(Writer, Path, CodePtrConditions)>>,
     prefixes: &'a BTreeMap<u64, leaf::Run>,
@@ -184,17 +185,21 @@ struct World<'a, 'i, 'data> {
 
 impl World<'_, '_, '_> {
     fn index(&mut self) {
+        let mut effects = Vec::new();
         for (&owner, &(body, row)) in &self.bodies {
+            if row.unmodeled_here || row.effects_mode.is_some() { effects.push((owner, None)); }
             for (i, block) in body.blocks.iter().enumerate() {
                 let id = BlockId(i as u32);
                 if let Some(target) = block.callee && self.bodies.contains_key(&target) {
                     self.callers.entry(target).or_default().push((owner, id));
+                } else if block.callee.is_some() {
+                    effects.push((owner, None));
                 }
                 for store in &block.stores {
                     if let Some(addr) = store.address && let Base::Entry(reg) = addr.base && addr.index.stride == 0 {
                         self.writes.entry((owner, reg)).or_default().push((addr.offset, store.access.width.bits()));
                     } else if let Some(addr) = store.address && let Base::Static(cell) = addr.base && addr.index.stride == 0 {
-                        self.static_writes.entry(owner).or_default().push((cell, store.access.width.bits()));
+                        effects.push((owner, Some((cell, store.access.width.bits()))));
                     }
                     if row.unmodeled_here || block.clobber.is_some() { continue; }
                     if let Some(addr) = store.address && addr.base == Base::Entry(self.this)
@@ -221,6 +226,42 @@ impl World<'_, '_, '_> {
                         if set.len() <= MAX_SITE_WORK { set.push(Anchor { object, table, writer, conditions }); }
                     }
                 }
+            }
+        }
+        // A wrapper can also turn an argument write into a global
+        // write by supplying the address itself. Record that effect
+        // on the caller, not on unrelated uses of the setter.
+        for (&callee, calls) in &self.callers {
+            for &(caller, id) in calls {
+                for &(reg, arg) in &self.bodies[&caller].0.blocks[id.0 as usize].arguments {
+                    let Base::Static(base) = arg.base else { continue };
+                    let stores = self.writes.get(&(callee, reg)).into_iter().flatten().copied();
+                    let summaries = self.bodies[&callee].1.out_writes.iter()
+                        .filter(|out| out.return_min_bytes.is_none() && out.register == reg.0)
+                        .map(|out| (out.offset, out.bits));
+                    for (n, (offset, bits)) in stores.chain(summaries).enumerate() {
+                        if n == MAX_ALTERNATIVES {
+                            effects.push((caller, None));
+                            break;
+                        }
+                        effects.push((caller, base.checked_add_signed(offset).map(|cell| (cell, bits))));
+                    }
+                }
+            }
+        }
+        // Propagate only novel effects up the direct call graph. Each
+        // function changes at most MAX_ALTERNATIVES + 1 times, including
+        // the absorbing unknown state. Recursion needs no depth guess.
+        while let Some((owner, mut effect)) = effects.pop() {
+            let slot = self.static_writes.entry(owner).or_insert_with(|| Some(BTreeSet::new()));
+            let Some(cells) = slot else { continue };
+            if let Some(cell) = effect {
+                if !cells.insert(cell) { continue; }
+                if cells.len() > MAX_ALTERNATIVES { effect = None; }
+            }
+            if effect.is_none() { *slot = None; }
+            if let Some(callers) = self.callers.get(&owner) {
+                effects.extend(callers.iter().map(|&(caller, _)| (caller, effect)));
             }
         }
         // Unlike the family scan, never look past an unvalidated prefix word.
@@ -271,7 +312,9 @@ impl World<'_, '_, '_> {
     // checked for caller-side overwrites.
     fn resume(&self, mut d: Demand, work: &mut Work) -> Option<()> {
         let Some((_, depth, _)) = d.observations[0] else { return work.push(d) };
-        if d.depth <= depth { return Some(()); }
+        // Re-entry does not remember a selected return arm. Replaying a
+        // different exit could pair its stamp with this arm's payload.
+        if d.depth <= depth || self.bodies[&d.owner].0.exits.len() != 1 { return Some(()); }
         d.depth -= 1;
         let (caller, block) = d.bindings[d.depth].take()?;
         match d.value.base {
@@ -408,27 +451,23 @@ impl World<'_, '_, '_> {
             Store(Writer, Path),
             Call(BlockId, RegId, i64, CodePtrConditions),
         }
-        let mut pending = Vec::new();
-        for &exit in &body.exits { pending.push((At::end(exit), exit, None::<Write>, true)); }
-        let mut visited = BTreeSet::new();
-        while let Some((observation, id, mut child, clean)) = pending.pop() {
-            let b = &body.blocks[id.0 as usize];
-            work.charge(1 + b.stores.len() + b.predecessors.len())?;
-            let point = child.map(|write| match write {
-                Write::Store(writer, _) => writer.at,
-                Write::Call(block, ..) => At::end(block),
-            });
-            if b.clobber.is_some() || !visited.insert((observation, id, point, clean)) { continue; }
-            let mut stop = false;
-            for store in b.stores.iter().rev() {
-                let Some(address) = store.address else { stop = true; break };
-                if address.base != anchor.object.base { continue; }
-                let at = At { block: id, index: store.index };
-                if overlap(0, self.width.bits(), address.offset, store.access.width.bits()) {
-                    if at == anchor.writer.at && let Some(write) = child {
+        'exit: for &exit in &body.exits {
+            let mut id = exit;
+            let mut child = None;
+            loop {
+                let b = &body.blocks[id.0 as usize];
+                work.charge(1 + b.stores.len())?;
+                if b.clobber.is_some() { continue 'exit; }
+                for store in b.stores.iter().rev() {
+                    let Some(address) = store.address else { continue 'exit };
+                    if address.base != anchor.object.base { continue; }
+                    let at = At { block: id, index: store.index };
+                    if overlap(0, self.width.bits(), address.offset, store.access.width.bits()) {
+                        if at != anchor.writer.at { continue 'exit; }
+                        let Some(write) = child else { continue 'exit };
                         let mut next = d;
                         next.owner = owner;
-                        next.at = observation;
+                        next.at = At::end(exit);
                         next.value = anchor.object;
                         next.fields[0] = offset;
                         next.observations.fill(None);
@@ -437,51 +476,39 @@ impl World<'_, '_, '_> {
                             Write::Store(writer, value) => work.push(next.loaded(value, Some(writer)))?,
                             Write::Call(block, reg, field, conditions) => {
                                 next.proof.include(conditions);
-                                self.overwrite(next, block, reg, field, work)?;
+                                self.probe_write(next, block, Base::Entry(reg), field, work)?;
                             }
                         }
+                        continue 'exit;
                     }
-                    stop = true;
-                    break;
+                    if child.is_none() && overlap(offset, self.width.bits(), address.offset, store.access.width.bits()) {
+                        if address.offset == offset && address.index.stride == 0 && store.access.width == self.width
+                            && store.access.endian == Endian::Little && let Some(mut value) = store.value
+                            && let Some(writer) = Writer::new(owner, id, store)
+                        {
+                            value.conditions.open_call_preservation |= address.conditions.open_call_preservation;
+                            value.conditions.stack_frame |= address.conditions.stack_frame;
+                            child = Some(Write::Store(writer, value));
+                        } else { continue 'exit; }
+                    }
                 }
-                if child.is_none() && overlap(offset, self.width.bits(), address.offset, store.access.width.bits()) {
-                    if address.offset == offset && address.index.stride == 0 && store.access.width == self.width && store.access.endian == Endian::Little
-                        && let Some(mut value) = store.value && let Some(writer) = Writer::new(owner, id, store)
-                    {
-                        value.conditions.open_call_preservation |= address.conditions.open_call_preservation;
-                        value.conditions.stack_frame |= address.conditions.stack_frame;
-                        child = Some(Write::Store(writer, value));
-                    } else { stop = true; break; }
-                }
-            }
-            if stop { continue; }
-            // Select the latest reaching write first, then require this
-            // constructor's actual stamp on the same predecessor path.
-            'edge: for &prev in &b.predecessors {
-                let call = &body.blocks[prev.0 as usize];
-                let mut reaching = child;
-                // A shared exit does not identify which arm supplied
-                // the child. Move the observation onto the chosen arm
-                // only across a suffix with no stores or calls. Once
-                // the child write is selected its observation is fixed.
-                let clean = clean && b.stores.is_empty() && call.callee.is_none() && call.target.is_none();
-                let mut observation = observation;
-                if reaching.is_none() && b.predecessors.len() > 1 {
-                    if !clean { continue; }
-                    observation = At::end(prev);
-                }
+                // The deferred child lookup starts at this exit. A join
+                // anywhere before reaching the parent stamp would let
+                // it choose an arm inconsistent with the parent.
+                let [prev] = b.predecessors.as_slice() else { continue 'exit };
+                id = *prev;
+                let call = &body.blocks[id.0 as usize];
                 if let Some(callee) = call.callee {
                     for &(reg, arg) in &call.arguments {
                         if arg.base != anchor.object.base { continue; }
                         if let Some(vptr) = arg.offset.checked_neg()
-                            && self.touches(callee, reg, vptr, work)? { continue 'edge; }
-                        if reaching.is_none() && let Some(field) = offset.checked_sub(arg.offset)
+                            && self.touches(callee, reg, vptr, work)? { continue 'exit; }
+                        if child.is_none() && let Some(field) = offset.checked_sub(arg.offset)
                             && self.touches(callee, reg, field, work)? {
-                            reaching = Some(Write::Call(prev, reg, field, arg.conditions.into()));
+                            child = Some(Write::Call(id, reg, field, arg.conditions.into()));
                         }
                     }
                 }
-                pending.push((observation, prev, reaching, clean));
             }
         }
         Some(())
@@ -537,21 +564,9 @@ impl World<'_, '_, '_> {
                 continue 'path;
             }
             if definition.is_some() || at.block == BlockId(0) { fallback = true; continue; }
-            'edge: for &prev in &b.predecessors {
+            for &prev in &b.predecessors {
                 if matches!(d.value.base, Base::Result(block, _) if block == prev) { fallback = true; continue; }
-                let call = &body.blocks[prev.0 as usize];
-                if let Some(callee) = call.callee && let Some(&(_, row)) = self.bodies.get(&callee) {
-                    if let Base::Static(base) = d.value.base && let Some(cell) = base.checked_add_signed(offset)
-                        && self.static_overwrite(d, prev, cell, work)? { continue 'edge; }
-                    for &(reg, arg) in &call.arguments {
-                        if arg.base != d.value.base { continue; }
-                        let Some(field) = offset.checked_sub(arg.offset) else { continue };
-                        let mut next = d;
-                        next.proof.include(arg.conditions.into());
-                        if self.postcondition(row, reg, field, false, next, work)? { continue 'edge; }
-                        if self.overwrite(next, prev, reg, field, work)? { continue 'edge; }
-                    }
-                }
+                if self.call_write(d, prev, offset, work)? { continue; }
                 pending.push(At::end(prev));
             }
         }

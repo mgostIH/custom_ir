@@ -175,30 +175,51 @@ impl World<'_, '_, '_> {
                 && overlap(field, self.width.bits(), out.offset, out.bits)))
     }
 
-    // Re-enter a concrete callee when its body stores to the exact
-    // argument field. A partial write or an unknown payload kills the
-    // old value even if no OutWrite could be produced. Missing bodies
-    // remain opaque, subject to the explicit survival premise.
-    pub(super) fn overwrite(&self, d: Demand, block: BlockId, reg: RegId, field: i64,
-        work: &mut Work) -> Option<bool> {
-        let Some(callee) = self.bodies[&d.owner].0.blocks[block.0 as usize].callee else { return Some(false) };
-        if !self.touches(callee, reg, field, work)? { return Some(false); }
-        self.probe_write(d, block, callee, Base::Entry(reg), field, work)
+    // A concrete write reached both as a static cell and through an
+    // argument cannot be ordered by a probe in just one coordinate.
+    pub(super) fn call_write(&self, mut d: Demand, block: BlockId, offset: i64, work: &mut Work) -> Option<bool> {
+        let call = &self.bodies[&d.owner].0.blocks[block.0 as usize];
+        let Some(callee) = call.callee else { return Some(false) };
+        let Some(&(_, row)) = self.bodies.get(&callee) else {
+            return Some(matches!(d.value.base, Base::Static(_)));
+        };
+        let mut probe = None;
+        if let Base::Static(base) = d.value.base && let Some(writes) = self.static_writes.get(&callee) {
+            let Some(writes) = writes else { return Some(true) };
+            let Some(cell) = base.checked_add_signed(offset) else { return Some(true) };
+            work.charge(writes.len())?;
+            if writes.iter().any(|&(address, bits)| i64::try_from(i128::from(address) - i128::from(cell))
+                .is_ok_and(|delta| overlap(0, self.width.bits(), delta, bits))) {
+                probe = Some((Base::Static(cell), 0));
+            }
+        }
+        for &(reg, arg) in &call.arguments {
+            let field = match (d.value.base, arg.base) {
+                (Base::Static(base), Base::Static(other)) =>
+                    i64::try_from(i128::from(base) + i128::from(offset) - i128::from(other)).ok(),
+                (base, other) if base == other => offset.checked_sub(arg.offset),
+                _ => None,
+            };
+            let Some(field) = field else { continue };
+            if !self.touches(callee, reg, field, work)? { continue; }
+            if probe.is_some() { return Some(true); }
+            d.proof.include(arg.conditions.into());
+            probe = Some((Base::Entry(reg), field));
+        }
+        let Some((base, field)) = probe else { return Some(false) };
+        // A setter before a backedge may have received another dynamic
+        // instance of the captured argument. Check before rebinding it.
+        if block == d.at.block || !self.ordered(d.owner, At::end(block), d.at, work)? { return Some(true); }
+        if let Base::Entry(reg) = base && self.postcondition(row, reg, field, false, d, work)? { return Some(true); }
+        self.probe_write(d, block, base, field, work)?;
+        Some(true)
     }
 
-    pub(super) fn static_overwrite(&self, d: Demand, block: BlockId, cell: u64, work: &mut Work) -> Option<bool> {
-        let Some(callee) = self.bodies[&d.owner].0.blocks[block.0 as usize].callee else { return Some(false) };
-        let Some(writes) = self.static_writes.get(&callee) else { return Some(false) };
-        work.charge(writes.len())?;
-        if !writes.iter().any(|&(address, bits)| i64::try_from(i128::from(address) - i128::from(cell))
-            .is_ok_and(|delta| overlap(0, self.width.bits(), delta, bits))) { return Some(false); }
-        self.probe_write(d, block, callee, Base::Static(cell), 0, work)
-    }
-
-    fn probe_write(&self, mut d: Demand, block: BlockId, callee: Address, base: Base, field: i64,
-        work: &mut Work) -> Option<bool> {
+    pub(super) fn probe_write(&self, mut d: Demand, block: BlockId, base: Base, field: i64,
+        work: &mut Work) -> Option<()> {
+        let callee = self.bodies[&d.owner].0.blocks[block.0 as usize].callee?;
         let (body, row) = self.bodies[&callee];
-        if row.unmodeled_here || row.effects_mode.is_some() { return Some(true); }
+        if row.unmodeled_here || row.effects_mode.is_some() { return Some(()); }
         if d.depth >= MAX_CALLS { work.limit("call depth")?; }
         d.bindings[d.depth] = Some((d.owner, block));
         d.depth += 1;
@@ -208,7 +229,7 @@ impl World<'_, '_, '_> {
         for &exit in &body.exits {
             work.push(Demand { at: At::end(exit), ..d })?;
         }
-        Some(true)
+        Some(())
     }
 }
 
