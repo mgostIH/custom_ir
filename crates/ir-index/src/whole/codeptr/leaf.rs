@@ -463,6 +463,53 @@ mod tests {
     }
 
     #[test]
+    fn capped_leaf_does_not_make_retained_catalog_target_excluding() -> Result<(), String> {
+        use super::super::MAX_FUNCTION_EDGES;
+        use crate::Completeness;
+        use ir_analysis::codeptr::{Evaluations, Location};
+
+        let (owner, leaf, catalog) = (at(0x100), at(0x120), at(0x130));
+        let table = 0x1000;
+        let mut reader = installer(&[table]);
+        let access = Access { width: Width::B64, endian: Endian::Little, align: 8 };
+        reader.facts.sites.push(IndirectSite {
+            block: BlockId(0), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
+            extension: None, origin: Some(Origin::Slot { offset: 8, access, vptr: Some(0), linked_table: None }),
+        });
+        // Supply distinct answers to the catalog scan and structural leaf scan.
+        let bytes = [owner.pc, catalog.pc].map(u64::to_le_bytes).concat();
+        let spans = [(table, bytes.as_slice())];
+        let image = ir_passes::ReadOnlyImage::new(&spans)?;
+        let loader = LeafVtables {
+            word: &|slot| match slot {
+                x if x == table => Some(owner),
+                x if x == table + 8 => Some(leaf),
+                _ => None,
+            },
+            leaf_end: &|entry| (entry == leaf).then_some(entry.pc + 1),
+        };
+        let known = |entry| entry == owner || entry == catalog;
+        let joined = |reader| super::super::join(&BTreeMap::from([(owner, reader)]),
+            &Evaluations::new(&BTreeMap::new(), 0), &known, &|pc| known(at(pc)), Some(&image),
+            &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
+        assert_eq!(joined(reader.clone()).records[&owner][0].targets, [leaf.into(), catalog.into()]);
+
+        reader.facts.sites.push(IndirectSite {
+            block: BlockId(1), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
+            extension: None, origin: Some(Origin::Table {
+                location: Location::cell(0x8000, 8, false), exhaustive: true,
+                targets: (0..MAX_FUNCTION_EDGES as u64 - 1).map(|i| at(0x10000 + i)).collect(),
+            }),
+        });
+        let capped = joined(reader);
+        let row = &capped.records[&owner][0];
+        assert_eq!(row.targets, [catalog.into()]);
+        assert_eq!(row.completeness, Completeness::Corroborated);
+        assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan"));
+        Ok(())
+    }
+
+    #[test]
     fn truncated_competing_table_withholds_leaf_target() {
         let (owner, leaf, unsupported, alternate) = (at(0x110), at(0x120), at(0x130), at(0x140));
         let (good, competing) = (0x1000, 0x2000);

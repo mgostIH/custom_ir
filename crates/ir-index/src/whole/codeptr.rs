@@ -1069,6 +1069,11 @@ pub(super) fn join(
             }
             targets = merged;
             budget_empty = false;
+        } else if scoped && !slot_scan_capped && leaf.is_some_and(|answer| !targets.contains(&answer.target)) {
+            // The retained catalog candidates do not exclude an omitted leaf.
+            if row.reason.as_deref() == Some(generic_reason) {
+                row.reason = Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan".into());
+            }
         }
         row.reason.get_or_insert_with(|| generic_reason.into());
         (targets, budget_empty, abi)

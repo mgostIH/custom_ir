@@ -151,19 +151,21 @@ fn walk_shape(shapes: &[String], root: usize, site: TransferSite, path: ShapePat
             field: if path.depth == 0 { offset } else { path.field }, depth: path.depth + 1,
             stride: path.stride.or(indexed), ..path
         };
-        if ty.starts_with("code") && site.matches(ty) {
-            if found.is_some() { return Err(()); }
-            // Same offset and width identify the same bytes only for fixed
-            // fields. A strided write need not touch its template offset.
-            let written = indexed.is_none() && fields.split(';').any(|other| other.split_once(" W:").is_some_and(|(prefix, _)| {
-                let fixed = prefix.rsplit_once('{').map_or(prefix, |(_, field)| field);
-                let mut words = fixed.trim_start_matches([' ', '}']).split_whitespace().rev();
-                words.next() == Some(width) && words.next().and_then(|s| s.parse::<i64>().ok()) == Some(offset)
-                    && words.next().is_none()
-            }));
-            *found = Some(ShapePath { written, ..next });
-        } else if next.depth < 3 && ty.starts_with("ptr") && let Some(child) = shape_id(ty) {
-            walk_shape(shapes, child, site, next, found, budget)?;
+        for alternative in ty.split('|') {
+            if alternative.starts_with("code") && site.matches(alternative) {
+                if found.is_some() { return Err(()); }
+                // Same offset and width identify the same bytes only for fixed
+                // fields. A strided write need not touch its template offset.
+                let written = indexed.is_none() && fields.split(';').any(|other| other.split_once(" W:").is_some_and(|(prefix, _)| {
+                    let fixed = prefix.rsplit_once('{').map_or(prefix, |(_, field)| field);
+                    let mut words = fixed.trim_start_matches([' ', '}']).split_whitespace().rev();
+                    words.next() == Some(width) && words.next().and_then(|s| s.parse::<i64>().ok()) == Some(offset)
+                        && words.next().is_none()
+                }));
+                *found = Some(ShapePath { written, ..next });
+            } else if next.depth < 3 && alternative.starts_with("ptr") && let Some(child) = shape_id(alternative) {
+                walk_shape(shapes, child, site, next, found, budget)?;
+            }
         }
     }
     Ok(())
@@ -236,6 +238,15 @@ impl Facts {
             .min_by_key(|c| c.cause.as_str())
         {
             return (Bucket::Local, evidence(cause.cause.as_str()));
+        }
+        if s.kind == SiteKind::IndirectJump && let Some(pc) = s.source
+            && let Some(note) = f.diagnostics.iter().map(String::as_str).find(|note| {
+                let Some((context, address)) = note.strip_prefix("IndirectAnalysisLimit at ")
+                    .and_then(|location| location.split_once(":0x")) else { return false };
+                context.parse().ok() == Some(pc.0) && u64::from_str_radix(address, 16).ok() == Some(pc.1)
+            })
+        {
+            return (Bucket::Local, evidence(note));
         }
         if s.source.is_some_and(|pc| f.machine_return_sites.contains(&pc)) {
             return (Bucket::Opaque, evidence("machine_return_at_site"));
@@ -511,6 +522,19 @@ mod tests {
     }
 
     #[test]
+    fn read_type_union_walks_the_strided_first_shape() {
+        let mut owner = dispatch_owner(dispatch(0), "+0 bv64 R:ptr -> S1|ptr -> S2", LOCAL_TRANSFER);
+        owner.shapes[1] = format!("S1 {{ stride +8*value +16 bv64 R:code {LOCAL_TRANSFER}; }}");
+        owner.shapes.push("S2 { +16 bv64 R:data; }".into());
+        let index = Index { functions: vec![owner], ..Default::default() };
+        let result = report(&index, 5);
+        let bucket = &result.buckets[Bucket::Container as usize];
+        assert_eq!(bucket.count, 1);
+        let e = &bucket.examples[0].evidence;
+        assert_eq!((e.signal, e.stride), ("strided_shape_path_to_transfer", Some(8)));
+    }
+
+    #[test]
     fn secondary_vtable_is_not_a_mutable_callback_without_a_write() {
         let owner = dispatch_owner(dispatch(24), "+24 bv64 R:ptr -> S1", LOCAL_TRANSFER);
         let index = Index { functions: vec![owner], ..Default::default() };
@@ -553,6 +577,22 @@ mod tests {
         let result = report(&index, 5);
         assert_eq!(result.buckets[Bucket::Local as usize].examples[0].evidence.signal, "load_depth_limit");
         assert_eq!(result.buckets[Bucket::Opaque as usize].examples[0].site_pc, Some(Pc(0, 0x1040)));
+    }
+
+    #[test]
+    fn indirect_analysis_limit_blocks_only_the_jump_at_its_exact_pc() {
+        let jump = |source| IndirectRecord { source: Some(source), kind: SiteKind::IndirectJump,
+            ..site(SiteOrigin::Unclassified) };
+        let note = "IndirectAnalysisLimit at 1:0x1030";
+        let index = Index { functions: vec![FunctionSummary { entry: Pc(1, 0x1000),
+            indirect_sites: Some(vec![jump(Pc(1, 0x1030)), jump(Pc(1, 0x10300)), jump(Pc(0, 0x1030))]),
+            diagnostics: vec![note.into()], ..Default::default() }], ..Default::default() };
+        let result = report(&index, 5);
+        let local = &result.buckets[Bucket::Local as usize];
+        assert_eq!(local.count, 1);
+        assert_eq!(local.examples[0].site_pc, Some(Pc(1, 0x1030)));
+        assert_eq!(local.examples[0].evidence.signal, note);
+        assert_eq!(result.buckets[Bucket::Opaque as usize].count, 2);
     }
 
     #[test]
