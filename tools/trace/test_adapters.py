@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,68 @@ class LinuxTraceTests(unittest.TestCase):
                              text=True, capture_output=True, timeout=5)
         self.assertEqual(run.returncode, 1)
         self.assertIn('--keep-aslr cannot be combined with --perf-script', run.stderr)
+
+    def test_snapshot_pointer_chase_depth_filtering_and_order(self):
+        page = linux_trace.PAGE_SIZE
+        maps = [(x, x + page, mode, 0, name) for x, mode, name in [
+            (0x1000, 'r--p', '/mapped/data'), (0x2000, '---p', ''),
+            (0x3000, 'rw-p', '[heap]'), (0x4000, 'rw-p', '[heap]'),
+            (0x5000, 'rw-p', '[stack]'), (0x6000, 'rw-p', ''),
+            (0x7000, 'r-xp', '/mapped/text'), (0x9000, 'rw-p', ''),
+            (0xa000, 'r--p', '[vvar]'),
+        ]]
+        pages = {lo: bytearray(page) for lo, _, _, _, _ in maps if lo != 0xa000}
+        struct.pack_into('<7Q', pages[0x5000], 0x100, 0x3010, 0x3020, 0x2000, 0x7000, 0x8000, 0x9001, 0xa000)
+        struct.pack_into('<2Q', pages[0x3000], 0x10, 0x1008, 0x5100)
+        struct.pack_into('<Q', pages[0x1000], 8, 0x4000)
+        registers = {'rsp': 0x5100, 'rdi': 0x6010}
+        config = dict(stack_bytes=0, heap_bytes=0, memory=[], pointer_chase_pages=16)
+        for depth, addresses, reads in [
+            (0, [0x5100], [(0x5100, 256)]),
+            (1, [0x3000, 0x5000, 0x6000], [(0x5000, page), (0x6000, page), (0x3000, page), (0xa000, page)]),
+            (2, [0x1000, 0x3000, 0x5000, 0x6000],
+             [(0x5000, page), (0x6000, page), (0x3000, page), (0xa000, page), (0x1000, page)]),
+        ]:
+            with self.subTest(depth=depth):
+                actual_reads = []
+
+                def read_memory(addr, size):
+                    actual_reads.append((addr, size))
+                    start = addr & -page
+                    if start in pages:
+                        return bytes(pages[start][addr - start:addr - start + size])
+                    return None
+
+                rows, note = linux_trace.snapshot_memory(
+                    read_memory, maps, registers, dict(config, pointer_chase_depth=depth))
+                self.assertEqual([int(row['addr'], 16) for row in rows], addresses)
+                self.assertEqual(actual_reads, reads)
+                self.assertEqual([row['writable'] for row in rows], [addr != 0x1000 for addr in addresses])
+                if depth:
+                    self.assertIn(f'depth={depth} pages={len(addresses) - 1}', note)
+                else:
+                    self.assertIsNone(note)
+
+    def test_snapshot_pointer_chase_page_and_total_byte_caps(self):
+        page = linux_trace.PAGE_SIZE
+        limit = linux_trace.MAX_SNAPSHOT_BYTES
+        top = limit + 0x8000
+        registers = {'rsp': top - 256, 'rdi': top + page, 'rsi': top + 2 * page}
+        maps = [(top - limit + page, top, 'rw-p', 0, '[stack]'),
+                (top + page, top + 3 * page, 'rw-p', 0, '[heap]')]
+        for stack_bytes, page_budget, expected_size in [(0, 1, 2 * page), (limit - page - 256, 2, limit)]:
+            with self.subTest(stack_bytes=stack_bytes, page_budget=page_budget):
+                reads = []
+
+                def read_memory(addr, size):
+                    reads.append((addr, size))
+                    return bytes(size)
+
+                config = dict(stack_bytes=stack_bytes, heap_bytes=0, memory=[],
+                              pointer_chase_depth=2, pointer_chase_pages=page_budget)
+                rows, _ = linux_trace.snapshot_memory(read_memory, maps, registers, config)
+                self.assertEqual(reads, [(top - expected_size + page, expected_size - page), (top + page, page)])
+                self.assertEqual(sum(len(row['bytes_hex']) // 2 for row in rows), expected_size)
 
     @unittest.skipUnless(sys.platform == 'linux' and platform.machine() == 'x86_64'
                          and all(shutil.which(tool) for tool in ('cc', 'gdb', 'nm', 'objdump')),

@@ -2,9 +2,11 @@
 """Capture selected x86-64 ELF branches/snapshots with GDB, or import perf brstack."""
 
 import argparse
+from bisect import bisect_right
 from collections import Counter
 import hashlib
 import json
+from itertools import chain
 from pathlib import Path
 import re
 import struct
@@ -16,6 +18,11 @@ MAX_RECORDS = 1 << 17
 MAX_FILE = 16 << 20
 MAX_SITES = 256
 MAX_AUTO_SITES = 4096
+PAGE_SIZE = 4096  # Linux x86-64 base page, including for huge-page mappings.
+MAX_SNAPSHOT_BYTES = 1 << 20
+MAX_SNAPSHOT_REGIONS = 256
+MAX_POINTER_CHASE_DEPTH = 2
+MAX_POINTER_CHASE_PAGES = MAX_SNAPSHOT_BYTES // PAGE_SIZE
 REGS = 'rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15'.split()
 FLAGS = dict(cf=0, pf=2, af=4, zf=6, sf=7, of=11)
 BRANCH = re.compile(r'^\s*([0-9a-f]+):\s+(?:(?:bnd|notrack)\s+)?(callq?|jmpq?)\s+(\*?)[^\s]')
@@ -110,6 +117,89 @@ def proc_maps(pid):
     return result
 
 
+def chase_pointer_pages(read_memory, maps, registers, regions, depth, page_budget):
+    """Breadth-first from GPRs and seed bytes. All regions and mappings are page-aligned."""
+    starts = [lo for lo, _, _, _, _ in maps]
+    seen = {page for lo, data, _ in regions for page in range(lo, lo + len(data), PAGE_SIZE)}
+    seed_bytes = sum(len(data) for _, data, _ in regions)
+    remaining = min((MAX_SNAPSHOT_BYTES - seed_bytes) // PAGE_SIZE, MAX_SNAPSHOT_REGIONS - len(regions))
+    frontier = regions
+    attempted = added = 0
+    for level in range(depth):
+        if not remaining or attempted == page_budget:
+            break
+        words = (value for _, data, _ in frontier for (value,) in struct.iter_unpack('<Q', data))
+        following = []
+        for value in chain(registers.values(), words) if level == 0 else words:
+            if not value or value & 7:
+                continue
+            page = value & -PAGE_SIZE
+            if page in seen:
+                continue
+            i = bisect_right(starts, page) - 1
+            if i < 0:
+                continue
+            _, hi, mode, _, _ = maps[i]
+            if page >= hi or mode[0] != 'r' or mode[2] == 'x':
+                continue
+            seen.add(page)
+            attempted += 1
+            data = read_memory(page, PAGE_SIZE)
+            if data is not None:
+                following.append((page, data, mode[1] == 'w'))
+                added += 1
+                remaining -= 1
+            if not remaining or attempted == page_budget:
+                break
+        if not following:
+            break
+        regions.extend(following)
+        frontier = following
+    return (f'pointer_chase depth={depth} pages={added} attempted={attempted}/{page_budget} '
+            f'snapshot_bytes={seed_bytes + added * PAGE_SIZE}/{MAX_SNAPSHOT_BYTES}')
+
+
+def snapshot_memory(read_memory, maps, registers, config):
+    """Read seed regions and optional chase pages. Unreadable probe pages return None."""
+    rsp = registers['rsp']
+    requests = [(max(0, rsp - config['stack_bytes']), rsp + 256)]
+    requests.extend((registers[name] & ~255, registers[name] + size) for name, size in config['memory'])
+    depth = config['pointer_chase_depth']
+    regions = []
+    for lo, hi, mode, _, label in maps:
+        if mode[0] != 'r' or mode[2] == 'x' or label.startswith('/'):
+            continue
+        spans = [(max(lo, a), min(hi, b)) for a, b in requests if a < hi and lo < b]
+        if label == '[heap]' and config['heap_bytes']:
+            spans.append((lo, min(hi, lo + config['heap_bytes'])))
+        writable = mode[1] == 'w'
+        for start, end in sorted(spans):
+            if depth:
+                # Whole seed pages let the chase deduplicate without holes or overlapping rows.
+                start = start & -PAGE_SIZE
+                end = (end + PAGE_SIZE - 1) & -PAGE_SIZE
+            if regions and regions[-1][1] >= start and regions[-1][2] == writable:
+                old_start, old_end, _ = regions[-1]
+                regions[-1] = (old_start, max(old_end, end), writable)
+            else:
+                regions.append((start, end, writable))
+    if sum(end - start for start, end, _ in regions) > MAX_SNAPSHOT_BYTES:
+        raise ValueError('requested snapshot exceeds 1 MiB')
+    if len(regions) > MAX_SNAPSHOT_REGIONS:
+        raise ValueError('requested snapshot exceeds 256 memory regions')
+    captured = []
+    for start, end, writable in regions:
+        data = read_memory(start, end - start)
+        if data is None:
+            raise ValueError(f'cannot read requested snapshot memory at {start:#x}')
+        captured.append((start, data, writable))
+    note = None
+    if depth:
+        note = chase_pointer_pages(read_memory, maps, registers, captured, depth, config['pointer_chase_pages'])
+        captured.sort(key=lambda region: region[0])
+    return [dict(addr=hex(lo), bytes_hex=data.hex(), writable=writable) for lo, data, writable in captured], note
+
+
 def capture(config):
     """Called in GDB's embedded Python. Bytes read only from selected inferior ranges."""
     import gdb
@@ -120,27 +210,11 @@ def capture(config):
     def word(address):
         return int.from_bytes(inferior.read_memory(address, 8), 'little')
 
-    def memory(pid, registers):
-        rsp = registers['rsp']
-        requests = [(max(0, rsp - config['stack_bytes']), rsp + 256)]
-        requests.extend((registers[name] & ~255, registers[name] + size) for name, size in config['memory'])
-        regions = []
-        for lo, hi, mode, _, label in proc_maps(pid):
-            if mode[0] != 'r' or mode[2] == 'x' or label.startswith('/'):
-                continue
-            spans = [(max(lo, a), min(hi, b)) for a, b in requests if a < hi and lo < b]
-            if label == '[heap]' and config['heap_bytes']:
-                spans.append((lo, min(hi, lo + config['heap_bytes'])))
-            for start, end in sorted(spans):
-                if regions and regions[-1][1] >= start and regions[-1][2] == (mode[1] == 'w'):
-                    old_start, old_end, writable = regions[-1]
-                    regions[-1] = (old_start, max(old_end, end), writable)
-                else:
-                    regions.append((start, end, mode[1] == 'w'))
-        if sum(end - start for start, end, _ in regions) > 1 << 20:
-            raise ValueError('requested snapshot exceeds 1 MiB')
-        return [dict(addr=hex(lo), bytes_hex=bytes(inferior.read_memory(lo, hi - lo)).hex(), writable=write)
-                for lo, hi, write in regions]
+    def read_memory(address, size):
+        try:
+            return bytes(inferior.read_memory(address, size))
+        except gdb.MemoryError:
+            return None
 
     gdb.execute('set pagination off')
     gdb.execute('set confirm off')
@@ -189,8 +263,11 @@ def capture(config):
             for i in range(16):
                 n = f'xmm{i}'
                 values[n] = int(gdb.parse_and_eval(f'${n}.uint128')) & ((1 << 128) - 1)
+            memory, note = snapshot_memory(read_memory, proc_maps(inferior.pid), registers, config)
             snapshot = dict(kind='snapshot', id=config['snapshot_id'], entry_rva=hex(pc - base),
-                            regs={name: hex(value) for name, value in values.items()}, memory=memory(inferior.pid, registers))
+                            regs={name: hex(value) for name, value in values.items()}, memory=memory)
+            if note is not None:
+                snapshot['note'] = note
             if config['observe']:
                 observed = {n: values[n] for n in config['observe']}
                 observation = dict(kind='observation', entry_rva=hex(pc - base),
@@ -217,7 +294,6 @@ def capture(config):
     if not truncated and entry is not None and (snapshot is None or native is None):
         raise ValueError('selected entry did not complete a native return')
     rows = (row for row in (snapshot, observation) if row is not None)
-    from itertools import chain
     write_trace(config['output'], config['image_sha1'], base, chain(rows, trace_rows(hits, edges)), truncated=truncated)
     if truncated:
         print(f'linux_trace: GDB stop budget ({config["max_stops"]}) exhausted; wrote a truncated trace', file=sys.stderr)
@@ -238,6 +314,10 @@ def main():
     p.add_argument('--stack-bytes', type=int, default=4096, help='bytes below SP, plus 256 above')
     p.add_argument('--heap-bytes', type=int, default=0, help='maximum bytes from the start of [heap]')
     p.add_argument('--memory', action='append', default=[], help='capture anonymous memory around REG:SIZE (decimal)')
+    p.add_argument('--pointer-chase-depth', type=int, choices=range(MAX_POINTER_CHASE_DEPTH + 1), default=0,
+                   help='snapshot pointer hops from GPRs and whole seed pages (default: 0)')
+    p.add_argument('--pointer-chase-pages', type=int, default=128,
+                   help='maximum extra pages probed (default: 128; total snapshot capped at 1 MiB)')
     p.add_argument('--observe', action='append', default=[], choices=REGS, help='record this captured register as a hypothesis')
     p.add_argument('--receiver', choices=REGS, default='rdi', help='pointer to candidate vptr on an indirect branch')
     p.add_argument('--max-stops', type=int, default=10000)
@@ -247,6 +327,10 @@ def main():
     try:
         if args.perf_script and args.keep_aslr:
             raise ValueError('--keep-aslr cannot be combined with --perf-script')
+        if args.pointer_chase_depth and (args.entry is None or args.perf_script):
+            raise ValueError('--pointer-chase-depth requires a GDB --entry snapshot')
+        if not 1 <= args.pointer_chase_pages <= MAX_POINTER_CHASE_PAGES:
+            raise ValueError(f'--pointer-chase-pages must be in 1..{MAX_POINTER_CHASE_PAGES}')
         path = args.image.resolve(strict=True)
         pie, origin, code = elf_layout(path)
         sha = digest_file(path)
@@ -280,6 +364,7 @@ def main():
         config = dict(image=str(path), image_sha1=sha, output=str(args.output.resolve()), origin=origin, pie=pie, code=code,
                       sites=selected, entry=args.entry, snapshot_id=args.snapshot_id, receiver=args.receiver, memory=memory,
                       stack_bytes=args.stack_bytes, heap_bytes=args.heap_bytes, observe=args.observe, max_stops=args.max_stops,
+                      pointer_chase_depth=args.pointer_chase_depth, pointer_chase_pages=args.pointer_chase_pages,
                       keep_aslr=args.keep_aslr)
         script = str(Path(__file__).resolve()).encode().hex()
         encoded = json.dumps(config).encode().hex()
