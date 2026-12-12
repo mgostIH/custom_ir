@@ -1191,19 +1191,21 @@ fn observer_site(source: u64, kind: SiteKind, targets: &[Address]) -> IndirectRe
 fn v20_bare_trap_is_not_a_host_observer_but_real_hosts_keep_state() {
     let fixture = indexed_spill_caller();
     let abi = Abi { program_counter: Some(RegId(16)), ..ABI };
-    for (trap, host_observer, barrier, device_read, unknown_call, trap_resumes) in [
-        (true, false, false, false, false, false),
-        (true, true, false, false, false, false),
-        (false, false, true, false, false, false),
-        (false, false, false, true, false, false),
-        (true, false, false, false, true, false),
-        (true, false, false, false, true, true),
+    let concrete = ir_index::EffectFlags { host_observer: true, arch_host_observer: true, ..Default::default() };
+    for (effects, unmodeled, open) in [
+        (ir_index::EffectFlags { trap: true, ..Default::default() }, false, false),
+        (ir_index::EffectFlags { trap: true, ..concrete }, false, true),
+        (ir_index::EffectFlags { barrier: true, ..concrete }, false, true),
+        (ir_index::EffectFlags { device_read: true, ..concrete }, false, true),
+        (ir_index::EffectFlags { device_write: true, ..concrete }, false, true),
+        (ir_index::EffectFlags { trap: true, trap_resumes: true, ..concrete }, false, true),
+        (ir_index::EffectFlags { trap: true, unknown_call: true, host_observer: true, ..Default::default() }, false, true),
+        (ir_index::EffectFlags { trap: true, host_observer: true, ..Default::default() }, true, true),
     ] {
-        let host = host_observer || barrier || device_read || trap_resumes;
+        let host = effects.arch_host_observer;
         let index = observer_index(vec![FunctionSummary {
             entry: CALLEE.into(), name: "indexed_trap_target".into(),
-            effects: ir_index::EffectFlags { trap, host_observer: host || unknown_call,
-                arch_host_observer: host, barrier, device_read, unknown_call, trap_resumes, ..Default::default() },
+            effects, unmodeled, unmodeled_here: unmodeled,
             indirect_sites: Some(vec![]), ..Default::default()
         }]);
         for (frame, memory, strict) in [
@@ -1225,7 +1227,7 @@ fn v20_bare_trap_is_not_a_host_observer_but_real_hosts_keep_state() {
             if !conservative {
                 let call = text.lines().find(|line| line.contains("indexed_trap_target(")).unwrap();
                 assert_eq!(call.contains("host observes state"), host, "{text}");
-                assert_eq!(call.contains("open call: arity unproved"), host || unknown_call, "{text}");
+                assert_eq!(call.contains("open call: arity unproved"), open, "{text}");
             }
         }
     }
@@ -2481,7 +2483,7 @@ done:
     indirect_jump 0:bv32, %retaddr
 }").pc(inst(0, 3), 0x1010).show(false);
     assert!(spill_store_at(&text, "@0x1010"), "{text}");
-    assert!(text.contains("trap_exit[unimplemented]") && text.contains("return;"), "{text}");
+    assert!(text.contains("trap_exit[unimplemented]") && text.contains("jump_indirect("), "{text}");
 }
 
 #[test]

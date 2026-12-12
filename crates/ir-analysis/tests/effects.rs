@@ -54,7 +54,10 @@ fn host_observation_distinguishes_terminating_faults_from_callbacks() -> Result<
     use ir_core::MemoryContract;
     let cases = [
         ("trap_exit[1]", true, false, false),
-        ("trap_exit[unimplemented]", true, true, true),
+        ("trap_exit[unimplemented]", true, true, false),
+        ("trap[unimplemented]\ntrap_exit[unimplemented]", true, true, false),
+        ("trap[unimplemented]\nret", true, true, true),
+        ("call 0:bv32, 4112:bv32, done\ndone: ret", true, true, false),
         ("trap[1]\nret", true, true, true),
         ("trap[4]\ntrap_exit[4]", true, true, false),
         ("barrier[fence]\nret", false, true, true),

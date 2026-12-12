@@ -159,10 +159,12 @@ impl SccRecord {
     /// A replayable record has a digest, members in ascending order, and
     /// valid code-pointer locations.
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_model(None)
+        self.validate_with_model(None, false)
     }
 
-    pub(crate) fn validate_with_model(&self, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>) -> Result<(), String> {
+    pub(crate) fn validate_with_model(
+        &self, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>, conservative: bool,
+    ) -> Result<(), String> {
         if !self.inputs.parts().into_iter().all(crate::is_sha1) || self.digest != self.inputs.digest() {
             return Err("a component record's input digests do not match its digest".into());
         }
@@ -175,7 +177,7 @@ impl SccRecord {
         for member in &self.members {
             member.row.validate_out_writes()?;
             member.row.validate_refs()?;
-            member.row.validate_input_observations()?;
+            member.row.validate_input_observations(conservative)?;
             if member.row.calls.iter().chain(member.edges.iter().map(|(_, edge)| edge))
                 .any(|edge| !edge.validate_args(member.row.failure.is_some(), model))
             {
@@ -183,6 +185,9 @@ impl SccRecord {
             }
             if let Some(export) = &member.export {
                 export.validate()?;
+                if conservative {
+                    export.validate_conservative_unmodeled()?;
+                }
                 // Dispatch windows are checked again after rebuilding the
                 // export table; here validate the field's scope and shape.
                 export.validate_dispatch_tables(|_, _, _| true)?;

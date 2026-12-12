@@ -419,7 +419,8 @@ pub struct Effects {
     /// fixed link mode is required, this is the observation in that mode.
     pub host_observer: bool,
     /// A concrete host observation, independent of the incoming link mode.
-    /// Opaque transfers alone are not evidence of such an observation.
+    /// Opaque transfers alone are not evidence of such an observation. Under
+    /// ABI-private Normal memory, neither is an unmodeled instruction alone.
     pub arch_host_observer: bool,
     pub barrier: bool,
     pub read_input: bool,

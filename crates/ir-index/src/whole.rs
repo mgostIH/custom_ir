@@ -1714,7 +1714,7 @@ fn build_once(
         Some(fingerprint) => {
             use std::fmt::Write as _;
             let contract = reuse::hex_sha1(format!(
-                "arch-host-observer-v2\n{fingerprint}\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
+                "arch-host-observer-v3\n{fingerprint}\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
                  {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,
@@ -1892,6 +1892,9 @@ fn build_once(
     for (&at, (summary, placement)) in linked.into_iter().flatten() {
         if indices.contains_key(&at) {
             return Err(format!("linked import {at:?} is also a function of this image"));
+        }
+        if frame_contract == FrameContract::StrictFlatMemory {
+            summary.validate_conservative_unmodeled()?;
         }
         let (mut effects, scheme) = summary.import_with_source(placement, linked_source(at))?;
         effects.out_writes.retain(|field| field.dispatch_table.is_none_or(|table| linked_tables.get(&table)
@@ -2502,7 +2505,7 @@ fn build_once(
                 if effects.declared_noreturn || (!effects.has_returned_out_writes()
                     && (effects.declared || scheme.return_values().remainder_claims().any(|claim| claim.scoped.basis.depends_on_declarations)))
                 {
-                    effects::ExportSummary::declared_interface(scheme, abi)
+                    effects::ExportSummary::declared_interface(effects, scheme, abi)
                 } else {
                     Some(effects::ExportSummary::new(effects, scheme))
                 }

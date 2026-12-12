@@ -85,6 +85,13 @@ pub struct CallInfo {
     /// Proved displacement of SP between this call and its continuation.
     pub(crate) return_stack_delta: Option<i64>,
 }
+impl CallInfo {
+    /// Proved stack displacement from callee entry to the call continuation.
+    pub fn return_stack_delta(&self) -> Option<i64> {
+        self.return_stack_delta
+    }
+}
+
 pub struct Analysis {
     /// Word and machine address widths when this ABI encodes pointers by sign extension.
     pub signed_pointer_word: Option<(Width, Width)>,

@@ -158,7 +158,7 @@ pub fn render_pseudo(
     }
     if !opts.strict {
         let frame = if facts::abi_elisions(input) {
-            " ABI-conforming callers/callees: open ABI calls do not inspect dead arithmetic flags, synthetic PC, or private callee-saved spills. Assumes aligned mapped private stack and return slots, callee-owned home space, no hidden stack arguments or aliases; call pushes and balanced tail epilogues may be elided."
+            " Open, external, and partially unmodeled callees are assumed ABI-conforming: they do not inspect dead arithmetic flags, synthetic PC, or private callee-saved spills. Assumes aligned mapped private stack and return slots, callee-owned home space, no hidden stack arguments or aliases; a call may implicitly push its return address before entry."
         } else { "" };
         let flags = if facts::x86_flag_input_elisions(input) {
             " Dead x86 undefined-flag inputs (read_input[0, bv16]) may be elided under the x86 lifter convention."
@@ -253,12 +253,22 @@ pub fn render_pseudo(
                 }
                 for target in targets.into_iter().take(limit) { indexed::write_target(&mut notes, input, target)?; }
             }
+            let unmodeled = !opts.strict && body.blocks.iter().any(|block| {
+                matches!(block.term, ir_core::ast::Term::TrapExit(ir_core::ast::TrapReason::Unimplemented))
+                    || block.insts.iter().any(|inst| matches!(inst.op, ir_core::ast::Op::Trap(ir_core::ast::TrapReason::Unimplemented)))
+            });
+            let function_options = if unmodeled {
+                writeln!(out, "// Local unmodeled instruction: retaining L1 effects verbatim.")?;
+                PseudoOptions { strict: true, proofs: None, ..*opts }
+            } else {
+                *opts
+            };
             render::function(
                 out,
                 input,
                 entry,
                 body,
-                opts,
+                &function_options,
                 overlay,
                 &image,
                 &effects,

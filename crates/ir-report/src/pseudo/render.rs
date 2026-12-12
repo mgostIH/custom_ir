@@ -48,9 +48,11 @@ struct FieldLabel<'a> {
     evidence: &'static str,
 }
 
+#[derive(Clone, Copy)]
 enum MemoryAddress<'a> {
     Field(&'a Operand, i64),
     Local(i64),
+    Stack(i64),
 }
 
 pub(super) enum EntryName<'a> {
@@ -76,7 +78,7 @@ fn emitted_operands<'a>(
     } else {
         match addresses.get(&site) {
             Some(MemoryAddress::Field(base, _)) => (Some(*base), 1),
-            Some(MemoryAddress::Local(_)) => (None, 1),
+            Some(MemoryAddress::Local(_) | MemoryAddress::Stack(_)) => (None, 1),
             None => (None, 0),
         }
     };
@@ -112,6 +114,7 @@ pub(super) struct Listing<'a, 'i, 'o> {
     pub(super) call_args: Vec<calls::CallArgs>,
     live_params: HashSet<ValueId>,
     addresses: HashMap<Site, MemoryAddress<'a>>,
+    stack_reads: HashMap<ValueId, i64>,
     local_anchor: Option<i64>,
     aliases: HashMap<ValueId, &'a Operand>,
     rewrites: HashMap<Site, expr::Rewrite<'a>>,
@@ -237,6 +240,7 @@ pub(super) fn function<'i>(
         call_args,
         live_params: HashSet::new(),
         addresses: HashMap::new(),
+        stack_reads: HashMap::new(),
         local_anchor: None,
         aliases: HashMap::new(),
         rewrites: HashMap::new(),
@@ -246,7 +250,8 @@ pub(super) fn function<'i>(
         trace_sites: RefCell::default(),
     };
     if !opts.strict {
-        listing.plan_memory_addresses();
+        let host_observed = observations.reads.observes_host(entry);
+        listing.plan_memory_addresses(host_observed);
         for (n, b) in body.blocks.iter().enumerate() {
             if let Some(base) = listing.call_dispatch(n, &b.term).map(|dispatch| dispatch.base) {
                 listing.rendered[n].push(base);
@@ -290,7 +295,7 @@ pub(super) fn function<'i>(
         if !listing.rewrites.is_empty() { listing.clean_producers(&hidden); }
         listing.plan_entry_params();
         listing.push_live_edges(&hidden);
-        listing.fold();
+        listing.fold(!host_observed && abi_elisions(input));
         listing.local_anchor = listing.addresses.iter().filter_map(|(&site, address)| {
             let (Site::Inst(block, i), MemoryAddress::Local(offset)) = (site, address) else { return None; };
             listing.visible(index(block), i, &body.blocks[index(block)].insts[i]).then_some(*offset)
@@ -382,7 +387,7 @@ pub(super) fn function<'i>(
 }
 
 impl<'a> Listing<'a, '_, '_> {
-    fn plan_memory_addresses(&mut self) {
+    fn plan_memory_addresses(&mut self, host_observed: bool) {
         if abi_elisions(self.input)
             && self.input.abi.pointer_displacement == arch_common::PointerDisplacement::Native
             && let Some(frame) = self.input.analysis.frames.get(&self.entry)
@@ -401,14 +406,43 @@ impl<'a> Listing<'a, '_, '_> {
                     work.extend(self.body.blocks[n].term.edges().map(|edge| index(edge.block)));
                 }
             }
+            // Aliasing loses the history of the bytes, not their addresses.
+            // Only project those addresses through calls with recognized
+            // machine setup, and never through a host-observable function.
+            let stack = !host_observed && self.mechanics.call_pushes.contains(&true)
+                && self.body.blocks.iter().zip(&self.mechanics.call_pushes).all(|(block, &push)| {
+                    !matches!(block.term, Term::Call { .. }) || push
+                });
+            let sp = self.input.abi.stack_pointer;
+            let width = self.input.abi.pointer_width;
             for slot in frame.slots.values().filter(|slot| {
                 let bytes = i64::from(slot.width.bits().div_ceil(8));
-                slot.kind == SlotKind::Local && slot.lifetime == SlotLifetime::NonEscaping
+                slot.kind == SlotKind::Local && (stack || slot.lifetime == SlotLifetime::NonEscaping)
                     && slot.offset.checked_add(bytes).is_some_and(|end| end <= 0)
             }) {
+                let address = if slot.lifetime == SlotLifetime::NonEscaping {
+                    MemoryAddress::Local(slot.offset)
+                } else {
+                    MemoryAddress::Stack(slot.offset)
+                };
                 for &site in slot.reads.iter().chain(&slot.writes) {
-                    if let Site::Inst(block, _) = site && !adrift[index(block)] {
-                        self.addresses.insert(site, MemoryAddress::Local(slot.offset));
+                    if let Site::Inst(block, i) = site && !adrift[index(block)] {
+                        self.addresses.insert(site, address);
+                        if !stack { continue; }
+                        // Recover the value of an actual SP capture from the
+                        // proved address and its exact, full-width affine chain.
+                        let inst = &self.body.blocks[index(block)].insts[i];
+                        let mut base = &inst.args[0];
+                        let mut offset = slot.offset;
+                        while self.values.width(base) == width {
+                            if let Some(def) = self.values.def(base) && def.inst.op == Op::ReadReg(sp, width) {
+                                self.stack_reads.insert(def.inst.results[0].id, offset);
+                                break;
+                            }
+                            let Some((arg, delta)) = self.values.base_offset(base) else { break; };
+                            let Some(next) = offset.checked_sub(delta) else { break; };
+                            (base, offset) = (arg, next);
+                        }
                     }
                 }
             }
@@ -622,7 +656,7 @@ impl<'a> Listing<'a, '_, '_> {
         self.mechanics.call_stack.fill(None);
     }
 
-    fn fold(&mut self) {
+    fn fold(&mut self, across_blocks: bool) {
         let mut note_use = |arg: &Operand, site| {
             if let Some(id) = value(resolve_alias(&self.aliases, arg)) {
                 self.uses
@@ -648,6 +682,13 @@ impl<'a> Listing<'a, '_, '_> {
                 let Some(result) = inst.results.first() else { continue; };
                 if self.dead[n][i] { continue; }
                 let site = Site::Inst(id, i);
+                if let Some(&offset) = self.stack_reads.get(&result.id) {
+                    let size = if offset == 0 { expr::Size::ATOM } else {
+                        expr::Size::expression([expr::Size::ATOM; 2].into_iter()).expect("two atoms fit")
+                    };
+                    self.folded.insert(result.id, size);
+                    continue;
+                }
                 let param = matches!(inst.op, Op::ReadReg(..)).then(|| self.param_origin(inst, site)).flatten();
                 if let Some(reg) = param && self.entry_params.get(&reg) == Some(&Some(result.width)) {
                     // This is the immutable entry value, not a delayed register read.
@@ -691,19 +732,31 @@ impl<'a> Listing<'a, '_, '_> {
                 let mut assumed = false;
                 let use_site = loop {
                     let Some(&(use_site, 1)) = self.uses.get(&next) else { break None; };
+                    let user_block = match use_site { Site::Inst(bid, _) | Site::Term(bid) => bid };
+                    if user_block != block && (!across_blocks || self.cfg.pred[index(user_block)].as_slice() != [n]) {
+                        break None;
+                    }
+                    let user_n = index(user_block);
+                    let user_block = &self.body.blocks[user_n];
                     match use_site {
-                        Site::Inst(bid, user) if bid == block && !matches!(b.insts[user].op, Op::Fp(_)) => {
-                            if let Some(binding) = b.insts[user].results.first()
+                        Site::Inst(_, user) if !matches!(user_block.insts[user].op, Op::Fp(_)) => {
+                            if let Some(binding) = user_block.insts[user].results.first()
                                 && self.folded.contains_key(&binding.id)
                             { next = binding.id; } else { break Some(use_site); }
                         }
-                        Site::Term(bid) if bid == block => {
-                            if self.capture_before_guard(n, next) { break None; }
+                        Site::Term(_) => {
+                            if self.capture_before_guard(user_n, next)
+                                || reg == self.input.abi.stack_pointer && self.mechanics.call_stack[user_n].is_some()
+                            { break None; }
                             // Continuation bindings are printed after the call, but
                             // their L1 operands capture values before the transfer.
-                            if let Term::Call { continuation, .. } = &b.term
-                                && self.edge_args(continuation).any(|arg| value(arg) == Some(next))
+                            if let Term::Call { continuation, .. } = &user_block.term
+                                && self.edge_args(continuation).any(|arg| value(resolve_alias(&self.aliases, arg)) == Some(next))
                             {
+                                // Keep the existing same-block ABI-preservation
+                                // treatment; a new cross-block fold never delays
+                                // a read through a call.
+                                if user_n != n { break None; }
                                 match call_preservation(self.input, self.entry, block, &b.term, reg) {
                                     Preservation::Proved => {}
                                     Preservation::Assumed => assumed = true,
@@ -712,10 +765,15 @@ impl<'a> Listing<'a, '_, '_> {
                             }
                             break Some(use_site);
                         }
-                        Site::Inst(..) | Site::Term(_) => break None,
+                        Site::Inst(..) => break None,
                     }
                 };
-                if use_site.is_some_and(|to| register_unchanged(self.input, self.body, self.cfg, site, to, reg)) {
+                if use_site.is_some_and(|to| {
+                    unchanged_between(self.body, self.cfg, site, to, |op| {
+                        matches!(*op, Op::WriteReg(r, _) if r == reg)
+                            || self.input.memory.register_effect(op) == ir_core::memory::RegisterEffect::Clobber
+                    }, |_| true)
+                }) {
                     self.folded.insert(result.id, expr::Size::ATOM);
                     if assumed { self.call_args[n].assume_preserved(reg); }
                 }
@@ -778,6 +836,9 @@ impl<'a> Listing<'a, '_, '_> {
         if !self.opts.strict {
             write!(out, "; witnessed {} register inputs; {}arity unproved", self.input.abi_name,
                 if open { "open entry, " } else { "" })?;
+            if self.has_entry_stack() {
+                write!(out, "; entry_{} is the immutable entry stack pointer", self.reg(self.input.abi.stack_pointer))?;
+            }
         }
         writeln!(out)?;
         if let Some(comment) = self.overlay.and_then(|o| o.function_comment(self.entry)) {
@@ -1050,6 +1111,9 @@ impl<'a> Listing<'a, '_, '_> {
         match (&inst.op, args) {
             (Op::Const(bits), []) => return self.literal(out, bits, false),
             (Op::ReadReg(reg, width), []) => {
+                if let Some(offset) = inst.results.first().and_then(|b| self.stack_reads.get(&b.id)) {
+                    return self.entry_stack(out, *offset);
+                }
                 if let Some(site) = site && !self.opts.strict && let Some(origin) = self.param_origin(inst, site) {
                     return write!(out, "{}:{width}", self.entry_name(origin));
                 }
@@ -1184,6 +1248,12 @@ impl<'a> Listing<'a, '_, '_> {
             let displacement = offset.abs_diff(self.local_anchor.expect("known local anchor"));
             if store { write!(out, "{width} ")?; }
             write!(out, "local_{displacement:x}")?;
+        } else if let Some(&MemoryAddress::Stack(offset)) = site.and_then(|site| self.addresses.get(&site)) {
+            if store { write!(out, "*({width}*)")?; }
+            else { write!(out, "*")?; }
+            if offset == 0 { write!(out, "(")?; }
+            self.entry_stack(out, offset)?;
+            if offset == 0 { write!(out, ")")?; }
         } else if let Some(&MemoryAddress::Field(base, offset)) = site.and_then(|site| self.addresses.get(&site)) {
             let field = self.field(base, offset).expect("planned field spelling");
             self.object(out, base)?;
@@ -1224,6 +1294,17 @@ impl<'a> Listing<'a, '_, '_> {
             )?;
         }
         Ok(())
+    }
+
+    fn has_entry_stack(&self) -> bool {
+        !self.stack_reads.is_empty() || self.addresses.values().any(|a| matches!(a, MemoryAddress::Stack(_)))
+    }
+
+    fn entry_stack(&self, out: &mut impl Write, offset: i64) -> io::Result<()> {
+        let abi = self.input.abi;
+        if offset == 0 { return write!(out, "entry_{}:{}", self.reg(abi.stack_pointer), abi.pointer_width); }
+        write!(out, "(entry_{}:{} {} {:#x}:{})", self.reg(abi.stack_pointer), abi.pointer_width,
+            if offset < 0 { "-" } else { "+" }, offset.unsigned_abs(), abi.pointer_width)
     }
 
     pub(super) fn entry_param(&self, base: &Operand) -> Option<RegId> {
@@ -1340,6 +1421,7 @@ impl<'a> Listing<'a, '_, '_> {
     pub(super) fn entry_name(&self, reg: RegId) -> EntryName<'_> {
         let name = self.reg(reg);
         if self.entry_params.contains_key(&reg) && let Some(label) = self.param_label(&name, false)
+            && (label.strip_prefix("entry_") != Some(&*self.reg(self.input.abi.stack_pointer)) || !self.has_entry_stack())
             && self.input.abi.all_arg_registers().all(|other| {
                 other == reg || {
                     let other = self.reg(other);

@@ -226,6 +226,12 @@ pub struct AnalysisAssumptions {
     pub rtti_catalog_truncated: bool,
 }
 
+impl AnalysisAssumptions {
+    pub(crate) fn conservative_host_observations(self) -> bool {
+        self.frame == FrameContract::StrictFlatMemory || self.memory == MemoryContract::PreciseFaults
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "FrameContract", rename_all = "snake_case")]
 enum Frame { AbiPrivateLocals, StrictFlatMemory }

@@ -585,7 +585,7 @@ impl ExportSummary {
 
     /// Transport only the declared non-returning interface or scoped return
     /// claims. It says nothing about register preservation, memory, or types.
-    pub fn declared_interface(scheme: &Scheme, abi: &arch_common::Abi<'_>) -> Option<Self> {
+    pub fn declared_interface(effects: &Effects, scheme: &Scheme, abi: &arch_common::Abi<'_>) -> Option<Self> {
         let returns = scheme.return_values();
         let declared_noreturn = scheme.interface().declared_noreturn;
         let remainder_claims: Vec<_> = returns.remainder_claims()
@@ -603,7 +603,7 @@ impl ExportSummary {
                 flags: ["unknown_call", "unknown_memory_read", "unknown_memory_write", "can_return", "declared",
                     "host_observer", "register_inputs_open"]
                     .into_iter().filter(|&flag| !declared_noreturn || flag != "can_return").map(str::to_owned).collect(),
-                arch_host_observer: scheme.interface().unmodeled,
+                arch_host_observer: effects.arch_host_observer_for(effects.out_write_mode()),
                 unknown_causes,
                 ..WireEffects::default()
             },
@@ -632,12 +632,11 @@ impl ExportSummary {
         // A bounded view replaces the generic indirect flag in the matching mode.
         let unresolved = wire.fixed_return.and_then(|(_, bounded)| bounded)
             .map_or_else(|| has("unresolved_indirect"), |[indirect, _, _]| indirect);
-        let concrete = self.interface.unmodeled
-            || ["device_read", "device_write", "barrier", "trap_resumes"].into_iter().any(has);
+        let concrete = ["device_read", "device_write", "barrier", "trap_resumes"].into_iter().any(has);
         if concrete && !wire.arch_host_observer {
             return Err("linked summary effects omit architectural host observations".into());
         }
-        if !has("host_observer") && (unresolved || has("unknown_call") || wire.arch_host_observer)
+        if !has("host_observer") && (unresolved || has("unknown_call") || wire.arch_host_observer || self.interface.unmodeled)
         {
             return Err("linked summary effects omit host observations".into());
         }
@@ -653,6 +652,15 @@ impl ExportSummary {
         }
         if self.interface.declared_noreturn && (!self.returns.never || !self.uses_declared_contract()) {
             return Err("unscoped declared non-returning export".into());
+        }
+        Ok(())
+    }
+
+    /// A conservative frame or fault contract cannot use a linked summary
+    /// that omits the architectural observation of an unmodeled instruction.
+    pub fn validate_conservative_unmodeled(&self) -> Result<(), String> {
+        if self.interface.unmodeled && !self.effects.arch_host_observer {
+            return Err("linked summary effects omit architectural host observations for unmodeled instructions under a conservative contract".into());
         }
         Ok(())
     }
@@ -837,7 +845,15 @@ mod tests {
         assert!(serde_json::from_value::<ExportSummary>(unattested).is_err());
         let mut unmodeled = ExportSummary::new(&Effects::default(), &scheme);
         unmodeled.interface.unmodeled = true;
-        assert!(unmodeled.import(&[]).is_err_and(|error| error.contains("omit architectural host observations")));
+        assert!(unmodeled.import(&[]).is_err_and(|error| error.contains("omit host observations")));
+        unmodeled.effects.flags.push("host_observer".into());
+        let (effects, imported_scheme) = unmodeled.import(&[])?;
+        assert!(imported_scheme.interface().unmodeled && effects.host_observer_for(None));
+        assert!(!effects.arch_host_observer_for(None));
+        assert!(unmodeled.validate_conservative_unmodeled().is_err());
+        unmodeled.effects.arch_host_observer = true;
+        unmodeled.validate_conservative_unmodeled()?;
+        assert!(unmodeled.import(&[])?.0.arch_host_observer_for(None));
         let (imported, _) = ExportSummary::new(&Effects { trap: true, ..Default::default() }, &scheme).import(&[])?;
         assert!(!imported.host_observer_for(None));
         assert!(!imported.arch_host_observer_for(None));

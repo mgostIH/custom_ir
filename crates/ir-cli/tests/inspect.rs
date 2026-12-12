@@ -954,8 +954,8 @@ fn cartridge_index_binds_decode_ranges_not_rom_file_mapping() -> Result<(), Stri
 
 fn raw_thumb_call_index(dir: &TestDir, leaf: &[u8]) -> Result<(PathBuf, PathBuf, String), String> {
     let mut bytes = vec![0; (ROOT as u64 - gba_image::ROM) as usize];
-    // push {lr}; movs r1,#9; bl ROOT+12; mov r0,r1; pop {pc}
-    bytes.extend([0x00, 0xb5, 0x09, 0x21, 0x00, 0xf0, 0x02, 0xf8, 0x08, 0x46, 0x00, 0xbd]);
+    // push {lr}; movs r1,#9; bl ROOT+12; adds r0,r1,#0; pop {pc}
+    bytes.extend([0x00, 0xb5, 0x09, 0x21, 0x00, 0xf0, 0x02, 0xf8, 0x08, 0x1c, 0x00, 0xbd]);
     bytes.extend_from_slice(leaf);
     let file = dir.0.join("call.gba");
     let index = dir.0.join("call.idx");

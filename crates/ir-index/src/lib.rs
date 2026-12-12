@@ -1419,7 +1419,7 @@ impl ExportTable {
         Ok(digest.finish().iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
-    fn validate(&self, entries: &BTreeMap<Pc, &FunctionSummary>, linked: &[DispatchTable]) -> Result<(), String> {
+    fn validate(&self, entries: &BTreeMap<Pc, &FunctionSummary>, linked: &[DispatchTable], conservative: bool) -> Result<(), String> {
         let (start, end) = self.image;
         if start >= end {
             return Err("an export table's image range is empty".into());
@@ -1456,6 +1456,9 @@ impl ExportTable {
             }
             if let Some(summary) = &export.summary {
                 summary.validate()?;
+                if conservative {
+                    summary.validate_conservative_unmodeled()?;
+                }
                 summary.validate_dispatch_tables(|base, bits, big_endian| {
                     self.tables.binary_search_by_key(&base, |table| table.base).ok()
                         .is_some_and(|i| self.tables[i].matches(bits, big_endian))
@@ -1939,7 +1942,8 @@ impl Index {
                     if table.components.len() == components {
                         return Err("more component records than the table's head announces".into());
                     }
-                    data.validate_with_model(query::register_model(&index.header))?;
+                    data.validate_with_model(query::register_model(&index.header),
+                        index.header.semantic_contract.assumptions.conservative_host_observations())?;
                     if !reused_digests.insert(data.digest.clone()) {
                         return Err(format!("two component records share the digest {}", data.digest));
                     }
@@ -1998,7 +2002,7 @@ impl FunctionSummary {
         Ok(())
     }
 
-    fn validate_input_observations(&self) -> Result<(), String> {
+    fn validate_input_observations(&self, conservative: bool) -> Result<(), String> {
         if self.failure.is_some() && (self.direct_inputs_incomplete || !self.direct_inputs.is_empty())
             || !self.direct_inputs.is_empty() && (!self.direct_inputs.is_sorted_by(|a, b| a < b)
                 || !self.inputs.is_sorted() || self.direct_inputs.iter().any(|reg| self.inputs.binary_search(reg).is_err()))
@@ -2009,11 +2013,12 @@ impl FunctionSummary {
             return Err(format!("link-mode effects of {} omit opaque observations in other modes", self.entry));
         }
         let effects = &self.effects;
-        let concrete = effects.device_read || effects.device_write || effects.barrier || effects.trap_resumes;
+        let concrete = effects.device_read || effects.device_write || effects.barrier || effects.trap_resumes
+            || conservative && self.unmodeled;
         if concrete && !effects.arch_host_observer {
             return Err(format!("effects of {} omit architectural host observations", self.entry));
         }
-        let observable = effects.unknown_call || effects.arch_host_observer;
+        let observable = self.unmodeled || effects.unknown_call || effects.arch_host_observer;
         if (observable || effects.unresolved_indirect) && !effects.host_observer {
             return Err(format!("effects of {} omit host observations", self.entry));
         }
@@ -2030,7 +2035,7 @@ impl FunctionSummary {
     fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
         function.validate_refs()?;
-        function.validate_input_observations()?;
+        function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
         if function.call_args_truncated && !function.calls.iter().any(|edge| edge.kind.is_direct()) {
             return Err(format!("invalid call-site argument truncation in {}", function.entry));
         }
@@ -2169,7 +2174,7 @@ impl Index {
             return Err("linked dispatch record exceeds byte budget".into());
         }
         if let Some(exports) = &self.exports {
-            exports.validate(&entries, &self.linked_dispatch)?;
+            exports.validate(&entries, &self.linked_dispatch, header.semantic_contract.assumptions.conservative_host_observations())?;
         }
         for function in &self.functions {
             let valid_initializer = |initializer: &ir_analysis::effects::LinkedInitializer| {

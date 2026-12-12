@@ -138,6 +138,31 @@ fn host_observer_must_cover_visible_effects_in_each_mode() -> Result<(), String>
 }
 
 #[test]
+fn unmodeled_rows_require_the_host_union_but_only_conservative_contracts_require_the_architectural_bit() -> Result<(), String> {
+    let mut index = make_index();
+    index.functions.push(FunctionSummary {
+        unmodeled: true, unmodeled_here: true,
+        effects: EffectFlags { trap: true, ..Default::default() },
+        ..function(Pc(0, 0x100), "unmodeled", Vec::new())
+    });
+    assert!(index.write(Vec::new()).is_err_and(|error| error.contains("omit host observations")));
+    index.functions[0].effects.host_observer = true;
+    assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
+    for (frame, memory) in [
+        (ir_analysis::frame::FrameContract::StrictFlatMemory, ir_core::MemoryContract::Normal),
+        (ir_analysis::frame::FrameContract::AbiPrivateLocals, ir_core::MemoryContract::PreciseFaults),
+    ] {
+        index.header.semantic_contract.assumptions.frame = frame;
+        index.header.semantic_contract.assumptions.memory = memory;
+        index.functions[0].effects.arch_host_observer = false;
+        assert!(index.write(Vec::new()).is_err_and(|error| error.contains("omit architectural host observations")));
+        index.functions[0].effects.arch_host_observer = true;
+        assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
+    }
+    Ok(())
+}
+
+#[test]
 fn declared_here_requires_the_rows_own_local_declaration() -> Result<(), String> {
     let mut index = make_index();
     let entry = Pc(1, 0x100);
@@ -2197,6 +2222,9 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     // Leaf holds an unmodeled instruction; Deep carries the mark only because it calls Leaf.
     (index.functions[2].unmodeled, index.functions[3].unmodeled, index.functions[0].unmodeled) = (true, true, true);
     index.functions[2].unmodeled_here = true;
+    for row in index.functions.iter_mut().filter(|row| row.unmodeled) {
+        row.effects.host_observer = true;
+    }
     index.functions[0].calls.push(CallEdge { target: pc(4), kind: EdgeKind::Direct, source: Pc(1, 0x1024), reads: None, location: None, args: Vec::new() });
     index.objects.push(object(4, 4, "gLow"));
     let index = Index::read(wire(&index).as_slice())?;
@@ -2430,7 +2458,10 @@ fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), Stri
     };
     rejects(&|bad| bad.header.semantic_contract.declared.clear(), "declared-body mark on 0x100/ctx1 without the declared-body contract");
     rejects(&|bad| bad.functions[1].declared = false, "a declared body is marked inconsistently");
-    rejects(&|bad| bad.functions[0].unmodeled = true, "an unmodeled instruction leaves no proved return");
+    rejects(&|bad| {
+        bad.functions[0].unmodeled = true;
+        bad.functions[0].effects.host_observer = true;
+    }, "an unmodeled instruction leaves no proved return");
     rejects(&|bad| (bad.functions[0].failure, bad.functions[0].calls) = (Some("budget".into()), Vec::new()), "a failed function certifies none");
     rejects(&|bad| bad.functions[0].return_origins[0].places.reverse(), "inconsistent return origin");
     rejects(&|bad| bad.functions[0].return_origins[0].places = (1..=9).map(constant).collect(), "inconsistent return origin");

@@ -216,7 +216,7 @@ fn observes_architecture(inst: &ir_core::ast::Inst, terminating: Option<TrapReas
         return observes || matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..));
     }
     matches!(inst.op, Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..))
-        || matches!(inst.op, Op::Trap(reason) if reason == TrapReason::Unimplemented || Some(reason) != terminating)
+        || matches!(inst.op, Op::Trap(reason) if Some(reason) != terminating)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -343,11 +343,14 @@ pub(super) fn local<'a, 'r>(
         ..Effects::default()
     };
     effects.preserved_registers.clone_from(&frame.preserved_registers);
-    effects.arch_host_observer = analysis.unmodeled.contains(&key);
-    effects.host_observer = effects.arch_host_observer
-        || (transfers.incomplete.contains(&key) && !transfers.register_cfg_complete.contains(&key));
     let conservative_exit = memory == MemoryContract::PreciseFaults
         || frame.contract() == crate::frame::FrameContract::StrictFlatMemory;
+    let unmodeled = analysis.unmodeled.contains(&key);
+    // Keep unmodeled execution in the host union, but under the ABI-private
+    // Normal contract it does not by itself establish an architectural callback.
+    effects.arch_host_observer = conservative_exit && unmodeled;
+    effects.host_observer = unmodeled
+        || (transfers.incomplete.contains(&key) && !transfers.register_cfg_complete.contains(&key));
     if declared_noreturn { effects.preserved_registers.clear(); }
     // An unmodeled instruction below a call may come back with another stack
     // pointer: in the blocks past such a call, the offset frame recovery
@@ -395,9 +398,7 @@ pub(super) fn local<'a, 'r>(
         }).unwrap_or_default();
         let terminal_reason = if let Term::TrapExit(reason) = body.term { Some(reason) } else { None };
         let terminating = |i| if i + 1 == body.insts.len() { terminal_reason } else { None };
-        let terminal_observer = matches!(body.term, Term::TrapExit(reason)
-            if conservative_exit || reason == TrapReason::Unimplemented);
-        effects.arch_host_observer |= terminal_observer;
+        effects.arch_host_observer |= conservative_exit && terminal_reason.is_some();
         if scope.sinks.as_ref().is_some_and(|sinks| sinks[n]) {
             // The memory projection omits these effects; it cannot exclude a
             // host observation on the omitted execution.
@@ -810,7 +811,7 @@ pub(super) fn local<'a, 'r>(
             }
             Term::TrapExit(_) => {
                 effects.trap = true;
-                effects.host_observer |= terminal_observer;
+                effects.host_observer |= conservative_exit || terminal_reason == Some(TrapReason::Unimplemented);
             }
             Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) => {}
         }

@@ -146,12 +146,12 @@ pub(super) fn indexed_link_mode(input: &Input<'_>, block: &ir_core::ast::Block, 
 pub(super) fn indexed_host_observer(row: &FunctionSummary, link_mode: Option<bool>, compact: bool) -> bool {
     let e = &row.effects;
     let mode = row.effects_mode.filter(|mode| Some(mode.bit) == link_mode);
-    row.failure.is_some() || row.unmodeled || row.unmodeled_here
+    row.failure.is_some()
         || e.barrier || e.device_read || e.device_write || e.trap_resumes
         || if compact {
             mode.map_or(e.arch_host_observer, |mode| mode.arch_host_observer)
         } else {
-            e.unknown_call || mode.map_or(e.host_observer || e.unresolved_indirect,
+            row.unmodeled || row.unmodeled_here || e.unknown_call || mode.map_or(e.host_observer || e.unresolved_indirect,
                 |mode| mode.host_observer || mode.unresolved_indirect)
         }
 }
@@ -388,7 +388,8 @@ pub(super) fn call_evidence(
                         let mode = row.effects_mode.filter(|mode| {
                             callee.and_then(|target| indexed_link_mode(input, b, target)) == Some(mode.bit)
                         });
-                        !row.effects.unknown_call && !row.direct_inputs_incomplete && (!row.local_unresolved || mode.is_some())
+                        !row.unmodeled && !row.unmodeled_here && !row.effects.unknown_call
+                            && !row.direct_inputs_incomplete && (!row.local_unresolved || mode.is_some())
                             && !mode.map_or(row.effects.unresolved_indirect, |mode| mode.unresolved_indirect)
                     } else {
                         !row.effects.trap && index_registers_known(row)

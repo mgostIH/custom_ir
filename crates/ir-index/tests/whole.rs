@@ -468,6 +468,51 @@ fn recursive_observations_and_closed_reads_survive_export_and_replay() -> Result
 }
 
 #[test]
+fn unmodeled_host_union_survives_replay_export_and_link_without_an_architectural_observation() -> Result<(), String> {
+    use ir_analysis::frame::FrameContract;
+    let library = "fn @library() -> () { entry: trap[unimplemented]\ntrap_exit[unimplemented] }";
+    let exports = BTreeSet::from([at(CALLEE)]);
+    let entries = BTreeMap::from([named(CALLEE, "library")]);
+    let build = |frame_contract, reuse| whole::build_exporting(&entries, &AAPCS, &[], Limits::default(),
+        whole::BuildOptions { frame_contract, exports: Some(&exports), reusable: Some("unmodeled"), reuse, ..Default::default() },
+        |entry| root(entry, &[(CALLEE, library)]));
+    let compact = FrameContract::AbiPrivateLocals;
+    let strict = FrameContract::StrictFlatMemory;
+    let (rows, _, products) = build(compact, None)?;
+    let local = summary(&rows, CALLEE);
+    assert!(local.unmodeled_here && local.effects.host_observer && !local.effects.arch_host_observer, "{local:?}");
+    let transport = serde_json::to_vec(&products.components).map_err(|error| error.to_string())?;
+    let components = serde_json::from_slice(&transport).map_err(|error| error.to_string())?;
+    let table = ir_index::ReuseTable { fingerprint: "unmodeled".into(), schedule: products.schedule.clone(),
+        components, evicted: products.evicted, evaluations_refused: products.evaluations_refused, leaf: None };
+    let (again, replay, replayed) = build(compact, Some(&table))?;
+    assert_eq!(replay.reused_sccs, 1);
+    assert_eq!(again, rows);
+    assert_eq!(replayed.exports, products.exports);
+
+    let (rows, run, conservative) = build(strict, Some(&table))?;
+    assert_eq!(run.reused_sccs, 0);
+    assert!(summary(&rows, CALLEE).effects.arch_host_observer);
+    let link = |frame_contract, export: &ir_analysis::effects::ExportSummary| {
+        let linked = BTreeMap::from([(at(CALLEE), (export.clone(), Vec::new()))]);
+        let options = whole::BuildOptions { frame_contract, linked: Some(&linked), ..Default::default() };
+        whole::build_with_options(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[], Limits::default(),
+            options, |entry| root(entry, &[(MAIN, "fn @caller() -> () {
+                entry: call 0:bv32, 8192:bv32, done
+                done: ret
+            }")]))
+    };
+    let export = &replayed.exports[&at(CALLEE)];
+    let (rows, _) = link(compact, export)?;
+    let caller = summary(&rows, MAIN);
+    assert!(caller.linked_library && caller.unmodeled && caller.effects.host_observer && !caller.effects.arch_host_observer, "{caller:?}");
+    assert!(link(strict, export).is_err_and(|error| error.contains("omit architectural host observations")));
+    let (rows, _) = link(strict, &conservative.exports[&at(CALLEE)])?;
+    assert!(summary(&rows, MAIN).effects.arch_host_observer);
+    Ok(())
+}
+
+#[test]
 fn a_fresh_callee_scheme_and_effects_are_visible_in_the_caller() -> Result<(), String> {
     let entries = BTreeMap::from([named(MAIN, "caller")]);
     let (index, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {

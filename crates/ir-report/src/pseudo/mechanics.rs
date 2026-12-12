@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 pub(super) struct Mechanics<'a> {
     pub returns: Vec<Option<Vec<ReturnValue<'a>>>>,
     pub call_stack: Vec<Option<(&'a Operand, i64)>>,
+    pub call_pushes: Vec<bool>,
     pub reads: BTreeSet<Site>,
     pub spilled: BTreeSet<RegId>,
     pub implicit_restores: BTreeSet<RegId>,
@@ -153,6 +154,7 @@ impl<'a> Mechanics<'a> {
         let mut plan = Self {
             returns: vec![None; body.blocks.len()],
             call_stack: vec![None; body.blocks.len()],
+            call_pushes: vec![false; body.blocks.len()],
             reads: BTreeSet::new(),
             spilled: BTreeSet::new(),
             implicit_restores: BTreeSet::new(),
@@ -162,6 +164,21 @@ impl<'a> Mechanics<'a> {
         let provenance = input.provenance.get(&entry);
         let abi = input.abi;
         let elide = abi_elisions(input);
+        let stack_pushes = elide && input.isa == "x86"
+            && matches!(abi.return_address, ReturnAddress::Stack { .. })
+            && abi.call_return_stack_adjust > 0
+            && i64::from(abi.call_return_stack_adjust) == i64::from(abi.pointer_width.bits().div_ceil(8))
+            && frame.is_some_and(|f| f.stack_pointer() == Some(abi.stack_pointer))
+            && body.blocks.iter().any(|block| matches!(block.term, Term::Call { .. }));
+        let local_unmodeled = stack_pushes && (input.analysis.unmodeled.contains(&entry) || body.blocks.iter().any(|block| {
+            matches!(block.term, Term::TrapExit(TrapReason::Unimplemented))
+                || block.insts.iter().any(|inst| matches!(inst.op, Op::Trap(TrapReason::Unimplemented)))
+        }));
+        let push_sites: BTreeSet<_> = frame.filter(|_| stack_pushes && !local_unmodeled)
+            .into_iter().flat_map(|f| f.slots.values())
+            .filter(|slot| slot.width == abi.pointer_width
+                && slot.offset.checked_add(i64::from(abi.call_return_stack_adjust)).is_some_and(|end| end <= 0))
+            .flat_map(|slot| slot.writes.iter().copied()).collect();
         let fetch = abi.program_counter.filter(|&reg| elide && input.isa == "x86"
             && !host_observed
             && !calls.iter().any(|call| call.extra_reads.contains(&reg))
@@ -274,23 +291,31 @@ impl<'a> Mechanics<'a> {
                         if matches!(inst.op, Op::WriteReg(r, _) if r == reg) { dead[n][i] = true; }
                     }
                 }
-                if matches!(block.term, Term::Call { .. })
-                    && !calls[n].extra_reads.contains(&abi.stack_pointer)
-                    && frame.is_some_and(|f| f.stack_pointer() == Some(abi.stack_pointer))
+                // The compact call itself pushes the return word and presents
+                // the post-push SP to the callee, even if SP is a data input.
+                if stack_pushes && !local_unmodeled && !calls[n].observes_host
+                    && matches!(block.term, Term::Call { .. })
+                    && input.analysis.calls.get(&(entry, id)).and_then(ir_analysis::CallInfo::return_stack_delta)
+                        .is_none_or(|delta| delta == i64::from(abi.call_return_stack_adjust))
                     && let Some(source) = provenance.and_then(|p| p.get(&Site::Term(id))).and_then(|b| b.first())
+                    && !source.bytes.is_empty()
                     && let Some(next) = source.address.pc.checked_add(source.bytes.len() as u64)
                     && let Some((sp, write)) = block.insts.iter().enumerate().rev().find(|(_, i)| matches!(i.op, Op::WriteReg(r, _) if r == abi.stack_pointer))
+                    && write.op == Op::WriteReg(abi.stack_pointer, abi.pointer_width)
                     && let Some((base, offset)) = values.base_offset(&write.args[0])
                     && let Some((push, _)) = block.insts[..sp].iter().enumerate().rev().find(|(i, inst)| {
+                        let site = Site::Inst(id, *i);
                         matches!(inst.op, Op::WriteMem(access) if access.width == abi.pointer_width && access.endian == Endian::Little && access.align == 1)
                             && inst.args[0] == write.args[0] && values.small(&inst.args[1]) == Some(next)
-                            && provenance.and_then(|p| p.get(&Site::Inst(id, *i))).and_then(|b| b.first()).is_some_and(|s| s.address == source.address)
+                            && push_sites.contains(&site)
+                            && provenance.and_then(|p| p.get(&site)).and_then(|b| b.first()).is_some_and(|s| s == source)
                     })
                     && block.insts[push+1..].iter().all(|i| {
                         !matches!(i.op, Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadReg(..))
                             && input.memory.register_effect(&i.op) == RegisterEffect::Preserve
                     })
                 {
+                    plan.call_pushes[n] = true;
                     dead[n][push] = true;
                     dead[n][sp] = true;
                     let pre_push = offset.wrapping_add(i64::from(abi.call_return_stack_adjust));

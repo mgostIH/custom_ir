@@ -733,7 +733,7 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets)
         let cfg = std::cell::OnceCell::new();
         let values = std::cell::OnceCell::new();
         let mut local_observer = input.analysis.unmodeled.contains(&entry);
-        let mut cross_call = local_observer;
+        let mut cross_call = !abi_elisions(input) && local_observer;
         for (n, block) in body.blocks.iter().enumerate() {
             let reachable = ranges.map_or_else(|| cfg.get_or_init(|| Cfg::new(body)).dominates(0, n),
                 |ranges| ranges.reachable(BlockId(n as u32)));
@@ -751,9 +751,9 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets)
                 if !omitted {
                     // A lifted machine fault can observe its own frame, but is
                     // not evidence the callee can inspect its caller's private frame.
-                    if let Term::TrapExit(reason) = block.term {
+                    if matches!(block.term, Term::TrapExit(_)) {
                         local_observer = true;
-                        cross_call |= !abi_elisions(input) || reason == TrapReason::Unimplemented;
+                        cross_call |= !abi_elisions(input);
                     }
                     for (i, inst) in block.insts.iter().enumerate() {
                         if matches!(inst.op, Op::Fp(_)) {
@@ -763,8 +763,8 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets)
                             cross_call |= !abi_elisions(input) && observes;
                         } else if input.memory.register_effect(&inst.op) != RegisterEffect::Preserve {
                             local_observer = true;
-                            let terminating = matches!(inst.op, Op::Trap(reason) if reason != TrapReason::Unimplemented
-                                && i + 1 == block.insts.len() && matches!(block.term, Term::TrapExit(exit) if exit == reason));
+                            let terminating = matches!(inst.op, Op::Trap(reason)
+                                if i + 1 == block.insts.len() && matches!(block.term, Term::TrapExit(exit) if exit == reason));
                             cross_call |= !abi_elisions(input) || !terminating;
                         }
                     }
