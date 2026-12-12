@@ -65,7 +65,19 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
         }
         return WorkspaceSession::write_query_cache(source, output);
     }
-    if image.is_set() && !batch && !flags.iter().any(|flag| flag == "--global-struct") {
+    let parse = |mut flags: Vec<String>| {
+        let layout = flags.iter().any(|flag| flag == "--global-struct");
+        if let Some(project) = &project { flags.extend(["--project".into(), project.clone()]); }
+        let (options, _) = IndexOptions::peel(query_args(&source, flags))?;
+        Ok::<_, String>((options, layout))
+    };
+    let single = if batch {
+        if !flags.is_empty() { return Err("--batch takes query flags on stdin, not on the command line".into()); }
+        None
+    } else {
+        Some(parse(flags)?)
+    };
+    if image.is_set() && single.as_ref().is_some_and(|(_, layout)| !layout) {
         return Err("guest image flags require --global-struct".into());
     }
     let image = image.load()?;
@@ -76,12 +88,13 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     if let Some(overlay) = &sidecar {
         overlay.check_base(image.as_ref().map(Image::load_base).or_else(|| crate::overlay::index_base(session.header())))?;
     }
-    let run = |mut flags: Vec<String>, session: &mut WorkspaceSession, out: &mut dyn Write| {
-        if let Some(project) = &project { flags.extend(["--project".into(), project.clone()]); }
-        session_query(&source, flags, session, image.as_ref(), sidecar.as_ref(), trace.as_ref(), out)
+    let run = |(options, layout), session: &mut WorkspaceSession, out: &mut dyn Write| {
+        session_query(options, session, image.as_ref().filter(|_| layout), sidecar.as_ref(), trace.as_ref(), out)
     };
-    if batch {
-        if !flags.is_empty() { return Err("--batch takes query flags on stdin, not on the command line".into()); }
+    if let Some(options) = single {
+        return run(options, &mut session, out);
+    }
+    {
         let jsonl = batch_format == Some(true);
         let mut buffer = Vec::new();
         let mut line = Vec::new();
@@ -89,15 +102,15 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
             line.clear();
             if input.read_until(b'\n', &mut line).map_err(|e| format!("stdin line {number}: {e}"))? == 0 { break; }
             if !jsonl && std::str::from_utf8(&line).is_ok_and(|line| line.trim().is_empty()) { continue; }
-            let parse = || serde_json::from_slice::<Vec<String>>(&line).map_err(|e| e.to_string());
+            let parse_line = || parse(serde_json::from_slice::<Vec<String>>(&line).map_err(|e| e.to_string())?);
             if !keep_going && !jsonl {
-                parse().and_then(|flags| run(flags, &mut session, out))
+                parse_line().and_then(|options| run(options, &mut session, out))
                     .map_err(|e| format!("stdin line {number}: {e}"))?;
                 out.flush().map_err(|e| e.to_string())?;
                 continue;
             }
             buffer.clear();
-            let result = parse().and_then(|flags| run(flags, &mut session, &mut buffer))
+            let result = parse_line().and_then(|options| run(options, &mut session, &mut buffer))
                 .map_err(|e| format!("stdin line {number}: {e}"));
             if jsonl {
                 let row = match result {
@@ -114,9 +127,8 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
             }
             out.flush().map_err(|e| e.to_string())?;
         }
-        return Ok(());
+        Ok(())
     }
-    run(flags, &mut session, out)
 }
 
 fn open(source: &str, cache: Option<&str>) -> Result<WorkspaceSession, String> {
@@ -130,11 +142,9 @@ fn query_args(source: &str, flags: Vec<String>) -> impl Iterator<Item = String> 
     ["--query-index".into(), source.into()].into_iter().chain(flags)
 }
 
-fn session_query(source: &str, flags: Vec<String>, session: &mut WorkspaceSession, image: Option<&Image>,
+fn session_query(options: IndexOptions, session: &mut WorkspaceSession, image: Option<&Image>,
     overlay: Option<&ir_index::overlay::Overlay>, trace: Option<&ir_index::trace::Trace>, mut out: &mut dyn Write,
 ) -> Result<(), String> {
-    let image = image.filter(|_| flags.iter().any(|flag| flag == "--global-struct"));
-    let (options, _) = IndexOptions::peel(query_args(source, flags))?;
     let hardware = indexed_hardware(&session.header().semantic_contract.isa);
     let preview = |at, len| image.and_then(|image| image.preview_at(at, len));
     options.run_session_query_with_trace(session, &mut out, hardware,

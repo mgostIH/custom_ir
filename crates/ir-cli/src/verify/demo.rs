@@ -51,14 +51,15 @@ enum Demo {
 
 impl Demo {
     fn named(name: &str) -> Result<Self, String> {
-        match name {
-            "GetCameraCoords" => Ok(Self::GetCamera),
-            "SetCameraCoords" => Ok(Self::SetCamera),
-            "CalculateChecksum" => Ok(Self::Checksum),
-            "GetBackgroundEventAtPosition" => Ok(Self::Search),
-            _ => Kind::named(name).map(Self::Helper)
-                .ok_or_else(|| format!("unknown demo {name:?}; see --help for the list")),
-        }
+        // Same order as the fixture names shown in `verify --help`.
+        const CASES: [Demo; 9] = [
+            Demo::GetCamera, Demo::SetCamera, Demo::Checksum, Demo::Search,
+            Demo::Helper(Kind::SignedDiv), Demo::Helper(Kind::UnsignedDiv), Demo::Helper(Kind::SignedRem),
+            Demo::Helper(Kind::Sanitize), Demo::Helper(Kind::Item),
+        ];
+        include_str!("data/demo_names.txt").split([',', '\n']).map(str::trim).filter(|name| !name.is_empty())
+            .zip(CASES).find_map(|(label, case)| (label == name).then_some(case))
+            .ok_or_else(|| format!("unknown demo {name:?}; see --help for the list"))
     }
 
     fn spec_text(self, mutant: bool, table: Option<&ItemTable<'_>>) -> Result<Cow<'static, str>, String> {
@@ -87,10 +88,10 @@ pub(super) fn domain(name: &str, assume_aligned_loads: bool) -> Result<(&'static
     let demo = Demo::named(name)?;
     let layer = if matches!(demo, Demo::Checksum) { "canonical L1" } else { "L0" };
     let description = match demo {
-        Demo::GetCamera => "fixed, disjoint, aligned pointer cell/SaveBlock/X and Y destinations; arbitrary entry coordinate halfwords and destination bytes; final X/Y and ordered halfword stores; SP preserved",
-        Demo::SetCamera => "fixed, disjoint, aligned pointer cell and SaveBlock; arbitrary u16 coordinates and previous coordinate bytes; final X/Y and ordered halfword stores; SP preserved",
+        Demo::GetCamera => "fixed, disjoint, aligned pointer cell, coordinate area and X and Y destinations; arbitrary entry coordinate halfwords and destination bytes; final X/Y and ordered halfword stores; SP preserved",
+        Demo::SetCamera => "fixed, disjoint, aligned pointer cell and coordinate area; arbitrary u16 coordinates and previous coordinate bytes; final X/Y and ordered halfword stores; SP preserved",
         Demo::Checksum => "4096 arbitrary bytes at a fixed word-aligned address, any byte length 0..4096, trailing incomplete word ignored; private initialized stack and initialized register cells; r4 and SP preserved",
-        Demo::Search if assume_aligned_loads => "fixed aligned MapHeader, MapEvents and table, 0..3 rows; arbitrary row and query X/Y/elevation; first match (including zero elevation) or null; private stack; r4-r7 and SP preserved",
+        Demo::Search if assume_aligned_loads => "fixed aligned header, events and table, 0..3 rows; arbitrary row and query X/Y/elevation; first match (including zero elevation) or null; private stack; r4-r7 and SP preserved",
         Demo::Search => "separate lossless GBA domain outside the aligned precondition; one concrete 12-byte row at odd table address 0x02001201, query (0x1234, 0x5678, 7), row elevation zero",
         Demo::Helper(kind) => kind.domain(),
     };
@@ -152,7 +153,7 @@ pub(super) fn load_lifting(
     let demo = Demo::named(name)?;
     if export_summary { check_export(name)?; }
     let images = real.map(|dir| {
-        read_images(dir)?.ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))
+        read_images(dir)?.ok_or_else(|| format!("missing GBA cartridge ELF or ROM in {}", dir.display()))
     }).transpose()?;
     let elf = parse_elf(images.as_ref().map_or(FIXTURE_ELF, |images| &images.elf))?;
     let rom = match &images {
@@ -265,7 +266,7 @@ pub(super) fn loop_annotations(
         return loops::division(kind, binary, udiv + 8, !core);
     };
     // The real helpers' loops carry the ELF's local labels Loop1..Loop3.
-    let images = read_images(dir)?.ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
+    let images = read_images(dir)?.ok_or_else(|| format!("missing GBA cartridge ELF or ROM in {}", dir.display()))?;
     let elf = parse_elf(&images.elf)?;
     let symbol = elf.symbol_by_name(name).ok_or_else(|| format!("missing {name} in ELF"))?;
     let (start, end) = (symbol.address() & !1, (symbol.address() & !1) + symbol.size());
@@ -394,6 +395,11 @@ fn private_stack(contract: &mut Contract, callee_saved: &[RegId]) {
     }
 }
 
+fn fixture_object(key: &str) -> &'static str {
+    include_str!("data/demo_objects.txt").lines().filter_map(|line| line.split_once(' '))
+        .find_map(|(id, symbol)| (id == key).then_some(symbol)).expect("fixture object binding")
+}
+
 fn camera(
     contract: &mut Contract,
     elf: &Elf<'_>,
@@ -418,13 +424,14 @@ fn camera(
     }
     let literal = ((pc + 4) & !3) + u64::from(opcode & 0xff) * 4;
     let bytes = read(literal, 4).ok_or("camera LDR literal missing from verified ROM bytes")?;
-    let cell = elf.symbol_by_name("gSaveBlock1Ptr").ok_or("missing gSaveBlock1Ptr in ELF")?;
+    let cell_name = fixture_object("camera-pointer-cell");
+    let cell = elf.symbol_by_name(cell_name).ok_or_else(|| format!("missing {cell_name} in ELF"))?;
     let cell_address = cell.address();
     if cell.size() != 4 || !cell_address.is_multiple_of(4)
         || bytes != (cell_address as u32).to_le_bytes()
         || ![0x0200_0000..=0x0203_fffc, 0x0300_0000..=0x0300_7ffc].iter().any(|r| r.contains(&cell_address))
     {
-        return Err(format!("{name} literal does not name a four-byte aligned GBA RAM gSaveBlock1Ptr cell"));
+        return Err(format!("{name} literal does not name a four-byte aligned GBA RAM {cell_name} cell"));
     }
     contract.regions.extend([
         Region { base: literal, bytes: fixed_bytes(bytes), kind: RegionKind::ReadOnly },

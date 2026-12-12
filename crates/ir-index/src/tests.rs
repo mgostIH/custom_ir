@@ -2023,6 +2023,27 @@ fn transitive_effects_warn_about_discovery_only_unsupported_instructions() -> Re
     assert!(!report.contains("an instruction the lifter does not model is in the body"), "{report}");
     Ok(())
 }
+#[test]
+fn known_caller_arguments_rank_by_the_recorded_abi() -> Result<(), String> {
+    let rows = |registers: [u16; 2]| registers.into_iter().map(|register| CallerArgument {
+        register, sites: 1, value: None, constants: vec![1], constants_truncated: false, nonconstant_sites: 0,
+        origins: vec![], origins_truncated: false,
+    }).collect();
+    let rdi = arch_x86::SYSV.args[0];
+    let rcx = arch_x86::WIN64.args[0];
+    let mut index = make_index();
+    let row = FunctionSummary { caller_arguments: rows([rdi.0, rcx.0]),
+        ..function(Pc(0, 0x100), "rank", vec![]) };
+    index.functions.push(row);
+    for (abi, first, last) in [("sysv", "rdi", "rcx"), ("win64", "rcx", "rdi")] {
+        index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", abi, Default::default());
+        let report = query(&index, "--function", Some("rank"))?;
+        let section = report.split_once("known-caller arguments").expect("caller section").1;
+        assert!(section.find(&format!("{first} at 1 site:")).expect(&report)
+            < section.find(&format!("{last} at 1 site:")).expect(&report), "{report}");
+    }
+    Ok(())
+}
 
 #[test]
 fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {

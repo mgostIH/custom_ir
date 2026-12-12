@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::{check::{self, BoundImage, BoundOptions, OpenCfg, Subject}, format::TextFormat, guest, image_bytes::{Image, value}};
 
-pub(crate) const USAGE: &str = "Usage: custom-ir why --kind guarded-return|l3-projection|smt-proof (--real [DIR] | --n64 [FILE] | --elf FILE | --pe FILE) \
+pub(crate) const USAGE: &str = "Usage: custom-ir why --kind guarded-return|l3-projection|smt-proof (--real [DIR] | --n64 PATH | --elf FILE | --pe FILE) \
 (--symbol NAME | --entry ADDR) [--project DIR] [--index FILE] [--site bbN|0xPC|return] [--value %N|REG] [--format text|json]\n\
 Aliases: --guarded-return, --l3-projection, --smt-prune, --bounds SITE:VALUE. Without a value, smt-proof explains pruning.\n\
 For L3, bbN refers to the ABI-private view and selects the corresponding machine call in both projections.";

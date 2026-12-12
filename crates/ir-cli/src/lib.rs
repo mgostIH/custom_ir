@@ -1,8 +1,7 @@
 //! The `custom-ir` command line. Each subcommand keeps its target adapter
-//! (GBA/Emerald [`inspect`], N64 [`n64`], contract [`verify`]); they share the
+//! (GBA [`inspect`], N64 [`n64`], contract [`verify`]); they share the
 //! BrokenPipe-safe [`output::CliOutput`], [`format::Format`] and the index driver
-//! in `ir_index::driver`. Real Emerald runs resolve their checkout with
-//! [`gba_image::checkout`]: `--checkout DIR`, else `$POKEEMERALD_DIR`.
+//! in `ir_index::driver`. Real GBA runs resolve their images with [`gba_image::checkout`].
 use std::{
     borrow::Cow,
     ffi::OsString,
@@ -65,13 +64,14 @@ Commands:
   learn    Recover a helper-aware finite state machine under a declared input contract
   help     Print this help, or the options of one command: custom-ir help COMMAND
 
-Real Emerald runs (inspect --real/--hardware, verify --real, check --real) read
-pokeemerald.elf and pokeemerald.gba from --checkout DIR, else $POKEEMERALD_DIR;
-a missing image is an error, never a skip.";
+Real GBA runs (inspect --real/--hardware, verify --real, check --real) use
+a matched cartridge ELF and ROM. Specify their directory with --checkout DIR;
+missing images are an error.";
 
 /// Usage of `custom-ir query`, followed by the shared query flags.
 pub const QUERY_USAGE: &str = "\
 Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
+       custom-ir query INDEX --list-functions [--format text|json] [--overlay PATH]
        custom-ir query INDEX [--cache FILE] --batch [--keep-going] [--batch-format text|jsonl]
        custom-ir query INDEX --write-query-cache OUTPUT
        custom-ir query INDEX --global-struct SELECTOR (--pe|--elf|--real|--n64) PATH

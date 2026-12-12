@@ -13,12 +13,12 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
     let mut format = "text";
     while let Some(flag) = args.next() {
         if !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
-        if flag != "--real" && image.take(&flag, &mut args)? { continue; }
+        if !matches!(flag.as_str(), "--real" | "--n64") && image.take(&flag, &mut args)? { continue; }
         let mut value = || image_bytes::value(&flag, &mut args);
         match flag.as_str() {
             "--real" => real = true,
             "--checkout" => checkout = Some(PathBuf::from(value()?)),
-            "--rom" => rom = Some(value()?),
+            "--n64" => rom = Some(value()?),
             "--project" => project = Some(value()?),
             "--assume-default-mxcsr" => mxcsr = true,
             "--include-initial-data" => initial_data = true,
@@ -35,18 +35,21 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
     } else if checkout.is_some() {
         return Err("--checkout requires --real".into());
     }
-    if rom.is_some() || project.is_some() {
+    if let Some(dir) = project {
         if image.is_set() || mxcsr || initial_data || !c.handlers.is_empty() || !c.bodies.is_empty() || c.entry.is_some() {
-            return Err("--rom and --project are only for a legacy admitted ROM table".into());
+            return Err("--n64 with --project is only for a legacy admitted ROM table".into());
         }
-        let (Some(rom), Some(dir), Some(table)) = (rom, project, &c.table) else {
-            return Err("--rom and --project require an admitted ROM table".into());
+        let (Some(rom), Some(table)) = (rom, &c.table) else {
+            return Err("--project requires --n64 and an admitted ROM table".into());
         };
         if !c.big_endian { return Err("ROM table requires big_endian".into()); }
         if c.abi.is_some_and(|abi| abi != wire::Abi::O32) { return Err("ROM table requires o32 ABI".into()); }
         c.abi = Some(wire::Abi::O32);
         let program = crate::n64::learning::load(Path::new(&rom), Path::new(&dir), table, &c.assume_disjoint)?;
         return Ok((program, Setup::default(), format));
+    }
+    if let Some(rom) = rom {
+        image.take("--n64", &mut std::iter::once(rom))?;
     }
     let Some(image) = image.load()? else {
         if mxcsr || initial_data || c.table.is_some() { return Err("image options and tables require a guest image".into()); }

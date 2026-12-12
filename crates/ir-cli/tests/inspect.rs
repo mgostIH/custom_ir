@@ -785,7 +785,7 @@ fn n64_exact_receipt_under_a_fixed_link_is_refused() -> Result<(), String> {
     let rom_path = dir.0.join("image.z64");
     let index = dir.0.join("image.index");
     let index_path = index.to_str().ok_or("non-UTF8 index path")?;
-    let base = ["n64", "--rom", rom_path.to_str().ok_or("non-UTF8 ROM path")?, "--project", dir.path()];
+    let base = ["n64", "--n64", rom_path.to_str().ok_or("non-UTF8 ROM path")?, "--project", dir.path()];
     for extra in [&["--format", "dossier"][..], &["--index-all", "--index-out", index_path]] {
         let refused = custom_ir(&[base.as_slice(), extra].concat()).expect_err("a fixed-link MIPS receipt was admitted");
         assert!(refused.contains("only an interworking-ABI proof is checked parametric"), "{refused}");
@@ -929,6 +929,22 @@ fn cartridge_fixture_with_code(dir: &Path, caller: &[u8], callee: &[u8]) -> Vec<
         ("odd_load", load | 1, callee.len() as u32, 0x12),
         ("pool_name", pool, 4, 0x11),
     ])
+}
+
+#[test]
+fn real_inspection_defaults_to_an_executable_elf_entry_without_known_symbols() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new();
+    cartridge_fixture_with_code(&dir.0, &[0x70, 0x47], &[0x70, 0x47]);
+    let flags = ["--real", dir.path(), "--format", "ir-json"];
+    let selected = run(&[&flags[..], &["--symbol", "arbitrary_root"]].concat())?;
+    let automatic = run(&flags)?;
+    assert_eq!(automatic, selected);
+    let report: Value = serde_json::from_slice(&automatic)?;
+    assert_eq!(report["ir_json_version"], 1);
+    let functions = report["functions"].as_array().ok_or("missing functions")?;
+    assert_eq!(functions.len(), 1);
+    assert_eq!(functions[0]["name"], "arbitrary_root");
+    Ok(())
 }
 
 #[test]
@@ -2287,7 +2303,7 @@ end\n")).map_err(|e| e.to_string())?;
     run(&["--real", "--checkout", dir.path(), "--index-all", "--index-out", path])?;
     let brief_args = [hardware.as_slice(), &["--format", "brief", "--index", path, "--slice", "site:b0:term", "--slice-only"]].concat();
     let brief = String::from_utf8(run(&brief_args)?).map_err(|error| error.to_string())?;
-    for selected in brief.split("Brief \"Emerald hardware").skip(1) {
+    for selected in brief.split("Brief \"GBA hardware").skip(1) {
         assert!(selected.contains("indexed callee 0x800010c") && selected.contains("not executable IR"), "{selected}");
     }
     assert_eq!(brief.matches("indexed callee 0x800010c").count(), 2, "{brief}");
@@ -2407,29 +2423,6 @@ fn all_architecture_fixture_ir_json_is_one_document() -> Result<(), Box<dyn std:
         let one: Value = serde_json::from_slice(&run(&["--fixture", mode, "--format", "ir-json"])?)?;
         assert!(fixtures.contains(&one), "missing {mode} fixture");
     }
-    Ok(())
-}
-
-#[test]
-fn default_real_roots_ir_json_is_one_document() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = TestDir::new();
-    let mut symbols = vec![("$t", ROOT, 0, 0)];
-    let mut code = Vec::new();
-    for name in ["GetSaveValidStatus", "CalculateChecksum", "ReadFlashSector",
-        "GetCameraCoords", "SetCameraCoords", "GetBackgroundEventAtPosition"]
-    {
-        symbols.push((name, (ROOT + code.len() as u32) | 1, 2, 0x12));
-        code.extend([0x70, 0x47]); // bx lr
-    }
-    write_cartridge_fixture(&dir.0, &code, &symbols);
-    let all: Value = serde_json::from_slice(&run(&["--real", dir.path(), "--format", "ir-json"])?)?;
-    assert_eq!(all["ir_json_version"], 1);
-    let modules = all["modules"].as_array().ok_or("missing modules")?;
-    assert_eq!(modules.len(), 2);
-    let names = |obj: &Value| obj["functions"].as_array().expect("functions").iter()
-        .map(|row| row["name"].clone()).collect::<Vec<_>>();
-    assert_eq!(names(&modules[0]), ["GetSaveValidStatus"]);
-    assert_eq!(names(&modules[1]), ["GetCameraCoords", "SetCameraCoords", "GetBackgroundEventAtPosition"]);
     Ok(())
 }
 

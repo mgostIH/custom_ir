@@ -1,22 +1,9 @@
 use super::*;
 
-use ir_core::{ast::{Function, Op, ValueId, Width}, text::Names};
+use ir_core::{ast::{Function, Op, Width}, text::Names};
 use serde::de::value::{BorrowedStrDeserializer, Error as DeError};
 
 use crate::{format::TextFormat, learn::wire::Abi as GuestAbi, standalone};
-
-fn argument(f: &Function, names: &Names, key: &str) -> Option<usize> {
-    let id = if let Some(source) = key.strip_prefix('%') {
-        names.values.get(source).copied().or_else(|| source.parse().ok().map(ValueId))?
-    } else {
-        let digits = key.strip_prefix('p').unwrap_or(key);
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            return digits.parse().ok().filter(|&i| i < f.params.len());
-        }
-        *names.values.get(key)?
-    };
-    f.params.iter().position(|p| p.id == id)
-}
 
 fn register(name: &str, abi: Option<GuestAbi>) -> Result<RegId, String> {
     if let Some(reg) = abi.and_then(|abi| {
@@ -81,7 +68,7 @@ pub(super) fn evaluate(input: &(Function, Names), abi: Option<GuestAbi>, args: &
     for (key, value) in args {
         name(key)?;
         value.validate()?;
-        let i = argument(f, names, key).ok_or_else(|| format!("{key:?} is not a function parameter"))?;
+        let i = standalone::parameter(f, names, key).ok_or_else(|| format!("{key:?} is not a function parameter"))?;
         let width = f.params[i].width;
         let bits = match value {
             Literal::Text(text) => Bits::parse(width, text).map_err(|e| format!("argument {key}: {e}"))?,
@@ -160,10 +147,9 @@ fn argument_id_is_not_confused_with_position_or_block_local() -> Result<(), Stri
         %local: bv8 = add %4, %byte
         ret %local
     }")?;
-    assert_eq!(argument(&f, &names, "%4"), Some(0));
-    assert_eq!(argument(&f, &names, "p1"), Some(1));
-    assert_eq!(argument(&f, &names, "%byte"), Some(1));
-    assert_eq!(argument(&f, &names, "4"), None);
-    assert_eq!(argument(&f, &names, "%local"), None);
+    for (selector, position) in [("%4", Some(0)), ("p1", Some(1)), ("%byte", Some(1)), ("byte", Some(1)),
+        ("4", None), ("%local", None)] {
+        assert_eq!(standalone::parameter(&f, &names, selector), position, "{selector}");
+    }
     Ok(())
 }

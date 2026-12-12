@@ -23,6 +23,18 @@ impl<'a> From<&'a Header> for HeaderMetadata<'a> {
     }
 }
 
+/// Fingerprint the ordered contract prose as a compact JSON array.
+pub fn contracts_sha256(header: &Header) -> Result<String, serde_json::Error> {
+    let mut digest = crate::session::sha256::Sha256::new();
+    serde_json::to_writer(&mut digest, &header.contracts)?;
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finish() {
+        write!(hex, "{byte:02x}").expect("write to string");
+    }
+    Ok(hex)
+}
+
 /// A signed hexadecimal byte offset, including an explicit sign at zero.
 pub struct Offset(pub i128);
 

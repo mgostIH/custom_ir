@@ -1,0 +1,2 @@
+camera-pointer-cell gSaveBlock1Ptr
+item-table gItems

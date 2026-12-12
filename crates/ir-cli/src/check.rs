@@ -41,13 +41,13 @@ use crate::inspect::executable::{self, Kind, PeDecoder};
 use crate::image_bytes::Image;
 
 pub const USAGE: &str = "\
-Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR] | --n64 --rom FILE --entry ADDR
+Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR] | --n64 PATH --entry ADDR
                         | (--elf FILE | --pe FILE) (--symbol NAME | --entry ADDR) [--base HEX]) QUERY... [OPTIONS]
 
 Decide properties of one function at block terminators and sink sites, using the
 bounded SAT/SMT path projection from entry, with cutpoint induction for supported
 loops. Blocks and values use the printed IR numbering (bbN, %N); with --ir they
-may also use the file's block labels and %names.
+may also use the file's block labels, %names and parameters by name or position (p0, p1, ...).
 The pseudo-block return denotes the unique explicit return or frame-proved machine return.
 Where a query takes a value %V it also takes a register REG, meaning the value REG holds
 at the terminator of bbN: regN, or an architecture register name with --real, --n64,
@@ -69,8 +69,7 @@ Queries (repeatable):
                            unreachable (exit 1), or no projection (exit 2; value-analysis facts only)
                            Loop bounds are outer only: they do not supply witnesses.
   --assert bbN:%V[OP RHS]  Combine comparisons with && (higher precedence) and || at the same site.
-                           Proved on every execution reaching bbN (exit 0) or counterexample (exit 1).
-                           OP: == != < <= > >= (unsigned)
+                           OP: == != < <= > >= (unsigned; also <u <=u >u >=u)
                            or s< s<= s> s>= (signed); RHS: an integer (decimal, 0x hex, or negative:
                            -1, -0x80000000) in the operand's range for OP, or another value %W (or
                            register) of the same width in scope at bbN; without OP: %V != 0. A name
@@ -88,7 +87,7 @@ Queries (repeatable):
                            Both witnesses agree on all entry inputs except INPUT. INDEPENDENT (exit 0)
                            rules out both forms; UNREACHABLE (exit 1) means neither run can reach bbN.
                            INPUT: a register (regN or a name for the selected ISA),
-                           %entry_parameter, or mem:ADDR:BYTES (decimal or 0x hex). Register and
+                           an entry parameter (%N, %name, name or pN), or mem:ADDR:BYTES (decimal or 0x hex). Register and
                            parameter inputs may end in [LO+COUNT] to vary just those bits,
                            numbered from the least significant bit. Under --ram, fixed-address
                            RAM loads see the path's own fixed-address stores, else entry bytes;
@@ -98,10 +97,9 @@ Queries (repeatable):
 
 Inputs:
   --ir FILE                a text IR function; no immutable image bytes
-  --real --symbol NAME     the canonical discovery L1 of an Emerald ELF function, with the image's
-                           immutable bytes as ROM tables; --checkout DIR, else $POKEEMERALD_DIR
-  --n64 --rom FILE --entry ADDR   canonical O32 root (registers $v0, $a0, $sp, etc.); optional
-                             GBA --real also accepts --entry ADDR instead of a symbol (Thumb bit or ELF mapping).
+  --real --symbol NAME     canonical L1 of a GBA cartridge ELF function with immutable bytes as ROM tables;
+                           --checkout DIR selects the image directory. --entry ADDR also accepts a Thumb bit or ELF mapping.
+  --n64 PATH --entry ADDR  canonical O32 root (registers $v0, $a0, $sp, etc.); optional
                            --assume-aligned-loads is a precondition for --n64; --project DIR clips its code.
   --private-stack          (--real) assume the proved private stack frame of the AAPCS locals contract
                            (which includes --ram)
@@ -486,7 +484,7 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<ReportSta
         Source::Real { checkout: dir, root, project } => {
             let dir = checkout(dir.clone())?;
             let Some(Images { elf, rom }) = read_images(&dir)? else {
-                return Err(format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()));
+                return Err(format!("missing GBA cartridge ELF or ROM in {}", dir.display()));
             };
             let elf = parse_elf(&elf)?;
             let cartridge = ExecutableRom::new(&elf, &rom)?;
@@ -1581,7 +1579,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
             Query::DependsOn(at_text, value_text, input_text) => {
                 let at = block(at_text)?;
                 let (output, shown) = resolve(at, value_text)?;
-                let input = dependence_input(names, arch, input_text)?;
+                let input = dependence_input(names, arch, function, input_text)?;
                 let input_reg = if let dep::Input::Register(reg, _) = input { Some(reg) } else { None };
                 let width = if let dep::Input::Register(reg, _) = input {
                     arch.and_then(|isa| isa.register(reg)).map(|r| r.width)
@@ -1933,7 +1931,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     let mut ordinary_ram = false;
     let mut require_reachable = false;
     let mut replay_steps = None;
-    let (mut n64, mut rom, mut entry, mut project, mut aligned, mut json) = (false, None, None, None, false, false);
+    let (mut rom, mut entry, mut project, mut aligned, mut json) = (None, None, None, false, false);
     let mut queries = Vec::new();
     let mut limits = Limits::default();
     while let Some(flag) = args.next() {
@@ -1941,7 +1939,11 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
         match flag {
             "--ir" => ir = Some(Path::new(value()?)),
             "--real" => real = true,
-            "--n64" => n64 = true,
+            "--n64" => {
+                if rom.replace(Path::new(value().map_err(|_| crate::image_bytes::N64_PATH)?)).is_some() {
+                    return Err("repeated --n64".into());
+                }
+            }
             "--elf" | "--pe" => {
                 let kind = if flag == "--elf" { Kind::Elf } else { Kind::Pe };
                 if executable.replace((kind, Path::new(value()?))).is_some() {
@@ -1953,7 +1955,8 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
                 let raw = value()?;
                 base = Some(u64::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16).map_err(|_| format!("bad load base {raw:?}"))?);
             }
-            "--rom" => rom = Some(Path::new(value()?)), "--entry" => entry = Some(value()?),
+            "--rom" => return Err(crate::image_bytes::N64_PATH.into()),
+            "--entry" => entry = Some(value()?),
             "--project" => project = Some(Path::new(value()?)),
             "--assume-aligned-loads" => aligned = true,
             "--format" => json = match value()? { "json" => true, "text" => false, _ => return Err("--format requires json or text".into()) },
@@ -1984,13 +1987,13 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     if base.is_some() && executable.is_none() {
         return Err("--base places an --elf or --pe executable".into());
     }
-    let source = if n64 {
+    let source = if let Some(rom) = rom {
         if ir.is_some() || real || symbol.is_some() || dir.is_some() || summaries.is_some() || inline_depth != 0 || executable.is_some() {
             return Err("--n64 cannot combine GBA, ELF, PE or IR options".into());
         }
-        Source::N64 { rom: rom.ok_or("--n64 needs --rom")?, entry: entry.ok_or("--n64 needs --entry")?, project, aligned }
+        Source::N64 { rom, entry: entry.ok_or("--n64 needs --entry")?, project, aligned }
     } else if let Some((kind, path)) = executable {
-        if ir.is_some() || real || dir.is_some() || summaries.is_some() || inline_depth != 0 || rom.is_some() || project.is_some() || aligned {
+        if ir.is_some() || real || dir.is_some() || summaries.is_some() || inline_depth != 0 || project.is_some() || aligned {
             return Err(format!("{} cannot combine GBA, N64 or IR options, --callee-summary or --inline-depth", kind.option()));
         }
         let root = match (symbol, entry) {
@@ -2001,8 +2004,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
         };
         Source::Executable { kind, path, root, base, assume_default_mxcsr }
     } else {
-        if rom.is_some() || aligned { return Err("--rom/--assume-aligned-loads need --n64".into()); }
-        if project.is_some() && !real { return Err("--project requires --real or --n64".into()); }
+        if aligned { return Err("--assume-aligned-loads needs --n64".into()); }
         if entry.is_some() && (!real || symbol.is_some()) { return Err("choose one --symbol or --entry with --real".into()); }
         match (ir, real, symbol) {
         (Some(path), false, None) => {
@@ -2114,6 +2116,10 @@ fn register_name(arch: Option<&dyn Lifter>, reg: RegId) -> Cow<'static, str> {
 /// or the constant its last write stored).
 pub(super) fn resolve_operand(names: Option<&Names>, arch: Option<&dyn Lifter>, f: &Function, at: BlockId, text: &str) -> Result<(Operand, String), String> {
     let text = text.trim();
+    if arch.is_none() && let Some(slot) = names.and_then(|names| crate::standalone::parameter(f, names, text)) {
+        let value = f.params[slot].id;
+        return Ok((Operand::Value(value), shown_value(value, text)));
+    }
     if text.starts_with('%') {
         let value = resolve_value(names, text)?;
         return Ok((Operand::Value(value), shown_value(value, text)));
@@ -2164,7 +2170,7 @@ fn site(text: &str) -> Result<(&str, &str), String> {
     text.split_once(':').ok_or_else(|| format!("expected BLOCK:%VALUE..., got {text:?}"))
 }
 
-fn dependence_input(names: Option<&Names>, arch: Option<&dyn Lifter>, text: &str) -> Result<dep::Input, String> {
+fn dependence_input(names: Option<&Names>, arch: Option<&dyn Lifter>, f: &Function, text: &str) -> Result<dep::Input, String> {
     if let Some(memory) = text.strip_prefix("mem:") {
         let (address, bytes) = memory.split_once(':').ok_or("expected mem:ADDR:BYTES")?;
         let address = number(address, "memory address")?;
@@ -2179,6 +2185,9 @@ fn dependence_input(names: Option<&Names>, arch: Option<&dyn Lifter>, text: &str
     } else {
         (text, None)
     };
+    if arch.is_none() && let Some(slot) = names.and_then(|names| crate::standalone::parameter(f, names, name.trim())) {
+        return Ok(dep::Input::Parameter(f.params[slot].id, bits));
+    }
     if name.starts_with('%') {
         Ok(dep::Input::Parameter(resolve_value(names, name)?, bits))
     } else {
@@ -2200,8 +2209,9 @@ fn assertion<'a>(at: &'a str, text: &'a str) -> Result<Query<'a>, String> {
 }
 
 pub(super) fn assertion_atom(text: &str) -> Result<AssertionAtom<'_>, String> {
-    const OPS: [(&str, Cmp); 10] = [
+    const OPS: [(&str, Cmp); 14] = [
         ("s<=", Cmp::Sle), ("s>=", Cmp::Sge), ("s<", Cmp::Slt), ("s>", Cmp::Sgt),
+        ("<=u", Cmp::Ule), (">=u", Cmp::Uge), ("<u", Cmp::Ult), (">u", Cmp::Ugt),
         ("==", Cmp::Eq), ("!=", Cmp::Ne), ("<=", Cmp::Ule), (">=", Cmp::Uge), ("<", Cmp::Ult), (">", Cmp::Ugt),
     ];
     let text = text.trim();
@@ -2211,7 +2221,7 @@ pub(super) fn assertion_atom(text: &str) -> Result<AssertionAtom<'_>, String> {
         return Ok((value, Cmp::Ne, Operand2::Constant(BigInt::from(0))));
     }
     let Some(&(op, cmp)) = OPS.iter().find(|(op, _)| rest.starts_with(op)) else {
-        return Err(format!("expected an operator (== != < <= > >= s< s<= s> s>=) after {value}, got {rest:?}"));
+        return Err(format!("expected an operator (== != < <= > >= <u <=u >u >=u s< s<= s> s>=) after {value}, got {rest:?}"));
     };
     let rhs = rest[op.len()..].trim();
     let rhs = match value_end(rhs) {
@@ -2232,8 +2242,8 @@ fn value_end(text: &str) -> Option<usize> {
     let prefix = usize::from(text.starts_with('$'));
     let name = &text[prefix..];
     let first = *name.as_bytes().first()?;
-    if !(first.is_ascii_alphabetic() || prefix != 0 && first.is_ascii_digit()) { return None; }
-    Some(prefix + name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len()))
+    if !(first.is_ascii_alphabetic() || first == b'_' || prefix != 0 && first.is_ascii_digit()) { return None; }
+    Some(prefix + name.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))).unwrap_or(name.len()))
 }
 
 /// A decimal or `0x` hexadecimal integer of any size, optionally signed.

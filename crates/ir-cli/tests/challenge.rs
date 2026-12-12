@@ -66,6 +66,8 @@ fn proves_the_value_before_the_overwriting_instruction() {
     assert_eq!(proved["reachability_requirement"], "met");
     assert!(proved["site"]["Inst"].is_array(), "{proved}");
     assert!(proved["reachability_witness"].is_object());
+    let aliases = challenge(&args("rax >u 6 && rax <u 8 && rax >=u 7 && rax <=u 7"), 0);
+    assert_eq!(aliases["verdict"], "proved", "{aliases}");
 
     let refuted = challenge(&args("rax == 9"), 1);
     assert_eq!(refuted["verdict"], "refuted");

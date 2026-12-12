@@ -10,12 +10,13 @@ use serde_json::{Value, json};
 
 use crate::{check::{self, BoundImage, BoundOptions, Operand2, Outcome}, format::TextFormat, guest, image_bytes::{Image, value}};
 
-pub(super) const USAGE: &str = "Usage: custom-ir challenge (--elf FILE | --pe FILE | --real [DIR] | --n64 ROM)\n\
+pub(super) const USAGE: &str = "Usage: custom-ir challenge (--elf FILE | --pe FILE | --real [DIR] | --n64 PATH)\n\
   (--symbol NAME | --entry HEX) (--pc HEX --claim 'REG OP INTEGER' [--observed-value VALUE] [--source TEXT]\n\
   | (--trace FILE | --overlay FILE) (--record N | --pc HEX)) [OPTIONS]\n\
 Test a universal register claim immediately before the specified instruction. Separate comparisons\n\
-with && for bounds. PC may include /ctxN to specify the instruction mode. Trace indexes are\n\
-zero-based record positions (excluding the header); overlay indexes are zero-based in id order.\n\
+with && for bounds. Unsigned comparisons accept <u, <=u, >u, >=u as aliases.\n\
+PC may include /ctxN to specify the instruction mode. Trace indexes are zero-based record\n\
+positions (excluding the header); overlay indexes are zero-based in id order.\n\
 Observations are preserved as evidence, not used as premises.\n\
 Options: --base HEX --project DIR --ram --private-stack --assume-default-mxcsr\n\
          --assume-aligned-loads --require-reachable --format text|json\n\

@@ -22,7 +22,7 @@ mod tree;
 pub(super) mod wire;
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir learn MACHINE.json [--elf PATH | --pe PATH | --real [--checkout DIR] | --n64 PATH | --rom IMAGE --project DIR] [--format text|json]
+Usage: custom-ir learn MACHINE.json [--elf PATH | --pe PATH | --real [--checkout DIR] | --n64 PATH [--project DIR]] [--format text|json]
        [--base HEX] [--assume-default-mxcsr] [--include-initial-data]
 
 Declare initial, state, inputs, optional reset memory [{address,width,value}], and registers.
@@ -38,7 +38,7 @@ each return must consume its frame's return slot.
 Use entry (an address, or symbol where available), a single dispatcher in handlers, or an
 ordered handlers list or immutable table {address,count} indexed by state. With entry, a
 handlers list or table admits destinations of indirect dispatches. Without an image, supply
-bodies {pc:IR_file}. --rom still requires a big-endian admitted table and --project.
+bodies {pc:IR_file}. With --n64, --project admits a declared big-endian handler table.
 Only the state cell persists; other RAM/registers reset to zero unless declared. For ELF/PE,
 --include-initial-data seeds writable loader bytes before explicit resets and
 --assume-default-mxcsr uses the default x86 MXCSR control contract. assume_disjoint explicitly

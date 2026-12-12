@@ -8,6 +8,41 @@ use std::{
     io::{self, Write},
 };
 
+pub(super) fn list_functions<'a>(names: &Names<'_>, entries: impl Iterator<Item = (&'a str, Pc)>, json: bool,
+    mut out: impl Write,
+) -> io::Result<()> {
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_unstable_by_key(|&(_, Pc(context, address))| (address, context));
+    if json {
+        #[derive(serde::Serialize)]
+        struct Row<'a> {
+            entry: Pc,
+            #[serde(serialize_with = "entry_id")]
+            id: Pc,
+            name: &'a str,
+            indexed_name: &'a str,
+        }
+        fn entry_id<S: serde::Serializer>(entry: &Pc, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_str(entry)
+        }
+        use serde::{Serializer, ser::SerializeSeq};
+        let mut serializer = serde_json::Serializer::new(&mut out);
+        let mut rows = serializer.serialize_seq(Some(entries.len())).map_err(io::Error::other)?;
+        for (indexed_name, entry) in entries {
+            let name = names.sidecar.and_then(|o| o.function(entry)).and_then(|n| n.name.as_deref())
+                .or_else(|| names.function(entry)).unwrap_or(indexed_name);
+            rows.serialize_element(&Row { entry, id: entry, name, indexed_name }).map_err(io::Error::other)?;
+        }
+        rows.end().map_err(io::Error::other)?;
+        return writeln!(out);
+    }
+    writeln!(out, "Indexed functions ({}):", entries.len())?;
+    for (name, entry) in entries {
+        writeln!(out, "  {}", super::FunctionLabel(names, Some(name), entry))?;
+    }
+    Ok(())
+}
+
 /// Effect and completeness flags recorded for one function.
 pub(super) fn flags(f: &FunctionSummary) -> impl Iterator<Item = &'static str> {
     f.flags().into_iter().filter_map(|(name, set)| set.then_some(name))
@@ -333,7 +368,16 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
     writeln!(out, "  known-caller arguments (among known direct callers only{unknown}{missing}; \
         register contents at the call, not all are real arguments):")?;
     let labels = names.object_labels();
-    for argument in &f.caller_arguments {
+    let rank = |register| {
+        let register = ir_core::ast::RegId(register);
+        match names.abi {
+            Some(abi) if abi.is_arg_register(register) => 0,
+            Some(abi) if abi.callee_saved.contains(&register) => 2,
+            _ => 1,
+        }
+    };
+    let arguments = (0..=2).flat_map(|group| f.caller_arguments.iter().filter(move |arg| rank(arg.register) == group));
+    for argument in arguments {
         write!(out, "    {} at {}:", names.register(argument.register), Count(argument.sites as usize, "site"))?;
         // A complete constant list already is the joined value.
         let listed = argument.nonconstant_sites == 0 && !argument.constants_truncated;

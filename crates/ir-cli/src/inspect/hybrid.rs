@@ -556,7 +556,7 @@ pub(super) fn run(
     dir: &Path, paths: impl IntoIterator<Item = PathBuf>, options: &mut Options, out: &mut impl Write,
 ) -> Result<(), String> {
     let Images { elf: elf_bytes, rom } = read_images(dir)?
-        .ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
+        .ok_or_else(|| format!("missing GBA cartridge ELF or ROM in {}", dir.display()))?;
     let elf = parse_elf(&elf_bytes)?;
     let cartridge = options.use_summaries.then(|| ExecutableRom::new(&elf, &rom)).transpose()?;
     let validated;
@@ -596,7 +596,7 @@ pub(super) fn run(
     let observations = observations(&captures, &program.names, |addr| program.entry_containing(addr));
     let io_err = |error: io::Error| error.to_string();
     if options.format != Format::Dossier {
-        writeln!(out, "=== Emerald hardware inspection — validated ROM SHA-1 {digest} ===").map_err(io_err)?;
+        writeln!(out, "=== GBA hardware inspection — validated ROM SHA-1 {digest} ===").map_err(io_err)?;
         for (i, data) in captures.iter().enumerate() {
             writeln!(out, "T{} {}: mGBA {}, frame {}, keys {:#05x}; ROM opcodes checked {}, replay-only steps {}; verified recorded execution only: {}",
                 i + 1, data.path.display(), data.trace.version, data.trace.frame, data.trace.keys,
@@ -619,14 +619,14 @@ pub(super) fn run(
     let memory = MemoryReport::collect(&captures, &module, |address| program.entry_containing(address).is_some());
     let mappings = program.mappings();
     let image = Image {
-        origin: "pokeemerald.gba matched by ROM SHA-1 and checked opcodes; decode restricted to sampled ELF function extents and executable mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
+        origin: "GBA cartridge ROM matched by ROM SHA-1 and checked opcodes; decode restricted to sampled ELF function extents and executable mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
         digest: Some(&digest),
         placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM },
         mappings: &mappings,
         readonly,
     };
     let exact = Inspection {
-        label: "Emerald hardware — exact-load report (trace target hints are non-exhaustive)",
+        label: "GBA hardware — exact-load report (trace target hints are non-exhaustive)",
         target: Target::Gba, abi: &AAPCS, names: &program.names, roots: &roots,
         image, initial_data: &[], frame, index: callee_index.as_ref(), starts: &|_| false,
         decode_admission: None,
@@ -637,7 +637,7 @@ pub(super) fn run(
         // The project restricts an independent report, not what the capture
         // recorded. Don't mix trace target hints with project evidence.
         inspect_static(out, options, Inspection {
-            label: "Emerald hardware — independent project exact-load report",
+            label: "GBA hardware — independent project exact-load report",
             image: Image { origin: "matched cartridge bytes; project-restricted view of sampled ELF function extents without trace target hints", ..image },
             ..exact
         }, |_, address| program.decode(address, &Gba), true, false)?;
@@ -664,7 +664,7 @@ pub(super) fn run(
         // replay observations into the independent static aligned-load query.
         let lifter = assume_aligned_loads();
         inspect_static(out, options, Inspection {
-            label: "Emerald hardware — independent aligned-load query",
+            label: "GBA hardware — independent aligned-load query",
             image: Image {
                 origin: "matched cartridge bytes; static aligned-load query over sampled ELF function extents without trace target hints; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
                 ..image

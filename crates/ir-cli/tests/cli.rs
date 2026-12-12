@@ -60,6 +60,19 @@ fn real_runs_without_a_checkout_name_the_flag_and_variable() {
 }
 
 #[test]
+fn old_n64_rom_options_point_to_the_shared_image_flag() {
+    for prefix in [
+        &["inspect", "--n64"][..], &["eval", "--n64"], &["check", "--n64"], &["challenge", "--n64"],
+        &["why", "--n64"], &["n64"], &["mcp", "--n64"], &["overlay", "init", "--n64"],
+        &["read-bytes", "--n64"], &["query", "unused.index", "--n64"],
+    ] {
+        let args = [prefix, &["--rom", "unused.z64"]].concat();
+        let output = custom_ir(&args);
+        assert!(!output.status.success() && text(&output.stderr).contains("use --n64 PATH"), "{args:?}: {output:?}");
+    }
+}
+
+#[test]
 fn query_is_inspect_query_index_without_lifting() {
     let dir = std::env::temp_dir().join(format!("custom-ir-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temporary directory");
@@ -192,9 +205,11 @@ fn lookup_queries_and_brief_modes_report_exit_status() {
     assert_eq!(no_argument.status.code(), Some(1));
     assert!(text(&no_argument.stderr).contains("--explain-unknown requires a value"));
     for (args, reason) in [
-        (&["--stats", "--format", "json"][..], "--format json requires --function, --find"),
+        (&["--stats", "--format", "json"][..], "--format json requires --function, --list-functions"),
         (&["--function", &entry, "--format", "xml"], "an index query prints text or json"),
         (&["--function", &entry, "--max-functions", "1"], "takes no lifting, indexing or display option (--max-functions)"),
+        (&["--stats", "--search"], "unknown option --search"),
+        (&["--stats", "--jobs", "1"], "takes no lifting, indexing or display option (--jobs)"),
     ] {
         let run = custom_ir(&[&["query", index_arg][..], args].concat());
         assert_eq!(run.status.code(), Some(1), "{args:?}");
@@ -238,8 +253,8 @@ fn help_and_unknown_commands() {
         assert!(text(&help.stdout).contains(command), "{command}");
     }
     let body = text(&help.stdout);
-    let emerald = body.split_once("Real Emerald runs").expect("Emerald help note").1;
-    assert!(emerald.contains("check --real") && emerald.contains("$POKEEMERALD_DIR"), "{body}");
+    assert!(body.contains("matched cartridge ELF and ROM") && body.contains("--checkout DIR"), "{body}");
+    assert!(!body.to_ascii_lowercase().contains("emerald"), "{body}");
     for args in [&["frobnicate"][..], &["help", "frobnicate"]] {
         let unknown = custom_ir(args);
         assert_eq!(unknown.status.code(), Some(1));
@@ -248,7 +263,7 @@ fn help_and_unknown_commands() {
         assert!(!stderr.contains("Some("), "{stderr}");
     }
     let no_source = custom_ir(&["n64"]);
-    assert!(!no_source.status.success() && text(&no_source.stderr).contains("--rom PATH or --fixture"));
+    assert!(!no_source.status.success() && text(&no_source.stderr).contains("--n64 PATH or --fixture"));
 }
 
 #[test]
@@ -305,7 +320,7 @@ fn every_help_spelling_prints_the_same_command_specific_usage() {
             "--export-summary DIR", "an exact proof (--sat)", "--symbol NAME (lossless GBA lift; no --proof-dir)"], &["--who-touches"]),
         ("check", &["Usage: custom-ir check", "--reach bbN", "--assert bbN:%V[OP RHS]",
             "inspect callees for transitive effects"], &["--demo"]),
-        ("n64", &["custom-ir n64", "--rom PATH", "--index-all --index-out FILE", "--query-index FILE",
+        ("n64", &["custom-ir n64", "--n64 PATH", "--index-all --index-out FILE", "--query-index FILE",
             "--who-touches SELECTOR"], &[]),
         ("mcp", &["Usage: custom-ir mcp", "--writable-overlay"], &[]),
         ("overlay", &["Usage: custom-ir overlay init", "import-c", "import-dwarf"], &[]),
@@ -521,8 +536,8 @@ fn check_asserts_signed_comparisons_and_value_pairs() {
 
     let holds = run(&[
         "--assert", "negative:%a s< 0", "--assert", "bb3:%0 s<= -1", "--assert", "negative:%a s>= -0x80",
-        "--assert", "negative:%a >= 0x80", "--assert", "less:%a < %b", "--assert", "less:%next <= %1",
-        "--assert", "bb4:%0 >= %b",
+        "--assert", "negative:%a >=u 0x80", "--assert", "less:%a <u %b", "--assert", "less:%next <=u %1",
+        "--assert", "bb4:%0 >= %b", "--assert", "negative:%a >u 127",
     ]);
     let body = text(&holds.stdout);
     assert_eq!(holds.status.code(), Some(0), "{body}{}", text(&holds.stderr));
@@ -534,6 +549,7 @@ fn check_asserts_signed_comparisons_and_value_pairs() {
         "assert bb1 (less): %0 (%a) < %1 (%b): PROVED",
         "assert bb1 (less): %4 (%next) <= %1: PROVED",
         "assert bb4: %0 >= %1 (%b): PROVED",
+        "assert bb3 (negative): %0 (%a) > 0x7f: PROVED",
     ] {
         assert!(body.contains(line), "lacks {line:?}:\n{body}");
     }

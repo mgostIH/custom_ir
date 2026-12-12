@@ -456,11 +456,8 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         }
     }
     if args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--n64") {
-        let mut options = true;
-        return crate::n64::run(args.into_iter().map(|arg| {
-            options &= arg != "--";
-            if options && arg == "--n64" { "--rom".into() } else { std::ffi::OsString::from(arg) }
-        }), out, &mut std::io::sink()).map_err(|e| e.to_string());
+        return crate::n64::run(args.into_iter().map(std::ffi::OsString::from), out, &mut std::io::sink())
+            .map_err(|e| e.to_string());
     }
     let mut args = args.into_iter();
     let mut overlay = crate::overlay::Options::default();

@@ -174,7 +174,7 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
             }
             if options.callee_summary.is_some() {
                 let dir = checkout.ok_or("--callee-summary requires --real")?;
-                let images = gba_image::read_images(dir)?.ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
+                let images = gba_image::read_images(dir)?.ok_or_else(|| format!("missing GBA cartridge ELF or ROM in {}", dir.display()))?;
                 composed = Some((images.elf, images.rom, name.to_owned(), true));
             }
             let origin = if checkout.is_some() { "real paired ELF/ROM" } else { "embedded offline fixture" };
@@ -762,7 +762,7 @@ entry:
         fs::remove_file(rom_path)?;
         let err = run(&[&args[..], &["--real", "--checkout", checkout]].concat())
             .expect_err("missing checkout ROM must be rejected").to_string();
-        assert!(err.contains("missing pokeemerald.elf or pokeemerald.gba") && err.contains(checkout), "{err}");
+        assert!(err.contains("missing GBA cartridge ELF or ROM") && err.contains(checkout), "{err}");
         Ok(())
     }
 

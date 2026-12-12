@@ -150,7 +150,7 @@ fn n64_boot_xrefs_include_data_even_without_declared_code_partitions() -> Result
     }
     fs::write(&rom, bytes)?;
     let path = index.to_str().expect("index path");
-    checked(&["n64", "--rom", rom.to_str().expect("ROM path"), "--index-all", "--index-out", path]);
+    checked(&["n64", "--n64", rom.to_str().expect("ROM path"), "--index-all", "--index-out", path]);
     let refs: Value = serde_json::from_slice(&checked(&["query", path, "--xrefs", "0x80000410", "--format", "json"]))?;
     assert!(refs["references"].as_array().expect("references").iter().any(|r| r["kind"] == "operand"), "{refs}");
     Ok(())

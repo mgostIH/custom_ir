@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, io::{self, BufRead, Write}};
 use std::path::Path;
 
 use ir_analysis::project::{Project, ProvedBodies};
-use ir_index::{WorkspaceSession, display::HeaderMetadata};
+use ir_index::{Header, WorkspaceSession, display::contracts_sha256};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -39,7 +39,10 @@ newlines inside strings as JSON escapes. Blank lines are ignored; lines over
 1 MiB are rejected and drained before the next request.
 --max-output-bytes caps unescaped tool output (default 65536, max 4194304).
 Metadata and the JSON-RPC envelope are not included in this cap. Tool text is
-JSON with metadata, output, truncated, and original_bytes fields.";
+JSON with metadata, output, truncated, and original_bytes fields. Per-call
+index metadata is compact; initialize (_meta[\"custom-ir/index\"]) and
+index_stats include full contracts, as does include_contracts: true on an
+index-backed tool. Inline IR calls never include index metadata.";
 
 const MAX_LINE: usize = 1 << 20;
 const MAX_OUTPUT: usize = 4 << 20;
@@ -49,7 +52,7 @@ const QUERY_OPTIONS: &[&str] = &[
     "--callers", "--callees", "--indirect-sites", "--indirect-tables", "--who-touches",
     "--global-struct", "--top-globals", "--address", "--symbol", "--call-paths",
     "--unknown-causes", "--explain-unknown", "--transitive-effects", "--failures",
-    "--xrefs", "--refs-from", "--call-sites",
+    "--xrefs", "--refs-from", "--call-sites", "--list-functions",
 ];
 
 pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Write) -> Result<(), String> {
@@ -162,6 +165,7 @@ fn check_only_receipt(receipt: &ir_analysis::project::VerifiedSummary) -> bool {
 
 struct Active {
     session: WorkspaceSession,
+    contracts_sha256: String,
     scorecard: Option<Vec<u8>>,
     callees: Option<ir_report::brief::CalleeIndex>,
 }
@@ -182,7 +186,12 @@ impl Active {
         } else {
             WorkspaceSession::open(path)?
         };
-        Ok(Self { session, scorecard: None, callees: None })
+        let contracts_sha256 = contracts_sha256(session.header()).map_err(|error| error.to_string())?;
+        Ok(Self { session, scorecard: None, callees: None, contracts_sha256 })
+    }
+
+    fn metadata(&self, full: bool) -> IndexMetadata<'_> {
+        IndexMetadata::new(self.session.header(), &self.contracts_sha256, full)
     }
 
     fn write_scorecard(&mut self, out: &mut impl Write) -> Result<(), String> {
@@ -225,8 +234,8 @@ fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'
     let params = fields.remove("params").unwrap_or_else(|| json!({}));
     let result = match method.as_str() {
         "initialize" => match params.get("protocolVersion").and_then(Value::as_str) {
-            Some(version @ ("2024-11-05" | "2025-06-18" | PROTOCOL_VERSION)) => Ok(initialized(version)),
-            Some(_) => Ok(initialized(PROTOCOL_VERSION)),
+            Some(version @ ("2024-11-05" | "2025-06-18" | PROTOCOL_VERSION)) => Ok(initialized(version, active.as_ref())),
+            Some(_) => Ok(initialized(PROTOCOL_VERSION, active.as_ref())),
             None => Err(invalid("initialize requires a string protocolVersion")),
         },
         "ping" | "tools/list" if !params.is_object() => Err(invalid("params must be an object")),
@@ -241,9 +250,13 @@ fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'
     })
 }
 
-fn initialized(version: &str) -> Value {
-    json!({ "protocolVersion": version, "capabilities": {"tools": {}},
-        "serverInfo": {"name": "custom-ir", "version": env!("CARGO_PKG_VERSION")} })
+fn initialized(version: &str, active: Option<&Active>) -> Value {
+    let mut result = json!({ "protocolVersion": version, "capabilities": {"tools": {}},
+        "serverInfo": {"name": "custom-ir", "version": env!("CARGO_PKG_VERSION")} });
+    if let Some(active) = active {
+        result["_meta"] = json!({"custom-ir/index": active.metadata(true)});
+    }
+    result
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -282,7 +295,7 @@ fn tools(writable: bool) -> Value {
     let ir = json!({"type": "string", "minLength": 1, "maxLength": standalone::MAX_INLINE_IR_BYTES,
         "description": "Verified L1 IR text, at most 262144 UTF-8 bytes."});
     let mut tools = vec![
-        tool("index_stats", "Report index statistics.", json!({}), &[]),
+        tool("index_stats", "Report index statistics and full index metadata.", json!({}), &[]),
         tool("find_symbols", "Search raw and demangled function names and object names.",
             json!({"pattern": string, "json": {"type": "boolean"}}), &["pattern"]),
         function_tool("query_function", "Report a function's recorded signature, effects, accesses, returns and shapes.",
@@ -361,6 +374,12 @@ fn tools(writable: bool) -> Value {
         tools.push(check);
     }
     if writable { tools.extend(overlay::tools()); }
+    for tool in &mut tools {
+        if has_index_metadata(tool["name"].as_str().expect("tool name")) {
+            tool["inputSchema"]["properties"]["include_contracts"] = json!({"type": "boolean",
+                "description": "Include the full contract prose when index metadata applies."});
+        }
+    }
     json!({"tools": tools})
 }
 
@@ -784,12 +803,21 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
     serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
 }
 
+fn has_index_metadata(name: &str) -> bool {
+    !matches!(name, "read_image_bytes" | "opt_ir" | "eval_ir" | "learn_machine")
+}
+
 fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let image = bound.map(|bound| bound.image);
-    let ToolCall { name, arguments, .. } = parse(params)?;
+    let ToolCall { name, mut arguments, .. } = parse(params)?;
+    let mut index_metadata = has_index_metadata(&name);
+    let include_contracts = index_metadata && arguments.as_object_mut()
+        .and_then(|args| args.remove("include_contracts"))
+        .map(|value| value.as_bool().ok_or_else(|| invalid("include_contracts must be a boolean")))
+        .transpose()?.unwrap_or(false);
     let mut out = Bounded::new(cap);
     let mut query = |option: &str, arg: Option<&str>, format: Format| {
         with_active(active, |active| active.session.query_with_trace(option, arg, &mut out, format == Format::Json,
@@ -868,6 +896,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 &full
             } else { &request.query };
             let status = if let Some(ir) = request.ir {
+                index_metadata = false;
                 if request.target.is_some() || settings.private_stack || settings.mxcsr || settings.aligned || settings.inline_depth != 0 {
                     return Err(invalid("inline IR cannot be combined with a function selector or guest contract flags"));
                 }
@@ -971,7 +1000,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 return Err(invalid("query option is not allowlisted"));
             }
             if format == Format::Json && !matches!(option.as_str(), "--address" | "--symbol" | "--explain-unknown"
-                | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct") {
+                | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--list-functions") {
                 return Err(invalid("query option does not support JSON"));
             }
             query(&option, arg.as_deref(), format)
@@ -984,10 +1013,8 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         out = Bounded::new(cap);
         out.extend(message.as_bytes());
     }
-    let metadata = match name.as_str() {
-        "read_image_bytes" | "opt_ir" | "eval_ir" | "learn_machine" => None,
-        _ => active.as_ref(),
-    }.map(|active| HeaderMetadata::from(active.session.header()));
+    let metadata = active.as_ref().filter(|_| index_metadata).map(|active|
+        active.metadata(include_contracts || name == "index_stats"));
     let output = out.text();
     let text = serde_json::to_string(&ToolOutput {
         metadata, output, truncated: output.len() < out.original_bytes, original_bytes: out.original_bytes,
@@ -1001,10 +1028,30 @@ fn with_active(active: &mut Option<Active>, f: impl FnOnce(&mut Active) -> Resul
 
 #[derive(Serialize)]
 struct ToolOutput<'a> {
-    metadata: Option<HeaderMetadata<'a>>,
+    metadata: Option<IndexMetadata<'a>>,
     output: &'a str,
     truncated: bool,
     original_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct IndexMetadata<'a> {
+    sha1: &'a str,
+    isa: &'a str,
+    abi: &'a str,
+    view: &'static str,
+    contracts_sha256: &'a str,
+    contracts_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contracts: Option<&'a [String]>,
+}
+
+impl<'a> IndexMetadata<'a> {
+    fn new(header: &'a Header, contracts_sha256: &'a str, full: bool) -> Self {
+        let semantic = &header.semantic_contract;
+        Self { sha1: &semantic.sha1, isa: &semantic.isa, abi: &semantic.abi, view: semantic.view.as_str(),
+            contracts_sha256, contracts_count: header.contracts.len(), contracts: full.then_some(header.contracts.as_slice()) }
+    }
 }
 
 struct Bounded {

@@ -27,7 +27,7 @@ mod report;
 
 pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-json | --dossier] [--emit-ir] \
                      [--view canonical|guided|clean] [--mem2reg] [--use-summaries --project DIR] \
-                     [--rom PATH | --fixture] [--entry HEX] [--max-functions N]\n\
+                     [--n64 PATH | --fixture] [--entry HEX] [--max-functions N]\n\
                      --help, -h: print usage.\n\
                      --mem2reg implies clean; the default L1 view is canonical.\n\
                      --export-ir FILE: write the selected root as parseable ir-core text before type inference.\n\
@@ -43,7 +43,7 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-js
                      --project DIR: contract immutable-boot-ranges admits only listed immutable memory intervals from the ROM boot mapping.\n\
                      The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).\n\
                      Exact project receipts replace analyzed bodies separately (labeled proved-receipt).\n\
-                     --index-seed-parameter-tables: seed independent code candidates from consumed immutable tables; requires --index-all, --rom and a project with code and immutable-boot-ranges.\n\
+                     --index-seed-parameter-tables: seed independent code candidates from consumed immutable tables; requires --index-all, --n64 and a project with code and immutable-boot-ranges.\n\
                      --assume-aligned-loads: omit load alignment traps under a natural alignment precondition.\n\
                      --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
                      --slice-only: non-executable L1 excerpt; requires --format brief and --slice (no match: no L1 body).\n\
@@ -493,9 +493,12 @@ pub fn run(
     let mut max_functions = None;
     while let Some(a) = args.next() {
         match a.to_str() {
-            Some("--rom") if !fixture && rom.is_none() => {
-                rom = Some(PathBuf::from(args.next().ok_or("--rom needs a path")?))
+            Some("--n64") if !fixture && rom.is_none() => {
+                let path = args.next().filter(|path| !path.is_empty() && !path.as_encoded_bytes().starts_with(b"--"))
+                    .ok_or(crate::image_bytes::N64_PATH)?;
+                rom = Some(PathBuf::from(path));
             }
+            Some("--rom") => return Err(crate::image_bytes::N64_PATH.into()),
             Some("--fixture") if rom.is_none() && !fixture => fixture = true,
             Some("--dossier") if format.is_none() => format = Some(Format::Dossier),
             Some("--format") if format.is_none() => {
@@ -602,9 +605,9 @@ pub fn run(
     {
         return Err("directional slicing and specialization require a separate inspection from other report transformations or annotations".into());
     }
-    if immutable && fixture { return Err("--immutable-boot-payload requires --rom (fixture image already immutable)".into()); }
+    if immutable && fixture { return Err("--immutable-boot-payload requires --n64 (fixture image already immutable)".into()); }
     if seed_parameter_tables && (index.index_out.is_none() || rom.is_none() || index.project.is_none() || immutable) {
-        return Err("--index-seed-parameter-tables requires --index-all, --rom and a project with code and immutable-boot-ranges".into());
+        return Err("--index-seed-parameter-tables requires --index-all, --n64 and a project with code and immutable-boot-ranges".into());
     }
     if symbol.is_some() && (entry.is_some() || index.project.is_none()) { return Err("--symbol needs --project and cannot accompany --entry".into()); }
     if verbose && !matches!(output.format, Format::Brief | Format::Pseudo) {
@@ -658,7 +661,7 @@ pub fn run(
         if has_inspection_args || index.project.is_some() || index.index_out.is_some() {
             return Err(USAGE.into());
         }
-        return Err("pass --rom PATH or --fixture".into());
+        return Err("pass --n64 PATH or --fixture".into());
     };
     let fixture_readonly;
     let fixture_code = fixture::TEXT.map(|range| CodeRange {
@@ -990,7 +993,7 @@ mod tests {
     fn help_and_short_alias_cover_boot_and_query_selectors() -> Result<(), Box<dyn Error>> {
         let (text, _) = cli(&["--help"])?;
         assert_eq!(cli(&["-h"])?.0, text);
-        for token in ["--rom", "--entry", "--fixture", "--format", "--dossier", "--emit-ir",
+        for token in ["--n64", "--entry", "--fixture", "--format", "--dossier", "--emit-ir",
             "--view", "--mem2reg", "--use-summaries", "--slice", "--slice-only", "--max-functions",
             "--index-private-stack-values", "--query-index", "--who-touches", "--global-struct",
             "--index-seed-parameter-tables",
@@ -1029,7 +1032,7 @@ mod tests {
         let scratch = Scratch::new()?;
         let path = scratch.0.join("oversized.n64");
         fs::File::create(&path)?.set_len(64 * 1024 * 1024 + 4)?;
-        let err = cli(&["--rom", path.to_str().ok_or("non-UTF8 scratch path")?])
+        let err = cli(&["--n64", path.to_str().ok_or("non-UTF8 scratch path")?])
             .expect_err("oversized ROM must be rejected").to_string();
         assert!(err.contains("oversized.n64") && err.contains("byte limit"), "{err}");
         let err = check_root(&path, "80000400", None, false, Limits::default()).expect_err("oversized check ROM must be rejected");
@@ -1119,7 +1122,7 @@ mod tests {
             "{{\"type\":\"fn\",\"address\":[0,{}],\"name\":\"ExtraNamed\"}}\n", root + 32,
         ))?;
         let (_, err) = cli(&[
-            "--rom", rom_path.to_str().ok_or("non-UTF8 ROM path")?,
+            "--n64", rom_path.to_str().ok_or("non-UTF8 ROM path")?,
             "--project", scratch.0.to_str().ok_or("non-UTF8 project path")?,
             "--index-all", "--index-out", index_path.to_str().ok_or("non-UTF8 index path")?,
         ])?;
@@ -1151,7 +1154,7 @@ mod tests {
         settings["memory"] = serde_json::json!([{"kind":"immutable","start":root+40,"end":root+44}]);
         let selected = boot_subranges(Some(&load(&settings)?), Some(&mapped))?.ok_or("missing range")?;
         assert_eq!(selected, [(root+40, &((root+48) as u32).to_be_bytes()[..])]);
-        let paths = ["--rom", rom_path.to_str().ok_or("ROM path")?, "--project", scratch.0.to_str().ok_or("project path")?];
+        let paths = ["--n64", rom_path.to_str().ok_or("ROM path")?, "--project", scratch.0.to_str().ok_or("project path")?];
         let standalone = scratch.0.join("root.ir");
         assert!(cli(&[paths.as_slice(), &["--export-ir", standalone.to_str().ok_or("IR path")?]].concat()).is_err());
         assert!(!standalone.exists());
@@ -1228,7 +1231,7 @@ mod tests {
         let entries = facts.join("entries.jsonl");
         let caller = format!("{{\"address\":[0,{}],\"name\":\"other\"}}\n", root + 0x20);
         fs::write(&entries, &caller)?;
-        let args = ["--rom", rom_path.to_str().ok_or("ROM path")?, "--project", scratch.0.to_str().ok_or("project path")?,
+        let args = ["--n64", rom_path.to_str().ok_or("ROM path")?, "--project", scratch.0.to_str().ok_or("project path")?,
             "--index-all", "--index-out", index_path.to_str().ok_or("index path")?];
         let build = |extra: &[&str]| -> Result<Index, Box<dyn Error>> {
             cli(&[args.as_slice(), extra].concat())?;

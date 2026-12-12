@@ -6,15 +6,13 @@ use ir_passes::ReadOnlyImage;
 
 use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, image_bytes::{self, Image, value}};
 
-const INPUT: &str = "choose one guest image: --elf FILE, --pe FILE, --real [DIR], or --n64 ROM";
+const INPUT: &str = "choose one guest image: --elf FILE, --pe FILE, --real [DIR], or --n64 PATH";
 
 #[derive(Default)]
 pub(super) struct Input {
     image: image_bytes::Options,
     real: bool,
-    n64: bool,
     checkout: Option<String>,
-    rom: Option<String>,
     project: Option<String>,
     target: Option<String>,
     settings: BoundOptions,
@@ -31,12 +29,7 @@ impl Input {
                 if std::mem::replace(&mut self.real, true) { return Err("repeated --real".into()); }
                 if let Some(path) = optional_path(args) { assign(&mut self.checkout, path, flag)?; }
             }
-            "--n64" => {
-                if std::mem::replace(&mut self.n64, true) { return Err("repeated --n64".into()); }
-                if let Some(path) = optional_path(args) { assign(&mut self.rom, path, flag)?; }
-            }
             "--checkout" => assign(&mut self.checkout, value(flag, args)?, flag)?,
-            "--rom" => assign(&mut self.rom, value(flag, args)?, flag)?,
             "--project" => assign(&mut self.project, value(flag, args)?, flag)?,
             "--symbol" => assign(&mut self.target, value(flag, args)?, "--symbol/--entry")?,
             "--entry" => {
@@ -64,13 +57,9 @@ impl Input {
         f: impl FnOnce(&BoundImage<'_, '_>, &str, BoundOptions, TextFormat) -> Result<T, String>,
     ) -> Result<T, String> {
         if self.checkout.is_some() && !self.real { return Err("--checkout requires --real".into()); }
-        if self.rom.is_some() && !self.n64 { return Err("--rom requires --n64".into()); }
         if self.real {
             let path = gba_image::checkout(self.checkout.map(Into::into))?;
             self.image.take("--real", &mut [path.into_os_string().into_string().map_err(|_| "non-UTF-8 image path")?].into_iter())?;
-        }
-        if self.n64 {
-            self.image.take("--n64", &mut [self.rom.ok_or("--n64 requires a ROM path or --rom FILE")?].into_iter())?;
         }
         let target = self.target.ok_or("provide a function with --symbol NAME or --entry HEX")?;
         let (image, source) = self.image.load_for_project(self.project.is_some())?;

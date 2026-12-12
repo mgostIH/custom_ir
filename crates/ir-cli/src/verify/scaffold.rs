@@ -43,7 +43,7 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
         (None, None, None, Some(_), None) if real => {
             let dir = gba_image::checkout(checkout)?;
             paired = gba_image::read_images(&dir)?
-                .ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
+                .ok_or_else(|| format!("missing GBA cartridge ELF or ROM in {}", dir.display()))?;
             (&*paired.elf, &*paired.rom)
         }
         (None, Some(e), Some(r), Some(_), None) | (None, Some(e), Some(r), None, Some(_)) if !real && checkout.is_none() => {

@@ -10,7 +10,9 @@ use crate::format::Format;
 
 pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|thumb|x86] | --real [PATH] | --rom PATH | --elf PATH | --pe PATH | --n64 PATH | --hardware TRACE...]
   --help                        Print this help; -- ends option parsing after a source selector
-  --checkout DIR                pokeemerald checkout for --real/--hardware (default: $POKEEMERALD_DIR)
+  --checkout DIR                Matched GBA cartridge ELF/ROM directory for --real/--hardware
+  --real [DIR]                  Select an ELF symbol or entry; otherwise inspect the ELF entry function
+                                or the first mapped function if the entry has no function symbol
   --elf PATH                    A Linux x86-64 ELF64 executable (also: custom-ir elf PATH ...): executable segments
                                 decodable; read-only segments and known RELRO bytes on loader-protected pages immutable;
                                 PLT slots modeled as bound, each strong import given its own address above the image
@@ -112,7 +114,7 @@ pub(crate) struct Options {
     /// Built after image validation, shared by independent reports for that image.
     pub(super) declared: OnceCell<Result<super::Declarations, String>>,
     pub proved: ir_analysis::project::ProvedBodies,
-    /// Explicit pokeemerald checkout; `--real` and `--hardware` otherwise read `POKEEMERALD_DIR`.
+    /// Explicit GBA cartridge image directory for `--real` or `--hardware`.
     pub checkout: Option<PathBuf>,
     pub use_summaries: bool,
     /// Alternate load address of an `--elf` or `--pe` executable.
@@ -437,7 +439,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         return Err("--export-ir requires one selected root or one fixture architecture and no other report".into());
     }
     if options.checkout.is_some() && !matches!(source, Source::Real | Source::Hardware { .. }) {
-        return Err("--checkout selects the pokeemerald checkout for --real or --hardware".into());
+        return Err("--checkout selects the cartridge image directory for --real or --hardware".into());
     }
     Ok((source, options))
 }

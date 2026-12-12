@@ -128,14 +128,15 @@ impl Client {
         serde_json::from_str(block["text"].as_str().expect("tool text")).expect("JSON tool payload")
     }
 
-    fn initialize(&mut self, version: &str) {
-        let initialized = self.request("initialize", json!({
+    fn initialize(&mut self, version: &str) -> Value {
+        let mut initialized = self.request("initialize", json!({
             "protocolVersion":version, "capabilities":{}, "clientInfo":{"name":"test", "version":"1"}
         }));
         assert_eq!(initialized["result"]["protocolVersion"], version);
         assert_eq!(initialized["result"]["serverInfo"], json!({"name":"custom-ir", "version":env!("CARGO_PKG_VERSION")}));
         assert_eq!(initialized["result"]["capabilities"], json!({"tools":{}}));
         self.send(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}));
+        initialized["result"]["_meta"]["custom-ir/index"].take()
     }
 
     fn finish(mut self) {
@@ -156,6 +157,32 @@ impl Drop for Client {
 fn path_text(path: &Path) -> &str { path.to_str().expect("UTF-8 path") }
 
 fn output(body: &Value) -> &str { body["output"].as_str().expect("query output") }
+
+#[test]
+fn check_tools_report_index_metadata_only_for_guest_queries() {
+    let dir = TempDir::new();
+    let (elf, archive) = (dir.join("guest.elf"), dir.join("guest.index"));
+    let (elf, archive) = (path_text(&elf), path_text(&archive));
+    fs::write(elf, eval_elf::image()).expect("write fixture");
+    eval_elf::build_index(elf, archive);
+    let ir = "fn @identity(%arg: bv8) -> bv8 { entry:\nret %arg\n}";
+    let mut mcp = Client::start(&["--elf", elf, "--index", archive]);
+    let active = mcp.initialize("2025-11-25");
+    for (tool, guest, inline) in [
+        ("check_reach", "0x401355", "entry"),
+        ("check_bounds", "return:rax", "entry:p0"),
+        ("check_assert", "return:rax <= 31", "entry:arg <=u 255"),
+        ("check_depends_on", "return:rax:rcx", "entry:%arg:p0"),
+    ] {
+        let inline = mcp.tool(tool, json!({"ir":ir,"query":inline,"include_contracts":true}), false);
+        assert_eq!(inline.get("metadata"), Some(&Value::Null), "{tool}: {inline}");
+        let guest = mcp.tool(tool, json!({"target":"masked_result","query":guest,"private_stack":true}), false);
+        assert!(guest["metadata"].is_object(), "{tool}: {guest}");
+        assert_eq!(guest["metadata"]["sha1"], active["sha1"], "{tool}: {guest}");
+        assert!(guest["metadata"].get("contracts").is_none(), "{tool}: {guest}");
+    }
+    mcp.finish();
+}
 
 #[test]
 fn check_tools_export_ir_and_smt_prune_in_one_session() {
@@ -411,14 +438,19 @@ fn lifecycle_and_queries_match_between_archive_and_qidx() {
     assert!(cached.status.success(), "{}", String::from_utf8_lossy(&cached.stderr));
     let index = Index::read(BufReader::new(File::open(&archive).expect("archive"))).expect("archive index");
     let semantic = &index.header.semantic_contract;
-    let metadata = json!({"sha1":semantic.sha1,"isa":semantic.isa,"abi":semantic.abi,"view":semantic.view.as_str(),"contracts":index.header.contracts});
-    assert_ne!(metadata["contracts"], json!([]));
+    let metadata = json!({"sha1":semantic.sha1,"isa":semantic.isa,"abi":semantic.abi,"view":semantic.view.as_str(),
+        "contracts_sha256":ir_index::display::contracts_sha256(&index.header).expect("contract digest"),
+        "contracts_count":index.header.contracts.len()});
+    let mut full = metadata.clone();
+    full["contracts"] = json!(index.header.contracts);
+    assert_ne!(full["contracts"], json!([]));
     let cli_score = binary().args(["scorecard", source]).output().expect("scorecard command");
     assert!(cli_score.status.success());
 
     let run = |args: &[&str]| {
         let mut client = Client::start(args);
-        client.initialize("2024-11-05");
+        let initialized = client.initialize("2024-11-05");
+        assert_eq!(initialized, full);
         client.send(&json!({"jsonrpc":"2.0", "method":"no/such/notification"}));
         assert_eq!(client.request("ping", json!({}))["result"], json!({}));
         let listed = client.request("tools/list", json!({}));
@@ -426,12 +458,18 @@ fn lifecycle_and_queries_match_between_archive_and_qidx() {
         let schema = |name| &tools.iter().find(|t| t["name"] == name).expect("tool listed")["inputSchema"];
         assert!(tools.iter().all(|tool| tool["name"] != "open_index"));
         assert_eq!(schema("find_symbols")["properties"]["json"]["type"], "boolean");
+        assert_eq!(schema("find_symbols")["properties"]["include_contracts"]["type"], "boolean");
         assert_eq!(schema("query_function")["properties"]["format"]["enum"], json!(["text", "json"]));
         assert!(schema("query_index")["properties"]["option"]["enum"].as_array().expect("options").contains(&json!("--callers")));
 
         let stats = client.tool("index_stats", json!({}), false);
         assert!(output(&stats).contains("delegation-truncated functions: 0"));
+        assert_eq!(stats["metadata"], full);
         let found = client.tool("find_symbols", json!({"pattern":"inspect_fixture", "json":true}), false);
+        let expanded = client.tool("find_symbols", json!({"pattern":"inspect_fixture", "json":true,"include_contracts":true}), false);
+        assert_eq!(expanded["metadata"], full);
+        assert_eq!(output(&expanded), output(&found));
+        assert_tool_bytes(&found, &cli_output(&["query",source,"--find","inspect_fixture","--format","json"]));
         let matches: Value = serde_json::from_str(output(&found)).expect("matches JSON");
         let entry = matches["functions"][0]["id"].as_str().expect("fixture function");
         let function = client.tool("query_function", json!({"selector":entry, "format":"json"}), false);
@@ -444,7 +482,7 @@ fn lifecycle_and_queries_match_between_archive_and_qidx() {
         assert_eq!(output(&score).as_bytes(), cli_score.stdout);
         client.finish();
         let results = [stats, found, function, query, score];
-        for result in &results {
+        for result in &results[1..] {
             assert_eq!(result["metadata"], metadata);
             assert_eq!(result["truncated"], false);
             assert_eq!(result["original_bytes"], output(result).len());
@@ -452,6 +490,45 @@ fn lifecycle_and_queries_match_between_archive_and_qidx() {
         results
     };
     assert_eq!(run(&["--index", source]), run(&["--index", source, "--cache", cache]));
+}
+
+#[test]
+fn list_functions_matches_cli_and_uses_overlay_names_in_archive_and_qidx() {
+    let dir = TempDir::new();
+    let (source, cache, notes) = (dir.join("functions.index"), dir.join("functions.qidx"), dir.join("overlay.json"));
+    let index = Index { header: Header {
+        semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "gba", "aapcs", Default::default()),
+        ..Header::default()
+    }, functions: [(Pc(0, 0x3000), "last"), (Pc(1, 0x1000), "first"), (Pc(0, 0x2000), "middle")]
+        .into_iter().map(|(entry, name)| FunctionSummary { entry, name: name.into(), blocks: 1, ..Default::default() }).collect(),
+        ..Index::default()
+    };
+    index.write(File::create(&source).expect("fixture index")).expect("write index");
+    ir_index::WorkspaceSession::write_query_cache(&source, &cache).expect("write cache");
+    let mut overlay = ir_index::overlay::Overlay::new(&index.header.semantic_contract.sha1).expect("overlay");
+    overlay.functions.insert("0x1000/ctx1".into(), ir_index::overlay::FunctionNote {
+        name: Some("renamed".into()), ..Default::default()
+    });
+    overlay.write_atomic(&notes).expect("write overlay");
+    let (source, cache, notes) = (path_text(&source), path_text(&cache), path_text(&notes));
+    for cache_args in [&[][..], &["--cache", cache][..]] {
+        let mut mcp = Client::start(&[&["--index", source, "--overlay", notes][..], cache_args].concat());
+        for format in ["text", "json"] {
+            let cli = cli_output(&[&["query", source, "--overlay", notes, "--list-functions", "--format", format][..], cache_args].concat());
+            let body = mcp.tool("query_index", json!({"option":"--list-functions","format":format}), false);
+            assert_tool_bytes(&body, &cli);
+            if format == "json" {
+                let rows: Vec<Value> = serde_json::from_str(&cli).expect("list JSON");
+                assert_eq!(rows.iter().map(|r| r["name"].as_str().expect("display name")).collect::<Vec<_>>(),
+                    ["renamed", "middle", "last"]);
+                assert_eq!(rows[0]["entry"], json!([1, 0x1000]));
+                assert_eq!(rows[0]["indexed_name"], "first");
+            } else {
+                assert!(cli.contains("renamed@0x1000/ctx1 [overlay:analyst] (first@0x1000/ctx1)"), "{cli}");
+            }
+        }
+        mcp.finish();
+    }
 }
 
 fn symbol_index(path: &Path, image: char, names: &[&str]) -> Header {
@@ -572,12 +649,13 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
         json!({"name":"query_index", "arguments":{"option":"--indirect-sites", "arg":null}}),
         json!({"name":"query_function", "arguments":{"selector":"missing", "format":null}}),
         json!({"name":"find_symbols", "arguments":{"pattern":"missing", "json":null}}),
+        json!({"name":"find_symbols", "arguments":{"pattern":"missing", "include_contracts":null}}),
     ] {
         assert_eq!(client.request("tools/call", params)["error"]["code"], -32602);
     }
     let metadata = json!({"sha1":header.semantic_contract.sha1,"isa":"x86","abi":"sysv",
-        "view":"canonical","contracts":["test index contract"]});
-    assert_eq!(client.tool("index_stats", json!({}), false)["metadata"], metadata);
+        "view":"canonical","contracts_sha256":ir_index::display::contracts_sha256(&header).expect("contract digest"),"contracts_count":1});
+    assert_eq!(client.tool("index_stats", json!({}), false)["metadata"]["contracts"], json!(["test index contract"]));
     for (selector, message) in [("missing", "missing"), ("ambiguous", "ambiguous")] {
         let failed = client.tool("query_function", json!({"selector":selector}), true);
         assert!(output(&failed).contains(message), "{failed}");
@@ -1336,7 +1414,7 @@ fn startup_console_images_match_native_slice_and_specialize() {
     fs::write(&n64, mips).expect("boot payload fixture");
     for (kind, path, entry, reg, cli) in [
         ("--real", path_text(&gba), "0x08000100", "r0", vec!["inspect","--rom",path_text(&gba),"--arm"]),
-        ("--n64", path_text(&n64), "0x80004200", "$a0", vec!["n64","--rom",path_text(&n64)]),
+        ("--n64", path_text(&n64), "0x80004200", "$a0", vec!["n64","--n64",path_text(&n64)]),
     ] {
         let mut mcp = Client::start(&[kind, path]);
         let seed = format!("reg:{reg}");
@@ -1526,7 +1604,7 @@ fn bound_reports_reject_mismatched_mxcsr_and_n64_immutability_contracts() {
     let index = dir.join("immutable.index");
     let (rom, index) = (path_text(&rom), path_text(&index));
     fs::write(rom, boot_payload(&[0x03e0_0008, 0])).expect("N64 fixture");
-    cli_output(&["n64","--rom",rom,"--immutable-boot-payload","--index-all","--index-out",index]);
+    cli_output(&["n64","--n64",rom,"--immutable-boot-payload","--index-all","--index-out",index]);
     let mut mcp = Client::start(&["--n64",rom,"--index",index]);
     for (tool, args) in [
         ("decompile_pseudo", json!({"target":"0x80004200"})),
@@ -1553,7 +1631,7 @@ fn mcp_rejects_an_immutable_n64_project_at_startup() {
         "memory":[{"start":0xffffffff80004200u64,"end":0xffffffff80004208u64,"kind":"immutable"}],
     }).to_string()).expect("immutable project");
     let (rom, project) = (path_text(&rom), path_text(&project));
-    cli_output(&["n64","--rom",rom,"--project",project,"--root-only","--format","brief"]);
+    cli_output(&["n64","--n64",rom,"--project",project,"--root-only","--format","brief"]);
     let rejected = eval_elf::invoke(&["mcp","--n64",rom,"--project",project]);
     assert!(!rejected.status.success() && rejected.stdout.is_empty(), "{rejected:?}");
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("MCP startup --project does not support the N64 immutable-boot-ranges contract"), "{rejected:?}");
@@ -1575,7 +1653,7 @@ fn n64_mcp_respects_the_cli_function_discovery_limit() {
     for i in 0..20 { words[0x200 / 4 + 2 * i] = 0x03e0_0008; }
     fs::write(&rom, boot_payload(&words)).expect("N64 call chain");
     let rom = path_text(&rom);
-    let args = ["n64","--rom",rom,"--root-only","--format","pseudo","--verbose"];
+    let args = ["n64","--n64",rom,"--root-only","--format","pseudo","--verbose"];
     let cli = cli_output(&args);
     let wide = cli_output(&[&args[..], &["--max-functions","256"]].concat());
     assert_ne!(cli, wide, "fixture should expose the nominated discovery limit");

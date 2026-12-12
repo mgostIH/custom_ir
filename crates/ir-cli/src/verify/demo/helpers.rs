@@ -14,17 +14,6 @@ pub(super) const R1: RegId = RegId(1);
 pub(super) enum Kind { SignedDiv, UnsignedDiv, SignedRem, Sanitize, Item }
 
 impl Kind {
-    pub(super) fn named(name: &str) -> Option<Self> {
-        Some(match name {
-            "__divsi3" => Self::SignedDiv,
-            "__udivsi3" => Self::UnsignedDiv,
-            "__modsi3" => Self::SignedRem,
-            "SanitizeItemId" => Self::Sanitize,
-            "GetItemHoldEffect" => Self::Item,
-            _ => return None,
-        })
-    }
-
     pub(super) fn plan(self) -> SamplePlan {
         match self {
             Self::SignedDiv | Self::UnsignedDiv | Self::SignedRem => SamplePlan::Division,
@@ -57,7 +46,7 @@ impl Kind {
             Self::SignedRem => "arbitrary r0/r1 bv32; r0 returns signed remainder with dividend's sign, 0 for MIN/-1, and 0 after this image's __div0 for a zero divisor",
             Self::UnsignedDiv => "arbitrary r0/r1 bv32; r0 returns unsigned quotient, and 0 after this image's __div0 for a zero divisor",
             Self::Sanitize => "arbitrary r0 bv32; low u16 item IDs 0..376 inclusive are unchanged, others map to 0; observe r0, callee-saved registers, Thumb state and normal exit",
-            Self::Item => "arbitrary r0 bv32; sanitize its low u16 and read the matching hold-effect byte (gItems + 18 + 44*index) from this image; observe r0, callee-saved registers, Thumb state and normal exit",
+            Self::Item => "arbitrary r0 bv32; sanitize its low u16 and read the matching hold-effect byte (item table + 18 + 44*index) from this image; observe r0, callee-saved registers, Thumb state and normal exit",
         }
     }
 
@@ -143,15 +132,16 @@ pub(super) struct ItemTable<'a> {
 
 impl<'a> ItemTable<'a> {
     pub(super) fn read(elf: &Elf<'_>, cart: &ExecutableRom<'_, 'a>, entry: Address, body_len: u64) -> Result<Self, String> {
-        let symbol = elf.symbol_by_name("gItems").ok_or("missing gItems in paired ELF")?;
+        let name = fixture_object("item-table");
+        let symbol = elf.symbol_by_name(name).ok_or_else(|| format!("missing {name} in paired ELF"))?;
         let base = symbol.address();
         let len = (ITEM_LIMIT + 1) * ITEM_STRIDE;
         if symbol.size() < len {
-            return Err(format!("gItems ELF extent is too short for {} entries of {ITEM_STRIDE} bytes", ITEM_LIMIT + 1));
+            return Err(format!("{name} ELF extent is too short for {} entries of {ITEM_STRIDE} bytes", ITEM_LIMIT + 1));
         }
         let literal = entry.pc.checked_add(body_len).and_then(|end| end.checked_sub(4))
             .filter(|address| *address >= entry.pc && address.is_multiple_of(4))
-            .ok_or("expected an aligned trailing gItems literal in the GetItemHoldEffect symbol")?;
+            .ok_or("expected an aligned trailing table literal in the demo function")?;
         let readonly = |address: u64, len: u64| {
             cart.readonly().iter().find_map(|&(start, bytes)| {
                 let offset = usize::try_from(address.checked_sub(start)?).ok()?;
@@ -160,7 +150,7 @@ impl<'a> ItemTable<'a> {
         };
         let literal_bytes = readonly(literal, 4)?;
         if u64::from(u32::from_le_bytes(literal_bytes.try_into().expect("four-byte literal"))) != base {
-            return Err("GetItemHoldEffect trailing literal does not name gItems in this ELF/ROM pair".into());
+            return Err(format!("demo function's trailing literal does not name {name} in this ELF/ROM pair"));
         }
         let start = base + HOLD_EFFECT;
         Ok(Self { base, literal, literal_bytes, table_bytes: readonly(start, ITEM_STRIDE * ITEM_LIMIT + 1)? })
@@ -184,7 +174,7 @@ impl<'a> ItemTable<'a> {
 
     pub(super) fn test_layout(&self) -> String {
         let [(literal, word), (start, bytes)] = self.regions();
-        format!("; fixed matched ROM literal [{literal:#010x},{:#010x}) and gItems hold-effect envelope [{start:#010x},{:#010x})",
+        format!("; fixed matched ROM literal [{literal:#010x},{:#010x}) and item hold-effect envelope [{start:#010x},{:#010x})",
             literal + word.len() as u64, start + bytes.len() as u64)
     }
 }

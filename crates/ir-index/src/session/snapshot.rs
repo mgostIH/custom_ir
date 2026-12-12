@@ -40,7 +40,7 @@ struct Row {
 pub(super) struct Snapshot {
     pub(super) index: Index,
     pub(super) stats: String,
-    selectors: Selectors,
+    pub(super) selectors: Selectors,
     rows: Vec<Row>,
     cache: File,
     archive: File,

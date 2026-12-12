@@ -116,6 +116,23 @@ fn opt_rewrites_mba_and_prunes_opaque_branch_with_identical_eval() {
 }
 
 #[test]
+fn standalone_eval_and_check_share_parameter_selectors() {
+    let dir = Temp::new();
+    let input = dir.write("identity.ir", "fn @identity(%input_byte: bv8) -> bv8 { entry:\nret %input_byte\n}");
+    let input = path(&input);
+    for name in ["p0", "%0", "%input_byte", "input_byte"] {
+        let args = format!("{name}=0x2a");
+        let evaluated = json_output(&["eval","--ir",input,"--arg",&args,"--format","json"]);
+        assert_eq!(evaluated["return_values"], json!(["0x2a"]), "{name}");
+        let dependence = format!("entry:{name}:{name}[0+1]");
+        let checked = fixture::invoke(&["check","--ir",input,"--depends-on",&dependence,"--format","json"]);
+        assert_eq!(checked.status.code(), Some(1), "{name}: {checked:?}");
+        let report: Value = serde_json::from_slice(&checked.stdout).expect("dependence verdict");
+        assert_eq!(report["observations"][0]["dependence_kind"], "value", "{name}: {report}");
+    }
+}
+
+#[test]
 fn eval_standalone_scratch_and_budgets() {
     let dir = Temp::new();
     let buffer = dir.write("buffer.ir", "fn @buffer(%byte: bv8) -> bv8 { entry:
@@ -266,6 +283,9 @@ fn learn_raw_boot_image_infers_o32_and_executes_return_delay_slot() {
     assert_eq!(learned["contract"]["abi"], "o32");
     assert_eq!(learned["equivalence"], "unsat-lifted-ir");
     assert_eq!(learned["machine"]["states"], json!([0,1]));
+    for old in [&["--rom", path(&rom)][..], &["--n64", "--rom", path(&rom)]] {
+        rejected(&[&["learn", path(&machine)][..], old].concat(), "use --n64 PATH");
+    }
 }
 
 #[test]

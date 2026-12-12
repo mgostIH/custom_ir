@@ -26,7 +26,7 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
     [--arg NAME=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--inspect-mem REG[:LEN]]... [--max-steps N] [--format text|json]
 
-For standalone IR, use %name or %N for SSA names or IDs, and N or pN for positions.
+For standalone IR, use name, %name or %N for SSA names or IDs, and N or pN for positions.
 Positions take precedence over bare SSA names. Registers use numeric IDs (N or rN), or
 architectural names with --abi. Only scratch buffers are mapped; they bind registers, not SSA parameters.
 

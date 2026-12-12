@@ -78,7 +78,7 @@ pub(super) struct QueryOptions<'a> {
 
 pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
     match option {
-        "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown"
+        "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown" | "--list-functions"
         | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" => true,
         "--who-touches" => witnesses.selector_breakdown,
         _ => false,
@@ -205,6 +205,10 @@ impl Index {
             "--find" => self.find(&names, required()?, options.json, &mut out),
             "--function" | "--address" | "--symbol" if options.json => self.function_json(&names, required()?, &mut out),
             "--function" | "--address" | "--symbol" => self.describe_function(&names, required()?, &mut out),
+            "--list-functions" => {
+                if arg.is_some() { return Err("--list-functions takes no argument".into()); }
+                lookup::list_functions(&names, self.functions.iter().map(|f| (f.name.as_str(), f.entry)), options.json, &mut out)
+            }
             "--failures" => {
                 if arg.is_some() {
                     return Err("--failures takes no argument".into());

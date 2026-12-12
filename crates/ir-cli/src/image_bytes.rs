@@ -5,6 +5,7 @@ use ir_index::{Header, display::ImagePreview};
 
 pub(crate) const DEFAULT_LENGTH: usize = 64;
 pub(crate) const MAX_LENGTH: usize = 4096;
+pub(super) const N64_PATH: &str = "use --n64 PATH to select an N64 ROM";
 pub(crate) const USAGE: &str = "Usage: custom-ir read-bytes (--pe|--elf|--real|--n64) PATH --address ADDR \
 [--length N] [--format text|json] [--base HEX]\n\
 Read initial guest image bytes (default 64, maximum 4096). --real accepts a cartridge ROM or a matched image directory.";
@@ -32,6 +33,7 @@ impl Options {
     pub(crate) fn take(&mut self, flag: &str, args: &mut impl Iterator<Item = String>) -> Result<bool, String> {
         let kind = match flag {
             "--pe" => Kind::Pe, "--elf" => Kind::Elf, "--real" => Kind::Real, "--n64" => Kind::N64,
+            "--rom" => return Err(N64_PATH.into()),
             "--base" => {
                 let base = parse_address(&value(flag, args)?).ok_or("--base expects a hexadecimal load address")?;
                 if self.base.replace(base).is_some() { return Err("repeated --base".into()); }
@@ -242,7 +244,9 @@ pub(crate) fn check_length(length: usize) -> Result<(), String> {
 }
 
 pub(crate) fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {
-    args.next().filter(|value| !value.is_empty() && !value.starts_with("--")).ok_or_else(|| format!("{flag} requires a value"))
+    args.next().filter(|value| !value.is_empty() && !value.starts_with("--")).ok_or_else(|| {
+        if flag == "--n64" { N64_PATH.into() } else { format!("{flag} requires a value") }
+    })
 }
 
 pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) -> Result<(), String> {

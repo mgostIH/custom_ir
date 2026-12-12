@@ -7,7 +7,7 @@ use ir_sat::spec::{DifferentialOptions, ExactLimits};
 use super::demo::Style;
 use super::load::{DEFAULT_LIFT_BUDGET, ElfEntry};
 
-pub(super) const USAGE: &str = "\
+pub(super) const USAGE: &str = concat!("\
 Usage: custom-ir verify SOURCE --spec SPEC.ir --contract INTERFACE.json [OPTIONS]\n\
        custom-ir verify --demo NAME [--real [--checkout DIR]] [--mutant] [--inductive [--invariant STYLE]] [--houdini] [--entry-range rN=LO:HI] [OPTIONS]\n\
 \n\
@@ -19,9 +19,8 @@ Choose one source:\n\
   --rom GAME.gba --entry ADDRESS --mode arm|thumb\n\
                                            raw GBA ROM, absolute Game Pak address\n\
   --fixture                                built-in Thumb adds r0,#1; bx lr\n\
-  --demo NAME                              GetCameraCoords, SetCameraCoords,\n\
-                                           CalculateChecksum, GetBackgroundEventAtPosition,\n\
-                                           __divsi3, __udivsi3, __modsi3, SanitizeItemId, GetItemHoldEffect\n\
+  --demo NAME                              Built-in verification case; available names:\n",
+    include_str!("data/demo_names.txt"), "\
 \n\
 Options:\n\
   --format text|json                       versioned machine-readable evidence; text is the default\n\
@@ -76,10 +75,8 @@ Options:\n\
   --block-budget N                         differential/replay fuel (default 8192)\n\
   --lift-budget N                          maximum decoded windows (default 4096)\n\
   --assume-aligned-loads                   GBA view requiring naturally aligned dynamic loads\n\
-  --real [--checkout DIR]                  use pokeemerald.elf/.gba in DIR (default: $POKEEMERALD_DIR)\n\
-  --help                                   show usage and interface JSON format\n\
-\n\
-Real checksum example: --demo CalculateChecksum --real --fuzz";
+  --real [--checkout DIR]                  use a matched GBA cartridge ELF/ROM directory\n\
+  --help                                   show usage and interface JSON format");
 
 pub(super) enum Guest<'a> {
     Ir(&'a Path),
@@ -92,7 +89,7 @@ pub(super) enum Guest<'a> {
 pub(super) enum Input<'a> {
     Files { guest: Guest<'a>, spec: &'a Path, contract: &'a Path },
     /// `real` is `Some` for `--real`, holding an explicit `--checkout` if given;
-    /// otherwise the checkout comes from `POKEEMERALD_DIR`.
+    /// otherwise the checkout uses the default from `gba_image`.
     Demo {
         name: &'a str, real: Option<Option<&'a Path>>, mutant: bool, inductive: bool, invariant: Style, entry_range: Option<EntryRange>,
         extra_results: bool,

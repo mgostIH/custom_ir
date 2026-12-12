@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     ops::Bound::Excluded,
     path::Path,
@@ -9,9 +9,8 @@ use arch_common::{Lifted, Lifter, Window, image_sha1};
 use arch_gba::{AAPCS, ARM, THUMB, assume_aligned_loads};
 use gba_image::{
     Elf, ExecutableRom, HEADER_END, Images, Mappings, ROM, ROM_END,
-    allocated, parse_elf, read_images, read_mappings, rom_bytes, verified_rom,
+    allocated, parse_elf, read_images, read_mappings, rom_bytes,
 };
-use ir_report::brief::CalleeIndex;
 use ir_report::{dossier::Image, dossier::ImageMapping};
 use ir_analysis::{frame::FrameContract, view::ExecutableMap};
 use ir_core::provenance::Address;
@@ -22,16 +21,7 @@ use object::{
 use super::{Inspection, options::Options, target::{Target, hex_digest}};
 
 pub(super) const QUERY_LABEL: &str = "GBA cartridge ELF";
-pub(super) const QUERY_ORIGIN: &str = "matched GBA cartridge ROM; reachable code restricted to allocated executable ELF sections and ARM/Thumb mappings; data mappings and cartridge header not executable; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
-
-const SAVE_ROOTS: &[&str] = &["GetSaveValidStatus"];
-const SAVE_HELPERS: &[&str] = &["CalculateChecksum", "ReadFlashSector"];
-const SAVE_EXTERNAL: &str = "ReadFlash";
-const FIELD_ROOTS: &[&str] = &[
-    "GetCameraCoords",
-    "SetCameraCoords",
-    "GetBackgroundEventAtPosition",
-];
+pub(super) const QUERY_ORIGIN: &str = "GBA cartridge ROM; reachable code restricted to allocated executable ELF sections and ARM/Thumb mappings; data mappings and cartridge header not executable; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
 
 pub(crate) fn check_cartridge_executable_map(
     project: &ir_analysis::project::Project, cartridge: &ExecutableRom<'_, '_>,
@@ -122,32 +112,25 @@ pub(crate) fn prove_cartridge_bodies(
 pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
-        return Err(format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()));
+        return Err(format!("missing GBA cartridge ELF or ROM in {}", dir.display()));
     };
     let elf = parse_elf(&elf_bytes)?;
-    let query = options.index.index_out.is_some() || options.queries_elf()
-        || options.project.as_ref().is_some_and(|p| !p.entries.is_empty());
+    let cartridge = ExecutableRom::new(&elf, &rom)?;
+    let catalog = cartridge.function_catalog();
     let receipt_project = options.project.as_ref().filter(|p| options.export_ir.is_none()
         && !options.use_summaries && !p.summaries.is_empty());
-    let cartridge = (query || options.use_summaries || receipt_project.is_some())
-        .then(|| ExecutableRom::new(&elf, &rom)).transpose()?;
-    let catalog = cartridge.as_ref().filter(|_| query || receipt_project.is_some()).map(|cart| cart.function_catalog());
     if let Some(project) = receipt_project {
-        let cartridge = cartridge.as_ref().expect("receipt requires matched image");
-        let catalog = catalog.as_ref().expect("receipt requires function extents");
-        options.proved = prove_cartridge_bodies(project, &rom, cartridge, catalog)?;
+        options.proved = prove_cartridge_bodies(project, &rom, &cartridge, &catalog)?;
     }
     let digest = if options.use_summaries {
         let project=options.project.as_ref().ok_or("--use-summaries requires --project")?;
-        options.bound = Some(bind_summaries(project, &rom, cartridge.as_ref().expect("requested matched image"))?);
+        options.bound = Some(bind_summaries(project, &rom, &cartridge)?);
         project.manifest.sha1.clone()
     } else if let Some(project) = receipt_project {
         project.manifest.sha1.clone()
     } else { hex_digest(image_sha1(&rom)) };
     let callee_index = super::load_index(options, Target::Gba, Some(&digest))?;
-    if query {
-        let cartridge = cartridge.as_ref().expect("queried matched image");
-        let catalog = catalog.as_ref().expect("queried function extents");
+    {
         let project_entries = options.project.as_ref().filter(|_| options.export_ir.is_none()
             && !(options.directional_or_specialized() && (!options.entries.is_empty() || !options.symbols.is_empty())))
             .map(|p| &p.entries);
@@ -158,6 +141,12 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 queried.push(at.pc | u64::from(at.context == THUMB));
             }
         }
+        if queried.is_empty() && options.symbols.is_empty() && (options.index.index_out.is_none() || options.mode.is_some()) {
+            let entry = elf.entry();
+            let root = catalog.keys().copied().filter(|at| options.mode.is_none_or(|mode| at.context == mode))
+                .min_by_key(|at| (at.pc != (entry & !1), at.pc, at.context));
+            queried.push(root.map_or(entry, |at| at.pc | u64::from(at.context == THUMB)));
+        }
         let selection = if !queried.is_empty() || !options.symbols.is_empty() {
             Some(cartridge.select(&options.symbols, &queried, options.mode)?)
         } else { None };
@@ -165,8 +154,8 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             && let Some(at)=extra.keys().find(|pc| !s.roots.contains(pc)) {
             return Err(format!("project entry mode disagrees with ELF at {at:?}"));
         }
-        let mappings = cartridge_mappings(cartridge);
-        let code = cartridge_code(cartridge);
+        let mappings = cartridge_mappings(&cartridge);
+        let code = cartridge_code(&cartridge);
         let aligned = assume_aligned_loads();
         let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &arch_gba::Gba };
         if options.index.index_out.is_some() {
@@ -175,7 +164,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 let s = selection.as_ref().ok_or("no ELF entries selected")?;
                 s.roots.iter().map(|&at|(at, s.names.get(&at).cloned().unwrap_or_default())).collect()
             } else {catalog_names.clone()};
-            let image = Image {origin:"pokeemerald ELF typed executable ROM symbols and ARM/Thumb mapping symbols; symbol extents when nonzero; readonly ELF/ROM agreement excludes cartridge header and GPIO",digest:Some(&digest),mappings:&mappings,readonly:cartridge.readonly(),
+            let image = Image {origin:"GBA cartridge ELF typed executable ROM symbols and ARM/Thumb mapping symbols; symbol extents when nonzero; readonly ELF/ROM agreement excludes cartridge header and GPIO",digest:Some(&digest),mappings:&mappings,readonly:cartridge.readonly(),
                 placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM }};
             let mut data_ranges: Vec<_> = elf.sections().filter_map(|s| {
                 let start = s.address();
@@ -190,16 +179,16 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 if let Some(last) = spans.last_mut().filter(|last| start <= last.1) { last.1 = last.1.max(end); }
                 else { spans.push((start, end)); }
             }
-            let scopes = cartridge_scopes(catalog);
+            let scopes = cartridge_scopes(&catalog);
             return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
                 decode_admission: super::DecodeAdmission { ranges: &code, scopes: &scopes },
-                image,roots,names:&catalog_names,objects:object_names(cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&spans,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},true,
-                |root, at| scoped_decode(cartridge, catalog, lifter, root, at));
+                image,roots,names:&catalog_names,objects:object_names(&cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&spans,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},true,
+                |root, at| scoped_decode(&cartridge, &catalog, lifter, root, at));
         }
-        let selection=selection.ok_or("project-only ELF inspection requires an entry or --symbol; use --index-all for all functions")?;
+        let selection = selection.ok_or("no ELF entries selected; use --symbol NAME or --entry ADDR")?;
         let scoped = super::executable::scoped_pseudo(options, callee_index.is_some());
-        let scopes = if scoped { cartridge_scopes(catalog) } else { Vec::new() };
-        return super::inspect_static(out, options, Inspection {
+        let scopes = if scoped { cartridge_scopes(&catalog) } else { Vec::new() };
+        super::inspect_static(out, options, Inspection {
             label: QUERY_LABEL, target: Target::Gba, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
             image: Image {
                 origin: QUERY_ORIGIN,
@@ -214,29 +203,10 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             local_tables: None,
             resources: None,
         }, |root, at| {
-            if scoped { scoped_decode(cartridge, catalog, lifter, root, at) }
+            if scoped { scoped_decode(&cartridge, &catalog, lifter, root, at) }
             else { cartridge.decode(at, lifter) }
-        }, true, options.assume_aligned_loads);
+        }, true, options.assume_aligned_loads)
     }
-    let validated;
-    let readonly=if let Some(cart)=&cartridge { cart.readonly() } else { validated=verified_rom(&elf,&rom)?; &validated };
-    let symbols = Symbols::read(&elf, None)?;
-    let save = Program::new(&elf, &rom, &symbols, SAVE_ROOTS, SAVE_HELPERS, &[SAVE_EXTERNAL])?;
-    let field = Program::new(&elf, &rom, &symbols, FIELD_ROOTS, &[], &[])?;
-    let origin = "pokeemerald.gba; code restricted to selected ELF symbol extents and ARM/Thumb mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
-    let index = callee_index.as_ref();
-    let image = Image { origin, digest: Some(&digest), mappings: &[], readonly,
-        placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM } };
-    if options.directional_or_specialized() {
-        return Err("select one --function or --entry with --real for directional slicing or specialization".into());
-    }
-    let json = options.format == crate::format::Format::IrJson;
-    if json { write!(out, "{{\"ir_json_version\":{},\"modules\":[", ir_report::ir_json::VERSION).map_err(|e| e.to_string())?; }
-    save.inspect(out, options, "Emerald save", image, index)?;
-    if json { out.write_all(b",").map_err(|e| e.to_string())?; }
-    field.inspect(out, options, "Emerald camera/field", image, index)?;
-    if json { out.write_all(b"]}\n").map_err(|e| e.to_string())?; }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -255,22 +225,14 @@ impl Symbol {
 }
 
 struct Symbols<'a> {
-    functions: HashMap<&'a str, Symbol>,
     mappings: Mappings,
     sampled: Vec<(&'a str, Symbol)>,
 }
 
 impl<'a> Symbols<'a> {
-    fn read(elf: &Elf<'a>, observed: Option<&BTreeSet<Address>>) -> Result<Self, String> {
-        let mut functions = HashMap::new();
+    fn read(elf: &Elf<'a>, observed: &BTreeSet<Address>) -> Result<Self, String> {
         let mut sampled = Vec::new();
         let mappings = read_mappings(elf)?;
-        let names = SAVE_ROOTS
-            .iter()
-            .chain(SAVE_HELPERS)
-            .chain(FIELD_ROOTS)
-            .copied();
-        let names = names.chain(std::iter::once(SAVE_EXTERNAL));
         for symbol in elf.symbols() {
             let Some(section) = symbol.section_index() else {
                 continue;
@@ -282,27 +244,17 @@ impl<'a> Symbols<'a> {
                         tagged_pc: symbol.address(),
                         size: symbol.size(),
                     };
-                    if let Some(observed) = observed {
-                        let start = entry.entry();
-                        let end = Address { pc: start.pc + entry.size, ..start };
-                        if observed.range(start..end).next().is_some() {
-                            let name = symbol.name().map_err(|e| format!("ELF function name: {e}"))?;
-                            sampled.push((name, entry));
-                        }
-                    } else {
-                        let raw = symbol.name_bytes().map_err(|e| format!("ELF function name: {e}"))?;
-                        if let Some(name) = names.clone().find(|name| name.as_bytes() == raw)
-                            && functions.insert(name, entry).is_some()
-                        {
-                            return Err(format!("multiple defined, sized function symbols for {name}"));
-                        }
+                    let start = entry.entry();
+                    let end = Address { pc: start.pc.saturating_add(entry.size), ..start };
+                    if observed.range(start..end).next().is_some() {
+                        let name = symbol.name().map_err(|e| format!("ELF function name: {e}"))?;
+                        sampled.push((name, entry));
                     }
                 }
                 _ => {}
             }
         }
         Ok(Self {
-            functions,
             mappings,
             sampled,
         })
@@ -317,45 +269,20 @@ struct Code<'a> {
 
 pub(super) struct Program<'a> {
     pub(super) names: BTreeMap<Address, String>,
-    roots: Vec<Address>,
     code: Vec<Code<'a>>,
 }
 
 impl<'a> Program<'a> {
-    fn new(
-        elf: &Elf<'_>,
-        rom: &'a [u8],
-        symbols: &Symbols<'_>,
-        roots: &[&str],
-        helpers: &[&str],
-        externals: &[&str],
-    ) -> Result<Self, String> {
-        let mut selected = Vec::new();
-        for &name in roots.iter().chain(helpers).chain(externals) {
-            let external = externals.contains(&name);
-            match symbols.functions.get(name) {
-                Some(&symbol) => selected.push((name, symbol, external)),
-                None if external => (),
-                None => return Err(format!("missing defined, sized function symbol for {name}")),
-            }
-        }
-        let mut program = Self::mapped(elf, rom, symbols, selected)?;
-        for &name in roots {
-            program.roots.push(symbols.functions[name].entry());
-        }
-        Ok(program)
-    }
-
     pub(super) fn for_hardware(
         elf: &Elf<'_>,
         rom: &'a [u8],
         addresses: &BTreeSet<Address>,
     ) -> Result<Self, String> {
-        let symbols = Symbols::read(elf, Some(addresses))?;
+        let symbols = Symbols::read(elf, addresses)?;
         // A non-ROM symbol may correspond to BIOS code or a RAM copy, not
         // independently available executable bytes from this image.
         let selected = symbols.sampled.iter().filter_map(|&(name, symbol)| {
-            (HEADER_END..ROM_END).contains(&symbol.entry().pc).then_some((name, symbol, false))
+            (HEADER_END..ROM_END).contains(&symbol.entry().pc).then_some((name, symbol))
         });
         Self::mapped(elf, rom, &symbols, selected)
     }
@@ -364,24 +291,19 @@ impl<'a> Program<'a> {
         elf: &Elf<'_>,
         rom: &'a [u8],
         symbols: &Symbols<'_>,
-        selected: impl IntoIterator<Item = (&'s str, Symbol, bool)>,
+        selected: impl IntoIterator<Item = (&'s str, Symbol)>,
     ) -> Result<Self, String> {
         let mut program = Self {
             names: BTreeMap::new(),
-            roots: Vec::new(),
             code: Vec::new(),
         };
         let mut extents = Vec::new();
-        for (name, symbol, external) in selected {
+        for (name, symbol) in selected {
             let entry = symbol.entry();
             let Address { pc, context: mode } = entry;
             let end = pc + symbol.size;
             if program.names.insert(entry, name.to_owned()).is_some() {
                 return Err(format!("multiple named function entries at {pc:#010x}"));
-            }
-            // External symbols label diagnostics, but never authorize a decode.
-            if external {
-                continue;
             }
             let section = elf
                 .section_by_index(symbol.section)
@@ -476,26 +398,6 @@ impl<'a> Program<'a> {
             len: range.bytes.len() as u64,
         }).collect()
     }
-
-    fn inspect(
-        &self, out: &mut impl Write, options: &Options, label: &str,
-        image: Image<'_>, index: Option<&CalleeIndex>,
-    ) -> Result<(), String> {
-        let mappings = self.mappings();
-        let aligned = assume_aligned_loads();
-        let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &arch_gba::Gba };
-        super::inspect(out, options, Inspection {
-            label, target: Target::Gba, abi: &AAPCS, names: &self.names, roots: &self.roots,
-            image: Image { mappings: &mappings, ..image },
-            decode_admission: None,
-            initial_data: &[],
-            frame: FrameContract::AbiPrivateLocals,
-            index,
-            starts: &|_| false,
-            local_tables: None,
-            resources: None,
-        }, |address| self.decode(address, lifter), true)
-    }
 }
 
 #[cfg(test)]
@@ -523,7 +425,6 @@ mod tests {
         };
         let program = Program {
             names: BTreeMap::new(),
-            roots: vec![start],
             code: vec![Code {
                 start,
                 entry: start,

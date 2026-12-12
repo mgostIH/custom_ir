@@ -98,6 +98,15 @@ impl Selectors {
         }, |pc| FunctionLabel(&names, self.name_at(pc), pc).to_string())
     }
 
+    pub(crate) fn list_functions(&self, index: &Index, project: Option<&ir_analysis::project::Project>,
+        options: super::QueryOptions<'_>, out: impl Write,
+    ) -> Result<(), String> {
+        let mut names = index.query_names(project, None);
+        names.sidecar = options.overlay;
+        super::lookup::list_functions(&names, (0..self.body_count()).map(|slot| self.body(slot)), options.json, out)
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn render_function(
         &self, index: &Index, entry: Pc, body: Option<&FunctionSummary>,
         hardware: Option<HardwareNames<'_>>, json: bool, out: &mut impl Write,

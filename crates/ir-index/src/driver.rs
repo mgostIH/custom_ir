@@ -111,9 +111,9 @@ macro_rules! query_usage {
         --callers TARGET | --callees TARGET | --function TARGET\n      \
         --xrefs TARGET | --refs-from FUNC | --call-sites TARGET\n      \
         TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
+        --list-functions           List indexed functions by entry address\n    \
         --function TARGET          One function's recorded signature, effects, accesses and failure\n      \
-        --address TARGET | --symbol TARGET  Aliases for --function\n      \
-        --format text|json         JSON for --function, --explain-unknown, or the --selector-breakdown alone\n      \
+        --format text|json         Structured output for supported queries (including --list-functions)\n      \
         --include-local            Show non-call transfers (only with --callees)\n    \
         --transitive-effects TARGET  Footprint below TARGET along proved direct calls: reachable functions,\n                                   \
         transfers not followed, effect sources, touched globals, pointer cells and tables\n    \
@@ -418,7 +418,7 @@ impl IndexOptions {
                         return Err(format!("repeated {flag}"));
                     }
                 }
-                "--stats" | "--failures" | "--unknown-causes" => result.queries.push((flag.into(), None)),
+                "--stats" | "--failures" | "--unknown-causes" | "--list-functions" => result.queries.push((flag.into(), None)),
                 "--open-only" => result.witnesses.open_only = true,
                 "--indirect-tables" | "--indirect-sites" => {
                     let selector = if args.peek().is_some_and(|next| !next.to_string_lossy().starts_with('-')) {
@@ -502,21 +502,6 @@ impl IndexOptions {
                 }
             }
         }
-        if build != result.index_out.is_some() {
-            return Err("--index-all and --index-out FILE must be specified together".into());
-        }
-        if !build && result.private_stack_values {
-            return Err("--index-private-stack-values requires --index-all".into());
-        }
-        if !build && result.profile_out.is_some() {
-            return Err("--profile-out requires --index-all".into());
-        }
-        if !build && (result.reusable || result.reuse_index.is_some()) {
-            return Err("--index-reusable and --reuse-index require --index-all".into());
-        }
-        if !build && result.jobs.is_some() {
-            return Err("--jobs requires --index-all".into());
-        }
         // A live root-only listing uses the snapshot for presentation, not as the command source.
         if result.queries.is_empty() && rest.iter().any(|arg| arg == "--root-only")
             && rest.iter().any(|arg| matches!(arg.to_str(), Some("--real" | "--rom" | "--fixture" | "--elf" | "--pe")))
@@ -540,13 +525,47 @@ impl IndexOptions {
                 };
                 rest.drain(at..at + 2);
                 if result.json && (result.queries.is_empty() || !result.queries.iter().all(|(flag, _)| supports_json(flag, result.witnesses))) {
-                    return Err("--format json requires --function, --find, --explain-unknown, --xrefs, --refs-from, \
-                        --call-sites, --global-struct, or --who-touches with --selector-breakdown".into());
+                    return Err("--format json requires --function, --list-functions, --find, --explain-unknown, --xrefs, \
+                        --refs-from, --call-sites, --global-struct, or --who-touches with --selector-breakdown".into());
                 }
             }
-            if let Some(other) = build.then_some("--index-all").or_else(|| rest.first().map(|arg| arg.to_str().unwrap_or("a non-UTF-8 argument"))) {
-                return Err(format!("an index query reads a stored snapshot and takes no lifting, indexing or display option ({other})"));
+            let indexing = [
+                (build, "--index-all"), (result.index_out.is_some(), "--index-out"),
+                (result.private_stack_values, "--index-private-stack-values"), (result.profile_out.is_some(), "--profile-out"),
+                (result.reusable, "--index-reusable"), (result.reuse_index.is_some(), "--reuse-index"), (result.jobs.is_some(), "--jobs"),
+            ];
+            if let Some(other) = indexing.into_iter().find_map(|(set, option)| set.then_some(option))
+                .or_else(|| rest.first().map(|arg| arg.to_str().unwrap_or("a non-UTF-8 argument")))
+            {
+                if matches!(other, "--index-all" | "--index-out" | "--index-private-stack-values" | "--profile-out"
+                    | "--index-reusable" | "--reuse-index" | "--jobs" | "--real" | "--rom" | "--fixture" | "--elf" | "--pe"
+                    | "--n64" | "--hardware" | "--checkout" | "--base" | "--entry" | "--arm" | "--thumb"
+                    | "--dossier" | "--emit-ir" | "--export-ir" | "--include-initial-data" | "--index" | "--index-exports"
+                    | "--index-sat-indirect" | "--index-seed-parameter-tables" | "--link" | "--max-functions"
+                    | "--assume-aligned-loads" | "--assume-default-mxcsr" | "--immutable-boot-payload"
+                    | "--mem2reg" | "--pseudo-strict" | "--root-only" | "--slice" | "--slice-from" | "--slice-only" | "--slice-to"
+                    | "--smt-prune" | "--specialize" | "--summary-only" | "--use-summaries" | "--verbose" | "--view")
+                {
+                    return Err(format!("an index query reads a stored snapshot and takes no lifting, indexing or display option ({other})"));
+                }
+                return Err(if other.starts_with('-') { format!("unknown option {other}") }
+                    else { format!("unexpected argument {other} to index query") });
             }
+        }
+        if build != result.index_out.is_some() {
+            return Err("--index-all and --index-out FILE must be specified together".into());
+        }
+        if !build && result.private_stack_values {
+            return Err("--index-private-stack-values requires --index-all".into());
+        }
+        if !build && result.profile_out.is_some() {
+            return Err("--profile-out requires --index-all".into());
+        }
+        if !build && (result.reusable || result.reuse_index.is_some()) {
+            return Err("--index-reusable and --reuse-index require --index-all".into());
+        }
+        if !build && result.jobs.is_some() {
+            return Err("--jobs requires --index-all".into());
         }
         if result.query_index.is_none() && !result.queries.is_empty() {
             // `--function` is the query most often meant as a selector of what to lift.
