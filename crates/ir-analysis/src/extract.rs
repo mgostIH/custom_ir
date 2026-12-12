@@ -46,6 +46,7 @@ pub(crate) struct ExtractContext<'a> {
     pub call_tokens: &'a CallTokens,
     pub stateful: Option<&'a BTreeMap<BlockId, StatefulCall>>,
     pub canonical_blocks: Option<&'a [BlockId]>,
+    pub canonical_insts: Option<&'a [Vec<usize>]>,
     /// Code-pointer facts of an index's catalog; `None` marks no constant as code.
     pub code: Option<&'a CodeFacts<'a>>,
 }
@@ -779,13 +780,15 @@ struct Sources<'a> {
     function: Address,
     provenance: Option<&'a Provenance>,
     canonical_blocks: Option<&'a [BlockId]>,
+    canonical_insts: Option<&'a [Vec<usize>]>,
 }
 
 impl Sources<'_> {
     fn at(self, site: Site) -> Witnesses {
         let canonical = self.canonical_blocks.map_or(site, |blocks| match site {
             Site::Term(block) => Site::Term(blocks[block.0 as usize]),
-            Site::Inst(block, idx) => Site::Inst(blocks[block.0 as usize], idx),
+            Site::Inst(block, idx) => Site::Inst(blocks[block.0 as usize],
+                self.canonical_insts.map_or(idx, |indices| indices[block.0 as usize][idx])),
         });
         Witnesses::at_origin(self.function, site, canonical, self.provenance)
     }
@@ -1286,7 +1289,7 @@ pub(crate) fn extract(
     abi: &Abi<'_>,
     known: &BTreeMap<Address, Interface>,
     frame: &Frame,
-    ExtractContext { indexed, ranges, immutable_literals, call_tokens, stateful, canonical_blocks, code }: ExtractContext<'_>,
+    ExtractContext { indexed, ranges, immutable_literals, call_tokens, stateful, canonical_blocks, canonical_insts, code }: ExtractContext<'_>,
     provenance: Option<&Provenance>,
 ) -> Local {
     let mut x = Extract {
@@ -1297,7 +1300,7 @@ pub(crate) fn extract(
         register_widths: BTreeMap::new(),
         widths: BTreeMap::new(),
         facts: BTreeMap::new(),
-        sources: Sources { function: key, provenance, canonical_blocks },
+        sources: Sources { function: key, provenance, canonical_blocks, canonical_insts },
         pointer_width: abi.pointer_width,
         pointer_displacement: abi.pointer_displacement,
         mem: vec![],
@@ -1678,6 +1681,7 @@ mod tests {
                 call_tokens: &CallTokens::default(),
                 stateful: None,
                 canonical_blocks: Some(&sliced.canonical_blocks),
+                canonical_insts: None,
                 code: None,
             },
             Some(&sliced.provenance),

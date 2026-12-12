@@ -713,9 +713,17 @@ impl Effects {
     /// Name this function's own witness sites by `blocks[n]` instead of block
     /// `n`: a summary of a sliced body, in the numbering of the whole one.
     pub fn relabel_leaf_blocks(&mut self, function: Address, blocks: &[BlockId]) {
+        self.relabel_leaf_sites(function, blocks, None);
+    }
+
+    pub(crate) fn relabel_leaf_sites(&mut self, function: Address, blocks: &[BlockId], insts: Option<&[Vec<usize>]>) {
         self.parameter_accesses = std::mem::take(&mut self.parameter_accesses).into_iter().map(|(mut access, distance)| {
-            if access.leaf.function == function && let Some(block) = blocks.get(access.leaf.site.0 as usize) {
-                access.leaf.site.0 = block.0;
+            let (block, inst) = access.leaf.site;
+            if access.leaf.function == function && let Some(mapped) = blocks.get(block as usize) {
+                access.leaf.site.0 = mapped.0;
+                if let Some(insts) = insts {
+                    access.leaf.site.1 = insts[block as usize][inst as usize] as u32;
+                }
             }
             (access, distance)
         }).collect();

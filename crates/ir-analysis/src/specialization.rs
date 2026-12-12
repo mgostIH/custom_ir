@@ -2,6 +2,7 @@
 use crate::{
     extract::destination,
     frame::Frame,
+    model::{AccessKind, Field},
     module::{self, AnalysisTimes, Scheme},
     timing::Timer,
     value::{self, AbsVal, ValueAnalysis},
@@ -270,6 +271,219 @@ fn mark_possible_constants(f: &Function, abi: &Abi<'_>, calls: &mut [Call]) -> b
     may_prove_later
 }
 
+/// A scheduling slice from effective addresses and computed call operands.
+/// Register reads may depend on any local write; the guarded analysis, not
+/// this backward walk, establishes which values actually reach a Select.
+#[derive(Default)]
+struct SelectUses<'a> {
+    defs: HashMap<ValueId, (Site, &'a Inst)>,
+    sites: BTreeSet<Site>,
+}
+
+impl<'a> SelectUses<'a> {
+    fn new(f: &'a Function) -> Self {
+        let mut out = Self::default();
+        if !f.blocks.iter().flat_map(|b| &b.insts).any(|i| i.op == Op::Select) {
+            return out;
+        }
+        let mut pending = Vec::new();
+        let mut writes = HashMap::<RegId, Vec<&Operand>>::new();
+        let mut incoming = HashMap::<ValueId, Vec<&Operand>>::new();
+        for (i, block) in f.blocks.iter().enumerate() {
+            let id = BlockId(i as u32);
+            for (at, inst) in block.insts.iter().enumerate() {
+                for result in &inst.results {
+                    out.defs.insert(result.id, (Site::Inst(id, at), inst));
+                }
+                if matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_)) {
+                    pending.push(&inst.args[0]);
+                } else if let Op::WriteReg(reg, _) = inst.op {
+                    writes.entry(reg).or_default().push(&inst.args[0]);
+                }
+            }
+            if let Term::Call { context, target, .. } = &block.term {
+                pending.extend([context, target]);
+            }
+            for edge in block.term.edges() {
+                for (param, arg) in f.blocks[edge.block.0 as usize].params.iter().zip(&edge.args) {
+                    incoming.entry(param.id).or_default().push(arg);
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        while let Some(operand) = pending.pop() {
+            let Operand::Value(id) = *operand else { continue };
+            if !seen.insert(id) { continue; }
+            if let Some(&(site, inst)) = out.defs.get(&id) {
+                if inst.op == Op::Select {
+                    out.sites.insert(site);
+                }
+                if let Op::ReadReg(reg, _) = inst.op && let Some(writes) = writes.remove(&reg) {
+                    pending.extend(writes);
+                }
+                // A load's address is already a root. Its payload can also
+                // feed the condition or an arm through the SSA use chain.
+                pending.extend(&inst.args);
+            } else if let Some(args) = incoming.remove(&id) {
+                pending.extend(args);
+            }
+        }
+        out
+    }
+
+    fn resolved(&self, f: &Function, base: &ValueAnalysis, guarded: &ValueAnalysis) -> BTreeMap<Site, usize> {
+        self.sites.iter().filter_map(|&site| {
+            let Site::Inst(block, at) = site else { unreachable!() };
+            let inst = &f.blocks[block.0 as usize].insts[at];
+            let [cond, yes, no] = inst.args.as_slice() else { unreachable!("verified select") };
+            if yes == no || !base.reachable(block) || singleton(base, block, cond).is_some() {
+                return None;
+            }
+            Some((site, if singleton(guarded, block, cond)? == 0 { 2 } else { 1 }))
+        }).collect()
+    }
+
+    /// Peel native-width additions/subtractions of known constants. Keeping
+    /// an SSA root rather than guessing register or memory aliases lets us
+    /// prove unequal displacements without assuming any concrete base.
+    fn affine<'b>(&'b self, mut operand: &'b Operand, block: BlockId, base: &ValueAnalysis) -> (Option<ValueId>, u64) {
+        let mut offset = 0u64;
+        // Bound this per-use test even when many accesses share a long chain.
+        for _ in 0..16 {
+            if let Some(value) = singleton(base, block, operand) {
+                return (None, offset.wrapping_add(value));
+            }
+            let Operand::Value(id) = *operand else { return (None, offset) };
+            let Some(&(_, inst)) = self.defs.get(&id) else { return (Some(id), offset) };
+            let step = match (&inst.op, inst.args.as_slice()) {
+                (Op::Binary(Binary::Add | Binary::Sub), [lhs, rhs]) => {
+                    if let Some(delta) = singleton(base, block, rhs) {
+                        Some((lhs, if inst.op == Op::Binary(Binary::Sub) { delta.wrapping_neg() } else { delta }))
+                    } else if inst.op == Op::Binary(Binary::Add) {
+                        singleton(base, block, lhs).map(|delta| (rhs, delta))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some((next, delta)) = step else { return (Some(id), offset) };
+            offset = offset.wrapping_add(delta);
+            operand = next;
+        }
+        match operand {
+            Operand::Value(id) => (Some(*id), offset),
+            Operand::Imm(bits) => (None, offset.wrapping_add(bits.low_u64())),
+        }
+    }
+
+    /// Proof candidates for a changed projected argument field. Recognize
+    /// entry-relative addresses, not arbitrary SSA roots or local frame slots.
+    fn argument_fields(
+        &self, f: &Function, abi: &Abi<'_>, base: &ValueAnalysis, choices: &BTreeMap<Site, usize>,
+    ) -> BTreeSet<((RegId, Field), (RegId, Field))> {
+        let mut fields = BTreeSet::new();
+        if choices.is_empty() || f.blocks.iter().any(|b| b.term.edges().any(|e| e.block == BlockId(0))) {
+            return fields;
+        }
+        let mut written = BTreeSet::new();
+        let mut roots = HashMap::new();
+        for inst in &f.blocks[0].insts {
+            if let Op::ReadReg(reg, width) = inst.op
+                && width == abi.pointer_width && abi.args.contains(&reg)
+                && reg != abi.stack_pointer && !written.contains(&reg)
+            {
+                roots.insert(inst.results[0].id, reg);
+            } else if let Op::WriteReg(reg, _) = inst.op {
+                written.insert(reg);
+            } else if clobbers_registers(&inst.op) {
+                break;
+            }
+        }
+        let arms = |root| {
+            let &(site, select) = self.defs.get(&root)?;
+            let Site::Inst(at, _) = site else { unreachable!() };
+            let &arm = choices.get(&site)?;
+            Some([self.affine(&select.args[arm], at, base), self.affine(&select.args[3 - arm], at, base)])
+        };
+        for (i, block) in f.blocks.iter().enumerate() {
+            let id = BlockId(i as u32);
+            for inst in &block.insts {
+                let (access, kind) = if let Op::ReadMem(access) = inst.op {
+                    (access, AccessKind::Load)
+                } else if let Op::WriteMem(access) = inst.op {
+                    (access, AccessKind::Store)
+                } else {
+                    continue;
+                };
+                let address = &inst.args[0];
+                let width = abi.pointer_width;
+                if width.bits() > 64 || base.operand(id, address).is_none_or(|value| value.width() != width) { continue; }
+                let (Some(root), bias) = self.affine(address, id, base) else { continue; };
+                let candidate = arms(root).or_else(|| {
+                    let &(_, offset) = self.defs.get(&root)?;
+                    let Op::Binary(Binary::Add | Binary::Sub) = offset.op else { return None };
+                    for side in 0..=usize::from(offset.op == Op::Binary(Binary::Add)) {
+                        let (Some(base_root), base_bias) = self.affine(&offset.args[side], id, base) else { continue; };
+                        let (Some(index), index_bias) = self.affine(&offset.args[1 - side], id, base) else { continue; };
+                        if let Some([(None, chosen), (None, excluded)]) = arms(index) {
+                            let at = |delta: u64| {
+                                let delta = delta.wrapping_add(index_bias);
+                                let delta = if offset.op == Op::Binary(Binary::Sub) { delta.wrapping_neg() } else { delta };
+                                (Some(base_root), base_bias.wrapping_add(delta))
+                            };
+                            return Some([at(chosen), at(excluded)]);
+                        }
+                    }
+                    None
+                });
+                let Some([chosen, excluded]) = candidate else { continue; };
+                let field = |(root, offset): (Option<ValueId>, u64)| {
+                    let &reg = roots.get(&root?)?;
+                    let shift = 64 - width.bits();
+                    let offset = ((offset.wrapping_add(bias) << shift) as i64) >> shift;
+                    Some((reg, Field { offset, ..Field::observed(access.width, access.endian, kind) }))
+                };
+                if let Some((chosen, excluded)) = field(chosen).zip(field(excluded)) && chosen != excluded {
+                    fields.insert((chosen, excluded));
+                }
+            }
+        }
+        fields
+    }
+
+    fn direct_calls(
+        &self, f: &Function, base: &ValueAnalysis, guarded: &ValueAnalysis, choices: &BTreeMap<Site, usize>,
+        imported: impl Fn(Address) -> bool,
+    ) -> BTreeMap<BlockId, (Bits, Bits)> {
+        if choices.is_empty() { return BTreeMap::new(); }
+        let constant = |values: &ValueAnalysis, id, arg| {
+            let value = values.operand(id, arg)?;
+            Some(Bits::from_u64(value.width(), singleton(values, id, arg)?))
+        };
+        let depends = |arg, id| self.affine(arg, id, base).0
+            .and_then(|value| self.defs.get(&value)).is_some_and(|(site, _)| choices.contains_key(site));
+        f.blocks.iter().enumerate().filter_map(|(i, block)| {
+            let id = BlockId(i as u32);
+            let Term::Call { context, target, .. } = &block.term else { return None };
+            if !(depends(context, id) || depends(target, id))
+                || (singleton(base, id, context).is_some() && singleton(base, id, target).is_some())
+            {
+                return None;
+            }
+            let c = constant(guarded, id, context)?;
+            let t = constant(guarded, id, target)?;
+            let address = Address { context: ContextId(c.low_u64() as u32), pc: t.low_u64() };
+            imported(address).then_some((id, (c, t)))
+        }).collect()
+    }
+}
+
+fn singleton(values: &ValueAnalysis, block: BlockId, operand: &Operand) -> Option<u64> {
+    let (low, high) = values.operand(block, operand)?.unsigned()?;
+    (low == high).then_some(low)
+}
+
 /// What a body's calls pass in the lanes they may pass constants in (see
 /// [`Catalog::prescan`]), read before planning knows which lanes it wants.
 pub struct Prescan {
@@ -293,11 +507,13 @@ impl Catalog {
         let mut out = Self::default();
         if abi.args.is_empty() || f.blocks.len() > MAX_BLOCKS
             || f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > MAX_OPS
-            || !f.blocks.iter().any(|b| matches!(b.term, Term::BranchIf { .. }) || destination(&b.term).is_some())
+            || !f.blocks.iter().any(|b| matches!(b.term, Term::BranchIf { .. } | Term::Call { .. })
+                || b.insts.iter().any(|i| i.op == Op::Select))
             || verify(f).is_err()
         {
             return out;
         }
+        let selects = SelectUses::new(f);
         let mut defs = HashMap::<ValueId, Mask>::new();
         let mut regs = HashMap::<RegId, Mask>::new();
         let deps = |defs: &HashMap<ValueId, Mask>, arg: &Operand| match arg {
@@ -341,6 +557,11 @@ impl Catalog {
         for (i, block) in f.blocks.iter().enumerate() {
             if let Term::BranchIf { cond, .. } = &block.term {
                 out.branches |= deps(&defs, cond);
+            }
+            for (at, inst) in block.insts.iter().enumerate() {
+                if selects.sites.contains(&Site::Inst(BlockId(i as u32), at)) {
+                    out.branches |= deps(&defs, &inst.args[0]);
+                }
             }
             if let Some(target) = destination(&block.term) {
                 let mut forwarded = [0; Mask::BITS as usize];
@@ -611,11 +832,19 @@ pub struct Slice {
     pub function: Function,
     pub provenance: Provenance,
     pub canonical_blocks: Vec<BlockId>,
+    canonical_insts: Option<Vec<Vec<usize>>>,
 }
 
 /// Same operations/SSA names as canonical L1, with only proven-impossible CFG
 /// edges removed. No branch targets are decoded or inferred by this operation.
 pub fn slice(f: &Function, values: &ValueAnalysis, source: &Provenance) -> Option<Slice> {
+    slice_impl(f, values, source, &BTreeMap::new(), &BTreeMap::new())
+}
+
+fn slice_impl(
+    f: &Function, values: &ValueAnalysis, source: &Provenance,
+    choices: &BTreeMap<Site, usize>, direct: &BTreeMap<BlockId, (Bits, Bits)>,
+) -> Option<Slice> {
     let mut mapped = vec![None; f.blocks.len()];
     let mut reachable = vec![[false; 2]; f.blocks.len()];
     let mut pending = vec![0];
@@ -635,8 +864,37 @@ pub fn slice(f: &Function, values: &ValueAnalysis, source: &Provenance) -> Optio
         }
     }
     let mut blocks = Vec::with_capacity(pending.len());
+    let mut aliases = HashMap::<ValueId, Operand>::new();
+    let mut canonical_insts = (!choices.is_empty()).then(|| Vec::with_capacity(pending.len()));
+    let substitute = |operand: &mut Operand, aliases: &HashMap<ValueId, Operand>| {
+        if let Operand::Value(id) = operand && let Some(alias) = aliases.get(id) {
+            *operand = alias.clone();
+        }
+    };
     for &i in &pending {
         let mut b = f.blocks[i].clone();
+        let id = BlockId(i as u32);
+        if let Some(sites) = &mut canonical_insts {
+            let mut indices = Vec::with_capacity(b.insts.len());
+            let mut at = 0;
+            // Breadth-first block order visits dominators before uses, so
+            // each alias can be flattened as soon as its definition is seen.
+            b.insts.retain_mut(|inst| {
+                let old = at;
+                at += 1;
+                if let Some(&arm) = choices.get(&Site::Inst(id, old)) {
+                    let mut selected = inst.args[arm].clone();
+                    substitute(&mut selected, &aliases);
+                    aliases.insert(inst.results[0].id, selected);
+                    false
+                } else {
+                    for arg in &mut inst.args { substitute(arg, &aliases); }
+                    indices.push(old);
+                    true
+                }
+            });
+            sites.push(indices);
+        }
         if let Term::BranchIf { yes, no, .. } = &b.term {
             b.term = match reachable[i] {
                 [true, false] => Term::Jump(yes.clone()),
@@ -645,30 +903,75 @@ pub fn slice(f: &Function, values: &ValueAnalysis, source: &Provenance) -> Optio
                 [true, true] => b.term,
             };
         }
+        if let Some((c, t)) = direct.get(&id) {
+            let Term::Call { context, target, .. } = &mut b.term else { unreachable!() };
+            *context = Operand::Imm(c.clone());
+            *target = Operand::Imm(t.clone());
+        }
+        b.term.visit_operands_mut(|arg| substitute(arg, &aliases));
         for edge in b.term.edges_mut() { edge.block = mapped[edge.block.0 as usize]?; }
         blocks.push(b);
     }
-    let provenance = source.iter().filter_map(|(&site, bundle)| {
-        let site = match site {
-            Site::Term(block) => Site::Term((*mapped.get(block.0 as usize)?)?),
-            Site::Inst(block, i) => {
-                let old = block.0 as usize;
-                f.blocks.get(old)?.insts.get(i)?;
-                Site::Inst(mapped[old]?, i)
+    if let Some(sites) = &mut canonical_insts {
+        // A Select evaluates operands already computed by the eager IR.
+        // Neither the normal memory contract nor a known load value permits
+        // dropping that load: its access, ordering and faults still matter.
+        // Only unused, total pure operations can go away.
+        let mut defs = HashMap::new();
+        let mut pending = Vec::new();
+        let mut mark = |arg: &Operand| { if let Operand::Value(id) = *arg { pending.push(id); } };
+        for block in &blocks {
+            block.term.visit_operands(&mut mark);
+            for inst in &block.insts {
+                if inst.op.is_total_pure() {
+                    for result in &inst.results { defs.insert(result.id, inst); }
+                } else {
+                    inst.args.iter().for_each(&mut mark);
+                }
             }
-        };
-        Some((site, bundle.clone()))
-    }).collect();
+        }
+        let mut live = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if live.insert(id) && let Some(inst) = defs.get(&id) {
+                pending.extend(inst.args.iter().filter_map(|arg| match arg { Operand::Value(id) => Some(*id), _ => None }));
+            }
+        }
+        for (block, sites) in blocks.iter_mut().zip(sites) {
+            let mut keep = Vec::with_capacity(block.insts.len());
+            let mut old = sites.iter().copied();
+            block.insts.retain(|inst| {
+                let at = old.next().expect("instruction site");
+                let used = !inst.op.is_total_pure() || inst.results.iter().any(|result| live.contains(&result.id));
+                if used { keep.push(at); }
+                used
+            });
+            *sites = keep;
+        }
+    }
+    let mut provenance = Provenance::new();
+    for (new, &old) in pending.iter().enumerate() {
+        let new_id = BlockId(new as u32);
+        let old_id = BlockId(old as u32);
+        if let Some(bundle) = source.get(&Site::Term(old_id)) {
+            provenance.insert(Site::Term(new_id), bundle.clone());
+        }
+        for at in 0..blocks[new].insts.len() {
+            let canonical = canonical_insts.as_ref().map_or(at, |insts| insts[new][at]);
+            if let Some(bundle) = source.get(&Site::Inst(old_id, canonical)) {
+                provenance.insert(Site::Inst(new_id, at), bundle.clone());
+            }
+        }
+    }
     let function = Function { name: f.name.clone(), params: f.params.clone(), returns: f.returns.clone(), blocks };
     let canonical_blocks = pending.into_iter().map(|i| BlockId(i as u32)).collect();
-    Some(Slice { function, provenance, canonical_blocks })
+    Some(Slice { function, provenance, canonical_blocks, canonical_insts })
 }
 
 /// What the entry values of the argument registers can decide in `f`.
 #[derive(Clone, Copy)]
 struct Deciding {
-    /// Lanes a branch condition, or a register selecting a callee's summary,
-    /// may be computed from.
+    /// Lanes a branch or relevant Select condition, or a register selecting
+    /// a callee's summary, may be computed from.
     lanes: Mask,
     /// Of those, the lanes whose decision also takes a value read from memory.
     with_loads: Mask,
@@ -685,6 +988,7 @@ struct Deciding {
 /// selects no other summary. Only a filter: it never admits a variant.
 fn deciding<I: Iterator<Item = RegId>>(
     f: &Function, abi: &Abi<'_>, keeps: &value::Preserves<'_>, reloads: &BTreeSet<Site>, selectors: impl Fn(Address) -> I,
+    select_uses: &SelectUses<'_>,
     returns: Option<&dyn value::Returns>,
 ) -> Deciding {
     type Taint = u32;
@@ -702,6 +1006,10 @@ fn deciding<I: Iterator<Item = RegId>>(
     entries[0] = Some(abi.args.iter().take(Mask::BITS as usize).enumerate().map(|(n, &reg)| (reg, 1 << n)).collect());
     let mut defs = HashMap::<ValueId, Taint>::new();
     let (mut stored, mut decided, mut loaded): (Taint, Taint, Taint) = (0, 0, 0);
+    let mut decide = |bits: Taint| {
+        decided |= bits;
+        if bits & LOADED != 0 { loaded |= bits; }
+    };
     // Every set only grows, each within the lanes: the sweeps end.
     loop {
         let mut changed = false;
@@ -709,6 +1017,9 @@ fn deciding<I: Iterator<Item = RegId>>(
             let Some(mut regs) = entries[i].clone() else { continue };
             for (at, inst) in block.insts.iter().enumerate() {
                 let mut bits = inst.args.iter().fold(0, |bits, arg| bits | deps(&defs, arg));
+                if select_uses.sites.contains(&Site::Inst(BlockId(i as u32), at)) {
+                    decide(deps(&defs, &inst.args[0]));
+                }
                 match inst.op {
                     Op::ReadReg(reg, _) => bits |= regs.get(&reg).copied().unwrap_or_default(),
                     Op::WriteReg(reg, _) => { regs.insert(reg, bits); }
@@ -725,10 +1036,6 @@ fn deciding<I: Iterator<Item = RegId>>(
                     changed |= add(defs.entry(result.id).or_default(), bits);
                 }
             }
-            let mut decide = |bits: Taint| {
-                decided |= bits;
-                if bits & LOADED != 0 { loaded |= bits; }
-            };
             if let Term::BranchIf { cond, .. } = &block.term {
                 decide(deps(&defs, cond));
             }
@@ -832,8 +1139,9 @@ pub fn build(
         .and_then(|callee| imports.get(&callee)).is_some_and(|callee| callee.preserves(tokens.bit(term), reg));
     let wanted = BTreeSet::from([addr]);
     let reloads = stack.map(|frame| value::private_reloads(f, context.abi, frame, Some(&keeps))).unwrap_or_default();
+    let select_uses = SelectUses::new(f);
     let deciding = deciding(f, context.abi, &keeps, &reloads,
-        |target| imports.get(&target).into_iter().flat_map(|scheme| scheme.variant_keys().map(|key| key.reg)), None);
+        |target| imports.get(&target).into_iter().flat_map(|scheme| scheme.variant_keys().map(|key| key.reg)), &select_uses, None);
     if !demand.keys().any(|key| deciding.lanes & lane(context.abi, key.reg) != 0) {
         return installed;
     }
@@ -847,7 +1155,7 @@ pub fn build(
         let limit = MAX_SOLVE_NODES.min(MAX_HELD_NODES - built);
         if limit == 0 { break; }
         if deciding.lanes & lane(context.abi, key.reg) == 0 { continue; }
-        let slice = {
+        let (slice, fields) = {
             let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
             if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
                 Op::ReadReg(reg, width) | Op::WriteReg(reg, width) if reg == key.reg && width != key.width))
@@ -855,14 +1163,20 @@ pub fn build(
                 continue;
             }
             let Ok(values) = context.analyze_proven(f, Some(key), stack, Some(&keeps), None) else { continue };
-            if !discriminates(f, &base, &values) && !f.blocks.iter().enumerate().any(|(i, b)| {
-                let id = BlockId(i as u32);
-                destination(&b.term).and_then(|a| imports.get(&a))
-                    .is_some_and(|s| s.applies(&values, id) && !s.applies(&base, id))
-            }) {
+            let choices = select_uses.resolved(f, &base, &values);
+            let direct = select_uses.direct_calls(f, &base, &values, &choices,
+                |target| imports.get(&target).is_some_and(|scheme| !scheme.withheld()));
+            let decision = discriminates(f, &base, &values) || !direct.is_empty()
+                || f.blocks.iter().enumerate().any(|(i, b)| {
+                    let id = BlockId(i as u32);
+                    destination(&b.term).and_then(|a| imports.get(&a))
+                        .is_some_and(|s| s.applies(&values, id) && !s.applies(&base, id))
+                });
+            let fields = if decision { BTreeSet::new() } else { select_uses.argument_fields(f, context.abi, &base, &choices) };
+            if !decision && fields.is_empty() {
                 continue;
             }
-            let Some(slice) = slice(f, &values, source) else { continue };
+            let Some(slice) = slice_impl(f, &values, source, &choices, &direct) else { continue };
             // Intra-SCC calls have no independently solved scheme. A guard may
             // specialize a generic SCC member only by ruling out all such calls.
             if slice.function.blocks.iter().any(|block|
@@ -870,7 +1184,7 @@ pub fn build(
             {
                 continue;
             }
-            slice
+            (slice, fields)
         };
         let fs = BTreeMap::from([(addr, slice.function)]);
         let provenance = BTreeMap::from([(addr, slice.provenance)]);
@@ -880,11 +1194,17 @@ pub fn build(
         let result = module::analyze_region(&fs, context.abi, limit, &provenance, context.image,
             module::Region {
                 imports, wanted: &wanted, exports: &mut variants, times, frame_contract: frame.contract(),
-                guard: Some(export.guard(key, &slice.canonical_blocks, private_stack_values)), counts,
+                guard: Some(export.guard(key, &slice.canonical_blocks, private_stack_values)
+                    .with_canonical_insts(slice.canonical_insts.as_deref())), counts,
                 code, footprint_only: false,
             });
         counts.kernel_solve += times.kernel_solve - kernel_before;
-        if result.is_ok() && let Some(scheme) = variants.remove(&addr) {
+        let improves = |analysis: &crate::Analysis| {
+            let field = |(reg, label)| analysis.signatures[&addr].inputs.get(&reg)
+                .is_some_and(|node| analysis.types.get(node.0).is_some_and(|ty| ty.field(&label).is_some()));
+            fields.is_empty() || fields.iter().any(|&(chosen, excluded)| field(chosen) && !field(excluded))
+        };
+        if result.as_ref().is_ok_and(improves) && let Some(scheme) = variants.remove(&addr).filter(|scheme| !scheme.withheld()) {
             let nodes = export.install(key, scheme);
             built += nodes;
             installed.push((key, nodes));
@@ -907,9 +1227,8 @@ const MAX_FOOTPRINT_NODES: usize = 100_000;
 /// constant that prunes the body may have one; the type variants' key bound
 /// mostly admits the constants of registers that select nothing.
 const MAX_FOOTPRINTS: usize = 128;
-/// Requested constants of one register tried without any ruling out a branch
-/// before the rest are skipped. A register a branch reads decides it for
-/// nearly every constant; one that is only dereferenced decides it for none.
+/// Requests of one register tried without finding a refinement before the
+/// rest are skipped.
 const MAX_IDLE_CONSTANTS: usize = 8;
 
 /// What a footprint variant is summarized against.
@@ -934,9 +1253,9 @@ pub struct Footprints<'a> {
 /// a summary sliced that way says so ([`crate::effects::Effects::guarded`]),
 /// and so does every summary that uses it.
 ///
-/// No summary is built without a change in branch reachability, a callee
-/// selection, or (for ranges) an address or result operand; the rest of the
-/// effect summarizer's checks and budgets still apply.
+/// In the absence of a branch or callee decision, a newly resolved Select
+/// must improve the reported memory footprint. Ranges can also sharpen
+/// address or return operands without a change in branch or Select decisions.
 pub fn footprints(
     Build { addr, function: f, source, context, frame, private_stack_values, demand, imports, code }: Build<'_, '_>,
     export: &Scheme,
@@ -959,8 +1278,9 @@ pub fn footprints(
     // Callee summaries are finished here: a branch on what one returns is decided as the region analysis decides it.
     let returns = SchemeReturns { imports, tokens: &tokens };
     let returns = Some(&returns as &dyn value::Returns);
+    let select_uses = SelectUses::new(f);
     let deciding = deciding(f, context.abi, &keeps, &reloads,
-        |target| variants.get(&target).into_iter().flat_map(|keys| keys.keys().map(|key| key.reg)), returns);
+        |target| variants.get(&target).into_iter().flat_map(|keys| keys.keys().map(|key| key.reg)), &select_uses, returns);
     if !demand.requests().any(|key| deciding.lanes & lane(context.abi, key.reg) != 0) {
         return built;
     }
@@ -991,7 +1311,7 @@ pub fn footprints(
         if *lane == (0, MAX_IDLE_CONSTANTS) {
             continue;
         }
-        let (slice, guarded, operand_only) = {
+        let (slice, guarded, select_only, operand_only) = {
             let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
             if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
                 Op::ReadReg(reg, width) | Op::WriteReg(reg, width) if reg == key.reg && width != key.width))
@@ -1005,41 +1325,51 @@ pub fn footprints(
             let follow = spills_decide || deciding.with_loads & bit != 0;
             let through_spills = spilled.as_ref().filter(|_| follow).and_then(|spilled| {
                 let values = context.analyze_proven(f, Some(key), Some(frame), Some(&keeps), returns).ok()?;
-                discriminates(f, &plain, &values).then_some((values, spilled))
+                (discriminates(f, &plain, &values) || !select_uses.resolved(f, &plain, &values).is_empty())
+                    .then_some((values, spilled))
             });
             let guarded = through_spills.is_some();
             let (values, reference) = through_spills.unwrap_or((plain, &base));
             let selected = if guarded { spilled_selected.as_ref().expect("spilled analysis") } else { &base_selected };
-            let decision = discriminates(f, reference, &values) || selects(&values) != *selected;
-            let operand_only = !decision && key.is_range() && tightens_operands(f, context.abi, frame, reference, &values);
-            if !decision && !operand_only {
+            let choices = select_uses.resolved(f, reference, &values);
+            let direct = select_uses.direct_calls(f, reference, &values, &choices,
+                |target| imports.contains_key(&target) && effects.contains_key(&target));
+            let decision = discriminates(f, reference, &values) || selects(&values) != *selected || !direct.is_empty();
+            let select_only = !decision && !choices.is_empty();
+            let operand_only = !decision && !select_only && key.is_range() && tightens_operands(f, context.abi, frame, reference, &values);
+            if !decision && !select_only && !operand_only {
                 if lane.0 == 0 {
                     lane.1 += 1;
                 }
                 continue;
             }
-            lane.0 += 1;
-            let Some(slice) = slice(f, &values, source) else { continue };
+            if !select_only {
+                lane.0 += 1;
+            } else if lane.0 == 0 {
+                lane.1 += 1;
+            }
+            let Some(slice) = slice_impl(f, &values, source, &choices, &direct) else { continue };
             // A call inside the recursive region has no finished summary to import.
             if slice.function.blocks.iter().any(|block| destination(&block.term)
                 .is_some_and(|target| !imports.contains_key(&target) || !effects.contains_key(&target)))
             {
                 continue;
             }
-            (slice, guarded, operand_only)
+            (slice, guarded, select_only, operand_only)
         };
         let fs = BTreeMap::from([(addr, slice.function)]);
         let provenance = BTreeMap::from([(addr, slice.provenance)]);
         let analysis = module::analyze_region(&fs, context.abi, MAX_FOOTPRINT_NODES, &provenance, context.image,
             module::Region {
                 imports, wanted: &wanted, exports: &mut BTreeMap::new(), times, frame_contract: frame.contract(),
-                guard: Some(export.guard(key, &slice.canonical_blocks, guarded)), counts: &mut Counts::default(),
+                guard: Some(export.guard(key, &slice.canonical_blocks, guarded)
+                    .with_canonical_insts(slice.canonical_insts.as_deref())), counts: &mut Counts::default(),
                 code, footprint_only: true,
             });
         let Ok(analysis) = analysis else { continue };
         let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
         if let Ok(mut summary) = crate::effects::summarize_variant(&fs, &analysis, context.abi, effects, Some(variants), &provenance, limits) {
-            summary.relabel_leaf_blocks(addr, &slice.canonical_blocks);
+            summary.relabel_leaf_sites(addr, &slice.canonical_blocks, slice.canonical_insts.as_deref());
             let Some(generic) = effects.get(&addr) else { continue };
             if operand_only && summary.return_origins == generic.return_origins
                 && summary.memory_reads == generic.memory_reads && summary.memory_writes == generic.memory_writes
@@ -1047,6 +1377,11 @@ pub fn footprints(
                 && summary.unknown_memory_write == generic.unknown_memory_write
             {
                 continue;
+            }
+            if select_only {
+                let lane = tried.get_mut(&(key.reg, key.is_range())).expect("attempted lane");
+                if !improves_memory(&summary, generic) { continue; }
+                lane.0 += 1;
             }
             if guarded {
                 summary = summary.memory_over(generic);
@@ -1065,6 +1400,15 @@ pub fn footprints(
         }
     }
     built
+}
+
+fn improves_memory(specialized: &crate::effects::Effects, generic: &crate::effects::Effects) -> bool {
+    let narrows = |specialized: &BTreeSet<crate::effects::MemoryRegion>, specialized_open: bool,
+                   generic: &BTreeSet<crate::effects::MemoryRegion>, generic_open: bool| {
+        !specialized_open && (generic_open || (specialized.len() < generic.len() && specialized.is_subset(generic)))
+    };
+    narrows(&specialized.memory_reads, specialized.unknown_memory_read, &generic.memory_reads, generic.unknown_memory_read)
+        || narrows(&specialized.memory_writes, specialized.unknown_memory_write, &generic.memory_writes, generic.unknown_memory_write)
 }
 
 #[cfg(test)]

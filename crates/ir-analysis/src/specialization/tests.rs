@@ -370,3 +370,151 @@ fn range_candidates_preserve_the_constant_budget() {
     assert_eq!(demand.counts.len(), MAX_CANDIDATES + MAX_RANGE_CANDIDATES);
     assert_eq!(demand.keys().filter(|key| !key.is_range()).count(), MAX_KEYS);
 }
+
+#[test]
+fn selected_addresses_refine_branchless_loads_and_stores() -> Result<(), String> {
+    let f = parse("fn @fields() -> () {
+entry:
+    %base: bv32 = read_reg[0, bv32]
+    %tag: bv32 = read_reg[1, bv32]
+    %zero: bv1 = eq %tag, 0:bv32
+    %first: bv32 = add %base, 4:bv32
+    %second: bv32 = add %base, 8:bv32
+    %address: bv32 = select %zero, %first, %second
+    %value: bv32 = read_mem[bv32, le, align=4] %address
+    %updated: bv32 = add %value, 1:bv32
+    write_mem[bv32, le, align=4] %address, %updated
+    ret
+}")?;
+    let context = RegisterContext { abi: &AAPCS, image: None };
+    let range = Key { reg: SELECTOR, width: Width::B32, low: 1, high: 3 };
+    let exact = Key::constant(SELECTOR, Width::B32, 0);
+    let bodies = [
+        f,
+        parse(&caller(GETTER.pc, "write_reg[1, bv32] 0:bv32"))?,
+        parse(&caller(GETTER.pc, "%x: bv32 = read_reg[2, bv32]\n%y: bv32 = and %x, 1:bv32\n%z: bv32 = add %y, 1:bv32\nwrite_reg[1, bv32] %z"))?,
+        parse(&caller(GETTER.pc, ""))?,
+    ];
+    let addresses = BTreeMap::from([(GETTER, 0), (SELECTED, 1), (REFINED, 2), (UNKNOWN, 3)]);
+    let mut catalogs = bodies.iter().map(|f| Catalog::inspect(f, &AAPCS)).collect::<Vec<_>>();
+    let planned = plan(&mut catalogs, &addresses, &[vec![0], vec![1], vec![2], vec![3]], &[0, 1, 2, 3], &AAPCS,
+        |i, catalog, masks, _| catalog.resolve(&bodies[i], context, masks));
+    let discovered = Key { high: 2, ..range };
+    assert_eq!(planned[0].keys().collect::<Vec<_>>(), [exact, discovered]);
+    let generic = context.analyze(&bodies[0], None, None)?;
+    let unknown = context.analyze(&bodies[3], None, None)?;
+    let keys = BTreeMap::from([(exact, ()), (range, ())]);
+    assert_eq!(Key::select(&keys, &unknown, BlockId(0)), None);
+
+    let f = &bodies[0];
+    let mut provenance = Provenance::new();
+    for (i, _) in f.blocks[0].insts.iter().enumerate() {
+        provenance.insert(Site::Inst(BlockId(0), i), Arc::from([SourceInst {
+            address: at(GETTER.pc + i as u64), bytes: Box::new([0]),
+        }]));
+    }
+    let aliases = SelectUses::new(f);
+    assert!(aliases.resolved(f, &generic, &generic).is_empty());
+    for (key, selectors, old_arm, offset) in [(exact, 0..=0, 3, 4), (range, 1..=3, 4, 8)] {
+        let guarded = context.analyze(f, Some(key), None)?;
+        assert!(!discriminates(f, &generic, &guarded));
+        let choices = aliases.resolved(f, &generic, &guarded);
+        assert_eq!(choices.len(), 1);
+        let slice = slice_impl(f, &guarded, &provenance, &choices, &BTreeMap::new()).ok_or("missing Select slice")?;
+        verify(&slice.function).map_err(|error| error.to_string())?;
+        let insts = slice.canonical_insts.as_ref().ok_or("missing instruction mapping")?;
+        assert_eq!(insts[0], [0, 1, old_arm, 6, 7, 8]);
+        assert_eq!(slice.provenance[&Site::Inst(BlockId(0), 3)], provenance[&Site::Inst(BlockId(0), 6)]);
+        for selector in selectors {
+            let mut reference = ram(&table(), selector);
+            let mut actual = reference.clone();
+            let changed = OBJECT as usize + offset as usize;
+            let before = actual.bytes[changed];
+            let expected = Executable::new(f)?.start(&[])?.run(&mut reference, 100)?;
+            assert_eq!(Executable::new(&slice.function)?.start(&[])?.run(&mut actual, 100)?, expected);
+            assert_eq!(actual.bytes, reference.bytes);
+            assert_ne!(actual.bytes[changed], before);
+        }
+        let fields = aliases.argument_fields(f, &AAPCS, &generic, &choices);
+        assert_eq!(fields.iter().map(|((_, field), _)| field.offset).collect::<Vec<_>>(), [offset, offset]);
+    }
+    Ok(())
+}
+
+#[test]
+fn cosmetic_address_select_does_not_change_projected_fields_or_footprint() -> Result<(), String> {
+    let f = parse("fn @cosmetic() -> () {
+entry:
+    %base: bv32 = read_reg[0, bv32]
+    %tag: bv32 = read_reg[1, bv32]
+    %zero: bv1 = eq %tag, 0:bv32
+    %first: bv32 = add %base, 4:bv32
+    %second: bv32 = sub %base, 0xfffffffc:bv32
+    %address: bv32 = select %zero, %first, %second
+    %value: bv32 = read_mem[bv32, le, align=4] %address
+    write_reg[0, bv32] %value
+    ret
+}")?;
+    let context = RegisterContext { abi: &AAPCS, image: None };
+    let mut demand = Demand { interested: Catalog::inspect(&f, &AAPCS).interested(|_| 0), ..Demand::default() };
+    let key = Key::constant(SELECTOR, Width::B32, 0);
+    let mut budget = MAX_REQUESTERS;
+    demand.record(&AAPCS, key, 1, 0, &mut budget);
+    assert!(demand.requested());
+    let fns = BTreeMap::from([(GETTER, f)]);
+    let sources = BTreeMap::from([(GETTER, Provenance::new())]);
+    let imports = BTreeMap::new();
+    let mut times = AnalysisTimes::default();
+    let mut counts = Counts::default();
+    let mut exports = BTreeMap::new();
+    let analysis = module::analyze_region(&fns, &AAPCS, MAX_SOLVE_NODES, &sources, None, module::Region {
+        imports: &imports, wanted: &BTreeSet::from([GETTER]), exports: &mut exports, times: &mut times,
+        frame_contract: Default::default(), guard: None, counts: &mut counts, code: None, footprint_only: false,
+    })?;
+    let f = &fns[&GETTER];
+    let effects = crate::effects::summarize_variant(&fns, &analysis, &AAPCS, &BTreeMap::new(), None, &sources, Default::default())?;
+    let work = Build {
+        addr: GETTER, function: f, source: &sources[&GETTER], context, frame: &analysis.frames[&GETTER],
+        private_stack_values: false, demand: &demand, imports: &imports, code: None,
+    };
+    let export = exports.get_mut(&GETTER).ok_or("missing generic type scheme")?;
+    assert!(build(work, export, &mut times, &mut counts).is_empty());
+    assert!(footprints(work, export, Footprints {
+        imports: &BTreeMap::from([(GETTER, Arc::new(effects))]),
+        variants: &BTreeMap::new(),
+        limits: Default::default(),
+    }, &mut times).is_empty());
+    Ok(())
+}
+
+#[test]
+fn resolving_a_selected_call_does_not_remove_an_eager_load() -> Result<(), String> {
+    let f = parse("fn @call() -> () {
+entry:
+    %tag: bv32 = read_reg[1, bv32]
+    %zero: bv1 = eq %tag, 0:bv32
+    %load: bv32 = read_mem[bv32, le, align=4] 4096:bv32
+    %dead: bv32 = add %load, 4:bv32
+    %context: bv32 = select %zero, 0:bv32, 1:bv32
+    %target: bv32 = select %zero, 4096:bv32, %dead
+    call %context, %target, done
+done:
+    ret
+}")?;
+    let context = RegisterContext { abi: &AAPCS, image: None };
+    let base = context.analyze(&f, None, None)?;
+    let guarded = context.analyze(&f, Some(Key::constant(SELECTOR, Width::B32, 0)), None)?;
+    let uses = SelectUses::new(&f);
+    let choices = uses.resolved(&f, &base, &guarded);
+    assert_eq!(choices.len(), 2);
+    assert!(uses.direct_calls(&f, &base, &guarded, &choices, |_| false).is_empty());
+    let direct = uses.direct_calls(&f, &base, &guarded, &choices, |address| address == GETTER);
+    assert_eq!(direct.len(), 1);
+    let slice = slice_impl(&f, &guarded, &Provenance::new(), &choices, &direct).ok_or("missing Select slice")?;
+    verify(&slice.function).map_err(|error| error.to_string())?;
+    let block = &slice.function.blocks[0];
+    assert_eq!(destination(&block.term), Some(GETTER));
+    assert!(block.insts.iter().any(|inst| matches!(inst.op, Op::ReadMem(_))));
+    assert!(!block.insts.iter().any(|inst| inst.op.is_total_pure()));
+    Ok(())
+}

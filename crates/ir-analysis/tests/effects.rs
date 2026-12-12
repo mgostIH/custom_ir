@@ -987,3 +987,110 @@ fn a_declared_range_is_one_bounded_region() -> Result<(), String> {
     assert!(!e.unknown_memory_read && !e.unknown_memory_write);
     Ok(())
 }
+
+#[test]
+fn guarded_select_fields_are_instantiated_only_at_proved_calls() -> Result<(), String> {
+    use ir_analysis::{
+        AccessKind, Field,
+        effects::{DelegationLimits, Transfers, summarize_region_with_variants},
+        module::{AnalysisTimes, Region, analyze_region},
+        specialization::{self, Build, Catalog, Counts, Footprints, RegisterContext},
+    };
+    use std::sync::Arc;
+
+    let callee = at(8192);
+    let leaf = BTreeMap::from([(callee, parse("fn @access() -> () {
+        entry:
+            %base: bv32 = read_reg[0, bv32]
+            %tag: bv32 = read_reg[1, bv32]
+            %zero: bv1 = eq %tag, 0:bv32
+            %left: bv32 = add %base, 4:bv32
+            %right: bv32 = add %base, 12:bv32
+            %address: bv32 = select %zero, %left, %right
+            %value: bv32 = read_mem[bv32, le, align=4] %address
+            write_mem[bv32, le, align=4] %address, %value
+            ret
+    }")?)]);
+    let callers = BTreeMap::from([
+        (at(12288), parse("fn @exact() -> () {
+            entry:
+                write_reg[1, bv32] 0:bv32
+                call 0:bv32, 8192:bv32, done
+            done:
+                ret
+        }")?),
+        (at(16384), parse("fn @interval() -> () {
+            entry:
+                %tag: bv32 = read_reg[1, bv32]
+                %nonzero: bv1 = ne %tag, 0:bv32
+                br_if %nonzero, upper, done
+            upper:
+                %small: bv1 = ule %tag, 3:bv32
+                br_if %small, invoke, done
+            invoke:
+                call 0:bv32, 8192:bv32, done
+            done:
+                ret
+        }")?),
+        (at(20480), parse("fn @unproved() -> () {
+            entry:
+                call 0:bv32, 8192:bv32, done
+            done:
+                ret
+        }")?),
+    ]);
+
+    let context = RegisterContext { abi: &AAPCS, image: None };
+    let bodies: Vec<_> = leaf.values().chain(callers.values()).collect();
+    let addresses = leaf.keys().chain(callers.keys()).copied().zip(0..).collect();
+    let mut catalog: Vec<_> = bodies.iter().map(|f| Catalog::inspect(f, &AAPCS)).collect();
+    let demands = specialization::plan(&mut catalog, &addresses, &[vec![0], vec![1], vec![2], vec![3]],
+        &[0, 1, 2, 3], &AAPCS, |i, item, masks, _| item.resolve(bodies[i], context, masks));
+
+    let mut counts = Counts::default();
+    let mut times = AnalysisTimes::default();
+    let mut schemes = BTreeMap::new();
+    let sources = BTreeMap::new();
+    let generic = analyze_region(&leaf, &AAPCS, 100_000, &sources, None, Region {
+        imports: &BTreeMap::new(), wanted: &BTreeSet::from([callee]), exports: &mut schemes,
+        times: &mut times, frame_contract: Default::default(), guard: None, counts: &mut counts,
+        code: None, footprint_only: false,
+    })?;
+    let generic_effects = summarize(&leaf, &generic, &AAPCS)?;
+    let imported = BTreeMap::from([(callee, Arc::new(generic_effects[&callee].clone().for_import()))]);
+    let build = Build {
+        addr: callee, function: bodies[0], source: &Default::default(), context, frame: &generic.frames[&callee],
+        private_stack_values: false, demand: &demands[0], imports: &BTreeMap::new(), code: None,
+    };
+    let scheme = schemes.get_mut(&callee).ok_or("missing generic scheme")?;
+    specialization::build(build, scheme, &mut times, &mut counts);
+    let limits = DelegationLimits::default();
+    let footprints = specialization::footprints(build, scheme, Footprints {
+        imports: &imported, variants: &BTreeMap::new(), limits,
+    }, &mut times);
+    let variants = BTreeMap::from([(callee, Arc::new(footprints))]);
+    let analysis = analyze_region(&callers, &AAPCS, 100_000, &sources, None, Region {
+        imports: &schemes, wanted: &BTreeSet::new(), exports: &mut BTreeMap::new(),
+        times: &mut times, frame_contract: Default::default(), guard: None, counts: &mut counts,
+        code: None, footprint_only: false,
+    })?;
+    let effects = summarize_region_with_variants(&callers, &analysis, &AAPCS, &imported, Some(&variants),
+        &Transfers::default(), &sources, limits)?.effects;
+
+    for (pc, offsets) in [(12288, &[4][..]), (16384, &[12][..]), (20480, &[4, 12][..])] {
+        let caller = at(pc);
+        let ty = &analysis.types[analysis.signatures[&caller].inputs[&RegId(0)].0];
+        let effect = &effects[&caller];
+        let regions: BTreeSet<_> = offsets.iter().map(|&offset| region(reg(0), offset, Width::B32)).collect();
+        assert_eq!(effect.memory_reads, regions, "{caller:?}");
+        assert_eq!(effect.memory_writes, regions, "{caller:?}");
+        assert!(!effect.unknown_memory_read && !effect.unknown_memory_write, "{caller:?}");
+        for offset in [4, 12] {
+            for access in [AccessKind::Load, AccessKind::Store] {
+                let field = Field { offset, width: Width::B32, access, big_endian: false };
+                assert_eq!(ty.field(&field).is_some(), offsets.contains(&offset), "{caller:?}: {field:?}");
+            }
+        }
+    }
+    Ok(())
+}

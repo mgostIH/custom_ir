@@ -219,7 +219,7 @@ impl Scheme {
     }
 
     pub fn guard<'a>(&'a self, key: Key, canonical_blocks: &'a [BlockId], private_stack_values: bool) -> Guard<'a> {
-        Guard { key, canonical_blocks, interface: &self.interface, private_stack_values }
+        Guard { key, canonical_blocks, canonical_insts: None, interface: &self.interface, private_stack_values }
     }
 
     pub fn install(&mut self, key: Key, variant: Scheme) -> usize {
@@ -247,8 +247,16 @@ impl Scheme {
 pub struct Guard<'a> {
     key: Key,
     canonical_blocks: &'a [BlockId],
+    canonical_insts: Option<&'a [Vec<usize>]>,
     interface: &'a Interface,
     private_stack_values: bool,
+}
+
+impl<'a> Guard<'a> {
+    pub(crate) fn with_canonical_insts(mut self, indices: Option<&'a [Vec<usize>]>) -> Self {
+        self.canonical_insts = indices;
+        self
+    }
 }
 
 #[derive(Default)]
@@ -512,6 +520,7 @@ fn stateful_scheme(
         call_tokens: &crate::extract::CallTokens::default(),
         stateful: None,
         canonical_blocks: None,
+        canonical_insts: None,
         code: None,
     };
     let known = BTreeMap::from([(target, Interface::default())]);
@@ -838,6 +847,7 @@ fn analyze_impl(
                 call_tokens: &tokens[&addr],
                 stateful: stateful.get(&addr),
                 canonical_blocks: guard.map(|g| g.canonical_blocks),
+                canonical_insts: guard.and_then(|g| g.canonical_insts),
                 code,
             };
             drop(value_timer);
@@ -1291,6 +1301,7 @@ mod tests {
             let guard = Guard {
                 key: Key::constant(RegId(1), Width::B32, divisor),
                 canonical_blocks: &[BlockId(0), BlockId(1)],
+                canonical_insts: None,
                 interface: &interface, private_stack_values: false,
             };
             let analysis = analyze_region(&fs, abi, 1000, &sources, None, Region {
@@ -1340,6 +1351,7 @@ mod tests {
         let guarded = Guard {
             key: Key::constant(RegId(0), Width::B32, 1),
             canonical_blocks: &[BlockId(0), BlockId(1)],
+            canonical_insts: None,
             interface: &interface,
             private_stack_values: false,
         };
