@@ -167,7 +167,7 @@ impl AbsVal {
         .reduce()
     }
 
-    pub(super) fn intersect(self, other: Self) -> Option<Self> {
+    pub(crate) fn intersect(self, other: Self) -> Option<Self> {
         debug_assert_eq!(self.width, other.width);
         if self == other {
             return Some(self);

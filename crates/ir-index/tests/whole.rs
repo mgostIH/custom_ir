@@ -1682,6 +1682,46 @@ fn streamed_trampoline_prefix_keeps_target_specific_pc_inputs() -> Result<(), St
     Ok(())
 }
 
+#[test]
+fn streamed_trampoline_prefix_keeps_selector_specific_pc_inputs_for_aliased_targets() -> Result<(), String> {
+    let trampoline = "fn @trampoline() -> () {
+        entry: %selector: bv32 = read_reg[3, bv32]
+            %target: bv32 = and %selector, 0xfffffffe:bv32
+            %low: bv1 = ult %selector, 32769:bv32
+            br_if %low, overwrite, untouched
+        overwrite: write_reg[15, bv32] %target
+            indirect_jump 0:bv32, %target
+        untouched: indirect_jump 0:bv32, %target
+    }";
+    let target = "fn @target() -> bv32 {
+        entry: %pc: bv32 = read_reg[15, bv32]
+            ret %pc
+    }";
+    let caller = |selector| format!("fn @caller() -> () {{
+        entry: write_reg[3, bv32] {selector}:bv32
+            call 0:bv32, 8192:bv32, done
+        done: ret
+    }}");
+    let first = caller(32768);
+    let second = caller(32769);
+    let programs = [(MAIN, first.as_str()), (OTHER, second.as_str()), (CALLEE, trampoline), (32768, target)];
+    let entries = BTreeMap::from([
+        named(MAIN, "first_caller"), named(OTHER, "second_caller"), named(CALLEE, "trampoline"), named(32768, "target"),
+    ]);
+    let (rows, _) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
+    let (index, _) = snapshot(rows)?;
+    let pc = AAPCS.program_counter.expect("ABI program counter").0;
+    for (addr, keeps_pc) in [(MAIN, false), (OTHER, true)] {
+        let row = summary(&index.functions, addr);
+        assert!(row.indirect_sites.iter().flatten().any(|site| site.kind == SiteKind::TrampolineCall
+            && site.completeness == Completeness::Exhaustive && site.targets == [Pc::from(at(32768))]), "{row:?}");
+        assert!(!row.direct_inputs_incomplete, "{row:?}");
+        assert_eq!(row.direct_inputs.contains(&pc), keeps_pc, "{row:?}");
+        assert_eq!(row.inputs.contains(&pc), keeps_pc, "{row:?}");
+    }
+    Ok(())
+}
+
 /// Review regressions: only alignment masks carry a call target's code-pointer type back;
 /// a selected target's condition, or a packed word a field is masked out of, is no
 /// code pointer. A mode-selected alignment mask keeps the register typed as code.

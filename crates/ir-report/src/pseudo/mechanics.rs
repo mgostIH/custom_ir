@@ -631,14 +631,14 @@ impl CallReachability {
         self.incomplete |= target.is_none();
     }
 
-    fn indexed(&mut self, row: &ir_index::FunctionSummary) {
-        // A failed wrapper can retain concrete call witnesses without
-        // certifying any register facts or a complete transfer inventory.
+    fn indexed(&mut self, row: &ir_index::FunctionSummary, compatible: bool) {
+        // Failed or incompatible rows can retain call witnesses without
+        // certifying that no other transfers exist.
         self.pending.extend(row.calls.iter().map(|edge| Address::from(edge.target)));
         self.pending.extend(row.indirect_sites.iter().flatten()
             .filter(|site| site.completeness != ir_index::Completeness::Open)
             .flat_map(|site| site.targets.iter().copied().map(Address::from)));
-        self.incomplete |= row.failure.is_some() || row.local_unresolved || row.unmodeled
+        self.incomplete |= !compatible || row.failure.is_some() || row.local_unresolved || row.unmodeled
             || row.unmodeled_here || row.effects.unknown_call || row.effects.unresolved_indirect
             || row.declared_here || row.proved_receipt_here || row.linked_library
             || row.indirect_sites.as_ref().is_none_or(|sites| sites.iter()
@@ -671,6 +671,8 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
     let mut seen = BTreeSet::new();
     let mut reach = CallReachability::default();
     reach.call(input, entry, block, target);
+    let replacements = live_replacements(input);
+    let mut compatible_index = None;
     let mut unproved_replacement = false;
     while let Some(callee) = reach.pending.pop() {
         if !seen.insert(callee) || input.analysis.preserves_at_call(callee, reg) { continue; }
@@ -681,8 +683,9 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
         unproved_replacement |= replaced;
         if let Some(body) = input.functions.get(&callee) {
             if returning_clobber(input, callee, body, reg, &mut reach) { return Preservation::Clobbered; }
-        } else if !replaced && let Some(row) = input.supplements.index.and_then(|index| index.summary(callee)) {
-            if row.failure.is_none() {
+        } else if !replaced && let Some(index) = input.supplements.index && let Some(row) = index.summary(callee) {
+            let compatible = !replacements || *compatible_index.get_or_insert_with(|| index.matches_canonical_register_contract(input));
+            if compatible && row.failure.is_none() {
                 if snapshot_preserves(input, row, reg) { continue; }
                 if (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0))
                     && super::calls::indexed_inputs(input, callee).is_some()
@@ -690,14 +693,14 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
                     return Preservation::Clobbered;
                 }
             }
-            reach.indexed(row);
+            reach.indexed(row, compatible);
         } else {
             reach.incomplete = true;
         }
     }
     // The usual ABI assumption is not evidence that an unseen target
     // avoids a live replacement that may change this lane.
-    if unproved_replacement || reach.incomplete && live_replacements(input) {
+    if unproved_replacement || reach.incomplete && replacements {
         Preservation::Unknown
     } else {
         Preservation::Assumed

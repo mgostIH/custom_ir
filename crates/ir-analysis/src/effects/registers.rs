@@ -215,26 +215,70 @@ fn matches_address([context, pc]: ExitBounds, address: Address) -> bool {
         && pc.is_none_or(|bound| bound.contains(address.pc))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct DispatchExit {
+    address: ExitBounds,
+    entry_facts: Vec<(RegId, AbsVal)>,
+}
+
+impl DispatchExit {
+    fn collect(
+        f: &Function, ranges: &ValueAnalysis, block: BlockId, entry_reads: &[(RegId, Operand)], budget: &mut usize,
+    ) -> Option<Self> {
+        *budget = budget.checked_sub(1 + entry_reads.len())?;
+        let entry_facts = entry_reads.iter().filter_map(|(reg, operand)| {
+            let bound = ranges.operand(block, operand)?;
+            (bound != AbsVal::top(bound.width())).then_some((*reg, bound))
+        }).collect();
+        Some(Self { address: exit_bounds(f, ranges, block), entry_facts })
+    }
+
+    fn matches(
+        &self, address: Address, caller: Option<(&ValueAnalysis, BlockId)>, budget: &mut usize,
+    ) -> Option<bool> {
+        if !matches_address(self.address, address) { return Some(false); }
+        let Some((ranges, block)) = caller else { return Some(true); };
+        *budget = budget.checked_sub(self.entry_facts.len())?;
+        Some(self.entry_facts.iter().all(|&(reg, bound)| {
+            ranges.register(block, reg).is_none_or(|value| {
+                value.width() != bound.width() || value.intersect(bound).is_some()
+            })
+        }))
+    }
+}
+
+fn matches_exit(
+    exits: &[DispatchExit], address: Address, caller: Option<(&ValueAnalysis, BlockId)>, budget: &mut usize,
+) -> Option<bool> {
+    *budget = budget.checked_sub(exits.len())?;
+    for exit in exits {
+        if exit.matches(address, caller, budget)? { return Some(true); }
+    }
+    Some(false)
+}
+
 /// A separate control-flow projection for each written lane: only paths
-/// still carrying that lane's entry value can contribute its exit bounds.
+/// still carrying that lane's entry value can contribute an exit. Match
+/// both the dispatched address and facts about incoming register values.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DispatchWrites {
-    exits: Vec<ExitBounds>,
-    unwritten: Vec<(RegId, Vec<ExitBounds>)>,
+    exits: Vec<DispatchExit>,
+    unwritten: Vec<(RegId, Vec<DispatchExit>)>,
 }
 
 impl DispatchWrites {
-    fn overwritten(&self, address: Address, slab: &[RegId], budget: &mut usize) -> Option<u64> {
-        *budget = budget.checked_sub(self.exits.len() + self.unwritten.len())?;
-        if !self.exits.iter().any(|&bounds| matches_address(bounds, address)) {
+    fn overwritten(
+        &self, address: Address, caller: Option<(&ValueAnalysis, BlockId)>, slab: &[RegId], budget: &mut usize,
+    ) -> Option<u64> {
+        *budget = budget.checked_sub(self.unwritten.len())?;
+        if !matches_exit(&self.exits, address, caller, budget)? {
             // A mismatch with the caller's target list isn't a proof.
             return Some(0);
         }
         let mut written = 0;
         for (reg, exits) in &self.unwritten {
-            if let Ok(i) = slab.binary_search(reg) {
-                *budget = budget.checked_sub(exits.len())?;
-                if !exits.iter().any(|&bounds| matches_address(bounds, address)) { written |= 1 << i; }
+            if let Ok(i) = slab.binary_search(reg) && !matches_exit(exits, address, caller, budget)? {
+                written |= 1 << i;
             }
         }
         Some(written)
@@ -493,6 +537,7 @@ impl<'a> Graph<'a> {
         *budget = budget.checked_sub(nodes.len())?;
         let mut regs = BTreeSet::new();
         let mut exits = Vec::new();
+        let mut reentered = false;
         for (i, n) in nodes.enumerate() {
             let block = &self.blocks[n];
             if block.local_open { return None; }
@@ -503,6 +548,7 @@ impl<'a> Graph<'a> {
                 End::NormalExit | End::OpaqueExit { .. } | End::Call(_) | End::Dispatch { .. } => return None,
             }
             let insts = &f.blocks[i].insts;
+            reentered |= f.blocks[i].term.edges().any(|edge| edge.block == BlockId(0));
             *budget = budget.checked_sub(insts.len())?;
             for inst in insts {
                 if let Op::WriteReg(reg, _) = inst.op {
@@ -513,6 +559,21 @@ impl<'a> Graph<'a> {
             }
         }
         if exits.is_empty() || regs.is_empty() { return None; }
+        // A read before the first local write names a caller register, even
+        // if the prefix changes that register before dispatching.
+        let mut entry_reads = Vec::new();
+        if !reentered {
+            let mut written = BTreeSet::new();
+            for inst in &f.blocks[0].insts {
+                if let Op::ReadReg(reg, _) = inst.op && !written.contains(&reg) {
+                    entry_reads.push((reg, Operand::Value(inst.results[0].id)));
+                } else if let Op::WriteReg(reg, _) = inst.op {
+                    written.insert(reg);
+                }
+            }
+        }
+        let all_exits = exits.iter().map(|&id| DispatchExit::collect(f, ranges, id, &entry_reads, budget))
+            .collect::<Option<Vec<_>>>()?;
         let mut unwritten = Vec::new();
         // Bound optional refinement separately; on exhaustion leave the
         // existing per-exit (resident) or pooled (imported) proof in use.
@@ -524,14 +585,11 @@ impl<'a> Graph<'a> {
             *budget -= allowance - steps;
             if let Some(paths) = paths {
                 unwritten.push((reg, exits.iter().copied().filter(|&id| paths.reachable(id))
-                    .map(|id| exit_bounds(f, &paths, id)).collect()));
+                    .map(|id| DispatchExit::collect(f, &paths, id, &entry_reads, budget)).collect::<Option<Vec<_>>>()?));
             }
             if *budget == 0 { break; }
         }
-        (!unwritten.is_empty()).then(|| DispatchWrites {
-            exits: exits.into_iter().map(|id| exit_bounds(f, ranges, id)).collect(),
-            unwritten,
-        })
+        (!unwritten.is_empty()).then_some(DispatchWrites { exits: all_exits, unwritten })
     }
 
     fn targets<'b>(&'b self, end: &'b End<'a>) -> impl Iterator<Item = (Option<usize>, &'b CallTarget<'a>)> + Clone {
@@ -582,7 +640,9 @@ impl<'a> Graph<'a> {
             match self.blocks[n].end {
                 End::Call(CallTarget { target: Target::Resident(callee), .. }) => self.predecessor(self.entries[callee], n),
                 End::Dispatch { first, last, prefix } => {
-                    dispatch_sites.push((first..last, prefix));
+                    let caller = self.entries.partition_point(|&entry| entry <= n) - 1;
+                    let facts = bodies(caller).map(|(_, ranges)| (ranges, BlockId((n - self.entries[caller]) as u32)));
+                    dispatch_sites.push((first..last, prefix, facts));
                     if let Target::Resident(body) = prefix.target {
                         self.predecessor(self.entries[body], n);
                         if !prefix.open { prefix_sites.entry(body).or_default().push(first..last); }
@@ -682,7 +742,7 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
-            for (site, prefix) in &dispatch_sites {
+            for (site, prefix, facts) in &dispatch_sites {
                 if prefix.control(&self, &control).inputs_open { continue; }
                 let writes = match prefix.target {
                     Target::Resident(body) => summaries[body].dispatch_writes.as_deref(),
@@ -692,7 +752,7 @@ impl<'a> Graph<'a> {
                 let Some(writes) = writes else { continue; };
                 for (pass, target) in dispatch_pass[site.clone()].iter_mut().zip(&self.dispatch_targets[site.clone()]) {
                     if let Some(address) = target.address
-                        && let Some(written) = writes.overwritten(address, slab, &mut prefix_budget)
+                        && let Some(written) = writes.overwritten(address, *facts, slab, &mut prefix_budget)
                     {
                         *pass &= !written;
                     }

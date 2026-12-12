@@ -1093,6 +1093,33 @@ fn root_only_pseudo_does_not_assume_preservation_through_an_incomplete_wrapper()
 }
 
 #[test]
+fn root_only_pseudo_does_not_assume_preservation_through_an_incompatible_wrapper() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_index::{FunctionSummary, Index};
+
+    let dir = TestDir::new();
+    let (rom, index_file) = preservation_fixture(&dir)?;
+    let index = index_file.to_str().ok_or("non-UTF8 index path")?;
+    let base = ["--real", dir.path(), "--symbol", "wrapped_caller", "--format", "pseudo", "--index", index, "--root-only"];
+    let mut snapshot = Index::read(std::io::BufReader::new(fs::File::open(&index_file)?))?;
+    // The alternate decode produced a complete call inventory for its own
+    // view of the wrapper, with no witness for the live call to leaf.
+    snapshot.header.semantic_contract.admission.code_sha256 = Some([0; 32]);
+    let wrapper = snapshot.functions.iter_mut().find(|row| row.name == "wrapper").ok_or("missing wrapper row")?;
+    assert!(wrapper.calls.iter().any(|edge| edge.target.1 == u64::from(PRESERVATION_LEAF)));
+    *wrapper = FunctionSummary { entry: wrapper.entry, name: wrapper.name.clone(), blocks: wrapper.blocks,
+        ops: wrapper.ops, indirect_sites: Some(vec![]), ..Default::default() };
+    snapshot.write(fs::File::create(&index_file)?)?;
+
+    let native = String::from_utf8(run(&base)?)?;
+    assert!(pseudo_call_line(&native, "wrapper")?.contains("assumed preserved: r4"), "{native}");
+    write_clobbering_preservation_declaration(&dir, &rom)?;
+    let declared = String::from_utf8(run(&[&base[..], &["--project", dir.path()]].concat())?)?;
+    let call = pseudo_call_line(&declared, "wrapper")?;
+    assert!(call_writes_r4(call) && !call.contains("assumed preserved: r4"), "{declared}");
+    Ok(())
+}
+
+#[test]
 fn root_only_pseudo_does_not_assume_preservation_for_a_receipt_replacement() -> Result<(), Box<dyn std::error::Error>> {
     use arch_gba::AAPCS;
     use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
