@@ -685,7 +685,8 @@ impl<'f> Query<'_, 'f, '_> {
         let mut computed = match definition.producer {
             Some((inst, result)) => {
                 if let Op::ReadMem(access) = inst.op && access.width.bits() <= 64 {
-                    self.load(inst, access, depth + 1, scope)
+                    self.load_byte_cover(inst, access, projection, scope)
+                        .unwrap_or_else(|| self.load(inst, access, depth + 1, scope))
                 } else {
                     Rc::new(self.produce(inst, result, depth + 1, projection, scope, Constraint { bound: fact, distinct }))
                 }
@@ -714,15 +715,8 @@ impl<'f> Query<'_, 'f, '_> {
                 && !computed.exhaustive
                 && let Some(fact) = fact
             {
-                let mut bounded = enumerate(fact, &mut self.budget);
-                if bounded.exhaustive {
-                    bounded.merge_status(&computed);
-                    for candidate in &mut bounded.values {
-                        if computed.values.binary_search(candidate).is_err() { candidate.0 = Speculative; }
-                    }
-                    bounded.values.sort_unstable();
-                    return Rc::new(bounded);
-                }
+                let bounded = enumerate(fact, &mut self.budget);
+                if bounded.exhaustive { return Rc::new(bounded); }
                 if bounded.truncated { Rc::make_mut(&mut computed).truncated = true; }
             }
             if let Some(fact) = fact && computed.values.iter().any(|&(_, v)| !fact.contains(v)) {
@@ -822,13 +816,62 @@ impl<'f> Query<'_, 'f, '_> {
         }
     }
 
+    fn load_byte_cover(
+        &mut self, inst: &Inst, access: Access, projection: Projection, scope: Scope<'_, 'f>,
+    ) -> Option<Rc<Values>> {
+        if projection != Projection::LoadAddress || access.width != Width::B8 || access.align != 1 {
+            return None;
+        }
+        let fact = self.facts.operand(scope.block, &inst.args[0])?;
+        let (lo, hi) = fact.unsigned()?;
+        let count = usize::try_from(hi.checked_sub(lo)?.checked_add(1)?).ok()?;
+        if !(MAX_CELLS + 1..=self.budget).contains(&count)
+            || self.table_extent.is_some_and(|(load, _, end)| inst.results[0].id == load && hi >= end)
+        {
+            return None;
+        }
+        let (zero, one) = fact.known_bits()?;
+        let varying = u64::MAX >> (lo ^ hi).leading_zeros();
+        let sign = 1u64 << (fact.width().bits() - 1);
+        if varying & (zero | one) != 0 || (lo ^ hi) & sign != 0 {
+            return None;
+        }
+        // A byte selector can collapse a large address cover to at most
+        // 256 distinct indices. Scan only fully immutable spans without
+        // materializing the intermediate addresses or exceeding the work cap.
+        let ranges = self.image.ranges();
+        let (base, bytes) = ranges[ranges.partition_point(|&(base, _)| base <= lo).checked_sub(1)?];
+        let offset = usize::try_from(lo - base).ok()?;
+        let bytes = bytes.get(offset..)?.get(..count)?;
+        self.budget -= count;
+        let mut present = [false; 256];
+        for &byte in bytes {
+            present[usize::from(byte)] = true;
+        }
+        let values = present.into_iter().zip(0_u64..).filter_map(|(seen, byte)| seen.then_some((Backed, byte))).collect();
+        Some(Rc::new(Values { values, exhaustive: true, depends_on_memory: true, ..Values::default() }))
+    }
+
     fn load(
         &mut self, inst: &Inst, access: Access, depth: usize, scope: Scope<'_, 'f>,
     ) -> Rc<Values> {
         let key = (scope.key, inst.results[0].id);
         if let Some(raw) = self.loads.get(&key) { return Rc::clone(raw); }
 
-        let addresses = self.eval(&inst.args[0], depth, Projection::LoadAddress, scope);
+        let address = &inst.args[0];
+        let fact = self.facts.operand(scope.block, address);
+        // Keep enough work for a small finite cover and its consumer if
+        // reconstructing the address exactly exhausts the query budget.
+        let reserve = fact.and_then(AbsVal::unsigned).filter(|&(lo, hi)| hi - lo < MAX_CELLS as u64)
+            .map_or(0, |(lo, hi)| ((hi - lo + 1) as usize * (MAX_WORK / MAX_CELLS)).min(self.budget / 2));
+        self.budget -= reserve;
+        let mut addresses = self.eval(address, depth, Projection::LoadAddress, scope);
+        let exhausted = self.budget == 0;
+        self.budget += reserve;
+        if exhausted && !addresses.exhaustive && reserve != 0 && let Some(fact) = fact {
+            let bounded = enumerate(fact, &mut self.budget);
+            if bounded.exhaustive { addresses = Rc::new(bounded); }
+        }
         let mut out = Values {
             exhaustive: true,
             depends_on_memory: true,
@@ -934,9 +977,13 @@ impl<'f> Query<'_, 'f, '_> {
     ) -> Values {
         let condition = self.eval(&args[0], depth, Projection::Target, scope);
         let mut out = Values { exhaustive: true, ..Values::default() };
-        out.merge_status(&condition);
+        // A complete boolean cover can prove the address set without
+        // reading the predicate; each possible arm still needs a cover.
+        let address_cover = projection == Projection::LoadAddress && self.defs.width(&args[0]) == Width::B1;
+        if !address_cover { out.merge_status(&condition); }
         let mut values = BTreeSet::new();
         for (predicate, bit) in condition.cases(true) {
+            let predicate = if address_cover { Backed } else { predicate };
             let arm = self.eval_bounded(&args[if bit == 0 { 2 } else { 1 }], depth, projection, scope,
                 Constraint { bound, distinct: None });
             out.merge_status(&arm);
@@ -1394,7 +1441,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_load_address_predicate_keeps_both_slots_and_status() {
+    fn incomplete_load_address_predicate_requires_both_immutable_slots() {
         for other in [4100, 1 << 20] {
             let text = format!("fn @f() -> () {{
             entry:
@@ -1406,10 +1453,83 @@ mod tests {
             }}");
             let first = 100u32.to_le_bytes();
             let second = 200u32.to_le_bytes();
-            let found = query(&text, &[(4096, &first), (other, &second)]);
-            assert_targets(&found, &[(0, 100), (0, 200)]);
-            assert!(!found.exhaustive && found.missing_memory && !found.truncated);
+            complete(query(&text, &[(4096, &first), (other, &second)]), &[(0, 100), (0, 200)]);
+            for (slot, word, target) in [(4096, &first, 100), (other, &second, 200)] {
+                let found = query(&text, &[(slot, word)]);
+                assert_targets(&found, &[(0, target)]);
+                assert!(!found.exhaustive && found.missing_memory && !found.truncated);
+            }
         }
+    }
+
+    #[test]
+    fn guarded_mutable_selector_requires_all_immutable_table_slots() {
+        let text = "fn @f() -> () {
+        entry:
+            %idx: bv32 = read_mem[bv32, le, align=4] 256:bv32
+            %valid: bv1 = ult %idx, 3:bv32
+            br_if %valid, dispatch, stop
+        dispatch:
+            %off: bv32 = shl %idx, 2:bv32
+            %addr: bv32 = add 4096:bv32, %off
+            %pc: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %pc
+        stop:
+            ret
+        }";
+        let words = [100u32, 200, 300].map(u32::to_le_bytes).concat();
+        complete(query(text, &[(4096, &words)]), &[(0, 100), (0, 200), (0, 300)]);
+        let found = query(text, &[(4096, &words[..4]), (4104, &words[8..])]);
+        assert_targets(&found, &[(0, 100), (0, 300)]);
+        assert!(!found.exhaustive && found.missing_memory && !found.truncated);
+    }
+
+    #[test]
+    fn guarded_load_address_cover_survives_expensive_selector_product() {
+        let text = "fn @f(%x: bv10, %y: bv10) -> () {
+        entry:
+            %lhs: bv32 = zext[bv32] %x
+            %rhs: bv32 = zext[bv32] %y
+            %idx: bv32 = mul %lhs, %rhs
+            %valid: bv1 = ult %idx, 12:bv32
+            br_if %valid, dispatch, stop
+        dispatch:
+            %off: bv32 = shl %idx, 2:bv32
+            %addr: bv32 = add 4096:bv32, %off
+            %pc: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %pc
+        stop:
+            ret
+        }";
+        let words: Vec<_> = (100..112u32).flat_map(u32::to_le_bytes).collect();
+        let expected: Vec<_> = (100..112).map(|pc| (0, pc)).collect();
+        complete(query(text, &[(4096, &words)]), &expected);
+    }
+
+    #[test]
+    fn large_immutable_byte_selector_collapses_to_distinct_table_indices() {
+        let text = "fn @f(%idx: bv32) -> () {
+        entry:
+            %valid: bv1 = ult %idx, 1025:bv32
+            br_if %valid, dispatch, stop
+        dispatch:
+            %selector_addr: bv32 = add 4096:bv32, %idx
+            %selector: bv8 = read_mem[bv8, le, align=1] %selector_addr
+            %index: bv32 = zext[bv32] %selector
+            %off: bv32 = shl %index, 2:bv32
+            %addr: bv32 = add 8192:bv32, %off
+            %pc: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %pc
+        stop:
+            ret
+        }";
+        let mut selectors = [0; MAX_CELLS + 1];
+        selectors[MAX_CELLS] = 1;
+        let words = [100u32, 200].map(u32::to_le_bytes).concat();
+        complete(query(text, &[(4096, &selectors), (8192, &words)]), &[(0, 100), (0, 200)]);
+        let found = query(text, &[(4096, &selectors), (8192, &words[..4])]);
+        assert_targets(&found, &[(0, 100)]);
+        assert!(!found.exhaustive && found.missing_memory && !found.truncated);
     }
 
     #[test]
