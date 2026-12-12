@@ -162,15 +162,54 @@ impl Demand {
     }
 }
 
+// A may-write has one coordinate until a caller binds an entry
+// register. Use a wide intermediate for both signed displacements and
+// unsigned image addresses. Indexed spans are kills, not scalar stamps.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum WriteRoot { Static, Entry(RegId) }
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Span {
+    start: i128,
+    bytes: u64,
+    indexed: bool,
+}
+
+impl Span {
+    fn scalar(offset: i64, bits: u16) -> Self {
+        Self { start: i128::from(offset), bytes: u64::from(bits.div_ceil(8)), indexed: false }
+    }
+
+    fn bind(mut self, path: Path) -> Option<(WriteRoot, Option<Self>)> {
+        self.start += i128::from(path.offset);
+        self.bytes += u64::from(path.index.stride) * u64::from(path.index.last);
+        self.indexed |= path.index.stride != 0;
+        match path.base {
+            Base::Entry(reg) => Some((WriteRoot::Entry(reg), i64::try_from(self.start).is_ok().then_some(self))),
+            Base::Static(base) => {
+                self.start += i128::from(base);
+                let end = self.start + i128::from(self.bytes);
+                Some((WriteRoot::Static, (self.start >= 0 && end <= 1i128 << 64).then_some(self)))
+            }
+            Base::Load(_) | Base::Result(..) => None,
+        }
+    }
+}
+
+enum Probe {
+    Clear,
+    Conflict,
+    One(Base, i64, CodePtrConditions),
+}
+
 struct World<'a, 'i, 'data> {
     bodies: BTreeMap<Address, (&'a Body, &'a FunctionSummary)>,
     callers: BTreeMap<Address, Vec<(Address, BlockId)>>,
     members: BTreeMap<Address, Vec<Anchor>>,
     anchors: BTreeMap<u64, Vec<Anchor>>,
     rebound: BTreeSet<Address>,
-    writes: BTreeMap<(Address, RegId), Vec<(i64, u16)>>,
-    // Missing = no modeled static writes. None = opaque or over cap.
-    static_writes: BTreeMap<Address, Option<BTreeSet<(u64, u16)>>>,
+    // Missing = no modeled writes. None = opaque or over cap.
+    writes: BTreeMap<(Address, WriteRoot), Option<BTreeSet<Span>>>,
     heap: heap::Heap,
     publications: BTreeMap<u64, Vec<(Writer, Path, CodePtrConditions)>>,
     prefixes: &'a BTreeMap<u64, leaf::Run>,
@@ -187,19 +226,23 @@ impl World<'_, '_, '_> {
     fn index(&mut self) {
         let mut effects = Vec::new();
         for (&owner, &(body, row)) in &self.bodies {
-            if row.unmodeled_here || row.effects_mode.is_some() { effects.push((owner, None)); }
+            if row.unmodeled_here || row.effects_mode.is_some() { effects.push((owner, WriteRoot::Static, None)); }
+            for out in &row.out_writes {
+                if out.return_min_bytes.is_none() {
+                    effects.push((owner, WriteRoot::Entry(RegId(out.register)), Some(Span::scalar(out.offset, out.bits))));
+                }
+            }
             for (i, block) in body.blocks.iter().enumerate() {
                 let id = BlockId(i as u32);
                 if let Some(target) = block.callee && self.bodies.contains_key(&target) {
                     self.callers.entry(target).or_default().push((owner, id));
                 } else if block.callee.is_some() {
-                    effects.push((owner, None));
+                    effects.push((owner, WriteRoot::Static, None));
                 }
                 for store in &block.stores {
-                    if let Some(addr) = store.address && let Base::Entry(reg) = addr.base && addr.index.stride == 0 {
-                        self.writes.entry((owner, reg)).or_default().push((addr.offset, store.access.width.bits()));
-                    } else if let Some(addr) = store.address && let Base::Static(cell) = addr.base && addr.index.stride == 0 {
-                        effects.push((owner, Some((cell, store.access.width.bits()))));
+                    if let Some(addr) = store.address
+                        && let Some((root, span)) = Span::scalar(0, store.access.width.bits()).bind(addr) {
+                        effects.push((owner, root, span));
                     }
                     if row.unmodeled_here || block.clobber.is_some() { continue; }
                     if let Some(addr) = store.address && addr.base == Base::Entry(self.this)
@@ -228,40 +271,37 @@ impl World<'_, '_, '_> {
                 }
             }
         }
-        // A wrapper can also turn an argument write into a global
-        // write by supplying the address itself. Record that effect
-        // on the caller, not on unrelated uses of the setter.
-        for (&callee, calls) in &self.callers {
-            for &(caller, id) in calls {
-                for &(reg, arg) in &self.bodies[&caller].0.blocks[id.0 as usize].arguments {
-                    let Base::Static(base) = arg.base else { continue };
-                    let stores = self.writes.get(&(callee, reg)).into_iter().flatten().copied();
-                    let summaries = self.bodies[&callee].1.out_writes.iter()
-                        .filter(|out| out.return_min_bytes.is_none() && out.register == reg.0)
-                        .map(|out| (out.offset, out.bits));
-                    for (n, (offset, bits)) in stores.chain(summaries).enumerate() {
-                        if n == MAX_ALTERNATIVES {
-                            effects.push((caller, None));
-                            break;
-                        }
-                        effects.push((caller, base.checked_add_signed(offset).map(|cell| (cell, bits))));
-                    }
-                }
-            }
-        }
-        // Propagate only novel effects up the direct call graph. Each
-        // function changes at most MAX_ALTERNATIVES + 1 times, including
-        // the absorbing unknown state. Recursion needs no depth guess.
-        while let Some((owner, mut effect)) = effects.pop() {
-            let slot = self.static_writes.entry(owner).or_insert_with(|| Some(BTreeSet::new()));
+        // Propagate novel effects all the way through forwarding wrappers.
+        // Binding an argument to a constant changes its coordinate to
+        // static on that call edge only. Overflow is absorbing, including
+        // in recursive groups with nonzero forwarding displacements.
+        while let Some((owner, root, mut effect)) = effects.pop() {
+            let slot = self.writes.entry((owner, root)).or_insert_with(|| Some(BTreeSet::new()));
             let Some(cells) = slot else { continue };
             if let Some(cell) = effect {
                 if !cells.insert(cell) { continue; }
-                if cells.len() > MAX_ALTERNATIVES { effect = None; }
+                let cap = if root == WriteRoot::Static { MAX_ALTERNATIVES } else { MAX_WRITERS_PER_SITE };
+                if cells.len() > cap { effect = None; }
             }
             if effect.is_none() { *slot = None; }
-            if let Some(callers) = self.callers.get(&owner) {
-                effects.extend(callers.iter().map(|&(caller, _)| (caller, effect)));
+            let Some(callers) = self.callers.get(&owner) else { continue };
+            for &(caller, id) in callers {
+                match root {
+                    WriteRoot::Static => effects.push((caller, root, effect)),
+                    WriteRoot::Entry(reg) => {
+                        let call = &self.bodies[&caller].0.blocks[id.0 as usize];
+                        let Some(arg) = call.argument(reg) else { continue };
+                        if let Some(span) = effect {
+                            if let Some((root, span)) = span.bind(arg) { effects.push((caller, root, span)); }
+                        } else {
+                            match arg.base {
+                                Base::Entry(r) => effects.push((caller, WriteRoot::Entry(r), None)),
+                                Base::Static(_) => effects.push((caller, WriteRoot::Static, None)),
+                                Base::Result(..) | Base::Load(_) => {}
+                            }
+                        }
+                    }
+                }
             }
         }
         // Unlike the family scan, never look past an unvalidated prefix word.
@@ -333,7 +373,8 @@ impl World<'_, '_, '_> {
     }
 
     fn enter_result(&self, d: Demand, block: BlockId, reg: RegId, work: &mut Work) -> Option<()> {
-        let Some(callee) = self.bodies[&d.owner].0.blocks[block.0 as usize].callee else { return Some(()) };
+        let call = &self.bodies[&d.owner].0.blocks[block.0 as usize];
+        let Some(callee) = call.callee else { return Some(()) };
         let Some(&(body, row)) = self.bodies.get(&callee) else { return Some(()) };
         if row.effects_mode.is_some() || row.returns_mode.is_some() || row.unmodeled_here { return Some(()); }
         if d.depth >= MAX_CALLS { return work.limit("call depth"); }
@@ -344,8 +385,6 @@ impl World<'_, '_, '_> {
         next.at = At::end(BlockId(0));
         next.proof.returned = Some(callee);
         next.proof.include((self.premises)(callee));
-        if d.count != 0 && let Some(field) = d.value.offset.checked_add(d.fields[0])
-            && self.postcondition(row, reg, field, true, next, work)? { return Some(()); }
         // The modeled return may be a precise entry-relative alias even when
         // the local slice could not see through a callee in the wrapper.
         if !row.effects.guarded && !row.unmodeled
@@ -355,12 +394,28 @@ impl World<'_, '_, '_> {
         {
             let register = RegId(place.register);
             let Some(offset) = place.offset.checked_add(d.value.offset) else { return Some(()) };
-            if d.count != 0 && let Some(field) = offset.checked_add(d.fields[0])
-                && self.postcondition(row, register, field, false, next, work)? { return Some(()); }
+            if d.count != 0 {
+                let Some(field) = offset.checked_add(d.fields[0]) else { return Some(()) };
+                if self.alias_conflict(call, register, field, work)? { return Some(()); }
+                if let Some(result_field) = d.value.offset.checked_add(d.fields[0])
+                    && self.postcondition(row, reg, result_field, true, next, work)? { return Some(()); }
+                if self.postcondition(row, register, field, false, next, work)? { return Some(()); }
+            }
             for &exit in &body.exits {
                 work.push(Demand { at: At::end(exit), value: Path { offset, index: d.value.index, ..Path::new(Base::Entry(register)) }, ..next })?;
             }
         } else {
+            if d.count != 0 {
+                let Some(field) = d.value.offset.checked_add(d.fields[0]) else { return Some(()) };
+                for &(_, result, path) in &body.results {
+                    if result != reg { continue; }
+                    if let Base::Entry(register) = path.base {
+                        let Some(field) = path.offset.checked_add(field) else { return Some(()) };
+                        if self.alias_conflict(call, register, field, work)? { return Some(()); }
+                    }
+                }
+                if self.postcondition(row, reg, field, true, next, work)? { return Some(()); }
+            }
             for &(exit, result, path) in &body.results {
                 if reg != result { continue; }
                 if let Some(value) = path.shift(d.value.offset) {
@@ -498,14 +553,13 @@ impl World<'_, '_, '_> {
                 let [prev] = b.predecessors.as_slice() else { continue 'exit };
                 id = *prev;
                 let call = &body.blocks[id.0 as usize];
-                if let Some(callee) = call.callee {
-                    for &(reg, arg) in &call.arguments {
-                        if arg.base != anchor.object.base { continue; }
-                        if let Some(vptr) = arg.offset.checked_neg()
-                            && self.touches(callee, reg, vptr, work)? { continue 'exit; }
-                        if child.is_none() && let Some(field) = offset.checked_sub(arg.offset)
-                            && self.touches(callee, reg, field, work)? {
-                            child = Some(Write::Call(id, reg, field, arg.conditions.into()));
+                if call.callee.is_some() {
+                    if !matches!(self.coordinate(call, anchor.object.base, 0, work)?, Probe::Clear) { continue 'exit; }
+                    if child.is_none() {
+                        match self.coordinate(call, anchor.object.base, offset, work)? {
+                            Probe::Clear => {}
+                            Probe::One(Base::Entry(reg), field, conditions) => child = Some(Write::Call(id, reg, field, conditions)),
+                            Probe::Conflict | Probe::One(..) => continue 'exit,
                         }
                     }
                 }
@@ -802,7 +856,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     let tables = collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
-        writes: BTreeMap::new(), static_writes: BTreeMap::new(),
+        writes: BTreeMap::new(),
         prefixes: &joined.prefixes, tables, image, initial, loader, premises, this, width: abi.pointer_width };
     world.index();
     let known = |a| collected.contains_key(&a) || joined.leaf_vtables.contains_key(&a);

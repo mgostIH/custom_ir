@@ -166,47 +166,70 @@ impl World<'_, '_, '_> {
         Some(())
     }
 
-    pub(super) fn touches(&self, callee: Address, reg: RegId, field: i64, work: &mut Work) -> Option<bool> {
-        let Some(&(_, row)) = self.bodies.get(&callee) else { return Some(false) };
-        let writes = self.writes.get(&(callee, reg)).map_or(&[][..], Vec::as_slice);
-        work.charge(writes.len() + row.out_writes.len())?;
-        Some(writes.iter().any(|&(offset, bits)| overlap(field, self.width.bits(), offset, bits))
-            || row.out_writes.iter().any(|out| out.return_min_bytes.is_none() && out.register == reg.0
-                && overlap(field, self.width.bits(), out.offset, out.bits)))
+    // A probe follows just one coordinate. An indexed, opaque or
+    // competing write cannot be safely ordered by that walk.
+    fn coordinate_at(&self, callee: Address, root: WriteRoot, position: i128, work: &mut Work) -> Option<Probe> {
+        let Some(writes) = self.writes.get(&(callee, root)) else { return Some(Probe::Clear) };
+        let Some(writes) = writes else { return Some(Probe::Conflict) };
+        work.charge(writes.len())?;
+        let end = position + i128::from(self.width.bits()/8);
+        let mut matched = false;
+        for span in writes {
+            if span.start >= end || span.start + i128::from(span.bytes) <= position { continue; }
+            if span.indexed { return Some(Probe::Conflict); }
+            matched = true;
+        }
+        if !matched { return Some(Probe::Clear); }
+        let (base, offset) = match root {
+            WriteRoot::Static => (Base::Static(u64::try_from(position).ok()?), 0),
+            WriteRoot::Entry(reg) => (Base::Entry(reg), i64::try_from(position).ok()?),
+        };
+        Some(Probe::One(base, offset, Default::default()))
     }
 
-    // A concrete write reached both as a static cell and through an
-    // argument cannot be ordered by a probe in just one coordinate.
+    pub(super) fn coordinate(&self, call: &Block, base: Base, offset: i64, work: &mut Work) -> Option<Probe> {
+        let callee = call.callee?;
+        let mut probe = if let Base::Static(address) = base {
+            if !self.bodies.contains_key(&callee) { return Some(Probe::Conflict); }
+            self.coordinate_at(callee, WriteRoot::Static, i128::from(address) + i128::from(offset), work)?
+        } else { Probe::Clear };
+        for &(reg, arg) in &call.arguments {
+            let field = match (base, arg.base) {
+                (Base::Static(address), Base::Static(other)) => i128::from(address) + i128::from(offset) - i128::from(other),
+                (a, b) if a == b => i128::from(offset) - i128::from(arg.offset),
+                _ => continue,
+            };
+            match self.coordinate_at(callee, WriteRoot::Entry(reg), field, work)? {
+                Probe::Clear => {}
+                Probe::One(base, field, _) if matches!(probe, Probe::Clear) => {
+                    probe = Probe::One(base, field, arg.conditions.into());
+                }
+                Probe::Conflict | Probe::One(..) => return Some(Probe::Conflict),
+            }
+        }
+        Some(probe)
+    }
+
+    pub(super) fn alias_conflict(&self, call: &Block, reg: RegId, field: i64, work: &mut Work) -> Option<bool> {
+        let Some(arg) = call.argument(reg) else { return Some(false) };
+        let Some(offset) = arg.offset.checked_add(field) else { return Some(true) };
+        Some(match self.coordinate(call, arg.base, offset, work)? {
+            Probe::Clear => false,
+            Probe::One(Base::Entry(writer), _, _) => writer != reg,
+            Probe::Conflict | Probe::One(..) => true,
+        })
+    }
+
     pub(super) fn call_write(&self, mut d: Demand, block: BlockId, offset: i64, work: &mut Work) -> Option<bool> {
         let call = &self.bodies[&d.owner].0.blocks[block.0 as usize];
         let Some(callee) = call.callee else { return Some(false) };
-        let Some(&(_, row)) = self.bodies.get(&callee) else {
-            return Some(matches!(d.value.base, Base::Static(_)));
+        let (base, field, conditions) = match self.coordinate(call, d.value.base, offset, work)? {
+            Probe::Clear => return Some(false),
+            Probe::Conflict => return Some(true),
+            Probe::One(base, field, conditions) => (base, field, conditions),
         };
-        let mut probe = None;
-        if let Base::Static(base) = d.value.base && let Some(writes) = self.static_writes.get(&callee) {
-            let Some(writes) = writes else { return Some(true) };
-            let Some(cell) = base.checked_add_signed(offset) else { return Some(true) };
-            work.charge(writes.len())?;
-            if writes.iter().any(|&(address, bits)| i64::try_from(i128::from(address) - i128::from(cell))
-                .is_ok_and(|delta| overlap(0, self.width.bits(), delta, bits))) {
-                probe = Some((Base::Static(cell), 0));
-            }
-        }
-        for &(reg, arg) in &call.arguments {
-            let field = match (d.value.base, arg.base) {
-                (Base::Static(base), Base::Static(other)) =>
-                    i64::try_from(i128::from(base) + i128::from(offset) - i128::from(other)).ok(),
-                (base, other) if base == other => offset.checked_sub(arg.offset),
-                _ => None,
-            };
-            let Some(field) = field else { continue };
-            if !self.touches(callee, reg, field, work)? { continue; }
-            if probe.is_some() { return Some(true); }
-            d.proof.include(arg.conditions.into());
-            probe = Some((Base::Entry(reg), field));
-        }
-        let Some((base, field)) = probe else { return Some(false) };
+        d.proof.include(conditions);
+        let row = self.bodies[&callee].1;
         // A setter before a backedge may have received another dynamic
         // instance of the captured argument. Check before rebinding it.
         if block == d.at.block || !self.ordered(d.owner, At::end(block), d.at, work)? { return Some(true); }
