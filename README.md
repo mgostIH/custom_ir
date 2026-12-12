@@ -110,6 +110,14 @@ reports path observations, not whole-function equivalence. Its `receipt_applicat
 when exits are ambiguous. For O32 use `check --n64 --rom ROM --entry ADDR`;
 quote operands such as `'return:$v0'` in the shell. Load checks keep their trap branches.
 
+`custom-ir check --require-reachable` requires a replayed site witness in
+addition to a successful proof. The report separates `verdict` from
+`site_reachability`: a vacuous `proved` at an `unreachable` site still fails
+the requirement (`reachability_requirement: not_met`). `custom-ir dep`
+distinguishes value dependence (the observation differs on runs that both
+reach it) from execution dependence (the selected input changes whether the
+site is reached).
+
 `check --project DIR` admits proved receipts and uses guarded bounds only where
 the caller discharges the guard, without replacing the call. A reachable
 observation can report `INDEPENDENT` when the selected input register is unread.
@@ -181,9 +189,17 @@ effects; a possible clobber is not a definite result.
   observes an intermediate PC; `--smt-concretize` attempts to resolve
   symbolic outputs. A stopped or unmodeled run is not a return.
 - `opt` applies standalone L1 passes (`--simplify`, `--cse`, `--saturate`,
-  `--smt-prune`) and emits `ir`, `pseudo`, or `ir-json`. `eval --ir` runs
-  standalone L1 in a bounded sandbox without a guest image or a return
-  sentinel.
+  `--smt-prune`) and emits `ir`, `pseudo`, or `ir-json`. `custom-ir opt --validate`
+  reports per-pass translation validation under ordered
+  host-event semantics, including unsupported comparisons. Saturation
+  reports why it stopped. `eval --ir` runs standalone L1 in a bounded
+  sandbox without a guest image or a return sentinel.
+- `custom-ir challenge` checks a register observation at the selected
+  instruction's pre-effect phase. Counterexamples are verified by replay;
+  open control flow can make the result unknown.
+- `custom-ir why` explains analysis decisions, including guarded return
+  facts, SMT proofs, and L3 refusals. It reports the projection, bounds
+  evidence, and pruning policy behind the explanation.
 - `learn` learns finite-state machines from lifted code across ELF, PE, GBA,
   and N64 images (`o32`, `aapcs`, `sysv`, and `win64`). It supports stack
   and link returns, and state in RAM or register cells; a symbolic result
@@ -196,9 +212,12 @@ effects; a possible clobber is not a definite result.
 - `trace-audit INDEX TRACE` compares `image_sha1`-bound `ir-trace` v1 runtime
   edges against indexed `indirect_sites`, flagging any target excluded by an
   `Exhaustive` site or complete receiver narrowing as a `DISCREPANCY`. Thin
-  starter shims live in `tools/trace/` (`linux_trace.py` supports graceful
-  `--max-stops` flushing with `truncated=true` and opt-in `--keep-aslr`,
-  `mgba_to_ir_trace.py`, `win64_frida.js`).
+  starter shims live in `tools/trace/` (`linux_trace.py`,
+  `mgba_to_ir_trace.py`, `win64_frida.js`). The Linux adapter supports
+  graceful `--max-stops` flushing with `truncated=true`, opt-in `--keep-aslr`,
+  and `tools/trace/linux_trace.py --pointer-chase-depth` to follow aligned
+  pointers from entry registers and captured pages for up to two hops within
+  snapshot bounds. Pointer chasing is opt-in.
 - `inspect --format pseudo` renders structured, contract-scoped pseudocode
   (eliding ABI-dead flags, balanced private spills and synthetic PC bookkeeping
   under its disclosed ABI premise, with `--pseudo-strict` preserved as the 1:1
@@ -218,13 +237,15 @@ effects; a possible clobber is not a definite result.
   entry input (repeatable); `--include-initial-data` opts into initial
   image data. Specialization emits verified residual L1 and fails closed
   if it exhausts its budget.
-- `mcp` serves a retained archive or QIDX v5 session over stdio. Bind the
-  guest image, optional `--project` receipts, and optional `--trace` sidecar
-  strictly at startup; analysis tools do not accept request-supplied
-  filesystem paths. Tools include `check_reach`, `check_bounds`,
-  `check_assert`, `check_depends_on`, `decompile_pseudo` (with opt-in
-  `smt_prune`), `export_ir`, `eval_snapshot`, `slice_function`,
-  `specialize_function`, `opt_ir`, `eval_ir`, and `learn_machine`.
+- `mcp` serves a retained Schema V20 archive or QIDX v5 session over stdio.
+  Configure `--index`, optional `--cache`, the guest image, optional
+  `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
+  analysis accepts zero request-supplied filesystem paths. Tools include
+  `check_reach`, `check_bounds`, `check_assert`, `check_depends_on`,
+  `decompile_pseudo` (with opt-in `smt_prune`), `export_ir`, `eval_snapshot`,
+  `slice_function`, `specialize_function`, `opt_ir`, `eval_ir`, and
+  `learn_machine`. The bound session also supports optimization validation,
+  observation challenges, and analysis explanations with CLI output parity.
   `decompile_pseudo` and `export_ir` accept `assume_default_mxcsr`.
   MCP `selector` and `target` are aliases with parity.
   Overlay writes require opt-in `--writable-overlay`; it
@@ -615,9 +636,11 @@ custom-ir pe Game.exe --index-all --jobs 12 --index-out game.index
 
 ### Seekable index queries
 
-`custom-ir query INDEX --write-query-cache PATH` builds a QIDX v5 sidecar
-bound to the archive's exact bytes, schema, and typed semantic contract; it does not rewrite the
-archive. Use `custom-ir query INDEX --cache PATH --function NAME` for a
+Indexes use Schema V20; rebuild V19 indexes rather than opening them with
+the V20 reader. `custom-ir query INDEX --write-query-cache PATH` builds a
+QIDX v5 sidecar bound to the archive's exact bytes, schema, and typed
+`SemanticContract`. It does not rewrite the archive. Use
+`custom-ir query INDEX --cache PATH --function NAME` for a
 targeted lookup or `custom-ir query INDEX --cache PATH --batch` for a
 JSON-lines session. `WorkspaceSession` retains query state between requests;
 archive, cached and batch queries share selection and rendering.
@@ -732,6 +755,7 @@ their regeneration commands.
 ## Further reading
 
 - [Round 29 report](REPORT.md#round-29-freeze-and-live-certification) and [measurements](PROFILE.md#31-round-29-certification-scaling-reuse-ab-and-kuna-comparison): L1 workbench, FSM learning, slicing, specialization, and CLI/MCP parity
+- [Round 30 report](REPORT.md#round-30-freeze-and-live-certification) and [measurements](PROFILE.md#32--round-30): V20/QIDX v5, compact pseudocode, proof and replay surfaces, and certification
 - [Round 23 report](REPORT.md#round-23-linked-dispatch-scoped-receipts-realigned-frames--seekable-queries--freeze-3742ce84dc58): V17 linked dispatch evidence, strict Win64 leaf roots, scoped receipts, dynamically realigned frames and seekable queries
 - [Round 24 report](REPORT.md#round-24-guarded-checks-callback-evidence-and-banked-abi--freeze-167ec0e621): V18, QIDX v3, MCP and real-binary findings
 - [Round 24 measurements](PROFILE.md#26-round-24-callback-evidence-and-retained-sessions): A/B, scaling, reuse, latency and runtime packs

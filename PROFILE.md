@@ -3274,3 +3274,136 @@ Generated index SHA-256 values: `bench/new/all-indexes.sha256`.
 - SHA-256: `39a817abce9b5eaed1f64667502f01e114022d8b54ce28d3b0bae74b0fb80612`
 - Checksums: 1071/1071 passed. Forbidden members: 0. Approved non-PE indexes: 11.
 - 1072 regular files scanned; 0 guest image signatures.
+
+## 32 — Round 30
+
+Certification used the frozen `da2ae524c4` release and the Round 29
+`7562e47` baseline. Commands ran serially; CPU PSI is startup `some avg10`
+(percent). The high-water mark was 0.15% across 164 timed commands.
+
+### Scaling and determinism
+
+All three unordered job-count pairs matched byte for byte for each of the
+13 targets: 39/39 comparisons.
+
+| target | key | jobs | index_exit | scorecard_exit | wall_s | peak_RSS_KiB | index_bytes | cpu_psi_some_avg10_pct | j1 speedup | functions | scorecard failures |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| zlib1.alone | zlib1.alone.j1 | 1 | 0 | 0 | 5.14 | 202984 | 207685 | 0.00 | 1.000× | 185 | 0 |
+| sqlite3.alone | sqlite3.alone.j1 | 1 | 0 | 0 | 56.77 | 457144 | 1747565 | 0.00 | 1.000× | 1611 | 0 |
+| fmod.alone | fmod.alone.j1 | 1 | 0 | 0 | 182.15 | 1330444 | 4692166 | 0.00 | 1.000× | 3873 | 2 |
+| libcocos2d.alone | libcocos2d.alone.j1 | 1 | 0 | 0 | 25.24 | 854592 | 10867132 | 0.00 | 1.000× | 5360 | 0 |
+| libcocos2d.linked | libcocos2d.linked.j1 | 1 | 0 | 0 | 25.47 | 861464 | 10934518 | 0.00 | 1.000× | 5360 | 0 |
+| libExtensions.alone | libExtensions.alone.j1 | 1 | 0 | 0 | 1.70 | 88016 | 801135 | 0.00 | 1.000× | 976 | 0 |
+| libExtensions.linked | libExtensions.linked.j1 | 1 | 0 | 0 | 3.40 | 320992 | 1814612 | 0.00 | 1.000× | 998 | 0 |
+| GeometryDash.alone | GeometryDash.alone.j1 | 1 | 0 | 0 | 211.73 | 948656 | 5925365 | 0.00 | 1.000× | 15911 | 2 |
+| GeometryDash.linked | GeometryDash.linked.j1 | 1 | 0 | 0 | 286.11 | 1192544 | 6135425 | 0.00 | 1.000× | 15911 | 2 |
+| cpp_hard | cpp_hard.j1 | 1 | 0 | 0 | 0.17 | 42344 | 19675 | 0.00 | 1.000× | 103 | 0 |
+| rust_hard | rust_hard.j1 | 1 | 0 | 0 | 24.60 | 327700 | 245429 | 0.00 | 1.000× | 621 | 0 |
+| emerald | emerald.j1 | 1 | 0 | 0 | 66.58 | 647216 | 4291219 | 0.00 | 1.000× | 15913 | 0 |
+| sm64-default | sm64-default.j1 | 1 | 0 | 0 | 23.86 | 375176 | 699183 | 0.00 | 1.000× | 2301 | 0 |
+| zlib1.alone | zlib1.alone.j4 | 4 | 0 | 0 | 1.78 | 319976 | 207685 | 0.00 | 2.888× | 185 | 0 |
+| sqlite3.alone | sqlite3.alone.j4 | 4 | 0 | 0 | 20.36 | 821840 | 1747565 | 0.00 | 2.788× | 1611 | 0 |
+| fmod.alone | fmod.alone.j4 | 4 | 0 | 0 | 52.92 | 1652404 | 4692166 | 0.00 | 3.442× | 3873 | 2 |
+| libcocos2d.alone | libcocos2d.alone.j4 | 4 | 0 | 0 | 7.69 | 1055440 | 10867132 | 0.00 | 3.282× | 5360 | 0 |
+| libcocos2d.linked | libcocos2d.linked.j4 | 4 | 0 | 0 | 7.70 | 1050660 | 10934518 | 0.00 | 3.308× | 5360 | 0 |
+| libExtensions.alone | libExtensions.alone.j4 | 4 | 0 | 0 | 0.51 | 131584 | 801135 | 0.00 | 3.333× | 976 | 0 |
+| libExtensions.linked | libExtensions.linked.j4 | 4 | 0 | 0 | 1.90 | 332664 | 1814612 | 0.00 | 1.789× | 998 | 0 |
+| GeometryDash.alone | GeometryDash.alone.j4 | 4 | 0 | 0 | 63.86 | 1532376 | 5925365 | 0.00 | 3.316× | 15911 | 2 |
+| GeometryDash.linked | GeometryDash.linked.j4 | 4 | 0 | 0 | 86.77 | 1841236 | 6135425 | 0.00 | 3.297× | 15911 | 2 |
+| cpp_hard | cpp_hard.j4 | 4 | 0 | 0 | 0.06 | 48404 | 19675 | 0.00 | 2.833× | 103 | 0 |
+| rust_hard | rust_hard.j4 | 4 | 0 | 0 | 9.46 | 594760 | 245429 | 0.00 | 2.600× | 621 | 0 |
+| emerald | emerald.j4 | 4 | 0 | 0 | 18.72 | 944036 | 4291219 | 0.00 | 3.557× | 15913 | 0 |
+| sm64-default | sm64-default.j4 | 4 | 0 | 0 | 7.48 | 959788 | 699183 | 0.00 | 3.190× | 2301 | 0 |
+| zlib1.alone | zlib1.alone.j12 | 12 | 0 | 0 | 1.36 | 582264 | 207685 | 0.00 | 3.779× | 185 | 0 |
+| sqlite3.alone | sqlite3.alone.j12 | 12 | 0 | 0 | 14.03 | 2573860 | 1747565 | 0.00 | 4.046× | 1611 | 0 |
+| fmod.alone | fmod.alone.j12 | 12 | 0 | 0 | 21.78 | 3083384 | 4692166 | 0.00 | 8.363× | 3873 | 2 |
+| libcocos2d.alone | libcocos2d.alone.j12 | 12 | 0 | 0 | 3.63 | 1371772 | 10867132 | 0.00 | 6.953× | 5360 | 0 |
+| libcocos2d.linked | libcocos2d.linked.j12 | 12 | 0 | 0 | 3.64 | 1406732 | 10934518 | 0.00 | 6.997× | 5360 | 0 |
+| libExtensions.alone | libExtensions.alone.j12 | 12 | 0 | 0 | 0.30 | 196024 | 801135 | 0.00 | 5.667× | 976 | 0 |
+| libExtensions.linked | libExtensions.linked.j12 | 12 | 0 | 0 | 1.66 | 428464 | 1814612 | 0.00 | 2.048× | 998 | 0 |
+| GeometryDash.alone | GeometryDash.alone.j12 | 12 | 0 | 0 | 27.82 | 3107624 | 5925365 | 0.00 | 7.611× | 15911 | 2 |
+| GeometryDash.linked | GeometryDash.linked.j12 | 12 | 0 | 0 | 37.46 | 3186204 | 6135425 | 0.00 | 7.638× | 15911 | 2 |
+| cpp_hard | cpp_hard.j12 | 12 | 0 | 0 | 0.06 | 60984 | 19675 | 0.00 | 2.833× | 103 | 0 |
+| rust_hard | rust_hard.j12 | 12 | 0 | 0 | 7.39 | 933636 | 245429 | 0.00 | 3.329× | 621 | 0 |
+| emerald | emerald.j12 | 12 | 0 | 0 | 8.02 | 1696732 | 4291219 | 0.00 | 8.302× | 15913 | 0 |
+| sm64-default | sm64-default.j12 | 12 | 0 | 0 | 3.63 | 1352816 | 699183 | 0.00 | 6.573× | 2301 | 0 |
+
+### Synthetic determinism
+
+All 7 comparisons matched byte for byte; all 14 scorecards had zero failures.
+
+| target | key | jobs | index_exit | scorecard_exit | wall_s | peak_RSS_KiB | index_bytes | cpu_psi_some_avg10_pct | j1 speedup | functions | scorecard failures |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| obf_easy | obf_easy.j1 | 1 | 0 | 0 | 0.02 | 28136 | 5596 | 0.00 | 1.000× | 22 | 0 |
+| obf_easy | obf_easy.j12 | 12 | 0 | 0 | 0.01 | 29504 | 5596 | 0.00 | 2.000× | 22 | 0 |
+| obf_medium | obf_medium.j1 | 1 | 0 | 0 | 0.03 | 29208 | 5505 | 0.00 | 1.000× | 23 | 0 |
+| obf_medium | obf_medium.j12 | 12 | 0 | 0 | 0.02 | 29756 | 5505 | 0.00 | 1.500× | 23 | 0 |
+| obf_hard | obf_hard.j1 | 1 | 0 | 0 | 0.01 | 28216 | 5191 | 0.00 | 1.000× | 21 | 0 |
+| obf_hard | obf_hard.j12 | 12 | 0 | 0 | 0.01 | 28364 | 5191 | 0.00 | 1.000× | 21 | 0 |
+| c_sys_easy | c_sys_easy.j1 | 1 | 0 | 0 | 0.01 | 26524 | 4653 | 0.00 | 1.000× | 22 | 0 |
+| c_sys_easy | c_sys_easy.j12 | 12 | 0 | 0 | 0.00 | 26436 | 4653 | 0.00 | — | 22 | 0 |
+| c_sys_medium | c_sys_medium.j1 | 1 | 0 | 0 | 0.02 | 27764 | 6623 | 0.00 | 1.000× | 29 | 0 |
+| c_sys_medium | c_sys_medium.j12 | 12 | 0 | 0 | 0.01 | 31316 | 6623 | 0.00 | 2.000× | 29 | 0 |
+| c_sys_hard | c_sys_hard.j1 | 1 | 0 | 0 | 0.01 | 28068 | 5267 | 0.00 | 1.000× | 18 | 0 |
+| c_sys_hard | c_sys_hard.j12 | 12 | 0 | 0 | 0.00 | 31136 | 5267 | 0.00 | — | 18 | 0 |
+| abi_hard | abi_hard.j1 | 1 | 0 | 0 | 0.02 | 27100 | 5608 | 0.00 | 1.000× | 25 | 0 |
+| abi_hard | abi_hard.j12 | 12 | 0 | 0 | 0.01 | 28928 | 5608 | 0.00 | 2.000× | 25 | 0 |
+
+### Cold and warm SCC reuse
+
+All 8 cold/warm pairs matched byte for byte. The frozen CLI writes the
+profile with `--profile-out FILE`.
+
+| target | key | jobs | index_exit | scorecard_exit | wall_s | peak_RSS_KiB | index_bytes | cpu_psi_some_avg10_pct | fallback | reused SCCs | reanalyzed SCCs | body_changed | contract_changed | declaration_changed | callee_summary_changed | specialization_demand_changed | global_evidence_changed | unavailable |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| rust_hard | rust_hard.cold | 12 | 0 | 0 | 7.45 | 1018612 | 730205 | 0.00 | False | 0 | 577 | 0 | 0 | 0 | 0 | 0 | 0 | 577 |
+| rust_hard | rust_hard.warm | 12 | 0 | 0 | 0.93 | 354540 | 730205 | 0.00 | False | 577 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| cpp_hard | cpp_hard.cold | 12 | 0 | 0 | 0.06 | 62132 | 62463 | 0.00 | False | 0 | 103 | 0 | 0 | 0 | 0 | 0 | 0 | 103 |
+| cpp_hard | cpp_hard.warm | 12 | 0 | 0 | 0.03 | 46168 | 62463 | 0.00 | False | 103 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sqlite3.alone | sqlite3.alone.cold | 12 | 0 | 0 | 14.29 | 2580908 | 4652685 | 0.00 | False | 0 | 1466 | 0 | 0 | 0 | 0 | 0 | 0 | 1466 |
+| sqlite3.alone | sqlite3.alone.warm | 12 | 0 | 0 | 1.28 | 498160 | 4652685 | 0.00 | False | 1466 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| libcocos2d.alone | libcocos2d.alone.cold | 12 | 0 | 0 | 4.21 | 1619216 | 22769418 | 0.00 | False | 0 | 5352 | 0 | 0 | 0 | 0 | 0 | 0 | 5352 |
+| libcocos2d.alone | libcocos2d.alone.warm | 12 | 0 | 0 | 2.68 | 875224 | 22769418 | 0.00 | False | 5352 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| c_sys_hard | c_sys_hard.cold | 12 | 0 | 0 | 0.00 | 30352 | 10415 | 0.00 | False | 0 | 18 | 0 | 0 | 0 | 0 | 0 | 0 | 18 |
+| c_sys_hard | c_sys_hard.warm | 12 | 0 | 0 | 0.00 | 26408 | 10415 | 0.00 | False | 18 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| emerald | emerald.cold | 12 | 0 | 0 | 11.17 | 1567508 | 12861187 | 0.00 | False | 0 | 15903 | 0 | 0 | 0 | 0 | 0 | 0 | 15903 |
+| emerald | emerald.warm | 12 | 0 | 0 | 3.05 | 723280 | 12861187 | 0.00 | False | 15903 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sm64-default | sm64-default.cold | 12 | 0 | 0 | 3.78 | 1468968 | 2064657 | 0.00 | False | 0 | 2300 | 0 | 0 | 0 | 0 | 0 | 0 | 2300 |
+| sm64-default | sm64-default.warm | 12 | 0 | 0 | 0.91 | 630900 | 2064657 | 0.00 | False | 2300 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| GeometryDash.linked | GeometryDash.linked.cold | 12 | 0 | 0 | 40.69 | 3245600 | 17398752 | 0.00 | False | 0 | 15888 | 0 | 0 | 0 | 0 | 0 | 0 | 15888 |
+| GeometryDash.linked | GeometryDash.linked.warm | 12 | 0 | 0 | 13.29 | 1303728 | 17398752 | 0.00 | False | 15888 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+### Paired A/B vs Round 29 `7562e47` (`--jobs 12`)
+
+Wall times are seconds; peak RSS is in KiB. No adverse functional counter
+deltas were recorded. `partial_indirect` and `partial_types` are
+classification shifts, not assigned a direction.
+
+| Target | R29 exit | R30 exit | R29 s | R30 s | R29/R30 | R29 RSS | R30 RSS | R29 PSI | R30 PSI | scorecard totals Δ |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| libcocos2d.alone | 0 | 0 | 3.60 | 3.62 | 0.994× | 1384468 | 1363264 | 0.00 | 0.00 | unchanged |
+| sqlite3.alone | 0 | 0 | 14.01 | 14.08 | 0.995× | 2605180 | 2432624 | 0.00 | 0.00 | unchanged |
+| rust_hard | 0 | 0 | 7.19 | 7.36 | 0.977× | 948368 | 996552 | 0.00 | 0.00 | unchanged |
+| cpp_hard | 0 | 0 | 0.05 | 0.06 | 0.833× | 59996 | 58784 | 0.00 | 0.00 | unchanged |
+| GeometryDash.linked | 0 | 0 | 35.92 | 37.59 | 0.956× | 3078916 | 3125452 | 0.00 | 0.00 | unchanged |
+| emerald | 0 | 0 | 7.80 | 8.01 | 0.974× | 1751932 | 1628732 | 0.00 | 0.00 | unchanged |
+
+### Track 2: compact and strict pseudocode vs R29 and Kuna
+
+Cells are lines / bytes. Counts do not establish equivalence. Kuna SHA-256:
+`19bc8c17e4c6ef172cebe565509773bb839d94e3681eae1c1625f5e20d220164`.
+
+| Function | R29 lines / bytes | R30 | R30 strict | R30 default MXCSR | Kuna |
+| --- | --- | --- | --- | --- | --- |
+| cocos | 97 / 6165 | 48 / 4683 | 253 / 12182 | — | 16 / 513 |
+| sqlite-bind-double | 90 / 5542 | 44 / 4147 | 256 / 10937 | — | 17 / 421 |
+| gd-046310 | 28 / 3377 | 24 / 3446 | 82 / 4989 | — | 7 / 170 |
+| vm | 243 / 13438 | 158 / 10413 | 438 / 19604 | — | 88 / 2678 |
+| cpp-eval-all | 277 / 16803 | 259 / 16187 | 577 / 23635 | 170 / 12391 | 39 / 1516 |
+| ipa_caller_keeps_scratch | 23 / 2322 | 20 / 2417 | 94 / 5281 | — | 10 / 268 |
+| caller_mixed_abis | 126 / 8991 | 121 / 8595 | 359 / 17012 | 56 / 5565 | 14 / 453 |
+
+| Function, assumed MXCSR | R29 lines / bytes | R30 | R30 strict |
+| --- | --- | --- | --- |
+| cpp-eval-all | 175 / 12709 | 170 / 12391 | 500 / 21261 |
+| caller_mixed_abis | 62 / 5732 | 56 / 5565 | 316 / 15750 |

@@ -9,6 +9,104 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 30 freeze and live certification
+
+Frozen Rust commit on `master`: `da2ae524c4ed3f3368b312b03dd1fd9ae5461178`.
+Release `custom-ir` SHA-256:
+`030d9a35117b5f7806c5756475d803bb9361209fe53f3926508a882497b9a180`.
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round30-da2ae524c4-evidence.tar.gz`
+(18,759,482 bytes; SHA-256
+`cd3ed82a55b7975fe3cfc8c48d7b6cdc8a234a8cb330b4bb284af27c90cc0c4d`).
+The extracted checksum check exited 0; the archive had 965 entries,
+954 regular files, all 11 approved non-PE indexes, and no forbidden members.
+See [PROFILE §32](PROFILE.md#32--round-30) for the measurement tables.
+
+### Implementation tracks
+
+- **1 — Index contracts and SCC replay.** Schema V20 and QIDX v5 separate
+  typed `SemanticContract` premises from presentation prose. The seven
+  `ReuseStats` miss reasons are `body_changed`, `contract_changed`,
+  `declaration_changed`, `callee_summary_changed`,
+  `specialization_demand_changed`, `global_evidence_changed`, and
+  `unavailable`. All eight warm builds matched their cold indexes byte for
+  byte, with no fallback or reanalyzed SCCs. Warm reused/reanalyzed counts
+  were 15,888/0 for `GeometryDash.linked` and 5,352/0 for `libcocos2d.alone`.
+- **2 — Compact pseudocode.** `--format pseudo` uses matched indexed call
+  facts and observer causes to compact ABI boundaries under the disclosed
+  contract. `--pseudo-strict` remains the verbatim L1 view. R29 → R30 compact
+  line counts: `CCNode::update` 97 → 48, `sqlite3_bind_double` 90 → 44,
+  `Vm::run` 243 → 158, `GeometryDash` at `0x140046310` 28 → 24,
+  `ipa_caller_keeps_scratch` 23 → 20, and
+  `caller_mixed_abis --assume-default-mxcsr` 62 → 56.
+- **3A — Check evidence.** `check` reports the proof verdict separately
+  from site reachability. With `--require-reachable`, an unreachable site
+  can still have verdict `proved` but fails the reachability requirement.
+  `dep` distinguishes a value difference on jointly reaching runs from
+  execution dependence (whether the observation site is reached).
+- **3B — Proof subjects and optimization.** `GuardedCalls` receipts bind
+  to the discovery origin; `Proofs::apply` binds pruning to the proof's
+  provenance and return contract. `opt --validate` reports per-pass
+  translation validation under ordered host-event semantics. The workbench
+  demo validated every pass and reached saturation's fixed point; the cyclic
+  demo reported `simplify` validation as unsupported.
+- **3C — Challenge and why.** `challenge` checks a pre-effect register
+  observation and replays counterexamples. The closed phase demo proved
+  `rax=7` and refuted `rax=9` before the overwrite; the open-CFG demo was
+  unknown. `why` reports guarded facts, their scope, and refusals: the
+  recorded lifted CFG discharged the guard for `GetNatureFromPersonality`
+  with outer unsigned range `[0,24]`, but not for `ScrCmd_random`.
+- **3D — MCP.** Sandboxed analysis binds resources at startup and accepts
+  zero request-supplied filesystem paths. All 21 nonempty CLI/MCP outputs
+  matched byte for byte with their expected dispositions. The parity row
+  labeled `challenge-proved` actually records unknown on open control flow.
+- **4A–4C — Target recovery, specialization, and replay.** Target discovery
+  recovers correlated `(context, PC)` pairs by partitioning on shared
+  conditions, incoming CFG edges, and bounded SSA values. Branchless
+  `Select` specialization retains variants that refine a projected field,
+  memory footprint, or retained call, without dropping eager effects.
+  `linux_trace.py` captured entry data with bounded depth-2 pointer chasing;
+  offline replay of `SceneRegistry::eval_all` returned after 4,270 steps
+  with `rax=0x134`, matching the native return.
+
+### Certification matrix and limits
+
+| Gate | Recorded result |
+| --- | --- |
+| Core commands | 21/21 exited 0; Clippy emitted only dependency-manifest warnings |
+| Workspace tests | 2,210 passed, 0 failed, 34 ignored |
+| Lean and native x86 differential | Lean 17/17 with zero proof escapes; native differential zero mismatches |
+| Fuzz controls | Release 13/13 mutants killed; `slot_join` and `codeptr` each killed 4/4 at `0x1`, `0x5eed2121`, and `0xdee95eed` (16,384, 16,384, and 4,096 cases) |
+| Targeted gates | Make-project 3/3, link 11/11, MCP 42/42, trace adapters 10/10, challenge 10/10; the live receipt and x86 benchmark gates each passed 3/3 |
+| Scaling | 39/39 byte-identical pairwise comparisons over 13 targets at j1/j4/j12 |
+| Synthetics | 7/7 byte-identical comparisons; 14/14 scorecards with zero failures |
+| Cold/warm reuse | 8/8 byte-identical; zero warm misses and no fallback |
+| Version contract | `query` and `scorecard` rejected V19 with exit 1; `scorecard_version: 1` stayed unchanged. The version-check scorecards matched after removing only `index.schema_version` |
+| Paired A/B vs R29 `7562e47` | 6/6 completed at 12 jobs with unchanged functional counters; `partial_indirect` and `partial_types` are classification shifts, not directional measures |
+| Hygiene | Cargo manifest and lock diff clean; no added unsafe outside `ir-cranelift` |
+
+The absolute changed-production-line literal audit failed: it counted the
+pre-existing `pokeemerald` provenance literal on a modified line in
+`crates/ir-cli/src/inspect/real.rs:178`. The word diff confirmed the literal was
+unchanged. The separate `pokeemerald.gba` staging candidate is test-only.
+
+### Track 2 / Kuna comparison
+
+Counts are complete output lines / bytes, not a measure of equivalence.
+The header-inclusive R30 compact counts are 48 rather than 45 for
+`CCNode::update` and 158 rather than 150 for `Vm::run`.
+
+| Function | R29 | R30 compact | R30 strict | Kuna |
+| --- | --- | --- | --- | --- |
+| `CCNode::update` | 97 / 6165 | 48 / 4683 | 253 / 12182 | 16 / 513 |
+| `sqlite3_bind_double` | 90 / 5542 | 44 / 4147 | 256 / 10937 | 17 / 421 |
+| `GeometryDash` `0x140046310` | 28 / 3377 | 24 / 3446 | 82 / 4989 | 7 / 170 |
+| `Vm::run` | 243 / 13438 | 158 / 10413 | 438 / 19604 | 88 / 2678 |
+| `SceneRegistry::eval_all` | 277 / 16803 | 259 / 16187 | 577 / 23635 | 39 / 1516 |
+| `ipa_caller_keeps_scratch` | 23 / 2322 | 20 / 2417 | 94 / 5281 | 10 / 268 |
+| `caller_mixed_abis` | 126 / 8991 | 121 / 8595 | 359 / 17012 | 14 / 453 |
+
 ## Round 29 freeze and live certification
 
 Starting baseline: `68aa0d1e5e`. Final Rust freeze on `master`:
