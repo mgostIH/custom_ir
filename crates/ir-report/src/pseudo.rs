@@ -23,6 +23,8 @@ pub struct FunctionProofs {
 pub struct PseudoOptions<'a> {
     /// Keep statements, flag writes, branch conditions, and trap blocks verbatim.
     pub strict: bool,
+    /// Spell binary expressions in infix notation even when retaining L1 effects.
+    pub infix: bool,
     pub verbose: bool,
     pub max_inline_callees: usize,
     pub proofs: Option<&'a BTreeMap<Address, FunctionProofs>>,
@@ -32,6 +34,7 @@ impl Default for PseudoOptions<'_> {
     fn default() -> Self {
         Self {
             strict: false,
+            infix: false,
             verbose: false,
             max_inline_callees: 8,
             proofs: None,
@@ -260,7 +263,7 @@ pub fn render_pseudo(
             });
             let function_options = if unmodeled {
                 writeln!(out, "// Local unmodeled instruction: retaining L1 effects verbatim.")?;
-                PseudoOptions { strict: true, proofs: None, ..*opts }
+                PseudoOptions { strict: true, infix: false, proofs: None, ..*opts }
             } else {
                 *opts
             };

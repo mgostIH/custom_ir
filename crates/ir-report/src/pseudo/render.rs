@@ -121,6 +121,7 @@ pub(super) struct Listing<'a, 'i, 'o> {
     entry_params: BTreeMap<RegId, Option<Width>>,
     entry_aliases: HashMap<RegId, String>,
     elided_mxcsr_status: bool,
+    folded_call_reads: bool,
     noted_sites: RefCell<HashSet<Address>>,
     trace_sites: RefCell<HashSet<Address>>,
 }
@@ -249,6 +250,7 @@ pub(super) fn function<'i>(
         entry_params: BTreeMap::new(),
         entry_aliases: HashMap::new(),
         elided_mxcsr_status: false,
+        folded_call_reads: false,
         noted_sites: RefCell::default(),
         trace_sites: RefCell::default(),
     };
@@ -702,8 +704,33 @@ impl<'a> Listing<'a, '_, '_> {
     }
 
     fn fold(&mut self, across_blocks: bool) {
+        let abi = self.input.abi;
+        let mut call_reads = HashMap::new();
+        if abi_elisions(self.input) && let Some(&result) = abi.results.first() {
+            for (n, b) in self.body.blocks.iter().enumerate() {
+                let [pred] = self.cfg.pred[n].as_slice() else { continue; };
+                if !matches!(self.body.blocks[*pred].term, Term::Call { .. })
+                    || !self.call_args[*pred].outputs.contains(&result) { continue; }
+                for (i, inst) in b.insts.iter().enumerate() {
+                    if !self.dead[n][i] && inst.op == Op::ReadReg(result, abi.pointer_width) {
+                        call_reads.insert(inst.results[0].id, (BlockId(n as u32), true));
+                    }
+                }
+            }
+        }
+        let body = self.body;
+        let guards = &self.guards;
         let mut note_use = |arg: &Operand, site| {
             if let Some(id) = value(resolve_alias(&self.aliases, arg)) {
+                if let Some((origin, local)) = call_reads.get_mut(&id) {
+                    match site {
+                        Site::Inst(b, i) => *local &= b == *origin
+                            && !matches!(body.blocks[index(b)].insts[i].op, Op::Fp(_)),
+                        Site::Term(b) => *local &= b == *origin && guards[index(b)].is_none()
+                            && !matches!(&body.blocks[index(b)].term, Term::Call { continuation, .. }
+                                if !continuation.args.is_empty()),
+                    }
+                }
                 self.uses
                     .entry(id)
                     .and_modify(|(_, c)| *c += 1)
@@ -773,6 +800,16 @@ impl<'a> Listing<'a, '_, '_> {
                 let [result] = inst.results.as_slice() else { continue; };
                 if width == Width::B1 || self.dead[n][i] || self.folded.contains_key(&result.id) { continue; }
                 let site = Site::Inst(block, i);
+                // Every use (including any inlined expression) stays in the
+                // continuation, and nothing in it can change the captured lane.
+                if call_reads.get(&result.id).is_some_and(|&(_, local)| local)
+                    && self.uses.contains_key(&result.id)
+                    && register_unchanged(self.input, self.body, self.cfg, site, Site::Term(block), reg)
+                {
+                    self.folded.insert(result.id, expr::Size::ATOM);
+                    self.folded_call_reads = true;
+                    continue;
+                }
                 let mut next = result.id;
                 let mut assumed = false;
                 let use_site = loop {
@@ -964,6 +1001,7 @@ impl<'a> Listing<'a, '_, '_> {
             elided.then_some("ABI-dead flags elided (assumes ABI-conforming callers)."),
             open_abi_call.then_some("The standard ABI does not pass arithmetic flags as arguments to suspected open calls."),
             self.elided_mxcsr_status.then_some("Unobserved MXCSR sticky-status updates elided; control checks and rounding kept (opaque ABI calls do not observe incoming status)."),
+            self.folded_call_reads.then_some("Redundant call-result captures use the unchanged register in their continuation."),
             rounding.then_some("rm(x):bv3 = concat(0:bv1, x[13] ^ x[14], x[14]); x[14:13] 00/01/10/11 -> 000/010/011/001."),
         ];
         let mut notes = notes.into_iter().flatten();
@@ -1005,7 +1043,8 @@ impl<'a> Listing<'a, '_, '_> {
             }
             let site = Site::Inst(BlockId(n as u32), i);
             indent(out, depth)?;
-            if self.opts.strict && !matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_))
+            let infix = self.opts.infix && matches!(inst.op, Op::Binary(_));
+            if self.opts.strict && !infix && !matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_))
                 || matches!(inst.op, Op::Fp(_))
             {
                 write!(

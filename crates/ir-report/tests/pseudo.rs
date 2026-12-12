@@ -2745,11 +2745,13 @@ entry:
 next:
     ret
 }");
-    for (bit, observed) in [(13, false), (0, true)] {
+    for (bit, mask, observed) in [(0, 0x3f, true), (13, 0xffc0, false), (0, 0xffc0, false)] {
         fixture.functions.insert(CALLEE, parse(&format!("fn @reader() -> bv1 {{
 entry:
     %state: bv32 = read_reg[23, bv32]
-    %bit: bv1 = extract[{bit}, bv1] %state
+    %keep: bv32 = and %state, {mask}:bv32
+    %wide: bv64 = zext[bv64] %keep
+    %bit: bv1 = extract[{bit}, bv1] %wide
     ret %bit
 }}")).unwrap());
         let text = fixture.show(false);

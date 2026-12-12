@@ -132,13 +132,57 @@ impl<'a> Values<'a> {
         (self.def(arg)?.inst.op == Op::ReadReg(reg, Width::B32)).then_some(arg)
     }
 
-    fn mxcsr_control_operand<'b>(&self, inst: &'b Inst) -> Option<&'b Operand> {
-        match (&inst.op, inst.args.as_slice()) {
-            (Op::Extract { lo, .. }, [a]) if *lo >= 6 => Some(a),
-            (Op::Binary(Binary::And), [a, b]) if self.small(b).is_some_and(|m| m & 63 == 0) => Some(a),
-            (Op::Binary(Binary::And), [a, b]) if self.small(a).is_some_and(|m| m & 63 == 0) => Some(b),
-            _ => None,
+    /// Walk SSA demands to MXCSR captures, transferring bit masks through
+    /// exact projections. Unsupported operations and wide words are opaque.
+    fn mxcsr_demands(
+        &self, reg: RegId, work: &mut Vec<(&'a Operand, u64)>, demanded: &mut HashMap<ValueId, u64>,
+        mut capture: impl FnMut(Def<'a>),
+    ) {
+        while let Some((arg, mask)) = work.pop() {
+            let Some(id) = value(arg) else { continue; };
+            let width = self.width(arg).bits();
+            let mask = if width < 64 { mask & ((1u64 << width) - 1) } else { mask };
+            let old = demanded.entry(id).or_default();
+            let new = mask & !*old;
+            if new == 0 { continue; }
+            *old |= new;
+            let Some(def) = self.def(arg) else { continue; };
+            let reads = match (&def.inst.op, def.inst.args.as_slice()) {
+                (Op::ReadReg(r, _), []) if *r == reg => {
+                    if new & MXCSR_STATUS != 0 { capture(def); }
+                    true
+                }
+                (Op::Extract { lo, .. }, [a]) if self.width(a).bits() <= 64 => {
+                    work.push((a, new << lo));
+                    true
+                }
+                (Op::Trunc(_) | Op::ZExt(_), [a]) if self.width(a).bits() <= 64 && width <= 64 => {
+                    work.push((a, new));
+                    true
+                }
+                (Op::Concat, [high, low]) if width <= 64 => {
+                    let shift = self.width(low).bits();
+                    work.extend([(high, new >> shift), (low, new)]);
+                    true
+                }
+                (Op::Binary(Binary::And | Binary::Or), [a, b]) if width <= 64 => {
+                    let allowed = |constant: u64| {
+                        if def.inst.op == Op::Binary(Binary::And) { constant } else { !constant }
+                    };
+                    work.extend([(a, new & self.small(b).map_or(u64::MAX, allowed)),
+                        (b, new & self.small(a).map_or(u64::MAX, allowed))]);
+                    true
+                }
+                _ => false,
+            };
+            if !reads { work.extend(def.inst.args.iter().map(|arg| (arg, u64::MAX))); }
         }
+    }
+
+    fn sticky_update(&self, inst: &Inst, reg: RegId) -> bool {
+        inst.op == Op::WriteReg(reg, Width::B32)
+            && self.sticky_or(&inst.args[0]).is_some()
+            && self.mxcsr_base(&inst.args[0], reg).is_some()
     }
 }
 
@@ -180,6 +224,8 @@ pub(super) fn flag(input: &Input<'_>, reg: RegId, width: Width) -> u8 {
 pub(super) fn mxcsr(input: &Input<'_>, reg: RegId) -> bool {
     input.isa == "x86" && input.supplements.reg_names.and_then(|name| name(reg)) == Some("mxcsr")
 }
+
+const MXCSR_STATUS: u64 = 0x3f;
 
 const ALL_FLAGS: u8 = 63;
 
@@ -453,29 +499,20 @@ fn mxcsr_register(input: &Input<'_>) -> Option<RegId> {
     })
 }
 
-fn mxcsr_status_captures(values: &Values<'_>, body: &Function, reg: RegId) -> HashSet<ValueId> {
-    let mut captures = HashSet::new();
-    let mut observe = |arg: &Operand| {
-        let root = values.mxcsr_base(arg, reg).or_else(|| {
-            values.def(arg).filter(|def| matches!(def.inst.op, Op::ReadReg(r, _) if r == reg)).and(Some(arg))
-        });
-        if let Some(id) = root.and_then(value) { captures.insert(id); }
-    };
+fn mxcsr_status_captures<'a>(values: &Values<'a>, body: &'a Function, reg: RegId) -> HashSet<ValueId> {
+    let mut work = Vec::new();
     for b in &body.blocks {
-        term_operands(&b.term).for_each(&mut observe);
+        work.extend(term_operands(&b.term).map(|arg| (arg, u64::MAX)));
         for inst in &b.insts {
-            if inst.op == Op::WriteReg(reg, Width::B32)
-                && values.sticky_or(&inst.args[0]).is_some()
-                && values.mxcsr_base(&inst.args[0], reg).is_some()
-            { continue; }
-            let control = values.mxcsr_control_operand(inst);
-            let sticky_base = inst.results.first().and_then(|result| values.sticky_or(&Operand::Value(result.id)));
-            inst.args.iter().filter(|arg| {
-                !control.is_some_and(|control| std::ptr::eq(*arg, control))
-                    && !sticky_base.is_some_and(|base| std::ptr::eq(*arg, base))
-            }).for_each(&mut observe);
+            if !inst.op.is_total_pure() && !values.sticky_update(inst, reg) {
+                work.extend(inst.args.iter().map(|arg| (arg, u64::MAX)));
+            }
         }
     }
+    let mut captures = HashSet::new();
+    values.mxcsr_demands(reg, &mut work, &mut HashMap::new(), |def| {
+        captures.insert(def.inst.results[0].id);
+    });
     captures
 }
 
@@ -1133,9 +1170,9 @@ pub(super) fn flag_writes(
             .edges()
             .fold(0, |m, e| m | live[index(e.block)])
     };
-    // Keep an incoming flag when an infinite path can leave it unoverwritten.
-    // Only a must-overwrite or a closed ABI exit discharges that obligation.
-    let mut live = vec![ALL_FLAGS; body.blocks.len()];
+    // Under the ABI premise only actual observations seed demand, including
+    // in cycles. Non-ABI views retain flags on unbounded unobserved paths.
+    let mut live = vec![if abi_elisions(input) { 0 } else { ALL_FLAGS }; body.blocks.len()];
     let mut queued = vec![true; live.len()];
     let mut work: VecDeque<_> = (0..live.len()).rev().collect();
     while let Some(n) = work.pop_front() {
@@ -1364,27 +1401,24 @@ pub(super) fn mxcsr_status<'a>(
 
     let mut work = Vec::new();
     for (n, b) in body.blocks.iter().enumerate() {
-        work.extend(rendered[n].iter().copied().filter(|arg| !guard_controls[n].is_some_and(|control| std::ptr::eq(*arg, control))));
+        work.extend(rendered[n].iter().copied().map(|arg| {
+            let mask = if guard_controls[n].is_some_and(|control| std::ptr::eq(arg, control)) {
+                !MXCSR_STATUS
+            } else { u64::MAX };
+            (arg, mask)
+        }));
         for (i, inst) in b.insts.iter().enumerate() {
-            if dead[n][i] || updates.contains_key(&(n, i))
-                || inst.results.first().is_some_and(|b| candidates.contains_key(&b.id)) { continue; }
-            let control = values.mxcsr_control_operand(inst);
-            work.extend(inst.args.iter().filter(|arg| !control.is_some_and(|control| std::ptr::eq(*arg, control))));
+            if !dead[n][i] && !inst.op.is_total_pure() && !updates.contains_key(&(n, i)) {
+                work.extend(inst.args.iter().map(|arg| (arg, u64::MAX)));
+            }
         }
     }
-    let mut full = HashSet::new();
+    let mut demanded = HashMap::new();
     let mut reads = HashSet::new();
     let mut live = vec![false; body.blocks.len()];
     let mut kept = HashSet::new();
     loop {
-        while let Some(arg) = work.pop() {
-            let Some(id) = value(arg) else { continue; };
-            if !full.insert(id) { continue; }
-            if let Some(&(base, _)) = candidates.get(&id) { work.push(base); }
-            else if let Some(def) = values.def(arg) && matches!(def.inst.op, Op::ReadReg(r, _) if r == reg) {
-                reads.insert(def.site);
-            }
-        }
+        values.mxcsr_demands(reg, &mut work, &mut demanded, |def| { reads.insert(def.site); });
         let before = |n: usize, live: &[bool], kept: &mut HashSet<_>, work: &mut Vec<_>| {
             let b = &body.blocks[n];
             let machine_return = input.analysis.frames.get(&entry)
@@ -1400,7 +1434,9 @@ pub(super) fn mxcsr_status<'a>(
                     continue;
                 }
                 if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
-                    if let Some(&arg) = updates.get(&(n, i)) && status && kept.insert((n, i)) { work.push(arg); }
+                    if let Some(&arg) = updates.get(&(n, i)) && status && kept.insert((n, i)) {
+                        work.push((arg, MXCSR_STATUS));
+                    }
                     status = false;
                 } else {
                     status |= reads.contains(&Site::Inst(BlockId(n as u32), i))
@@ -1429,7 +1465,7 @@ pub(super) fn mxcsr_status<'a>(
         }
     }
     for (id, (base, site)) in candidates {
-        if !full.contains(&id) && let Site::Inst(block, i) = site {
+        if demanded.get(&id).is_none_or(|mask| mask & MXCSR_STATUS == 0) && let Site::Inst(block, i) = site {
             // Record the exact replacement used by control-only operands.
             aliases.insert(id, base);
             // Peel the unused status operand in the regular producer sweep.

@@ -350,7 +350,7 @@ fn render(f: Function, format: Format, proofs: FunctionProofs, report: &OptRepor
         Format::Pseudo => {
             report.write_text(out).map_err(|e| e.to_string())?;
             ir_report::pseudo::render_pseudo(out, &input, &PseudoOptions {
-                strict: true, proofs: Some(&BTreeMap::from([(entry, proofs)])), ..Default::default()
+                strict: true, infix: true, proofs: Some(&BTreeMap::from([(entry, proofs)])), ..Default::default()
             }, None)
         }
         Format::IrJson if !report.is_empty() => ir_report::ir_json::write_optimized(out, &input, report.json()),

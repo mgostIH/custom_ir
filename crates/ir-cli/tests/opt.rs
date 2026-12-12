@@ -99,6 +99,19 @@ entry:
 }
 
 #[test]
+fn pseudo_uses_infix_without_suppressing_machine_state() {
+    let dir = Temp::new();
+    let input = dir.write("add.ir", "fn @sum(%a: bv32, %b: bv32) -> bv32 {
+entry:
+    %sum: bv32 = add %a, %b
+    write_reg[17, bv32] %sum
+    ret %sum
+}");
+    let text = opt(&input, &["--format", "pseudo"]);
+    assert!(text.contains("(%0 + %1)") && text.contains("write_reg[17, bv32] %2"), "{text}");
+}
+
+#[test]
 fn saturation_reports_fixed_point_and_exhausted_budget_in_all_formats() {
     let dir = Temp::new();
     let fixed = dir.write("fixed.ir", "fn @fixed(%x: bv8) -> bv8 { entry:\n %out: bv8 = not %x\n ret %out\n}");
