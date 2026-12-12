@@ -9,6 +9,82 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 32 freeze and live certification
+
+Frozen Rust commit on `master`: `99f271b39a82cbb9353b3ffcfce8da40cc4aa183`.
+Release `custom-ir` SHA-256:
+`2506811d1663da8d637bad6c6d7a041e1a4e13b3eaa6df7b58a7b544ace6f62a`.
+Schema V20 (`CURRENT_SCHEMA_VERSION = 20`) and QIDX v5 remain unchanged.
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round32-99f271b39a-evidence.tar.gz`
+(5,264,572 bytes; SHA-256
+`cfcd3bc4d177f11fb37121721ef22e3284416650c510b1638f6b92d58f8531a0`).
+Fresh extraction passed `sha256sum --quiet -c contents.sha256` (exit 0):
+14 regular files (all 11 approved non-PE indexes, `cert_summary.md`,
+`r32_evaluation_summary.md`, and `contents.sha256`), 0 forbidden members,
+0 commercial PE indexes, and 0 guest magic headers. See
+[PROFILE §34](PROFILE.md#34--round-32) for full measurement tables.
+
+### Implementation summary
+
+- **Unified intra-image value-flow & receiver-stamp engine (V20 + QIDX v5, zero format churn).**
+  - Added transient canonical-L1 pointer slicing in
+    `crates/ir-analysis/src/codeptr/flow.rs` (+482 LOC), extracting per-function
+    register/stack origins, field writes, return values, and call arguments in a
+    single pass using lightweight BFS entry-relative `Stack::recover` with
+    non-escape checks and Win64 outgoing-home exclusion (`[entry_rsp+0..32)`),
+    avoiding redundant `frame::recover_verified()` and `value::analyze_registers()`
+    reruns.
+  - Added a bounded, deterministic backward demand solver in
+    `crates/ir-index/src/whole/codeptr/flow.rs` (+964 LOC) and weak
+    heap/container/signed-offset matching in
+    `crates/ir-index/src/whole/codeptr/flow/heap.rs` (+296 LOC), backed by 36
+    adversarial regression tests (`flow/tests.rs`, +1,204 LOC).
+  - Resolves open indirect calls/jumps strictly as `Completeness::Corroborated`
+    (never `Exhaustive`) across constructor/factory returns
+    (`returned_stamp_assuming_fields_unchanged`), virtual-method `this` bindings
+    (`member_stamp_assuming_vptr_unchanged`), local/caller stamps, parent→child
+    fields (`child_stamp_assuming_fields_unchanged`), finite-stride `[*]`
+    element writes, cursor writebacks, and immutable initialized-word chains,
+    with competing-root alias conflict checking, point-sensitive observation
+    guards, transitive modeled-wrapper global-write rejection, and 32-bit
+    wraparound guards.
+  - **Live census (0 existing `Open → Exhaustive` transitions, 0 lost `Exhaustive` sites):**
+    - `GeometryDash.linked`: **3,723** newly corroborated open sites (`100%`
+      tight `<= 4`, `p50=1`, `p90=1`, `max=4`; `3,588` returned, `102` member,
+      `26` local, `5` child, `1` caller, `1` value-flow), discovering `+4`
+      previously unreached functions (`15,914 → 15,918`).
+    - `libExtensions.linked`: **47** newly corroborated open sites (`46` tight
+      `<= 4`, `p50=1`, `p90=1`, `max=6`).
+    - `fmod.alone`: **2** newly corroborated open sites (`p50=3`, `p90=3`, `max=3`).
+    - `sqlite3.alone`, `libcocos2d.alone`, `libcocos2d.linked`, `rust_hard`,
+      `c_sys_medium`, `cpp_hard`, `emerald`: **0** (all mutable/opaque sites
+      honestly preserved open).
+  - **Dual frozen holdouts (100 sites each):**
+    - Original anchored holdout (`SHA-256 f898caa95751fba0a2c25140ce5b4743e6c798c3322f5c3d6dfb261d8a291fab`): **1 / 100** tight (`1` anchored, `0` unanchored) — did not clear the `>= 10 / 100` gate; function-wide stack-escape vetoes (`#3`/`#10`), mutable linked-list callbacks (`#20` in `sqlite3`), and loop-carried captured-owner containers (`#7`) remain honestly open.
+    - Disjoint 50/50 stratified holdout (`SHA-256 b84f718e448fffb803cd2de793de10472aec0bd680dc645f98f5e929041e1453`): **12 / 100** tight (`0 / 50` anchored, `12 / 50` unanchored).
+  - **Post-Round-32 verdict:** Stay on Schema V20 + QIDX v5 and do not add
+    cross-`--link` container export yet. Highest-leverage next work is
+    intra-image per-slot non-escaped stack interval analysis (replacing the
+    function-wide stack-escape veto) and bounded loop-carried iterator tracking.
+
+### Certification matrix and limits
+
+| Gate | Recorded result |
+| --- | --- |
+| Core commands | All required gates exited 0; Clippy emitted 0 lint diagnostics |
+| Workspace tests | 2,281 passed, 0 failed, 34 ignored |
+| Lean and native x86 differential | Lean 17/17 with zero proof escapes (`lean_escapes=0`); native differential 1/1 with zero mismatches |
+| Fuzz controls | Release (`IR_FUZZ_CASES=256 IR_FUZZ_SEED=0xdee95eed`) 44 passed, 0 failed; `codeptr` (69/69) and `slot_join` (4/4 mutants killed) passed across `0x1` (`16384`), `0x5eed2121` (`16384`), and `0xdee95eed` (`4096`) |
+| Targeted gates | `emerald_receipt` 3/3, `x86_benchmarks` 3/3, `link` 11/11, `mcp` 45/45, `challenge` 10/10, `trace` 4/4 |
+| Scaling | 39/39 byte-identical pairwise comparisons over 13 targets at j1/j4/j12 |
+| Synthetics | 7/7 byte-identical (`j1 == j12`); 14/14 zero-failure scorecards |
+| Cold/warm reuse | 8/8 byte-identical; 0 warm misses and 0 fallbacks (`GeometryDash.linked` 15,895/0, `libcocos2d.alone` 5,352/0, `emerald` 15,903/0) |
+| Paired A/B vs R31 `c27275ac9f` (`--jobs 12`, serial) | 5/6 scorecards unchanged (`libcocos2d.alone` +1.1%, `sqlite3.alone` -0.7%, `rust_hard` -3.3%, `cpp_hard` 0.0%, `emerald` +1.0%); `GeometryDash.linked` 39.28 s → 41.21 s (+4.9%, RSS +8.7%), `open_indirect` -3,723 (`30,940→27,217`), `corroborated_slots` +3,723 (`3,688→7,411`), +4 discovered functions |
+| Trace audits | `c_sys_medium` 0 discrepancies (6 matched corroborated, 0 newly witnessed open); `cpp_hard` 0 discrepancies (4 newly witnessed open) |
+| Hygiene | Schema V20 / QIDX v5 untouched; `Cargo.toml`/`Cargo.lock`/`../sat_solver` untouched; 0 new `unsafe` outside `ir-cranelift`; 0 Lean escapes; 0 production target literals added |
+
 ## Round 31 freeze and live certification
 
 Frozen Rust commit on `master`: `c27275ac9fa8dbebee248ca76209c4b20308f7f4`.

@@ -167,6 +167,15 @@ at a specific indirect site. The resulting `linked-library` candidate names
 the library's table and slot; it does not close the site or prove it executes.
 An unresolved slot or conflicting initializer is not a linked target.
 
+Intra-image whole-program indexing also runs a bounded backward demand
+value-flow pass over transient canonical L1 summaries (`ir-analysis::codeptr::flow`
+and `ir-index::whole::codeptr::flow`) to corroborate open dispatch sites from
+constructor/factory return stamps, virtual-method `this` bindings, local/caller
+stamps, parent→child fields, finite-stride elements, and immutable
+initialized-word chains. All value-flow candidates are emitted strictly as
+`Corroborated` under explicit unchanged-field or unchanged-vptr premises (never
+`Exhaustive`) and require no schema or QIDX format bump.
+
 V18 carries bounded fresh-object evidence. Runtime packs are opt-in declarations,
 not proofs of runtime bytes: `noreturn` ends the normal continuation and
 `FreshRegion` describes bounded allocation results. `make_project.py
