@@ -641,21 +641,26 @@ pub(super) fn local<'a, 'r>(
                     effects.direct_callees.insert(target);
                 }
                 let mut missing = UnknownCause::UnknownCall;
-                let summarized = |target: Address| if let Some(&callee) = indices.get(&target) {
+                let summarized = |target: Address, through_trampoline: bool| if let Some(&callee) = indices.get(&target) {
                     Some(Callee::Resident(callee))
                 } else {
                     imports.filter(|imports| imports.generic.contains_key(&target))
-                        .map(|imports| Callee::Imported(target, imports.proved(target, ranges, block)))
+                        .map(|imports| {
+                            let key = imports.proved(target, ranges, block)
+                                .filter(|key| !through_trampoline || Some(key.reg) != abi.program_counter);
+                            Callee::Imported(target, key)
+                        })
                 };
-                // Every proved target of a trampoline call, or none.
+                // Every proved target of a trampoline call, or none. The
+                // trampoline can change the PC before these callees enter.
                 let through: Vec<_> = transfers.trampolines.get(&(key, block)).and_then(|targets| {
-                    targets.iter().map(|&target| Some((target, summarized(target)?))).collect::<Option<Vec<_>>>()
+                    targets.iter().map(|&target| Some((target, summarized(target, true)?))).collect::<Option<Vec<_>>>()
                 }).unwrap_or_default();
                 for &(target, _) in &through {
                     effects.transitive_callees.insert(target);
                 }
                 let callee = target.and_then(|target| {
-                    let callee = if let Some(callee) = summarized(target) {
+                    let callee = if let Some(callee) = summarized(target, false) {
                         callee
                     } else {
                         let record = analysis.calls.get(&(key, block))?.stateful.as_ref()?;

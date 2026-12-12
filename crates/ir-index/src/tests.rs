@@ -73,6 +73,7 @@ fn host_observer_must_cover_visible_effects_in_each_mode() -> Result<(), String>
     let mut index = make_index();
     index.functions.push(function(Pc(0, 0x100), "observer", Vec::new()));
     for effects in [
+        EffectFlags { unresolved_indirect: true, ..Default::default() },
         EffectFlags { unknown_call: true, ..Default::default() },
         EffectFlags { device_read: true, ..Default::default() },
         EffectFlags { device_write: true, ..Default::default() },
@@ -92,6 +93,22 @@ fn host_observer_must_cover_visible_effects_in_each_mode() -> Result<(), String>
     assert!(index.write(Vec::new()).is_err_and(|error| error.contains("link-mode effects")));
     index.functions[0].effects_mode.as_mut().expect("fixed mode").host_observer = true;
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
+
+    let row = &mut index.functions[0];
+    row.effects.barrier = false;
+    row.effects_mode = Some(LinkModeEffects { bit: true, ..Default::default() });
+    assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
+
+    index.functions[0].effects_mode = Some(LinkModeEffects {
+        bit: true, unresolved_indirect: true, ..Default::default()
+    });
+    assert!(index.write(Vec::new()).is_err_and(|error| error.contains("link-mode effects") && error.contains("omit host observations")));
+    index.functions[0].effects_mode.as_mut().expect("fixed mode").host_observer = true;
+    let bytes = wire(&index);
+    assert_eq!(Index::read(bytes.as_slice())?.functions, index.functions);
+    let text = String::from_utf8(bytes).expect("UTF-8 index records");
+    let bad = text.replacen("\"unresolved_indirect\":true,\"host_observer\":true}", "\"unresolved_indirect\":true}", 1);
+    assert!(Index::read(bad.as_bytes()).is_err_and(|error| error.contains("link-mode effects") && error.contains("omit host observations")));
     Ok(())
 }
 

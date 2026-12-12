@@ -245,6 +245,11 @@ impl<'elf, 'rom> ExecutableRom<'elf, 'rom> {
             .collect()
     }
 
+    /// Half-open mode-specific decode ranges; excludes data mappings.
+    pub fn code_ranges(&self) -> impl Iterator<Item = (Address, u64)> + '_ {
+        self.code.iter().map(|range| (range.start, range.start.pc + range.bytes.len() as u64))
+    }
+
     fn code_at(&self, pc: u64) -> Option<&Code<'rom>> {
         let index = self.code.partition_point(|range| range.start.pc <= pc).checked_sub(1)?;
         let range = &self.code[index];

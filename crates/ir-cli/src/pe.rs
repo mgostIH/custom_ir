@@ -531,6 +531,18 @@ impl Executable {
         }).collect()
     }
 
+    pub(crate) fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
+        self.sections.iter().filter(|section| section.flags & EXECUTE != 0).map(|section| ir_analysis::project::CodeRange {
+            context: LONG.0, start: self.base + u64::from(section.start), end: self.base + u64::from(section.end()),
+        }).collect()
+    }
+
+    pub(crate) fn decode_scopes(&self) -> Vec<(ir_analysis::Pc, u64, u64)> {
+        self.ranges.iter().map(|(&start, &(end, owner))| {
+            (ir_analysis::Pc(LONG.0, self.base + u64::from(owner)), self.base + u64::from(start), self.base + u64::from(end))
+        }).collect()
+    }
+
     pub(crate) fn placement(&self) -> ir_index::ImagePlacement {
         ir_index::ImagePlacement::Pe32Plus {
             load_base: self.base, loader: ir_index::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,

@@ -30,6 +30,7 @@ pub(super) struct Input<'a> {
     pub target: Target,
     pub abi: &'a Abi<'a>,
     pub image: Image<'a>,
+    pub decode_admission: super::DecodeAdmission<'a>,
     pub roots: BTreeMap<Address, String>,
     pub names: &'a BTreeMap<Address, String>,
     pub objects: Vec<ObjectName>,
@@ -266,6 +267,7 @@ pub(super) fn build(
         target,
         abi,
         image,
+        decode_admission,
         mut roots,
         names,
         mut objects,
@@ -337,7 +339,7 @@ pub(super) fn build(
     let high = imports.iter().map(|import| import.at.pc.saturating_add(1)).max().unwrap_or(0);
     let extent = (extent.0.min(low), extent.1.max(high));
     let mut semantic = SemanticContract::new(sha1, isa, abi_name, image.placement);
-    semantic.admission = Image { readonly, ..image }.admission(project);
+    semantic.admission = decode_admission.capture(readonly, project);
     semantic.assumptions = AnalysisAssumptions {
         frame, assume_aligned_loads: options.assume_aligned_loads && matches!(target, Target::Gba),
         assume_default_mxcsr: super::executable::mxcsr(options.assume_default_mxcsr), private_stack_values: build.private_stack_values,

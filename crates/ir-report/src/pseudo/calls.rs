@@ -83,7 +83,23 @@ impl SnapshotArgs {
     }
 }
 
+fn locally_replaced(input: &Input<'_>, entry: Address) -> bool {
+    input.discovery.is_declared(entry) || input.discovery.is_proved_receipt(entry)
+        || input.supplements.project.is_some_and(|project| project.contracts.contains_key(&entry))
+        || input.supplements.proved_receipts.is_some_and(|receipts| receipts.contains_key(&entry))
+}
+
+fn displayed_input(abi: &Abi<'_>, reg: RegId) -> bool {
+    use arch_common::ReturnAddress::{Interwork, Link, None as NoReturnAddress, Stack};
+    let link = match abi.return_address {
+        Interwork { reg } | Link { reg, .. } => Some(reg),
+        NoReturnAddress | Stack { .. } => None,
+    };
+    reg != abi.stack_pointer && Some(reg) != abi.program_counter && Some(reg) != link
+}
+
 pub(super) fn indexed_callee<'a>(input: &'a Input<'_>, callee: Address) -> Option<&'a FunctionSummary> {
+    if locally_replaced(input, callee) { return None; }
     input.supplements.index?.summary(callee).filter(|r| r.failure.is_none())
 }
 
@@ -94,6 +110,7 @@ pub(super) fn indexed_inputs<'a>(input: &'a Input<'_>, callee: Address) -> Optio
 /// register transfer fact about an out-of-scope image body.
 fn indexed_transfer(input: &Input<'_>, row: &FunctionSummary) -> bool {
     input.supplements.index.is_some_and(|index| index.matches_canonical_register_contract(input))
+        && !locally_replaced(input, row.entry.into())
         && !row.declared && !row.declared_here && !row.proved_receipt && !row.proved_receipt_here && !row.linked_library
 }
 
@@ -111,7 +128,7 @@ pub(super) fn indexed_closed_transfer(input: &Input<'_>, row: &FunctionSummary) 
 fn records_at<'a>(input: &'a Input<'_>, entry: Address, block: BlockId) -> impl Iterator<Item = &'a ir_index::IndirectRecord> {
     let source = input.provenance.get(&entry).and_then(|p| p.get(&Site::Term(block)))
         .and_then(|b| b.first()).map(|s| s.address.into());
-    let row = (!input.discovery.is_declared(entry) && !input.discovery.is_proved_receipt(entry))
+    let row = (!locally_replaced(input, entry))
         .then(|| input.supplements.index?.summary(entry)).flatten();
     row.and_then(|r| r.indirect_sites.as_deref()).unwrap_or_default().iter()
         .filter(move |r| source.is_some() && r.source == source)
@@ -357,14 +374,12 @@ pub(super) fn call_evidence(
                 // A closed snapshot may spell arguments under its disclosed
                 // premises without witnessing a direct continuation read.
                 if index_registers_known(row) {
-                    displayed.extend(row.inputs.iter().copied().map(RegId));
+                    displayed.extend(row.inputs.iter().copied().map(RegId).filter(|&reg| displayed_input(input.abi, reg)));
                 }
                 snapshot_args.get_or_insert_with(Default::default).add(row);
             }
         };
         if let Some(callee) = callee {
-            // V19 cannot separate concrete inputs from inherited ABI demand.
-            // Preserve positive reads of the exact matched callee.
             let reads = if indexed.is_some_and(|row| !indexed_transfer(input, row)) {
                 &mut candidate_reads
             } else {

@@ -211,6 +211,7 @@ impl<'a> PeDecoder<'a> {
 struct Loaded<'a> {
     kind: Kind,
     image: Image<'a>,
+    decode_admission: super::DecodeAdmission<'a>,
     entry: Option<Address>,
     starts: &'a BTreeSet<Address>,
     selected: Vec<Address>,
@@ -298,8 +299,11 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 instruction_starts: &|root| image.local_instruction_starts(root),
                 data_end: &|base, stop| image.table_data_end(base, stop),
             };
+            let ranges = image.decode_ranges();
+            let scopes = if indexing { image.decode_scopes() } else { Vec::new() };
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
+                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes },
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
@@ -355,8 +359,11 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 name: match &import.name { pe::ImportName::Name(name) => Some(name.clone()), pe::ImportName::Ordinal(_) => None },
                 ordinal: match import.name { pe::ImportName::Ordinal(n) => Some(u32::from(n)), pe::ImportName::Name(_) => None },
             }).collect();
+            let ranges = image.decode_ranges();
+            let scopes = image.decode_scopes();
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
+                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes },
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,
                 local_tables: None,
@@ -401,7 +408,7 @@ fn run_loaded(
     out: &mut impl Write, options: &Options, loaded: Loaded<'_>,
     decode: impl Fn(Address, Address) -> Result<Option<Lifted>, String> + Sync,
 ) -> Result<(), String> {
-    let Loaded { kind, image, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, initial_data, leaf_loader, rtti_truncated, local_tables } = loaded;
+    let Loaded { kind, image, decode_admission, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, initial_data, leaf_loader, rtti_truncated, local_tables } = loaded;
     let target = kind.target();
     let abi = target.abi();
     let names = names(functions, imports);
@@ -413,6 +420,7 @@ fn run_loaded(
         let leaf_vtables = leaf_loader.map(|_| ir_index::whole::LeafVtables { word: &word, leaf_end: &leaf_end });
         return super::index::build(out, options, super::index::Input {
             target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs,
+            decode_admission,
             dispatch_data: &dispatch_data, data_ranges, initial_data: &initial_data, leaf_vtables, rtti_truncated, local_tables,
         }, true, decode);
     }
@@ -429,6 +437,7 @@ fn run_loaded(
     let label = label(kind, options.assume_default_mxcsr);
     super::inspect_static(out, options, Inspection {
         label: &label, target, abi, names: &names, roots: &selected, image,
+        decode_admission: Some(decode_admission),
         initial_data: &initial_data,
         frame: FrameContract::AbiPrivateLocals, index: callee_index.as_ref(),
         starts: &|at| starts.contains(&at),

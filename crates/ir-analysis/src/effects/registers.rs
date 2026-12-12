@@ -62,8 +62,8 @@ impl<'a> CallTarget<'a> {
 
 pub(super) enum Callees<'a, T = std::iter::Empty<CallTarget<'a>>> {
     Direct(CallTarget<'a>),
-    /// A proved transparent trampoline preserves entry lanes except the PC.
-    Dispatch { targets: T, pc: Option<RegId> },
+    /// Execute the pure trampoline before entering one of the modeled targets.
+    Dispatch { prefix: DispatchPrefix<'a>, targets: T },
 }
 
 impl<'a> Callees<'a> {
@@ -73,12 +73,45 @@ impl<'a> Callees<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct DispatchPrefix<'a> {
+    pub(super) target: Target<'a>,
+    /// The graph or imported summary did not cover all of the prefix.
+    pub(super) open: bool,
+}
+
+impl DispatchPrefix<'_> {
+    fn entry(self, graph: &Graph<'_>) -> Option<usize> {
+        match self.target {
+            Target::Resident(body) => Some(graph.entries[body]),
+            Target::Imported(_) | Target::Footprint(_) | Target::Unknown => None,
+        }
+    }
+
+    fn control(self, graph: &Graph<'_>, control: &[Control]) -> Control {
+        // The only opaque exits of a recognized pure trampoline are its
+        // dispatches. They are the returns of the prefix, not observations.
+        let incomplete = match self.target {
+            Target::Resident(body) => control[graph.entries[body]].direct_inputs_incomplete,
+            Target::Imported(e) => e.direct_inputs_incomplete,
+            Target::Footprint(_) | Target::Unknown => true,
+        };
+        let open = self.open || incomplete;
+        Control {
+            can_return: open || self.entry(graph).is_none_or(|entry| control[entry].inputs_open),
+            opaque: open,
+            inputs_open: open,
+            direct_inputs_incomplete: incomplete,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum End<'a> {
     Edges,
     NormalExit,
     OpaqueExit { open: bool },
     Call(CallTarget<'a>),
-    Dispatch { first: usize, last: usize, pc: Option<RegId> },
+    Dispatch { first: usize, last: usize, prefix: DispatchPrefix<'a> },
 }
 
 #[derive(Clone, Copy)]
@@ -152,13 +185,13 @@ struct Witnesses {
 struct Local {
     raw_reads: u64,
     reported_reads: u64,
+    direct_reads: u64,
     opaque: u64,
     pass: u64,
     external_raw: Witnesses,
     external_reported_reads: u64,
     external_direct_reads: u64,
     external_pass: u64,
-    dispatch_pass: u64,
     import_direct: bool,
 }
 
@@ -242,10 +275,16 @@ impl<'a> Graph<'a> {
                 Term::TrapExit(reason) => End::OpaqueExit { open: *reason == TrapReason::Unimplemented },
                 Term::Call { .. } => match target(id) {
                     Callees::Direct(target) => {
-                        self.track_target(target);
+                        self.track_target(target.target);
                         End::Call(target)
                     }
-                    Callees::Dispatch { targets, pc } => {
+                    Callees::Dispatch { prefix, targets } => {
+                        let Some(left) = remaining.checked_sub(1) else {
+                            self.scanned = MAX_WORK + 1;
+                            return;
+                        };
+                        remaining = left;
+                        self.track_target(prefix.target);
                         let first = self.dispatch_targets.len();
                         for target in targets {
                             let Some(left) = remaining.checked_sub(1) else {
@@ -253,10 +292,10 @@ impl<'a> Graph<'a> {
                                 return;
                             };
                             remaining = left;
-                            self.track_target(target);
+                            self.track_target(target.target);
                             self.dispatch_targets.push(target);
                         }
-                        End::Dispatch { first, last: self.dispatch_targets.len(), pc }
+                        End::Dispatch { first, last: self.dispatch_targets.len(), prefix }
                     }
                 },
                 Term::BranchIf { .. } | Term::Jump(_) => End::Edges,
@@ -291,10 +330,11 @@ impl<'a> Graph<'a> {
         self.scanned = MAX_WORK - remaining;
     }
 
-    fn track_target(&mut self, target: CallTarget<'a>) {
-        if let Target::Imported(e) | Target::Footprint(e) = target.target {
+    fn track_target(&mut self, target: Target<'a>) {
+        if let Target::Imported(e) | Target::Footprint(e) = target {
             self.bank.extend(&e.register_inputs);
             self.bank.extend(&e.raw_register_inputs);
+            self.bank.extend(&e.direct_inputs);
             self.bank.extend(&e.must_write_regs);
             self.bank.extend(&e.opaque_overwritten_regs);
         }
@@ -319,11 +359,14 @@ impl<'a> Graph<'a> {
 
     fn schedule(&self) -> Schedule {
         let edges: Vec<Vec<_>> = (0..self.entries.len()).map(|body| {
-            self.body_blocks(body).flat_map(|n| self.targets(&self.blocks[n].end))
-                .filter_map(|target| match target.target {
-                    Target::Resident(callee) => Some(callee),
-                    Target::Imported(_) | Target::Footprint(_) | Target::Unknown => None,
-                }).collect()
+            self.body_blocks(body).flat_map(|n| {
+                let end = &self.blocks[n].end;
+                let prefix = if let End::Dispatch { prefix, .. } = end { Some(prefix.target) } else { None };
+                prefix.into_iter().chain(self.targets(end).iter().map(|target| target.target))
+            }).filter_map(|target| match target {
+                Target::Resident(callee) => Some(callee),
+                Target::Imported(_) | Target::Footprint(_) | Target::Unknown => None,
+            }).collect()
         }).collect();
         let components = callee_first(&edges);
         let mut owner = vec![0; self.blocks.len()];
@@ -336,13 +379,15 @@ impl<'a> Graph<'a> {
     /// In may-effects reporting opaque observations are flags, not invented
     /// explicit reads. For L3 they are uses of the complete tracked bank.
     pub(crate) fn solve(mut self, opaque_reads: bool) -> Option<Vec<Summary>> {
+        debug_assert!(!opaque_reads || self.dispatch_targets.is_empty(), "dispatch prefixes are only used in effect reports");
         let mut budget = MAX_WORK.checked_sub(self.scanned)?;
         let size = self.blocks.len();
         for n in 0..size {
             for next in self.blocks[n].successors.into_iter().flatten() { self.predecessor(next, n); }
             match self.blocks[n].end {
                 End::Call(CallTarget { target: Target::Resident(callee), .. }) => self.predecessor(self.entries[callee], n),
-                End::Dispatch { first, last, .. } => {
+                End::Dispatch { first, last, prefix } => {
+                    if let Some(entry) = prefix.entry(&self) { self.predecessor(entry, n); }
                     for t in first..last {
                         if let Target::Resident(callee) = self.dispatch_targets[t].target {
                             self.predecessor(self.entries[callee], n);
@@ -371,9 +416,17 @@ impl<'a> Graph<'a> {
                     for target in self.targets(&b.end) {
                         children.join(target.control(&self, &control));
                     }
+                    if let End::Dispatch { prefix, .. } = b.end {
+                        let prefix = prefix.control(&self, &control);
+                        if !prefix.can_continue() { children = Control::default(); }
+                        children.can_return &= prefix.can_return;
+                        children.opaque |= prefix.opaque;
+                        children.inputs_open |= prefix.inputs_open;
+                        children.direct_inputs_incomplete |= prefix.direct_inputs_incomplete;
+                    }
                     if !children.can_continue() { value = Control::default(); }
                     value.can_return &= children.can_return;
-                    value.opaque |= children.opaque || matches!(b.end, End::Dispatch { .. });
+                    value.opaque |= children.opaque;
                     value.inputs_open |= children.inputs_open;
                     value.direct_inputs_incomplete |= children.direct_inputs_incomplete;
                 }
@@ -414,15 +467,29 @@ impl<'a> Graph<'a> {
                     }
                 }
                 let targets = self.targets(&b.end);
-                let dispatch_pass = if let End::Dispatch { pc: Some(reg), .. } = b.end { all & !bit(reg) } else { all };
-                let import_direct = !opaque_reads && targets.iter().all(|target| !target.control(&self, &control).inputs_open);
+                let mut direct = report;
+                let mut prefix_closed = true;
+                if let End::Dispatch { prefix, .. } = b.end {
+                    prefix_closed = !prefix.control(&self, &control).inputs_open;
+                    if !prefix_closed { opaque |= all & !written; }
+                    if let Target::Imported(e) = prefix.target {
+                        reads |= mask(&e.raw_register_inputs, slab) & !written;
+                        report |= mask(&e.register_inputs, slab) & !written;
+                        direct |= mask(&e.direct_inputs, slab) & !written;
+                        if prefix_closed {
+                            // The standalone body records the registers
+                            // overwritten on every path to an indirect exit.
+                            written |= mask(&e.opaque_overwritten_regs, slab);
+                        }
+                    }
+                }
+                let import_direct = !opaque_reads && prefix_closed
+                    && targets.iter().all(|target| !target.control(&self, &control).inputs_open);
                 let opaque_exit = matches!(b.end, End::OpaqueExit { .. });
                 let mut external_raw = Witnesses {
                     reads: if opaque_exit && opaque_reads { all } else { 0 },
                     unwritten: if targets.is_empty() { all } else { 0 },
-                    // Closed dispatch resolves the exit, but does not prove a
-                    // register transfer through the trampoline body itself.
-                    opaque: if opaque_exit || matches!(b.end, End::Dispatch { .. }) { opaque_bank } else { 0 },
+                    opaque: if opaque_exit { opaque_bank } else { 0 },
                 };
                 let mut external_reported_reads = external_raw.reads;
                 let mut external_direct_reads = 0;
@@ -446,20 +513,20 @@ impl<'a> Graph<'a> {
                         }
                         Target::Resident(_) => continue,
                     };
-                    external_raw.reads |= raw & dispatch_pass;
-                    external_raw.opaque |= opaque & dispatch_pass;
-                    if child.can_return { external_raw.unwritten |= pass & dispatch_pass; }
-                    external_reported_reads |= report & dispatch_pass;
-                    if child.can_continue() { external_pass |= pass & dispatch_pass; }
+                    external_raw.reads |= raw;
+                    external_raw.opaque |= opaque;
+                    if child.can_return { external_raw.unwritten |= pass; }
+                    external_reported_reads |= report;
+                    if child.can_continue() { external_pass |= pass; }
                     if import_direct && let Target::Imported(e) = target.target {
-                        external_direct_reads |= mask(&e.direct_inputs, slab) & dispatch_pass;
+                        external_direct_reads |= mask(&e.direct_inputs, slab);
                     }
                 }
                 local.push(Local {
-                    raw_reads: reads, reported_reads: report | if opaque_reads { opaque } else { 0 },
+                    raw_reads: reads, reported_reads: report | if opaque_reads { opaque } else { 0 }, direct_reads: direct,
                     pass: all & !written, opaque,
                     external_raw, external_reported_reads, external_direct_reads,
-                    external_pass, dispatch_pass, import_direct,
+                    external_pass, import_direct,
                 });
             }
             // Reads and opaque observations can occur on diverging paths.
@@ -483,10 +550,20 @@ impl<'a> Graph<'a> {
                 for target in self.targets(&b.end) {
                     if let Target::Resident(callee) = target.target {
                         let facts = raw[self.entries[callee]];
-                        child.reads |= facts.reads & local.dispatch_pass;
-                        if target.mode_matches { child.unwritten |= facts.unwritten & local.dispatch_pass; }
-                        child.opaque |= facts.opaque & local.dispatch_pass;
+                        child.reads |= facts.reads;
+                        if target.mode_matches { child.unwritten |= facts.unwritten; }
+                        child.opaque |= facts.opaque;
                     }
+                }
+                if let End::Dispatch { prefix, .. } = b.end && let Some(entry) = prefix.entry(&self) {
+                    let pass = if prefix.open { all } else { raw[entry].opaque };
+                    // This is the carry to a trampoline exit, not the
+                    // standalone body's (absent) carry to a normal return.
+                    child = Witnesses {
+                        reads: raw[entry].reads | (pass & child.reads),
+                        unwritten: pass & child.unwritten,
+                        opaque: pass & child.opaque,
+                    };
                 }
                 let value = Witnesses {
                     reads: local.raw_reads | (local.pass & (child.reads | (child.unwritten & next.reads))),
@@ -518,16 +595,22 @@ impl<'a> Graph<'a> {
                     if let Target::Resident(callee) = target.target {
                         let entry = self.entries[callee];
                         let (any, direct) = reported[entry];
-                        child_read |= any & local.dispatch_pass;
-                        if local.import_direct { child_direct |= direct & local.dispatch_pass; }
+                        child_read |= any;
+                        if local.import_direct { child_direct |= direct; }
                         if target.control(&self, &control).can_continue() {
                             let killed = if target.mode_matches && !target.open { kills[callee] } else { 0 };
-                            child_pass |= local.dispatch_pass & !killed;
+                            child_pass |= all & !killed;
                         }
                     }
                 }
+                if let End::Dispatch { prefix, .. } = b.end && let Some(entry) = prefix.entry(&self) {
+                    let pass = if prefix.open { all } else { raw[entry].opaque };
+                    child_read = reported[entry].0 | (pass & child_read);
+                    child_direct = reported[entry].1 | (pass & child_direct);
+                    child_pass &= pass;
+                }
                 let direct = if opaque_reads { 0 } else {
-                    local.reported_reads | (local.pass & (child_direct | (child_pass & next_direct)))
+                    local.direct_reads | (local.pass & (child_direct | (child_pass & next_direct)))
                 };
                 let value = (local.reported_reads | (local.pass & (child_read | (child_pass & next))), direct);
                 std::mem::replace(&mut reported[n], value) != value
@@ -556,7 +639,7 @@ impl<'a> Graph<'a> {
             }
             while let Some(n) = work.pop() {
                 let block = &self.blocks[n];
-                let extra = if let End::Dispatch { first, last, .. } = block.end { last - first } else { 0 };
+                let extra = if let End::Dispatch { first, last, .. } = block.end { 1 + last - first } else { 0 };
                 *budget = budget.checked_sub(1 + extra)?;
                 if !update(n, block) { continue; }
                 let mut pred = block.predecessors;
@@ -659,5 +742,36 @@ fn reachable_calls_inherit_incomplete_direct_inputs_without_promoting_partial_re
     }
     assert!(!facts[2].direct_inputs_incomplete && facts[2].inputs_open);
     assert!(!facts[3].direct_inputs_incomplete && !facts[3].inputs_open);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_trampoline_prefix_does_not_mask_target_reads() -> Result<(), String> {
+    let f = ir_core::text::parse("fn @wrapper() -> () {
+        entry: call 0:bv32, 0:bv32, done
+        done: ret
+    }")?;
+    let pc = RegId(15);
+    let prefix = Effects { direct_inputs_incomplete: true, ..Effects::default() };
+    let callee = Effects {
+        can_return: true,
+        register_inputs: BTreeSet::from([pc]),
+        raw_register_inputs: BTreeSet::from([pc]),
+        direct_inputs: BTreeSet::from([pc]),
+        ..Effects::default()
+    };
+    let mut graph = Graph::default();
+    graph.add_for_effects(&f, None, None, MemoryContract::Normal, Exits { incomplete: false, dead: &|_| false }, None, |_| {
+        Callees::Dispatch {
+            prefix: DispatchPrefix { target: Target::Imported(&prefix), open: false },
+            targets: [CallTarget::unconditioned(Target::Imported(&callee))],
+        }
+    });
+    let facts = graph.solve(false).ok_or("register graph exhausted its work budget")?;
+    let caller = &facts[0];
+    assert!(caller.inputs_open && caller.direct_inputs_incomplete);
+    assert_eq!(caller.raw_inputs, BTreeSet::from([pc]));
+    assert!(caller.direct_inputs.is_empty() && caller.kills.is_empty());
     Ok(())
 }

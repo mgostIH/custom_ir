@@ -67,6 +67,11 @@ impl CalleeIndex {
             && input.supplements.summary.is_none() && !input.supplements.assume_aligned_loads
             && semantic.placement == input.image.placement
             && input.supplements.register_admission == Some(semantic.admission)
+            && semantic.declared == input.supplements.register_declarations
+            && input.supplements.project.is_none_or(|project| project.contracts.len() == semantic.declared.len())
+            && semantic.proved.len() == input.supplements.proved_receipts.map_or(0, BTreeMap::len)
+            && semantic.proved.iter().all(|id| input.supplements.proved_receipts
+                .and_then(|receipts| receipts.get(&id.entry.into())) == Some(&id.sha1))
             && input.supplements.memory_bus == ir_index::MemoryBusPolicy::PlainRam
             && assumptions.memory_bus == input.supplements.memory_bus
             && assumptions.assume_aligned_loads == input.supplements.assume_aligned_loads

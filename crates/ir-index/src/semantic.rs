@@ -68,6 +68,11 @@ pub struct ImageAdmission {
 
 impl ImageAdmission {
     pub fn from_ranges(code: &[CodeRange], readonly: &[(u64, &[u8])]) -> Self {
+        Self::from_scoped_ranges(code, &[], readonly)
+    }
+
+    /// Also records root-specific decode windows as (owner, start, end).
+    pub fn from_scoped_ranges(code: &[CodeRange], scopes: &[(Pc, u64, u64)], readonly: &[(u64, &[u8])]) -> Self {
         use crate::session::sha256::Sha256;
         use std::{borrow::Cow, io::Write as _};
         let code = if code.is_sorted() { Cow::Borrowed(code) } else {
@@ -80,12 +85,22 @@ impl ImageAdmission {
             sorted.sort_unstable_by_key(|&(start, _)| start);
             Cow::Owned(sorted)
         };
-        let code_sha256 = (!code.is_empty()).then(|| {
+        let code_sha256 = (!code.is_empty() || !scopes.is_empty()).then(|| {
             let mut digest = Sha256::new();
+            digest.write_all(&(code.len() as u64).to_le_bytes()).expect("hash write");
             for range in code.iter() {
                 digest.write_all(&range.context.to_le_bytes()).expect("hash write");
                 digest.write_all(&range.start.to_le_bytes()).expect("hash write");
                 digest.write_all(&range.end.to_le_bytes()).expect("hash write");
+            }
+            let mut scopes = scopes.to_vec();
+            scopes.sort_unstable();
+            scopes.dedup();
+            for (owner, start, end) in scopes {
+                digest.write_all(&owner.0.to_le_bytes()).expect("hash write");
+                digest.write_all(&owner.1.to_le_bytes()).expect("hash write");
+                digest.write_all(&start.to_le_bytes()).expect("hash write");
+                digest.write_all(&end.to_le_bytes()).expect("hash write");
             }
             digest.finish()
         });

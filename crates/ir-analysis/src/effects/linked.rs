@@ -625,8 +625,11 @@ impl ExportSummary {
             return Err("invalid direct inputs in linked summary".into());
         }
         let has = |name: &str| wire.flags.iter().any(|flag| flag == name);
-        if !has("host_observer") && ["unknown_call", "device_read", "device_write", "barrier", "trap_resumes"]
-            .into_iter().any(has)
+        // A bounded view replaces the generic indirect flag in the matching mode.
+        let unresolved = wire.fixed_return.and_then(|(_, bounded)| bounded)
+            .map_or_else(|| has("unresolved_indirect"), |[indirect, _, _]| indirect);
+        if !has("host_observer") && (unresolved
+            || ["unknown_call", "device_read", "device_write", "barrier", "trap_resumes"].into_iter().any(has))
         {
             return Err("linked summary effects omit host observations".into());
         }
@@ -784,10 +787,26 @@ mod tests {
     fn linked_effects_cannot_omit_host_observations() -> Result<(), String> {
         let scheme = Scheme::linked(Default::default(), Default::default());
         for effects in [
+            Effects { unresolved_indirect: true, ..Default::default() },
+            Effects {
+                fixed_return: Some(FixedReturnCoverage { bit: true, bounded: Some((true, false, false)) }),
+                ..Default::default()
+            },
+            Effects {
+                unresolved_indirect: true,
+                fixed_return: Some(FixedReturnCoverage { bit: true, bounded: None }),
+                ..Default::default()
+            },
             Effects { unknown_call: true, ..Default::default() },
             Effects { device_read: true, ..Default::default() },
             Effects { device_write: true, ..Default::default() },
             Effects { barrier: true, ..Default::default() },
+            Effects {
+                barrier: true,
+                unresolved_indirect: true,
+                fixed_return: Some(FixedReturnCoverage { bit: true, bounded: Some((false, false, false)) }),
+                ..Default::default()
+            },
             Effects { trap: true, trap_resumes: true, ..Default::default() },
         ] {
             let mut export = ExportSummary::new(&effects, &scheme);
@@ -795,6 +814,9 @@ mod tests {
             export.effects.flags.retain(|flag| flag != "host_observer");
             assert!(export.import(&[]).is_err_and(|error| error.contains("omit host observations")));
         }
+        let (imported, _) = ExportSummary::new(&Effects { trap: true, ..Default::default() }, &scheme).import(&[])?;
+        assert!(!imported.host_observer_for(None));
+
         let effects = Effects {
             trap: true,
             unresolved_indirect: true,
@@ -804,6 +826,7 @@ mod tests {
         let (imported, _) = ExportSummary::new(&effects, &scheme).import(&[])?;
         assert!(!imported.host_observer_for(Some(true)));
         assert!(imported.host_observer_for(Some(false)));
+        assert!(imported.host_observer_for(None));
         Ok(())
     }
 }

@@ -460,14 +460,15 @@ fn analyze_fixture(
 fn fixture_address(pc: u64) -> Address { Address { context: ContextId(0), pc } }
 
 #[test]
-fn exhaustive_trampoline_calls_import_only_closed_target_reads() -> Result<(), String> {
+fn exhaustive_trampoline_calls_compose_register_flow() -> Result<(), String> {
     use super::{Transfers, summarize::summarize_impl};
     use ir_core::{MemoryContract, ast::BlockId, text::parse};
     use std::sync::Arc;
 
     let abi = &arch_gba::AAPCS;
+    let pc = abi.program_counter.expect("ABI program counter");
     let [caller, trampoline, first, second] = [4096, 8192, 12288, 16384].map(fixture_address);
-    let functions = BTreeMap::from([
+    let mut functions = BTreeMap::from([
         (caller, parse("fn @caller(%pick: bv1) -> bv32 {
             entry: %target: bv32 = select %pick, 12288:bv32, 16384:bv32
                 write_reg[3, bv32] %target
@@ -476,18 +477,17 @@ fn exhaustive_trampoline_calls_import_only_closed_target_reads() -> Result<(), S
             done: %v: bv32 = read_reg[4, bv32]
                 ret %v
         }")?),
-        (trampoline, parse("fn @trampoline() -> () {
-            entry: %target: bv32 = read_reg[3, bv32]
-                indirect_jump 0:bv32, %target
-        }")?),
         (first, parse("fn @first() -> bv32 {
             entry: %left: bv32 = read_reg[1, bv32]
                 %right: bv32 = read_reg[2, bv32]
+                %pc: bv32 = read_reg[15, bv32]
                 %sum: bv32 = add %left, %right
-                ret %sum
+                %result: bv32 = add %pc, %sum
+                ret %result
         }")?),
     ]);
     let imported = Effects {
+        raw_register_inputs: BTreeSet::from([RegId(5)]),
         register_inputs: BTreeSet::from([RegId(5)]),
         direct_inputs: BTreeSet::from([RegId(5)]),
         can_return: true,
@@ -497,24 +497,57 @@ fn exhaustive_trampoline_calls_import_only_closed_target_reads() -> Result<(), S
         trampolines: BTreeMap::from([((caller, BlockId(0)), vec![first, second])]),
         ..Transfers::default()
     };
-    let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), None)?;
-    for (target, closed) in [
-        (Some(imported.clone()), true),
-        (None, false),
-        (Some(Effects {
-            fixed_return: Some(FixedReturnCoverage { bit: true, bounded: Some((false, false, false)) }),
-            ..imported
-        }), false),
-    ] {
-        let imports = target.into_iter().map(|e| (second, Arc::new(e))).collect();
-        let summary = summarize_impl(&functions, &analysis, abi,
-            Some(super::local::Imports { generic: &imports, variants: None }), &transfers, None, MemoryContract::Normal)?;
-        let effects = &summary.effects[&caller];
-        let expected = if closed { BTreeSet::from([RegId(1), RegId(4), RegId(5)]) }
-            else { BTreeSet::from([RegId(4)]) };
-        assert_eq!(effects.direct_inputs, expected);
-        assert_eq!(effects.register_inputs_open, !closed);
-        if closed { assert!(!effects.unresolved_indirect); }
+    let (prefix, target) = (RegId(6), RegId(3));
+    let body = |left, right| parse(&format!("fn @trampoline() -> () {{
+        entry: %target: bv32 = read_reg[3, bv32]
+            %branch: bv32 = read_reg[6, bv32]
+            %cond: bv1 = eq %branch, 0:bv32
+            br_if %cond, first, second
+        first: {left}
+            indirect_jump 0:bv32, %target
+        second: {right}
+            indirect_jump 0:bv32, %target
+    }}"));
+    let write = "write_reg[15, bv32] %target";
+    for (left, right, overwritten) in [("", "", false), (write, "", false), (write, write, true)] {
+        let body = body(left, right)?;
+        assert!(crate::codeptr::Trampoline::recognize(&body, abi).is_some_and(|t| t.transparent(abi)));
+        functions.insert(trampoline, body);
+        let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), None)?;
+        let prefix_effects = super::summarize(&functions, &analysis, abi)?[&trampoline].clone().for_import();
+        for resident in [true, false] {
+            if !resident { functions.remove(&trampoline); }
+            let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), None)?;
+            for (import, closed) in [
+                (Some(imported.clone()), true),
+                (None, false),
+                (Some(Effects {
+                    fixed_return: Some(FixedReturnCoverage { bit: true, bounded: Some((false, false, false)) }),
+                    ..imported.clone()
+                }), false),
+            ] {
+                let mut imports: BTreeMap<_, _> = import.into_iter().map(|e| (second, Arc::new(e))).collect();
+                if !resident { imports.insert(trampoline, Arc::new(prefix_effects.clone())); }
+                let summary = summarize_impl(&functions, &analysis, abi,
+                    Some(super::local::Imports { generic: &imports, variants: None }), &transfers, None, MemoryContract::Normal)?;
+                let effects = &summary.effects[&caller];
+                let mut expected = BTreeSet::from([prefix, RegId(4)]);
+                if closed {
+                    expected.extend([RegId(1), RegId(5)]);
+                    if !overwritten { expected.insert(pc); }
+                    assert!(!effects.unresolved_indirect && !effects.register_observer);
+                    assert_eq!(effects.raw_register_inputs.contains(&pc), !overwritten);
+                    assert_eq!(effects.must_write_regs.contains(&pc), overwritten);
+                } else {
+                    assert_eq!(effects.opaque_may_read_register(pc), !overwritten);
+                }
+                assert_eq!(effects.direct_inputs, expected);
+                assert!(effects.raw_register_inputs.contains(&prefix));
+                assert!(!effects.raw_register_inputs.contains(&target));
+                assert_eq!(effects.register_inputs_open, !closed);
+                assert_eq!(effects.register_outputs.contains(&pc), !left.is_empty());
+            }
+        }
     }
     Ok(())
 }

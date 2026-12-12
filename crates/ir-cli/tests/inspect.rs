@@ -927,6 +927,84 @@ fn cartridge_fixture_with_code(dir: &Path, caller: &[u8], callee: &[u8]) -> Vec<
     ])
 }
 
+#[test]
+fn cartridge_index_binds_decode_ranges_not_rom_file_mapping() -> Result<(), String> {
+    let dir = TestDir::new();
+    let index = dir.0.join("decode.idx");
+    let path = index.to_str().ok_or("non-UTF8 path")?;
+    let text = [0x70, 0x47, 0x00, 0x00, 0x70, 0x47];
+    let symbols = [("$t", ROOT, 0, 0), ("$t.2", ROOT + 4, 0, 0),
+        ("first", ROOT | 1, 2, 0x12), ("second", (ROOT + 4) | 1, 2, 0x12)];
+    let build = || -> Result<_, String> {
+        run(&["--real", "--checkout", dir.path(), "--index-all", "--index-out", path])?;
+        let reader = fs::File::open(&index).map_err(|e| e.to_string())?;
+        Ok(ir_index::Index::read(std::io::BufReader::new(reader))?.header.semantic_contract)
+    };
+    write_cartridge_fixture(&dir.0, &text, &symbols);
+    let all_code = build()?;
+    let mut with_data = symbols.to_vec();
+    with_data.push(("$d", ROOT + 2, 0, 0));
+    write_cartridge_fixture(&dir.0, &text, &with_data);
+    let split = build()?;
+    assert_eq!(all_code.sha1, split.sha1);
+    assert_eq!(all_code.admission.readonly_sha256, split.admission.readonly_sha256);
+    assert_ne!(all_code.admission.code_sha256, split.admission.code_sha256);
+    Ok(())
+}
+
+fn raw_thumb_call_index(dir: &TestDir, leaf: &[u8]) -> Result<(PathBuf, PathBuf, String), String> {
+    let mut bytes = vec![0; (ROOT as u64 - gba_image::ROM) as usize];
+    // push {lr}; movs r1,#9; bl ROOT+12; mov r0,r1; pop {pc}
+    bytes.extend([0x00, 0xb5, 0x09, 0x21, 0x00, 0xf0, 0x02, 0xf8, 0x08, 0x46, 0x00, 0xbd]);
+    bytes.extend_from_slice(leaf);
+    let file = dir.0.join("call.gba");
+    let index = dir.0.join("call.idx");
+    fs::write(&file, &bytes).map_err(|e| e.to_string())?;
+    run(&["--rom", file.to_str().ok_or("non-UTF8 path")?, "--thumb", "--entry", &format!("{ROOT:#x}"),
+        "--entry", &format!("{LOAD:#x}"), "--index-all", "--index-out", index.to_str().ok_or("non-UTF8 path")?])?;
+    let sha1 = arch_common::image_sha1(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok((file, index, sha1))
+}
+
+#[test]
+fn root_only_index_does_not_import_overwrite_from_a_locally_replaced_callee() -> Result<(), String> {
+    let dir = TestDir::new();
+    let (file, index, sha1) = raw_thumb_call_index(&dir, &[0x03, 0x21, 0x70, 0x47])?; // movs r1,#3; bx lr
+    let entry = format!("{ROOT:#x}");
+    let args = ["--rom", file.to_str().ok_or("non-UTF8 path")?, "--thumb", "--entry", &entry,
+        "--root-only", "--format", "pseudo", "--index", index.to_str().ok_or("non-UTF8 path")?];
+    let native = String::from_utf8(run(&args)?).map_err(|e| e.to_string())?;
+    assert!(!native.contains("r1:bv32 = 0x9:bv32;"), "{native}");
+    let manifest = serde_json::json!({"version": 1, "sha1": sha1, "isa": "gba", "abi": "aapcs",
+        "contracts": ["declared-callee-contracts"]});
+    fs::write(dir.0.join("manifest.json"), manifest.to_string()).map_err(|e| e.to_string())?;
+    fs::create_dir(dir.0.join("facts")).map_err(|e| e.to_string())?;
+    let replaces_leaf = serde_json::json!({"address": [arch_gba::THUMB.0, LOAD], "evidence": "preserves r1",
+        "reads": [], "writes": [], "memory_reads": "none", "memory_writes": "none"});
+    fs::write(dir.0.join("facts/contracts.jsonl"), format!("{replaces_leaf}\n")).map_err(|e| e.to_string())?;
+    let declared = String::from_utf8(run(&[&args[..], &["--project", dir.path()]].concat())?)
+        .map_err(|e| e.to_string())?;
+    assert!(declared.contains("r1:bv32 = 0x9:bv32;"), "{declared}");
+    Ok(())
+}
+
+#[test]
+fn indexed_thumb_return_control_is_not_a_displayed_argument() -> Result<(), String> {
+    let dir = TestDir::new();
+    let (file, index, _) = raw_thumb_call_index(&dir, &[0x70, 0x47])?; // bx lr
+    let reader = fs::File::open(&index).map_err(|e| e.to_string())?;
+    let snapshot = ir_index::Index::read(std::io::BufReader::new(reader))?;
+    let row = snapshot.functions.iter().find(|row| row.entry == ir_analysis::Pc(arch_gba::THUMB.0, u64::from(LOAD)))
+        .ok_or("missing indexed leaf")?;
+    assert!(row.direct_inputs.contains(&14), "{row:?}");
+    let text = String::from_utf8(run(&["--rom", file.to_str().ok_or("non-UTF8 path")?, "--thumb",
+        "--entry", &format!("{ROOT:#x}"), "--root-only", "--format", "pseudo", "--index",
+        index.to_str().ok_or("non-UTF8 path")?])?).map_err(|e| e.to_string())?;
+    let call = text.lines().find(|line| line.contains("call") && line.contains("800010c")).ok_or_else(|| text.clone())?;
+    assert!(call.contains("()") && !call.contains("(lr)"), "{text}");
+    Ok(())
+}
+
 fn write_cartridge_fixture(dir: &Path, text_bytes: &[u8], symbols: &[(&str, u32, u32, u8)]) -> Vec<u8> {
     let mut strings = vec![0];
     for (name, ..) in symbols {

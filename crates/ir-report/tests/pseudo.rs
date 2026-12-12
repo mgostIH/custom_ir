@@ -3838,7 +3838,10 @@ next:
         let index = observer_index(vec![
             FunctionSummary {
                 entry: CALLEE.into(), name: "wrapper".into(), preserved: vec![3],
-                effects: ir_index::EffectFlags { unknown_call, unresolved_indirect, ..Default::default() },
+                effects: ir_index::EffectFlags {
+                    unknown_call, unresolved_indirect, host_observer: unknown_call || unresolved_indirect,
+                    ..Default::default()
+                },
                 machine_returns: 1, indirect_sites: Some(vec![]), calls: vec![ir_index::CallEdge {
                     target: child.into(), kind: ir_index::EdgeKind::Direct, source: CALLEE.into(),
                     reads: None, location: None, args: vec![],

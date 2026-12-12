@@ -277,6 +277,7 @@ fn inspect(
     let mut declared_contracts = Vec::new();
     let mut bodies = driver::declared_bodies(scan.project.filter(|_| output.export_ir.is_none()), &O32,
         &register_width, &mut declared_contracts)?;
+    let register_declarations = driver::declaration_identities(&bodies, &driver::declared_allocators(scan.project));
     for (&entry, body) in &scan.proved.bodies {
         bodies.entry(entry).or_insert_with(|| body.clone());
     }
@@ -349,6 +350,7 @@ fn inspect(
         proved_receipt_contracts: &proved_receipt_contracts, proved_receipts: Some(&scan.proved.receipts),
         index: scan.index, assume_aligned_loads: output.aligned, emit_ir: output.emit_ir,
         register_admission: Some(scan.admission),
+        register_declarations: &register_declarations,
         report_roots: output.root_only.then_some(roots),
         summary: prepared.summary.as_ref(),
         trace: scan.trace,

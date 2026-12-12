@@ -750,6 +750,15 @@ impl Executable {
             .or_else(|| self.unwind.get(&entry.pc).copied().filter(|&length| length != 0))
     }
 
+    pub(crate) fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
+        self.code.iter().map(|&(start, end, _)| ir_analysis::project::CodeRange { context: LONG.0, start, end }).collect()
+    }
+
+    pub(crate) fn decode_scopes(&self) -> Vec<(ir_analysis::Pc, u64, u64)> {
+        self.functions.keys().copied().chain(self.unwind.keys().map(|&pc| Address { context: LONG, pc }))
+            .filter_map(|entry| Some((entry.into(), entry.pc, entry.pc.saturating_add(self.extent(entry)?)))).collect()
+    }
+
     pub(crate) fn placement(&self) -> ir_index::ImagePlacement {
         use ir_index::{ElfPlacement, ImagePlacement, PltGotModel, RelroModel};
         ImagePlacement::Elf64 {

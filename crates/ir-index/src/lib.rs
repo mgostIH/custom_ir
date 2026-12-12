@@ -2005,10 +2005,10 @@ impl FunctionSummary {
         }
         let effects = &self.effects;
         let observable = effects.unknown_call || effects.device_read || effects.device_write || effects.barrier || effects.trap_resumes;
-        if observable && !effects.host_observer {
+        if (observable || effects.unresolved_indirect) && !effects.host_observer {
             return Err(format!("effects of {} omit host observations", self.entry));
         }
-        if observable && self.effects_mode.is_some_and(|mode| !mode.host_observer) {
+        if self.effects_mode.is_some_and(|mode| (observable || mode.unresolved_indirect) && !mode.host_observer) {
             return Err(format!("link-mode effects of {} omit host observations", self.entry));
         }
         Ok(())

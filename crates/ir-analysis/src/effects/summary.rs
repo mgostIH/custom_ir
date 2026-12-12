@@ -117,9 +117,9 @@ pub struct Transfers {
     /// Allocator premises on resident declared bodies, never inferred from names.
     pub allocators: BTreeMap<Address, crate::project::contracts::Allocation>,
     /// Proved targets of trampoline calls, by calling function and block
-    /// ([`crate::codeptr::catalog_trampoline_targets`]): such a call imports
-    /// every target's summary in place of the trampoline's transfer, when each
-    /// has one; otherwise the trampoline's.
+    /// ([`crate::codeptr::catalog_trampoline_targets`]): model the pure
+    /// trampoline's register effects before entering any of these targets.
+    /// If a target is missing, its effects remain unknown.
     pub trampolines: BTreeMap<(Address, BlockId), Vec<Address>>,
     /// Opt in to forwarding callee writes through ABI-private caller bytes.
     pub private_stack_values: bool,
@@ -577,7 +577,7 @@ impl Effects {
     /// Opaque transfers and resumable or host-visible effects can expose machine state.
     pub fn host_observer_for(&self, token: Option<bool>) -> bool {
         self.host_observer || self.unknown_call || self.device_read || self.device_write
-            || self.barrier || self.trap_resumes || !self.mode_matches(token)
+            || self.barrier || self.trap_resumes || self.coverage_for(token).0
     }
 
     pub(super) fn inputs_closed_for(&self, token: Option<bool>) -> bool {

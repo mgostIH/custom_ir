@@ -101,6 +101,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
             let readonly = image.readonly();
             let mappings = image.mappings();
+            let code = image.decode_ranges();
             let origin = origin.as_deref().expect("ELF origin");
             let names = executable::names(&image.functions, &image.imports);
             let lifter = crate::elf::analysis_lifter(mxcsr);
@@ -110,6 +111,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             super::inspect_static(out, &options, Inspection {
                 label: &executable::label(Kind::Elf, mxcsr), target: Target::X86, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
+                decode_admission: Some(super::DecodeAdmission::ranges(&code)),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.code_end(at.pc).is_some() && (image.functions.contains_key(&at) || at == image.entry
                     || (at.context == arch_x86::LONG && (image.constructors.contains(&at.pc) || image.unwind.contains_key(&at.pc)))),
@@ -123,6 +125,8 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
             let readonly = image.readonly();
             let mappings = image.mappings();
+            let code = image.decode_ranges();
+            let scopes = image.decode_scopes();
             let origin = origin.as_deref().expect("PE origin");
             let names = executable::names(&image.functions, &image.imports);
             let lifter = crate::pe::analysis_lifter(mxcsr);
@@ -133,6 +137,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             super::inspect_static(out, &options, Inspection {
                 label: &executable::label(Kind::Pe, mxcsr), target: Target::Win64, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
+                decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes }),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.roots.contains(&at), local_tables: None, resources: resources_opt,
             }, |root, at| decoder.decode(root, at), true, false)
@@ -148,9 +153,11 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
                 }
                 let catalog = cartridge.function_catalog();
                 let mappings = real::cartridge_mappings(cartridge);
+                let code = real::cartridge_code(cartridge);
                 return super::inspect(out, &options, Inspection {
                     label: real::QUERY_LABEL, target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
                     image: ReportImage { origin: real::QUERY_ORIGIN, digest, placement, mappings: &mappings, readonly: cartridge.readonly() },
+                    decode_admission: Some(super::DecodeAdmission::ranges(&code)),
                     initial_data: &[], frame, index: resources.index,
                     starts: &|at| catalog.contains_key(&at), local_tables: None, resources: resources_opt,
                 }, |at| cartridge.decode(at, lifter), true);
@@ -160,9 +167,12 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             let mappings = [ImageMapping { guest: Address { context: entry.context, pc: gba_image::ROM }, file_offset: 0, len: bytes.len() as u64 }];
             let names = BTreeMap::from([(entry, rom::root_name(entry, resources.project))]);
             let mut decoder = rom::Decoder::for_root(bytes, entry);
+            let code = decoder.decode_ranges();
             super::inspect(out, &options, Inspection {
                 label: &rom::label(path), target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
                 image: ReportImage { origin: rom::ORIGIN, digest, placement, mappings: &mappings, readonly: readonly.as_slice() },
+                decode_admission: resources.project.filter(|project| !project.manifest.code.is_empty()).is_none()
+                    .then(|| super::DecodeAdmission::ranges(&code)),
                 initial_data: &[], frame, index: resources.index,
                 starts: &|at| at == entry, local_tables: None, resources: resources_opt,
             }, |at| decoder.decode(at, lifter), false)

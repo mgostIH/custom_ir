@@ -629,6 +629,7 @@ pub(super) fn run(
         label: "Emerald hardware — exact-load report (trace target hints are non-exhaustive)",
         target: Target::Gba, abi: &AAPCS, names: &program.names, roots: &roots,
         image, initial_data: &[], frame, index: callee_index.as_ref(), starts: &|_| false,
+        decode_admission: None,
         local_tables: None,
         resources: None,
     };

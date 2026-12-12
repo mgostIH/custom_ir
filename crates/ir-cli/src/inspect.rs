@@ -37,6 +37,24 @@ impl Target {
     }
 }
 
+/// Code admitted by the loader, separately from file-to-address mappings.
+#[derive(Clone, Copy, Default)]
+struct DecodeAdmission<'a> {
+    ranges: &'a [ir_analysis::project::CodeRange],
+    scopes: &'a [(ir_analysis::Pc, u64, u64)],
+}
+
+impl<'a> DecodeAdmission<'a> {
+    fn ranges(ranges: &'a [ir_analysis::project::CodeRange]) -> Self {
+        Self { ranges, scopes: &[] }
+    }
+
+    fn capture(self, readonly: &[(u64, &[u8])], project: Option<&Project>) -> ir_index::ImageAdmission {
+        let restricted = project.filter(|project| !project.manifest.code.is_empty()).map(|project| project.intersect_code(self.ranges));
+        ir_index::ImageAdmission::from_scoped_ranges(restricted.as_deref().unwrap_or(self.ranges), self.scopes, readonly)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Inspection<'a> {
     label: &'a str,
@@ -45,6 +63,7 @@ struct Inspection<'a> {
     names: &'a BTreeMap<Address, String>,
     roots: &'a [Address],
     image: Image<'a>,
+    decode_admission: Option<DecodeAdmission<'a>>,
     initial_data: &'a [(u64, &'a [u8])],
     frame: FrameContract,
     index: Option<&'a CalleeIndex>,
@@ -79,6 +98,7 @@ fn load_index(options: &Options, target: Target, digest: Option<&str>) -> Result
 struct Declarations {
     bodies: BTreeMap<Address, Function>,
     contracts: Vec<String>,
+    identities: Vec<ir_index::EntryIdentity>,
     proved_contracts: Vec<String>,
 }
 
@@ -91,12 +111,13 @@ impl Declarations {
             // model a machine return that advances the stack pointer.
             ir_analysis::frame::bare_return(abi).map_err(|error| format!("declared bodies: {error}"))?;
         }
+        let identities = ir_index::driver::declaration_identities(&bodies, &ir_index::driver::declared_allocators(project));
         for (&entry, body) in &proved.bodies {
             bodies.entry(entry).or_insert_with(|| body.clone());
         }
         let mut proved_contracts = Vec::new();
         ir_index::driver::proved_receipt_contracts(proved, &mut proved_contracts);
-        Ok(Self { bodies, contracts, proved_contracts })
+        Ok(Self { bodies, contracts, identities, proved_contracts })
     }
 }
 
@@ -250,7 +271,9 @@ fn report_discovery(
         index: callee_index, summary:prepared.summary.as_ref(), declared_contracts: &declared.contracts,
         proved_receipt_contracts: &declared.proved_contracts, proved_receipts: Some(&module.proved(options).receipts),
         assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
-        register_admission: callee_index.filter(|_| options.format == Format::Pseudo).map(|_| image.admission(project)),
+        register_admission: callee_index.filter(|_| options.format == Format::Pseudo)
+            .and(module.decode_admission).map(|admission| admission.capture(image.readonly, project)),
+        register_declarations: &declared.identities,
         assume_aligned_loads: aligned && matches!(target, Target::Gba), ..Default::default() };
     if options.emit_ir && options.format == Format::Text && options.slices.is_empty() {
         writeln!(out, "// {label}; view={view:?}; aligned loads={aligned}").map_err(|e| e.to_string())?;
@@ -496,11 +519,14 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                     })?);
                 }
                 let image = fixture.image();
+                let ranges = fixture.decode_ranges();
+                let admission = DecodeAdmission::ranges(&ranges);
                 if options.index.index_out.is_some() {
                     let roots = fixture.roots.iter().map(|&pc| (pc,fixture.names[&pc].clone())).collect();
                     let mut data_ranges: Vec<_> = fixture.readonly.iter().map(|&(start, bytes)| (start, start + bytes.len() as u64)).collect();
                     data_ranges.sort_unstable();
                     return index::build(out, &options, index::Input {target:fixture.target,abi:fixture.abi,
+                        decode_admission: admission,
                         image,roots,names:&fixture.names,objects:Vec::new(),start:std::time::Instant::now(),extent:(0,0),exports:Vec::new(),
                         imports:Vec::new(),dispatch_data:&[],data_ranges:&data_ranges,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},
                         true, |_, a| fixture.decode(a, lifter));
@@ -518,6 +544,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                         } else { image.origin },
                         ..image
                     },
+                    decode_admission: Some(admission),
                     initial_data: &[],
                     frame: FrameContract::AbiPrivateLocals,
                     index: callee_index.as_ref(),

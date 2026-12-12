@@ -68,6 +68,12 @@ impl Fixture<'_> {
         }
     }
 
+    pub(super) fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
+        self.code.iter().map(|&(start, bytes)| ir_analysis::project::CodeRange {
+            context: self.context.0, start, end: start + bytes.len() as u64,
+        }).collect()
+    }
+
     pub fn code_window(&self, address: Address) -> Option<&[u8]> {
         let alignment = match self.target {
             Target::X86 | Target::Win64 => 1,

@@ -215,22 +215,26 @@ fn transfer_through(
         })
     };
     let trampoline = summary(effects, &call.callee)?;
-    budget.spend(1 + trampoline.register_outputs.len())?;
     let written = &trampoline.register_outputs;
+    budget.spend(1 + written.len() + if policy.legacy_register_inputs { trampoline.register_inputs.len() } else { 0 })?;
     let into = &mut effects[caller];
-    let before = (into.register_outputs.len(), into.nested_clobbers.len());
+    let before = (into.register_inputs.len(), into.register_outputs.len(), into.nested_clobbers.len());
+    if policy.legacy_register_inputs {
+        into.register_inputs.extend(trampoline.register_inputs.iter().filter(|r| !call.overwritten.contains(r)));
+    }
     into.register_outputs.extend(written);
-    for &reg in written.iter().filter(|&&r| !call.preserves(&trampoline, r)) {
+    for &reg in written {
         if into.nested_clobbers.insert(reg) && kept.contains(reg) {
             into.nested_saved_clobber = true;
         }
     }
-    let mut changed = before != (into.register_outputs.len(), into.nested_clobbers.len());
+    let mut changed = before != (into.register_inputs.len(), into.register_outputs.len(), into.nested_clobbers.len());
     let entered = Call {
         regs: call.regs.iter().filter(|(reg, _)| !written.contains(reg)).map(|(&reg, &loc)| (reg, loc)).collect(),
         elements: call.elements.iter().filter(|(reg, _)| !written.contains(reg)).map(|(&reg, &element)| (reg, element)).collect(),
         alternatives: call.alternatives.iter().filter(|(reg, _)| !written.contains(reg)).map(|(&reg, &places)| (reg, places)).collect(),
         overwritten: call.overwritten.clone(),
+        returning_writes: None,
         through: Vec::new(),
         ..*call
     };
@@ -427,14 +431,25 @@ fn summarize_bodies<'a>(
         register_graph.add_for_effects(f, Some(&analysis.ranges[&key]), Some(&analysis.frames[&key]),
             memory, exits, fixed_bit, |block| {
                 match sites.next_if(|call| call.block == block) {
-                    Some(call) if !call.through.is_empty() => registers::Callees::Dispatch {
-                        targets: call.through.iter().map(move |&(_, callee)| register_target(callee, call.token)),
-                        pc: abi.program_counter,
-                    },
+                    Some(call) if transfers.trampolines.contains_key(&(key, block)) => {
+                        let trampoline = register_target(call.callee, call.token);
+                        let open = match trampoline.target {
+                            registers::Target::Resident(_) => transfers.incomplete.contains(&call.target)
+                                && !transfers.register_cfg_complete.contains(&call.target),
+                            registers::Target::Imported(_) => false,
+                            registers::Target::Footprint(_) | registers::Target::Unknown => true,
+                        };
+                        let unknown = call.through.is_empty().then_some(
+                            registers::CallTarget::unconditioned(registers::Target::Unknown),
+                        );
+                        registers::Callees::Dispatch {
+                            prefix: registers::DispatchPrefix { target: trampoline.target, open },
+                            targets: call.through.iter().map(move |&(_, callee)| register_target(callee, call.token))
+                                .chain(unknown),
+                        }
+                    }
                     Some(call) => {
-                        let mut target = register_target(call.callee, call.token);
-                        target.open |= transfers.trampolines.contains_key(&(key, block));
-                        registers::Callees::Direct(target)
+                        registers::Callees::Direct(register_target(call.callee, call.token))
                     }
                     None => registers::Callees::Direct(registers::CallTarget::unconditioned(registers::Target::Unknown)),
                 }
@@ -484,12 +499,11 @@ fn summarize_bodies<'a>(
         while let Some(caller) = work.pop() {
             let mut changed = false;
             for call in &calls[caller] {
-                if !call.through.is_empty() {
-                    changed |= transfer_through(&mut effects, (caller, call), imports, (kept, limits[caller], &component),
-                        policy, &mut budget)?;
-                    continue;
-                }
                 match call.callee {
+                    _ if !call.through.is_empty() => {
+                        changed |= transfer_through(&mut effects, (caller, call), imports, (kept, limits[caller], &component),
+                            policy, &mut budget)?;
+                    }
                     Callee::Imported(addr, key) => {
                         let from = imports.and_then(|m| m.get(addr, key)).ok_or("missing callee effects")?;
                         changed |= transfer(

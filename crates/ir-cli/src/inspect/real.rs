@@ -53,6 +53,12 @@ pub(super) fn cartridge_mappings(cartridge: &ExecutableRom<'_, '_>) -> Vec<Image
     }).collect()
 }
 
+pub(super) fn cartridge_code(cartridge: &ExecutableRom<'_, '_>) -> Vec<ir_analysis::project::CodeRange> {
+    cartridge.code_ranges().map(|(start, end)| ir_analysis::project::CodeRange {
+        context: start.context.0, start: start.pc, end,
+    }).collect()
+}
+
 /// ELF data symbols as index names for observations, not bounds or types.
 fn object_names(cartridge: &ExecutableRom<'_, '_>) -> Vec<ir_index::ObjectName> {
     cartridge.data_objects()
@@ -135,6 +141,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             return Err(format!("project entry mode disagrees with ELF at {at:?}"));
         }
         let mappings = cartridge_mappings(cartridge);
+        let code = cartridge_code(cartridge);
         let aligned = assume_aligned_loads();
         let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &arch_gba::Gba };
         if options.index.index_out.is_some() {
@@ -158,7 +165,10 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 if let Some(last) = spans.last_mut().filter(|last| start <= last.1) { last.1 = last.1.max(end); }
                 else { spans.push((start, end)); }
             }
+            let scopes: Vec<_> = catalog.iter().filter(|(_, (_, len))| *len != 0)
+                .map(|(&at, (_, len))| (at.into(), at.pc, at.pc.saturating_add(*len))).collect();
             return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
+                decode_admission: super::DecodeAdmission { ranges: &code, scopes: &scopes },
                 image,roots,names:&catalog_names,objects:object_names(cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&spans,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},true,|root, at| {
                 let extent=catalog.get(&root).map(|(_,size)|*size).filter(|&size|size!=0);
                 if extent.is_some_and(|size|at.pc.wrapping_sub(root.pc)>=size) {return Ok(None);}
@@ -175,6 +185,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 digest: Some(&digest), mappings: &mappings, readonly: cartridge.readonly(),
                 placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM },
             },
+            decode_admission: Some(super::DecodeAdmission::ranges(&code)),
             initial_data: &[],
             frame: FrameContract::AbiPrivateLocals,
             index: callee_index.as_ref(),
@@ -452,6 +463,7 @@ impl<'a> Program<'a> {
         super::inspect(out, options, Inspection {
             label, target: Target::Gba, abi: &AAPCS, names: &self.names, roots: &self.roots,
             image: Image { mappings: &mappings, ..image },
+            decode_admission: None,
             initial_data: &[],
             frame: FrameContract::AbiPrivateLocals,
             index,

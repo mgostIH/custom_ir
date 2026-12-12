@@ -33,6 +33,18 @@ impl<'a> Decoder<'a> {
 }
 
 impl Decoder<'_> {
+    pub(super) fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
+        use ir_analysis::project::CodeRange;
+        let mut code = Vec::new();
+        let end = ROM + self.bytes.len() as u64;
+        if self.mode.is_none_or(|mode| mode == ARM) && end >= OVERLAY_START {
+            code.push(CodeRange { context: ARM.0, start: ROM, end: OVERLAY_START });
+        }
+        code.extend([ARM, THUMB].into_iter().filter(|&context| end > HEADER_END && self.mode.is_none_or(|mode| context == mode))
+            .map(|context| CodeRange { context: context.0, start: HEADER_END, end }));
+        code
+    }
+
     fn window(&self, address: Address) -> Option<Window<'_>> {
         let width = if address.context == THUMB { 2 } else { 4 };
         if !matches!(address.context, ARM | THUMB) || self.mode.is_some_and(|mode| mode != address.context)
@@ -125,6 +137,8 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     }
     let mappings:Vec<_>=[ARM,THUMB].into_iter().filter(|&ctx|mode.is_none_or(|m|m==ctx)).map(|context|
         ImageMapping { guest: Address { context, pc: ROM }, file_offset: 0, len: bytes.len() as u64 }).collect();
+    let code = decoder.decode_ranges();
+    let admission = super::DecodeAdmission::ranges(&code);
     let aligned = assume_aligned_loads();
     let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &Gba };
     let image=Image {
@@ -136,6 +150,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
         // Each root's discovery admits only that root: one discovery at a time.
         let decoder = std::sync::Mutex::new(&mut decoder);
         return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
+            decode_admission: admission,
             image,roots:names.clone(),names:&names,objects:Vec::new(),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&[],initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},false,|root, at| {
             let mut decoder = decoder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if root==at { decoder.admitted.clear(); decoder.admitted.insert(root); }
@@ -146,6 +161,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     super::inspect(out, options, Inspection {
         label: &label(path), target: Target::Gba,
         abi: &AAPCS, names: &names, roots: &roots, image, frame: FrameContract::AbiPrivateLocals,
+        decode_admission: Some(admission),
         initial_data: &[],
         // The index's roots are the explicit entries: the same tail calls live.
         index: callee_index.as_ref(), starts: &|at| names.contains_key(&at)
