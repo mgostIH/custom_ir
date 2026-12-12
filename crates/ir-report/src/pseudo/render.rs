@@ -415,14 +415,7 @@ impl<'a> Listing<'a, '_, '_> {
                     .filter(|target| self.input.functions.contains_key(target))
                     .any(|target| {
                         !self.effects.get(&target).is_some_and(Effects::register_transfer_safe)
-                            || self.input.analysis.frames.get(&target).and_then(ir_analysis::frame::Frame::return_stack_delta) != Some(expected)
-                            // Frame recovery models nested calls with the ABI adjustment.
-                            // Use that coordinate only if every nested call certifies it.
-                            || self.input.functions[&target].blocks.iter().enumerate().any(|(n, block)| {
-                                matches!(block.term, Term::Call { .. })
-                                    && self.input.analysis.calls.get(&(target, BlockId(n as u32)))
-                                        .and_then(ir_analysis::CallInfo::return_stack_delta) != Some(expected)
-                            })
+                            || self.input.analysis.return_stack_delta(target) != Some(expected)
                     });
                 if candidate_adrift || delta.map_or(resident, |delta| delta != expected) {
                     work.extend(block.term.edges().map(|edge| index(edge.block)));

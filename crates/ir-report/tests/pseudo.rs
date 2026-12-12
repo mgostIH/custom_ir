@@ -4362,6 +4362,33 @@ entry:
         let load = caller.lines().find(|line| line.contains("= *(")).unwrap();
         assert_eq!(load.contains("entry_rsp"), delta == 8, "{text}");
     }
+
+    f.functions.insert(CALLEE, parse("fn @candidate() -> () {
+entry:
+    %incoming: bv64 = read_reg[4, bv64]
+    %return_sp: bv64 = add %incoming, 8:bv64
+    write_reg[3, bv64] %return_sp
+    %push: bv64 = sub %incoming, 8:bv64
+    write_mem[bv64, le, align=1] %push, 0x2005:bv64
+    write_reg[4, bv64] %push
+    call 0:bv32, 0x2100:bv64, next
+next:
+    %saved: bv64 = read_reg[3, bv64]
+    write_reg[4, bv64] %saved
+    ret
+}").unwrap());
+    f.functions.insert(address(0x2100), parse("fn @nested() -> () {
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %clobber: bv64 = add %sp, 32:bv64
+    write_reg[3, bv64] %clobber
+    %delta: bv64 = add %sp, 8:bv64
+    write_reg[4, bv64] %delta
+    ret
+}").unwrap());
+    let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
+    let load = text.lines().find(|line| line.contains("= *(")).unwrap();
+    assert!(load.contains("rsp:bv64") && !load.contains("entry_rsp"), "{text}");
 }
 
 #[test]

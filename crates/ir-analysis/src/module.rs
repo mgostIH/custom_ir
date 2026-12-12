@@ -682,6 +682,9 @@ fn analyze_impl(
     // boundary stays the callee's known interface.
     let mut withheld = vec![false; addresses.len()];
     let mut result = Analysis {
+        return_stack_deltas: known.iter().filter_map(|(&entry, interface)| {
+            (!interface.unmodeled && !interface.opaque).then_some((entry, interface.sp_exit?))
+        }).collect(),
         signed_pointer_word: match abi.pointer_displacement {
             arch_common::PointerDisplacement::SignExtended(word) if word != abi.pointer_width => Some((word, abi.pointer_width)),
             arch_common::PointerDisplacement::Native | arch_common::PointerDisplacement::SignExtended(_) => None,

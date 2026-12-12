@@ -146,6 +146,7 @@ fn layout_input(constraints: Graph, types: Vec<Inferred>) -> Analysis {
         constraints,
         values: BTreeMap::new(),
         signatures: BTreeMap::new(),
+        return_stack_deltas: BTreeMap::new(),
         closed_writes: Default::default(),
         returning_preserved: Default::default(),
         fixed_writes: Default::default(),

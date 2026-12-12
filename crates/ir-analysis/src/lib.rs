@@ -106,6 +106,8 @@ pub struct Analysis {
     /// Closed returning may-writes conditional on the checked interwork bit.
     pub fixed_writes: BTreeMap<Address, (bool, std::collections::BTreeSet<RegId>)>,
     pub frames: BTreeMap<Address, frame::Frame>,
+    /// Unconditional return stack deltas certified by analyzed interfaces.
+    pub return_stack_deltas: BTreeMap<Address, i64>,
     /// Content type of each non-escaping def-use web, indexed by `ScopedSlot::web_id`.
     pub scoped_nodes: BTreeMap<(Address, usize), Node>,
     pub calls: BTreeMap<(Address, BlockId), CallInfo>,
@@ -143,6 +145,11 @@ pub struct Analysis {
 }
 
 impl Analysis {
+    /// Unconditional return stack delta certified by the function interface.
+    pub fn return_stack_delta(&self, entry: Address) -> Option<i64> {
+        self.return_stack_deltas.get(&entry).copied()
+    }
+
     /// Value-preservation proof, not an ABI assumption about an open call.
     pub fn preserves_at_call(&self, callee: Address, reg: RegId) -> bool {
         self.closed_writes.get(&callee).map_or_else(
