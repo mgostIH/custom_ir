@@ -387,11 +387,27 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     assert!(row(INTERIOR_EXPORT).is_some_and(|r| r.failure.is_none()), "interior catalog export missing");
     let ambiguous = row(MEMBERS[3]).expect("shared caller");
     let site = ambiguous.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("dispatch site");
-    assert_eq!(site.completeness, Completeness::Open, "{site:?}");
+    // Both validated tables contain this method. Their distinct targets are
+    // positive witnesses, not a closed receiver family.
+    assert_eq!(site.completeness, Completeness::Corroborated, "{site:?}");
+    assert_eq!(site.targets.iter().map(|pc| pc.1).collect::<Vec<_>>(), [va(ZERO), va(OTHER)]);
+    let trace = scratch.0.join("alternate.json");
+    fs::write(&trace, serde_json::to_vec(&serde_json::json!({
+        "trace_version": 1, "image_sha1": index.header.semantic_contract.sha1, "module_base": IMAGE_BASE,
+        "records": [{"kind":"edge", "src_rva": site.source.expect("dispatch source").1 - IMAGE_BASE,
+                     "dst_rva": GETTER, "edge_kind":"indirect_call", "count":1}]
+    }))?)?;
+    let audit: Value = serde_json::from_str(&custom_ir(&["trace-audit", path_arg(&scratch.0.join("j1.index")),
+        path_arg(&trace), "--format", "json"]))?;
+    assert_eq!(audit["counts"]["newly_witnessed_open"], 1);
+    assert_eq!(audit["counts"]["discrepancies"], 0);
+    // Both branches install a table selecting ZERO. The forwarding caller
+    // also replaces its incoming vptr: OTHER must not leak through either.
     for rva in [MERGED, MUTATING_HELPER] {
         let owner = row(rva).expect("catalog dispatch");
         let slot = owner.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("indirect slot");
-        assert_eq!(slot.completeness, Completeness::Open, "{slot:?}");
+        assert_eq!(slot.completeness, Completeness::Corroborated, "{slot:?}");
+        assert_eq!(slot.targets.iter().map(|pc| pc.1).collect::<Vec<_>>(), [va(ZERO)]);
     }
 
     let (catalog, catalog_profile) = (scratch.0.join("catalog.index"), scratch.0.join("catalog-profile.json"));

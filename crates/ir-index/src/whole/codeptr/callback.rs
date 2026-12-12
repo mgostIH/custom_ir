@@ -38,7 +38,7 @@ fn table_word(image: &ReadOnlyImage<'_>, base: u64, offset: i64, access: Access)
     image.read(at, access).map(|bits| bits.low_u64())
 }
 
-fn initialized_word(
+pub(super) fn initialized_word(
     images: (Option<&ReadOnlyImage<'_>>, Option<&ReadOnlyImage<'_>>), base: u64, read: InitialRead,
 ) -> Option<(u64, bool)> {
     images.1.and_then(|data| table_word(data, base, read.offset, read.access)).map(|raw| (raw, true))

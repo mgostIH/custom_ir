@@ -460,6 +460,8 @@ struct CatalogEntry {
     trampoline: Option<ir_analysis::codeptr::Trampoline>,
     /// Code-pointer facts from the function's region analysis.
     code: Option<codeptr::Collected>,
+    /// Local L1 slices, rebuilt during discovery even when the SCC replays.
+    flow: Option<ir_analysis::codeptr::flow::Body>,
     code_discovery: codeptr::Discovered,
     /// Residual transfers proved to have no feasible target ([`Discovery::dead_transfers`]).
     dead: BTreeSet<BlockId>,
@@ -485,6 +487,7 @@ impl CatalogEntry {
             trampoline: None,
             code: None,
             code_discovery: codeptr::Discovered::default(),
+            flow: None,
             dead: BTreeSet::new(),
             missing_register_paths: false,
             content: None,
@@ -609,17 +612,23 @@ struct Prefetched {
     elapsed: Duration,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn catalog_entry(
     entry: Address, name: String, load: &mut impl FnMut(Address) -> Result<Discovery, String>,
-    limits: Limits, abi: &Abi<'_>, digests: bool, encode: Option<usize>,
+    limits: Limits, guarded: specialization::RegisterContext<'_, '_>, contract: FrameContract, digests: bool, encode: Option<usize>,
 ) -> Prefetched {
     let mut item = CatalogEntry::new(entry, name);
     let start = Instant::now();
     let found = load(entry);
     let mut encoded = None;
     if let Ok(found) = &found {
-        item.catalog(entry, found, limits.max_blocks_per_function, abi);
+        item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
         if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+            if let (Some(image), Some(source)) = (guarded.image, found.provenance.get(&entry)) {
+                let start = Instant::now();
+                item.flow = ir_analysis::codeptr::flow::collect(f, entry, guarded.abi, image, contract, source);
+                item.times.abstract_analysis += start.elapsed();
+            }
             if digests {
                 item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}", found.provenance.get(&entry)).as_bytes()));
             }
@@ -755,15 +764,16 @@ fn collect_catalog(
     peaks: &mut memory::Tracker,
     cache: &mut cache::Cache,
     guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
+    contract: FrameContract,
     planning: &mut Planning,
     seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
     digests: bool,
 ) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
     let Some((discover, jobs)) = parallel.filter(|_| !entries.is_empty()) else {
-        return catalog_loop(entries, limits, load, None, peaks, cache, guarded, planning, seed_code, digests);
+        return catalog_loop(entries, limits, load, None, peaks, cache, guarded, contract, planning, seed_code, digests);
     };
     let encode = cache.enabled().then(|| cache.ahead_limit());
-    let run = |a: Address| catalog_entry(a, entry_name(entries, a), &mut |a| discover(a), limits, guarded.abi, digests, encode);
+    let run = |a: Address| catalog_entry(a, entry_name(entries, a), &mut |a| discover(a), limits, guarded, contract, digests, encode);
     let pool = Prefetcher::new(&run, encode.unwrap_or(0));
     std::thread::scope(|scope| {
         struct Closing<'p, 'a>(&'p Prefetcher<'a>);
@@ -776,7 +786,7 @@ fn collect_catalog(
         let workers = (0..jobs.min(DISCOVERY_AHEAD))
             .take_while(|_| std::thread::Builder::new().spawn_scoped(scope, || pool.worker()).is_ok()).count();
         let pool = (workers != 0).then_some(closing.0);
-        catalog_loop(entries, limits, load, pool, peaks, cache, guarded, planning, seed_code, digests)
+        catalog_loop(entries, limits, load, pool, peaks, cache, guarded, contract, planning, seed_code, digests)
     })
 }
 
@@ -794,6 +804,7 @@ fn catalog_loop(
     peaks: &mut memory::Tracker,
     cache: &mut cache::Cache,
     guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
+    contract: FrameContract,
     planning: &mut Planning,
     seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
     digests: bool,
@@ -848,7 +859,7 @@ fn catalog_loop(
         };
         let prefetched = match pool {
             Some(pool) => pool.take(entry),
-            None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded.abi, digests, None),
+            None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded, contract, digests, None),
         };
         let Prefetched { found, mut item, encoded, elapsed } = prefetched;
         let start = Instant::now();
@@ -1533,7 +1544,7 @@ fn build_once(
     let mut planning = Planning::default();
     let seed_code = seed_code.map(|in_code| (frame_contract, in_code));
     let (catalog, rejected_seeds, seeded) =
-        collect_catalog(entries, limits, &mut load, parallel, &mut peaks, &mut cache, guarded, &mut planning, seed_code, fingerprint.is_some());
+        collect_catalog(entries, limits, &mut load, parallel, &mut peaks, &mut cache, guarded, frame_contract, &mut planning, seed_code, fingerprint.is_some());
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
@@ -2559,7 +2570,10 @@ fn build_once(
             ..Default::default()
         }
     };
-    let joined = codeptr::join(&collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables, initial_data);
+    let mut joined = codeptr::join(&collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables, initial_data);
+    if let Some(image) = image {
+        codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, leaf_vtables, &marked);
+    }
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without
     // a refusal in a build without the records, the order changes nothing.

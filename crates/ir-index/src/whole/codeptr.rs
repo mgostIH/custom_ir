@@ -38,6 +38,7 @@ use ir_core::{
 use crate::{CallEdge, CodePtrConditions, Completeness, DispatchSlot, EdgeKind, FieldWriter, IndirectEvidence, IndirectRecord, ParameterTable, SiteKind, SiteOrigin};
 
 mod callback;
+pub(super) mod flow;
 pub(super) mod leaf;
 mod receiver;
 pub(super) use receiver::call_preserves_entry_vptr;
@@ -367,6 +368,11 @@ pub struct IndirectProfile {
     /// Distinct trampoline exit evaluations, and decodings refused past their budget.
     pub evaluations: usize,
     pub evaluations_refused: usize,
+    /// Previously open sites with a value-flow witness, and sites blocked
+    /// by an unvalidated table prefix or an exhausted slice.
+    pub flow_sites: usize,
+    pub flow_prefix_blocked: usize,
+    pub flow_limited: usize,
 }
 
 fn join_conditions(into: &mut CodePtrConditions, from: CodePtrConditions) {
@@ -1589,7 +1595,8 @@ pub(super) fn join(
         }).collect();
         (owner, witnesses)
     }).collect();
-    Joined { edges, targets: targets_seen, profile, records, leaf_vtables: leaf_runs.entries, leaf_relays }
+    Joined { edges, targets: targets_seen, profile, records, leaf_vtables: leaf_runs.entries,
+        prefixes: leaf_runs.tables, leaf_relays }
 }
 
 fn charge_slot_comparison(spent: &mut usize) -> bool {
@@ -1641,6 +1648,7 @@ pub(super) struct Joined {
     pub records: BTreeMap<Address, Vec<IndirectRecord>>,
     pub profile: IndirectProfile,
     pub leaf_vtables: BTreeMap<Address, leaf::LeafVtableEntry>,
+    prefixes: BTreeMap<u64, leaf::Run>,
     pub leaf_relays: BTreeMap<Address, Vec<String>>,
 }
 

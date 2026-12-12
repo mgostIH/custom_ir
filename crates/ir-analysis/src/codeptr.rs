@@ -39,6 +39,7 @@ use crate::{
 };
 
 mod callback;
+pub mod flow;
 pub use callback::{CallbackStore, InitialDispatch, InitialHead, InitialLink, InitialRead};
 
 /// Table words read for one indirect site, at most.

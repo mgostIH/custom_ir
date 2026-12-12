@@ -36,15 +36,15 @@ const MAX_RELAYS: usize = 32;
 
 #[derive(Default)]
 pub(super) struct Runs {
-    tables: BTreeMap<u64, Run>,
+    pub(super) tables: BTreeMap<u64, Run>,
     members: BTreeMap<Address, Vec<u64>>,
     // None means membership alternatives exceeded the relay cap.
     relays: BTreeMap<Address, Option<Vec<Relay>>>,
     pub entries: BTreeMap<Address, LeafVtableEntry>,
 }
 
-struct Run {
-    words: Vec<Address>,
+pub(super) struct Run {
+    pub(super) words: Vec<Address>,
     first_leaf: usize,
     writer: Option<FieldWriter>,
 }
