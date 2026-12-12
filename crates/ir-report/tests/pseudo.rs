@@ -2912,12 +2912,23 @@ entry:
     write_reg[17, bv1] 1:bv1
     {TAIL_DISPATCH}
 }}")).pc(term(0), ENTRY.pc);
-    for (inputs, observed) in [(vec![17], false), (vec![3, 17], true)] {
+    for (saved_input, real_read, preserved, observed) in [
+        (false, false, false, false),
+        (true, true, false, true),
+        (true, false, true, false),
+        (true, true, true, true),
+        (true, false, false, true),
+    ] {
+        let inputs = if saved_input { vec![3, 17] } else { vec![17] };
+        let direct_inputs = if real_read { vec![3, 17] } else { vec![17] };
         let index = observer_index(vec![
             FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
                 observer_site(ENTRY.pc, SiteKind::IndirectJump, &[CALLEE]),
             ]), ..Default::default() },
-            FunctionSummary { entry: CALLEE.into(), direct_inputs: inputs.clone(), inputs, ..Default::default() },
+            FunctionSummary { entry: CALLEE.into(), inputs, direct_inputs,
+                preserved: if preserved { vec![3] } else { vec![] },
+                outputs: if saved_input && !preserved && !real_read { vec![3] } else { vec![] },
+                machine_returns: 1, indirect_sites: Some(vec![]), ..Default::default() },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         let call = text.lines().find(|line| line.contains("return tail_call ")).expect(&text);

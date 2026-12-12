@@ -732,7 +732,7 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
     }
 }
 
-fn snapshot_preserves(input: &Input<'_>, row: &ir_index::FunctionSummary, reg: RegId) -> bool {
+pub(super) fn snapshot_preserves(input: &Input<'_>, row: &ir_index::FunctionSummary, reg: RegId) -> bool {
     // V19 serializes the ABI-based local frame restore set, not the
     // interprocedural returning-write proof. Only a closed leaf with a full
     // transfer inventory avoids assuming that an intervening call preserves

@@ -301,11 +301,15 @@ impl CallFlagReads {
     fn inputs<'a>(&'a self, input: &'a Input<'_>, effects: &'a BTreeMap<Address, Effects>,
         owner: Address, block: BlockId, target: Option<Address>) -> impl Iterator<Item = RegId> + 'a
     {
-        target.into_iter().chain(self.candidates.get(&(owner, block)).into_iter().flatten().copied())
-            .flat_map(move |callee| {
-                effects.get(&callee).into_iter().flat_map(|e| e.register_inputs.union(&e.raw_register_inputs).copied())
-                    .chain(super::calls::indexed_callee(input, callee).filter(|_| !input.functions.contains_key(&callee))
-                        .into_iter().flat_map(|row| indexed_observed_inputs(input, row)))
+        target.into_iter().map(|addr| (addr, false))
+            .chain(self.candidates.get(&(owner, block)).into_iter().flatten().copied().map(|addr| (addr, true)))
+            .flat_map(move |(callee, candidate)| {
+                effects.get(&callee).into_iter().flat_map(move |e| {
+                    e.register_inputs.union(&e.raw_register_inputs).copied()
+                        .filter(move |&reg| !(candidate && calls::live_candidate_save(input, e, reg)))
+                }).chain(super::calls::indexed_callee(input, callee).filter(|_| !input.functions.contains_key(&callee))
+                    .into_iter().flat_map(move |row| indexed_observed_inputs(input, row)
+                        .filter(move |&reg| !(candidate && calls::indexed_candidate_save(input, row, reg)))))
             })
     }
 

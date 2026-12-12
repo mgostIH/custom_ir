@@ -129,6 +129,23 @@ pub(super) fn indexed_direct_inputs<'a>(input: &Input<'_>, row: &'a FunctionSumm
     (indexed_register_facts(input, row) && !row.direct_inputs_incomplete).then_some(&row.direct_inputs)
 }
 
+/// A wider snapshot input inventory can include save/restore plumbing.
+/// A positive entry-read witness or a possible modification always wins over
+/// the snapshot's local restore set.
+pub(super) fn indexed_candidate_save(input: &Input<'_>, row: &FunctionSummary, reg: RegId) -> bool {
+    input.abi.callee_saved.contains(&reg)
+        && row.preserved.binary_search(&reg.0).is_ok()
+        && indexed_direct_inputs(input, row).is_some_and(|reads| reads.binary_search(&reg.0).is_err())
+        && super::mechanics::snapshot_preserves(input, row, reg)
+}
+
+pub(super) fn live_candidate_save(input: &Input<'_>, e: &ir_analysis::effects::Effects, reg: RegId) -> bool {
+    abi_elisions(input) && input.abi.callee_saved.contains(&reg)
+        && e.preserved_registers.contains(&reg) && e.preserves(reg)
+        && !e.direct_inputs_incomplete && !e.direct_inputs.contains(&reg)
+        && !e.register_inputs.contains(&reg) && !e.register_outputs.contains(&reg)
+}
+
 /// The link mode must come from the caller's link write, not the callee's PC.
 /// A candidate or a tail does not itself establish a link mode.
 pub(super) fn indexed_link_mode(input: &Input<'_>, block: &ir_core::ast::Block, target: Address) -> Option<bool> {
@@ -400,10 +417,11 @@ pub(super) fn call_evidence(
         let mut direct_reads = BTreeSet::new();
         let mut candidate_reads = BTreeSet::new();
         let mut snapshot_args = None::<SnapshotArgs>;
-        let mut add = |addr, summary: Option<&FunctionSummary>, direct| {
+        let mut add = |addr, summary: Option<&FunctionSummary>, direct, corroborated| {
             if let Some(e) = effects.get(&addr) {
                 extra_reads.extend(e.raw_register_inputs.iter().copied().filter(|&reg| {
                     reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter
+                        && !(corroborated && live_candidate_save(input, e, reg))
                 }));
                 for reg in e.register_inputs.iter().copied().filter(|&reg| {
                     !abi_elisions(input) || reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter
@@ -437,6 +455,7 @@ pub(super) fn call_evidence(
                     // cannot witness a concrete continuation read.
                     candidate_reads.extend(row.inputs.iter().copied().map(RegId).filter(|&reg| {
                         inputs.binary_search(&reg.0).is_err() && indexed_speculative_input(input, reg)
+                            && !(corroborated && indexed_candidate_save(input, row, reg))
                     }));
                 } else {
                     let reads = if direct { &mut direct_reads } else { &mut candidate_reads };
@@ -449,14 +468,15 @@ pub(super) fn call_evidence(
             }
         };
         if let Some(callee) = callee {
-            add(callee, indexed, indexed.is_none() || compatible);
+            add(callee, indexed, indexed.is_none() || compatible, false);
         }
         if !known {
-            for addr in indirect_records(input, entry, block, tails[n])
+            for record in indirect_records(input, entry, block, tails[n])
                 .filter(|r| r.completeness != Completeness::Open)
-                .flat_map(|r| r.targets.iter().copied().map(Address::from))
             {
-                add(addr, indexed_callee(input, addr), false);
+                for addr in record.targets.iter().copied().map(Address::from) {
+                    add(addr, indexed_callee(input, addr), false, true);
+                }
             }
         }
         extra_reads.extend(direct_reads.iter().chain(&candidate_reads).copied());
