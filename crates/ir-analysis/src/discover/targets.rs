@@ -61,6 +61,7 @@ struct Values {
     // Unique by value and ordered by evidence, then value.
     values: Vec<Candidate>,
     exhaustive: bool,
+    speculative: bool,
     depends_on_memory: bool,
     missing_memory: bool,
     truncated: bool,
@@ -78,6 +79,7 @@ impl Values {
 
     fn merge_status(&mut self, rhs: &Self) {
         self.exhaustive &= rhs.exhaustive;
+        self.speculative |= rhs.speculative;
         self.depends_on_memory |= rhs.depends_on_memory;
         self.missing_memory |= rhs.missing_memory;
         self.truncated |= rhs.truncated;
@@ -85,6 +87,7 @@ impl Values {
     }
 
     fn rank_cover(&mut self, witnesses: &Self) {
+        self.speculative |= witnesses.speculative;
         for (rank, value) in &mut self.values {
             if witnesses.values.binary_search(&(Backed, *value)).is_err() {
                 *rank = Speculative;
@@ -98,6 +101,7 @@ impl Values {
     }
 
     fn rank_slice_cover(&mut self, witnesses: &Self, slice: Slice<'_>) {
+        self.speculative |= witnesses.speculative;
         let project = |word| (word >> slice.lo) & (u64::MAX >> (64 - slice.bound.width().bits()));
         let backed: BTreeSet<_> = witnesses.values.iter().take_while(|&&(rank, _)| rank == Backed)
             .map(|&(_, word)| project(word)).collect();
@@ -105,6 +109,15 @@ impl Values {
             if !backed.contains(&project(*word)) { *rank = Speculative; }
         }
         self.values.sort_unstable();
+    }
+
+    fn speculative_status(&self) -> bool {
+        self.has_speculative() || (!self.exhaustive && self.speculative)
+    }
+
+    fn finish(mut self) -> Self {
+        self.speculative = self.speculative_status();
+        self
     }
 
     fn can_fallback_to_slice(&self, product_over_budget: bool) -> bool {
@@ -651,7 +664,9 @@ impl<'f> Query<'_, 'f, '_> {
                 let cacheable = bound.is_none() && distinct.is_none();
                 if cacheable && let Some(value) = self.memo.get(&key) { return Rc::clone(value); }
                 if !self.spend() { return Rc::new(Values::limited()); }
-                let values = self.project(operand, *id, depth, projection, scope, constraint);
+                let mut values = self.project(operand, *id, depth, projection, scope, constraint);
+                let speculative = values.speculative_status();
+                if speculative != values.speculative { Rc::make_mut(&mut values).speculative = speculative; }
                 if cacheable && !values.truncated {
                     self.memo.insert(key, Rc::clone(&values));
                 }
@@ -710,7 +725,7 @@ impl<'f> Query<'_, 'f, '_> {
                 if let Op::ReadMem(access) = inst.op && access.width.bits() <= 64 {
                     self.load(inst, access, depth + 1, scope)
                 } else {
-                    Rc::new(self.produce(inst, result, depth + 1, projection, scope, Constraint { bound: fact, distinct }))
+                    Rc::new(self.produce(inst, result, depth + 1, projection, scope, Constraint { bound: fact, distinct }).finish())
                 }
             }
             None => Rc::new(Values::default()),
@@ -721,7 +736,7 @@ impl<'f> Query<'_, 'f, '_> {
             && self.budget != 0 && let (Some(fact), Some(slice)) = (fact, distinct)
         {
             let mut sliced = self.enumerate_slice(fact, slice);
-            if computed.has_speculative() { sliced.rank_slice_cover(&computed, slice); }
+            if computed.speculative { sliced.rank_slice_cover(&computed, slice); }
             if sliced.exhaustive { return Rc::new(sliced); }
             Some(sliced)
         } else {
@@ -759,7 +774,7 @@ impl<'f> Query<'_, 'f, '_> {
         if let Some(fact) = fact {
             let bounded = sliced.unwrap_or_else(|| {
                 let mut bounded = enumerate(fact, &mut self.budget);
-                if computed.has_speculative() { bounded.rank_cover(&computed); }
+                if computed.speculative { bounded.rank_cover(&computed); }
                 bounded
             });
             if bounded.exhaustive || computed.values.is_empty() {
@@ -831,14 +846,19 @@ impl<'f> Query<'_, 'f, '_> {
                         });
                         work > self.budget
                     };
+                    let inputs_speculative = out.speculative;
+                    let mixed_evidence = inputs_speculative
+                        && inputs.iter().flatten().all(|arg| arg.values[0].0 == Backed);
                     // Try a bounded slice before spending the budget on an incomplete product.
                     if let Some((fact, slice)) = constraint.bound.zip(constraint.distinct)
+                        && (!mixed_evidence || over_budget())
                         && out.can_fallback_to_slice(over_budget())
                         && let Some((lo, hi)) = slice.bound.unsigned()
                         && hi - lo < MAX_CELLS.min(self.budget) as u64
                     {
                         let mut sliced = self.enumerate_slice(fact, slice);
-                        if inputs.iter().flatten().any(|arg| arg.has_speculative()) {
+                        if inputs_speculative {
+                            sliced.speculative = true;
                             let mask = u64::MAX >> (64 - slice.bound.width().bits());
                             let mut tuple = [AbsVal::top(Width::B1); 3];
                             let witness = inputs.iter().flatten().zip(&inst.args).zip(&mut tuple)
@@ -933,7 +953,7 @@ impl<'f> Query<'_, 'f, '_> {
             }
         }
         out.values.extend(loaded);
-        let raw = Rc::new(out);
+        let raw = Rc::new(out.finish());
         // Keep only complete words, before any use-site filtering.
         if raw.exhaustive { self.loads.insert(key, Rc::clone(&raw)); }
         raw
@@ -1013,8 +1033,10 @@ impl<'f> Query<'_, 'f, '_> {
         // reading the predicate; each possible arm still needs a cover.
         let address_cover = projection == Projection::LoadAddress && self.defs.width(&args[0]) == Width::B1;
         if !address_cover { out.merge_status(&condition); }
+        out.speculative |= condition.speculative;
         let mut values = BTreeSet::new();
         for (predicate, bit) in condition.cases(true) {
+            out.speculative |= predicate == Speculative;
             let arm = self.eval_bounded(&args[if bit == 0 { 2 } else { 1 }], depth, projection, scope,
                 Constraint { bound, distinct: None });
             out.merge_status(&arm);
@@ -1573,6 +1595,42 @@ mod tests {
             assert_eq!(found.targets.first(), Some(&Address { context: ContextId(0), pc: 200 }));
             complete(found, &[(0, 100), (0, 200)]);
         }
+    }
+
+    fn memory_ranked_address_slice(input_bits: u16, lo: usize, bits: u16, words: &[u32]) -> TargetSet {
+        let text = format!("fn @f(%i: bv1, %x: bv{input_bits}) -> () {{
+        entry:
+            %input: bv32 = zext[bv32] %i
+            %slot: bv32 = add 256:bv32, %input
+            %selector: bv8 = read_mem[bv8, le, align=1] %slot
+            %p: bv1 = extract[0, bv1] %selector
+            %base: bv12 = select %p, 2048:bv12, 0:bv12
+            %offset: bv12 = zext[bv12] %x
+            %sum: bv12 = add %base, %offset
+            %slice: bv{bits} = extract[{lo}, bv{bits}] %sum
+            %index: bv32 = zext[bv32] %slice
+            %off: bv32 = shl %index, 2:bv32
+            %addr: bv32 = add 4096:bv32, %off
+            %pc: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %pc
+        }}");
+        let image: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        query(&text, &[(256, &[1]), (4096, &image)])
+    }
+
+    #[test]
+    fn affordable_mixed_product_witnesses_multiple_slice_values() {
+        let words = [100, 110, 120, 130, 200, 210, 220, 230];
+        let found = memory_ranked_address_slice(11, 9, 3, &words);
+        assert_eq!(&found.targets[..2], &[Address { context: ContextId(0), pc: 200 }, Address { context: ContextId(0), pc: 210 }]);
+        complete(found, &words.map(|word| (0, u64::from(word))));
+    }
+
+    #[test]
+    fn product_cap_preserves_provenance_of_discarded_speculative_words() {
+        let found = memory_ranked_address_slice(10, 11, 1, &[100, 200]);
+        assert_eq!(found.targets, [Address { context: ContextId(0), pc: 200 }, Address { context: ContextId(0), pc: 100 }]);
+        complete(found, &[(0, 100), (0, 200)]);
     }
 
     #[test]
