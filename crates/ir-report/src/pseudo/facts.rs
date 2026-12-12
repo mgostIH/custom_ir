@@ -727,6 +727,7 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets)
     let mut local = BTreeSet::new();
     let indexed = input.supplements.index;
     let mut host_sites = BTreeSet::new();
+    let mut snapshot_calls = Vec::new();
     for (&entry, body) in input.functions {
         let frame = input.analysis.frames.get(&entry);
         let ranges = input.analysis.ranges.get(&entry);
@@ -780,6 +781,7 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets)
             for target in target.into_iter().chain(candidates.get(&(entry, id)).into_iter().flatten().copied()) {
                 if !input.functions.contains_key(&target) {
                     if let Some(row) = indexed.and_then(|index| index.summary(target)) {
+                        snapshot_calls.push((entry, id, target, reachable));
                         // Matched rows summarize transitive observers. A failed
                         // or incompatible row cannot prove their absence.
                         if !calls::indexed_register_facts(input, row)
@@ -797,11 +799,39 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets)
         if local_observer { local.insert(entry); }
         if cross_call { observers.insert(entry); }
     }
+    let mut pending: Vec<_> = snapshot_calls.iter().map(|&(_, _, target, _)| target).collect();
+    let mut visited = BTreeSet::new();
+    while let Some(parent) = pending.pop() {
+        if !visited.insert(parent) { continue; }
+        let Some(row) = indexed.and_then(|index| index.summary(parent)) else { continue; };
+        let targets = row.calls.iter().map(|edge| edge.target)
+            .chain(row.indirect_sites.iter().flatten()
+                .filter(|site| matches!(site.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall))
+                .flat_map(|site| site.targets.iter().copied()));
+        for target in targets.map(Address::from) {
+            callers.entry(target).or_default().push(parent);
+            if !input.functions.contains_key(&target) {
+                if indexed.and_then(|index| index.summary(target)).is_some_and(|target| {
+                    !calls::indexed_register_facts(input, target)
+                        || calls::indexed_host_observer(target, None, abi_elisions(input))
+                }) {
+                    observers.insert(target);
+                }
+                pending.push(target);
+            }
+        }
+    }
+    for &(entry, _, target, reachable) in &snapshot_calls {
+        if reachable { callers.entry(target).or_default().push(entry); }
+    }
     let mut work: Vec<_> = observers.iter().copied().collect();
     while let Some(callee) = work.pop() {
         for &caller in callers.get(&callee).into_iter().flatten() {
             if observers.insert(caller) { work.push(caller); }
         }
+    }
+    for (entry, id, target, _) in snapshot_calls {
+        if observers.contains(&target) { host_sites.insert((entry, id)); }
     }
     (local, observers, host_sites)
 }

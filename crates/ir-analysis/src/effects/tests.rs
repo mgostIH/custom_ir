@@ -781,19 +781,28 @@ fn mixed_returns_omit_declared_sink_effects_but_keep_sink_free_cycles() -> Resul
 fn declared_sink_projection_keeps_the_callees_concrete_observation() -> Result<(), String> {
     let caller = "fn @mixed(%return: bv1) -> () {
         entry: br_if %return, done, sink
-        sink: call 0:bv32, 8192:bv32, done
+        sink: write_reg[0, bv32] 0x02000000:bv32
+            call 0:bv32, 8192:bv32, done
         done: ret
     }";
-    let sink = "fn @sink() -> () { entry: barrier[fence]\ntrap_exit[7] }";
+    let sink = "fn @sink() -> () {
+        entry: %ptr: bv32 = read_reg[0, bv32]
+        %data: bv32 = read_mem[bv32, le, align=1] %ptr
+        barrier[fence]
+        trap_exit[7]
+    }";
     let [caller_pc, sink_pc] = [fixture_address(4096), fixture_address(8192)];
     let functions = BTreeMap::from([
         (caller_pc, ir_core::text::parse(caller)?), (sink_pc, ir_core::text::parse(sink)?),
     ]);
     let abi = &arch_gba::AAPCS;
     let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), Some(sink_pc))?;
-    let effects = super::summarize(&functions, &analysis, abi)?;
-    let e = &effects[&caller_pc];
+    let run = super::summarize::summarize_impl(&functions, &analysis, abi, None,
+        &Default::default(), None, ir_core::MemoryContract::Normal)?;
+    let e = &run.effects[&caller_pc];
     assert!(e.normal_return_only && e.arch_host_observer && !e.trap_resumes);
+    assert!(run.calls[0].is_empty(), "excluded sink must not supply delegation or argument witnesses");
+    assert!(e.memory_reads.is_empty(), "excluded sink memory leaked into the normal-return footprint");
     Ok(())
 }
 

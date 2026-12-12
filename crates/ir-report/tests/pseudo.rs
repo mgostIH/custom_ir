@@ -1265,10 +1265,10 @@ fn snapshot_only_relay_cycle_keeps_saved_rbx_and_carry_when_it_reaches_a_barrier
             FunctionSummary { entry: CALLEE.into(), calls: vec![ir_index::CallEdge {
                 target: relay.into(), kind: ir_index::EdgeKind::Direct, source: CALLEE.into(),
                 reads: None, location: None, args: vec![],
-            }], effects: ir_index::EffectFlags { host_observer: barrier, arch_host_observer: barrier, ..Default::default() }, ..Default::default() },
+            }], ..Default::default() },
             FunctionSummary { entry: relay.into(), indirect_sites: Some(vec![
                 observer_site(relay.pc, SiteKind::ComputedCall, &[CALLEE, leaf]),
-            ]), effects: ir_index::EffectFlags { host_observer: barrier, arch_host_observer: barrier, ..Default::default() }, ..Default::default() },
+            ]), ..Default::default() },
             FunctionSummary { entry: leaf.into(),
                 effects: ir_index::EffectFlags { barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default() }, ..Default::default() },
         ]);
@@ -4241,9 +4241,89 @@ entry:
         assert_eq!(output.contains("rdx"), incomplete, "{text}");
         assert_eq!(output.contains("zf"), incomplete, "{text}");
         assert!(text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
-        assert_eq!(text.contains("zf:bv1 = 0x1:bv1;"), incomplete, "{text}");
+        assert!(text.contains("zf:bv1 = 0x1:bv1;"), "{text}");
         assert!(text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
     }
+}
+
+#[test]
+fn ambiguous_resident_return_does_not_project_continuation_rsp() {
+    let mut f = Fixture::new("fn @caller() -> bv64 {
+entry:
+    %incoming: bv64 = read_reg[4, bv64]
+    %push: bv64 = sub %incoming, 8:bv64
+    write_mem[bv64, le, align=1] %push, 0x1005:bv64
+    write_reg[4, bv64] %push
+    call 0:bv32, 0x2000:bv64, next
+next:
+    %sp: bv64 = read_reg[4, bv64]
+    %slot: bv64 = sub %sp, 16:bv64
+    %v: bv64 = read_mem[bv64, le, align=1] %slot
+    ret %v
+}").source(inst(0, 2), 0x1000, &[0xe8, 0, 0, 0, 0])
+        .source(term(0), 0x1000, &[0xe8, 0, 0, 0, 0]);
+    f.functions.insert(CALLEE, parse("fn @callee(%choose: bv1) -> () {
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %pc: bv64 = read_mem[bv64, le, align=1] %sp
+    br_if %choose, short, long
+short:
+    %a: bv64 = add %sp, 8:bv64
+    write_reg[4, bv64] %a
+    indirect_jump 0:bv32, %pc
+long:
+    %b: bv64 = add %sp, 24:bv64
+    write_reg[4, bv64] %b
+    indirect_jump 0:bv32, %pc
+}").unwrap());
+    let text = f.show(false);
+    let caller = text.split("fn callee(").next().unwrap();
+    let load = caller.lines().find(|line| line.contains("= *(")).unwrap();
+    assert!(load.contains("rsp:bv64") && !load.contains("entry_rsp") && !caller.contains("local_"), "{text}");
+}
+
+#[test]
+fn entry_alias_cannot_shadow_architectural_register() {
+    struct Collision;
+    impl PresentationOverlay for Collision {
+        fn param_name(&self, _: Address, register: &str) -> Option<&str> {
+            (register == "rcx").then_some("rax")
+        }
+    }
+    let f = Fixture::new("fn @caller() -> bv64 {
+entry:
+    %original: bv64 = read_reg[1, bv64]
+    write_reg[0, bv64] 9:bv64
+    %new: bv64 = read_reg[0, bv64]
+    %out: bv64 = xor %original, %new
+    ret %out
+}");
+    let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, Some(&Collision), None);
+    assert!(text.contains("fn caller(entry_rcx: bv64") && text.contains("entry_rcx:bv64"), "{text}");
+    assert!(!text.contains("fn caller(rax:"), "{text}");
+}
+
+#[test]
+fn captured_call_proof_stays_inside_one_comment() {
+    let f = Fixture::new("fn @caller(%context: bv32) -> () {
+entry:
+    %object: bv64 = read_reg[1, bv64]
+    %ptr: bv64 = add %object, 0x28:bv64
+    %target: bv64 = read_mem[bv64, le, align=8] %ptr
+    call %context, %target, done
+done:
+    ret
+}");
+    let proofs = BTreeMap::from([(ENTRY, ir_report::pseudo::FunctionProofs {
+        constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 0))]),
+        ..Default::default()
+    })]);
+    let options = PseudoOptions { proofs: Some(&proofs), verbose: true, ..Default::default() };
+    let text = f.render(&options, MemoryContract::Normal, Some(&Overlay), None);
+    let site = text.lines().find(|line| line.contains("captured context=")).unwrap();
+    assert_eq!(site.matches("/*").count(), 1, "{text}");
+    assert_eq!(site.matches("*/").count(), 1, "{text}");
+    assert!(site.contains("(proved by sat-smt), target="), "{text}");
 }
 
 #[test]

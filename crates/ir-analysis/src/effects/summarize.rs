@@ -411,7 +411,7 @@ fn summarize_bodies<'a>(
                 .any(|site| site.claim.scoped.basis.trust == crate::value::RemainderTrust::ProvedReceipt);
         done[n] = Some(walked);
     }
-    let (mut effects, calls): (Vec<_>, Vec<_>) = done.into_iter().map(|walked| walked.expect("every function walked")).unzip();
+    let (mut effects, mut calls): (Vec<_>, Vec<_>) = done.into_iter().map(|walked| walked.expect("every function walked")).unzip();
     let mut register_graph = registers::Graph::default();
     let register_target = |callee, token| {
         let (target, open, mode_matches) = match callee {
@@ -579,6 +579,9 @@ fn summarize_bodies<'a>(
             e.unknown_memory_write = true;
             e.unknown_causes.both(UnknownCause::ModeFixedReturn);
         }
+    }
+    for sites in &mut calls {
+        sites.retain(|call| !call.observation_only);
     }
     Ok(Run { effects: functions.keys().copied().zip(effects).collect(), calls, components, component })
 }

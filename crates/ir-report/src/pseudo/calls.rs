@@ -100,7 +100,7 @@ fn displayed_input(abi: &Abi<'_>, reg: RegId) -> bool {
 }
 
 pub(super) fn indexed_speculative_input(input: &Input<'_>, reg: RegId) -> bool {
-    displayed_input(input.abi, reg) && (input.isa != "x86" || flag(input, reg, Width::B1) == 0)
+    displayed_input(input.abi, reg)
 }
 
 pub(super) fn indexed_callee<'a>(input: &'a Input<'_>, callee: Address) -> Option<&'a FunctionSummary> {
@@ -883,7 +883,7 @@ impl Listing<'_, '_, '_> {
             write!(out, "{}", name(self.input, self.overlay, direct))?;
         } else if let Some(dispatch) = &dispatch {
             if dispatch.inline {
-                self.dispatch_name(out, dispatch)?;
+                self.dispatch_name(out, dispatch, true)?;
                 if self.opts.strict {
                     write!(out, " /* ")?;
                     self.dispatch_details(out, dispatch)?;
@@ -1002,7 +1002,7 @@ impl Listing<'_, '_, '_> {
             if !dispatch.inline {
                 notes.field(out)?;
                 write!(out, "captured dispatch: ")?;
-                self.dispatch_name(out, dispatch)?;
+                self.dispatch_name(out, dispatch, self.opts.strict)?;
                 if detailed {
                     write!(out, "; ")?;
                     self.dispatch_details(out, dispatch)?;
@@ -1017,9 +1017,11 @@ impl Listing<'_, '_, '_> {
             {
                 notes.field(out)?;
                 write!(out, "captured context=")?;
-                self.operand(out, context, false)?;
+                if self.opts.strict { self.operand(out, context, false)?; }
+                else { self.note_operand(out, context)?; }
                 write!(out, ", target=")?;
-                self.operand(out, target, false)?;
+                if self.opts.strict { self.operand(out, target, false)?; }
+                else { self.note_operand(out, target)?; }
                 notes.end_field(out)?;
             }
         }

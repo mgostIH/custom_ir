@@ -401,6 +401,15 @@ impl<'a> Listing<'a, '_, '_> {
                 .range((self.entry, BlockId(0))..=(self.entry, BlockId(u32::MAX)))
                 .flat_map(|&(_, block)| self.body.blocks[index(block)].term.edges().map(|edge| index(edge.block)))
                 .collect();
+            for (n, block) in self.body.blocks.iter().enumerate() {
+                if !matches!(block.term, Term::Call { .. }) { continue; }
+                let id = BlockId(n as u32);
+                let delta = self.input.analysis.calls.get(&(self.entry, id)).and_then(ir_analysis::CallInfo::return_stack_delta);
+                let resident = self.call_args[n].target.is_some_and(|target| self.input.functions.contains_key(&target));
+                if delta.map_or(resident, |delta| delta != i64::from(self.input.abi.call_return_stack_adjust)) {
+                    work.extend(block.term.edges().map(|edge| index(edge.block)));
+                }
+            }
             while let Some(n) = work.pop() {
                 if !std::mem::replace(&mut adrift[n], true) {
                     work.extend(self.body.blocks[n].term.edges().map(|edge| index(edge.block)));
@@ -1030,6 +1039,29 @@ impl<'a> Listing<'a, '_, '_> {
         }
     }
 
+    pub(super) fn note_operand(&self, out: &mut impl Write, arg: &Operand) -> io::Result<()> {
+        let arg = resolve_alias(&self.aliases, arg);
+        if let Operand::Value(id) = arg && let Some(bits) = self.proofs().and_then(|proofs| proofs.constants.get(id)) {
+            return write!(out, "{bits}:{} (proved by sat-smt)", bits.width());
+        }
+        if value(arg).is_some_and(|id| self.folded.contains_key(&id)) {
+            let mut rendered = Vec::new();
+            self.operand(&mut rendered, arg, false)?;
+            let text = std::str::from_utf8(&rendered).map_err(io::Error::other)?;
+            // Folded expressions can carry field, label or proof annotations.
+            // Keep the expression, but render those delimiters as brackets.
+            for (i, section) in text.split("/*").enumerate() {
+                if i != 0 { out.write_all(b"[")?; }
+                for (j, part) in section.split("*/").enumerate() {
+                    if j != 0 { out.write_all(b"]")?; }
+                    out.write_all(part.as_bytes())?;
+                }
+            }
+            return Ok(());
+        }
+        self.exact_value(out, arg)
+    }
+
     fn literal(&self, out: &mut impl Write, bits: &Bits, address: bool) -> io::Result<()> {
         if bits.width().bits() <= 64 {
             let addr = bits.low_u64();
@@ -1421,6 +1453,10 @@ impl<'a> Listing<'a, '_, '_> {
     pub(super) fn entry_name(&self, reg: RegId) -> EntryName<'_> {
         let name = self.reg(reg);
         if self.entry_params.contains_key(&reg) && let Some(label) = self.param_label(&name, false)
+            && !self.input.supplements.reg_names.is_some_and(|names| {
+                let alias = identifier(label);
+                (0..=u16::MAX).any(|id| names(RegId(id)) == Some(alias.as_ref()))
+            })
             && (label.strip_prefix("entry_") != Some(&*self.reg(self.input.abi.stack_pointer)) || !self.has_entry_stack())
             && self.input.abi.all_arg_registers().all(|other| {
                 other == reg || {
@@ -1515,9 +1551,12 @@ impl<'a> Listing<'a, '_, '_> {
         &self,
         out: &mut impl Write,
         dispatch: &Dispatch<'_, '_>,
+        annotate: bool,
     ) -> io::Result<()> {
         if dispatch.inline || self.entry_param(dispatch.base).is_some() {
             self.object(out, dispatch.base)?;
+        } else if !annotate {
+            self.note_operand(out, dispatch.base)?;
         } else {
             self.operand(out, dispatch.base, false)?;
         }
