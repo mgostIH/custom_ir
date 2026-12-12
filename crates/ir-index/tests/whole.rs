@@ -1614,6 +1614,74 @@ fn code_pointer_evidence_becomes_indirect_edges_and_queries() -> Result<(), Stri
     Ok(())
 }
 
+#[test]
+fn streamed_trampoline_prefix_keeps_target_specific_pc_inputs() -> Result<(), String> {
+    let trampoline = "fn @trampoline() -> () {
+        entry: %target: bv32 = read_reg[3, bv32]
+            %low: bv1 = ult %target, 65536:bv32
+            br_if %low, overwrite, untouched
+        overwrite: write_reg[15, bv32] %target
+            indirect_jump 0:bv32, %target
+        untouched: indirect_jump 0:bv32, %target
+    }";
+    let target = "fn @target() -> bv32 {
+        entry: %pc: bv32 = read_reg[15, bv32]
+            ret %pc
+    }";
+    let caller = |selected, result| format!("fn @caller() -> bv32 {{
+        entry: write_reg[3, bv32] {selected}:bv32
+            call 0:bv32, 8192:bv32, done
+        done: ret {result}:bv32
+    }}");
+    let entries = BTreeMap::from([
+        named(MAIN, "first_caller"), named(CALLEE, "trampoline"), named(32768, "first_target"),
+        named(65536, "second_target"), named(20480, "second_caller"),
+    ]);
+    let build = |result, reuse| {
+        let first = caller(32768, result);
+        let second = caller(65536, 0);
+        let programs = [(MAIN, first.as_str()), (CALLEE, trampoline), (32768, target),
+            (65536, target), (20480, second.as_str())];
+        whole::build_exporting(&entries, &AAPCS, &[], Limits::default(),
+            whole::BuildOptions { reusable: Some("test"), reuse, ..Default::default() }, |entry| {
+                discover(&[entry], &AAPCS, &[], Limits { max_functions: 1, ..Limits::default() }, |a| {
+                    let mut lifted = decode(a, &programs)?;
+                    if let Some(unit) = &mut lifted {
+                        unit.provenance.insert(Site::Term(BlockId(0)),
+                            vec![SourceInst { address: a, bytes: [0; 4].into() }].into());
+                    }
+                    Ok(lifted)
+                }, None)
+            })
+    };
+    let (rows, profile, products) = build(0, None)?;
+    assert_eq!(profile.reanalyzed_sccs, entries.len());
+    let check = |rows: &[FunctionSummary]| {
+        let pc = AAPCS.program_counter.expect("ABI program counter").0;
+        for (addr, destination, keeps_pc) in [(MAIN, 32768, false), (20480, 65536, true)] {
+            let row = summary(rows, addr);
+            assert!(row.indirect_sites.iter().flatten().any(|site| site.kind == SiteKind::TrampolineCall
+                && site.completeness == Completeness::Exhaustive && site.targets == [Pc::from(at(destination))]), "{row:?}");
+            assert!(!row.direct_inputs_incomplete, "{row:?}");
+            assert_eq!(row.direct_inputs.contains(&pc), keeps_pc, "{row:?}");
+        }
+    };
+    let (index, _) = snapshot(rows)?;
+    check(&index.functions);
+
+    // Reanalyse one caller and its live dependencies while replaying the other caller.
+    let reuse = ir_index::ReuseTable {
+        fingerprint: "test".into(), schedule: products.schedule, components: products.components,
+        ..Default::default()
+    };
+    let (warm, profile, _) = build(1, Some(&reuse))?;
+    assert_eq!((profile.reanalyzed_sccs, profile.reused_sccs, profile.reuse_fallback), (3, 2, false));
+    check(&warm);
+    let (cold, _, _) = build(1, None)?;
+    assert_eq!(warm, cold);
+    Ok(())
+}
+
 /// Review regressions: only alignment masks carry a call target's code-pointer type back;
 /// a selected target's condition, or a packed word a field is masked out of, is no
 /// code pointer. A mode-selected alignment mask keeps the register typed as code.

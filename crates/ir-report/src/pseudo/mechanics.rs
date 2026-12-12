@@ -614,8 +614,49 @@ fn corroborated_targets(input: &Input<'_>, entry: Address, block: BlockId) -> im
         .flat_map(|row| row.targets.iter().copied().map(Address::from))
 }
 
+fn call_target(input: &Input<'_>, entry: Address, block: BlockId, term: &Term) -> Option<Address> {
+    destination(term).or_else(|| input.analysis.calls.get(&(entry, block)).and_then(|call| call.target))
+}
+
+#[derive(Default)]
+struct CallReachability {
+    pending: Vec<Address>,
+    incomplete: bool,
+}
+
+impl CallReachability {
+    fn call(&mut self, input: &Input<'_>, entry: Address, block: BlockId, target: Option<Address>) {
+        self.pending.extend(target);
+        self.pending.extend(corroborated_targets(input, entry, block));
+        self.incomplete |= target.is_none();
+    }
+
+    fn indexed(&mut self, row: &ir_index::FunctionSummary) {
+        // A failed wrapper can retain concrete call witnesses without
+        // certifying any register facts or a complete transfer inventory.
+        self.pending.extend(row.calls.iter().map(|edge| Address::from(edge.target)));
+        self.pending.extend(row.indirect_sites.iter().flatten()
+            .filter(|site| site.completeness != ir_index::Completeness::Open)
+            .flat_map(|site| site.targets.iter().copied().map(Address::from)));
+        self.incomplete |= row.failure.is_some() || row.local_unresolved || row.unmodeled
+            || row.unmodeled_here || row.effects.unknown_call || row.effects.unresolved_indirect
+            || row.declared_here || row.proved_receipt_here || row.linked_library
+            || row.indirect_sites.as_ref().is_none_or(|sites| sites.iter()
+                .any(|site| site.completeness != ir_index::Completeness::Exhaustive
+                    || site.evidence.conditions.open_call_preservation));
+    }
+}
+
+fn live_replacements(input: &Input<'_>) -> bool {
+    let supplements = &input.supplements;
+    !supplements.register_declarations.is_empty() || !supplements.declared_contracts.is_empty()
+        || !supplements.proved_receipt_contracts.is_empty()
+        || supplements.project.is_some_and(|project| !project.contracts.is_empty())
+        || supplements.proved_receipts.is_some_and(|receipts| !receipts.is_empty())
+}
+
 pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockId, term: &Term, reg: RegId) -> Preservation {
-    let target = destination(term).or_else(|| input.analysis.calls.get(&(entry, block)).and_then(|call| call.target));
+    let target = call_target(input, entry, block, term);
     if let Some(callee) = target {
         if input.analysis.preserves_at_call(callee, reg) { return Preservation::Proved; }
         if input.analysis.closed_writes.contains_key(&callee) { return Preservation::Clobbered; }
@@ -628,34 +669,39 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
     }
     if !abi_elisions(input) || !input.abi.callee_saved.contains(&reg) { return Preservation::Unknown; }
     let mut seen = BTreeSet::new();
-    let mut pending = Vec::new();
-    pending.extend(target);
-    pending.extend(corroborated_targets(input, entry, block));
+    let mut reach = CallReachability::default();
+    reach.call(input, entry, block, target);
     let mut unproved_replacement = false;
-    while let Some(callee) = pending.pop() {
+    while let Some(callee) = reach.pending.pop() {
         if !seen.insert(callee) || input.analysis.preserves_at_call(callee, reg) { continue; }
         if input.analysis.closed_writes.contains_key(&callee) { return Preservation::Clobbered; }
         // A selected replacement needs its own preservation evidence, even
         // when encountered through a wrapper rather than at the call site.
-        unproved_replacement |= super::calls::locally_replaced(input, callee);
+        let replaced = super::calls::locally_replaced(input, callee);
+        unproved_replacement |= replaced;
         if let Some(body) = input.functions.get(&callee) {
-            if returning_clobber(input, callee, body, reg, &mut pending) { return Preservation::Clobbered; }
-        } else if let Some(row) = super::calls::indexed_callee(input, callee) {
-            if snapshot_preserves(input, row, reg) { continue; }
-            if super::calls::indexed_inputs(input, callee).is_some()
-                && (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0)) {
-                return Preservation::Clobbered;
+            if returning_clobber(input, callee, body, reg, &mut reach) { return Preservation::Clobbered; }
+        } else if !replaced && let Some(row) = input.supplements.index.and_then(|index| index.summary(callee)) {
+            if row.failure.is_none() {
+                if snapshot_preserves(input, row, reg) { continue; }
+                if (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0))
+                    && super::calls::indexed_inputs(input, callee).is_some()
+                {
+                    return Preservation::Clobbered;
+                }
             }
-            // A wrapper's frame-restore set can hide the child write even
-            // from its signature. Scan the known callees for contradictions
-            // before conceding the ABI preservation assumption.
-            pending.extend(row.calls.iter().map(|edge| Address::from(edge.target)));
-            pending.extend(row.indirect_sites.iter().flatten()
-                .filter(|site| site.completeness != ir_index::Completeness::Open)
-                .flat_map(|site| site.targets.iter().copied().map(Address::from)));
+            reach.indexed(row);
+        } else {
+            reach.incomplete = true;
         }
     }
-    if unproved_replacement { Preservation::Unknown } else { Preservation::Assumed }
+    // The usual ABI assumption is not evidence that an unseen target
+    // avoids a live replacement that may change this lane.
+    if unproved_replacement || reach.incomplete && live_replacements(input) {
+        Preservation::Unknown
+    } else {
+        Preservation::Assumed
+    }
 }
 
 fn snapshot_preserves(input: &Input<'_>, row: &ir_index::FunctionSummary, reg: RegId) -> bool {
@@ -670,15 +716,20 @@ fn snapshot_preserves(input: &Input<'_>, row: &ir_index::FunctionSummary, reg: R
         && !row.outputs.contains(&reg.0) && !row.must_write_regs.contains(&reg.0)
 }
 
-fn returning_clobber(input: &Input<'_>, entry: Address, body: &Function, reg: RegId, calls: &mut Vec<Address>) -> bool {
+fn returning_clobber(input: &Input<'_>, entry: Address, body: &Function, reg: RegId, reach: &mut CallReachability) -> bool {
     let frame = input.analysis.frames.get(&entry);
     let ranges = input.analysis.ranges.get(&entry);
     let reachable = |n| ranges.is_none_or(|ranges| ranges.reachable(BlockId(n as u32)));
     let values = std::cell::OnceCell::new();
+    reach.incomplete |= input.analysis.unmodeled.contains(&entry);
+    let mut open_exits = 0;
     let mut work: Vec<_> = body.blocks.iter().enumerate().filter_map(|(n, b)| {
         let id = BlockId(n as u32);
-        (reachable(n) && (matches!(b.term, Term::Return(_))
-            || frame.is_some_and(|frame| frame.machine_returns.contains_key(&id)))).then_some(n)
+        if !reachable(n) { return None; }
+        let returns = matches!(b.term, Term::Return(_))
+            || frame.is_some_and(|frame| frame.machine_returns.contains_key(&id));
+        open_exits += usize::from(!returns && matches!(b.term, Term::IndirectJump { .. }));
+        returns.then_some(n)
     }).collect();
     // A clobber can be the reason this exit failed tail certification.
     // Even an open tail can return; walk its prefix without target evidence.
@@ -688,14 +739,17 @@ fn returning_clobber(input: &Input<'_>, entry: Address, body: &Function, reg: Re
             let n = index(id);
             if !reachable(n) || frame.machine_returns.contains_key(&id) { continue; }
             let Term::IndirectJump { context, target } = &body.blocks[n].term else { continue; };
-            calls.extend(super::facts::tail_target(input, entry, id, context, target)
-                .filter(|&addr| known_tail_target(input, entry, addr)));
-            calls.extend(super::calls::indirect_records(input, entry, id, true)
+            let target = super::facts::tail_target(input, entry, id, context, target)
+                .filter(|&addr| known_tail_target(input, entry, addr));
+            reach.pending.extend(target);
+            if target.is_some() { open_exits -= 1; }
+            reach.pending.extend(super::calls::indirect_records(input, entry, id, true)
                 .filter(|row| row.kind == ir_index::SiteKind::IndirectJump && row.completeness != ir_index::Completeness::Open)
                 .flat_map(|row| row.targets.iter().copied().map(Address::from)));
             work.push(n);
         }
     }
+    reach.incomplete |= open_exits != 0;
     if work.is_empty() { return false; }
     let cfg = &Cfg::new(body);
     let mut seen = vec![false; body.blocks.len()];
@@ -710,7 +764,7 @@ fn returning_clobber(input: &Input<'_>, entry: Address, body: &Function, reg: Re
             let capture = |arg: &Operand| values.def(arg).filter(|def| {
                 matches!(def.inst.op, Op::ReadReg(r, _) if r == reg)
                     && entry_read_through(input, body, cfg, def.site, reg, |id, term| {
-                        destination(term).or_else(|| input.analysis.calls.get(&(entry, id))?.target)
+                        call_target(input, entry, id, term)
                             .is_some_and(|target| input.analysis.preserves_at_call(target, reg))
                     })
             });
@@ -723,8 +777,7 @@ fn returning_clobber(input: &Input<'_>, entry: Address, body: &Function, reg: Re
             if !reachable(p) || ranges.is_some_and(|ranges| !term.edges().enumerate()
                 .any(|(i, e)| index(e.block) == n && ranges.reachable_edge(body, id, i))) { continue; }
             if matches!(term, Term::Call { .. }) {
-                calls.extend(destination(term).or_else(|| input.analysis.calls.get(&(entry, id))?.target));
-                calls.extend(corroborated_targets(input, entry, id));
+                reach.call(input, entry, id, call_target(input, entry, id, term));
             }
             work.push(p);
         }

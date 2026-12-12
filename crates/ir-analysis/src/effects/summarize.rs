@@ -8,7 +8,7 @@ use super::summary::{Effects, PROPAGATED_REGIONS, Transfers, UnknownCause, Unkno
 use arch_common::Abi;
 use crate::Analysis;
 use crate::module::components::callee_first;
-use ir_core::ast::{BlockId, Function, RegId, Term};
+use ir_core::ast::{BlockId, Function, RegId};
 use ir_core::memory::MemoryContract;
 use ir_core::provenance::{Address, Provenance};
 use std::collections::{BTreeMap, VecDeque};
@@ -456,13 +456,11 @@ fn summarize_bodies<'a>(
                 }
             });
     }
-    let exit_bounds = |body: usize, block: BlockId| {
+    let dispatch_body = |body: usize| {
         let (&key, f) = bodies[body];
-        let Term::IndirectJump { context, target } = &f.blocks[block.0 as usize].term else { return [None; 2]; };
-        let ranges = &analysis.ranges[&key];
-        [ranges.operand(block, context), ranges.operand(block, target)]
+        Some((f, &analysis.ranges[&key]))
     };
-    let legacy_register_inputs = apply_register_facts(&mut effects, register_graph.solve_dispatch(false, exit_bounds));
+    let legacy_register_inputs = apply_register_facts(&mut effects, register_graph.solve_dispatch(false, dispatch_body));
     let policy = TransferPolicy { keep_origins, legacy_register_inputs };
     let limits: Vec<_> = effects
         .iter()
@@ -581,6 +579,7 @@ pub(super) fn apply_register_facts(effects: &mut [Effects], facts: Option<Vec<re
             e.can_return = facts.can_return;
             e.register_observer |= facts.opaque;
             e.opaque_overwritten_regs = facts.opaque_overwritten;
+            e.dispatch_writes = facts.dispatch_writes;
         }
         false
     } else {

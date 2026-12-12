@@ -1021,6 +1021,18 @@ fn call_writes_r4(line: &str) -> bool {
     })
 }
 
+fn write_clobbering_preservation_declaration(dir: &TestDir, rom: &[u8]) -> std::io::Result<()> {
+    fs::create_dir(dir.0.join("facts"))?;
+    fs::write(dir.0.join("manifest.json"), serde_json::json!({
+        "version": 1, "sha1": rom_digest(rom), "isa": "gba", "abi": "aapcs",
+        "contracts": ["declared-callee-contracts"],
+    }).to_string())?;
+    fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({
+        "address": [arch_gba::THUMB.0, PRESERVATION_LEAF], "evidence": "may change r4",
+        "reads": [], "writes": [4], "memory_reads": "none", "memory_writes": "none",
+    }).to_string())
+}
+
 #[test]
 fn pseudo_does_not_assume_preservation_for_a_clobbering_declaration() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TestDir::new();
@@ -1030,19 +1042,52 @@ fn pseudo_does_not_assume_preservation_for_a_clobbering_declaration() -> Result<
     let native = String::from_utf8(run(&[&base[..], &["--root-only"]].concat())?)?;
     assert!(pseudo_call_line(&native, "leaf")?.contains("assumed preserved: r4"), "{native}");
 
-    fs::create_dir(dir.0.join("facts"))?;
-    fs::write(dir.0.join("manifest.json"), serde_json::json!({
-        "version": 1, "sha1": rom_digest(&rom), "isa": "gba", "abi": "aapcs",
-        "contracts": ["declared-callee-contracts"],
-    }).to_string())?;
-    fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({
-        "address": [arch_gba::THUMB.0, PRESERVATION_LEAF], "evidence": "may change r4",
-        "reads": [], "writes": [4], "memory_reads": "none", "memory_writes": "none",
-    }).to_string())?;
+    write_clobbering_preservation_declaration(&dir, &rom)?;
     for mode in [&[][..], &["--root-only"]] {
         let text = String::from_utf8(run(&[&base[..], &["--project", dir.path()], mode].concat())?)?;
         let call = pseudo_call_line(&text, "leaf")?;
         assert!(call_writes_r4(call) && !call.contains("assumed preserved:"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn root_only_pseudo_does_not_assume_preservation_through_an_incomplete_wrapper() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_index::{Completeness, EdgeKind, FunctionSummary, Index, IndirectRecord, SiteKind, SiteOrigin};
+
+    let dir = TestDir::new();
+    let (rom, index_file) = preservation_fixture(&dir)?;
+    let index = index_file.to_str().ok_or("non-UTF8 index path")?;
+    let base = ["--real", dir.path(), "--symbol", "wrapped_caller", "--format", "pseudo", "--index", index, "--root-only"];
+    let mut snapshot = Index::read(std::io::BufReader::new(fs::File::open(&index_file)?))?;
+    let wrapper = snapshot.functions.iter().position(|row| row.name == "wrapper").ok_or("missing wrapper row")?;
+    let row = &snapshot.functions[wrapper];
+    let mut edge = row.calls.iter().find(|edge| edge.kind == EdgeKind::Direct && edge.target.1 == u64::from(PRESERVATION_LEAF))
+        .ok_or("missing wrapper-to-leaf call")?.clone();
+    edge.reads = None;
+    edge.args.clear();
+    let open = IndirectRecord {
+        block: None, source: Some(edge.source), kind: SiteKind::ComputedCall, origin: SiteOrigin::Unclassified,
+        completeness: Completeness::Open, location: None, reason: None, targets: vec![], evidence: Default::default(),
+    };
+    let bare = FunctionSummary { entry: row.entry, name: row.name.clone(), blocks: row.blocks, ops: row.ops, ..Default::default() };
+    write_clobbering_preservation_declaration(&dir, &rom)?;
+    for (case, row) in [
+        ("failed with retained call", Some(FunctionSummary { failure: Some("wrapper analysis failed".into()), calls: vec![edge], ..bare.clone() })),
+        ("open", Some(FunctionSummary { indirect_sites: Some(vec![open]), ..bare })),
+        ("missing", None),
+    ] {
+        if let Some(row) = row {
+            snapshot.functions[wrapper] = row;
+        } else {
+            snapshot.functions.remove(wrapper);
+        }
+        snapshot.write(fs::File::create(&index_file)?)?;
+        let native = String::from_utf8(run(&base)?)?;
+        assert!(pseudo_call_line(&native, "wrapper")?.contains("assumed preserved: r4"), "{case}: {native}");
+        let declared = String::from_utf8(run(&[&base[..], &["--project", dir.path()]].concat())?)?;
+        let call = pseudo_call_line(&declared, "wrapper")?;
+        assert!(call_writes_r4(call) && !call.contains("assumed preserved: r4"), "{case}: {declared}");
     }
     Ok(())
 }

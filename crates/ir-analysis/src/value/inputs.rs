@@ -176,6 +176,20 @@ pub(crate) fn analyze_registers(
     analyze_verified_with(f, Assumptions { image, call_registers: Some(calls), entry_arg, ..Assumptions::default() })
 }
 
+/// Values at terminators of a verified pure prefix on paths that have not
+/// written `reg`. Entering a block with a write cannot contribute an exit.
+pub(crate) fn before_register_write(f: &Function, reg: RegId, steps: &mut usize) -> Option<ValueAnalysis> {
+    let blocked = f.blocks.iter().map(|block| {
+        *steps = steps.checked_sub(1 + block.insts.len())?;
+        Some(block.insts.iter().any(|inst| matches!(inst.op, Op::WriteReg(at, _) if at == reg)))
+    }).collect::<Option<Vec<_>>>()?;
+    let mut budget = super::driver::Budget(std::mem::take(steps));
+    let assumptions = Assumptions { call_registers: Some(CallFacts::default()), ..Assumptions::default() };
+    let result = super::driver::analyze_metered(f, &mut budget, assumptions, &blocked).ok()?;
+    *steps = budget.0;
+    Some(result)
+}
+
 /// Scalar origins are witnesses under frame isolation; using private bytes
 /// to constrain control-flow decisions is a separate, opt-in guard contract.
 #[derive(Clone, Copy, PartialEq, Eq)]

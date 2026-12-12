@@ -441,6 +441,9 @@ pub struct Effects {
     /// without an intervening write. Unlisted registers are not proved overwritten.
     /// Kept for in-memory imports; not represented in index wire summaries.
     pub opaque_overwritten_regs: BTreeSet<RegId>,
+    /// Target-conditioned overwrite proofs for a pure dispatch prefix.
+    /// Local SCC imports only: linked summaries do not carry these addresses.
+    pub dispatch_writes: Option<std::sync::Arc<super::registers::DispatchWrites>>,
     /// Proof inputs include recognized frame saves, unlike the public may-input set.
     pub raw_register_inputs: BTreeSet<RegId>,
     /// There is a finite modeled normal-return path (or the proof was budgeted out).
@@ -622,7 +625,7 @@ impl Effects {
             returning_writes, returning_preserved,
             mut fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
-            must_write_regs, raw_register_inputs, opaque_overwritten_regs, can_return,
+            must_write_regs, raw_register_inputs, opaque_overwritten_regs, dispatch_writes, can_return,
             normal_return_only, declared_noreturn,
             allocator, may_retire, fresh_results,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
@@ -650,7 +653,7 @@ impl Effects {
             returning_writes, returning_preserved,
             fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
-            must_write_regs, raw_register_inputs, opaque_overwritten_regs, can_return,
+            must_write_regs, raw_register_inputs, opaque_overwritten_regs, dispatch_writes, can_return,
             normal_return_only, declared_noreturn,
             allocator, may_retire, fresh_results,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,

@@ -157,11 +157,20 @@ pub(super) fn analyze_with_budget(
     mut budget: Budget,
     assumptions: Assumptions<'_, '_>,
 ) -> Result<ValueAnalysis, String> {
+    analyze_metered(f, &mut budget, assumptions, &[])
+}
+
+pub(super) fn analyze_metered(
+    f: &Function,
+    budget: &mut Budget,
+    assumptions: Assumptions<'_, '_>,
+    blocked: &[bool],
+) -> Result<ValueAnalysis, String> {
     let Cfg {
         order,
         rank,
         dominance,
-    } = cfg(f, &mut budget)?;
+    } = cfg(f, budget)?;
     let mut definitions = FxHashMap::default();
     budget.spend(f.params.len())?;
     for param in &f.params {
@@ -200,7 +209,7 @@ pub(super) fn analyze_with_budget(
         ended,
         spill_copies: FxHashMap::default(),
         remainder_uses: Vec::new(),
-        users: Users::new(f, &mut budget)?,
+        users: Users::new(f, budget)?,
     };
     let mut entries = vec![None; n];
     entries[0] = Some(assumptions.entry());
@@ -212,13 +221,14 @@ pub(super) fn analyze_with_budget(
     while let Some(Reverse(priority)) = pending.pop() {
         let block = order[priority];
         queued[block] = false;
+        if blocked.get(block) == Some(&true) { continue; }
         let entry = entries[block]
             .as_ref()
             .expect("only reached blocks are queued");
         budget.spend(entry.values.capacity() + entry.registers.len())?;
         let mut env = entry.clone();
         let body = &f.blocks[block];
-        analysis.evaluate(body, &mut env, &mut scratch, &mut budget, assumptions)?;
+        analysis.evaluate(body, &mut env, &mut scratch, budget, assumptions)?;
 
         for (edge, guard) in analysis.outgoing(f, block, &env) {
             budget.spend(1)?;
@@ -244,7 +254,7 @@ pub(super) fn analyze_with_budget(
                 &mut entries[to],
                 incoming,
                 &mut scratch.relations,
-                &mut budget,
+                budget,
             )?;
             if changed.values || changed.relations {
                 widened |= widen && changed.values;
@@ -267,7 +277,7 @@ pub(super) fn analyze_with_budget(
                 &order,
                 &mut entries,
                 &mut scratch,
-                &mut budget,
+                budget,
                 assumptions,
             )?;
         }

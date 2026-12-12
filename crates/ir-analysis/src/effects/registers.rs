@@ -1,12 +1,12 @@
 //! Register transfer over verified bodies. Recursion is solved over finite
 //! witnesses (reads, opaque observations, and returns that carry the entry
 //! value), never by assuming a recursive call returns or kills anything.
-use std::{collections::{BTreeMap, BTreeSet}, ops::Range};
+use std::{collections::{BTreeMap, BTreeSet}, ops::Range, sync::Arc};
 
 use ir_core::{ast::*, memory::{MemoryContract, RegisterEffect}, provenance::Address};
 
 use super::{Effects, summarize::Work};
-use crate::{frame::Frame, module::components::callee_first, value::{AbsVal, ValueAnalysis}};
+use crate::{frame::Frame, module::components::callee_first, value::{AbsVal, ValueAnalysis, before_register_write}};
 
 const MAX_WORK: usize = 2_000_000;
 
@@ -157,6 +157,7 @@ pub(crate) struct Summary {
     pub(crate) kills: BTreeSet<RegId>,
     pub(crate) opaque_overwritten: BTreeSet<RegId>,
     pub(crate) can_return: bool,
+    pub(super) dispatch_writes: Option<Arc<DispatchWrites>>,
     pub(crate) opaque: bool,
 }
 
@@ -202,7 +203,43 @@ struct Local {
     import_direct: bool,
 }
 
-pub(super) type ExitBounds = [Option<AbsVal>; 2];
+type ExitBounds = [Option<AbsVal>; 2];
+
+fn exit_bounds(f: &Function, ranges: &ValueAnalysis, block: BlockId) -> ExitBounds {
+    let Term::IndirectJump { context, target } = &f.blocks[block.0 as usize].term else { unreachable!() };
+    [ranges.operand(block, context), ranges.operand(block, target)]
+}
+
+fn matches_address([context, pc]: ExitBounds, address: Address) -> bool {
+    context.is_none_or(|bound| bound.contains(u64::from(address.context.0)))
+        && pc.is_none_or(|bound| bound.contains(address.pc))
+}
+
+/// A separate control-flow projection for each written lane: only paths
+/// still carrying that lane's entry value can contribute its exit bounds.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DispatchWrites {
+    exits: Vec<ExitBounds>,
+    unwritten: Vec<(RegId, Vec<ExitBounds>)>,
+}
+
+impl DispatchWrites {
+    fn overwritten(&self, address: Address, slab: &[RegId], budget: &mut usize) -> Option<u64> {
+        *budget = budget.checked_sub(self.exits.len() + self.unwritten.len())?;
+        if !self.exits.iter().any(|&bounds| matches_address(bounds, address)) {
+            // A mismatch with the caller's target list isn't a proof.
+            return Some(0);
+        }
+        let mut written = 0;
+        for (reg, exits) in &self.unwritten {
+            if let Ok(i) = slab.binary_search(reg) {
+                *budget = budget.checked_sub(exits.len())?;
+                if !exits.iter().any(|&bounds| matches_address(bounds, address)) { written |= 1 << i; }
+            }
+        }
+        Some(written)
+    }
+}
 
 #[derive(Default)]
 struct PrefixFlow {
@@ -280,10 +317,8 @@ impl PrefixFlow {
         let Some(address) = address else { return pooled; };
         let mut matched = false;
         let mut pass = 0;
-        for &([context, pc], carried) in &self.exits {
-            if context.is_none_or(|bound| bound.contains(u64::from(address.context.0)))
-                && pc.is_none_or(|bound| bound.contains(address.pc))
-            {
+        for &(bounds, carried) in &self.exits {
+            if matches_address(bounds, address) {
                 matched = true;
                 pass |= carried;
             }
@@ -436,6 +471,9 @@ impl<'a> Graph<'a> {
             self.bank.extend(&e.direct_inputs);
             self.bank.extend(&e.must_write_regs);
             self.bank.extend(&e.opaque_overwritten_regs);
+            if let Some(writes) = &e.dispatch_writes {
+                self.bank.extend(writes.unwritten.iter().map(|(reg, _)| *reg));
+            }
         }
     }
 
@@ -446,6 +484,54 @@ impl<'a> Graph<'a> {
 
     fn body_blocks(&self, body: usize) -> Range<usize> {
         self.entries[body]..self.entries.get(body + 1).copied().unwrap_or(self.blocks.len())
+    }
+
+    fn dispatch_writes(
+        &self, body: usize, f: &Function, ranges: &ValueAnalysis, budget: &mut usize,
+    ) -> Option<DispatchWrites> {
+        let nodes = self.body_blocks(body);
+        *budget = budget.checked_sub(nodes.len())?;
+        let mut regs = BTreeSet::new();
+        let mut exits = Vec::new();
+        for (i, n) in nodes.enumerate() {
+            let block = &self.blocks[n];
+            if block.local_open { return None; }
+            let id = BlockId(i as u32);
+            match block.end {
+                End::Edges => {}
+                End::IndirectExit => { if ranges.reachable(id) { exits.push(id); } }
+                End::NormalExit | End::OpaqueExit { .. } | End::Call(_) | End::Dispatch { .. } => return None,
+            }
+            let insts = &f.blocks[i].insts;
+            *budget = budget.checked_sub(insts.len())?;
+            for inst in insts {
+                if let Op::WriteReg(reg, _) = inst.op {
+                    regs.insert(reg);
+                } else if !matches!(inst.op, Op::ReadReg(..)) && !inst.op.is_total_pure() {
+                    return None;
+                }
+            }
+        }
+        if exits.is_empty() || regs.is_empty() { return None; }
+        let mut unwritten = Vec::new();
+        // Bound optional refinement separately; on exhaustion leave the
+        // existing per-exit (resident) or pooled (imported) proof in use.
+        const MAX_PROJECTION: usize = 16_384;
+        for reg in regs {
+            let allowance = (*budget).min(MAX_PROJECTION);
+            let mut steps = allowance;
+            let paths = before_register_write(f, reg, &mut steps);
+            *budget -= allowance - steps;
+            if let Some(paths) = paths {
+                unwritten.push((reg, exits.iter().copied().filter(|&id| paths.reachable(id))
+                    .map(|id| exit_bounds(f, &paths, id)).collect()));
+            }
+            if *budget == 0 { break; }
+        }
+        (!unwritten.is_empty()).then(|| DispatchWrites {
+            exits: exits.into_iter().map(|id| exit_bounds(f, ranges, id)).collect(),
+            unwritten,
+        })
     }
 
     fn targets<'b>(&'b self, end: &'b End<'a>) -> impl Iterator<Item = (Option<usize>, &'b CallTarget<'a>)> + Clone {
@@ -480,21 +566,23 @@ impl<'a> Graph<'a> {
     /// In may-effects reporting opaque observations are flags, not invented
     /// explicit reads. For L3 they are uses of the complete tracked bank.
     pub(crate) fn solve(self, opaque_reads: bool) -> Option<Vec<Summary>> {
-        self.solve_dispatch(opaque_reads, |_, _| [None; 2])
+        self.solve_dispatch(opaque_reads, |_| None)
     }
 
-    pub(super) fn solve_dispatch(
-        mut self, opaque_reads: bool, exit_bounds: impl Fn(usize, BlockId) -> ExitBounds,
+    pub(super) fn solve_dispatch<'f>(
+        mut self, opaque_reads: bool, bodies: impl Fn(usize) -> Option<(&'f Function, &'f ValueAnalysis)>,
     ) -> Option<Vec<Summary>> {
         debug_assert!(!opaque_reads || self.dispatch_targets.is_empty(), "dispatch prefixes are only used in effect reports");
         let mut budget = MAX_WORK.checked_sub(self.scanned)?;
         let size = self.blocks.len();
         let mut prefix_sites: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut dispatch_sites = Vec::new();
         for n in 0..size {
             for next in self.blocks[n].successors.into_iter().flatten() { self.predecessor(next, n); }
             match self.blocks[n].end {
                 End::Call(CallTarget { target: Target::Resident(callee), .. }) => self.predecessor(self.entries[callee], n),
                 End::Dispatch { first, last, prefix } => {
+                    dispatch_sites.push((first..last, prefix));
                     if let Target::Resident(body) = prefix.target {
                         self.predecessor(self.entries[body], n);
                         if !prefix.open { prefix_sites.entry(body).or_default().push(first..last); }
@@ -557,6 +645,16 @@ impl<'a> Graph<'a> {
                 direct_inputs_incomplete: !opaque_reads && control[entry].direct_inputs_incomplete,
                 ..Summary::default() }
         }).collect();
+        let mut prefix_budget = budget / 8;
+        for (body, summary) in summaries.iter_mut().enumerate() {
+            // A complete pure prefix has an indirect exit but no normal return.
+            if summary.inputs_open && !summary.can_return && !summary.direct_inputs_incomplete
+                && let Some((f, ranges)) = bodies(body)
+            {
+                summary.dispatch_writes = self.dispatch_writes(body, f, ranges, &mut prefix_budget).map(Arc::new);
+            }
+        }
+        let bounds = |body, block| bodies(body).map_or([None; 2], |(f, ranges)| exit_bounds(f, ranges, block));
         let bank: Vec<_> = self.bank.iter().copied().collect();
         let mut raw = vec![Witnesses::default(); size];
         let mut reported = vec![(0, 0); size];
@@ -572,7 +670,7 @@ impl<'a> Graph<'a> {
             dispatch_pass.fill(all);
             for (&body, sites) in &prefix_sites {
                 if control[self.entries[body]].direct_inputs_incomplete
-                    || !prefix_flow.collect(&self, body, slab, (&mut work, &mut budget), &exit_bounds)?
+                    || !prefix_flow.collect(&self, body, slab, (&mut work, &mut budget), &bounds)?
                 {
                     continue;
                 }
@@ -581,6 +679,22 @@ impl<'a> Graph<'a> {
                     for (pass, target) in dispatch_pass[site.clone()].iter_mut().zip(&self.dispatch_targets[site.clone()]) {
                         if target.address.is_some() { budget = budget.checked_sub(prefix_flow.exits.len())?; }
                         *pass = prefix_flow.for_target(target.address, pooled);
+                    }
+                }
+            }
+            for (site, prefix) in &dispatch_sites {
+                if prefix.control(&self, &control).inputs_open { continue; }
+                let writes = match prefix.target {
+                    Target::Resident(body) => summaries[body].dispatch_writes.as_deref(),
+                    Target::Imported(e) => e.dispatch_writes.as_deref(),
+                    Target::Footprint(_) | Target::Unknown => None,
+                };
+                let Some(writes) = writes else { continue; };
+                for (pass, target) in dispatch_pass[site.clone()].iter_mut().zip(&self.dispatch_targets[site.clone()]) {
+                    if let Some(address) = target.address
+                        && let Some(written) = writes.overwritten(address, slab, &mut prefix_budget)
+                    {
+                        *pass &= !written;
                     }
                 }
             }

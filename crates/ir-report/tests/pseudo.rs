@@ -3834,10 +3834,13 @@ next:
     ret %saved
 }");
     let child = address(0x3000);
-    for (unknown_call, unresolved_indirect) in [(false, false), (true, false), (false, true)] {
+    for (failure, unknown_call, unresolved_indirect) in [
+        (None, false, false), (None, true, false), (None, false, true), (Some("analysis failed"), false, false),
+    ] {
         let index = observer_index(vec![
             FunctionSummary {
                 entry: CALLEE.into(), name: "wrapper".into(), preserved: vec![3],
+                failure: failure.map(str::to_owned),
                 effects: ir_index::EffectFlags {
                     unknown_call, unresolved_indirect, host_observer: unknown_call || unresolved_indirect,
                     ..Default::default()
