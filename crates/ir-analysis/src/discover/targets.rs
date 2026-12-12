@@ -275,6 +275,19 @@ enum Projection {
     LoadAddress,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Constraint<'f> {
+    bound: Option<AbsVal>,
+    distinct: Option<Slice<'f>>,
+}
+
+#[derive(Clone, Copy)]
+struct Slice<'f> {
+    inst: &'f Inst,
+    lo: u16,
+    bound: AbsVal,
+}
+
 #[derive(Clone, Copy)]
 enum Choice<'f> {
     Value(ValueId, u64),
@@ -320,7 +333,7 @@ enum Split {
 struct Pairs {
     out: TargetSet,
     ranked: BTreeSet<(Evidence, Address)>,
-    contexts: BTreeSet<ContextId>,
+    contexts: BTreeSet<(Evidence, ContextId)>,
 }
 
 impl Pairs {
@@ -341,6 +354,29 @@ impl Pairs {
     fn truncate(&mut self) {
         self.out.exhaustive = false;
         self.out.truncated = true;
+    }
+
+    fn admit_context(&mut self, evidence: Evidence, context: ContextId) {
+        if self.contexts.contains(&(Backed, context)) { return; }
+        if self.contexts.contains(&(Speculative, context)) {
+            if evidence == Backed {
+                self.contexts.remove(&(Speculative, context));
+                self.contexts.insert((Backed, context));
+            }
+            return;
+        }
+        let entry = (evidence, context);
+        if self.contexts.len() == MAX_CONTEXTS {
+            self.truncate();
+            let Some(&last) = self.contexts.last().filter(|&&last| entry < last) else { return };
+            self.contexts.pop_last();
+            self.ranked.retain(|&(_, addr)| addr.context != last.1);
+        }
+        self.contexts.insert(entry);
+    }
+
+    fn has_context(&self, context: ContextId) -> bool {
+        self.contexts.contains(&(Backed, context)) || self.contexts.contains(&(Speculative, context))
     }
 }
 
@@ -416,15 +452,9 @@ impl<'f> Query<'_, 'f, '_> {
     fn pair(&mut self, scope: Scope<'_, 'f>, context: &Operand, target: &Operand, pairs: &mut Pairs) -> bool {
         let contexts = self.eval(context, 0, Projection::Target, scope);
         pairs.merge_status(&contexts);
-        for &(_, ctx) in &contexts.values {
+        for &(evidence, ctx) in &contexts.values {
             // The verifier checks context width independently of pointer width.
-            let context = ContextId(ctx as u32);
-            if pairs.contexts.len() == MAX_CONTEXTS && !pairs.contexts.contains(&context) {
-                pairs.ranked.clear();
-                pairs.truncate();
-                return false;
-            }
-            pairs.contexts.insert(context);
+            pairs.admit_context(scope.evidence.max(evidence), ContextId(ctx as u32));
         }
         if contexts.exhaustive && contexts.values.is_empty() { return true; }
         let targets = self.eval(target, 0, Projection::Target, scope);
@@ -436,15 +466,16 @@ impl<'f> Query<'_, 'f, '_> {
         // even when a speculative context makes every pair speculative.
         for evidence in [Backed, Speculative] {
             for &(ctx_evidence, ctx) in &contexts.values {
+                let context = ContextId(ctx as u32);
+                if !pairs.has_context(context) { continue; }
                 for pcs in [backed_pcs, speculative_pcs] {
                     let Some(&(pc_evidence, _)) = pcs.first() else { continue };
                     if scope.evidence.max(ctx_evidence).max(pc_evidence) != evidence { continue; }
                     for &(_, pc) in pcs {
-                        if !self.spend() {
-                            pairs.truncate();
-                            return false;
-                        }
-                        let address = Address { context: ContextId(ctx as u32), pc };
+                        // Charge emission to the shared budget, but finish this bounded
+                        // batch even if evaluation used the last of it.
+                        self.budget = self.budget.saturating_sub(1);
+                        let address = Address { context, pc };
                         match insert_ranked(&mut pairs.ranked, (evidence, address)) {
                             Retention::Kept => {}
                             Retention::Replaced => pairs.truncate(),
@@ -563,12 +594,13 @@ impl<'f> Query<'_, 'f, '_> {
     }
 
     fn eval(&mut self, operand: &Operand, depth: usize, projection: Projection, scope: Scope<'_, 'f>) -> Rc<Values> {
-        self.eval_bounded(operand, depth, projection, scope, None)
+        self.eval_bounded(operand, depth, projection, scope, Constraint::default())
     }
 
     fn eval_bounded(
-        &mut self, operand: &Operand, depth: usize, projection: Projection, scope: Scope<'_, 'f>, bound: Option<AbsVal>,
+        &mut self, operand: &Operand, depth: usize, projection: Projection, scope: Scope<'_, 'f>, constraint: Constraint<'f>,
     ) -> Rc<Values> {
+        let Constraint { bound, distinct } = constraint;
         match operand {
             Operand::Imm(bits) if bits.width().bits() <= 64 => {
                 let value = bits.low_u64();
@@ -582,10 +614,11 @@ impl<'f> Query<'_, 'f, '_> {
             Operand::Value(id) => {
                 if depth >= MAX_DEPTH { return Rc::new(Values::limited()); }
                 let key = (scope.key, *id, projection);
-                if bound.is_none() && let Some(value) = self.memo.get(&key) { return Rc::clone(value); }
+                let cacheable = bound.is_none() && distinct.is_none();
+                if cacheable && let Some(value) = self.memo.get(&key) { return Rc::clone(value); }
                 if !self.spend() { return Rc::new(Values::limited()); }
-                let values = self.project(operand, *id, depth, projection, scope, bound);
-                if bound.is_none() && !values.truncated {
+                let values = self.project(operand, *id, depth, projection, scope, constraint);
+                if cacheable && !values.truncated {
                     self.memo.insert(key, Rc::clone(&values));
                 }
                 values
@@ -595,8 +628,9 @@ impl<'f> Query<'_, 'f, '_> {
 
     fn project(
         &mut self, operand: &Operand, id: ValueId, depth: usize, projection: Projection, scope: Scope<'_, 'f>,
-        bound: Option<AbsVal>,
+        constraint: Constraint<'f>,
     ) -> Rc<Values> {
+        let Constraint { bound, distinct } = constraint;
         let prior = self.facts.operand(scope.block, operand);
         let fact = match (prior, bound) {
             (Some(prior), Some(bound)) => match prior.intersect(bound) {
@@ -619,8 +653,8 @@ impl<'f> Query<'_, 'f, '_> {
                 };
                 // Only the argument's result is constrained; its inputs use
                 // predecessor facts and constraints implied by the producer.
-                let bound = nontrivial(fact);
-                return self.eval_bounded(&incoming.edge.args[index], depth + 1, projection, pred, bound);
+                let constraint = Constraint { bound: nontrivial(fact), distinct };
+                return self.eval_bounded(&incoming.edge.args[index], depth + 1, projection, pred, constraint);
             }
             _ => None,
         };
@@ -669,7 +703,11 @@ impl<'f> Query<'_, 'f, '_> {
             return Rc::new(computed);
         }
         if let Some(fact) = fact {
-            let bounded = enumerate(fact, &mut self.budget);
+            let bounded = if let Some(slice) = distinct {
+                self.enumerate_slice(fact, slice)
+            } else {
+                enumerate(fact, &mut self.budget)
+            };
             if bounded.exhaustive || computed.values.is_empty() {
                 return Rc::new(bounded);
             }
@@ -680,7 +718,7 @@ impl<'f> Query<'_, 'f, '_> {
     }
 
     fn produce(
-        &mut self, inst: &Inst, result: usize, depth: usize, projection: Projection, scope: Scope<'_, 'f>,
+        &mut self, inst: &'f Inst, result: usize, depth: usize, projection: Projection, scope: Scope<'_, 'f>,
         bound: Option<AbsVal>,
     ) -> Values {
         match inst.op {
@@ -720,6 +758,13 @@ impl<'f> Query<'_, 'f, '_> {
             Op::Select => self.select(&inst.args, depth, projection, scope, bound),
             Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
             | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) => {
+                let distinct = if let Op::Extract { lo, .. } = inst.op {
+                    Some(lo)
+                } else {
+                    matches!(inst.op, Op::Trunc(_)).then_some(0)
+                }.filter(|_| self.defs.width(&inst.args[0]).bits() <= 64).map(|lo| Slice {
+                    inst, lo, bound: bound.unwrap_or_else(|| AbsVal::top(inst.results[result].width)),
+                });
                 let mut inputs = [None, None, None];
                 let mut out = Values { exhaustive: true, ..Values::default() };
                 for (index, (slot, arg)) in inputs.iter_mut().zip(&inst.args).enumerate() {
@@ -731,7 +776,8 @@ impl<'f> Query<'_, 'f, '_> {
                     } else {
                         None
                     };
-                    let candidates = self.eval_bounded(arg, depth, projection, scope, input_bound);
+                    let constraint = Constraint { bound: input_bound, distinct };
+                    let candidates = self.eval_bounded(arg, depth, projection, scope, constraint);
                     out.merge_status(&candidates);
                     *slot = Some(candidates);
                 }
@@ -748,6 +794,22 @@ impl<'f> Query<'_, 'f, '_> {
             | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_)
             | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => Values::default(),
         }
+    }
+
+    fn enumerate_slice(&mut self, input: AbsVal, slice: Slice<'f>) -> Values {
+        transfer_into(&slice.inst.op, &[input], &slice.inst.results, &mut self.results);
+        let Some(projected) = self.results[0].intersect(slice.bound) else {
+            return Values { exhaustive: true, ..Values::default() };
+        };
+        let mask = (u64::MAX >> (64 - projected.width().bits())) << slice.lo;
+        // Keep one input witness per distinct projected value. The projected
+        // interval may span a wrap, so confirm membership against the input.
+        let mut values = enumerate_matching(projected, &mut self.budget, |value| {
+            let one = value << slice.lo;
+            input.restrict_known_bits(mask ^ one, one).and_then(AbsVal::unsigned).map(|(lo, _)| lo)
+        });
+        values.values.sort_unstable();
+        values
     }
 
     /// A sound preimage for producers whose result bounds can prune their inputs.
@@ -807,7 +869,8 @@ impl<'f> Query<'_, 'f, '_> {
         out.merge_status(&condition);
         let mut values = BTreeSet::new();
         for (predicate, bit) in condition.cases(true) {
-            let arm = self.eval_bounded(&args[if bit == 0 { 2 } else { 1 }], depth, projection, scope, bound);
+            let arm = self.eval_bounded(&args[if bit == 0 { 2 } else { 1 }], depth, projection, scope,
+                Constraint { bound, distinct: None });
             out.merge_status(&arm);
             for &(evidence, value) in &arm.values {
                 if !self.spend() {
@@ -842,9 +905,21 @@ impl<'f> Query<'_, 'f, '_> {
         if let Some((slot, rest)) = inputs.split_first() {
             let width = self.defs.width(&product.inst.args[index]);
             let Some(slot) = slot else { return };
+            let lower = product.bound.and_then(AbsVal::unsigned).map_or(0, |(lo, _)| lo);
             for &(support, v) in &slot.values {
+                let evidence = evidence.max(support);
+                // A full backed run can only improve by admitting a smaller
+                // backed value. A contiguous prefix from the lower bound has none.
+                if values.len() == MAX_CELLS && values.last().is_some_and(|&(rank, last)| {
+                    rank == Backed && (evidence == Speculative
+                        || last.checked_sub(lower) == Some((MAX_CELLS - 1) as u64))
+                }) {
+                    out.exhaustive = false;
+                    out.truncated = true;
+                    break;
+                }
                 product.tuple[index] = AbsVal::constant(width, v);
-                self.product(rest, product, evidence.max(support), out, values);
+                self.product(rest, product, evidence, out, values);
                 if out.truncated && self.budget == 0 { break; }
             }
         } else {
@@ -873,6 +948,10 @@ fn nontrivial(fact: Option<AbsVal>) -> Option<AbsVal> {
 }
 
 fn enumerate(value: AbsVal, budget: &mut usize) -> Values {
+    enumerate_matching(value, budget, Some)
+}
+
+fn enumerate_matching(value: AbsVal, budget: &mut usize, mut witness: impl FnMut(u64) -> Option<u64>) -> Values {
     let Some((mut next, hi)) = value.unsigned() else { return Values::default() };
     // Avoid reading table bytes or trying code addresses just because an otherwise
     // unconstrained word has a few fixed bits (for example target alignment).
@@ -885,11 +964,16 @@ fn enumerate(value: AbsVal, budget: &mut usize) -> Values {
     }
     let mut values = Vec::new();
     loop {
-        if values.len() == MAX_CELLS || *budget == 0 {
+        if *budget == 0 {
             return Values { values, truncated: true, ..Values::default() };
         }
         *budget -= 1;
-        values.push((Backed, next));
+        if let Some(witness) = witness(next) {
+            if values.len() == MAX_CELLS {
+                return Values { values, truncated: true, ..Values::default() };
+            }
+            values.push((Backed, witness));
+        }
         let Some(after) = next.checked_add(1) else { break };
         let Some((lo, _)) = value.restrict_unsigned(after, hi).and_then(AbsVal::unsigned) else { break };
         next = lo;
@@ -1034,6 +1118,32 @@ mod tests {
             }}");
             complete(query(&text, &[]), &[(1, 2046), (2, 2047)]);
         }
+    }
+
+    #[test]
+    fn dispatch_bounds_count_distinct_extracted_values_on_each_predecessor() {
+        let text = "fn @f(%x: bv12, %side: bv1) -> () {
+        entry:
+            br_if %side, left, right
+        left:
+            %part: bv2 = extract[10, bv2] %x
+            jump join(1:bv32, %part)
+        right:
+            %high: bv1 = ule 3072:bv12, %x
+            br_if %high, upper, stop
+        upper:
+            %top: bv2 = extract[10, bv2] %x
+            jump join(2:bv32, %top)
+        join(%ctx: bv32, %pc: bv2):
+            %valid: bv1 = ule 2:bv2, %pc
+            br_if %valid, dispatch, stop
+        dispatch:
+            %target: bv32 = zext[bv32] %pc
+            indirect_jump %ctx, %target
+        stop:
+            ret
+        }";
+        complete(query(text, &[]), &[(1, 2), (1, 3), (2, 3)]);
     }
 
     #[test]
@@ -1201,6 +1311,47 @@ mod tests {
     }
 
     #[test]
+    fn context_cap_keeps_backed_pair_before_eight_speculative_contexts() {
+        let text = "fn @f(%i: bv1, %c: bv3) -> () {
+        entry:
+            %index: bv32 = zext[bv32] %i
+            %slot: bv32 = add 4096:bv32, %index
+            %byte: bv8 = read_mem[bv8, le, align=1] %slot
+            %bit: bv1 = extract[0, bv1] %byte
+            %speculative: bv32 = zext[bv32] %c
+            %ctx: bv32 = select %bit, 9:bv32, %speculative
+            indirect_jump %ctx, 100:bv32
+        }";
+        let found = query(text, &[(4096, &[1])]);
+        let expected = [9, 0, 1, 2, 3, 4, 5, 6].map(|ctx| Address { context: ContextId(ctx), pc: 100 });
+        assert_eq!(found.targets, expected);
+        assert!(!found.exhaustive && found.missing_memory && found.truncated);
+    }
+
+    #[test]
+    fn saturated_product_emits_retained_targets() {
+        let text = "fn @f(%x: bv10, %y: bv10) -> () {
+        entry:
+            %a: bv32 = zext[bv32] %x
+            %b: bv32 = zext[bv32] %y
+            %sum: bv32 = add %a, %b
+            indirect_jump 0:bv32, %sum
+        }";
+        let found = query(text, &[]);
+        let expected = (0..MAX_CELLS as u64).map(|pc| Address { context: ContextId(0), pc }).collect::<Vec<_>>();
+        assert_eq!(found.targets, expected);
+        assert!(!found.exhaustive && !found.missing_memory && found.truncated);
+
+        // The wrapping product can still improve its retained set when
+        // evaluation exhausts the budget. Its recovered targets still emit.
+        let wrapping = text.replace("add %a", "sub %a");
+        let found = query(&wrapping, &[]);
+        assert_eq!(found.targets.len(), MAX_CELLS);
+        assert_eq!(found.targets[0], Address { context: ContextId(0), pc: 0 });
+        assert!(!found.exhaustive && !found.missing_memory && found.truncated);
+    }
+
+    #[test]
     fn separate_tables_use_the_same_index() {
         let text = "fn @f(%i: bv1) -> () {
         entry:
@@ -1247,7 +1398,7 @@ mod tests {
 
     #[test]
     fn pair_and_context_caps_are_global() {
-        for (bits, expected) in [(3, MAX_CELLS), (4, 0)] {
+        for bits in [3, 4] {
             let text = format!("fn @f(%c: bv{bits}, %p: bv11) -> () {{
             entry:
                 %ctx: bv32 = zext[bv32] %c
@@ -1255,7 +1406,7 @@ mod tests {
                 indirect_jump %ctx, %pc
             }}");
             let found = query(&text, &[]);
-            assert_eq!(found.targets.len(), expected);
+            assert_eq!(found.targets.len(), MAX_CELLS);
             assert!(!found.exhaustive && found.truncated && !found.missing_memory);
         }
     }
