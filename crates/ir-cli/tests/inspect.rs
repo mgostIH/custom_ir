@@ -1135,7 +1135,8 @@ fn root_only_pseudo_does_not_assume_preservation_for_a_receipt_replacement() -> 
             preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
             clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
         }, Verification::ExactSmtUnsat,
-        SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?;
+        SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?
+        .with_executable_map(cartridge_fixture_fingerprint(&dir.0, &rom)?)?;
     fs::create_dir_all(dir.0.join("facts/specs"))?;
     fs::write(dir.0.join("manifest.json"), serde_json::json!({
         "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": "aapcs",
