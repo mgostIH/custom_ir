@@ -624,9 +624,9 @@ fn catalog_entry(
     if let Ok(found) = &found {
         item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
         if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
-            if let (Some(image), Some(source)) = (guarded.image, found.provenance.get(&entry)) {
+            if guarded.image.is_some() && let Some(source) = found.provenance.get(&entry) {
                 let start = Instant::now();
-                item.flow = ir_analysis::codeptr::flow::collect(f, entry, guarded.abi, image, contract, source);
+                item.flow = ir_analysis::codeptr::flow::collect(f, guarded.abi, contract, source);
                 item.times.abstract_analysis += start.elapsed();
             }
             if digests {
@@ -2555,7 +2555,15 @@ fn build_once(
     profile.high_water=peaks.samples;
     profile.canonical_cache = cache.finish();
     let collected: BTreeMap<Address, codeptr::Collected> = addresses.iter().zip(catalog.iter_mut())
-        .filter_map(|(&a, item)| Some((a, item.code.take()?))).collect();
+        .filter_map(|(&a, item)| {
+            if let Some(body) = &mut item.flow {
+                let verified = |id: BlockId| body.blocks[id.0 as usize].machine_exit
+                    .is_none_or(|pc| item.wire.machine_return_sites.contains(&pc.into()));
+                body.exits.retain(|&id| verified(id));
+                body.results.retain(|&(id, ..)| verified(id));
+            }
+            Some((a, item.code.take()?))
+        }).collect();
     if let Some(products) = products.as_deref_mut() && exports.is_some() {
         products.dispatch_tables = crate::dispatch::export(&mut products.exports, image, dispatch_data, abi,
             &|entry| indices.get(&entry).is_some_and(|&i| catalog[i].wire.failure.is_none()),

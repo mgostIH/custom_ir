@@ -31,7 +31,7 @@ pub(super) const REASON: &str = "receiver_corroborated_leaf_vtable";
 pub(super) const CONDITIONAL_REASON: &str = "receiver_corroborated_leaf_vtable_assuming_vptr_unchanged";
 pub(super) const MIXED_REASON: &str = "receiver_corroborated_leaf_vtable_non_excluding";
 const MAX_WORDS: usize = 1 << 18;
-const MAX_LEAVES: usize = 4096;
+pub(super) const MAX_LEAVES: usize = 4096;
 const MAX_RELAYS: usize = 32;
 
 #[derive(Default)]

@@ -13,6 +13,8 @@ use ir_core::{ast::{Access, BlockId, Endian, RegId, Width}, provenance::Address}
 use ir_passes::ReadOnlyImage;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod heap;
+
 const MAX_ALTERNATIVES: usize = 16;
 const MAX_CALLS: usize = 5;
 const MAX_SITE_WORK: usize = 4096;
@@ -41,6 +43,7 @@ struct Anchor {
     object: Path,
     table: u64,
     writer: Writer,
+    conditions: CodePtrConditions,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -51,16 +54,31 @@ struct Evidence {
     returned: Option<Address>,
     parent: Option<(u64, i64)>,
     caller: Option<(Address, BlockId)>,
+    container: Option<(i64, i64)>,
+    postcondition: bool,
 }
 
 impl Evidence {
     fn include(&mut self, from: CodePtrConditions) { join_conditions(&mut self.conditions, from); }
 
-    fn reason(self) -> &'static str {
-        if self.parent.is_some() { "child_stamp_assuming_fields_unchanged" }
+    fn merge(&mut self, other: Self) {
+        self.include(other.conditions);
+        self.postcondition |= other.postcondition;
+        // Keep one coherent witness, not a combination of path fragments.
+        // Retain a weak element witness even when a fresh arm agrees.
+        if self.container.is_none() && other.container.is_some() {
+            *self = Self { conditions: self.conditions, postcondition: self.postcondition, ..other };
+        }
+    }
+
+    fn reason(self, dispatch: bool) -> &'static str {
+        if self.container.is_some() { "container_flow_assuming_elements_unchanged" }
+        else if self.parent.is_some() { "child_stamp_assuming_fields_unchanged" }
         else if self.member.is_some() { "member_stamp_assuming_vptr_unchanged" }
         else if self.returned.is_some() { "returned_stamp_assuming_fields_unchanged" }
-        else { "registration_flow_assuming_fields_unchanged" }
+        else if !dispatch { "registration_flow_assuming_fields_unchanged" }
+        else if self.caller.is_some() { "caller_stamp_assuming_fields_unchanged" }
+        else { "local_stamp_assuming_fields_unchanged" }
     }
 }
 
@@ -72,6 +90,7 @@ struct Demand {
     at: At,
     value: Path,
     fields: [i64; 3],
+    element: Option<heap::Element>,
     count: usize,
     bindings: [Option<(Address, BlockId)>; MAX_CALLS],
     depth: usize,
@@ -80,9 +99,13 @@ struct Demand {
 }
 
 impl Demand {
+    fn indexed_element(&self) -> bool {
+        self.element.is_some_and(|get| get.indexed())
+    }
+
     fn new(owner: Address, at: At, value: Path) -> Self {
         Self { owner, at, value, fields: [0; 3], count: 0, bindings: [None; MAX_CALLS], depth: 0,
-            hops: 0, proof: Evidence::default() }
+            hops: 0, proof: Evidence::default(), element: None }
     }
 
     fn prepend(mut self, offset: i64) -> Option<Self> {
@@ -96,6 +119,7 @@ impl Demand {
     fn loaded(mut self, at: At, value: Path, writer: Option<Writer>) -> Self {
         self.count -= 1;
         self.fields.rotate_left(1);
+        self.fields[self.count] = 0;
         self.at = at;
         self.value = value;
         self.proof.writer = writer.or(self.proof.writer);
@@ -107,6 +131,10 @@ struct World<'a, 'i, 'data> {
     bodies: BTreeMap<Address, (&'a Body, &'a FunctionSummary)>,
     callers: BTreeMap<Address, Vec<(Address, BlockId)>>,
     members: BTreeMap<Address, Vec<Anchor>>,
+    anchors: BTreeMap<u64, Vec<Anchor>>,
+    rebound: BTreeSet<Address>,
+    writes: BTreeMap<(Address, RegId), Vec<(i64, u16)>>,
+    heap: heap::Heap,
     publications: BTreeMap<u64, Vec<(Writer, Path)>>,
     prefixes: &'a BTreeMap<u64, leaf::Run>,
     tables: BTreeSet<u64>,
@@ -120,16 +148,23 @@ struct World<'a, 'i, 'data> {
 
 impl World<'_, '_, '_> {
     fn index(&mut self) {
-        let mut anchors = BTreeMap::<u64, Vec<Anchor>>::new();
-        for (&owner, &(body, _)) in &self.bodies {
+        for (&owner, &(body, row)) in &self.bodies {
             for (i, block) in body.blocks.iter().enumerate() {
                 let id = BlockId(i as u32);
                 if let Some(target) = block.callee && self.bodies.contains_key(&target) {
                     self.callers.entry(target).or_default().push((owner, id));
                 }
                 for store in &block.stores {
+                    if let Some(addr) = store.address && let Base::Entry(reg) = addr.base && addr.index.stride == 0 {
+                        self.writes.entry((owner, reg)).or_default().push((addr.offset, store.access.width.bits()));
+                    }
+                    if row.unmodeled_here || block.clobber.is_some() { continue; }
+                    if let Some(addr) = store.address && addr.base == Base::Entry(self.this)
+                        && overlap(0, self.width.bits(), addr.offset, store.access.width.bits()) {
+                        self.rebound.insert(owner);
+                    }
                     let (Some(object), Some(value), Some(writer)) = (store.address, store.value, Writer::new(owner, id, store)) else { continue };
-                    if store.access.width != self.width || store.access.endian != Endian::Little { continue; }
+                    if object.index.stride != 0 || store.access.width != self.width || store.access.endian != Endian::Little { continue; }
                     if let Base::Static(cell) = object.base {
                         if cell.is_multiple_of(u64::from(store.access.align.max(self.width.bits()/8))) {
                             self.publications.entry(cell).or_default().push((writer, value));
@@ -137,29 +172,37 @@ impl World<'_, '_, '_> {
                     } else if let Base::Static(table) = value.base && self.prefixes.contains_key(&table)
                         && object.offset == 0 && (object.base == Base::Entry(self.this) || matches!(object.base, Base::Result(..)))
                     {
-                        let set = anchors.entry(table).or_default();
-                        if set.len() <= MAX_ALTERNATIVES { set.push(Anchor { object, table, writer }); }
+                        let set = self.anchors.entry(table).or_default();
+                        let mut conditions = (self.premises)(owner);
+                        conditions.stack_frame |= body.assumes_private_frame;
+                        join_conditions(&mut conditions, object.conditions.into());
+                        join_conditions(&mut conditions, value.conditions.into());
+                        if set.len() <= MAX_SITE_WORK { set.push(Anchor { object, table, writer, conditions }); }
                     }
                 }
             }
         }
         // Unlike the family scan, never look past an unvalidated prefix word.
-        for (table, anchors) in anchors {
+        for (&table, anchors) in &self.anchors {
             let run = &self.prefixes[&table];
             if run.words.len() < 2 { continue; }
+            let mut representative = anchors[0];
+            for other in &anchors[1..] { join_conditions(&mut representative.conditions, other.conditions); }
             for &member in &run.words {
                 if !self.bodies.contains_key(&member) { continue; }
                 let set = self.members.entry(member).or_default();
                 if set.last().is_some_and(|a| a.table == table) { continue; }
-                if set.len() <= MAX_ALTERNATIVES { set.extend_from_slice(&anchors); }
+                if set.len() <= MAX_ALTERNATIVES { set.push(representative); }
             }
         }
+        self.index_heap();
     }
 
     fn apply_call(&self, mut d: Demand, caller: Address, block: BlockId, register: RegId) -> Option<Demand> {
         let call = &self.bodies.get(&caller)?.0.blocks[block.0 as usize];
         if call.callee != Some(d.owner) { return None; }
-        d.value = call.argument(register)?.shift(d.value.offset)?;
+        if self.bodies[&caller].1.unmodeled_here { return None; }
+        d.value = Path { index: d.value.index, ..call.argument(register)?.shift(d.value.offset)? };
         d.proof.caller = Some((caller, block));
         d.at = At::end(block);
         d.owner = caller;
@@ -169,7 +212,8 @@ impl World<'_, '_, '_> {
     fn enter_result(&self, d: Demand, block: BlockId, reg: RegId, work: &mut Work) -> Option<()> {
         let Some(callee) = self.bodies[&d.owner].0.blocks[block.0 as usize].callee else { return Some(()) };
         let Some(&(body, row)) = self.bodies.get(&callee) else { return Some(()) };
-        if d.depth >= MAX_CALLS || row.effects_mode.is_some() || row.returns_mode.is_some() { return Some(()); }
+        if row.effects_mode.is_some() || row.returns_mode.is_some() || row.unmodeled_here { return Some(()); }
+        if d.depth >= MAX_CALLS { return work.limit("call depth"); }
         let mut next = d;
         next.bindings[d.depth] = Some((d.owner, block));
         next.depth += 1;
@@ -177,24 +221,28 @@ impl World<'_, '_, '_> {
         next.proof.returned = Some(callee);
         next.proof.include((self.premises)(callee));
         if d.count != 0 && let Some(field) = d.value.offset.checked_add(d.fields[0])
-            && self.postcondition(row, reg, field, true, next, work) { return Some(()); }
+            && self.postcondition(row, reg, field, true, next, work)? { return Some(()); }
         // The modeled return may be a precise entry-relative alias even when
         // the local slice could not see through a callee in the wrapper.
-        if let Some(origin) = row.return_origins.iter().find(|r| r.register == reg.0)
+        if !row.effects.guarded && !row.unmodeled
+            && let Some(origin) = row.return_origins.iter().find(|r| r.register == reg.0)
             && let [place] = origin.places.as_slice() && place.root == PlaceRoot::EntryRegister
             && place.word == 0 && place.stride == 0
         {
             let register = RegId(place.register);
             let Some(offset) = place.offset.checked_add(d.value.offset) else { return Some(()) };
             if d.count != 0 && let Some(field) = offset.checked_add(d.fields[0])
-                && self.postcondition(row, register, field, false, next, work) { return Some(()); }
+                && self.postcondition(row, register, field, false, next, work)? { return Some(()); }
             for &exit in &body.exits {
-                work.push(Demand { at: At::end(exit), value: Path { offset, ..Path::new(Base::Entry(register)) }, ..next })?;
+                work.push(Demand { at: At::end(exit), value: Path { offset, index: d.value.index, ..Path::new(Base::Entry(register)) }, ..next })?;
             }
         } else {
             for &(exit, result, path) in &body.results {
                 if reg != result { continue; }
-                if let Some(value) = path.shift(d.value.offset) { work.push(Demand { at: At::end(exit), value, ..next })?; }
+                if let Some(value) = path.shift(d.value.offset) {
+                    let value = Path { index: d.value.index, ..value };
+                    work.push(Demand { at: At::end(exit), value, ..next })?;
+                }
             }
         }
         Some(())
@@ -203,25 +251,29 @@ impl World<'_, '_, '_> {
     // Only the exact, native-width singleton payload is a stamp. A different
     // payload at the same coordinate still kills the older stamp.
     fn postcondition(&self, row: &FunctionSummary, reg: RegId, offset: i64, returned: bool,
-        d: Demand, work: &mut Work) -> bool {
-        if row.effects.guarded || row.effects_mode.is_some() || row.unmodeled { return false; }
+        d: Demand, work: &mut Work) -> Option<bool> {
+        if row.effects.guarded || row.effects_mode.is_some() || row.unmodeled || d.value.index.stride != 0 { return Some(false); }
         let width = self.width.bits();
         for out in &row.out_writes {
             if out.register != reg.0 || returned != out.return_min_bytes.is_some()
                 || !overlap(offset, width, out.offset, out.bits) { continue; }
             if d.count == 1 && out.offset == offset && out.bits == width && !out.big_endian && out.dispatch_table.is_none()
-                && let Some(value) = &out.value && value.unsigned.0 == value.unsigned.1 && value.unsigned.0 != 0
+                && out.return_min_bytes.is_none_or(|size| row.declared && u64::try_from(offset).ok()
+                    .and_then(|n| n.checked_add(u64::from(width / 8))).is_some_and(|end| end <= size))
+                && let Some(value) = &out.value && value.bits == width && value.unsigned.0 == value.unsigned.1 && value.unsigned.0 != 0
             {
                 // No synthetic store witness: the postcondition is a function
                 // summary, not an instruction in the caller.
                 let mut next = d.loaded(d.at, Path::new(Base::Static(value.unsigned.0)), None);
+                next.proof.writer = None;
+                next.proof.postcondition = true;
                 next.proof.returned = Some(row.entry.into());
                 next.proof.include((self.premises)(row.entry.into()));
-                work.pending.push(next);
+                work.push(next)?;
             }
-            return true;
+            return Some(true);
         }
-        false
+        Some(false)
     }
 
     fn entry(&self, mut d: Demand, reg: RegId, work: &mut Work) -> Option<()> {
@@ -231,30 +283,29 @@ impl World<'_, '_, '_> {
             if let Some(next) = self.apply_call(d, caller, block, reg) { work.push(next)?; }
             return Some(());
         }
-        if reg == self.this && d.count != 0 && let Some(anchors) = self.members.get(&d.owner) {
-            if anchors.len() > MAX_ALTERNATIVES { return None; }
+        if reg == self.this && d.count != 0 && d.value.index.stride == 0 && let Some(anchors) = self.members.get(&d.owner) {
+            if anchors.len() > MAX_ALTERNATIVES { return work.limit("member tables"); }
             let offset = d.value.offset.checked_add(d.fields[0])?;
-            let mut seen = BTreeSet::new();
             for &anchor in anchors {
                 work.charge(1)?;
-                if d.count == 1 && !seen.insert(anchor.table) { continue; }
                 let mut next = d;
-                next.proof.include((self.premises)(anchor.writer.owner));
-                next.proof.conditions.stack_frame |= self.bodies[&anchor.writer.owner].0.assumes_private_frame;
-                next.proof.include(anchor.object.conditions.into());
+                next.proof.include(anchor.conditions);
                 next.proof.member = Some(d.owner);
                 if offset == 0 && d.count == 1 {
                     work.push(next.loaded(d.at, Path::new(Base::Static(anchor.table)), Some(anchor.writer)))?;
                 } else if offset != 0 && d.count > 1 {
-                    // A child is a separate identity. Only read an exact store
-                    // following this parent's stamp along the same CFG path.
+                    self.mutations(next, Some(anchor.table), offset, work)?;
+                    if next.indexed_element() { continue; }
                     next.proof.parent = Some((anchor.table, offset));
-                    self.child(next, anchor, offset, work)?;
+                    if let Some(stamps) = self.anchors.get(&anchor.table) {
+                        work.charge(stamps.len())?;
+                        for &stamp in stamps { self.child(next, stamp, offset, work)?; }
+                    }
                 }
             }
         }
         if let Some(callers) = self.callers.get(&d.owner) {
-            if callers.len() > MAX_ALTERNATIVES { return None; }
+            work.charge(callers.len())?;
             for &(caller, block) in callers {
                 if let Some(next) = self.apply_call(d, caller, block, reg) { work.push(next)?; }
             }
@@ -287,7 +338,7 @@ impl World<'_, '_, '_> {
                     break;
                 }
                 if child.is_none() && overlap(offset, self.width.bits(), address.offset, store.access.width.bits()) {
-                    if address.offset == offset && store.access.width == self.width && store.access.endian == Endian::Little
+                    if address.offset == offset && address.index.stride == 0 && store.access.width == self.width && store.access.endian == Endian::Little
                         && let Some(mut value) = store.value && let Some(writer) = Writer::new(owner, id, store)
                     {
                         value.conditions.open_call_preservation |= address.conditions.open_call_preservation;
@@ -310,9 +361,8 @@ impl World<'_, '_, '_> {
         'path: while let Some(at) = pending.pop() {
             let b = &body.blocks[at.block.0 as usize];
             work.charge(1 + b.stores.len() + b.predecessors.len())?;
-            if !visited.insert(at) { continue; }
+            if !visited.insert(at) || b.clobber.is_some_and(|n| n < at.index) { continue; }
             for store in b.stores.iter().rev().filter(|s| s.index < at.index) {
-                if b.clobber.is_some_and(|n| n < at.index && n > store.index) { continue 'path; }
                 let Some(address) = store.address else { continue 'path };
                 let delta = match (d.value.base, address.base) {
                     (Base::Static(cell), Base::Static(other)) => i64::try_from(i128::from(other) - i128::from(cell)).ok(),
@@ -320,17 +370,33 @@ impl World<'_, '_, '_> {
                     _ => None,
                 };
                 let Some(delta) = delta else { continue };
+                if address.index.stride != 0 || d.value.index.stride != 0 {
+                    if heap::matches_index(d.value, offset, address, delta)
+                        && store.access.width == self.width && store.access.endian == Endian::Little
+                        && let Some(value) = store.value && let Some(writer) = Writer::new(d.owner, at.block, store) {
+                        let mut next = d.loaded(writer.at, value, Some(writer));
+                        next.proof.include(address.conditions.into());
+                        next.proof.container = Some((delta, offset));
+                        work.push(next)?;
+                    }
+                    continue;
+                }
                 if !overlap(offset, self.width.bits(), delta, store.access.width.bits()) { continue; }
-                if delta == offset && store.access.width == self.width && store.access.endian == Endian::Little
+                if !d.indexed_element() && delta == offset && store.access.width == self.width && store.access.endian == Endian::Little
                     && let Some(value) = store.value && let Some(writer) = Writer::new(d.owner, at.block, store)
                 {
-                    let mut next = d.loaded(writer.at, value, Some(writer));
+                    // The stored pointer was captured at the put. Its child
+                    // fields, however, can change up to the get. Revisit
+                    // intervening stores/calls for stable entry identities.
+                    let point = if matches!(value.base, Base::Entry(_) | Base::Static(_)) || d.at.block == at.block {
+                        d.at
+                    } else { writer.at };
+                    let mut next = d.loaded(point, value, Some(writer));
                     next.proof.include(address.conditions.into());
                     work.push(next)?;
                 }
                 continue 'path;
             }
-            if b.clobber.is_some_and(|n| n < at.index) { continue; }
             if at.block == BlockId(0) { fallback = true; continue; }
             'edge: for &prev in &b.predecessors {
                 if matches!(d.value.base, Base::Result(block, _) if block == prev) { fallback = true; continue; }
@@ -341,7 +407,8 @@ impl World<'_, '_, '_> {
                         let Some(field) = offset.checked_sub(arg.offset) else { continue };
                         let mut next = d;
                         next.proof.include(arg.conditions.into());
-                        if self.postcondition(row, reg, field, false, next, work) { continue 'edge; }
+                        if self.postcondition(row, reg, field, false, next, work)? { continue 'edge; }
+                        if self.overwrite(next, prev, reg, field, work)? { continue 'edge; }
                     }
                 }
                 pending.push(At::end(prev));
@@ -354,6 +421,8 @@ impl World<'_, '_, '_> {
             Base::Load(at) => {
                 let &(path, access) = body.reads.get(&at)?;
                 if access.endian != Endian::Little { return Some(()); }
+                if d.count == 2 { d.element = self.element(&mut d, path, offset); }
+                if d.value.index.stride != 0 && !d.indexed_element() { return Some(()); }
                 d.fields[0] = offset;
                 d.at = at;
                 d.value = path;
@@ -362,11 +431,16 @@ impl World<'_, '_, '_> {
             }
             Base::Static(base) => {
                 let Some(cell) = base.checked_add_signed(offset) else { return Some(()) };
+                if d.value.index.stride != 0 { return Some(()); }
+                self.mutations(d, None, cell as i64, work)?;
+                if d.indexed_element() { return Some(()); }
                 if let Some(stores) = self.publications.get(&cell) {
-                    if stores.len() > MAX_ALTERNATIVES { return None; }
+                    work.charge(stores.len())?;
                     for &(writer, value) in stores {
+                        if writer.owner == d.owner { continue; }
                         let mut next = d.loaded(writer.at, value, Some(writer));
                         next.owner = writer.owner;
+                        next.bindings.fill(None);
                         next.depth = 0;
                         work.push(next)?;
                     }
@@ -385,18 +459,19 @@ impl World<'_, '_, '_> {
         work.push(start)?;
         let mut seen = BTreeSet::new();
         while let Some(mut d) = work.pending.pop() {
-            if d.hops > 20 { return None; }
+            if d.hops > 20 { return work.limit("forwarding depth"); }
             d.hops += 1;
             d.proof.include((self.premises)(d.owner));
             d.proof.conditions.stack_frame |= self.bodies[&d.owner].0.assumes_private_frame;
             d.proof.include(d.value.conditions.into());
-            if !seen.insert((d.owner, d.at, d.value.base, d.value.offset, d.fields, d.count, d.bindings, d.proof.conditions)) { continue; }
+            if !seen.insert((d.owner, d.at, d.value.base, d.value.offset, d.value.index, d.fields, d.element,
+                d.count, d.bindings, d.proof.conditions, d.proof.container)) { continue; }
             if d.count != 0 { self.read(d, work)?; continue; }
             match d.value.base {
                 Base::Static(table) => {
                     if table == 0 || !table.is_multiple_of(u64::from(self.width.bits()/8)) { continue; }
-                    work.tables.entry(table).or_insert(d.proof);
-                    if work.tables.len() > MAX_ALTERNATIVES { return None; }
+                    work.tables.entry(table).and_modify(|proof| proof.merge(d.proof)).or_insert(d.proof);
+                    if work.tables.len() > MAX_ALTERNATIVES { return work.limit("providers"); }
                 }
                 Base::Load(at) => {
                     let &(value, access) = self.bodies[&d.owner].0.reads.get(&at)?;
@@ -420,9 +495,19 @@ struct Work {
     remaining: usize,
     pending: Vec<Demand>,
     tables: BTreeMap<u64, Evidence>,
+    limited_by: &'static str,
 }
 
 impl Work {
+    fn new(remaining: usize) -> Self {
+        Self { remaining, pending: Vec::new(), tables: BTreeMap::new(), limited_by: "work" }
+    }
+
+    fn limit(&mut self, reason: &'static str) -> Option<()> {
+        self.limited_by = reason;
+        None
+    }
+
     fn charge(&mut self, n: usize) -> Option<()> {
         self.remaining = self.remaining.saturating_sub(n);
         (self.remaining != 0).then_some(())
@@ -463,7 +548,7 @@ impl World<'_, '_, '_> {
         let target = body.blocks.get(site.block.0 as usize)?.target?;
         let Base::Load(at) = target.base else { return None };
         let &(mut value, access) = body.reads.get(&at)?;
-        if target.offset != 0 || access.width != self.width || access.endian != Endian::Little { return None; }
+        if target.offset != 0 || value.index.stride != 0 || access.width != self.width || access.endian != Endian::Little { return None; }
         let offset = value.offset;
         let dispatch = match &site.origin {
             Some(Origin::Slot { offset: expected, linked_table: None, access: read, .. })
@@ -483,7 +568,7 @@ impl World<'_, '_, '_> {
     }
 
     fn target(&self, owner: Address, table: u64, query: &Query, proof: &mut Evidence,
-        known: &dyn Fn(Address) -> bool) -> Option<Address> {
+        known: &dyn Fn(Address) -> bool) -> Option<(Address, Option<u64>)> {
         let bytes = u64::from(self.width.bits()/8);
         let slot = table.checked_add_signed(query.offset)?;
         if !slot.is_multiple_of(u64::from(query.access.align.max(1))) { return None; }
@@ -492,16 +577,31 @@ impl World<'_, '_, '_> {
             let (pc, writable) = callback::initialized_word((Some(self.image), self.initial), table, read)?;
             proof.conditions.initial_data_section |= writable;
             let target = Address { pc, context: owner.context };
-            return known(target).then_some(target);
+            return known(target).then_some((target, None));
         }
         let index = query.offset as u64 / bytes;
         // PE admits only an uninterrupted, relocation-checked run. Neither
         // membership in a truncated suffix nor a raw executable word suffices.
-        if self.loader.is_some() {
+        if let Some(loader) = self.loader {
             let run = self.prefixes.get(&table)?;
             if run.words.len() < 2 { return None; }
             let &target = run.words.get(index as usize)?;
-            return (target.context == owner.context && known(target)).then_some(target);
+            if target.context != owner.context { return None; }
+            if known(target) { return Some((target, None)); }
+            // A validated prefix may contain bounded leaves for which the
+            // original single-hop receiver join lacked a dispatch witness.
+            // Demand the actual vptr installation, not a publication of a
+            // pointer to the object, a callback array, or a summary alone.
+            let writer = proof.writer?;
+            let block = &self.bodies.get(&writer.owner)?.0.blocks[writer.at.block.0 as usize];
+            let i = block.stores.binary_search_by_key(&writer.at.index, |s| s.index).ok()?;
+            let store = &block.stores[i];
+            let object = store.address?;
+            if object.offset != 0 || object.index.stride != 0 || store.value?.base != Base::Static(table)
+                || !(object.base == Base::Entry(self.this) || matches!(object.base, Base::Result(..)))
+                || store.access.width != self.width || store.access.endian != Endian::Little
+                || (loader.word)(slot) != Some(target) { return None; }
+            return Some((target, Some((loader.leaf_end)(target)?)));
         }
         if !self.tables.contains(&table) { return None; }
         let mut answer = None;
@@ -513,7 +613,7 @@ impl World<'_, '_, '_> {
             if !known(target) { return None; }
             if index == i { answer = Some(target); }
         }
-        answer
+        answer.map(|target| (target, None))
     }
 }
 
@@ -522,13 +622,20 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     joined: &mut Joined, abi: &Abi<'_>, image: &ReadOnlyImage<'_>, initial: Option<&ReadOnlyImage<'_>>,
     loader: Option<leaf::LeafVtables<'_>>, premises: &dyn Fn(Address) -> CodePtrConditions) {
     let Some(&this) = abi.args.first() else { return };
-    let bodies = catalog.iter().filter(|item| item.wire.failure.is_none() && !item.wire.unmodeled_here)
+    // A later unsupported terminator is not on the backwards slice of
+    // an earlier call. Never export stores or returns from such a body.
+    let bodies = catalog.iter().filter(|item| item.wire.failure.is_none())
         .filter_map(|item| Some((Address::from(item.wire.entry), (item.flow.as_ref()?, &item.wire)))).collect();
     let tables = collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
+        anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
+        writes: BTreeMap::new(),
         prefixes: &joined.prefixes, tables, image, initial, loader, premises, this, width: abi.pointer_width };
     world.index();
     let known = |a| collected.contains_key(&a) || joined.leaf_vtables.contains_key(&a);
+    // Keep the original admission set frozen for every demand. A new
+    // structural root cannot provide evidence for another demand.
+    let mut leaves = BTreeMap::new();
     let mut remaining = MAX_IMAGE_WORK;
     let profile = &mut joined.profile;
     for (&owner, rows) in &mut joined.records {
@@ -538,50 +645,72 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
         for row in rows {
             if row.completeness != Completeness::Open || !row.targets.is_empty() || row.evidence.writers_truncated { continue; }
             let Some(source) = row.source else { continue };
-            let Some(query) = site_for(item, row).and_then(|site| world.query(owner, site)) else { continue };
+            if row.reason.as_deref() == Some("join_budget_capped") { continue; }
+            let Some(site) = site_for(item, row) else { continue };
+            let Some(query) = world.query(owner, site) else { continue };
             let budget = MAX_SITE_WORK.min(remaining);
-            let mut work = Work { remaining: budget, pending: Vec::new(), tables: BTreeMap::new() };
+            let mut work = Work::new(budget);
             let complete = world.providers(query.start, &mut work).is_some();
             remaining -= budget - work.remaining;
             if !complete {
                 profile.flow_limited += 1;
-                joined.leaf_relays.entry(owner).or_default().push(format!("value-flow {:#x} block {:?}: slice limit", source.1, row.block));
+                joined.leaf_relays.entry(owner).or_default().push(format!("value-flow {:#x} block {:?}: slice limit ({})", source.1, row.block, work.limited_by));
                 continue;
             }
-            let mut candidates = BTreeMap::new();
-            let mut blocked = false;
+            let mut candidates = BTreeMap::<Address, (u64, Evidence, Option<u64>)>::new();
+            let mut blocked = None;
             for (table, mut proof) in work.tables {
                 if proof.writer.is_none() && proof.returned.is_none() && proof.caller.is_none() { continue; }
-                if let Some(target) = world.target(owner, table, &query, &mut proof, &known) {
-                    candidates.entry(target).or_insert((table, proof));
+                if let Some((target, end)) = world.target(owner, table, &query, &mut proof, &known) {
+                    candidates.entry(target).and_modify(|(base, old, _)| {
+                        if proof.container.is_some() && old.container.is_none() { *base = table; }
+                        old.merge(proof);
+                    }).or_insert((table, proof, end));
                 } else if query.dispatch && world.tables.contains(&table) {
-                    blocked = true;
+                    blocked.get_or_insert(table);
                 }
             }
-            if blocked {
-                profile.flow_prefix_blocked += 1;
-                joined.leaf_relays.entry(owner).or_default().push(format!("value-flow {:#x} block {:?}: unvalidated table prefix", source.1, row.block));
+            if let Some(table) = blocked {
+                let slot = query.offset as usize / usize::from(world.width.bits()/8);
+                let words = world.prefixes.get(&table).map_or(0, |run| run.words.len());
+                let issue = if slot < words && words >= 2 {
+                    "unadmitted leaf target"
+                } else {
+                    profile.flow_prefix_blocked += 1;
+                    "unvalidated table prefix"
+                };
+                joined.leaf_relays.entry(owner).or_default().push(format!(
+                    "value-flow {:#x} block {:?}: {issue} {table:#x} ({words} words, offset {:#x})", source.1, row.block, query.offset));
                 // A failed validation must not turn a wide family into a
                 // seemingly tight set by dropping its unresolved alternatives.
                 continue;
             }
-            let Some((_, first)) = candidates.values().next() else { continue };
+            let Some((_, first, _)) = candidates.values().next() else { continue };
+            let added = candidates.iter().filter(|(target, (_, _, end))| end.is_some() && !leaves.contains_key(*target)).count();
             if edges + candidates.len() > MAX_FUNCTION_EDGES || writers + candidates.len() > MAX_WRITERS_PER_FUNCTION
+                || joined.leaf_vtables.len() + leaves.len() + added > leaf::MAX_LEAVES
                 || candidates.len() > MAX_WRITERS_PER_SITE { profile.flow_limited += 1; continue; }
             let original = row.evidence.conditions;
             let before = original.abi();
+            if matches!(site.origin, Some(Origin::Slot { .. } | Origin::ParameterTable(_))) {
+                profile.uncorroborated -= 1;
+            }
             row.completeness = Completeness::Corroborated;
-            let reason = first.reason();
-            row.reason = Some(if candidates.values().all(|(_, p)| p.reason() == reason) { reason }
+            let reason = first.reason(query.dispatch);
+            row.reason = Some(if candidates.values().all(|(_, p, _)| p.reason(query.dispatch) == reason) { reason }
                 else { "value_flow_assuming_fields_unchanged" }.into());
             edges += candidates.len();
-            for (target, (table, mut proof)) in candidates {
+            for (target, (table, mut proof, end)) in candidates {
                 proof.include(original);
                 join_conditions(&mut row.evidence.conditions, proof.conditions);
                 row.targets.push(target.into());
                 let slot = table.checked_add_signed(query.offset).expect("validated dispatch slot");
                 if let Some(writer) = proof.writer {
-                    row.evidence.writers.push(writer.record(slot, target, proof.conditions));
+                    let writer = writer.record(slot, target, proof.conditions);
+                    if let Some(end) = end {
+                        leaves.entry(target).or_insert(leaf::LeafVtableEntry { end, table, writer });
+                    }
+                    row.evidence.writers.push(writer);
                     profile.writer_witnesses += 1;
                     writers += 1;
                 }
@@ -593,8 +722,8 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 joined.targets.insert(target);
                 profile.edges += 1;
                 joined.leaf_relays.entry(owner).or_default().push(format!(
-                    "value-flow {:#x} -> {:#x}: table={table:#x} slot={slot:#x} call={:?} return={:?} member={:?} parent={:?}; assumes live object and no intervening field change",
-                    Address::from(source).pc, target.pc, proof.caller, proof.returned, proof.member, proof.parent));
+                    "value-flow {:#x} -> {:#x}: table={table:#x} slot={slot:#x} call={:?} return={:?} member={:?} parent={:?} element={:?} postcondition={}; assumes executed path, live non-null object, aligned RAM disjoint from stack and no intervening field change across aliases or calls",
+                    source.1, target.pc, proof.caller, proof.returned, proof.member, proof.parent, proof.container, proof.postcondition));
             }
             profile.flow_sites += 1;
             profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
@@ -602,6 +731,8 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             profile.open -= 1;
         }
     }
+    profile.leaf_vtable_roots += leaves.len();
+    joined.leaf_vtables.append(&mut leaves);
 }
 
 #[cfg(test)]
