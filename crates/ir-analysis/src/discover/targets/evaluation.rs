@@ -230,12 +230,12 @@ impl<'f> Query<'_, 'f, '_> {
                         });
                         work
                     };
-                    // Never preempt an exact product that could finish within
-                    // the nominal budget. A cover can crowd out real targets.
+                    // Use the fuel left after evaluating operands: keep exact
+                    // products that fit, and use a finite cover that fits if they don't.
                     if let Some((fact, slice)) = constraint.bound.zip(constraint.distinct)
                         && let Some((lo, hi)) = slice.bound.unsigned()
-                        && hi - lo < MAX_CELLS as u64
-                        && out.can_fallback_to_slice(product_work() > MAX_WORK)
+                        && hi - lo < MAX_CELLS.min(self.budget) as u64
+                        && out.can_fallback_to_slice(product_work() > self.budget)
                     {
                         return self.enumerate_slice(fact, slice);
                     }

@@ -250,6 +250,27 @@ fn dispatch_bounds_a_slice_when_recursive_entries_exceed_budget() {
 }
 
 #[test]
+fn a_slice_cover_fits_after_operand_enumeration_spends_product_fuel() {
+    let text = "fn @f(%x: bv10, %y: bv3) -> () {
+    entry:
+        %valid: bv1 = ult %x, 900:bv10
+        br_if %valid, dispatch, stop
+    dispatch:
+        %a: bv12 = zext[bv12] %x
+        %b: bv12 = zext[bv12] %y
+        %sum: bv12 = add %a, %b
+        %slice: bv4 = extract[6, bv4] %sum
+        %target: bv32 = zext[bv32] %slice
+        indirect_jump 0:bv32, %target
+    stop:
+        ret
+    }";
+    // The full 8,101-visit product fits in the initial budget, but not after
+    // enumerating its operands. The final bucket starts at 896.
+    complete(query(text, &[]), &(0..=14).map(|pc| (0, pc)).collect::<Vec<_>>());
+}
+
+#[test]
 fn predecessor_edge_arguments_exhaust_the_query_budget() {
     use std::fmt::Write as _;
 
