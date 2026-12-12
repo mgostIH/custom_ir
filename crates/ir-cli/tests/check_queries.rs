@@ -60,6 +60,60 @@ fn repeated_cli_queries_get_independent_solver_budgets() {
 }
 
 #[test]
+fn assertion_and_reachability_are_independent_verdicts() {
+    let fixture = Fixture::new("two-dimensional", "fn @f(%x: bv8) -> bv8 {
+        entry:
+            %yes: bv1 = eq %x, 7:bv8
+            br_if %yes, selected, missed
+        selected:
+            br_if 1:bv1, done, dead
+        done: ret %x
+        dead: ret %x
+        missed: ret %x
+    }");
+    let check = |query, required, exit| {
+        let mut args = vec!["--format", "json", "--assert", query];
+        if required { args.push("--require-reachable"); }
+        serde_json::from_str::<serde_json::Value>(&fixture.check(&args, exit)).expect("JSON verdict")
+    };
+    let default = check("dead:%x == 0", false, 0);
+    let required = check("dead:%x == 0", true, 1);
+    assert_eq!(default["observations"][0]["verdict"], "proved");
+    assert_eq!(default["observations"][0]["site_reachability"], "unreachable");
+    assert_eq!(required["observations"][0]["verdict"], "proved");
+    assert_eq!(required["observations"][0]["reachability_requirement"], "not_met");
+    assert_eq!(default["solver_work"], required["solver_work"]);
+
+    for required in [false, true] {
+        let report = check("missed:%x != 7", required, 0);
+        assert_eq!(report["observations"][0]["site_reachability"], "witnessed", "{report}");
+    }
+    let undecided = check("done:%x == 7", false, 0);
+    let witnessed = check("done:%x == 7", true, 0);
+    assert_eq!(undecided["observations"][0]["site_reachability"], "undetermined");
+    assert_eq!(witnessed["observations"][0]["site_reachability"], "witnessed");
+    assert_eq!(witnessed["observations"][0]["reachability_requirement"], "met");
+    assert_eq!(witnessed["observations"][0]["reachability_witness"]["parameters"][0], "0x7");
+}
+
+#[test]
+fn required_reachability_fails_closed_after_an_unresolved_call() {
+    let fixture = Fixture::new("required-unknown", "fn @f(%x: bv8) -> bv8 {
+        entry: call 0:bv32, 0x1000:bv64, after
+        after: ret %x
+    }");
+    let default = fixture.check(&["--assert", "after:%x == %x"], 0);
+    assert!(default.contains("PROVED; site reachability: undetermined"), "{default}");
+    let output = fixture.check(&["--assert", "after:%x == %x", "--require-reachable", "--format", "json"], 2);
+    let report: serde_json::Value = serde_json::from_str(&output).expect("JSON verdict");
+    let row = &report["observations"][0];
+    assert_eq!(row["verdict"], "proved", "{report}");
+    assert_eq!(row["site_reachability"], "undetermined", "{report}");
+    assert_eq!(row["reachability_requirement"], "undetermined", "{report}");
+    assert!(row["reachability_reason"].as_str().is_some_and(|s| s.contains("call")), "{report}");
+}
+
+#[test]
 fn return_selector_uses_the_unique_current_exit() {
     let fixture = Fixture::new("one-return", "fn @f() -> () { entry: jump done\n done: write_reg[0,bv8] 7:bv8\n ret }");
     let r = fixture.check(&["--format","json","--assert","return:reg0 == 7"], 0);
@@ -252,11 +306,11 @@ entry:
         "--depends-on", "bb0:%same:%c",
         "--depends-on", "bb0:%low:%x[8+8]",
     ], 0);
-    assert_eq!(text.matches("INDEPENDENT (proved: value independent on jointly reaching runs)").count(), 4, "{text}");
+    assert_eq!(text.matches("INDEPENDENT (proved: neither value nor execution dependence)").count(), 4, "{text}");
 }
 
 fn witnesses(text: &str) -> [(&str, &str); 2] {
-    assert!(text.contains(": DEPENDENT\n"), "{text}");
+    assert!(text.contains(": VALUE DEPENDENT\n"), "{text}");
     let witness = |prefix: &str| {
         text.lines().find_map(|line| line.strip_prefix(prefix))
             .and_then(|line| line.split_once("; ")).expect("witness output and entry state")
@@ -280,6 +334,11 @@ entry:
     let ((p1, r1), (p2, r2)) = (split(first), split(second));
     assert_ne!(p1, p2, "{text}");
     assert_eq!(r1, r2, "{text}");
+    let output = fixture.check(&["--depends-on", "bb0:%out:%p", "--format", "json"], 1);
+    let report: serde_json::Value = serde_json::from_str(&output).expect("JSON verdict");
+    let row = &report["observations"][0];
+    assert_eq!(row["dependence_kind"], "value", "{report}");
+    assert_ne!(row["witnesses"][0]["values"], row["witnesses"][1]["values"], "{report}");
 
     let text = fixture.check(&["--depends-on", "bb0:%out:reg0[2+1]"], 1);
     let [(_, first), (_, second)] = witnesses(&text);
@@ -321,7 +380,7 @@ entry:
     ret %cancel
 }");
     let text = fixture.check(&["--ram", "--depends-on", "bb0:%cancel:mem:0x02000000:2"], 0);
-    assert!(text.contains("INDEPENDENT (proved: value independent on jointly reaching runs)"), "{text}");
+    assert!(text.contains("INDEPENDENT (proved: neither value nor execution dependence)"), "{text}");
     let text = fixture.check(&["--ram", "--depends-on", "bb0:%cancel:mem:0x02000000:2", "--max-ops", "1"], 2);
     assert!(text.contains("UNKNOWN") && !text.contains("INDEPENDENT"), "{text}");
 }
@@ -364,7 +423,7 @@ entry:
     ret %out
 }");
     let text = fixture.check(&["--ram", "--depends-on", "bb0:%out:mem:0x020249c0:4", "--depends-on", "bb0:%same:mem:0x03005d80:4"], 0);
-    assert_eq!(text.matches("INDEPENDENT (proved: value independent on jointly reaching runs)").count(), 2, "{text}");
+    assert_eq!(text.matches("INDEPENDENT (proved: neither value nor execution dependence)").count(), 2, "{text}");
     let text = fixture.check(&["--ram", "--depends-on", "bb0:%out:mem:0x03005d80:4"], 1);
     let [(_, first), (_, second)] = witnesses(&text);
     assert!(first.contains("entry memory ") && first.contains(" 0x3005d81=0x") && first != second, "{text}");
@@ -435,7 +494,7 @@ next:
 }
 
 #[test]
-fn varying_whether_the_site_is_reached_is_not_output_dependence() {
+fn execution_dependence_requires_a_replayed_normal_return() {
     let fixture = Fixture::new("two-reaches", "fn @guarded(%p: bv1) -> bv1 {
 entry:
     br_if %p, observed, other
@@ -444,8 +503,23 @@ observed:
 other:
     ret 0:bv1
 }");
-    let text = fixture.check(&["--depends-on", "observed:%p:%p"], 0);
-    assert!(text.contains("INDEPENDENT (proved: value independent on jointly reaching runs)"), "{text}");
+    let output = fixture.check(&["--depends-on", "observed:%p:%p", "--format", "json"], 1);
+    let report: serde_json::Value = serde_json::from_str(&output).expect("JSON verdict");
+    let row = &report["observations"][0];
+    assert_eq!(row["dependence_kind"], "execution", "{report}");
+    assert_eq!(row["witness_execution"], serde_json::json!(["reaches_site", "returns_without_site"]), "{report}");
+    assert_eq!(row["witnesses"][0]["parameters"][0], "0x1", "{report}");
+    assert_eq!(row["witnesses"][1]["parameters"][0], "0x0", "{report}");
+    let text = fixture.check(&["--depends-on", "observed:%p:%p", "--max-calls", "1"], 2);
+    assert!(!text.contains("EXECUTION DEPENDENT"), "{text}");
+
+    let unresolved = Fixture::new("two-reaches-unresolved", "fn @guarded(%p: bv1) -> bv1 {
+        entry: br_if %p, observed, other
+        observed: ret %p
+        other: indirect_jump 0:bv32, 0x1000:bv64
+    }");
+    let text = unresolved.check(&["--depends-on", "observed:%p:%p"], 2);
+    assert!(text.contains("UNKNOWN") && !text.contains("EXECUTION DEPENDENT"), "{text}");
     // No run reaches a block behind a contradiction: that is not independence.
     let never = Fixture::new("never", "fn @never(%p: bv8) -> bv8 {
 entry:
@@ -493,7 +567,7 @@ fn real_dependence_checks_on_emerald_helpers() {
     let refuted = run("SanitizeItemId", &["--assert", "return:r0 < 376"], 1);
     assert!(refuted.contains("COUNTEREXAMPLE") && refuted.contains("= 0x178"), "{refuted}");
     let text = run("SanitizeItemId", &["--depends-on", "bb2:%136:reg0[16+16]"], 0);
-    assert!(text.contains("INDEPENDENT (proved: value independent on jointly reaching runs)"), "{text}");
+    assert!(text.contains("INDEPENDENT (proved: neither value nor execution dependence)"), "{text}");
     witnesses(&run("SanitizeItemId", &["--depends-on", "bb1:%9:reg0[0+16]"], 1));
     let text = run("SanitizeItemId", &["--sink", "indirect"], 0);
     assert!(text.contains("0 sites"), "{text}");
@@ -521,7 +595,7 @@ fn real_dependence_checks_on_emerald_helpers() {
     let random = |args: &[&str], code| checked(Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["check", "--real", "--symbol", "Random", "--ram"]).args(args).output().expect("check real Random"), code);
     let text = random(&["--depends-on", "bb0:r0:mem:0x020249c0:4"], 0);
-    assert!(text.contains("(r0):mem:0x020249c0:4: INDEPENDENT (proved: value independent on jointly reaching runs)"), "{text}");
+    assert!(text.contains("(r0):mem:0x020249c0:4: INDEPENDENT (proved: neither value nor execution dependence)"), "{text}");
     witnesses(&random(&["--depends-on", "bb0:r0:mem:0x03005d80:4"], 1));
     // Both dispatches through the `_call_via_r0` trampoline are indirect call sinks.
     let text = run("CallCallbacks", &["--sink", "indirect"], 2);

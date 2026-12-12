@@ -163,6 +163,7 @@ struct Trace {
     seen: BTreeMap<Site, Vec<Vec<Bits>>>,
     effects: Vec<(Site, Effect)>,
     fault: Option<(Site, String)>,
+    returned: bool,
 }
 
 impl Trace {
@@ -211,6 +212,7 @@ fn execute(exe: &Executable<'_>, entry: Entry, points: &Points, witness: Option<
                 if matches!(site, Site::Term(_)) { host.effects.push((site, Effect::Request(Request::Trap(reason)))); }
                 break;
             }
+            Step::Exit(Exit::Return(_)) => { trace.returned = true; break; }
             Step::Exit(_) => break,
             Step::Advanced(_) => {}
         }
@@ -385,12 +387,22 @@ fn check_dep(
     exe: &Executable<'_>, at: Site, output: &Operand, vary: Vary, pairs: &[(Trace, Trace)], verdict: &dep::Verdict,
 ) -> Result<&'static str, String> {
     match verdict {
-        dep::Verdict::Dependent { first, second } => {
+        dep::Verdict::ValueDependent { first, second } => {
             if !vary.only_varies(first, second)? { return Err("dependence witnesses do not vary only the selected entry input".into()); }
             let ops = std::slice::from_ref(output);
             let a = replay(exe, at, ops, first)?;
             let b = replay(exe, at, ops, second)?;
             if a == b { return Err("dependence witnesses agree on the output".into()); }
+            Ok("witness")
+        }
+        dep::Verdict::ExecutionDependent { reaches, exits } => {
+            if !vary.only_varies(reaches, exits)? { return Err("dependence witnesses do not vary only the selected entry input".into()); }
+            replay(exe, at, std::slice::from_ref(output), reaches)?;
+            let points = BTreeMap::from([(at, vec![output.clone()])]);
+            let trace = execute(exe, Entry::from(exits.as_ref()), &points, Some(exits.as_ref()))?;
+            if !trace.returned || !trace.at(at).is_empty() || !exits.values.is_empty() {
+                return Err("execution dependence witness did not return without visiting the observation".into());
+            }
             Ok("witness")
         }
         dep::Verdict::Unreachable => {
@@ -403,6 +415,11 @@ fn check_dep(
             // If either run visits the site repeatedly, compare all observations
             // across the two executions, not a zip of equal iteration counts.
             for (a, b) in pairs {
+                if (a.at(at).is_empty() && a.returned && !b.at(at).is_empty())
+                    || (b.at(at).is_empty() && b.returned && !a.at(at).is_empty())
+                {
+                    return Err(format!("execution independence refuted by paired executions at {at:?}"));
+                }
                 if a.at(at).iter().any(|x| b.at(at).iter().any(|y| x[0] != y[0])) {
                     return Err(format!("independence refuted by paired executions at {at:?}"));
                 }

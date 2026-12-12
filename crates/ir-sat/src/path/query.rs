@@ -68,6 +68,10 @@ impl<'a> Queries<'a> {
         Self { solver, budget }
     }
 
+    pub(crate) fn into_parts(self) -> (Solver, QueryBudget<'a>) {
+        (self.solver, self.budget)
+    }
+
     pub(crate) fn calls(&self) -> usize {
         self.budget.calls
     }

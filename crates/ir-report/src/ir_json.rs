@@ -13,15 +13,20 @@ pub const VERSION: u32 = 1;
 /// Write one object. Stream the functions and blocks so a bounded writer does not
 /// need to hold the full export in memory. All lists have a deterministic order.
 pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
-    write_with_header(out, input, None)
+    write_with_header(out, input, None, None)
 }
 
 /// Add premises for a verified executable specialization, without changing ordinary exports.
 pub fn write_specialized(out: &mut impl Write, input: &Input<'_>, premises: &Value) -> io::Result<()> {
-    write_with_header(out, input, Some(premises))
+    write_with_header(out, input, Some(premises), None)
 }
 
-fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Option<&Value>) -> io::Result<()> {
+/// Include a standalone optimization report without buffering the function bodies.
+pub fn write_optimized(out: &mut impl Write, input: &Input<'_>, report: Value) -> io::Result<()> {
+    write_with_header(out, input, None, Some(report))
+}
+
+fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Option<&Value>, opt_report: Option<Value>) -> io::Result<()> {
     indexed::validate(input)?;
     indexed::validate_pseudo_placement(input)?;
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
@@ -48,6 +53,9 @@ fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Op
     });
     if let Some(premises) = specialization {
         header["contracts"]["specialization"] = premises.clone();
+    }
+    if let Some(report) = opt_report {
+        header["opt_report"] = report;
     }
     open_array(out, &header, "functions")?;
     let mut edges = input.discovery.edges().iter().peekable();

@@ -1,4 +1,4 @@
-use ir_core::ast::{BlockId, Edge, Function};
+use ir_core::ast::{BlockId, Edge, Function, Term, TrapReason};
 
 use super::{Budget, Stop};
 
@@ -21,10 +21,17 @@ pub(super) struct Plan<'f> {
     pub completes: Vec<bool>,
 }
 
+/// An exact return or a transfer whose continuation is unknown.
+pub(super) fn ends_bypass(term: &Term) -> bool {
+    matches!(term, Term::Return(_) | Term::IndirectJump { .. } | Term::Call { .. }
+        | Term::TrapExit(TrapReason::Unimplemented | TrapReason::FpControlState
+            | TrapReason::FpSubnormal | TrapReason::FpRoundingMode))
+}
+
 impl<'f> Plan<'f> {
     /// `traps[b]`: block `b` always traps before its terminator, so its edges are
     /// never taken.
-    pub fn new(f: &'f Function, at: BlockId, max_blocks: usize, traps: &[bool]) -> Result<Self, Stop> {
+    pub fn new(f: &'f Function, at: BlockId, max_blocks: usize, traps: &[bool], bypass: bool) -> Result<Self, Stop> {
         let at = at.0 as usize;
         let count = f.blocks.len();
         if at >= count {
@@ -33,12 +40,19 @@ impl<'f> Plan<'f> {
         if max_blocks == 0 {
             return Err(Stop::Limit(Budget::Blocks));
         }
+        // A bypass cannot enter the observed block and still return without observing
+        // its terminator; traps within that block do not count as normal returns.
+        let avoids = |block| !bypass || block != at;
+        let follows = |block: usize| !traps[block] && (!bypass || !ends_bypass(&f.blocks[block].term));
         let mut incoming = (0..count).map(|_| Vec::new()).collect::<Vec<_>>();
         for (from, body) in f.blocks.iter().enumerate() {
-            if traps[from] {
+            if !avoids(from) || !follows(from) {
                 continue;
             }
             for (arm, edge) in body.term.edges().enumerate() {
+                if !avoids(edge.block.0 as usize) {
+                    continue;
+                }
                 incoming
                     .get_mut(edge.block.0 as usize)
                     .ok_or(Stop::Unsupported)?
@@ -48,21 +62,33 @@ impl<'f> Plan<'f> {
         // The verifier requires every block to be reachable from entry, but not
         // without passing a trapping block.
         let mut reachable = vec![false; count];
-        reachable[0] = true;
-        let mut walk = vec![0];
+        reachable[0] = avoids(0);
+        let mut walk = if avoids(0) { vec![0] } else { Vec::new() };
         while let Some(block) = walk.pop() {
-            if traps[block] {
+            if !follows(block) {
                 continue;
             }
             for edge in f.blocks[block].term.edges() {
                 let to = edge.block.0 as usize;
-                if !std::mem::replace(&mut reachable[to], true) {
+                if avoids(to) && !std::mem::replace(&mut reachable[to], true) {
                     walk.push(to);
                 }
             }
         }
         let completes: Vec<bool> = reachable.iter().zip(traps).map(|(&reached, &trap)| reached && !trap).collect();
-        if !completes[at] {
+        let mut ancestors: Vec<_> = if bypass {
+            f.blocks.iter().enumerate().filter_map(|(block, body)| {
+                (completes[block] && ends_bypass(&body.term)).then_some(block)
+            }).take(max_blocks.saturating_add(1)).collect()
+        } else if completes[at] {
+            vec![at]
+        } else {
+            Vec::new()
+        };
+        if ancestors.len() > max_blocks {
+            return Err(Stop::Limit(Budget::Blocks));
+        }
+        if ancestors.is_empty() {
             return Ok(Self { order: Vec::new(), included: vec![false; count], incoming, vacuous: true, completes });
         }
 
@@ -71,8 +97,9 @@ impl<'f> Plan<'f> {
         // predecessor or ignore one on account of depth, even if the remaining path
         // would still reach the site.
         let mut included = vec![false; count];
-        included[at] = true;
-        let mut ancestors = vec![at];
+        for &block in &ancestors {
+            included[block] = true;
+        }
         let mut index = 0;
         while let Some(&block) = ancestors.get(index) {
             for pred in &incoming[block] {
@@ -97,6 +124,10 @@ impl<'f> Plan<'f> {
         order.push(0);
         index = 0;
         while let Some(&block) = order.get(index) {
+            if !follows(block) {
+                index += 1;
+                continue;
+            }
             for edge in f.blocks[block].term.edges() {
                 let to = edge.block.0 as usize;
                 if included[to] {

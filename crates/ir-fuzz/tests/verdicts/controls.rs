@@ -52,9 +52,9 @@ fn verdict_mutant_controls() -> Result<(), String> {
     let pairs = [(run(0)?, run(1)?)];
     assert_eq!(check_dep(&exe, site, &out, vary, &pairs, &dependence)?, "witness");
     assert!(check_dep(&exe, site, &out, vary, &pairs, &dep::Verdict::Independent).is_err(), "false INDEPENDENT survived");
-    let dep::Verdict::Dependent { first, mut second } = dependence else { unreachable!() };
+    let dep::Verdict::ValueDependent { first, mut second } = dependence else { unreachable!() };
     second.params[0] = bits(second.params[0].low_u64() ^ 2);
-    assert!(check_dep(&exe, site, &out, vary, &pairs, &dep::Verdict::Dependent { first, second }).is_err(), "uncoupled witness pair survived");
+    assert!(check_dep(&exe, site, &out, vary, &pairs, &dep::Verdict::ValueDependent { first, second }).is_err(), "uncoupled witness pair survived");
 
     let reports = sink::analyze(&scope, sink::Selector::Block(block), &BTreeMap::new(), |_| false)?;
     let mut corrupt = reports.into_iter().next().ok_or("missing block sink report")?.result;

@@ -20,6 +20,7 @@ pub struct LoopProof {
     /// Does not imply that a suspended callee returns or that a load succeeds.
     pub increasing: Option<ValueId>,
     pub calls: usize,
+    pub(super) site_unreachable: bool,
 }
 
 #[derive(Clone, Default)]
@@ -205,10 +206,13 @@ pub(super) fn prove(
         Ok(projection) => projection,
         Err((why, _)) => return Ok(Err(why)),
     };
+    let mut site_unreachable = true;
     for obs in observations {
         let goal = bad(query.terms(), &obs.words).map_or(obs.guard, |g| query.terms().and2(obs.guard, g));
         match query.solve(&[goal])? {
-            Answer::Unsat => {}
+            Answer::Unsat => {
+                site_unreachable &= goal == obs.guard || query.terms().bool_value(obs.guard) == Some(false);
+            }
             Answer::Unknown(why) => return Ok(Err(why)),
             Answer::Sat(_) => return Ok(Err(Unknown::Incomplete(
                 "inductive overapproximation admits the observation; no replayed counterexample".into(),
@@ -228,7 +232,7 @@ pub(super) fn prove(
             break;
         }
     }
-    Ok(Ok(LoopProof { invariants, increasing, calls: query.calls() }))
+    Ok(Ok(LoopProof { invariants, increasing, calls: query.calls(), site_unreachable }))
 }
 
 fn build<'a>(

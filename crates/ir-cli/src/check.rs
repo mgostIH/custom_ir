@@ -22,14 +22,14 @@ use ir_analysis::{
     view::{CheckContract, CheckDiscovery, PreparedFunction, ValidatedSummaries},
 };
 use ir_core::{
-    ast::{Binary, Binding, BlockId, Bits, ContextId, Function, Inst, Op, Operand, RegId, Term, ValueId},
+    ast::{Binary, BlockId, Bits, ContextId, Function, Op, Operand, RegId, Term, ValueId},
     provenance::{Address, Provenance, Site},
     text::Names,
 };
 use ir_passes::inline::{CalleeReturn, inline_call, is_acyclic};
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
-    check::{self, BigInt, Cmp, GuardedCall, Rhs, Scope, Verdict, Witness},
+    check::{self, BigInt, CheckOptions, Cmp, GuardedCall, GuardedCalls, Rhs, Scope, SiteReachability, Verdict, Witness},
     dep,
     path::{Limits, SolverBudget},
     resolve::PathSatResolver,
@@ -83,12 +83,11 @@ Queries (repeatable):
                            With --real it includes direct calls to recognized pure register trampolines.
                            Only local sites are counted; use --inline-depth or inspect callees for transitive effects.
   --depends-on bbN:%V:INPUT
-                           does %V differ between two executions that both reach bbN and agree
-                           on all entry inputs except INPUT? INDEPENDENT (exit 0) proves the value
-                           is the same on every such pair of jointly reaching runs; whether INPUT
-                           decides reaching bbN is a separate question (--reach). UNREACHABLE
-                           (exit 1): no execution reaches bbN. DEPENDENT (exit 1) gives both
-                           witnesses. INPUT: a register (regN or a name for the selected ISA),
+                           VALUE DEPENDENT (exit 1): two runs reach bbN with different values.
+                           EXECUTION DEPENDENT (exit 1): one reaches bbN, one returns without it.
+                           Both witnesses agree on all entry inputs except INPUT. INDEPENDENT (exit 0)
+                           rules out both forms; UNREACHABLE (exit 1) means neither run can reach bbN.
+                           INPUT: a register (regN or a name for the selected ISA),
                            %entry_parameter, or mem:ADDR:BYTES (decimal or 0x hex). Register and
                            parameter inputs may end in [LO+COUNT] to vary just those bits,
                            numbered from the least significant bit. Under --ram, fixed-address
@@ -125,6 +124,8 @@ Options:
   --max-blocks N  --max-ops N  --max-gates N  --max-calls N  --max-ticks N  --max-table-bytes N
                            budgets per query (defaults 64, 512, 100000, 512, 200000000, 65536)
   --emit-ir                print the checked function first
+  --require-reachable      require a replayed reaching run; proved unreachable exits 1,
+                           undecided reachability exits 2, even when the assertion is proved
   --format text|json       default text; json emits one custom-ir-check-v2 verdict
 
 Exit status: 2 if any query errs or is unknown, else 1 if any query is unreachable, refuted or dependent,
@@ -207,6 +208,7 @@ struct Options<'a> {
     budget: Option<&'a SolverBudget>,
     replay_steps: Option<usize>,
     emit_ir: bool,
+    require_reachable: bool,
     json: bool,
     private_stack: bool,
     ordinary_ram: bool,
@@ -231,13 +233,17 @@ pub(crate) struct Subject<'a, 'i> {
     /// Entry-SP offset ranges the erased calls of applied summaries may write (their
     /// private windows below SP at each call).
     pub(crate) windows: Vec<Range<i64>>,
-    guarded_calls: BTreeMap<BlockId, GuardedCall>,
+    guarded_calls: Option<GuardedCalls<'i>>,
     receipts: Vec<ReceiptIdentity>,
 }
 
 impl Subject<'_, '_> {
     fn uses_receipts(&self) -> bool {
-        !self.summarized.is_empty() || !self.guarded_calls.is_empty()
+        !self.summarized.is_empty() || self.guarded_calls.is_some()
+    }
+
+    fn guarded_calls(&self) -> impl Iterator<Item = (&BlockId, &GuardedCall)> {
+        self.guarded_calls.iter().flat_map(|calls| calls.calls())
     }
 }
 
@@ -328,7 +334,7 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
                 label, prepared, names: Some(names), inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
                 entry: None, provenance: Provenance::new(), receipts: Vec::new(),
                 windows: Vec::new(),
-                guarded_calls: BTreeMap::new(),
+                guarded_calls: None,
                 trampolines: BTreeMap::new(),
             };
             report(out, options, &subject)
@@ -380,7 +386,7 @@ fn report_n64(out: &mut impl Write, options: &Options<'_>, f: Function, root: Ad
     let aligned = options.source.aligned();
     let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
         entry: Some(root), prepared, names: None, provenance, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
-        windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new(), receipts: Vec::new() };
+        windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new() };
     report(out, options, &subject)
 }
 
@@ -421,6 +427,7 @@ impl BoundImage<'_, '_> {
         let options = Options {
             source: Source::Bound { image: self.image, target, project: self.project, aligned, mxcsr },
             queries: vec![parse_query(flag, query)?], limits, budget: Some(&budget), replay_steps: Some(replay_steps), emit_ir: false, json: true,
+            require_reachable: false,
             private_stack: private_stack || self.receipts.is_some(), ordinary_ram, inline_depth, summaries: None,
         };
         let root = crate::image_bytes::parse_address(target).filter(|_| target.starts_with("0x"))
@@ -502,7 +509,7 @@ fn report_executable(
     let prepared = PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(abi), options.ordinary_ram)?;
     let subject = Subject {
         entry: Some(entry), label, prepared, names: None, provenance, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
-        windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new(), receipts: Vec::new(),
+        windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new(),
     };
     report(out, options, &subject)
 }
@@ -707,7 +714,7 @@ fn lift_with_receipts<'a, 'i>(
         format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, inline depth {inline_depth}; inlined: {names})", root.pc)
     };
     let (mut summarized, mut retained, mut windows) = (Vec::new(), over_budget, Vec::new());
-    let mut guarded_calls = BTreeMap::new();
+    let mut guarded_calls = None;
     let final_source;
     let prepared = if let Some(bound) = summaries {
         let frame = if private_stack { FrameContract::AbiPrivateLocals } else { FrameContract::StrictFlatMemory };
@@ -754,28 +761,10 @@ fn lift_with_receipts<'a, 'i>(
             name: call.callee.map_or_else(|| "an indirect target".to_owned(), name),
         }).collect();
         let proof = if receipt_use == ReceiptUse::Project {
-            let claims = bound.guarded_calls(proof.function(), &source, &AAPCS, frame)?;
-            if claims.is_empty() {
-                proof
-            } else {
-                let mut function = proof.into_function();
-                let mut fresh = function.params.iter().chain(function.blocks.iter().flat_map(|b| {
-                    b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
-                })).map(|v| u64::from(v.id.0) + 1).max().unwrap_or(0)..;
-                for (site, claim) in claims {
-                    let width = claim.scoped.width().ok_or("invalid guarded receipt width")?;
-                    let ir_analysis::value::RemainderObligations::EntryDivisorAtLeast { min } = claim.scoped.obligations
-                        else { return Err("invalid guarded receipt premise".into()); };
-                    let id = ValueId(u32::try_from(fresh.next().expect("unbounded IDs")).map_err(|_| "receipt SSA identifier space exhausted")?);
-                    function.blocks[site.0 as usize].insts.push(Inst {
-                        results: vec![Binding { id, width }],
-                        op: Op::ReadReg(RegId(claim.divisor), width),
-                        args: Vec::new(),
-                    });
-                    guarded_calls.insert(site, GuardedCall { divisor: Operand::Value(id), result: RegId(claim.register), width, minimum: min });
-                }
-                PreparedFunction::new(Cow::Owned(function), readonly, private_stack.then_some(&AAPCS), ordinary_ram)?
-            }
+            let validated = validated.ok_or("missing validated guarded receipts")?;
+            let (proof, calls) = GuardedCalls::from_receipts(proof, validated, &source, &AAPCS)?;
+            guarded_calls = calls;
+            proof
         } else {
             proof
         };
@@ -813,8 +802,8 @@ fn lift_with_receipts<'a, 'i>(
         }
     }
     let receipts = if let Some(bound) = summaries {
-        let used: std::collections::BTreeSet<_> = summarized.iter().map(|call| call.entry).chain(guarded_calls.keys()
-            .filter_map(|site| destination(&prepared.function().blocks[site.0 as usize].term))).collect();
+        let used: std::collections::BTreeSet<_> = summarized.iter().map(|call| call.entry).chain(guarded_calls.iter()
+            .flat_map(|calls| calls.calls().keys()).filter_map(|site| destination(&prepared.function().blocks[site.0 as usize].term))).collect();
         used.into_iter().filter_map(|entry| {
             let record = &bound.get(&entry)?.record;
             Some(ReceiptIdentity { entry: entry.into(), image_sha1: record.image_sha1.clone(), body_sha1: record.body_sha1.clone(),
@@ -1067,14 +1056,15 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
         "receipt_applications":subject.summarized.iter().map(|c| json!({"name":c.callee, "entry":ir_analysis::Pc::from(c.entry),
             "pc":c.pc, "guarded":c.guarded, "fallback_blocks":c.fallbacks.iter().map(|b| b.0).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "receipts":subject.receipts,
-        "guarded_receipt_calls":subject.guarded_calls.keys().map(|site|site.0).collect::<Vec<_>>(),
-        "guarded_receipts":subject.guarded_calls.iter().map(|(site, call)| json!({
+        "guarded_receipt_calls":subject.guarded_calls().map(|(site, _)|site.0).collect::<Vec<_>>(),
+        "guarded_receipts":subject.guarded_calls().map(|(site, call)| json!({
             "block":site.0, "pc":subject.provenance.get(&Site::Term(*site)).and_then(|b|b.last()).map(|i|ir_analysis::Pc::from(i.address)),
             "callee_entry":destination(&subject.prepared.function().blocks[site.0 as usize].term).map(ir_analysis::Pc::from),
             "result_register":call.result.0, "width":call.width.bits(), "entry_divisor_min":call.minimum,
             "claim":"unsigned_result_below_entry_divisor_on_normal_return", "witness":false
         })).collect::<Vec<_>>(),
         "guards":guards, "retained_calls":subject.retained,
+        "reachability_required":options.require_reachable,
         "observations":observations,"termination":"not_applicable",
         "verdict":match &result { Ok(Outcome::Holds)=>"holds", Ok(Outcome::Refuted)=>"refuted", Ok(Outcome::Unknown)=>"unknown", Err(_)=>"error" },
         "error":result.as_ref().err(),"report":String::from_utf8(detail).map_err(|e|e.to_string())?});
@@ -1086,7 +1076,8 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
 fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, mut records: Option<&mut Vec<Value>>,
     mut guards: Option<&mut Vec<Value>>, extra_work: &mut (usize, u64)) -> Result<Outcome, String> {
     let Subject { label, prepared, names, inlined, summarized, retained, trampolines, .. } = subject;
-    let scope = Scope::new(prepared, options.limits).with_guarded_calls(&subject.guarded_calls);
+    let scope = Scope::new(prepared, options.limits);
+    let scope = if let Some(calls) = &subject.guarded_calls { scope.with_guarded_calls(calls)? } else { scope };
     let scope = options.budget.map_or(scope, |budget| scope.with_solver_budget(budget));
     let scope = options.replay_steps.map_or(scope, |steps| scope.with_replay_steps(steps));
     let scope = if summarized.is_empty() { scope } else { scope.with_receipt_projection() };
@@ -1099,8 +1090,8 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     let stack = if frame.is_some() { "proved private frame (AbiPrivateLocals)" } else { "no private frame contract" };
     let calls = if subject.uses_receipts() || options.summaries.is_some() {
         let mut calls = format!("callee summaries: {} applied, {} calls kept", summarized.len(), retained.len());
-        if !subject.guarded_calls.is_empty() {
-            calls.push_str(&format!("; guarded receipt postconditions: {}", subject.guarded_calls.len()));
+        if let Some(guarded) = &subject.guarded_calls {
+            calls.push_str(&format!("; guarded receipt postconditions: {}", guarded.calls().len()));
         }
         calls
     } else if inlined.is_empty() {
@@ -1117,7 +1108,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     };
     writeln!(out, "Contracts: image: {image}; private stack: {stack}{ram}; {calls}").map_err(w)?;
     for call in summarized { writeln!(out, "  {}", call.line).map_err(w)?; }
-    for (site, call) in &subject.guarded_calls {
+    for (site, call) in subject.guarded_calls() {
         writeln!(out, "  proved-receipt at bb{}: normal-return register {} is below the entry divisor when the divisor is at least {}; no call witness",
             site.0, register_name(Some(&Gba), call.result), call.minimum).map_err(w)?;
     }
@@ -1206,7 +1197,9 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         };
         let mut data = records.as_ref().map(|_| json!({}));
         let mut decision = ("unknown", "inconclusive");
-        let (line, result) = match query {
+        let mut reachability = SiteReachability::Undetermined;
+        let mut reachability_unknown = None;
+        let (mut line, mut result) = match query {
             Query::Reach(at_text) => {
                 let (at, site) = if at_text.starts_with("0x") {
                     let pc = number(at_text, "PC")?;
@@ -1218,7 +1211,9 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     let at = block(at_text)?;
                     (at, Site::Term(at))
                 };
-                let (text, result) = match check::reach_site(&scope, site)? {
+                let report = check::reach_site_report(&scope, site)?;
+                reachability = report.site_reachability;
+                let (text, result) = match (report.verdict, report.loop_proof) {
                     // Reachability may be decided by abstract facts alone; don't call it SMT UNSAT.
                     (Verdict::Witnessed(witness), _) => { decision = ("reachable", "witness"); if let Some(d) = &mut data { d["witness"] = witness_json(&witness); } (format!("REACHABLE; witness {}", entry(&witness)), Outcome::Holds) }
                     (Verdict::Proved, Some(proof)) => {
@@ -1227,7 +1222,11 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                         (format!("UNREACHABLE (Houdini; {} solver calls); {}", proof.calls, proof.invariants.join("; ")), Outcome::Refuted)
                     }
                     (Verdict::Proved, None) => { decision = ("unreachable", "bounded_proof"); ("UNREACHABLE (proved)".to_owned(), Outcome::Refuted) }
-                    (Verdict::Unknown(why), _) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
+                    (Verdict::Unknown(why), _) => {
+                        let text = format!("UNKNOWN ({why})");
+                        reachability_unknown = Some(why);
+                        (text, Outcome::Unknown)
+                    }
                 };
                 (format!("reach {}: {text}", shown_block(at, at_text)), result)
             }
@@ -1238,6 +1237,10 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     return Err(format!("{shown} is not in scope at the terminator of bb{}", at.0));
                 }
                 let report = symabs::tighten(&scope, at, &operand)?;
+                reachability = if report.status == Status::Unreachable { SiteReachability::Unreachable }
+                    else if report.witnesses.is_empty() { SiteReachability::Undetermined }
+                    else { SiteReachability::Witnessed };
+                complete_reachability(&scope, at, options.require_reachable, &mut reachability, &mut reachability_unknown, data.as_mut())?;
                 if let Some(d) = &mut data {
                     d["outer"] = json!(report.outer.map(|v| json!({"width":v.width().bits(),"unsigned":v.unsigned(),"signed":v.signed(),"known_bits_zero_one":v.known_bits()})));
                     d["solver_calls"] = report.calls.into();
@@ -1314,8 +1317,14 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     (&operands[i],cmp,match r { Operand2::Value(_) => Rhs::Value(&operands[i+1]), Operand2::Constant(c) => Rhs::Constant(c.clone()) })
                 }).collect()).collect();
                 if let Some(d) = &mut data { d["predicate"] = json!(shown); }
-                let (verdict, proof) = check::assert_formula(&scope, at, &formula)?;
-                let (text, result) = match (verdict, proof) {
+                let report = check::assert_formula_report(&scope, at, &formula,
+                    CheckOptions { require_reachable: options.require_reachable })?;
+                reachability = report.site_reachability;
+                reachability_unknown = report.reachability_unknown;
+                if let (Some(d), Some(witness)) = (&mut data, &report.reachability_witness) {
+                    d["reachability_witness"] = witness_json(witness);
+                }
+                let (text, result) = match (report.verdict, report.loop_proof) {
                     (Verdict::Proved, Some(proof)) => {
                         decision = ("proved","inductive_proof");
                         if let Some(d) = &mut data {
@@ -1350,9 +1359,11 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                         sink::Selector::Block(block(label)?)
                     }
                 };
-                let result = report_sinks(out, &scope, (selector, text), trampolines, arch, returns, aligned)?;
-                if let Some(rows) = records.as_deref_mut() {
-                    rows.push(json!({"query":"sink","selector":text,"verdict":match result {Outcome::Holds=>"reported",Outcome::Refuted=>"includes_unreachable",Outcome::Unknown=>"incomplete"},"evidence_kind":"local_site_analysis"}));
+                let mut sites = records.as_ref().map(|_| Vec::new());
+                let result = report_sinks(out, &scope, (selector, text), trampolines, arch, returns,
+                    (aligned, options.require_reachable), sites.as_mut())?;
+                if let (Some(rows), Some(sites)) = (records.as_deref_mut(), sites) {
+                    rows.push(json!({"query":"sink","selector":text,"verdict":match result {Outcome::Holds=>"reported",Outcome::Refuted=>"includes_unreachable",Outcome::Unknown=>"incomplete"},"evidence_kind":"local_site_analysis","sites":sites}));
                 }
                 outcome = outcome.max(result);
                 continue;
@@ -1367,29 +1378,49 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 } else { None };
                 let (status, result) = match dep::analyze_with_register_width(&scope, at, &output, input, width)? {
                     dep::Verdict::UnreadRegister => {
+                        reachability = SiteReachability::Witnessed;
                         decision = ("independent","unread_input");
                         let input_label = input_reg.map_or(Cow::Borrowed(*input_text), |reg| register_name(arch, reg));
                         (format!("INDEPENDENT (input register {input_label} is unread)"), Outcome::Holds)
                     }
-                    dep::Verdict::Independent => { decision = ("independent","bounded_proof"); ("INDEPENDENT (proved: value independent on jointly reaching runs)".to_owned(), Outcome::Holds) }
+                    dep::Verdict::Independent => { decision = ("independent","bounded_proof"); ("INDEPENDENT (proved: neither value nor execution dependence)".to_owned(), Outcome::Holds) }
                     dep::Verdict::Unreachable => {
+                        reachability = SiteReachability::Unreachable;
                         decision = ("unreachable","bounded_proof");
                         (format!("UNREACHABLE (proved: no execution reaches bb{}, so no pair of runs observes the value)", at.0), Outcome::Refuted)
                     }
-                    dep::Verdict::Dependent { first, second } => {
+                    dep::Verdict::ValueDependent { first, second } => {
+                        reachability = SiteReachability::Witnessed;
                         decision = ("dependent","counterexample");
-                        if let Some(d) = &mut data { d["witnesses"] = json!([witness_json(&first),witness_json(&second)]); }
+                        if let Some(d) = &mut data {
+                            d["dependence_kind"] = "value".into();
+                            d["witnesses"] = json!([witness_json(&first),witness_json(&second)]);
+                            d["replayed"] = true.into();
+                        }
                         let show = |w: &Witness| {
                             let values = w.values.iter().map(hex).collect::<Vec<_>>().join(", ");
                             format!("output [{values}]; {}", entry(w))
                         };
-                        (format!("DEPENDENT\n  witness 1: {}\n  witness 2: {}", show(&first), show(&second)), Outcome::Refuted)
+                        (format!("VALUE DEPENDENT\n  witness 1: {}\n  witness 2: {}", show(&first), show(&second)), Outcome::Refuted)
+                    }
+                    dep::Verdict::ExecutionDependent { reaches, exits } => {
+                        reachability = SiteReachability::Witnessed;
+                        decision = ("dependent","counterexample");
+                        if let Some(d) = &mut data {
+                            d["dependence_kind"] = "execution".into();
+                            d["witnesses"] = json!([witness_json(&reaches),witness_json(&exits)]);
+                            d["witness_execution"] = json!(["reaches_site", "returns_without_site"]);
+                            d["replayed"] = true.into();
+                        }
+                        (format!("EXECUTION DEPENDENT\n  reaches site: {}\n  returns without site: {}", entry(&reaches), entry(&exits)), Outcome::Refuted)
                     }
                     dep::Verdict::Unknown(why) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
                 };
+                complete_reachability(&scope, at, options.require_reachable, &mut reachability, &mut reachability_unknown, data.as_mut())?;
                 (format!("depends-on {}:{shown}:{input_text}: {status}", shown_block(at, at_text)), result)
             }
         };
+        append_reachability(&mut line, &mut result, reachability, options.require_reachable, reachability_unknown.as_ref(), data.as_mut());
         if let (Some(rows),Some(mut row)) = (records.as_deref_mut(),data) {
             let (query,at,operand,input) = match query {
                 Query::Reach(b) => ("reach",*b,None,None), Query::Bounds(b,v) => ("bounds",*b,Some(*v),None),
@@ -1403,6 +1434,53 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         outcome = outcome.max(result);
     }
     Ok(outcome)
+}
+
+fn complete_reachability(
+    scope: &Scope<'_, '_>, at: BlockId, required: bool, site: &mut SiteReachability,
+    unknown: &mut Option<check::Unknown>, data: Option<&mut Value>,
+) -> Result<(), String> {
+    if required && *site == SiteReachability::Undetermined {
+        let report = check::reach_site_report(scope, Site::Term(at))?;
+        *site = report.site_reachability;
+        match report.verdict {
+            Verdict::Witnessed(witness) => if let Some(row) = data { row["reachability_witness"] = witness_json(&witness); },
+            Verdict::Unknown(why) => *unknown = Some(why),
+            Verdict::Proved => {}
+        }
+    }
+    Ok(())
+}
+
+fn append_reachability(
+    line: &mut String, outcome: &mut Outcome, site: SiteReachability, required: bool,
+    unknown: Option<&check::Unknown>, data: Option<&mut Value>,
+) {
+    use std::fmt::Write as _;
+    let separator = if line.contains('\n') { "\n  " } else { "; " };
+    let _ = write!(line, "{separator}site reachability: {}", site.as_str());
+    let requirement = if required {
+        match site {
+            SiteReachability::Witnessed => { line.push_str(" (required, met)"); Some("met") }
+            SiteReachability::Unreachable => {
+                line.push_str(" (required, not met)");
+                *outcome = (*outcome).max(Outcome::Refuted);
+                Some("not_met")
+            }
+            SiteReachability::Undetermined => {
+                line.push_str(" (required, UNKNOWN");
+                if let Some(why) = unknown { let _ = write!(line, ": {why}"); }
+                line.push(')');
+                *outcome = Outcome::Unknown;
+                Some("undetermined")
+            }
+        }
+    } else { None };
+    if let Some(row) = data {
+        row["site_reachability"] = site.as_str().into();
+        if let Some(requirement) = requirement { row["reachability_requirement"] = requirement.into(); }
+        if let Some(why) = unknown { row["reachability_reason"] = why.to_string().into(); }
+    }
 }
 
 fn pc_site(provenance: &Provenance, facts: &ir_analysis::value::ValueAnalysis, pc: u64) -> Result<(BlockId, Site), String> {
@@ -1447,6 +1525,7 @@ fn check_alignment(scope: &Scope<'_, '_>, sites: impl IntoIterator<Item = BlockI
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report_sinks(
     out: &mut impl Write,
     scope: &Scope<'_, '_>,
@@ -1454,7 +1533,8 @@ fn report_sinks(
     trampolines: &BTreeMap<BlockId, (RegId, String)>,
     arch: Option<&dyn Lifter>,
     returns: Option<&Frame>,
-    aligned: bool,
+    (aligned, required): (bool, bool),
+    mut records: Option<&mut Vec<Value>>,
 ) -> Result<Outcome, String> {
     let w = |e: std::io::Error| e.to_string();
     // A strict machine return needs no private-stack assumption. Saved-link
@@ -1484,9 +1564,22 @@ fn report_sinks(
             |count| format!("{count} / {} ops", report.total_ops),
         );
         write!(out, "  {site} {} ({size}): ", report.kind).map_err(w)?;
+        let mut row = records.as_ref().map(|_| json!({"site":site, "kind":report.kind}));
+        let reachability = match &report.result {
+            sink::Verdict::Reachable { witness, .. } => {
+                if let Some(d) = &mut row { d["reachability_witness"] = witness_json(witness); }
+                SiteReachability::Witnessed
+            }
+            sink::Verdict::Unreachable => SiteReachability::Unreachable,
+            sink::Verdict::Unknown(_) => SiteReachability::Undetermined,
+        };
+        let mut suffix = String::new();
+        let reason = if let sink::Verdict::Unknown(why) = &report.result { Some(why) } else { None };
+        append_reachability(&mut suffix, &mut outcome, reachability, required, reason, row.as_mut());
+        if let (Some(rows), Some(row)) = (records.as_deref_mut(), row) { rows.push(row); }
         match report.result {
             sink::Verdict::Reachable { witness, operands } => {
-                writeln!(out, "REACHABLE; witness {}", witness_entry(&witness, arch)).map_err(w)?;
+                writeln!(out, "REACHABLE; witness {}{suffix}", witness_entry(&witness, arch)).map_err(w)?;
                 for (label, values) in operands {
                     let values = match values {
                         sink::Values::Constants(values) => format!("{{{}}}", values.iter().map(hex).collect::<Vec<_>>().join(", ")),
@@ -1500,11 +1593,11 @@ fn report_sinks(
                 }
             }
             sink::Verdict::Unreachable => {
-                writeln!(out, "UNREACHABLE (proved)").map_err(w)?;
+                writeln!(out, "UNREACHABLE (proved){suffix}").map_err(w)?;
                 outcome = outcome.max(Outcome::Refuted);
             }
             sink::Verdict::Unknown(why) => {
-                writeln!(out, "UNKNOWN ({why})").map_err(w)?;
+                writeln!(out, "UNKNOWN ({why}){suffix}").map_err(w)?;
                 outcome = Outcome::Unknown;
             }
         }
@@ -1581,6 +1674,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
     let mut assume_default_mxcsr = false;
     let (mut emit_ir, mut private_stack, mut inline_depth, mut summaries) = (false, false, 0, None);
     let mut ordinary_ram = false;
+    let mut require_reachable = false;
     let (mut n64, mut rom, mut entry, mut project, mut aligned, mut json) = (false, None, None, None, false, false);
     let mut queries = Vec::new();
     let mut limits = Limits::default();
@@ -1614,6 +1708,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
             }
             "--callee-summary" => summaries = Some(Path::new(value()?)),
             "--emit-ir" => emit_ir = true,
+            "--require-reachable" => require_reachable = true,
             "--reach" | "--bounds" | "--assert" | "--sink" | "--depends-on" => queries.push(parse_query(flag, value()?)?),
             "--max-blocks" => limits.max_blocks = size(value()?, flag)?,
             "--max-ops" => limits.max_ops = size(value()?, flag)?,
@@ -1681,7 +1776,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
     if queries.is_empty() && !emit_ir {
         return Err("no query: use --reach, --bounds, --assert, --sink or --depends-on (or --emit-ir)".into());
     }
-    Ok(Some(Options { source, queries, limits, budget: None, replay_steps: None, emit_ir, json, private_stack, ordinary_ram, inline_depth, summaries }))
+    Ok(Some(Options { source, queries, limits, budget: None, replay_steps: None, emit_ir, require_reachable, json, private_stack, ordinary_ram, inline_depth, summaries }))
 }
 
 fn parse_query<'a>(flag: &str, text: &'a str) -> Result<Query<'a>, String> {
@@ -1932,7 +2027,7 @@ mod tests {
             entry: None, label: "guarded projection".into(),
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: Vec::new(), retained: Vec::new(),
-            windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new(), receipts: Vec::new(),
+            windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new(),
             summarized: vec![SummaryCall { entry: Address { context: ContextId(0), pc: 0x1000 },
                 line: "guarded callee".into(), callee: "guarded".into(), pc: None, guarded: true, fallbacks: vec![BlockId(1)] }],
         };
@@ -1940,7 +2035,7 @@ mod tests {
         let budget = SolverBudget::new(limits.max_calls, limits.max_ticks);
         let options = Options {
             source: Source::Ir(Path::new("fixture.ir")), queries: vec![Query::Reach("bb2")],
-            limits, budget: Some(&budget), replay_steps: None, emit_ir: false, json: true,
+            limits, budget: Some(&budget), replay_steps: None, emit_ir: false, require_reachable: false, json: true,
             private_stack: false, ordinary_ram: false, inline_depth: 0, summaries: None,
         };
         let mut out = Vec::new();
@@ -1972,14 +2067,14 @@ mod tests {
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: vec!["callee".into()],
             summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
-            trampolines: BTreeMap::new(), guarded_calls: BTreeMap::new(), receipts: Vec::new(),
+            trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new(),
         };
         for (max_calls, expected) in [(1, "unknown"), (2, "reachable")] {
             let limits = Limits { max_calls, ..Limits::default() };
             let budget = SolverBudget::new(max_calls, limits.max_ticks);
             let options = Options {
                 source: Source::Ir(Path::new("fixture.ir")), queries: vec![Query::Reach("return"), Query::Reach("return")],
-                limits, budget: Some(&budget), replay_steps: None, emit_ir: false, json: true,
+                limits, budget: Some(&budget), replay_steps: None, emit_ir: false, require_reachable: false, json: true,
                 private_stack: false, ordinary_ram: false, inline_depth: 1, summaries: None,
             };
             let mut out = Vec::new();

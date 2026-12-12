@@ -513,7 +513,7 @@ fn executable_dependence_distinguishes_unread_input_from_unavailable_output() ->
     assert!(String::from_utf8_lossy(&unread.stdout).contains("INDEPENDENT (input register rdi is unread)"));
     let dependent = check("return:rax:rsi")?;
     assert_eq!(dependent.status.code(), Some(1), "{dependent:?}");
-    assert!(String::from_utf8_lossy(&dependent.stdout).contains(":rsi: DEPENDENT"));
+    assert!(String::from_utf8_lossy(&dependent.stdout).contains(":rsi: VALUE DEPENDENT"));
     let unavailable = check("return:reg7:rax")?;
     assert_eq!(unavailable.status.code(), Some(2), "{unavailable:?}");
     assert!(String::from_utf8_lossy(&unavailable.stderr).contains("register rdi is not read or written"));

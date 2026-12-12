@@ -2,11 +2,11 @@
 //! projection (see [`crate::path`]). UNSAT over the projection is a proof for every
 //! normal execution from entry within the block bound; a SAT model is reported as a
 //! witness only where the projection is exact. Limits never imply either answer.
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
-use ir_analysis::{frame::Frame, value::ValueAnalysis, view::PreparedFunction};
-use ir_core::ast::{BlockId, Bits, Function, Op, Operand, RegId, Width};
-use ir_core::provenance::Site;
+use arch_common::Abi;
+use ir_analysis::{frame::{Frame, FrameContract}, value::ValueAnalysis, view::{PreparedFunction, ValidatedSummaries}};
+use ir_core::{ast::{Binding, BlockId, Bits, Function, Inst, Op, Operand, RegId, Term as Terminator, ValueId, Width}, provenance::{Provenance, Site}};
 use ir_passes::ReadOnlyImage;
 use ir_eval::Executable;
 pub use num_bigint::BigInt;
@@ -134,6 +134,83 @@ pub struct GuardedCall {
     pub minimum: u64,
 }
 
+/// Exact subject and projection contract shared by detached proof handles.
+pub(crate) struct SubjectIdentity<'i> {
+    body: Function,
+    readonly: Vec<(u64, &'i [u8])>,
+    frame: Option<Frame>,
+    ordinary_ram: bool,
+}
+
+impl<'i> SubjectIdentity<'i> {
+    fn new(prepared: &PreparedFunction<'_, 'i>) -> Self {
+        Self { body: prepared.function().clone(), readonly: prepared.readonly().ranges().to_vec(),
+            frame: prepared.frame().cloned(), ordinary_ram: prepared.ordinary_ram() }
+    }
+
+    pub(crate) fn check(&self, body: &Function, readonly: &ReadOnlyImage<'_>, ordinary_ram: bool) -> Result<(), String> {
+        if self.body != *body { return Err("proof subject does not match the function body".into()); }
+        let ranges = readonly.ranges();
+        if self.ordinary_ram != ordinary_ram || self.readonly.len() != ranges.len()
+            || self.readonly.iter().zip(ranges).any(|(&(a, x), &(b, y))| a != b || (!std::ptr::eq(x, y) && x != y))
+        {
+            return Err("proof subject does not match the memory contract".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_frame(&self, frame: Option<&Frame>) -> Result<(), String> {
+        if self.frame.as_ref() != frame { return Err("proof subject does not match the frame contract".into()); }
+        Ok(())
+    }
+}
+
+/// Normal-return relations derived from exact, image-bound receipts. This set
+/// cannot be constructed from caller-supplied relations.
+pub struct GuardedCalls<'i> {
+    subject: SubjectIdentity<'i>,
+    calls: BTreeMap<BlockId, GuardedCall>,
+}
+
+impl<'i> GuardedCalls<'i> {
+    /// Admit receipts at eligible call sites, inserting a read of each actual
+    /// entry divisor. The returned relations belong to the returned body only.
+    pub fn from_receipts<'a>(
+        prepared: PreparedFunction<'a, 'i>, receipts: &ValidatedSummaries<'_, 'i>,
+        provenance: &Provenance, abi: &Abi<'_>,
+    ) -> Result<(PreparedFunction<'a, 'i>, Option<Self>), String> {
+        let readonly = prepared.readonly();
+        if !std::ptr::eq(readonly, receipts.image()) { return Err("guarded receipt image is not the prepared image".into()); }
+        let ordinary_ram = prepared.ordinary_ram();
+        let private = prepared.frame().is_some();
+        let contract = if private { FrameContract::AbiPrivateLocals } else { FrameContract::StrictFlatMemory };
+        let claims = receipts.bound().guarded_calls(prepared.function(), provenance, abi, contract)?;
+        if claims.is_empty() { return Ok((prepared, None)); }
+        let mut function = prepared.into_function();
+        let fresh = function.params.iter().chain(function.blocks.iter().flat_map(|b| {
+            b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
+        })).map(|v| u64::from(v.id.0) + 1).max().unwrap_or(0);
+        let mut calls = BTreeMap::new();
+        for (fresh, (site, claim)) in (fresh..).zip(claims) {
+            let width = claim.scoped.width().ok_or("invalid guarded receipt width")?;
+            let ir_analysis::value::RemainderObligations::EntryDivisorAtLeast { min } = claim.scoped.obligations
+                else { return Err("invalid guarded receipt premise".into()); };
+            let id = ValueId(u32::try_from(fresh).map_err(|_| "receipt SSA identifier space exhausted")?);
+            function.blocks[site.0 as usize].insts.push(Inst {
+                results: vec![Binding { id, width }],
+                op: Op::ReadReg(RegId(claim.divisor), width),
+                args: Vec::new(),
+            });
+            calls.insert(site, GuardedCall { divisor: Operand::Value(id), result: RegId(claim.register), width, minimum: min });
+        }
+        let prepared = PreparedFunction::new(Cow::Owned(function), readonly, private.then_some(abi), ordinary_ram)?;
+        let subject = SubjectIdentity::new(&prepared);
+        Ok((prepared, Some(Self { subject, calls })))
+    }
+
+    pub fn calls(&self) -> &BTreeMap<BlockId, GuardedCall> { &self.calls }
+}
+
 /// A prepared function and a separate per-query budget. No independently
 /// supplied analysis or memory contract can certify another function.
 ///
@@ -162,12 +239,30 @@ impl<'a, 'i> Scope<'a, 'i> {
             receipt_projection: false, replay_steps: None }
     }
 
-    /// Use validated, image-bound call relations for proofs only. A relation
-    /// must describe this exact terminator and use its actual entry operand.
-    pub fn with_guarded_calls(mut self, calls: &'a BTreeMap<BlockId, GuardedCall>) -> Self {
-        self.guarded_calls = (!calls.is_empty()).then_some(calls);
-        self
+    /// Attach exact receipt relations only to the body and contract they certify.
+    pub fn with_guarded_calls(mut self, calls: &'a GuardedCalls<'_>) -> Result<Self, String> {
+        calls.subject.check(self.function(), self.readonly(), self.ordinary_ram())?;
+        calls.subject.check_frame(self.frame())?;
+        self.guarded_calls = Some(&calls.calls);
+        Ok(self)
     }
+
+    /// Assume unverified normal-return relations as premises. Proofs become
+    /// conditional on these relations; they never provide concrete witnesses.
+    pub fn with_assumed_guarded_calls(mut self, calls: &'a BTreeMap<BlockId, GuardedCall>) -> Result<Self, String> {
+        for (&at, call) in calls {
+            if !self.function().blocks.get(at.0 as usize).is_some_and(|b| matches!(b.term, Terminator::Call { .. })) {
+                return Err(format!("assumed guarded relation requires a call at bb{}", at.0));
+            }
+            if width_at(self.function(), &call.divisor, at)? != call.width {
+                return Err(format!("assumed guarded relation has the wrong divisor width at bb{}", at.0));
+            }
+        }
+        self.guarded_calls = (!calls.is_empty()).then_some(calls);
+        Ok(self)
+    }
+
+    pub(crate) fn identity(&self) -> SubjectIdentity<'i> { SubjectIdentity::new(self.prepared) }
 
     /// The subject contains receipt clobbers. Only clobbers outside the
     /// observation's slice may be ignored and replayed with arbitrary values.
@@ -214,6 +309,62 @@ pub enum Verdict {
     Unknown(Unknown),
 }
 
+/// Concrete knowledge about site execution, independent of the property verdict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SiteReachability {
+    Witnessed,
+    Unreachable,
+    Undetermined,
+}
+
+impl SiteReachability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Witnessed => "witnessed",
+            Self::Unreachable => "unreachable",
+            Self::Undetermined => "undetermined",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CheckOptions {
+    /// Spend query budget to resolve reachability if the property check did not.
+    pub require_reachable: bool,
+}
+
+#[derive(Debug)]
+pub struct CheckReport {
+    pub verdict: Verdict,
+    pub site_reachability: SiteReachability,
+    /// A replayed reaching run other than a witness carried by `verdict`.
+    pub reachability_witness: Option<Witness>,
+    /// Why an explicitly requested reachability check could not decide.
+    pub reachability_unknown: Option<Unknown>,
+    pub loop_proof: Option<LoopProof>,
+}
+
+#[derive(Default)]
+struct Evidence {
+    unreachable: bool,
+    witness: Option<Witness>,
+    proof: Option<LoopProof>,
+}
+
+impl Evidence {
+    fn report(self, verdict: Verdict) -> CheckReport {
+        let site_reachability = if matches!(verdict, Verdict::Witnessed(_)) || self.witness.is_some() {
+            SiteReachability::Witnessed
+        } else if self.unreachable {
+            SiteReachability::Unreachable
+        } else {
+            SiteReachability::Undetermined
+        };
+        CheckReport { verdict, site_reachability, reachability_witness: self.witness,
+            reachability_unknown: None, loop_proof: self.proof }
+    }
+}
+
 /// Whether the terminator of `at` is reachable from entry.
 pub fn reach(scope: &Scope<'_, '_>, at: BlockId) -> Result<Verdict, String> {
     Ok(reach_report(scope, at)?.0)
@@ -226,6 +377,12 @@ pub fn reach_report(scope: &Scope<'_, '_>, at: BlockId) -> Result<(Verdict, Opti
 
 /// Whether execution reaches a retained instruction or a block terminator.
 pub fn reach_site(scope: &Scope<'_, '_>, site: Site) -> Result<(Verdict, Option<LoopProof>), String> {
+    let report = reach_site_report(scope, site)?;
+    Ok((report.verdict, report.loop_proof))
+}
+
+/// Reachability as a two-dimensional report, including any loop certificate.
+pub fn reach_site_report(scope: &Scope<'_, '_>, site: Site) -> Result<CheckReport, String> {
     let at = match site { Site::Inst(at, _) | Site::Term(at) => at };
     let Some(block) = scope.function().blocks.get(at.0 as usize) else {
         return Err(format!("block {} does not exist", at.0));
@@ -234,13 +391,14 @@ pub fn reach_site(scope: &Scope<'_, '_>, site: Site) -> Result<(Verdict, Option<
         return Err(format!("instruction site {site:?} does not exist"));
     }
     if matches!(site, Site::Term(_)) && !scope.facts().reachable(at) {
-        return Ok((Verdict::Proved, None));
+        return Ok(Evidence { unreachable: true, ..Default::default() }.report(Verdict::Proved));
     }
     let params: Vec<Operand> = scope.function().params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<&Operand> = params.iter().collect();
-    let mut proof = None;
-    let verdict = search(scope, site, &outputs, 0, &mut proof, |_, _| None)?;
-    Ok((verdict, proof))
+    let mut evidence = Evidence::default();
+    let verdict = search(scope, site, &outputs, 0, &mut evidence, |_, _| None)?;
+    evidence.unreachable = matches!(verdict, Verdict::Proved);
+    Ok(evidence.report(verdict))
 }
 
 /// Whether `operand cmp rhs` holds at the terminator of `at` on every execution
@@ -254,6 +412,22 @@ pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, r
 /// follow source order, excluding literal right-hand sides.
 pub type Atom<'a> = (&'a Operand, Cmp, Rhs<'a>);
 pub fn assert_formula(scope: &Scope<'_, '_>, at: BlockId, clauses: &[Vec<Atom<'_>>]) -> Result<(Verdict, Option<LoopProof>), String> {
+    let report = assert_formula_report(scope, at, clauses, CheckOptions::default())?;
+    Ok((report.verdict, report.loop_proof))
+}
+
+/// Check the assertion and report separately whether any execution reaches it.
+/// The default uses no solver queries beyond those used to decide the assertion.
+pub fn assert_formula_report(
+    scope: &Scope<'_, '_>, at: BlockId, clauses: &[Vec<Atom<'_>>], options: CheckOptions,
+) -> Result<CheckReport, String> {
+    let budget;
+    let scope = if options.require_reachable && scope.budget.is_none() {
+        let limits = scope.limits();
+        budget = path::SolverBudget::new(limits.max_calls, limits.max_ticks);
+        scope.with_solver_budget(&budget)
+    } else { *scope };
+    let scope = &scope;
     let f = scope.function();
     if f.blocks.get(at.0 as usize).is_none() {
         return Err(format!("block {} does not exist", at.0));
@@ -287,9 +461,10 @@ pub fn assert_formula(scope: &Scope<'_, '_>, at: BlockId, clauses: &[Vec<Atom<'_
       }
       formula.push(atoms);
     }
-    if !scope.facts().reachable(at) { return Ok((Verdict::Proved, None)); }
-    let mut proof = None;
-    let verdict = search(scope, Site::Term(at), &outputs, outputs.len() - params.len(), &mut proof, |t, words| {
+    let mut evidence = Evidence { unreachable: !scope.facts().reachable(at), ..Default::default() };
+    if evidence.unreachable { return Ok(evidence.report(Verdict::Proved)); }
+    let site = Site::Term(at);
+    let verdict = search(scope, site, &outputs, outputs.len() - params.len(), &mut evidence, |t, words| {
         let mut holds = t.ff();
         for clause in &formula {
             let mut arm = t.tt();
@@ -302,7 +477,25 @@ pub fn assert_formula(scope: &Scope<'_, '_>, at: BlockId, clauses: &[Vec<Atom<'_
         }
         Some(t.not(holds))
     })?;
-    Ok((verdict, proof))
+    let mut report = evidence.report(verdict);
+    if report.site_reachability == SiteReachability::Undetermined && matches!(report.verdict, Verdict::Proved) {
+        // A cheap concrete attempt is evidence of execution, never of absence.
+        let executable = Executable::new(f)?;
+        if let Some(witness) = replay::sample(scope, &executable, replay::Point::Observe(site), &[], 0, 0) {
+            report.site_reachability = SiteReachability::Witnessed;
+            report.reachability_witness = Some(witness);
+        }
+    }
+    if options.require_reachable && report.site_reachability == SiteReachability::Undetermined {
+        let reach = reach_site_report(scope, site)?;
+        report.site_reachability = reach.site_reachability;
+        match reach.verdict {
+            Verdict::Witnessed(witness) => report.reachability_witness = Some(witness),
+            Verdict::Unknown(why) => report.reachability_unknown = Some(why),
+            Verdict::Proved => {}
+        }
+    }
+    Ok(report)
 }
 
 /// The width of `operand` at the terminator of `at`, where it must be in scope (whether
@@ -381,13 +574,13 @@ fn search(
     site: Site,
     outputs: &[&Operand],
     checked: usize,
-    proof: &mut Option<LoopProof>,
+    evidence: &mut Evidence,
     bad: impl Fn(&mut sat_smt::Terms, &[Term]) -> Option<Term>,
 ) -> Result<Verdict, String> {
     let encoded = path::encode_site(scope, site, outputs, false, None)?;
     let point = match site { Site::Inst(..) => replay::Point::Before(site), Site::Term(_) => replay::Point::Observe(site) };
     let selected = &outputs[outputs.len() - checked..];
-    let sample = |looping| {
+    let sample = |looping, evidence: &mut Evidence| {
         const ZERO_RAM: &[(u64, u8)] = &[(0, 0), (1, 0), (u64::MAX, 0)];
         const NONZERO_RAM: &[(u64, u8)] = &[(1, 1), (u64::MAX, u8::MAX)];
         let extra = if looping { NONZERO_RAM } else { &[] };
@@ -395,20 +588,29 @@ fn search(
         let mut t = sat_smt::Terms::new();
         ZERO_RAM.iter().chain(extra).find_map(|&(seed, fill)| {
             let w = replay::sample(scope, &executable, point, selected, seed, fill)?;
+            // Validate discovered RAM bytes with the standard host (no sampling fill).
+            if fill != 0 && replay::at_point(scope, &executable, point, selected, &w).is_err() { return None; }
             let values: Vec<_> = w.values.iter().map(|b| crate::word::constant(&mut t, b)).collect();
             let goal = bad(&mut t, &values);
-            let violates = goal.is_none_or(|x| t.bool_value(x) == Some(true));
-            // Validate discovered RAM bytes with the standard host (no sampling fill).
-            (violates && (fill == 0 || replay::at_point(scope, &executable, point, selected, &w).is_ok())).then_some(w)
+            if goal.is_none_or(|x| t.bool_value(x) == Some(true)) {
+                Some(w)
+            } else {
+                if evidence.witness.is_none() { evidence.witness = Some(w); }
+                None
+            }
         })
     };
     if matches!(encoded, Encode::Loop) {
-        if let Some(w) = sample(true) {
+        if let Some(w) = sample(true, evidence) {
             return Ok(Verdict::Witnessed(w));
         }
         let Site::Term(at) = site else { return Ok(Verdict::Unknown(Unknown::Loop)); };
         return match induction::prove(scope, at, selected, &bad)? {
-            Ok(report) => { *proof = Some(report); Ok(Verdict::Proved) }
+            Ok(report) => {
+                evidence.unreachable = report.site_unreachable;
+                evidence.proof = Some(report);
+                Ok(Verdict::Proved)
+            }
             Err(why) => Ok(Verdict::Unknown(why)),
         };
     }
@@ -418,10 +620,11 @@ fn search(
     let Encode::Projected(projection) = encoded else { unreachable!("an encoding without a reason is a projection") };
     let Projection { solver, query_budget, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, entry_memory, ram_reads, losses } = *projection;
     let mut q = Queries::from_budget(solver, query_budget);
+    evidence.unreachable = q.terms().bool_value(guard) == Some(false);
     let mut goal = vec![guard];
-    if let Some(bad) = bad(q.terms(), &words[words.len() - checked..]) {
-        goal.push(bad);
-    }
+    let bad = bad(q.terms(), &words[words.len() - checked..]);
+    let checks_guard = bad.is_none_or(|term| term == guard || q.terms().bool_value(term) == Some(true));
+    goal.extend(bad);
     // Outside the imprecise part, models describe real executions.
     let precise = if exact { None } else { Some(q.terms().not(imprecise)) };
     let (params, values) = words.split_at(words.len() - checked);
@@ -438,16 +641,22 @@ fn search(
             });
         }
         Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
-        Answer::Unsat if precise.is_none() => return Ok(Verdict::Proved),
+        Answer::Unsat if precise.is_none() => {
+            evidence.unreachable |= checks_guard;
+            return Ok(Verdict::Proved);
+        }
         Answer::Unsat => {}
     }
     // Every remaining model uses an unmodeled operation, address or byte.
     let model = match q.solve(&goal)? {
-        Answer::Unsat => return Ok(Verdict::Proved),
+        Answer::Unsat => {
+            evidence.unreachable |= checks_guard;
+            return Ok(Verdict::Proved);
+        }
         Answer::Sat(model) => model,
         Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
     };
-    if scope.model_ram_values && let Some(w) = sample(false) { return Ok(Verdict::Witnessed(w)); }
+    if scope.model_ram_values && let Some(w) = sample(false, evidence) { return Ok(Verdict::Witnessed(w)); }
     Ok(Verdict::Unknown(match imprecision(&mut q, &model, &goal, capped, uncapped, &losses)? {
         Imprecision::Independent(loss) => Unknown::Imprecise(loss),
         Imprecision::Capped => Unknown::Budget(Budget::TableBytes),
@@ -512,4 +721,69 @@ pub(crate) fn imprecision(
 /// The first of `losses` (in encoding order) on `model`'s path.
 fn first_loss(q: &Queries, model: &Model, losses: &[(Term, Loss)]) -> Option<Loss> {
     losses.iter().find(|&&(reach, _)| q.holds(model, reach)).map(|(_, loss)| loss.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_core::text::parse;
+
+    #[test]
+    fn assertion_keeps_vacuity_separate_from_replayed_reachability() -> Result<(), String> {
+        let f = parse("fn @subject(%x: bv8) -> bv8 {
+            entry: br_if 0:bv1, dead, live
+            dead: ret %x
+            live: ret %x
+        }")?;
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+        let scope = Scope::new(&prepared, Limits::default());
+        let x = Operand::Value(f.params[0].id);
+        for require_reachable in [false, true] {
+            let options = CheckOptions { require_reachable };
+            let dead = assert_formula_report(&scope, BlockId(1), &[vec![(&x, Cmp::Eq, Rhs::constant(5))]], options)?;
+            assert_eq!(dead.verdict, Verdict::Proved);
+            assert_eq!(dead.site_reachability, SiteReachability::Unreachable);
+            let live = assert_formula_report(&scope, BlockId(2), &[vec![(&x, Cmp::Eq, Rhs::Value(&x))]], options)?;
+            assert_eq!(live.verdict, Verdict::Proved);
+            assert_eq!(live.site_reachability, SiteReachability::Witnessed);
+            assert_eq!(live.reachability_witness.ok_or("no reaching input")?.params[0].low_u64(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_relation_handle_rejects_another_body_or_contract() -> Result<(), String> {
+        let f = parse("fn @subject() -> bv32 {
+            entry: call 0:bv32, 4:bv32, after
+            after: %out: bv32 = read_reg[0, bv32]
+                   ret %out
+        }")?;
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+        let scope = Scope::new(&prepared, Limits::default());
+        let calls = BTreeMap::from([(BlockId(0), GuardedCall {
+            divisor: Operand::Imm(Bits::from_u64(Width::B32, 8)), result: RegId(0), width: Width::B32, minimum: 1,
+        })]);
+        let handle = GuardedCalls { subject: scope.identity(), calls };
+        let output = register_at_terminator(&f, BlockId(1), RegId(0))?;
+        let check = |scope: &Scope<'_, '_>| assert(scope, BlockId(1), &output, Cmp::Ult, Rhs::constant(8));
+        assert!(matches!(check(&scope)?, Verdict::Unknown(_)));
+        assert_eq!(check(&scope.with_guarded_calls(&handle)?)?, Verdict::Proved);
+        assert_eq!(check(&scope.with_assumed_guarded_calls(handle.calls())?)?, Verdict::Proved);
+        let other = PreparedFunction::new(Cow::Borrowed(&f), &image, None, true)?;
+        assert!(Scope::new(&other, Limits::default()).with_guarded_calls(&handle).is_err());
+        let renamed = Function { name: "other".into(), ..f.clone() };
+        let other = PreparedFunction::new(Cow::Owned(renamed), &image, None, false)?;
+        assert!(Scope::new(&other, Limits::default()).with_guarded_calls(&handle).is_err());
+        let mut mutated = f.clone();
+        mutated.blocks[0].term = Terminator::Call {
+            context: Operand::Imm(Bits::from_u64(Width::B32, 0)),
+            target: Operand::Imm(Bits::from_u64(Width::B32, 8)),
+            continuation: f.blocks[0].term.edges().next().ok_or("no return edge")?.clone(),
+        };
+        let other = PreparedFunction::new(Cow::Owned(mutated), &image, None, false)?;
+        assert!(Scope::new(&other, Limits::default()).with_guarded_calls(&handle).is_err());
+        Ok(())
+    }
 }

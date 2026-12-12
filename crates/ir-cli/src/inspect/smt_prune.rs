@@ -32,6 +32,7 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
     }
     let readonly = ReadOnlyImage::new(readonly)?;
     let budget = Budget::default();
+    let private = matches!(frame, FrameContract::AbiPrivateLocals).then_some(abi);
     // Plan against the same original CFG. Apply only after releasing its borrow;
     // in the common no-change case the prepared module can stay borrowed.
     let mut patches = Vec::new();
@@ -39,18 +40,13 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
         if roots.is_some_and(|roots| !roots.contains(&entry)) || f.blocks.len() > 256
             || f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > 4096
         { continue; }
-        let private = matches!(frame, FrameContract::AbiPrivateLocals).then_some(abi);
         let prepared = PreparedFunction::new(Cow::Borrowed(f), &readonly, private, false)?;
         let scope = Scope::new(&prepared, budget.per_site);
-        // A strict-memory frame can still establish a register-link return. It
-        // does not grant any private memory assumptions to the SMT projection.
-        let strict_returns = if private.is_none() && f.blocks.iter().any(|b| matches!(b.term, ir_core::ast::Term::IndirectJump { .. })) {
-            Some(ir_analysis::frame::recover_at(f, abi, frame, entry.context)?)
-        } else { None };
-        let proof = prune::plan(&scope, abi, budget.sites, strict_returns.as_ref().or_else(|| prepared.frame()))?;
+        let proof = prune::plan(&scope, abi, budget.sites, Some(entry.context))?;
         if proof.changes_cfg() { patches.push((entry, proof)); }
-        else if !proof.constants.is_empty() {
-            notes.insert(entry, FunctionProofs { constants: proof.constants, branches: Vec::new(), receipt_premises: receipt_premises.clone() });
+        else if proof.has_constants() {
+            let constants = proof.into_constants(f, &readonly, private, false)?;
+            notes.insert(entry, FunctionProofs { constants, branches: Vec::new(), receipt_premises: receipt_premises.clone() });
         }
     }
     if !patches.is_empty() {
@@ -60,14 +56,15 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
         if !receipt_premises.is_empty() { contract.push_str(", "); contract.push_str(&receipt_premises); }
         for (entry, proof) in patches {
             let f = functions.get_mut(&entry).ok_or("prune plan lost its function")?;
-            let branches = proof.apply(f, provenance.entry(entry).or_default()).into_iter().map(|branch| {
+            let applied = proof.apply(f, provenance.entry(entry).or_default(), &readonly, private, false)?;
+            let branches = applied.branches.into_iter().map(|branch| {
                 let from = branch.source.map_or_else(|| format!("pre-prune bb{}", branch.original_block.0), |at| format!("@{:#x}", at.pc));
                 let mut target = format!("pre-prune bb{}", branch.original_dead_target.0);
                 if let Some(at) = branch.dead_target_source { target.push_str(&format!(" @{:#x}", at.pc)); }
                 format!("sat-smt pruned: branch {from} -> {target} unreachable (UNSAT under {contract})")
             }).collect();
             verify(f)?;
-            notes.insert(entry, FunctionProofs { branches, constants: proof.constants, receipt_premises: receipt_premises.clone() });
+            notes.insert(entry, FunctionProofs { branches, constants: applied.constants, receipt_premises: receipt_premises.clone() });
         }
     }
     Ok(notes)
@@ -187,8 +184,8 @@ mod tests {
             let f = parse(text)?;
             let readonly = ReadOnlyImage::new(&[])?;
             let prepared = PreparedFunction::new(Cow::Borrowed(&f), &readonly, None, false)?;
-            let proofs = prune::plan(&Scope::new(&prepared, limits), ABI, 4, prepared.frame())?;
-            assert!(!proofs.changes_cfg() && proofs.constants.is_empty(), "{text}");
+            let proofs = prune::plan(&Scope::new(&prepared, limits), ABI, 4, None)?;
+            assert!(!proofs.changes_cfg() && !proofs.has_constants(), "{text}");
         }
         Ok(())
     }

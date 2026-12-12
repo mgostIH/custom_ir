@@ -104,6 +104,8 @@ pub struct Loss {
 pub enum Cause {
     /// A call: its effects on registers and memory.
     Call,
+    /// An indirect exit: its continuation is not resolved.
+    IndirectExit,
     /// A device access, barrier or trap event, which may change registers and memory.
     Event,
     /// A load of bytes that are not (provably) immutable image bytes.
@@ -128,6 +130,7 @@ impl std::fmt::Display for Loss {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.cause {
             Cause::Call => "call (effects not modeled)",
+            Cause::IndirectExit => "indirect exit (continuation unresolved)",
             Cause::Event => "device access, barrier or trap event (effects not modeled)",
             Cause::Load => "load of bytes that are not immutable image bytes",
             Cause::OverwrittenRam => "fixed-address RAM load of bytes a call, event, input callback or store may have changed to unmodeled values",
@@ -265,6 +268,8 @@ struct Target<'a> {
     block: BlockId,
     before: Option<usize>,
     outputs: &'a [&'a Operand],
+    bypass: bool,
+    selected_register: Option<(RegId, Width)>,
 }
 
 impl Target<'_> {
@@ -286,8 +291,7 @@ struct Inputs<'a, 'i> {
     receipt_projection: bool,
 }
 
-/// Use the same path encoder at a concrete instruction (before its effect), or
-/// resume it for the second half of a dependence query in the same SMT solver.
+/// Project a terminator or an instruction before its effect.
 pub(crate) fn encode_site<'a>(
     scope: &Scope<'a, '_>,
     site: Site,
@@ -302,14 +306,29 @@ pub(crate) fn encode_site<'a>(
     if scope.function().blocks.get(block.0 as usize).is_none_or(|body| before.is_some_and(|i| i >= body.insts.len())) {
         return Err(format!("invalid projection site {site:?}"));
     }
+    encode_scope(scope, Target { block, before, outputs, bypass: false, selected_register: None }, coupled_ram, resume)
+}
+
+/// Project the selected observation, or all normal and unresolved exits whose
+/// prefixes avoid its block. Keep the selected register in both entry states.
+pub(crate) fn encode_dependence<'a>(
+    scope: &Scope<'a, '_>, at: BlockId, outputs: &[&Operand], bypass: bool, selected_register: Option<(RegId, Width)>,
+    resume: Option<(Solver, QueryBudget<'a>)>,
+) -> Result<Encode<'a>, String> {
+    encode_scope(scope, Target { block: at, before: None, outputs, bypass, selected_register }, true, resume)
+}
+
+fn encode_scope<'a>(
+    scope: &Scope<'a, '_>, target: Target<'_>, coupled_ram: bool, resume: Option<(Solver, QueryBudget<'a>)>,
+) -> Result<Encode<'a>, String> {
     let options = EncodeOptions { coupled_ram, budget: scope.budget, ..scope.limits().into() };
     let inputs = Inputs {
         function: scope.function(), facts: scope.facts(), readonly: scope.readonly(),
         frame: scope.frame(), ordinary_ram: scope.ordinary_ram() && (coupled_ram || scope.model_ram_values), check_completion: true,
         guarded_calls: scope.guarded_calls,
-        receipt_projection: scope.receipt_projection,
+        receipt_projection: scope.receipt_projection && !coupled_ram,
     };
-    encode_target(inputs, Target { block, before, outputs }, options, resume)
+    encode_target(inputs, target, options, resume)
 }
 
 /// `f` must be verified, and `facts` and `frame` must describe this exact IR.
@@ -327,7 +346,7 @@ pub(crate) fn encode<'a>(
     let options = options.into();
     let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, guarded_calls: None,
         receipt_projection: false };
-    encode_target(inputs, Target { block: at, before: None, outputs }, options, None)
+    encode_target(inputs, Target { block: at, before: None, outputs, bypass: false, selected_register: None }, options, None)
 }
 
 fn encode_target<'a>(
@@ -386,7 +405,7 @@ fn build<'a>(
     let traps: Vec<bool> = f.blocks.iter().enumerate().map(|(index, body)| {
         target.prefix(BlockId(index as u32), body).iter().any(traps_by_literal_mode)
     }).collect();
-    let plan = cfg::Plan::new(f, at, limits.max_blocks, &traps)?;
+    let plan = cfg::Plan::new(f, at, limits.max_blocks, &traps, target.bypass)?;
     if target.before.is_none() && (!facts.reachable(at) || target.outputs.iter().any(|arg| facts.operand(at, arg).is_none())) {
         return Err(Stop::Unsupported);
     }
@@ -466,6 +485,10 @@ fn build<'a>(
             }
         }
     }
+    if let Some((reg, width)) = target.selected_register {
+        let index = enc.regs.len();
+        enc.regs.entry(reg).or_insert((index, width));
+    }
     if plan.vacuous {
         let never = enc.s.ff();
         return enc.finish(f, facts, target, never);
@@ -490,15 +513,18 @@ fn dependencies(
         Some((frame, _)) => MemoryPolicy::PlainRam { frame: Some(frame) },
         None => MemoryPolicy::Generic,
     };
-    // Slices follow only edges that can be taken. No execution reaching the site enters
-    // a block that traps or is reached only past one, so in the sliced view such a
-    // block is an empty trap exit: nothing flows out of it (phi inputs, state, control),
-    // and its body costs no graph work.
+    // Nothing flows out of an excluded or trapping block (phi inputs, state,
+    // control). Represent it with an empty body to omit its graph work.
     let view;
     let sliced = if plan.completes.contains(&false) {
         let blocks = f.blocks.iter().zip(&plan.completes).map(|(body, &completes)| {
             if completes {
-                body.clone()
+                let mut body = body.clone();
+                // A bypass stops at the first unresolved transfer.
+                if target.bypass && matches!(body.term, Term::Call { .. }) {
+                    body.term = Term::TrapExit(TrapReason::FpRoundingMode);
+                }
+                body
             } else {
                 Block { params: body.params.clone(), insts: Vec::new(), term: Term::TrapExit(TrapReason::FpRoundingMode) }
             }
@@ -530,7 +556,7 @@ fn dependencies(
     // values. Seed every predicate in the complete entry-to-site CFG as well.
     for &block in &plan.order {
         let block_id = BlockId(block as u32);
-        if block_id != at && let Some(call) = guarded_calls.and_then(|calls| calls.get(&block_id)) {
+        if !target.bypass && block_id != at && let Some(call) = guarded_calls.and_then(|calls| calls.get(&block_id)) {
             extend(&mut needed, Seed::Operand(&call.divisor))?;
         }
         if block_id != at
@@ -752,6 +778,7 @@ impl<'b> Encoder<'_, '_, 'b> {
     ) -> ResultOf<Projection<'b>> {
         let at = target.block;
         let mut exits: Vec<Option<Exit>> = (0..f.blocks.len()).map(|_| None).collect();
+        let mut bypass = self.s.ff();
         for &block in &plan.order {
             let id = BlockId(block as u32);
             let body = &f.blocks[block];
@@ -793,7 +820,7 @@ impl<'b> Encoder<'_, '_, 'b> {
 
             if !is_false(&self.s, reach) {
                 for (i, inst) in target.prefix(id, body).iter().enumerate() {
-                    if id == at && target.before.is_none() && terminal_trap(body, i) {
+                    if !target.bypass && id == at && target.before.is_none() && terminal_trap(body, i) {
                         continue;
                     }
                     let selected = needed.sites.contains(&Site::Inst(id, i));
@@ -805,10 +832,20 @@ impl<'b> Encoder<'_, '_, 'b> {
                     reach = self.facts(facts, id, reach)?;
                 }
             }
-            if id == at {
+            if !target.bypass && id == at {
                 return self.finish(f, facts, target, reach);
             }
             if is_false(&self.s, reach) {
+                continue;
+            }
+            if target.bypass && cfg::ends_bypass(&body.term) {
+                match body.term {
+                    Term::Call { .. } => self.lose(reach, Site::Term(id), Cause::Call),
+                    Term::IndirectJump { .. } => self.lose(reach, Site::Term(id), Cause::IndirectExit),
+                    Term::TrapExit(_) => self.lose(reach, Site::Term(id), Cause::Event),
+                    Term::Return(_) | Term::Jump(_) | Term::BranchIf { .. } => {}
+                }
+                bypass = self.s.or2(bypass, reach);
                 continue;
             }
             // Completion and abstract facts filter executions, but never choose
@@ -866,7 +903,7 @@ impl<'b> Encoder<'_, '_, 'b> {
             self.check()?;
             exits[block] = Some(Exit { guards, control, state });
         }
-        Err(Stop::Unsupported)
+        if target.bypass { self.finish(f, facts, target, bypass) } else { Err(Stop::Unsupported) }
     }
 
     fn phi<'a>(&mut self, mut incoming: impl Iterator<Item = (Expr, &'a Operand)>) -> ResultOf<Expr> {

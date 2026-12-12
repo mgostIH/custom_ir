@@ -413,7 +413,7 @@ fn dead_load_completion_constrains_symbolic_entry_arguments() -> Result<(), Stri
     assert_eq!(bounds.outer.and_then(|out| out.unsigned()), Some((0, 252)));
     assert!(bounds.witnesses.iter().all(|value| value % 4 == 0));
     let d = dep::analyze(&scope, at, &p, dep::Input::Parameter(ValueId(0), None))?;
-    let dep::Verdict::Dependent { first, second } = d else { return Err(format!("{d:?}")); };
+    let dep::Verdict::ValueDependent { first, second } = d else { return Err(format!("{d:?}")); };
     assert!(first.params[0].low_u64().is_multiple_of(4) && second.params[0].low_u64().is_multiple_of(4));
     Ok(())
 }
@@ -514,7 +514,7 @@ fn a_private_return_reload_does_not_taint_the_value_join() -> Result<(), String>
         }
     }
     assert!(matches!(reach(&scope, at)?, Verdict::Witnessed(_)));
-    assert!(matches!(dep::analyze(&scope, at, &out, dep::Input::Parameter(ValueId(0), None))?, dep::Verdict::Dependent { .. }));
+    assert!(matches!(dep::analyze(&scope, at, &out, dep::Input::Parameter(ValueId(0), None))?, dep::Verdict::ValueDependent { .. }));
     let bounds = symabs::tighten(&scope, at, &out)?;
     assert_eq!(bounds.status, symabs::Status::Complete, "{bounds:?}");
     assert_eq!(bounds.outer.and_then(|out| out.unsigned()), Some((0, 376)));

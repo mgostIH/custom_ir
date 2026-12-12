@@ -1,5 +1,5 @@
-//! Bounded self-composition: compare two normal executions that both reach one
-//! observation, keeping their other entry inputs equal.
+//! Bounded self-composition: compare values and site execution while holding
+//! all entry inputs except the selected one equal.
 use std::collections::BTreeMap;
 
 use ir_core::{ast::{BlockId, Op, Operand, RegId, Term as Terminator, ValueId, Width}, provenance::Site};
@@ -23,15 +23,15 @@ pub enum Input {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Verdict {
-    /// No two executions that both reach the observation (and agree on every other
-    /// entry input) see different values there.
+    /// The input changes neither the value on jointly reaching runs nor
+    /// whether a run reaches the observation instead of returning without it.
     Independent,
     /// There is no local or opaque read of the input on a reachable block.
     UnreadRegister,
-    /// No execution reaches the observation: there is no value to compare (whether
-    /// the input decides reaching it is a different question).
+    /// No execution reaches the observation.
     Unreachable,
-    Dependent { first: Witness, second: Box<Witness> },
+    ValueDependent { first: Witness, second: Box<Witness> },
+    ExecutionDependent { reaches: Witness, exits: Box<Witness> },
     Unknown(Unknown),
 }
 
@@ -40,7 +40,8 @@ struct Run {
     precise: Term,
     capped: Term,
     uncapped: Term,
-    outputs: Vec<Term>,
+    params: Vec<Term>,
+    word: Option<Term>,
     entry: Vec<(RegId, Term)>,
     inputs: Vec<((BlockId, usize), u32, Term)>,
     memory: BTreeMap<u64, Term>,
@@ -48,29 +49,26 @@ struct Run {
 }
 
 impl Run {
-    fn split(p: Projection<'_>) -> (Self, sat_smt::Solver, path::query::QueryBudget<'_>) {
-        let Projection { mut solver, query_budget, guard, outputs, imprecise, capped, uncapped, entry, inputs, entry_memory, losses, .. } = p;
+    fn split(p: Projection<'_>, observes: bool) -> (Self, sat_smt::Solver, path::query::QueryBudget<'_>) {
+        let Projection { mut solver, query_budget, guard, mut outputs, imprecise, capped, uncapped, entry, inputs, entry_memory, losses, .. } = p;
         let precise = solver.not(imprecise);
-        (Self { guard, precise, capped, uncapped, outputs, entry, inputs, memory: entry_memory, losses }, solver, query_budget)
+        let word = if observes { outputs.pop() } else { None };
+        (Self { guard, precise, capped, uncapped, params: outputs, word, entry, inputs, memory: entry_memory, losses }, solver, query_budget)
     }
 
     fn word(&self) -> Term {
-        *self.outputs.last().expect("dependence observation")
-    }
-
-    fn params(&self) -> &[Term] {
-        &self.outputs[..self.outputs.len() - 1]
+        self.word.expect("dependence observation")
     }
 
     fn witness(&self, q: &Queries, model: &Model) -> Result<Witness, String> {
-        check::entry_witness(q, model, &self.entry, &self.inputs, &self.memory, self.params(), &[self.word()])
+        check::entry_witness(q, model, &self.entry, &self.inputs, &self.memory, &self.params, self.word.as_slice())
     }
 }
 
-/// Check a value at a terminator. An UNSAT counterexample query is safe even
-/// over a conservative overapproximation. SAT requires two concrete replays
-/// under the same initial state except for the given input. Paths through an
-/// unmodeled loop, device, memory effect, or call do not supply witnesses.
+/// Check a terminator's value and execution. UNSAT is safe over a conservative
+/// overapproximation. A witness requires two concrete replays, one of which
+/// must reach this terminator. To witness execution dependence, the other run
+/// must return normally without reaching it.
 pub fn analyze(scope: &Scope<'_, '_>, at: BlockId, output: &Operand, input: Input) -> Result<Verdict, String> {
     analyze_with_register_width(scope, at, output, input, None)
 }
@@ -84,6 +82,7 @@ pub fn analyze_with_register_width(
     if ir_core::verify::width_at_terminator(f, output, at)?.is_none() {
         return Err(format!("output is not in scope at the terminator of bb{}", at.0));
     }
+    let mut selected_register = None;
     let input = match input {
         Input::Register(reg, bits) => {
             let mut observed_width = None;
@@ -101,6 +100,7 @@ pub fn analyze_with_register_width(
                 }
             }
             let width = observed_width.or(register_width);
+            selected_register = width.map(|width| (reg, width));
             let selection = match (width, bits) {
                 (Some(width), _) => range(width, bits)?,
                 (None, Some(_)) => return Err(format!("reg{} has no known width for a bit selection", reg.0)),
@@ -130,84 +130,118 @@ pub fn analyze_with_register_width(
         }
     };
     if !scope.facts().reachable(at) { return Ok(Verdict::Unreachable); }
-    let site = Site::Term(at);
     let params: Vec<_> = f.params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<_> = params.iter().chain(std::iter::once(output)).collect();
-    let left = path::encode_site(scope, site, &outputs, true, None)?;
+    let left = path::encode_dependence(scope, at, &outputs, false, selected_register, None)?;
     let Encode::Projected(left) = left else {
         return Ok(Verdict::Unknown(left.unknown().expect("encoding failure has a reason")));
     };
-    let (a, solver, budget) = Run::split(*left);
-    let right = path::encode_site(scope, site, &outputs, true, Some((solver, budget)))?;
+    let (a, solver, budget) = Run::split(*left, true);
+    if solver.bool_value(a.guard) == Some(false) { return Ok(Verdict::Unreachable); }
+    let right = path::encode_dependence(scope, at, &outputs, false, selected_register, Some((solver, budget)))?;
     let Encode::Projected(right) = right else {
         return Ok(Verdict::Unknown(right.unknown().expect("encoding failure has a reason")));
     };
-    let (b, solver, budget) = Run::split(*right);
+    let (b, solver, budget) = Run::split(*right, true);
     let mut q = Queries::from_budget(solver, budget);
     let t = q.terms();
     let same_output = t.eq(a.word(), b.word());
     let mut goal = vec![a.guard, b.guard, t.not(same_output)];
-    if !couple(t, &a, &b, &input, &mut goal) {
-        return Ok(Verdict::Unknown(Unknown::Unsupported));
+    couple(t, &a, &b, &input, &mut goal);
+    let mut undecided = match pair(&mut q, goal, &a, &b)? {
+        Answer::Sat(model) => match witnesses(scope, at, output, &q, &model, &a, &b, &input) {
+            Ok((first, second)) => return Ok(Verdict::ValueDependent { first, second: Box::new(second) }),
+            Err(why) => Some(why),
+        },
+        Answer::Unsat => None,
+        Answer::Unknown(why) => Some(why),
+    };
+    drop(b);
+    // At entry there is no nontrapping normal return that avoids the site.
+    if at != BlockId(0) {
+        let bypass = path::encode_dependence(scope, at, &outputs[..params.len()], true, selected_register, Some(q.into_parts()))?;
+        let Encode::Projected(bypass) = bypass else {
+            return Ok(Verdict::Unknown(undecided.unwrap_or_else(|| bypass.unknown().expect("encoding failure has a reason"))));
+        };
+        let (exits, solver, budget) = Run::split(*bypass, false);
+        q = Queries::from_budget(solver, budget);
+        if q.terms().bool_value(exits.guard) != Some(false) {
+            let mut goal = vec![a.guard, exits.guard];
+            couple(q.terms(), &a, &exits, &input, &mut goal);
+            let why = match pair(&mut q, goal, &a, &exits)? {
+                Answer::Sat(model) => match witnesses(scope, at, output, &q, &model, &a, &exits, &input) {
+                    Ok((reaches, exits)) => return Ok(Verdict::ExecutionDependent { reaches, exits: Box::new(exits) }),
+                    Err(why) => Some(why),
+                },
+                Answer::Unknown(why) => Some(why),
+                Answer::Unsat => None,
+            };
+            undecided = undecided.or(why);
+        }
     }
+    Ok(match q.solve(&[a.guard])? {
+        Answer::Unsat => Verdict::Unreachable,
+        Answer::Sat(_) => undecided.map_or(Verdict::Independent, Verdict::Unknown),
+        Answer::Unknown(why) => Verdict::Unknown(undecided.unwrap_or(why)),
+    })
+}
+
+/// Prefer a precise counterexample, but prove independence only on the entire
+/// overapproximation, including unresolved exits in the bypass projection.
+fn pair(q: &mut Queries, mut goal: Vec<Term>, a: &Run, b: &Run) -> Result<Answer, String> {
     let base = goal.len();
     goal.extend([a.precise, b.precise]);
-    let concrete = match q.solve(&goal)? {
-        Answer::Sat(model) => Some(model),
-        Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
+    match q.solve(&goal)? {
+        answer @ (Answer::Sat(_) | Answer::Unknown(_)) => return Ok(answer),
         Answer::Unsat if q.terms().bool_value(a.precise) == Some(true) && q.terms().bool_value(b.precise) == Some(true) => {
-            return independent(&mut q, a.guard);
+            return Ok(Answer::Unsat);
         }
-        Answer::Unsat => None,
-    };
-    let Some(model) = concrete else {
-        goal.truncate(base);
-        return Ok(match q.solve(&goal)? {
-            Answer::Unsat => independent(&mut q, a.guard)?,
-            Answer::Unknown(why) => Verdict::Unknown(why),
-            Answer::Sat(model) => {
-                let t = q.terms();
-                let capped = t.or2(a.capped, b.capped);
-                let uncapped = t.or2(a.uncapped, b.uncapped);
-                let losses: Vec<_> = a.losses.iter().chain(&b.losses).cloned().collect();
-                let why = match check::imprecision(&mut q, &model, &goal, capped, uncapped, &losses)? {
-                    Imprecision::Independent(loss) => Unknown::Imprecise(loss),
-                    Imprecision::Capped => Unknown::Budget(Budget::TableBytes),
-                    Imprecision::Unknown(why) => why,
-                };
-                Verdict::Unknown(why)
-            }
-        });
-    };
+        Answer::Unsat => {}
+    }
+    goal.truncate(base);
+    Ok(match q.solve(&goal)? {
+        Answer::Sat(model) => {
+            let t = q.terms();
+            let capped = t.or2(a.capped, b.capped);
+            let uncapped = t.or2(a.uncapped, b.uncapped);
+            let losses: Vec<_> = a.losses.iter().chain(&b.losses).cloned().collect();
+            Answer::Unknown(match check::imprecision(q, &model, &goal, capped, uncapped, &losses)? {
+                Imprecision::Independent(loss) => Unknown::Imprecise(loss),
+                Imprecision::Capped => Unknown::Budget(Budget::TableBytes),
+                Imprecision::Unknown(why) => why,
+            })
+        }
+        answer @ (Answer::Unsat | Answer::Unknown(_)) => answer,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn witnesses(
+    scope: &Scope<'_, '_>, at: BlockId, output: &Operand, q: &Queries, model: &Model, a: &Run, b: &Run, input: &Selected,
+) -> Result<(Witness, Witness), Unknown> {
     // Ordered ReadInput replies are independent overapproximations in the proof
     // (paths may execute different sites). Do not use such replies to manufacture
     // different outputs for the same external input stream.
     if !a.inputs.is_empty() || !b.inputs.is_empty() {
-        return Ok(Verdict::Unknown(Unknown::Unsupported));
+        return Err(Unknown::Unsupported);
     }
-    let (first, second) = match a.witness(&q, &model).and_then(|first| Ok((first, b.witness(&q, &model)?))) {
-        Ok(pair) => pair,
-        Err(why) => return Ok(Verdict::Unknown(Unknown::Replay(why))),
-    };
-    let executable = Executable::new(f)?;
-    if !input.differs(&first, &second) || first.values == second.values {
-        return Ok(Verdict::Unknown(Unknown::Replay("model does not distinguish the selected input and output".into())));
+    let mut first = a.witness(q, model).map_err(Unknown::Replay)?;
+    let mut second = b.witness(q, model).map_err(Unknown::Replay)?;
+    input.complete_pair(&mut first, &mut second);
+    if !input.only_varies(&first, &second) || (b.word.is_some() && first.values == second.values) {
+        return Err(Unknown::Replay("model does not distinguish the selected input and behavior".into()));
     }
-    for witness in [&first, &second] {
-        if let Err(why) = replay::at(scope, &executable, site, &[output], witness) {
-            return Ok(Verdict::Unknown(Unknown::Replay(why)));
-        }
-    }
-    Ok(Verdict::Dependent { first, second: Box::new(second) })
-}
-
-/// An UNSAT dependence query: `Unreachable` when no run reaches the observation at all
-/// (`guard` is UNSAT), else `Independent` (also when reachability stays undecided).
-fn independent(q: &mut Queries, guard: Term) -> Result<Verdict, String> {
-    Ok(match q.solve(&[guard])? {
-        Answer::Unsat => Verdict::Unreachable,
-        Answer::Sat(_) | Answer::Unknown(_) => Verdict::Independent,
-    })
+    let executable = Executable::new(scope.function()).map_err(Unknown::Replay)?;
+    let site = Site::Term(at);
+    let mut scope = *scope;
+    scope.receipt_projection = false;
+    replay::at(&scope, &executable, site, &[output], &first).map_err(Unknown::Replay)?;
+    if b.word.is_some() {
+        replay::at(&scope, &executable, site, &[output], &second)
+    } else {
+        replay::returns_without(&scope, &executable, site, &second)
+    }.map_err(Unknown::Replay)?;
+    Ok((first, second))
 }
 
 fn range(width: Width, selection: Option<(u16, u16)>) -> Result<(u32, u32), String> {
@@ -225,32 +259,74 @@ enum Selected {
 }
 
 impl Selected {
-    fn differs(&self, a: &Witness, b: &Witness) -> bool {
+    fn complete_pair(&self, a: &mut Witness, b: &mut Witness) {
+        // A byte or register absent on one side did not contribute to that
+        // projection. Give both replays the same values for unselected inputs,
+        // including ones a dead instruction may still read in replay.
+        complete(&mut a.registers, &mut b.registers, |_, bits| bits.clone());
+        let needs_difference = matches!(self, Self::Memory(range) if range.clone().all(|address| {
+            a.memory.get(&address).zip(b.memory.get(&address)).is_none_or(|(a, b)| a == b)
+        }));
+        let mut varied = false;
+        complete(&mut a.memory, &mut b.memory, |address, &byte| {
+            if needs_difference && !varied && matches!(self, Self::Memory(range) if range.contains(address)) {
+                varied = true;
+                !byte
+            } else {
+                byte
+            }
+        });
+    }
+
+    fn only_varies(&self, a: &Witness, b: &Witness) -> bool {
         let part = |a: &ir_core::ast::Bits, b: &ir_core::ast::Bits, (lo, count): (u32, u32)| {
+            let width = u32::from(a.width().bits());
+            if a.width() != b.width() { return false; }
             let a = crate::word::bv_of(a);
             let b = crate::word::bv_of(b);
-            a.extract(lo + count - 1, lo) != b.extract(lo + count - 1, lo)
+            let hi = lo + count;
+            a.extract(hi - 1, lo) != b.extract(hi - 1, lo)
+                && (lo == 0 || a.extract(lo - 1, 0) == b.extract(lo - 1, 0))
+                && (hi == width || a.extract(width - 1, hi) == b.extract(width - 1, hi))
         };
-        match self {
+        let selected = match self {
             Self::Register(reg, bits) => a.registers.get(reg).zip(b.registers.get(reg)).is_some_and(|(a, b)| part(a, b, *bits)),
             Self::Parameter(i, bits) => part(&a.params[*i], &b.params[*i], *bits),
             Self::Memory(range) => range.clone().any(|addr| a.memory.get(&addr) != b.memory.get(&addr)),
-        }
+        };
+        selected && a.inputs == b.inputs
+            && a.params.iter().zip(&b.params).enumerate().all(|(i, (a, b))| {
+                a == b || matches!(self, Self::Parameter(index, _) if *index == i)
+            })
+            && a.registers.iter().zip(&b.registers).all(|((reg, a), (_, b))| {
+                a == b || matches!(self, Self::Register(selected, _) if selected == reg)
+            })
+            && a.memory.iter().zip(&b.memory).all(|((address, a), (_, b))| {
+                a == b || matches!(self, Self::Memory(range) if range.contains(address))
+            })
     }
 }
 
-fn couple(t: &mut Terms, a: &Run, b: &Run, input: &Selected, goal: &mut Vec<Term>) -> bool {
-    if !a.entry.iter().map(|(r, _)| r).eq(b.entry.iter().map(|(r, _)| r)) || !a.memory.keys().eq(b.memory.keys()) {
-        return false;
+fn complete<K: Copy + Ord, V>(a: &mut BTreeMap<K, V>, b: &mut BTreeMap<K, V>, mut assign: impl FnMut(&K, &V) -> V) {
+    for (key, value) in a.iter() {
+        b.entry(*key).or_insert_with(|| assign(key, value));
     }
-    for (i, (&a, &b)) in a.params().iter().zip(b.params()).enumerate() {
+    for (key, value) in b.iter() {
+        a.entry(*key).or_insert_with(|| assign(key, value));
+    }
+}
+
+fn couple(t: &mut Terms, a: &Run, b: &Run, input: &Selected, goal: &mut Vec<Term>) {
+    for (i, (&a, &b)) in a.params.iter().zip(&b.params).enumerate() {
         if let Selected::Parameter(index, bits) = input && *index == i {
             except(t, a, b, *bits, goal);
         } else {
             goal.push(t.eq(a, b));
         }
     }
-    for (&(reg, a), &(_, b)) in a.entry.iter().zip(&b.entry) {
+    for &(reg, word) in &a.entry {
+        let Ok(i) = b.entry.binary_search_by_key(&reg, |&(reg, _)| reg) else { continue };
+        let (a, b) = (word, b.entry[i].1);
         if let Selected::Register(selected, bits) = input && *selected == reg {
             except(t, a, b, *bits, goal);
         } else {
@@ -258,7 +334,8 @@ fn couple(t: &mut Terms, a: &Run, b: &Run, input: &Selected, goal: &mut Vec<Term
         }
     }
     let mut same_bytes = Vec::new();
-    for ((&addr, &a), (_, &b)) in a.memory.iter().zip(&b.memory) {
+    for (&addr, &a) in &a.memory {
+        let Some(&b) = b.memory.get(&addr) else { continue };
         let equal = t.eq(a, b);
         if matches!(input, Selected::Memory(range) if range.contains(&addr)) {
             same_bytes.push(equal);
@@ -272,7 +349,6 @@ fn couple(t: &mut Terms, a: &Run, b: &Run, input: &Selected, goal: &mut Vec<Term
         let same = t.and(&same_bytes);
         goal.push(t.not(same));
     }
-    true
 }
 
 fn except(t: &mut Terms, a: Term, b: Term, (lo, count): (u32, u32), goal: &mut Vec<Term>) {

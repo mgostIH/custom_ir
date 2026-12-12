@@ -17,6 +17,7 @@ use crate::path::query::Queries;
 pub(super) enum Point {
     Before(Site),
     Observe(Site),
+    ReturnWithout(Site),
 }
 
 pub(crate) struct Observation<'a, 'f, 'i> {
@@ -62,11 +63,19 @@ pub(crate) fn at(
     at_point(scope, executable, Point::Observe(site), outputs, witness)
 }
 
+/// Replay until an ordinary return, rejecting any visit to the observation.
+pub(crate) fn returns_without(
+    scope: &Scope<'_, '_>, executable: &Executable<'_>, site: Site, witness: &Witness,
+) -> Result<(), String> {
+    at_point(scope, executable, Point::ReturnWithout(site), &[], witness)
+}
+
 pub(super) fn at_point(
     scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: &[&Operand], witness: &Witness,
 ) -> Result<(), String> {
-    let (Point::Before(site) | Point::Observe(site)) = point;
-    let actual = observe(scope, executable, point, outputs, witness, None, scope.receipt_projection)?;
+    let (Point::Before(site) | Point::Observe(site) | Point::ReturnWithout(site)) = point;
+    let ignore_havoc = scope.receipt_projection && !matches!(point, Point::ReturnWithout(_));
+    let actual = observe(scope, executable, point, outputs, witness, None, ignore_havoc)?;
     if actual != witness.values {
         return Err(format!("replay at {site:?}: model {:?}, execution {actual:?}", witness.values));
     }
@@ -98,7 +107,8 @@ fn observe(
     witness: &Witness, sampled_ram: Option<(u8, &mut BTreeMap<u64, u8>)>,
     ignore_havoc: bool,
 ) -> Result<Vec<Bits>, String> {
-    let (Point::Before(site) | Point::Observe(site)) = point;
+    let (Point::Before(site) | Point::Observe(site) | Point::ReturnWithout(site)) = point;
+    let avoid = matches!(point, Point::ReturnWithout(_));
     let inputs: HashMap<_, _> = witness.inputs.iter().map(|reply| (reply.site, reply)).collect();
     if inputs.len() != witness.inputs.len() {
         return Err("duplicate modeled input reply site".into());
@@ -139,11 +149,12 @@ fn observe(
         }
         host.site = current;
         let reached = current == site;
-        host.accept_sink = matches!((current, site), (Site::Inst(block, i), Site::Term(end))
+        host.accept_sink = !avoid && matches!((current, site), (Site::Inst(block, i), Site::Term(end))
             if block == end && crate::path::terminal_trap(&scope.function().blocks[block.0 as usize], i));
         host.observed_sink = false;
         let mut expected = None;
         if reached {
+            if avoid { return Err(format!("replay reached the observation at {site:?} instead of bypassing it")); }
             for output in outputs { observed.push(value(&machine, output)?.clone()); }
             if matches!(point, Point::Before(_)) { return Ok(observed); }
             match site {
@@ -186,6 +197,9 @@ fn observe(
             return Ok(observed);
         }
         if let Step::Exit(exit) = step {
+            if avoid && matches!(exit, Exit::Return(_)) {
+                return Ok(observed);
+            }
             // In particular, do not resume a suspended call without callee semantics.
             return Err(format!("replay exited at {current:?} before {site:?}: {exit:?}"));
         }

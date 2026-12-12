@@ -2,10 +2,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::Abi;
-use ir_analysis::frame::Frame;
-use ir_core::{ast::{Bits, BlockId, Function, Op, Operand, Term, TrapReason, ValueId}, provenance::{Address, Provenance, Site}};
+use ir_analysis::frame::{self, FrameContract};
+use ir_core::{ast::{Bits, BlockId, ContextId, Function, Op, Operand, Term, TrapReason, ValueId}, provenance::{Address, Provenance, Site}};
 
-use crate::{check::{Scope, register_at_terminator}, path::{self, Encode, Limits, query::{Answer, Queries}}};
+use ir_passes::ReadOnlyImage;
+
+use crate::{check::{Scope, SubjectIdentity, register_at_terminator}, path::{self, Encode, Limits, query::{Answer, Queries}}};
 
 #[derive(Clone, Copy)]
 pub struct Budget {
@@ -22,9 +24,14 @@ impl Default for Budget {
 }
 
 /// Only an exact feasible projection with an UNSAT alternative can produce these facts.
-#[derive(Default)]
-pub struct Proofs {
+pub struct Proofs<'i> {
+    subject: SubjectIdentity<'i>,
     branches: Vec<(BlockId, bool)>,
+    constants: BTreeMap<ValueId, Bits>,
+}
+
+pub struct AppliedProofs {
+    pub branches: Vec<PrunedBranch>,
     pub constants: BTreeMap<ValueId, Bits>,
 }
 
@@ -35,12 +42,36 @@ pub struct PrunedBranch {
     pub dead_target_source: Option<Address>,
 }
 
-impl Proofs {
+impl Proofs<'_> {
     pub fn changes_cfg(&self) -> bool { !self.branches.is_empty() }
+    pub fn has_constants(&self) -> bool { !self.constants.is_empty() }
+
+    fn check_subject(
+        &self, function: &Function, readonly: &ReadOnlyImage<'_>, private_stack: Option<&Abi<'_>>, ordinary_ram: bool,
+    ) -> Result<(), String> {
+        self.subject.check(function, readonly, ordinary_ram)?;
+        let frame = private_stack.map(|abi| ir_analysis::frame::recover(function, abi)).transpose()?;
+        self.subject.check_frame(frame.as_ref())
+    }
+
+    /// Extract presentation constants without mutating the checked body.
+    pub fn into_constants(
+        self, function: &Function, readonly: &ReadOnlyImage<'_>, private_stack: Option<&Abi<'_>>, ordinary_ram: bool,
+    ) -> Result<BTreeMap<ValueId, Bits>, String> {
+        self.check_subject(function, readonly, private_stack, ordinary_ram)?;
+        Ok(self.constants)
+    }
 
     /// Apply to the same body that generated these proofs. Keep SSA IDs intact and
     /// remap every surviving site; only edges from removed predecessors disappear.
-    pub fn apply(&self, function: &mut Function, provenance: &mut Provenance) -> Vec<PrunedBranch> {
+    pub fn apply(
+        self, function: &mut Function, provenance: &mut Provenance, readonly: &ReadOnlyImage<'_>,
+        private_stack: Option<&Abi<'_>>, ordinary_ram: bool,
+    ) -> Result<AppliedProofs, String> {
+        self.check_subject(function, readonly, private_stack, ordinary_ram)?;
+        if self.branches.is_empty() {
+            return Ok(AppliedProofs { branches: Vec::new(), constants: self.constants });
+        }
         // Earliest retained source within a block, including an instruction when
         // the block's terminator is unsourced.
         let target_source = |at| {
@@ -52,13 +83,13 @@ impl Proofs {
         };
         let mut notes = Vec::with_capacity(self.branches.len());
         for &(at, live_yes) in &self.branches {
-            let term = &mut function.blocks[at.0 as usize].term;
-            let Term::BranchIf { yes, no, .. } = term else { unreachable!("prune plan requires its source body") };
+            let Some(Term::BranchIf { yes, no, .. }) = function.blocks.get(at.0 as usize).map(|block| &block.term)
+                else { return Err("prune plan refers to a missing branch".into()); };
             let dead = if live_yes { no.block } else { yes.block };
             notes.push(PrunedBranch { original_block: at, original_dead_target: dead,
                 source: provenance.get(&Site::Term(at)).and_then(|bundle| bundle.last()).map(|i| i.address),
                 dead_target_source: target_source(dead) });
-            *term = Term::Jump(if live_yes { yes } else { no }.clone());
+            function.blocks[at.0 as usize].term = Term::Jump(if live_yes { yes } else { no }.clone());
         }
         let mut live = vec![false; function.blocks.len()];
         let mut pending = vec![BlockId(0)];
@@ -85,13 +116,13 @@ impl Proofs {
         });
         *provenance = std::mem::take(provenance).into_iter().filter_map(|(site, bundle)| {
             let site = match site {
-                Site::Inst(at, i) => Site::Inst(ids[at.0 as usize]?, i),
-                Site::Term(at) => Site::Term(ids[at.0 as usize]?),
+                Site::Inst(at, i) => Site::Inst(ids.get(at.0 as usize).copied().flatten()?, i),
+                Site::Term(at) => Site::Term(ids.get(at.0 as usize).copied().flatten()?),
             };
             Some((site, bundle))
         }).collect();
         notes.retain(|note| live[note.original_block.0 as usize]);
-        notes
+        Ok(AppliedProofs { branches: notes, constants: self.constants })
     }
 }
 
@@ -113,11 +144,20 @@ fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<Option<B
 /// Select branch conditions first, then candidate SSA values consumed by returns
 /// and calls. A folded value is established at its definition, not at a later
 /// particular use: the renderer may inline it into any use.
-/// `returns` is frame evidence for this exact body and selected memory contract.
-/// It classifies exits only; memory modeling still uses `scope`'s own contract.
-pub fn plan(scope: &Scope<'_, '_>, abi: &Abi<'_>, sites: usize, returns: Option<&Frame>) -> Result<Proofs, String> {
+/// An optional machine context permits strict-memory return recovery for this
+/// body. It does not grant private memory assumptions to the projection.
+pub fn plan<'i>(scope: &Scope<'_, 'i>, abi: &Abi<'_>, sites: usize, context: Option<ContextId>) -> Result<Proofs<'i>, String> {
+    if scope.guarded_calls.is_some() || scope.receipt_projection {
+        return Err("pruning does not admit scoped call relations or receipt-only projections".into());
+    }
     let f = scope.function();
-    let mut proofs = Proofs::default();
+    let strict_returns = match context {
+        Some(context) if scope.frame().is_none() && f.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. })) =>
+            Some(frame::recover_at(f, abi, FrameContract::StrictFlatMemory, context)?),
+        Some(_) | None => None,
+    };
+    let returns = scope.frame().or(strict_returns.as_ref());
+    let mut proofs = Proofs { subject: scope.identity(), branches: Vec::new(), constants: BTreeMap::new() };
     let synthetic_bailout = |reason| match reason {
         TrapReason::Unimplemented | TrapReason::FpControlState
         | TrapReason::FpSubnormal | TrapReason::FpRoundingMode => true,
@@ -181,4 +221,45 @@ pub fn plan(scope: &Scope<'_, '_>, abi: &Abi<'_>, sites: usize, returns: Option<
         }
     }
     Ok(proofs)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use ir_analysis::view::PreparedFunction;
+    use ir_core::text::parse;
+
+    use super::*;
+
+    #[test]
+    fn detached_plan_requires_its_original_body_and_contract() -> Result<(), String> {
+        let f = parse("fn @subject(%x: bv8) -> bv8 {
+            entry:
+                %next: bv8 = add %x, 1:bv8
+                %p: bv8 = mul %x, %next
+                %odd: bv1 = trunc[bv1] %p
+                br_if %odd, dead, live
+            dead: ret 1:bv8
+            live: ret %x
+        }")?;
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+        let scope = Scope::new(&prepared, Limits::default());
+        let proof = || plan(&scope, &arch_gba::AAPCS, 8, None);
+        let mut src = Provenance::new();
+        let mut different = Function { name: "other".into(), ..f.clone() };
+        assert!(proof()?.apply(&mut different, &mut src, &image, None, false).is_err());
+        let mut mutated = f.clone();
+        mutated.blocks[0].insts[0].args[1] = Operand::Imm(Bits::from_u64(ir_core::ast::Width::B8, 2));
+        assert!(proof()?.apply(&mut mutated, &mut src, &image, None, false).is_err());
+        assert!(matches!(mutated.blocks[0].term, Term::BranchIf { .. }));
+        let mut matching = f.clone();
+        assert!(proof()?.apply(&mut matching, &mut src, &image, None, true).is_err());
+        let applied = proof()?.apply(&mut matching, &mut src, &image, None, false)?;
+        assert!(matches!(matching.blocks[0].term, Term::Jump(_)));
+        assert_eq!(applied.branches[0].original_dead_target, BlockId(1));
+        ir_core::verify::verify(&matching)?;
+        Ok(())
+    }
 }
