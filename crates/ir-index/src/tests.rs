@@ -6,10 +6,7 @@ use std::{io::Cursor, path::Path};
 fn make_index() -> Index {
     Index {
         header: Header {
-            sha1: "0123456789abcdef0123456789abcdef01234567".into(),
-            isa: "gba".into(),
-            abi: "aapcs".into(),
-            view: "canonical".into(),
+            semantic_contract: SemanticContract::new("0123456789abcdef0123456789abcdef01234567", "gba", "aapcs", Default::default()),
             contracts: vec!["abi-v1".into()],
         },
         ..Index::default()
@@ -50,6 +47,24 @@ fn function(entry: Pc, name: &str, accesses: Vec<Access>) -> FunctionSummary {
 
 fn object(base: u64, size: u64, name: &str) -> ObjectName {
     ObjectName { base, size, name: name.into(), provenance: Some(crate::ObjectProvenance::Elf) }
+}
+
+#[test]
+fn direct_inputs_wire_requires_sorted_subset_of_analyzed_inputs() -> Result<(), String> {
+    let mut index = make_index();
+    index.functions.push(FunctionSummary {
+        inputs: vec![1, 2, 4], direct_inputs: vec![1, 4], effects: EffectFlags { host_observer: true, ..Default::default() },
+        ..function(Pc(0, 0x100), "reader", Vec::new())
+    });
+    assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
+    for invalid in [vec![4, 1], vec![1, 1], vec![1, 3]] {
+        index.functions[0].direct_inputs = invalid;
+        assert!(index.write(Vec::new()).is_err_and(|error| error.contains("invalid direct inputs")));
+    }
+    index.functions[0].direct_inputs = vec![1];
+    index.functions[0].failure = Some("unavailable".into());
+    assert!(index.write(Vec::new()).is_err_and(|error| error.contains("invalid direct inputs")));
+    Ok(())
 }
 
 #[test]
@@ -174,6 +189,7 @@ fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
     // Publishing a return fixed to one mode makes the unconditional flags unknown.
     for row in [0, 4] {
         (index.functions[row].effects.unresolved_indirect, index.functions[row].effects.unknown_read) = (true, true);
+        index.functions[row].effects.host_observer = true;
     }
     // `fixed` is closed at a call that establishes link bit 1.
     index.functions[0].effects_mode = Some(LinkModeEffects { bit: true, ..LinkModeEffects::default() });
@@ -394,7 +410,7 @@ fn query_time_overlay_must_match_image() -> Result<(), String> {
     let mut output = Vec::new();
     assert!(index.query_with_project("--stats", None, &mut output, Some(&project)).expect_err("invalid or ambiguous request").contains("SHA-1 mismatch"));
     assert!(output.is_empty());
-    index.header.sha1.clone_from(&project.manifest.sha1);
+    index.header.semantic_contract.sha1.clone_from(&project.manifest.sha1);
     let annotation = &project.annotations.functions[0];
     index.functions.push(function(annotation.address, "IndexName", vec![]));
     index.query_with_project("--callees", Some(&annotation.name), &mut output, Some(&project))?;
@@ -406,8 +422,8 @@ fn query_time_overlay_must_match_image() -> Result<(), String> {
 #[test]
 fn signed_and_wrapping_addresses_preserve_access_certainty() -> Result<(), String> {
     let mut index = make_index();
-    index.header.isa = "mips".into();
-    index.header.abi = "o32".into();
+    index.header.semantic_contract.isa = "mips".into();
+    index.header.semantic_contract.abi = "o32".into();
     let finite = Access {
         stride: -8, address_bits: 64, arithmetic: "sext_word:32:2".into(), bounds: Some((0, 2)),
         ..access(0xffff_ffff_8000_2010, 0, 16, false, Some(Pc(0, 0xffff_ffff_8000_1004)))
@@ -780,6 +796,8 @@ fn selector_breakdown_keeps_abi_arguments_and_ranks_scalar_selectors_first() -> 
 
 #[test]
 fn only_the_current_schema_reads() -> Result<(), String> {
+    let v19 = r#"{"kind":"header","version":19,"header":{"sha1":"0123456789abcdef0123456789abcdef01234567","isa":"gba","abi":"aapcs","view":"canonical","contracts":[]},"annotations":{}}"#;
+    assert_eq!(Index::read(format!("{v19}\n").as_bytes()).expect_err("V19 header"), "unsupported index version 19 (expected 20)");
     let current = wire(&make_index());
     let text = std::str::from_utf8(&current).expect("UTF-8 index records");
     let version = format!("\"version\":{CURRENT_SCHEMA_VERSION}");
@@ -790,7 +808,7 @@ fn only_the_current_schema_reads() -> Result<(), String> {
     }
     let foreign = r#"{"kind":"header","version":18,"new_header":{"anything":true}}"#;
     assert_eq!(Index::read(format!("{foreign}\n").as_bytes()).expect_err("foreign header"),
-        "unsupported index version 18 (expected 19)");
+        format!("unsupported index version 18 (expected {CURRENT_SCHEMA_VERSION})"));
     let read = Index::read(current.as_slice())?;
     assert_eq!(read.version, CURRENT_SCHEMA_VERSION);
     assert_eq!(wire(&read), current);
@@ -798,7 +816,7 @@ fn only_the_current_schema_reads() -> Result<(), String> {
 }
 
 #[test]
-fn v19_round_trip_preserves_provenance_fields_and_rejects_malformed_evidence() -> Result<(), String> {
+fn current_wire_preserves_provenance_fields_and_rejects_malformed_evidence() -> Result<(), String> {
     let mut index = make_index();
     let entry = Pc(0, 0x100);
     let mut row = function(entry, "init", vec![access(0x4000, 0, 32, true, Some(Pc(0, 0x104)))]);
@@ -864,8 +882,8 @@ fn v19_round_trip_preserves_provenance_fields_and_rejects_malformed_evidence() -
 #[test]
 fn ambiguous_import_selectors_list_raw_ids_and_addresses() {
     let mut index = make_index();
-    index.header.isa = "x86".into();
-    index.header.abi = "win64".into();
+    index.header.semantic_contract.isa = "x86".into();
+    index.header.semantic_contract.abi = "win64".into();
     for (base, name) in [(0x2000, "first.dll!?create@Widget@@YAXXZ"), (0x3000, "second.dll!?create@Widget@@YAXXZ")] {
         index.objects.push(ObjectName { provenance: Some(ObjectProvenance::PeImport), ..object(base, 0, name) });
     }
@@ -939,11 +957,13 @@ fn linked_dispatch_reexports_require_code_entries_outside_all_table_spans() -> R
     let window = 0x4000;
     let dependency = whole::LinkedLibrary {
         name: "dependency".into(), sha1: "aa".repeat(20), bound: 1,
+        exports_sha256: "0".repeat(64), declared: false,
         placement: ir_analysis::effects::Placement { start: 0x1000, end: 0x2000, window },
     };
     index.header.contracts.extend([
         whole::LINKED_LIBRARY_CONTRACT.into(), format!("{}{}", whole::LINKED_LIBRARY_PREFIX, dependency.line()),
     ]);
+    index.header.semantic_contract.linked_exports.push(dependency);
     let method = Pc(0, window + 0x100);
     let table = |base| DispatchTable { base, bits: 64, big_endian: false, targets: vec![method] };
     index.linked_dispatch = vec![table(window + 0x200), table(window + 0x300)];
@@ -970,11 +990,13 @@ fn linked_dispatch_record_budget_covers_full_width_tables_and_entry_witnesses() 
     let window = u64::MAX - 0xff_ffff;
     let dependency = whole::LinkedLibrary {
         name: "dependency".into(), sha1: "aa".repeat(20), bound: 1,
+        exports_sha256: "0".repeat(64), declared: false,
         placement: ir_analysis::effects::Placement { start: 0, end: 0x80_0000, window },
     };
     index.header.contracts.extend([
         whole::LINKED_LIBRARY_CONTRACT.into(), format!("{}{}", whole::LINKED_LIBRARY_PREFIX, dependency.line()),
     ]);
+    index.header.semantic_contract.linked_exports.push(dependency);
     let add_tables = |index: &mut Index, range: Range<u64>| {
         for i in range {
             let targets: Vec<_> = (0..128).map(|j| Pc(u32::MAX, window + 0x40_0000 + (128 * i + j) * 8)).collect();
@@ -1151,15 +1173,15 @@ fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
         "other register writes [r2, pc, n, z, c, v, t]", "preserved [sp]; must-write [pc, z]", "continuation-reads=[r2, pc]"] {
         assert!(gba.contains(line), "missing {line}: {gba}");
     }
-    index.header.isa = "mips".into();
-    index.header.abi = "o32".into();
+    index.header.semantic_contract.isa = "mips".into();
+    index.header.semantic_contract.abi = "o32".into();
     let row = index.functions.last_mut().ok_or("missing register naming fixture")?;
     row.inputs.extend([47, 49]); // $f12, $f14
     row.outputs.push(35); // $f0
     let mips = query(&index, "--function", Some("RegisterNames"))?;
     assert!(mips.contains("inputs [$a0, $a1, $a2, $f12, $f14]") && mips.contains("outputs [$v0, $f0]")
         && mips.contains("other register live-ins [$t5]") && mips.contains("continuation-reads=[$v0, $t7]"), "{mips}");
-    index.header.isa = "x86".into();
+    index.header.semantic_contract.isa = "x86".into();
     let row = index.functions.last_mut().ok_or("missing register naming fixture")?;
     row.inputs.truncate(4);
     row.inputs.extend(32..40);
@@ -1169,7 +1191,7 @@ fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
         ("sysv", "[rsi, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7]", "[rdx, xmm0, xmm1]"),
         ("win64", "[xmm0, xmm1, xmm2, xmm3]", "[xmm0]"),
     ] {
-        index.header.abi = abi.into();
+        index.header.semantic_contract.abi = abi.into();
         let x86 = query(&index, "--function", Some("RegisterNames"))?;
         assert!(x86.contains(&format!("inputs {inputs}")) && x86.contains(&format!("outputs {outputs}"))
             && x86.contains("continuation-reads=[rdx, r15]"), "{x86}");
@@ -1486,8 +1508,8 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
 #[test]
 fn mips_find_ids_round_trip_to_exact_indexed_addresses() -> Result<(), String> {
     let mut index = make_index();
-    index.header.isa = "mips".into();
-    index.header.abi = "o32".into();
+    index.header.semantic_contract.isa = "mips".into();
+    index.header.semantic_contract.abi = "o32".into();
     let short = function(Pc(0, 0x8000_0000), "mips_short", vec![]);
     let canonical = function(Pc(0, 0xffff_ffff_8000_0000), "mips_canonical", vec![]);
     index.functions.extend([short.clone(), canonical.clone()]);
@@ -1742,7 +1764,7 @@ fn xrefs_distinguish_direct_and_indirect_targets_from_numeric_argument_matches()
 #[test]
 fn find_reports_incomplete_rtti_search_after_round_trip() -> Result<(), String> {
     let mut index = make_index();
-    index.header.contracts.push(crate::whole::rtti::TRUNCATED_NOTE.into());
+    index.header.semantic_contract.assumptions.rtti_catalog_truncated = true;
     let index = Index::read(wire(&index).as_slice())?;
     assert_eq!(query_json(&index, "--find", "missing", WitnessOptions::default())?["rtti_truncated"], true);
     assert!(query(&index, "--find", Some("missing"))?.contains("RTTI search incomplete"));
@@ -2168,6 +2190,7 @@ fn guarded_effects_need_their_contract() -> Result<(), String> {
     index.functions[0].effects.guarded = true;
     assert!(index.write(Vec::new()).expect_err("no contract").contains("guarded effects of 0x100/ctx1 without the private-stack value contract"));
     index.header.contracts.push(whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned());
+    index.header.semantic_contract.assumptions.private_stack_values = true;
     let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
     let read = Index::read(Cursor::new(text.as_bytes()))?;
     assert_eq!((&read.functions, read.version, index.version), (&index.functions, CURRENT_SCHEMA_VERSION, 0));
@@ -2189,6 +2212,7 @@ fn guarded_effects_need_their_contract() -> Result<(), String> {
         assert!(plain.contains("via_call caller=Caller") && !plain.contains("guarded"), "{plain}");
     }
     delegated.header.contracts.push(whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned());
+    delegated.header.semantic_contract.assumptions.private_stack_values = true;
     let caller = delegated.functions.iter_mut().find(|f| f.name == "Caller").expect("caller");
     caller.effects.guarded = true;
     caller.accesses[0].guarded = true;
@@ -2202,8 +2226,10 @@ fn guarded_effects_need_their_contract() -> Result<(), String> {
     }
     // An unmarked local access of a guarded row is not labeled.
     let text = String::from_utf8(wire(&delegated)).expect("UTF-8");
-    let no_contract = text.replace(whole::PRIVATE_STACK_VALUE_CONTRACT, "other contract");
-    assert!(Index::read(no_contract.as_bytes()).expect_err("guarded row without contract").contains("private-stack value contract"));
+    let reworded = text.replace(whole::PRIVATE_STACK_VALUE_CONTRACT, "other description");
+    assert_eq!(Index::read(reworded.as_bytes())?.functions, delegated.functions);
+    let without_contract = reworded.replace("\"private_stack_values\":true", "\"private_stack_values\":false");
+    assert!(Index::read(without_contract.as_bytes()).expect_err("guarded row without contract").contains("private-stack value contract"));
     delegated.functions.iter_mut().find(|f| f.name == "Caller").expect("caller").accesses[0].guarded = false;
     let unmarked = witnesses(&delegated, "--who-touches", "Pointer", WitnessOptions { all: true, ..Default::default() })?;
     assert!(unmarked.lines().any(|line| line.contains("witness=0x104/ctx0") && !line.contains("[guarded-effects")), "{unmarked}");
@@ -2261,6 +2287,7 @@ fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), Stri
     let mut index = make_index();
     index.header.contracts.push(whole::DECLARED_BODY_CONTRACT.to_owned());
     index.header.contracts.push(format!("{}{}: firmware manual", whole::DECLARED_BODY_PREFIX, Pc(1, 0x200)));
+    index.header.semantic_contract.declared.push(EntryIdentity { entry: Pc(1, 0x200), sha1: "ff".repeat(20) });
     // A reader resting on nothing declared calls through a cell that a
     // declared row stored: only its site says what the candidate rests on.
     let mut reader = function(Pc(1, 0x300), "Reader", Vec::new());
@@ -2308,7 +2335,7 @@ fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), Stri
         let error = bad.write(Vec::new()).expect_err(expected);
         assert!(error.contains(expected), "{error} lacks {expected:?}");
     };
-    rejects(&|bad| bad.header.contracts.clear(), "declared-body mark on 0x100/ctx1 without the declared-body contract");
+    rejects(&|bad| bad.header.semantic_contract.declared.clear(), "declared-body mark on 0x100/ctx1 without the declared-body contract");
     rejects(&|bad| bad.functions[1].declared = false, "a declared body is marked inconsistently");
     rejects(&|bad| bad.functions[0].unmodeled = true, "an unmodeled instruction leaves no proved return");
     rejects(&|bad| (bad.functions[0].failure, bad.functions[0].calls) = (Some("budget".into()), Vec::new()), "a failed function certifies none");
@@ -2338,14 +2365,14 @@ fn proof_receipt_provenance_is_distinct_from_declarations() -> Result<(), String
     let mut bytes = Vec::new();
     let err = index.write(&mut bytes).expect_err("receipt marks without the contract");
     assert!(err.contains("without the proved-receipt contract"), "{err}");
-    index.header.contracts.push(whole::PROVED_RECEIPT_CONTRACT.to_owned());
-    let line = |digest: &str| Some(format!("{}{}: SHA-1 {digest}", whole::PROVED_RECEIPT_PREFIX, Pc(1, 0x100)));
-    for line in [None, line(""), line(&"a".repeat(41))] {
-        index.header.contracts.extend(line);
-        let err = index.write(&mut bytes).expect_err("a receipt body without its receipt");
-        assert!(err.contains("without its receipt in the header"), "{err}");
-    }
-    index.header.contracts.push(format!("{}{}: SHA-1 {}", whole::PROVED_RECEIPT_PREFIX, Pc(1, 0x100), "ab".repeat(20)));
+    index.header.semantic_contract.proved.push(EntryIdentity { entry: Pc(1, 0x200), sha1: "ab".repeat(20) });
+    let err = index.write(&mut bytes).expect_err("a receipt body without its receipt");
+    assert!(err.contains("without its receipt in the header"), "{err}");
+    index.header.semantic_contract.proved[0].entry = Pc(1, 0x100);
+    index.header.semantic_contract.proved[0].sha1.push('a');
+    let err = index.write(&mut bytes).expect_err("malformed receipt digest");
+    assert!(err.contains("invalid proved identities"), "{err}");
+    index.header.semantic_contract.proved[0].sha1.pop();
     let current = Index::read(wire(&index).as_slice())?;
     assert_eq!(current.version, CURRENT_SCHEMA_VERSION);
     assert_eq!(current.functions, index.functions);

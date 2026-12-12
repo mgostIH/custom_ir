@@ -1,16 +1,14 @@
 //! Content-addressed reuse of strongly connected components across builds
-//! (`--reuse-index`). A component's digest covers what its analysis reads:
-//! its members' canonical bodies, provenance and catalog records; the build's
-//! options, read-only image, entry set and code-pointer context (through a
-//! global digest); and the digests of the components and linked exports it
-//! calls. A component whose digest an earlier build recorded takes that
+//! (`--reuse-index`). Separate input digests distinguish local changes from
+//! changes to global contracts, shared evidence or callee inputs. A component
+//! whose inputs an earlier build recorded can take that
 //! build's record in place of its analysis: its rows as it left them, its
 //! call edges, its code-pointer facts, and the evidence its call sites gave
 //! its callees, replayed where the component falls in the callee-first order.
-//! Type schemes and effect summaries are not recorded, so a component that is
-//! analyzed again takes every component it calls with it.
+//! Live type schemes and effects are not recorded: a component analyzed again
+//! needs any analyzable callees to publish those summaries again.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use ir_analysis::effects::{ExportSummary, Place};
 use ir_analysis::value::AbsVal;
@@ -51,12 +49,99 @@ pub(super) mod nested_pairs {
     }
 }
 
+/// One reason per SCC that was not replayed, including cold builds.
+/// If several inputs change, prefer contract, declaration, body, evidence,
+/// specialization demand, then callee inputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ReuseMisses {
+    pub body_changed: usize,
+    pub contract_changed: usize,
+    pub declaration_changed: usize,
+    /// A linked summary or the reuse key for a local callee's summary changed.
+    pub callee_summary_changed: usize,
+    pub specialization_demand_changed: usize,
+    pub global_evidence_changed: usize,
+    /// No matching record, or its replay could not supply everything needed.
+    pub unavailable: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Miss {
+    Body,
+    Contract,
+    Declaration,
+    CalleeSummary,
+    SpecializationDemand,
+    GlobalEvidence,
+    Unavailable,
+}
+
+impl ReuseMisses {
+    pub(super) fn record(&mut self, reason: Miss) {
+        *match reason {
+            Miss::Body => &mut self.body_changed,
+            Miss::Contract => &mut self.contract_changed,
+            Miss::Declaration => &mut self.declaration_changed,
+            Miss::CalleeSummary => &mut self.callee_summary_changed,
+            Miss::SpecializationDemand => &mut self.specialization_demand_changed,
+            Miss::GlobalEvidence => &mut self.global_evidence_changed,
+            Miss::Unavailable => &mut self.unavailable,
+        } += 1;
+    }
+
+    pub(super) fn absorb(&mut self, other: Self) {
+        self.body_changed += other.body_changed;
+        self.contract_changed += other.contract_changed;
+        self.declaration_changed += other.declaration_changed;
+        self.callee_summary_changed += other.callee_summary_changed;
+        self.specialization_demand_changed += other.specialization_demand_changed;
+        self.global_evidence_changed += other.global_evidence_changed;
+        self.unavailable += other.unavailable;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InputDigests {
+    pub body: String,
+    pub contract: String,
+    pub declaration: String,
+    pub callee: String,
+    pub specialization: String,
+    pub evidence: String,
+}
+
+impl InputDigests {
+    pub fn digest(&self) -> String {
+        let mut bytes = [0; 6 * 40];
+        for (out, digest) in bytes.as_chunks_mut::<40>().0.iter_mut().zip(self.parts()) {
+            out.copy_from_slice(digest.as_bytes());
+        }
+        hex_sha1(&bytes)
+    }
+
+    fn parts(&self) -> [&str; 6] {
+        [&self.body, &self.contract, &self.declaration, &self.callee, &self.specialization, &self.evidence]
+    }
+
+    fn difference(&self, old: &Self) -> Miss {
+        if self.contract != old.contract { Miss::Contract }
+        else if self.declaration != old.declaration { Miss::Declaration }
+        else if self.body != old.body { Miss::Body }
+        else if self.evidence != old.evidence { Miss::GlobalEvidence }
+        else if self.specialization != old.specialization { Miss::SpecializationDemand }
+        else if self.callee != old.callee { Miss::CalleeSummary }
+        else { Miss::Unavailable }
+    }
+}
+
 /// What one component's analysis left behind (see the module documentation).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SccRecord {
     /// SHA-1 (hex) of everything the component's analysis read.
     pub digest: String,
+    pub(super) inputs: InputDigests,
     pub(super) members: Vec<MemberRecord>,
     /// What its members' call sites told each callee, merged.
     #[serde(with = "pairs")]
@@ -78,8 +163,8 @@ impl SccRecord {
     }
 
     pub(crate) fn validate_with_model(&self, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>) -> Result<(), String> {
-        if self.digest.len() != 40 || !self.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("a component record's digest is no SHA-1".into());
+        if !self.inputs.parts().into_iter().all(crate::is_sha1) || self.digest != self.inputs.digest() {
+            return Err("a component record's input digests do not match its digest".into());
         }
         if self.members.is_empty() || self.members.windows(2).any(|pair| pair[0].row.entry >= pair[1].row.entry) {
             return Err(format!("component record {} lists no members, or not in order", self.digest));
@@ -90,13 +175,14 @@ impl SccRecord {
         for member in &self.members {
             member.row.validate_out_writes()?;
             member.row.validate_refs()?;
+            member.row.validate_input_observations()?;
             if member.row.calls.iter().chain(member.edges.iter().map(|(_, edge)| edge))
                 .any(|edge| !edge.validate_args(member.row.failure.is_some(), model))
             {
                 return Err(format!("invalid direct call-site arguments in component {}", self.digest));
             }
             if let Some(export) = &member.export {
-                export.validate_remainder_claims()?;
+                export.validate()?;
                 // Dispatch windows are checked again after rebuilding the
                 // export table; here validate the field's scope and shape.
                 export.validate_dispatch_tables(|_, _, _| true)?;
@@ -108,6 +194,14 @@ impl SccRecord {
     /// Members' entries, in the component's order.
     pub fn entries(&self) -> impl Iterator<Item = ir_analysis::Pc> + '_ {
         self.members.iter().map(|member| member.row.entry)
+    }
+
+    pub(super) fn compare(&self, inputs: &InputDigests, digest: &str) -> Result<&Self, Miss> {
+        if self.digest == digest && self.inputs == *inputs {
+            Ok(self)
+        } else {
+            Err(inputs.difference(&self.inputs))
+        }
     }
 }
 
@@ -137,17 +231,3 @@ pub(super) fn hex_sha1(bytes: &[u8]) -> String {
     arch_common::image_sha1(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Components analyzed again: those `known` does not mark, and every
-/// component they call, transitively. `callees` lists each component's
-/// callee components, all of them earlier in the callee-first order.
-pub(super) fn analyzed_again(known: &[bool], callees: &[BTreeSet<usize>]) -> Vec<bool> {
-    let mut again: Vec<bool> = known.iter().map(|&known| !known).collect();
-    for id in (0..known.len()).rev() {
-        if again[id] {
-            for &callee in &callees[id] {
-                again[callee] = true;
-            }
-        }
-    }
-    again
-}

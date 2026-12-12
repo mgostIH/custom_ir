@@ -1,4 +1,4 @@
-//! QIDX v4: little-endian prefix, contiguous JSON bodies, and a checked
+//! QIDX v5: little-endian prefix, contiguous JSON bodies, and a checked
 //! directory at EOF. The directory is JSON metadata followed by fixed-size
 //! (end offset, SHA-256) entries, one per function in PC order.
 //!
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::sha256::{DigestReader, digest, digest_parts};
 use crate::{CURRENT_SCHEMA_VERSION, FunctionSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 
-const MAGIC: [u8; 8] = *b"IRQIDX\x04\0";
+const MAGIC: [u8; 8] = *b"IRQIDX\x05\0";
 pub(super) const PREFIX_LEN: u64 = 8 + 4 + 8 + 32 + 32;
 const ROW_ENTRY_LEN: usize = 8 + 32;
 const MAX_DIRECTORY_BYTES: usize = 256 << 20;
@@ -58,7 +58,13 @@ impl Snapshot {
     }
 
     fn read(mut archive: File, mut cache: File) -> io::Result<Self> {
-        if read_array::<8>(&mut cache)? != MAGIC { return Err(invalid("not a supported query cache")); }
+        let magic = read_array::<8>(&mut cache)?;
+        if magic != MAGIC {
+            if magic[..6] == MAGIC[..6] && magic[7] == 0 {
+                return Err(invalid(format!("not a supported query cache: format {} (expected {})", magic[6], MAGIC[6])));
+            }
+            return Err(invalid("not a supported query cache"));
+        }
         let version = u32::from_le_bytes(read_array(&mut cache)?);
         crate::check_schema_version(version).map_err(invalid)?;
         let offset = u64::from_le_bytes(read_array(&mut cache)?);
@@ -87,8 +93,9 @@ impl Snapshot {
         let (size, bytes) = bytes.split_first_chunk().ok_or_else(|| invalid("missing query directory size"))?;
         let json_size = usize::try_from(u64::from_le_bytes(*size)).map_err(invalid)?;
         let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
-        let Directory { header, annotations, objects, selectors, stats } = serde_json::from_slice(json)?;
-        if version != source_version || header != source_header {
+        let Directory { header: cache_header, annotations, objects, selectors, stats } = serde_json::from_slice(json)?;
+        source_header.semantic_contract.validate().map_err(invalid)?;
+        if version != source_version || cache_header.semantic_contract != source_header.semantic_contract {
             return Err(invalid("query cache directory header disagrees with source archive"));
         }
         selectors.validate().map_err(invalid)?;
@@ -105,7 +112,7 @@ impl Snapshot {
             Ok(Row { end, digest: digest.try_into().expect("fixed record digest size") })
         }).collect::<io::Result<_>>()?;
         if previous != offset { return Err(invalid("query body extents do not reach the directory")); }
-        let index = Index { header, annotations, objects, version, ..Default::default() };
+        let index = Index { header: source_header, annotations, objects, version, ..Default::default() };
         Ok(Self { index, stats, selectors, rows, cache, archive, archive_digest, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
     }
 
@@ -246,7 +253,7 @@ mod tests {
         let source = dir.path().join("archive");
         let cache = dir.path().join("cache");
         let index = Index {
-            header: Header { sha1: "a".repeat(40), isa: "x86".into(), abi: "win64".into(), view: "canonical".into(), contracts: vec![] },
+            header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()), contracts: vec![] },
             ..Default::default()
         };
         index.write(File::create(&source)?)?;
@@ -266,13 +273,13 @@ mod tests {
         let source = dir.path().join("archive");
         let cache = dir.path().join("cache");
         let mut index = Index {
-            header: Header { sha1: "a".repeat(40), isa: "x86".into(), abi: "win64".into(), view: "canonical".into(), contracts: vec![] },
+            header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()), contracts: vec![] },
             ..Default::default()
         };
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
-        index.header.contracts.push("different contract".into());
+        index.header.semantic_contract.assumptions.assume_aligned_loads = true;
         write_snapshot(index, digest(&archive), &mut File::create(&cache)?)?;
         let error = WorkspaceSession::open_with_cache(&source, &cache).err().expect("mismatched header rejected");
         assert!(error.contains("directory header disagrees with source archive"), "{error}");
@@ -285,7 +292,7 @@ mod tests {
         let source = dir.path().join("archive");
         let cache = dir.path().join("cache");
         let index = Index {
-            header: Header { sha1: "a".repeat(40), isa: "x86".into(), abi: "win64".into(), view: "canonical".into(), contracts: vec![] },
+            header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()), contracts: vec![] },
             functions: vec![FunctionSummary { entry: ir_analysis::Pc(0, 0x1000), name: "entry".into(), ..Default::default() }],
             ..Default::default()
         };

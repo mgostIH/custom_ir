@@ -124,7 +124,7 @@ fn thumb_jump_table_keeps_the_bounded_biased_selector_and_true_origin() -> Resul
         isa: "gba",
         abi_name: "AAPCS",
         abi: &AAPCS,
-        image: Image { origin: "offline fixture", digest: None, mappings: &[], readonly },
+        image: Image { placement: ir_index::ImagePlacement::Unmapped, origin: "offline fixture", digest: None, mappings: &[], readonly },
         discovery: &discovery,
         view: IrView::Canonical,
         functions: &discovery.functions,

@@ -15,7 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// the importer: to `window` and up, in the same order. The image's own
 /// addresses are one range; the windows its own linked libraries took are
 /// others. Other addresses (absolute device or system ones) stay put.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Placement {
     pub start: u64,
     pub end: u64,
@@ -67,6 +68,8 @@ pub struct ExportSummary {
 #[serde(deny_unknown_fields)]
 struct WireEffects {
     register_inputs: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    direct_inputs: Vec<u16>,
     raw_register_inputs: Vec<u16>,
     register_outputs: Vec<u16>,
     must_write_regs: Vec<u16>,
@@ -77,7 +80,7 @@ struct WireEffects {
     fixed_return: Option<(bool, Option<[bool; 3]>)>,
     memory_reads: Vec<WireRegion>,
     memory_writes: Vec<WireRegion>,
-    /// Set flags by name, sorted.
+    /// Set flags by name, in wire order.
     flags: Vec<String>,
     /// Old exports did not distinguish an empty witness set from a withheld one.
     #[serde(default = "previously_withheld")]
@@ -231,23 +234,28 @@ struct WireReturns {
     never: bool,
 }
 
-const FLAGS: [&str; 19] = [
-    "unresolved_indirect", "device_read", "device_write", "trap", "barrier", "read_input", "trap_resumes",
-    "unknown_call", "unknown_memory_read", "unknown_memory_write", "register_observer", "can_return",
-    "nested_saved_clobber", "guarded", "range_specialized", "declared", "proved_receipt",
-    "normal_return_only",
-    "may_retire",
-];
+macro_rules! effect_flags {
+    ($($flag:ident),+ $(,)?) => {
+        fn export_flags(effects: &Effects) -> Vec<String> {
+            [$( (stringify!($flag), effects.$flag) ),+].into_iter()
+                .filter(|&(_, set)| set).map(|(name, _)| name.to_owned()).collect()
+        }
 
-fn flags(e: &mut Effects) -> [&mut bool; 19] {
-    [
-        &mut e.unresolved_indirect, &mut e.device_read, &mut e.device_write, &mut e.trap, &mut e.barrier,
-        &mut e.read_input, &mut e.trap_resumes, &mut e.unknown_call, &mut e.unknown_memory_read,
-        &mut e.unknown_memory_write, &mut e.register_observer, &mut e.can_return, &mut e.nested_saved_clobber,
-        &mut e.guarded, &mut e.range_specialized, &mut e.declared, &mut e.proved_receipt,
-        &mut e.normal_return_only,
-        &mut e.may_retire,
-    ]
+        fn import_flag(effects: &mut Effects, name: &str) -> Result<(), String> {
+            match name {
+                $(stringify!($flag) => effects.$flag = true,)+
+                _ => return Err(format!("an exported summary sets an unknown flag {name:?}")),
+            }
+            Ok(())
+        }
+    };
+}
+
+effect_flags! {
+    unresolved_indirect, device_read, device_write, trap, barrier, read_input, trap_resumes,
+    unknown_call, unknown_memory_read, unknown_memory_write, register_observer, can_return,
+    nested_saved_clobber, guarded, range_specialized, declared, proved_receipt, normal_return_only,
+    may_retire, host_observer, register_inputs_open,
 }
 
 fn regs(set: &BTreeSet<RegId>) -> Vec<u16> {
@@ -522,14 +530,13 @@ impl ExportSummary {
     /// value no wire form describes (wider than a word) is left out, which
     /// leaves it unconstrained.
     pub fn new(effects: &Effects, scheme: &Scheme) -> Self {
-        let mut copy = effects.clone();
-        let set: Vec<String> = FLAGS.iter().zip(flags(&mut copy)).filter(|(_, flag)| **flag).map(|(name, _)| (*name).to_owned()).collect();
         let regions = |regions: &BTreeSet<MemoryRegion>| regions.iter()
             .filter(|r| !matches!(r.base, RegionBase::Fresh(_))).map(WireRegion::new).collect();
         let returns = scheme.return_values();
         Self {
             effects: WireEffects {
                 register_inputs: regs(&effects.register_inputs),
+                direct_inputs: regs(&effects.direct_inputs),
                 raw_register_inputs: regs(&effects.raw_register_inputs),
                 register_outputs: regs(&effects.register_outputs),
                 must_write_regs: regs(&effects.must_write_regs),
@@ -540,7 +547,7 @@ impl ExportSummary {
                 fixed_return: effects.fixed_return.map(|fixed| (fixed.bit, fixed.bounded.map(|(a, b, c)| [a, b, c]))),
                 memory_reads: regions(&effects.memory_reads),
                 memory_writes: regions(&effects.memory_writes),
-                flags: set,
+                flags: export_flags(effects),
                 unknown_causes: effects.unknown_causes,
                 parameter_accesses_withheld: effects.parameter_accesses_truncated || !effects.parameter_accesses.is_empty(),
                 return_origins: effects.return_origins.iter()
@@ -585,7 +592,8 @@ impl ExportSummary {
         interface.declared_noreturn = declared_noreturn;
         Some(Self {
             effects: WireEffects {
-                flags: ["unknown_call", "unknown_memory_read", "unknown_memory_write", "can_return", "declared"]
+                flags: ["unknown_call", "unknown_memory_read", "unknown_memory_write", "can_return", "declared",
+                    "host_observer", "register_inputs_open"]
                     .into_iter().filter(|&flag| !declared_noreturn || flag != "can_return").map(str::to_owned).collect(),
                 unknown_causes,
                 ..WireEffects::default()
@@ -602,8 +610,15 @@ impl ExportSummary {
             || self.returns.remainder_claims.iter().any(|claim| claim.scoped.basis.depends_on_declarations)
     }
 
-    /// Validate the scoped part of an export without binding it into an image.
-    pub fn validate_remainder_claims(&self) -> Result<(), String> {
+    /// Validate the register observations and scoped claims without binding an image.
+    pub fn validate(&self) -> Result<(), String> {
+        let wire = &self.effects;
+        if !wire.direct_inputs.is_empty() && (!wire.direct_inputs.is_sorted_by(|a, b| a < b)
+            || !wire.register_inputs.is_sorted()
+            || wire.direct_inputs.iter().any(|reg| wire.register_inputs.binary_search(reg).is_err()))
+        {
+            return Err("invalid direct inputs in linked summary".into());
+        }
         let returns = &self.returns;
         if !returns.remainder_claims.is_empty() && (returns.never || self.interface.unmodeled
             || !returns.remainder_claims.is_sorted_by(|a, b| a.register < b.register)
@@ -631,11 +646,12 @@ impl ExportSummary {
     /// exporting image. As with other machine summaries the caller must use
     /// the exporter's ABI and analysis contracts.
     pub fn import_with_source(&self, placements: &[Placement], image_sha1: Option<&str>) -> Result<(Effects, Scheme), String> {
-        self.validate_remainder_claims()?;
+        self.validate()?;
         let placement = Places(placements);
         let wire = &self.effects;
         let mut effects = Effects {
             register_inputs: reg_set(&wire.register_inputs),
+            direct_inputs: reg_set(&wire.direct_inputs),
             raw_register_inputs: reg_set(&wire.raw_register_inputs),
             register_outputs: reg_set(&wire.register_outputs),
             must_write_regs: reg_set(&wire.must_write_regs),
@@ -651,8 +667,7 @@ impl ExportSummary {
             ..Effects::default()
         };
         for name in &wire.flags {
-            let at = FLAGS.iter().position(|flag| flag == name).ok_or_else(|| format!("an exported summary sets an unknown flag {name:?}"))?;
-            *flags(&mut effects)[at] = true;
+            import_flag(&mut effects, name)?;
         }
         let mut dropped = [false; 2];
         for ((wire, regions, unknown, causes), dropped) in [

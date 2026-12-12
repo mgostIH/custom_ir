@@ -22,7 +22,7 @@ impl Fixture {
         let from = Pc(0, 0x1000);
         let to = Pc(0, 0x2000);
         let index = Index {
-            header: Header { sha1: "a".repeat(40), isa: "x86".into(), abi: "sysv".into(), view: "canonical".into(), contracts: vec![] },
+            header: Header { semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "x86", "sysv", Default::default()), contracts: vec![] },
             functions: vec![
                 FunctionSummary { entry: from, name: "root with space".into(), blocks: 1, ops: 2,
                     calls: vec![CallEdge { target: to, kind: EdgeKind::Direct, source: from, reads: Some(vec![]), location: None, args: Vec::new() }], ..Default::default() },

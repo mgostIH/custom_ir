@@ -391,7 +391,7 @@ impl Index {
     /// and object labels. Only the raw name is used in the stable identifier.
     pub(super) fn find(&self, names: &Names<'_>, pattern: &str, json: bool, out: &mut impl Write) -> io::Result<()> {
         let needle = pattern.to_lowercase();
-        let rtti_truncated = self.header.contracts.iter().any(|note| note == crate::whole::rtti::TRUNCATED_NOTE);
+        let rtti_truncated = self.header.semantic_contract.assumptions.rtti_catalog_truncated;
         let hit = |name: &str| name.to_lowercase().contains(&needle);
         let functions = names.indexed_functions();
         let mut entries = BTreeMap::new();

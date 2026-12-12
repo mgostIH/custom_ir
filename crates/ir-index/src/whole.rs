@@ -7,7 +7,7 @@ pub use codeptr::IndirectProfile;
 mod record;
 mod reuse;
 pub mod rtti;
-pub use reuse::SccRecord;
+pub use reuse::{ReuseMisses, SccRecord};
 mod schedule;
 #[cfg(test)]
 mod tests;
@@ -161,12 +161,11 @@ pub struct RunProfile {
     pub indirect: codeptr::IndirectProfile,
     /// Components an earlier build's records stood in for (`--reuse-index`).
     pub reused_sccs: usize,
-    /// Components analyzed in this build.
+    /// Components handled without replay, including catalog failures.
     pub reanalyzed_sccs: usize,
-    /// The records could not be used without risking another result than a
-    /// build without them gives, which this build then was: the earlier
-    /// build evicted type variants or ran out of trampoline evaluations, or
-    /// this one might have.
+    pub reuse_misses: ReuseMisses,
+    /// Replay was declined because the shared trampoline evaluation budget or
+    /// an older build's type-variant eviction could change the result.
     pub reuse_fallback: bool,
     /// Worker threads that analyzed components (`--jobs`); not part of the index.
     pub jobs: usize,
@@ -251,6 +250,7 @@ pub struct RunProfile {
 impl RunProfile {
     /// The separate PE leaf pass analyzes new bodies without changing the catalog's roots or joins.
     pub fn absorb_leaf_pass(&mut self, mut other: Self) {
+        self.reuse_fallback |= other.reuse_fallback;
         self.discovery_lift_us += other.discovery_lift_us;
         self.abstract_analysis_us += other.abstract_analysis_us;
         self.retypd_us += other.retypd_us;
@@ -267,6 +267,7 @@ impl RunProfile {
     fn absorb(&mut self, other: Self) {
         self.reused_sccs += other.reused_sccs;
         self.reanalyzed_sccs += other.reanalyzed_sccs;
+        self.reuse_misses.absorb(other.reuse_misses);
         self.kernel_solve_us += other.kernel_solve_us;
         self.rule_setup_us += other.rule_setup_us;
         self.variance_closure_us += other.variance_closure_us;
@@ -494,6 +495,7 @@ impl CatalogEntry {
         self.wire.failure = Some(why);
         // A failed function certifies no register value and describes no body.
         self.wire.returns.clear();
+        self.wire.direct_inputs.clear();
         self.wire.returns_mode = None;
         self.wire.return_origins.clear();
         self.wire.return_remainders.clear();
@@ -508,6 +510,7 @@ impl CatalogEntry {
         (self.wire.unmodeled, self.wire.unmodeled_here) = (false, false);
         self.wire.local_unresolved = true;
         self.wire.effects.unknown_call = true;
+        self.wire.effects.host_observer = true;
         self.wire.effects.unknown_read = true;
         self.wire.effects.unknown_write = true;
     }
@@ -1169,28 +1172,19 @@ pub const LINKED_LIBRARY_CONTRACT: &str =
      in a window of their own; rows marked linked-library hold only if those indexes describe the libraries the process \
      loads";
 
-/// The wording index versions 14 and 15 wrote for [`LINKED_LIBRARY_CONTRACT`].
-/// Version 15 indexes carrying it may still hold structural imports.
-pub const LEGACY_LINKED_LIBRARY_CONTRACT: &str =
-    "linked libraries: a call bound to a linked library's export takes the summary that library's index exports (its \
-     memory and register effects and return values; no type constraints), with the library's own addresses in a window \
-     of their own; rows marked linked-library hold only if those indexes describe the libraries the process loads";
-
-/// Either wording of the linked-library header contract.
-pub fn is_linked_library_contract(line: &str) -> bool {
-    line == LINKED_LIBRARY_CONTRACT || line == LEGACY_LINKED_LIBRARY_CONTRACT
-}
-
 /// Begins the header line naming one linked library ([`LinkedLibrary`]).
 pub const LINKED_LIBRARY_PREFIX: &str = "linked library ";
 
 /// One library whose exports an index's calls take: its name, the digest
 /// of its image, how many imports were bound to its exports, and where its
 /// own addresses `[start, end)` went: to `window` and up.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinkedLibrary {
     pub name: String,
     pub sha1: String,
+    pub exports_sha256: String,
+    pub declared: bool,
     pub bound: usize,
     pub placement: effects::Placement,
 }
@@ -1202,21 +1196,16 @@ impl LinkedLibrary {
         format!("{}: SHA-1 {} ({} imports bound) at {window:#x} from {start:#x}..{end:#x}", self.name, self.sha1, self.bound)
     }
 
-    pub fn parse(line: &str) -> Result<Self, String> {
-        let malformed = || "expected `NAME: SHA-1 HEX (N imports bound) at WINDOW from START..END`".to_owned();
-        let (name, rest) = line.rsplit_once(": SHA-1 ").ok_or_else(malformed)?;
-        let (sha1, rest) = rest.split_once(" (").ok_or_else(malformed)?;
-        let (bound, rest) = rest.split_once(" imports bound) at ").ok_or_else(malformed)?;
-        let (window, rest) = rest.split_once(" from ").ok_or_else(malformed)?;
-        let (start, end) = rest.split_once("..").ok_or_else(malformed)?;
-        let hex = |text: &str| text.strip_prefix("0x").and_then(|digits| u64::from_str_radix(digits, 16).ok()).ok_or_else(malformed);
-        let placement = effects::Placement { start: hex(start)?, end: hex(end)?, window: hex(window)? };
-        if name.is_empty() || sha1.len() != 40 || !sha1.bytes().all(|b| b.is_ascii_hexdigit()) || placement.start >= placement.end
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let placement = self.placement;
+        if self.name.is_empty() || !crate::is_sha1(&self.sha1)
+            || self.exports_sha256.len() != 64 || !self.exports_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || placement.start >= placement.end
             || placement.window.checked_add(placement.end - placement.start).is_none()
         {
-            return Err(malformed());
+            return Err("invalid linked-library identity or placement".into());
         }
-        Ok(Self { name: name.into(), sha1: sha1.into(), bound: bound.parse().map_err(|_| malformed())?, placement })
+        Ok(())
     }
 }
 
@@ -1277,8 +1266,9 @@ pub struct BuildOptions<'a> {
     /// The digests cover the ABI's data, not its callbacks (code-pointer
     /// decoding, literal pools): the fingerprint must name the ABI.
     pub reusable: Option<&'a str>,
-    /// An earlier build's records: a component whose digest one holds is not
-    /// analyzed again (see `reuse`). Implies recording under its fingerprint.
+    /// An earlier build's records. If `reusable` is also set, its fingerprint
+    /// must match before any record can replay. Otherwise use this table's
+    /// fingerprint for new records.
     pub reuse: Option<&'a crate::ReuseTable>,
     /// Worker threads for component analysis; 0 or 1 analyzes them on one.
     /// The rows, records and exports do not depend on it.
@@ -1344,9 +1334,8 @@ pub struct Products {
     pub schedule: String,
 }
 
-/// Set when a build with an earlier build's records cannot rule out that a
-/// build without them would evict a type variant, so would differ.
-const REUSE_FALLBACK: &str = "reuse: a build without the records might evict type variants";
+/// Replay could not prove that the shared trampoline budget was sufficient.
+const REUSE_FALLBACK: &str = "reuse: a build without the records might exhaust the trampoline evaluation budget";
 
 /// Set when a parallel build refused trampoline evaluations: which ones
 /// depended on its schedule, so the serial build replaces it.
@@ -1375,23 +1364,14 @@ pub fn build_products(
     limits: Limits,
     options: BuildOptions<'_>,
     seed_code: Option<&dyn Fn(Address) -> bool>,
-    mut load: impl FnMut(Address) -> Result<Discovery, String>,
+    load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile, Products), String> {
     if seed_code.is_some() && readonly.is_empty() {
         return Err("parameter-table seeding requires admitted immutable data".into());
     }
     let mut products = Products::default();
-    match build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), seed_code, None, Some(&mut products), &mut load) {
-        Err(error) if error == REUSE_FALLBACK => {
-            let fingerprint = options.reuse.map(|table| table.fingerprint.as_str());
-            let cold = BuildOptions { reuse: None, reusable: options.reusable.or(fingerprint), ..options };
-            let mut products = Products::default();
-            let (rows, mut profile) = build_cached(entries, abi, readonly, limits, cold, cache::Cache::new(options.cache), seed_code, None, Some(&mut products), &mut load)?;
-            profile.reuse_fallback = true;
-            Ok((rows, profile, products))
-        }
-        built => built.map(|(rows, profile)| (rows, profile, products)),
-    }
+    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), seed_code, None, Some(&mut products), load)
+        .map(|(rows, profile)| (rows, profile, products))
 }
 
 /// Receives an analyzed function and the effect summary its row is recorded from.
@@ -1432,32 +1412,44 @@ pub fn build_with_parameter_table_seeds(
     build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), Some(in_code), None, None, load)
 }
 
-/// [`build_once`], replaced by the serial build where a parallel build's
-/// result could have depended on its schedule.
+/// [`build_once`], retried without replay or serially if the first build
+/// cannot prove its result independent of the shared evaluation budget.
 #[allow(clippy::too_many_arguments)]
 fn build_cached(
     entries: &BTreeMap<Address, String>,
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
     limits: Limits,
-    options: BuildOptions<'_>,
+    mut options: BuildOptions<'_>,
     cache: cache::Cache,
     seed_code: Option<&dyn Fn(Address) -> bool>,
     mut audit: Option<&mut Audit<'_>>,
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    match build_once(entries, abi, readonly, limits, options, cache, seed_code, audit.as_deref_mut(), products.as_deref_mut(), &mut load) {
-        Err(error) if error == SERIAL_RERUN => {
-            if let Some(products) = products.as_deref_mut() {
-                *products = Products::default();
+    let mut first_cache = Some(cache);
+    let mut allow_replay = true;
+    let mut parallel_fallback = false;
+    loop {
+        let cache = first_cache.take().unwrap_or_else(|| cache::Cache::new(options.cache));
+        match build_once(entries, abi, readonly, limits, options, cache, seed_code, allow_replay,
+            audit.as_deref_mut(), products.as_deref_mut(), &mut load)
+        {
+            Err(error) if error == REUSE_FALLBACK && allow_replay => allow_replay = false,
+            Err(error) if error == SERIAL_RERUN && options.jobs > 1 => {
+                options.jobs = 1;
+                parallel_fallback = true;
             }
-            let serial = BuildOptions { jobs: 1, ..options };
-            let (rows, mut profile) = build_once(entries, abi, readonly, limits, serial, cache::Cache::new(options.cache), seed_code, audit, products, &mut load)?;
-            profile.parallel_fallback = true;
-            Ok((rows, profile))
+            Ok((rows, mut profile)) => {
+                profile.reuse_fallback |= !allow_replay;
+                profile.parallel_fallback = parallel_fallback;
+                return Ok((rows, profile));
+            }
+            Err(error) => return Err(error),
         }
-        built => built,
+        if let Some(products) = products.as_deref_mut() {
+            *products = Products::default();
+        }
     }
 }
 
@@ -1470,6 +1462,7 @@ fn build_once(
     options: BuildOptions<'_>,
     cache: cache::Cache,
     seed_code: Option<&dyn Fn(Address) -> bool>,
+    allow_replay: bool,
     audit: Option<&mut Audit<'_>>,
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
@@ -1718,81 +1711,101 @@ fn build_once(
     let digests = match fingerprint {
         Some(fingerprint) => {
             use std::fmt::Write as _;
-            // Variants live as long as their generic scheme: a caller finds every
-            // variant its callee built, whatever else ran before it.
-            let mut global = format!(
-                "{fingerprint}\nvariants: scheme lifetime\nreference witnesses: local operands only\ncallback joins: path-specific call and spill premises\nentry receivers: separate register and vptr preservation\nopaque entry-register observations; bounded register joins and call premises; metered register CFG edges\nsection ceiling for signed table projections plus prefix corroboration; interpreter-backed or non-executable 4KiB zero-page DSO RELRO with byte exclusions and lazy PLT binding; ABI frame coordinates; edge-proportional value budget\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
-                 {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
-                abi.stack_pointer, abi.program_counter, abi.stack_alignment, abi.call_return_stack_adjust, abi.call_stack_home,
-                abi.pointer_width, abi.pointer_displacement, abi.return_address, abi.args, abi.results, abi.callee_saved,
-                abi.fp_args, abi.fp_results, abi.arg_banks,
-            ).into_bytes();
-            global.extend(serde_json::to_vec(&(data_ranges, object_bases)).map_err(|e| e.to_string())?);
-            for (base, data) in readonly {
-                global.extend(base.to_le_bytes());
-                global.extend((data.len() as u64).to_le_bytes());
-                global.extend_from_slice(data);
-            }
-            if let Some(data) = initial_data {
-                // Initializer joins can consume trampoline evaluations after
-                // components finish; do not replay a different join budget.
-                global.extend(b"\nwritable initializer ranges\n");
-                for &(base, bytes) in data.ranges() {
-                    global.extend(base.to_le_bytes());
-                    global.extend((bytes.len() as u64).to_le_bytes());
-                    global.extend(arch_common::image_sha1(bytes));
+            let contract = reuse::hex_sha1(format!(
+                "{fingerprint}\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
+                 {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
+                abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
+                abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,
+                abi.return_address, abi.args, abi.results, abi.callee_saved, abi.fp_args, abi.fp_results, abi.arg_banks,
+            ).as_bytes());
+            // These inputs are shared by all regions. Hash the normalized
+            // byte ranges that analysis actually sees, not the caller's ordering.
+            let mut evidence = format!("{addresses:?}\n{rejected_seeds:?}\n{trampolines:?}\n{}", leaf_vtables.is_some()).into_bytes();
+            serde_json::to_writer(&mut evidence, &(data_ranges, object_bases.filter(|bases| !bases.is_empty()), linked_tables))
+                .map_err(|e| e.to_string())?;
+            for ranges in [image, initial_data] {
+                let ranges = ranges.map_or(&[][..], ReadOnlyImage::ranges);
+                evidence.extend((ranges.len() as u64).to_le_bytes());
+                for &(base, bytes) in ranges {
+                    evidence.extend(base.to_le_bytes());
+                    evidence.extend((bytes.len() as u64).to_le_bytes());
+                    evidence.extend(arch_common::image_sha1(bytes));
                 }
             }
-            if !linked_tables.is_empty() {
-                global.extend(serde_json::to_vec(linked_tables).map_err(|e| e.to_string())?);
-            }
-            global.extend(format!("{addresses:?}\n{rejected_seeds:?} {seeded}\n{trampolines:?}\n{dead_transfers:?}\n").into_bytes());
-            if let Some(bounds) = proved_return_bounds {
-                global.extend(format!("{bounds:?}\n").into_bytes());
-            }
-            let global = reuse::hex_sha1(&global);
-            let mut digests: Vec<String> = Vec::with_capacity(components.len());
+            let global_evidence = reuse::hex_sha1(&evidence);
+            let mut digests: Vec<(reuse::InputDigests, String)> = Vec::with_capacity(components.len());
+            let (mut body, mut declaration, mut callee, mut specialization) =
+                (String::new(), String::new(), String::new(), String::new());
+            let mut evidence = String::new();
+            let mut sorted = Vec::new();
             for (id, members) in components.iter().enumerate() {
-                let mut text = format!("{global}\n");
-                let mut sorted = members.clone();
+                let _ = writeln!(evidence, "{global_evidence}");
+                sorted.clear();
+                sorted.extend(members.iter().copied());
                 sorted.sort_unstable();
                 for &i in &sorted {
                     let (a, item) = (addresses[i], &catalog[i]);
-                    let wire = serde_json::to_string(&item.wire).map_err(|e| e.to_string())?;
-                    let located: Vec<_> = item.edges.iter().map(|edge| (edge.site, &edge.wire)).collect();
-                    // The variants its callers' plan admits, and the effect
-                    // variants it may build for their requests: callers that
-                    // share a callee compete for them, so they are part of
-                    // what it exports.
-                    let admitted: Vec<Key> = demands[i].requests().collect();
-                    let _ = writeln!(text, "member {a:?} {:?} {wire} {located:?} {:?} {:?} {:?} {:?} {:?} {admitted:?} {} {} {} {}",
-                        item.content, item.direct, item.dead, through[i], item.trampoline, item.code_discovery, needed[i] != 0,
-                        exports.is_some_and(|set| set.contains(&a)), declared_body(&a).is_some(), proved_body(&a).is_some());
-                    if let Some(op) = declared_allocators.and_then(|m| m.get(&a)) {
-                        let _ = writeln!(text, "declared lifetime operation: {op:?}");
+                    let declared = declared_body(&a).is_some();
+                    let receipt = proved_body(&a).is_some();
+                    if declared || receipt {
+                        let op = declared_allocators.filter(|_| declared).and_then(|m| m.get(&a));
+                        let _ = writeln!(declaration, "{a:?} {declared} {receipt} {:?} {op:?}", item.content);
+                    } else {
+                        let _ = writeln!(body, "{a:?} {:?}", item.content);
                     }
-                    for &(_, target) in item.direct.iter().filter(|(_, target)| !indices.contains_key(target)) {
+                    let wire = serde_json::to_string(&item.wire).map_err(|e| e.to_string())?;
+                    let _ = writeln!(evidence, "member {a:?} {wire} {:?} {:?} {:?} {:?} {:?} {} {} {}",
+                        item.direct, item.dead, through[i], item.trampoline, item.code_discovery,
+                        item.missing_register_paths, needed[i] != 0, exports.is_some_and(|set| set.contains(&a)));
+                    for edge in &item.edges {
+                        let _ = writeln!(evidence, "{:?} {:?}", edge.site, edge.wire);
+                    }
+                    // Incoming requests affect the variants it publishes.
+                    let _ = write!(specialization, "{a:?} {}", demands[i].candidate());
+                    for key in demands[i].requests() {
+                        let _ = write!(specialization, " {key:?}");
+                    }
+                    specialization.push('\n');
+                    for &(_, target) in &item.direct {
+                        if let Some(bound) = proved_return_bounds.and_then(|bounds| bounds.get(&target)) {
+                            let _ = writeln!(declaration, "return bound {target:?} {bound:?}");
+                        }
+                        if indices.contains_key(&target) { continue; }
                         let _ = match linked.and_then(|bound| bound.get(&target)) {
                             Some((summary, places)) => {
                                 let summary = serde_json::to_string(summary).map_err(|e| e.to_string())?;
-                                writeln!(text, "linked {target:?} {summary} {places:?} {:?}", linked_source(target))
+                                writeln!(callee, "linked {target:?} {summary} {places:?} {:?}", linked_source(target))
                             }
-                            None => writeln!(text, "external {target:?}"),
+                            None => writeln!(callee, "external {target:?}"),
                         };
                     }
                 }
-                for &callee in &component_callees[id] {
-                    let _ = writeln!(text, "callee {}", digests[callee]);
+                for &dependency in &component_callees[id] {
+                    let _ = writeln!(callee, "callee {}", digests[dependency].1);
                 }
                 // The variants its callees built stay resident while it is analyzed.
                 let callees: BTreeSet<usize> = sorted.iter().flat_map(|&i| &edges[i]).copied().filter(|&j| component[j] != id).collect();
                 for j in callees {
                     let resident: Vec<Key> = demands[j].keys().collect();
                     if !resident.is_empty() {
-                        let _ = writeln!(text, "resident {:?} {resident:?}", addresses[j]);
+                        let _ = writeln!(specialization, "resident {:?} {resident:?}", addresses[j]);
                     }
                 }
-                digests.push(reuse::hex_sha1(text.as_bytes()));
+                let inputs = reuse::InputDigests {
+                    body: reuse::hex_sha1(body.as_bytes()),
+                    contract: contract.clone(),
+                    declaration: reuse::hex_sha1(declaration.as_bytes()),
+                    callee: reuse::hex_sha1(callee.as_bytes()),
+                    specialization: reuse::hex_sha1(specialization.as_bytes()),
+                    evidence: reuse::hex_sha1(evidence.as_bytes()),
+                };
+                let digest = inputs.digest();
+                digests.push((inputs, digest));
+                body.clear();
+                declaration.clear();
+                callee.clear();
+                specialization.clear();
+                evidence.clear();
             }
             digests
         }
@@ -1800,31 +1813,63 @@ fn build_once(
     };
     // Every component's digest in analysis order, failed ones too: two
     // builds with the same schedule analyze the same inputs in the same order.
-    let schedule = fingerprint.map(|_| reuse::hex_sha1(digests.join("\n").as_bytes()));
-    // A component nothing analyzes (all its members failed before analysis) needs no record.
-    let analyzable: Vec<bool> = components.iter().map(|members| members.iter().any(|&i| catalog[i].wire.failure.is_none())).collect();
-    let old: BTreeMap<&str, &SccRecord> = reuse.iter().flat_map(|table| &table.components).map(|record| (record.digest.as_str(), record)).collect();
-    let known: Vec<bool> = digests.iter().zip(&analyzable).map(|(digest, &analyzable)| !analyzable || old.contains_key(digest.as_str())).collect();
-    let mut again = if reuse.is_some() { reuse::analyzed_again(&known, &component_callees) } else { vec![true; components.len()] };
-    let analyzing = again.iter().zip(&analyzable).any(|(&again, &analyzable)| again && analyzable);
-    let mut replaying = again.iter().zip(&analyzable).any(|(&again, &analyzable)| !again && analyzable);
-    let mut replayed: Vec<&SccRecord> = digests.iter().zip(&again).zip(&analyzable)
-        .filter(|((_, again), analyzable)| !**again && **analyzable).map(|((digest, _), _)| old[digest.as_str()]).collect();
-    // Every record replays, nothing is analyzed, and the schedule is the
-    // earlier one's: this is the build that wrote the records.
-    let same_build = !analyzing && replayed.len() == old.len() && reuse.is_some_and(|table| Some(&table.schedule) == schedule.as_ref());
-    // An earlier build that evicted type variants left rows resting on which
-    // variants their calls found resident: another build may not find the
-    // same ones. An earlier build that ran out of trampoline evaluations left
-    // code-pointer facts resting on the order it spent them in: none of it
-    // replays.
-    let declined = replaying && reuse.is_some_and(|table| table.evaluations_refused || table.evicted && !same_build);
-    if declined {
-        again.fill(true);
-        replaying = false;
-        replayed.clear();
+    let schedule = fingerprint.map(|_| {
+        let text: String = digests.iter().map(|(_, digest)| digest.as_str()).collect();
+        reuse::hex_sha1(text.as_bytes())
+    });
+    use reuse::Miss;
+    let mut plan = match reuse {
+        None => vec![Err(Miss::Unavailable); components.len()],
+        Some(old) if Some(old.fingerprint.as_str()) != fingerprint => vec![Err(Miss::Contract); components.len()],
+        Some(old) => {
+            // A changed input digest cannot be used to find the old record.
+            // Match on the stable, sorted entries actually analyzed instead.
+            let by_entry: BTreeMap<_, _> = old.components.iter()
+                .filter_map(|record| Some((record.entries().next()?, record))).collect();
+            let mut ordered = Vec::new();
+            components.iter().zip(&digests).map(|(members, (inputs, digest))| {
+                ordered.clear();
+                ordered.extend(members.iter().copied().filter(|&i| catalog[i].wire.failure.is_none()));
+                ordered.sort_unstable();
+                let first = *ordered.first().ok_or(Miss::Unavailable)?;
+                let record = *by_entry.get(&Pc::from(addresses[first])).ok_or(Miss::Unavailable)?;
+                if !record.entries().eq(ordered.iter().map(|&i| Pc::from(addresses[i]))) {
+                    return Err(Miss::Unavailable);
+                }
+                record.compare(inputs, digest)
+            }).collect()
+        }
+    };
+    // Analyzed callers need live callee summaries, which replay does not
+    // publish. Propagate that requirement only through members that run.
+    for (id, members) in components.iter().enumerate().rev() {
+        if plan[id].is_ok() { continue; }
+        for &i in members.iter().filter(|&&i| catalog[i].wire.failure.is_none()) {
+            for &j in &edges[i] {
+                if component[j] != id && plan[component[j]].is_ok() {
+                    plan[component[j]] = Err(Miss::Unavailable);
+                }
+            }
+        }
     }
-    let replayed_lookups = replayed.iter().fold(0usize, |sum, record| sum.saturating_add(record.trampoline_lookups));
+    let (replayed_count, mut replayed_lookups) = plan.iter().filter_map(|decision| decision.as_ref().ok())
+        .fold((0, 0usize), |(count, lookups), record| (count + 1, lookups.saturating_add(record.trampoline_lookups)));
+    let mut replaying = replayed_count != 0;
+    let same_build = reuse.is_some_and(|table| replayed_count == table.components.len()
+        && replayed_count == components.iter().filter(|members| members.iter().any(|&i| catalog[i].wire.failure.is_none())).count()
+        && Some(&table.schedule) == schedule.as_ref());
+    // Evictions or refused evaluations can make a record depend on the
+    // old run's order rather than just on the component's inputs.
+    let declined = replaying && reuse.is_some_and(|table| table.evaluations_refused || table.evicted && !same_build);
+    if declined || !allow_replay {
+        for decision in &mut plan {
+            if decision.is_ok() {
+                *decision = Err(Miss::Unavailable);
+            }
+        }
+        replaying = false;
+        replayed_lookups = 0;
+    }
     let mut records: Vec<SccRecord> = Vec::new();
     let mut cached_exports = BTreeMap::<Address, Option<effects::ExportSummary>>::new();
     let mut shared = Times {
@@ -1903,38 +1948,22 @@ fn build_once(
         members.retain(|&i| catalog[i].wire.failure.is_none());
         if members.is_empty() {
             catalog.restore(&slots);
-            return Ok(ComponentOutput::default());
+            let mut out = ComponentOutput::default();
+            out.profile.reanalyzed_sccs = 1;
+            out.profile.reuse_misses.record(plan[id].expect_err("no record for catalog failures"));
+            return Ok(out);
         }
         members.sort_unstable();
         for &i in &members {
             catalog[i].scc_members = members.len();
         }
         let mut cached_exports = Vec::new();
-        // What the members' calls may bind: their callees' published summaries.
-        let own: BTreeSet<Address> = members.iter().map(|&i| addresses[i]).collect();
-        let callees: BTreeSet<Address> = members.iter()
-            .flat_map(|&i| edges[i].iter().map(|&j| addresses[j]).chain(catalog[i].direct.iter().map(|&(_, a)| a)))
-            .filter(|a| !own.contains(a))
-            .collect();
-        fn published_for<V>(map: &BTreeMap<Address, Arc<V>>, wanted: &BTreeSet<Address>) -> Vec<(Address, Arc<V>)> {
-            wanted.iter().filter_map(|a| Some((*a, Arc::clone(map.get(a)?)))).collect()
-        }
-        let (schemes, imports, footprint_variants) = {
-            let p = schedule::lock(&published);
-            (published_for(&p.schemes, &callees), published_for(&p.imports, &callees), published_for(&p.footprints, &callees))
-        };
-        let schemes: BTreeMap<Address, Scheme> = schemes.into_iter().map(|(a, s)| (a, Scheme::clone(&s))).collect();
-        let imports = imports.into_iter().collect();
-        let footprint_variants = footprint_variants.into_iter().collect();
-        let mut st = Attempt::new(catalog, imports, evaluations.view());
+        let mut st = Attempt::new(catalog, BTreeMap::new(), evaluations.view());
         st.profile.largest_scc = members.len();
-        let replayed = (!again[id]).then(|| old[digests[id].as_str()]);
+        let replayed = plan[id].ok();
         if let Some(record) = replayed {
             // An earlier build analyzed the same inputs: take what it left behind.
             st.profile.reused_sccs += 1;
-            if !record.entries().eq(members.iter().map(|&i| Pc::from(addresses[i]))) {
-                return Err(format!("reuse record {} names other members", record.digest));
-            }
             for (member, &i) in record.members.iter().zip(&members) {
                 let item = &mut st.catalog[i];
                 item.wire = member.row.clone();
@@ -1948,6 +1977,23 @@ fn build_once(
             st.passed = record.passed.iter().map(|p| (p.callee, p.register, p.value, p.place)).collect();
         } else {
             st.profile.reanalyzed_sccs += 1;
+            st.profile.reuse_misses.record(plan[id].expect_err("component is not replayed"));
+            // Only analysis reads live callee summaries; replay uses the record.
+            let own: BTreeSet<Address> = members.iter().map(|&i| addresses[i]).collect();
+            let callees: BTreeSet<Address> = members.iter()
+                .flat_map(|&i| edges[i].iter().map(|&j| addresses[j]).chain(st.catalog[i].direct.iter().map(|&(_, a)| a)))
+                .filter(|a| !own.contains(a))
+                .collect();
+            fn published_for<V>(map: &BTreeMap<Address, Arc<V>>, wanted: &BTreeSet<Address>) -> Vec<(Address, Arc<V>)> {
+                wanted.iter().filter_map(|a| Some((*a, Arc::clone(map.get(a)?)))).collect()
+            }
+            let (schemes, imports, footprint_variants) = {
+                let p = schedule::lock(&published);
+                (published_for(&p.schemes, &callees), published_for(&p.imports, &callees), published_for(&p.footprints, &callees))
+            };
+            let schemes: BTreeMap<Address, Scheme> = schemes.into_iter().map(|(a, s)| (a, Scheme::clone(&s))).collect();
+            st.imports = imports.into_iter().collect();
+            let footprint_variants = footprint_variants.into_iter().collect();
             let resident = reload(&members, &addresses, &mut st.catalog, &mut |entry| reloader.load(entry), &peaks, &cache);
             // One attempt on `members`, changing only `st`. `Ok(None)`: the
             // members' own bodies, reloaded for this attempt.
@@ -2368,7 +2414,8 @@ fn build_once(
         let record = fingerprint.is_some().then(|| Box::new(match replayed {
             Some(record) => record.clone(),
             None => SccRecord {
-                digest: digests[id].clone(),
+                digest: digests[id].1.clone(),
+                inputs: digests[id].0.clone(),
                 members: members.iter().map(|&i| reuse::MemberRecord {
                     row: catalog[i].wire.clone(),
                     edges: catalog[i].edges.iter().map(|edge| (edge.site, edge.wire.clone())).collect(),

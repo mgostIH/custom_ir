@@ -750,6 +750,16 @@ impl Executable {
             .or_else(|| self.unwind.get(&entry.pc).copied().filter(|&length| length != 0))
     }
 
+    pub(crate) fn placement(&self) -> ir_index::ImagePlacement {
+        use ir_index::{ElfPlacement, ImagePlacement, PltGotModel, RelroModel};
+        ImagePlacement::Elf64 {
+            mode: if self.pie { ElfPlacement::PositionIndependent } else { ElfPlacement::Fixed },
+            load_base: self.base,
+            relro: if self.static_relro { RelroModel::ProtectedFullPages } else { RelroModel::NotAssumed },
+            pltgot: PltGotModel::BoundPltMutableResolverSlots,
+        }
+    }
+
     /// The executable's own contract, as an index header records it.
     pub fn origin(&self, assume_default_mxcsr: bool) -> String {
         let placement = if self.pie {

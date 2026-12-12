@@ -118,15 +118,26 @@ impl Image {
         }
     }
 
+    pub(crate) fn placement(&self) -> ir_index::ImagePlacement {
+        use ir_index::{BootMemory, ImagePlacement};
+        match self {
+            Self::Pe(image) => image.placement(),
+            Self::Elf(image) => image.placement(),
+            Self::Real { .. } => ImagePlacement::Cartridge { load_base: gba_image::ROM },
+            Self::N64 { image, .. } => ImagePlacement::MappedBoot { entry: image.entry.pc, memory: BootMemory::Mutable },
+        }
+    }
+
     pub(crate) fn check_index(&self, header: &Header) -> Result<(), String> {
-        let (sha1, target, origin) = match self {
-            Self::Pe(image) => (&image.digest, crate::inspect::target::Target::Win64.identity(), Some(image.origin(false))),
-            Self::Elf(image) => (&image.digest, crate::inspect::target::Target::X86.identity(), Some(image.origin(false))),
-            Self::Real { digest, .. } => (digest, crate::inspect::target::Target::Gba.identity(), None),
-            Self::N64 { digest, .. } => (digest, ("mips", "o32"), None),
+        let target = match self {
+            Self::Pe(_) => crate::inspect::target::Target::Win64.identity(),
+            Self::Elf(_) => crate::inspect::target::Target::X86.identity(),
+            Self::Real { .. } => crate::inspect::target::Target::Gba.identity(),
+            Self::N64 { .. } => ("mips", "o32"),
         };
-        if !sha1.eq_ignore_ascii_case(&header.sha1) || target != (header.isa.as_str(), header.abi.as_str())
-            || origin.is_some_and(|origin| !header.contracts.first().is_some_and(|contract| contract.starts_with(&origin)))
+        let contract = &header.semantic_contract;
+        if !self.digest().eq_ignore_ascii_case(&contract.sha1) || target != (contract.isa.as_str(), contract.abi.as_str())
+            || !self.placement().same_mapping(contract.placement)
         {
             return Err("guest image digest, target or load placement does not match the index".into());
         }

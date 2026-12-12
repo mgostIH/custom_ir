@@ -38,7 +38,7 @@ fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Op
                 "readonly":input.image.readonly.iter().map(|(start, data)| json!({"start":hex(*start),"length":data.len()})).collect::<Vec<_>>(),
                 "mappings":input.image.mappings.iter().map(|mapping|json!({"address":address(mapping.guest),"file_offset":mapping.file_offset,"length":mapping.len})).collect::<Vec<_>>()},
             "assume_aligned_loads":input.supplements.assume_aligned_loads,
-            "assume_default_mxcsr":input.image.origin.contains("assumes default MXCSR controls"),
+            "assume_default_mxcsr":input.supplements.assume_default_mxcsr == ir_index::MxcsrAssumption::DefaultControlsAtOpSites,
             "declared":input.supplements.declared_contracts,
             "proved_receipt":input.supplements.proved_receipt_contracts,
             "summary_projection":input.supplements.summary.map(|log|json!({

@@ -299,7 +299,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 data_end: &|base, stop| image.table_data_end(base, stop),
             };
             run_loaded(out, options, Loaded {
-                kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
+                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
@@ -356,7 +356,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 ordinal: match import.name { pe::ImportName::Ordinal(n) => Some(u32::from(n)), pe::ImportName::Name(_) => None },
             }).collect();
             run_loaded(out, options, Loaded {
-                kind, image: Image { origin: &origin, digest: Some(&image.digest), mappings: &mappings, readonly: &readonly },
+                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,
                 local_tables: None,
@@ -423,7 +423,9 @@ fn run_loaded(
         return Err("--link and project linked libraries apply to index builds (--index-all/--index-out)".into());
     }
     let callee_index = super::load_index(options, target, image.digest)?;
-    if let Some(index) = &callee_index { check_index_contract(index.has_contract(image.origin))?; }
+    if let Some(index) = &callee_index {
+        check_index_contract(index.contract(), image.placement, options.assume_default_mxcsr)?;
+    }
     let label = label(kind, options.assume_default_mxcsr);
     super::inspect_static(out, options, Inspection {
         label: &label, target, abi, names: &names, roots: &selected, image,
@@ -435,8 +437,12 @@ fn run_loaded(
     }, decode, true, false)
 }
 
-pub(super) fn check_index_contract(matched: bool) -> Result<(), String> {
-    if !matched {
+pub(super) fn mxcsr(assumed: bool) -> ir_index::MxcsrAssumption {
+    if assumed { ir_index::MxcsrAssumption::DefaultControlsAtOpSites } else { ir_index::MxcsrAssumption::Checked }
+}
+
+pub(super) fn check_index_contract(contract: &ir_index::SemanticContract, placement: ir_index::ImagePlacement, assumed_mxcsr: bool) -> Result<(), String> {
+    if contract.placement != placement || contract.assumptions.assume_default_mxcsr != mxcsr(assumed_mxcsr) {
         return Err("the --index snapshot was built under another loader model, load base, or analysis contract of this executable".into());
     }
     Ok(())

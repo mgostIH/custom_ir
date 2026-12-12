@@ -19,7 +19,7 @@ use crate::fx::FxHashMap;
 use crate::specialization::Key;
 use crate::stride::AddressArithmetic;
 use crate::value::{AbsVal, ValueAnalysis};
-use ir_core::ast::{BlockId, ContextId, FpKind, Function, Op, Operand, RegId, Term, ValueId, Width};
+use ir_core::ast::{BlockId, ContextId, FpKind, Function, Op, Operand, RegId, Term, TrapReason, ValueId, Width};
 use ir_core::memory::{MemoryContract, RegisterEffect};
 use ir_core::provenance::{Address, Provenance, Site};
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
@@ -206,6 +206,7 @@ pub(super) fn local<'a, 'r>(
     sources: Option<&BTreeMap<Address, Provenance>>,
     budget: &mut Budget,
     transfers: &Transfers,
+    memory: MemoryContract,
     may_project: bool,
 ) -> Result<(Effects, Vec<Call<'a>>), String> {
     let dead = &transfers.dead;
@@ -318,6 +319,9 @@ pub(super) fn local<'a, 'r>(
         ..Effects::default()
     };
     effects.preserved_registers.clone_from(&frame.preserved_registers);
+    effects.host_observer = transfers.incomplete.contains(&key) && !transfers.register_cfg_complete.contains(&key);
+    let conservative_exit = memory == MemoryContract::PreciseFaults
+        || frame.contract() == crate::frame::FrameContract::StrictFlatMemory;
     if declared_noreturn { effects.preserved_registers.clear(); }
     // An unmodeled instruction below a call may come back with another stack
     // pointer: in the blocks past such a call, the offset frame recovery
@@ -349,6 +353,9 @@ pub(super) fn local<'a, 'r>(
         };
         let block = BlockId(n as u32);
         if scope.sinks.as_ref().is_some_and(|sinks| sinks[n]) {
+            // The memory projection omits these effects; it cannot exclude a
+            // host observation on the omitted execution.
+            effects.host_observer = true;
             if let Some(target) = crate::extract::destination(&body.term) {
                 effects.direct_callees.insert(target);
                 effects.linked |= imports.and_then(|m| m.generic.get(&target)).is_some_and(|e| e.linked);
@@ -386,6 +393,9 @@ pub(super) fn local<'a, 'r>(
         for (i, inst) in body.insts.iter().enumerate() {
             state.apply(inst, &values);
             effects.register_observer |= MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Preserve;
+            if memory == MemoryContract::PreciseFaults && matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)) {
+                effects.host_observer = true;
+            }
             let site = Site::Inst(block, i);
             let (access, regions, unknown, causes) = match inst.op {
                 Op::ReadReg(reg, _) => {
@@ -426,19 +436,23 @@ pub(super) fn local<'a, 'r>(
                 Op::Havoc(_) => continue,
                 Op::Trap(_) => {
                     effects.trap = true;
+                    effects.host_observer = true;
                     effects.trap_resumes |= i + 1 != body.insts.len() || !matches!(body.term, Term::TrapExit(_));
                     continue;
                 }
                 Op::Barrier(_) => {
                     effects.barrier = true;
+                    effects.host_observer = true;
                     continue;
                 }
                 Op::DeviceRead(..) => {
                     effects.device_read = true;
+                    effects.host_observer = true;
                     continue;
                 }
                 Op::DeviceWrite(..) => {
                     effects.device_write = true;
+                    effects.host_observer = true;
                     continue;
                 }
                 Op::Fp(fp) => {
@@ -446,8 +460,10 @@ pub(super) fn local<'a, 'r>(
                     // without an explicit Trap instruction or TrapExit.
                     let rounding_can_trap = inst.args.last().and_then(|mode| ranges.operand(block, mode))
                         .and_then(AbsVal::unsigned).is_none_or(|(_, hi)| hi >= 4);
-                    effects.trap |= rounding_can_trap
+                    let traps = rounding_can_trap
                         || (fp.policy.trap_subnormal && !matches!(fp.kind, FpKind::FromInt { .. }));
+                    effects.trap |= traps;
+                    effects.host_observer |= traps;
                     continue;
                 }
                 Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
@@ -724,6 +740,7 @@ pub(super) fn local<'a, 'r>(
                     });
                 } else {
                     effects.unknown_call = true;
+                    effects.host_observer = true;
                     effects.unknown_memory_read = true;
                     effects.unknown_memory_write = true;
                     effects.unknown_causes.both(missing);
@@ -737,6 +754,7 @@ pub(super) fn local<'a, 'r>(
                 effects.unresolved_indirect |= unresolved;
                 unjoined |= !frame.machine_returns.contains_key(&block) && !dead.contains(&(key, block));
                 if unresolved {
+                    effects.host_observer = true;
                     // Resolving an address does not model its subsequent effects.
                     effects.unknown_memory_read = true;
                     effects.unknown_memory_write = true;
@@ -744,7 +762,10 @@ pub(super) fn local<'a, 'r>(
                     effects.cause_sites.both(Site::Term(block), UnknownCause::UnresolvedTransfer);
                 }
             }
-            Term::TrapExit(_) => effects.trap = true,
+            Term::TrapExit(reason) => {
+                effects.trap = true;
+                effects.host_observer |= conservative_exit || *reason == TrapReason::Unimplemented;
+            }
             Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) => {}
         }
     }

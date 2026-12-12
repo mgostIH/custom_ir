@@ -796,10 +796,16 @@ impl TypeSignatureChanges {
     }
 }
 
+fn header_metadata<S: serde::Serializer>(header: &&Header, serializer: S) -> Result<S::Ok, S::Error> {
+    ir_index::display::HeaderMetadata::from(*header).serialize(serializer)
+}
+
 #[derive(Serialize)]
 struct Diff<'a> {
     format: &'static str,
+    #[serde(serialize_with = "header_metadata")]
     before: &'a Header,
+    #[serde(serialize_with = "header_metadata")]
     after: &'a Header,
     matched_functions: usize,
     #[serde(skip_serializing_if = "TypeSignatureChanges::is_empty")]
@@ -810,10 +816,10 @@ struct Diff<'a> {
 }
 
 fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> {
-    if before.header.isa != after.header.isa {
-        return Err(format!("index ISA mismatch: {:?} vs {:?}", before.header.isa, after.header.isa));
+    if before.header.semantic_contract.isa != after.header.semantic_contract.isa {
+        return Err(format!("index ISA mismatch: {:?} vs {:?}", before.header.semantic_contract.isa, after.header.semantic_contract.isa));
     }
-    let same_image = before.header.sha1.eq_ignore_ascii_case(&after.header.sha1);
+    let same_image = before.header.semantic_contract.sha1.eq_ignore_ascii_case(&after.header.semantic_contract.sha1);
     let mut left = Side { entries: before.functions.iter().map(|f| (f.entry, f)).collect(),
         objects: BTreeMap::new(), target_keys: BTreeMap::new() };
     let mut right = Side { entries: after.functions.iter().map(|f| (f.entry, f)).collect(),
@@ -879,8 +885,9 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
 
 impl Diff<'_> {
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
-        writeln!(out, "Index diff {} ({}/{}/{}) -> {} ({}/{}/{})", self.before.sha1, self.before.isa,
-            self.before.abi, self.before.view, self.after.sha1, self.after.isa, self.after.abi, self.after.view)?;
+        let (before, after) = (&self.before.semantic_contract, &self.after.semantic_contract);
+        writeln!(out, "Index diff {} ({}/{}/{}) -> {} ({}/{}/{})", before.sha1, before.isa,
+            before.abi, before.view.as_str(), after.sha1, after.isa, after.abi, after.view.as_str())?;
         text_contracts(out, self.before, self.after)?;
         writeln!(out, "Functions: {} matched, {} added, {} removed, {} changed", self.matched_functions,
             self.added_functions.len(), self.removed_functions.len(), self.changed_functions.len())?;
@@ -1007,7 +1014,9 @@ struct TopChange<'a> {
 #[derive(Serialize)]
 struct Summary<'a> {
     format: &'static str,
+    #[serde(serialize_with = "header_metadata")]
     before: &'a Header,
+    #[serde(serialize_with = "header_metadata")]
     after: &'a Header,
     matched_functions: usize,
     added_functions: usize,
@@ -1098,8 +1107,9 @@ impl<'a> Summary<'a> {
     }
 
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
-        writeln!(out, "Index diff summary {} ({}/{}/{}) -> {} ({}/{}/{})", self.before.sha1, self.before.isa,
-            self.before.abi, self.before.view, self.after.sha1, self.after.isa, self.after.abi, self.after.view)?;
+        let (before, after) = (&self.before.semantic_contract, &self.after.semantic_contract);
+        writeln!(out, "Index diff summary {} ({}/{}/{}) -> {} ({}/{}/{})", before.sha1, before.isa,
+            before.abi, before.view.as_str(), after.sha1, after.isa, after.abi, after.view.as_str())?;
         text_contracts(out, self.before, self.after)?;
         writeln!(out, "Functions: {} matched, {} added, {} removed, {} changed", self.matched_functions,
             self.added_functions, self.removed_functions, self.changed_functions)?;

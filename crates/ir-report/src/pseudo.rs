@@ -132,20 +132,28 @@ pub fn render_pseudo(
     if detailed {
         writeln!(out, "// Image contract: {}", render::note_text(input.image.origin))?;
     } else {
-        let origin = input.image.origin;
-        if origin.contains("canonical dynamic data spans and near control targets") {
-            let (placement, _) = origin.split_once(": ").unwrap_or((origin, ""));
-            let loader = if origin.starts_with("Windows") {
-                "read-only relocated image and load-bound IAT; delay IAT and loader slots mutable"
-            } else {
-                "read-only relocated PT_LOAD/RELRO and bound imports immutable; unresolved relocations mutable"
-            };
-            let mxcsr = if origin.contains("assumes default MXCSR controls") {
+        use ir_index::{ElfPlacement, ImagePlacement, MxcsrAssumption};
+        let executable = match input.image.placement {
+            ImagePlacement::Elf64 { mode, load_base, .. } => Some((
+                match mode {
+                    ElfPlacement::Fixed => "Linux x86-64 ELF64 executable, fixed addresses".to_owned(),
+                    ElfPlacement::PositionIndependent => format!("Linux x86-64 ELF64 executable, position-independent, loaded at base {load_base:#x}"),
+                },
+                "read-only relocated PT_LOAD/RELRO and bound imports immutable; unresolved relocations mutable",
+            )),
+            ImagePlacement::Pe32Plus { load_base, .. } => Some((
+                format!("Windows x86-64 PE32+ at base {load_base:#x}"),
+                "read-only relocated image and load-bound IAT; delay IAT and loader slots mutable",
+            )),
+            ImagePlacement::Unmapped | ImagePlacement::Cartridge { .. } | ImagePlacement::MappedBoot { .. } => None,
+        };
+        if let Some((placement, loader)) = executable {
+            let mxcsr = if input.supplements.assume_default_mxcsr == MxcsrAssumption::DefaultControlsAtOpSites {
                 "; --assume-default-mxcsr: exceptions masked, DAZ/FTZ off, reserved bits clear (rounding/sticky flags dynamic)"
             } else { "" };
             writeln!(out, "// {placement}; {loader}; assumes 48-bit canonical dynamic data spans and near control targets{mxcsr}")?;
         } else {
-            writeln!(out, "// Image contract: {}", render::note_text(origin))?;
+            writeln!(out, "// Image contract: {}", render::note_text(input.image.origin))?;
         }
     }
     if !opts.strict {

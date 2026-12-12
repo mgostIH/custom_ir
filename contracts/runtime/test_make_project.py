@@ -34,7 +34,7 @@ class LocalElfSymbols(unittest.TestCase):
         identity = {"isa": "x86", "abi": "sysv"}
         with gzip.open(index, "wt", encoding="utf-8") as out:
             for row in [
-                {"kind": "header", "header": {"sha1": sha1, **identity}},
+                {"kind": "header", "version": 20, "header": {"semantic_contract": {"sha1": sha1, **identity}}},
                 {"kind": "function", "data": {"name": "runtime", "entry": [0, entry]}},
                 {"kind": "function", "data": {"name": "other", "entry": [0, entry + 1]}},
                 {"kind": "end"},

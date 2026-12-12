@@ -1696,15 +1696,14 @@ mod tests {
         calls.extend(joined.edges.remove(&owner).ok_or("missing joined tail edge")?);
         let index = crate::Index {
             header: crate::Header {
-                contracts: vec![
-                    super::super::LINKED_LIBRARY_CONTRACT.into(),
-                    format!("{}dispatch.dll: SHA-1 {} (1 imports bound) at 0x1000 from 0x0..0x100",
-                        super::super::LINKED_LIBRARY_PREFIX, "0".repeat(40)),
-                ],
-                sha1: "1".repeat(40),
-                isa: "arm".into(),
-                abi: "aapcs".into(),
-                view: "rom".into(),
+                semantic_contract: crate::SemanticContract {
+                    linked_exports: vec![crate::whole::LinkedLibrary {
+                        name: "dependency".into(), sha1: "0".repeat(40), exports_sha256: "0".repeat(64), bound: 1, declared: false,
+                        placement: ir_analysis::effects::Placement { start: 0, end: 0x100, window: 0x1000 },
+                    }],
+                    ..crate::SemanticContract::new(&"1".repeat(40), "arm", "aapcs", Default::default())
+                },
+                contracts: Vec::new(),
             },
             functions: vec![crate::FunctionSummary {
                 entry: owner.into(), blocks: 1, indirect_sites: joined.records.remove(&owner),

@@ -56,21 +56,20 @@ impl CalleeIndex {
         Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads }
     }
 
-    pub fn has_contract(&self, name: &str) -> bool { self.header.contracts.iter().any(|c| c == name) }
+    pub fn contract(&self) -> &ir_index::SemanticContract { &self.header.semantic_contract }
 
     /// Proofs used to change compact register dataflow require the same
     /// decoding, frame and fault contracts, not only an image/ABI match.
     pub(crate) fn matches_canonical_register_contract(&self, input: &Input<'_>) -> bool {
-        input.view == ir_analysis::view::IrView::Canonical && self.header.view == "canonical"
+        let semantic = self.contract();
+        let assumptions = semantic.assumptions;
+        input.view == ir_analysis::view::IrView::Canonical && semantic.view == ir_index::SnapshotView::Canonical
             && input.supplements.summary.is_none() && !input.supplements.assume_aligned_loads
-            && self.header.contracts.first().is_some_and(|origin| origin == input.image.origin)
+            && semantic.placement == input.image.placement
+            && assumptions.assume_aligned_loads == input.supplements.assume_aligned_loads
+            && assumptions.assume_default_mxcsr == input.supplements.assume_default_mxcsr
             && input.memory == ir_core::memory::MemoryContract::Normal
-            && self.header.contracts.get(1).is_some_and(|c| match input.frame {
-                ir_analysis::frame::FrameContract::AbiPrivateLocals =>
-                    c == "frame=AbiPrivateLocals; memory=Normal; discovery machine-return recognition is ABI-conditional",
-                ir_analysis::frame::FrameContract::StrictFlatMemory =>
-                    c == "frame=StrictFlatMemory; memory=Normal; discovery machine-return recognition is ABI-conditional",
-            })
+            && assumptions.memory == input.memory && assumptions.frame == input.frame
     }
 
     pub(crate) fn continuation_reads(&self, target: Address) -> impl Iterator<Item = u16> + '_ {
@@ -111,6 +110,7 @@ pub(super) fn address<'a>(input: &Input<'a>, address: u64) -> impl std::fmt::Dis
 }
 
 fn check_identity(header: &Header, sha1: &str, isa: &str, abi: &str) -> Result<(), String> {
+    let header = &header.semantic_contract;
     if !header.sha1.eq_ignore_ascii_case(sha1) {
         return Err(format!("index image SHA-1 mismatch: snapshot {}, live {sha1}", header.sha1));
     }
@@ -130,24 +130,17 @@ pub(crate) fn validate(input: &Input<'_>) -> io::Result<()> {
 
 pub(crate) fn write_linked_premise(out: &mut impl Write, index: &CalleeIndex) -> io::Result<()> {
     writeln!(out, "      linked-library premise: these facts depend on the linked libraries the process loads")?;
-    for contract in index.header.contracts.iter().filter(|line| ir_index::whole::is_linked_library_contract(line)
-        || line.starts_with(ir_index::whole::LINKED_LIBRARY_PREFIX))
-    {
-        writeln!(out, "      Index assumption: {contract:?}")?;
+    writeln!(out, "      Index assumption: {:?}", ir_index::whole::LINKED_LIBRARY_CONTRACT)?;
+    for library in &index.contract().linked_exports {
+        writeln!(out, "      Index assumption: {:?}",
+            format_args!("{}{}", ir_index::whole::LINKED_LIBRARY_PREFIX, library.line()).to_string())?;
     }
     Ok(())
 }
 
-fn placement(origin: &str) -> Option<&str> {
-    (origin.starts_with("Linux x86-64 ELF64 executable, ") || origin.starts_with("Windows x86-64 PE32+ at base "))
-        .then(|| origin.split_once(": ").map(|(placement, _)| placement)).flatten()
-}
-
 pub(crate) fn validate_pseudo_placement(input: &Input<'_>) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
-    if let Some(live) = placement(input.image.origin)
-        && index.header.contracts.first().and_then(|origin| placement(origin)) != Some(live)
-    {
+    if index.contract().placement != input.image.placement {
         return Err(io::Error::other("index load placement does not match the live image"));
     }
     Ok(())
@@ -156,15 +149,15 @@ pub(crate) fn validate_pseudo_placement(input: &Input<'_>) -> io::Result<()> {
 pub(crate) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
     if !verbose {
-        let declared = if index.header.contracts.iter().any(|c| c == ir_index::whole::DECLARED_BODY_CONTRACT) {
+        let declared = if index.contract().has_declarations() {
             "; rows marked declared-contract rest on function bodies the project declares"
         } else { "" };
-        let proved = if index.header.contracts.iter().any(|c| c == ir_index::whole::PROVED_RECEIPT_CONTRACT) {
+        let proved = if !index.contract().proved.is_empty() {
             "; rows marked proved-receipt rest on exact proof receipts"
         } else { "" };
-        return writeln!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only{declared}{proved}; --verbose for assumptions)", index.header.view);
+        return writeln!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only{declared}{proved}; --verbose for assumptions)", index.contract().view.as_str());
     }
-    writeln!(out, "Indexed callee evidence: matched image SHA-1, ISA and ABI; snapshot view={:?} (separate from live L1); report only, no bodies imported or completeness changed", index.header.view)?;
+    writeln!(out, "Indexed callee evidence: matched image SHA-1, ISA and ABI; snapshot view={:?} (separate from live L1); report only, no bodies imported or completeness changed", index.contract().view.as_str())?;
     for contract in &index.header.contracts {
         writeln!(out, "  Index assumption: {contract:?}")?;
     }

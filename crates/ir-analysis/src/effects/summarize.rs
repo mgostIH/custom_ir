@@ -142,6 +142,8 @@ fn transfer(
     changed |= add_flag(&mut into.device_read, from.device_read);
     changed |= add_flag(&mut into.device_write, from.device_write);
     changed |= add_flag(&mut into.trap, from.trap);
+    changed |= add_flag(&mut into.host_observer, from.host_observer_for(call.token)
+        || matches!(call.callee, Callee::Stateful(_)));
     changed |= add_flag(&mut into.barrier, from.barrier);
     changed |= add_flag(&mut into.trap_resumes, from.trap_resumes);
     changed |= add_flag(&mut into.read_input, from.read_input);
@@ -247,6 +249,7 @@ fn widen_pruned(into: &mut Effects, call: &Call<'_>, pruned: bool, arose: &mut U
     if !pruned || (into.can_return && call.returning_scope) { return false; }
     arose.both(UnknownCause::UnknownCall);
     add_flag(&mut into.unknown_call, true)
+        | add_flag(&mut into.host_observer, true)
         | add_flag(&mut into.unknown_memory_read, true)
         | add_flag(&mut into.unknown_memory_write, true)
 }
@@ -276,6 +279,7 @@ fn transfer_self(
     changed |= widen_pruned(into, call, into.normal_return_only, &mut arose);
     if !into.mode_matches(call.token) {
         changed |= add_flag(&mut into.unresolved_indirect, true);
+        changed |= add_flag(&mut into.host_observer, true);
         changed |= add_flag(&mut into.unknown_memory_read, true);
         changed |= add_flag(&mut into.unknown_memory_write, true);
         arose.both(UnknownCause::LinkMode);
@@ -389,7 +393,7 @@ fn summarize_bodies<'a>(
     for n in callee_first(&static_edges).into_iter().flatten() {
         let (&key, f) = bodies[n];
         let resident = |target: Address| done[indices[&target]].as_ref().map(|(e, _)| e);
-        let walked = local((key, f), analysis, abi, &indices, imports, &resident, sources, &mut budget, transfers, may_project)?;
+        let walked = local((key, f), analysis, abi, &indices, imports, &resident, sources, &mut budget, transfers, memory, may_project)?;
         let mut walked = walked;
         walked.0.proved_receipt = transfers.proved_receipts.contains(&key);
         // A guarded receipt leaves the body in place. Record reliance on its
@@ -401,23 +405,28 @@ fn summarize_bodies<'a>(
     }
     let (mut effects, calls): (Vec<_>, Vec<_>) = done.into_iter().map(|walked| walked.expect("every function walked")).unzip();
     let mut register_graph = registers::Graph::default();
-    for ((&key, f), sites) in functions.iter().zip(&calls) {
+    for (i, ((&key, f), sites)) in functions.iter().zip(&calls).enumerate() {
         let mut sites = sites.iter().peekable();
         let dead = |block: BlockId| transfers.dead.contains(&(key, block));
         let exits = registers::Exits {
             incomplete: transfers.incomplete.contains(&key) && !transfers.register_cfg_complete.contains(&key),
             dead: &dead,
         };
-        register_graph.add(f, Some(&analysis.ranges[&key]), Some(&analysis.frames[&key]), memory, exits, |block| {
+        let fixed_bit = effects[i].fixed_return.map(|fixed| fixed.bit);
+        register_graph.add_for_effects(f, Some(&analysis.ranges[&key]), Some(&analysis.frames[&key]),
+            memory, exits, fixed_bit, |block| {
                 match sites.next_if(|call| call.block == block) {
                     // Several targets: no one callee's register facts.
-                    Some(call) if !call.through.is_empty() => registers::Target::Unknown,
+                    Some(call) if !call.through.is_empty() => (registers::Target::Unknown, true),
                     Some(call) => match call.callee {
-                        Callee::Resident(i) => registers::Target::Resident(i),
-                        Callee::Imported(a, key) => registers::Target::Imported(imports.expect("imported call").of(a, key)),
-                        Callee::Stateful(e) => registers::Target::Footprint(e),
+                        Callee::Resident(i) => (registers::Target::Resident(i), !effects[i].mode_matches(call.token)),
+                        Callee::Imported(a, key) => {
+                            let effects = imports.expect("imported call").of(a, key);
+                            (registers::Target::Imported(effects), !effects.inputs_closed_for(call.token))
+                        }
+                        Callee::Stateful(e) => (registers::Target::Footprint(e), true),
                     },
-                    None => registers::Target::Unknown,
+                    None => (registers::Target::Unknown, true),
                 }
             });
     }
@@ -426,6 +435,8 @@ fn summarize_bodies<'a>(
     if let Some(facts) = register_facts {
         for (e, facts) in effects.iter_mut().zip(facts) {
             e.register_inputs = facts.inputs;
+            e.direct_inputs = facts.direct_inputs;
+            e.register_inputs_open = facts.inputs_open;
             e.raw_register_inputs = facts.raw_inputs;
             e.must_write_regs = facts.kills;
             e.can_return = facts.can_return;
@@ -438,6 +449,8 @@ fn summarize_bodies<'a>(
         for e in &mut effects {
             e.can_return = true;
             e.register_observer = true;
+            e.direct_inputs.clone_from(&e.register_inputs);
+            e.register_inputs_open = true;
         }
     }
     let limits: Vec<_> = effects

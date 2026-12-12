@@ -10,20 +10,13 @@ use crate::{image_bytes::Image, overlay::argument};
 pub(super) const USAGE: &str = "Usage: custom-ir trace-audit INDEX TRACE [--base HEX] [--format text|json]\n\
 Compare runtime indirect edges with the static inventory; discrepancies exit nonzero.";
 
-pub(crate) fn report_base(isa: &str, origin: &str) -> Option<u64> {
-    match isa {
-        "gba" => Some(gba_image::ROM),
-        "x86" => crate::overlay::placement(origin),
-        _ => Some(0),
-    }
-}
-
 pub(crate) fn index_base(header: &Header) -> Option<u64> {
-    report_base(&header.isa, header.contracts.first().map_or("", String::as_str))
+    let contract = &header.semantic_contract;
+    (contract.placement != ir_index::ImagePlacement::Unmapped || contract.isa != "x86").then(|| contract.placement.load_base())
 }
 
 pub(crate) fn load_indexed(path: &str, header: &Header) -> Result<Trace, String> {
-    Trace::load(Path::new(path), &header.sha1, index_base(header).ok_or("cannot determine index image base for --trace")?)
+    Trace::load(Path::new(path), &header.semantic_contract.sha1, index_base(header).ok_or("cannot determine index image base for --trace")?)
 }
 
 pub(crate) fn image_base(image: &Image) -> u64 {
@@ -34,7 +27,7 @@ pub(crate) fn load_bound(path: &str, image: Option<&Image>, header: Option<&Head
     let image = image.ok_or("--trace requires a bound guest image")?;
     let trace = Trace::load(Path::new(path), image.digest(), image_base(image))?;
     if let Some(header) = header {
-        trace.check_image(&header.sha1)?;
+        trace.check_image(&header.semantic_contract.sha1)?;
         image.check_index(header)?;
     }
     Ok(trace)
@@ -168,7 +161,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<bool, Strin
         (Some(expected), Some(base)) if base != expected => return Err(format!("--base {base:#x} disagrees with index image base {expected:#x}")),
         (inferred, supplied) => supplied.or(inferred).ok_or("index image base unavailable; supply --base")?,
     };
-    let trace = Trace::load(Path::new(&path), &index.header.sha1, base)?;
+    let trace = Trace::load(Path::new(&path), &index.header.semantic_contract.sha1, base)?;
     let (counts, rows) = compare(index, &trace);
     if json == Some(true) {
         serde_json::to_writer(&mut *out, &serde_json::json!({"image_sha1":trace.image_sha1, "provenance":PROVENANCE, "truncated":trace.truncated,

@@ -22,7 +22,7 @@ fn source(offset: u64) -> SourceInst {
 fn input<'a>(discovery: &'a Discovery, analysis: &'a Analysis) -> Input<'a> {
     Input {
         module: "fixture", isa: "gba", abi_name: "aapcs", abi: &AAPCS,
-        image: Image { origin: "offline", digest: None, mappings: &[], readonly: &[] },
+        image: Image { placement: ir_index::ImagePlacement::Unmapped, origin: "offline", digest: None, mappings: &[], readonly: &[] },
         discovery, view: IrView::Canonical, functions: &discovery.functions,
         provenance: &discovery.provenance, analysis, memory: MemoryContract::Normal,
         frame: FrameContract::AbiPrivateLocals, limits: Limits::default(), supplements: Supplements::default(),
@@ -35,7 +35,7 @@ fn rendering_rechecks_index_identity_after_binding() -> TestResult {
     let sha1 = "1234567890abcdef1234567890abcdef12345678";
     let source = Index {
         header: Header {
-            isa: "gba".into(), abi: "aapcs".into(), sha1: sha1.into(), view: "canonical".into(),
+            semantic_contract: ir_index::SemanticContract::new(sha1, "gba", "aapcs", Default::default()),
             ..Header::default()
         },
         ..Index::default()
@@ -117,7 +117,7 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     let reg = |RegId(reg)| match reg { 4 => Some("r4"), 13 => Some("sp"), _ => None };
     let input = Input {
         view: IrView::FactGuided, provenance: &exact,
-        image: Image { origin: "offline", digest: None, mappings: &[], readonly },
+        image: Image { placement: ir_index::ImagePlacement::Unmapped, origin: "offline", digest: None, mappings: &[], readonly },
         supplements: Supplements { reg_names: Some(&reg), assume_aligned_loads: true, focus: &focus, sat: &sat, ..Supplements::default() },
         ..input(&discovery, &analysis)
     };
@@ -273,8 +273,8 @@ fn clean_does_not_prune_using_snapshot_only_overwrite_evidence() -> TestResult {
     let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
     let digest = "1234567890abcdef1234567890abcdef12345678";
     let snapshot = Index {
-        header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: digest.into(),
-            view: "canonical".into(), contracts: vec!["caller-readonly [0x8000100,0x8000104)".into()] },
+        header: Header { semantic_contract: ir_index::SemanticContract::new(digest, "gba", "aapcs", Default::default()),
+            contracts: vec!["caller-readonly [0x8000100,0x8000104)".into()] },
         functions: vec![FunctionSummary { entry: target.into(), name: "External".into(), must_write_regs: vec![19],
             ..Default::default() }],
         ..Default::default()
@@ -312,8 +312,8 @@ fn incomplete_indexed_parameters_remain_open_and_linked_callee_facts_state_their
     let digest = "1234567890abcdef1234567890abcdef12345678";
     for (unmodeled, failure) in [(true, None), (false, Some("unavailable".into())), (false, None)] {
         let snapshot = Index {
-            header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: digest.into(),
-                view: "canonical".into(), contracts: vec![LINKED_LIBRARY_CONTRACT.into()] },
+            header: Header { semantic_contract: ir_index::SemanticContract::new(digest, "gba", "aapcs", Default::default()),
+                contracts: vec![LINKED_LIBRARY_CONTRACT.into()] },
             functions: vec![FunctionSummary { entry: target.into(), name: "External".into(), linked_library: true,
                 unmodeled, failure: failure.clone(), ..Default::default() }],
             ..Default::default()

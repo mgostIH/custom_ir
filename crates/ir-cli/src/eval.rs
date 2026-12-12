@@ -819,7 +819,7 @@ fn snapshot(image: &Image, index: Option<&mut WorkspaceSession>, trace: &ir_inde
 ) -> Result<Value, String> {
     name(id)?;
     trace.check_image(image.digest())?;
-    if let Some(index) = &index { trace.check_image(&index.header().sha1)?; }
+    if let Some(index) = &index { trace.check_image(&index.header().semantic_contract.sha1)?; }
     if trace.image_base != crate::trace_audit::image_base(image) || trace.module_base != trace.image_base {
         return Err(format!("snapshot runtime base {:#x} does not match guest image base {:#x}",
             trace.module_base, crate::trace_audit::image_base(image)));
@@ -950,7 +950,7 @@ fn number(reg: RegDesc, word: u64) -> Result<Bits, String> {
 }
 
 #[derive(Deserialize)]
-struct IndexedFunction { version: u32, function: FunctionSummary }
+struct IndexedFunction { function: FunctionSummary }
 
 fn indexed_function(index: &mut WorkspaceSession, selector: &str) -> Result<IndexedFunction, String> {
     index_query(index, "--function", selector)
@@ -1013,8 +1013,7 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
         Err(error) => return Err(error),
     };
     let mut blockers = Vec::new();
-    if let Some(IndexedFunction { version, function: f }) = &target {
-        if *version < 19 { return Err("call-site evaluation requires a V19 or newer index".into()); }
+    if let Some(IndexedFunction { function: f }) = &target {
         for (set, flag) in [(f.unmodeled, "unmodeled"), (f.effects.device_read, "device_read"),
             (f.effects.device_write, "device_write"), (f.effects.barrier, "barrier"),
             (f.effects.unknown_call, "unknown_call"), (f.failure.is_some(), "failure"), (f.declared, "declared")] {
@@ -1111,7 +1110,7 @@ pub(super) fn batch(image: &Image, index: &mut WorkspaceSession, opts: &BatchOpt
     }
     let failed = rows.len() - returned - skipped;
     Ok(json!({"image_sha1":image.digest(), "entry":sites.target, "target":requested,
-        "index_sha1":index.header().sha1, "index_version":ir_index::CURRENT_SCHEMA_VERSION, "forced":opts.force,
+        "index_sha1":index.header().semantic_contract.sha1, "index_version":ir_index::CURRENT_SCHEMA_VERSION, "forced":opts.force,
         "target_provenance":target_provenance,
         "blocking_effects":blockers, "contracts":contracts, "call_sites":rows, "call_args_truncated":sites.call_args_truncated,
         "summary":{"returned":returned, "skipped":skipped, "failed":failed, "omitted":omitted, "steps":steps,
@@ -1490,8 +1489,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut index = None;
     let image = if let Some((path, id)) = snapshot_args { image.load_bound(auto, Some(&mut |digest| {
         index = open_index()?;
-        if let Some(index) = &index && !index.header().sha1.eq_ignore_ascii_case(digest) {
-            return Err(format!("index image SHA-1 mismatch: index {}, active image {digest}", index.header().sha1));
+        if let Some(index) = &index && !index.header().semantic_contract.sha1.eq_ignore_ascii_case(digest) {
+            return Err(format!("index image SHA-1 mismatch: index {}, active image {digest}", index.header().semantic_contract.sha1));
         }
         let trace = ir_index::trace::Trace::load_runtime(std::path::Path::new(path), digest)?;
         let runtime = trace.module_base;

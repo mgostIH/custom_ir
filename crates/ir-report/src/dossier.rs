@@ -38,6 +38,7 @@ pub struct ImageMapping {
 pub struct Image<'a> {
     pub origin: &'a str,
     pub digest: Option<&'a str>,
+    pub placement: ir_index::ImagePlacement,
     pub mappings: &'a [ImageMapping],
     pub readonly: &'a [(u64, &'a [u8])],
 }
@@ -80,6 +81,7 @@ pub struct Supplements<'a> {
     pub reg_names: Option<&'a RegNameFn<'a>>,
     /// Analysis-view precondition, not an assertion about the lossless lift.
     pub assume_aligned_loads: bool,
+    pub assume_default_mxcsr: ir_index::MxcsrAssumption,
     /// Include annotated IR records in the dossier, in the same site namespace.
     pub emit_ir: bool,
 }

@@ -80,13 +80,13 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
         Image::Pe(image) => Some(image.origin(mxcsr)),
         Image::Real { .. } | Image::N64 { .. } => None,
     };
+    let placement = image.placement();
     if let Some(index) = session.as_ref() {
-        let header = index.header();
-        let has = |contract: &str| header.contracts.iter().any(|c| c == contract);
-        if let Some(origin) = &origin {
-            executable::check_index_contract(has(origin))?;
+        let contract = &index.header().semantic_contract;
+        if x86 {
+            executable::check_index_contract(contract, placement, mxcsr)?;
         } else if matches!(image, Image::N64 { .. }) {
-            crate::n64::check_index_contracts(has, false, None)?;
+            crate::n64::check_index_contracts(contract.placement, placement)?;
         }
     }
     let elf = cartridge_elf(image)?;
@@ -109,7 +109,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             } else { Vec::new() };
             super::inspect_static(out, &options, Inspection {
                 label: &executable::label(Kind::Elf, mxcsr), target: Target::X86, abi: guest.abi,
-                names: &names, roots: &roots, image: ReportImage { origin, digest, mappings: &mappings, readonly: &readonly },
+                names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.code_end(at.pc).is_some() && (image.functions.contains_key(&at) || at == image.entry
                     || (at.context == arch_x86::LONG && (image.constructors.contains(&at.pc) || image.unwind.contains_key(&at.pc)))),
@@ -132,7 +132,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             } else { Vec::new() };
             super::inspect_static(out, &options, Inspection {
                 label: &executable::label(Kind::Pe, mxcsr), target: Target::Win64, abi: guest.abi,
-                names: &names, roots: &roots, image: ReportImage { origin, digest, mappings: &mappings, readonly: &readonly },
+                names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.roots.contains(&at), local_tables: None, resources: resources_opt,
             }, |root, at| decoder.decode(root, at), true, false)
@@ -150,7 +150,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
                 let mappings = real::cartridge_mappings(cartridge);
                 return super::inspect(out, &options, Inspection {
                     label: real::QUERY_LABEL, target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
-                    image: ReportImage { origin: real::QUERY_ORIGIN, digest, mappings: &mappings, readonly: cartridge.readonly() },
+                    image: ReportImage { origin: real::QUERY_ORIGIN, digest, placement, mappings: &mappings, readonly: cartridge.readonly() },
                     initial_data: &[], frame, index: resources.index,
                     starts: &|at| catalog.contains_key(&at), local_tables: None, resources: resources_opt,
                 }, |at| cartridge.decode(at, lifter), true);
@@ -162,7 +162,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             let mut decoder = rom::Decoder::for_root(bytes, entry);
             super::inspect(out, &options, Inspection {
                 label: &rom::label(path), target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
-                image: ReportImage { origin: rom::ORIGIN, digest, mappings: &mappings, readonly: readonly.as_slice() },
+                image: ReportImage { origin: rom::ORIGIN, digest, placement, mappings: &mappings, readonly: readonly.as_slice() },
                 initial_data: &[], frame, index: resources.index,
                 starts: &|at| at == entry, local_tables: None, resources: resources_opt,
             }, |at| decoder.decode(at, lifter), false)

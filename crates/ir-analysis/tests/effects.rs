@@ -49,6 +49,42 @@ fn reg(reg: u16) -> RegionBase {
 }
 
 #[test]
+fn host_observation_distinguishes_terminating_faults_from_callbacks() -> Result<(), String> {
+    use ir_analysis::{analyze_with_options, effects::summarize_with_memory, frame::FrameContract};
+    use ir_core::MemoryContract;
+    let cases = [
+        ("trap_exit[1]", true, false),
+        ("trap_exit[unimplemented]", true, true),
+        ("trap[1]\nret", true, true),
+        ("trap[1]\ntrap_exit[1]", true, true),
+        ("barrier[fence]\nret", false, true),
+        ("%v: bv8 = device_read[2, bv8]\nret", false, true),
+        ("device_write[3, bv8] 0:bv8\nret", false, true),
+        ("call 0:bv32, 32768:bv32, done\ndone: ret", false, true),
+        ("%target: bv32 = read_reg[4, bv32]\nindirect_jump 0:bv32, %target", false, true),
+        ("call 0:bv32, 4096:bv32, done\ndone: ret", true, false),
+        ("br_if 0:bv1, dead, done\ndead: barrier[fence]\nret\ndone: ret", false, false),
+    ];
+    let functions: BTreeMap<_, _> = cases.iter().enumerate().map(|(i, (instructions, ..))| {
+        Ok((at(4096 + 16 * i as u64), parse(&format!("fn @f() -> () {{\nentry:\n{instructions}\n}}"))?))
+    }).collect::<Result<_, String>>()?;
+    for (frame, memory) in [
+        (FrameContract::AbiPrivateLocals, MemoryContract::Normal),
+        (FrameContract::StrictFlatMemory, MemoryContract::Normal),
+        (FrameContract::AbiPrivateLocals, MemoryContract::PreciseFaults),
+    ] {
+        let analysis = analyze_with_options(&functions, &AAPCS, 100_000, &BTreeMap::new(), frame)?;
+        let effects = summarize_with_memory(&functions, &analysis, &AAPCS, memory)?;
+        for ((_, got), (instructions, trap, observer)) in effects.iter().zip(cases) {
+            let conservative_exit = trap && (frame != FrameContract::AbiPrivateLocals || memory != MemoryContract::Normal);
+            assert_eq!(got.trap, trap, "{instructions}");
+            assert_eq!(got.host_observer, observer || conservative_exit, "{instructions}: {frame:?} {memory:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn private_reload_keeps_parameter_relative_effects() -> Result<(), String> {
     let effects = run([(4096, "fn @spilled_arg() -> bv8 {
         entry:
@@ -591,6 +627,7 @@ fn entry_reads_pass_through_may_writes_but_not_proved_kills() -> Result<(), Stri
         ])?;
         assert_eq!(e[&at(8192)].must_write_regs.contains(&RegId(1)), killed, "{callee}");
         assert_eq!(e[&at(4096)].register_inputs.contains(&RegId(1)), !killed, "{callee}");
+        assert_eq!(e[&at(4096)].direct_inputs.contains(&RegId(1)), !killed, "{callee}");
     }
     Ok(())
 }
@@ -618,8 +655,10 @@ fn precise_x86_faults_block_an_otherwise_known_register_kill() -> Result<(), Str
     let precise = summarize_with_memory(&fs, &analysis, &SYSV, MemoryContract::PreciseFaults)?;
     assert!(normal[&at(8192)].must_write_regs.contains(&reg));
     assert!(!normal[&at(4096)].register_inputs.contains(&reg));
+    assert!(!normal[&at(8192)].host_observer && !normal[&at(4096)].host_observer);
     assert!(precise[&at(8192)].must_write_regs.is_empty());
     assert!(precise[&at(4096)].register_inputs.contains(&reg));
+    assert!(precise[&at(8192)].host_observer && precise[&at(4096)].host_observer);
     Ok(())
 }
 

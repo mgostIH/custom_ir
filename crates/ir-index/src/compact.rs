@@ -1,4 +1,4 @@
-//! Compact V19 archival fields. Queries can still render the named evidence.
+//! Compact archival fields. Queries can still render the named evidence.
 use std::fmt;
 
 use ir_analysis::Pc;

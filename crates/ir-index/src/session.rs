@@ -5,7 +5,7 @@ use ir_analysis::project::Project;
 
 use crate::{Header, Index, driver::HardwareNames, query::{QueryOptions, supports_json, workspace::Selectors}, scorecard::Scorecard};
 
-mod sha256;
+pub(crate) mod sha256;
 mod snapshot;
 
 #[cfg(test)]
@@ -84,7 +84,7 @@ impl WorkspaceSession {
     pub fn query_with_trace(&mut self, option: &str, arg: Option<&str>, out: impl Write, json: bool,
         overlay: Option<&crate::overlay::Overlay>, trace: Option<&crate::trace::Trace>,
     ) -> Result<(), String> {
-        if let Some(trace) = trace { trace.check_image(&self.header().sha1)?; }
+        if let Some(trace) = trace { trace.check_image(&self.header().semantic_contract.sha1)?; }
         self.query_with_options(option, arg, out, None, None, QueryOptions { json, overlay, trace, ..Default::default() })
     }
 
@@ -108,7 +108,7 @@ impl WorkspaceSession {
         }
         if let Some(project) = project {
             let header = self.header();
-            project.check_image(&header.sha1, &header.isa, &header.abi)?;
+            project.check_image(&header.semantic_contract.sha1, &header.semantic_contract.isa, &header.semantic_contract.abi)?;
         }
         if option == "--stats" {
             if arg.is_some() { return Err("--stats takes no argument".into()); }

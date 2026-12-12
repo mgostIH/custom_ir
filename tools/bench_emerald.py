@@ -71,7 +71,10 @@ def main():
     image = digest(args.checkout / 'pokeemerald.gba', 'sha1')
     with gzip.open(args.index, 'rt') as f:
         hdr = json.loads(next(f))
-        if hdr['header']['sha1'] != image or hdr['header']['isa'] != 'gba':
+        if hdr.get('version') != 20:
+            p.error(f"unsupported index version {hdr.get('version')} (expected 20)")
+        contract = hdr['header']['semantic_contract']
+        if contract['sha1'] != image or contract['isa'] != 'gba':
             p.error('index/image mismatch')
         functions = [r['data'] for row in f if (r := json.loads(row))['kind'] == 'function']
     targets = {tuple(f['entry']) for f in functions if f['name'] in HELPERS}

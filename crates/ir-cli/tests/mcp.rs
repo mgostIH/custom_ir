@@ -402,7 +402,8 @@ fn lifecycle_and_queries_match_between_archive_and_qidx() {
     let cached = binary().args(["query", source, "--write-query-cache", cache]).output().expect("build query cache");
     assert!(cached.status.success(), "{}", String::from_utf8_lossy(&cached.stderr));
     let index = Index::read(BufReader::new(File::open(&archive).expect("archive"))).expect("archive index");
-    let metadata = serde_json::to_value(&index.header).expect("header JSON");
+    let semantic = &index.header.semantic_contract;
+    let metadata = json!({"sha1":semantic.sha1,"isa":semantic.isa,"abi":semantic.abi,"view":semantic.view.as_str(),"contracts":index.header.contracts});
     assert_ne!(metadata["contracts"], json!([]));
     let cli_score = binary().args(["scorecard", source]).output().expect("scorecard command");
     assert!(cli_score.status.success());
@@ -448,7 +449,7 @@ fn lifecycle_and_queries_match_between_archive_and_qidx() {
 fn symbol_index(path: &Path, image: char, names: &[&str]) -> Header {
     let index = Index {
         header: Header {
-            sha1: image.to_string().repeat(40), isa: "x86".into(), abi: "sysv".into(), view: "canonical".into(),
+            semantic_contract: ir_index::SemanticContract::new(&image.to_string().repeat(40), "x86", "sysv", Default::default()),
             contracts: vec!["test index contract".into()],
         },
         functions: names.iter().enumerate().map(|(i, name)| FunctionSummary {
@@ -471,7 +472,7 @@ fn accepts_tool_request_metadata() {
     }));
     assert_eq!(response["result"]["isError"], false, "{response}");
     let stats = client.tool("index_stats", json!({}), false);
-    assert_eq!(stats["metadata"]["sha1"], header.sha1);
+    assert_eq!(stats["metadata"]["sha1"], header.semantic_contract.sha1);
     client.finish();
 }
 
@@ -483,7 +484,7 @@ fn scorecard_uses_the_archive_bound_at_open() {
     let replacement = dir.join("replacement.index");
     let header = symbol_index(&archive, 'a', &["original"]);
     symbol_index(&replacement, 'b', &["replacement", "extra"]);
-    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v4 cache");
+    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v5 cache");
 
     let mut archival = Client::start(&[]);
     let mut seekable = Client::start(&[]);
@@ -493,8 +494,8 @@ fn scorecard_uses_the_archive_bound_at_open() {
     for mut client in [archival, seekable] {
         let body = client.tool("index_scorecard", json!({}), false);
         let score: Value = serde_json::from_str(output(&body)).expect("scorecard JSON");
-        assert_eq!(body["metadata"]["sha1"], header.sha1);
-        assert_eq!(score["index"]["sha1"], header.sha1);
+        assert_eq!(body["metadata"]["sha1"], header.semantic_contract.sha1);
+        assert_eq!(score["index"]["sha1"], header.semantic_contract.sha1);
         assert_eq!(score["index"]["function_count"], 1);
         client.finish();
     }
@@ -506,12 +507,12 @@ fn scorecard_rejects_changes_to_the_validated_qidx_source() {
     let archive = dir.join("source.index");
     let cache = dir.join("source.qidx");
     let header = symbol_index(&archive, 'a', &["original"]);
-    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v4 cache");
+    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v5 cache");
     let mut client = Client::start(&[]);
     client.tool("open_index", json!({"index_path":archive, "cache_path":cache}), false);
     symbol_index(&archive, 'b', &["changed in place"]);
     let failed = client.tool("index_scorecard", json!({}), true);
-    assert_eq!(failed["metadata"]["sha1"], header.sha1);
+    assert_eq!(failed["metadata"]["sha1"], header.semantic_contract.sha1);
     assert!(output(&failed).contains("query cache source SHA-256 mismatch"));
     client.finish();
 }
@@ -570,7 +571,8 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
     assert!(none["metadata"].is_null());
     assert!(output(&none).contains("no active index"));
     let opened = client.tool("open_index", json!({"index_path":first, "cache_path":cache}), false);
-    let metadata = serde_json::to_value(header).expect("header JSON");
+    let metadata = json!({"sha1":header.semantic_contract.sha1,"isa":"x86","abi":"sysv",
+        "view":"canonical","contracts":["test index contract"]});
     assert_eq!(opened["metadata"], metadata);
     for (selector, message) in [("missing", "missing"), ("ambiguous", "ambiguous")] {
         let failed = client.tool("query_function", json!({"selector":selector}), true);
@@ -584,7 +586,7 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
     assert_eq!(matches["functions"][0]["demangled"], "ns::Widget::build");
     assert_eq!(found["metadata"], metadata);
     let replaced = client.tool("open_index", json!({"index_path":second}), false);
-    assert_eq!(replaced["metadata"]["sha1"], next.sha1);
+    assert_eq!(replaced["metadata"]["sha1"], next.semantic_contract.sha1);
     let function = client.tool("query_function", json!({"selector":"replacement"}), false);
     assert_eq!(function["metadata"], replaced["metadata"]);
     client.finish();
@@ -612,7 +614,8 @@ fn startup_image_is_bound_and_call_site_query_is_allowlisted() {
     let callee = Pc(0, 0x2000);
     let args = vec![ir_index::CallSiteArg { register: 1, value: ir_index::CallArgValue::Const { v: 17 } }];
     let index = Index {
-        header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: "a".repeat(40), view: "canonical".into(), contracts: vec![] },
+        header: Header { semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "gba", "aapcs",
+            ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM }), contracts: vec![] },
         functions: vec![FunctionSummary { entry: caller, name: "caller".into(), calls: vec![ir_index::CallEdge {
             source: Pc(0, 0x1020), target: callee, kind: ir_index::EdgeKind::Direct, args, reads: None, location: None,
         }], ..Default::default() }, FunctionSummary { entry: callee, name: "callee".into(), ..Default::default() }],
@@ -875,8 +878,10 @@ fn mcp_new_index_only_overlay_rejects_reopening_at_another_load_base() {
     for (path, base) in [(&index, "0x100000"), (&rebased, "0x200000")] {
         let snapshot = ir_index::Index {
             header: ir_index::Header {
-                isa: "x86".into(), abi: "win64".into(), sha1: "a".repeat(40),
-                view: "canonical".into(),
+                semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "x86", "win64", ir_index::ImagePlacement::Pe32Plus {
+                    load_base: u64::from_str_radix(base.trim_start_matches("0x"), 16).expect("fixture base"),
+                    loader: ir_index::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
+                }),
                 contracts: vec![format!("Windows x86-64 PE32+ at base {base}: fixture")],
             },
             ..Default::default()
@@ -1015,8 +1020,8 @@ fn mips_numeric_annotations_use_indexed_contexts_and_reject_ambiguity() {
     let index = dir.join("context.index");
     let path = dir.join("overlay.json");
     let snapshot = Index {
-        header: Header { isa: "mips".into(), abi: "o32".into(), sha1: "a".repeat(40),
-            view: "canonical".into(), ..Default::default() },
+        header: Header { semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "mips", "o32", Default::default()),
+            ..Default::default() },
         functions: [(1, 0xffff_ffff_8000_4200), (0, 0xffff_ffff_8000_4210), (1, 0xffff_ffff_8000_4210)]
             .into_iter().map(|(ctx, addr)| FunctionSummary { entry: Pc(ctx, addr), ..Default::default() }).collect(),
         ..Default::default()
@@ -1046,7 +1051,7 @@ fn mcp_snapshot_and_trace_are_startup_bound() {
         {"kind":"snapshot","id":"entry","entry_rva":"0x401180","regs":{"rsp":"0x800008","rdi":"0x17"},
          "memory":[{"addr":"0x800008","bytes_hex":"1000400000000000","writable":true}]}
     ]}).to_string()).expect("trace");
-    Index { header: Header { isa: "x86".into(), abi: "sysv".into(), sha1: "0".repeat(40), view: "canonical".into(),
+    Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&"0".repeat(40), "x86", "sysv", Default::default()),
         ..Default::default() }, ..Default::default() }.write(File::create(&wrong_index).expect("index")).expect("write index");
     let args = ["--elf", path_text(&image), "--trace", path_text(&trace)];
     let startup = eval_elf::invoke(&[&["mcp"][..], &args, &["--index", path_text(&wrong_index)]].concat());

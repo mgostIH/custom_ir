@@ -106,7 +106,7 @@ mod tests {
         let analysis = module.analyze(ABI, 1000, FRAME, &[])?;
         let names = BTreeMap::from([(Address { pc: 0x3000, ..ENTRY }, "dead_call".into())]);
         let input = Input { module: "test", isa: "x86", abi_name: "sysv", abi: ABI,
-            image: Image { origin: "test", digest: None, mappings: &[], readonly: &[] },
+            image: Image { origin: "test", digest: None, mappings: &[], readonly: &[], placement: ir_index::ImagePlacement::Unmapped },
             discovery: &Discovery::default(), view: IrView::Canonical, functions: &module.functions,
             provenance: &module.provenance, analysis: &analysis, memory: ir_passes::MemoryContract::Normal,
             frame: FRAME, limits: Limits::default(), supplements: Supplements { names: Some(&names), ..Default::default() } };

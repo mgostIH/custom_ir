@@ -1,0 +1,164 @@
+//! Machine-readable premises for an index. The snapshot schema versions this contract.
+use ir_analysis::{Pc, frame::FrameContract};
+use ir_core::memory::MemoryContract;
+use serde::{Deserialize, Serialize};
+
+use crate::{is_sha1, whole::LinkedLibrary};
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticContract {
+    pub sha1: String,
+    pub placement: ImagePlacement,
+    pub isa: String,
+    pub execution_mode: ExecutionMode,
+    pub abi: String,
+    pub view: SnapshotView,
+    pub assumptions: AnalysisAssumptions,
+    pub declared: Vec<EntryIdentity>,
+    pub proved: Vec<EntryIdentity>,
+    pub linked_exports: Vec<LinkedLibrary>,
+}
+
+impl SemanticContract {
+    pub fn new(sha1: &str, isa: &str, abi: &str, placement: ImagePlacement) -> Self {
+        Self {
+            sha1: sha1.to_owned(), isa: isa.to_owned(), abi: abi.to_owned(), placement,
+            execution_mode: placement.execution_mode(), ..Self::default()
+        }
+    }
+
+    pub fn has_declarations(&self) -> bool {
+        !self.declared.is_empty() || self.linked_exports.iter().any(|library| library.declared)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !is_sha1(&self.sha1) { return Err("invalid index image SHA-1".into()); }
+        if self.isa.trim().is_empty() || self.abi.trim().is_empty() {
+            return Err("index header must identify ISA and ABI".into());
+        }
+        if self.execution_mode != self.placement.execution_mode() {
+            return Err("index execution mode disagrees with image placement".into());
+        }
+        for (label, identities) in [("declared", &self.declared), ("proved", &self.proved)] {
+            if !identities.is_sorted_by(|a, b| a.entry < b.entry) || !identities.iter().all(|id| is_sha1(&id.sha1)) {
+                return Err(format!("invalid {label} identities in index header"));
+            }
+        }
+        for library in &self.linked_exports { library.validate()?; }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ImagePlacement {
+    #[default]
+    Unmapped,
+    Elf64 { mode: ElfPlacement, load_base: u64, relro: RelroModel, pltgot: PltGotModel },
+    Pe32Plus { load_base: u64, loader: PeLoaderModel },
+    Cartridge { load_base: u64 },
+    MappedBoot { entry: u64, memory: BootMemory },
+}
+
+impl ImagePlacement {
+    pub const fn execution_mode(self) -> ExecutionMode {
+        match self {
+            Self::Unmapped => ExecutionMode::Unspecified,
+            Self::Elf64 { .. } | Self::Pe32Plus { .. } => ExecutionMode::X86Long,
+            Self::Cartridge { .. } => ExecutionMode::ArmThumbInterworking,
+            Self::MappedBoot { .. } => ExecutionMode::Mips64,
+        }
+    }
+
+    /// Address bias relative to the runtime image, not its first mapped page.
+    pub const fn load_base(self) -> u64 {
+        match self {
+            Self::Elf64 { load_base, .. } | Self::Pe32Plus { load_base, .. } | Self::Cartridge { load_base } => load_base,
+            Self::MappedBoot { .. } | Self::Unmapped => 0,
+        }
+    }
+
+    /// Byte-reading does not assume the boot payload stays immutable at run time.
+    pub fn same_mapping(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::MappedBoot { entry: a, .. }, Self::MappedBoot { entry: b, .. }) => a == b,
+            (a, b) => a == b,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElfPlacement { Fixed, PositionIndependent }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelroModel { NotAssumed, ProtectedFullPages }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PltGotModel { BoundPltMutableResolverSlots }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeLoaderModel { BoundIatMutableDelayAndLoaderSlots }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BootMemory { Mutable, ImmutablePayload, ImmutableRanges { ranges_sha1: [u8; 20] } }
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode { #[default] Unspecified, X86Long, ArmThumbInterworking, Mips64 }
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotView { #[default] Canonical, Unconditional, FactGuided }
+
+impl SnapshotView {
+    pub const fn as_str(self) -> &'static str {
+        match self { Self::Canonical => "canonical", Self::Unconditional => "unconditional", Self::FactGuided => "fact_guided" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MxcsrAssumption {
+    #[default]
+    Checked,
+    /// A precondition at each modeled operation, not just at function entry.
+    DefaultControlsAtOpSites,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisAssumptions {
+    #[serde(with = "Frame")]
+    pub frame: FrameContract,
+    /// Register visibility on faults; not an access bus or RAM policy.
+    #[serde(with = "Memory")]
+    pub memory: MemoryContract,
+    pub assume_aligned_loads: bool,
+    pub assume_default_mxcsr: MxcsrAssumption,
+    pub private_stack_values: bool,
+    pub sat_indirect: bool,
+    pub leaf_vtables: bool,
+    pub seed_parameter_tables: bool,
+    pub rtti_catalog_truncated: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "FrameContract", rename_all = "snake_case")]
+enum Frame { AbiPrivateLocals, StrictFlatMemory }
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "MemoryContract", rename_all = "snake_case")]
+enum Memory { Normal, PreciseFaults }
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryIdentity {
+    pub entry: Pc,
+    pub sha1: String,
+}

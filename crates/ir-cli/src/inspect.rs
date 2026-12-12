@@ -223,6 +223,7 @@ fn report_discovery(
             entry, module: label, image, initial_data: module.initial_data, target: target.identity(), lifter: target.lifter(),
             abi, discovery: discovered, names: Some(names), reg_names: target.reg_names(), frame, limits: options.limits,
             aligned_loads: aligned && matches!(target, Target::Gba), verbose: options.verbose,
+            assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
         });
     }
     let bound=options.bound.as_ref();
@@ -248,6 +249,7 @@ fn report_discovery(
     let supplements = Supplements { names: Some(names), project,
         index: callee_index, summary:prepared.summary.as_ref(), declared_contracts: &declared.contracts,
         proved_receipt_contracts: &declared.proved_contracts, proved_receipts: Some(&module.proved(options).receipts),
+        assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
         assume_aligned_loads: aligned && matches!(target, Target::Gba), ..Default::default() };
     if options.emit_ir && options.format == Format::Text && options.slices.is_empty() {
         writeln!(out, "// {label}; view={view:?}; aligned loads={aligned}").map_err(|e| e.to_string())?;
@@ -316,13 +318,15 @@ fn emit(
     let input = Input { supplements: Supplements { focus: &queried, ..input.supplements }, ..input };
     let trace = options.trace_path.as_deref().map(|path| ir_index::trace::Trace::load(std::path::Path::new(path),
         input.image.digest.ok_or("--trace requires an image SHA-1")?,
-        crate::trace_audit::report_base(input.isa, input.image.origin).ok_or("cannot determine image base for --trace")?)).transpose()?;
+        input.image.placement.load_base())).transpose()?;
     let input = Input { supplements: Supplements { trace: trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation {
         trace, classes: &options.trace_classes,
     }), ..input.supplements }, ..input };
     let overlay = options.overlay.load(options.index.project.as_deref(), input.image.digest)?;
     if let Some(overlay) = &overlay {
-        let base = if input.isa == "x86" { crate::overlay::placement(input.image.origin) } else { Some(0) };
+        let base = if input.isa == "x86" {
+            (input.image.placement != ir_index::ImagePlacement::Unmapped).then(|| input.image.placement.load_base())
+        } else { Some(0) };
         overlay.check_base(base)?;
     }
     match options.format {
@@ -439,9 +443,9 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
     if let Some(path) = &index.query_index {
         if overlay.path.is_some() || overlay.allow_mismatch || index.project.is_some() || trace_path.is_some() {
             let mut session = ir_index::WorkspaceSession::open(path)?;
-            let presence = overlay.load(index.project.as_deref(), Some(&session.header().sha1))?;
+            let presence = overlay.load(index.project.as_deref(), Some(&session.header().semantic_contract.sha1))?;
             if let Some(overlay) = &presence { overlay.check_base(crate::overlay::index_base(session.header()))?; }
-            let hardware = indexed_hardware(&session.header().isa);
+            let hardware = indexed_hardware(&session.header().semantic_contract.isa);
             let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_indexed(path, session.header())).transpose()?;
             return index.run_session_query_with_trace(&mut session, out, hardware, None, presence.as_ref(), trace.as_ref());
         }

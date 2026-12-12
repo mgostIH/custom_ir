@@ -14,7 +14,7 @@ fn fixture() -> Index {
     let edge = |target, kind| CallEdge { target, kind, source: caller, reads: Some(vec![]), location: None,
         args: vec![crate::CallSiteArg { register: arch_x86::WIN64.args[0].0, value: crate::CallArgValue::Const { v: 0x3000 } }] };
     let mut index = Index {
-        header: Header { sha1: "a".repeat(40), isa: "x86".into(), abi: "win64".into(), view: "canonical".into(), contracts: vec![] },
+        header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()), contracts: vec![] },
         functions: vec![
             FunctionSummary { entry: callee, name: "?method@Scope@@YAXXZ".into(), blocks: 1, ops: 2, ..Default::default() },
             FunctionSummary { entry: caller, name: "entry".into(), blocks: 2, ops: 3,
@@ -34,6 +34,65 @@ fn fixture() -> Index {
     };
     index.annotations.functions.push(FunctionAnnotation { address: callee, name: "human label".into() });
     index
+}
+
+#[test]
+fn cache_binds_typed_semantics_not_header_prose() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{ElfPlacement, ImagePlacement, PltGotModel, RelroModel};
+    use serde_json::json;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("archive");
+    let cache = temp.path().join("cache");
+    let mut index = fixture();
+    index.header.semantic_contract.placement = ImagePlacement::Elf64 {
+        mode: ElfPlacement::PositionIndependent, load_base: 0x1000,
+        relro: RelroModel::NotAssumed, pltgot: PltGotModel::BoundPltMutableResolverSlots,
+    };
+    index.header.semantic_contract.execution_mode = index.header.semantic_contract.placement.execution_mode();
+    index.header.contracts.push("Original description".into());
+    index.write(fs::File::create(&source)?)?;
+    WorkspaceSession::write_query_cache(&source, &cache)?;
+    let bytes = fs::read(&cache)?;
+    let offset = u64::from_le_bytes(bytes[12..20].try_into()?) as usize;
+    let metadata_len = u64::from_le_bytes(bytes[offset..offset+8].try_into()?) as usize;
+    let metadata_end = offset + 8 + metadata_len;
+    let change = |path: &str, value| -> Result<(), Box<dyn std::error::Error>> {
+        let mut metadata: serde_json::Value = serde_json::from_slice(&bytes[offset+8..metadata_end])?;
+        *metadata.pointer_mut(path).expect("cache metadata field") = value;
+        let metadata = serde_json::to_vec(&metadata)?;
+        let mut changed = bytes[..offset].to_vec();
+        changed.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+        changed.extend_from_slice(&metadata);
+        changed.extend_from_slice(&bytes[metadata_end..]);
+        let digest = sha256::digest_parts([&bytes[20..52], &changed[offset..]]);
+        changed[52..84].copy_from_slice(&digest);
+        fs::write(&cache, changed)?;
+        Ok(())
+    };
+    change("/header/contracts/0", json!("Reworded description"))?;
+    assert_eq!(WorkspaceSession::open_with_cache(&source, &cache)?.header(), &index.header);
+    for (field, value) in [
+        ("sha1", json!("b".repeat(40))),
+        ("isa", json!("other")),
+        ("execution_mode", json!("unspecified")),
+        ("abi", json!("other")),
+        ("view", json!("fact_guided")),
+        ("placement/mode", json!("fixed")),
+        ("placement/load_base", json!(0x2000)),
+        ("placement/relro", json!("protected_full_pages")),
+        ("assumptions/frame", json!("strict_flat_memory")),
+        ("assumptions/memory", json!("precise_faults")),
+        ("assumptions/assume_aligned_loads", json!(true)),
+        ("assumptions/assume_default_mxcsr", json!("default_controls_at_op_sites")),
+        ("assumptions/private_stack_values", json!(true)),
+        ("declared", json!([{"entry":[0,4096],"sha1":"a".repeat(40)}])),
+        ("proved", json!([{"entry":[0,4096],"sha1":"a".repeat(40)}])),
+    ] {
+        change(&format!("/header/semantic_contract/{field}"), value)?;
+        let error = WorkspaceSession::open_with_cache(&source, &cache).err().expect("incompatible cache");
+        assert!(error.contains("header disagrees"), "{field}: {error}");
+    }
+    Ok(())
 }
 
 fn write_archive(path: &Path, mtime: u32) -> Vec<u8> {
@@ -155,8 +214,8 @@ fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
     reject("source SHA-256 mismatch");
     fs::write(&source, &bytes).expect("restore source");
     let mut previous_format = valid.clone();
-    assert_eq!(&previous_format[..8], b"IRQIDX\x04\0");
-    previous_format[6] = 3;
+    assert_eq!(&previous_format[..8], b"IRQIDX\x05\0");
+    previous_format[6] = 4;
     fs::write(&cache, previous_format).expect("write previous cache format");
     reject("not a supported query cache");
     let mut wrong_schema = valid.clone();
@@ -214,7 +273,7 @@ fn cache_output_cannot_replace_the_archive_or_an_existing_artifact() {
 }
 
 #[test]
-fn v17_scoped_receipts_round_trip_through_archive_and_seekable_queries() -> Result<(), Box<dyn std::error::Error>> {
+fn scoped_receipts_round_trip_through_archive_and_seekable_queries() -> Result<(), Box<dyn std::error::Error>> {
     use ir_analysis::value::{RemainderBasis, RemainderClaim, RemainderEvidence, RemainderExit,
         RemainderObligations, RemainderScope, RemainderTransport, RemainderTrust, ScopedRemainder};
 
@@ -223,6 +282,7 @@ fn v17_scoped_receipts_round_trip_through_archive_and_seekable_queries() -> Resu
     let cache = dir.path().join("archive.qidx");
     let mut index = fixture();
     index.header.contracts.push(crate::whole::PROVED_RECEIPT_CONTRACT.into());
+    index.header.semantic_contract.proved.push(crate::EntryIdentity { entry: Pc(1, 0x2000), sha1: "ff".repeat(20) });
     let caller = index.functions.iter_mut().find(|row| row.name == "entry").expect("fixture caller");
     caller.proved_receipt = true;
     for (block, evidence) in [RemainderEvidence::Drat, RemainderEvidence::Exact].into_iter().enumerate() {

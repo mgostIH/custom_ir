@@ -1344,9 +1344,9 @@ use ir_analysis::Pc;
     let header = snapshot.header.clone();
     for (field, value) in [("SHA-1", "0000000000000000000000000000000000000000"), ("ISA", "mips"), ("ABI", "eabi")] {
         match field {
-            "SHA-1" => snapshot.header.sha1 = value.into(),
-            "ISA" => snapshot.header.isa = value.into(),
-            _ => snapshot.header.abi = value.into(),
+            "SHA-1" => snapshot.header.semantic_contract.sha1 = value.into(),
+            "ISA" => snapshot.header.semantic_contract.isa = value.into(),
+            _ => snapshot.header.semantic_contract.abi = value.into(),
         }
         save(&snapshot)?;
         let mut out = Vec::new();
@@ -1360,6 +1360,7 @@ use ir_analysis::Pc;
     callee.failure = Some("unavailable body".into());
     callee.calls.clear();
     // A failed row may not carry register values.
+    callee.direct_inputs.clear();
     (callee.returns, callee.returns_mode) = (vec![], None);
     (callee.caller_arguments, callee.caller_arguments_incomplete) = (vec![], false);
     callee.unlisted = Default::default();
@@ -1872,9 +1873,9 @@ end\n")).map_err(|e| e.to_string())?;
     for (field, invalid) in [("SHA-1", "0000000000000000000000000000000000000000"), ("ISA", "mips"), ("ABI", "eabi")] {
         let mut bad = snapshot.clone();
         match field {
-            "SHA-1" => bad.header.sha1 = invalid.into(),
-            "ISA" => bad.header.isa = invalid.into(),
-            _ => bad.header.abi = invalid.into(),
+            "SHA-1" => bad.header.semantic_contract.sha1 = invalid.into(),
+            "ISA" => bad.header.semantic_contract.isa = invalid.into(),
+            _ => bad.header.semantic_contract.abi = invalid.into(),
         }
         bad.write(fs::File::create(&index_file).map_err(|e| e.to_string())?)?;
         let mut out = Vec::new();

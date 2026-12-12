@@ -71,12 +71,13 @@ pub(crate) struct Context<'a> {
     pub(crate) frame: FrameContract,
     pub(crate) limits: Limits,
     pub(crate) aligned_loads: bool,
+    pub(crate) assume_default_mxcsr: ir_index::MxcsrAssumption,
     pub(crate) verbose: bool,
 }
 
 pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context: Context<'_>) -> Result<(), String> {
     let Context { entry, module, image, initial_data, target: (isa, abi_name), lifter, abi, discovery,
-        names, reg_names, frame, limits, aligned_loads, verbose } = context;
+        names, reg_names, frame, limits, aligned_loads, assume_default_mxcsr, verbose } = context;
     if discovery.is_declared(entry) || discovery.is_proved_receipt(entry) {
         return Err("--specialize requires a lifted L1 body, not a declared or receipt replacement".into());
     }
@@ -159,7 +160,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         module, isa, abi_name, abi, image: Image { readonly: &[], ..image }, discovery: &Discovery::default(),
         view: IrView::Canonical, functions: &functions, provenance: &provenance, analysis: &analysis, memory, frame, limits,
         supplements: Supplements { names: render_names, reg_names: Some(reg_names), assume_aligned_loads: aligned_loads,
-            report_roots: Some(&report_roots), residual_entry, ..Default::default() },
+            assume_default_mxcsr, report_roots: Some(&report_roots), residual_entry, ..Default::default() },
     };
     if format == Format::Pseudo {
         return super::write_pseudo(out, &input, PseudoOptions { verbose, ..Default::default() }, None);

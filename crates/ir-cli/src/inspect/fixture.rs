@@ -62,6 +62,7 @@ impl Fixture<'_> {
         Image {
             origin: self.target.fixture_origin(),
             digest: Some(&self.digest),
+            placement: ir_index::ImagePlacement::Unmapped,
             mappings: &self.mappings,
             readonly: &self.readonly,
         }

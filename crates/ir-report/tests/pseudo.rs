@@ -187,6 +187,7 @@ impl Fixture {
                 image: Image {
                     origin: "fixture",
                     digest: Some(DIGEST),
+                    placement: ir_index::ImagePlacement::Unmapped,
                     mappings: &[],
                     readonly: &[(0x3000, b"immutable text\0")],
                 },
@@ -1097,7 +1098,7 @@ fn snapshot_only_host_observer_keeps_carry_before_call() {
     }");
     for barrier in [false, true] {
         let snapshot = Index {
-            header: Header { sha1: DIGEST.into(), isa: "x86".into(), abi: "win64".into(), ..Default::default() },
+            header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Default::default() },
             functions: vec![FunctionSummary { entry: CALLEE.into(), name: "indexed_target".into(),
                 effects: ir_index::EffectFlags { barrier, ..Default::default() }, ..Default::default() }],
             ..Default::default()
@@ -1122,7 +1123,7 @@ fn computed_call_to_snapshot_only_host_observer_keeps_carry() {
         for barrier in [false, true] {
             let targets = if edges { vec![CALLEE.into()] } else { vec![CALLEE.into(), observer.into()] };
             let snapshot = Index {
-                header: Header { sha1: DIGEST.into(), isa: "x86".into(), abi: "win64".into(), ..Default::default() },
+                header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Default::default() },
                 functions: vec![
                     FunctionSummary {
                         entry: ENTRY.into(),
@@ -1151,18 +1152,22 @@ fn computed_call_to_snapshot_only_host_observer_keeps_carry() {
 }
 
 fn observer_index(functions: Vec<FunctionSummary>) -> CalleeIndex {
-    observer_index_with_contract("canonical", "fixture", functions)
+    observer_index_with_contract(ir_index::SnapshotView::Canonical, false, "fixture", functions)
 }
 
-fn observer_index_with_contract(view: &str, origin: &str, functions: Vec<FunctionSummary>) -> CalleeIndex {
-    observer_index_with_frame(view, origin, FrameContract::AbiPrivateLocals, functions)
+fn observer_index_with_contract(view: ir_index::SnapshotView, assumed_mxcsr: bool, prose: &str, functions: Vec<FunctionSummary>) -> CalleeIndex {
+    observer_index_with_frame(view, assumed_mxcsr, prose, FrameContract::AbiPrivateLocals, functions)
 }
 
-fn observer_index_with_frame(view: &str, origin: &str, frame: FrameContract, functions: Vec<FunctionSummary>) -> CalleeIndex {
+fn observer_index_with_frame(view: ir_index::SnapshotView, assumed_mxcsr: bool, prose: &str, frame: FrameContract, functions: Vec<FunctionSummary>) -> CalleeIndex {
+    let mut semantic_contract = ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default());
+    semantic_contract.view = view;
+    semantic_contract.assumptions.frame = frame;
+    if assumed_mxcsr { semantic_contract.assumptions.assume_default_mxcsr = ir_index::MxcsrAssumption::DefaultControlsAtOpSites; }
     let snapshot = Index {
         header: Header {
-            sha1: DIGEST.into(), isa: "x86".into(), abi: "win64".into(), view: view.into(),
-            contracts: vec![origin.into(), format!("frame={frame:?}; memory=Normal; discovery machine-return recognition is ABI-conditional")],
+            semantic_contract,
+            contracts: vec![prose.into()],
         },
         functions,
         ..Default::default()
@@ -1482,10 +1487,7 @@ done:
     let other = Pc(0, 0x2100);
     let snapshot = Index {
         header: Header {
-            sha1: DIGEST.into(),
-            isa: "x86".into(),
-            abi: "win64".into(),
-            view: "canonical".into(),
+            semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()),
             ..Header::default()
         },
         functions: vec![
@@ -1592,7 +1594,7 @@ done:
         (ir_index::CodePtrConditions { declared_body: true, ..Default::default() }, "declared-contract"),
     ] {
         let snapshot = Index {
-            header: Header { sha1: DIGEST.into(), isa: "x86".into(), abi: "win64".into(), ..Default::default() },
+            header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Default::default() },
             functions: vec![FunctionSummary {
                 entry: ENTRY.into(),
                 indirect_sites: Some(vec![IndirectRecord {
@@ -1631,7 +1633,7 @@ fn compact_direct_indexed_call_states_its_argument_premises() {
     }, None).unwrap();
     for (declared, premise) in [(true, "declared-contract"), (false, "proved-receipt")] {
         let snapshot = Index {
-            header: Header { sha1: DIGEST.into(), isa: "x86".into(), abi: "win64".into(), ..Default::default() },
+            header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Default::default() },
             functions: vec![FunctionSummary {
                 entry: CALLEE.into(),
                 name: "indexed_target".into(),
@@ -1675,7 +1677,7 @@ fn resident_indexed_call_states_linked_library_premise() {
     }, None).unwrap();
     let fixture = Fixture { functions, provenance: BTreeMap::new(), discovery };
     let snapshot = Index {
-        header: Header { sha1: DIGEST.into(), isa: "x86".into(), abi: "win64".into(), ..Header::default() },
+        header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Header::default() },
         functions: vec![
             FunctionSummary { entry: CALLEE.into(), name: "indexed_callee".into(), inputs: vec![2], linked_library: true,
                 ..FunctionSummary::default() },
@@ -1765,10 +1767,7 @@ next:
 }";
     let snapshot = Index {
         header: Header {
-            sha1: DIGEST.into(),
-            isa: "x86".into(),
-            abi: "win64".into(),
-            view: "canonical".into(),
+            semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()),
             ..Header::default()
         },
         functions: vec![
@@ -3917,7 +3916,7 @@ entry:
 }").unwrap());
     let consumer = address(0x3000);
     let indexed: Vec<_> = [FrameContract::AbiPrivateLocals, FrameContract::StrictFlatMemory].into_iter().map(|frame| {
-        let index = observer_index_with_frame("canonical", "fixture", frame, vec![FunctionSummary {
+        let index = observer_index_with_frame(ir_index::SnapshotView::Canonical, false, "fixture", frame, vec![FunctionSummary {
             entry: consumer.into(), name: "consumer".into(), inputs: vec![2],
             effects: ir_index::EffectFlags { unknown_call: true, ..Default::default() },
             ..Default::default()
@@ -3984,17 +3983,19 @@ done:
     %value: bv64 = read_reg[1, bv64]
     ret %value
 }");
-    for (replacement, view, origin, keep) in [
-        (0, "canonical", "fixture", false),
-        (1, "canonical", "fixture", true),
-        (2, "canonical", "fixture", true),
-        (3, "canonical", "fixture", true),
-        (4, "canonical", "fixture", true),
-        (5, "canonical", "fixture", true),
-        (0, "clean", "fixture", true),
-        (0, "canonical", "different decode assumptions", true),
+    use ir_index::SnapshotView::{Canonical, FactGuided};
+    for (replacement, view, mxcsr, prose, keep) in [
+        (0, Canonical, false, "fixture", false),
+        (0, Canonical, false, "unrelated replacement prose", false),
+        (1, Canonical, false, "fixture", true),
+        (2, Canonical, false, "fixture", true),
+        (3, Canonical, false, "fixture", true),
+        (4, Canonical, false, "fixture", true),
+        (5, Canonical, false, "fixture", true),
+        (0, FactGuided, false, "fixture", true),
+        (0, Canonical, true, "fixture", true),
     ] {
-        let index = observer_index_with_contract(view, origin, vec![FunctionSummary {
+        let index = observer_index_with_contract(view, mxcsr, prose, vec![FunctionSummary {
             entry: CALLEE.into(), must_write_regs: vec![1], outputs: vec![1],
             indirect_sites: Some(vec![]),
             declared: replacement == 1, declared_here: replacement == 2,

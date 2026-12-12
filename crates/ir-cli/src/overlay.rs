@@ -49,15 +49,14 @@ impl Options {
     }
 }
 
-pub(crate) fn placement(origin: &str) -> Option<u64> {
-    if origin.starts_with("Linux x86-64 ELF64 executable, fixed addresses:") { return Some(0); }
-    let tail = origin.split_once(" at base ")?.1;
-    let (base, _) = tail.split_once(':')?;
-    ir_index::overlay::parse_address(base)
-}
-
 pub(crate) fn index_base(header: &ir_index::Header) -> Option<u64> {
-    if header.isa != "x86" { Some(0) } else { header.contracts.first().and_then(|origin| placement(origin)) }
+    use ir_index::ImagePlacement;
+    let placement = header.semantic_contract.placement;
+    match placement {
+        ImagePlacement::Elf64 { .. } | ImagePlacement::Pe32Plus { .. } => Some(placement.load_base()),
+        ImagePlacement::Unmapped if header.semantic_contract.isa == "x86" => None,
+        ImagePlacement::Unmapped | ImagePlacement::Cartridge { .. } | ImagePlacement::MappedBoot { .. } => Some(0),
+    }
 }
 
 pub(crate) fn argument(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {
@@ -123,7 +122,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let header = index.as_ref().map(ir_index::WorkspaceSession::header);
             let image = image.load()?;
             let explicit = base.as_deref().map(|text| ir_index::overlay::parse_address(text).ok_or("--base requires a hexadecimal address")).transpose()?;
-            let mut overlay = update(&path, sha1.as_deref().or(header.map(|h| h.sha1.as_str())).or(image.as_ref().map(crate::image_bytes::Image::digest)))?;
+            let mut overlay = update(&path, sha1.as_deref().or(header.map(|h| h.semantic_contract.sha1.as_str())).or(image.as_ref().map(crate::image_bytes::Image::digest)))?;
             let inferred = header.and_then(crate::trace_audit::index_base).or(image.as_ref().map(crate::trace_audit::image_base));
             if let (Some(a), Some(b)) = (explicit, inferred) && a != b {
                 return Err(format!("--base {a:#x} disagrees with index image base {b:#x}"));

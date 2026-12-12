@@ -140,7 +140,7 @@ impl<'a> Scorecard<'a> {
             scorecard_version: SCORECARD_VERSION,
             index: IndexMetadata {
                 schema_version: if index.version == 0 { CURRENT_SCHEMA_VERSION } else { index.version },
-                sha1: &header.sha1, isa: &header.isa, abi: &header.abi, view: &header.view,
+                sha1: &header.semantic_contract.sha1, isa: &header.semantic_contract.isa, abi: &header.semantic_contract.abi, view: header.semantic_contract.view.as_str(),
                 function_count: index.functions.len(), object_count: index.objects.len(),
             },
             totals,

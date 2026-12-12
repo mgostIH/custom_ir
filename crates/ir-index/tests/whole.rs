@@ -100,8 +100,8 @@ fn unknown_causes_record_a_non_affine_write() -> Result<(), String> {
 }
 
 fn cause_index(functions: Vec<FunctionSummary>) -> Index {
-    Index { header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(),
-        view: "canonical".into(), contracts: vec![] }, functions, ..Index::default() }
+    Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()),
+        contracts: vec![] }, functions, ..Index::default() }
 }
 
 #[test]
@@ -305,6 +305,8 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
             %base: bv32 = read_reg[0, bv32]
             %field: bv32 = add %base, 4:bv32
             %payload: bv32 = read_mem[bv32, le, align=4] %field
+            %extra: bv32 = read_reg[2, bv32]
+            %other: bv8 = read_mem[bv8, le, align=1] %extra
             %link: bv32 = read_reg[14, bv32]
             %target: bv32 = and %link, 0xfffffffc:bv32
             indirect_jump 0:bv32, %target
@@ -319,6 +321,8 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         assert_eq!(profile.failed_functions, 0);
         let callee = summary(&index, CALLEE);
         assert!(callee.effects.unresolved_indirect);
+        assert!(callee.effects.host_observer);
+        assert_eq!(callee.direct_inputs, [0, 2]);
         // Closed at a call that establishes the even link bit, and only there.
         assert_eq!(callee.effects_mode, Some(ir_index::LinkModeEffects { bit: false, ..Default::default() }));
         // A snapshot keeps it; one whose row claims known effects beside it, or a
@@ -340,8 +344,97 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         }
         let caller = summary(&index, MAIN);
         assert_eq!(caller.effects.unresolved_indirect, !matched);
+        assert_eq!(caller.effects.host_observer, !matched);
+        assert_eq!(caller.direct_inputs.contains(&2), matched);
         assert_eq!(caller.delegated_accesses.iter().any(|d| d.access.offset == 4), matched);
     }
+    Ok(())
+}
+
+#[test]
+fn recursive_observations_and_closed_reads_survive_export_and_replay() -> Result<(), String> {
+    use ir_analysis::effects::{ExportSummary, Placement};
+    let programs = [
+        (MAIN, "fn @first() -> () {
+            entry: %a: bv32 = read_reg[0, bv32]
+                   write_mem[bv32, le, align=4] 16384:bv32, %a
+                   %choose: bv1 = read_input[1, bv1]
+                   br_if %choose, recur, guarded
+            recur: call 0:bv32, 8192:bv32, done
+            done: ret
+            guarded: trap_exit[1]
+        }"),
+        (CALLEE, "fn @second() -> () {
+            entry: %b: bv32 = read_reg[2, bv32]
+                   write_mem[bv32, le, align=4] 16388:bv32, %b
+                   %choose: bv1 = read_input[1, bv1]
+                   br_if %choose, recur, done
+            recur: call 0:bv32, 4096:bv32, done
+            done: barrier[fence]
+                  ret
+        }"),
+        (OTHER, "fn @open() -> () {
+            entry: %d: bv32 = read_reg[1, bv32]
+                   write_mem[bv32, le, align=4] 16392:bv32, %d
+                   %target: bv32 = read_reg[4, bv32]
+                   call 0:bv32, %target, done
+            done: ret
+        }"),
+    ];
+    let exports = BTreeSet::from([at(MAIN), at(OTHER)]);
+    let entries = BTreeMap::from([named(MAIN, "first"), named(OTHER, "open")]);
+    let build = |reuse| whole::build_exporting(&entries, &AAPCS, &[], Limits::default(),
+        whole::BuildOptions { exports: Some(&exports), reusable: Some("observations"), reuse, ..Default::default() },
+        |entry| root(entry, &programs));
+    let (rows, profile, products) = build(None)?;
+    assert_eq!(profile.failed_functions, 0);
+    for pc in [MAIN, CALLEE] {
+        let row = summary(&rows, pc);
+        assert!(row.effects.host_observer && row.effects.trap && row.effects.barrier, "{row:?}");
+        assert_eq!(row.direct_inputs, [0, 2], "{row:?}");
+    }
+    let open = summary(&rows, OTHER);
+    assert!(open.effects.host_observer && open.effects.unknown_call, "{open:?}");
+    assert_eq!(open.direct_inputs, [1, 4], "{open:?}");
+    assert!(open.inputs.contains(&0) && !open.direct_inputs.contains(&0), "{open:?}");
+
+    let transport = serde_json::to_vec(&products.components).map_err(|error| error.to_string())?;
+    let components = serde_json::from_slice(&transport).map_err(|error| error.to_string())?;
+    let table = ir_index::ReuseTable { fingerprint: "observations".into(), schedule: products.schedule.clone(),
+        components, evicted: products.evicted, evaluations_refused: products.evaluations_refused, leaf: None };
+    let (again, replay, replayed) = build(Some(&table))?;
+    assert_eq!(replay.reused_sccs, 2);
+    assert_eq!(again, rows);
+    assert_eq!(replayed.exports, products.exports);
+
+    let closed = &replayed.exports[&at(MAIN)];
+    let open = &replayed.exports[&at(OTHER)];
+    let exported = serde_json::to_value(closed).map_err(|error| error.to_string())?;
+    for registers in [vec![2, 0], vec![0, 0], vec![0, 5]] {
+        let mut bad = exported.clone();
+        bad["effects"]["direct_inputs"] = serde_json::json!(registers);
+        let bad: ExportSummary = serde_json::from_value(bad).map_err(|error| error.to_string())?;
+        assert!(bad.import(&[]).is_err_and(|error| error.contains("invalid direct inputs")));
+    }
+    let placement = Placement { start: MAIN, end: OTHER + 4, window: 0x10_0000 };
+    let linked = BTreeMap::from([(at(0x6000), (closed.clone(), vec![placement])),
+        (at(0x7000), (open.clone(), vec![placement]))]);
+    let wrappers = [(0x8000, "fn @closed_wrapper() -> () {
+        entry: call 0:bv32, 24576:bv32, done
+        done: ret
+    }"), (0x9000, "fn @open_wrapper() -> () {
+        entry: call 0:bv32, 28672:bv32, done
+        done: ret
+    }")];
+    let (rows, _) = whole::build_with_options(&BTreeMap::from([named(0x8000, "closed"), named(0x9000, "open")]),
+        &AAPCS, &[], Limits::default(), whole::BuildOptions { linked: Some(&linked), ..Default::default() },
+        |entry| root(entry, &wrappers))?;
+    let closed = summary(&rows, 0x8000);
+    assert!(closed.linked_library && closed.effects.host_observer && !closed.effects.unknown_call, "{closed:?}");
+    assert_eq!(closed.direct_inputs, [0, 2], "{closed:?}");
+    let open = summary(&rows, 0x9000);
+    assert!(open.linked_library && open.effects.host_observer && open.inputs.contains(&1), "{open:?}");
+    assert!(open.direct_inputs.is_empty(), "{open:?}");
     Ok(())
 }
 
@@ -405,8 +498,8 @@ fn streamed_normal_return_kill_hides_the_earlier_call_result_and_survives_reload
     let killer = "fn @killer() -> () { entry: write_reg[1, bv32] 1:bv32\nret }";
     let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
         Limits::default(), |entry| root(entry, &[(MAIN, caller), (CALLEE, BODY), (OTHER, killer)]))?;
-    let index = Index { header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(),
-        view: "canonical".into(), contracts: vec![] }, functions, ..Index::default() };
+    let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()),
+        contracts: vec![] }, functions, ..Index::default() };
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
     let restored = Index::read(bytes.as_slice())?;
@@ -515,8 +608,8 @@ fn cold_index_separates_failed_empty_and_transitively_unknown_continuations() ->
         let limits = Limits { max_blocks_per_function: block_limit, ..Limits::default() };
         let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[], limits,
             |entry| root(entry, programs))?;
-        let index = Index { header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(),
-            view: "canonical".into(), contracts: vec![] }, functions, ..Index::default() };
+        let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()),
+            contracts: vec![] }, functions, ..Index::default() };
         let mut bytes = Vec::new();
         index.write(&mut bytes)?;
         Index::read(bytes.as_slice())
@@ -763,6 +856,7 @@ fn type_budget_fallback_rows_and_records_replay_byte_identically() -> Result<(),
         index.reuse = Some(ir_index::ReuseTable {
             fingerprint: "partial types test".into(), schedule: products.schedule, evicted: products.evicted,
             evaluations_refused: products.evaluations_refused, components: products.components,
+            leaf: None,
         });
         let mut out = Vec::new();
         index.write(&mut out)?;
@@ -868,6 +962,7 @@ fn runtime_head_joins_initialized_callbacks_and_replays_identically() -> Result<
         index.reuse = Some(ir_index::ReuseTable {
             fingerprint: "runtime initializer test".into(), schedule: products.schedule, evicted: products.evicted,
             evaluations_refused: products.evaluations_refused, components: products.components,
+            leaf: None,
         });
         let mut bytes = Vec::new();
         index.write(&mut bytes)?;
@@ -1145,8 +1240,8 @@ fn cached_sweep_reuses_all_canonical_roots_and_preserves_index_bytes() -> Result
         assert_eq!(summary(&functions, FAILED).failure.as_deref(), Some("discovery: unavailable immutable root"));
         assert_eq!(summary(&functions, CALLEE).accesses[0].source, Some(at(CALLEE + 4).into()));
         assert!(summary(&functions, MAIN).calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct && e.source == at(MAIN + 4).into()));
-        let index = Index { header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(),
-            view: "canonical".into(), contracts: vec![] }, functions, ..Index::default() };
+        let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()),
+            contracts: vec![] }, functions, ..Index::default() };
         let mut bytes = Vec::new();
         index.write(&mut bytes)?;
         Ok((bytes, callbacks, profile.canonical_cache))
@@ -1177,8 +1272,8 @@ fn cached_sweep_reuses_all_canonical_roots_and_preserves_index_bytes() -> Result
 
 fn snapshot(mut functions: Vec<FunctionSummary>) -> Result<(Index, Vec<u8>), String> {
     functions.sort_unstable_by_key(|f| f.entry);
-    let index = Index { header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(),
-        view: "canonical".into(), contracts: vec![] }, functions, ..Index::default() };
+    let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()),
+        contracts: vec![] }, functions, ..Index::default() };
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
     let read = Index::read(bytes.as_slice())?;
@@ -2646,8 +2741,13 @@ fn a_declared_body_replaces_a_trapping_callee_and_marks_what_rests_on_it() -> Re
     assert!(snapshot(functions.clone()).expect_err("unmarked header").contains("declared-body contract"));
     let mut index = Index { functions, ..Index::default() };
     index.functions.sort_unstable_by_key(|f| f.entry);
-    index.header = Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(),
-        contracts: vec![whole::DECLARED_BODY_CONTRACT.into()] };
+    index.header = Header {
+        semantic_contract: ir_index::SemanticContract {
+            declared: ir_index::driver::declaration_identities(&declared, &BTreeMap::new()),
+            ..ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default())
+        },
+        contracts: Vec::new(),
+    };
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
     assert_eq!(Index::read(bytes.as_slice())?.functions, index.functions);
@@ -3143,7 +3243,7 @@ fn linked_scoped_remainder_eliminates_a_symbolic_bounds_failure() -> Result<(), 
     invalid["returns"]["remainder_claims"][0]["scoped"]["obligations"] =
         serde_json::json!({"entry_divisor_at_least": {"min": 4}});
     let invalid: ExportSummary = serde_json::from_value(invalid).map_err(|error| error.to_string())?;
-    assert!(matches!(invalid.validate_remainder_claims(), Err(error) if error.contains("invalid scoped return claims")));
+    assert!(matches!(invalid.validate(), Err(error) if error.contains("invalid scoped return claims")));
     assert!(matches!(invalid.import_with_source(&[], Some(&hash)), Err(error) if error.contains("invalid scoped return claims")));
     let placement = Placement { start: CALLEE, end: CALLEE + 4, window: 0x0200_0000 };
     for (export, source, sharp) in [(exported.clone(), Some(&sources), true), (exported, None, false), (legacy, Some(&sources), false)] {
@@ -3176,7 +3276,7 @@ fn an_exported_summary_moves_its_image_into_the_importers_window() -> Result<(),
     let exported = summaries.exports.remove(&at(CALLEE)).ok_or("no export summary")?;
     // The summary travels in the library's index unchanged.
     let index = Index {
-        header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts: Vec::new() },
+        header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()), contracts: Vec::new() },
         exports: Some(ir_index::ExportTable { image: (0x0300_0000, 0x0300_2000), symbols: vec![ir_index::Export {
             name: Some("library".into()), ordinal: None, entry: Some(Pc::from(at(CALLEE))), forward: None, summary: Some(exported.clone()),
         }], tables: Vec::new() }),
@@ -3282,17 +3382,29 @@ fn reuse_build(host: &[(u64, String)], library: &whole::ExportSummaries, declare
 /// build without them gives, analyzing only what changed and its callees.
 #[test]
 fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), String> {
-    let table = |records: &[whole::SccRecord]| ir_index::ReuseTable { fingerprint: "test".into(), schedule: String::new(), evicted: false, evaluations_refused: false, components: records.to_vec() };
+    use whole::ReuseMisses;
+    let table = |records: &[whole::SccRecord]| ir_index::ReuseTable {
+        fingerprint: "test".into(), components: records.to_vec(), ..Default::default()
+    };
     let (v1, v2) = (reuse_library(1)?, reuse_library(2)?);
     let host = reuse_host(5);
     let (rows, profile, records) = reuse_build(&host, &v1, None, None)?;
     assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, records.len()), (0, 5, 5));
+    assert_eq!(profile.reuse_misses, ReuseMisses { unavailable: 5, ..Default::default() });
     let old = table(&records);
 
     // Unchanged: every component replays.
     let (again, profile, replayed) = reuse_build(&host, &v1, None, Some(&old))?;
     assert_eq!((again, replayed), (rows.clone(), records.clone()));
     assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (5, 0, false));
+    assert_eq!(profile.reuse_misses, ReuseMisses::default());
+
+    // Even matching component keys cannot replay under another fingerprint.
+    let mismatched = ir_index::ReuseTable { fingerprint: "another contract".into(), ..old.clone() };
+    let (fresh, profile, rebuilt) = reuse_build(&host, &v1, None, Some(&mismatched))?;
+    assert_eq!((fresh, rebuilt), (rows.clone(), records.clone()));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (0, 5));
+    assert_eq!(profile.reuse_misses, ReuseMisses { contract_changed: 5, ..Default::default() });
 
     // An older analysis can have the same reuse fingerprint but different
     // component digests. Never replay its collected facts under the new key.
@@ -3301,6 +3413,7 @@ fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), Str
     let (fresh, profile, rebuilt) = reuse_build(&host, &v1, None, Some(&stale))?;
     assert_eq!((fresh, rebuilt), (rows.clone(), records.clone()));
     assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (0, 5, false));
+    assert_eq!(profile.reuse_misses, ReuseMisses { unavailable: 5, ..Default::default() });
 
     // A library export changes: the chain calling it is analyzed again.
     let swapped = reuse_build(&host, &v2, None, None)?;
@@ -3308,6 +3421,7 @@ fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), Str
     let (again, profile, replayed) = reuse_build(&host, &v2, None, Some(&old))?;
     assert_eq!((&again, &replayed), (&swapped.0, &swapped.2));
     assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (3, 2));
+    assert_eq!(profile.reuse_misses, ReuseMisses { callee_summary_changed: 2, ..Default::default() });
 
     // One body changes: it alone, as nothing calls it.
     let edited = reuse_host(6);
@@ -3315,6 +3429,34 @@ fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), Str
     let (again, profile, replayed) = reuse_build(&edited, &v1, None, Some(&old))?;
     assert_eq!((&again, &replayed), (&cold.0, &cold.2));
     assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (4, 1));
+    assert_eq!(profile.reuse_misses, ReuseMisses { body_changed: 1, ..Default::default() });
+
+    // An edited caller also requires its unchanged callee to publish live
+    // inputs unavailable in the recorded row.
+    let mut caller_edit = host.clone();
+    caller_edit[0].1 = caller_edit[0].1.replace("back:\n    ret", "back:\n    write_reg[0, bv32] 77:bv32\n    ret");
+    let caller_cold = reuse_build(&caller_edit, &v1, None, None)?;
+    let (again, profile, replayed) = reuse_build(&caller_edit, &v1, None, Some(&old))?;
+    assert_eq!((&again, &replayed), (&caller_cold.0, &caller_cold.2));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (3, 2));
+    assert_eq!(profile.reuse_misses, ReuseMisses { body_changed: 1, unavailable: 1, ..Default::default() });
+
+    // Either an earlier refusal or a conservative current budget check
+    // declines replay, retaining the already classified body change.
+    let preflight = ir_index::ReuseTable { evaluations_refused: true, ..old.clone() };
+    let mut budget = serde_json::to_value(&old.components).map_err(|error| error.to_string())?;
+    for record in budget.as_array_mut().ok_or("missing records")? {
+        record["trampoline_lookups"] = serde_json::json!(usize::MAX);
+    }
+    let late = ir_index::ReuseTable {
+        components: serde_json::from_value(budget).map_err(|error| error.to_string())?, ..old.clone()
+    };
+    for fallback in [preflight, late] {
+        let (again, profile, replayed) = reuse_build(&edited, &v1, None, Some(&fallback))?;
+        assert_eq!((&again, &replayed), (&cold.0, &cold.2));
+        assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (0, 5, true));
+        assert_eq!(profile.reuse_misses, ReuseMisses { body_changed: 1, unavailable: 4, ..Default::default() });
+    }
 
     // A declared body replaces one, then another declaration replaces it.
     let body = |value: u32| parse(&format!("fn @c() -> () {{\nentry:\n    write_reg[0, bv32] {value}:bv32\n    ret\n}}"));
@@ -3325,16 +3467,88 @@ fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), Str
     let (again, profile, replayed) = reuse_build(&host, &v1, Some(&second), Some(&table(&declared.2)))?;
     assert_eq!((&again, &replayed), (&redeclared.0, &redeclared.2));
     assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (4, 1));
+    assert_eq!(profile.reuse_misses, ReuseMisses { declaration_changed: 1, ..Default::default() });
 
-    // Control: records whose digests ignored the library would replay the
-    // chain as it was, and the result is not the cold build's.
-    let stale: Vec<_> = records.iter().zip(&swapped.2).map(|(old, new)| {
-        let mut record = old.clone();
-        record.digest.clone_from(&new.digest);
-        record
-    }).collect();
+    // Control: pretend the old records were derived from the new library.
+    // They pass the input check but give different results from a cold build.
+    let stale: Vec<whole::SccRecord> = records.iter().zip(&swapped.2).map(|(old, new)| {
+        let mut record = serde_json::to_value(old)?;
+        record["digest"] = serde_json::json!(&new.digest);
+        record["inputs"] = serde_json::to_value(new)?["inputs"].clone();
+        serde_json::from_value(record)
+    }).collect::<Result<_, _>>().map_err(|error| error.to_string())?;
     let (again, profile, _) = reuse_build(&host, &v2, None, Some(&table(&stale)))?;
     assert_eq!(profile.reanalyzed_sccs, 0);
     assert_ne!(again, swapped.0);
+    Ok(())
+}
+
+#[test]
+fn reuse_normalizes_readonly_inputs_and_counts_failed_catalog_components() -> Result<(), String> {
+    use whole::ReuseMisses;
+    let entries = BTreeMap::from([named(MAIN, "body"), named(CALLEE, "missing")]);
+    let programs = [(MAIN, "fn @body() -> () {\nentry:\n    ret\n}")];
+    let build = |readonly, reuse| whole::build_exporting(&entries, &AAPCS, readonly, Limits::default(),
+        whole::BuildOptions { reusable: Some("test"), reuse, ..Default::default() },
+        |entry| if entry == at(CALLEE) { Err("body unavailable".into()) } else { root(entry, &programs) });
+    let readonly: [(u64, &[u8]); 2] = [(0x10000, &[1]), (0x20000, &[2])];
+    let normalized: [(u64, &[u8]); 3] = [(0x20000, &[2]), (0xf000, &[]), (0x10000, &[1])];
+    let changed: [(u64, &[u8]); 2] = [(0x10000, &[1]), (0x20000, &[3])];
+    let (rows, profile, cold) = build(&readonly, None)?;
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, cold.components.len()), (0, 2, 1));
+    assert_eq!(profile.reuse_misses, ReuseMisses { unavailable: 2, ..Default::default() });
+    let table = ir_index::ReuseTable {
+        fingerprint: "test".into(), schedule: cold.schedule, components: cold.components, ..Default::default()
+    };
+    let (warm, profile, products) = build(&normalized, Some(&table))?;
+    assert_eq!((&warm, &products.components, &products.schedule), (&rows, &table.components, &table.schedule));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (1, 1));
+    assert_eq!(profile.reuse_misses, ReuseMisses { unavailable: 1, ..Default::default() });
+    let (warm, profile, products) = build(&changed, Some(&table))?;
+    let (cold, _, expected) = build(&changed, None)?;
+    assert_eq!((warm, products.components), (cold, expected.components));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (0, 2));
+    assert_eq!(profile.reuse_misses, ReuseMisses { global_evidence_changed: 1, unavailable: 1, ..Default::default() });
+    Ok(())
+}
+
+#[test]
+fn reuse_does_not_need_live_callees_below_a_catalog_failure() -> Result<(), String> {
+    let entries = BTreeMap::from([named(MAIN, "caller"), named(CALLEE, "oversized"), named(OTHER, "leaf")]);
+    let limits = Limits { max_blocks_per_function: 2, ..Limits::default() };
+    let build = |value, reuse| {
+        let caller = format!("fn @caller() -> () {{
+            entry: call 0:bv32, 8192:bv32, done
+            done: write_reg[0, bv32] {value}:bv32
+            ret
+        }}");
+        let oversized = "fn @oversized() -> () {
+            entry: call 0:bv32, 12288:bv32, check
+            check:
+                %r: bv32 = read_reg[0, bv32]
+                %zero: bv1 = eq %r, 0:bv32
+                br_if %zero, yes, no
+            yes: write_reg[1, bv32] 1:bv32
+            ret
+            no: write_reg[1, bv32] 2:bv32
+            ret
+        }";
+        let programs = [(MAIN, caller.as_str()), (CALLEE, oversized), (OTHER, "fn @leaf() -> () {\nentry:\nret\n}")];
+        whole::build_exporting(&entries, &AAPCS, &[], limits,
+            whole::BuildOptions { reusable: Some("test"), reuse, ..Default::default() }, |entry| root(entry, &programs))
+    };
+    let (rows, _, old) = build(1, None)?;
+    let failed = summary(&rows, CALLEE);
+    assert!(failed.failure.is_some());
+    assert!(failed.calls.iter().any(|edge| edge.target == at(OTHER).into()));
+    assert_eq!(old.components.len(), 2);
+    let table = ir_index::ReuseTable {
+        fingerprint: "test".into(), schedule: old.schedule, components: old.components, ..Default::default()
+    };
+    let (warm, profile, products) = build(2, Some(&table))?;
+    let (cold, _, expected) = build(2, None)?;
+    assert_eq!((warm, products.components), (cold, expected.components));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (1, 2));
+    assert_eq!(profile.reuse_misses, whole::ReuseMisses { body_changed: 1, unavailable: 1, ..Default::default() });
     Ok(())
 }

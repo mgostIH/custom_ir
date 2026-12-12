@@ -1,9 +1,27 @@
 use std::fmt;
 
-use crate::ObjectName;
+use crate::{Header, ObjectName};
 
 mod image;
 pub use image::{ImagePreview, ImageReader};
+
+/// Image identity and prose for reports whose format is independent of the archive.
+#[derive(serde::Serialize)]
+pub struct HeaderMetadata<'a> {
+    sha1: &'a str,
+    isa: &'a str,
+    abi: &'a str,
+    view: &'static str,
+    contracts: &'a [String],
+}
+
+impl<'a> From<&'a Header> for HeaderMetadata<'a> {
+    fn from(header: &'a Header) -> Self {
+        let semantic = &header.semantic_contract;
+        Self { sha1: &semantic.sha1, isa: &semantic.isa, abi: &semantic.abi,
+            view: semantic.view.as_str(), contracts: &header.contracts }
+    }
+}
 
 /// A signed hexadecimal byte offset, including an explicit sign at zero.
 pub struct Offset(pub i128);

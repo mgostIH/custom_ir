@@ -90,6 +90,7 @@ fn elf_host_binds_shared_object_exports_by_name_and_keeps_callbacks_unknown() ->
     let alone = read(&alone)?;
     for name in ["host_fill", "host_peek", "host_visit"] {
         assert!(unknown(row(&alone, name)) && !row(&alone, name).linked_library, "{name} alone");
+        assert!(row(&alone, name).effects.host_observer, "{name} alone");
     }
 
     let link = format!("libfill.so={lib_index}");
@@ -102,10 +103,12 @@ fn elf_host_binds_shared_object_exports_by_name_and_keeps_callbacks_unknown() ->
     for name in ["host_fill", "host_peek"] {
         let row = row(&linked, name);
         assert!(!unknown(row) && row.linked_library, "{name}: {row:?}");
+        assert!(!row.effects.host_observer, "{name}: {row:?}");
     }
     // The library calls whatever the host passes: nothing about it is known.
     let visit = row(&linked, "host_visit");
     assert!(visit.effects.unknown_call && visit.effects.unknown_write && visit.linked_library, "{visit:?}");
+    assert!(visit.effects.host_observer, "{visit:?}");
     assert!(!row(&linked, "bump").linked_library);
     let lines = linked_lines(&linked);
     assert_eq!(lines.len(), 1, "{lines:?}");
@@ -127,7 +130,7 @@ fn elf_host_binds_shared_object_exports_by_name_and_keeps_callbacks_unknown() ->
     fs::copy(&lib_index, project.join("libfill.index"))?;
     fs::write(project.join("manifest.json"), format!(
         r#"{{"version":1,"sha1":"{}","isa":"x86","abi":"sysv","linked_libraries":[{{"name":"libfill.so","index":"libfill.index"}}]}}"#,
-        linked.header.sha1))?;
+        linked.header.semantic_contract.sha1))?;
     let by_project = scratch.path("project.index");
     custom_ir(&["elf", &host, "--project", project.to_str().expect("UTF-8 path"), "--index-all", "--index-out", &by_project]);
     assert_eq!(fs::read(&by_project)?, fs::read(&linked_path)?, "project and --link builds must be byte-identical");
@@ -312,7 +315,7 @@ fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
         let project = scratch.0.join(format!("project-{format}"));
         fs::create_dir_all(project.join("facts"))?;
         fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
-            "version": 1, "sha1": bare.header.sha1, "isa": bare.header.isa, "abi": bare.header.abi,
+            "version": 1, "sha1": bare.header.semantic_contract.sha1, "isa": bare.header.semantic_contract.isa, "abi": bare.header.semantic_contract.abi,
             "contracts": [DECLARED_CALLEE_CONTRACTS],
         }))?)?;
         let (result, divisor) = (abi.results[0].0, abi.args[0].0);
@@ -341,7 +344,7 @@ fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
         let [site] = row.remainder_uses.as_slice() else { panic!("no linked discharge in {row:?}") };
         assert_eq!((site.claim.register, site.claim.divisor, site.claim.scoped.bits), (result, divisor, 64));
         assert_eq!(site.claim.scoped.basis.trust, RemainderTrust::DeclaredContract);
-        assert_eq!(site.claim.scoped.basis.transport, RemainderTransport::Linked { image_sha1: bare.header.sha1.into() });
+        assert_eq!(site.claim.scoped.basis.transport, RemainderTransport::Linked { image_sha1: bare.header.semantic_contract.sha1.into() });
         assert!(row.declared && row.linked_library);
         assert!(unknown(row), "the declaration must not publish the source body's unscoped effects: {row:?}");
     }
@@ -378,7 +381,7 @@ fn linked_declared_sink_cuts_the_host_continuation() -> Result<()> {
     let project = scratch.0.join("project");
     fs::create_dir_all(project.join("facts"))?;
     fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
-        "version": 1, "sha1": library_index.header.sha1, "isa": "x86", "abi": "win64",
+        "version": 1, "sha1": library_index.header.semantic_contract.sha1, "isa": "x86", "abi": "win64",
         "contracts": [DECLARED_CALLEE_CONTRACTS],
     }))?)?;
     fs::write(project.join("facts/contracts.jsonl"), serde_json::to_string(&CalleeContract {
@@ -462,7 +465,7 @@ fn a_library_reached_twice_takes_one_window_and_an_image_never_links_itself() ->
         custom_ir(&args.iter().map(String::as_str).collect::<Vec<_>>());
         indexes.push(index);
     }
-    let first = read(&indexes[0])?.header.sha1;
+    let first = read(&indexes[0])?.header.semantic_contract.sha1;
     let linked = scratch.path("linked.index");
     custom_ir(&["pe", &exe, "--link", &format!("fill.dll={}", indexes[1]), "--link", &format!("other.dll={}", indexes[2]),
         "--index-all", "--index-out", &linked]);
@@ -671,7 +674,7 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     }
     assert_eq!(fs::read(&serial)?, fs::read(&parallel)?);
     let linked = read(&serial)?;
-    let dependency = ir_index::whole::LinkedLibrary::parse(linked_lines(&linked)[0])?;
+    let dependency = &linked.header.semantic_contract.linked_exports[0];
     let relocate = |address| dependency.placement.window + (address - dependency.placement.start);
     assert_eq!(relocate(tables[0].base), 0x7e00_0000_4000);
     let exports = linked.exports.as_ref().expect("host exports");
@@ -829,7 +832,7 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     let project = scratch.0.join("project");
     fs::create_dir_all(project.join("facts"))?;
     fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
-        "version":1,"isa":"x86","abi":"win64","sha1":bare.header.sha1,"contracts":[DECLARED_CALLEE_CONTRACTS]
+        "version":1,"isa":"x86","abi":"win64","sha1":bare.header.semantic_contract.sha1,"contracts":[DECLARED_CALLEE_CONTRACTS]
     }))?)?;
     let arg = arch_x86::WIN64.args[0].0;
     let reg = arch_x86::WIN64.results[0].0;

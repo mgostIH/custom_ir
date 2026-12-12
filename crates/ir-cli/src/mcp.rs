@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, io::{self, BufRead, Write}};
 use std::path::Path;
 
 use ir_analysis::project::{Project, ProvedBodies};
-use ir_index::{Header, WorkspaceSession};
+use ir_index::{WorkspaceSession, display::HeaderMetadata};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -691,7 +691,7 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
             Active::open(&index_path, cache_path.as_deref()).and_then(|next| {
                 overlay.check_index(&next.session)?;
                 if let Some(trace) = trace {
-                    trace.trace.check_image(&next.session.header().sha1)?;
+                    trace.trace.check_image(&next.session.header().semantic_contract.sha1)?;
                     image.ok_or("no startup-bound guest image")?.check_index(next.session.header())?;
                 }
                 *active = Some(next);
@@ -788,7 +788,7 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
                             let snapshot = active.session.report_snapshot()?;
                             let header = &snapshot.header;
                             active.callees = Some(ir_report::brief::CalleeIndex::from_snapshot(
-                                snapshot, image.digest(), &header.isa, &header.abi)?);
+                                snapshot, image.digest(), &header.semantic_contract.isa, &header.semantic_contract.abi)?);
                         }
                         resources.index = active.callees.as_ref();
                     }
@@ -841,7 +841,7 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
         "slice_function" | "specialize_function" => indexes.startup.as_ref(),
         "read_image_bytes" | "opt_ir" | "eval_ir" | "learn_machine" => None,
         _ => indexes.opened.as_ref().or(indexes.startup.as_ref()),
-    }.map(|active| active.session.header());
+    }.map(|active| HeaderMetadata::from(active.session.header()));
     let output = out.text();
     let text = serde_json::to_string(&ToolOutput {
         metadata, output, truncated: output.len() < out.original_bytes, original_bytes: out.original_bytes,
@@ -855,7 +855,7 @@ fn with_active(active: &mut Option<Active>, f: impl FnOnce(&mut Active) -> Resul
 
 #[derive(Serialize)]
 struct ToolOutput<'a> {
-    metadata: Option<&'a Header>,
+    metadata: Option<HeaderMetadata<'a>>,
     output: &'a str,
     truncated: bool,
     original_bytes: usize,

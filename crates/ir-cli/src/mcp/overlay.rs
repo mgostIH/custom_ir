@@ -22,7 +22,7 @@ impl State {
             if writable { return Err("--writable-overlay requires --overlay PATH".into()); }
             return Ok(Self { value: None, output: None });
         };
-        let digest = image.map(Image::digest).or_else(|| index.map(|i| i.header().sha1.as_str()));
+        let digest = image.map(Image::digest).or_else(|| index.map(|i| i.header().semantic_contract.sha1.as_str()));
         let value = if writable {
             let digest = digest.ok_or("--writable-overlay requires a startup image or index")?;
             if let Some(overlay) = Overlay::read_optional(&path)? {
@@ -39,7 +39,7 @@ impl State {
             value.check_base(Some(image.load_base()))?;
         }
         if let Some(index) = index {
-            value.check_image(&index.header().sha1, false)?;
+            value.check_image(&index.header().semantic_contract.sha1, false)?;
             value.check_base(crate::overlay::index_base(index.header()))?;
         }
         Ok(Self { value: Some(value), output: writable.then_some(path) })
@@ -49,7 +49,7 @@ impl State {
 
     pub fn check_index(&self, index: &WorkspaceSession) -> Result<(), String> {
         if let Some(overlay) = &self.value {
-            overlay.check_image(&index.header().sha1, false)?;
+            overlay.check_image(&index.header().semantic_contract.sha1, false)?;
             overlay.check_base(crate::overlay::index_base(index.header()))?;
         }
         Ok(())
@@ -57,10 +57,10 @@ impl State {
 
     pub fn write(&mut self, tool: &str, arguments: Value, index: Option<&mut WorkspaceSession>, image: Option<&Image>) -> Result<(), InvalidParams> {
         let mips = matches!(image, Some(Image::N64 { .. }))
-            || index.as_ref().is_some_and(|index| (index.header().isa.as_str(), index.header().abi.as_str()) == ("mips", "o32"));
+            || index.as_ref().is_some_and(|index| (index.header().semantic_contract.isa.as_str(), index.header().semantic_contract.abi.as_str()) == ("mips", "o32"));
         let path = self.output.as_deref().ok_or_else(|| invalid("unknown tool"))?;
         let overlay = self.value.as_mut().expect("writable overlay loaded at startup");
-        if let Some(index) = &index { overlay.check_image(&index.header().sha1, false).map_err(invalid)?; }
+        if let Some(index) = &index { overlay.check_image(&index.header().semantic_contract.sha1, false).map_err(invalid)?; }
         if let Some(image) = image { overlay.check_image(image.digest(), false).map_err(invalid)?; }
         // Requests may omit optional fields, but null is never accepted,
         // including inside field geometry and parameter-name maps.

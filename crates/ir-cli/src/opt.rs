@@ -112,7 +112,7 @@ fn report(f: Function, format: Format, proofs: FunctionProofs, out: &mut impl Wr
     let names = BTreeMap::from([(entry, name)]);
     let input = Input {
         module: standalone::SOURCE, isa: "none", abi_name: abi.name, abi,
-        image: Image { origin: standalone::SOURCE, digest: None, mappings: &[], readonly: &[] },
+        image: Image { origin: standalone::SOURCE, digest: None, mappings: &[], readonly: &[], placement: ir_index::ImagePlacement::Unmapped },
         discovery: &Discovery::default(), view: IrView::Canonical, functions: &module.functions,
         provenance: &module.provenance, analysis: &analysis, memory: ir_passes::MemoryContract::Normal,
         frame, limits: Limits::default(), supplements: Supplements { names: Some(&names), ..Default::default() },

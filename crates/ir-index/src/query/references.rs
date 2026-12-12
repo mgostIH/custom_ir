@@ -475,7 +475,7 @@ mod tests {
         let function = FunctionSummary { entry: Pc(0, 0x1000), name: "add".into(),
             calls: vec![call(raw, 0x1004, EdgeKind::Direct), call(signed, 0x1008, EdgeKind::Direct)],
             ..Default::default() };
-        let index = Index { header: Header { isa: "mips".into(), ..Default::default() }, functions: vec![function], ..Default::default() };
+        let index = Index { header: Header { semantic_contract: crate::SemanticContract { isa: "mips".into(), ..Default::default() }, ..Default::default() }, functions: vec![function], ..Default::default() };
         assert_eq!(xrefs(&index, "add")["address"], 0x1000);
         let raw_refs = xrefs(&index, "80000100");
         assert_eq!(raw_refs["address"], raw);
@@ -487,7 +487,7 @@ mod tests {
     fn mips_raw_export_and_sidecar_addresses_precede_sign_extension() {
         let (export, alias) = (0x8000_0200, 0x8000_0300u64);
         let index = Index {
-            header: Header { isa: "mips".into(), ..Default::default() },
+            header: Header { semantic_contract: crate::SemanticContract { isa: "mips".into(), ..Default::default() }, ..Default::default() },
             exports: Some(crate::ExportTable { symbols: vec![crate::Export {
                 entry: Some(Pc(0, export)), name: Some("exported".into()), ordinal: None, forward: None, summary: None,
             }], ..Default::default() }),
@@ -512,7 +512,7 @@ mod tests {
         for (reg, addr) in [(1, object), (2, shape)] {
             edge.args.push(CallSiteArg { register: reg, value: CallArgValue::Const { v: addr } });
         }
-        let mut index = Index { header: Header { isa: "mips".into(), ..Default::default() },
+        let mut index = Index { header: Header { semantic_contract: crate::SemanticContract { isa: "mips".into(), ..Default::default() }, ..Default::default() },
             functions: vec![FunctionSummary { entry: Pc(0, 0x1000), calls: vec![edge], ..Default::default() }],
             ..Default::default() };
         index.annotations.objects.push(ObjectAnnotation { base: object, kind: ObjectKind::Global, name: "object".into() });

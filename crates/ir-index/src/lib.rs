@@ -13,6 +13,8 @@ mod globals;
 pub mod overlay;
 mod query;
 pub mod scorecard;
+mod semantic;
+pub use semantic::{AnalysisAssumptions, BootMemory, ElfPlacement, EntryIdentity, ExecutionMode, ImagePlacement, MxcsrAssumption, PeLoaderModel, PltGotModel, RelroModel, SemanticContract, SnapshotView};
 mod session;
 pub use session::WorkspaceSession;
 pub mod symbol;
@@ -46,10 +48,7 @@ pub const VIA_CALL_TRUNCATED: &str = "via_call evidence truncated";
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Header {
-    pub sha1: String,
-    pub isa: String,
-    pub abi: String,
-    pub view: String,
+    pub semantic_contract: SemanticContract,
     pub contracts: Vec<String>,
 }
 
@@ -126,6 +125,9 @@ pub struct FunctionSummary {
     pub ops: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<u16>,
+    /// Sorted, distinct subset of `inputs` witnessed locally or through closed calls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_inputs: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1048,6 +1050,10 @@ pub struct EffectFlags {
     pub barrier: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub trap: bool,
+    /// May expose host-visible state or reach an opaque transfer. A bare
+    /// terminating fault does not imply this under the ABI-private normal contract.
+    #[serde(skip_serializing_if = "is_false")]
+    pub host_observer: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub read_input: bool,
     /// Memory effects and out-writes of this row can depend on a callee
@@ -1074,6 +1080,8 @@ pub struct LinkModeEffects {
     pub unknown_read: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub unknown_write: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub host_observer: bool,
 }
 
 impl EffectFlags {
@@ -1283,7 +1291,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 19;
+pub const CURRENT_SCHEMA_VERSION: u32 = 20;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -1314,11 +1322,10 @@ enum Record<H, A, O, F, E, C, D, P> {
     LinkedDispatch { tables: D, entries: P },
     /// One exported symbol (V14), after the `exports` head.
     Export { data: E },
-    /// Reuse records (V14), after the export table: the fingerprint they
-    /// hold under, the writing build's schedule digest, and how many
-    /// `component` records follow.
-    Reuse { fingerprint: String, schedule: String, evicted: bool, evaluations_refused: bool, components: usize },
-    /// One component's record (V14), after the `reuse` head.
+    /// Reuse table head: `components` records for either the primary catalog
+    /// or the separately analyzed leaf entries.
+    Reuse { leaf: bool, fingerprint: String, schedule: String, evicted: bool, evaluations_refused: bool, components: usize },
+    /// One component's record, after its table's head.
     Component { data: C },
     End {
         objects: usize,
@@ -1368,7 +1375,7 @@ pub struct Export {
 /// What each component of a build left behind (`--index-reusable`), for a
 /// later build to replay in place of analyzing it (`--reuse-index`). The
 /// records hold only for a build under the same `fingerprint` of the tool
-/// and its global contracts; each names the digest of its inputs.
+/// and its global contracts; each records the digests of its inputs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReuseTable {
@@ -1383,6 +1390,9 @@ pub struct ReuseTable {
     pub evaluations_refused: bool,
     /// Callees first.
     pub components: Vec<whole::SccRecord>,
+    /// Separate leaf analysis, with its own schedule and budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<Box<ReuseTable>>,
 }
 
 /// Forty hexadecimal digits.
@@ -1391,6 +1401,13 @@ fn is_sha1(text: &str) -> bool {
 }
 
 impl ExportTable {
+    /// Identity of the exported semantics, independent of the archive's presentation prose.
+    pub fn fingerprint(&self) -> Result<String, String> {
+        let mut digest = session::sha256::Sha256::new();
+        serde_json::to_writer(&mut digest, self).map_err(|error| error.to_string())?;
+        Ok(digest.finish().iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
     fn validate(&self, entries: &BTreeMap<Pc, &FunctionSummary>, linked: &[DispatchTable]) -> Result<(), String> {
         let (start, end) = self.image;
         if start >= end {
@@ -1427,7 +1444,7 @@ impl ExportTable {
                 return Err(format!("export {:?}/{:?}: needs a name or ordinal, and at most one function or forwarder", export.name, export.ordinal));
             }
             if let Some(summary) = &export.summary {
-                summary.validate_remainder_claims()?;
+                summary.validate()?;
                 summary.validate_dispatch_tables(|base, bits, big_endian| {
                     self.tables.binary_search_by_key(&base, |table| table.base).ok()
                         .is_some_and(|i| self.tables[i].matches(bits, big_endian))
@@ -1718,7 +1735,9 @@ impl Index {
 
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {
         let exports = self.exports.as_ref().map_or(0, |table| table.symbols.len() + 1);
-        let components = self.reuse.as_ref().map_or(0, |table| table.components.len() + 1);
+        let components = self.reuse.as_ref().map_or(0, |table| {
+            (table.components.len() + 1).saturating_add(table.leaf.as_ref().map_or(0, |leaf| leaf.components.len() + 1))
+        });
         let linked = usize::from(!self.linked_dispatch.is_empty());
         if self.functions.len().saturating_add(self.objects.len()).saturating_add(exports).saturating_add(components).saturating_add(linked) > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());
@@ -1768,7 +1787,13 @@ impl Index {
                 record(&mut out, &mut buffer, &mut remaining, Record::Export { data })?;
             }
         }
-        if let Some(table) = &self.reuse {
+        if let Some(primary) = &self.reuse
+            && primary.leaf.as_ref().is_some_and(|leaf| leaf.leaf.is_some() || leaf.fingerprint != primary.fingerprint)
+        {
+            return Err("invalid leaf reuse table".into());
+        }
+        let reuse = self.reuse.iter().flat_map(|table| std::iter::once(table).chain(table.leaf.as_deref()));
+        for (partition, table) in reuse.enumerate() {
             if !is_sha1(&table.schedule) {
                 return Err("a reuse table's schedule digest is no SHA-1".into());
             }
@@ -1780,6 +1805,7 @@ impl Index {
             }).collect();
             record(&mut out, &mut buffer, &mut remaining, Record::Reuse {
                 fingerprint: table.fingerprint.clone(), schedule: table.schedule.clone(), evicted: table.evicted,
+                leaf: partition != 0,
                 evaluations_refused: table.evaluations_refused, components: fits.len(),
             })?;
             for data in fits {
@@ -1833,6 +1859,7 @@ impl Index {
         // How many export and component records the heads announce.
         let (mut exports, mut components) = (0, 0);
         let mut reused_digests = BTreeSet::new();
+        let mut reused_members = BTreeSet::new();
         for line in 2.. {
             let Some((record, remaining)) = records.next()? else {
                 return Err("missing index trailer".into());
@@ -1870,20 +1897,34 @@ impl Index {
                     }
                     table.symbols.push(data);
                 }
-                Record::Reuse { fingerprint, schedule, evicted, evaluations_refused, components: announced } => {
+                Record::Reuse { leaf, fingerprint, schedule, evicted, evaluations_refused, components: announced } => {
                     within_rows(remaining)?;
-                    if index.reuse.is_some() {
-                        return Err("index carries two reuse tables".into());
-                    }
                     if !is_sha1(&schedule) {
                         return Err("a reuse table's schedule digest is no SHA-1".into());
                     }
+                    let table = ReuseTable {
+                        fingerprint, schedule, evicted, evaluations_refused, components: Vec::new(), leaf: None,
+                    };
+                    if leaf {
+                        let primary = index.reuse.as_mut().ok_or("a leaf reuse table precedes the primary table")?;
+                        if primary.components.len() != components || primary.leaf.is_some() || primary.fingerprint != table.fingerprint {
+                            return Err("invalid leaf reuse table".into());
+                        }
+                        primary.leaf = Some(Box::new(table));
+                        reused_digests.clear();
+                        reused_members.clear();
+                    } else if index.reuse.replace(table).is_some() {
+                        return Err("index carries two primary reuse tables".into());
+                    }
                     components = announced;
-                    index.reuse = Some(ReuseTable { fingerprint, schedule, evicted, evaluations_refused, components: Vec::new() });
                 }
                 Record::Component { data } => {
                     within_rows(remaining)?;
-                    let table = index.reuse.as_mut().ok_or("a component record precedes its table's head")?;
+                    let table = match index.reuse.as_mut() {
+                        Some(ReuseTable { leaf: Some(leaf), .. }) => leaf.as_mut(),
+                        Some(table) => table,
+                        None => return Err("a component record precedes its table's head".into()),
+                    };
                     if table.components.len() == components {
                         return Err("more component records than the table's head announces".into());
                     }
@@ -1891,12 +1932,15 @@ impl Index {
                     if !reused_digests.insert(data.digest.clone()) {
                         return Err(format!("two component records share the digest {}", data.digest));
                     }
+                    if let Some(entry) = data.entries().find(|&entry| !reused_members.insert(entry)) {
+                        return Err(format!("two component records list member {entry}"));
+                    }
                     table.components.push(data);
                 }
                 Record::End { objects, functions, delegation_truncated } => {
                     if objects != index.objects.len() || functions != index.functions.len()
                         || index.exports.as_ref().is_some_and(|table| table.symbols.len() != exports)
-                        || index.reuse.as_ref().is_some_and(|table| table.components.len() != components)
+                        || index.reuse.as_ref().is_some_and(|table| table.leaf.as_deref().unwrap_or(table).components.len() != components)
                     {
                         return Err("index trailer counts do not match records".into());
                     }
@@ -1943,10 +1987,24 @@ impl FunctionSummary {
         Ok(())
     }
 
+    fn validate_input_observations(&self) -> Result<(), String> {
+        if !self.direct_inputs.is_empty() && (self.failure.is_some()
+            || !self.direct_inputs.is_sorted_by(|a, b| a < b) || !self.inputs.is_sorted()
+            || self.direct_inputs.iter().any(|reg| self.inputs.binary_search(reg).is_err()))
+        {
+            return Err(format!("invalid direct inputs in {}", self.entry));
+        }
+        if self.effects_mode.is_some() && !self.effects.host_observer {
+            return Err(format!("link-mode effects of {} omit opaque observations in other modes", self.entry));
+        }
+        Ok(())
+    }
+
     /// Validate facts that need only this row and the archive header.
     fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
         function.validate_refs()?;
+        function.validate_input_observations()?;
         if function.call_args_truncated && !function.calls.iter().any(|edge| edge.kind.is_direct()) {
             return Err(format!("invalid call-site argument truncation in {}", function.entry));
         }
@@ -1991,7 +2049,8 @@ impl FunctionSummary {
                 }
             }
         }
-        if function.effects.guarded && !header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT) {
+        let semantic = &header.semantic_contract;
+        if function.effects.guarded && !semantic.assumptions.private_stack_values {
             return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
         }
         if !function.unknown_sites.is_empty() {
@@ -2000,7 +2059,7 @@ impl FunctionSummary {
         let declared_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.declared_body
             || site.evidence.writers.iter().any(|writer| writer.conditions.declared_body));
         if (function.declared || function.declared_callers || declared_evidence)
-            && !header.contracts.iter().any(|c| c == whole::DECLARED_BODY_CONTRACT)
+            && !semantic.has_declarations()
         {
             return Err(format!("declared-body mark on {} without the declared-body contract", function.entry));
         }
@@ -2009,7 +2068,7 @@ impl FunctionSummary {
         let linked_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.linked_library
             || site.evidence.writers.iter().any(|writer| writer.conditions.linked_library));
         if (function.linked_library || linked_evidence)
-            && !header.contracts.iter().any(|c| whole::is_linked_library_contract(c))
+            && semantic.linked_exports.is_empty()
         {
             return Err(format!("linked-library mark on {} without the linked-library contract", function.entry));
         }
@@ -2019,18 +2078,12 @@ impl FunctionSummary {
         // A receipt mark is the header's claim: its contract, and for a
         // row analyzed as a receipt body, that entry's receipt evidence.
         if (function.proved_receipt || function.proved_receipt_callers || receipt_evidence)
-            && !header.contracts.iter().any(|c| c == whole::PROVED_RECEIPT_CONTRACT)
+            && semantic.proved.is_empty()
         {
             return Err(format!("proved-receipt mark on {} without the proved-receipt contract", function.entry));
         }
-        if function.proved_receipt_here {
-            let evidence = format!("{}{}: SHA-1 ", whole::PROVED_RECEIPT_PREFIX, function.entry);
-            // The whole digest token, before any `; frame=...` note.
-            if !header.contracts.iter().filter_map(|line| line.strip_prefix(&evidence))
-                .filter_map(|rest| rest.split(';').next()).any(|digest| is_sha1(digest.trim_end()))
-            {
-                return Err(format!("proved-receipt body {} without its receipt in the header", function.entry));
-            }
+        if function.proved_receipt_here && semantic.proved.binary_search_by_key(&function.entry, |id| id.entry).is_err() {
+            return Err(format!("proved-receipt body {} without its receipt in the header", function.entry));
         }
         Ok(())
     }
@@ -2040,12 +2093,7 @@ impl Index {
 
     fn validate(&self) -> Result<(), String> {
         let header = &self.header;
-        if header.sha1.len() != 40 || !header.sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("invalid index image SHA-1".into());
-        }
-        if [&header.isa, &header.abi, &header.view].iter().any(|key| key.trim().is_empty()) {
-            return Err("index header must identify ISA, ABI and view".into());
-        }
+        header.semantic_contract.validate()?;
         self.annotations.validate()?;
         let mut entries = BTreeMap::new();
         for function in &self.functions {
@@ -2054,13 +2102,10 @@ impl Index {
             }
             function.validate_row(header)?;
         }
-        // Each linked library names its digest, its bound imports and where
-        // its addresses went; the contract comes with them, and only then.
-        let linked: Vec<_> = header.contracts.iter().filter_map(|c| c.strip_prefix(whole::LINKED_LIBRARY_PREFIX)).collect();
+        let linked = &header.semantic_contract.linked_exports;
         let mut witness_images = BTreeSet::new();
         let mut windows = BTreeMap::new();
-        for line in &linked {
-            let library = whole::LinkedLibrary::parse(line).map_err(|e| format!("linked library header line {line:?}: {e}"))?;
+        for library in linked {
             witness_images.insert(library.sha1.parse::<ir_analysis::model::SourceImage>()?);
             let placement = library.placement;
             let end = placement.window + (placement.end - placement.start);
@@ -2096,9 +2141,6 @@ impl Index {
         }
         if let Some(exports) = &self.exports {
             exports.validate(&entries, &self.linked_dispatch)?;
-        }
-        if linked.is_empty() == header.contracts.iter().any(|c| whole::is_linked_library_contract(c)) {
-            return Err("linked-library header lines and the linked-library contract must come together".into());
         }
         for function in &self.functions {
             let valid_initializer = |initializer: &ir_analysis::effects::LinkedInitializer| {

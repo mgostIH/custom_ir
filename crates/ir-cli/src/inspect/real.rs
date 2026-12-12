@@ -143,7 +143,8 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 let s = selection.as_ref().ok_or("no ELF entries selected")?;
                 s.roots.iter().map(|&at|(at, s.names.get(&at).cloned().unwrap_or_default())).collect()
             } else {catalog_names.clone()};
-            let image = Image {origin:"pokeemerald ELF typed executable ROM symbols and ARM/Thumb mapping symbols; symbol extents when nonzero; readonly ELF/ROM agreement excludes cartridge header and GPIO",digest:Some(&digest),mappings:&mappings,readonly:cartridge.readonly()};
+            let image = Image {origin:"pokeemerald ELF typed executable ROM symbols and ARM/Thumb mapping symbols; symbol extents when nonzero; readonly ELF/ROM agreement excludes cartridge header and GPIO",digest:Some(&digest),mappings:&mappings,readonly:cartridge.readonly(),
+                placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM }};
             let mut data_ranges: Vec<_> = elf.sections().filter_map(|s| {
                 let start = s.address();
                 let file_backed = s.file_range().is_some_and(|(_, len)| len != 0);
@@ -172,6 +173,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             image: Image {
                 origin: QUERY_ORIGIN,
                 digest: Some(&digest), mappings: &mappings, readonly: cartridge.readonly(),
+                placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM },
             },
             initial_data: &[],
             frame: FrameContract::AbiPrivateLocals,
@@ -188,7 +190,8 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
     let field = Program::new(&elf, &rom, &symbols, FIELD_ROOTS, &[], &[])?;
     let origin = "pokeemerald.gba; code restricted to selected ELF symbol extents and ARM/Thumb mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
     let index = callee_index.as_ref();
-    let image = Image { origin, digest: Some(&digest), mappings: &[], readonly };
+    let image = Image { origin, digest: Some(&digest), mappings: &[], readonly,
+        placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM } };
     if options.directional_or_specialized() {
         return Err("select one --function or --entry with --real for directional slicing or specialization".into());
     }

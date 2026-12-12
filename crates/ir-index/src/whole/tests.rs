@@ -8,9 +8,29 @@ use std::sync::Arc;
 
 #[test]
 fn leaf_pass_scalar_evidence_is_counted_once_in_the_profile() -> Result<(), serde_json::Error> {
-    let mut profile = RunProfile { scalar_evidence_us: 11, ..Default::default() };
-    profile.absorb_leaf_pass(RunProfile { scalar_evidence_us: 7, ..Default::default() });
-    assert_eq!(serde_json::to_value(profile)?["scalar_evidence_us"], 18);
+    let mut profile = RunProfile {
+        scalar_evidence_us: 11,
+        reanalyzed_sccs: 2,
+        reuse_misses: ReuseMisses { body_changed: 2, ..Default::default() },
+        ..Default::default()
+    };
+    profile.absorb_leaf_pass(RunProfile {
+        scalar_evidence_us: 7,
+        reused_sccs: 3,
+        reanalyzed_sccs: 1,
+        reuse_misses: ReuseMisses { unavailable: 1, ..Default::default() },
+        reuse_fallback: true,
+        ..Default::default()
+    });
+    let json = serde_json::to_value(profile)?;
+    assert_eq!(json["scalar_evidence_us"], 18);
+    assert_eq!(json["reused_sccs"], 3);
+    assert_eq!(json["reanalyzed_sccs"], 3);
+    assert_eq!(json["reuse_fallback"], true);
+    assert_eq!(json["reuse_misses"], serde_json::json!({
+        "body_changed": 2, "contract_changed": 0, "declaration_changed": 0, "callee_summary_changed": 0,
+        "specialization_demand_changed": 0, "global_evidence_changed": 0, "unavailable": 1,
+    }));
     Ok(())
 }
 
@@ -208,18 +228,26 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
             evidence: crate::IndirectEvidence { slot, ..Default::default() },
         };
         let row = FunctionSummary { entry: CALLER.into(), indirect_sites: Some(vec![site]), ..Default::default() };
+        let inputs = reuse::InputDigests {
+            body: "1".repeat(40), contract: "2".repeat(40), declaration: "3".repeat(40),
+            callee: "4".repeat(40), specialization: "5".repeat(40), evidence: "6".repeat(40),
+        };
         let record = SccRecord {
-            digest: "0".repeat(40),
+            digest: inputs.digest(), inputs,
             members: vec![reuse::MemberRecord { row, edges: Vec::new(), code: None, export: None }],
             uses: BTreeMap::new(), passed: Vec::new(), variant_nodes: 0, trampoline_lookups: 0,
         };
         let index = crate::Index {
             header: crate::Header {
-                sha1: "0123456789abcdef0123456789abcdef01234567".into(), isa: "gba".into(), abi: "aapcs".into(),
-                view: "canonical".into(), contracts: vec!["abi-v1".into()],
+                semantic_contract: crate::SemanticContract::new("0123456789abcdef0123456789abcdef01234567", "gba", "aapcs", Default::default()),
+                contracts: vec!["abi-v1".into()],
             },
             reuse: Some(crate::ReuseTable {
                 fingerprint: "f".into(), schedule: "1".repeat(40), evicted: false, evaluations_refused: false,
+                leaf: Some(Box::new(crate::ReuseTable {
+                    fingerprint: "f".into(), schedule: "2".repeat(40), evaluations_refused: true,
+                    components: vec![record.clone()], ..Default::default()
+                })),
                 components: vec![record],
             }),
             ..Default::default()
@@ -237,11 +265,53 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
         let table = read.reuse.expect("reuse table");
         let row = &table.components[0].members[0].row;
         assert_eq!(row.indirect_sites.as_ref().expect("inventory")[0].evidence.slot, slot);
+        let leaf = table.leaf.expect("leaf reuse table");
+        assert_eq!(leaf.components, table.components);
+        assert!(leaf.evaluations_refused);
+        assert!(!table.evaluations_refused);
+        assert_ne!(leaf.schedule, table.schedule);
+        let shortened = text.replacen("\"components\":1", "\"components\":2", 1);
+        assert_eq!(crate::Index::read(shortened.as_bytes()).expect_err("missing primary component"), "invalid leaf reuse table");
+        let bad_digest = text.replacen("\"body\":\"1111", "\"body\":\"0111", 1);
+        assert_eq!(crate::Index::read(bad_digest.as_bytes()).expect_err("inconsistent component key"),
+            "a component record's input digests do not match its digest");
         let current = crate::CURRENT_SCHEMA_VERSION;
         let old = text.replacen(&format!("\"version\":{current}"), &format!("\"version\":{}", current - 1), 1);
         assert_eq!(crate::Index::read(old.as_bytes()).expect_err("previous component index"),
             format!("unsupported index version {} (expected {current})", current - 1));
     }
+    Ok(())
+}
+
+#[test]
+fn reuse_attributes_a_changed_specialization_request_to_its_callee() -> Result<(), String> {
+    let entries = BTreeMap::from([(CALLER, "caller".to_owned())]);
+    let build = |selector, reuse| {
+        build_exporting(&entries, &AAPCS, &[], Limits::default(),
+            BuildOptions { reusable: Some("test"), reuse, ..Default::default() }, |entry| {
+                let mut found = root(entry)?;
+                if entry == CALLER {
+                    let body = format!("fn @caller() -> () {{
+                        entry:
+                            write_reg[1, bv32] {selector}:bv32
+                            call 0:bv32, 4096:bv32, done
+                        done:
+                            ret
+                    }}");
+                    found.functions.insert(entry, parse(&body)?);
+                }
+                Ok(found)
+            })
+    };
+    let (_, _, old) = build(0, None)?;
+    let table = crate::ReuseTable {
+        fingerprint: "test".into(), schedule: old.schedule, components: old.components, ..Default::default()
+    };
+    let (cold, _, expected) = build(1, None)?;
+    let (rows, profile, products) = build(1, Some(&table))?;
+    assert_eq!((rows, products.components), (cold, expected.components));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (0, 2));
+    assert_eq!(profile.reuse_misses, ReuseMisses { body_changed: 1, specialization_demand_changed: 1, ..Default::default() });
     Ok(())
 }
 

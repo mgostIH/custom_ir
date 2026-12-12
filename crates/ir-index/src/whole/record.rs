@@ -686,13 +686,15 @@ pub(super) fn summarize(
         regular_accesses.sort_unstable();
         regular_accesses.dedup();
         let effects_mode = local.link_mode_coverage().map(|(bit, (unresolved_indirect, unknown_read, unknown_write))| {
-            LinkModeEffects { bit, unresolved_indirect, unknown_read, unknown_write }
+            LinkModeEffects { bit, unresolved_indirect, unknown_read, unknown_write,
+                host_observer: local.host_observer_for(Some(bit)) }
         });
         records.insert(entry, FunctionSummary {
             entry: entry.into(),
             blocks: count(f.blocks.len()),
             ops: count(f.blocks.iter().map(|b| b.insts.len()).sum()),
             inputs: sig.inputs.keys().map(|r| r.0).collect(),
+            direct_inputs: local.direct_inputs.iter().filter(|reg| sig.inputs.contains_key(reg)).map(|r| r.0).collect(),
             outputs: sig.outputs.keys().map(|r| r.0).collect(),
             input_types,
             output_types,
@@ -754,6 +756,7 @@ pub(super) fn summarize(
                 device_write: local.device_write,
                 barrier: local.barrier,
                 trap: local.trap,
+                host_observer: local.host_observer_for(None),
                 read_input: local.read_input,
                 guarded: local.guarded,
                 range_specialized: local.range_specialized,

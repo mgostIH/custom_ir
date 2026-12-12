@@ -182,6 +182,22 @@ pub fn declared_allocators(project: Option<&Project>) -> std::collections::BTree
         .filter_map(|(&address, contract)| Some((address, contract.allocator?))).collect()
 }
 
+/// Identify admitted bodies by semantics, not by their evidence labels.
+pub fn declaration_identities(
+    bodies: &std::collections::BTreeMap<ir_core::provenance::Address, ir_core::ast::Function>,
+    allocators: &std::collections::BTreeMap<ir_core::provenance::Address, ir_analysis::project::contracts::Allocation>,
+) -> Vec<crate::EntryIdentity> {
+    bodies.iter().map(|(&entry, body)| {
+        let text = format!("{body}\n{:?}", allocators.get(&entry));
+        let sha1 = arch_common::image_sha1(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+        crate::EntryIdentity { entry: entry.into(), sha1 }
+    }).collect()
+}
+
+pub fn receipt_identities(proved: &ProvedBodies) -> Vec<crate::EntryIdentity> {
+    proved.receipts.iter().map(|(&entry, sha1)| crate::EntryIdentity { entry: entry.into(), sha1: sha1.clone() }).collect()
+}
+
 /// Bind exact receipts through the target loader's independently admitted
 /// image, executable extents and immutable mappings. A rejected receipt is an
 /// error, not a silently omitted body.
@@ -314,17 +330,10 @@ impl IndexOptions {
         }
     }
 
-    /// The fingerprint reuse records hold under: this executable file (its
-    /// path, length, modification time and file identity: a rebuilt tool is
-    /// another one), the header's ISA, ABI and view, and its contracts other
-    /// than the image's `origin` line, the lines naming per-function
-    /// declarations, receipts or linked libraries, whose content the
-    /// component digests cover, and the wordings that only say some such line
-    /// exists. A project that gains a receipt reuses every component the
-    /// receipt's function does not reach. The earlier index's records, if
-    /// any, come with it.
-    pub fn reuse(&self, header: &crate::Header, origin: &str) -> Result<Reuse, String> {
-        let contracts = &header.contracts;
+    /// The fingerprint covers the executable and whole-build semantics.
+    /// Image content and per-entry declarations, receipts, and linked
+    /// summaries are checked by the SCC input digests, not invalidated globally.
+    pub fn reuse(&self, header: &crate::Header) -> Result<Reuse, String> {
         if !self.reusable && self.reuse_index.is_none() {
             return Ok(Reuse { fingerprint: None, old: None });
         }
@@ -335,15 +344,14 @@ impl IndexOptions {
         let file = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino()) };
         #[cfg(not(unix))]
         let file = ();
-        let mut text = format!("{} {} {modified:?} {file:?}\n{} {} {}", exe.display(), meta.len(), header.isa, header.abi, header.view);
-        let per_function = [crate::whole::DECLARED_BODY_PREFIX, crate::whole::PROVED_RECEIPT_PREFIX, crate::whole::LINKED_LIBRARY_PREFIX];
-        let presence = |line: &str| line == crate::whole::DECLARED_BODY_CONTRACT || line == crate::whole::PROVED_RECEIPT_CONTRACT
-            || crate::whole::is_linked_library_contract(line);
-        for contract in contracts.iter().filter(|line| *line != origin && !presence(line) && !per_function.iter().any(|prefix| line.starts_with(prefix))) {
-            text.push('\n');
-            text.push_str(contract);
-        }
-        let fingerprint = arch_common::image_sha1(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+        let semantic = &header.semantic_contract;
+        let mut digest = crate::session::sha256::Sha256::new();
+        use std::io::Write as _;
+        writeln!(digest, "{} {} {modified:?} {file:?}", exe.display(), meta.len()).map_err(|error| error.to_string())?;
+        serde_json::to_writer(&mut digest, &(
+            &semantic.isa, &semantic.abi, semantic.execution_mode, semantic.view, semantic.placement, semantic.assumptions,
+        )).map_err(|error| error.to_string())?;
+        let fingerprint = arch_common::image_sha1(&digest.finish()).iter().map(|byte| format!("{byte:02x}")).collect();
         let old = self.reuse_index.as_ref().map(|file| {
             let index = Index::read(BufReader::new(File::open(file).map_err(|e| format!("{}: {e}", file.display()))?))
                 .map_err(|e| format!("{}: {e}", file.display()))?;
@@ -600,7 +608,7 @@ impl IndexOptions {
         let reader = BufReader::new(File::open(file).map_err(|e| format!("{}: {e}", file.display()))?);
         let index = Index::read(reader)?;
         let project = self.project.as_deref().map(Project::load).transpose()?;
-        let hardware = names_for_isa(&index.header.isa);
+        let hardware = names_for_isa(&index.header.semantic_contract.isa);
         if self.queries.is_empty() {
             index.query_with_project("--stats", None, &mut *out, project.as_ref())?;
         }
@@ -640,7 +648,7 @@ impl IndexOptions {
         image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
         trace: Option<&crate::trace::Trace>,
     ) -> Result<(), String> {
-        if let Some(trace) = trace { trace.check_image(&session.header().sha1)?; }
+        if let Some(trace) = trace { trace.check_image(&session.header().semantic_contract.sha1)?; }
         if image.is_some() && !self.queries.iter().any(|(flag, _)| flag == "--global-struct") {
             return Err("guest image flags require --global-struct".into());
         }
@@ -838,24 +846,20 @@ mod tests {
         Ok(())
     }
 
-    /// A project gaining receipts, declarations or links keeps the fingerprint:
-    /// the component digests decide what such a line touches. Any other
-    /// header contract still changes it.
     #[test]
-    fn presence_lines_leave_the_reuse_fingerprint_alone() -> Result<(), String> {
-        use crate::whole;
+    fn reuse_fingerprint_only_tracks_global_semantics() -> Result<(), String> {
+        use crate::{EntryIdentity, Header, ImagePlacement, MxcsrAssumption, Pc, SemanticContract};
         let options = super::IndexOptions { reusable: true, ..Default::default() };
-        let header = |extra: &[&str]| crate::Header {
-            sha1: "0".repeat(40), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(),
-            contracts: ["origin", "abi-v1"].iter().chain(extra).map(|line| (*line).to_owned()).collect(),
+        let mut header = Header {
+            semantic_contract: SemanticContract::new(&"0".repeat(40), "gba", "aapcs", ImagePlacement::Cartridge { load_base: 0 }),
+            contracts: vec!["display description".into()],
         };
-        let fingerprint = |extra: &[&str]| options.reuse(&header(extra), "origin").map(|reuse| reuse.fingerprint);
-        let plain = fingerprint(&[])?;
-        let receipt = format!("{}0x100/ctx0: SHA-1 {}", whole::PROVED_RECEIPT_PREFIX, "1".repeat(40));
-        let declared = format!("{}0x200/ctx0: test", whole::DECLARED_BODY_PREFIX);
-        assert_eq!(fingerprint(&[whole::PROVED_RECEIPT_CONTRACT, &receipt])?, plain);
-        assert_eq!(fingerprint(&[whole::DECLARED_BODY_CONTRACT, &declared, whole::LINKED_LIBRARY_CONTRACT])?, plain);
-        assert_ne!(fingerprint(&["another contract"])?, plain);
+        let plain = options.reuse(&header)?.fingerprint;
+        header.contracts = vec!["reworded".into()];
+        header.semantic_contract.proved.push(EntryIdentity { entry: Pc(0, 0x100), sha1: "1".repeat(40) });
+        assert_eq!(options.reuse(&header)?.fingerprint, plain);
+        header.semantic_contract.assumptions.assume_default_mxcsr = MxcsrAssumption::DefaultControlsAtOpSites;
+        assert_ne!(options.reuse(&header)?.fingerprint, plain);
         Ok(())
     }
 }

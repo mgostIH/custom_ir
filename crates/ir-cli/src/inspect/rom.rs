@@ -130,6 +130,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let image=Image {
         origin: ORIGIN,
         digest:Some(&digest),mappings:&mappings,readonly:&readonly,
+        placement: ir_index::ImagePlacement::Cartridge { load_base: ROM },
     };
     if options.index.index_out.is_some() {
         // Each root's discovery admits only that root: one discovery at a time.

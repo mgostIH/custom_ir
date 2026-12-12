@@ -367,6 +367,10 @@ impl CauseSites {
 pub struct Effects {
     /// Explicit non-bookkeeping reads that may observe the entry value, including through known calls.
     pub register_inputs: BTreeSet<RegId>,
+    /// Entry-value reads witnessed locally or imported through closed calls.
+    pub direct_inputs: BTreeSet<RegId>,
+    /// An unmodeled transfer or exhausted analysis prevents closing the call paths.
+    pub register_inputs_open: bool,
     /// Registers overwritten before any entry-value read on all normal returns.
     /// Empty when no normal return is reachable or a reachable effect is opaque.
     pub must_write_regs: BTreeSet<RegId>,
@@ -409,6 +413,9 @@ pub struct Effects {
     pub device_read: bool,
     pub device_write: bool,
     pub trap: bool,
+    /// May expose host-visible state or reach an opaque transfer. When a
+    /// fixed link mode is required, this is the observation in that mode.
+    pub host_observer: bool,
     pub barrier: bool,
     pub read_input: bool,
     /// A trap notification that execution continues past, here or in a
@@ -565,6 +572,15 @@ impl Effects {
         self.fixed_return.is_none_or(|fixed| token == Some(fixed.bit))
     }
 
+    /// An incompatible or unknown mode can take an unmodeled transfer.
+    pub fn host_observer_for(&self, token: Option<bool>) -> bool {
+        self.host_observer || self.unknown_call || !self.mode_matches(token)
+    }
+
+    pub(super) fn inputs_closed_for(&self, token: Option<bool>) -> bool {
+        !self.register_inputs_open && !self.unknown_call && !self.coverage_for(token).0
+    }
+
     pub fn out_write_mode(&self) -> Option<bool> {
         self.fixed_return.map(|fixed| fixed.bit)
     }
@@ -599,6 +615,7 @@ impl Effects {
     pub fn for_import(self) -> Self {
         let Self {
             register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
+            direct_inputs, register_inputs_open, host_observer,
             returning_writes, returning_preserved,
             mut fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
@@ -626,6 +643,7 @@ impl Effects {
         }
         Self {
             register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
+            direct_inputs, register_inputs_open, host_observer,
             returning_writes, returning_preserved,
             fixed_return,
             memory_reads, memory_writes, unresolved_indirect,

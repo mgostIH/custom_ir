@@ -7,7 +7,7 @@ fn function(name: &str, context: u32, entry: u64) -> FunctionSummary {
 }
 
 fn image(id: char, functions: Vec<FunctionSummary>) -> Index {
-    let header = Header { sha1: id.to_string().repeat(40), isa: "test".into(), abi: "test".into(), view: "canonical".into(), contracts: Vec::new() };
+    let header = Header { semantic_contract: ir_index::SemanticContract::new(&id.to_string().repeat(40), "test", "test", Default::default()), contracts: Vec::new() };
     Index { header, functions, ..Default::default() }
 }
 
@@ -37,7 +37,7 @@ fn unique_names_beat_entries_and_stripped_entries_keep_context() {
     let mut reversed = right.clone();
     reversed.functions.reverse();
     assert_eq!(report(&left, &reversed), raw);
-    reversed.header.sha1.clone_from(&left.header.sha1);
+    reversed.header.semantic_contract.sha1.clone_from(&left.header.semantic_contract.sha1);
     assert_eq!(report(&left, &reversed)["matched_functions"], 4);
 }
 

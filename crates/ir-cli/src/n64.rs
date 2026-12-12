@@ -5,7 +5,7 @@ use arch_common::Lifted;
 use arch_mips::{MIPS, O32};
 use ir_report::{brief, dossier::Image, dossier::ImageMapping, dossier::Input, dossier::query_focus};
 use ir_analysis::{view::IrView, discover::{Discovery, Limits, discover, discover_with_declared}, frame::FrameContract, project::{CodeRange, Project}, view::prepare_module};
-use ir_index::{Header, Index, driver::{self, DriverTiming, IndexOptions}, whole};
+use ir_index::{AnalysisAssumptions, BootMemory, Header, ImagePlacement, Index, SemanticContract, driver::{self, DriverTiming, IndexOptions}, whole};
 use ir_core::{memory::MemoryContract, provenance::Address};
 use ir_passes::saturate::RulePacks;
 use std::{
@@ -82,11 +82,12 @@ fn discovery_limits(max_functions: Option<usize>, indexing: bool) -> Limits {
         max_indirect_targets: 32, ..Limits::default() }
 }
 
-pub(crate) fn check_index_contracts(has: impl Fn(&str) -> bool, immutable: bool, range_key: Option<&str>) -> Result<(), String> {
-    if has("immutable_boot_payload") != immutable {
+pub(crate) fn check_index_contracts(indexed: ImagePlacement, live: ImagePlacement) -> Result<(), String> {
+    let immutable = |placement| matches!(placement, ImagePlacement::MappedBoot { memory: BootMemory::ImmutablePayload, .. });
+    if immutable(indexed) != immutable(live) {
         return Err("snapshot immutable boot payload contract differs from the live view".into());
     }
-    if has("project:immutable-boot-ranges") != range_key.is_some() || range_key.is_some_and(|key| !has(key)) {
+    if indexed != live {
         return Err("snapshot immutable boot ranges differ from the live view".into());
     }
     Ok(())
@@ -114,7 +115,8 @@ pub(crate) fn inspect_bound(
         slices: Vec::new(), slice_only: false, summary_only: false,
         direction_slice: options.direction_slice, specialize: options.specialize,
     }, Scan {
-        image: Image { origin: BOOT_DECODE_ONLY, digest: Some(digest), mappings: &[mapping], readonly: &[] },
+        image: Image { origin: BOOT_DECODE_ONLY, digest: Some(digest), mappings: &[mapping], readonly: &[],
+            placement: ImagePlacement::MappedBoot { entry: rom.entry.pc, memory: BootMemory::Mutable } },
         project: resources.project, rom: Some(rom), frame: FrameContract::default(), bound: None,
         proved: &Default::default(), index: resources.index, overlay: resources.overlay, trace: resources.trace,
     }, |at| rom.decode_with_contract(at, None, aligned)).map_err(|e| e.to_string())
@@ -318,6 +320,7 @@ fn inspect(
             entry, module: dossier::MODULE, image: scan.image, initial_data: &[], target: (dossier::ISA, O32.name),
             lifter: &arch_mips::Vr4300, abi: &O32, discovery: &d, names, reg_names: &dossier::reg_name,
             frame, limits, aligned_loads: output.aligned, verbose: output.verbose,
+            assume_default_mxcsr: ir_index::MxcsrAssumption::Checked,
         })?);
     }
     let support=if indexed_roots { Default::default() } else { ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
@@ -704,10 +707,18 @@ pub fn run(
         key
     });
     let origin = range_key.as_deref().unwrap_or(origin);
+    let boot_memory = if let Some(spans) = &subranges {
+        let geometry: Vec<_> = spans.iter().flat_map(|&(start, bytes)| {
+            start.to_le_bytes().into_iter().chain((bytes.len() as u64).to_le_bytes())
+        }).collect();
+        BootMemory::ImmutableRanges { ranges_sha1: arch_common::image_sha1(&geometry) }
+    } else if immutable { BootMemory::ImmutablePayload } else { BootMemory::Mutable };
+    let placement = ImagePlacement::MappedBoot { entry: mapping.guest.pc, memory: boot_memory };
     let image = Image {
         origin,
         digest: digest.as_deref(),
         mappings: std::slice::from_ref(&mapping),
+        placement,
         readonly: subranges.as_deref().or(readonly.as_deref()).unwrap_or(base_readonly),
     };
     let bytes = match &boot { Boot::Fixture(bytes) => bytes.as_slice(), Boot::Rom(rom) => rom.normalized.as_slice() };
@@ -730,7 +741,7 @@ pub fn run(
             image.digest.ok_or("index requires image digest")?, "mips", "o32")?)
     }).transpose()?;
     if let Some(snapshot) = &matched {
-        check_index_contracts(|name| snapshot.has_contract(name), immutable, range_key.as_deref())?;
+        check_index_contracts(snapshot.contract().placement, image.placement)?;
     }
     let overlay = overlay.load(index.project.as_deref(), image.digest)?;
     if let Some(overlay) = &overlay { overlay.check_base(Some(0))?; }
@@ -811,13 +822,21 @@ pub fn run(
         build.data_ranges = &data_ranges;
         let declared = driver::declared_bodies(project, &O32, &register_width, &mut contracts)?;
         driver::proved_receipt_contracts(&proved, &mut contracts);
-        let header = Header { sha1: digest.clone().ok_or("missing index image digest")?, isa: "mips".to_owned(), abi: "o32".to_owned(),
-            view: "canonical_discovery_l1".to_owned(), contracts };
+        let mut semantic = SemanticContract::new(digest.as_deref().ok_or("missing index image digest")?, "mips", "o32", placement);
+        semantic.assumptions = AnalysisAssumptions {
+            frame, assume_aligned_loads: aligned, private_stack_values: build.private_stack_values,
+            seed_parameter_tables, ..Default::default()
+        };
+        let allocators = driver::declared_allocators(project);
+        semantic.declared = driver::declaration_identities(&declared, &allocators);
+        semantic.proved = driver::receipt_identities(&proved);
+        let header = Header { semantic_contract: semantic, contracts };
         driver::header_preflight(&header, project)?;
-        let reuse = index.reuse(&header, origin)?;
+        let reuse = index.reuse(&header)?;
         build.reusable = reuse.fingerprint.as_deref();
         build.reuse = reuse.old.as_ref();
         build.declared = (!declared.is_empty()).then_some(&declared);
+        build.declared_allocators = (!allocators.is_empty()).then_some(&allocators);
         build.proved = (!proved.bodies.is_empty()).then_some(&proved.bodies);
         // One root's canonical discovery. Decoding reads only the immutable
         // boot payload, so threads may share it.
@@ -853,7 +872,8 @@ pub fn run(
             exports: None,
             linked_dispatch: Vec::new(),
             linked_dispatch_entries: Vec::new(),
-            reuse: reuse.fingerprint.map(|fingerprint| ir_index::ReuseTable { fingerprint, schedule: products.schedule, evicted: products.evicted, evaluations_refused: products.evaluations_refused, components: products.components }),
+            reuse: reuse.fingerprint.map(|fingerprint| ir_index::ReuseTable { fingerprint, schedule: products.schedule, evicted: products.evicted,
+                evaluations_refused: products.evaluations_refused, components: products.components, leaf: None }),
         };
         index.publish(&snapshot, &profile, timing, out)?;
         return Ok(());
@@ -982,7 +1002,7 @@ mod tests {
         cli(&build)?;
         assert_eq!(first, fs::read(&path)?);
         let snapshot = Index::read(first.as_slice())?;
-        assert_eq!((snapshot.header.isa.as_str(), snapshot.header.abi.as_str()), ("mips", "o32"));
+        assert_eq!((snapshot.header.semantic_contract.isa.as_str(), snapshot.header.semantic_contract.abi.as_str()), ("mips", "o32"));
         assert_eq!(snapshot.functions.len(), 2);
         assert!(snapshot.functions.iter().all(|f| f.failure.is_none()));
         let (out, err) = cli(&[

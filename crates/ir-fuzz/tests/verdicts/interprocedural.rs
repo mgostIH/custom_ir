@@ -346,7 +346,15 @@ fn publish_replacements(code: &Module, abi: &Abi<'_>, private_stack_values: bool
         "o32" => "mips",
         other => return Err(format!("unhandled oracle ABI {other}")),
     };
-    let header = Header { sha1: "ab".repeat(20), isa: isa.into(), abi: abi.name.into(), view: "canonical".into(), contracts };
+    let mut semantic_contract = ir_index::SemanticContract::new(&"ab".repeat(20), isa, abi.name, Default::default());
+    semantic_contract.assumptions.private_stack_values = private_stack_values;
+    if let Some(bodies) = declared {
+        semantic_contract.declared = ir_index::driver::declaration_identities(bodies, &BTreeMap::new());
+    }
+    if let Some(bodies) = proved {
+        semantic_contract.proved = bodies.keys().map(|&entry| ir_index::EntryIdentity { entry: entry.into(), sha1: "cd".repeat(20) }).collect();
+    }
+    let header = Header { semantic_contract, contracts };
     let index = Index { header, functions, ..Index::default() };
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
@@ -386,9 +394,11 @@ fn publish_linked(code: &Module, abi: &Abi<'_>, linked: &BTreeMap<Address, (Expo
             ir_analysis::discover::Tails { starts: &|a| entries.contains_key(&a), ..ir_analysis::discover::Tails::REFUSED }))?;
     functions.sort_unstable_by_key(|f| f.entry);
     let placement = linked.values().next().and_then(|(_, places)| places.first().copied()).ok_or("nothing linked")?;
-    let line = whole::LinkedLibrary { name: "library".into(), sha1: "cd".repeat(20), bound: linked.len(), placement }.line();
-    let contracts = vec![whole::LINKED_LIBRARY_CONTRACT.to_owned(), format!("{}{line}", whole::LINKED_LIBRARY_PREFIX)];
-    let header = Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts };
+    let library = whole::LinkedLibrary { name: "library".into(), sha1: "cd".repeat(20), exports_sha256: "0".repeat(64),
+        bound: linked.len(), declared: linked.values().any(|(summary, _)| summary.uses_declared_contract()), placement };
+    let mut semantic_contract = ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default());
+    semantic_contract.linked_exports.push(library);
+    let header = Header { semantic_contract, contracts: vec![] };
     let index = Index { header, functions, ..Index::default() };
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
@@ -2786,7 +2796,7 @@ fn selector_breakdown_query_controls() -> Result<(), String> {
     let report = |selectors: [&str; 2]| -> Result<String, String> {
         let code = module(&[(LEAF_A, SELECT_LEAF.into()), (MID, selecting(selectors[0])), (TOP, selecting(selectors[1]))])?;
         let functions = publish(&code, &AAPCS)?.rows.into_values().collect();
-        let header = Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts: vec![] };
+        let header = Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()), contracts: vec![] };
         let index = Index { header, functions, ..Index::default() };
         let (opts, _) = ir_index::driver::IndexOptions::peel_os([
             "--query-index".into(), path.as_os_str().to_owned(), "--who-touches".into(), "0x2000048".into(), "--selector-breakdown".into(),
@@ -3317,7 +3327,7 @@ entry:
 
     // An index whose rows rest on a linked library must say which.
     let mut index = Index {
-        header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts: Vec::new() },
+        header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()), contracts: Vec::new() },
         functions: honest.rows.into_values().collect(), ..Index::default()
     };
     let error = index.write(&mut Vec::new()).expect_err("linked rows without their contract");
@@ -3363,7 +3373,7 @@ fn reuse_controls() -> Result<(), String> {
         let mut run = || -> Result<(), String> {
             let code = module(&sources)?;
             let cold = build_reusing(&code, target.abi, private, declared.as_ref(), None)?;
-            let table = ir_index::ReuseTable { fingerprint: "fuzz".into(), schedule: String::new(), evicted: false, evaluations_refused: false, components: cold.2.clone() };
+            let table = ir_index::ReuseTable { fingerprint: "fuzz".into(), components: cold.2.clone(), ..Default::default() };
             let warm = build_reusing(&code, target.abi, private, declared.as_ref(), Some(&table))?;
             if (&warm.0, &warm.2) != (&cold.0, &cold.2) || warm.1.reanalyzed_sccs != 0 {
                 return Err("an unchanged module did not replay to the cold build".into());

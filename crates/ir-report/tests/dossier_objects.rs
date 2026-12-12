@@ -41,7 +41,7 @@ fn emit_with_abi(
         isa,
         abi_name,
         abi,
-        image: Image { origin: "offline test", digest: None, mappings: &[], readonly },
+        image: Image { placement: ir_index::ImagePlacement::Unmapped, origin: "offline test", digest: None, mappings: &[], readonly },
         discovery,
         view: IrView::Canonical,
         functions: &discovery.functions,
@@ -361,7 +361,7 @@ fn o32_pointer_cells_report_storage_and_referent_widths_separately() -> TestResu
     let mut brief = Vec::new();
     ir_report::brief::write(&mut brief, &Input {
         module: "object-evidence", isa: "mips", abi_name: "o32", abi: &O32,
-        image: Image { origin: "offline test", digest: None, mappings: &[], readonly: &[] },
+        image: Image { placement: ir_index::ImagePlacement::Unmapped, origin: "offline test", digest: None, mappings: &[], readonly: &[] },
         discovery: &discovery, view: IrView::Canonical, functions: &discovery.functions,
         provenance: &discovery.provenance, analysis: &analysis, memory: MemoryContract::Normal,
         frame: FrameContract::AbiPrivateLocals, limits: Limits::default(),

@@ -104,7 +104,7 @@ impl Index {
         options: QueryOptions<'_>,
     ) -> Result<(), String> {
         if let Some(project) = project {
-            project.check_image(&self.header.sha1, &self.header.isa, &self.header.abi)?;
+            project.check_image(&self.header.semantic_contract.sha1, &self.header.semantic_contract.isa, &self.header.semantic_contract.abi)?;
         }
         let mut names = self.query_names(project, hardware);
         names.sidecar = options.overlay;
@@ -649,7 +649,7 @@ impl Index {
         if mxcsr_sites != 0 {
             writeln!(out, "  --assume-default-mxcsr omits these guards under the default-control precondition")?;
         }
-        writeln!(out, "image: {} {} {} view={}", self.header.sha1, self.header.isa, self.header.abi, self.header.view)?;
+        writeln!(out, "image: {} {} {} view={}", self.header.semantic_contract.sha1, self.header.semantic_contract.isa, self.header.semantic_contract.abi, self.header.semantic_contract.view.as_str())?;
         // Each declared body's evidence is shown with its row (`--function`).
         let (bodies, contracts): (Vec<_>, Vec<_>) = self.header.contracts.iter()
             .partition(|contract| contract.starts_with(crate::whole::DECLARED_BODY_PREFIX));
@@ -835,7 +835,7 @@ fn hex_address(value: &str) -> Option<u64> {
 }
 
 fn canonical_address(header: &Header, addr: u64) -> u64 {
-    if header.isa == "mips" && (0x8000_0000..=0xffff_ffff).contains(&addr) {
+    if header.semantic_contract.isa == "mips" && (0x8000_0000..=0xffff_ffff).contains(&addr) {
         (addr as i32 as i64) as u64
     } else {
         addr
@@ -887,7 +887,7 @@ fn select_entry(
 
 /// The register names and ABI of the image an index was built for.
 pub(super) fn register_model(header: &Header) -> Option<(&'static dyn Lifter, &'static Abi<'static>)> {
-    match (header.isa.as_str(), header.abi.as_str()) {
+    match (header.semantic_contract.isa.as_str(), header.semantic_contract.abi.as_str()) {
         ("gba", "aapcs") => Some((&arch_gba::Gba, &arch_gba::AAPCS)),
         ("mips", "o32") => Some((&arch_mips::Vr4300, &arch_mips::O32)),
         ("x86", "sysv") => Some((&arch_x86::X86, &arch_x86::SYSV)),

@@ -72,7 +72,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     let mut session = open(&source, cache.as_deref())?;
     if let Some(image) = &image { image.check_index(session.header())?; }
     let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_indexed(path, session.header())).transpose()?;
-    let sidecar = overlay.load(project.as_deref().map(std::path::Path::new), Some(&session.header().sha1))?;
+    let sidecar = overlay.load(project.as_deref().map(std::path::Path::new), Some(&session.header().semantic_contract.sha1))?;
     if let Some(overlay) = &sidecar {
         overlay.check_base(image.as_ref().map(Image::load_base).or_else(|| crate::overlay::index_base(session.header())))?;
     }
@@ -135,7 +135,7 @@ fn session_query(source: &str, flags: Vec<String>, session: &mut WorkspaceSessio
 ) -> Result<(), String> {
     let image = image.filter(|_| flags.iter().any(|flag| flag == "--global-struct"));
     let (options, _) = IndexOptions::peel(query_args(source, flags))?;
-    let hardware = indexed_hardware(&session.header().isa);
+    let hardware = indexed_hardware(&session.header().semantic_contract.isa);
     let preview = |at, len| image.and_then(|image| image.preview_at(at, len));
     options.run_session_query_with_trace(session, &mut out, hardware,
         image.map(|_| &preview as &ir_index::display::ImageReader<'_>), overlay, trace)

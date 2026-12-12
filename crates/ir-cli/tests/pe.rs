@@ -59,8 +59,8 @@ fn pe_indexes_direct_and_thunk_iat_calls_and_callee_free_argument_writes() -> Re
     assert_eq!(bytes, fs::read(second)?, "the alias and explicit PE index must be byte-identical");
 
     let index = Index::read(bytes.as_slice())?;
-    assert_eq!(index.header.isa, "x86");
-    assert_eq!(index.header.abi, "win64");
+    assert_eq!(index.header.semantic_contract.isa, "x86");
+    assert_eq!(index.header.semantic_contract.abi, "win64");
     let entry = index.functions.iter().find(|row| row.name == "entry_probe").expect("named entry row");
     assert_eq!(entry.entry.1, IMAGE_BASE + u64::from(ENTRY_RVA));
     assert!(entry.failure.is_none(), "{entry:?}");
@@ -141,7 +141,7 @@ fn pe_declared_imports_model_effects_and_stop_noreturn_continuations() -> Result
     let project = scratch.0.join("project");
     fs::create_dir_all(project.join("facts"))?;
     fs::write(project.join("manifest.json"), json!({
-        "version": 1, "sha1": baseline.header.sha1, "isa": baseline.header.isa, "abi": baseline.header.abi,
+        "version": 1, "sha1": baseline.header.semantic_contract.sha1, "isa": baseline.header.semantic_contract.isa, "abi": baseline.header.semantic_contract.abi,
         "contracts": ["declared-callee-contracts"],
     }).to_string())?;
     for noreturn in [false, true] {

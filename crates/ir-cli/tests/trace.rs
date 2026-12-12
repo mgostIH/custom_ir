@@ -51,7 +51,9 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
         capped(8, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_complete_scan")),
         capped(9, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan")),
         capped(10, Corroborated, Some("receiver_corroborated_leaf_vtable")), conditional_leaf, conditional_scan];
-    let mut archive = Index { header: Header { isa: "x86".into(), abi: "sysv".into(), sha1: sha.clone(), view: "canonical".into(),
+    let mut archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "x86", "sysv",
+        ir_index::ImagePlacement::Elf64 { mode: ir_index::ElfPlacement::PositionIndependent, load_base: 0x5000,
+            relro: ir_index::RelroModel::NotAssumed, pltgot: ir_index::PltGotModel::BoundPltMutableResolverSlots }),
         contracts: vec!["test image at base 0x5000: mapped".into()] }, functions: vec![FunctionSummary {
             name: "owner".into(), entry: Pc(0, 0x5000), indirect_sites: Some(sites), ..Default::default()
         }, FunctionSummary {

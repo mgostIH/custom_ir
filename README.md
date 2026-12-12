@@ -218,7 +218,7 @@ effects; a possible clobber is not a definite result.
   entry input (repeatable); `--include-initial-data` opts into initial
   image data. Specialization emits verified residual L1 and fails closed
   if it exhausts its budget.
-- `mcp` serves a retained archive or QIDX v4 session over stdio. Bind the
+- `mcp` serves a retained archive or QIDX v5 session over stdio. Bind the
   guest image, optional `--project` receipts, and optional `--trace` sidecar
   strictly at startup; analysis tools do not accept request-supplied
   filesystem paths. Tools include `check_reach`, `check_bounds`,
@@ -571,12 +571,14 @@ variants live as long as their generic scheme) replay only into the same build
 (all of them, nothing analyzed), those of a build that ran out of trampoline
 evaluations never, and a build that may exceed either budget is redone
 without them (`reuse_fallback` in the profile, with `reused_sccs` and
-`reanalyzed_sccs`). Records hold only for the same executable file; they are
-trusted like the index that holds them. The header lines that only say a
-project holds receipts, declared contracts or linked libraries no longer
-change the fingerprint. The component digests decide what such evidence
-touches: a component whose digest is unchanged stays eligible for replay,
-within the run-wide refusals above, unless a changed caller needs it
+`reanalyzed_sccs`). `reuse_misses` gives one reason per reanalyzed component:
+body, contract, declaration, callee summary, specialization demand, or
+global evidence changed; otherwise the record was unavailable for replay.
+Records hold only for the same executable file and are trusted like the
+index. Header prose does not affect replay. Per-component digests decide
+what a changed receipt, declaration, or linked export affects. A component
+whose digest is unchanged stays eligible for replay, within the run-wide
+refusals above, unless a changed caller needs it
 reanalyzed. `--jobs N` reads and writes the same records as a serial build.
 
 ```sh
@@ -613,8 +615,8 @@ custom-ir pe Game.exe --index-all --jobs 12 --index-out game.index
 
 ### Seekable index queries
 
-`custom-ir query INDEX --write-query-cache PATH` builds a QIDX v3 sidecar
-bound to the archive's exact bytes and schema; it does not rewrite the
+`custom-ir query INDEX --write-query-cache PATH` builds a QIDX v5 sidecar
+bound to the archive's exact bytes, schema, and typed semantic contract; it does not rewrite the
 archive. Use `custom-ir query INDEX --cache PATH --function NAME` for a
 targeted lookup or `custom-ir query INDEX --cache PATH --batch` for a
 JSON-lines session. `WorkspaceSession` retains query state between requests;

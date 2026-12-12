@@ -30,14 +30,14 @@ impl<R: Read> Read for DigestReader<R> {
     }
 }
 
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     tail: [u8; 64],
     len: u64,
 }
 
 impl Sha256 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
             tail: [0; 64],
@@ -60,7 +60,7 @@ impl Sha256 {
         self.tail[..tail.len()].copy_from_slice(tail);
     }
 
-    fn finish(mut self) -> [u8; 32] {
+    pub(crate) fn finish(mut self) -> [u8; 32] {
         let used = (self.len % 64) as usize;
         self.tail[used] = 0x80;
         self.tail[used + 1..].fill(0);
@@ -76,6 +76,15 @@ impl Sha256 {
         }
         out
     }
+}
+
+impl io::Write for Sha256 {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
 fn block(state: &mut [u32; 8], bytes: &[u8; 64]) {

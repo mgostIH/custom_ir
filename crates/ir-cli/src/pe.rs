@@ -531,6 +531,12 @@ impl Executable {
         }).collect()
     }
 
+    pub(crate) fn placement(&self) -> ir_index::ImagePlacement {
+        ir_index::ImagePlacement::Pe32Plus {
+            load_base: self.base, loader: ir_index::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
+        }
+    }
+
     pub fn origin(&self, assume_default_mxcsr: bool) -> String {
         let primary = self.ranges.iter().filter(|&(&start, &(_, owner))| start == owner).count();
         let named = self.exports.iter().filter(|export| export.name.is_some()).count();

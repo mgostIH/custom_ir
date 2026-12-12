@@ -36,7 +36,7 @@ fn indexed_effect_labels_follow_matched_extents_and_keep_distinct_aliases() -> T
     let object = |base, size, name: &str| ObjectName { base, size, name: name.into(), provenance: Some(ir_index::ObjectProvenance::Elf) };
     let snapshot = Index {
         header: Header {
-            sha1: project.manifest.sha1.clone(), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(),
+            semantic_contract: ir_index::SemanticContract::new(&project.manifest.sha1, "gba", "aapcs", Default::default()),
             ..Header::default()
         },
         functions: vec![FunctionSummary {
@@ -145,8 +145,8 @@ fn live_index_labels_global_accesses_and_indirect_call_provenance() -> TestResul
         target: at(0x40).into(), kind, source: at(pc).into(), location, reads: None, args: Vec::new(),
     }).collect();
     let snapshot = Index {
-        header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: digest.into(),
-            view: "canonical".into(), ..Header::default() },
+        header: Header { semantic_contract: ir_index::SemanticContract::new(digest, "gba", "aapcs", Default::default()),
+            ..Header::default() },
         functions: vec![
             FunctionSummary { entry: ENTRY.into(), name: "CallCallbacks".into(), calls, ..Default::default() },
             FunctionSummary { entry: at(0x40).into(), name: "Callback".into(), ..Default::default() },
@@ -214,7 +214,7 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
     };
     let sha1 = "12".repeat(20);
     let snapshot = Index {
-        header: Header { sha1: sha1.clone(), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), ..Header::default() },
+        header: Header { semantic_contract: ir_index::SemanticContract::new(&sha1, "gba", "aapcs", Default::default()), ..Header::default() },
         functions: vec![
             FunctionSummary {
                 entry: target.into(), name: "Wrapper".into(), blocks: 2, ops: 2,
@@ -275,6 +275,7 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
     // A row resting on a declared body says so wherever its facts are shown.
     let mut declared = snapshot.clone();
     declared.header.contracts.push(ir_index::whole::DECLARED_BODY_CONTRACT.into());
+    declared.header.semantic_contract.declared.push(ir_index::EntryIdentity { entry: target.into(), sha1: "ff".repeat(20) });
     (declared.functions[0].declared, declared.functions[0].declared_callers) = (true, true);
     let mut wire = Vec::new();
     declared.write(&mut wire)?;
@@ -313,8 +314,8 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
     let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
     let sha1 = "34".repeat(20);
     let index = Index {
-        header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: sha1.clone(),
-            view: "canonical".into(), contracts: vec!["bounded test bytes".into()] },
+        header: Header { semantic_contract: ir_index::SemanticContract::new(&sha1, "gba", "aapcs", Default::default()),
+            contracts: vec!["bounded test bytes".into()] },
         functions: vec![FunctionSummary {
             entry: ENTRY.into(), blocks: 2,
             indirect_sites: Some(vec![
@@ -395,8 +396,8 @@ fn check_predicated_jump(decoded_fallthrough: bool) -> TestResult {
     assert_eq!(jump.source, Some(bx));
     let sha1 = "34".repeat(20);
     let snapshot = Index {
-        header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: sha1.clone(),
-            view: "canonical".into(), ..Default::default() },
+        header: Header { semantic_contract: ir_index::SemanticContract::new(&sha1, "gba", "aapcs", Default::default()),
+            ..Default::default() },
         functions: vec![FunctionSummary {
             entry: entry.into(), blocks: discovery.functions[&entry].blocks.len() as u32,
             indirect_sites: Some(vec![IndirectRecord {
@@ -510,7 +511,7 @@ fn check_call_attachments(fallthrough: bool, veneer_offset: u64) -> TestResult {
 
     let sha1 = "34".repeat(20);
     let index = Index { header: Header {
-        isa: "gba".into(), abi: "aapcs".into(), sha1: sha1.clone(), view: "canonical".into(), ..Default::default()
+        semantic_contract: ir_index::SemanticContract::new(&sha1, "gba", "aapcs", Default::default()), ..Default::default()
     }, functions: vec![FunctionSummary { entry: ENTRY.into(), calls: vec![CallEdge {
         target: at(veneer_offset).into(), kind: EdgeKind::Direct, source: at(0x12).into(),
         reads: None, location: None, args: Vec::new(),

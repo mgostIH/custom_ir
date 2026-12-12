@@ -153,7 +153,9 @@ pub fn write(
             "rom_header": header,
             "mapping_basis": if is_rom { "header_entry_boot_payload" } else { "linked_fixture_image_offset" },
             "digest": { "algorithm": "sha1", "scope": if is_rom { "full_normalized_z64_rom" } else { "linked_fixture_bytes" } },
-            "readonly_contract": if input.image.origin.starts_with("immutable_boot_ranges:") || input.image.origin == "immutable_boot_payload" {
+            "readonly_contract": if matches!(input.image.placement, ir_index::ImagePlacement::MappedBoot {
+                memory: ir_index::BootMemory::ImmutablePayload | ir_index::BootMemory::ImmutableRanges { .. }, ..
+            }) {
                 input.image.origin
             } else if is_rom { "boot_bytes_for_decode_only_not_immutable_rdram" } else { "linked_image_only" },
             "initial_registers": "unknown",

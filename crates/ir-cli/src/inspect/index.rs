@@ -2,7 +2,7 @@ use super::{Options, Target};
 use arch_common::{Abi, Lifted};
 use ir_analysis::{discover::{IndirectResolver, Limits, discover_scoped}, effects::{ExportSummary, Placement}, frame::FrameContract, project::Project};
 use ir_report::dossier::Image;
-use ir_index::{DispatchTable, Export, ExportTable, Header, Index, ObjectName, ReuseTable, driver::DriverTiming, whole::{self, LinkedLibrary}};
+use ir_index::{AnalysisAssumptions, DispatchTable, Export, ExportTable, Header, Index, ObjectName, ReuseTable, SemanticContract, driver::DriverTiming, whole::{self, LinkedLibrary}};
 use ir_core::provenance::Address;
 use ir_passes::MemoryContract;
 use ir_sat::{path, resolve::PathSatResolver};
@@ -72,7 +72,6 @@ struct Linking {
     libraries: Vec<LinkedLibrary>,
     tables: BTreeMap<u64, DispatchTable>,
     code_entries: BTreeSet<ir_analysis::Pc>,
-    declared: bool,
 }
 
 fn read_index(path: &Path) -> Result<Index, String> {
@@ -85,37 +84,38 @@ fn read_index(path: &Path) -> Result<Index, String> {
 /// same MXCSR and private-stack contracts, with an export table; a PE import
 /// binds only in the DLL it names, an ELF import in exactly one library (two
 /// that define it refuse). An export with no summary leaves its import unbound.
-fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contracts: &[String], extent: (u64, u64), imports: &[ImportRef]) -> Result<Linking, String> {
+fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, u64), imports: &[ImportRef]) -> Result<Linking, String> {
     if links.is_empty() { return Ok(Linking::default()); }
     if extent.1 > WINDOWS || extent.0 >= extent.1 {
         return Err("linking applies to ELF and PE images below the address windows linked libraries take".into());
     }
-    const MXCSR: &str = "assumes default MXCSR controls";
-    let private = |lines: &[String]| lines.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT);
-    let mxcsr = |lines: &[String]| lines.first().is_some_and(|origin| origin.contains(MXCSR));
-    let frame = |lines: &[String]| lines.iter().find(|line| line.starts_with("frame=")).cloned();
+    let (sha1, isa, abi) = (&semantic.sha1, semantic.isa.as_str(), semantic.abi.as_str());
+    let assumptions = semantic.assumptions;
     let mut libraries: Vec<(String, Index, Placement)> = Vec::new();
     for (name, path) in links {
         let index = read_index(path)?;
-        let header = &index.header;
+        let header = &index.header.semantic_contract;
         let what = format!("linked library {name}={}", path.display());
         if (header.isa.as_str(), header.abi.as_str()) != (isa, abi) {
             return Err(format!("{what}: indexed for {}/{}, not {isa}/{abi}", header.isa, header.abi));
         }
-        if private(&header.contracts) != private(contracts) || mxcsr(&header.contracts) != mxcsr(contracts)
-            || frame(&header.contracts) != frame(contracts)
+        let library = header.assumptions;
+        if library.frame != assumptions.frame || library.memory != assumptions.memory
+            || library.private_stack_values != assumptions.private_stack_values
+            || library.assume_default_mxcsr != assumptions.assume_default_mxcsr
+            || library.assume_aligned_loads != assumptions.assume_aligned_loads
+            || header.view != semantic.view || header.execution_mode != semantic.execution_mode
         {
             return Err(format!("{what}: built under other frame, private-stack or MXCSR contracts than this index"));
         }
         let Some(table) = &index.exports else {
             return Err(format!("{what}: the index has no export table (build it with --index-exports)"));
         };
-        if libraries.iter().any(|(other, held, _)| other.eq_ignore_ascii_case(name) || held.header.sha1 == header.sha1) {
+        if libraries.iter().any(|(other, held, _)| other.eq_ignore_ascii_case(name) || held.header.semantic_contract.sha1 == header.sha1) {
             return Err(format!("{what}: the library is linked twice"));
         }
         // This image's own addresses never move to a window.
-        if header.sha1.eq_ignore_ascii_case(sha1) || header.contracts.iter().filter_map(|c| c.strip_prefix(whole::LINKED_LIBRARY_PREFIX))
-            .any(|line| LinkedLibrary::parse(line).is_ok_and(|nested| nested.sha1.eq_ignore_ascii_case(sha1)))
+        if header.sha1.eq_ignore_ascii_case(sha1) || header.linked_exports.iter().any(|nested| nested.sha1.eq_ignore_ascii_case(sha1))
         {
             return Err(format!("{what}: the library is this image, or links it"));
         }
@@ -132,8 +132,7 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
     let mut placements: Vec<Vec<Placement>> = Vec::new();
     for (library, index, own) in &libraries {
         let mut ranges = vec![*own];
-        for line in index.header.contracts.iter().filter_map(|c| c.strip_prefix(whole::LINKED_LIBRARY_PREFIX)) {
-            let nested = LinkedLibrary::parse(line)?;
+        for nested in &index.header.semantic_contract.linked_exports {
             let size = nested.placement.end - nested.placement.start;
             // Windows this tool assigns: one per library, each its own slot.
             let slot = nested.placement.window.checked_sub(WINDOWS).filter(|offset| offset % WINDOW == 0).map(|offset| offset / WINDOW);
@@ -142,7 +141,7 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
             }
             // One library is one window, whichever path reaches it: two
             // would give its globals two names.
-            let held = libraries.iter().find(|(_, held, _)| held.header.sha1 == nested.sha1).map(|(_, _, placed)| placed.window)
+            let held = libraries.iter().find(|(_, held, _)| held.header.semantic_contract.sha1 == nested.sha1).map(|(_, _, placed)| placed.window)
                 .or_else(|| extra.iter().find(|other: &&LinkedLibrary| other.sha1 == nested.sha1).map(|other| other.placement.window));
             let window = match held {
                 Some(window) => window,
@@ -206,6 +205,7 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
     }
     linking.tables.retain(|base, _| !conflicting.contains(base));
     let mut bound = vec![0usize; libraries.len()];
+    let mut declared = vec![false; libraries.len()];
     for import in imports {
         let mut found = None;
         for (n, (name, index, _)) in libraries.iter().enumerate() {
@@ -222,14 +222,18 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
         }
         if let Some((n, Export { summary: Some(summary), .. })) = found {
             linking.imports.insert(import.at, (summary.clone(), placements[n].clone()));
-            linking.sources.insert(import.at, libraries[n].1.header.sha1.clone());
-            linking.declared |= summary.uses_declared_contract();
+            linking.sources.insert(import.at, libraries[n].1.header.semantic_contract.sha1.clone());
+            declared[n] |= summary.uses_declared_contract();
             bound[n] += 1;
         }
     }
-    linking.libraries = libraries.iter().zip(bound).map(|((name, index, placement), bound)| LinkedLibrary {
-        name: name.clone(), sha1: index.header.sha1.clone(), bound, placement: *placement,
-    }).chain(extra).collect();
+    linking.libraries = libraries.iter().zip(bound).zip(declared).map(|(((name, index, placement), bound), declared)| {
+        let table = index.exports.as_ref().expect("checked export table");
+        Ok(LinkedLibrary {
+            name: name.clone(), sha1: index.header.semantic_contract.sha1.clone(),
+            exports_sha256: table.fingerprint()?, bound, declared, placement: *placement,
+        })
+    }).chain(extra.into_iter().map(Ok)).collect::<Result<_, String>>()?;
     Ok(linking)
 }
 
@@ -316,8 +320,17 @@ pub(super) fn build(
     let low = imports.iter().map(|import| import.at.pc).min().unwrap_or(u64::MAX);
     let high = imports.iter().map(|import| import.at.pc.saturating_add(1)).max().unwrap_or(0);
     let extent = (extent.0.min(low), extent.1.max(high));
-    let linking = link(&links, (sha1, isa, abi_name), &contracts, extent, &imports)?;
-    if linking.declared && !contracts.iter().any(|line| line == whole::DECLARED_BODY_CONTRACT) {
+    let mut semantic = SemanticContract::new(sha1, isa, abi_name, image.placement);
+    semantic.assumptions = AnalysisAssumptions {
+        frame, assume_aligned_loads: options.assume_aligned_loads && matches!(target, Target::Gba),
+        assume_default_mxcsr: super::executable::mxcsr(options.assume_default_mxcsr), private_stack_values: build.private_stack_values,
+        sat_indirect: options.index_sat_indirect, leaf_vtables: leaf_vtables.is_some(),
+        rtti_catalog_truncated: rtti_truncated, ..Default::default()
+    };
+    semantic.declared = ir_index::driver::declaration_identities(&declared, &allocators);
+    semantic.proved = ir_index::driver::receipt_identities(&options.proved);
+    let linking = link(&links, &semantic, extent, &imports)?;
+    if declared.is_empty() && linking.libraries.iter().any(|library| library.declared) {
         contracts.push(whole::DECLARED_BODY_CONTRACT.into());
     }
     if !linking.libraries.is_empty() {
@@ -329,9 +342,10 @@ pub(super) fn build(
             provenance: Some(ir_index::ObjectProvenance::Export),
         }));
     }
-    let header = Header { sha1: sha1.into(), isa: isa.into(), abi: abi_name.into(), view: "canonical".into(), contracts };
+    semantic.linked_exports = linking.libraries;
+    let header = Header { semantic_contract: semantic, contracts };
     ir_index::driver::header_preflight(&header, project)?;
-    let reuse = options.index.reuse(&header, image.origin)?;
+    let reuse = options.index.reuse(&header)?;
     build.reusable = reuse.fingerprint.as_deref();
     build.reuse = reuse.old.as_ref();
     build.declared = (!declared.is_empty()).then_some(&declared);
@@ -404,6 +418,7 @@ pub(super) fn build(
             f.name.clone_from(name);
         }
     }
+    let mut leaf_reuse = None;
     if !products.leaf_vtables.is_empty() {
         let leaves = &products.leaf_vtables;
         let entries = leaves.keys().map(|&at| (at, format!("{:#x}", at.pc))).collect::<BTreeMap<_, _>>();
@@ -417,10 +432,18 @@ pub(super) fn build(
             data_ranges,
             object_bases: Some(&object_bases),
             discover: concurrent.then_some(whole::Discoverer(&discover)),
+            reusable: build.reusable,
+            reuse: build.reuse.and_then(|table| table.leaf.as_deref().or_else(|| {
+                (Some(table.fingerprint.as_str()) != build.reusable).then_some(table)
+            })),
             ..Default::default()
         };
         let leaf_limits = Limits { max_functions: entries.len(), ..limits };
-        let (mut rows, leaf_profile) = whole::build_with_options(&entries, abi, readonly, leaf_limits, options, &discover)?;
+        let (mut rows, leaf_profile, leaf_products) = whole::build_exporting(&entries, abi, readonly, leaf_limits, options, &discover)?;
+        leaf_reuse = build.reusable.map(|fingerprint| Box::new(ReuseTable {
+            fingerprint: fingerprint.to_owned(), schedule: leaf_products.schedule, evicted: leaf_products.evicted,
+            evaluations_refused: leaf_products.evaluations_refused, components: leaf_products.components, leaf: None,
+        }));
         for row in &mut rows {
             let leaf = &leaves[&Address::from(row.entry)];
             let writer = leaf.writer.source.expect("structural entry has a sourced vptr store");
@@ -476,7 +499,8 @@ pub(super) fn build(
         exports,
         linked_dispatch,
         linked_dispatch_entries,
-        reuse: reuse.fingerprint.map(|fingerprint| ReuseTable { fingerprint, schedule: products.schedule, evicted: products.evicted, evaluations_refused: products.evaluations_refused, components: products.components }),
+        reuse: reuse.fingerprint.map(|fingerprint| ReuseTable { fingerprint, schedule: products.schedule, evicted: products.evicted,
+            evaluations_refused: products.evaluations_refused, components: products.components, leaf: leaf_reuse }),
     };
     options.index.publish(
         &index,

@@ -160,7 +160,7 @@ fn evaluates_paired_call_arguments_and_reports_skips_and_budgets() {
     let args = ["--index", text(&fixture.index), "--eval-call-sites", "decrypt"];
     let run = fixture.checked(&args);
     assert_eq!(fixture.checked(&args), run);
-    assert_eq!(run["index_version"], 19);
+    assert_eq!(run["index_version"], ir_index::CURRENT_SCHEMA_VERSION);
     assert_eq!(run["entry"], json!([0, fixture::DECRYPT]));
     assert_eq!(run["image_sha1"], run["index_sha1"]);
     assert_eq!(run["image_sha1"].as_str().expect("image digest").len(), 40);
@@ -752,10 +752,12 @@ fn batch_provenance_and_eligibility_are_visible_in_json_and_text() {
     use ir_index::whole::{DECLARED_BODY_CONTRACT, LINKED_LIBRARY_CONTRACT, LINKED_LIBRARY_PREFIX, LinkedLibrary, PROVED_RECEIPT_CONTRACT};
     let fixture = Fixture::new(true);
     fixture.rewrite_index(|archive| {
-        let library = LinkedLibrary { name: "test-library".into(), sha1: "a".repeat(40), bound: 1,
+        let library = LinkedLibrary { name: "test-library".into(), sha1: "a".repeat(40), exports_sha256: "0".repeat(64), declared: true, bound: 1,
             placement: ir_analysis::effects::Placement { start: 0x1000, end: 0x2000, window: 0x700000 } };
         archive.header.contracts.extend([DECLARED_BODY_CONTRACT.into(), LINKED_LIBRARY_CONTRACT.into(),
             PROVED_RECEIPT_CONTRACT.into(), format!("{LINKED_LIBRARY_PREFIX}{}", library.line())]);
+        archive.header.semantic_contract.linked_exports.push(library);
+        archive.header.semantic_contract.proved.push(ir_index::EntryIdentity { entry: archive.functions[0].entry, sha1: "aa".repeat(20) });
         for row in &mut archive.functions {
             if matches!(row.name.as_str(), "decrypt" | "first_caller") {
                 row.declared = true;
