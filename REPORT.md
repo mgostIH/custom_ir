@@ -9,6 +9,116 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 31 freeze and live certification
+
+Frozen Rust commit on `master`: `c27275ac9fa8dbebee248ca76209c4b20308f7f4`.
+Release `custom-ir` SHA-256:
+`ab84b0ed089976ef2a63652feccadd4667f2676ad14ce00e5fe6655671cfce54`.
+Schema V20 (`CURRENT_SCHEMA_VERSION = 20`) and QIDX v5 remain unchanged.
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round31-c27275ac9f-evidence.tar.gz`
+(5,283,816 bytes; SHA-256
+`c2b700baa5021bf9baad705e79386cdaa148ca4033b6e1ab05426466a2550a44`).
+Fresh extraction passed `sha256sum --quiet -c contents.sha256` (exit 0):
+14 regular files (all 11 approved non-PE indexes, `round32_feasibility_dossier.md`,
+`cert_summary.md`, and `contents.sha256`), 0 forbidden members, 0 commercial PE
+indexes, and 0 guest magic headers. See [PROFILE §33](PROFILE.md#33--round-31)
+for full measurement tables.
+
+### Implementation tracks
+
+- **Track 1 — MCP ergonomics, inline-IR metadata fix, and CLI surface consistency.**
+  - Fixed inline-IR metadata leakage across all four MCP `check_*` tools
+    (`check_reach`, `check_bounds`, `check_assert`, `check_depends_on`): inline
+    standalone IR returns `metadata: null` (4/4 verified with an active `--index`),
+    matching `opt_ir` and `eval_ir`.
+  - Replaced repeated ~2.5 KB `metadata.contracts` prose on every MCP response
+    with compact per-call metadata (`2,497 B → 201 B` metadata object; `find_symbols`
+    wire hit `2,896 B → 592 B`; missing-function error `2,775 B → 471 B`). Full
+    contract prose is exposed via `initialize`, `index_stats`, and opt-in
+    `include_contracts: true`.
+  - Added `custom-ir query INDEX --list-functions` (text/JSON, overlay-aware,
+    exposed in MCP), fixed unknown-flag diagnostics (`unknown option --search`),
+    and ranked ABI parameter candidates ahead of callee-saved pass-throughs under
+    `known-caller arguments`.
+  - Standardized N64 selection on `--n64 PATH` across all subcommands, unified
+    standalone IR parameter selectors (`p0` / `%0` / named param, preserving `regN`
+    as register selector) across `eval --ir` and `check --ir`, added `<u`/`<=u`/
+    `>u`/`>=u` unsigned comparison aliases (requiring trailing whitespace for
+    identifier disambiguation), and generalized remaining production GBA target
+    literals in `inspect/real.rs` and the top-level `--help` footer.
+- **Track 2 — Last-mile `pseudo` polish and code-health hardening.**
+  - Added proved spill-only callee-saved filtering for corroborated candidates
+    (requiring closed input evidence and preservation proofs; candidate evidence
+    confirmed non-leaf `CCNode::update`/`Vm::run` candidates carry unproved/open
+    calls, so strict soundness retains those lanes honestly while `--pseudo-strict`
+    stays 5/5 byte-identical).
+  - Separated MXCSR control bits (`15:6`) from sticky status flags (`5:0`) in
+    `pseudo` liveness, elided disclosed ABI-dead flags before incomplete direct
+    calls, folded redundant post-call result captures safely across continuations,
+    and enabled infix arithmetic in `opt --format pseudo` without ABI elisions.
+    `SceneRegistry::eval_all --assume-default-mxcsr` dropped **170 → 135 lines**
+    (`12,391 → 10,657 B`; without index: `158 → 123 lines`), `caller_mixed_abis --assume-default-mxcsr`
+    dropped **56 → 54 lines**, and `Vm::run` dropped **158 → 157 lines**.
+  - Replaced English-string matching in `opt.rs` with typed `EquivError` in
+    `ir-sat`, and split `crates/ir-analysis/src/discover/targets.rs` cleanly into
+    `targets/{evaluation,partition,covers,tests}.rs`. Two reviewer counterexamples
+    proved that any fixed slice-cover cutoff regresses either fitting exact products
+    (`MAX_WORK / 2`) or low-fuel slice covers (`MAX_WORK`), so the split preserves
+    the exact remaining-fuel guard (`product_work() > self.budget`) with regression
+    tests covering both cases and zero scorecard drift.
+- **Track 3A — Bounded leaf-prefix virtual-tail thunk validation (V20).**
+  - Validated straight-line Win64 receiver-vptr virtual-tail forwarding stubs
+    (rejecting `0x66`-prefixed ambiguous jumps, stack/nonvolatile mutations, and
+    overlapping `.pdata` ranges) as bounded PE leaf-vtable prefix entries,
+    keeping entry-receiver leaf rows strictly non-excluding and reaching-store
+    leaves scoped to their pinned table.
+  - On `GeometryDash.linked`, `0x140046310` now validates `+0x438` (`0x140046350..0x14004635a`)
+    as a bounded leaf prefix and corroborates `+0x440` (`0x140046360`) and `+0x460`
+    (`0x14003f5c0`) under the unchanged-vptr premise (`+3` leaf roots, `+2`
+    corroborated slots, `0` false closures, `0` retained row regressions, `0` warm
+    misses).
+- **Track 3B — Open-site taxonomy (`--open-breakdown`) and Round 32 Feasibility Dossier.**
+  - Implemented `custom-ir query INDEX --open-breakdown [--format text|json]`
+    (archive, QIDX v5, and MCP parity with `--witness-limit`/`--all-witnesses`),
+    partitioning all `Completeness::Open` records into 7 mutually exclusive
+    evidence buckets matching `scorecard.totals.open_indirect` exactly.
+  - **Round 32 Go/No-Go Verdict (full report in `round32_feasibility_dossier.md`
+    inside the evidence archive):** **GO for a gated, intra-image Step 1 prototype;
+    NO-GO for a full 3-step rollout or upfront Schema V21 / cross-DLL export.**
+    - Across 35,030 frozen open records on 7 binaries, V20 retains dispatch slots
+      (`27,060` on `GeometryDash.linked`) but omits receiver/provider paths, so
+      conservative archival triage abstains to `O` (11/25 = 44% exact agreement
+      against manual trace, with #15 now corroborated by Track 3A).
+    - The 25-site manual trace identified 6 straight Step 1 constructor/registration
+      paths, 1 Step 2 pool-reuse path (`end-8`), 2 Step 3 parent-field precision
+      probes (`+0x178` vs `+0x180`), and only 1/9 cross-DLL path (`CCArray::objectAtIndex`).
+    - Targeted V20 planning ceilings: `8.73%` GD (2,701 leads), `5.20%` SQLite (83),
+      `7.40%` FMOD (114), gated on clearing `>=10` tightly corroborated targets per
+      100 anchored holdout sites before considering V21 or cross-DLL export.
+    - Unsupported x86 ISA census across 5 binaries found **0** `popcnt`/`tzcnt`/
+      `lzcnt`/BMI1/2 traps and only **7** AVX-adjacent open sites (all graph-adjacent
+      unsupported traps touch only 1.04% GD / 0.31% SQLite / 4.16% FMOD / 0.92%
+      libcocos2d / 0.00% `rust_hard`), confirming modern x86 ISA coverage is not a
+      prerequisite for Round 32.
+
+### Certification matrix and limits
+
+| Gate | Recorded result |
+| --- | --- |
+| Core commands | All required gates exited 0; Clippy emitted 0 lint diagnostics (only pre-existing dependency-manifest warnings) |
+| Workspace tests | 2,245 passed, 0 failed, 34 ignored |
+| Lean and native x86 differential | Lean 17/17 with zero proof escapes; native differential 1/1 with zero mismatches |
+| Fuzz controls | Release (`IR_FUZZ_CASES=256 IR_FUZZ_SEED=0xdee95eed`) 44 passed, 13/13 core mutants killed; extended `codeptr` (33/33) and `slot_join` (4/4 mutants killed) passed across `0x1`, `0x5eed2121`, and `0xdee95eed`. Optional ignored Z3 tier skipped (`z3` binary absent) |
+| Targeted gates | `emerald_receipt` 3/3, `x86_benchmarks` 3/3, `link` 11/11, `mcp` 45/45, `challenge` 10/10, `trace-adapters` 10/10, `make-project` 3/3 |
+| Scaling | 39/39 byte-identical pairwise comparisons over 13 targets at j1/j4/j12 |
+| Synthetics | 7/7 byte-identical (`j1 == j12`); 14/14 zero-failure scorecards |
+| Cold/warm reuse | 8/8 byte-identical; 0 warm misses and 0 fallbacks (`GeometryDash.linked` 15,891/0, `libcocos2d.alone` 5,352/0) |
+| Paired A/B vs R30 `da2ae524c4` (`--jobs 12`) | 5/6 scorecards unchanged; `GeometryDash.linked` 40.10 s → 39.96 s (`1.004×`), `+2` corroborated slots (`+0x440`, `+0x460`), `+3` leaf roots, `0` retained row regressions |
+| Live CLI == MCP parity | 41/41 byte-identical across 24 read-only tools; inline-IR `check_*` `metadata: null` 4/4 |
+| Hygiene | Schema V20 / QIDX v5 untouched; `Cargo.toml`/`Cargo.lock`/`../sat_solver` untouched; 0 new `unsafe` outside `ir-cranelift`; 0 Lean escapes; 0 production target literals added |
+
 ## Round 30 freeze and live certification
 
 Frozen Rust commit on `master`: `da2ae524c4ed3f3368b312b03dd1fd9ae5461178`.

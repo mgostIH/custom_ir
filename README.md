@@ -107,7 +107,7 @@ Use `--export-ir FILE` for a single parseable function. `check --format json`
 reports path observations, not whole-function equivalence. Its `receipt_applications`,
 `guards` and `retained_calls` distinguish replacing a call from proving its guard.
 `--bounds return:r0` selects a unique explicit or frame-proved exit; choose `bbN`
-when exits are ambiguous. For O32 use `check --n64 --rom ROM --entry ADDR`;
+when exits are ambiguous. For O32 use `check --n64 ROM --entry ADDR`;
 quote operands such as `'return:$v0'` in the shell. Load checks keep their trap branches.
 
 `custom-ir check --require-reachable` requires a replayed site witness in
@@ -130,7 +130,10 @@ assumption is about mapped RDRAM, not about the ROM file. The broader
 `--immutable-boot-payload` also freezes boot-time copies of writable data.
 
 `query INDEX --indirect-sites` includes sites with no recovered destination.
-`--open-only` and `--witness-limit` restrict the listing. Snapshot
+`--open-only`, `--witness-limit`, and `--all-witnesses` restrict or expand the listing;
+`--list-functions` enumerates indexed functions by entry address, and
+`--open-breakdown` partitions open indirect sites into seven mutually exclusive
+evidence buckets (text or `--format json`). Snapshot
 evidence in a brief annotates live machine sites; it is not a proof premise.
 `--verbose` includes index assumptions. See [PROFILE §10](PROFILE.md#10-round-8-bounded-comparisons)
 for a measured example of choosing a narrower contract.
@@ -243,8 +246,11 @@ effects; a possible clobber is not a definite result.
   analysis accepts zero request-supplied filesystem paths. Tools include
   `check_reach`, `check_bounds`, `check_assert`, `check_depends_on`,
   `decompile_pseudo` (with opt-in `smt_prune`), `export_ir`, `eval_snapshot`,
-  `slice_function`, `specialize_function`, `opt_ir`, `eval_ir`, and
-  `learn_machine`. The bound session also supports optimization validation,
+  `slice_function`, `specialize_function`, `open_breakdown`, `opt_ir`, `eval_ir`, and
+  `learn_machine`. Index-backed responses carry compact metadata (`contracts_sha256`
+  and `contracts_count`); full contract prose is exposed via `initialize`, `index_stats`,
+  or opt-in `include_contracts: true`, while inline-IR `check_*` calls return `metadata: null`.
+  The bound session also supports optimization validation,
   observation challenges, and analysis explanations with CLI output parity.
   `decompile_pseudo` and `export_ir` accept `assume_default_mxcsr`.
   MCP `selector` and `target` are aliases with parity.
@@ -603,8 +609,8 @@ refusals above, unless a changed caller needs it
 reanalyzed. `--jobs N` reads and writes the same records as a serial build.
 
 ```sh
-custom-ir n64 --rom game.n64 --project p --index-all --index-reusable --index-out v1.index
-custom-ir n64 --rom game.n64 --project p --index-all --reuse-index v1.index --index-out v2.index
+custom-ir n64 --n64 game.n64 --project p --index-all --index-reusable --index-out v1.index
+custom-ir n64 --n64 game.n64 --project p --index-all --reuse-index v1.index --index-out v2.index
 ```
 
 ### Parallel index builds

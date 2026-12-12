@@ -3407,3 +3407,96 @@ Cells are lines / bytes. Counts do not establish equivalence. Kuna SHA-256:
 | --- | --- | --- | --- |
 | cpp-eval-all | 175 / 12709 | 170 / 12391 | 500 / 21261 |
 | caller_mixed_abis | 62 / 5732 | 56 / 5565 | 316 / 15750 |
+
+## 33 — Round 31
+
+Frozen Rust commit on `master`: `c27275ac9fa8dbebee248ca76209c4b20308f7f4`.
+Release `custom-ir` SHA-256:
+`ab84b0ed089976ef2a63652feccadd4667f2676ad14ce00e5fe6655671cfce54`.
+Round 30 baseline `custom-ir` SHA-256:
+`030d9a35117b5f7806c5756475d803bb9361209fe53f3926508a882497b9a180`.
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round31-c27275ac9f-evidence.tar.gz`
+(5,283,816 bytes; SHA-256
+`c2b700baa5021bf9baad705e79386cdaa148ca4033b6e1ab05426466a2550a44`; 14 regular
+files, 11 approved non-PE indexes + `round32_feasibility_dossier.md` +
+`cert_summary.md` + `contents.sha256`; fresh extraction checksum check exit 0).
+All measured heavyweight commands ran serially under
+`systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0` on a quiet host
+(startup CPU PSI `some avg10=0.00%`, max pre-build PSI `0.24%`).
+
+### Scaling (`j1` / `j4` / `j12`)
+
+All 39/39 pairwise comparisons matched byte for byte. `sm64-default` used the
+unified `--n64` syntax.
+
+| Target | j1 s / KiB | j4 s / KiB (speedup) | j12 s / KiB (speedup) | Bytes | Functions | Failures |
+| --- | --- | --- | --- | --- | --- | --- |
+| zlib1.alone | 5.56 / 200548 | 1.99 / 352724 (2.794×) | 1.42 / 596864 (3.915×) | 207685 | 185 | 0 |
+| sqlite3.alone | 60.38 / 433764 | 21.50 / 887432 (2.808×) | 14.52 / 2441332 (4.158×) | 1747565 | 1611 | 0 |
+| fmod.alone | 195.25 / 1329076 | 56.30 / 1658284 (3.468×) | 22.64 / 3141900 (8.624×) | 4692166 | 3873 | 2 |
+| libcocos2d.alone | 25.65 / 853436 | 8.02 / 1057488 (3.198×) | 3.81 / 1396376 (6.732×) | 10867314 | 5360 | 0 |
+| libcocos2d.linked | 26.35 / 859884 | 8.01 / 1079448 (3.290×) | 3.83 / 1469104 (6.880×) | 10934331 | 5360 | 0 |
+| libExtensions.alone | 1.78 / 86912 | 0.53 / 132688 (3.358×) | 0.33 / 197316 (5.394×) | 801275 | 976 | 0 |
+| libExtensions.linked | 3.42 / 318416 | 2.00 / 335392 (1.710×) | 1.69 / 422432 (2.024×) | 1814803 | 998 | 0 |
+| GeometryDash.alone | 225.59 / 948328 | 64.62 / 1606012 (3.491×) | 28.95 / 2917536 (7.792×) | 5925345 | 15914 | 2 |
+| GeometryDash.linked | 305.97 / 1143976 | 88.85 / 1731212 (3.444×) | 39.16 / 3108540 (7.813×) | 6135670 | 15914 | 2 |
+| cpp_hard | 0.18 / 41664 | 0.09 / 46916 (2.000×) | 0.07 / 59944 (2.571×) | 19675 | 103 | 0 |
+| rust_hard | 25.80 / 315688 | 9.91 / 543476 (2.603×) | 7.79 / 1004288 (3.312×) | 245429 | 621 | 0 |
+| emerald | 69.83 / 636600 | 19.30 / 916172 (3.618×) | 8.30 / 1598732 (8.413×) | 4291221 | 15913 | 0 |
+| sm64-default | 25.91 / 372980 | 7.58 / 754804 (3.418×) | 3.88 / 1334492 (6.678×) | 699183 | 2301 | 0 |
+
+### Synthetic determinism (`j1` vs `j12`)
+
+All 7/7 pairs matched byte for byte; 14/14 scorecards had zero failures (`obf_easy/medium/hard`, `c_sys_easy/medium/hard`, `abi_hard`: 0.00–0.04 s, 25–31 MiB RSS).
+
+### Cold and warm SCC reuse (`--jobs 12`)
+
+All 8/8 cold/warm pairs matched byte for byte with `reuse_fallback: false` and **0 warm misses**.
+
+| Target | Cold s / KiB | Warm s / KiB | Bytes | Warm reused / reanalyzed SCCs |
+| --- | --- | --- | --- | --- |
+| rust_hard | 7.70 / 947776 | 0.99 / 351700 | 730232 | 577 / 0 |
+| cpp_hard | 0.08 / 61636 | 0.03 / 46660 | 62469 | 103 / 0 |
+| sqlite3.alone | 14.75 / 2545876 | 1.37 / 518984 | 4652870 | 1466 / 0 |
+| libcocos2d.alone | 4.38 / 1619072 | 2.83 / 883324 | 22772431 | 5352 / 0 |
+| c_sys_hard | 0.03 / 29144 | 0.00 / 25212 | 10411 | 18 / 0 |
+| emerald | 11.54 / 1671252 | 3.19 / 722460 | 12860763 | 15903 / 0 |
+| sm64-default | 3.93 / 1429668 | 0.94 / 612220 | 2064684 | 2300 / 0 |
+| GeometryDash.linked | 42.95 / 3238312 | 15.68 / 1376664 | 17401185 | 15891 / 0 |
+
+### Paired A/B vs Round 30 `da2ae524c4` (`--jobs 12`)
+
+| Target | R30 s / KiB | R31 s / KiB | R30/R31 | Scorecard totals Δ (R31 − R30) |
+| --- | --- | --- | --- | --- |
+| libcocos2d.alone | 3.82 / 1381884 | 3.81 / 1400348 | 1.003× | unchanged |
+| sqlite3.alone | 14.71 / 2472200 | 14.68 / 2438636 | 1.002× | unchanged |
+| rust_hard | 7.69 / 1131920 | 7.80 / 1128244 | 0.986× | unchanged |
+| cpp_hard | 0.08 / 61072 | 0.06 / 59776 | 1.333× | unchanged |
+| GeometryDash.linked | 40.10 / 3036716 | 39.96 / 3230788 | 1.004× | `partial_indirect` +2 (`3,719→3,721`), `open_indirect` +1 (`30,939→30,940`), `corroborated_slots` +2 (`3,686→3,688`), `unknown_read/write/unresolved_local` +3 each (from 3 newly inventoried leaf rows `0x140046350/60/70`), `type_ports` +7; `0` retained row regressions |
+| emerald | 8.45 / 1600288 | 8.53 / 1686224 | 0.991× | unchanged |
+
+### Track 2 pseudocode, Track 1B MCP wire sizes, and Track 3B frozen census
+
+| Function | R30 compact (lines/B) | R31 compact (lines/B) | Strict (lines/B, `cmp`) | Kuna (lines/B) |
+| --- | --- | --- | --- | --- |
+| `CCNode::update` | 48 / 4683 | 48 / 4683 | 253 / 12182 (identical) | 16 / 513 |
+| `Vm::run` | 158 / 10413 | 157 / 10462 | 438 / 19604 (identical) | 88 / 2678 |
+| `SceneRegistry::eval_all` (`--assume-default-mxcsr`) | 170 / 12391 | 135 / 10657 | 500 / 21261 (identical) | 39 / 1516 |
+| `caller_mixed_abis` (`--assume-default-mxcsr`) | 56 / 5565 | 54 / 5592 | 316 / 15750 (identical) | 14 / 453 |
+| `ipa_caller_keeps_scratch` | 20 / 2417 | 20 / 2417 | 94 / 5281 (identical) | 10 / 268 |
+| `opt --format pseudo` (`bounded.ir`) | 15 / 507 | 15 / 529 (infix) | n/a | — |
+
+MCP wire sizes (full JSON-RPC line / metadata object): `find_symbols` hit **2,896 → 592 B** (metadata **2,497 → 201 B**); missing-function error **2,775 → 471 B** (metadata **2,497 → 201 B**); CLI == MCP byte parity **41/41** across 24 tools; inline-IR `check_*` `metadata: null` **4/4**.
+
+Frozen 7-binary `--open-breakdown` census (`35,030` open sites; `A` = `caller_known_entry_param`, `P` = `parent_field_stamped`, `C` = `container_or_strided_path`, `X` = `cross_dll_boundary`, `M` = `mutable_global_or_heap_callback`, `L` = `local_blocker`, `O` = `opaque_external_or_non_vtable`):
+
+| Binary | Open | A | P | C | X | M | L | O |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `GeometryDash.linked` | 30,940 | 0 | 0 | 0 | 0 | 3 | 1,407 | 29,530 |
+| `sqlite3.alone` | 1,595 | 0 | 0 | 0 | 0 | 111 | 48 | 1,436 |
+| `fmod.alone` | 1,540 | 0 | 0 | 1 | 0 | 63 | 143 | 1,333 |
+| `libcocos2d.alone` | 762 | 1 | 0 | 0 | 0 | 176 | 1 | 584 |
+| `rust_hard` | 179 | 0 | 0 | 1 | 0 | 8 | 0 | 170 |
+| `c_sys_medium` | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
+| `cpp_hard` | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 9 |
