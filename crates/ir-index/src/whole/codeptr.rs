@@ -398,7 +398,6 @@ pub(super) fn join(
     leaf_vtables: Option<leaf::LeafVtables<'_>>,
     initial_data: Option<&ir_passes::ReadOnlyImage<'_>>,
 ) -> Joined {
-    let leaf_runs = leaf_vtables.map_or_else(leaf::Runs::default, |loader| leaf::Runs::recover(loader, collected, entry, premises));
     let callback_index = callback::Index::new(collected, premises);
     // Keep writer sites, not just the union of raw values per location. Share
     // the set of imported arguments across all stores of the same entry register.
@@ -497,6 +496,10 @@ pub(super) fn join(
     }
     let receiver_scopes = receiver::Scopes::recover(leaf_vtables, image, collected,
         stored_tables.keys().copied(), &|table| stored_tables.contains_key(&table), entry_pc);
+    let catalog_members = image.map(|_| &receiver_scopes);
+    let leaf_runs = leaf_vtables.map_or_else(leaf::Runs::default, |loader| {
+        leaf::Runs::recover(loader, collected, entry, premises, catalog_members)
+    });
     let stored_by_receiver = receiver_scopes.index(stored_tables.keys().copied());
     let no_tables = BTreeMap::new();
     // Leading words of a table that are null or decode (as a site's transfer
@@ -975,15 +978,21 @@ pub(super) fn join(
         // unaligned offset names no word. Either way the slot corroborates nothing.
         let checkable = index.filter(|_| matches!(site.transfer, Some(Transfer::Context(_))));
         let mut slot_scan_capped = false;
-        let leaf = checkable.and_then(|index| leaf_runs.answer(owner.0, owner.1, site, index, access, premises(owner.0)));
+        let leaf = checkable.and_then(|index| leaf_runs.answer(owner.0, owner.1, site, index,
+            premises(owner.0), catalog_members));
         let (mut budget_empty, mut fat_outside, mut abi) = (false, false, false);
         let mut scoped = false;
-        let mut targets = if leaf.as_ref().is_none_or(|answer| answer.reason == leaf::CONDITIONAL_REASON)
-            && let Some(image) = image && let Some(index) = checkable
-        {
+        // Even a validated leaf only corroborates its own structural run.
+        // Never skip the ordinary scan: catalog layouts accept prefixes
+        // (e.g. null slots and metadata) that strict leaf recovery does not.
+        let mut targets = if let (Some(image), Some(index)) = (image, checkable) {
             let scope = receiver.and_then(|(receiver, conditions)| {
-                if receiver == codeptr::DispatchReceiver::Entry && conditions.open_call_preservation
-                    && owner.1.facts.register_only_receivers.binary_search(&site.block).is_err()
+                // A competing membership (including one reached through a
+                // receiver relay) can be outside the owner's RTTI family.
+                if receiver == codeptr::DispatchReceiver::Entry
+                    && (leaf.as_ref().is_some_and(|answer| answer.reason == leaf::MIXED_REASON)
+                        || conditions.open_call_preservation
+                            && owner.1.facts.register_only_receivers.binary_search(&site.block).is_err())
                 { return None; }
                 let scope = receiver_scopes.scope(owner.0, owner.1, receiver)?;
                 (matches!(scope, receiver::Scope::Store(_))
@@ -1027,23 +1036,27 @@ pub(super) fn join(
                 (Some(_), None, true, _) => "no_stored_table_holds_a_target_at_the_slot",
             }
         };
-        let conditional_leaf = leaf.as_ref().is_some_and(|answer| answer.reason == leaf::CONDITIONAL_REASON);
-        if conditional_leaf {
-            if !targets.is_empty() { row.reason = Some(generic_reason.into()); }
-            let cap = cap.saturating_sub(row.evidence.writers.len());
-            if let Some((merged, initial, abi_targets)) = callback_targets(owner.1, site, cap, Some(&targets), row) {
-                abi_only.extend(abi_targets);
-                initial_only.extend(initial);
-                targets = merged;
-                budget_empty = false;
-            }
+        if !targets.is_empty() && (leaf.is_some() || row.reason.is_none()) { row.reason = Some(generic_reason.into()); }
+        let callback_cap = cap.saturating_sub(row.evidence.writers.len());
+        if let Some((merged, initial, abi_targets)) = callback_targets(owner.1, site, callback_cap, Some(&targets), row) {
+            abi_only.extend(abi_targets);
+            initial_only.extend(initial);
+            targets = merged;
+            budget_empty = false;
         }
+        // A capped catalog scan cannot exclude targets, but it does not
+        // invalidate a leaf already corroborated without an open-call premise.
         if let Some(leaf::Answer { target, writer, conditions, reason, relay }) = leaf
-            && !budget_empty
-            && (reason != leaf::CONDITIONAL_REASON || fits(&targets, target))
+            && (!budget_empty || reason != leaf::CONDITIONAL_REASON)
+            && fits(&targets, target)
             && let Some(merged) = union_targets(&targets, BTreeSet::from([target]), |work| callback_index.charge(work))
         {
-            row.reason = Some(if reason == leaf::CONDITIONAL_REASON && slot_scan_capped { generic_reason } else { reason }.into());
+            let competing = targets.iter().any(|&candidate| candidate != target);
+            row.reason = Some(match reason {
+                leaf::CONDITIONAL_REASON if slot_scan_capped => generic_reason,
+                leaf::REASON if slot_scan_capped || competing => leaf::MIXED_REASON,
+                reason => reason,
+            }.into());
             if let Some(relay) = relay { leaf_relays.entry(owner.0).or_default().push((site.block, relay)); }
             if row.evidence.writers.len() < cap { row.evidence.writers.push(writer); }
             else { row.evidence.writers_truncated = true; }
@@ -1055,17 +1068,7 @@ pub(super) fn join(
                 abi = row.evidence.conditions.abi();
             }
             targets = merged;
-        }
-        if !targets.is_empty() && row.reason.is_none() { row.reason = Some(generic_reason.into()); }
-        if conditional_leaf {
-            row.reason.get_or_insert_with(|| generic_reason.into());
-            return (targets, budget_empty, abi);
-        }
-        let callback_cap = cap.saturating_sub(row.evidence.writers.len());
-        if let Some((merged, initial, abi_targets)) = callback_targets(owner.1, site, callback_cap, Some(&targets), row) {
-            abi_only.extend(abi_targets);
-            initial_only.extend(initial);
-            return (merged, false, abi);
+            budget_empty = false;
         }
         row.reason.get_or_insert_with(|| generic_reason.into());
         (targets, budget_empty, abi)
@@ -1254,6 +1257,9 @@ pub(super) fn join(
                         if count != 1 && row.evidence.linked_table.take().is_some() {
                             // The layout witnesses only its slot target, not the discovery union.
                             row.reason = Some("discovery_and_linked_dispatch_candidates".into());
+                        }
+                        if count > 1 && row.reason.as_deref() == Some(leaf::REASON) {
+                            row.reason = Some(leaf::MIXED_REASON.into());
                         }
                         row.completeness = Completeness::Corroborated;
                         row.targets.reserve_exact(count);
@@ -1548,7 +1554,8 @@ pub(super) fn join(
         }
         rows.sort_unstable_by_key(|r| r.block);
         for row in rows.iter() {
-            profile.leaf_vtable_sites += usize::from(matches!(row.reason.as_deref(), Some(leaf::REASON | leaf::CONDITIONAL_REASON)));
+            profile.leaf_vtable_sites += usize::from(matches!(row.reason.as_deref(),
+                Some(leaf::REASON | leaf::CONDITIONAL_REASON | leaf::MIXED_REASON)));
             profile.abi_conditional += usize::from(row.evidence.conditions.abi());
             profile.writer_witnesses += row.evidence.writers.len();
             profile.writer_limited += usize::from(row.evidence.writers_truncated);

@@ -94,6 +94,12 @@ pub fn win64_leaf(bytes: &[u8], boundary: u64, entry: u64) -> Option<(u64, LeafE
             if inst.memory_base() == R::RIP {
                 return Some((end, LeafExit::ImportSlot(inst.ip_rel_memory_address())));
             }
+            // Intel decoding ignores 0x66 here, but AMD permits a 16-bit
+            // near target. Check prefixes only: a displacement can contain 0x66.
+            let end_pos = decoder.position();
+            if bytes[end_pos - inst.len()..end_pos].iter().take_while(|&&byte| byte != 0xff).any(|&byte| byte == 0x66) {
+                return None;
+            }
             return virtual_prefix.filter(|prefix| prefix.jumps_through_vptr(&inst)).map(|_| (end, LeafExit::VirtualTail));
         }
         if virtual_prefix.as_mut().is_some_and(|prefix| !prefix.step(&inst)) {
@@ -144,6 +150,7 @@ mod tests {
     fn recognizes_bounded_virtual_forwarding_bodies() {
         for bytes in [
             VIRTUAL,
+            &[0x48, 0x8b, 0x01, 0xff, 0xa0, 0x00, 0x66, 0x00, 0x00], // 0x66 in the displacement, not a prefix
             &[0x48, 0x83, 0xe9, 0x20, 0x4c, 0x8b, 0x19, 0x41, 0xff, 0x23], // sub rcx,32; mov r11,[rcx]; jmp [r11]
             &[0x48, 0x81, 0xc1, 0x00, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x01, 0xb2, 1, 0xff, 0x60, 0x18],
             &[0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x8d, 0x49, 0x20, 0x48, 0x8b, 0x11, 0xff, 0x62, 0x10],
@@ -169,6 +176,7 @@ mod tests {
             &[0x48, 0x8b, 0x01, 0xff, 0xe0], // register-indirect
             &[0x48, 0x8b, 0x01, 0xff, 0x24, 0xd0], // indexed jump
             &[0x48, 0x8b, 0x01, 0x67, 0xff, 0x60, 0x18], // 32-bit address
+            &[0x48, 0x8b, 0x01, 0x66, 0xff, 0x60, 0x08], // 16-bit near target on AMD
             &[0x48, 0x8b, 0x01, 0xff, 0x60, 0xf8], // negative offset
             &[0x48, 0x8b, 0x01, 0xff, 0x60, 0x01], // not a pointer slot
             &[0x48, 0x8b, 0x11, 0xb2, 1, 0xff, 0x62, 0x18], // partial vptr overwrite

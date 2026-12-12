@@ -29,6 +29,7 @@ pub struct LeafVtableEntry {
 
 pub(super) const REASON: &str = "receiver_corroborated_leaf_vtable";
 pub(super) const CONDITIONAL_REASON: &str = "receiver_corroborated_leaf_vtable_assuming_vptr_unchanged";
+pub(super) const MIXED_REASON: &str = "receiver_corroborated_leaf_vtable_non_excluding";
 const MAX_WORDS: usize = 1 << 18;
 const MAX_LEAVES: usize = 4096;
 const MAX_RELAYS: usize = 32;
@@ -73,6 +74,7 @@ impl Runs {
     pub(super) fn recover(
         loader: LeafVtables<'_>, collected: &BTreeMap<Address, Collected>, known: &dyn Fn(Address) -> bool,
         premises: &dyn Fn(Address) -> CodePtrConditions,
+        scopes: Option<&super::receiver::Scopes>,
     ) -> Self {
         let mut anchors = BTreeMap::<u64, Anchors>::new();
         let mut stops = BTreeSet::new();
@@ -171,7 +173,9 @@ impl Runs {
         }
         if !runs.entries.is_empty() {
             for (&member, item) in collected {
-                if !runs.members.contains_key(&member) { continue; }
+                if !runs.members.contains_key(&member)
+                    && scopes.and_then(|scope| scope.memberships(member)).is_none_or(<[u64]>::is_empty)
+                { continue; }
                 for &(callee, block, receiver) in &item.facts.receiver_arguments {
                     if callee == member || !collected.contains_key(&callee) { continue; }
                     let Some(&call) = item.sources.get(&block) else { continue };
@@ -193,8 +197,9 @@ impl Runs {
 
     pub(super) fn answer(
         &self, owner: Address, item: &Collected, site: &IndirectSite, index: u64,
-        access: ir_core::ast::Access, conditions: CodePtrConditions,
+        conditions: CodePtrConditions, scopes: Option<&super::receiver::Scopes>,
     ) -> Option<Answer> {
+        let Some(ir_analysis::codeptr::Origin::Slot { access, .. }) = &site.origin else { return None };
         if self.entries.is_empty() || access.width != Width::B64 || access.endian != Endian::Little
             || site.extension.is_some() || site.transfer != Some(Transfer::Context(owner.context))
             || item.discovery.calls.contains_key(&site.block)
@@ -204,6 +209,7 @@ impl Runs {
         let facts = &item.facts;
         let (receiver, receiver_conditions) = super::receiver::at(item, site.block)?;
         let index = usize::try_from(index).ok()?;
+        let mut unchecked_membership = false;
         let (table, target, writer, from) = match receiver {
             DispatchReceiver::EntryShape => return None,
             DispatchReceiver::Store(site) => {
@@ -218,15 +224,23 @@ impl Runs {
                 // Or a known member makes one direct call forwarding that same
                 // argument to the dispatching function. Do not iterate this join.
                 // ICF/inheritance can share that caller. Do not mix hierarchies:
-                // every applicable table must cover this slot and agree, even
-                // if that table is not itself corroborated for leaf recovery.
-                let own = self.members.get(&owner).into_iter().flatten().map(|&table| (table, None));
+                // strict leaf runs must agree. Membership beyond those runs
+                // can corroborate an alternative but cannot exclude one.
                 let relays = match self.relays.get(&owner) {
                     Some(relays) => relays.as_ref()?.as_slice(),
                     None => &[],
                 };
-                let forwarded = relays.iter()
-                    .flat_map(|&relay| self.members[&relay.member].iter().map(move |&table| (table, Some(relay))));
+                let own = self.members.get(&owner).into_iter().flatten().map(|&table| (table, None));
+                let forwarded = relays.iter().flat_map(|&relay| {
+                    self.members.get(&relay.member).into_iter().flatten().map(move |&table| (table, Some(relay)))
+                });
+                unchecked_membership = scopes.is_some_and(|scope| {
+                    std::iter::once(owner).chain(relays.iter().map(|relay| relay.member)).any(|member| {
+                        scope.memberships(member).is_none_or(|tables| tables.iter().any(|table| {
+                            !self.members.get(&member).is_some_and(|known| known.binary_search(table).is_ok())
+                        }))
+                    })
+                });
                 let mut prior = None;
                 let mut pick = None;
                 for (table, relay) in own.chain(forwarded) {
@@ -248,7 +262,7 @@ impl Runs {
             && facts.register_only_receivers.binary_search(&site.block).is_err()
         {
             CONDITIONAL_REASON
-        } else { REASON };
+        } else if unchecked_membership { MIXED_REASON } else { REASON };
         Some(Answer { target, writer: witness(writer, slot, target), conditions, reason, relay: from })
     }
 }
@@ -306,7 +320,7 @@ mod tests {
             extension: None, conditions: Default::default(),
             origin: Some(Origin::Slot { offset: (index * 8) as i64, vptr: Some(0), access, linked_table: None }),
         };
-        runs.answer(owner, item, &site, index, access, Default::default()).map(|answer| answer.target)
+        runs.answer(owner, item, &site, index, Default::default(), None).map(|answer| answer.target)
     }
 
     #[test]
@@ -364,6 +378,56 @@ mod tests {
     }
 
     #[test]
+    fn virtual_leaf_does_not_exclude_a_catalog_slot_after_a_null_word() -> Result<(), String> {
+        use crate::Completeness;
+        use ir_analysis::codeptr::Evaluations;
+
+        let (owner, thunk, catalog) = (at(0x110), at(0x120), at(0x130));
+        let (a, b) = (0x1000, 0x2000);
+        let thunk_code = [0x48, 0x8b, 0x01, 0xff, 0x60, 0x08];
+        let mut reader = dispatcher(owner);
+        reader.facts.sites.push(IndirectSite {
+            block: BlockId(0), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
+            extension: None, origin: Some(Origin::Slot { offset: 8, vptr: Some(0), linked_table: None,
+                access: Access { width: Width::B64, endian: Endian::Little, align: 8 } }),
+        });
+        let known = |entry| entry == owner || entry == catalog;
+        let known_pc = |pc| known(at(pc));
+        let base_table = [owner.pc, thunk.pc].map(u64::to_le_bytes).concat();
+        // The middle word can produce a catalog alternative even without a
+        // membership in B; conversely a null slot supplies no catalog target.
+        for (second_slot, third_slot) in [(Some(catalog), owner), (None, owner), (Some(catalog), catalog)] {
+            let other_table = [0, second_slot.map_or(0, |entry| entry.pc), third_slot.pc].map(u64::to_le_bytes).concat();
+            let spans = [(a, base_table.as_slice()), (b, other_table.as_slice())];
+            let image = ir_passes::ReadOnlyImage::new(&spans)?;
+            let loader = LeafVtables {
+                word: &|slot| match slot {
+                    x if x == a => Some(owner),
+                    x if x == a + 8 => Some(thunk),
+                    x if x == b + 8 => second_slot,
+                    x if x == b + 16 => Some(third_slot),
+                    _ => None,
+                },
+                leaf_end: &|entry| if entry == thunk {
+                    arch_x86::win64_leaf(&thunk_code, entry.pc, entry.pc).map(|(end, _)| end)
+                } else { None },
+            };
+            for tables in [&[a][..], &[a, b]] {
+                let items = BTreeMap::from([(at(0x100), installer(tables)), (owner, reader.clone())]);
+                let joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0), &known,
+                    &known_pc, Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
+                let [site] = joined.records[&owner].as_slice() else { return Err("expected one dispatch".into()); };
+                assert_eq!(site.completeness, Completeness::Corroborated);
+                assert_eq!(site.reason.as_deref(), Some(if tables.len() == 1 { REASON } else { MIXED_REASON }));
+                let mut expected = vec![thunk.into()];
+                if tables.len() == 2 && let Some(catalog) = second_slot { expected.push(catalog.into()); }
+                assert_eq!(site.targets, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn truncated_competing_table_withholds_leaf_target() {
         let (owner, leaf, unsupported, alternate) = (at(0x110), at(0x120), at(0x130), at(0x140));
         let (good, competing) = (0x1000, 0x2000);
@@ -380,7 +444,7 @@ mod tests {
             let loader = LeafVtables { word: &word, leaf_end: &|a| (a != unsupported).then_some(a.pc + 1) };
             let run = |tables: &[u64]| {
                 let items = BTreeMap::from([(at(0x100), installer(tables)), (owner, dispatcher(owner))]);
-                let runs = Runs::recover(loader, &items, &|a| a == owner, &|_| Default::default());
+                let runs = Runs::recover(loader, &items, &|a| a == owner, &|_| Default::default(), None);
                 answer(runs, owner, &items[&owner], 3)
             };
             assert_eq!(run(&[good]), Some(leaf));
@@ -403,7 +467,7 @@ mod tests {
                 word: &|slot| match slot { 0x1000 => Some(owner), 0x1008 => Some(leaf), _ => None },
                 leaf_end: &|a| (a == leaf).then_some(a.pc + 1),
             };
-            let runs = Runs::recover(loader, &items, &|a| a == owner, &|_| Default::default());
+            let runs = Runs::recover(loader, &items, &|a| a == owner, &|_| Default::default(), None);
             assert_eq!(answer(runs, owner, &items[&owner], 1), register_only.then_some(leaf));
         }
     }
@@ -484,8 +548,9 @@ mod tests {
                 &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
             let [first, second] = joined.records[&owner].as_slice() else { return Err("expected two calls".into()) };
             if before.is_empty() {
-                assert_eq!(first.targets, [leaf.into()]);
-                assert_eq!(first.reason.as_deref(), Some(REASON));
+                let targets = [leaf.into(), other.into()];
+                assert_eq!(first.targets, &targets[..if competing { 2 } else { 1 }]);
+                assert_eq!(first.reason.as_deref(), Some(if competing { MIXED_REASON } else { REASON }));
             } else {
                 assert_eq!(first.completeness, Completeness::Open);
             }
@@ -503,7 +568,7 @@ mod tests {
                         block: BlockId(3), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
                         extension: None, origin: Some(Origin::Table {
                             location: Location::cell(0x8000, 8, false), exhaustive: true,
-                            targets: (0..MAX_FUNCTION_EDGES as u64 - 2).map(|i| at(0x10000 + i)).collect(),
+                            targets: (0..MAX_FUNCTION_EDGES as u64 - 3).map(|i| at(0x10000 + i)).collect(),
                         }),
                     });
                     let capped = super::super::join(&crowded, &evaluations, &|a| a == owner || a == other,
@@ -540,7 +605,7 @@ mod tests {
             let words = [owner, leaf].into_iter().chain(members).collect::<Vec<_>>();
             let loader = LeafVtables { word: &|slot| words.get(((slot - table) / 8) as usize).copied(),
                 leaf_end: &|a| (a == leaf).then_some(a.pc + 1) };
-            let runs = Runs::recover(loader, &items, &|a| items.contains_key(&a), &|_| Default::default());
+            let runs = Runs::recover(loader, &items, &|a| items.contains_key(&a), &|_| Default::default(), None);
             answer(runs, owner, &items[&owner], 1)
         };
         assert_eq!(run(MAX_RELAYS), Some(leaf));

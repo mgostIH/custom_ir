@@ -65,6 +65,7 @@ pub(super) struct Scopes {
     tables: BTreeMap<u64, Hierarchy>,
     families: Vec<BTreeSet<u64>>,
     entry: BTreeMap<Address, u64>,
+    members: Option<BTreeMap<Address, Vec<u64>>>,
 }
 
 struct Hierarchy {
@@ -127,13 +128,18 @@ impl Scopes {
             tables: tables.clone().filter_map(|base| Some((base, hierarchy(image, base)?))).collect(),
             ..Self::default()
         };
-        let mut owners: BTreeMap<_, Vec<_>> = collected.iter().filter(|(_, item)| {
-            item.facts.dispatch_receivers.iter().any(|&(block, receiver, conditions)| {
-                receiver == DispatchReceiver::Entry && (!conditions.open_call_preservation
-                    || item.facts.register_only_receivers.binary_search(&block).is_ok())
+        let dispatchers: BTreeSet<_> = collected.iter().filter(|(_, item)| {
+            item.facts.dispatch_receivers.iter().any(|&(_, receiver, _)| receiver == DispatchReceiver::Entry)
+        }).map(|(&owner, _)| owner).collect();
+        let mut owners: BTreeMap<_, Vec<_>> = collected.iter().filter(|&(owner, item)| {
+            dispatchers.contains(owner) || item.facts.receiver_arguments.iter().any(|(callee, block, _)| {
+                dispatchers.contains(callee) && item.sources.contains_key(block)
             })
         }).map(|(&owner, _)| (owner, Vec::new())).collect();
-        if owners.is_empty() { return out; }
+        if owners.is_empty() {
+            out.members = Some(owners);
+            return out;
+        }
         let mut by_pc = BTreeMap::<u64, Vec<Address>>::new();
         for &owner in owners.keys() {
             by_pc.entry(owner.pc).or_default().push(owner);
@@ -185,8 +191,13 @@ impl Scopes {
             }
         }
         let mut families = BTreeMap::new();
-        for (owner, matches) in owners {
-            if let Some(bases) = out.family_bases(&matches, &mut budget) {
+        for (&owner, matches) in &owners {
+            let facts = &collected[&owner].facts;
+            if !facts.dispatch_receivers.iter().any(|&(block, receiver, conditions)| {
+                receiver == DispatchReceiver::Entry && (!conditions.open_call_preservation
+                    || facts.register_only_receivers.binary_search(&block).is_ok())
+            }) { continue; }
+            if let Some(bases) = out.family_bases(matches, &mut budget) {
                 let next = families.len() as u64;
                 let family = *families.entry(bases).or_insert(next);
                 out.entry.insert(owner, family);
@@ -196,7 +207,14 @@ impl Scopes {
         for (bases, id) in families {
             out.families[id as usize] = bases;
         }
+        out.members = Some(owners);
         out
+    }
+
+    /// Catalog membership may extend past a null slot, an unrelocated code
+    /// pointer, or recognized metadata. None means the scan could not finish.
+    pub(super) fn memberships(&self, member: Address) -> Option<&[u64]> {
+        Some(self.members.as_ref()?.get(&member).map_or(&[], Vec::as_slice))
     }
 
     fn family_bases(&self, tables: &[u64], budget: &mut usize) -> Option<BTreeSet<u64>> {
