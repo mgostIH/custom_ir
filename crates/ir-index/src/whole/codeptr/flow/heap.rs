@@ -218,21 +218,37 @@ impl World<'_, '_, '_> {
     }
 
     pub(super) fn alias_conflict(&self, call: &Block, base: Base, field: i64, work: &mut Work) -> Option<bool> {
-        let (actual, offset) = match base {
+        let callee = call.callee?;
+        let (own, actual, offset) = match base {
             Base::Entry(reg) => {
                 let Some(arg) = call.argument(reg) else { return Some(false) };
                 let Some(offset) = arg.offset.checked_add(field) else { return Some(true) };
-                (arg.base, offset)
+                (WriteRoot::Entry(reg), arg.base, offset)
             }
-            Base::Static(_) => (base, field),
+            Base::Static(_) => (WriteRoot::Static, base, field),
             Base::Load(_) | Base::Result(..) => return Some(false),
         };
-        Some(match self.coordinate(call, actual, offset, work)? {
-            Probe::Clear => false,
-            Probe::One(Base::Entry(writer), _, _) => base != Base::Entry(writer),
-            Probe::One(Base::Static(_), _, _) => !matches!(base, Base::Static(_)),
-            Probe::Conflict | Probe::One(..) => true,
-        })
+        if own != WriteRoot::Static && let Base::Static(address) = actual {
+            if !self.bodies.contains_key(&callee) || !Span::scalar(offset, self.width.bits()).fits(address, self.width) {
+                return Some(true);
+            }
+            if !matches!(self.coordinate_at(callee, WriteRoot::Static, i128::from(address) + i128::from(offset), None, work)?, Probe::Clear) {
+                return Some(true);
+            }
+        }
+        for &(reg, arg) in &call.arguments {
+            if own == WriteRoot::Entry(reg) { continue; }
+            let (other_field, bound) = match (actual, arg.base) {
+                (Base::Static(address), Base::Static(other)) =>
+                    (i128::from(address) + i128::from(offset) - i128::from(other), Some(other)),
+                (a, b) if a == b => (i128::from(offset) - i128::from(arg.offset), None),
+                _ => continue,
+            };
+            if !matches!(self.coordinate_at(callee, WriteRoot::Entry(reg), other_field, bound, work)?, Probe::Clear) {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     pub(super) fn call_write(&self, mut d: Demand, block: BlockId, offset: i64, work: &mut Work) -> Option<bool> {

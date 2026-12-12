@@ -1174,3 +1174,31 @@ fn exact_return_alias_observes_caller_writes_after_the_setter() -> Result<(), St
     }
     Ok(())
 }
+
+#[test]
+fn wide_constructor_does_not_self_conflict_past_write_cap() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let mut fields = String::new();
+    for i in 1..=40 {
+        let off = i * 8;
+        fields.push_str(&format!("%f{i}: bv64 = add %arg, {off}:bv64\nwrite_mem[bv64, le, align=1] %f{i}, 0:bv64\n"));
+    }
+    let catalog = [
+        local(at(1), "%p: bv64 = read_reg[1, bv64]
+            write_reg[1, bv64] %p
+            call 0:bv32, 2:bv64, after
+          after:
+            %q: bv64 = read_reg[0, bv64]
+            %v: bv64 = read_mem[bv64, le, align=1] %q
+            write_reg[0, bv64] %v
+            ret", &image)?,
+        local(at(2), &format!("%arg: bv64 = read_reg[1, bv64]
+            write_mem[bv64, le, align=1] %arg, 0x4000:bv64
+            {fields}
+            write_reg[0, bv64] %arg
+            ret"), &image)?,
+    ];
+    let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
+    assert_eq!(got.into_keys().collect::<Vec<_>>(), vec![0x4000]);
+    Ok(())
+}

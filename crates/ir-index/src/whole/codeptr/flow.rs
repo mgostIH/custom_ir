@@ -395,11 +395,11 @@ impl World<'_, '_, '_> {
             && let Some(origin) = row.return_origins.iter().find(|r| r.register == reg.0)
             && let [place] = origin.places.as_slice() && place.root == PlaceRoot::EntryRegister
             && place.word == 0 && place.stride == 0
+            && let Some(actual) = call.argument(RegId(place.register))
         {
             // The result is the caller's actual, not a fresh object.
             // Restart at the dereference, not the call. Only paths with
             // no later overwrite reach the ordinary call-write probe.
-            let Some(actual) = call.argument(RegId(place.register)) else { return Some(()) };
             let Some(value) = place.offset.checked_add(d.value.offset).and_then(|n| actual.shift(n)) else { return Some(()) };
             if d.count != 0 && !self.ordered(d.owner, At::end(block), d.at, work)? { return Some(()); }
             work.push(Demand { value: Path { index: d.value.index, ..value }, proof: next.proof, ..d })?;
