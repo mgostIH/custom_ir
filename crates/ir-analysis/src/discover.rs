@@ -231,6 +231,14 @@ pub struct DiscoveredJump {
     pub constant: bool,
 }
 
+/// Encoded and linked destinations at the machine call's starting address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirectCallSite {
+    pub source: Address,
+    pub original_target: Address,
+    pub linked_target: Address,
+}
+
 #[derive(Default)]
 pub struct Discovery {
     pub functions: BTreeMap<Address, Function>,
@@ -246,7 +254,8 @@ pub struct Discovery {
     pub dead_transfers: BTreeSet<(Address, BlockId)>,
     indirect_jumps: BTreeMap<Address, Vec<DiscoveredJump>>,
     folded_calls: BTreeMap<Address, Vec<(BlockId, Address)>>,
-    reentry_calls: BTreeMap<Address, BlockId>,
+    reentry_calls: BTreeMap<Address, DirectCallSite>,
+    redirected_calls: BTreeMap<Address, Vec<DirectCallSite>>,
     edges: BTreeSet<DiscoveredEdge>,
     /// Entries admitted as a declared body, never decoded.
     declared: BTreeSet<Address>,
@@ -270,8 +279,12 @@ impl Discovery {
 
     /// First direct call into an admitted window of its own function. Window
     /// membership includes machine instructions removed by canonicalization.
-    pub fn reentry_call(&self, function: Address) -> Option<BlockId> {
+    pub fn reentry_call(&self, function: Address) -> Option<DirectCallSite> {
         self.reentry_calls.get(&function).copied()
+    }
+
+    pub fn take_redirected_calls(&mut self, function: Address) -> Vec<DirectCallSite> {
+        self.redirected_calls.remove(&function).unwrap_or_default()
     }
 
     /// Whether `entry`'s function is a body the project declares, admitted
@@ -578,14 +591,24 @@ fn discover_inner(
                 let source = view::source_address(&linked.provenance, site, location.0);
                 let direct = immediate_address(context, target);
                 if let Some(target) = direct {
+                    let unit = &local.units[&location.0];
+                    let original_target = unit.original_call_target.unwrap_or(target);
+                    let call_source = linked.provenance.get(&site).and_then(|bundle| bundle.first()).map_or(location.0, |inst| inst.address);
+                    let call = DirectCallSite { source: call_source, original_target, linked_target: target };
+                    if original_target != target {
+                        result.redirected_calls.entry(entry).or_default().push(call);
+                    }
                     if reentry.is_none() {
                         let width = *max_window.get_or_insert_with(|| local.units.values().map(|unit| unit.len).max().unwrap_or(0));
-                        let start = Address { pc: target.pc.saturating_sub(width.saturating_sub(1) as u64), ..target };
-                        if local.units.range(start..=target).any(|(at, unit)| target.pc - at.pc < unit.len as u64) {
-                            reentry = Some(BlockId(index as u32));
+                        let admits = |target: Address| {
+                            let start = Address { pc: target.pc.saturating_sub(width.saturating_sub(1) as u64), ..target };
+                            local.units.range(start..=target).any(|(at, unit)| target.pc - at.pc < unit.len as u64)
+                        };
+                        if admits(target) || (original_target != target && admits(original_target)) {
+                            reentry = Some(call);
                         }
                     }
-                    let original = &local.units[&location.0].function.blocks[location.1.0 as usize].term;
+                    let original = &unit.function.blocks[location.1.0 as usize].term;
                     if matches!(original, Term::Call { context: Operand::Value(_), .. }
                         | Term::Call { target: Operand::Value(_), .. })
                     {
@@ -679,7 +702,7 @@ fn discover_inner(
                 }
             }
         }
-        if let Some(block) = reentry { result.reentry_calls.insert(entry, block); }
+        if let Some(call) = reentry { result.reentry_calls.insert(entry, call); }
         let sites = linked.terminators.iter().enumerate()
             .map(|(index, &location)| (location, Site::Term(BlockId(index as u32))))
             .collect::<BTreeMap<_, _>>();

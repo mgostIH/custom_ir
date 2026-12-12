@@ -18,6 +18,8 @@ pub struct Lifted {
     pub provenance: Provenance,
     /// The architecture's statically recognized taken call exit, if any.
     pub direct_call: Option<DirectCall>,
+    /// Encoded machine target when a loader redirects this call through a thunk.
+    pub original_call_target: Option<Address>,
     /// The architecture's recognized computed (register-target) call exit, if any.
     pub computed_call: Option<ComputedCall>,
     /// Number of original bytes consumed. Bytes beyond this belong to subsequent windows.
@@ -26,7 +28,7 @@ pub struct Lifted {
 
 impl Lifted {
     pub fn new(function: Function, provenance: Provenance, len: usize) -> Self {
-        Self { function, provenance, len, direct_call: None, computed_call: None }
+        Self { function, provenance, len, direct_call: None, original_call_target: None, computed_call: None }
     }
 
     pub fn with_direct_call(mut self, call: Option<DirectCall>) -> Self {

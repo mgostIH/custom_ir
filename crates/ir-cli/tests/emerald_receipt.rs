@@ -294,8 +294,9 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
         .ok_or("missing nature guarded receipt")?;
     assert_eq!(nature["entry_divisor_min"], 4, "{nature}");
     assert_eq!(nature["caller_divisor_facts"]["unsigned"], json!([25,25]), "{nature}");
-    assert_eq!(nature["discharge"], "discharged", "{nature}");
-    assert_eq!(nature["guarded_result_outer_unsigned"], json!([0,24]), "{nature}");
+    assert_eq!(nature["discharge"], "discharged_in_lifted_cfg", "{nature}");
+    assert!(nature["guarded_result_outer_unsigned"].is_null(), "{nature}");
+    assert_eq!(nature["lifted_cfg_guarded_result_outer_unsigned"], json!([0,24]), "{nature}");
     assert_eq!(nature["receipt"]["verification"]["kind"], "exact_inductive", "{nature}");
     let random = why("ScrCmd_random")?;
     let random = random["observations"].as_array().and_then(|rows| rows.iter().find(|r| r["callee"] == "__umodsi3"))

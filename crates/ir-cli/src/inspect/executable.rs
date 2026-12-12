@@ -175,11 +175,13 @@ impl<'a> PeDecoder<'a> {
     pub(crate) fn decode(&self, root: Address, at: Address) -> Result<Option<Lifted>, String> {
         let mut unit = self.image.decode_scoped(root, at, self.lifter)?;
         if !self.image.imports.is_empty()
-            && let Some(call) = unit.as_mut().and_then(|unit| unit.direct_call.as_mut())
-            && let Some(target) = self.bound_thunk(at, call.target)
+            && let Some(unit) = &mut unit
+            && let Some(call) = &mut unit.direct_call
+            && let Some(target) = self.bound_thunk(at, call.target).filter(|target| *target != call.target)
         {
             // Discovery links the call through this metadata. Its machine
             // push of the caller's return address and its original PC stay intact.
+            unit.original_call_target = Some(call.target);
             call.target = target;
         }
         Ok(unit)

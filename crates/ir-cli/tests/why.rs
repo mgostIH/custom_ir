@@ -87,10 +87,26 @@ fn open_graph_does_not_prove_machine_bounds() {
     let report = why(&["--elf", path(&image_path), "--entry", "0x401150", "--kind", "smt-proof",
         "--site", "0x40115e", "--value", "rax", "--private-stack"]);
     let row = &report["observations"][0];
-    assert!(report["contract"]["open_cfg_at"].is_number(), "{report}");
+    assert_eq!(report["contract"]["open_cfg_at"], json!([0,0x401164]), "{report}");
     assert_eq!(row["decision"], "open_cfg", "{report}");
     assert!(row["outer"].is_null(), "{report}");
     assert_eq!(row["site_reachability"]["status"], "witnessed", "{report}");
+}
+
+#[test]
+fn l3_call_selection_is_undetermined_when_target_enumeration_is_capped() {
+    let scratch = Scratch::new();
+    let image = scratch.0.join("unbounded-targets.elf");
+    let mut bytes = fixture::image();
+    bytes[0x1150..0x1152].copy_from_slice(&[0xff, 0xe7]); // jmp rdi
+    fs::write(&image, bytes).expect("ELF");
+    let report = why(&["--elf", path(&image), "--entry", "0x401150", "--l3-projection", "--site", "0x401159"]);
+    assert_eq!(report["discovery_solver"]["budget_exhausted"], false, "{report}");
+    assert!(report["discovery_solver"]["calls"].as_u64().unwrap_or_default()
+        > ir_analysis::discover::DEFAULT_INDIRECT_TARGETS as u64, "{report}");
+    for projection in report["projections"].as_array().expect("projections") {
+        assert_eq!(projection["site_status"], "undetermined", "{report}");
+    }
 }
 
 #[test]

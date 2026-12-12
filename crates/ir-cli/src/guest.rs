@@ -60,7 +60,7 @@ impl Input {
         Ok(true)
     }
 
-    pub(super) fn run<T>(mut self, presentation: bool,
+    pub(super) fn run<T>(mut self,
         f: impl FnOnce(&BoundImage<'_, '_>, &str, BoundOptions, TextFormat) -> Result<T, String>,
     ) -> Result<T, String> {
         if self.checkout.is_some() && !self.real { return Err("--checkout requires --real".into()); }
@@ -74,7 +74,7 @@ impl Input {
         }
         let target = self.target.ok_or("provide a function with --symbol NAME or --entry HEX")?;
         let (image, source) = self.image.load_for_project(self.project.is_some())?;
-        prepare_image(&image.ok_or(INPUT)?, source, self.project.as_deref().map(Path::new), presentation,
+        with_image(&image.ok_or(INPUT)?, source, self.project.as_deref().map(Path::new),
             |bound| f(bound, &target, self.settings, self.format))
     }
 }
@@ -86,19 +86,13 @@ fn assign(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), St
 pub(super) fn with_image<T>(image: &Image, source: Option<Vec<u8>>, project_path: Option<&Path>,
     f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    prepare_image(image, source, project_path, false, f)
-}
-
-fn prepare_image<T>(image: &Image, source: Option<Vec<u8>>, project_path: Option<&Path>, presentation: bool,
-    f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, String>,
-) -> Result<T, String> {
     let elf = crate::eval::cartridge_elf(image)?;
     let cartridge = match (image, elf.as_ref()) {
         (Image::Real { bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
         _ => None,
     };
     let mut project = project_path.map(Project::load).transpose()?;
-    if presentation && let Some(project) = &mut project { crate::inspect::keep_unshadowed_summaries(project); }
+    if let Some(project) = &mut project { crate::inspect::keep_unshadowed_summaries(project); }
     let other_summaries = project.as_ref().map(|project| bind_executable_summaries(image, source.as_deref(), project))
         .transpose()?.flatten();
     drop(source);

@@ -136,6 +136,37 @@ fn incomplete_machine_cfgs_do_not_prove_universal_observations() {
 }
 
 #[test]
+fn an_unadmitted_direct_thunk_is_open_even_when_the_modeled_path_proves_the_claim() {
+    let scratch = Scratch::new();
+    let image = scratch.0.join("thunk.elf");
+    let mut bytes = elf(&[
+        0xb8, 7, 0, 0, 0, // mov eax,7
+        0x85, 0xff, 0x75, 0x03, // test edi,edi; jne .open
+        0xb0, 9, 0xc3, // mov al,9 (0x401159); ret (0x40115b)
+        0xb0, 8, 0xe8, 0x0d, 0, 0, 0, 0xc3, // .open: mov al,8; call 0x401170; ret
+    ]);
+    // Outside the selected ELF function: jump into its observed instruction.
+    bytes[0x1170..0x1175].copy_from_slice(&[0xe9, 0xe4, 0xff, 0xff, 0xff]);
+    fs::write(&image, bytes).expect("ELF");
+    let args = ["--elf", path(&image), "--entry", "0x401150", "--pc", "0x401159", "--require-reachable", "--claim"];
+    let report = challenge(&[args.as_slice(), &["rax == 7"]].concat(), 2);
+    assert_eq!(report["verdict"], "unknown", "{report}");
+    assert_eq!(report["site_reachability"], "witnessed", "{report}");
+    assert_eq!(report["open_cfg_at"], json!([0,0x40115e]), "{report}");
+    assert_eq!(report["open_cfg_target"], json!([0,0x401170]), "{report}");
+    let witness = challenge(&[args.as_slice(), &["rax == 9"]].concat(), 1);
+    assert_eq!(witness["counterexample"]["values"], json!(["0x7"]), "{witness}");
+
+    let why = fixture::invoke(&["why", "--elf", path(&image), "--entry", "0x401150",
+        "--bounds", "0x40115b:rax", "--private-stack", "--format", "json"]);
+    assert!(why.status.success(), "{}", String::from_utf8_lossy(&why.stderr));
+    let why: Value = serde_json::from_slice(&why.stdout).expect("bounds explanation");
+    assert_eq!(why["contract"]["open_cfg_target"], json!([0,0x401170]), "{why}");
+    assert_eq!(why["observations"][0]["decision"], "open_cfg", "{why}");
+    assert!(why["observations"][0]["outer"].is_null(), "{why}");
+}
+
+#[test]
 fn thumb_mode_and_overlay_entry_identity_are_not_inferred_from_a_site_query() {
     let scratch = Scratch::new();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-analysis/tests/fixtures/two-build");

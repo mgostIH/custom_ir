@@ -1,7 +1,7 @@
 //! `custom-ir inspect` and `custom-ir query`, run as the real binary.
 use std::{fs, path::{Path, PathBuf}, process::Command, sync::atomic::{AtomicUsize, Ordering}};
 use ir_cli::inspect;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Stdout on success; stderr (the diagnostic) on a nonzero exit.
 fn custom_ir(args: &[&str]) -> Result<Vec<u8>, String> {
@@ -1390,7 +1390,7 @@ fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<
 }
 
 #[test]
-fn check_project_validates_and_applies_receipts_at_declared_entries() -> Result<(), Box<dyn std::error::Error>> {
+fn shadowed_receipts_are_filtered_before_cli_and_mcp_bind_the_project() -> Result<(), Box<dyn std::error::Error>> {
     use arch_gba::AAPCS;
     use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
 
@@ -1420,29 +1420,93 @@ fn check_project_validates_and_applies_receipts_at_declared_entries() -> Result<
     fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
     let receipts = dir.0.join("facts/summaries.jsonl");
     fs::write(&receipts, serde_json::to_string(&receipt)?)?;
-    let args = ["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
-        "--project", dir.path(), "--emit-ir"];
-    let out = custom_ir(&[args.as_slice(), &["--format", "json"]].concat())?;
-    let result: Value = serde_json::from_slice(&out)?;
-    let applications = result["receipt_applications"].as_array().ok_or("missing receipt applications")?;
-    assert_eq!(applications.len(), 1, "{result}");
-    assert_eq!(applications[0]["entry"], serde_json::to_value(entry)?);
-    assert_eq!(result["view"], "summary_l1", "{result}");
-    assert_eq!(result["contract"]["callee_summary"], true, "{result}");
-    let text = String::from_utf8(custom_ir(&args)?)?;
-    assert!(text.contains("callee summaries: 1 applied, 0 calls kept") && !text.contains("calls stay calls"), "{text}");
+    let check_args = ["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
+        "--project", dir.path(), "--reach", "bb0", "--format", "json"];
+    let check = custom_ir(&check_args)?;
+    let row: Value = serde_json::from_slice(&check)?;
+    assert_eq!(row["contract"]["callee_summary"], false, "{row}");
 
     // Keep the correct image hash and extent, but seal against a different range.
-    fs::write(receipts, serde_json::to_string(&seal(&rom[0x108..0x10c])?)?)?;
-    let error = custom_ir(&args).expect_err("receipt target bytes must be validated despite the declaration");
-    assert!(error.contains("summary target SHA-1 mismatch"), "{error}");
+    fs::write(&receipts, serde_json::to_string(&seal(&rom[0x108..0x10c])?)?)?;
+    let invalid_shadowed_check = custom_ir(&check_args)?;
+    assert_eq!(check, invalid_shadowed_check);
 
-    let why = custom_ir(&["why", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
+    let why_bytes = custom_ir(&["why", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
         "--project", dir.path(), "--l3-projection", "--format", "json"])?;
-    let why: Value = serde_json::from_slice(&why)?;
+    let why: Value = serde_json::from_slice(&why_bytes)?;
     let calls = why["observations"].as_array().ok_or("missing L3 explanation")?;
     assert_eq!(calls.len(), 2, "{why}");
     assert!(calls.iter().all(|row| row["decision"] == "refused" && row["receipt"].is_null()), "{why}");
+
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["mcp", "--real", dir.path(), "--project", dir.path()])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    {
+        use std::io::Write;
+        let mut input = mcp.stdin.take().ok_or("MCP stdin")?;
+        for (id, name, arguments) in [
+            (1, "explain_why", json!({"target":"arbitrary_root","kind":"l3_projection","format":"json"})),
+            (2, "check_reach", json!({"target":"arbitrary_root","query":"bb0","format":"json"})),
+        ] {
+            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}))?;
+        }
+    }
+    let reply = mcp.wait_with_output()?;
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    let replies = rows(&reply.stdout);
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    for (reply, expected) in replies.iter().zip([why_bytes, invalid_shadowed_check]) {
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        let body: Value = serde_json::from_str(result["content"][0]["text"].as_str().ok_or("MCP text")?)?;
+        assert_eq!(body["output"].as_str().ok_or("MCP output")?.as_bytes(), expected);
+    }
+    fs::remove_file(dir.0.join("facts/contracts.jsonl"))?;
+    let error = custom_ir(&check_args).expect_err("an unshadowed receipt still binds its exact target");
+    assert!(error.contains("summary target SHA-1 mismatch"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn why_reports_a_machine_reentry_source_after_receipt_projection() -> Result<(), Box<dyn std::error::Error>> {
+    use arch_gba::AAPCS;
+    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
+
+    let dir = TestDir::new();
+    let caller = [
+        0x00, 0xf0, 0x06, 0xf8, // bl unconditionally summarized helper
+        0x01, 0x30, // adds r0,#1, also the local call target
+        0xff, 0xf7, 0xfd, 0xff, // bl -6 (0x08000104)
+        0xfe, 0xe7, // b .
+    ];
+    let helper = [0x05, 0x20, 0x70, 0x47]; // movs r0,#5; bx lr
+    let rom = cartridge_fixture_with_code(&dir.0, &caller, &helper);
+    let entry = ir_analysis::Pc(1, u64::from(ROOT) + caller.len() as u64 + 4);
+    let fingerprint = cartridge_fixture_fingerprint(&dir.0, &rom)?;
+    let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
+    let helper_offset = usize::try_from(entry.1 - gba_image::ROM)?;
+    let receipt = VerifiedSummary::seal(entry, &rom, &rom[helper_offset..helper_offset + helper.len()], "specs/constant.ir".into(), spec, SummaryContract {
+        domain: "constant result".into(), test_domain: "fixture".into(), parameters: vec![],
+        results: vec![RegisterBinding { register: 0, width: 32 }],
+        preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
+        clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
+    }, Verification::ExactSmtUnsat, SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?
+        .with_executable_map(fingerprint)?;
+    fs::create_dir_all(dir.0.join("facts/specs"))?;
+    fs::write(dir.0.join("manifest.json"), json!({"version":1,"sha1":receipt.image_sha1,"isa":"gba","abi":"aapcs"}).to_string())?;
+    fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
+    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_string(&receipt)?)?;
+    let args = ["why", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
+        "--private-stack", "--bounds", "0x8000106:r0", "--format", "json"];
+    let plain: Value = serde_json::from_slice(&custom_ir(&args)?)?;
+    let projected: Value = serde_json::from_slice(&custom_ir(&[args.as_slice(), &["--project", dir.path()]].concat())?)?;
+    assert_eq!(projected["contract"]["scalar_receipt_projection"], true, "{projected}");
+    assert_ne!(plain["observations"][0]["block"], projected["observations"][0]["block"], "{plain}\n{projected}");
+    for report in [plain, projected] {
+        assert_eq!(report["contract"]["open_cfg_at"], json!([1,0x08000106]), "{report}");
+        assert_eq!(report["contract"]["open_cfg_target"], json!([1,0x08000104]), "{report}");
+        assert_eq!(report["observations"][0]["decision"], "open_cfg", "{report}");
+    }
     Ok(())
 }
 

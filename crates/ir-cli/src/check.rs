@@ -247,8 +247,8 @@ pub(crate) struct Subject<'a, 'i> {
     pub(crate) prepared: PreparedFunction<'a, 'i>,
     names: Option<Names>,
     pub(crate) provenance: Provenance,
-    /// In the original discovery graph, before any proof projection or inlining.
-    reentry_call: Option<BlockId>,
+    reentry_call: Option<discover::DirectCallSite>,
+    redirected_calls: Vec<discover::DirectCallSite>,
     trampolines: BTreeMap<BlockId, (RegId, String)>,
     /// Callees inlined into `function`, in inlining order.
     inlined: Vec<String>,
@@ -286,30 +286,55 @@ impl Subject<'_, '_> {
 
 #[derive(Clone, Copy)]
 pub(super) struct OpenCfg {
-    pub block: BlockId,
+    pub block: Option<BlockId>,
+    pub source: Option<Address>,
+    pub call: Option<discover::DirectCallSite>,
     pub reason: &'static str,
 }
 
 impl std::fmt::Display for OpenCfg {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(out, "open CFG: {} at bb{}", self.reason, self.block.0)
+        write!(out, "open CFG: {}", self.reason)?;
+        if let Some(source) = self.source { write!(out, " at {:#x}/ctx{}", source.pc, source.context.0)?; }
+        else if let Some(block) = self.block { write!(out, " at bb{}", block.0)?; }
+        if let Some(call) = self.call {
+            write!(out, " (machine target {:#x}/ctx{}", call.original_target.pc, call.original_target.context.0)?;
+            if call.original_target != call.linked_target {
+                write!(out, ", linked target {:#x}/ctx{}", call.linked_target.pc, call.linked_target.context.0)?;
+            }
+            write!(out, ")")?;
+        }
+        Ok(())
     }
 }
 
 /// Behavior not represented by explicit edges can reach retained machine code.
 pub(super) fn open_transfer(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>) -> Result<Option<OpenCfg>, String> {
     let f = subject.prepared.function();
-    let open = |n, reason| Some(OpenCfg { block: BlockId(n as u32), reason });
+    let open = |n, reason| {
+        let block = BlockId(n as u32);
+        let source = subject.provenance.get(&Site::Term(block)).and_then(|bundle| bundle.last()).map(|inst| inst.address);
+        OpenCfg { block: Some(block), source, call: None, reason }
+    };
+    if let Some(call) = subject.reentry_call {
+        return Ok(Some(OpenCfg { block: None, source: Some(call.source), call: Some(call), reason: "direct call into retained code" }));
+    }
     for (n, block) in f.blocks.iter().enumerate() {
         if ir_sat::prune::synthetic_exit(block) {
-            return Ok(open(n, "synthetic lift exit"));
+            return Ok(Some(open(n, "synthetic lift exit")));
         }
-        if matches!(block.term, Term::Call { .. }) && destination(&block.term).is_none() {
-            return Ok(open(n, "unresolved indirect call"));
+        if matches!(block.term, Term::Call { .. }) {
+            // A continuation is not the callee body. Only fully substituted
+            // calls (no fallback) and inlined bodies are represented as edges.
+            let Some(target) = destination(&block.term) else { return Ok(Some(open(n, "unresolved indirect call"))); };
+            let mut issue = open(n, "opaque direct call may re-enter retained code");
+            issue.source = subject.provenance.get(&Site::Term(BlockId(n as u32)))
+                .and_then(|bundle| bundle.first()).map(|inst| inst.address);
+            issue.call = issue.source.map(|source|
+                subject.redirected_calls.iter().find(|call| call.source == source && call.linked_target == target)
+                    .copied().unwrap_or(discover::DirectCallSite { source, original_target: target, linked_target: target }));
+            return Ok(Some(issue));
         }
-    }
-    if let Some(block) = subject.reentry_call {
-        return Ok(Some(OpenCfg { block, reason: "direct call into retained code" }));
     }
     let mut jumps = f.blocks.iter().enumerate().filter(|(_, b)| matches!(b.term, Term::IndirectJump { .. }));
     let Some(first) = jumps.next() else { return Ok(None); };
@@ -325,7 +350,7 @@ pub(super) fn open_transfer(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_
         &recovered
     };
     Ok(std::iter::once(first).chain(jumps).find(|(n, _)| !frame.machine_returns.contains_key(&BlockId(*n as u32)))
-        .and_then(|(n, _)| open(n, "unresolved indirect jump")))
+        .map(|(n, _)| open(n, "unresolved indirect jump")))
 }
 
 #[derive(serde::Serialize)]
@@ -484,6 +509,7 @@ fn report_standalone(out: &mut impl Write, options: &Options<'_>, function: Func
     let subject = Subject {
         label, prepared, names: Some(names), entry: None, image_sha1: None, provenance: Provenance::new(),
         reentry_call: None,
+        redirected_calls: Vec::new(),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
         receipts: Vec::new(), guarded_calls: None, trampolines: BTreeMap::new(),
     };
@@ -512,6 +538,7 @@ fn with_n64_subject<T>(options: &Options<'_>, root: crate::n64::CheckRoot,
     let aligned = options.source.aligned();
     let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
         entry: Some(root), image_sha1: Some(digest), prepared, names: None, provenance, reentry_call,
+        redirected_calls: Vec::new(),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
         trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new() };
     use_subject(&subject)
@@ -688,6 +715,7 @@ fn with_executable_subject<T>(
     let subject = Subject {
         entry: Some(entry), image_sha1: Some(digest.to_owned()), label, prepared, names: None, provenance,
         reentry_call: discovered.reentry_call(entry),
+        redirected_calls: discovered.take_redirected_calls(entry),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
         windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new(),
     };
@@ -1002,7 +1030,7 @@ fn lift_with_receipts<'a, 'i>(
         }).collect()
     } else { Vec::new() };
     Ok(Subject { entry: Some(root), image_sha1: None, label, prepared, names: None, provenance: final_source, inlined, summarized, retained, windows,
-        reentry_call: discovered.discovery().reentry_call(root), trampolines: recognized, guarded_calls, receipts })
+        reentry_call: discovered.discovery().reentry_call(root), redirected_calls: Vec::new(), trampolines: recognized, guarded_calls, receipts })
 }
 
 /// The exact callee summaries of project `dir` bound to this cartridge image; a
@@ -1014,7 +1042,8 @@ pub(crate) fn exact_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, '
 
 pub(super) fn load_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, 'a>, rom: &'a [u8], required: bool)
     -> Result<ir_analysis::project::ReadonlySummaries<'a>, String> {
-    let project = Project::load(dir)?;
+    let mut project = Project::load(dir)?;
+    if !required { crate::inspect::keep_unshadowed_summaries(&mut project); }
     let bound = bind_summaries(&project, cartridge, rom)?;
     if required && bound.bound.is_empty() {
         return Err(format!("{}: the project has no callee summary", dir.display()));
@@ -2252,6 +2281,7 @@ mod tests {
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: Vec::new(), retained: Vec::new(),
             reentry_call: None,
+            redirected_calls: Vec::new(),
             windows: Vec::new(), trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new(),
             summarized: vec![SummaryCall { entry: Address { context: ContextId(0), pc: 0x1000 },
                 line: "guarded callee".into(), callee: "guarded".into(), pc: None, guarded: true, fallbacks: vec![BlockId(1)] }],
@@ -2292,6 +2322,7 @@ mod tests {
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: vec!["callee".into()],
             reentry_call: None,
+            redirected_calls: Vec::new(),
             summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
             trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new(),
         };

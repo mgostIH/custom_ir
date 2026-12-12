@@ -424,7 +424,11 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: &str, request: Request, 
         let closure_issue = if matches!(&result.verdict, Verdict::Proved) || result.site_reachability == SiteReachability::Unreachable {
             match check::open_transfer(subject, image.abi()) {
                 Ok(None) => None,
-                Ok(Some(open)) => Some(open.to_string()),
+                Ok(Some(open)) => {
+                    data["open_cfg_at"] = json!(open.source.map(ir_analysis::Pc::from));
+                    data["open_cfg_target"] = json!(open.call.map(|call| ir_analysis::Pc::from(call.original_target)));
+                    Some(open.to_string())
+                }
                 Err(reason) => Some(format!("could not establish machine CFG closure: {reason}")),
             }
         } else { None };
@@ -517,7 +521,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
     };
     let request = Request { observation, require_reachable };
     request.validate()?;
-    input.run(false, |bound_image, target, mut settings, format| {
+    input.run(|bound_image, target, mut settings, format| {
         settings.limits = limits;
         let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_bound(path, Some(bound_image.image), None)).transpose()?;
         let overlay = overlay_path.as_deref().map(Path::new).map(Overlay::read).transpose()?;

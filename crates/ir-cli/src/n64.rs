@@ -223,7 +223,7 @@ pub(crate) struct CheckRoot {
     pub entry: Address,
     pub digest: String,
     pub provenance: ir_core::provenance::Provenance,
-    pub reentry_call: Option<ir_core::ast::BlockId>,
+    pub reentry_call: Option<ir_analysis::discover::DirectCallSite>,
 }
 
 /// Prepare the same canonical root as inspection, without admitting mutable

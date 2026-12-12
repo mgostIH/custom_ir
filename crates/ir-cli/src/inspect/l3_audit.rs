@@ -126,7 +126,7 @@ fn explain_view(d: &Discovery, spec: &Source<'_>, frame: FrameContract, bound: &
     };
     let discovery_limited = d.diagnostics.iter().any(|row| matches!(row.kind,
         DiagnosticKind::BlockLimit | DiagnosticKind::FunctionLimit | DiagnosticKind::IndirectLimit
-        | DiagnosticKind::IndirectAnalysisLimit | DiagnosticKind::ResolverStopped(ResolverStop::BudgetExhausted)));
+        | DiagnosticKind::IndirectAnalysisLimit | DiagnosticKind::ResolverStopped(ResolverStop::BudgetExhausted | ResolverStop::TargetLimit)));
     Ok(Explanation { entry, function, source, eligible, retained, support, immutable_image_reads: !readonly.is_empty(), discovery_limited })
 }
 

@@ -129,7 +129,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let request = Request { kind: kind.ok_or("why requires --kind (or a kind alias)")?, site: site.as_deref(), value: operand.as_deref() };
     request.validate()?;
     let mut session = index.map(WorkspaceSession::open).transpose()?;
-    input.run(matches!(request.kind, Kind::L3), |image, target, settings, format| {
+    input.run(|image, target, settings, format| {
         write(out, &bound(image, session.as_mut(), target, request, settings)?, format)
     })
 }
@@ -189,7 +189,10 @@ pub(crate) fn bound(
                 "ordinary_ram":ordinary_ram, "immutable_image_reads":!subject.prepared.readonly().is_empty(),
                 "assume_aligned_loads":aligned, "assume_default_mxcsr":mxcsr,
                 "guarded_receipt_relations":subject.guarded_calls.is_some(), "scalar_receipt_projection":!subject.summarized.is_empty(),
-                "open_cfg_at":open.map(|cause| cause.block.0), "open_cfg_reason":open.map(|cause| cause.reason)},
+                "open_cfg_at":open.and_then(|cause| cause.source).map(Pc::from), "open_cfg_reason":open.map(|cause| cause.reason),
+                "open_cfg_target":open.and_then(|cause| cause.call).map(|call| Pc::from(call.original_target)),
+                "open_cfg_linked_target":open.and_then(|cause| cause.call).filter(|call| call.original_target != call.linked_target)
+                    .map(|call| Pc::from(call.linked_target))},
             "pruning_policy": pruning_only.then(|| pruning_policy(limits, replay, at)),
             "observations":observations, "note":note}))
     })
@@ -264,19 +267,22 @@ fn guarded(subject: &Subject<'_, '_>, arch: &dyn Lifter, image: &BoundImage<'_, 
             _ => "not_ruled_out",
         };
         let discharge = if call.is_none() { "receipt_not_admitted_at_site" }
-            else if open.is_some() { "undetermined_open_cfg" }
             else if !subject.prepared.facts().reachable(id) { "statically_unreachable" }
             else if unsigned.is_some_and(|(lo, _)| lo >= claim.min) { "discharged" }
             else if unsigned.is_some_and(|(_, hi)| hi < claim.min) { "guard_false" }
             else { "not_discharged" };
         let outer = if discharge == "discharged" { unsigned.map(|(_, hi)| [0, hi - 1]) } else { None };
+        let discharge = if open.is_some() && discharge == "discharged" { "discharged_in_lifted_cfg" } else { discharge };
         Some(json!({"block":id.0, "pc":pc(&subject.provenance,id), "callee":name, "callee_entry":Pc::from(callee),
             "receipt":identity(record), "receipt_admitted":call.is_some(), "proof_class":"exact_guarded_receipt",
             "divisor_register":divisor, "result_register":result, "entry_divisor_min":claim.min,
             "required_guards":record.contract.preconditions, "stack_contract":record.contract.stack,
             "postcondition":format!("on normal return, {result} <u entry {divisor} when entry {divisor} >=u {}", claim.min),
             "caller_divisor_facts":caller_facts.map(facts), "zero_divisor":zero, "discharge":discharge,
-            "guarded_result_outer_unsigned":outer, "site_reachability":"undetermined"}))
+            "guarded_result_outer_unsigned":outer.filter(|_| open.is_none()),
+            "lifted_cfg_guarded_result_outer_unsigned":outer.filter(|_| open.is_some()),
+            "guard_scope":if open.is_some() { "lifted_cfg_only" } else { "admitted_subject" },
+            "site_reachability":"undetermined"}))
     }).collect())
 }
 
@@ -288,7 +294,7 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
     let (isa, abi_name) = abi_name(image.image);
     let (mut summaries, mut immutable) = (Vec::new(), false);
     let empty = BoundSummaries::default();
-    let receipts = crate::inspect::presentation_receipts(image.project_data, image.bound_summaries.unwrap_or(&empty));
+    let receipts = image.bound_summaries.unwrap_or(&empty);
     let resources = Resources { index: None, project: image.project_data, proved: None, overlay: None, trace: None };
     let mut rows = Vec::new();
     let catalog = image.cartridge.map(|cartridge| cartridge.function_catalog());
@@ -297,7 +303,7 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
     let solver = ir_sat::path::SolverBudget::new(limits.max_calls, limits.max_ticks);
     let options = Options::bound(crate::format::Format::Json, settings.mxcsr, settings.aligned);
     render_with_audit(&mut std::io::sink(), image.image, session, target, options, resources,
-        Some(Audit { bound: &receipts, solver: &solver, output: &mut output }))?;
+        Some(Audit { bound: receipts, solver: &solver, output: &mut output }))?;
     let [strict, private] = output.ok_or("presentation did not produce both L3 projections")?;
     let selected = selector.map(|text| l3_selector(&private, text)).transpose()?;
     let function = private.function.name.clone();
@@ -522,6 +528,10 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                         }
                         if !row["guarded_result_outer_unsigned"].is_null() {
                             writeln!(out, "    guarded normal-return result: {}", row["guarded_result_outer_unsigned"])?;
+                        } else if !row["lifted_cfg_guarded_result_outer_unsigned"].is_null() {
+                            writeln!(out, "    guarded normal-return result in the lifted CFG only: {}", row["lifted_cfg_guarded_result_outer_unsigned"])?;
+                        } else if row["guard_scope"] == "lifted_cfg_only" {
+                            writeln!(out, "    call-site facts describe the lifted CFG only")?;
                         }
                     }
                     "l3-projection" => {

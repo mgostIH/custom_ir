@@ -124,20 +124,7 @@ impl Declarations {
 
 /// Byte-bound receipts do not describe the body used at a declared entry.
 pub(crate) fn keep_unshadowed_summaries(project: &mut Project) {
-    project.summaries.retain(|summary| receipt_visible(&project.contracts, &summary.entry.into()));
-}
-
-fn receipt_visible(declarations: &BTreeMap<Address, ir_analysis::project::CalleeContract>, entry: &Address) -> bool {
-    !declarations.contains_key(entry)
-}
-
-pub(super) fn presentation_receipts<'a>(project: Option<&Project>, bound: &'a ir_analysis::project::BoundSummaries)
-    -> std::borrow::Cow<'a, ir_analysis::project::BoundSummaries>
-{
-    match project {
-        Some(project) => bound.filtered(|entry| receipt_visible(&project.contracts, entry)),
-        None => std::borrow::Cow::Borrowed(bound),
-    }
+    project.summaries.retain(|summary| !project.contracts.contains_key(&summary.entry.into()));
 }
 
 fn inspect(

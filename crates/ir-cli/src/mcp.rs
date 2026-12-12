@@ -102,12 +102,9 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         let project_data = bound.and_then(|bound| bound.project_data.map(|loaded| {
             let proved = if let (Image::Real { bytes, .. }, Some(cartridge)) = (bound.image, bound.cartridge) {
                 // Check-only preconditions are valid for scoped checks, not body replacement.
-                let inspection = if loaded.summaries.iter().any(|receipt|
-                    check_only_receipt(receipt) || loaded.contracts.contains_key(&receipt.entry.into()))
-                {
+                let inspection = if loaded.summaries.iter().any(check_only_receipt) {
                     let mut eligible = loaded.clone();
                     eligible.summaries.retain(|receipt| !check_only_receipt(receipt));
-                    crate::inspect::keep_unshadowed_summaries(&mut eligible);
                     std::borrow::Cow::Owned(eligible)
                 } else { std::borrow::Cow::Borrowed(loaded) };
                 if inspection.summaries.is_empty() { Ok(ProvedBodies::default()) }

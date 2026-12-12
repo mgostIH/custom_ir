@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 use arch_common::{Abi, CodePointer, PointerDisplacement, ReturnAddress, image_sha1};
 use ir_core::{ast::{Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width}, provenance::Address};
@@ -391,12 +391,6 @@ impl BoundSummaries {
     pub fn iter(&self) -> impl Iterator<Item = (&Address, &BoundSummary)> { self.0.iter() }
     pub fn len(&self) -> usize { self.0.len() }
     pub fn is_empty(&self) -> bool { self.0.is_empty() }
-
-    /// Restrict an already validated receipt set, without rebinding or copying an unchanged set.
-    pub fn filtered(&self, keep: impl Fn(&Address) -> bool) -> Cow<'_, Self> {
-        if self.0.keys().all(&keep) { Cow::Borrowed(self) }
-        else { Cow::Owned(Self(self.0.iter().filter(|(at, _)| keep(at)).map(|(&at, summary)| (at, summary.clone())).collect())) }
-    }
 
     /// Guarded postconditions for same-mode linked calls outside the callee body.
     /// The caller must model the guard using the actual entry divisor and must
