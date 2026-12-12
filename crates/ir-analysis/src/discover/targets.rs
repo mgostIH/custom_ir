@@ -56,7 +56,7 @@ fn insert_ranked<T: Copy + Ord>(values: &mut BTreeSet<(Evidence, T)>, entry: (Ev
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Values {
     // Unique by value and ordered by evidence, then value.
     values: Vec<Candidate>,
@@ -64,6 +64,7 @@ struct Values {
     depends_on_memory: bool,
     missing_memory: bool,
     truncated: bool,
+    depth_limited: bool,
 }
 
 impl Values {
@@ -80,6 +81,7 @@ impl Values {
         self.depends_on_memory |= rhs.depends_on_memory;
         self.missing_memory |= rhs.missing_memory;
         self.truncated |= rhs.truncated;
+        self.depth_limited |= rhs.depth_limited;
     }
 
     fn cases(&self, boolean: bool) -> impl Iterator<Item = Candidate> + '_ {
@@ -101,6 +103,7 @@ struct Product<'a> {
     inst: &'a Inst,
     result: usize,
     bound: Option<AbsVal>,
+    range: Option<(u64, u64)>,
     tuple: [AbsVal; 3],
 }
 
@@ -173,6 +176,7 @@ impl<'a> Definitions<'a> {
     ) -> TargetSet {
         Query {
             facts, image, defs: self, memo: HashMap::new(), budget: MAX_WORK,
+            loads: HashMap::new(),
             next_case: 0, results: Vec::new(), table_extent,
         }.targets(block, context, target)
     }
@@ -385,6 +389,7 @@ struct Query<'a, 'f, 'i> {
     image: &'a ReadOnlyImage<'i>,
     defs: &'a Definitions<'f>,
     memo: HashMap<(ScopeKey, ValueId, Projection), Rc<Values>>,
+    loads: HashMap<(ScopeKey, ValueId), Rc<Values>>,
     next_case: usize,
     budget: usize,
     results: Vec<AbsVal>,
@@ -612,7 +617,9 @@ impl<'f> Query<'_, 'f, '_> {
             }
             Operand::Imm(_) => Rc::new(Values::default()),
             Operand::Value(id) => {
-                if depth >= MAX_DEPTH { return Rc::new(Values::limited()); }
+                if depth >= MAX_DEPTH {
+                    return Rc::new(Values { depth_limited: true, ..Values::limited() });
+                }
                 let key = (scope.key, *id, projection);
                 let cacheable = bound.is_none() && distinct.is_none();
                 if cacheable && let Some(value) = self.memo.get(&key) { return Rc::clone(value); }
@@ -671,10 +678,27 @@ impl<'f> Query<'_, 'f, '_> {
         if let Some((lo, hi)) = prior.and_then(AbsVal::unsigned) && lo == hi {
             return Rc::new(Values::singleton(lo));
         }
-        let mut computed = definition.producer
-            .map_or_else(Values::default, |(inst, result)| {
-                self.produce(inst, result, depth + 1, projection, scope, nontrivial(fact))
-            });
+        let mut computed = match definition.producer {
+            Some((inst, result)) => {
+                if let Op::ReadMem(access) = inst.op && access.width.bits() <= 64 {
+                    self.load(inst, access, depth + 1, scope)
+                } else {
+                    Rc::new(self.produce(inst, result, depth + 1, projection, scope, nontrivial(fact)))
+                }
+            }
+            None => Rc::new(Values::default()),
+        };
+        // A cap on whole words need not limit a pure slice. Use the
+        // result fact in this scope, but keep unresolved loads and hard limits.
+        let sliced = if !computed.exhaustive && !computed.depends_on_memory && !computed.depth_limited
+            && self.budget != 0 && let (Some(fact), Some(slice)) = (fact, distinct)
+        {
+            let sliced = self.enumerate_slice(fact, slice);
+            if sliced.exhaustive { return Rc::new(sliced); }
+            Some(sliced)
+        } else {
+            None
+        };
         if computed.exhaustive || computed.depends_on_memory || computed.truncated {
             // A narrow interval alone is not evidence that every value occurs in
             // a table. Prefer the actual checked projection, intersected with the
@@ -695,26 +719,23 @@ impl<'f> Query<'_, 'f, '_> {
                     bounded.values.sort_unstable();
                     return Rc::new(bounded);
                 }
-                computed.truncated |= bounded.truncated;
+                if bounded.truncated { Rc::make_mut(&mut computed).truncated = true; }
             }
-            if let Some(fact) = fact {
-                computed.values.retain(|&(_, v)| fact.contains(v));
+            if let Some(fact) = fact && computed.values.iter().any(|&(_, v)| !fact.contains(v)) {
+                Rc::make_mut(&mut computed).values.retain(|&(_, v)| fact.contains(v));
             }
-            return Rc::new(computed);
+            return computed;
         }
         if let Some(fact) = fact {
-            let bounded = if let Some(slice) = distinct {
-                self.enumerate_slice(fact, slice)
-            } else {
-                enumerate(fact, &mut self.budget)
-            };
+            let bounded = sliced.unwrap_or_else(|| enumerate(fact, &mut self.budget));
             if bounded.exhaustive || computed.values.is_empty() {
                 return Rc::new(bounded);
             }
-            computed.merge_status(&bounded);
-            computed.values.retain(|&(_, v)| fact.contains(v));
+            let partial = Rc::make_mut(&mut computed);
+            partial.merge_status(&bounded);
+            partial.values.retain(|&(_, v)| fact.contains(v));
         }
-        Rc::new(computed)
+        computed
     }
 
     fn produce(
@@ -722,39 +743,6 @@ impl<'f> Query<'_, 'f, '_> {
         bound: Option<AbsVal>,
     ) -> Values {
         match inst.op {
-            Op::ReadMem(access) if access.width.bits() <= 64 => {
-                let addresses = self.eval(&inst.args[0], depth, Projection::LoadAddress, scope);
-                let mut out = Values {
-                    exhaustive: true,
-                    depends_on_memory: true,
-                    ..Values::default()
-                };
-                out.merge_status(&addresses);
-                let mut loaded = BTreeSet::new();
-                for &(evidence, addr) in &addresses.values {
-                    if !self.spend() {
-                        out.exhaustive = false;
-                        out.truncated = true;
-                        break;
-                    }
-                    if self.table_extent.is_some_and(|(load, _, end)| load == inst.results[0].id
-                        && addr.checked_add(u64::from(access.width.bits() / 8)).is_none_or(|past| past > end))
-                    {
-                        out.exhaustive = false;
-                        out.missing_memory = true;
-                        continue;
-                    }
-                    if let Some(bits) = self.image.read(addr, access) {
-                        let value = bits.low_u64();
-                        let _ = insert_ranked(&mut loaded, (evidence, value));
-                    } else {
-                        out.exhaustive = false;
-                        out.missing_memory = true;
-                    }
-                }
-                out.values.extend(loaded);
-                out
-            }
             Op::Select => self.select(&inst.args, depth, projection, scope, bound),
             Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
             | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) => {
@@ -781,9 +769,27 @@ impl<'f> Query<'_, 'f, '_> {
                     out.merge_status(&candidates);
                     *slot = Some(candidates);
                 }
+                if let Some(slice) = distinct {
+                    let mask = u64::MAX >> (64 - slice.bound.width().bits());
+                    let mut values = BTreeSet::new();
+                    if let Some(input) = &inputs[0] {
+                        for &(evidence, word) in &input.values {
+                            let value = (word >> slice.lo) & mask;
+                            if slice.bound.contains(value) {
+                                let _ = insert_ranked(&mut values, (evidence, value));
+                            }
+                        }
+                    }
+                    // This is a bounded pass over words already recovered, not
+                    // a transfer for each tuple. Charge the distinct results.
+                    self.budget = self.budget.saturating_sub(values.len());
+                    out.values.extend(values);
+                    return out;
+                }
                 let inputs = &inputs[..inst.args.len()];
                 if inputs.iter().all(|arg| arg.as_ref().is_some_and(|v| !v.values.is_empty())) {
-                    let mut product = Product { inst, result, bound, tuple: [AbsVal::top(Width::B1); 3] };
+                    let range = bound.unwrap_or_else(|| AbsVal::top(inst.results[result].width)).unsigned();
+                    let mut product = Product { inst, result, bound, range, tuple: [AbsVal::top(Width::B1); 3] };
                     let mut values = BTreeSet::new();
                     self.product(inputs, &mut product, Backed, &mut out, &mut values);
                     out.values.extend(values);
@@ -794,6 +800,48 @@ impl<'f> Query<'_, 'f, '_> {
             | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_)
             | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => Values::default(),
         }
+    }
+
+    fn load(
+        &mut self, inst: &Inst, access: Access, depth: usize, scope: Scope<'_, 'f>,
+    ) -> Rc<Values> {
+        let key = (scope.key, inst.results[0].id);
+        if let Some(raw) = self.loads.get(&key) { return Rc::clone(raw); }
+
+        let addresses = self.eval(&inst.args[0], depth, Projection::LoadAddress, scope);
+        let mut out = Values {
+            exhaustive: true,
+            depends_on_memory: true,
+            ..Values::default()
+        };
+        out.merge_status(&addresses);
+        let mut loaded = BTreeSet::new();
+        for &(evidence, addr) in &addresses.values {
+            if !self.spend() {
+                out.exhaustive = false;
+                out.truncated = true;
+                break;
+            }
+            if self.table_extent.is_some_and(|(load, _, end)| load == key.1
+                && addr.checked_add(u64::from(access.width.bits() / 8)).is_none_or(|past| past > end))
+            {
+                out.exhaustive = false;
+                out.missing_memory = true;
+                continue;
+            }
+            if let Some(bits) = self.image.read(addr, access) {
+                let value = bits.low_u64();
+                let _ = insert_ranked(&mut loaded, (evidence, value));
+            } else {
+                out.exhaustive = false;
+                out.missing_memory = true;
+            }
+        }
+        out.values.extend(loaded);
+        let raw = Rc::new(out);
+        // Keep only complete words, before any use-site filtering.
+        if raw.exhaustive { self.loads.insert(key, Rc::clone(&raw)); }
+        raw
     }
 
     fn enumerate_slice(&mut self, input: AbsVal, slice: Slice<'f>) -> Values {
@@ -905,7 +953,7 @@ impl<'f> Query<'_, 'f, '_> {
         if let Some((slot, rest)) = inputs.split_first() {
             let width = self.defs.width(&product.inst.args[index]);
             let Some(slot) = slot else { return };
-            let lower = product.bound.and_then(AbsVal::unsigned).map_or(0, |(lo, _)| lo);
+            let lower = product.range.map_or(0, |(lo, _)| lo);
             for &(support, v) in &slot.values {
                 let evidence = evidence.max(support);
                 // A full backed run can only improve by admitting a smaller
@@ -914,8 +962,12 @@ impl<'f> Query<'_, 'f, '_> {
                     rank == Backed && (evidence == Speculative
                         || last.checked_sub(lower) == Some((MAX_CELLS - 1) as u64))
                 }) {
-                    out.exhaustive = false;
-                    out.truncated = true;
+                    // With complete inputs, a full output domain leaves
+                    // nothing for the skipped tuples to add.
+                    if !out.exhaustive || product.range.is_none_or(|(lo, hi)| hi - lo != (MAX_CELLS - 1) as u64) {
+                        out.exhaustive = false;
+                        out.truncated = true;
+                    }
                     break;
                 }
                 product.tuple[index] = AbsVal::constant(width, v);
@@ -1122,11 +1174,17 @@ mod tests {
 
     #[test]
     fn dispatch_bounds_count_distinct_extracted_values_on_each_predecessor() {
-        let text = "fn @f(%x: bv12, %side: bv1) -> () {
+        for (producer, slice) in [
+            ("", "extract[10, bv2] %x"),
+            ("%sum: bv12 = add %x, 1:bv12", "extract[10, bv2] %sum"),
+            ("%sum: bv12 = add %x, 1:bv12", "trunc[bv2] %sum"),
+        ] {
+            let text = format!("fn @f(%x: bv12, %side: bv1) -> () {{
         entry:
             br_if %side, left, right
         left:
-            %part: bv2 = extract[10, bv2] %x
+            {producer}
+            %part: bv2 = {slice}
             jump join(1:bv32, %part)
         right:
             %high: bv1 = ule 3072:bv12, %x
@@ -1142,8 +1200,9 @@ mod tests {
             indirect_jump %ctx, %target
         stop:
             ret
-        }";
-        complete(query(text, &[]), &[(1, 2), (1, 3), (2, 3)]);
+        }}");
+            complete(query(&text, &[]), &[(1, 2), (1, 3), (2, 3)]);
+        }
     }
 
     #[test]
@@ -1229,6 +1288,32 @@ mod tests {
         let found = query(text, &[(4096, &words[..4])]);
         assert_targets(&found, &[(0, 100), (3, 300)]);
         assert!(!found.exhaustive && found.missing_memory && !found.truncated);
+    }
+
+    #[test]
+    fn slices_reuse_complete_table_words() {
+        use std::fmt::Write as _;
+
+        let mut text = "fn @f(%i: bv9) -> () {
+        entry:
+            %index: bv32 = zext[bv32] %i
+            %off: bv32 = shl %index, 2:bv32
+            %addr: bv32 = add 4096:bv32, %off
+            %word: bv32 = read_mem[bv32, le, align=4] %addr
+            %fold0: bv1 = extract[0, bv1] %word
+        ".to_owned();
+        for bit in 1..16 {
+            writeln!(text, "%bit{bit}: bv1 = extract[{bit}, bv1] %word
+                %fold{bit}: bv1 = or %fold{}, %bit{bit}", bit - 1).expect("write fixture instruction");
+        }
+        text.push_str("
+            %target: bv32 = zext[bv32] %fold15
+            indirect_jump 0:bv32, %target
+        }");
+        // Only the last slice varies; representatives of any earlier slice
+        // cannot stand in for all the original words.
+        let words: Vec<_> = (0..512u32).flat_map(|i| ((i << 16) | ((i & 1) << 15)).to_le_bytes()).collect();
+        complete(query(&text, &[(4096, &words)]), &[(0, 0), (0, 1)]);
     }
 
     #[test]
@@ -1349,6 +1434,19 @@ mod tests {
         assert_eq!(found.targets.len(), MAX_CELLS);
         assert_eq!(found.targets[0], Address { context: ContextId(0), pc: 0 });
         assert!(!found.exhaustive && !found.missing_memory && found.truncated);
+    }
+
+    #[test]
+    fn full_product_domain_closes_masked_targets() {
+        let text = "fn @f(%x: bv10, %bit: bv1) -> () {
+        entry:
+            %y: bv10 = zext[bv10] %bit
+            %sum: bv10 = add %x, %y
+            %masked: bv10 = and %sum, 512:bv10
+            %target: bv32 = zext[bv32] %masked
+            indirect_jump 0:bv32, %target
+        }";
+        complete(query(text, &[]), &[(0, 0), (0, 512)]);
     }
 
     #[test]
