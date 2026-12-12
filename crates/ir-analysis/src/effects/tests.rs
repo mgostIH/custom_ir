@@ -784,7 +784,7 @@ fn declared_sink_projection_keeps_the_callees_concrete_observation() -> Result<(
         sink: call 0:bv32, 8192:bv32, done
         done: ret
     }";
-    let sink = "fn @sink() -> () { entry: trap[7]\ntrap_exit[7] }";
+    let sink = "fn @sink() -> () { entry: barrier[fence]\ntrap_exit[7] }";
     let [caller_pc, sink_pc] = [fixture_address(4096), fixture_address(8192)];
     let functions = BTreeMap::from([
         (caller_pc, ir_core::text::parse(caller)?), (sink_pc, ir_core::text::parse(sink)?),

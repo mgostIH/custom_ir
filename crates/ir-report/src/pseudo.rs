@@ -163,7 +163,7 @@ pub fn render_pseudo(
         let flags = if facts::x86_flag_input_elisions(input) {
             " Dead x86 undefined-flag inputs (read_input[0, bv16]) may be elided under the x86 lifter convention."
         } else { "" };
-        writeln!(out, "// ABI-dead flags, proved returns and trap register snapshots may be elided.{frame}{flags} Call argument assignments set registers before transfer; outputs are continuation-live may-writes. --pseudo-strict keeps all L1 effects verbatim; --verbose for contracts and callees.")?;
+        writeln!(out, "// ABI-dead flags, proved returns and terminating trap register snapshots may be elided.{frame}{flags} Call argument assignments set registers before transfer; outputs are continuation-live may-writes. --pseudo-strict keeps all L1 effects verbatim; --verbose for contracts and callees.")?;
         if facts::abi_elisions(input) && input.supplements.index.is_some_and(|index| index.matches_canonical_register_contract(input)) {
             writeln!(out, "// Indexed register preservation and definite overwrites, when used, rest on the matched canonical snapshot and normal-memory ABI frame contract.")?;
         }

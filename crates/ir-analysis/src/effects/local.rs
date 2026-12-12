@@ -211,6 +211,14 @@ fn observes_host(inst: &ir_core::ast::Inst, block: BlockId, ranges: &ValueAnalys
     }
 }
 
+fn observes_architecture(inst: &ir_core::ast::Inst, terminating: Option<TrapReason>, conservative: bool, observes: bool) -> bool {
+    if conservative {
+        return observes || matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..));
+    }
+    matches!(inst.op, Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..))
+        || matches!(inst.op, Op::Trap(reason) if reason == TrapReason::Unimplemented || Some(reason) != terminating)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn local<'a, 'r>(
     (key, f): (Address, &Function),
@@ -385,6 +393,8 @@ pub(super) fn local<'a, 'r>(
         let through = || transfers.trampolines.get(&(key, block)).and_then(|targets| {
             targets.iter().map(|&target| Some((target, summarized(target, true)?))).collect::<Option<Vec<_>>>()
         }).unwrap_or_default();
+        let terminal_reason = if let Term::TrapExit(reason) = body.term { Some(reason) } else { None };
+        let terminating = |i| if i + 1 == body.insts.len() { terminal_reason } else { None };
         let terminal_observer = matches!(body.term, Term::TrapExit(reason)
             if conservative_exit || reason == TrapReason::Unimplemented);
         effects.arch_host_observer |= terminal_observer;
@@ -393,7 +403,9 @@ pub(super) fn local<'a, 'r>(
             // host observation on the omitted execution.
             effects.host_observer = true;
             if !effects.arch_host_observer {
-                effects.arch_host_observer = body.insts.iter().any(|inst| observes_host(inst, block, ranges, memory));
+                effects.arch_host_observer = body.insts.iter().enumerate().any(|(i, inst)| {
+                    observes_architecture(inst, terminating(i), conservative_exit, observes_host(inst, block, ranges, memory))
+                });
             }
             if let Some(target) = crate::extract::destination(&body.term) {
                 effects.direct_callees.insert(target);
@@ -446,8 +458,9 @@ pub(super) fn local<'a, 'r>(
             state.apply(inst, &values);
             effects.register_observer |= MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Preserve;
             let observes = observes_host(inst, block, ranges, memory);
-            effects.arch_host_observer |= observes;
-            effects.host_observer |= observes;
+            let architectural = observes_architecture(inst, terminating(i), conservative_exit, observes);
+            effects.arch_host_observer |= architectural;
+            effects.host_observer |= observes || architectural;
             let site = Site::Inst(block, i);
             let (access, regions, unknown, causes) = match inst.op {
                 Op::ReadReg(reg, _) => {

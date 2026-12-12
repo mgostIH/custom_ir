@@ -56,7 +56,7 @@ fn host_observation_distinguishes_terminating_faults_from_callbacks() -> Result<
         ("trap_exit[1]", true, false, false),
         ("trap_exit[unimplemented]", true, true, true),
         ("trap[1]\nret", true, true, true),
-        ("trap[1]\ntrap_exit[1]", true, true, true),
+        ("trap[4]\ntrap_exit[4]", true, true, false),
         ("barrier[fence]\nret", false, true, true),
         ("%v: bv8 = device_read[2, bv8]\nret", false, true, true),
         ("device_write[3, bv8] 0:bv8\nret", false, true, true),
@@ -64,7 +64,7 @@ fn host_observation_distinguishes_terminating_faults_from_callbacks() -> Result<
         ("%target: bv32 = read_reg[4, bv32]\nindirect_jump 0:bv32, %target", false, true, false),
         ("call 0:bv32, 4096:bv32, done\ndone: ret", true, false, false),
         ("br_if 0:bv1, dead, done\ndead: barrier[fence]\nret\ndone: ret", false, false, false),
-        ("%r: bv32, %flags: bv5 = fadd[f32, ieee] 0:bv32, 0:bv32, 7:bv3\nret", true, true, true),
+        ("%r: bv32, %flags: bv5 = fadd[f32, ieee] 0:bv32, 0:bv32, 7:bv3\nret", true, true, false),
         ("%r: bv32, %flags: bv5 = fadd[f32, ieee] 0:bv32, 0:bv32, 0:bv3\nret", false, false, false),
     ];
     let functions: BTreeMap<_, _> = cases.iter().enumerate().map(|(i, (instructions, ..))| {
@@ -102,14 +102,14 @@ fn concrete_host_observation_propagates_through_a_recursive_component() -> Resul
             entry: br_if %again, recurse, observe
             recurse: call 0:bv32, 8192:bv32, done
             observe: trap[1]
-                trap_exit[1]
+                ret
             done: ret
         }"),
     ])?;
     for pc in [4096, 8192, 12288] {
         let e = &effects[&at(pc)];
         assert!(e.arch_host_observer && e.host_observer_for(None), "PC {pc}");
-        assert!(!e.trap_resumes, "PC {pc}");
+        assert!(e.trap_resumes, "PC {pc}");
     }
     Ok(())
 }

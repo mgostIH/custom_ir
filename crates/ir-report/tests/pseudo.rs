@@ -973,7 +973,7 @@ done:
         entry: indirect_jump 0:bv32, 0x2100:bv64
     }").unwrap());
     for (event, observes) in [("", false), ("barrier[fence]", true),
-        ("%v: bv32, %flags: bv5 = fsqrt[f32, ieee] 0:bv32, 7:bv3", true)]
+        ("%v: bv32, %flags: bv5 = fsqrt[f32, ieee] 0:bv32, 7:bv3", false)]
     {
         fixture.functions.insert(address(0x2100), parse(&format!("fn @leaf() -> () {{
             entry: {event}\n ret
@@ -1890,7 +1890,7 @@ next:
     let leaf = address(0x3000);
     for (callee_body, leaf_body, observes_flags) in [
         (barrier, None, true),
-        ("fn @terminal_callback() -> () { entry: trap[2]\ntrap_exit[2] }", None, true),
+        ("fn @terminal_fault() -> () { entry: trap[4]\ntrap_exit[4] }", None, false),
         (wrapper, Some(barrier), true),
         (wrapper, Some("fn @recursive() -> () {
 entry:
@@ -2485,7 +2485,7 @@ done:
 }
 
 #[test]
-fn callee_fp_fault_preserves_incoming_flags_in_both_frame_contracts() {
+fn callee_fp_fault_preserves_incoming_flags_under_conservative_frame_contract() {
     let mut fixture = Fixture::new("fn @caller() -> () {
 entry:
     write_reg[20, bv1] 1:bv1
@@ -2501,7 +2501,7 @@ entry:
     for frame in [FrameContract::AbiPrivateLocals, FrameContract::StrictFlatMemory] {
         let text = fixture.render_frame(&PseudoOptions::default(), MemoryContract::Normal, None, None, frame);
         let (before, _) = text.split_once("callee();").unwrap();
-        assert!(before.contains("zf:bv1 = 0x1:bv1;"), "{text}");
+        assert_eq!(before.contains("zf:bv1 = 0x1:bv1;"), frame == FrameContract::StrictFlatMemory, "{text}");
     }
 }
 

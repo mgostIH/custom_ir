@@ -755,17 +755,17 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets)
                         local_observer = true;
                         cross_call |= !abi_elisions(input) || reason == TrapReason::Unimplemented;
                     }
-                    for inst in &block.insts {
+                    for (i, inst) in block.insts.iter().enumerate() {
                         if matches!(inst.op, Op::Fp(_)) {
                             let values = values.get_or_init(|| Values::new(body));
                             let observes = observes_snapshot(input, values, inst);
                             local_observer |= observes;
-                            cross_call |= observes;
+                            cross_call |= !abi_elisions(input) && observes;
                         } else if input.memory.register_effect(&inst.op) != RegisterEffect::Preserve {
                             local_observer = true;
-                            // Unlike a bare lifted TrapExit, Op::Trap invokes
-                            // the host, even for an FP control-state check.
-                            cross_call = true;
+                            let terminating = matches!(inst.op, Op::Trap(reason) if reason != TrapReason::Unimplemented
+                                && i + 1 == block.insts.len() && matches!(block.term, Term::TrapExit(exit) if exit == reason));
+                            cross_call |= !abi_elisions(input) || !terminating;
                         }
                     }
                 }
