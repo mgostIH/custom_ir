@@ -68,7 +68,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     let parse = |mut flags: Vec<String>| {
         let layout = flags.iter().any(|flag| flag == "--global-struct");
         if let Some(project) = &project { flags.extend(["--project".into(), project.clone()]); }
-        let (options, _) = IndexOptions::peel(query_args(&source, flags))?;
+        let options = IndexOptions::peel_query(&source, flags)?;
         Ok::<_, String>((options, layout))
     };
     let single = if batch {
@@ -136,10 +136,6 @@ fn open(source: &str, cache: Option<&str>) -> Result<WorkspaceSession, String> {
         Some(cache) => WorkspaceSession::open_with_cache(source, cache),
         None => WorkspaceSession::open(source),
     }
-}
-
-fn query_args(source: &str, flags: Vec<String>) -> impl Iterator<Item = String> + use<> {
-    ["--query-index".into(), source.into()].into_iter().chain(flags)
 }
 
 fn session_query(options: IndexOptions, session: &mut WorkspaceSession, image: Option<&Image>,

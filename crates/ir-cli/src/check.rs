@@ -69,7 +69,7 @@ Queries (repeatable):
                            unreachable (exit 1), or no projection (exit 2; value-analysis facts only)
                            Loop bounds are outer only: they do not supply witnesses.
   --assert bbN:%V[OP RHS]  Combine comparisons with && (higher precedence) and || at the same site.
-                           OP: == != < <= > >= (unsigned; also <u <=u >u >=u)
+                           OP: == != < <= > >= (unsigned; also <u <=u >u >=u followed by a space)
                            or s< s<= s> s>= (signed); RHS: an integer (decimal, 0x hex, or negative:
                            -1, -0x80000000) in the operand's range for OP, or another value %W (or
                            register) of the same width in scope at bbN; without OP: %V != 0. A name
@@ -2231,7 +2231,7 @@ pub(super) fn assertion_atom(text: &str) -> Result<AssertionAtom<'_>, String> {
         return Ok((value, Cmp::Ne, Operand2::Constant(BigInt::from(0))));
     }
     let Some(&(op, cmp)) = OPS.iter().find(|(op, _)| rest.strip_prefix(*op).is_some_and(|rhs| {
-        !op.ends_with('u') || !rhs.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        !op.ends_with('u') || rhs.as_bytes().first().is_some_and(u8::is_ascii_whitespace)
     })) else {
         return Err(format!("expected an operator (== != < <= > >= <u <=u >u >=u s< s<= s> s>=) after {value}, got {rest:?}"));
     };

@@ -1321,6 +1321,9 @@ mod tests {
             (&["--fixture", "--slice", "--format", "brief"], "requires a selector"),
             (&["--fixture", "--index-all", "--index-out", "unused", "--slice", "return"], "cannot emit inspection formats, IR or slices"),
             (&["--query-index", "unused", "--slice-only"], "takes no lifting, indexing or display option (--slice-only)"),
+            (&["--query-index", "unused", "--overlay", "notes.json"], "takes no lifting, indexing or display option (--overlay)"),
+            (&["--query-index", "unused", "--trace", "trace.json"], "takes no lifting, indexing or display option (--trace)"),
+            (&["--query-index", "unused", "--allow-sha1-mismatch"], "takes no lifting, indexing or display option (--allow-sha1-mismatch)"),
         ] {
             assert!(cli(args).expect_err("incompatible slice flags").to_string().contains(reason), "{args:?}");
         }

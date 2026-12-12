@@ -365,6 +365,12 @@ impl IndexOptions {
     pub fn peel_os(
         args: impl IntoIterator<Item = OsString>,
     ) -> Result<(Self, Vec<OsString>), String> {
+        Self::peel_impl(args, true)
+    }
+
+    fn peel_impl(
+        args: impl IntoIterator<Item = OsString>, allow_live_report: bool,
+    ) -> Result<(Self, Vec<OsString>), String> {
         let mut result = Self::default();
         let mut rest = Vec::new();
         let mut build = false;
@@ -503,7 +509,7 @@ impl IndexOptions {
             }
         }
         // A live root-only listing uses the snapshot for presentation, not as the command source.
-        if result.queries.is_empty() && rest.iter().any(|arg| arg == "--root-only")
+        if allow_live_report && result.queries.is_empty() && rest.iter().any(|arg| arg == "--root-only")
             && rest.iter().any(|arg| matches!(arg.to_str(), Some("--real" | "--rom" | "--n64" | "--fixture" | "--elf" | "--pe")))
             && let Some(path) = result.query_index.take()
         {
@@ -547,7 +553,8 @@ impl IndexOptions {
                     | "--index-sat-indirect" | "--index-seed-parameter-tables" | "--link" | "--max-functions"
                     | "--assume-aligned-loads" | "--assume-default-mxcsr" | "--immutable-boot-payload"
                     | "--mem2reg" | "--pseudo-strict" | "--root-only" | "--slice" | "--slice-from" | "--slice-only" | "--slice-to"
-                    | "--smt-prune" | "--specialize" | "--summary-only" | "--use-summaries" | "--verbose" | "--view")
+                    | "--smt-prune" | "--specialize" | "--summary-only" | "--use-summaries" | "--verbose" | "--view"
+                    | "--overlay" | "--trace" | "--allow-sha1-mismatch")
                 {
                     return Err(format!("an index query reads a stored snapshot and takes no lifting, indexing or display option ({other})"));
                 }
@@ -613,6 +620,16 @@ impl IndexOptions {
                 .map(|arg| arg.into_string().expect("original UTF-8 argument"))
                 .collect(),
         ))
+    }
+
+    /// Parse only offline queries. A live report must use an inspection command.
+    pub fn peel_query(source: &str, flags: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let args = [OsString::from("--query-index"), source.into()].into_iter().chain(flags.into_iter().map(OsString::from));
+        let (options, rest) = Self::peel_impl(args, false)?;
+        if let Some(first) = rest.first() {
+            return Err(format!("unexpected argument {first:?} to index query"));
+        }
+        Ok(options)
     }
 
     pub fn run_query(&self, out: &mut impl Write) -> Result<bool, String> {

@@ -135,7 +135,7 @@ fn standalone_eval_and_check_share_parameter_selectors() {
 #[test]
 fn check_distinguishes_registers_parameters_and_unsigned_aliases() {
     let dir = Temp::new();
-    let input = dir.write("selectors.ir", "fn @selectors(%reg0: bv8, %u_limit: bv8, %_limit: bv8) -> bv8 {
+    let input = dir.write("selectors.ir", "fn @selectors(%reg0: bv8, %u_limit: bv8, %_limit: bv8, %u-0: bv8, %u7: bv8) -> bv8 {
 entry:
     write_reg[0, bv8] 7:bv8
     ret %reg0
@@ -152,6 +152,12 @@ entry:
     assert_eq!(rows[1]["outer"]["unsigned"], json!([7, 7]));
     assert_eq!(rows[2]["verdict"], "independent");
     assert_eq!(run(&["--assert", "entry:reg0 == %reg0"]).status.code(), Some(1));
+    for formula in ["p0>=u-0", "p0 >= u-0", "p0>=u7"] {
+        let result = run(&["--assert", &format!("entry:{formula}")]);
+        assert_eq!(result.status.code(), Some(1), "{formula}: {result:?}");
+    }
+    let result = run(&["--assert", "entry:p0 >=u 0"]);
+    assert!(result.status.success(), "{result:?}");
     rejected(&["check", "--ir", input, "--project", dir.0.to_str().expect("UTF-8"), "--reach", "entry"],
         "--project cannot be combined with --ir");
 }

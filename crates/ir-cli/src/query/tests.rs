@@ -104,6 +104,16 @@ fn batch_reports_the_failing_line_and_does_not_run_later_queries() {
 }
 
 #[test]
+fn offline_batch_rejects_live_image_flags_instead_of_running_default_stats() {
+    let fixture = Fixture::new();
+    let (status, output) = cli(&fixture.archive(), &["--batch"],
+        b"[\"--root-only\", \"--n64\", \"unused.z64\", \"--typo\"]\n");
+    let error = status.expect_err("cannot turn an offline query into a live inspection");
+    assert!(error.contains("stdin line 1:") && error.contains("display option (--root-only)"), "{error}");
+    assert!(output.is_empty());
+}
+
+#[test]
 fn batch_keep_going_drops_partial_errors_and_jsonl_frames_every_line() {
     let fixture = Fixture::new();
     let source = fixture.archive();
