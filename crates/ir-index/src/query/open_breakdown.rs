@@ -153,9 +153,13 @@ fn walk_shape(shapes: &[String], root: usize, site: TransferSite, path: ShapePat
         };
         if ty.starts_with("code") && site.matches(ty) {
             if found.is_some() { return Err(()); }
-            let written = fields.split(';').any(|other| other.rsplit_once(" W:").is_some_and(|(prefix, _)| {
-                let mut words = prefix.split_whitespace().rev();
+            // Same offset and width identify the same bytes only for fixed
+            // fields. A strided write need not touch its template offset.
+            let written = indexed.is_none() && fields.split(';').any(|other| other.split_once(" W:").is_some_and(|(prefix, _)| {
+                let fixed = prefix.rsplit_once('{').map_or(prefix, |(_, field)| field);
+                let mut words = fixed.trim_start_matches([' ', '}']).split_whitespace().rev();
                 words.next() == Some(width) && words.next().and_then(|s| s.parse::<i64>().ok()) == Some(offset)
+                    && words.next().is_none()
             }));
             *found = Some(ShapePath { written, ..next });
         } else if next.depth < 3 && ty.starts_with("ptr") && let Some(child) = shape_id(ty) {
@@ -299,14 +303,17 @@ impl Facts {
         if let Some(&(caller, pc)) = self.unmodeled_callers.get(&f.entry) {
             return (Bucket::Local, Evidence { function: Some(caller), pc: Some(pc), ..evidence("unmodeled_here_in_direct_caller") });
         }
-        if let Some(call) = f.calls.iter().filter(|c| c.kind.is_direct() && self.unmodeled.contains(&c.target))
+        // PC order only rules out later evidence; it does not prove dominance.
+        if let Some(call) = f.calls.iter().filter(|c| c.kind.is_direct() && self.unmodeled.contains(&c.target)
+            && s.source.is_some_and(|pc| c.source.0 == pc.0 && c.source.1 <= pc.1))
             .min_by_key(|c| (c.target, c.source))
         {
             return (Bucket::Local, Evidence { function: Some(call.target), pc: Some(call.source), ..evidence("unmodeled_here_in_direct_callee") });
         }
         if let Some(d) = f.diagnostics.iter().map(String::as_str).chain(f.failure.as_deref())
-            .find(|d| !d.starts_with(crate::VIA_CALL_TRUNCATED)
+            .filter(|d| !d.starts_with(crate::VIA_CALL_TRUNCATED)
                 && !d.starts_with("type analysis is partial: callee type constraints") && blocked(d))
+            .min()
         {
             return (Bucket::Local, evidence(d));
         }
@@ -561,6 +568,54 @@ mod tests {
             assert_eq!((e.function, e.pc), (Some(Pc(0, 0x2000)), Some(Pc(0, 0x1020))));
             index.functions[0].calls.reverse();
         }
+    }
+
+    #[test]
+    fn later_unmodeled_callee_does_not_block_an_earlier_open_call() {
+        let early = dispatch(0);
+        let mut late = early.clone();
+        late.source = Some(Pc(0, 0x1050));
+        let index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1000),
+            calls: vec![call(0x2000, 0x1040, Vec::new())], indirect_sites: Some(vec![early, late]), ..Default::default()
+        }, FunctionSummary { entry: Pc(0, 0x2000), unmodeled: true, unmodeled_here: true, ..Default::default() }],
+            ..Default::default() };
+        let result = report(&index, 5);
+        let local = &result.buckets[Bucket::Local as usize].examples;
+        assert_eq!(local.len(), 1);
+        assert_eq!((local[0].site_pc, local[0].evidence.pc), (Some(Pc(0, 0x1050)), Some(Pc(0, 0x1040))));
+        assert_eq!(result.buckets[Bucket::Opaque as usize].examples[0].site_pc, Some(Pc(0, 0x1030)));
+    }
+
+    #[test]
+    fn strided_write_template_does_not_match_fixed_dispatch_cell() {
+        let mut owner = dispatch_owner(dispatch(0), "+0 bv64 R:ptr -> S1", LOCAL_TRANSFER);
+        let shape = |write| format!("S1 {{ +16 bv64 R:code {LOCAL_TRANSFER}; {write}; }}");
+        owner.shapes[1] = shape("stride +8*value +16 bv64 W:code [native] [1..3]");
+        let mut index = Index { functions: vec![owner], ..Default::default() };
+        let result = report(&index, 5);
+        assert_eq!(result.buckets[Bucket::Mutable as usize].count, 0);
+        assert_eq!(result.buckets[Bucket::Opaque as usize].count, 1);
+        index.functions[0].shapes[1] = shape("+16 bv64 W:code");
+        let result = report(&index, 5);
+        assert_eq!(result.buckets[Bucket::Mutable as usize].examples[0].evidence.signal, "callback_field_in_site_shape");
+    }
+
+    #[test]
+    fn permuting_body_diagnostics_keeps_the_same_rendered_blocker() -> io::Result<()> {
+        let mut index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1000),
+            indirect_sites: Some(vec![dispatch(0)]),
+            diagnostics: vec!["IndirectLimit at 0x1008".into(), "BlockLimit at 0x1010".into()], ..Default::default()
+        }], ..Default::default() };
+        for json in [false, true] {
+            let mut first = Vec::new();
+            let mut second = Vec::new();
+            write(&index, 5, json, &mut first)?;
+            index.functions[0].diagnostics.reverse();
+            write(&index, 5, json, &mut second)?;
+            assert_eq!(first, second);
+            assert!(String::from_utf8_lossy(&first).contains("BlockLimit at 0x1010"));
+        }
+        Ok(())
     }
 
     #[test]
