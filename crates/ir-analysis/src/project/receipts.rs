@@ -1,6 +1,6 @@
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
-use arch_common::{Abi, image_sha1};
+use arch_common::{Abi, CodePointer, PointerDisplacement, ReturnAddress, image_sha1};
 use ir_core::{ast::{Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width}, provenance::Address};
 use serde::{Deserialize, Serialize};
 
@@ -166,12 +166,38 @@ pub struct BoundSummary {
     pub(crate) immutable_reads: bool,
     folded_spec: Result<Option<Function>, String>,
     stack_return_replayed: bool,
+    executable: Option<BoundExecutable>,
+}
+
+#[derive(Clone, Debug)]
+struct BoundExecutable {
+    offset: usize,
+    abi: Vec<u8>,
+    code_pointer: CodePointer,
+}
+
+fn executable_abi(abi: &Abi<'_>) -> Result<Vec<u8>, String> {
+    let ret = match abi.return_address {
+        ReturnAddress::None => ("none", None, None, None, &[][..]),
+        ReturnAddress::Stack { context, endian } => ("stack", Some(context), Some(endian), None, &[][..]),
+        ReturnAddress::Link { reg, contexts } => ("link", None, None, Some(reg), contexts),
+        ReturnAddress::Interwork { reg } => ("interwork", None, None, Some(reg), &[][..]),
+    };
+    let fields = (
+        abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
+        abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width,
+        matches!(abi.pointer_displacement, PointerDisplacement::SignExtended(_)),
+        abi.pointer_displacement.word_width(abi.pointer_width), ret,
+        abi.args, abi.results, abi.fp_args, abi.fp_results, abi.arg_banks as u8, abi.callee_saved,
+    );
+    serde_json::to_vec(&fields).map_err(|error| error.to_string())
 }
 
 impl BoundSummary {
     /// Inspect a receipt without granting any bus or immutable memory assumption.
     pub fn without_image(record: VerifiedSummary, spec: Function) -> Self {
-        Self { record, spec, bus_matches: false, immutable_reads: false, folded_spec: Ok(None), stack_return_replayed: false }
+        Self { record, spec, bus_matches: false, immutable_reads: false, folded_spec: Ok(None),
+            stack_return_replayed: false, executable: None }
     }
 
     pub(super) fn with_image(record: VerifiedSummary, spec: Function, image: &[u8], readonly: &ir_passes::ReadOnlyImage<'_>) -> Self {
@@ -188,7 +214,16 @@ impl BoundSummary {
         } else {
             Ok(None)
         };
-        Self { record, spec, bus_matches: true, immutable_reads, folded_spec, stack_return_replayed: false }
+        Self { record, spec, bus_matches: true, immutable_reads, folded_spec, stack_return_replayed: false, executable: None }
+    }
+
+    pub(super) fn bind_executable(&mut self, image: &[u8], body: &[u8], abi: &Abi<'_>) -> Result<(), String> {
+        self.executable = Some(BoundExecutable {
+            offset: body.as_ptr().addr() - image.as_ptr().addr(),
+            abi: executable_abi(abi)?,
+            code_pointer: abi.code_pointer,
+        });
+        Ok(())
     }
 
     pub(super) fn replay_stack_return(&mut self, entry: Address, bytes: &[u8], abi: &Abi<'_>) -> Result<(), String> {
@@ -420,6 +455,27 @@ impl BoundSummaries {
         }
         Ok(())
     }
+
+    /// Validate every receipt's code against the same immutable mapping used
+    /// to decode the proof, and require the ABI used when binding the receipt.
+    pub(crate) fn check_executable<'i>(
+        &self, image: &'i [u8], abi: &Abi<'_>, matches_mapping: impl Fn(Address, &'i [u8]) -> bool,
+    ) -> Result<(), String> {
+        if self.is_empty() { return Ok(()); }
+        let abi_key = executable_abi(abi)?;
+        for (&entry, summary) in self.iter() {
+            let bound = summary.executable.as_ref().ok_or("receipt has no executable binding")?;
+            if bound.abi != abi_key || !std::ptr::fn_addr_eq(bound.code_pointer, abi.code_pointer) {
+                return Err(format!("receipt {entry:?} was bound to a different proof ABI"));
+            }
+            let len = usize::try_from(summary.record.body_len).map_err(|error| error.to_string())?;
+            let original = image.get(bound.offset..).and_then(|bytes| bytes.get(..len));
+            if !original.is_some_and(|bytes| matches_mapping(entry, bytes)) {
+                return Err(format!("receipt {entry:?} was bound to a different executable mapping"));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn mapped_offset(image: &[u8], readonly: &ir_passes::ReadOnlyImage<'_>, range: &ByteRange) -> Option<u64> {
@@ -645,7 +701,9 @@ impl VerifiedSummary {
         }
         let immutable_reads = !receipt.immutable_read_offsets.is_empty();
         receipt.receipt_sha1 = receipt.computed_seal()?;
-        Ok(BoundSummary::with_checked_reads(receipt, spec, immutable_reads, readonly))
+        let mut bound = BoundSummary::with_checked_reads(receipt, spec, immutable_reads, readonly);
+        bound.bind_executable(image, body, abi)?;
+        Ok(bound)
     }
 
     /// Seal a successful exact check of the Boolean bound observation, not an

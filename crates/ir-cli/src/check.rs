@@ -19,7 +19,7 @@ use ir_analysis::{
     l3::{Application, RetainedCall},
     project::{BoundSummaries, Project, SummaryStack},
     value::AbsVal,
-    view::{CheckContract, CheckDiscovery, PreparedFunction, ValidatedSummaries},
+    view::{CheckContract, CheckDiscovery, ExecutableMap, PreparedFunction, ValidatedSummaries},
 };
 use ir_core::{
     ast::{Binary, BlockId, Bits, ContextId, Function, Op, Operand, RegId, Term, ValueId},
@@ -572,9 +572,9 @@ impl discover::IndirectResolver for DiscoveryBudget<'_> {
 
 /// Discover the function at `entry` alone, with its provenance. Receipt checks
 /// also keep the caller's register writes visible at intermediate terminators.
-fn discover_one<'a, 'i>(cartridge: &ExecutableRom<'_, 'i>, entry: Address, readonly: &'a ReadOnlyImage<'i>,
+fn discover_one<'m, 'a, 'i>(code: &'m ExecutableMap<'i>, entry: Address, readonly: &'a ReadOnlyImage<'i>,
     observe_terminators: bool, budget: Option<&mut DiscoveryBudget<'_>>, bounded: bool,
-) -> Result<(CheckDiscovery<'a,'i>, Function, Provenance), String> {
+) -> Result<(CheckDiscovery<'m, 'a, 'i>, Function, Provenance), String> {
     let limits = discovery_limits(bounded);
     let mut default = PathSatResolver::default();
     let resolver: &mut dyn discover::IndirectResolver = if let Some(budget) = budget {
@@ -582,8 +582,7 @@ fn discover_one<'a, 'i>(cartridge: &ExecutableRom<'_, 'i>, entry: Address, reado
         budget.lifts_left -= 1;
         budget
     } else { &mut default };
-    let discovered = CheckDiscovery::new(entry, &AAPCS, readonly, cartridge.image_bytes(), limits,
-        |at| cartridge.decode(at, &Gba), Some(resolver), observe_terminators)?;
+    let discovered = CheckDiscovery::new(entry, &AAPCS, readonly, code, limits, &Gba, Some(resolver), observe_terminators)?;
     let function = discovered.discovery().functions.get(&entry).ok_or("discovery did not lift the function")?.clone();
     let provenance = discovered.discovery().provenance.get(&entry).cloned().unwrap_or_default();
     Ok((discovered, function, provenance))
@@ -645,7 +644,8 @@ fn lift_with_receipts<'a, 'i>(
     let summaries = validated.map(ValidatedSummaries::bound);
     let receipt_use = mode.receipts;
     let mut budget = mode.solver.map(|solver| DiscoveryBudget::new(solver, mode.bounded));
-    let mut discover = |at, observe| discover_one(cartridge, at, readonly, observe, budget.as_mut(), mode.bounded);
+    let code = ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
+    let mut discover = |at, observe| discover_one(&code, at, readonly, observe, budget.as_mut(), mode.bounded);
     let selection = match selector {
         ElfRoot::Symbol(name) => cartridge.select(&[name.to_owned()], &[], None)?,
         ElfRoot::Entry(raw) => cartridge.select(&[], &[raw], None)?,
@@ -723,7 +723,7 @@ fn lift_with_receipts<'a, 'i>(
         let registers: Vec<_> = if receipt_use == ReceiptUse::AbiComposition { Vec::new() }
             else { (0..).map_while(|id| Gba.register(RegId(id))).collect() };
         let contract = CheckContract { frame, ordinary_ram, registers: &registers };
-        let (proof, source, log) = discovered.proof_function(root, 100_000, validated, contract, |at| cartridge.decode(at, &Gba))?;
+        let (proof, source, log) = discovered.proof_function(root, 100_000, validated, contract)?;
         let log = log.ok_or("summary projection kept no log")?;
         let applied: Vec<Application> = log.applied.into_iter().map(|(_, application)| application).collect();
         let kept = log.retained.into_iter().map(|(_, call)| call);
@@ -773,7 +773,7 @@ fn lift_with_receipts<'a, 'i>(
     } else if private_stack && inlined.is_empty() {
         // Under the frame contract the facts may also use values of proved private spills.
         let contract = CheckContract { frame: FrameContract::AbiPrivateLocals, ordinary_ram, registers: &[] };
-        let (proof, source, _) = discovered.proof_function(root, 100_000, None, contract, |at| cartridge.decode(at, &Gba))?;
+        let (proof, source, _) = discovered.proof_function(root, 100_000, None, contract)?;
         final_source = source;
         proof
     } else {
@@ -1383,7 +1383,11 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                         let input_label = input_reg.map_or(Cow::Borrowed(*input_text), |reg| register_name(arch, reg));
                         (format!("INDEPENDENT (input register {input_label} is unread)"), Outcome::Holds)
                     }
-                    dep::Verdict::Independent => { decision = ("independent","bounded_proof"); ("INDEPENDENT (proved: neither value nor execution dependence)".to_owned(), Outcome::Holds) }
+                    dep::Verdict::Independent => {
+                        decision = ("independent","bounded_proof");
+                        complete_reachability(&scope, at, options.require_reachable, &mut reachability, &mut reachability_unknown, data.as_mut())?;
+                        ("INDEPENDENT (proved: neither value nor execution dependence)".to_owned(), Outcome::Holds)
+                    }
                     dep::Verdict::Unreachable => {
                         reachability = SiteReachability::Unreachable;
                         decision = ("unreachable","bounded_proof");
@@ -1414,9 +1418,14 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                         }
                         (format!("EXECUTION DEPENDENT\n  reaches site: {}\n  returns without site: {}", entry(&reaches), entry(&exits)), Outcome::Refuted)
                     }
-                    dep::Verdict::Unknown(why) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
+                    dep::Verdict::Unknown(why) => {
+                        let text = format!("UNKNOWN ({why})");
+                        // A local reachability query omits unresolved transfers that
+                        // the dependence query must consider as possible reentries.
+                        reachability_unknown = Some(why);
+                        (text, Outcome::Unknown)
+                    }
                 };
-                complete_reachability(&scope, at, options.require_reachable, &mut reachability, &mut reachability_unknown, data.as_mut())?;
                 (format!("depends-on {}:{shown}:{input_text}: {status}", shown_block(at, at_text)), result)
             }
         };

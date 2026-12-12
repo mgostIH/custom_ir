@@ -425,32 +425,32 @@ fn guarded_receipt_declines_a_link_returning_inside_its_body() -> Result<(), Str
 
 #[test]
 fn guarded_receipts_require_the_same_executable_even_without_readonly_spans() -> Result<(), String> {
-    use arch_common::{Lifter, Window};
-    use crate::{discover::Limits, frame::FrameContract, view::{CheckContract, CheckDiscovery, GuardedCalls, PreparedFunction, ValidatedSummaries}};
+    use arch_common::Window;
+    use crate::{discover::Limits, frame::FrameContract, view::{CheckContract, CheckDiscovery, ExecutableMap, GuardedCalls, PreparedFunction, ValidatedSummaries}};
 
     fn prepare<'a>(
         bytes: &'a [u8], readonly: &'a ReadOnlyImage<'a>, receipts: &ValidatedSummaries<'_, 'a>,
+        abi: &'a Abi<'a>, callee_offset: usize,
     ) -> Result<PreparedFunction<'a, 'a>, String> {
         let caller = Address { pc: ENTRY.pc - 6, ..ENTRY };
-        let decode = |address: Address| {
-            let Some(offset) = address.pc.checked_sub(caller.pc).and_then(|n| usize::try_from(n).ok()) else { return Ok(None); };
-            if address.context != THUMB || offset >= bytes.len() { return Ok(None); }
-            arch_gba::Gba.lift(Window { address, bytes: &bytes[offset..] }).map(Some)
-        };
-        let discovery = CheckDiscovery::new(caller, &AAPCS, readonly, bytes, Limits::default(), decode, None, true)?;
+        let code = ExecutableMap::new(bytes, [
+            (Window { address: caller, bytes: &bytes[..6] }, 2),
+            (Window { address: ENTRY, bytes: &bytes[callee_offset..callee_offset + 4] }, 2),
+        ])?;
+        let discovery = CheckDiscovery::new(caller, abi, readonly, &code, Limits::default(), &arch_gba::Gba, None, true)?;
         let contract = CheckContract { frame: FrameContract::StrictFlatMemory, ordinary_ram: false, registers: &[] };
-        let (proof, _, _) = discovery.proof_function(caller, 100, Some(receipts), contract, decode)?;
+        let (proof, _, _) = discovery.proof_function(caller, 100, Some(receipts), contract)?;
         Ok(proof)
     }
 
     let readonly = ReadOnlyImage::new(&[])?;
-    let first = [0x00, 0xf0, 0x01, 0xf8, 0x18, 0x47, 0x00, 0x20, 0x70, 0x47];
+    let first = [0x00, 0xf0, 0x01, 0xf8, 0x18, 0x47, 0x00, 0x20, 0x70, 0x47, 0x02, 0x20, 0x70, 0x47];
     let mut second = first;
     second[6] = 1;
     let bind = |bytes: &[u8]| {
         let r0 = RegisterBinding { register: 0, width: 32 };
         let receipt = VerifiedSummary::seal_with_readonly(
-            ENTRY.into(), bytes, &bytes[6..], "specs/bound.ir".into(),
+            ENTRY.into(), bytes, &bytes[6..10], "specs/bound.ir".into(),
             "fn @bound(%d: bv32) -> bv32 { entry: ret 1:bv32 }",
             SummaryContract {
                 domain: "guarded result".into(), test_domain: "fixture".into(),
@@ -469,11 +469,18 @@ fn guarded_receipts_require_the_same_executable_even_without_readonly_spans() ->
     let b = bind(&second)?;
     let a = ValidatedSummaries::new(&a, &readonly, &first)?;
     let b = ValidatedSummaries::new(&b, &readonly, &second)?;
-    let wrong = prepare(&second, &readonly, &b)?;
-    assert_eq!(wrong.function(), prepare(&first, &readonly, &a)?.function());
+    // Both maps use the same physical image and readonly object; only the
+    // translation of the executable callee address has changed.
+    let remapped = prepare(&first, &readonly, &a, &AAPCS, 10).err().ok_or("accepted remapped code")?;
+    assert!(remapped.contains("different executable mapping"), "{remapped}");
+    let changed_abi = Abi { stack_alignment: 4, ..AAPCS };
+    let mismatch = prepare(&first, &readonly, &a, &changed_abi, 6).err().ok_or("accepted a different ABI")?;
+    assert!(mismatch.contains("different proof ABI"), "{mismatch}");
+    let wrong = prepare(&second, &readonly, &b, &AAPCS, 6)?;
+    assert_eq!(wrong.function(), prepare(&first, &readonly, &a, &AAPCS, 6)?.function());
     assert!(GuardedCalls::from_receipts(wrong, &a).is_err_and(|e| e.contains("different proof image")));
-    let (a, a_calls) = GuardedCalls::from_receipts(prepare(&first, &readonly, &a)?, &a)?;
-    let (b, b_calls) = GuardedCalls::from_receipts(prepare(&second, &readonly, &b)?, &b)?;
+    let (a, a_calls) = GuardedCalls::from_receipts(prepare(&first, &readonly, &a, &AAPCS, 6)?, &a)?;
+    let (b, b_calls) = GuardedCalls::from_receipts(prepare(&second, &readonly, &b, &AAPCS, 6)?, &b)?;
     assert_eq!(a.function(), b.function());
     let a_calls = a_calls.ok_or("first executable has no guarded call")?;
     let b_calls = b_calls.ok_or("second executable has no guarded call")?;

@@ -458,6 +458,7 @@ impl Project {
                 } else {
                     BoundSummary::with_image(summary.clone(), spec, image, &readonly)
                 };
+                entry.bind_executable(image, bytes, abi)?;
                 entry.replay_stack_return(address, bytes, abi)?;
                 if bound.0.insert(address, entry).is_some() { return Err("duplicate summary entry".into()); }
                 Ok(())

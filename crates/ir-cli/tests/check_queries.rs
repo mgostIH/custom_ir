@@ -538,6 +538,28 @@ out:
 }
 
 #[test]
+fn required_dependence_reachability_keeps_possible_reentry_undetermined() {
+    let fixture = Fixture::new("dependence-reentry", "fn @reentry(%p: bv8) -> bv8 {
+        entry: br_if 0:bv1, observed, dispatch
+        observed: ret %p
+        dispatch: indirect_jump 0:bv32, 0x1000:bv64
+    }");
+    let mut args = vec!["--depends-on", "observed:%p:%p", "--require-reachable"];
+    let text = fixture.check(&args, 2);
+    assert!(text.contains("site reachability: undetermined (required, UNKNOWN"), "{text}");
+    assert!(!text.contains("required, not met"), "{text}");
+
+    args.extend(["--format", "json"]);
+    let output = fixture.check(&args, 2);
+    let report: serde_json::Value = serde_json::from_str(&output).expect("JSON verdict");
+    let row = &report["observations"][0];
+    assert_eq!(row["verdict"], "unknown", "{report}");
+    assert_eq!(row["site_reachability"], "undetermined", "{report}");
+    assert_eq!(row["reachability_requirement"], "undetermined", "{report}");
+    assert!(row["reachability_reason"].as_str().is_some_and(|s| s.contains("indirect exit")), "{report}");
+}
+
+#[test]
 fn real_bios_div_has_a_reachable_trap() {
     if std::env::var_os("POKEEMERALD_DIR").is_none() {
         return;

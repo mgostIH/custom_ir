@@ -237,6 +237,11 @@ impl<'elf, 'rom> ExecutableRom<'elf, 'rom> {
     pub fn rom_len(&self) -> u64 { self.rom.len() as u64 }
     pub fn image_bytes(&self) -> &'rom [u8] { self.rom }
 
+    /// The mode-specific windows and alignments used to decode this executable.
+    pub fn code_windows(&self) -> impl Iterator<Item = (Window<'rom>, u8)> + '_ {
+        self.code.iter().map(|range| (Window { address: range.start, bytes: range.bytes }, instruction_alignment(range.start.context)))
+    }
+
     /// Execution modes the ELF admits somewhere in the cartridge. Neither the
     /// file mapping nor the readonly ranges admit execution by themselves.
     pub fn code_contexts(&self) -> Vec<ContextId> {
@@ -258,8 +263,7 @@ impl<'elf, 'rom> ExecutableRom<'elf, 'rom> {
 
     fn range(&self, address: Address) -> Option<&Code<'rom>> {
         let range = self.code_at(address.pc)?;
-        let width = if address.context == THUMB { 2 } else { 4 };
-        (range.start.context == address.context && address.pc.is_multiple_of(width)).then_some(range)
+        (range.start.context == address.context && address.pc.is_multiple_of(u64::from(instruction_alignment(address.context)))).then_some(range)
     }
 
     fn mapped_symbol(&self, section: SectionIndex, raw: u64, ty: object::elf::SymbolType) -> Option<Address> {
@@ -361,6 +365,10 @@ impl<'elf, 'rom> ExecutableRom<'elf, 'rom> {
         let offset = (address.pc - range.start.pc) as usize;
         lifter.lift(Window { address, bytes: &range.bytes[offset..] }).map(Some)
     }
+}
+
+fn instruction_alignment(context: ContextId) -> u8 {
+    if context == THUMB { 2 } else { 4 }
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use crate::{
     value::{self, ValueAnalysis},
     view::IrView,
 };
-use arch_common::{Abi, Lifted, RegDesc};
+use arch_common::{Abi, Lifted, Lifter, RegDesc, Window};
 use ir_core::{
     ast::{Binding, BlockId, Function, Inst, Op, Operand, RegId, ValueId, Width},
     provenance::{Address, Provenance},
@@ -126,11 +126,11 @@ pub struct PreparedFunction<'a, 'i> {
     frame: Option<Frame>,
     readonly: &'a ReadOnlyImage<'i>,
     ordinary_ram: bool,
-    origin: Option<Box<ProofOrigin<'a, 'i>>>,
+    origin: Option<Box<ProofOrigin<'a>>>,
 }
 
-struct ProofOrigin<'a, 'i> {
-    bytes: &'i [u8],
+struct ProofOrigin<'a> {
+    receipts: Arc<()>,
     abi: &'a Abi<'a>,
     provenance: Provenance,
     guarded_subject: Option<Arc<()>>,
@@ -166,12 +166,13 @@ pub struct ValidatedSummaries<'a, 'i> {
     bound: &'a BoundSummaries,
     image: &'a ReadOnlyImage<'i>,
     bytes: &'i [u8],
+    identity: Arc<()>,
 }
 
 impl<'a, 'i> ValidatedSummaries<'a, 'i> {
     pub fn new(bound: &'a BoundSummaries, image: &'a ReadOnlyImage<'i>, bytes: &'i [u8]) -> Result<Self, String> {
         bound.check_proof_image(bytes, image)?;
-        Ok(Self { bound, image, bytes })
+        Ok(Self { bound, image, bytes, identity: Arc::new(()) })
     }
 
     pub fn image(&self) -> &'a ReadOnlyImage<'i> { self.image }
@@ -201,7 +202,7 @@ impl GuardedCalls {
         prepared: PreparedFunction<'a, 'i>, receipts: &ValidatedSummaries<'_, 'i>,
     ) -> Result<(PreparedFunction<'a, 'i>, Option<Self>), String> {
         let origin = prepared.origin.as_ref().ok_or("guarded receipts require an executable proof origin")?;
-        if !std::ptr::eq(origin.bytes, receipts.bytes) || !std::ptr::eq(prepared.readonly, receipts.image) {
+        if !Arc::ptr_eq(&origin.receipts, &receipts.identity) {
             return Err("guarded receipts were bound to a different proof image or mapping".into());
         }
         let contract = if prepared.frame.is_some() { FrameContract::AbiPrivateLocals } else { FrameContract::StrictFlatMemory };
@@ -245,13 +246,73 @@ impl GuardedCalls {
     }
 }
 
-/// Canonical IR for proof use, retaining the very ranges passed to discovery.
-/// A report-only PreparedModule cannot be converted into a proof using a
-/// replacement image, even if the replacement has the same address layout.
-pub struct CheckDiscovery<'a, 'i> {
+/// An immutable map from executable addresses and modes to bytes in one image.
+pub struct ExecutableMap<'i> {
+    image: &'i [u8],
+    spans: Vec<(Window<'i>, u8)>,
+}
+
+impl<'i> ExecutableMap<'i> {
+    /// Each span gives a starting address and the instruction alignment in bytes.
+    pub fn new(image: &'i [u8], spans: impl IntoIterator<Item = (Window<'i>, u8)>) -> Result<Self, String> {
+        let mut spans: Vec<_> = spans.into_iter().collect();
+        spans.sort_unstable_by_key(|(span, _)| span.address);
+        let mut previous = None;
+        for &(span, alignment) in &spans {
+            if span.bytes.is_empty() || !alignment.is_power_of_two()
+                || !span.address.pc.is_multiple_of(u64::from(alignment))
+                || !crate::project::is_backed_by(image, span.bytes)
+            {
+                return Err("invalid executable span".into());
+            }
+            if previous.is_some_and(|(context, end)| context == span.address.context && end > span.address.pc) {
+                return Err("overlapping executable spans in one execution mode".into());
+            }
+            let end = span.address.pc.checked_add(span.bytes.len() as u64).ok_or("executable span crosses the address space")?;
+            previous = Some((span.address.context, end));
+        }
+        Ok(Self { image, spans })
+    }
+
+    fn window(&self, address: Address) -> Option<&'i [u8]> {
+        let index = self.spans.partition_point(|(span, _)| span.address <= address).checked_sub(1)?;
+        let (span, alignment) = self.spans[index];
+        if address.context != span.address.context || !address.pc.is_multiple_of(u64::from(alignment)) { return None; }
+        let offset = usize::try_from(address.pc - span.address.pc).ok()?;
+        span.bytes.get(offset..).filter(|bytes| !bytes.is_empty())
+    }
+
+    fn matches_extent(&self, entry: Address, body: &[u8]) -> bool {
+        let Some(end) = entry.pc.checked_add(body.len() as u64) else { return false; };
+        if !self.window(entry).is_some_and(|bytes| bytes.as_ptr() == body.as_ptr()) {
+            return false;
+        }
+        // A receipt's ELF function extent can include literal pools or mode
+        // boundaries. Check every mapped fragment, not just the entry window;
+        // unmapped bytes are not decoded by this executable mapping.
+        self.spans.iter().all(|(span, _)| {
+            let start = span.address.pc.max(entry.pc);
+            let stop = (span.address.pc + span.bytes.len() as u64).min(end);
+            if start >= stop { return true; }
+            let bytes = (stop - start) as usize;
+            let mapped = (start - span.address.pc) as usize;
+            let original = (start - entry.pc) as usize;
+            std::ptr::eq(&span.bytes[mapped..mapped + bytes], &body[original..original + bytes])
+        })
+    }
+
+    fn decode(&self, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
+        self.window(address).map(|bytes| lifter.lift(Window { address, bytes })).transpose()
+    }
+}
+
+/// Canonical IR for proof use. All discovery and receipt checks use one executable
+/// mapping, lifter, and ABI.
+pub struct CheckDiscovery<'m, 'a, 'i> {
     body: Discovery,
     image: &'a ReadOnlyImage<'i>,
-    bytes: &'i [u8],
+    code: &'m ExecutableMap<'i>,
+    lifter: &'m dyn Lifter,
     abi: &'a Abi<'a>,
     observe_terminators: bool,
 }
@@ -265,16 +326,16 @@ pub struct CheckContract<'a> {
     pub registers: &'a [RegDesc],
 }
 
-impl<'a, 'i> CheckDiscovery<'a, 'i> {
+impl<'m, 'a, 'i> CheckDiscovery<'m, 'a, 'i> {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(entry: Address, abi: &'a Abi<'a>, image: &'a ReadOnlyImage<'i>, bytes: &'i [u8], limits: Limits,
-        decode: impl FnMut(Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
+    pub fn new(entry: Address, abi: &'a Abi<'a>, image: &'a ReadOnlyImage<'i>, code: &'m ExecutableMap<'i>, limits: Limits,
+        lifter: &'m dyn Lifter, resolver: Option<&mut dyn IndirectResolver>,
         observe_terminators: bool) -> Result<Self, String> {
-        if !image.ranges().iter().all(|(_,span)|crate::project::is_backed_by(bytes,span)) {
+        if !image.ranges().iter().all(|(_,span)|crate::project::is_backed_by(code.image, span)) {
             return Err("discovery immutable ranges must be slices of the proof image".into());
         }
-        let body = discover_for_check(entry, abi, image.ranges(), limits, decode, resolver, observe_terminators)?;
-        Ok(Self { body, image, bytes, abi, observe_terminators })
+        let body = discover_for_check(entry, abi, image.ranges(), limits, |at| code.decode(at, lifter), resolver, observe_terminators)?;
+        Ok(Self { body, image, code, lifter, abi, observe_terminators })
     }
 
     pub fn discovery(&self) -> &Discovery { &self.body }
@@ -282,22 +343,23 @@ impl<'a, 'i> CheckDiscovery<'a, 'i> {
     /// With a register bank, replace every output not established by a receipt
     /// with a known machine value or havoc. An empty bank keeps the ABI projection.
     /// A nonempty bank requires discovery with terminator observation enabled.
-    pub fn proof_function<'m>(&'m self, entry: Address, limit: usize,
-        validated: Option<&ValidatedSummaries<'m, 'i>>, contract: CheckContract<'_>, mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>)
-        -> Result<DiscoveredProof<'m,'a,'i>, String> {
+    pub fn proof_function<'s>(&'s self, entry: Address, limit: usize,
+        validated: Option<&ValidatedSummaries<'s, 'i>>, contract: CheckContract<'_>)
+        -> Result<DiscoveredProof<'s,'a,'i>, String> {
         let CheckContract { frame, ordinary_ram, registers } = contract;
         if !registers.is_empty() && !self.observe_terminators {
             return Err("register proofs require discovery with terminator observation enabled".into());
         }
         let abi = self.abi;
         let bound = if let Some(set) = validated {
-            if !std::ptr::eq(self.bytes, set.bytes) || !std::ptr::eq(self.image, set.image) {
+            if !std::ptr::eq(self.code.image, set.bytes) || !std::ptr::eq(self.image, set.image) {
                 return Err("validated receipts were bound to a different proof image or mapping".into());
             }
+            set.bound.check_executable(self.code.image, abi, |at, body| self.code.matches_extent(at, body))?;
             Some(set.bound)
         } else { None };
         let support = support_inputs_with_outputs(&self.body, abi, frame, bound, registers, |roots, limits|
-            discover(roots, abi, self.image.ranges(), limits, &mut decode, None));
+            discover(roots, abi, self.image.ranges(), limits, |at| self.code.decode(at, self.lifter), None));
         // Check can observe registers outside the ABI result set, at any block.
         let module = prepare_module_with_observation(&self.body, abi, frame, IrView::Canonical, bound, support, true)?;
         let source = module.provenance.get(&entry).cloned().ok_or("missing proof provenance")?;
@@ -308,9 +370,9 @@ impl<'a, 'i> CheckDiscovery<'a, 'i> {
             let function = functions.remove(&entry).ok_or("prepared module lost the function")?;
             (PreparedFunction::new(Cow::Owned(function), self.image, None, ordinary_ram)?, module.summary)
         };
-        if validated.is_some() {
+        if let Some(validated) = validated {
             proof.origin = Some(Box::new(ProofOrigin {
-                bytes: self.bytes, abi, provenance: source.clone(), guarded_subject: None,
+                receipts: validated.identity.clone(), abi, provenance: source.clone(), guarded_subject: None,
             }));
         }
         Ok((proof, source, log))
@@ -584,24 +646,18 @@ mod tests {
 
     #[test]
     fn register_proof_rejects_discovery_without_terminator_observation() -> Result<(), String> {
-        use arch_common::{Lifter, Window};
+        use arch_common::Lifter;
 
         let entry = Address { context: arch_gba::THUMB, pc: 0x0800_0000 };
         let bytes = [0x70, 0x47]; // bx lr
         let ranges = [(entry.pc, bytes.as_slice())];
         let image = ReadOnlyImage::new(&ranges)?;
-        let decode = |address| {
-            if address == entry {
-                arch_gba::Gba.lift(Window { address, bytes: &bytes }).map(Some)
-            } else {
-                Ok(None)
-            }
-        };
-        let discovery = CheckDiscovery::new(entry, &arch_gba::AAPCS, &image, &bytes,
-            Limits::default(), decode, None, false)?;
+        let code = ExecutableMap::new(&bytes, [(Window { address: entry, bytes: &bytes }, 2)])?;
+        let discovery = CheckDiscovery::new(entry, &arch_gba::AAPCS, &image, &code,
+            Limits::default(), &arch_gba::Gba, None, false)?;
         let registers = [arch_gba::Gba.register(ir_core::ast::RegId(0)).ok_or("missing r0")?];
         let contract = CheckContract { frame: FrameContract::StrictFlatMemory, ordinary_ram: false, registers: &registers };
-        let err = discovery.proof_function(entry, 1, None, contract, decode)
+        let err = discovery.proof_function(entry, 1, None, contract)
             .err().ok_or("accepted a register proof without terminator observation")?;
         assert_eq!(err, "register proofs require discovery with terminator observation enabled");
         Ok(())
