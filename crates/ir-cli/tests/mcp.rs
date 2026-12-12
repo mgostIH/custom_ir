@@ -308,6 +308,13 @@ fn why_indirect_site_uses_only_bound_index_and_matches_cli() {
         assert_tool_bytes(&tool, &cli);
         if format == "json" { assert_eq!(cli, report); }
     }
+    for format in ["json", "text"] {
+        let cli = cli_output(&["why","--indirect-site","--index",index,"--site","0x401180","--format",format]);
+        let args = json!({"kind":"indirect_site","site":"0x401180","format":format});
+        assert_tool_bytes(&client.tool("explain_why", args, false), &cli);
+    }
+    let bad = client.request("tools/call", json!({"name":"explain_why","arguments":{"kind":"indirect_site","site":block}}));
+    assert_eq!(bad["error"]["code"], -32602);
     client.finish();
 }
 
@@ -414,7 +421,10 @@ fn function_tools_accept_exactly_one_nonempty_selector_name() {
         assert_eq!(schema["additionalProperties"], false);
         let mut alternatives = vec![json!({"required":[primary]}), json!({"required":[alias]})];
         if name.starts_with("check_") { alternatives.push(json!({"required":["ir"]})); }
-        assert_eq!(schema["oneOf"], json!(alternatives));
+        if name == "explain_why" {
+            assert_eq!(schema["oneOf"][2]["properties"]["kind"]["const"], "indirect_site");
+            assert_eq!(schema["oneOf"][2]["required"], json!(["site"]));
+        } else { assert_eq!(schema["oneOf"], json!(alternatives)); }
         assert_eq!(schema["required"], match name {
             "slice_function" => json!(["direction", "seed"]),
             "specialize_function" => json!(["regs"]),

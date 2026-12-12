@@ -5,6 +5,10 @@ use ir_core::{ast::{ContextId, Op}, provenance::{Provenance, Site, SourceInst}, 
 fn at(pc: u64) -> Address { Address { context: ContextId(0), pc } }
 
 fn local(owner: Address, text: &str, _image: &ReadOnlyImage<'_>) -> Result<CatalogEntry, String> {
+    local_abi(owner, text, &arch_x86::WIN64)
+}
+
+fn local_abi(owner: Address, text: &str, abi: &Abi<'_>) -> Result<CatalogEntry, String> {
     let body = parse(&format!("fn @local() -> () {{ entry: {text} }}"))?;
     let mut sources = Provenance::new();
     for (i, b) in body.blocks.iter().enumerate() {
@@ -17,7 +21,7 @@ fn local(owner: Address, text: &str, _image: &ReadOnlyImage<'_>) -> Result<Catal
         }
     }
     let mut item = CatalogEntry::new(owner, String::new());
-    item.flow = flow::collect(&body, &arch_x86::WIN64, FrameContract::AbiPrivateLocals, &sources);
+    item.flow = flow::collect(&body, abi, FrameContract::AbiPrivateLocals, &sources);
     Ok(item)
 }
 
@@ -1237,7 +1241,12 @@ fn private_reload_requires_an_intact_word_before_escape() -> Result<(), String> 
 #[test]
 fn loop_cursor_keeps_all_published_elements_of_the_same_stride() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
-    for (op, expected) in [("add", vec![0x4000, 0x5000]), ("sub", vec![0x4000])] {
+    for (op, clear, expected) in [
+        ("add", 128, vec![0x4000, 0x5000]),
+        ("sub", 128, vec![0x4000, 0x6000]),
+        ("add", 16, vec![]),
+        ("sub", -8, vec![]),
+    ] {
         let catalog = [
             local(at(1), "
                 %p: bv64 = read_reg[1, bv64]
@@ -1248,9 +1257,16 @@ fn loop_cursor_keeps_all_published_elements_of_the_same_stride() -> Result<(), S
                 write_mem[bv64, le, align=1] %base, %p
                 write_mem[bv64, le, align=1] %q, 0x5000:bv64
                 write_mem[bv64, le, align=1] %slot, %q
+                %r: bv64 = read_reg[8, bv64]
+                %prior: bv64 = sub %base, 8:bv64
+                write_mem[bv64, le, align=1] %r, 0x6000:bv64
+                write_mem[bv64, le, align=1] %prior, %r
                 ret", &image)?,
             local(at(2), &format!("
                 %start: bv64 = read_mem[bv64, le, align=1] 0x2000:bv64
+                write_reg[1, bv64] %start
+                call 0:bv32, 3:bv64, begin
+              begin:
                 jump scan(%start)
               scan(%p: bv64):
                 %element: bv64 = read_mem[bv64, le, align=1] %p
@@ -1261,9 +1277,14 @@ fn loop_cursor_keeps_all_published_elements_of_the_same_stride() -> Result<(), S
               done:
                 write_reg[0, bv64] %table
                 ret"), &image)?,
+            local(at(3), &format!("
+                %p: bv64 = read_reg[1, bv64]
+                %slot: bv64 = add %p, {}:bv64
+                write_mem[bv64, le, align=1] %slot, 0:bv64
+                ret", clear as i64 as u64), &image)?,
         ];
         let found = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(2));
-        assert_eq!(found.into_keys().collect::<Vec<_>>(), expected);
+        assert_eq!(found.into_keys().collect::<Vec<_>>(), expected, "{op} clear {clear}");
     }
     Ok(())
 }
@@ -1273,9 +1294,27 @@ fn registered_descriptor_lookup_requires_the_same_cell() -> Result<(), String> {
     let words = [0u64, 0x100].map(u64::to_le_bytes).concat();
     let spans = [(0x4000, words.as_slice())];
     let image = ReadOnlyImage::new(&spans)?;
-    for (cell, expected) in [(0x2000, true), (0x2010, false)] {
+    let alternative = "%flag: bv1 = read_reg[9, bv1]
+                br_if %flag, install, registered
+              install:
+                %receiver: bv64 = read_reg[1, bv64]
+                write_mem[bv64, le, align=1] %receiver, 0x4000:bv64
+                %other: bv64 = read_mem[bv64, le, align=1] %receiver
+                write_reg[0, bv64] %other
+                ret
+              registered:";
+    for (cell, branch, before, after, expected) in [
+        (0x2000, "", "", "", true),
+        (0x2010, "", "", "", false),
+        (0x2000, alternative, "", "", true),
+        (0x2010, alternative, "", "", false),
+        (0x2000, "", "write_mem[bv64, le, align=1] %address, 0:bv64", "", false),
+        (0x2000, "", "write_mem[bv8, le, align=1] 0x400f:bv64, 0:bv8", "", false),
+        (0x2000, "", "write_mem[bv8, le, align=1] 0x4010:bv64, 0:bv8", "", true),
+        (0x2000, "", "", "write_mem[bv64, le, align=1] %address, 0:bv64", true),
+    ] {
         let catalog = [
-            local(at(1), "
+            local(at(1), &format!("
                 write_reg[1, bv64] 0x4000:bv64
                 call 0:bv32, 2:bv64, lookup
               lookup:
@@ -1283,13 +1322,16 @@ fn registered_descriptor_lookup_requires_the_same_cell() -> Result<(), String> {
               use:
                 %desc: bv64 = read_reg[0, bv64]
                 %address: bv64 = add %desc, 8:bv64
+                {before}
                 %callback: bv64 = read_mem[bv64, le, align=1] %address
+                {after}
                 call 0:bv32, %callback, done
-              done: ret", &image)?,
+              done: ret"), &image)?,
             local(at(2), "%p: bv64 = read_reg[1, bv64]
                 write_mem[bv64, le, align=1] 0x2000:bv64, %p
                 ret", &image)?,
-            local(at(3), &format!("%p: bv64 = read_mem[bv64, le, align=1] {cell}:bv64
+            local(at(3), &format!("{branch}
+                %p: bv64 = read_mem[bv64, le, align=1] {cell}:bv64
                 write_reg[0, bv64] %p
                 ret"), &image)?,
         ];
@@ -1304,10 +1346,10 @@ fn registered_descriptor_lookup_requires_the_same_cell() -> Result<(), String> {
         resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default());
         let row = &joined.records[&at(1)][0];
         if expected {
-            assert_eq!(row.completeness, Completeness::Corroborated);
+            assert_eq!(row.completeness, Completeness::Corroborated, "{branch} {before} {after}");
             assert_eq!(row.targets, [at(0x100).into()]);
         } else {
-            assert_eq!(row.completeness, Completeness::Open);
+            assert_eq!(row.completeness, Completeness::Open, "{branch} {before} {after}");
             assert!(row.targets.is_empty());
         }
     }
@@ -1317,7 +1359,14 @@ fn registered_descriptor_lookup_requires_the_same_cell() -> Result<(), String> {
 #[test]
 fn result_publication_before_a_shared_exit_keeps_sibling_fields_distinct() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
-    for (offset, expected) in [(16, vec![0x5000]), (15, vec![])] {
+    for (offset, displacement, suffix, expected) in [
+        (16, 0, "", vec![0x5000]),
+        (15, 0, "", vec![]),
+        (16, 16, "", vec![0x6000]),
+        (16, 16, "%v: bv64 = add %p, 16:bv64\nwrite_mem[bv8, le, align=1] %v, 0:bv8", vec![]),
+        (16, 0, "%callback: bv64 = read_reg[9, bv64]\ncall 0:bv32, %callback, next\nnext:", vec![]),
+        (16, 0, "call 0:bv32, 77:bv64, next\nnext:", vec![]),
+    ] {
         let catalog = [
             local(at(1), &format!("
                 call 0:bv32, 99:bv64, stamp
@@ -1334,6 +1383,7 @@ fn result_publication_before_a_shared_exit_keeps_sibling_fields_distinct() -> Re
                 write_mem[bv64, le, align=1] %child, %p
                 %other: bv64 = add %parent, {offset}:bv64
                 write_mem[bv8, le, align=1] %other, 0:bv8
+                {suffix}
                 jump exit
               exit: ret"), &image)?,
             local(at(2), "ret", &image)?,
@@ -1341,6 +1391,8 @@ fn result_publication_before_a_shared_exit_keeps_sibling_fields_distinct() -> Re
               init:
                 %p: bv64 = read_reg[0, bv64]
                 write_mem[bv64, le, align=1] %p, 0x5000:bv64
+                %vptr: bv64 = add %p, 16:bv64
+                write_mem[bv64, le, align=1] %vptr, 0x6000:bv64
                 write_reg[0, bv64] %p
                 ret", &image)?,
         ];
@@ -1352,10 +1404,13 @@ fn result_publication_before_a_shared_exit_keeps_sibling_fields_distinct() -> Re
         world.members.insert(at(2), vec![stamp]);
         world.anchors.insert(stamp.table, vec![stamp]);
         let d = Demand::new(at(2), At::end(BlockId(0)), Path::new(Base::Entry(world.this)))
-            .prepend(0).and_then(|d| d.prepend(8)).expect("child vptr");
+            .prepend(displacement).and_then(|d| d.prepend(8)).expect("child vptr");
         let mut work = Work::new(MAX_SITE_WORK);
         world.providers(d, &mut work).expect("bounded");
-        assert_eq!(work.tables.into_keys().collect::<Vec<_>>(), expected);
+        if expected.is_empty() {
+            assert_eq!(work.stop.expect("join frontier").field, Some(8));
+        }
+        assert_eq!(work.tables.into_keys().collect::<Vec<_>>(), expected, "{suffix}");
     }
     Ok(())
 }
@@ -1394,5 +1449,131 @@ fn return_cell_needs_both_call_provenance_and_exact_frame_floor() -> Result<(), 
         let got = returned(&test_world(&[item], &image, &BTreeMap::new()), at(1));
         assert_eq!(got.contains_key(&0x4000), admitted, "{distance} {value} {same}");
     }
+    Ok(())
+}
+
+#[test]
+fn wrapped_native_registration_write_supersedes_low_address() -> Result<(), String> {
+    let abi = Abi { pointer_width: Width::B32, ..arch_x86::WIN64 };
+    let image = ReadOnlyImage::new(&[])?;
+    let catalog = [local_abi(at(1), "
+        write_mem[bv32, le, align=1] 0x20:bv32, 0x4000:bv32
+        %alias: bv32 = add 0xfffffff0:bv32, 0x30:bv32
+        write_mem[bv32, le, align=1] %alias, 0x5000:bv32
+        %cell: bv32 = read_mem[bv32, le, align=1] 0x20:bv32
+        write_reg[0, bv32] %cell
+        ret", &abi)?];
+    let prefixes = BTreeMap::new();
+    let mut world = test_world(&catalog, &image, &prefixes);
+    world.width = Width::B32;
+    assert_eq!(returned(&world, at(1)).into_keys().collect::<Vec<_>>(), [0x5000]);
+    Ok(())
+}
+
+#[test]
+fn wrapped_native_floor_cannot_preserve_a_spill() -> Result<(), String> {
+    let abi = Abi { pointer_width: Width::B32, call_return_stack_adjust: 0, call_stack_home: 0, ..arch_x86::WIN64 };
+    for (step, intact) in [(0xfffffff0_u32, true), (0x80000000, false)] {
+        let item = local_abi(at(1), &format!("
+            %sp: bv32 = read_reg[4, bv32]
+            %slot: bv32 = sub %sp, 16:bv32
+            write_mem[bv32, le, align=1] %slot, 0x4000:bv32
+            %half: bv32 = add %sp, {step}:bv32
+            %floor: bv32 = add %half, {step}:bv32
+            write_reg[4, bv32] %floor
+            call 0:bv32, 2:bv32, after
+          after:
+            %v: bv32 = read_mem[bv32, le, align=1] %slot
+            write_reg[0, bv32] %v
+            ret"), &abi)?;
+        assert_eq!(item.flow.expect("slice").results.iter().any(|(_, _, v)| v.base == Base::Static(0x4000)), intact);
+    }
+    Ok(())
+}
+
+#[test]
+fn reconstructed_stack_bits_escape_as_a_pointer() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let mut assemble = String::from("%p1: bv1 = extract[0, bv1] %slot\n");
+    for n in 1..64 {
+        let next = n + 1;
+        assemble.push_str(&format!("%b{n}: bv1 = extract[{n}, bv1] %slot\n%p{next}: bv{next} = concat %b{n}, %p{n}\n"));
+    }
+    let item = local(at(1), &format!("
+        %sp: bv64 = read_reg[4, bv64]
+        %slot: bv64 = sub %sp, 16:bv64
+        %floor: bv64 = sub %sp, 72:bv64
+        write_mem[bv64, le, align=1] %slot, 0x4000:bv64
+        {assemble}
+        write_reg[1, bv64] %p64
+        write_reg[4, bv64] %floor
+        call 0:bv32, 2:bv64, after
+      after:
+        %v: bv64 = read_mem[bv64, le, align=1] %slot
+        write_reg[0, bv64] %v
+        ret"), &image)?;
+    assert!(!item.flow.expect("slice").results.iter().any(|(_, _, v)| v.base == Base::Static(0x4000)));
+    Ok(())
+}
+
+#[test]
+fn only_intervening_calls_expose_a_reload_to_home_writes() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for (path, intact) in [
+        ("jump use", true),
+        ("br_if %cond, use, invoke", true),
+        ("jump invoke", false),
+    ] {
+        let item = local(at(1), &format!("
+            %sp: bv64 = read_reg[4, bv64]
+            %slot: bv64 = sub %sp, 48:bv64
+            %floor: bv64 = sub %sp, 72:bv64
+            %cond: bv1 = read_reg[8, bv1]
+            write_mem[bv64, le, align=1] %slot, 0x4000:bv64
+            {path}
+          invoke:
+            write_reg[4, bv64] %floor
+            call 0:bv32, 2:bv64, other
+          other:
+            %late: bv64 = read_mem[bv64, le, align=1] %slot
+            write_reg[0, bv64] %late
+            ret
+          use:
+            %v: bv64 = read_mem[bv64, le, align=1] %slot
+            write_reg[4, bv64] %floor
+            call 0:bv32, 2:bv64, after
+          after:
+            write_reg[0, bv64] %v
+            ret"), &image)?;
+        assert_eq!(item.flow.expect("slice").results.iter().any(|(_, _, v)| v.base == Base::Static(0x4000)), intact);
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_stack_overwrite_reports_the_private_store_interval() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let catalog = [local(at(1), "
+        %sp: bv64 = read_reg[4, bv64]
+        %slot: bv64 = sub %sp, 16:bv64
+        %edge: bv64 = sub %sp, 9:bv64
+        write_mem[bv64, le, align=1] %slot, 0x4000:bv64
+        write_mem[bv8, le, align=1] %edge, 0:bv8
+        %v: bv64 = read_mem[bv64, le, align=1] %slot
+        call 0:bv32, %v, done
+      done: ret", &image)?];
+    let mut reader = collected();
+    let block = BlockId(0);
+    reader.sources.insert(block, at(1).into());
+    reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(ContextId(0))),
+        conditions: Default::default(), extension: None, origin: None });
+    let items = BTreeMap::from([(at(1), reader)]);
+    let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+        &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+    resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default());
+    let loss = FlowLoss::for_site(&joined.records[&at(1)][0], &joined.leaf_relays[&at(1)]).expect("frontier");
+    assert_eq!(loss.blocker, Blocker::PartialStackOverwrite);
+    assert_eq!(loss.stack_interval, Some((-9, -8)));
+    assert_eq!(loss.store, Some(at(5).into()));
     Ok(())
 }

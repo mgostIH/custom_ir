@@ -278,6 +278,11 @@ fn function_tool(name: &str, description: &str, primary: &str, properties: Value
         "description": format!("Printable function selector, at most {SELECTOR_BYTES} UTF-8 bytes.")});
     schema["properties"][alias] = schema["properties"][primary].clone();
     schema["oneOf"] = json!([{"required": [primary]}, {"required": [alias]}]);
+    if name == "explain_why" {
+        schema["oneOf"].as_array_mut().expect("selector alternatives").push(json!({"required":["site"],
+            "properties":{"kind":{"const":"indirect_site"},"site":{"pattern":"^0x[0-9a-fA-F]+$"}},
+            "not":{"anyOf":[{"required":["target"]},{"required":["selector"]}]}}));
+    }
     definition
 }
 
@@ -354,7 +359,7 @@ fn tools(writable: bool) -> Value {
                 "require_reachable": boolean, "format": format, "ram": boolean, "private_stack": boolean,
                 "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
             }), &["observation"]),
-        function_tool("explain_why", "Explain a decision in the startup image or an indirect site in the startup index (site: bbN or 0xPC).",
+        function_tool("explain_why", "Explain a decision in the startup image or an indirect site in the startup index. A unique indirect_site 0xPC needs no selector. For bbN and all other queries:",
             "target", json!({
                 "kind": {"type": "string", "enum": ["guarded_return", "l3_projection", "smt_proof", "indirect_site"]},
                 "site": string, "value": string, "format": format, "ram": boolean, "private_stack": boolean,
@@ -745,8 +750,8 @@ impl Challenge {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Why {
-    #[serde(alias = "selector")]
-    target: String,
+    #[serde(default, alias = "selector", deserialize_with = "present_string")]
+    target: Option<String>,
     kind: String,
     #[serde(default, deserialize_with = "present_string")]
     site: Option<String>,
@@ -966,20 +971,24 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         "explain_why" => {
             let Why { target, kind, site, value, format, ram, private_stack,
                 assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr } = parse(arguments)?;
-            selector(&target)?;
+            if let Some(target) = &target { selector(target)?; }
             if let Some(site) = &site { selector(site)?; }
             if let Some(value) = &value { selector(value)?; }
             let request = why::Request { kind: why::Kind::parse(&kind).map_err(invalid)?,
                 site: site.as_deref(), value: value.as_deref() };
             request.validate().map_err(invalid)?;
+            if target.is_none() && !(matches!(request.kind, why::Kind::IndirectSite)
+                && request.site.is_some_and(|s| s.starts_with("0x"))) {
+                return Err(invalid("a function selector is required except for an indirect site PC"));
+            }
             let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
             let report = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
                 active.as_mut().ok_or_else(|| "indirect-site requires a startup index".to_owned())
-                    .and_then(|active| why::indirect::report(&mut active.session, Some(&target),
+                    .and_then(|active| why::indirect::report(&mut active.session, target.as_deref(),
                         request.site.expect("validated site")))
             } else {
                 bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
-                    .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), &target, request, settings))
+                    .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), target.as_deref(), request, settings))
             };
             report.and_then(|report| why::write(&mut out, &report, format))
         }

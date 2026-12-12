@@ -142,12 +142,12 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         return write(out, &indirect::report(session, target, request.site.expect("validated site"))?, format);
     }
     input.run(|image, target, settings, format| {
-        write(out, &bound(image, session.as_mut(), target, request, settings)?, format)
+        write(out, &bound(image, session.as_mut(), Some(target), request, settings)?, format)
     })
 }
 
 pub(crate) fn bound(
-    image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>, target: &str,
+    image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>, target: Option<&str>,
     request: Request<'_>, settings: BoundOptions,
 ) -> Result<Value, String> {
     request.validate()?;
@@ -155,8 +155,9 @@ pub(crate) fn bound(
         image.image.check_index(session.header())?;
     }
     if matches!(request.kind, Kind::IndirectSite) {
-        return indirect::report(session.ok_or("indirect-site requires --index")?, Some(target), request.site.expect("validated site"));
+        return indirect::report(session.ok_or("indirect-site requires --index")?, target, request.site.expect("validated site"));
     }
+    let target = target.ok_or("why requires a function selector")?;
     if matches!(request.kind, Kind::L3) {
         return l3_report(image, session, target, request.site, &settings);
     }

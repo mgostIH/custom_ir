@@ -16,6 +16,7 @@ pub enum Blocker {
     MissingCallerBinding, IncompatibleBranchAlternatives, LoopCarriedSummary,
     InterveningCallClobber, UnresolvedParentIdentity, UnmatchedContainerPublication,
     MutableRegistrationLookup, UnvalidatedTablePrefix, ExternalBoundary, BudgetExhausted,
+    PartialStackOverwrite,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -57,9 +58,14 @@ impl Path {
         Self { base, offset: 0, index: Subscript::default(), conditions: Conditions::default() }
     }
 
-    pub fn shift(mut self, by: i64) -> Option<Self> {
+    pub fn shift(mut self, by: i64, width: Width) -> Option<Self> {
         if let Base::Static(base) = self.base {
-            self.base = Base::Static(base.checked_add_signed(by)?);
+            // Static coordinates name native addresses, not host integers.
+            self.base = Base::Static(if width == Width::B32 {
+                u64::from((base as u32).wrapping_add(by as u32))
+            } else { base.checked_add_signed(by)? });
+        } else if width == Width::B32 {
+            self.offset = i64::from((self.offset as i32).wrapping_add(by as i32));
         } else {
             self.offset = self.offset.checked_add(by)?;
         }
@@ -89,6 +95,7 @@ pub struct Block {
     pub arguments: Vec<(RegId, Path)>,
     pub target: Option<Path>,
     pub target_loss: Option<(Blocker, At)>,
+    pub indirect_call: bool,
     first_escape: usize,
 }
 
@@ -105,6 +112,7 @@ pub struct Body {
     pub reads: BTreeMap<At, (Path, Access)>,
     pub exits: Vec<BlockId>,
     pub results: Vec<(BlockId, RegId, Path)>,
+    pub partial_writes: BTreeMap<At, (Option<Address>, Interval)>,
 }
 
 impl Body {
@@ -141,7 +149,7 @@ enum Sp { Unreached, Exact(i64), Unknown }
 struct Stack {
     entry: Vec<Sp>,
     reads: BTreeMap<ValueId, (usize, i64)>,
-    outgoing: Exposures,
+    outgoing: Vec<Exposures>,
     // First unbounded escape in each block. Zero on entry if any path
     // has already exposed an address. Never guess a pointee size.
     exposed: Vec<usize>,
@@ -152,7 +160,8 @@ impl Stack {
         let abi = trace.abi;
         let n = trace.f.blocks.len();
         let mut stack = Self {
-            entry: vec![Sp::Unreached; n], reads: BTreeMap::new(), outgoing: Exposures::default(),
+            entry: vec![Sp::Unreached; n], reads: BTreeMap::new(),
+            outgoing: (0..n).map(|_| Exposures::default()).collect(),
             exposed: vec![usize::MAX; n],
         };
         // A forwarded SSA parameter is an equation, not an escape.
@@ -200,7 +209,9 @@ impl Stack {
         while let Some(i) = pending.pop() {
             for &(dest, delta) in &users[i] {
                 let output = match (stack.entry[i], delta) {
-                    (Sp::Exact(n), Some(delta)) => n.checked_add(delta).map_or(Sp::Unknown, Sp::Exact),
+                    (Sp::Exact(n), Some(delta)) => n.checked_add(delta)
+                        .filter(|&v| abi.pointer_width != Width::B32 || i32::try_from(v).is_ok())
+                        .map_or(Sp::Unknown, Sp::Exact),
                     _ => Sp::Unknown,
                 };
                 let old = stack.entry[dest];
@@ -213,18 +224,7 @@ impl Stack {
         // with no explicit address argument, the callee can return a
         // pointer into its home area. A conflicting join loses the proof.
         if abi.call_stack_home != 0 {
-            for &id in order {
-                let term = &trace.f.blocks[id.0 as usize].term;
-                if !matches!(term, Term::Call { .. }) { continue; }
-                let next = term.edges().next()?.block;
-                let Sp::Exact(sp) = stack.entry[next.0 as usize] else {
-                    stack.exposed[id.0 as usize] = trace.f.blocks[id.0 as usize].insts.len();
-                    stack.exposed[next.0 as usize] = 0;
-                    continue;
-                };
-                stack.outgoing.extend(Interval::new(sp, abi.call_stack_home, abi.pointer_width)?);
-            }
-            stack.outgoing.finish();
+            stack.home_exposures(trace, order)?;
         }
         stack.escapes(trace, order)?;
         Some(stack)
@@ -262,7 +262,11 @@ impl Stack {
     }
 
     fn private(&self, abi: &Abi<'_>, at: At, region: Interval) -> Result<(), Blocker> {
-        if self.outgoing.intersects(region) { return Err(Blocker::StackEscapeVeto); }
+        if self.outgoing[at.block.0 as usize].intersects(region) { return Err(Blocker::StackEscapeVeto); }
+        self.bounded(abi, at, region)
+    }
+
+    fn bounded(&self, abi: &Abi<'_>, at: At, region: Interval) -> Result<(), Blocker> {
         if at.index >= self.exposed[at.block.0 as usize] { return Err(Blocker::UnknownStackExtent); }
         Self::frame_region(abi, region).then_some(()).ok_or(Blocker::UnknownStackExtent)
     }
@@ -418,7 +422,7 @@ impl Slice<'_, '_> {
             (Op::ReadMem(access), [address]) => {
                 if access.endian != Endian::Little || access.width != width { return None; }
                 if let Some(stack) = self.stack && let Some(region) = stack.interval(t, address, width) {
-                    if let Err(reason) = stack.private(t.abi, at, region) {
+                    if let Err(reason) = stack.bounded(t.abi, at, region) {
                         self.loss = Some((reason, at));
                         return None;
                     }
@@ -438,7 +442,7 @@ impl Slice<'_, '_> {
                 let shift = 64 - width.bits();
                 let delta = ((k.low_u64() << shift) as i64) >> shift;
                 let delta = if matches!(inst.op, Op::Binary(Binary::Sub) | Op::Sbb) { delta.checked_neg()? } else { delta };
-                self.operand(base, block, depth - 1, false)?.shift(delta)
+                self.operand(base, block, depth - 1, false)?.shift(delta, width)
             }
             _ => None,
         }
@@ -539,9 +543,19 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
         if let Term::Call { target, .. } | Term::IndirectJump { target, .. } = &b.term {
             block.callee = destination(&b.term);
             if block.callee.is_none() {
+                block.indirect_call = matches!(b.term, Term::Call { .. });
                 slice.loss = None;
                 block.target = slice.operand(target, id, 24, false);
                 if block.target.is_none() { block.target_loss = slice.loss; }
+                if let Some((Blocker::PartialStackOverwrite, at)) = block.target_loss {
+                    let inst = &f.blocks[at.block.0 as usize].insts[at.index];
+                    let Op::WriteMem(access) = inst.op else { unreachable!("stack overwrite") };
+                    let region = stack.as_ref()?.interval(&trace, &inst.args[0], access.width)?;
+                    let source = sources.get(&Site::Inst(at.block, at.index)).and_then(|bundle| match bundle.as_ref() {
+                        [single] => Some(single.address), _ => None,
+                    });
+                    out.partial_writes.insert(at, (source, region));
+                }
             }
             if block.callee.is_some() {
                 for &reg in abi.args {

@@ -4,7 +4,8 @@
 use super::*;
 
 impl World<'_, '_, '_> {
-    pub(super) fn publishes(&self, stamp: Anchor, put: Writer, field: i64, payload: Base, work: &mut Work) -> Option<bool> {
+    pub(super) fn publishes(&self, stamp: Anchor, put: Writer, field: i64, payload: Base,
+        displacement: i64, work: &mut Work) -> Option<bool> {
         let owner = put.owner;
         let body = self.bodies[&owner].0;
         let parent = stamp.object.base;
@@ -22,7 +23,7 @@ impl World<'_, '_, '_> {
                 if addr.index.stride != 0 { return Some(false); }
                 if overlap(addr.offset, write.access.width.bits(), 0, self.width.bits()) {
                     if (At { index: write.index, ..at }) != stamp.writer.at { return Some(false); }
-                    return self.clean_suffix(put, parent, field, payload, work);
+                    return self.clean_suffix(put, [(parent, 0), (parent, field), (payload, displacement)], work);
                 }
             }
             let [prev] = block.predecessors.as_slice() else { return Some(false) };
@@ -34,17 +35,18 @@ impl World<'_, '_, '_> {
         }
     }
 
-    fn clean_suffix(&self, put: Writer, parent: Base, field: i64, payload: Base, work: &mut Work) -> Option<bool> {
+    fn clean_suffix(&self, put: Writer, cells: [(Base, i64); 3], work: &mut Work) -> Option<bool> {
         let body = self.bodies[&put.owner].0;
         let mut pending = body.exits.clone();
         let mut seen = BTreeSet::new();
-        let cells = [(parent, 0), (parent, field), (payload, 0)];
+        let [(parent, _), _, (payload, _)] = cells;
         'path: while let Some(id) = pending.pop() {
             if !seen.insert(id) { continue; }
             let block = &body.blocks[id.0 as usize];
             work.charge(1 + block.stores.len() + block.predecessors.len())?;
-            if block.clobber.is_some() { continue; }
-            if block.callee.is_some() {
+            if block.clobber.is_some() || block.indirect_call { continue; }
+            if let Some(callee) = block.callee {
+                if !self.bodies.contains_key(&callee) { continue; }
                 for (root, offset) in cells {
                     if !matches!(self.coordinate(block, root, offset, work)?, Probe::Clear) { continue 'path; }
                 }

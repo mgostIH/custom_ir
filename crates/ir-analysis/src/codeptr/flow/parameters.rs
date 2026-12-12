@@ -53,7 +53,7 @@ impl Slice<'_, '_> {
             if stride == 0 || !stride.is_multiple_of(t.abi.pointer_width.bits() / 8) { return None; }
             let last = 15;
             // Normalize descending traversals to the same increasing lattice.
-            if delta < 0 { result = result.shift(delta * i64::from(last))?; }
+            if delta < 0 { result = result.shift(delta * i64::from(last), t.abi.pointer_width)?; }
             result.index = Subscript { stride, last };
         }
         Some(result)

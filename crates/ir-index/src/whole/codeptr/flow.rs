@@ -334,7 +334,7 @@ impl World<'_, '_, '_> {
         let call = &self.bodies.get(&caller)?.0.blocks[block.0 as usize];
         if call.callee != Some(d.owner) { return None; }
         if self.bodies[&caller].1.unmodeled_here { return None; }
-        d.value = Path { index: d.value.index, ..call.argument(register)?.shift(d.value.offset)? };
+        d.value = Path { index: d.value.index, ..call.argument(register)?.shift(d.value.offset, self.width)? };
         d.owner = caller;
         d.observe(At::end(block));
         Some(d)
@@ -408,7 +408,7 @@ impl World<'_, '_, '_> {
             // The result is the caller's actual, not a fresh object.
             // Restart at the dereference, not the call. Only paths with
             // no later overwrite reach the ordinary call-write probe.
-            let Some(value) = place.offset.checked_add(d.value.offset).and_then(|n| actual.shift(n)) else { return Some(()) };
+            let Some(value) = place.offset.checked_add(d.value.offset).and_then(|n| actual.shift(n, self.width)) else { return Some(()) };
             if d.count != 0 && !self.ordered(d.owner, At::end(block), d.at, work)? { return Some(()); }
             work.push(Demand { value: Path { index: d.value.index, ..value }, proof: next.proof, ..d })?;
         } else {
@@ -425,7 +425,7 @@ impl World<'_, '_, '_> {
             }
             for &(exit, result, path) in &body.results {
                 if reg != result { continue; }
-                if let Some(value) = path.shift(d.value.offset) {
+                if let Some(value) = path.shift(d.value.offset, self.width) {
                     let value = Path { index: d.value.index, ..value };
                     work.push(Demand { at: At::end(exit), value, ..next })?;
                 }
@@ -517,6 +517,8 @@ impl World<'_, '_, '_> {
         let owner = anchor.writer.owner;
         let body = self.bodies[&owner].0;
         self.initial_children(d, anchor, offset, work)?;
+        let mut parent = Demand { owner, value: anchor.object, ..d };
+        parent.fields[0] = offset;
         #[derive(Clone, Copy)]
         enum Write {
             Store(Writer, Path),
@@ -532,7 +534,7 @@ impl World<'_, '_, '_> {
                 for store in b.stores.iter().rev() {
                     let Some(address) = store.address else {
                         if body.disjoint_local(store, anchor.object.base) { continue; }
-                        work.stop(Demand { owner, value: Path { offset, ..anchor.object }, ..d }, At { block: id, index: store.index },
+                        work.stop(parent, At { block: id, index: store.index },
                             store.address_loss.unwrap_or(Blocker::UnknownAddressStore))?;
                         continue 'exit;
                     };
@@ -541,11 +543,8 @@ impl World<'_, '_, '_> {
                     if overlap(0, self.width.bits(), address.offset, store.access.width.bits()) {
                         if at != anchor.writer.at { continue 'exit; }
                         let Some(write) = child else { continue 'exit };
-                        let mut next = d;
-                        next.owner = owner;
+                        let mut next = parent;
                         next.at = At::end(exit);
-                        next.value = anchor.object;
-                        next.fields[0] = offset;
                         next.observations.fill(None);
                         next.observations[1] = Some((owner, next.depth, next.at));
                         match write {
@@ -573,12 +572,16 @@ impl World<'_, '_, '_> {
                 // it choose an arm inconsistent with the parent.
                 let [prev] = b.predecessors.as_slice() else {
                     if !b.predecessors.is_empty() {
-                        work.stop(Demand { owner, value: Path { offset, ..anchor.object }, ..d }, At::end(id), Blocker::IncompatibleBranchAlternatives)?;
+                        work.stop(parent, At::end(id), Blocker::IncompatibleBranchAlternatives)?;
                     }
                     continue 'exit;
                 };
                 id = *prev;
                 let call = &body.blocks[id.0 as usize];
+                if call.indirect_call || call.callee.is_some_and(|callee| !self.bodies.contains_key(&callee)) {
+                    work.stop(parent, At::end(id), Blocker::InterveningCallClobber)?;
+                    continue 'exit;
+                }
                 if call.callee.is_some() {
                     if !matches!(self.coordinate(call, anchor.object.base, 0, work)?, Probe::Clear) { continue 'exit; }
                     if child.is_none() {
@@ -597,6 +600,9 @@ impl World<'_, '_, '_> {
     fn read(&self, mut d: Demand, work: &mut Work) -> Option<()> {
         let body = self.bodies[&d.owner].0;
         let offset = d.value.offset.checked_add(d.fields[0])?;
+        if let Base::Static(base) = d.value.base && !Span::scalar(offset, self.width.bits()).fits(base, self.width) {
+            return work.stop(d, d.at, Blocker::UnknownAddressStore);
+        }
         let mut pending = vec![d.at];
         let mut visited = BTreeSet::new();
         let mut fallback = false;
@@ -623,6 +629,11 @@ impl World<'_, '_, '_> {
                     work.stop(d, At { index: store.index, ..at }, store.address_loss.unwrap_or(Blocker::UnknownAddressStore))?;
                     continue 'path;
                 };
+                if let Base::Static(base) = address.base
+                    && !Span::scalar(address.offset, store.access.width.bits()).fits(base, self.width) {
+                    work.stop(d, At { index: store.index, ..at }, Blocker::UnknownAddressStore)?;
+                    continue 'path;
+                }
                 let delta = match (d.value.base, address.base) {
                     (Base::Static(cell), Base::Static(other)) => i64::try_from(i128::from(other) - i128::from(cell)).ok(),
                     (a, b) if a == b => Some(address.offset),
@@ -740,6 +751,13 @@ impl World<'_, '_, '_> {
             match d.value.base {
                 Base::Static(table) => {
                     if table == 0 || !table.is_multiple_of(u64::from(self.width.bits()/8)) { continue; }
+                    // A lookup needs an actual registration path. Filter
+                    // before merging: an installation of the same address
+                    // is not a substitute for the publication witness.
+                    if let Some(offset) = work.lookup {
+                        if d.proof.registration.is_none() { continue; }
+                        if !self.initial_callback(start, table, offset, work)? { continue; }
+                    }
                     d.proof.installation = d.proof.writer.is_some_and(|writer| self.installation(writer, table));
                     work.tables.entry(table).and_modify(|proof| { proof.merge(d.proof); }).or_insert(d.proof);
                     if work.tables.len() > MAX_ALTERNATIVES { return work.limit("providers"); }
@@ -789,11 +807,13 @@ struct Work {
     limited_by: &'static str,
     stop: Option<Stop>,
     publications: usize,
+    lookup: Option<i64>,
 }
 
 impl Work {
     fn new(remaining: usize) -> Self {
-        Self { remaining, pending: Vec::new(), tables: BTreeMap::new(), limited_by: "work", stop: None, publications: 0 }
+        Self { remaining, pending: Vec::new(), tables: BTreeMap::new(), limited_by: "work", stop: None,
+            publications: 0, lookup: None }
     }
 
     // Keep a concrete frontier of the deepest derivation, never a union
@@ -892,6 +912,7 @@ impl World<'_, '_, '_> {
         known: &dyn Fn(Address) -> bool) -> Option<(Address, Option<u64>)> {
         let bytes = u64::from(self.width.bits()/8);
         let slot = table.checked_add_signed(query.offset)?;
+        if !Span::scalar(query.offset, self.width.bits()).fits(table, self.width) { return None; }
         if query.lookup && proof.registration.is_none() { return None; }
         if !slot.is_multiple_of(u64::from(query.access.align.max(1))) { return None; }
         if !query.dispatch {
@@ -962,7 +983,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 if let Some(id) = loss.at_block && let Some((body, _)) = world.bodies.get(&loss.owner.into())
                     && let Some(block) = body.blocks.get(id as usize) {
                     if let Some(i) = loss.instruction {
-                        if let Ok(n) = block.stores.binary_search_by_key(&i, |store| store.index) {
+                        if let Some(&(source, region)) = body.partial_writes.get(&At { block: BlockId(id), index: i }) {
+                            loss.store = source.map(Into::into);
+                            loss.stack_interval = Some((region.start(), region.end()));
+                        } else if let Ok(n) = block.stores.binary_search_by_key(&i, |store| store.index) {
                             let store = &block.stores[n];
                             loss.store = store.source.map(Into::into);
                             loss.stack_interval = store.local.map(|r| (r.start(), r.end()));
@@ -1002,6 +1026,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             }
             let budget = MAX_SITE_WORK.min(remaining);
             let mut work = Work::new(budget);
+            work.lookup = query.lookup.then_some(query.offset);
             let complete = world.providers(query.start, &mut work).is_some();
             remaining -= budget - work.remaining;
             if !complete {

@@ -3,7 +3,7 @@ use crate::{IndirectRecord, Pc, SiteKind};
 use ir_analysis::codeptr::flow::{At, Base, Blocker};
 use serde::{Deserialize, Serialize};
 
-const PREFIX: &str = "value-flow-open ";
+pub(crate) const PREFIX: &str = "value-flow-open ";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

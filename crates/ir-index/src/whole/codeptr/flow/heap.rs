@@ -87,7 +87,7 @@ impl World<'_, '_, '_> {
                     join_conditions(&mut conditions, addr.conditions.into());
                     let (cell, element) = if let Base::Load(at) = addr.base {
                         let Some(&(parent, _)) = body.reads.get(&at) else { continue };
-                        if parent.index.stride != 0 || addr.offset < 0 { continue; }
+                        if parent.index.stride != 0 { continue; }
                         join_conditions(&mut conditions, parent.conditions.into());
                         let advance = if addr.offset == 0 && addr.index.stride == 0 {
                             cursor(block, writer.at, at, parent, step, self.width)
@@ -123,12 +123,15 @@ impl World<'_, '_, '_> {
 
     pub(super) fn initial_children(&self, d: Demand, stamp: Anchor, field: i64, work: &mut Work) -> Option<()> {
         let Base::Result(block, reg) = stamp.object.base else { return Some(()) };
+        // A deeper chain would require a distinct observation for every
+        // intermediate object. Only defer a single scalar child read.
+        if d.count != 2 || d.element.is_some_and(Element::requires_match) { return Some(()); }
         let owner = stamp.writer.owner;
         let key = Object::Field(Root::Result(owner, block, reg), field);
         let Some(puts) = self.heap.0.get(&key) else { return Some(()) };
         work.charge(puts.len())?;
         for put in puts {
-            if !self.publishes(stamp, put.writer, field, put.payload.base, work)? { continue; }
+            if !self.publishes(stamp, put.writer, field, put.payload.base, d.fields[1], work)? { continue; }
             let mut next = d.loaded(put.payload, Some(put.writer));
             next.owner = owner;
             next.at = put.writer.at;
@@ -139,6 +142,57 @@ impl World<'_, '_, '_> {
             work.push(next)?;
         }
         Some(())
+    }
+
+    // The getter establishes a descriptor, not the contents of its slot.
+    // Check the initialized word at the callback load (not the getter's
+    // return or the publication), through both the SSA and static names.
+    pub(super) fn initial_callback(&self, mut d: Demand, table: u64, offset: i64, work: &mut Work) -> Option<bool> {
+        let body = self.bodies[&d.owner].0;
+        d.fields[0] = offset;
+        d.count = 1;
+        let slot = i128::from(table) + i128::from(offset);
+        let mut pending = vec![d.at];
+        let mut seen = BTreeSet::new();
+        while let Some(at) = pending.pop() {
+            if !seen.insert(at) { continue; }
+            let block = &body.blocks[at.block.0 as usize];
+            work.charge(1 + block.stores.len() + block.predecessors.len())?;
+            if let Some(index) = block.clobber.filter(|&index| index < at.index) {
+                work.stop(d, At { index, ..at }, Blocker::InterveningCallClobber)?;
+                return Some(false);
+            }
+            for store in block.stores.iter().rev().filter(|store| store.index < at.index) {
+                if body.disjoint_local(store, Base::Static(table)) { continue; }
+                let point = At { index: store.index, ..at };
+                let Some(addr) = store.address else {
+                    work.stop(d, point, store.address_loss.unwrap_or(Blocker::UnknownAddressStore))?;
+                    return Some(false);
+                };
+                if matches!(addr.base, Base::Static(_)) {
+                    let Some((_, Some(span))) = Span::scalar(0, store.access.width.bits()).bind(addr, self.width) else {
+                        work.stop(d, point, Blocker::UnknownAddressStore)?;
+                        return Some(false);
+                    };
+                    if span.start >= slot + i128::from(self.width.bits()/8)
+                        || span.start + i128::from(span.bytes) <= slot { continue; }
+                } else if addr.base == d.value.base && addr.index.stride == 0
+                    && !overlap(offset, self.width.bits(), addr.offset, store.access.width.bits()) { continue; }
+                work.stop(d, point, Blocker::MutableRegistrationLookup)?;
+                return Some(false);
+            }
+            for &prev in &block.predecessors {
+                let call = &body.blocks[prev.0 as usize];
+                if call.indirect_call || (call.callee.is_some()
+                    && (!matches!(self.coordinate(call, Base::Static(table), offset, work)?, Probe::Clear)
+                        || !matches!(self.coordinate(call, d.value.base, offset, work)?, Probe::Clear))) {
+                    work.stop(d, At::end(prev), Blocker::InterveningCallClobber)?;
+                    return Some(false);
+                }
+                pending.push(At::end(prev));
+            }
+        }
+        Some(true)
     }
 
     /// Identify the element read immediately outside the container field.
@@ -280,6 +334,20 @@ impl World<'_, '_, '_> {
     pub(super) fn call_write(&self, mut d: Demand, block: BlockId, offset: i64, work: &mut Work) -> Option<bool> {
         let call = &self.bodies[&d.owner].0.blocks[block.0 as usize];
         let Some(callee) = call.callee else { return Some(false) };
+        // A cursor names several possible observations; a setter affecting
+        // even one cannot be replayed as a scalar update to the family.
+        let index = d.value.index;
+        if index.stride != 0 {
+            for i in 0..=index.last {
+                work.charge(1)?;
+                let field = offset.checked_add(i64::from(i) * i64::from(index.stride))?;
+                if !matches!(self.coordinate(call, d.value.base, field, work)?, Probe::Clear) {
+                    work.stop(d, At::end(block), Blocker::InterveningCallClobber)?;
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
         let (base, field, conditions) = match self.coordinate(call, d.value.base, offset, work)? {
             Probe::Clear => return Some(false),
             Probe::Conflict => {

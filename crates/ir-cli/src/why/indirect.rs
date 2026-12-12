@@ -8,6 +8,7 @@ fn premise(reason: Blocker) -> &'static str {
         Blocker::StackEscapeVeto => "Prove the stack bytes disjoint from the exposed call area.",
         Blocker::UnknownStackExtent => "Bound the accessible stack interval and prove it private at this point.",
         Blocker::UnknownAddressStore => "Establish the store address, width and non-overlap with the demanded bytes.",
+        Blocker::PartialStackOverwrite => "Establish an intact pointer-width definition after the overlapping stack store.",
         Blocker::UnresolvedReceiver => "Establish the receiver or loaded pointer at the transfer.",
         Blocker::MissingCallerBinding => "Bind this entry register to an actual at a compatible call.",
         Blocker::IncompatibleBranchAlternatives => "Keep the receiver and its definition on one compatible branch.",

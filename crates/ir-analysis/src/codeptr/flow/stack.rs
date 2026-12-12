@@ -3,10 +3,44 @@
 use super::*;
 
 impl Stack {
+    // A returned alias may outlive the call. Propagate each distinct home
+    // extent from its continuations only, including paths around backedges.
+    pub(super) fn home_exposures(&mut self, trace: &Local<'_>, order: &[BlockId]) -> Option<()> {
+        let abi = trace.abi;
+        let mut seeds = BTreeMap::<Interval, Vec<BlockId>>::new();
+        for &id in order {
+            let body = &trace.f.blocks[id.0 as usize];
+            let Term::Call { continuation, .. } = &body.term else { continue };
+            let next = continuation.block.0 as usize;
+            let Sp::Exact(sp) = self.entry[next] else {
+                self.exposed[id.0 as usize] = self.exposed[id.0 as usize].min(body.insts.len());
+                self.exposed[next] = 0;
+                continue;
+            };
+            let home = Interval::new(sp, abi.call_stack_home, abi.pointer_width)?;
+            seeds.entry(home).or_default().push(continuation.block);
+        }
+        let mut seen = vec![None; self.outgoing.len()];
+        let mut fuel = 1usize << 19;
+        for (home, mut pending) in seeds {
+            while let Some(id) = pending.pop() {
+                fuel = fuel.checked_sub(1)?;
+                let i = id.0 as usize;
+                if seen[i].replace(home) == Some(home) { continue; }
+                self.outgoing[i].extend(home);
+                let term = &trace.f.blocks[i].term;
+                pending.extend(term.edges().filter(|e| taken(term, e)).map(|e| e.block));
+            }
+        }
+        for set in &mut self.outgoing { set.finish(); }
+        Some(())
+    }
+
     // Propagate stack taint independently of exact offsets. A join with
     // a non-stack value is still a possible stack alias.
     pub(super) fn escapes(&mut self, trace: &Local<'_>, order: &[BlockId]) -> Option<()> {
         let mut derived = BTreeSet::new();
+        let mut flags = BTreeSet::new();
         let mut fuel = 1usize << 19;
         loop {
             let mut changed = false;
@@ -16,9 +50,14 @@ impl Stack {
                 fuel = fuel.checked_sub(body.insts.len() + 1)?;
                 for (index, inst) in body.insts.iter().enumerate() {
                     let tainted = |op: &Operand| matches!(op, Operand::Value(v) if derived.contains(v));
-                    if matches!(inst.op, Op::ReadReg(r, _) if r == trace.abi.stack_pointer)
+                    if matches!(inst.op, Op::ReadReg(r, _) if r == trace.abi.stack_pointer || flags.contains(&r))
                         || (inst.op.is_pure() && inst.args.iter().any(tainted)) {
-                        derived.extend(inst.results.iter().filter(|v| v.width.bits() > 1).map(|v| v.id));
+                        derived.extend(inst.results.iter().map(|v| v.id));
+                    } else if let Op::WriteReg(r, w) = inst.op && w.bits() == 1
+                        && !trace.abi.is_arg_register(r) && tainted(&inst.args[0]) {
+                        // Status registers are not ABI address arguments. A
+                        // later read may nevertheless reassemble a pointer.
+                        changed |= flags.insert(r);
                     } else if matches!(inst.op, Op::WriteReg(r, _) if r != trace.abi.stack_pointer) && tainted(&inst.args[0])
                         || matches!(inst.op, Op::WriteMem(_)) && tainted(&inst.args[1])
                         || matches!(inst.op, Op::DeviceWrite(..)) && inst.args.iter().any(tainted) {
@@ -67,10 +106,13 @@ impl Slice<'_, '_> {
                 self.spend(1)?;
                 if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return None; }
                 let Op::WriteMem(access) = inst.op else { continue };
-                self.loss = Some((Blocker::UnknownAddressStore, At { index, ..at }));
-                let write = stack.interval(trace, &inst.args[0], access.width)?;
+                let Some(write) = stack.interval(trace, &inst.args[0], access.width) else {
+                    self.loss = Some((Blocker::UnknownAddressStore, At { index, ..at }));
+                    return None;
+                };
                 if !region.overlaps(write) { continue; }
                 if !cell.replaces(write) || access.width != trace.abi.pointer_width || access.endian != Endian::Little {
+                    self.loss = Some((Blocker::PartialStackOverwrite, At { index, ..at }));
                     return None;
                 }
                 self.loss = None;
@@ -83,10 +125,17 @@ impl Slice<'_, '_> {
                 return None;
             };
             at = At::end(*prev);
-            if matches!(trace.f.blocks[prev.0 as usize].term, Term::Call { .. })
-                && !matches!(stack.entry[i], Sp::Exact(sp) if region.start() >= sp) {
-                self.loss = Some((Blocker::InterveningCallClobber, at));
-                return None;
+            if matches!(trace.f.blocks[prev.0 as usize].term, Term::Call { .. }) {
+                let Sp::Exact(sp) = stack.entry[i] else {
+                    self.loss = Some((Blocker::InterveningCallClobber, at));
+                    return None;
+                };
+                let home = i64::from(trace.abi.call_stack_home);
+                if region.start() < sp || region.start() < sp.checked_add(home)? {
+                    self.loss = Some((if region.start() < sp { Blocker::InterveningCallClobber }
+                        else { Blocker::StackEscapeVeto }, at));
+                    return None;
+                }
             }
         }
         self.loss = Some((Blocker::BudgetExhausted, at));

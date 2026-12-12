@@ -323,6 +323,7 @@ impl Facts {
         }
         if let Some(d) = f.diagnostics.iter().map(String::as_str).chain(f.failure.as_deref())
             .filter(|d| !d.starts_with(crate::VIA_CALL_TRUNCATED)
+                && !d.starts_with(crate::flow_loss::PREFIX)
                 && !d.starts_with("type analysis is partial: callee type constraints") && blocked(d))
             .min()
         {
@@ -442,6 +443,20 @@ mod tests {
     }
 
     const LOCAL_TRANSFER: &str = "[observed call abi prepared=() read-after=() @ 0x1000/ctx0/b0.term (guest 0x1030/ctx0)]";
+
+    #[test]
+    fn site_budget_does_not_make_another_transfer_locally_incomplete() {
+        let first = site(SiteOrigin::Unclassified);
+        let mut second = first.clone();
+        second.block = Some(1);
+        second.source = Some(Pc(0, 0x1030));
+        let loss = crate::FlowLoss::new(&first, Pc(0, 0x1000), ir_analysis::codeptr::flow::Blocker::BudgetExhausted);
+        let f = FunctionSummary { entry: Pc(0, 0x1000), indirect_sites: Some(vec![first, second.clone()]),
+            diagnostics: vec![loss.encode()], ..Default::default() };
+        let index = Index { functions: vec![f], ..Default::default() };
+        let facts = Facts::new(&index);
+        assert!(matches!(facts.classify(&index.functions[0], &second).0, Bucket::Opaque));
+    }
 
     #[test]
     fn linked_initializer_register_does_not_name_the_saved_entry_object() {
