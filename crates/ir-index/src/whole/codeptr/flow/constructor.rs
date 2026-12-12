@@ -1,0 +1,63 @@
+//! A child publication can precede a shared success/failure epilogue.
+//! Keep the stamp and publication on one chain. Follow only a clean suffix
+//! to an exit; start the payload demand at publication, never at the join.
+use super::*;
+
+impl World<'_, '_, '_> {
+    pub(super) fn publishes(&self, stamp: Anchor, put: Writer, field: i64, payload: Base, work: &mut Work) -> Option<bool> {
+        let owner = put.owner;
+        let body = self.bodies[&owner].0;
+        let parent = stamp.object.base;
+        let Base::Result(def, _) = payload else { return Some(false) };
+        if !self.ordered(owner, At::end(def), put.at, work)? { return Some(false); }
+        let mut at = put.at;
+        loop {
+            let block = &body.blocks[at.block.0 as usize];
+            work.charge(1 + block.stores.len())?;
+            if block.clobber.is_some() { return Some(false); }
+            for write in block.stores.iter().rev().filter(|w| w.index < at.index) {
+                if body.disjoint_local(write, parent) { continue; }
+                let Some(addr) = write.address else { return Some(false) };
+                if addr.base != parent { continue; }
+                if addr.index.stride != 0 { return Some(false); }
+                if overlap(addr.offset, write.access.width.bits(), 0, self.width.bits()) {
+                    if (At { index: write.index, ..at }) != stamp.writer.at { return Some(false); }
+                    return self.clean_suffix(put, parent, field, payload, work);
+                }
+            }
+            let [prev] = block.predecessors.as_slice() else { return Some(false) };
+            let prev_block = &body.blocks[prev.0 as usize];
+            if prev_block.callee.is_some() && !matches!(self.coordinate(prev_block, parent, 0, work)?, Probe::Clear) {
+                return Some(false);
+            }
+            at = At::end(*prev);
+        }
+    }
+
+    fn clean_suffix(&self, put: Writer, parent: Base, field: i64, payload: Base, work: &mut Work) -> Option<bool> {
+        let body = self.bodies[&put.owner].0;
+        let mut pending = body.exits.clone();
+        let mut seen = BTreeSet::new();
+        let cells = [(parent, 0), (parent, field), (payload, 0)];
+        'path: while let Some(id) = pending.pop() {
+            if !seen.insert(id) { continue; }
+            let block = &body.blocks[id.0 as usize];
+            work.charge(1 + block.stores.len() + block.predecessors.len())?;
+            if block.clobber.is_some() { continue; }
+            if block.callee.is_some() {
+                for (root, offset) in cells {
+                    if !matches!(self.coordinate(block, root, offset, work)?, Probe::Clear) { continue 'path; }
+                }
+            }
+            for store in block.stores.iter().rev() {
+                if id == put.at.block && store.index == put.at.index { return Some(true); }
+                if body.disjoint_local(store, parent) && body.disjoint_local(store, payload) { continue; }
+                let Some(addr) = store.address else { continue 'path };
+                if cells.iter().any(|&(root, offset)| addr.base == root && (addr.index.stride != 0
+                    || overlap(offset, self.width.bits(), addr.offset, store.access.width.bits()))) { continue 'path; }
+            }
+            pending.extend(block.predecessors.iter().copied());
+        }
+        Some(false)
+    }
+}

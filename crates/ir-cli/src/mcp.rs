@@ -354,9 +354,9 @@ fn tools(writable: bool) -> Value {
                 "require_reachable": boolean, "format": format, "ram": boolean, "private_stack": boolean,
                 "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
             }), &["observation"]),
-        function_tool("explain_why", "Explain a decision in the startup image, optionally using its startup project or index.",
+        function_tool("explain_why", "Explain a decision in the startup image or an indirect site in the startup index (site: bbN or 0xPC).",
             "target", json!({
-                "kind": {"type": "string", "enum": ["guarded_return", "l3_projection", "smt_proof"]},
+                "kind": {"type": "string", "enum": ["guarded_return", "l3_projection", "smt_proof", "indirect_site"]},
                 "site": string, "value": string, "format": format, "ram": boolean, "private_stack": boolean,
                 "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
             }), &["kind"]),
@@ -973,9 +973,15 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 site: site.as_deref(), value: value.as_deref() };
             request.validate().map_err(invalid)?;
             let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
-            bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
-                .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), &target, request, settings))
-                .and_then(|report| why::write(&mut out, &report, format))
+            let report = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
+                active.as_mut().ok_or_else(|| "indirect-site requires a startup index".to_owned())
+                    .and_then(|active| why::indirect::report(&mut active.session, Some(&target),
+                        request.site.expect("validated site")))
+            } else {
+                bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
+                    .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), &target, request, settings))
+            };
+            report.and_then(|report| why::write(&mut out, &report, format))
         }
         "decompile_pseudo" | "export_ir" | "slice_function" | "specialize_function" => {
             let (target, options) = inspect_options(&name, arguments)?;

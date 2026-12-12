@@ -10,13 +10,16 @@ use serde_json::{Value, json};
 
 use crate::{check::{self, BoundImage, BoundOptions, OpenCfg, Subject}, format::TextFormat, guest, image_bytes::{Image, value}};
 
+pub(crate) mod indirect;
+
 pub(crate) const USAGE: &str = "Usage: custom-ir why --kind guarded-return|l3-projection|smt-proof (--real [DIR] | --n64 PATH | --elf FILE | --pe FILE) \
 (--symbol NAME | --entry ADDR) [--project DIR] [--index FILE] [--site bbN|0xPC|return] [--value %N|REG] [--format text|json]\n\
+Or: custom-ir why --indirect-site --index FILE [--symbol NAME | --entry ADDR] --site bbN|0xPC [--format text|json]\n\
 Aliases: --guarded-return, --l3-projection, --smt-prune, --bounds SITE:VALUE. Without a value, smt-proof explains pruning.\n\
 For L3, bbN refers to the ABI-private view and selects the corresponding machine call in both projections.";
 
 #[derive(Clone, Copy)]
-pub(crate) enum Kind { GuardedReturn, L3, Smt }
+pub(crate) enum Kind { GuardedReturn, L3, Smt, IndirectSite }
 
 impl Kind {
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
@@ -24,12 +27,14 @@ impl Kind {
             "guarded-return" | "guarded_return" => Ok(Self::GuardedReturn),
             "l3-projection" | "l3_projection" => Ok(Self::L3),
             "smt-proof" | "smt_proof" | "smt-prune" => Ok(Self::Smt),
-            _ => Err(format!("unknown why kind {text:?}; expected guarded-return, l3-projection or smt-proof")),
+            "indirect-site" | "indirect_site" => Ok(Self::IndirectSite),
+            _ => Err(format!("unknown why kind {text:?}; expected guarded-return, l3-projection, smt-proof or indirect-site")),
         }
     }
 
     const fn name(self) -> &'static str {
-        match self { Self::GuardedReturn => "guarded-return", Self::L3 => "l3-projection", Self::Smt => "smt-proof" }
+        match self { Self::GuardedReturn => "guarded-return", Self::L3 => "l3-projection", Self::Smt => "smt-proof",
+            Self::IndirectSite => "indirect-site" }
     }
 }
 
@@ -41,6 +46,9 @@ pub(crate) struct Request<'a> {
 
 impl Request<'_> {
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if matches!(self.kind, Kind::IndirectSite) && self.site.is_none() {
+            return Err("indirect-site requires --site bbN or 0xPC".into());
+        }
         if self.value.is_some() && (!matches!(self.kind, Kind::Smt) || self.site.is_none()) {
             return Err("--value requires the smt-proof kind and a site".into());
         }
@@ -105,7 +113,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         let next = match flag.as_str() {
             "--help" | "-h" => return writeln!(out, "{USAGE}").map_err(|e| e.to_string()),
             "--kind" => Kind::parse(&value(&flag, &mut args)?)?,
-            "--guarded-return" | "--l3-projection" | "--smt-prune" => Kind::parse(&flag[2..])?,
+            "--guarded-return" | "--l3-projection" | "--smt-prune" | "--indirect-site" => Kind::parse(&flag[2..])?,
             "--site" | "--at" | "--value" | "--index" => {
                 let slot = match flag.as_str() { "--value" => &mut operand, "--index" => &mut index, _ => &mut site };
                 if slot.replace(value(&flag, &mut args)?).is_some() { return Err(format!("repeated {flag}")); }
@@ -129,6 +137,10 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let request = Request { kind: kind.ok_or("why requires --kind (or a kind alias)")?, site: site.as_deref(), value: operand.as_deref() };
     request.validate()?;
     let mut session = index.map(WorkspaceSession::open).transpose()?;
+    if matches!(request.kind, Kind::IndirectSite) && let Some((target, format)) = input.index_only() {
+        let session = session.as_mut().ok_or("indirect-site requires --index")?;
+        return write(out, &indirect::report(session, target, request.site.expect("validated site"))?, format);
+    }
     input.run(|image, target, settings, format| {
         write(out, &bound(image, session.as_mut(), target, request, settings)?, format)
     })
@@ -141,6 +153,9 @@ pub(crate) fn bound(
     request.validate()?;
     if let Some(session) = session.as_ref() {
         image.image.check_index(session.header())?;
+    }
+    if matches!(request.kind, Kind::IndirectSite) {
+        return indirect::report(session.ok_or("indirect-site requires --index")?, Some(target), request.site.expect("validated site"));
     }
     if matches!(request.kind, Kind::L3) {
         return l3_report(image, session, target, request.site, &settings);
@@ -157,7 +172,7 @@ pub(crate) fn bound(
             Kind::GuardedReturn => operation_site(subject.prepared.function(), &subject.provenance, site, Operation::Call),
             Kind::Smt if pruning_only => operation_site(subject.prepared.function(), &subject.provenance, site, Operation::Branch),
             Kind::Smt => subject.resolve_query_block(site, abi),
-            Kind::L3 => unreachable!("L3 uses the presentation subject"),
+            Kind::L3 | Kind::IndirectSite => unreachable!("not a check subject"),
         }).transpose()?;
         let open = check::open_transfer(subject, abi)?;
         let scope = Scope::new(&subject.prepared, limits).with_solver_budget(budget);
@@ -169,7 +184,7 @@ pub(crate) fn bound(
         let receipts = image.bound_summaries.unwrap_or(&empty);
         let (observations, note) = match request.kind {
             Kind::GuardedReturn => (guarded(subject, arch, image, receipts, at, open)?, "Postconditions constrain normal returns only; they do not supply call or result witnesses."),
-            Kind::L3 => unreachable!("L3 uses the presentation subject"),
+            Kind::L3 | Kind::IndirectSite => unreachable!("not a check subject"),
             Kind::Smt => match (at, request.value) {
                 (Some(at), Some(value)) => {
                     if aligned { check::check_alignment_at(&scope, [Site::Term(at)])?; }
@@ -512,6 +527,15 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                 write!(out, "  bb{}", row["block"])?;
                 if let Some(pc) = row["pc"].as_str() { write!(out, " @ {pc}")?; }
                 match str_at("kind") {
+                    "indirect-site" => {
+                        let site = &row["site"];
+                        writeln!(out, ": {} ({})", site["completeness"], site["reason"])?;
+                        writeln!(out, "    Evidence: {}; targets: {}", site["evidence"], site["targets"])?;
+                        if let Some(missing) = row["missing_premise"].as_str() {
+                            writeln!(out, "    Frontier: {}", row["frontier"])?;
+                            writeln!(out, "    Required: {missing}")?;
+                        }
+                    }
                     "guarded-return" => {
                         writeln!(out, ": {}: {}", row["callee"].as_str().unwrap_or("indirect call"), row["postcondition"].as_str().unwrap_or("unknown"))?;
                         writeln!(out, "    Required: divisor >= {}; guards: {}; stack: {}",

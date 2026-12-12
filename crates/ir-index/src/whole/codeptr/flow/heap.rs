@@ -32,12 +32,6 @@ impl Element {
     }
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum Owner {
-    Member(u64),
-    Static(u64),
-}
-
 #[derive(Clone, Copy)]
 struct Put {
     writer: Writer,
@@ -47,7 +41,17 @@ struct Put {
 }
 
 #[derive(Default)]
-pub(super) struct Heap(BTreeMap<(Owner, i64), Vec<Put>>);
+pub(super) struct Heap(BTreeMap<Object, Vec<Put>>);
+
+impl Heap {
+    // All heap coordinates are summary names. Never overwrite an earlier
+    // publication. Keep the overflow entry to force a demand budget failure.
+    fn publish(&mut self, root: Root, field: i64, put: Put) {
+        let object = if put.element.is_some() { Object::Elements(root, field) } else { Object::Field(root, field) };
+        let postings = self.0.entry(object).or_default();
+        if postings.len() <= MAX_SITE_WORK { postings.push(put); }
+    }
+}
 
 fn same_cell(a: Path, b: Path) -> bool {
     a.base == b.base && a.offset == b.offset && a.index.stride == 0 && b.index.stride == 0
@@ -94,12 +98,12 @@ impl World<'_, '_, '_> {
                         (addr, None)
                     } else { continue };
                     let put = Put { writer, payload, element, conditions };
-                    let mut publish = |parent, put| {
-                        let postings = self.heap.0.entry((parent, cell.offset)).or_default();
-                        if postings.len() <= MAX_SITE_WORK { postings.push(put); }
-                    };
                     match cell.base {
-                        Base::Static(base) => publish(Owner::Static(base), put),
+                        Base::Static(base) => self.heap.publish(Root::Static(base), cell.offset, put),
+                        Base::Result(block, reg) if element.is_none() && matches!(payload.base, Base::Result(..))
+                            && payload.offset == 0 && payload.index.stride == 0 => {
+                            self.heap.publish(Root::Result(owner, block, reg), cell.offset, put);
+                        }
                         Base::Entry(reg) if reg == self.this && let Some(anchors) = members => {
                             // A method replacing its incoming vptr cannot
                             // publish on behalf of its old receiver family.
@@ -107,7 +111,7 @@ impl World<'_, '_, '_> {
                             for anchor in anchors {
                                 let mut put = put;
                                 join_conditions(&mut put.conditions, anchor.conditions);
-                                publish(Owner::Member(anchor.table), put);
+                                self.heap.publish(Root::Stamped(anchor.table), cell.offset, put);
                             }
                         }
                         Base::Entry(_) | Base::Result(..) | Base::Load(_) => {}
@@ -117,14 +121,34 @@ impl World<'_, '_, '_> {
         }
     }
 
+    pub(super) fn initial_children(&self, d: Demand, stamp: Anchor, field: i64, work: &mut Work) -> Option<()> {
+        let Base::Result(block, reg) = stamp.object.base else { return Some(()) };
+        let owner = stamp.writer.owner;
+        let key = Object::Field(Root::Result(owner, block, reg), field);
+        let Some(puts) = self.heap.0.get(&key) else { return Some(()) };
+        work.charge(puts.len())?;
+        for put in puts {
+            if !self.publishes(stamp, put.writer, field, put.payload.base, work)? { continue; }
+            let mut next = d.loaded(put.payload, Some(put.writer));
+            next.owner = owner;
+            next.at = put.writer.at;
+            next.observations.fill(None);
+            next.proof.include(stamp.conditions);
+            next.proof.include(put.conditions);
+            work.publications += 1;
+            work.push(next)?;
+        }
+        Some(())
+    }
+
     /// Identify the element read immediately outside the container field.
     /// A signed adjustment of the *payload* (intrusive link) stays in the
     /// next demand segment, where it must cancel the actual put displacement.
     pub(super) fn element(&self, d: &mut Demand, cell: Path, offset: i64) -> Option<Element> {
         let index = d.value.index;
         let mut pop = false;
-        if offset < 0 {
-            if offset != -i64::from(self.width.bits()/8) || index.stride != 0 { return None; }
+        if offset < 0 && index.stride == 0 {
+            if offset != -i64::from(self.width.bits()/8) { return None; }
             let body = self.bodies[&d.owner].0;
             let block = &body.blocks[d.at.block.0 as usize];
             let Base::Load(capture) = d.value.base else { return None };
@@ -137,11 +161,12 @@ impl World<'_, '_, '_> {
 
     pub(super) fn mutations(&self, d: Demand, table: Option<u64>, field: i64, work: &mut Work) -> Option<()> {
         if d.count < 2 { return Some(()); }
-        let key = if let Some(table) = table { (Owner::Member(table), field) }
-            else { (Owner::Static(field as u64), 0) };
-        let Some(puts) = self.heap.0.get(&key) else { return Some(()) };
-        work.charge(puts.len())?;
-        for put in puts {
+        let (root, offset) = table.map_or((Root::Static(field as u64), 0), |t| (Root::Stamped(t), field));
+        let scalar = self.heap.0.get(&Object::Field(root, offset));
+        let elements = self.heap.0.get(&Object::Elements(root, offset));
+        if elements.is_none() && d.requires_element() { work.stop(d, d.at, Blocker::UnmatchedContainerPublication)?; }
+        work.charge(scalar.map_or(0, Vec::len) + elements.map_or(0, Vec::len))?;
+        for put in scalar.into_iter().chain(elements).flatten() {
             if put.writer.owner == d.owner { continue; } // point-sensitive local walk owns this case
             let mut next = d;
             if let Some(element) = put.element {
@@ -154,6 +179,7 @@ impl World<'_, '_, '_> {
             } else if table.is_some() {
                 next.proof.parent = table.map(|t| (t, field));
             }
+            work.publications += 1;
             next = next.loaded(put.payload, Some(put.writer));
             next.owner = put.writer.owner;
             next.at = put.writer.at;
@@ -256,7 +282,10 @@ impl World<'_, '_, '_> {
         let Some(callee) = call.callee else { return Some(false) };
         let (base, field, conditions) = match self.coordinate(call, d.value.base, offset, work)? {
             Probe::Clear => return Some(false),
-            Probe::Conflict => return Some(true),
+            Probe::Conflict => {
+                work.stop(d, At::end(block), Blocker::InterveningCallClobber)?;
+                return Some(true);
+            }
             Probe::One(base, field, conditions) => (base, field, conditions),
         };
         d.proof.include(conditions);

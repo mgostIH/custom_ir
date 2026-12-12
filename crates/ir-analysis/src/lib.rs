@@ -25,6 +25,7 @@ pub mod l3;
 pub mod layout;
 mod literal;
 pub mod mem2reg;
+pub mod memory;
 pub mod model;
 pub mod module;
 mod partition;

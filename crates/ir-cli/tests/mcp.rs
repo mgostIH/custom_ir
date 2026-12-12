@@ -285,6 +285,33 @@ fn check_tools_export_ir_and_smt_prune_in_one_session() {
 }
 
 #[test]
+fn why_indirect_site_uses_only_bound_index_and_matches_cli() {
+    let dir = TempDir::new();
+    let (elf, index, cache) = (dir.join("call.elf"), dir.join("call.index"), dir.join("call.qidx"));
+    let (elf, index, cache) = (path_text(&elf), path_text(&index), path_text(&cache));
+    let mut bytes = eval_elf::image();
+    bytes[0x1180..0x1184].copy_from_slice(&[0xff, 0xd7, 0xc3, 0x90]);
+    fs::write(elf, bytes).expect("ELF fixture");
+    eval_elf::build_index(elf, index);
+    ir_index::WorkspaceSession::write_query_cache(index, cache).expect("cache");
+    let mut client = Client::start(&["--index",index,"--cache",cache]);
+    let report = cli_output(&["why","--indirect-site","--index",index,"--entry","0x401180","--site","0x401180","--format","json"]);
+    let parsed: Value = serde_json::from_str(&report).expect("site explanation");
+    let row = &parsed["observations"][0];
+    assert_eq!(row["site"]["completeness"], "open");
+    assert_eq!(row["frontier"]["source"], json!([0,0x401180]));
+    assert!(row["missing_premise"].is_string());
+    let block = format!("bb{}", row["block"]);
+    for (selector, format) in [("0x401180", "text"), (&*block, "json")] {
+        let cli = cli_output(&["why","--kind","indirect-site","--index",index,"--entry","0x401180","--site",selector,"--format",format]);
+        let tool = client.tool("explain_why", json!({"target":"0x401180","kind":"indirect_site","site":selector,"format":format}), false);
+        assert_tool_bytes(&tool, &cli);
+        if format == "json" { assert_eq!(cli, report); }
+    }
+    client.finish();
+}
+
+#[test]
 fn ir_json_locates_indexed_sites_by_machine_address_in_cli_and_mcp() {
     use ir_index::{CodePtrConditions, Completeness, DispatchSlot, IndirectEvidence, IndirectRecord, SiteKind, SiteOrigin};
 

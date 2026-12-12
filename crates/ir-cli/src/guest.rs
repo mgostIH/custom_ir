@@ -53,6 +53,11 @@ impl Input {
         Ok(true)
     }
 
+    pub(super) fn index_only(&self) -> Option<(Option<&str>, TextFormat)> {
+        (!self.real && self.checkout.is_none() && !self.image.is_set() && self.project.is_none())
+            .then_some((self.target.as_deref(), self.format))
+    }
+
     pub(super) fn run<T>(mut self,
         f: impl FnOnce(&BoundImage<'_, '_>, &str, BoundOptions, TextFormat) -> Result<T, String>,
     ) -> Result<T, String> {

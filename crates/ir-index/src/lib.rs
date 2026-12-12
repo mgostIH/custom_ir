@@ -9,6 +9,8 @@ pub mod display;
 mod edge;
 pub use edge::EdgeKind;
 pub mod driver;
+mod flow_loss;
+pub use flow_loss::FlowLoss;
 mod globals;
 pub mod overlay;
 mod query;
