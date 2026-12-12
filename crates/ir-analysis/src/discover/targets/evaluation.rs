@@ -94,6 +94,19 @@ impl<'f> Query<'_, 'f, '_> {
             Some((inst, result)) => {
                 if let Op::ReadMem(access) = inst.op && access.width.bits() <= 64 {
                     self.load(inst, access, depth + 1, scope)
+                } else if matches!(inst.op, Op::ZExt(width) if width.bits() <= 64) {
+                    // Candidate words store unsigned values, so widening
+                    // changes their type, not their value or evidence.
+                    // Do not pay a second enumeration for the same words.
+                    let bound = if let Some(bound) = nontrivial(fact) {
+                        let Some(input) = self.input_bound(inst, result, 0, bound, scope) else {
+                            return Rc::new(Values { exhaustive: true, ..Values::default() });
+                        };
+                        nontrivial(Some(input))
+                    } else {
+                        None
+                    };
+                    self.eval_bounded(&inst.args[0], depth + 1, projection, scope, Constraint { bound, distinct: None })
                 } else {
                     Rc::new(self.produce(inst, result, depth + 1, projection, scope, Constraint { bound: fact, distinct }))
                 }
@@ -217,13 +230,12 @@ impl<'f> Query<'_, 'f, '_> {
                         });
                         work
                     };
-                    // Reserve half the query's nominal work for finding other
-                    // operands and targets. Remaining fuel limits execution,
-                    // not the choice between this product and a finite slice.
+                    // Never preempt an exact product that could finish within
+                    // the nominal budget. A cover can crowd out real targets.
                     if let Some((fact, slice)) = constraint.bound.zip(constraint.distinct)
                         && let Some((lo, hi)) = slice.bound.unsigned()
                         && hi - lo < MAX_CELLS as u64
-                        && out.can_fallback_to_slice(product_work() > MAX_WORK / 2)
+                        && out.can_fallback_to_slice(product_work() > MAX_WORK)
                     {
                         return self.enumerate_slice(fact, slice);
                     }

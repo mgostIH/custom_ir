@@ -2311,6 +2311,33 @@ done(%v: bv64, %unused: bv64):
 }
 
 #[test]
+fn multi_use_call_result_is_captured_before_a_clobbering_continuation() {
+    let mut fixture = Fixture::new("fn @caller(%out: bv64) -> bv64 {
+entry:
+    call 0:bv32, 0x2000:bv64, next
+next:
+    %first: bv64 = read_reg[0, bv64]
+    write_mem[bv64, le, align=1] %out, %first
+    %derived: bv64 = add %first, 1:bv64
+    call 0:bv32, 0x2100:bv64, done(%derived)
+done(%old: bv64):
+    ret %old
+}");
+    for (addr, name, result) in [(CALLEE, "producer", 7), (address(0x2100), "overwrite", 29)] {
+        fixture.functions.insert(addr, parse(&format!("fn @{name}() -> () {{
+entry:
+    write_reg[0, bv64] {result}:bv64
+    ret
+}}")).unwrap());
+    }
+    let text = fixture.show(false);
+    let caller = text.split("fn producer(").next().unwrap();
+    assert!(caller.contains("%1: bv64 = read_reg<bv64>(rax);"), "{text}");
+    assert!(caller.lines().any(|line| line.contains("overwrite(") && line.contains("goto bb2((%1 + 0x1:bv64))")), "{text}");
+    assert!(!caller.contains("Redundant call-result captures"), "{text}");
+}
+
+#[test]
 fn structured_arm_declares_its_bound_parameter() {
     let text = Fixture::new("fn @structured(%cond: bv1, %addr: bv64) -> () {
 entry:
@@ -2820,6 +2847,35 @@ entry:
 }
 
 #[test]
+fn mxcsr_status_copied_into_a_reset_word_keeps_the_producer_write() {
+    let mut fixture = Fixture::new("fn @observer(%dest: bv64) -> () {
+entry:
+    call 0:bv32, 0x2000:bv64, done
+done:
+    %value: bv32 = read_reg[23, bv32]
+    %saved: bv1 = extract[0, bv1] %value
+    write_reg[23, bv32] 0x1f80:bv32
+    %reset: bv32 = read_reg[23, bv32]
+    %bit: bv32 = zext[bv32] %saved
+    %merged: bv32 = or %reset, %bit
+    write_reg[23, bv32] %merged
+    %stored: bv32 = read_reg[23, bv32]
+    write_mem[bv32, le, align=1] %dest, %stored
+    ret
+}");
+    fixture.functions.insert(CALLEE, parse("fn @producer() -> () {
+entry:
+    %old: bv32 = read_reg[23, bv32]
+    %set: bv32 = or %old, 1:bv32
+    write_reg[23, bv32] %set
+    ret
+}").unwrap());
+    let text = fixture.show(false);
+    let (_, producer) = text.split_once("fn producer(").unwrap();
+    assert!(text.contains("mxcsr = producer(") && producer.contains("mxcsr:bv32 = "), "{text}");
+}
+
+#[test]
 fn unresolved_jump_after_call_keeps_the_producer_mxcsr_status() {
     let mut fixture = Fixture::new("fn @observer(%target: bv64) -> () {
 entry:
@@ -2940,6 +2996,55 @@ entry:
         }), observed, "{text}");
         assert_eq!(text.contains("bv64 local_0 ="), observed, "{text}");
     }
+}
+
+#[test]
+fn resident_candidate_with_open_inputs_keeps_the_register_forwarded_to_an_indexed_callee() {
+    let mut fixture = Fixture::new(&format!("fn @dispatch() -> () {{
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %save: bv64 = read_reg[3, bv64]
+    %local: bv64 = sub %sp, 8:bv64
+    write_mem[bv64, le, align=1] %local, %save
+    write_reg[4, bv64] %local
+    write_reg[3, bv64] 5:bv64
+    %restore: bv64 = read_mem[bv64, le, align=1] %local
+    write_reg[3, bv64] %restore
+    write_reg[4, bv64] %sp
+    {TAIL_DISPATCH}
+}}")).pc(term(0), ENTRY.pc);
+    let child = address(0x2100);
+    fixture.functions.insert(CALLEE, parse("fn @wrapper() -> () {
+entry:
+    %saved: bv64 = read_reg[3, bv64]
+    call 0:bv32, 0x2100:bv64, done
+done:
+    write_reg[3, bv64] %saved
+    ret
+}").unwrap());
+    let index = observer_index(vec![
+        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+            observer_site(ENTRY.pc, SiteKind::IndirectJump, &[CALLEE]),
+        ]), ..Default::default() },
+        FunctionSummary { entry: child.into(), inputs: vec![3], direct_inputs: vec![3], ..Default::default() },
+    ]);
+    let analysis = ir_analysis::analyze_with_options(
+        &fixture.functions, &ABI, 100_000, &fixture.provenance, FrameContract::AbiPrivateLocals,
+    ).unwrap();
+    let effects = ir_analysis::effects::summarize_with_memory(&fixture.functions, &analysis, &ABI, MemoryContract::Normal).unwrap();
+    let wrapper = &effects[&CALLEE];
+    let saved = RegId(3);
+    // Isolate openness: the restoration is proved and the save is the only
+    // locally visible input witness for this lane.
+    assert!(wrapper.preserves(saved) && wrapper.preserved_registers.contains(&saved)
+        && wrapper.register_inputs_open && !wrapper.direct_inputs_incomplete
+        && wrapper.raw_register_inputs.contains(&saved) && !wrapper.direct_inputs.contains(&saved)
+        && !wrapper.register_inputs.contains(&saved) && !wrapper.register_outputs.contains(&saved), "{wrapper:?}");
+    let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    let caller = text.split("fn wrapper(").next().unwrap();
+    assert!(caller.contains("return tail_call") && caller.lines().any(|line| {
+        line.contains("rbx:bv64 = ") && !line.contains(" = 0x5:")
+    }), "{text}");
 }
 
 #[test]

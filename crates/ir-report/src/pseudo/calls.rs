@@ -142,7 +142,7 @@ pub(super) fn indexed_candidate_save(input: &Input<'_>, row: &FunctionSummary, r
 pub(super) fn live_candidate_save(input: &Input<'_>, e: &ir_analysis::effects::Effects, reg: RegId) -> bool {
     abi_elisions(input) && input.abi.callee_saved.contains(&reg)
         && e.preserved_registers.contains(&reg) && e.preserves(reg)
-        && !e.direct_inputs_incomplete && !e.direct_inputs.contains(&reg)
+        && !e.register_inputs_open && !e.direct_inputs_incomplete && !e.direct_inputs.contains(&reg)
         && !e.register_inputs.contains(&reg) && !e.register_outputs.contains(&reg)
 }
 

@@ -207,6 +207,30 @@ fn dispatch_bounds_a_slice_when_the_product_exceeds_budget() {
 }
 
 #[test]
+fn a_slice_cover_does_not_preempt_a_product_that_fits_the_work_ceiling() {
+    let text = "fn @f(%x: bv6, %y: bv6) -> () {
+    entry:
+        %xw: bv14 = zext[bv14] %x
+        %yw: bv14 = zext[bv14] %y
+        %a: bv14 = add %xw, 2:bv14
+        %b: bv14 = add %yw, 2:bv14
+        %product: bv14 = mul %a, %b
+        %slice: bv13 = trunc[bv13] %product
+        %valid: bv1 = ule %slice, 132:bv13
+        br_if %valid, dispatch, stop
+    dispatch:
+        %target: bv32 = zext[bv32] %slice
+        indirect_jump 0:bv32, %target
+    stop:
+        ret
+    }";
+    let expected: Vec<_> = (2..=65).flat_map(|x| (2..=65).map(move |y| x * y))
+        .filter(|&pc| pc <= 132).collect::<BTreeSet<_>>()
+        .into_iter().map(|pc| (0, pc)).collect();
+    complete(query(text, &[]), &expected);
+}
+
+#[test]
 fn dispatch_bounds_a_slice_when_recursive_entries_exceed_budget() {
     let text = "fn @f(%x: bv10, %y: bv3) -> () {
     entry:

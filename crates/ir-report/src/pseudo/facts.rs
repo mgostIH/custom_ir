@@ -116,15 +116,19 @@ impl<'a> Values<'a> {
         }
     }
 
-    pub fn sticky_or(&self, arg: &Operand) -> Option<&'a Operand> {
+    fn sticky_parts(&self, arg: &Operand) -> Option<(&'a Operand, &'a Operand)> {
         let Def { inst, lane: 0, .. } = self.def(arg)? else { return None; };
         let (Op::Binary(Binary::Or), [a, b]) = (&inst.op, inst.args.as_slice()) else { return None; };
         [ (a, b), (b, a) ].into_iter().find_map(|(base, status)| {
             let low_bits = self.small(status).is_some_and(|bits| bits & !63 == 0)
                 || self.def(status).is_some_and(|def| def.inst.op == Op::ZExt(Width::B32)
                     && self.width(&def.inst.args[0]).bits() <= 6);
-            (self.width(base) == Width::B32 && low_bits).then_some(base)
+            (self.width(base) == Width::B32 && low_bits).then_some((base, status))
         })
+    }
+
+    pub fn sticky_or(&self, arg: &Operand) -> Option<&'a Operand> {
+        self.sticky_parts(arg).map(|(base, _)| base)
     }
 
     pub fn mxcsr_base(&self, mut arg: &'a Operand, reg: RegId) -> Option<&'a Operand> {
@@ -177,12 +181,6 @@ impl<'a> Values<'a> {
             };
             if !reads { work.extend(def.inst.args.iter().map(|arg| (arg, u64::MAX))); }
         }
-    }
-
-    fn sticky_update(&self, inst: &Inst, reg: RegId) -> bool {
-        inst.op == Op::WriteReg(reg, Width::B32)
-            && self.sticky_or(&inst.args[0]).is_some()
-            && self.mxcsr_base(&inst.args[0], reg).is_some()
     }
 }
 
@@ -499,19 +497,39 @@ fn mxcsr_register(input: &Input<'_>) -> Option<RegId> {
     })
 }
 
-fn mxcsr_status_captures<'a>(values: &Values<'a>, body: &'a Function, reg: RegId) -> HashSet<ValueId> {
+#[derive(Default)]
+struct MxcsrCaptures {
+    status: HashSet<ValueId>,
+    sticky_writes: HashSet<Site>,
+}
+
+fn mxcsr_status_captures<'a>(
+    input: &Input<'_>, values: &Values<'a>, body: &'a Function, reg: RegId, cfg: &std::cell::OnceCell<Cfg>,
+) -> MxcsrCaptures {
     let mut work = Vec::new();
-    for b in &body.blocks {
+    let mut captures = MxcsrCaptures::default();
+    for (n, b) in body.blocks.iter().enumerate() {
         work.extend(term_operands(&b.term).map(|arg| (arg, u64::MAX)));
-        for inst in &b.insts {
-            if !inst.op.is_total_pure() && !values.sticky_update(inst, reg) {
+        for (i, inst) in b.insts.iter().enumerate() {
+            if inst.op.is_total_pure() { continue; }
+            if inst.op == Op::WriteReg(reg, Width::B32) && values.sticky_or(&inst.args[0]).is_some()
+                && current_mxcsr_base(input, body, cfg.get_or_init(|| Cfg::new(body)), values, reg, (n, i))
+            {
+                captures.sticky_writes.insert(Site::Inst(BlockId(n as u32), i));
+                // Only the current architectural base is passed through. A
+                // newly ORed bit can come from an older capture across a reset.
+                let mut arg = &inst.args[0];
+                while let Some((base, status)) = values.sticky_parts(arg) {
+                    work.push((status, MXCSR_STATUS));
+                    arg = base;
+                }
+            } else {
                 work.extend(inst.args.iter().map(|arg| (arg, u64::MAX)));
             }
         }
     }
-    let mut captures = HashSet::new();
     values.mxcsr_demands(reg, &mut work, &mut HashMap::new(), |def| {
-        captures.insert(def.inst.results[0].id);
+        captures.status.insert(def.inst.results[0].id);
     });
     captures
 }
@@ -550,8 +568,9 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
             }
         }
         if !body.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })) { continue; }
-        let values = status_readers.map(|_| Values::new(body));
-        let captures = values.as_ref().map(|values| mxcsr_status_captures(values, body, reg));
+        let captures = status_readers.map(|_| mxcsr_status_captures(
+            input, &Values::new(body), body, reg, &std::cell::OnceCell::new(),
+        ));
         let frame = input.analysis.frames.get(&entry);
         let ranges = input.analysis.ranges.get(&entry);
         let targets = |n: usize| {
@@ -579,13 +598,11 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
             for (i, inst) in b.insts.iter().enumerate().rev() {
                 read |= reads.snapshots[&entry].contains(&Site::Inst(id, i));
                 if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
-                    let sticky = values.as_ref().is_some_and(|values| {
-                        values.sticky_or(&inst.args[0]).is_some() && values.mxcsr_base(&inst.args[0], reg).is_some()
-                    });
+                    let sticky = captures.as_ref().is_some_and(|captures| captures.sticky_writes.contains(&Site::Inst(id, i)));
                     if !sticky { read = false; kills = true; }
                 }
                 if matches!(inst.op, Op::ReadReg(r, _) if r == reg) {
-                    read |= captures.as_ref().is_none_or(|ids| ids.contains(&inst.results[0].id));
+                    read |= captures.as_ref().is_none_or(|captures| captures.status.contains(&inst.results[0].id));
                 }
             }
             transfers.push((read, kills, returns));
@@ -636,7 +653,7 @@ fn mxcsr_status_readers(input: &Input<'_>, candidates: &CallTargets) -> BTreeSet
                     input, entry, body, cfg: cfg.get_or_init(|| Cfg::new(body)), values: &values,
                 }, n)
         })
-            || !mxcsr_status_captures(&values, body, reg).is_empty()
+            || !mxcsr_status_captures(input, &values, body, reg, &cfg).status.is_empty()
         { readers.insert(entry); }
         for (n, b) in body.blocks.iter().enumerate() {
             let block = BlockId(n as u32);
@@ -1343,6 +1360,29 @@ pub(super) fn observes_snapshot(input: &Input<'_>, values: &Values<'_>, inst: &I
     input.memory.register_effect(&inst.op) != RegisterEffect::Preserve
 }
 
+fn current_mxcsr_base(
+    input: &Input<'_>, body: &Function, cfg: &Cfg, values: &Values<'_>, reg: RegId, (mut block, mut end): (usize, usize),
+) -> bool {
+    let Some(root) = values.mxcsr_base(&body.blocks[block].insts[end].args[0], reg) else { return false; };
+    let Some(Def { site: Site::Inst(origin, capture), .. }) = values.def(root) else { return false; };
+    loop {
+        let start = if block == index(origin) { capture + 1 } else { 0 };
+        if start > end || body.blocks[block].insts[start..end].iter().any(|other| {
+            if matches!(other.op, Op::WriteReg(r, _) if r == reg) {
+                values.mxcsr_base(&other.args[0], reg) != Some(root)
+            } else {
+                input.memory.register_effect(&other.op) == RegisterEffect::Clobber
+            }
+        }) { return false; }
+        if block == index(origin) { return true; }
+        let [pred] = cfg.pred[block].as_slice() else { return false; };
+        if !cfg.dominates(index(origin), *pred) || cfg.dominates(block, *pred)
+            || matches!(body.blocks[*pred].term, Term::Call { .. }) { return false; }
+        block = *pred;
+        end = body.blocks[block].insts.len();
+    }
+}
+
 /// Elide only updates of bits 0..5 that leave the current control word intact.
 /// A full-word save, status projection, or observed host call keeps the chain.
 #[allow(clippy::too_many_arguments, reason = "borrowed CFG, ABI and rendering facts")]
@@ -1367,28 +1407,7 @@ pub(super) fn mxcsr_status<'a>(
         for (i, inst) in b.insts.iter().enumerate() {
             if dead[n][i] || inst.op != Op::WriteReg(reg, Width::B32) { continue; }
             let mut arg = &inst.args[0];
-            let Some(root) = values.mxcsr_base(arg, reg) else { continue; };
-            if values.sticky_or(arg).is_none() { continue; }
-            let Some(Def { site: Site::Inst(origin, capture), .. }) = values.def(root) else { continue; };
-            let mut end = i;
-            let mut block = n;
-            let current = loop {
-                let start = if block == index(origin) { capture + 1 } else { 0 };
-                if start > end || body.blocks[block].insts[start..end].iter().any(|other| {
-                    if matches!(other.op, Op::WriteReg(r, _) if r == reg) {
-                        values.mxcsr_base(&other.args[0], reg) != Some(root)
-                    } else {
-                        input.memory.register_effect(&other.op) == RegisterEffect::Clobber
-                    }
-                }) { break false; }
-                if block == index(origin) { break true; }
-                let [pred] = cfg.pred[block].as_slice() else { break false; };
-                if !cfg.dominates(index(origin), *pred) || cfg.dominates(block, *pred)
-                    || matches!(body.blocks[*pred].term, Term::Call { .. }) { break false; }
-                block = *pred;
-                end = body.blocks[block].insts.len();
-            };
-            if !current { continue; }
+            if values.sticky_or(arg).is_none() || !current_mxcsr_base(input, body, cfg, values, reg, (n, i)) { continue; }
             updates.insert((n, i), arg);
             while let Some(base) = values.sticky_or(arg) {
                 let def = values.def(arg).expect("sticky update has a definition");

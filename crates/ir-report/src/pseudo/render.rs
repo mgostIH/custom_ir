@@ -713,28 +713,19 @@ impl<'a> Listing<'a, '_, '_> {
                     || !self.call_args[*pred].outputs.contains(&result) { continue; }
                 for (i, inst) in b.insts.iter().enumerate() {
                     if !self.dead[n][i] && inst.op == Op::ReadReg(result, abi.pointer_width) {
-                        call_reads.insert(inst.results[0].id, (BlockId(n as u32), true));
+                        call_reads.insert(inst.results[0].id, Vec::new());
                     }
                 }
             }
         }
-        let body = self.body;
-        let guards = &self.guards;
         let mut note_use = |arg: &Operand, site| {
             if let Some(id) = value(resolve_alias(&self.aliases, arg)) {
-                if let Some((origin, local)) = call_reads.get_mut(&id) {
-                    match site {
-                        Site::Inst(b, i) => *local &= b == *origin
-                            && !matches!(body.blocks[index(b)].insts[i].op, Op::Fp(_)),
-                        Site::Term(b) => *local &= b == *origin && guards[index(b)].is_none()
-                            && !matches!(&body.blocks[index(b)].term, Term::Call { continuation, .. }
-                                if !continuation.args.is_empty()),
-                    }
+                let uses = self.uses.entry(id).or_insert((site, 0));
+                if uses.1 != 0 && let Some(sites) = call_reads.get_mut(&id) {
+                    if sites.is_empty() { sites.push(uses.0); }
+                    sites.push(site);
                 }
-                self.uses
-                    .entry(id)
-                    .and_modify(|(_, c)| *c += 1)
-                    .or_insert((site, 1));
+                uses.1 += 1;
             }
         };
         for (n, b) in self.body.blocks.iter().enumerate() {
@@ -799,68 +790,74 @@ impl<'a> Listing<'a, '_, '_> {
                 let Op::ReadReg(reg, width) = inst.op else { continue; };
                 let [result] = inst.results.as_slice() else { continue; };
                 if width == Width::B1 || self.dead[n][i] || self.folded.contains_key(&result.id) { continue; }
-                let site = Site::Inst(block, i);
-                // Every use (including any inlined expression) stays in the
-                // continuation, and nothing in it can change the captured lane.
-                if call_reads.get(&result.id).is_some_and(|&(_, local)| local)
-                    && self.uses.contains_key(&result.id)
-                    && register_unchanged(self.input, self.body, self.cfg, site, Site::Term(block), reg)
-                {
-                    self.folded.insert(result.id, expr::Size::ATOM);
-                    self.folded_call_reads = true;
-                    continue;
-                }
-                let mut next = result.id;
-                let mut assumed = false;
-                let use_site = loop {
-                    let Some(&(use_site, 1)) = self.uses.get(&next) else { break None; };
-                    let user_block = match use_site { Site::Inst(bid, _) | Site::Term(bid) => bid };
-                    if user_block != block && (!across_blocks || self.cfg.pred[index(user_block)].as_slice() != [n]) {
-                        break None;
-                    }
-                    let user_n = index(user_block);
-                    let user_block = &self.body.blocks[user_n];
-                    match use_site {
-                        Site::Inst(_, user) if !matches!(user_block.insts[user].op, Op::Fp(_)) => {
-                            if let Some(binding) = user_block.insts[user].results.first()
-                                && self.folded.contains_key(&binding.id)
-                            { next = binding.id; } else { break Some(use_site); }
-                        }
-                        Site::Term(_) => {
-                            if self.capture_before_guard(user_n, next)
-                                || reg == self.input.abi.stack_pointer && self.mechanics.call_stack[user_n].is_some()
-                            { break None; }
-                            // Continuation bindings are printed after the call, but
-                            // their L1 operands capture values before the transfer.
-                            if let Term::Call { continuation, .. } = &user_block.term
-                                && self.edge_args(continuation).any(|arg| value(resolve_alias(&self.aliases, arg)) == Some(next))
-                            {
-                                // Keep the existing same-block ABI-preservation
-                                // treatment; a new cross-block fold never delays
-                                // a read through a call.
-                                if user_n != n { break None; }
-                                match call_preservation(self.input, self.entry, block, &b.term, reg) {
-                                    Preservation::Proved => {}
-                                    Preservation::Assumed => assumed = true,
-                                    Preservation::Clobbered | Preservation::Unknown => break None,
-                                }
-                            }
-                            break Some(use_site);
-                        }
-                        Site::Inst(..) => break None,
-                    }
+                let capture = Site::Inst(block, i);
+                let Some(&(first, count)) = self.uses.get(&result.id) else { continue; };
+                let assumed = if count == 1 {
+                    self.register_fold_use(capture, reg, result.id, first, across_blocks)
+                } else if let Some(sites) = call_reads.get(&result.id) {
+                    sites.iter().try_fold(false, |assumed, &use_site| {
+                        self.register_fold_use(capture, reg, result.id, use_site, across_blocks)
+                            .map(|preserved| assumed || preserved)
+                    })
+                } else {
+                    None
                 };
-                if use_site.is_some_and(|to| {
-                    unchanged_between(self.body, self.cfg, site, to, |op| {
-                        matches!(*op, Op::WriteReg(r, _) if r == reg)
-                            || self.input.memory.register_effect(op) == ir_core::memory::RegisterEffect::Clobber
-                    }, |_| true)
-                }) {
+                if let Some(assumed) = assumed {
                     self.folded.insert(result.id, expr::Size::ATOM);
+                    self.folded_call_reads |= count > 1;
                     if assumed { self.call_args[n].assume_preserved(reg); }
                 }
             }
         }
+    }
+
+    fn register_fold_use(
+        &self, capture: Site, reg: RegId, mut id: ValueId, mut use_site: Site, across_blocks: bool,
+    ) -> Option<bool> {
+        let Site::Inst(origin, _) = capture else { return None; };
+        let mut assumed = false;
+        loop {
+            let block = match use_site { Site::Inst(block, _) | Site::Term(block) => block };
+            let n = index(block);
+            if block != origin && (!across_blocks || self.cfg.pred[n].as_slice() != [index(origin)]) {
+                return None;
+            }
+            let user = &self.body.blocks[n];
+            match use_site {
+                Site::Inst(_, i) if !matches!(user.insts[i].op, Op::Fp(_)) => {
+                    let Some(binding) = user.insts[i].results.first()
+                        .filter(|binding| self.folded.contains_key(&binding.id)) else { break; };
+                    id = binding.id;
+                    let &(next, 1) = self.uses.get(&id)? else { return None; };
+                    use_site = next;
+                }
+                Site::Term(_) => {
+                    if self.capture_before_guard(n, id)
+                        || reg == self.input.abi.stack_pointer && self.mechanics.call_stack[n].is_some()
+                    {
+                        return None;
+                    }
+                    // The continuation operands are evaluated before transfer in
+                    // L1 but printed after the call, including folded expressions.
+                    if let Term::Call { continuation, .. } = &user.term
+                        && self.edge_args(continuation).any(|arg| value(resolve_alias(&self.aliases, arg)) == Some(id))
+                    {
+                        if block != origin { return None; }
+                        match call_preservation(self.input, self.entry, block, &user.term, reg) {
+                            Preservation::Proved => {}
+                            Preservation::Assumed => assumed = true,
+                            Preservation::Clobbered | Preservation::Unknown => return None,
+                        }
+                    }
+                    break;
+                }
+                Site::Inst(..) => return None,
+            }
+        }
+        unchanged_between(self.body, self.cfg, capture, use_site, |op| {
+            matches!(*op, Op::WriteReg(r, _) if r == reg)
+                || self.input.memory.register_effect(op) == ir_core::memory::RegisterEffect::Clobber
+        }, |_| true).then_some(assumed)
     }
 
     fn capture_before_guard(&self, n: usize, id: ValueId) -> bool {
