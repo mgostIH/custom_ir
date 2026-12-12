@@ -133,6 +133,30 @@ fn standalone_eval_and_check_share_parameter_selectors() {
 }
 
 #[test]
+fn check_distinguishes_registers_parameters_and_unsigned_aliases() {
+    let dir = Temp::new();
+    let input = dir.write("selectors.ir", "fn @selectors(%reg0: bv8, %u_limit: bv8, %_limit: bv8) -> bv8 {
+entry:
+    write_reg[0, bv8] 7:bv8
+    ret %reg0
+}");
+    let input = path(&input);
+    let base = ["check", "--ir", input];
+    let run = |args: &[&str]| fixture::invoke(&[&base[..], args].concat());
+    let result = run(&["--assert", "entry:reg0 == 7 && %reg0 == p0 && u_limit<=u_limit",
+        "--bounds", "entry:reg0", "--depends-on", "entry:%reg0:reg0", "--format", "json"]);
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).expect("check report");
+    let rows = report["observations"].as_array().expect("observations");
+    assert_eq!(rows[0]["verdict"], "proved");
+    assert_eq!(rows[1]["outer"]["unsigned"], json!([7, 7]));
+    assert_eq!(rows[2]["verdict"], "independent");
+    assert_eq!(run(&["--assert", "entry:reg0 == %reg0"]).status.code(), Some(1));
+    rejected(&["check", "--ir", input, "--project", dir.0.to_str().expect("UTF-8"), "--reach", "entry"],
+        "--project cannot be combined with --ir");
+}
+
+#[test]
 fn eval_standalone_scratch_and_budgets() {
     let dir = Temp::new();
     let buffer = dir.write("buffer.ir", "fn @buffer(%byte: bv8) -> bv8 { entry:
@@ -285,6 +309,13 @@ fn learn_raw_boot_image_infers_o32_and_executes_return_delay_slot() {
     assert_eq!(learned["machine"]["states"], json!([0,1]));
     for old in [&["--rom", path(&rom)][..], &["--n64", "--rom", path(&rom)]] {
         rejected(&[&["learn", path(&machine)][..], old].concat(), "use --n64 PATH");
+    }
+    let index = dir.0.join("fixture.index");
+    let base = ["n64", "--n64", path(&rom)];
+    checked(&[&base[..], &["--index-all", "--index-out", path(&index)]].concat());
+    for format in ["brief", "pseudo"] {
+        let run = |flag| checked(&[&base[..], &["--root-only", flag, path(&index), "--format", format]].concat());
+        assert_eq!(run("--query-index"), run("--index"));
     }
 }
 

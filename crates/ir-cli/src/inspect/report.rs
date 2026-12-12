@@ -663,8 +663,8 @@ impl Report<'_> {
         })
     }
 
-    fn slices(&self, out: &mut impl Write, function: Address, body: &Function, abi: &Abi<'_>) -> io::Result<()> {
-        let validator = matches!(self.name(function), "GetSaveValidStatus" | "validator");
+    fn slices(&self, out: &mut impl Write, function: Address, body: &Function, abi: &Abi<'_>, fixture: bool) -> io::Result<()> {
+        let validator = fixture && self.name(function) == "validator";
         let computed: BTreeSet<_> = if validator {
             body.blocks
                 .iter()
@@ -1006,7 +1006,7 @@ fn show_module(
         report.signature(out, function).map_err(io_err)?;
         report.frame(out, function).map_err(io_err)?;
         report.ranges(out, function).map_err(io_err)?;
-        report.slices(out, function, body, abi).map_err(io_err)?;
+        report.slices(out, function, body, abi, label.starts_with("fixture ")).map_err(io_err)?;
     }
     writeln!(out).map_err(io_err)?;
     if matches!(target, Target::Gba) {

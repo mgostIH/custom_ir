@@ -102,11 +102,11 @@ def matrix(args, out, binary):
         runs[name] = index_run(out, name, emerald_cli,
                                [*real, "--symbol", symbol, "--max-functions", cap], inputs)
     runs["sm64-boot"] = index_run(out, "sm64-boot", n64_cli,
-                                ["--rom", str(rom), "--max-functions", "32"], (rom,))
+                                ["--n64", str(rom), "--max-functions", "32"], (rom,))
     # Entries from a linear `jal`-target sweep, written before timing (see `write_jal_roots`).
     project = out / "sm64-jal-roots.project"
     runs["sm64-jal-roots"] = index_run(out, "sm64-jal-roots", n64_cli,
-                                     ["--rom", str(rom), "--project", str(project), "--max-functions", "4096"],
+                                     ["--n64", str(rom), "--project", str(project), "--max-functions", "4096"],
                                      (rom,))
     runs["sm64-jal-roots"]["jal_roots"] = {"rom": str(rom), "project": str(project)}
 

@@ -209,6 +209,7 @@ fn lookup_queries_and_brief_modes_report_exit_status() {
         (&["--function", &entry, "--format", "xml"], "an index query prints text or json"),
         (&["--function", &entry, "--max-functions", "1"], "takes no lifting, indexing or display option (--max-functions)"),
         (&["--stats", "--search"], "unknown option --search"),
+        (&["--function", &entry, "--format", "text", "--format", "json"], "repeated --format"),
         (&["--stats", "--jobs", "1"], "takes no lifting, indexing or display option (--jobs)"),
     ] {
         let run = custom_ir(&[&["query", index_arg][..], args].concat());

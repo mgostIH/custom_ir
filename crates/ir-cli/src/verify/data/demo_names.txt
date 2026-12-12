@@ -1,3 +1,0 @@
-                                           GetCameraCoords, SetCameraCoords,
-                                           CalculateChecksum, GetBackgroundEventAtPosition,
-                                           __divsi3, __udivsi3, __modsi3, SanitizeItemId, GetItemHoldEffect

@@ -107,7 +107,7 @@ Use `--export-ir FILE` for a single parseable function. `check --format json`
 reports path observations, not whole-function equivalence. Its `receipt_applications`,
 `guards` and `retained_calls` distinguish replacing a call from proving its guard.
 `--bounds return:r0` selects a unique explicit or frame-proved exit; choose `bbN`
-when exits are ambiguous. For O32 use `check --n64 ROM --entry ADDR`;
+when exits are ambiguous. For O32 use `check --n64 --rom ROM --entry ADDR`;
 quote operands such as `'return:$v0'` in the shell. Load checks keep their trap branches.
 
 `custom-ir check --require-reachable` requires a replayed site witness in
@@ -248,10 +248,6 @@ effects; a possible clobber is not a definite result.
   observation challenges, and analysis explanations with CLI output parity.
   `decompile_pseudo` and `export_ir` accept `assume_default_mxcsr`.
   MCP `selector` and `target` are aliases with parity.
-  Index-backed responses carry image identity plus the count and SHA-256 of
-  their contracts. Full contracts are available in `initialize` under
-  `_meta["custom-ir/index"]`, in `index_stats`, or with `include_contracts: true`.
-  Standalone IR calls carry no index metadata.
   Overlay writes require opt-in `--writable-overlay`; it
   enables `annotate_symbol`, `define_struct` and `add_site_note` against the
   bound sidecar.
@@ -374,7 +370,6 @@ custom-ir inspect --real --symbol CalculateBaseDamage --max-functions 1 --format
 custom-ir query emerald.index --global-struct gSaveBlock1Ptr --offset +0x490 --witness-limit 5
 custom-ir query emerald.index --callees SetBoxMonData
 custom-ir query emerald.index --find Encrypt          # function and object names
-custom-ir query emerald.index --list-functions --format json   # indexed functions by address, with overlay names if bound
 custom-ir query emerald.index --function Random       # one record: signature, accesses, transfers
 custom-ir query emerald.index --failures             # failed records grouped by reason
 custom-ir query emerald.index --indirect-tables gMain   # code-pointer tables/fields indirect calls load from, with callers
@@ -608,8 +603,8 @@ refusals above, unless a changed caller needs it
 reanalyzed. `--jobs N` reads and writes the same records as a serial build.
 
 ```sh
-custom-ir n64 --n64 game.n64 --project p --index-all --index-reusable --index-out v1.index
-custom-ir n64 --n64 game.n64 --project p --index-all --reuse-index v1.index --index-out v2.index
+custom-ir n64 --rom game.n64 --project p --index-all --index-reusable --index-out v1.index
+custom-ir n64 --rom game.n64 --project p --index-all --reuse-index v1.index --index-out v2.index
 ```
 
 ### Parallel index builds

@@ -504,7 +504,7 @@ impl IndexOptions {
         }
         // A live root-only listing uses the snapshot for presentation, not as the command source.
         if result.queries.is_empty() && rest.iter().any(|arg| arg == "--root-only")
-            && rest.iter().any(|arg| matches!(arg.to_str(), Some("--real" | "--rom" | "--fixture" | "--elf" | "--pe")))
+            && rest.iter().any(|arg| matches!(arg.to_str(), Some("--real" | "--rom" | "--n64" | "--fixture" | "--elf" | "--pe")))
             && let Some(path) = result.query_index.take()
         {
             rest.extend([OsString::from("--index"), path.into_os_string()]);
@@ -517,6 +517,9 @@ impl IndexOptions {
             }
             // An index query has one display option of its own: the format.
             if let Some(at) = rest.iter().position(|arg| arg == "--format") {
+                if rest[at + 1..].iter().any(|arg| arg == "--format") {
+                    return Err("repeated --format".into());
+                }
                 let format = rest.get(at + 1).and_then(|value| value.to_str()).ok_or("--format requires text or json")?;
                 result.json = match format {
                     "json" => true,

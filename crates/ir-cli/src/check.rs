@@ -2004,6 +2004,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
         };
         Source::Executable { kind, path, root, base, assume_default_mxcsr }
     } else {
+        if ir.is_some() && project.is_some() { return Err("--project cannot be combined with --ir".into()); }
         if aligned { return Err("--assume-aligned-loads needs --n64".into()); }
         if entry.is_some() && (!real || symbol.is_some()) { return Err("choose one --symbol or --entry with --real".into()); }
         match (ir, real, symbol) {
@@ -2089,10 +2090,14 @@ fn resolve_value(names: Option<&Names>, text: &str) -> Result<ValueId, String> {
     }
 }
 
+fn register_digits(text: &str) -> Option<&str> {
+    text.strip_prefix("reg").filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// A register as a query names it: `regN`, or with `--real` a GBA name (`r0`..`r12`,
 /// `sp`, `lr`, `pc`, `n`, `z`, `c`, `v`, `t`).
 pub(super) fn register(text: &str, arch: Option<&dyn Lifter>) -> Result<RegId, String> {
-    if let Some(digits) = text.strip_prefix("reg").filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) {
+    if let Some(digits) = register_digits(text) {
         let id = digits.parse().map(RegId).map_err(|_| format!("register number {text:?} is out of range"))?;
         if arch.is_some_and(|isa| isa.register(id).is_none()) {
             return Err(format!("unknown register {text:?} for this architecture"));
@@ -2116,7 +2121,9 @@ fn register_name(arch: Option<&dyn Lifter>, reg: RegId) -> Cow<'static, str> {
 /// or the constant its last write stored).
 pub(super) fn resolve_operand(names: Option<&Names>, arch: Option<&dyn Lifter>, f: &Function, at: BlockId, text: &str) -> Result<(Operand, String), String> {
     let text = text.trim();
-    if arch.is_none() && let Some(slot) = names.and_then(|names| crate::standalone::parameter(f, names, text)) {
+    if arch.is_none() && register_digits(text).is_none()
+        && let Some(slot) = names.and_then(|names| crate::standalone::parameter(f, names, text))
+    {
         let value = f.params[slot].id;
         return Ok((Operand::Value(value), shown_value(value, text)));
     }
@@ -2185,7 +2192,10 @@ fn dependence_input(names: Option<&Names>, arch: Option<&dyn Lifter>, f: &Functi
     } else {
         (text, None)
     };
-    if arch.is_none() && let Some(slot) = names.and_then(|names| crate::standalone::parameter(f, names, name.trim())) {
+    let name = name.trim();
+    if arch.is_none() && register_digits(name).is_none()
+        && let Some(slot) = names.and_then(|names| crate::standalone::parameter(f, names, name))
+    {
         return Ok(dep::Input::Parameter(f.params[slot].id, bits));
     }
     if name.starts_with('%') {
@@ -2220,7 +2230,9 @@ pub(super) fn assertion_atom(text: &str) -> Result<AssertionAtom<'_>, String> {
     if rest.is_empty() {
         return Ok((value, Cmp::Ne, Operand2::Constant(BigInt::from(0))));
     }
-    let Some(&(op, cmp)) = OPS.iter().find(|(op, _)| rest.starts_with(op)) else {
+    let Some(&(op, cmp)) = OPS.iter().find(|(op, _)| rest.strip_prefix(*op).is_some_and(|rhs| {
+        !op.ends_with('u') || !rhs.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    })) else {
         return Err(format!("expected an operator (== != < <= > >= <u <=u >u >=u s< s<= s> s>=) after {value}, got {rest:?}"));
     };
     let rhs = rest[op.len()..].trim();
