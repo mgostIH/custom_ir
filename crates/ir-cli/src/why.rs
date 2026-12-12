@@ -2,10 +2,10 @@
 use std::{borrow::Cow, io::Write};
 
 use arch_common::{Abi, Lifter};
-use ir_analysis::{Pc, extract::destination, frame::FrameContract, l3::{self, Projection}, project::{BoundSummaries, VerifiedSummary}, value::AbsVal};
-use ir_core::{ast::{BlockId, RegId, Term}, provenance::{Address, Provenance, Site}};
+use ir_analysis::{Pc, extract::destination, frame::FrameContract, l3::Projection, project::{BoundSummaries, VerifiedSummary}, value::AbsVal};
+use ir_core::{ast::{BlockId, Function, RegId, Term}, provenance::{Address, Provenance, Site}};
 use ir_index::WorkspaceSession;
-use ir_sat::{check::{self as sat_check, Scope, SiteReachability, Verdict}, prune, symabs::{self, Status}};
+use ir_sat::{check::{self as sat_check, Scope, SiteReachability, Verdict}, prune, symabs::{self, ProjectionOrigin, Status, Unreachability}};
 use serde_json::{Value, json};
 
 use crate::{check::{self, BoundImage, BoundOptions, Subject}, format::TextFormat, guest, image_bytes::{Image, value}};
@@ -38,6 +38,65 @@ pub(crate) struct Request<'a> {
     pub value: Option<&'a str>,
 }
 
+impl Request<'_> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.value.is_some() && (!matches!(self.kind, Kind::Smt) || self.site.is_none()) {
+            return Err("--value requires the smt-proof kind and a site".into());
+        }
+        if let Some(site) = self.site {
+            let valid = if site == "return" {
+                self.value.is_some()
+            } else {
+                block_selector(site).is_some() || pc_selector(site).is_some()
+            };
+            if !valid { return Err(format!("invalid why site {site:?}; use bbN or 0xPC (return is only for bounds)")); }
+        }
+        if let Some(value) = self.value {
+            let value = value.trim();
+            let valid = if let Some(n) = value.strip_prefix('%') {
+                n.parse::<u32>().is_ok() && n.bytes().all(|b| b.is_ascii_digit())
+            } else {
+                let name = value.strip_prefix('$').unwrap_or(value);
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            };
+            if !valid { return Err(format!("invalid why value {value:?}; expected %N or a register")); }
+        }
+        Ok(())
+    }
+}
+
+fn block_selector(text: &str) -> Option<BlockId> {
+    let digits = text.strip_prefix("bb")?;
+    digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok()).flatten().map(BlockId)
+}
+
+fn pc_selector(text: &str) -> Option<u64> {
+    let digits = text.strip_prefix("0x")?;
+    digits.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+}
+
+#[derive(Clone, Copy)]
+enum Operation { Call, Branch }
+
+fn operation_site(f: &Function, source: &Provenance, text: &str, operation: Operation) -> Result<BlockId, String> {
+    if let Some(at) = block_selector(text) {
+        return f.blocks.get(at.0 as usize).map(|_| at).ok_or_else(|| format!("block {} does not exist", at.0));
+    }
+    let pc = pc_selector(text).ok_or("expected bbN or 0xPC")?;
+    let name = match operation { Operation::Call => "call", Operation::Branch => "conditional branch" };
+    let mut matching = source.iter().filter_map(|(&site, bundle)| {
+        let Site::Term(at) = site else { return None };
+        let term = &f.blocks.get(at.0 as usize)?.term;
+        (matches!((operation, term), (Operation::Call, Term::Call { .. }) | (Operation::Branch, Term::BranchIf { .. }))
+            && bundle.iter().any(|inst| inst.address.pc == pc)).then_some(at)
+    });
+    let at = matching.next().ok_or_else(|| format!("no retained {name} terminator has PC {pc:#x}"))?;
+    if matching.next().is_some() {
+        return Err(format!("ambiguous {name} terminator at PC {pc:#x}; select a bbN"));
+    }
+    Ok(at)
+}
+
 pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let (mut input, mut kind, mut site, mut operand, mut index) = (guest::Input::default(), None, None, None, None);
     let mut args = args.into_iter().peekable();
@@ -67,6 +126,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         if kind.replace(next).is_some() { return Err("select just one why kind".into()); }
     }
     let request = Request { kind: kind.ok_or("why requires --kind (or a kind alias)")?, site: site.as_deref(), value: operand.as_deref() };
+    request.validate()?;
     let mut session = index.map(WorkspaceSession::open).transpose()?;
     input.run(|image, target, settings, format| {
         write(out, &bound(image, session.as_mut(), target, request, settings)?, format)
@@ -77,21 +137,28 @@ pub(crate) fn bound(
     image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>, target: &str,
     request: Request<'_>, settings: BoundOptions,
 ) -> Result<Value, String> {
-    if request.value.is_some() && (!matches!(request.kind, Kind::Smt) || request.site.is_none()) {
-        return Err("--value requires the smt kind and a site".into());
-    }
-    let selected_target = if let Some(session) = session {
+    request.validate()?;
+    if let Some(session) = session.as_ref() {
         image.image.check_index(session.header())?;
-        indexed_target(image.image, session, target)
-    } else { Cow::Borrowed(target) };
+    }
+    if matches!(request.kind, Kind::L3) {
+        return l3_report(image, session, target, request.site, &settings);
+    }
+    let selected_target = session.map_or_else(|| Cow::Borrowed(target), |session| indexed_target(image.image, session, target));
     let baseline = BoundImage { receipts: None, ..*image };
-    let selected_image = if matches!(request.kind, Kind::L3) || matches!(request.kind, Kind::Smt) && request.value.is_none() {
-        &baseline
-    } else { image };
-    let (isa, abi_name, abi) = abi(image.image);
+    let pruning_only = matches!(request.kind, Kind::Smt) && request.value.is_none();
+    let selected_image = if pruning_only { &baseline } else { image };
+    let (isa, abi_name) = abi_name(image.image);
+    let abi = image.abi();
     let (limits, replay, ordinary_ram, aligned, mxcsr) = (settings.limits, settings.replay_steps, settings.ordinary_ram, settings.aligned, settings.mxcsr);
     selected_image.with_subject(&selected_target, settings, false, |subject, arch, budget| {
-        let at = request.site.map(|site| subject.resolve_query_block(site, abi)).transpose()?;
+        let at = request.site.map(|site| match request.kind {
+            Kind::GuardedReturn => operation_site(subject.prepared.function(), &subject.provenance, site, Operation::Call),
+            Kind::Smt if pruning_only => operation_site(subject.prepared.function(), &subject.provenance, site, Operation::Branch),
+            Kind::Smt => subject.resolve_query_block(site, abi),
+            Kind::L3 => unreachable!("L3 uses the presentation subject"),
+        }).transpose()?;
+        let open = check::open_transfer(subject, abi)?;
         let scope = Scope::new(&subject.prepared, limits).with_solver_budget(budget);
         let scope = if replay == 0 { scope } else { scope.with_replay_steps(replay) };
         let scope = if ordinary_ram { scope } else { scope.without_ram_values() };
@@ -100,16 +167,17 @@ pub(crate) fn bound(
         let empty = BoundSummaries::default();
         let receipts = image.bound_summaries.unwrap_or(&empty);
         let (observations, note) = match request.kind {
-            Kind::GuardedReturn => (guarded(subject, arch, image, receipts, at)?, "Postconditions constrain normal returns only; they do not supply call or result witnesses."),
-            Kind::L3 => (l3_calls(subject, image, abi, receipts, at)?, "Eligibility is checked before CFG cleanup. A guarded application retains the original call on guard failure."),
+            Kind::GuardedReturn => (guarded(subject, arch, image, receipts, at, open)?, "Postconditions constrain normal returns only; they do not supply call or result witnesses."),
+            Kind::L3 => unreachable!("L3 uses the presentation subject"),
             Kind::Smt => match (at, request.value) {
                 (Some(at), Some(value)) => {
-                    if aligned { check::check_alignment(&scope, [at])?; }
-                    (vec![bounds(subject, arch, &scope, at, value)?], "Bounds and site execution are distinct verdicts.")
+                    if aligned { check::check_alignment_at(&scope, [Site::Term(at)])?; }
+                    (vec![bounds(subject, arch, &scope, at, value, open)?], "Bounds and site execution are distinct verdicts. An open CFG permits replayed witnesses, not universal bounds or unreachability.")
                 }
                 _ => {
-                    if aligned { check::check_alignment(&scope, (0..scope.function().blocks.len()).map(|n| BlockId(n as u32)))?; }
-                    (pruning(subject, &scope, abi, at)?, "Only edges with a feasible exact projection and an UNSAT alternative are reported. This does not prove that the target block is unreachable by other edges. Project receipts are not composed into pruning.")
+                    if aligned { check::check_alignment_at(&scope,
+                        at.into_iter().chain((0..scope.function().blocks.len()).filter(|_| at.is_none()).map(|n| BlockId(n as u32))).map(Site::Term))?; }
+                    (pruning(subject, &scope, abi, at, open)?, "Independent check-subject pruning is not the presentation rewrite. Only edges with a feasible exact projection and an UNSAT alternative are reported. This does not prove that the target block is unreachable by other edges.")
                 }
             },
         };
@@ -119,17 +187,19 @@ pub(crate) fn bound(
             "contract":{"isa":isa, "abi":abi_name, "frame":format!("{frame:?}"),
                 "ordinary_ram":ordinary_ram, "immutable_image_reads":!subject.prepared.readonly().is_empty(),
                 "assume_aligned_loads":aligned, "assume_default_mxcsr":mxcsr,
-                "guarded_receipt_relations":subject.guarded_calls.is_some(), "scalar_receipt_projection":!subject.summarized.is_empty()},
+                "guarded_receipt_relations":subject.guarded_calls.is_some(), "scalar_receipt_projection":!subject.summarized.is_empty(),
+                "open_cfg_at":open.map(|at| at.0)},
+            "pruning_policy": pruning_only.then(|| pruning_policy(limits, replay, at)),
             "observations":observations, "note":note}))
     })
 }
 
-fn abi(image: &Image) -> (&'static str, &'static str, &'static Abi<'static>) {
+fn abi_name(image: &Image) -> (&'static str, &'static str) {
     match image {
-        Image::Real { .. } => ("gba", "aapcs", &arch_gba::AAPCS),
-        Image::N64 { .. } => ("mips", "o32", &arch_mips::O32),
-        Image::Elf(_) => ("x86", "sysv", &arch_x86::SYSV),
-        Image::Pe(_) => ("x86", "win64", &arch_x86::WIN64),
+        Image::Real { .. } => ("gba", "aapcs"),
+        Image::N64 { .. } => ("mips", "o32"),
+        Image::Elf(_) => ("x86", "sysv"),
+        Image::Pe(_) => ("x86", "win64"),
     }
 }
 
@@ -164,7 +234,7 @@ fn register(arch: &dyn Lifter, reg: RegId) -> String {
 }
 
 fn guarded(subject: &Subject<'_, '_>, arch: &dyn Lifter, image: &BoundImage<'_, '_>, receipts: &BoundSummaries,
-    at: Option<BlockId>,
+    at: Option<BlockId>, open: Option<BlockId>,
 ) -> Result<Vec<Value>, String> {
     if receipts.is_empty() { return Ok(Vec::new()); }
     let prepared = &subject.prepared;
@@ -193,6 +263,7 @@ fn guarded(subject: &Subject<'_, '_>, arch: &dyn Lifter, image: &BoundImage<'_, 
             _ => "not_ruled_out",
         };
         let discharge = if call.is_none() { "receipt_not_admitted_at_site" }
+            else if open.is_some() { "undetermined_open_cfg" }
             else if !subject.prepared.facts().reachable(id) { "statically_unreachable" }
             else if unsigned.is_some_and(|(lo, _)| lo >= claim.min) { "discharged" }
             else if unsigned.is_some_and(|(_, hi)| hi < claim.min) { "guard_false" }
@@ -208,11 +279,38 @@ fn guarded(subject: &Subject<'_, '_>, arch: &dyn Lifter, image: &BoundImage<'_, 
     }).collect())
 }
 
-fn l3_calls(subject: &Subject<'_, '_>, image: &BoundImage<'_, '_>, abi: &Abi<'_>, receipts: &BoundSummaries, at: Option<BlockId>) -> Result<Vec<Value>, String> {
+fn l3_report(image: &BoundImage<'_, '_>, mut session: Option<&mut WorkspaceSession>, target: &str,
+    selector: Option<&str>, settings: &BoundOptions,
+) -> Result<Value, String> {
+    use crate::inspect::{L3Audit, L3Explanation, bound::{Resources, render_with_audit}, options::Options};
+
+    let (isa, abi_name) = abi_name(image.image);
+    let (mut summaries, mut entry, mut function, mut immutable) = (Vec::new(), None, None, false);
+    let empty = BoundSummaries::default();
+    let receipts = image.bound_summaries.unwrap_or(&empty);
+    let resources = Resources { index: None, project: image.project_data, proved: None, overlay: None, trace: None };
     let mut rows = Vec::new();
     let catalog = image.cartridge.map(|cartridge| cartridge.function_catalog());
-    for (name, projection) in [("no_private_stack", Projection::NoPrivateStack), ("abi_private", Projection::AbiPrivate)] {
-        let (eligible, retained) = l3::explain_calls(subject.prepared.function(), &subject.provenance, abi, receipts, projection, &l3::CalleeInputs::default())?;
+    for (name, projection, frame) in [
+        ("no_private_stack", Projection::NoPrivateStack, FrameContract::StrictFlatMemory),
+        ("abi_private", Projection::AbiPrivate, FrameContract::AbiPrivateLocals),
+    ] {
+        let mut output = None;
+        let options = Options::bound(crate::format::Format::Json, settings.mxcsr, settings.aligned);
+        render_with_audit(&mut std::io::sink(), image.image, session.as_deref_mut(), target, options, resources,
+            Some(L3Audit { frame, bound: receipts, output: &mut output }))?;
+        let L3Explanation { entry: root, function: body, source, eligible, retained, support, immutable_image_reads } =
+            output.ok_or("presentation did not produce an L3 explanation")?;
+        let at = selector.map(|site| operation_site(&body, &source, site, Operation::Call)).transpose()?;
+        entry = Some(Pc::from(root));
+        function = Some(body.name);
+        immutable |= immutable_image_reads;
+        summaries.push(json!({"projection":name, "frame":format!("{frame:?}"),
+            "support":{"scanned":support.scanned,"direct":support.direct.iter().map(|(at, regs)|
+                json!({"entry":Pc::from(*at),"register_ids":regs})).collect::<Vec<_>>(),
+                "limits":support.limits.map(|limits| json!({"max_functions":limits.max_functions,
+                    "max_blocks_per_function":limits.max_blocks_per_function,"max_indirect_targets":limits.max_indirect_targets})),
+                "diagnostic":support.diagnostic}}));
         let calls = eligible.into_iter().map(|call| (call.site, call.pc, Some(call.callee),
             if call.guarded { "eligible_with_fallback" } else { "eligible" }, call.reason, None))
             .chain(retained.into_iter().map(|call| (call.site, call.pc, call.callee, "refused", call.reason, call.continuation)));
@@ -235,37 +333,103 @@ fn l3_calls(subject: &Subject<'_, '_>, image: &BoundImage<'_, '_>, abi: &Abi<'_>
                 "footprint":record.map(|record| &record.footprint)}));
         }
     }
-    Ok(rows)
+    Ok(json!({"schema":"custom-ir-why-v1","kind":Kind::L3.name(),"target":target,
+        "function":function,"entry":entry,"image_sha1":image.image.digest(),
+        "contract":{"isa":isa,"abi":abi_name,"frame":"per_projection",
+            "view":"canonical_discovery_l1","ordinary_ram":false,"immutable_image_reads":immutable,
+            "assume_aligned_loads":settings.aligned,"assume_default_mxcsr":settings.mxcsr,
+            "guarded_receipt_relations":false,"scalar_receipt_projection":false},
+        "projections":summaries,"observations":rows,
+        "note":"Eligibility uses the canonical presentation and its projection-specific support inputs, before CFG cleanup. A guarded application retains the original call unless cleanup removes the guard-failure path."}))
 }
 
-fn reachability(scope: &Scope<'_, '_>, at: BlockId) -> Result<Value, String> {
+fn reachability(scope: &Scope<'_, '_>, at: BlockId, open: Option<BlockId>) -> Result<Value, String> {
     let report = sat_check::reach_site_report(scope, Site::Term(at))?;
+    if let Some(open) = open && !matches!(report.verdict, Verdict::Witnessed(_)) {
+        return Ok(open_reachability(open));
+    }
     let reason = if let Verdict::Unknown(why) = &report.verdict { Some(why.to_string()) } else { None };
     Ok(json!({"status":report.site_reachability.as_str(), "reason":reason,
         "proof_class":match report.verdict { Verdict::Witnessed(_) => "replayed_witness", Verdict::Proved if report.loop_proof.is_some() => "inductive_proof", Verdict::Proved => "bounded_proof", Verdict::Unknown(_) => "inconclusive" }}))
 }
 
-fn bounds(subject: &Subject<'_, '_>, arch: &dyn Lifter, scope: &Scope<'_, '_>, at: BlockId, selector: &str) -> Result<Value, String> {
-    let (operand, shown) = check::resolve_operand(None, Some(arch), scope.function(), at, selector)?;
-    let report = symabs::tighten(scope, at, &operand)?;
-    let reach = if report.status == Status::Unreachable {
-        json!({"status":SiteReachability::Unreachable.as_str(),"proof_class":
-            if scope.facts().reachable(at) { "bounded_path_unsat" } else { "value_analysis_unreachable" }})
-    } else if report.witnesses.is_empty() { reachability(scope, at)? }
-    else { json!({"status":SiteReachability::Witnessed.as_str(),"proof_class":"replayed_witness"}) };
-    let (decision, proof) = match report.status {
-        Status::Complete => ("complete_bounds", if report.calls == 0 { "value_analysis_interval" } else { "bounded_path_unsat" }),
-        Status::OuterOnly => ("sound_outer_bounds", "cutpoint_induction"),
-        Status::Partial => ("sound_outer_bounds", if report.calls == 0 { "value_analysis_interval" } else { "bounded_outer_projection" }),
-        Status::Unreachable => ("unreachable", if scope.facts().reachable(at) { "bounded_path_unsat" } else { "value_analysis_unreachable" }),
-        Status::NotProjected => ("not_projected", "value_analysis_interval"),
-    };
-    Ok(json!({"block":at.0,"pc":pc(&subject.provenance,at),"value":shown,"decision":decision,"proof_class":proof,
-        "outer":report.outer.map(facts),"projection_exact":report.projection_exact,"site_reachability":reach,
-        "witnessed_values":report.witnesses,"solver_calls":report.calls,"stopped":report.stopped.map(|why| why.to_string())}))
+fn open_reachability(open: BlockId) -> Value {
+    json!({"status":SiteReachability::Undetermined.as_str(),"reason":format!("open CFG at bb{}", open.0),
+        "proof_class":"inconclusive_open_cfg"})
 }
 
-fn pruning(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, abi: &Abi<'_>, at: Option<BlockId>) -> Result<Vec<Value>, String> {
+fn bounds(subject: &Subject<'_, '_>, arch: &dyn Lifter, scope: &Scope<'_, '_>, at: BlockId, selector: &str,
+    open: Option<BlockId>,
+) -> Result<Value, String> {
+    let (operand, shown) = check::resolve_operand(None, Some(arch), scope.function(), at, selector)?;
+    let report = symabs::tighten(scope, at, &operand)?;
+    let origin = match report.projection_origin {
+        ProjectionOrigin::None => "none",
+        ProjectionOrigin::BoundedPath if report.projection_exact => "exact_bounded_path",
+        ProjectionOrigin::BoundedPath => "inexact_bounded_path",
+        ProjectionOrigin::CutpointInduction => "cutpoint_induction",
+    };
+    let unreachable_proof = match (report.projection_origin, report.unreachability) {
+        (_, Some(Unreachability::ValueAnalysis)) => Some("value_analysis_unreachable"),
+        (ProjectionOrigin::CutpointInduction, Some(_)) => Some("cutpoint_induction_unreachable"),
+        (_, Some(Unreachability::StructuralContradiction)) => Some("bounded_path_structural_contradiction"),
+        (_, Some(Unreachability::Unsat)) => Some("bounded_path_unsat"),
+        (_, None) => None,
+    };
+    let reach = if let Some(proof) = unreachable_proof {
+        open.map_or_else(|| json!({"status":SiteReachability::Unreachable.as_str(),"proof_class":proof}), open_reachability)
+    } else if report.witnesses.is_empty() { reachability(scope, at, open)? }
+    else { json!({"status":SiteReachability::Witnessed.as_str(),"proof_class":"replayed_witness"}) };
+    let (decision, proof) = if open.is_some() {
+        ("open_cfg", "inconclusive_open_cfg")
+    } else {
+        let decision = match report.status {
+            Status::Complete if report.projection_exact => "complete_bounds",
+            Status::Complete | Status::OuterOnly | Status::Partial => "sound_outer_bounds",
+            Status::Unreachable => "unreachable",
+            Status::NotProjected => "not_projected",
+        };
+        let proof = unreachable_proof.unwrap_or_else(|| {
+            if report.projection_origin == ProjectionOrigin::CutpointInduction { "cutpoint_induction" }
+            else if report.unsat_refinement { "bounded_path_unsat" }
+            else if report.structural_refinement { "bounded_path_structural_refinement" }
+            else { "value_analysis_interval" }
+        });
+        (decision, proof)
+    };
+    Ok(json!({"block":at.0,"pc":pc(&subject.provenance,at),"value":shown,"decision":decision,"proof_class":proof,
+        "outer":report.outer.filter(|_| open.is_none()).map(facts),
+        "lifted_cfg_outer":report.outer.filter(|_| open.is_some()).map(facts),
+        "proof_scope": if open.is_some() { "lifted_cfg_only" } else { "admitted_subject" },
+        "projection_exact":report.projection_exact && open.is_none(),"projection_origin":origin,
+        "structural_refinement":report.structural_refinement,"unsat_refinement":report.unsat_refinement,
+        "unreachability_evidence":report.unreachability.map(|cause| match cause {
+            Unreachability::ValueAnalysis => "value_analysis", Unreachability::StructuralContradiction => "structural_contradiction",
+            Unreachability::Unsat => "unsat",
+        }),
+        "site_reachability":reach,"witnessed_values":report.witnesses,"solver_calls":report.calls,
+        "stopped":report.stopped.map(|why| why.to_string())}))
+}
+
+fn pruning_policy(limits: ir_sat::path::Limits, replay: usize, at: Option<BlockId>) -> Value {
+    json!({"mode":"independent_check_subject","presentation_rewrite":false,"composes_project_receipts":false,
+        "selection":if at.is_some() { "selected_branch" } else { "branches_then_constant_definitions" },
+        "max_candidate_sites": if at.is_some() { 1 } else { prune::Budget::default().sites },
+        "limits":{"max_blocks":limits.max_blocks,"max_ops":limits.max_ops,"max_calls":limits.max_calls,
+            "max_ticks":limits.max_ticks,"max_gates":limits.max_gates,"max_table_cells":limits.max_table_cells,
+            "max_replay_steps":(replay != 0).then_some(replay)},
+        "call_and_tick_budget_shared_with_subject_preparation":true})
+}
+
+fn pruning(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, abi: &Abi<'_>, at: Option<BlockId>, open: Option<BlockId>) -> Result<Vec<Value>, String> {
+    if let Some(open) = open {
+        return Ok(match at {
+            Some(at) => vec![json!({"block":at.0,"pc":pc(&subject.provenance,at),
+                "decision":"no_pruning_proof","proof_class":"inconclusive_open_cfg",
+                "site_reachability":reachability(scope,at,Some(open))?})],
+            None => Vec::new(),
+        });
+    }
     let context = subject.entry.map(|at| at.context);
     let plan = if let Some(at) = at {
         prune::plan_branch(scope, &subject.provenance, abi, context, at)?
@@ -278,11 +442,11 @@ fn pruning(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, abi: &Abi<'_>, at: 
         let rejected = if live_yes { no.block } else { yes.block };
         rows.push(json!({"block":block.0,"pc":pc(&subject.provenance,block),"decision":"pruned_edge",
             "surviving_condition":live_yes,"rejected_target":rejected.0,"rejected_target_pc":first_pc(&subject.provenance,rejected),
-            "proof_class":"exact_projection_unsat_alternative","site_reachability":reachability(scope,block)?}));
+            "proof_class":"exact_projection_unsat_alternative","site_reachability":reachability(scope,block,None)?}));
     }
     if rows.is_empty() && let Some(at) = at {
         rows.push(json!({"block":at.0,"pc":pc(&subject.provenance,at),"decision":"no_pruning_proof", "proof_class":"inconclusive",
-            "site_reachability":reachability(scope,at)?}));
+            "site_reachability":reachability(scope,at,None)?}));
     }
     Ok(rows)
 }
@@ -298,6 +462,8 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
         let str_at = |key| report[key].as_str().unwrap_or("unknown");
         writeln!(out, "Why {}: {}", str_at("kind"), str_at("function"))?;
         writeln!(out, "Contract: {}", report["contract"])?;
+        if !report["pruning_policy"].is_null() { writeln!(out, "Pruning policy: {}", report["pruning_policy"])?; }
+        if !report["projections"].is_null() { writeln!(out, "Projections: {}", report["projections"])?; }
         if let Some(rows) = report["observations"].as_array() {
             if rows.is_empty() { writeln!(out, "  No matching evidence.")?; }
             for row in rows {
@@ -336,6 +502,12 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                     _ => {
                         writeln!(out, ": {} ({})", row["decision"], row["proof_class"])?;
                         if !row["outer"].is_null() { writeln!(out, "    {}: {}", row["value"], row["outer"])?; }
+                        if let Some(origin) = row["projection_origin"].as_str() {
+                            writeln!(out, "    projection: {origin} ({})", row["proof_scope"])?;
+                            writeln!(out, "    structural refinement: {}; UNSAT refinement: {}",
+                                row["structural_refinement"], row["unsat_refinement"])?;
+                        }
+                        if !row["witnessed_values"].is_null() { writeln!(out, "    replayed values: {}", row["witnessed_values"])?; }
                         if !row["rejected_target"].is_null() { writeln!(out, "    rejected edge to bb{} (PC {})", row["rejected_target"], row["rejected_target_pc"])?; }
                         writeln!(out, "    site reachability: {}", row["site_reachability"])?;
                         if !row["stopped"].is_null() { writeln!(out, "    stopped: {}", row["stopped"])?; }

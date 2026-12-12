@@ -254,7 +254,7 @@ fn help_and_unknown_commands() {
 #[test]
 fn json_verdict_commands_envelope_argument_errors() {
     for (command, format, extra) in [
-        ("check", "custom-ir-check-v2", &[][..]),
+        ("check", "custom-ir-check-v3", &[][..]),
         ("verify", "custom-ir-verify-v2", &[][..]),
         ("verify", "custom-ir-verify-v2", &["--scaffold-contract"][..]),
     ] {
@@ -279,13 +279,13 @@ fn json_verdict_commands_envelope_argument_errors() {
 #[test]
 fn json_verdict_commands_envelope_non_utf8_arguments() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-    for command in ["check", "verify"] {
+    for (command, schema) in [("check", "custom-ir-check-v3"), ("verify", "custom-ir-verify-v2")] {
         let output = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
             .args([OsStr::new(command), OsStr::from_bytes(b"\xff"), OsStr::new("--format"), OsStr::new("json")])
             .output().expect("custom-ir runs");
         assert_eq!(output.status.code(), Some(2));
         let record: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON argument error");
-        assert_eq!(record["format"], format!("custom-ir-{command}-v2"));
+        assert_eq!(record["format"], schema);
         assert_eq!(record["verdict"], "error");
         assert!(record["error"].as_str().is_some_and(|s| s.contains("not UTF-8")), "{record}");
     }

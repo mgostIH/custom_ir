@@ -801,6 +801,7 @@ admitted as code by this project. A store witness alone does not add a call edge
 `--limit-callers`, once for each receipt contract. Counts are application
 events from `custom-ir-check-v2`, **not** unique callers or proofs that a
 guard was always true. Helper order is `__udivsi3 / __divsi3 / __modsi3`.
+The current sweep requires `custom-ir-check-v3`; the table records the earlier run.
 
 | Contract | Applied | Of those, guarded | Inconclusive callers | Refused runs |
 |---|---:|---:|---:|---:|

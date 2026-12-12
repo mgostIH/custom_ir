@@ -178,7 +178,7 @@ fn check_tools_export_ir_and_smt_prune_in_one_session() {
         let response = client.tool(tool, json!({"target":"masked_result","query":query,"private_stack":true}), false);
         assert_eq!(response["truncated"], false);
         let json: Value = serde_json::from_str(output(&response)).expect("check verdict");
-        assert_eq!(json["format"], "custom-ir-check-v2");
+        assert_eq!(json["format"], "custom-ir-check-v3");
         json
     };
     let bounds = check("check_bounds", "return:rax");
@@ -196,7 +196,8 @@ fn check_tools_export_ir_and_smt_prune_in_one_session() {
     assert_ne!(witness["witness"]["values"][0], "0x0");
     let reach = check("check_reach", "0x401355");
     assert_eq!(reach["observations"][0]["verdict"], "reachable", "{reach}");
-    let invalid = check("check_reach", "bb999999");
+    let response = client.tool("check_reach", json!({"target":"masked_result","query":"bb999999","format":"json"}), true);
+    let invalid: Value = serde_json::from_str(output(&response)).expect("structured query error");
     assert_eq!(invalid["verdict"], "error", "{invalid}");
 
     let exported = client.tool("export_ir", json!({"target":"masked_result"}), false);
@@ -1538,6 +1539,26 @@ fn bound_reports_reject_mismatched_mxcsr_and_n64_immutability_contracts() {
 }
 
 #[test]
+fn mcp_rejects_an_immutable_n64_project_at_startup() {
+    let dir = TempDir::new();
+    let rom = dir.join("boot.z64");
+    let project = dir.join("project");
+    let bytes = boot_payload(&[0x03e0_0008, 0]);
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&rom, bytes).expect("boot ROM");
+    fs::create_dir(&project).expect("project directory");
+    fs::write(project.join("manifest.json"), json!({
+        "version":1,"sha1":sha,"isa":"mips","abi":"o32","contracts":["immutable-boot-ranges"],
+        "memory":[{"start":0xffffffff80004200u64,"end":0xffffffff80004208u64,"kind":"immutable"}],
+    }).to_string()).expect("immutable project");
+    let (rom, project) = (path_text(&rom), path_text(&project));
+    cli_output(&["n64","--rom",rom,"--project",project,"--root-only","--format","brief"]);
+    let rejected = eval_elf::invoke(&["mcp","--n64",rom,"--project",project]);
+    assert!(!rejected.status.success() && rejected.stdout.is_empty(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("MCP startup --project does not support the N64 immutable-boot-ranges contract"), "{rejected:?}");
+}
+
+#[test]
 fn n64_mcp_respects_the_cli_function_discovery_limit() {
     let dir = TempDir::new();
     let rom = dir.join("many_calls.z64");
@@ -1705,6 +1726,74 @@ fn challenge_and_why_match_cli_and_reject_request_paths() {
         let body = mcp.tool("explain_why", json!({"target":"masked_result","kind":"smt_proof","site":"return","value":"rax",
             "private_stack":true,"format":format}), false);
         assert_tool_bytes(&body, &cli);
+    }
+    mcp.finish();
+}
+
+#[test]
+fn invalid_queries_are_marked_as_errors_independently_of_format() {
+    let mut mcp = Client::start(&[]);
+    let ir = "fn @id(%x: bv8) -> bv8 { entry: ret %x }";
+    for format in ["text", "json"] {
+        let body = mcp.tool("check_assert", json!({"ir":ir,"query":"bb31:%x == 0","format":format}), true);
+        assert!(output(&body).contains("block 31 does not exist"), "{body}");
+        if format == "json" {
+            let report: Value = serde_json::from_str(output(&body)).expect("structured query error");
+            assert_eq!(report["format"], "custom-ir-check-v3");
+            assert_eq!(report["verdict"], "error");
+        }
+    }
+    for args in [
+        json!({"target":"f","kind":"smt_proof","value":"rax"}),
+        json!({"target":"f","kind":"guarded_return","site":"bb0","value":"rax"}),
+        json!({"target":"f","kind":"l3_projection","site":"bb0","value":"rax"}),
+    ] {
+        let response = mcp.request("tools/call", json!({"name":"explain_why","arguments":args}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn numeric_check_targets_and_bounded_challenges_match_cli() {
+    let dir = TempDir::new();
+    let elf_path = dir.join("guest.elf");
+    fs::write(&elf_path, eval_elf::image()).expect("ELF fixture");
+    let elf = path_text(&elf_path);
+    let mut mcp = Client::start(&["--elf",elf]);
+    let cli = cli_output(&["check","--elf",elf,"--entry","0x0000401350","--assert","return:rax <= 31",
+        "--private-stack","--format","json"]);
+    for target in ["0x401350", "0x0000401350", "0X0000401350"] {
+        let body = mcp.tool("check_assert", json!({"target":target,"query":"return:rax <= 31",
+            "private_stack":true,"format":"json"}), false);
+        assert_tool_bytes(&body, &cli);
+    }
+    let report: Value = serde_json::from_str(&cli).expect("check report");
+    assert_eq!(report["subject"]["entry"], "0x401350");
+
+    for format in ["text", "json"] {
+        let cli = eval_elf::invoke(&["challenge","--elf",elf,"--symbol","masked_result","--pc","0x401355","--claim","rax == 7",
+            "--require-reachable","--format",format,"--max-blocks","1","--max-ops","1","--max-gates","1","--max-calls","1",
+            "--max-ticks","1","--max-table-bytes","1"]);
+        assert_eq!(cli.status.code(), Some(2), "{cli:?}");
+        let rendered = String::from_utf8(cli.stdout).expect("challenge output");
+        let body = mcp.tool("challenge_observation", json!({"target":"masked_result","observation":{
+            "kind":"inline","pc":"0x401355","claim":"rax == 7"},"require_reachable":true,"format":format,
+            "max_blocks":1,"max_ops":1,"max_gates":1,"max_calls":1,"max_ticks":1,"max_table_bytes":1}), false);
+        assert_tool_bytes(&body, &rendered);
+        if format == "json" {
+            let report: Value = serde_json::from_str(&rendered).expect("challenge report");
+            assert_eq!(report["verdict"], "unknown", "{report}");
+            assert!(report["reason"].as_str().is_some_and(|s| s.contains("limit")), "{report}");
+        }
+    }
+    for field in ["max_blocks", "max_ops", "max_gates", "max_calls", "max_ticks", "max_table_bytes"] {
+        for value in [json!(0), json!(u64::MAX), Value::Null] {
+            let mut args = json!({"target":"masked_result","observation":{"kind":"inline","pc":"0x401355","claim":"rax == 7"}});
+            args[field] = value;
+            let reply = mcp.request("tools/call", json!({"name":"challenge_observation","arguments":args}));
+            assert_eq!(reply["error"]["code"], -32602, "{field}: {reply}");
+        }
     }
     mcp.finish();
 }

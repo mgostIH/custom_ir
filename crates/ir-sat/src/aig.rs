@@ -29,7 +29,7 @@ impl Lit {
         );
         Self((index as u32 + 1) << 1)
     }
-    fn dimacs(self) -> i32 {
+    pub(crate) fn dimacs(self) -> i32 {
         debug_assert!(self.as_const().is_none());
         let var = (self.0 >> 1) as i32;
         if self.0 & 1 == 0 { var } else { -var }
@@ -74,22 +74,35 @@ impl Aig {
             exhausted: false,
         }
     }
-    fn complete(&self) -> Result<(), String> {
+    pub(crate) fn complete(&self) -> Result<(), String> {
         if self.exhausted { Err("AIG construction budget exhausted".into()) } else { Ok(()) }
+    }
+    pub(crate) fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+    pub(crate) fn can_add_inputs(&self, count: usize) -> bool {
+        !self.exhausted && count <= self.limit - self.nodes.len()
     }
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
+    fn push_node(nodes: &mut Vec<Node>, limit: usize, node: Node) -> Lit {
+        let index = nodes.len();
+        if index == nodes.capacity() {
+            let capacity = (index * 2).max(4).min(limit);
+            nodes.reserve_exact(capacity - index);
+        }
+        nodes.push(node);
+        Lit::node(index)
+    }
     pub fn input(&mut self) -> Lit {
-        if self.nodes.len() == self.limit {
+        if !self.can_add_inputs(1) {
             self.exhausted = true;
             // Invalid edge. An exhausted graph cannot be evaluated or encoded,
             // even if later constant folding appears to settle the query.
             return Lit(u32::MAX);
         }
-        let id = Lit::node(self.nodes.len());
-        self.nodes.push(Node::Input);
-        id
+        Self::push_node(&mut self.nodes, self.limit, Node::Input)
     }
     pub fn fresh(&mut self, width: Width) -> Word {
         (0..width.bits()).map(|_| self.input()).collect()
@@ -104,6 +117,9 @@ impl Aig {
         }
     }
     pub fn and(&mut self, a: Lit, b: Lit) -> Lit {
+        if self.exhausted {
+            return Lit(u32::MAX);
+        }
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         if a == Lit::FALSE || a == !b {
             return Lit::FALSE;
@@ -111,15 +127,17 @@ impl Aig {
         if a == Lit::TRUE || a == b {
             return b;
         }
+        if self.nodes.len() == self.limit {
+            if let Some(&known) = self.gates.get(&(a, b)) {
+                return known;
+            }
+            self.exhausted = true;
+            return Lit(u32::MAX);
+        }
         match self.gates.entry((a, b)) {
             Entry::Occupied(e) => *e.get(),
             Entry::Vacant(e) => {
-                if self.nodes.len() == self.limit {
-                    self.exhausted = true;
-                    return Lit(u32::MAX);
-                }
-                let lit = Lit::node(self.nodes.len());
-                self.nodes.push(Node::And(a, b));
+                let lit = Self::push_node(&mut self.nodes, self.limit, Node::And(a, b));
                 *e.insert(lit)
             }
         }
@@ -176,12 +194,12 @@ impl Aig {
 
     /// Send the same Tseitin encoding to any clause sink, followed by permanent
     /// assertions. A false assertion contributes an empty clause; true is omitted.
-    pub(crate) fn emit_cnf<S>(
+    pub(crate) fn emit_cnf<S, E: From<String>>(
         &self,
         assertions: &[Lit],
-        start: impl FnOnce(u32, u64) -> Result<S, String>,
-        mut add: impl FnMut(&mut S, &[i32]) -> Result<(), String>,
-    ) -> Result<S, String> {
+        start: impl FnOnce(u32, u64) -> Result<S, E>,
+        mut add: impl FnMut(&mut S, &[i32]) -> Result<(), E>,
+    ) -> Result<S, E> {
         self.complete()?;
         let variables = self.nodes.len() as u32;
         let clauses = 3 * self.gates.len() as u64
@@ -201,7 +219,7 @@ impl Aig {
         }
         for &literal in assertions {
             if literal.0 >> 1 > variables {
-                return Err("literal outside encoded AIG".into());
+                return Err("literal outside encoded AIG".to_owned().into());
             }
             match literal.as_const() {
                 Some(true) => {}
@@ -294,5 +312,26 @@ impl Model {
                 .collect();
             Bits::from_le_bytes(width, &bytes)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhaustion_keeps_the_graph_capped_and_cannot_prove_false() {
+        let mut aig = Aig::bounded(2);
+        let a = aig.input();
+        let b = aig.input();
+        assert_eq!(aig.and(a, !a), Lit::FALSE);
+        assert!(!aig.exhausted());
+        let missing = aig.and(a, b);
+        assert!(aig.exhausted());
+        assert_eq!(aig.and(missing, !missing), missing);
+        assert_eq!(aig.input(), missing);
+        assert_eq!(aig.node_count(), 2);
+        assert!(aig.solve(&[Lit::FALSE]).is_err());
+        assert!(aig.evaluate(&[false, false]).is_err());
     }
 }

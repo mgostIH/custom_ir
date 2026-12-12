@@ -30,6 +30,8 @@ opt_ir and eval_ir accept verified inline L1 IR (up to 256 KiB) without an image
 or filesystem access. learn_machine accepts a bounded inline JSON contract;
 file-backed bodies are forbidden. These analysis tools accept no filesystem paths.
 --project binds the inspection project and exact check receipts to the startup image.
+MCP startup does not admit executable summary projects on ELF, PE or N64, or
+N64 projects that declare immutable-boot-ranges.
 Overlay tools write only with --overlay PATH and --writable-overlay at startup.
 Trace and snapshot reads use only --trace FILE from startup, bound to the guest image and index.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
@@ -87,6 +89,16 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let (image, source) = image.load_for_project(project.is_some())?;
     let project = project.as_deref().map(Path::new);
     let mut serve = |bound: Option<&BoundImage<'_, '_>>| {
+        if let Some(bound) = bound
+            && let Some(project) = bound.project_data
+        {
+            if !matches!(bound.image, Image::Real { .. }) && !project.summaries.is_empty() {
+                return Err("MCP startup --project does not support ELF, PE or N64 projects with summary receipts".into());
+            }
+            if matches!(bound.image, Image::N64 { .. }) && project.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges") {
+                return Err("MCP startup --project does not support the N64 immutable-boot-ranges contract".into());
+            }
+        }
         let project_data = bound.and_then(|bound| bound.project_data.map(|loaded| {
             let proved = if let (Image::Real { bytes, .. }, Some(cartridge)) = (bound.image, bound.cartridge) {
                 // Check-only preconditions are valid for scoped checks, not body replacement.
@@ -318,8 +330,8 @@ fn tools(writable: bool) -> Value {
         tool("learn_machine", "Learn a reset machine from the startup-bound image and a bounded inline contract; no bodies or paths.",
             json!({"contract": learn_schema(&literal, &regs), "assume_default_mxcsr": boolean,
                 "include_initial_data": boolean, "format": format}), &["contract"]),
-        function_tool("challenge_observation", "Check an observation at an exact instruction phase in the startup image.",
-            "target", json!({
+        proof_tool("challenge_observation", "Check an observation at an exact instruction phase in the startup image.",
+            json!({
                 "observation": observation_schema(),
                 "require_reachable": boolean, "format": format, "ram": boolean, "private_stack": boolean,
                 "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
@@ -331,21 +343,16 @@ fn tools(writable: bool) -> Value {
                 "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
             }), &["kind"]),
     ];
-    let limits = ir_sat::path::Limits::default();
     for (name, description) in [
         ("check_reach", "Check reachability: query is bbN, return, or 0xPC."),
         ("check_bounds", "Check bounds and known bits: query is BLOCK:OPERAND."),
         ("check_assert", "Prove or refute a bit-vector formula: query is BLOCK:FORMULA."),
         ("check_depends_on", "Check dependence: query is BLOCK:OPERAND:INPUT."),
     ] {
-        let mut check = function_tool(name, &format!("{description} Alternatively pass inline IR instead of a function selector."), "target", json!({
-            "ir": ir, "query": string, "block": string,
+        let mut check = proof_tool(name, &format!("{description} Alternatively pass inline IR instead of a function selector."),
+            json!({"ir": ir, "query": string, "block": string,
             "format": format, "require_reachable": boolean,
             "max_steps": count(MAX_CHECK_STEPS),
-            "max_blocks": count(limits.max_blocks), "max_ops": count(limits.max_ops),
-            "max_gates": count(limits.max_gates), "max_calls": count(limits.max_calls),
-            "max_ticks": {"type": "integer", "minimum": 1, "maximum": limits.max_ticks},
-            "max_table_bytes": count(limits.max_table_cells),
             "inline_depth": {"type": "integer", "minimum": 0, "maximum": MAX_INLINE_DEPTH},
             "private_stack": boolean, "ram": boolean,
             "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
@@ -355,6 +362,19 @@ fn tools(writable: bool) -> Value {
     }
     if writable { tools.extend(overlay::tools()); }
     json!({"tools": tools})
+}
+
+fn proof_tool(name: &str, description: &str, mut properties: Value, required: &[&str]) -> Value {
+    let limits = ir_sat::path::Limits::default();
+    let count = |maximum| json!({"type": "integer", "minimum": 1, "maximum": maximum});
+    for (field, maximum) in [
+        ("max_blocks", limits.max_blocks), ("max_ops", limits.max_ops), ("max_gates", limits.max_gates),
+        ("max_calls", limits.max_calls), ("max_table_bytes", limits.max_table_cells),
+    ] {
+        properties[field] = count(maximum);
+    }
+    properties["max_ticks"] = json!({"type": "integer", "minimum": 1, "maximum": limits.max_ticks});
+    function_tool(name, description, "target", properties, required)
 }
 
 fn observation_schema() -> Value {
@@ -619,28 +639,37 @@ impl Default for Check {
 
 impl Check {
     fn options(&self) -> Result<BoundOptions, InvalidParams> {
-        let caps = Self::default();
-        for (name, requested, cap) in [
-            ("max_steps", self.max_steps, caps.max_steps),
-            ("max_blocks", self.max_blocks, caps.max_blocks), ("max_ops", self.max_ops, caps.max_ops),
-            ("max_gates", self.max_gates, caps.max_gates), ("max_calls", self.max_calls, caps.max_calls),
-            ("max_table_bytes", self.max_table_bytes, caps.max_table_bytes),
-        ] {
-            if !(1..=cap).contains(&requested) { return Err(invalid(format!("{name} must be in 1..={cap}"))); }
-        }
-        if !(1..=caps.max_ticks).contains(&self.max_ticks) {
-            return Err(invalid(format!("max_ticks must be in 1..={}", caps.max_ticks)));
+        if !(1..=MAX_CHECK_STEPS).contains(&self.max_steps) {
+            return Err(invalid(format!("max_steps must be in 1..={MAX_CHECK_STEPS}")));
         }
         if self.inline_depth > MAX_INLINE_DEPTH { return Err(invalid(format!("inline_depth must be at most {MAX_INLINE_DEPTH}"))); }
+        let limits = bounded_proof_limits(ir_sat::path::Limits {
+            max_blocks: self.max_blocks, max_ops: self.max_ops, max_gates: self.max_gates,
+            max_calls: self.max_calls, max_ticks: self.max_ticks, max_table_cells: self.max_table_bytes,
+        })?;
         Ok(BoundOptions {
-            limits: ir_sat::path::Limits { max_blocks: self.max_blocks, max_ops: self.max_ops, max_gates: self.max_gates,
-                max_calls: self.max_calls, max_ticks: self.max_ticks, max_table_cells: self.max_table_bytes },
+            limits,
             replay_steps: self.max_steps,
             inline_depth: self.inline_depth, private_stack: self.private_stack, ordinary_ram: self.ram,
             aligned: self.assume_aligned_loads, mxcsr: self.assume_default_mxcsr,
             require_reachable: self.require_reachable,
         })
     }
+}
+
+fn bounded_proof_limits(limits: ir_sat::path::Limits) -> Result<ir_sat::path::Limits, InvalidParams> {
+    let caps = ir_sat::path::Limits::default();
+    for (name, requested, cap) in [
+        ("max_blocks", limits.max_blocks, caps.max_blocks), ("max_ops", limits.max_ops, caps.max_ops),
+        ("max_gates", limits.max_gates, caps.max_gates), ("max_calls", limits.max_calls, caps.max_calls),
+        ("max_table_bytes", limits.max_table_cells, caps.max_table_cells),
+    ] {
+        if !(1..=cap).contains(&requested) { return Err(invalid(format!("{name} must be in 1..={cap}"))); }
+    }
+    if !(1..=caps.max_ticks).contains(&limits.max_ticks) {
+        return Err(invalid(format!("max_ticks must be in 1..={}", caps.max_ticks)));
+    }
+    Ok(limits)
 }
 
 #[derive(Deserialize)]
@@ -661,6 +690,32 @@ struct Challenge {
     assume_aligned_loads: bool,
     #[serde(default)]
     assume_default_mxcsr: bool,
+    #[serde(default, deserialize_with = "present_number")]
+    max_blocks: Option<usize>,
+    #[serde(default, deserialize_with = "present_number")]
+    max_ops: Option<usize>,
+    #[serde(default, deserialize_with = "present_number")]
+    max_gates: Option<usize>,
+    #[serde(default, deserialize_with = "present_number")]
+    max_calls: Option<usize>,
+    #[serde(default, deserialize_with = "present_number")]
+    max_ticks: Option<u64>,
+    #[serde(default, deserialize_with = "present_number")]
+    max_table_bytes: Option<usize>,
+}
+
+impl Challenge {
+    fn limits(&self) -> Result<ir_sat::path::Limits, InvalidParams> {
+        let defaults = ir_sat::path::Limits::default();
+        bounded_proof_limits(ir_sat::path::Limits {
+            max_blocks: self.max_blocks.unwrap_or(defaults.max_blocks),
+            max_ops: self.max_ops.unwrap_or(defaults.max_ops),
+            max_gates: self.max_gates.unwrap_or(defaults.max_gates),
+            max_calls: self.max_calls.unwrap_or(defaults.max_calls),
+            max_ticks: self.max_ticks.unwrap_or(defaults.max_ticks),
+            max_table_cells: self.max_table_bytes.unwrap_or(defaults.max_table_cells),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -720,6 +775,9 @@ fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<S
     String::deserialize(deserializer).map(Some)
 }
 
+fn present_number<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
 
 fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
     if !value.is_object() { return Err(invalid("expected an object")); }
@@ -737,6 +795,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         with_active(active, |active| active.session.query_with_trace(option, arg, &mut out, format == Format::Json,
             overlay.value.as_ref(), trace.map(|t| t.trace)))
     };
+    let mut query_error = false;
     let result = match name.as_str() {
         "index_stats" | "index_scorecard" if arguments.as_object().is_none_or(|a| !a.is_empty()) =>
             return Err(invalid("tool takes no arguments")),
@@ -808,25 +867,35 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 full = format!("{block}:{}", request.query);
                 &full
             } else { &request.query };
-            if let Some(ir) = request.ir {
+            let status = if let Some(ir) = request.ir {
                 if request.target.is_some() || settings.private_stack || settings.mxcsr || settings.aligned || settings.inline_depth != 0 {
                     return Err(invalid("inline IR cannot be combined with a function selector or guest contract flags"));
                 }
                 let parsed = standalone::inline(&ir).map_err(invalid)?;
-                crate::check::check_inline(&mut out, parsed, flag, query, settings, request.format).map(|_| ())
+                crate::check::check_inline(&mut out, parsed, flag, query, settings, request.format)
             } else {
                 let target = function_target(request.target)?;
                 bound.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|bound|
-                    bound.check(&mut out, &target, flag, query, settings, request.format).map(|_| ()))
+                    bound.check(&mut out, &target, flag, query, settings, request.format))
+            };
+            match status {
+                Ok(crate::check::ReportStatus::Verdict(_)) => Ok(()),
+                Ok(crate::check::ReportStatus::QueryError(reason)) => {
+                    query_error = true;
+                    if request.format == Format::Json { Ok(()) } else { Err(reason) }
+                }
+                Err(reason) => Err(reason),
             }
         }
         "challenge_observation" => {
+            let request: Challenge = parse(arguments)?;
+            let limits = request.limits()?;
             let Challenge { target, observation, require_reachable, format, ram, private_stack,
-                assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr } = parse(arguments)?;
+                assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr, .. } = request;
             selector(&target)?;
             let request = challenge::Request { observation, require_reachable };
             request.validate().map_err(invalid)?;
-            let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
+            let settings = BoundOptions { limits, private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
             let evidence = challenge::Evidence { trace: trace.map(|t| t.trace), overlay: overlay.value.as_ref() };
             bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
                 .and_then(|bound| challenge::bound(bound, &target, request, evidence, settings))
@@ -840,6 +909,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             if let Some(value) = &value { selector(value)?; }
             let request = why::Request { kind: why::Kind::parse(&kind).map_err(invalid)?,
                 site: site.as_deref(), value: value.as_deref() };
+            request.validate().map_err(invalid)?;
             let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
             bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
                 .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), &target, request, settings))
@@ -906,7 +976,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         "index_scorecard" => with_active(active, |active| active.write_scorecard(&mut out)),
         _ => return Err(invalid("unknown tool")),
     };
-    let is_error = result.is_err();
+    let is_error = query_error || result.is_err();
     if let Err(message) = result {
         out = Bounded::new(cap);
         out.extend(message.as_bytes());

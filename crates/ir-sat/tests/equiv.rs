@@ -4,7 +4,10 @@ use ir_core::{
     text::parse,
 };
 use ir_passes::canonicalize_with_contract;
-use ir_sat::equiv::{Counterexample, ObservationKind, equivalence, equivalence_with_contract};
+use ir_sat::equiv::{
+    Counterexample, Limit, Limits, ObservationKind, Outcome, equivalence, equivalence_with_contract,
+    equivalence_with_limits,
+};
 
 fn ir(source: &str) -> Function {
     parse(source).expect("IR fixture parses")
@@ -368,4 +371,58 @@ fn @fp() -> () {
     let word = ir("fn @word() -> () { entry:\n write_reg[17, bv16] 7:bv16\n ret\n }");
     let error = equivalence(&byte, &word).expect_err("mismatched register widths");
     assert!(error.contains("width of register 17"), "{error}");
+}
+
+#[test]
+fn limited_equivalence_never_accepts_an_exhausted_aig_or_sat_query() -> Result<(), String> {
+    let left = ir("fn @logic(%a: bv2, %b: bv2) -> (bv2) {\n\
+        entry:\n %r: bv2 = and %a, %b\n ret %r\n}");
+    let right = ir("fn @logic(%a: bv2, %b: bv2) -> (bv2) {\n entry:\n ret %a\n}");
+    let limits = Limits::default();
+    assert!(matches!(
+        equivalence_with_limits(&left, &left, Normal, Limits { max_aig_nodes: 4, ..limits })?,
+        Outcome::Inconclusive(Limit::AigNodes)
+    ));
+    assert!(matches!(
+        equivalence_with_limits(&left, &right, Normal, Limits { max_sat_ticks: 1, ..limits })?,
+        Outcome::Inconclusive(Limit::SatTicks)
+    ));
+    assert!(matches!(
+        equivalence_with_limits(&left, &left, Normal, limits)?,
+        Outcome::Equivalent
+    ));
+    let Outcome::Different(witness) = equivalence_with_limits(&left, &right, Normal, limits)? else {
+        panic!("different results require a witness");
+    };
+    assert_eq!(witness.ordinal, 0);
+    assert_eq!(witness.left.args[0].low_u64(), witness.inputs[0].low_u64() & witness.inputs[1].low_u64());
+    assert_eq!(witness.right.args[0], witness.inputs[0]);
+    assert_ne!(witness.left.args, witness.right.args);
+    Ok(())
+}
+
+#[test]
+fn limits_bound_input_scanning_and_expanded_host_register_responses() -> Result<(), String> {
+    use std::fmt::Write as _;
+    let mut source = String::from("fn @events() -> () {\n entry:\n");
+    for i in 0..32 {
+        writeln!(source, " %r{i}: bv1 = read_reg[{i}, bv1]").expect("writing to a String");
+    }
+    for _ in 0..32 {
+        source.push_str(" barrier[23]\n");
+    }
+    source.push_str(" ret\n}");
+    let function = ir(&source);
+    let limits = Limits { max_work: 1000, ..Limits::default() };
+    assert_eq!(limits.check_input(&function), Ok(()));
+    assert_eq!(Limits { max_work: 2, ..limits }.check_input(&function), Err(Limit::Work));
+    assert!(matches!(
+        equivalence_with_limits(&function, &function, Normal, limits)?,
+        Outcome::Inconclusive(Limit::Work)
+    ));
+    assert!(matches!(
+        equivalence_with_limits(&function, &function, Normal, Limits::default())?,
+        Outcome::Equivalent
+    ));
+    Ok(())
 }

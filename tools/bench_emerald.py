@@ -33,8 +33,8 @@ def sweep(binary, checkout, receipts, callers):
                '--private-stack', '--callee-summary', receipts, '--emit-ir', '--format', 'json']
         r = subprocess.run(cmd, capture_output=True, text=True, check=False)
         record = json.loads(r.stdout) if r.stdout else {}
-        if record and record.get('format') != 'custom-ir-check-v2':
-            raise SystemExit('division sweep requires custom-ir-check-v2 with structured receipt applications')
+        if record and record.get('format') != 'custom-ir-check-v3':
+            raise SystemExit('division sweep requires custom-ir-check-v3 with structured receipt applications')
         if record.get('verdict') not in ('holds', 'unknown', 'refuted'):
             refused.append({'name': name, 'entry': [ctx, address], 'error': record.get('error') or r.stderr})
             continue
@@ -66,8 +66,8 @@ def main():
         p.error('run under systemd-run --user --scope -p MemoryMax=8G')
     if not args.suite_only:
         help_text = subprocess.run([args.bin, 'check', '--help'], capture_output=True, text=True, check=True).stdout
-        if 'custom-ir-check-v2' not in help_text:
-            p.error('--bin must emit custom-ir-check-v2 receipt events (older binaries cannot be counted)')
+        if 'custom-ir-check-v3' not in help_text:
+            p.error('--bin must emit custom-ir-check-v3 receipt events (older binaries cannot be counted)')
     image = digest(args.checkout / 'pokeemerald.gba', 'sha1')
     with gzip.open(args.index, 'rt') as f:
         hdr = json.loads(next(f))

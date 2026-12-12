@@ -69,6 +69,15 @@ impl Cmp {
         }
     }
 
+    /// Validate a literal against the comparison's signedness and operand width.
+    pub fn validate_constant(self, width: Width, value: &BigInt) -> Result<(), String> {
+        let (lo, hi) = self.constants(width.bits());
+        if *value < lo || *value > hi {
+            return Err(format!("constant {value} does not fit the {}-bit operand of {}: {lo}..={hi}", width.bits(), self.symbol()));
+        }
+        Ok(())
+    }
+
     /// `a cmp b` over terms of one width.
     fn holds(self, t: &mut sat_smt::Terms, a: Term, b: Term) -> Term {
         match self {
@@ -387,12 +396,7 @@ pub fn assert_formula_report(
         outputs.push(*operand);
     let width = width_at(f, operand, at)?;
     match rhs {
-        Rhs::Constant(value) => {
-            let (lo, hi) = cmp.constants(width.bits());
-            if *value < lo || *value > hi {
-                return Err(format!("constant {value} does not fit the {}-bit operand of {}: {lo}..={hi}", width.bits(), cmp.symbol()));
-            }
-        }
+        Rhs::Constant(value) => cmp.validate_constant(width, value)?,
         Rhs::Value(other) => {
             let other_width = width_at(f, other, at)?;
             if other_width != width {
@@ -450,10 +454,7 @@ pub fn assert_registers_before(
     let mut formula = Vec::with_capacity(atoms.len());
     for atom in atoms {
         let RegisterAtom { register, width, cmp, constant } = atom;
-        let (lo, hi) = cmp.constants(width.bits());
-        if *constant < lo || *constant > hi {
-            return Err(format!("constant {constant} does not fit the {}-bit operand of {}: {lo}..={hi}", width.bits(), cmp.symbol()));
-        }
+        cmp.validate_constant(*width, constant)?;
         let idx = *indices.entry(*register).or_insert_with(|| {
             let idx = registers.len();
             registers.push((*register, *width));

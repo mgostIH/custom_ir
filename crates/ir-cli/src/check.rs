@@ -127,7 +127,7 @@ Options:
   --emit-ir                print the checked function first
   --require-reachable      require a replayed reaching run; proved unreachable exits 1,
                            undecided reachability exits 2, even when the assertion is proved
-  --format text|json       default text; json emits one custom-ir-check-v2 verdict
+  --format text|json       default text; json emits one custom-ir-check-v3 verdict
 
 Exit status: 2 if any query errs or is unknown, else 1 if any query is unreachable, refuted or dependent,
 else 0. An unknown names its reason: a budget (block, op, gate, table byte, call, tick or
@@ -146,6 +146,14 @@ pub enum Outcome {
     /// Some query is unknown.
     Unknown,
 }
+
+/// Query execution status, independent of how the report was rendered.
+pub(super) enum ReportStatus {
+    Verdict(Outcome),
+    QueryError(String),
+}
+
+const JSON_FORMAT: &str = "custom-ir-check-v3";
 
 /// A query as written: blocks and values are resolved once the function is known.
 enum Query<'a> {
@@ -180,11 +188,10 @@ impl Source<'_> {
     fn abi(&self) -> Option<&'static arch_common::Abi<'static>> {
         match self {
             Self::Ir(_) => None,
-            Self::Real { .. } | Self::Bound { image: Image::Real { .. }, .. } => Some(&AAPCS),
-            Self::N64 { .. } | Self::Bound { image: Image::N64 { .. }, .. } => Some(&O32),
+            Self::Real { .. } => Some(&AAPCS),
+            Self::N64 { .. } => Some(&O32),
             Self::Executable { kind, .. } => Some(kind.target().abi()),
-            Self::Bound { image: Image::Elf(_), .. } => Some(Kind::Elf.target().abi()),
-            Self::Bound { image: Image::Pe(_), .. } => Some(Kind::Pe.target().abi()),
+            Self::Bound { image, .. } => Some(image_abi(image)),
         }
     }
 
@@ -200,6 +207,20 @@ impl Source<'_> {
     fn aligned(&self) -> bool {
         matches!(self, Self::N64 { aligned: true, .. } | Self::Bound { aligned: true, .. })
     }
+}
+
+fn image_abi(image: &Image) -> &'static arch_common::Abi<'static> {
+    match image {
+        Image::Real { .. } => &AAPCS,
+        Image::N64 { .. } => &O32,
+        Image::Elf(_) => Kind::Elf.target().abi(),
+        Image::Pe(_) => Kind::Pe.target().abi(),
+    }
+}
+
+fn explicit_pc(text: &str) -> Option<u64> {
+    let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
+    u64::from_str_radix(hex, 16).ok()
 }
 
 struct Options<'a> {
@@ -259,6 +280,27 @@ impl Subject<'_, '_> {
         let scope = Scope::new(&self.prepared, Limits::default());
         query_block(&scope, text, self.names.as_ref(), self.prepared.frame().or(frame.as_ref()), !self.inlined.is_empty())
     }
+}
+
+/// A residual transfer can leave the lifted control-flow graph and later reach
+/// one of its PCs without traversing an explicit IR edge.
+pub(super) fn open_transfer(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>) -> Result<Option<BlockId>, String> {
+    let f = subject.prepared.function();
+    if let Some(n) = f.blocks.iter().position(|b| matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none()) {
+        return Ok(Some(BlockId(n as u32)));
+    }
+    let mut jumps = f.blocks.iter().enumerate().filter_map(|(n, b)| {
+        matches!(b.term, Term::IndirectJump { .. }).then_some(BlockId(n as u32))
+    });
+    let Some(first) = jumps.next() else { return Ok(None); };
+    let recovered;
+    let frame = if let Some(frame) = subject.prepared.frame() {
+        frame
+    } else {
+        recovered = ir_analysis::frame::recover_with_contract(f, abi, FrameContract::StrictFlatMemory)?;
+        &recovered
+    };
+    Ok(std::iter::once(first).chain(jumps).find(|block| !frame.machine_returns.contains_key(block)))
 }
 
 #[derive(serde::Serialize)]
@@ -321,22 +363,26 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     };
     let budget = SolverBudget::new(options.limits.max_calls, options.limits.max_ticks);
     let options = Options { budget: Some(&budget), ..options };
-    let result = run_prepared(&options, out);
-    if options.json && let Err(reason) = &result {
-        write_error(args, out, reason)?;
+    match run_prepared(&options, out) {
+        Ok(ReportStatus::Verdict(outcome)) => Ok(outcome),
+        Ok(ReportStatus::QueryError(_)) if options.json => Ok(Outcome::Unknown),
+        Ok(ReportStatus::QueryError(reason)) => Err(reason),
+        Err(reason) => {
+            if options.json { write_error(args, out, &reason)?; }
+            Err(reason)
+        }
     }
-    result
 }
 
 pub(crate) fn write_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, reason: &str) -> Result<(), String> {
-    let record = json!({"format":"custom-ir-check-v2","arguments":args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+    let record = json!({"format":JSON_FORMAT,"arguments":args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
         "verdict":"error","termination":"not_applicable","evidence_kind":"inconclusive","error":reason,"observations":[],
         "receipt_applications":[],"guards":[],"retained_calls":[]});
     serde_json::to_writer(&mut *out, &record).map_err(|e| e.to_string())?;
     writeln!(out).map_err(|e| e.to_string())
 }
 
-fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,String> {
+fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<ReportStatus, String> {
     match &options.source {
         Source::Ir(Some(path)) => {
             let (function, names) = crate::standalone::load(path)?;
@@ -383,7 +429,7 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
     }
 }
 
-fn report_standalone(out: &mut impl Write, options: &Options<'_>, function: Function, names: Names) -> Result<Outcome, String> {
+fn report_standalone(out: &mut impl Write, options: &Options<'_>, function: Function, names: Names) -> Result<ReportStatus, String> {
     let image = ReadOnlyImage::new(&[])?;
     let label = format!("standalone IR (@{})", function.name);
     let prepared = PreparedFunction::new(Cow::Owned(function), &image, None, options.ordinary_ram)?;
@@ -397,7 +443,7 @@ fn report_standalone(out: &mut impl Write, options: &Options<'_>, function: Func
 
 pub(super) fn check_inline(out: &mut impl Write, (function, names): (Function, Names), flag: &str, query: &str,
     settings: BoundOptions, format: crate::format::TextFormat,
-) -> Result<Outcome, String> {
+) -> Result<ReportStatus, String> {
     let budget = SolverBudget::new(settings.limits.max_calls, settings.limits.max_ticks);
     let options = Options {
         source: Source::Ir(None), queries: vec![parse_query(flag, query)?], limits: settings.limits,
@@ -452,9 +498,11 @@ impl Default for BoundOptions {
 }
 
 impl BoundImage<'_, '_> {
+    pub(super) fn abi(&self) -> &'static arch_common::Abi<'static> { image_abi(self.image) }
+
     pub(super) fn check(&self, out: &mut impl Write, target: &str, flag: &str, query: &str,
         settings: BoundOptions, format: crate::format::TextFormat,
-    ) -> Result<Outcome, String> {
+    ) -> Result<ReportStatus, String> {
         let budget = SolverBudget::new(settings.limits.max_calls, settings.limits.max_ticks);
         let mut options = self.options(target, settings, &budget)?;
         options.json = format == crate::format::TextFormat::Json;
@@ -492,8 +540,7 @@ impl BoundImage<'_, '_> {
     fn prepare_subject<T>(&self, options: &Options<'_>, target: &str, phase: bool,
         use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let root = crate::image_bytes::parse_address(target).filter(|_| target.starts_with("0x"))
-            .map_or(ElfRoot::Symbol(target), ElfRoot::Entry);
+        let root = explicit_pc(target).map_or(ElfRoot::Symbol(target), ElfRoot::Entry);
         let Source::Bound { mxcsr, aligned, .. } = options.source else { unreachable!("bound source") };
         match self.image {
             Image::Elf(image) => with_loaded_executable(options, root, mxcsr, LoadedExecutable::Elf(image), (phase, self.project_data), use_subject),
@@ -1101,9 +1148,12 @@ impl Drop for QueryWork<'_> {
     }
 }
 
-fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>) -> Result<Outcome, String> {
+fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>) -> Result<ReportStatus, String> {
     let mut extra_work = (0, 0);
-    if !options.json { return report_queries(out, options, subject, None, None, &mut extra_work); }
+    if !options.json {
+        return Ok(report_queries(out, options, subject, None, None, &mut extra_work)
+            .map_or_else(ReportStatus::QueryError, ReportStatus::Verdict));
+    }
     let mut observations = Vec::new();
     let mut detail = Vec::new();
     let mut guards = Vec::new();
@@ -1118,11 +1168,14 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
             Source::Executable { kind: Kind::Pe, .. } | Source::Bound { image: Image::Pe(_), .. } => ("pe", "x86"),
             Source::Ir(_) => unreachable!("guest source"),
         };
+        let resolved_pc = || json!(subject.entry.map(|entry| format!("{:#x}", entry.pc)));
         let entry = match &options.source {
             Source::Real { root, .. } | Source::Executable { root, .. } => match root {
-                ElfRoot::Symbol(s) => json!(s), ElfRoot::Entry(n) => json!(format!("{n:#x}")),
+                ElfRoot::Symbol(s) => json!(s), ElfRoot::Entry(_) => resolved_pc(),
             },
-            Source::N64 { entry, .. } | Source::Bound { target: entry, .. } => json!(entry),
+            Source::N64 { entry, .. } => if crate::image_bytes::parse_address(entry).is_some() { resolved_pc() } else { json!(entry) },
+            Source::Bound { image: Image::N64 { .. }, target, .. } if crate::image_bytes::parse_address(target).is_some() => resolved_pc(),
+            Source::Bound { target, .. } => if explicit_pc(target).is_some() { resolved_pc() } else { json!(target) },
             Source::Ir(_) => unreachable!("guest source"),
         };
         (json!({"kind":kind,"sha1":subject.image_sha1}), entry, isa)
@@ -1132,7 +1185,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
         else if matches!(options.source, Source::Ir(_)) { "supplied_ir" }
         else { "canonical_l1" };
     let callee_summary = subject.uses_receipts() || options.summaries.is_some();
-    let record = json!({"format":"custom-ir-check-v2","subject":{"source":source,"label":subject.label,"entry":entry,
+    let record = json!({"format":JSON_FORMAT,"subject":{"source":source,"label":subject.label,"entry":entry,
         "entry_address":subject.entry.map(ir_analysis::Pc::from),"isa":isa,"abi":options.source.abi().map(|abi|abi.name)},
         "view":view,
         "contract":{"bus":"ir_byte_addresses","readonly_tables":!subject.prepared.readonly().is_empty(),"private_stack":subject.prepared.frame().is_some(),
@@ -1164,7 +1217,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
         "error":result.as_ref().err(),"report":String::from_utf8(detail).map_err(|e|e.to_string())?});
     serde_json::to_writer(&mut *out, &record).map_err(|e| e.to_string())?;
     writeln!(out).map_err(|e|e.to_string())?;
-    Ok(result.unwrap_or(Outcome::Unknown))
+    Ok(result.map_or_else(ReportStatus::QueryError, ReportStatus::Verdict))
 }
 
 fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, mut records: Option<&mut Vec<Value>>,
@@ -1274,7 +1327,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 let (at, site) = if at_text.starts_with("0x") {
                     let pc = number(at_text, "PC")?;
                     let (at, site) = pc_site(&subject.provenance, facts, pc)?;
-                    if aligned { check_alignment(&scope, [at])?; }
+                    if aligned { check_alignment_at(&scope, [site])?; }
                     if let Some(d) = &mut data { d["pc"] = json!(format!("{pc:#x}")); }
                     (at, site)
                 } else {
@@ -1605,20 +1658,29 @@ fn pc_site(provenance: &Provenance, facts: &ir_analysis::value::ValueAnalysis, p
         .ok_or_else(|| format!("PC {pc:#x} has multiple block sites; select a bbN"))
 }
 
-/// Verified CFGs are structurally reachable from entry. Reverse closure
-/// includes all paths to the selected sites, including backedges.
-pub(super) fn check_alignment(scope: &Scope<'_, '_>, sites: impl IntoIterator<Item = BlockId>) -> Result<(), String> {
+pub(super) fn check_alignment(scope: &Scope<'_, '_>, blocks: impl IntoIterator<Item = BlockId>) -> Result<(), String> {
+    check_alignment_at(scope, blocks.into_iter().map(Site::Term))
+}
+
+/// Check the pre-effect prefix at each site and full predecessor blocks,
+/// including prior visits to the selected block through a backedge.
+pub(super) fn check_alignment_at(scope: &Scope<'_, '_>, sites: impl IntoIterator<Item = Site>) -> Result<(), String> {
     let f = scope.function();
     let mut preds = vec![Vec::new(); f.blocks.len()];
     for (n, b) in f.blocks.iter().enumerate() {
         for edge in b.term.edges() { preds[edge.block.0 as usize].push(BlockId(n as u32)); }
     }
-    let mut seen = vec![false; f.blocks.len()];
+    let mut seen = vec![None; f.blocks.len()];
     let mut pending: Vec<_> = sites.into_iter().collect();
-    while let Some(at) = pending.pop() {
+    while let Some(site) = pending.pop() {
+        let (at, stop) = match site {
+            Site::Inst(at, i) => (at, i),
+            Site::Term(at) => (at, f.blocks[at.0 as usize].insts.len()),
+        };
         let n = at.0 as usize;
-        if std::mem::replace(&mut seen[n], true) { continue; }
-        for inst in &f.blocks[n].insts {
+        if seen[n].is_some_and(|end| end >= stop) { continue; }
+        let previous = seen[n].replace(stop);
+        for inst in &f.blocks[n].insts[previous.unwrap_or(0)..stop] {
             if let Op::ReadMem(access) = inst.op && access.align > 1 {
                 let mask = u64::from(access.align - 1);
                 if !scope.facts().operand(at, &inst.args[0]).and_then(|v| v.known_bits()).is_some_and(|(z, _)| z & mask == mask) {
@@ -1626,7 +1688,7 @@ pub(super) fn check_alignment(scope: &Scope<'_, '_>, sites: impl IntoIterator<It
                 }
             }
         }
-        pending.extend_from_slice(&preds[n]);
+        if previous.is_none() { pending.extend(preds[n].iter().copied().map(Site::Term)); }
     }
     Ok(())
 }

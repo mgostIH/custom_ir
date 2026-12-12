@@ -346,6 +346,10 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
         "--use-summaries", "--format", "brief"])?)?;
     assert!(live.contains("1 scalar inlines; 0 stateful interfaces; 0 retained call sites")
         && live.contains("strict frame proof of SP + 8 and return-slot integrity"), "{live}");
+    let startup = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["mcp", "--elf", elf_path, "--project", project_path]).output()?;
+    assert!(!startup.status.success() && startup.stdout.is_empty(), "{startup:?}");
+    assert!(String::from_utf8_lossy(&startup.stderr).contains("MCP startup --project does not support ELF, PE or N64 projects with summary receipts"), "{startup:?}");
     let index = dir.0.join("proved.index");
     let index_path = index.to_str().ok_or("non-UTF8 index path")?;
     run(&["--elf", elf_path, "--project", project_path, "--index-all", "--index-out", index_path, "--jobs", "1"])?;

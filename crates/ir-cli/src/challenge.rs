@@ -111,6 +111,11 @@ impl Pc {
     }
 }
 
+fn overlay_entry(text: &str, mips: bool) -> Result<Address, String> {
+    let at = Pc::parse(text)?.canonical(mips);
+    Ok(Address { pc: at.pc, context: at.context.unwrap_or(ContextId(0)) })
+}
+
 type Claim<'a> = (&'a str, Cmp, BigInt);
 
 fn inline_claim(text: &str) -> Result<impl Iterator<Item = Result<Claim<'_>, String>>, String> {
@@ -155,9 +160,12 @@ fn trace_claims(row: &trace::Observation, entry: Address, mips: bool) -> Result<
     Ok(claims)
 }
 
-fn overlay_pc(row: &HypothesisEntry) -> Result<Pc, String> {
+fn overlay_pc(row: &HypothesisEntry, mips: bool) -> Result<Pc, String> {
     match row.claim.get("site") {
-        None | Some(Value::Null) => Pc::parse(&row.entry),
+        None | Some(Value::Null) => {
+            let entry = overlay_entry(&row.entry, mips)?;
+            Ok(Pc { pc: entry.pc, context: Some(entry.context) })
+        }
         Some(Value::String(text)) => Pc::parse(text),
         Some(Value::Number(pc)) => pc.as_u64().map(Pc::address).ok_or_else(|| "invalid overlay observation site".into()),
         Some(_) => Err("invalid overlay observation site".into()),
@@ -166,7 +174,7 @@ fn overlay_pc(row: &HypothesisEntry) -> Result<Pc, String> {
 
 fn overlay_claims(row: &HypothesisEntry, entry: Address, mips: bool) -> Result<Vec<Claim<'_>>, String> {
     if row.provenance != OverlayProvenance::ObservedHypothesis { return Err("overlay record is not an observed-hypothesis".into()); }
-    if !Pc::parse(&row.entry)?.canonical(mips).matches(entry) {
+    if overlay_entry(&row.entry, mips)? != entry {
         return Err(format!("overlay observation belongs to {}, not the selected function", row.entry));
     }
     let integer = |key| -> Result<BigInt, String> {
@@ -222,16 +230,16 @@ fn select<'a>(obs: &'a Observation, evidence: Evidence<'a>, entry: Address, mips
             let pc = pc.as_deref().map(parse).transpose()?;
             let (i, row) = select_record(overlay.hypotheses.iter().enumerate(), *record, |row| {
                 row.provenance == OverlayProvenance::ObservedHypothesis
-                    && parse(&row.entry).is_ok_and(|at| at.matches(entry))
-                    && pc.is_some_and(|pc| overlay_pc(row).is_ok_and(|at| pc.compatible(at.canonical(mips))))
+                    && overlay_entry(&row.entry, mips).is_ok_and(|at| at == entry)
+                    && pc.is_some_and(|pc| overlay_pc(row, mips).is_ok_and(|at| pc.compatible(at.canonical(mips))))
             })?;
-            let (resolved_pc, claims) = match overlay_pc(row) {
+            let (resolved_pc, claims) = match overlay_pc(row, mips) {
                 Ok(at) => (Some(Pc { context: at.context.or(pc.and_then(|pc| pc.context)), ..at.canonical(mips) }),
                     overlay_claims(row, entry, mips)),
                 Err(error) => (None, Err(error)),
             };
             Selected { pc: resolved_pc, claims, payload: json!({
-                "kind":"overlay", "provenance":"observed", "record":i, "payload":row,
+                "kind":"overlay", "provenance":row.provenance, "record":i, "payload":row,
                 "image_sha1":overlay.image_sha1, "image_base":overlay.image_base,
             }) }
         }
@@ -319,9 +327,12 @@ fn exact_phase(f: &Function, facts: &ir_analysis::value::ValueAnalysis, provenan
     Ok((start, source.address))
 }
 
-fn resolve(f: &Function, arch: &dyn Lifter, claims: Vec<Claim<'_>>) -> Result<Vec<RegisterAtom>, String> {
+fn resolve(f: &Function, arch: &dyn Lifter, gba: bool, claims: Vec<Claim<'_>>) -> Result<Vec<RegisterAtom>, String> {
     claims.into_iter().map(|(name, cmp, constant)| {
         let register = check::register(name, Some(arch))?;
+        if gba && register == arch_gba::T {
+            return Err("the ARM/Thumb mode register t is not modeled as a live register at the observation site".into());
+        }
         let desc = arch.register(register).ok_or_else(|| format!("unknown register {name:?}"))?;
         // These are lifter-internal fetch/transfer bookkeeping, not a sampled guest PC.
         if matches!(desc.name, "pc" | "$pc" | "rip") || !f.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
@@ -329,6 +340,7 @@ fn resolve(f: &Function, arch: &dyn Lifter, claims: Vec<Claim<'_>>) -> Result<Ve
         }) {
             return Err(format!("register {name:?} is not observable in this lifted subject"));
         }
+        cmp.validate_constant(desc.width, &constant)?;
         Ok(RegisterAtom { register, width: desc.width, cmp, constant })
     }).collect()
 }
@@ -378,6 +390,7 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: &str, request: Request, 
     let required = request.require_reachable || settings.require_reachable;
     image.with_subject(target, settings, true, |subject, arch, budget| {
         let mips = matches!(image.image, Image::N64 { .. });
+        let gba = matches!(image.image, Image::Real { .. });
         let entry = subject.entry.ok_or("challenge requires a machine function entry")?;
         let Selected { payload, pc, claims } = select(&request.observation, evidence, entry, mips)?;
         let mut data = json!({"schema":"custom-ir-challenge-v1", "target":subject.label, "entry":entry,
@@ -389,7 +402,7 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: &str, request: Request, 
             let claims = claims?;
             let pc = pc.ok_or("observation has no instruction PC")?;
             let (at, address) = exact_phase(f, subject.prepared.facts(), &subject.provenance, pc, mips)?;
-            Ok::<_, String>((at, address, resolve(f, arch, claims)?))
+            Ok::<_, String>((at, address, resolve(f, arch, gba, claims)?))
         })();
         let (site, address, atoms) = match mapped {
             Ok(at) => at,
@@ -403,16 +416,34 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: &str, request: Request, 
         data["address"] = json!(address);
         data["phase"] = "pre_effect".into();
         let scope = Scope::new(&subject.prepared, limits).with_replay_steps(replay_steps).with_solver_budget(budget);
-        if aligned && let Err(reason) = check::check_alignment(&scope, [block(site)]) {
+        if aligned && let Err(reason) = check::check_alignment_at(&scope, [site]) {
             data["verdict"] = "unknown".into();
             data["reason"] = reason.into();
             return Ok(Report { data, outcome: Outcome::Unknown });
         }
         let result = sat::assert_registers_before(&scope, site, &atoms, CheckOptions { require_reachable: required })?;
-        data["site_reachability"] = result.site_reachability.as_str().into();
-        if let Some(witness) = &result.reachability_witness { data["reachability_witness"] = check::witness_json(witness); }
+        // The modeled paths can witness a run. Their absence cannot establish
+        // a machine-wide claim if a transfer could lead to unmodeled paths.
+        let closure_issue = if matches!(&result.verdict, Verdict::Proved) || result.site_reachability == SiteReachability::Unreachable {
+            match check::open_transfer(subject, image.abi()) {
+                Ok(None) => None,
+                Ok(Some(at)) => Some(format!("open CFG: unresolved machine transfer at bb{}", at.0)),
+                Err(reason) => Some(format!("could not establish machine CFG closure: {reason}")),
+            }
+        } else { None };
+        let reachability = result.site_reachability;
         if let Some(why) = result.reachability_unknown { data["reachability_reason"] = why.to_string().into(); }
+        let reachability = if reachability == SiteReachability::Unreachable && let Some(reason) = &closure_issue {
+            data["reachability_reason"] = json!(reason);
+            SiteReachability::Undetermined
+        } else { reachability };
+        data["site_reachability"] = reachability.as_str().into();
+        if let Some(witness) = &result.reachability_witness { data["reachability_witness"] = check::witness_json(witness); }
         let (verdict, mut outcome) = match result.verdict {
+            Verdict::Proved if closure_issue.is_some() => {
+                data["reason"] = json!(closure_issue);
+                ("unknown", Outcome::Unknown)
+            }
             Verdict::Proved => ("proved", Outcome::Holds),
             Verdict::Witnessed(witness) => {
                 data["counterexample"] = check::witness_json(&witness);
@@ -428,7 +459,7 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: &str, request: Request, 
         };
         data["verdict"] = verdict.into();
         if required {
-            let status = match result.site_reachability {
+            let status = match reachability {
                 SiteReachability::Witnessed => "met",
                 SiteReachability::Unreachable => { outcome = outcome.max(Outcome::Refuted); "not_met" }
                 SiteReachability::Undetermined => { outcome = Outcome::Unknown; "undetermined" }

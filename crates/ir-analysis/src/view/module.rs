@@ -41,6 +41,23 @@ pub struct SupportInputs {
     pub diagnostic: Option<String>,
 }
 
+impl SupportInputs {
+    /// Explain before substitution and cleanup, using the same support evidence as L3.
+    pub fn explain(
+        &self, body: &Function, source: &Provenance, abi: &Abi<'_>, bound: &BoundSummaries,
+        frame: FrameContract,
+    ) -> Result<(Vec<Application>, Vec<RetainedCall>), String> {
+        l3::explain_calls(body, source, abi, bound, l3_projection(frame), &self.inputs)
+    }
+}
+
+fn l3_projection(frame: FrameContract) -> l3::Projection {
+    match frame {
+        FrameContract::AbiPrivateLocals => l3::Projection::AbiPrivate,
+        FrameContract::StrictFlatMemory => l3::Projection::NoPrivateStack,
+    }
+}
+
 /// Bounds for the auxiliary argument-read scan. A switch-table callee must
 /// close within the target limit or every caller sees all ABI arguments as
 /// possibly read (Emerald `GetMonData2`: 34 arms, `GetBoxMonData2`: 69).
@@ -470,10 +487,7 @@ fn prepare_module_with_observation<'a>(
             super::prepare(canonical, canonical_source, abi, frame, view)
                 .map_err(|e| format!("prepare {view:?} at {entry:?}: {e}"))?;
         if let Some(log) = &mut summary {
-            let projection = match frame {
-                FrameContract::AbiPrivateLocals => l3::Projection::AbiPrivate,
-                FrameContract::StrictFlatMemory => l3::Projection::NoPrivateStack,
-            };
+            let projection = l3_projection(frame);
             let decisions = l3::substitute_observing_writes(
                 &mut body, &source, abi, log.bound, projection, &log.support.inputs, preserve_writes,
             )

@@ -11,7 +11,7 @@ use ir_passes::ReadOnlyImage;
 use ir_sat::{
     check::Scope,
     path::Limits,
-    symabs::{Report, Status, tighten},
+    symabs::{ProjectionOrigin, Report, Status, Unreachability, tighten},
 };
 
 const XOR_SWAP: &str = "
@@ -263,6 +263,9 @@ fn partial_query_budget_preserves_proofs_and_concrete_inner_values() -> Result<(
     )?;
     assert_eq!(structural.status, Status::Partial);
     assert_eq!(structural.calls, 0);
+    assert_eq!(structural.projection_origin, ProjectionOrigin::BoundedPath);
+    assert!(structural.structural_refinement);
+    assert!(!structural.unsat_refinement);
     assert!(structural.witnesses.is_empty());
     assert_eq!(
         structural.outer.and_then(AbsVal::known_bits),
@@ -321,6 +324,7 @@ fn @opaque() -> bv8 {
     let report = solve(&prepared, at, target, Limits::default())?;
     assert_eq!(report.status, Status::Complete);
     assert!(!report.projection_exact);
+    assert_eq!(report.projection_origin, ProjectionOrigin::BoundedPath);
     assert!(report.witnesses.is_empty());
     let mut concrete = BTreeSet::new();
     for byte in 0..=u8::MAX {
@@ -378,6 +382,8 @@ fn @scans() -> bv8 {
     assert_eq!(report.outer, hull(baseline.width(), (1..=17).step_by(2)));
     assert_ne!(report.outer, Some(baseline));
     assert!(!report.projection_exact);
+    assert_eq!(report.projection_origin, ProjectionOrigin::CutpointInduction);
+    assert!(report.unsat_refinement);
     assert!(report.witnesses.is_empty());
 
     let capped = solve(&prepared, at, target, Limits { max_calls: 1, ..limits })?;
@@ -432,6 +438,8 @@ fn @empty(%x: bv4) -> bv4 {
     let proved = solve(&prepared, at, target, Limits::default())?;
     assert_eq!(proved.status, Status::Unreachable);
     assert_eq!(proved.outer, None);
+    assert_eq!(proved.unreachability, Some(Unreachability::Unsat));
+    assert_eq!(proved.projection_origin, ProjectionOrigin::BoundedPath);
     assert!(proved.witnesses.is_empty());
     assert_eq!(proved.calls, 1);
 
@@ -449,8 +457,60 @@ fn @empty(%x: bv4) -> bv4 {
     let by_facts = solve(&prepared, dead_by_facts, returned(&f, dead_by_facts), no_calls)?;
     assert_eq!(by_facts.status, Status::Unreachable);
     assert_eq!(by_facts.calls, 0);
+    assert_eq!(by_facts.projection_origin, ProjectionOrigin::None);
+    assert_eq!(by_facts.unreachability, Some(Unreachability::ValueAnalysis));
     assert!(solve(&prepared, BlockId(100), target, no_calls).is_err());
     assert!(solve(&prepared, at, &Operand::Value(ValueId(u32::MAX)), no_calls).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_feasibility_call_is_not_an_unsat_refinement() -> Result<(), String> {
+    let f = ir("fn @constant() -> bv8 { entry: ret 7:bv8 }");
+    let at = BlockId(0);
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let report = solve(&prepared, at, returned(&f, at), Limits::default())?;
+    assert_eq!(report.status, Status::Complete);
+    assert_eq!(report.calls, 1);
+    assert!(report.projection_exact);
+    assert!(!report.structural_refinement);
+    assert!(!report.unsat_refinement);
+    assert_eq!(report.witnesses, [7]);
+    Ok(())
+}
+
+#[test]
+fn unreachable_cutpoint_observation_keeps_its_inductive_origin() -> Result<(), String> {
+    let f = ir("
+fn @looping(%x: bv4) -> bv4 {
+  entry:
+    jump header(0:bv4)
+  header(%i: bv4):
+    %more: bv1 = ult %i, 8:bv4
+    br_if %more, body, done
+  body:
+    %square: bv4 = mul %x, %x
+    %low: bv4 = and %square, 3:bv4
+    %impossible: bv1 = eq %low, 2:bv4
+    br_if %impossible, dead, next
+  next:
+    %increment: bv4 = add %i, 1:bv4
+    jump header(%increment)
+  dead:
+    ret %i
+  done:
+    ret %i
+}");
+    let at = BlockId(4);
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    assert!(prepared.facts().reachable(at));
+    let report = solve(&prepared, at, returned(&f, at), Limits::default())?;
+    assert_eq!(report.status, Status::Unreachable, "{report:?}");
+    assert_eq!(report.projection_origin, ProjectionOrigin::CutpointInduction);
+    assert_eq!(report.unreachability, Some(Unreachability::Unsat));
+    assert!(!report.projection_exact);
     Ok(())
 }
 

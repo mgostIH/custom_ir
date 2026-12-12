@@ -14,7 +14,7 @@ pub(super) const USAGE: &str = "\
 Usage: custom-ir opt FILE.ir [--simplify] [--cse] [--saturate] [--smt-prune] [--validate] [--format ir|pseudo|ir-json]
 Verify one standalone L1 function. With no pass flags, print the input function unchanged except for formatting.
 Passes run in this order: simplify, CSE, algebraic saturation, bounded SMT pruning. Unknown proofs do not rewrite IR.
---validate checks each enabled pass against its input under the Normal memory contract.
+--validate checks each enabled pass against its input under the Normal memory contract, within fixed work limits.
 A refutation reports a replayable witness and exits nonzero; unsupported or inconclusive checks report why.
 The default format is ir. Standalone IR has no image, external callee bodies, or ABI assumptions.";
 
@@ -114,15 +114,20 @@ fn apply_pass(
     pass: Pass,
     apply: impl FnOnce(&mut Function) -> Result<Option<SaturationStops>, String>,
 ) -> Result<(), String> {
-    let before = report.validate.then(|| f.clone());
+    let limits = equiv::Limits::default();
+    let before = report.validate.then(|| limits.check_input(f).map(|()| f.clone()));
     let saturation = apply(f).and_then(|stops| verify(f).map(|()| stops))
         .map_err(|error| format!("--{}: {error}", pass.name()))?;
-    let validation = before.map(|before| match equiv::equivalence_with_contract(&before, f, MemoryContract::Normal) {
-        Ok(None) => Validation::Validated,
-        Ok(Some(witness)) => Validation::Refuted(Box::new(Refutation {
-            before_ir: before.to_string(), after_ir: f.to_string(), witness,
-        })),
-        Err(reason) => Validation::not_proved(reason),
+    let validation = before.map(|before| match before {
+        Err(limit) => Validation::Inconclusive(limit.to_string()),
+        Ok(before) => match equiv::equivalence_with_limits(&before, f, MemoryContract::Normal, limits) {
+            Ok(equiv::Outcome::Equivalent) => Validation::Validated,
+            Ok(equiv::Outcome::Different(witness)) => Validation::Refuted(Box::new(Refutation {
+                before_ir: before.to_string(), after_ir: f.to_string(), witness: *witness,
+            })),
+            Ok(equiv::Outcome::Inconclusive(limit)) => Validation::Inconclusive(limit.to_string()),
+            Err(reason) => Validation::not_proved(reason),
+        },
     });
     if saturation.is_some() || validation.is_some() {
         report.passes.push(PassReport { pass, saturation, validation });
@@ -456,6 +461,19 @@ entry:
         // The two reads use one address, but the normal host contract does not
         // promise the stable values of ordinary RAM.
         assert_ne!(left, right);
+        Ok(())
+    }
+
+    #[test]
+    fn opt_validation_reports_work_exhaustion_for_wide_division() -> Result<(), String> {
+        let function = parse("fn @wide(%a: bv4096, %b: bv4096) -> (bv4096) {\n\
+            entry:\n %q: bv4096 = udiv %a, %b\n ret %q\n}")?;
+        let output = optimize(function, Passes { cse: true, ..Passes::default() }, true)?;
+        let mut bytes = Vec::new();
+        output.write(&mut bytes, Format::Ir)?.into_result()?;
+        let text = std::str::from_utf8(&bytes).expect("UTF-8 IR");
+        assert!(text.contains("// Opt cse: Inconclusive: equivalence construction work budget exhausted"));
+        assert!(text.contains("udiv"), "the budget only limits validation");
         Ok(())
     }
 

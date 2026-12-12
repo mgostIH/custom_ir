@@ -60,8 +60,15 @@ pub fn blast(aig: &mut Aig, op: &Op, args: &[&[Lit]]) -> Result<Vec<Word>, Strin
             binary(aig, *op, args[0], args[1], &mut result);
             result
         }
-        Op::Adc => return Ok(flagged_sum::<false>(aig, args)),
-        Op::Sbb => return Ok(flagged_sum::<true>(aig, args)),
+        Op::Adc | Op::Sbb => {
+            let results = if matches!(op, Op::Adc) {
+                flagged_sum::<false>(aig, args)
+            } else {
+                flagged_sum::<true>(aig, args)
+            };
+            aig.complete()?;
+            return Ok(results);
+        }
         Op::Select => args[1]
             .iter()
             .zip(args[2])
@@ -79,6 +86,9 @@ pub fn blast(aig: &mut Aig, op: &Op, args: &[&[Lit]]) -> Result<Vec<Word>, Strin
             let lane = usize::from(lane.bits());
             let mut result = Vec::with_capacity(args[0].len());
             for (a, b) in args[0].chunks_exact(lane).zip(args[1].chunks_exact(lane)) {
+                if aig.exhausted() {
+                    break;
+                }
                 binary(aig, *op, a, b, &mut result);
             }
             result
@@ -90,6 +100,9 @@ pub fn blast(aig: &mut Aig, op: &Op, args: &[&[Lit]]) -> Result<Vec<Word>, Strin
             let source = &source[..source.len().min(256)];
             let stages = stage_count(source.len());
             for index in args[1].as_chunks::<8>().0 {
+                if aig.exhausted() {
+                    break;
+                }
                 let (low, high) = index.split_at(stages);
                 let valid = !any_bit(aig, high);
                 if valid == Lit::FALSE {
@@ -119,6 +132,7 @@ pub fn blast(aig: &mut Aig, op: &Op, args: &[&[Lit]]) -> Result<Vec<Word>, Strin
             return Err("unsupported architectural operation in bit blasting".into());
         }
     };
+    aig.complete()?;
     Ok(vec![result])
 }
 
@@ -285,6 +299,9 @@ fn sum<const SUBTRACT: bool, const FLAGGED: bool>(
 
 fn multiply(aig: &mut Aig, a: &[Lit], b: &[Lit], result: &mut [Lit]) {
     for (j, &b) in b.iter().enumerate() {
+        if aig.exhausted() {
+            return;
+        }
         if b == Lit::FALSE {
             continue;
         }
@@ -375,8 +392,14 @@ fn unsigned_divide(
     for j in (1..n).rev() {
         upper_nonzero[j - 1] = aig.or(upper_nonzero[j], divisor[j]);
     }
+    if aig.exhausted() {
+        return;
+    }
     let mut difference = vec![Lit::FALSE; n - usize::from(quotient.is_some())];
     for i in (0..n).rev() {
+        if aig.exhausted() {
+            return;
+        }
         let high = upper_nonzero[n - i - 1];
         if high == Lit::TRUE {
             if let Some(q) = &mut quotient {
@@ -479,6 +502,9 @@ fn shift(aig: &mut Aig, value: &mut [Lit], amount: &[Lit], left: bool, fill: Lit
         return;
     }
     for (i, &select) in low.iter().enumerate() {
+        if aig.exhausted() {
+            return;
+        }
         if select == Lit::FALSE {
             continue;
         }
@@ -517,6 +543,9 @@ fn rotate(aig: &mut Aig, value: &mut [Lit], amount: &[Lit], left: bool) {
         residue
     };
     for (i, &select) in amount.iter().enumerate() {
+        if aig.exhausted() {
+            return;
+        }
         let step = 1 << i;
         let offset = if left { n - step } else { step };
         match select.as_const() {
@@ -535,6 +564,9 @@ fn reduce_amount(aig: &mut Aig, amount: &[Lit], modulus: usize, residue: &mut [L
     residue[..bits - 1].copy_from_slice(&amount[initial..]);
     let mut diff = [Lit::FALSE; WIDTH_BITS];
     for &bit in amount[..initial].iter().rev() {
+        if aig.exhausted() {
+            return;
+        }
         let high = residue[bits - 1];
         residue.copy_within(..bits - 1, 1);
         residue[0] = bit;

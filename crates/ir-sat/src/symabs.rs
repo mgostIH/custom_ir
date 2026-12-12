@@ -24,6 +24,23 @@ pub enum Status {
     OuterOnly,
 }
 
+/// How the base facts were supplemented by a symbolic projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectionOrigin {
+    None,
+    BoundedPath,
+    CutpointInduction,
+}
+
+/// What excluded every path to the observation. The projection origin
+/// distinguishes bounded-path proofs from inductive proofs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unreachability {
+    ValueAnalysis,
+    StructuralContradiction,
+    Unsat,
+}
+
 /// The two sides of a single abstraction query, with its proof status.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Report {
@@ -37,6 +54,12 @@ pub struct Report {
     pub calls: usize,
     /// Whether an exact projection was built. Inexact SAT models are never reported as witnesses.
     pub projection_exact: bool,
+    pub projection_origin: ProjectionOrigin,
+    /// Word-level reasoning tightened the baseline without an UNSAT probe.
+    pub structural_refinement: bool,
+    /// An UNSAT probe contributed to the reported bounds or known bits.
+    pub unsat_refinement: bool,
+    pub unreachability: Option<Unreachability>,
     /// Why the projection or its refinement stopped, if limited.
     pub stopped: Option<Unknown>,
 }
@@ -64,9 +87,14 @@ pub fn tighten(
         status: Status::Unreachable,
         calls: 0,
         projection_exact: false,
+        projection_origin: ProjectionOrigin::None,
+        structural_refinement: false,
+        unsat_refinement: false,
+        unreachability: None,
         stopped: None,
     };
     if !facts.reachable(at) {
+        report.unreachability = Some(Unreachability::ValueAnalysis);
         return Ok(report);
     }
     let baseline = facts
@@ -98,6 +126,7 @@ pub fn tighten(
         let input_facts = domain_test(query.terms(), word, baseline);
         let guard = query.terms().and2(guard, input_facts);
         report.status = Status::OuterOnly;
+        report.projection_origin = ProjectionOrigin::CutpointInduction;
         return refine(report, query, guard, word, None);
     }
     report.stopped = encoded.unknown();
@@ -110,6 +139,7 @@ pub fn tighten(
         return Err("symbolic abstraction projection must have one observation".into());
     };
     report.projection_exact = exact;
+    report.projection_origin = ProjectionOrigin::BoundedPath;
     let executable = (exact && limits.max_calls != 0 && limits.max_ticks != 0
         && solver.bool_value(guard) != Some(false)).then(|| Executable::new(f)).transpose()?;
     let observation = executable.as_ref().map(|executable| Observation { scope, executable, site, operands: &operands,
@@ -160,6 +190,7 @@ fn refine(
     if query.terms().bool_value(guard) == Some(false) {
         report.outer = None;
         report.status = Status::Unreachable;
+        report.unreachability = Some(Unreachability::StructuralContradiction);
         return Ok(report);
     }
 
@@ -169,10 +200,12 @@ fn refine(
     let outer = if (zero | one) == 0 {
         baseline
     } else if let Some(outer) = baseline.restrict_known_bits(zero, one) {
+        report.structural_refinement = outer != baseline;
         outer
     } else {
         report.outer = None;
         report.status = Status::Unreachable;
+        report.unreachability = Some(Unreachability::StructuralContradiction);
         return Ok(report);
     };
     report.outer = Some(outer);
@@ -181,6 +214,7 @@ fn refine(
         Answer::Unsat => {
             report.outer = None;
             report.status = Status::Unreachable;
+            report.unreachability = Some(Unreachability::Unsat);
             report.calls = query.calls();
             return Ok(report);
         }
@@ -214,6 +248,7 @@ fn refine(
         witnesses: &mut report.witnesses,
         mask,
         sign: 1 << (width - 1),
+        unsat_refinement: false,
         stopped: None,
     };
 
@@ -236,6 +271,7 @@ fn refine(
         report.projection_exact = false;
     }
     report.outer = Some(search.outer);
+    report.unsat_refinement = search.unsat_refinement;
     report.calls = query.calls();
     Ok(report)
 }
@@ -250,6 +286,7 @@ struct Search<'a, 'f, 'i> {
     witnesses: &'a mut Vec<u64>,
     mask: u64,
     sign: u64,
+    unsat_refinement: bool,
     /// Why the search stopped before the bounds met.
     stopped: Option<Unknown>,
 }
@@ -303,6 +340,7 @@ impl Search<'_, '_, '_> {
                     .outer
                     .restrict_known_bits(zero, one)
                     .ok_or("known-bit proof contradicted a SAT witness")?;
+                self.unsat_refinement = true;
             }
             Answer::Unknown(why) => {
                 self.stopped = Some(why);
@@ -355,6 +393,7 @@ impl Search<'_, '_, '_> {
                     self.outer.restrict_unsigned(bound, u64::MAX)
                 }
                 .ok_or("endpoint proof contradicted a SAT witness")?;
+                self.unsat_refinement = true;
             }
             Answer::Unknown(why) => {
                 self.stopped = Some(why);

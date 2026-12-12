@@ -34,13 +34,22 @@ fn elf(code: &[u8]) -> Vec<u8> {
     image
 }
 
+fn n64_rom(words: &[u32]) -> Vec<u8> {
+    let mut image = vec![0; 0x1000];
+    image[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+    image[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+    image.extend(words.iter().flat_map(|word| word.to_be_bytes()));
+    image
+}
+
 fn challenge(args: &[&str], exit: i32) -> Value {
     let mut command = vec!["challenge", "--format", "json"];
     command.extend(args);
     let result = fixture::invoke(&command);
     assert_eq!(result.status.code(), Some(exit), "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
-    serde_json::from_slice(&result.stdout).expect("challenge report")
+    serde_json::from_slice(&result.stdout)
+        .unwrap_or_else(|error| panic!("challenge report: {error}: {}", String::from_utf8_lossy(&result.stderr)))
 }
 
 #[test]
@@ -67,16 +76,69 @@ fn proves_the_value_before_the_overwriting_instruction() {
 }
 
 #[test]
+fn open_transfer_blocks_universal_claims_but_retains_replayed_refutations() {
+    let scratch = Scratch::new();
+    let image = scratch.0.join("open.elf");
+    let code = [
+        0xb8, 7, 0, 0, 0, // mov eax,7
+        0x85, 0xff,       // test edi,edi
+        0x75, 0x06,       // jne .open
+        0xb8, 9, 0, 0, 0, // mov eax,9 (0x401159)
+        0xc3,             // ret
+        0xb8, 8, 0, 0, 0, // .open: mov eax,8
+        0xff, 0xe7,       // jmp rdi
+    ];
+    fs::write(&image, elf(&code)).expect("image");
+    let base = ["--elf", path(&image), "--entry", "0x401150", "--require-reachable"];
+    let args = |pc, claim| [base.as_slice(), &["--pc", pc, "--claim", claim]].concat();
+    let universal = challenge(&args("0x401159", "rax == 7"), 2);
+    assert_eq!(universal["verdict"], "unknown", "{universal}");
+    assert!(universal["reason"].as_str().expect("reason").contains("open CFG"), "{universal}");
+    assert_eq!(universal["site_reachability"], "witnessed", "{universal}");
+    assert_eq!(universal["reachability_requirement"], "met");
+
+    let refuted = challenge(&args("0x401159", "rax == 9"), 1);
+    assert_eq!(refuted["verdict"], "refuted", "{refuted}");
+    assert_eq!(refuted["counterexample"]["values"], json!(["0x7"]));
+}
+
+#[test]
+fn thumb_mode_and_overlay_entry_identity_are_not_inferred_from_a_site_query() {
+    let scratch = Scratch::new();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-analysis/tests/fixtures/two-build");
+    fs::copy(fixture.join("B.elf"), scratch.0.join("pokeemerald.elf")).expect("ELF");
+    let rom = fs::read(fixture.join("B.gba")).expect("ROM bytes");
+    fs::write(scratch.0.join("pokeemerald.gba"), &rom).expect("ROM");
+    let image = ["--real", path(&scratch.0), "--entry", "0x08000401"];
+    // The Thumb function starts at 0x08000400; a later BX writes T in the lift.
+    let mode = challenge(&[image.as_slice(), &["--pc", "0x08000400/ctx1", "--claim", "t == 1"]].concat(), 2);
+    assert_eq!(mode["verdict"], "unmappable", "{mode}");
+    assert!(mode["reason"].as_str().expect("reason").contains("ARM/Thumb mode"), "{mode}");
+    assert!(mode["counterexample"].is_null());
+
+    let overlay = scratch.0.join("mode.json");
+    let arm = json!({"id":"arm", "entry":"0x8000400", "kind":"reg-equals",
+        "claim":{"site":"0x8000402/ctx1","reg":"r3","value":4}, "status":"hypothesis", "provenance":"observed-hypothesis"});
+    let mut thumb = arm.clone();
+    thumb["id"] = "thumb".into();
+    thumb["entry"] = "0x8000400/ctx1".into();
+    let sha: String = arch_common::image_sha1(&rom).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&overlay, json!({"overlay_version":1,"image_sha1":sha,"hypotheses":[arm, thumb]}).to_string()).expect("overlay");
+    let args = [image.as_slice(), &["--overlay", path(&overlay)]].concat();
+    let wrong = challenge(&[args.as_slice(), &["--record", "0"]].concat(), 2);
+    assert_eq!(wrong["verdict"], "unmappable", "{wrong}");
+    assert!(wrong["reason"].as_str().expect("reason").contains("not the selected function"), "{wrong}");
+    assert_eq!(wrong["observation"]["payload"], arm);
+    let matched = challenge(&[args.as_slice(), &["--pc", "0x8000402"]].concat(), 1);
+    assert_eq!(matched["verdict"], "refuted", "{matched}");
+    assert_eq!(matched["observation"]["payload"], thumb);
+}
+
+#[test]
 fn refuses_the_annulled_delay_slot() {
     let scratch = Scratch::new();
     let rom = scratch.0.join("annulled.z64");
-    let mut image = vec![0; 0x1000];
-    image[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
-    image[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
-    for word in [0x5400_0002u32, 0x2402_0007, 0x2402_0009, 0x03e0_0008, 0] {
-        image.extend_from_slice(&word.to_be_bytes());
-    }
-    fs::write(&rom, image).expect("ROM");
+    fs::write(&rom, n64_rom(&[0x5400_0002, 0x2402_0007, 0x2402_0009, 0x03e0_0008, 0])).expect("ROM");
     let report = challenge(&["--n64", path(&rom), "--entry", "0x80000400", "--pc", "0xffffffff80000404",
         "--claim", "$v0 == 7", "--observed-value", "0x7", "--source", "external sample"], 2);
     assert_eq!(report["verdict"], "unmappable");
@@ -84,6 +146,20 @@ fn refuses_the_annulled_delay_slot() {
     assert_eq!(report["observation"]["payload"]["observed_value"], "0x7");
     assert_eq!(report["observation"]["payload"]["source"], "external sample");
     assert!(report["site"].is_null());
+}
+
+#[test]
+fn n64_alignment_is_required_only_for_the_instruction_prefix() {
+    let scratch = Scratch::new();
+    let rom = scratch.0.join("prefix.z64");
+    // addiu $v0,$zero,7; lw $v1,1($zero); addiu $v0,$v0,1; jr $ra; nop.
+    fs::write(&rom, n64_rom(&[0x2402_0007, 0x8c03_0001, 0x2442_0001, 0x03e0_0008, 0])).expect("ROM");
+    let args = ["--n64", path(&rom), "--entry", "0x80000400", "--assume-aligned-loads", "--claim", "$v0 == 7"];
+    let before = challenge(&[args.as_slice(), &["--pc", "0x80000404"]].concat(), 0);
+    assert_eq!(before["verdict"], "proved", "{before}");
+    let after = challenge(&[args.as_slice(), &["--pc", "0x80000408"]].concat(), 2);
+    assert_eq!(after["verdict"], "unknown", "{after}");
+    assert!(after["reason"].as_str().expect("reason").contains("load alignment"), "{after}");
 }
 
 #[derive(Default)]
@@ -159,4 +235,39 @@ fn trace_refutation_replays_and_keeps_the_selected_record() -> Result<(), String
     assert_eq!(report["observation"]["payload"], hyp);
     assert_eq!(report["verdict"], "refuted");
     Ok(())
+}
+
+#[test]
+fn invalid_width_and_ineligible_provenance_preserve_the_selected_record() {
+    let scratch = Scratch::new();
+    let (image, trace, overlay) = (scratch.0.join("width.elf"), scratch.0.join("trace.json"), scratch.0.join("overlay.json"));
+    let bytes = elf(&[0x85, 0xc0, 0x0f, 0x94, 0xc0, 0xc3]); // test eax,eax; sete al; ret
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&image, bytes).expect("image");
+    let base = ["--elf", path(&image), "--entry", "0x401150"];
+    let width_error = |report: &Value, payload: &Value| {
+        assert_eq!(report["verdict"], "unmappable", "{report}");
+        assert!(report["reason"].as_str().expect("reason").contains("does not fit the 1-bit operand"), "{report}");
+        assert_eq!(&report["observation"]["payload"], payload);
+    };
+    let observed = json!({"kind":"observation", "entry_rva":"0x401150", "site_rva":"0x401152",
+        "reg_ranges":{"zf":[0,"0x2"]}, "non_null_regs":[]});
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":"0x50000000","records":[observed]}).to_string()).expect("trace");
+    let report = challenge(&[base.as_slice(), &["--trace", path(&trace), "--record", "0"]].concat(), 2);
+    width_error(&report, &observed);
+
+    let observed = json!({"id":"sample", "entry":"0x401150", "kind":"reg-equals", "claim":{"site":"0x401152", "reg":"zf", "value":"0x2"},
+        "status":"hypothesis", "provenance":"observed-hypothesis"});
+    let mut analyst = observed.clone();
+    analyst["id"] = "note".into();
+    analyst["provenance"] = "analyst".into();
+    fs::write(&overlay, json!({"overlay_version":1,"image_sha1":sha,"hypotheses":[observed, analyst]}).to_string()).expect("overlay");
+    let report = |index| challenge(&[base.as_slice(), &["--overlay", path(&overlay), "--record", index]].concat(), 2);
+    let invalid = report("1");
+    width_error(&invalid, &observed);
+    assert_eq!(invalid["observation"]["provenance"], "observed-hypothesis");
+    let ineligible = report("0");
+    assert_eq!(ineligible["verdict"], "unmappable", "{ineligible}");
+    assert_eq!(ineligible["observation"]["payload"], analyst);
+    assert_eq!(ineligible["observation"]["provenance"], "analyst");
 }

@@ -68,6 +68,12 @@ fn select(image: &Image, guest: &Guest<'_, '_>, target: &str, mut session: Optio
 pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut WorkspaceSession>,
     target: &str, options: Options, resources: Resources<'_>,
 ) -> Result<(), String> {
+    render_with_audit(out, image, session, target, options, resources, None)
+}
+
+pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Option<&mut WorkspaceSession>,
+    target: &str, options: Options, resources: Resources<'_>, audit: Option<super::L3Audit<'_>>,
+) -> Result<(), String> {
     let mxcsr = options.assume_default_mxcsr;
     let aligned = options.assume_aligned_loads;
     let x86 = matches!(image, Image::Elf(_) | Image::Pe(_));
@@ -110,7 +116,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             let initial_data = if options.specialize.include_initial_data {
                 executable::initial_for_index(image.initial_data_spans(), &readonly)
             } else { Vec::new() };
-            super::inspect_static(out, &options, Inspection {
+            super::inspect_static_with_audit(out, &options, Inspection {
                 label: &executable::label(Kind::Elf, mxcsr), target: Target::X86, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
                 decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes }),
@@ -124,7 +130,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             }, |root, at| {
                 if scoped { executable::elf_decode(image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
-            }, true, false)
+            }, true, false, audit)
         }
         Image::Pe(image) => {
             executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
@@ -135,17 +141,18 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             let origin = origin.as_deref().expect("PE origin");
             let names = executable::names(&image.functions, &image.imports);
             let lifter = crate::pe::analysis_lifter(mxcsr);
-            let decoder = PeDecoder::new(image, &readonly, &lifter, None)?;
+            let restricted = resources.project.map(|project| project.readonly(&readonly));
+            let decoder = PeDecoder::new(image, restricted.as_deref().unwrap_or(&readonly), &lifter, resources.project)?;
             let initial_data = if options.specialize.include_initial_data {
                 executable::initial_for_index(image.initial_data_spans(), &readonly)
             } else { Vec::new() };
-            super::inspect_static(out, &options, Inspection {
+            super::inspect_static_with_audit(out, &options, Inspection {
                 label: &executable::label(Kind::Pe, mxcsr), target: Target::Win64, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
                 decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes }),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.roots.contains(&at), local_tables: None, resources: resources_opt,
-            }, |root, at| decoder.decode(root, at), true, false)
+            }, |root, at| decoder.decode(root, at), true, false, audit)
         }
         Image::Real { bytes, path, .. } => {
             let aligned_lifter = arch_gba::assume_aligned_loads();
@@ -159,13 +166,13 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
                 let catalog = cartridge.function_catalog();
                 let mappings = real::cartridge_mappings(cartridge);
                 let code = real::cartridge_code(cartridge);
-                return super::inspect(out, &options, Inspection {
+                return super::inspect_static_with_audit(out, &options, Inspection {
                     label: real::QUERY_LABEL, target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
                     image: ReportImage { origin: real::QUERY_ORIGIN, digest, placement, mappings: &mappings, readonly: cartridge.readonly() },
                     decode_admission: Some(super::DecodeAdmission::ranges(&code)),
                     initial_data: &[], frame, index: resources.index,
                     starts: &|at| catalog.contains_key(&at), local_tables: None, resources: resources_opt,
-                }, |at| cartridge.decode(at, lifter), true);
+                }, |_, at| cartridge.decode(at, lifter), true, aligned, audit);
             }
             let readonly = bytes.get((gba_image::FOLDABLE_START - gba_image::ROM) as usize..).filter(|b| !b.is_empty())
                 .map(|bytes| (gba_image::FOLDABLE_START, bytes));
@@ -173,15 +180,15 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             let names = BTreeMap::from([(entry, rom::root_name(entry, resources.project))]);
             let mut decoder = rom::Decoder::for_root(bytes, entry);
             let code = decoder.decode_ranges();
-            super::inspect(out, &options, Inspection {
+            super::inspect_static_with_audit(out, &options, Inspection {
                 label: &rom::label(path), target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
                 image: ReportImage { origin: rom::ORIGIN, digest, placement, mappings: &mappings, readonly: readonly.as_slice() },
                 decode_admission: resources.project.filter(|project| !project.manifest.code.is_empty()).is_none()
                     .then(|| super::DecodeAdmission::ranges(&code)),
                 initial_data: &[], frame, index: resources.index,
                 starts: &|at| at == entry, local_tables: None, resources: resources_opt,
-            }, |at| decoder.decode(at, lifter), false)
+            }, |_, at| decoder.decode(at, lifter), false, aligned, audit)
         }
-        Image::N64 { image, digest } => crate::n64::inspect_bound(out, image, digest, entry, options, resources),
+        Image::N64 { image, digest } => crate::n64::inspect_bound(out, image, digest, entry, options, resources, audit),
     }
 }

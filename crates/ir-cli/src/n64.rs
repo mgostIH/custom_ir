@@ -97,11 +97,15 @@ pub(crate) fn check_index_contracts(indexed: ImagePlacement, live: ImagePlacemen
 pub(crate) fn inspect_bound(
     out: &mut impl Write, rom: &image::Image, digest: &str, entry: Address,
     options: crate::inspect::options::Options, resources: crate::inspect::bound::Resources<'_>,
+    audit: Option<crate::inspect::L3Audit<'_>>,
 ) -> Result<(), String> {
     use crate::inspect::options::View;
     let span = rom.kernel_range();
     if entry.context != MIPS || !entry.pc.is_multiple_of(4) || !span.contains(&entry.pc) {
         return Err("entry outside admitted boot code".into());
+    }
+    if boot_subranges(resources.project, Some(rom))?.is_some() {
+        return Err("bound N64 inspection does not support the immutable-boot-ranges contract".into());
     }
     let aligned = options.assume_aligned_loads;
     let view = match options.view {
@@ -122,12 +126,17 @@ pub(crate) fn inspect_bound(
         image: Image { origin: BOOT_DECODE_ONLY, digest: Some(digest), mappings: &[mapping], readonly: &[],
             placement: ImagePlacement::MappedBoot { entry: rom.entry.pc, memory: BootMemory::Mutable } },
         admission: ImageAdmission::from_ranges(code, &[]),
-        project: resources.project, rom: Some(rom), frame: FrameContract::default(), bound: None,
+        project: resources.project, rom: Some(rom),
+        frame: audit.as_ref().map_or_else(
+            || resources.project.and_then(|project| project.manifest.frame_contract()).unwrap_or_default(),
+            |audit| audit.frame,
+        ),
+        bound: audit.as_ref().map(|audit| audit.bound),
         proved: &Default::default(), index: resources.index, overlay: resources.overlay, trace: resources.trace,
     }, |at| {
         let Some(end) = code_end(code, at) else { return Ok(None) };
         rom.decode_with_contract(at, Some(end), aligned)
-    }).map_err(|e| e.to_string())
+    }, audit).map_err(|e| e.to_string())
 }
 
 impl Scan<'_> {
@@ -267,6 +276,7 @@ fn inspect(
     output: Output,
     scan: Scan<'_>,
     decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    audit: Option<crate::inspect::L3Audit<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     let entry = roots[0];
     let transform = output.direction_slice.is_some() || output.specialize.enabled();
@@ -345,6 +355,9 @@ fn inspect(
     }
     let support=if indexed_roots { Default::default() } else { ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
         |entries,limits|discover_with_declared(entries,&O32,scan.image.readonly,limits,|_, at| decode(at),None,&bodies)) };
+    if let Some(audit) = audit {
+        return Ok(audit.explain(&d, entry, &O32, view, support, scan.image.readonly)?);
+    }
     let mut prepared=prepare_module(&d,&O32,frame,view,scan.bound,support)?;
     if let Some(path) = &output.export_ir {
         return Ok(crate::emit::export(path, entry, &prepared)?);
@@ -948,7 +961,7 @@ pub fn run(
             )?;
         }
     }
-    inspect(out, &roots, limits, output, scan, decode)
+    inspect(out, &roots, limits, output, scan, decode, None)
 }
 
 #[cfg(test)]
