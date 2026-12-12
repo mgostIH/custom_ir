@@ -85,7 +85,7 @@ impl ValueAnalysis {
         Some(guard)
     }
 
-    /// Like the ordinary reachability check, but charge each use-list visit.
+    /// Like the ordinary reachability check, but charge edge argument and use-list visits.
     /// Exhaustion is distinct from an infeasible edge.
     pub(crate) fn reachable_edge_metered(
         &self, f: &Function, from: ir_core::ast::BlockId, index: usize, steps: &mut usize,
@@ -139,6 +139,7 @@ impl ValueAnalysis {
         let mut steps = DERIVE_STEPS;
         let mut results = Vec::new();
         for arg in edge {
+            if let Some(scan) = scan.as_deref_mut() { *scan = scan.checked_sub(1)?; }
             if let Operand::Value(id) = arg
                 && overridden(*id, facts).is_none()
             {

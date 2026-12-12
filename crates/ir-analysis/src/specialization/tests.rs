@@ -638,3 +638,34 @@ done:
     assert_eq!(destination(&slice.function.blocks[0].term), Some(GETTER));
     Ok(())
 }
+
+#[test]
+fn resolving_a_selected_call_through_a_block_parameter() -> Result<(), String> {
+    let f = parse("fn @call(%route: bv1) -> () {
+entry:
+    %tag: bv32 = read_reg[1, bv32]
+    %zero: bv1 = eq %tag, 0:bv32
+    %selected: bv32 = select %zero, 4096:bv32, 8193:bv32
+    br_if %route, join(%selected), join(4096:bv32)
+join(%pointer: bv32):
+    %mode: bv1 = extract[0, bv1] %pointer
+    %context: bv32 = zext[bv32] %mode
+    %target: bv32 = and %pointer, 0xfffffffe:bv32
+    call %context, %target, done
+done:
+    ret
+}")?;
+    let context = RegisterContext { abi: &AAPCS, image: None };
+    let base = context.analyze(&f, None, None)?;
+    let guarded = context.analyze(&f, Some(Key::constant(SELECTOR, Width::B32, 0)), None)?;
+    let uses = SelectUses::new(&f);
+    let choices = uses.resolved(&f, &base, &guarded);
+    assert!(uses.direct_calls(&f, &base, &guarded, &choices, |_| false).is_empty());
+    let direct = uses.direct_calls(&f, &base, &guarded, &choices, |address| address == GETTER);
+    let slice = slice_impl(&f, &guarded, &Provenance::new(), &choices, &direct).ok_or("missing Select slice")?;
+    verify(&slice.function).map_err(|error| error.to_string())?;
+    let call = slice.function.blocks.iter().find(|block| matches!(block.term, Term::Call { .. }))
+        .ok_or("missing sliced call")?;
+    assert_eq!(destination(&call.term), Some(GETTER));
+    Ok(())
+}

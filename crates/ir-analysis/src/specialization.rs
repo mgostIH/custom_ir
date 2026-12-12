@@ -277,6 +277,7 @@ fn mark_possible_constants(f: &Function, abi: &Abi<'_>, calls: &mut [Call]) -> b
 #[derive(Default)]
 struct SelectUses<'a> {
     defs: HashMap<ValueId, (Site, &'a Inst)>,
+    incoming: HashMap<ValueId, Vec<&'a Operand>>,
     sites: BTreeSet<Site>,
 }
 
@@ -288,7 +289,6 @@ impl<'a> SelectUses<'a> {
         }
         let mut pending = Vec::new();
         let mut writes = HashMap::<RegId, Vec<&Operand>>::new();
-        let mut incoming = HashMap::<ValueId, Vec<&Operand>>::new();
         for (i, block) in f.blocks.iter().enumerate() {
             let id = BlockId(i as u32);
             for (at, inst) in block.insts.iter().enumerate() {
@@ -306,7 +306,7 @@ impl<'a> SelectUses<'a> {
             }
             for edge in block.term.edges() {
                 for (param, arg) in f.blocks[edge.block.0 as usize].params.iter().zip(&edge.args) {
-                    incoming.entry(param.id).or_default().push(arg);
+                    out.incoming.entry(param.id).or_default().push(arg);
                 }
             }
         }
@@ -324,7 +324,7 @@ impl<'a> SelectUses<'a> {
                 // A load's address is already a root. Its payload can also
                 // feed the condition or an arm through the SSA use chain.
                 pending.extend(&inst.args);
-            } else if let Some(args) = incoming.remove(&id) {
+            } else if let Some(args) = out.incoming.get(&id) {
                 pending.extend(args);
             }
         }
@@ -467,8 +467,11 @@ impl<'a> SelectUses<'a> {
             let mut seen = HashSet::new();
             while let Some(operand) = pending.pop() {
                 let Operand::Value(value) = operand else { continue };
-                let Some(&(site, inst)) = self.defs.get(value) else { continue };
                 if !seen.insert(*value) { continue; }
+                let Some(&(site, inst)) = self.defs.get(value) else {
+                    if let Some(args) = self.incoming.get(value) { pending.extend(args); }
+                    continue;
+                };
                 if choices.contains_key(&site) { return true; }
                 if inst.op.is_total_pure() {
                     pending.extend(&inst.args);

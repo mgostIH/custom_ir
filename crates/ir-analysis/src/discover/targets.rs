@@ -42,6 +42,20 @@ impl Values {
         self.missing_memory |= rhs.missing_memory;
         self.truncated |= rhs.truncated;
     }
+
+    fn cases(&self, boolean: bool) -> impl Iterator<Item = u64> + '_ {
+        let unseen: &[u64] = if !boolean || self.exhaustive {
+            &[]
+        } else {
+            match self.values.as_slice() {
+                [] => &[0, 1],
+                [0] => &[1],
+                [1] => &[0],
+                _ => &[],
+            }
+        };
+        self.values.iter().chain(unseen).copied()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -302,7 +316,7 @@ impl<'f> Query<'_, 'f, '_> {
         match split {
             Some(Split::Value(id, values)) => {
                 pairs.merge_status(&values);
-                for &value in &values.values {
+                for value in values.cases(self.defs.values[&id].width == Width::B1) {
                     if !self.branch(scope, Choice::Value(id, value), context, target, level, pairs) {
                         return false;
                     }
@@ -361,8 +375,9 @@ impl<'f> Query<'_, 'f, '_> {
         if contexts.exhaustive && contexts.values.is_empty() { return true; }
         let targets = self.eval(target, 0, Projection::Target, scope);
         pairs.merge_status(&targets);
-        for &ctx in &contexts.values {
-            for &pc in &targets.values {
+        // Keep the preferred PCs ahead of speculative ones for every context.
+        for &pc in &targets.values {
+            for &ctx in &contexts.values {
                 let address = Address { context: ContextId(ctx as u32), pc };
                 if !self.spend() || (pairs.out.targets.len() == MAX_CELLS && !pairs.out.targets.contains(&address)) {
                     pairs.truncate();
@@ -422,7 +437,9 @@ impl<'f> Query<'_, 'f, '_> {
             if values.exhaustive {
                 return Some(Split::Value(id, values));
             }
-            if allow_partial && partial.is_none() && !values.values.is_empty() {
+            if allow_partial && partial.is_none()
+                && (!values.values.is_empty() || (self.defs.values[&id].width == Width::B1 && values.missing_memory))
+            {
                 partial = Some(Split::Value(id, values));
             }
         }
@@ -475,18 +492,29 @@ impl<'f> Query<'_, 'f, '_> {
     }
 
     fn eval(&mut self, operand: &Operand, depth: usize, projection: Projection, scope: Scope<'_, 'f>) -> Rc<Values> {
+        self.eval_bounded(operand, depth, projection, scope, None)
+    }
+
+    fn eval_bounded(
+        &mut self, operand: &Operand, depth: usize, projection: Projection, scope: Scope<'_, 'f>, bound: Option<AbsVal>,
+    ) -> Rc<Values> {
         match operand {
             Operand::Imm(bits) if bits.width().bits() <= 64 => {
-                Rc::new(Values::singleton(bits.low_u64()))
+                let value = bits.low_u64();
+                Rc::new(if bound.is_none_or(|bound| bound.contains(value)) {
+                    Values::singleton(value)
+                } else {
+                    Values { exhaustive: true, ..Values::default() }
+                })
             }
             Operand::Imm(_) => Rc::new(Values::default()),
             Operand::Value(id) => {
                 if depth >= MAX_DEPTH { return Rc::new(Values::limited()); }
                 let key = (scope.key, *id, projection);
-                if let Some(value) = self.memo.get(&key) { return Rc::clone(value); }
+                if bound.is_none() && let Some(value) = self.memo.get(&key) { return Rc::clone(value); }
                 if !self.spend() { return Rc::new(Values::limited()); }
-                let values = self.project(operand, *id, depth, projection, scope);
-                if !values.truncated {
+                let values = self.project(operand, *id, depth, projection, scope, bound);
+                if bound.is_none() && !values.truncated {
                     self.memo.insert(key, Rc::clone(&values));
                 }
                 values
@@ -494,8 +522,18 @@ impl<'f> Query<'_, 'f, '_> {
         }
     }
 
-    fn project(&mut self, operand: &Operand, id: ValueId, depth: usize, projection: Projection, scope: Scope<'_, 'f>) -> Rc<Values> {
-        let fact = self.facts.operand(scope.block, operand);
+    fn project(
+        &mut self, operand: &Operand, id: ValueId, depth: usize, projection: Projection, scope: Scope<'_, 'f>,
+        bound: Option<AbsVal>,
+    ) -> Rc<Values> {
+        let prior = self.facts.operand(scope.block, operand);
+        let fact = match (prior, bound) {
+            (Some(prior), Some(bound)) => match prior.intersect(bound) {
+                Some(fact) => Some(fact),
+                None => return Rc::new(Values { exhaustive: true, ..Values::default() }),
+            },
+            (prior, bound) => prior.or(bound),
+        };
         let definition = self.defs.values[&id];
         let selected = match scope.binding(id, definition.param) {
             Some(Choice::Value(_, value)) => Some(Rc::new(Values::singleton(value))),
@@ -505,18 +543,10 @@ impl<'f> Query<'_, 'f, '_> {
                 // No destination assumptions may follow it to the predecessor.
                 let frame = incoming.condition.map(|(id, bit)| Assumption { choice: Choice::Value(id, bit), prior: None });
                 let pred = Scope { block: incoming.from, key: ScopeKey::Edge(incoming.from, incoming.index), assumptions: frame.as_ref() };
-                let selected = self.eval(&incoming.edge.args[index], depth + 1, projection, pred);
-                // Later guards can bound an otherwise unenumerable incoming operand.
-                // Use that cover without projecting destination facts backwards.
-                if !selected.exhaustive && !selected.depends_on_memory && !selected.truncated
-                    && let Some(fact) = fact
-                {
-                    let bounded = enumerate(fact, &mut self.budget);
-                    if bounded.exhaustive || bounded.truncated {
-                        return Rc::new(bounded);
-                    }
-                }
-                Some(selected)
+                // Constrain the argument's result before enumerating its domain,
+                // without applying the destination fact to its inputs.
+                let bound = fact.filter(|&fact| fact != AbsVal::top(definition.width));
+                return self.eval_bounded(&incoming.edge.args[index], depth + 1, projection, pred, bound);
             }
             _ => None,
         };
@@ -530,7 +560,7 @@ impl<'f> Query<'_, 'f, '_> {
                 selected
             };
         }
-        if let Some((lo, hi)) = fact.and_then(AbsVal::unsigned) && lo == hi {
+        if let Some((lo, hi)) = prior.and_then(AbsVal::unsigned) && lo == hi {
             return Rc::new(Values::singleton(lo));
         }
         let mut computed = definition.producer
@@ -579,7 +609,7 @@ impl<'f> Query<'_, 'f, '_> {
                     ..Values::default()
                 };
                 out.merge_status(&addresses);
-                let mut loaded = BTreeSet::new();
+                let mut loaded = HashSet::new();
                 for &addr in &addresses.values {
                     if !self.spend() {
                         out.exhaustive = false;
@@ -594,13 +624,13 @@ impl<'f> Query<'_, 'f, '_> {
                         continue;
                     }
                     if let Some(bits) = self.image.read(addr, access) {
-                        loaded.insert(bits.low_u64());
+                        let value = bits.low_u64();
+                        if loaded.insert(value) { out.values.push(value); }
                     } else {
                         out.exhaustive = false;
                         out.missing_memory = true;
                     }
                 }
-                out.values.extend(loaded);
                 out
             }
             Op::Select => self.select(&inst.args, depth, projection, scope),
@@ -616,9 +646,8 @@ impl<'f> Query<'_, 'f, '_> {
                 let inputs = &inputs[..inst.args.len()];
                 if inputs.iter().all(|arg| arg.as_ref().is_some_and(|v| !v.values.is_empty())) {
                     let mut tuple = [AbsVal::top(Width::B1); 3];
-                    let mut values = BTreeSet::new();
+                    let mut values = HashSet::new();
                     self.product(inputs, &mut tuple, inst, result, &mut out, &mut values);
-                    out.values.extend(values);
                 }
                 out
             }
@@ -632,9 +661,8 @@ impl<'f> Query<'_, 'f, '_> {
         let condition = self.eval(&args[0], depth, Projection::Target, scope);
         let mut out = Values { exhaustive: true, ..Values::default() };
         out.merge_status(&condition);
-        let mut values = BTreeSet::new();
-        let bits = if condition.exhaustive { condition.values.as_slice() } else { &[0, 1] };
-        for &bit in bits {
+        let mut values = HashSet::new();
+        for bit in condition.cases(true) {
             let arm = self.eval(&args[if bit == 0 { 2 } else { 1 }], depth, projection, scope);
             out.merge_status(&arm);
             for &value in &arm.values {
@@ -643,10 +671,9 @@ impl<'f> Query<'_, 'f, '_> {
                     out.exhaustive = false;
                     break;
                 }
-                values.insert(value);
+                if values.insert(value) { out.values.push(value); }
             }
         }
-        out.values.extend(values);
         out
     }
 
@@ -657,7 +684,7 @@ impl<'f> Query<'_, 'f, '_> {
         inst: &Inst,
         result: usize,
         out: &mut Values,
-        values: &mut BTreeSet<u64>,
+        values: &mut HashSet<u64>,
     ) {
         if !self.spend() {
             out.exhaustive = false;
@@ -681,7 +708,7 @@ impl<'f> Query<'_, 'f, '_> {
                     out.truncated = true;
                     return;
                 }
-                values.insert(lo);
+                if values.insert(lo) { out.values.push(lo); }
             } else {
                 out.exhaustive = false;
             }
@@ -801,6 +828,49 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_bounds_intersect_incoming_bounds_before_enumeration() {
+        let text = "fn @f(%x: bv11) -> () {
+        entry:
+            %low: bv1 = ule %x, 2046:bv11
+            br_if %low, lower, upper
+        lower:
+            jump join(1:bv32, %x)
+        upper:
+            jump join(2:bv32, %x)
+        join(%ctx: bv32, %pc: bv11):
+            %valid: bv1 = ule 2046:bv11, %pc
+            br_if %valid, dispatch, stop
+        dispatch:
+            %target: bv32 = zext[bv32] %pc
+            indirect_jump %ctx, %target
+        stop:
+            ret
+        }";
+        complete(query(text, &[]), &[(1, 2046), (2, 2047)]);
+    }
+
+    #[test]
+    fn predecessor_edge_arguments_exhaust_the_query_budget() {
+        use std::fmt::Write as _;
+
+        let mut args = String::new();
+        let mut params = String::new();
+        for i in 0..MAX_WORK {
+            args.push_str(", 0:bv1");
+            write!(params, ", %p{i}: bv1").expect("write fixture parameter");
+        }
+        let text = format!("fn @f(%c: bv1) -> () {{
+        entry:
+            br_if %c, join(1:bv32, 10:bv32{args}), join(2:bv32, 20:bv32{args})
+        join(%ctx: bv32, %pc: bv32{params}):
+            indirect_jump %ctx, %pc
+        }}");
+        let found = query(&text, &[]);
+        assert!(found.targets.is_empty());
+        assert!(found.truncated && !found.exhaustive && !found.missing_memory);
+    }
+
+    #[test]
     fn predecessor_use_list_visits_exhaust_the_query_budget() {
         use std::fmt::Write as _;
 
@@ -881,6 +951,46 @@ mod tests {
             assert_eq!(found.targets, addresses(&[(0, 100), (0, 200)]));
             assert!(!found.exhaustive && found.missing_memory && !found.truncated);
         }
+    }
+
+    #[test]
+    fn partial_shared_predicate_keeps_the_unobserved_pair() {
+        let text = "fn @f() -> () {
+        entry:
+            %unread: bv8 = read_mem[bv8, le, align=1] 256:bv32
+            %index: bv1 = extract[0, bv1] %unread
+            %slot: bv32 = select %index, 4096:bv32, 4097:bv32
+            %byte: bv8 = read_mem[bv8, le, align=1] %slot
+            %bit: bv1 = extract[0, bv1] %byte
+            %ctx: bv32 = select %bit, 1:bv32, 2:bv32
+            %pc: bv32 = select %bit, 100:bv32, 200:bv32
+            indirect_jump %ctx, %pc
+        }";
+        for bytes in [&[][..], &[(4096, &[0][..])][..]] {
+            let found = query(text, bytes);
+            assert_eq!(found.targets, addresses(&[(1, 100), (2, 200)]));
+            assert!(!found.exhaustive && found.missing_memory && !found.truncated);
+        }
+    }
+
+    #[test]
+    fn observed_arm_survives_the_value_and_pair_caps() {
+        let text = "fn @f(%i: bv1, %c: bv1, %p: bv10) -> () {
+        entry:
+            %index: bv32 = zext[bv32] %i
+            %slot: bv32 = add 4096:bv32, %index
+            %byte: bv8 = read_mem[bv8, le, align=1] %slot
+            %bit: bv1 = extract[0, bv1] %byte
+            %speculative: bv32 = zext[bv32] %p
+            %pc: bv32 = select %bit, 8192:bv32, %speculative
+            %target: bv32 = add %pc, 2:bv32
+            %ctx: bv32 = zext[bv32] %c
+            indirect_jump %ctx, %target
+        }";
+        let found = query(text, &[(4096, &[1])]);
+        assert!(addresses(&[(0, 8194), (1, 8194)]).is_subset(&found.targets));
+        assert_eq!(found.targets.len(), MAX_CELLS);
+        assert!(!found.exhaustive && found.missing_memory && found.truncated);
     }
 
     #[test]
