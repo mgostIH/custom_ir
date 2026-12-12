@@ -11,7 +11,7 @@ pub(super) struct Element {
 }
 
 impl Element {
-    pub(super) fn indexed(self) -> bool { self.index.stride != 0 }
+    pub(super) fn requires_match(self) -> bool { self.index.stride != 0 || self.cursor }
 
     fn contains(self, offset: i64) -> bool {
         let Some(delta) = offset.checked_sub(self.offset) else { return false };
@@ -53,19 +53,16 @@ fn same_cell(a: Path, b: Path) -> bool {
     a.base == b.base && a.offset == b.offset && a.index.stride == 0 && b.index.stride == 0
 }
 
-// Require the pointer update, not merely a negative displacement. The
-// end field can be reloaded between the element store and the update.
-fn cursor(body: &Body, block: &Block, at: At, cell: Path, step: i64, width: Width) -> Option<CodePtrConditions> {
+// Writeback must use the captured end, not a second load of the same
+// address: aliases or even an exact store can change it between reads.
+fn cursor(block: &Block, at: At, capture: At, cell: Path, step: i64, width: Width) -> Option<CodePtrConditions> {
     let store = block.stores.iter().find(|s| s.index > at.index)?;
     let address = store.address?;
     if !same_cell(cell, address) || store.access.width != width || store.access.endian != Endian::Little { return None; }
     let updated = store.value?;
-    let Base::Load(read) = updated.base else { return None };
-    let &(origin, _) = body.reads.get(&read)?;
-    if updated.offset != step || !same_cell(cell, origin) { return None; }
+    if updated.offset != step || updated.base != Base::Load(capture) { return None; }
     let mut conditions = address.conditions.into();
     join_conditions(&mut conditions, updated.conditions.into());
-    join_conditions(&mut conditions, origin.conditions.into());
     Some(conditions)
 }
 
@@ -89,7 +86,7 @@ impl World<'_, '_, '_> {
                         if parent.index.stride != 0 || addr.offset < 0 { continue; }
                         join_conditions(&mut conditions, parent.conditions.into());
                         let advance = if addr.offset == 0 && addr.index.stride == 0 {
-                            cursor(body, block, writer.at, parent, step, self.width)
+                            cursor(block, writer.at, at, parent, step, self.width)
                         } else { None };
                         if let Some(extra) = advance { join_conditions(&mut conditions, extra); }
                         (parent, Some(Element { offset: addr.offset, index: addr.index, cursor: advance.is_some() }))
@@ -130,7 +127,8 @@ impl World<'_, '_, '_> {
             if offset != -i64::from(self.width.bits()/8) || index.stride != 0 { return None; }
             let body = self.bodies[&d.owner].0;
             let block = &body.blocks[d.at.block.0 as usize];
-            let extra = cursor(body, block, d.at, cell, offset, self.width)?;
+            let Base::Load(capture) = d.value.base else { return None };
+            let extra = cursor(block, d.at, capture, cell, offset, self.width)?;
             d.proof.include(extra);
             pop = true;
         }
@@ -149,23 +147,32 @@ impl World<'_, '_, '_> {
             if let Some(element) = put.element {
                 let Some(get) = d.element else { continue };
                 if d.count != 3 || !get.intersects(element) { continue; }
-                next.count -= 1;
-                next.fields.rotate_left(1);
+                next.pop();
                 next.proof.container = Some((field, get.offset));
-                next.element = None;
-            } else if d.indexed_element() {
+            } else if d.requires_element() {
                 continue;
             } else if table.is_some() {
                 next.proof.parent = table.map(|t| (t, field));
             }
-            next = next.loaded(put.writer.at, put.payload, Some(put.writer));
+            next = next.loaded(put.payload, Some(put.writer));
             next.owner = put.writer.owner;
+            next.at = put.writer.at;
+            next.observations.fill(None);
             next.proof.include(put.conditions);
             next.depth = 0;
             next.bindings.fill(None);
             work.push(next)?;
         }
         Some(())
+    }
+
+    pub(super) fn touches(&self, callee: Address, reg: RegId, field: i64, work: &mut Work) -> Option<bool> {
+        let Some(&(_, row)) = self.bodies.get(&callee) else { return Some(false) };
+        let writes = self.writes.get(&(callee, reg)).map_or(&[][..], Vec::as_slice);
+        work.charge(writes.len() + row.out_writes.len())?;
+        Some(writes.iter().any(|&(offset, bits)| overlap(field, self.width.bits(), offset, bits))
+            || row.out_writes.iter().any(|out| out.return_min_bytes.is_none() && out.register == reg.0
+                && overlap(field, self.width.bits(), out.offset, out.bits)))
     }
 
     // Re-enter a concrete callee when its body stores to the exact
@@ -176,11 +183,7 @@ impl World<'_, '_, '_> {
         work: &mut Work) -> Option<bool> {
         let Some(callee) = self.bodies[&d.owner].0.blocks[block.0 as usize].callee else { return Some(false) };
         let Some(&(body, row)) = self.bodies.get(&callee) else { return Some(false) };
-        let Some(writes) = self.writes.get(&(callee, reg)) else { return Some(false) };
-        work.charge(writes.len())?;
-        if !writes.iter().any(|&(offset, bits)| overlap(field, self.width.bits(), offset, bits)) {
-            return Some(false);
-        }
+        if !self.touches(callee, reg, field, work)? { return Some(false); }
         if row.unmodeled_here || row.effects_mode.is_some() { return Some(true); }
         if d.depth >= MAX_CALLS { work.limit("call depth")?; }
         d.bindings[d.depth] = Some((d.owner, block));

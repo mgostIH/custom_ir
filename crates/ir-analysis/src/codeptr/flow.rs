@@ -95,6 +95,83 @@ struct Local<'f> {
     params: OnceCell<BTreeMap<ValueId, (BlockId, usize)>>,
 }
 
+fn taken(term: &Term, edge: &ir_core::ast::Edge) -> bool {
+    let Term::BranchIf { cond: Operand::Imm(k), yes, no } = term else { return true };
+    std::ptr::eq(edge, if k.low_u64() == 0 { no } else { yes })
+}
+
+// Each block has a constant stack delta or loses the SP proof. A join
+// can change from unreached to exact to unknown, never back to exact.
+#[derive(Clone, Copy, PartialEq)]
+enum Sp { Unreached, Exact(i64), Unknown }
+
+struct Stack {
+    entry: Vec<Sp>,
+    reads: BTreeMap<ValueId, (BlockId, i64)>,
+}
+
+impl Stack {
+    fn recover(trace: &Local<'_>, order: &[BlockId]) -> Self {
+        let abi = trace.abi;
+        let mut stack = Self { entry: vec![Sp::Unreached; trace.f.blocks.len()], reads: BTreeMap::new() };
+        // A prologue can span several blocks (e.g. alignment checks).
+        // Express each outgoing SP relative to the block that captured
+        // it, not necessarily the block that commits the register write.
+        // Reachability order visits SSA dominators before their uses.
+        let mut users = vec![Vec::new(); trace.f.blocks.len()];
+        for &id in order {
+            let body = &trace.f.blocks[id.0 as usize];
+            let mut delta = Some((id, 0i64));
+            for inst in &body.insts {
+                if let Op::ReadReg(reg, width) = inst.op && reg == abi.stack_pointer && width == abi.pointer_width
+                    && let Some(offset) = delta {
+                    stack.reads.insert(inst.results[0].id, offset);
+                } else if let Op::WriteReg(reg, width) = inst.op && reg == abi.stack_pointer {
+                    delta = if width == abi.pointer_width {
+                        trace.stack_address(&inst.args[0], &stack.reads)
+                    } else { None };
+                } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+                    delta = None;
+                }
+            }
+            let (origin, mut offset) = delta.map_or((id, None), |(block, n)| (block, Some(n)));
+            if matches!(body.term, Term::Call { .. }) {
+                offset = offset.and_then(|n| n.checked_add(i64::from(abi.call_return_stack_adjust)));
+            }
+            for edge in body.term.edges().filter(|edge| taken(&body.term, edge)) {
+                users[origin.0 as usize].push((edge.block.0 as usize, offset));
+            }
+        }
+        let mut pending = vec![0];
+        stack.entry[0] = Sp::Exact(0);
+        while let Some(i) = pending.pop() {
+            for &(dest, delta) in &users[i] {
+                let output = match (stack.entry[i], delta) {
+                    (Sp::Exact(n), Some(delta)) => n.checked_add(delta).map_or(Sp::Unknown, Sp::Exact),
+                    _ => Sp::Unknown,
+                };
+                let old = stack.entry[dest];
+                if old == output || old == Sp::Unknown { continue; }
+                stack.entry[dest] = if old == Sp::Unreached { output } else { Sp::Unknown };
+                pending.push(dest);
+            }
+        }
+        stack
+    }
+
+    fn private(&self, trace: &Local<'_>, address: &Operand, width: Width) -> bool {
+        let Some((id, displacement)) = trace.stack_address(address, &self.reads) else { return false };
+        let Sp::Exact(base) = self.entry[id.0 as usize] else { return false };
+        let Some(start) = base.checked_add(displacement) else { return false };
+        let Some(end) = start.checked_add(i64::from(width.bits().div_ceil(8))) else { return false };
+        if trace.abi.pointer_width == Width::B32 && i32::try_from(start).is_err() { return false; }
+        let home = i64::from(trace.abi.call_return_stack_adjust);
+        // The entire access must be local or inside the ABI-owned home
+        // area. In particular Win64's first incoming argument is at +40.
+        end <= 0 || (home > 0 && start >= home && end <= home + i64::from(trace.abi.call_stack_home))
+    }
+}
+
 impl Local<'_> {
     fn defining(&self, arg: &Operand) -> Option<&ir_core::ast::Inst> {
         let Operand::Value(id) = arg else { return None };
@@ -103,23 +180,30 @@ impl Local<'_> {
         (inst.results.first()?.id == *id).then_some(inst)
     }
 
-    // Not arbitrary stack taint: e.g. a sum of SP and a data pointer
-    // cannot be dropped as a private spill.
-    fn stack_address<'a>(&'a self, mut arg: &'a Operand) -> bool {
-        for _ in 0..8 {
-            let Some(inst) = self.defining(arg) else { break };
-            match (&inst.op, inst.args.as_slice()) {
-                (Op::ReadReg(reg, _), []) => return *reg == self.abi.stack_pointer,
-                (Op::Binary(Binary::Add | Binary::Sub), [base, Operand::Imm(_)])
-                | (Op::Binary(Binary::Add), [Operand::Imm(_), base]) => arg = base,
-                // Flag-setting prologues can feed a call's return push
-                // before canonical folding turns SBB/ADC into SUB/ADD.
-                (Op::Adc | Op::Sbb, [base, Operand::Imm(_), Operand::Imm(carry)])
-                    if carry.low_u64() == 0 => arg = base,
-                _ => break,
-            }
+    fn stack_address<'a>(&'a self, mut arg: &'a Operand, reads: &BTreeMap<ValueId, (BlockId, i64)>) -> Option<(BlockId, i64)> {
+        let mut offset = 0i64;
+        for _ in 0..16 {
+            let inst = self.defining(arg)?;
+            let (base, imm) = match (&inst.op, inst.args.as_slice()) {
+                (Op::ReadReg(..), []) => {
+                    let &(origin, base) = reads.get(&inst.results[0].id)?;
+                    return Some((origin, base.checked_add(offset)?));
+                }
+                (Op::Binary(Binary::Add | Binary::Sub), [base, Operand::Imm(k)])
+                | (Op::Binary(Binary::Add), [Operand::Imm(k), base]) => (base, k),
+                (Op::Adc | Op::Sbb, [base, Operand::Imm(k), Operand::Imm(carry)])
+                    if carry.low_u64() == 0 => (base, k),
+                _ => return None,
+            };
+            if imm.width() != self.abi.pointer_width { return None; }
+            let shift = 64 - imm.width().bits();
+            let delta = ((imm.low_u64() << shift) as i64) >> shift;
+            offset = if matches!(inst.op, Op::Binary(Binary::Sub) | Op::Sbb) {
+                offset.checked_sub(delta)?
+            } else { offset.checked_add(delta)? };
+            arg = base;
         }
-        false
+        None
     }
 
     fn subscript(&self, scaled: &Operand) -> Option<Subscript> {
@@ -224,8 +308,9 @@ impl Slice<'_, '_> {
             let &(at, i) = params.get(id)?;
             let mut found = None;
             for &prev in &t.pred[at.0 as usize] {
-                for edge in t.f.blocks[prev.0 as usize].term.edges() {
-                    if edge.block != at { continue; }
+                let term = &t.f.blocks[prev.0 as usize].term;
+                for edge in term.edges() {
+                    if edge.block != at || !taken(term, edge) { continue; }
                     combine(&mut found, self.operand(&edge.args[i], prev, depth - 1, nullable)?, nullable)?;
                 }
             }
@@ -287,19 +372,21 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
     if !matches!(abi.pointer_width.bits(), 32 | 64) || f.blocks.len() > 4096 || reentered(f) { return None; }
     let mut pred = vec![Vec::new(); f.blocks.len()];
     let mut reached = vec![false; f.blocks.len()];
-    let mut pending = vec![BlockId(0)];
+    let mut order = vec![BlockId(0)];
+    let mut cursor = 0;
     reached[0] = true;
-    while let Some(id) = pending.pop() {
+    while let Some(&id) = order.get(cursor) {
+        cursor += 1;
         let term = &f.blocks[id.0 as usize].term;
         for edge in term.edges() {
-            if let Term::BranchIf { cond: Operand::Imm(k), yes, no } = term
-                && !std::ptr::eq(edge, if k.low_u64() == 0 { no } else { yes }) { continue; }
+            if !taken(term, edge) { continue; }
             let i = edge.block.0 as usize;
             if pred[i].last() != Some(&id) { pred[i].push(id); }
-            if !reached[i] { reached[i] = true; pending.push(edge.block); }
+            if !reached[i] { reached[i] = true; order.push(edge.block); }
         }
     }
     let trace = Local { f, abi, defs: definitions(f), pred, params: OnceCell::new() };
+    let stack = (contract == FrameContract::AbiPrivateLocals).then(|| Stack::recover(&trace, &order));
     let mut slice = Slice { trace: &trace, reads: BTreeMap::new(), work: 1 << 19 };
     let mut out = Body::default();
     out.blocks.resize_with(f.blocks.len(), Block::default);
@@ -311,7 +398,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { block.clobber.get_or_insert(index); }
             let Op::WriteMem(access) = inst.op else { continue };
             let site = Site::Inst(id, index);
-            if contract == FrameContract::AbiPrivateLocals && trace.stack_address(&inst.args[0]) {
+            if stack.as_ref().is_some_and(|s| s.private(&trace, &inst.args[0], access.width)) {
                 out.assumes_private_frame = true;
                 continue;
             }
