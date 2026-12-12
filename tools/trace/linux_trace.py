@@ -7,8 +7,10 @@ from collections import Counter
 import hashlib
 import json
 from itertools import chain
+import os
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -32,16 +34,29 @@ PERF = re.compile(r'(?:^|\s)(?:0x)?([0-9a-fA-F]+)/(?:0x)?([0-9a-fA-F]+)/\S+')
 def elf_bind_now(binary, segments):
     if not any(typ == 3 for typ, *_ in segments):  # PT_INTERP
         return False
-    for typ, _, off, _, _, size, _, _ in segments:
-        if typ != 2:  # PT_DYNAMIC
+    for typ, _, _, va, _, _, size, _ in reversed(segments):
+        if typ != 2 or not size:  # PT_DYNAMIC
             continue
+        # Replay reads the loaded table, not PT_DYNAMIC's own file offset or size.
+        load = next(((off + va - start, filesz - (va - start))
+                     for kind, _, off, start, _, filesz, memsz, _ in segments
+                     if kind == 1 and start <= va and va + size <= start + memsz), None)
+        if load is None:
+            return True  # Unknown table: do not probe RELRO.
+        off, file_left = load
         binary.seek(off)
         for _ in range(size // 16):
-            tag, value = struct.unpack('<QQ', binary.read(16))
+            count = min(16, max(0, file_left))
+            entry = binary.read(count)
+            if len(entry) != count:
+                return True
+            file_left -= count
+            tag, value = struct.unpack('<QQ', entry.ljust(16, b'\0'))
             if tag == 0:  # DT_NULL
-                break
+                return False
             if tag == 24 or (tag == 30 and value & 8) or (tag == 0x6ffffffb and value & 1):
                 return True  # DT_BIND_NOW, DT_FLAGS/DF_BIND_NOW, DT_FLAGS_1/DF_1_NOW
+        return False
     return False
 
 
@@ -148,7 +163,14 @@ def chase_mappings(maps, image, immutable):
             continue
         if label.startswith('/'):
             # The main ELF's lazy RELRO is live data even though the loader made it read-only.
-            if label.startswith('/dev/') or (mode != 'rw-p' and label != image):
+            blocked = ('/dev/', '/sys/', '/proc/')
+            if label.startswith(blocked) or (mode != 'rw-p' and label != image):
+                continue
+            try:
+                path = os.path.realpath(label)
+                if path.startswith(blocked) or not stat.S_ISREG(os.stat(path).st_mode):
+                    continue
+            except OSError:
                 continue
         elif label not in ('', '[heap]', '[stack]') and not label.startswith('[anon:'):
             continue

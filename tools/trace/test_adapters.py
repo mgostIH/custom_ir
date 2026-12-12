@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tools.trace import linux_trace, mgba_to_ir_trace
 
@@ -46,7 +47,7 @@ class LinuxTraceTests(unittest.TestCase):
     def test_snapshot_pointer_chase_depth_filtering_and_order(self):
         page = linux_trace.PAGE_SIZE
         maps = [(x, x + page, mode, 0, name) for x, mode, name in [
-            (0x1000, 'r--p', '/mapped/data'), (0x2000, '---p', ''),
+            (0x1000, 'r--p', __file__), (0x2000, '---p', ''),
             (0x3000, 'rw-p', '[heap]'), (0x4000, 'rw-p', '[heap]'),
             (0x5000, 'rw-p', '[stack]'), (0x6000, 'rw-p', ''),
             (0x7000, 'r-xp', '/mapped/text'), (0x9000, 'rw-p', ''),
@@ -75,7 +76,7 @@ class LinuxTraceTests(unittest.TestCase):
                     return None
 
                 rows, note = linux_trace.snapshot_memory(
-                    read_memory, maps, registers, dict(config, pointer_chase_depth=depth), image='/mapped/data')
+                    read_memory, maps, registers, dict(config, pointer_chase_depth=depth), image=__file__)
                 self.assertEqual([int(row['addr'], 16) for row in rows], addresses)
                 self.assertEqual(actual_reads, reads)
                 self.assertEqual([row['writable'] for row in rows], [addr != 0x1000 for addr in addresses])
@@ -106,9 +107,11 @@ class LinuxTraceTests(unittest.TestCase):
                 self.assertEqual(sum(len(row['bytes_hex']) // 2 for row in rows), expected_size)
 
     def test_snapshot_pointer_chase_skips_device_and_special_maps_before_budget(self):
-        labels = [('/dev/dri/renderD128', 'rw-p'), ('/dev/mem', 'rw-s'), ('/mapped/shared', 'rw-s'),
-                  ('[vvar]', 'r--p'), ('[vdso]', 'r--p'), ('[vsyscall]', 'r--p'), ('[vvar_vclock]', 'r--p'),
-                  ('/mapped/readonly', 'r--p'), ('/mapped/data', 'rw-p')]
+        sysfs = '/sys/devices/pci0000:00/0000:00:02.0/resource0'
+        labels = [('/dev/dri/renderD128', 'rw-p'), (sysfs, 'rw-p'), ('/dev/mem', 'rw-s'),
+                  ('/mapped/shared', 'rw-s'), ('[vvar]', 'r--p'), ('[vdso]', 'r--p'), ('[vsyscall]', 'r--p'),
+                  ('[vvar_vclock]', 'r--p'), ('/mapped/readonly', 'r--p'), (str(Path(__file__).parent), 'rw-p'),
+                  (__file__, 'rw-p')]
         maps = [(0x1000, 0x2000, 'rw-p', 0, '[stack]')]
         registers = {'rsp': 0x1100}
         for n, (label, mode) in enumerate(labels, 2):
@@ -120,10 +123,13 @@ class LinuxTraceTests(unittest.TestCase):
             reads.append((addr, size))
             return bytes(size)
 
-        config = dict(stack_bytes=0, heap_bytes=0, memory=[('r5', 8)], pointer_chase_depth=1, pointer_chase_pages=1)
-        rows, _ = linux_trace.snapshot_memory(read_memory, maps, registers, config)
-        self.assertEqual(reads, [(0x1000, 0x1000), (0xa000, 0x1000)])
-        self.assertEqual([row['addr'] for row in rows], ['0x1000', '0xa000'])
+        config = dict(stack_bytes=0, heap_bytes=0, memory=[('r6', 8)], pointer_chase_depth=1, pointer_chase_pages=1)
+        real_stat = linux_trace.os.stat
+        # Sysfs BARs can report a regular-file mode; a type check alone must not admit them.
+        with patch.object(linux_trace.os, 'stat', side_effect=lambda path: real_stat(__file__ if path == sysfs else path)):
+            rows, _ = linux_trace.snapshot_memory(read_memory, maps, registers, config)
+        self.assertEqual(reads, [(0x1000, 0x1000), (0xc000, 0x1000)])
+        self.assertEqual([row['addr'] for row in rows], ['0x1000', '0xc000'])
 
     def test_snapshot_pointer_chase_skips_pages_overlapping_immutable_elf(self):
         phdrs = [
@@ -144,8 +150,11 @@ class LinuxTraceTests(unittest.TestCase):
         registers = {'rsp': 0x1100, 'rdi': base + 0x2200, 'rsi': base + 0x3010, 'rcx': base + 0x4000}
         with tempfile.TemporaryDirectory() as work:
             image = Path(work) / 'fixture.elf'
-            for eager in (False, True):
-                with self.subTest(eager=eager):
+            for eager, short in [(False, False), (True, False), (False, True), (True, True)]:
+                with self.subTest(eager=eager, short_dynamic_filesz=short):
+                    # PT_DYNAMIC's file coordinates can disagree with the PT_LOAD backing p_vaddr.
+                    struct.pack_into('<Q', elf, 64 + 3 * 56 + 8, 0x380 if short else 0x300)
+                    struct.pack_into('<Q', elf, 64 + 3 * 56 + 32, 1 if short else 32)
                     struct.pack_into('<QQ', elf, 0x300, 0x6ffffffb if eager else 0, 1 if eager else 0)
                     image.write_bytes(elf)
                     _, _, _, protected = linux_trace.elf_layout(image)
