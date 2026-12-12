@@ -168,13 +168,17 @@ impl World<'_, '_, '_> {
 
     // A probe follows just one coordinate. An indexed, opaque or
     // competing write cannot be safely ordered by that walk.
-    fn coordinate_at(&self, callee: Address, root: WriteRoot, position: i128, work: &mut Work) -> Option<Probe> {
+    fn coordinate_at(&self, callee: Address, root: WriteRoot, position: i128, bound: Option<u64>,
+        work: &mut Work) -> Option<Probe> {
         let Some(writes) = self.writes.get(&(callee, root)) else { return Some(Probe::Clear) };
         let Some(writes) = writes else { return Some(Probe::Conflict) };
         work.charge(writes.len())?;
         let end = position + i128::from(self.width.bits()/8);
         let mut matched = false;
         for span in writes {
+            // Compare only after proving this actual cannot wrap the
+            // native address space, including on an immediate call edge.
+            if bound.is_some_and(|base| !span.fits(base, self.width)) { return Some(Probe::Conflict); }
             if span.start >= end || span.start + i128::from(span.bytes) <= position { continue; }
             if span.indexed { return Some(Probe::Conflict); }
             matched = true;
@@ -190,16 +194,19 @@ impl World<'_, '_, '_> {
     pub(super) fn coordinate(&self, call: &Block, base: Base, offset: i64, work: &mut Work) -> Option<Probe> {
         let callee = call.callee?;
         let mut probe = if let Base::Static(address) = base {
-            if !self.bodies.contains_key(&callee) { return Some(Probe::Conflict); }
-            self.coordinate_at(callee, WriteRoot::Static, i128::from(address) + i128::from(offset), work)?
+            if !self.bodies.contains_key(&callee) || !Span::scalar(offset, self.width.bits()).fits(address, self.width) {
+                return Some(Probe::Conflict);
+            }
+            self.coordinate_at(callee, WriteRoot::Static, i128::from(address) + i128::from(offset), None, work)?
         } else { Probe::Clear };
         for &(reg, arg) in &call.arguments {
-            let field = match (base, arg.base) {
-                (Base::Static(address), Base::Static(other)) => i128::from(address) + i128::from(offset) - i128::from(other),
-                (a, b) if a == b => i128::from(offset) - i128::from(arg.offset),
+            let (field, bound) = match (base, arg.base) {
+                (Base::Static(address), Base::Static(other)) =>
+                    (i128::from(address) + i128::from(offset) - i128::from(other), Some(other)),
+                (a, b) if a == b => (i128::from(offset) - i128::from(arg.offset), None),
                 _ => continue,
             };
-            match self.coordinate_at(callee, WriteRoot::Entry(reg), field, work)? {
+            match self.coordinate_at(callee, WriteRoot::Entry(reg), field, bound, work)? {
                 Probe::Clear => {}
                 Probe::One(base, field, _) if matches!(probe, Probe::Clear) => {
                     probe = Probe::One(base, field, arg.conditions.into());
@@ -210,12 +217,20 @@ impl World<'_, '_, '_> {
         Some(probe)
     }
 
-    pub(super) fn alias_conflict(&self, call: &Block, reg: RegId, field: i64, work: &mut Work) -> Option<bool> {
-        let Some(arg) = call.argument(reg) else { return Some(false) };
-        let Some(offset) = arg.offset.checked_add(field) else { return Some(true) };
-        Some(match self.coordinate(call, arg.base, offset, work)? {
+    pub(super) fn alias_conflict(&self, call: &Block, base: Base, field: i64, work: &mut Work) -> Option<bool> {
+        let (actual, offset) = match base {
+            Base::Entry(reg) => {
+                let Some(arg) = call.argument(reg) else { return Some(false) };
+                let Some(offset) = arg.offset.checked_add(field) else { return Some(true) };
+                (arg.base, offset)
+            }
+            Base::Static(_) => (base, field),
+            Base::Load(_) | Base::Result(..) => return Some(false),
+        };
+        Some(match self.coordinate(call, actual, offset, work)? {
             Probe::Clear => false,
-            Probe::One(Base::Entry(writer), _, _) => writer != reg,
+            Probe::One(Base::Entry(writer), _, _) => base != Base::Entry(writer),
+            Probe::One(Base::Static(_), _, _) => !matches!(base, Base::Static(_)),
             Probe::Conflict | Probe::One(..) => true,
         })
     }

@@ -997,10 +997,7 @@ fn returned_argument_cannot_ignore_an_aliasing_writer() -> Result<(), String> {
         ];
         for summarized in [false, true] {
             if summarized {
-                catalog[1].wire.return_origins.push(crate::ReturnOrigin { register: 0, places: vec![crate::ReturnPlace {
-                    root: PlaceRoot::EntryRegister, register: 1, offset: 0, base: 0, word: 0, stride: 0,
-                    loaded_bits: 0, through: None, inner: vec![], bounds: None,
-                }] });
+                returns_first_argument(&mut catalog[1]);
             }
             let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
             assert_eq!(got.into_keys().collect::<Vec<_>>(), expected, "{other}, summary={summarized}");
@@ -1092,5 +1089,88 @@ fn indexed_static_store_exposes_the_last_element_but_not_its_neighbor() -> Resul
         ret";
     assert!(after_global_wrapper(wrapper, vec![], 0x2008)?.is_empty());
     assert_eq!(after_global_wrapper(wrapper, vec![], 0x2010)?, [0x4000]);
+    Ok(())
+}
+
+fn returns_first_argument(item: &mut CatalogEntry) {
+    item.wire.return_origins.push(crate::ReturnOrigin { register: 0, places: vec![crate::ReturnPlace {
+        root: PlaceRoot::EntryRegister, register: 1, offset: 0, base: 0, word: 0, stride: 0,
+        loaded_bits: 0, through: None, inner: vec![], bounds: None,
+    }] });
+}
+
+#[test]
+fn returned_static_address_cannot_hide_a_write_through_an_argument() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for (arg, expected) in [(0x2000, vec![]), (0x2008, vec![0x4000])] {
+        let catalog = [
+            local(at(1), &format!("write_reg[1, bv64] {arg}:bv64
+                call 0:bv32, 2:bv64, after
+              after:
+                %q: bv64 = read_reg[0, bv64]
+                %v: bv64 = read_mem[bv64, le, align=1] %q
+                write_reg[0, bv64] %v
+                ret"), &image)?,
+            local(at(2), "%p: bv64 = read_reg[1, bv64]
+                write_mem[bv64, le, align=1] 0x2000:bv64, 0x4000:bv64
+                write_mem[bv64, le, align=1] %p, 0x5000:bv64
+                write_reg[0, bv64] 0x2000:bv64
+                ret", &image)?,
+        ];
+        let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
+        assert_eq!(got.into_keys().collect::<Vec<_>>(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn wrapping_static_actual_is_unknown_on_32_bit_direct_and_forwarded_edges() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let catalog = [
+        local(at(1), "write_reg[1, bv64] 0xf2000000:bv64\ncall 0:bv32, 2:bv64, done\ndone: ret", &image)?,
+        local(at(2), "%p: bv64 = read_reg[1, bv64]
+            %slot: bv64 = add %p, 0x10000000:bv64
+            write_mem[bv32, le, align=1] %slot, 0:bv32
+            ret", &image)?,
+    ];
+    let prefixes = BTreeMap::new();
+    let mut world = test_world(&catalog, &image, &prefixes);
+    let call = &world.bodies[&at(1)].0.blocks[0];
+    let actual = call.argument(RegId(1)).expect("static actual");
+    let span = Span::scalar(0x10000000, 32);
+    for width in [Width::B32, Width::B64] {
+        world.width = width;
+        let (_, bound) = span.bind(actual, width).expect("static binding");
+        assert_eq!(bound.is_none(), width == Width::B32);
+        let probe = world.coordinate(call, Base::Static(0x02000000), 0, &mut Work::new(MAX_SITE_WORK));
+        assert!(matches!((width, probe), (Width::B32, Some(Probe::Conflict)) | (Width::B64, Some(Probe::Clear))));
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_return_alias_observes_caller_writes_after_the_setter() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for (later, expected) in [("", vec![0x4000]),
+        ("write_mem[bv64, le, align=1] %p, 0x5000:bv64", vec![0x5000]),
+        ("write_mem[bv8, le, align=1] %p, 0:bv8", vec![])] {
+        let mut catalog = [
+            local(at(1), &format!("%p: bv64 = read_reg[1, bv64]
+                call 0:bv32, 2:bv64, after
+              after:
+                %q: bv64 = read_reg[0, bv64]
+                {later}
+                %v: bv64 = read_mem[bv64, le, align=1] %q
+                write_reg[0, bv64] %v
+                ret"), &image)?,
+            local(at(2), "%arg: bv64 = read_reg[1, bv64]
+                write_mem[bv64, le, align=1] %arg, 0x4000:bv64
+                write_reg[0, bv64] %arg
+                ret", &image)?,
+        ];
+        returns_first_argument(&mut catalog[1]);
+        let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
+        assert_eq!(got.into_keys().collect::<Vec<_>>(), expected, "{later}");
+    }
     Ok(())
 }

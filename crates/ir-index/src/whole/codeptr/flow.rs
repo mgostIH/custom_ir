@@ -180,7 +180,12 @@ impl Span {
         Self { start: i128::from(offset), bytes: u64::from(bits.div_ceil(8)), indexed: false }
     }
 
-    fn bind(mut self, path: Path) -> Option<(WriteRoot, Option<Self>)> {
+    fn fits(self, base: u64, width: Width) -> bool {
+        let start = i128::from(base) + self.start;
+        start >= 0 && start + i128::from(self.bytes) <= 1i128 << width.bits()
+    }
+
+    fn bind(mut self, path: Path, width: Width) -> Option<(WriteRoot, Option<Self>)> {
         self.start += i128::from(path.offset);
         self.bytes += u64::from(path.index.stride) * u64::from(path.index.last);
         self.indexed |= path.index.stride != 0;
@@ -188,8 +193,7 @@ impl Span {
             Base::Entry(reg) => Some((WriteRoot::Entry(reg), i64::try_from(self.start).is_ok().then_some(self))),
             Base::Static(base) => {
                 self.start += i128::from(base);
-                let end = self.start + i128::from(self.bytes);
-                Some((WriteRoot::Static, (self.start >= 0 && end <= 1i128 << 64).then_some(self)))
+                Some((WriteRoot::Static, self.fits(0, width).then_some(self)))
             }
             Base::Load(_) | Base::Result(..) => None,
         }
@@ -241,7 +245,7 @@ impl World<'_, '_, '_> {
                 }
                 for store in &block.stores {
                     if let Some(addr) = store.address
-                        && let Some((root, span)) = Span::scalar(0, store.access.width.bits()).bind(addr) {
+                        && let Some((root, span)) = Span::scalar(0, store.access.width.bits()).bind(addr, self.width) {
                         effects.push((owner, root, span));
                     }
                     if row.unmodeled_here || block.clobber.is_some() { continue; }
@@ -292,7 +296,7 @@ impl World<'_, '_, '_> {
                         let call = &self.bodies[&caller].0.blocks[id.0 as usize];
                         let Some(arg) = call.argument(reg) else { continue };
                         if let Some(span) = effect {
-                            if let Some((root, span)) = span.bind(arg) { effects.push((caller, root, span)); }
+                            if let Some((root, span)) = span.bind(arg, self.width) { effects.push((caller, root, span)); }
                         } else {
                             match arg.base {
                                 Base::Entry(r) => effects.push((caller, WriteRoot::Entry(r), None)),
@@ -392,26 +396,21 @@ impl World<'_, '_, '_> {
             && let [place] = origin.places.as_slice() && place.root == PlaceRoot::EntryRegister
             && place.word == 0 && place.stride == 0
         {
-            let register = RegId(place.register);
-            let Some(offset) = place.offset.checked_add(d.value.offset) else { return Some(()) };
-            if d.count != 0 {
-                let Some(field) = offset.checked_add(d.fields[0]) else { return Some(()) };
-                if self.alias_conflict(call, register, field, work)? { return Some(()); }
-                if let Some(result_field) = d.value.offset.checked_add(d.fields[0])
-                    && self.postcondition(row, reg, result_field, true, next, work)? { return Some(()); }
-                if self.postcondition(row, register, field, false, next, work)? { return Some(()); }
-            }
-            for &exit in &body.exits {
-                work.push(Demand { at: At::end(exit), value: Path { offset, index: d.value.index, ..Path::new(Base::Entry(register)) }, ..next })?;
-            }
+            // The result is the caller's actual, not a fresh object.
+            // Restart at the dereference, not the call. Only paths with
+            // no later overwrite reach the ordinary call-write probe.
+            let Some(actual) = call.argument(RegId(place.register)) else { return Some(()) };
+            let Some(value) = place.offset.checked_add(d.value.offset).and_then(|n| actual.shift(n)) else { return Some(()) };
+            if d.count != 0 && !self.ordered(d.owner, At::end(block), d.at, work)? { return Some(()); }
+            work.push(Demand { value: Path { index: d.value.index, ..value }, proof: next.proof, ..d })?;
         } else {
             if d.count != 0 {
                 let Some(field) = d.value.offset.checked_add(d.fields[0]) else { return Some(()) };
                 for &(_, result, path) in &body.results {
                     if result != reg { continue; }
-                    if let Base::Entry(register) = path.base {
+                    if matches!(path.base, Base::Entry(_) | Base::Static(_)) {
                         let Some(field) = path.offset.checked_add(field) else { return Some(()) };
-                        if self.alias_conflict(call, register, field, work)? { return Some(()); }
+                        if self.alias_conflict(call, path.base, field, work)? { return Some(()); }
                     }
                 }
                 if self.postcondition(row, reg, field, true, next, work)? { return Some(()); }
