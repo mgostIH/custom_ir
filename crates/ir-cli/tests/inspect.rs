@@ -1040,13 +1040,13 @@ fn pseudo_does_not_assume_preservation_for_a_clobbering_declaration() -> Result<
     let index = index.to_str().ok_or("non-UTF8 index path")?;
     let base = ["--real", dir.path(), "--symbol", "direct_caller", "--format", "pseudo", "--index", index];
     let native = String::from_utf8(run(&[&base[..], &["--root-only"]].concat())?)?;
-    assert!(pseudo_call_line(&native, "leaf")?.contains("assumed preserved: r4"), "{native}");
+    assert!(pseudo_call_line(&native, "leaf")?.contains("ABI preservation assumed"), "{native}");
 
     write_clobbering_preservation_declaration(&dir, &rom)?;
     for mode in [&[][..], &["--root-only"]] {
         let text = String::from_utf8(run(&[&base[..], &["--project", dir.path()], mode].concat())?)?;
         let call = pseudo_call_line(&text, "leaf")?;
-        assert!(call_writes_r4(call) && !call.contains("assumed preserved:"), "{text}");
+        assert!(call_writes_r4(call) && !call.contains("ABI preservation assumed"), "{text}");
     }
     Ok(())
 }
@@ -1084,10 +1084,10 @@ fn root_only_pseudo_does_not_assume_preservation_through_an_incomplete_wrapper()
         }
         snapshot.write(fs::File::create(&index_file)?)?;
         let native = String::from_utf8(run(&base)?)?;
-        assert!(pseudo_call_line(&native, "wrapper")?.contains("assumed preserved: r4"), "{case}: {native}");
+        assert!(pseudo_call_line(&native, "wrapper")?.contains("ABI preservation assumed"), "{case}: {native}");
         let declared = String::from_utf8(run(&[&base[..], &["--project", dir.path()]].concat())?)?;
         let call = pseudo_call_line(&declared, "wrapper")?;
-        assert!(call_writes_r4(call) && !call.contains("assumed preserved: r4"), "{case}: {declared}");
+        assert!(call_writes_r4(call) && !call.contains("ABI preservation assumed"), "{case}: {declared}");
     }
     Ok(())
 }
@@ -1111,11 +1111,11 @@ fn root_only_pseudo_does_not_assume_preservation_through_an_incompatible_wrapper
     snapshot.write(fs::File::create(&index_file)?)?;
 
     let native = String::from_utf8(run(&base)?)?;
-    assert!(pseudo_call_line(&native, "wrapper")?.contains("assumed preserved: r4"), "{native}");
+    assert!(pseudo_call_line(&native, "wrapper")?.contains("ABI preservation assumed"), "{native}");
     write_clobbering_preservation_declaration(&dir, &rom)?;
     let declared = String::from_utf8(run(&[&base[..], &["--project", dir.path()]].concat())?)?;
     let call = pseudo_call_line(&declared, "wrapper")?;
-    assert!(call_writes_r4(call) && !call.contains("assumed preserved: r4"), "{declared}");
+    assert!(call_writes_r4(call) && !call.contains("ABI preservation assumed"), "{declared}");
     Ok(())
 }
 
@@ -1146,10 +1146,10 @@ fn root_only_pseudo_does_not_assume_preservation_for_a_receipt_replacement() -> 
     for (root, callee) in [("direct_caller", "leaf"), ("wrapped_caller", "wrapper")] {
         let base = ["--real", dir.path(), "--symbol", root, "--format", "pseudo", "--index", index, "--root-only"];
         let native = String::from_utf8(run(&base)?)?;
-        assert!(pseudo_call_line(&native, callee)?.contains("assumed preserved: r4"), "{native}");
+        assert!(pseudo_call_line(&native, callee)?.contains("ABI preservation assumed"), "{native}");
         let text = String::from_utf8(run(&[&base[..], &["--project", dir.path()]].concat())?)?;
         let call = pseudo_call_line(&text, callee)?;
-        assert!(call_writes_r4(call) && !call.contains("assumed preserved:"), "{text}");
+        assert!(call_writes_r4(call) && !call.contains("ABI preservation assumed"), "{text}");
     }
     Ok(())
 }
@@ -1166,7 +1166,7 @@ fn indexed_thumb_return_control_is_not_a_displayed_argument() -> Result<(), Stri
     let text = String::from_utf8(run(&["--rom", file.to_str().ok_or("non-UTF8 path")?, "--thumb",
         "--entry", &format!("{ROOT:#x}"), "--root-only", "--format", "pseudo", "--index",
         index.to_str().ok_or("non-UTF8 path")?])?).map_err(|e| e.to_string())?;
-    let call = text.lines().find(|line| line.contains("call") && line.contains("800010c")).ok_or_else(|| text.clone())?;
+    let call = text.lines().find(|line| line.contains("thumb_entry_0800010c(")).ok_or_else(|| text.clone())?;
     assert!(call.contains("()") && !call.contains("(lr)"), "{text}");
     Ok(())
 }

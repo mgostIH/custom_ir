@@ -2,7 +2,7 @@ use super::cfg::{Cfg, index};
 use crate::dossier::Input;
 use super::predicate::{Guard, Match};
 use ir_analysis::{discover::EdgeEvidence, effects::Effects, extract::destination};
-use super::{calls::CallArgs, mechanics::verified_tails};
+use super::{calls::{self, CallArgs}, mechanics::verified_tails};
 use ir_core::{
     ast::*,
     memory::RegisterEffect,
@@ -236,10 +236,10 @@ pub(super) struct CallFlagReads {
 impl CallFlagReads {
     pub fn new(input: &Input<'_>, effects: &BTreeMap<Address, Effects>) -> Self {
         let candidates = candidate_call_targets(input);
-        let (local_observers, host_observers) = host_observers(input, &candidates);
-        let host_call_sites = candidates.iter().filter_map(|(&site, targets)| {
+        let (local_observers, host_observers, mut host_call_sites) = host_observers(input, &candidates);
+        host_call_sites.extend(candidates.iter().filter_map(|(&site, targets)| {
             targets.iter().any(|target| host_observers.contains(target)).then_some(site)
-        }).collect();
+        }));
         let status_readers = mxcsr_status_readers(input, &candidates);
         let snapshots = input.functions.iter().map(|(&entry, body)| {
             let values = Values::new(body);
@@ -305,7 +305,7 @@ impl CallFlagReads {
             .flat_map(move |callee| {
                 effects.get(&callee).into_iter().flat_map(|e| e.register_inputs.union(&e.raw_register_inputs).copied())
                     .chain(super::calls::indexed_callee(input, callee).filter(|_| !input.functions.contains_key(&callee))
-                        .into_iter().flat_map(|row| row.inputs.iter().copied().map(RegId)))
+                        .into_iter().flat_map(|row| indexed_observed_inputs(input, row)))
             })
     }
 
@@ -373,7 +373,7 @@ impl CallFlagReads {
             }
         }
         let mut returns = BTreeMap::<_, BTreeSet<_>>::new();
-        // V19 continuation reads include implicit ABI exit lanes and
+        // Snapshot continuation reads include implicit ABI exit lanes and
         // opaque-call demands. In the compact ABI view they are not direct
         // observations of an independently returned value.
         if !abi_elisions(input) && let Some(snapshot) = input.supplements.index {
@@ -709,12 +709,24 @@ fn candidate_call_targets(input: &Input<'_>) -> CallTargets {
     candidates
 }
 
+fn indexed_observed_inputs<'a>(input: &'a Input<'_>, row: &'a ir_index::FunctionSummary) -> impl Iterator<Item = RegId> + 'a {
+    let direct = calls::indexed_direct_inputs(input, row);
+    // Wider data ports keep a resident producer's writes live even when
+    // the call printer cannot claim they are witnessed result lanes.
+    row.inputs.iter().copied().map(RegId).filter(move |&reg| {
+        direct.is_none_or(|inputs| inputs.binary_search(&reg.0).is_ok() || calls::indexed_speculative_input(input, reg))
+    })
+}
+
 // Host callbacks can read registers and stack bytes that are not in the ABI inputs.
-fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Address>, BTreeSet<Address>) {
+fn host_observers(input: &Input<'_>, candidates: &CallTargets)
+    -> (BTreeSet<Address>, BTreeSet<Address>, BTreeSet<(Address, BlockId)>)
+{
     let mut callers = BTreeMap::<Address, Vec<Address>>::new();
     let mut observers = BTreeSet::new();
     let mut local = BTreeSet::new();
     let indexed = input.supplements.index;
+    let mut host_sites = BTreeSet::new();
     let mut snapshot_targets = BTreeSet::new();
     for (&entry, body) in input.functions {
         let frame = input.analysis.frames.get(&entry);
@@ -722,8 +734,8 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
         let cfg = std::cell::OnceCell::new();
         let values = std::cell::OnceCell::new();
         let provenance = input.provenance.get(&entry);
-        let mut local_observer = false;
-        let mut cross_call = false;
+        let mut local_observer = input.analysis.unmodeled.contains(&entry);
+        let mut cross_call = local_observer;
         for (n, block) in body.blocks.iter().enumerate() {
             let reachable = ranges.map_or_else(|| cfg.get_or_init(|| Cfg::new(body)).dominates(0, n),
                 |ranges| ranges.reachable(BlockId(n as u32)));
@@ -767,6 +779,16 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
             };
             for target in target.into_iter().chain(candidates.get(&(entry, id)).into_iter().flatten().copied()) {
                 let resident = input.functions.contains_key(&target);
+                if !resident && let Some(row) = calls::indexed_callee(input, target)
+                    && calls::indexed_register_facts(input, row)
+                {
+                    if calls::indexed_host_observer(row, calls::indexed_link_mode(input, block, target)) {
+                        host_sites.insert((entry, id));
+                        cross_call |= reachable;
+                    }
+                    // The typed row already includes transitive observers.
+                    continue;
+                }
                 if !resident && indexed.is_some() {
                     snapshot_targets.insert(target);
                 }
@@ -785,8 +807,8 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
         while let Some(entry) = work.pop() {
             let Some(row) = index.summary(entry) else { continue; };
             let e = &row.effects;
-            // V19 does not distinguish a bare exit from a host callback.
-            if e.barrier || e.device_read || e.device_write || e.trap {
+            // Without the matching contract, a bare trap is not an elision proof.
+            if calls::indexed_host_observer(row, None) || e.barrier || e.device_read || e.device_write || e.trap {
                 observers.insert(entry);
             }
             let sites = row.indirect_sites.iter().flatten().filter(|site| {
@@ -807,7 +829,7 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets) -> (BTreeSet<Addr
             if observers.insert(caller) { work.push(caller); }
         }
     }
-    (local, observers)
+    (local, observers, host_sites)
 }
 
 pub(super) fn tail_target(input: &Input<'_>, entry: Address, id: BlockId, context: &Operand, target: &Operand) -> Option<Address> {
@@ -826,29 +848,22 @@ pub(super) fn tail_target(input: &Input<'_>, entry: Address, id: BlockId, contex
 
 fn call_transfer(
     input: &Input<'_>, effects: &BTreeMap<Address, Effects>, target: Option<Address>,
-    reads: &CallFlagReads, site: Option<(Address, BlockId)>,
+    reads: &CallFlagReads, (entry, block): (Address, BlockId),
 ) -> Transfer {
-    if site.map_or_else(|| target.is_some_and(|target| reads.host_observers.contains(&target)),
-        |(entry, block)| reads.observes_call(entry, block, target))
-    {
+    if reads.observes_call(entry, block, target) {
         return Transfer::OPAQUE;
     }
-    if abi_elisions(input) {
-        if let Some(e) = target.and_then(|target| effects.get(&target)).filter(|e| e.register_transfer_safe()) {
-            return Transfer {
-                reads: flag_mask(input, &e.raw_register_inputs) | flag_mask(input, &e.register_inputs),
-                kills: flag_mask(input, &e.must_write_regs),
-            };
-        }
-        return Transfer { reads: 0, kills: 0 };
-    }
-    let mask = |regs| flag_mask(input, regs);
+    let open_abi = x86_flag_input_elisions(input);
     let Some(e) = target.and_then(|target| effects.get(&target)) else {
-        return Transfer::OPAQUE;
+        return if open_abi { Transfer::default() } else { Transfer::OPAQUE };
     };
+    let closed = e.register_transfer_safe();
+    if !closed && !open_abi { return Transfer::OPAQUE; }
     Transfer {
-        reads: mask(&e.raw_register_inputs) | mask(&e.register_inputs),
-        kills: if e.register_transfer_safe() { mask(&e.must_write_regs) } else { 0 },
+        // The ABI premise excludes implicit flag arguments, never a concrete
+        // read by a known target or a candidate modeled at this transfer.
+        reads: flag_mask(input, &e.raw_register_inputs) | flag_mask(input, &e.register_inputs),
+        kills: if closed { flag_mask(input, &e.must_write_regs) } else { 0 },
     }
 }
 
@@ -889,18 +904,14 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
                     let target = tail_target(input, owner, id, context, target);
                     edges.entry(owner).or_default().push((target, ALL_FLAGS));
                     edges.entry(owner).or_default().extend(reads.tail_candidates(owner, id).iter().map(|&target| (Some(target), ALL_FLAGS)));
-                    transfer = call_transfer(input, effects, target, reads, None);
+                    transfer = call_transfer(input, effects, target, reads, (owner, id));
                     transfer.reads |= reads.inputs(input, effects, owner, id, target)
                         .fold(0, |mask, reg| mask | flag(input, reg, Width::B1));
                     exit = ALL_FLAGS;
                 }
                 Term::Call { continuation, .. } => {
                     let target = call_target(input, owner, id, &b.term);
-                    transfer = call_transfer(input, effects, target, reads, Some((owner, id)));
-                    if abi && transfer.reads == ALL_FLAGS && !reads.observes_call(owner, id, target) {
-                        transfer.reads = target.and_then(|target| effects.get(&target))
-                            .map_or(0, |e| flag_mask(input, &e.register_inputs));
-                    }
+                    transfer = call_transfer(input, effects, target, reads, (owner, id));
                     transfer.reads |= reads.inputs(input, effects, owner, id, target)
                         .fold(0, |mask, reg| mask | flag(input, reg, Width::B1));
                     let continuation_id = continuation.block;
@@ -1034,12 +1045,16 @@ pub(super) fn flag_writes(
             }
             Term::Call { .. } => {
                 let id = BlockId(n as u32);
-                let mut transfer = call_transfer(input, effects, call_target(input, entry, id, &b.term), observations.reads, Some((entry, id)));
-                transfer.reads |= flag_mask(input, &calls[n].extra_reads);
+                let mut transfer = call_transfer(input, effects, call_target(input, entry, id, &b.term), observations.reads, (entry, id));
+                if transfer.reads != ALL_FLAGS {
+                    transfer.reads |= flag_mask(input, &calls[n].extra_reads)
+                        | observations.reads.inputs(input, effects, entry, id, calls[n].target)
+                            .fold(0, |mask, reg| mask | flag(input, reg, Width::B1));
+                }
                 transfer
             }
             Term::IndirectJump { .. } if tails[n] => {
-                let read = if calls[n].observes_host || !abi_elisions(input) { ALL_FLAGS }
+                let read = if calls[n].observes_host || !x86_flag_input_elisions(input) { ALL_FLAGS }
                     else { flag_mask(input, &calls[n].extra_reads) | observations.callers };
                 Transfer { reads: read, kills: 0 }
             }

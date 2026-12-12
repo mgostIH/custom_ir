@@ -1,3 +1,6 @@
+#[path = "_expr.rs"]
+mod expr;
+
 use super::{
     PresentationOverlay, PseudoOptions, calls,
     cfg::{Cfg, NaturalLoop, index},
@@ -50,12 +53,34 @@ enum MemoryAddress<'a> {
     Local(i64),
 }
 
-fn emitted_operands<'a>(addresses: &HashMap<Site, MemoryAddress<'a>>, site: Site, inst: &'a Inst)
-    -> impl Iterator<Item = &'a Operand> + use<'a>
-{
-    let address = addresses.get(&site);
-    let base = match address { Some(MemoryAddress::Field(base, _)) => Some(*base), _ => None };
-    base.into_iter().chain(inst.args.iter().skip(usize::from(address.is_some())))
+pub(super) enum EntryName<'a> {
+    Alias(Cow<'a, str>),
+    Register(Cow<'static, str>),
+}
+
+impl std::fmt::Display for EntryName<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Alias(name) => out.write_str(name),
+            Self::Register(name) => write!(out, "entry_{name}"),
+        }
+    }
+}
+
+fn emitted_operands<'a>(
+    addresses: &HashMap<Site, MemoryAddress<'a>>, rewrites: &HashMap<Site, expr::Rewrite<'a>>,
+    site: Site, inst: &'a Inst,
+) -> impl Iterator<Item = &'a Operand> + use<'a> {
+    let (base, skip) = if let Some(rewrite) = rewrites.get(&site) {
+        (Some(rewrite.operand()), inst.args.len())
+    } else {
+        match addresses.get(&site) {
+            Some(MemoryAddress::Field(base, _)) => (Some(*base), 1),
+            Some(MemoryAddress::Local(_)) => (None, 1),
+            None => (None, 0),
+        }
+    };
+    base.into_iter().chain(inst.args.iter().skip(skip))
 }
 
 pub(super) struct Dispatch<'body, 'label> {
@@ -78,7 +103,7 @@ pub(super) struct Listing<'a, 'i, 'o> {
     pub(super) cfg: &'a Cfg,
     pub(super) values: &'a Values<'a>,
     pub(super) dead: Vec<Vec<bool>>,
-    folded: HashMap<ValueId, u8>,
+    folded: HashMap<ValueId, expr::Size>,
     uses: HashMap<ValueId, (Site, usize)>,
     comparisons: Vec<Option<Predicate<'a>>>,
     guards: Vec<Option<GuardEdges<'a>>>,
@@ -89,6 +114,8 @@ pub(super) struct Listing<'a, 'i, 'o> {
     addresses: HashMap<Site, MemoryAddress<'a>>,
     local_anchor: Option<i64>,
     aliases: HashMap<ValueId, &'a Operand>,
+    rewrites: HashMap<Site, expr::Rewrite<'a>>,
+    entry_params: BTreeMap<RegId, Option<Width>>,
     elided_mxcsr_status: bool,
     noted_sites: RefCell<HashSet<Address>>,
     trace_sites: RefCell<HashSet<Address>>,
@@ -212,6 +239,8 @@ pub(super) fn function<'i>(
         addresses: HashMap::new(),
         local_anchor: None,
         aliases: HashMap::new(),
+        rewrites: HashMap::new(),
+        entry_params: BTreeMap::new(),
         elided_mxcsr_status: false,
         noted_sites: RefCell::default(),
         trace_sites: RefCell::default(),
@@ -257,6 +286,9 @@ pub(super) fn function<'i>(
         for (n, arg) in listing.mechanics.call_stack.iter().enumerate() {
             if let Some((base, _)) = arg { listing.rendered[n].push(base); }
         }
+        listing.plan_expressions();
+        if !listing.rewrites.is_empty() { listing.clean_producers(&hidden); }
+        listing.plan_entry_params();
         listing.push_live_edges(&hidden);
         listing.fold();
         listing.local_anchor = listing.addresses.iter().filter_map(|(&site, address)| {
@@ -422,11 +454,59 @@ impl<'a> Listing<'a, '_, '_> {
             && self.provenance.and_then(|p| p.get(&def.site))
                 .is_some_and(|b| b.iter().any(|src| !src.bytes.is_empty()));
         self.live_params = elide_producers(self.body, self.values, &mut self.dead, &self.rendered, &self.aliases,
-            |site, inst| emitted_operands(&self.addresses, site, inst), |def| {
+            |site, inst| emitted_operands(&self.addresses, &self.rewrites, site, inst), |def| {
                 self.mechanics.reads.contains(&def.site) || matches!(def.inst.op, Op::ReadReg(..))
             }, undef, |reg, width| super::facts::flag(self.input, reg, width) != 0);
         for (n, arg) in self.mechanics.call_stack.iter().enumerate() {
             if !hidden[n] && arg.is_some() { self.rendered[n].pop(); }
+        }
+    }
+
+    fn plan_expressions(&mut self) {
+        for (n, block) in self.body.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if self.dead[n][i] { continue; }
+                let rewrite = if matches!(inst.op, Op::Binary(Binary::Add | Binary::Sub)) {
+                    expr::shift_add(self.values, inst)
+                } else if self.input.isa == "x86" && matches!(inst.op, Op::Concat | Op::ZExt(Width::B3)) {
+                    expr::mxcsr_rounding(self.values, inst, |reg| super::facts::mxcsr(self.input, reg))
+                } else {
+                    None
+                };
+                if let Some(rewrite) = rewrite {
+                    self.rewrites.insert(Site::Inst(BlockId(n as u32), i), rewrite);
+                }
+            }
+        }
+    }
+
+    fn plan_entry_params(&mut self) {
+        for (n, block) in self.body.blocks.iter().enumerate() {
+            let id = BlockId(n as u32);
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !self.dead[n][i] && let Op::ReadReg(_, width) = inst.op
+                    && let Some(reg) = self.param_origin(inst, Site::Inst(id, i))
+                {
+                    self.entry_params.entry(reg).and_modify(|previous| {
+                        if *previous != Some(width) { *previous = None; }
+                    }).or_insert(Some(width));
+                }
+            }
+        }
+        let ranges = self.input.analysis.ranges.get(&self.entry);
+        for (n, call) in self.call_args.iter().enumerate() {
+            for arg in &call.regs {
+                let Some(reg) = arg.entry else { continue; };
+                if self.entry_params.contains_key(&reg) || !call.witnesses_input(arg.reg) { continue; }
+                let width = ranges.and_then(|r| r.register(BlockId(n as u32), arg.reg)).map(|v| v.width())
+                    .or_else(|| {
+                        let callee = self.input.functions.get(&call.target?)?;
+                        callee.blocks.iter().flat_map(|b| &b.insts).find_map(|inst| {
+                            if let Op::ReadReg(r, w) = inst.op && r == arg.reg { Some(w) } else { None }
+                        })
+                    });
+                self.entry_params.insert(reg, width);
+            }
         }
     }
 }
@@ -555,7 +635,7 @@ impl<'a> Listing<'a, '_, '_> {
             let id = BlockId(n as u32);
             for (i, inst) in b.insts.iter().enumerate() {
                 if !self.dead[n][i] {
-                    emitted_operands(&self.addresses, Site::Inst(id, i), inst)
+                    emitted_operands(&self.addresses, &self.rewrites, Site::Inst(id, i), inst)
                         .for_each(|arg| note_use(arg, Site::Inst(id, i)));
                 }
             }
@@ -566,21 +646,27 @@ impl<'a> Listing<'a, '_, '_> {
             let id = BlockId(n as u32);
             for (i, inst) in b.insts.iter().enumerate() {
                 let Some(result) = inst.results.first() else { continue; };
+                if self.dead[n][i] { continue; }
+                let site = Site::Inst(id, i);
+                let param = matches!(inst.op, Op::ReadReg(..)).then(|| self.param_origin(inst, site)).flatten();
+                if let Some(reg) = param && self.entry_params.get(&reg) == Some(&Some(result.width)) {
+                    // This is the immutable entry value, not a delayed register read.
+                    self.folded.insert(result.id, expr::Size::ATOM);
+                    continue;
+                }
                 let carry = self.simple_carry(inst);
-                let param = matches!(inst.op, Op::ReadReg(..)) && self.param_origin(inst, Site::Inst(id, i)).is_some();
-                if self.dead[n][i] || (!carry && (inst.results.len() != 1 || !(param || inst.op.is_total_pure()))) {
+                if !carry && (inst.results.len() != 1 || !(param.is_some() || inst.op.is_total_pure())) {
                     continue;
                 }
-                let depth = inst
-                    .args
-                    .iter()
-                    .filter_map(|arg| self.folded.get(&value(arg)?))
-                    .copied()
-                    .max()
-                    .unwrap_or(0);
-                if depth >= 8 {
+                let args = emitted_operands(&self.addresses, &self.rewrites, site, inst);
+                let factor = matches!(self.rewrites.get(&site), Some(expr::Rewrite::Multiply(..)));
+                let costs = args.map(|arg| {
+                    value(resolve_alias(&self.aliases, arg)).and_then(|id| self.folded.get(&id))
+                        .copied().unwrap_or(expr::Size::ATOM)
+                });
+                let Some(size) = expr::Size::expression(costs.chain(factor.then_some(expr::Size::ATOM))) else {
                     continue;
-                }
+                };
                 let can_fold = match self.uses.get(&result.id) {
                     Some((Site::Inst(block, user), 1)) => {
                         *block == id && !matches!(b.insts[*user].op, Op::Fp(_))
@@ -590,7 +676,7 @@ impl<'a> Listing<'a, '_, '_> {
                     _ => false,
                 };
                 if can_fold {
-                    self.folded.insert(result.id, depth + 1);
+                    self.folded.insert(result.id, size);
                 }
             }
         }
@@ -630,7 +716,7 @@ impl<'a> Listing<'a, '_, '_> {
                     }
                 };
                 if use_site.is_some_and(|to| register_unchanged(self.input, self.body, self.cfg, site, to, reg)) {
-                    self.folded.insert(result.id, 1);
+                    self.folded.insert(result.id, expr::Size::ATOM);
                     if assumed { self.call_args[n].assume_preserved(reg); }
                 }
             }
@@ -650,11 +736,26 @@ impl<'a> Listing<'a, '_, '_> {
             "fn {}(",
             calls::name(self.input, self.overlay, self.entry)
         )?;
+        let regs = (!self.opts.strict).then(|| calls::ordered_args(self.input.abi, |r| self.entry_params.contains_key(&r)));
+        let open = !self.opts.strict && (self.entry_params.values().any(Option::is_none)
+            || self.effects.get(&self.entry).is_none_or(|e| {
+                !e.register_transfer_safe() || e.register_inputs_open || e.direct_inputs_incomplete
+            }));
         for (i, param) in self.body.params.iter().enumerate() {
             if i != 0 {
                 write!(out, ", ")?;
             }
             write!(out, "{param}")?;
+        }
+        if let Some(regs) = regs {
+            let mut separator = if self.body.params.is_empty() { "" } else { ", " };
+            for reg in regs {
+                write!(out, "{separator}{}: ", self.entry_name(reg))?;
+                if let Some(width) = self.entry_params[&reg] { write!(out, "{width}")?; }
+                else { write!(out, "?")?; }
+                separator = ", ";
+            }
+            if open { write!(out, "{separator}...")?; }
         }
         write!(out, ")")?;
         if !self.body.returns.is_empty() {
@@ -674,24 +775,17 @@ impl<'a> Listing<'a, '_, '_> {
             display_entry.pc, display_entry.context.0
         )?;
         self.runtime_notes(out, self.entry)?;
+        if !self.opts.strict {
+            write!(out, "; witnessed {} register inputs; {}arity unproved", self.input.abi_name,
+                if open { "open entry, " } else { "" })?;
+        }
         writeln!(out)?;
         if let Some(comment) = self.overlay.and_then(|o| o.function_comment(self.entry)) {
             writeln!(out, "  // {}", note_text(comment))?;
         }
-        if let Some(signature) = self.input.analysis.signatures.get(&self.entry) {
-            let witnessed = (!self.opts.strict).then(|| self.body.blocks.iter().enumerate().flat_map(|(n, b)| {
-                b.insts.iter().enumerate().filter_map(move |(i, inst)| {
-                    (!self.dead[n][i]).then(|| self.param_origin(inst, Site::Inst(BlockId(n as u32), i))).flatten()
-                }).chain(self.call_args[n].regs.iter().filter_map(move |arg| self.call_args[n].known.then_some(arg.entry).flatten()))
-            }).collect::<BTreeSet<_>>());
-            let partial = self.effects.get(&self.entry).is_some_and(|e| !e.register_transfer_safe());
-            let mut used = self
-                .input
-                .abi
-                .all_arg_registers()
-                .filter(|reg| witnessed.as_ref().is_some_and(|regs| regs.contains(reg))
-                    || signature.inputs.contains_key(reg) && (self.opts.strict || !partial))
-                .peekable();
+        if self.opts.strict && let Some(signature) = self.input.analysis.signatures.get(&self.entry) {
+            let mut used = self.input.abi.all_arg_registers()
+                .filter(|reg| signature.inputs.contains_key(reg)).peekable();
             if used.peek().is_some() {
                 write!(out, "  // ABI inputs:")?;
                 for reg in used {
@@ -705,12 +799,6 @@ impl<'a> Listing<'a, '_, '_> {
                 writeln!(out)?;
             }
         }
-        if elided {
-            writeln!(
-                out,
-                "  // ABI-dead flags elided (assumes ABI-conforming callers)"
-            )?;
-        }
         if !self.mechanics.implicit_restores.is_empty() {
             write!(out, "  // Prologue saves and exit restores are implicit for:")?;
             for &reg in &self.mechanics.implicit_restores { write!(out, " {}", self.reg(reg))?; }
@@ -719,9 +807,7 @@ impl<'a> Listing<'a, '_, '_> {
         if let Some(anchor) = self.local_anchor {
             writeln!(out, "  // local_N: entry {}{} + hex byte offset N", self.reg(self.input.abi.stack_pointer), Offset(anchor.into()))?;
         }
-        if self.elided_mxcsr_status {
-            writeln!(out, "  // Unobserved MXCSR sticky-status updates elided; control checks and rounding kept (opaque ABI calls do not observe incoming status).")?;
-        }
+        if !self.opts.strict { self.compact_notes(out, elided)?; }
         let targets = self.effects.get(&self.entry).map(|e| &e.transitive_callees);
         let local;
         let targets = if let Some(set) = targets {
@@ -754,6 +840,30 @@ impl<'a> Listing<'a, '_, '_> {
             if targets.len() > limit {
                 write!(out, " … ({} more)", targets.len() - limit)?;
             }
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+
+    fn compact_notes(&self, out: &mut impl Write, elided: bool) -> io::Result<()> {
+        let open_abi_call = abi_elisions(self.input) && self.call_args.iter().enumerate().any(|(n, call)| {
+            !call.known && !call.observes_host
+                && (matches!(self.body.blocks[n].term, Term::Call { .. }) || self.mechanics.tails[n])
+        });
+        let rounding = self.rewrites.iter().any(|(&site, rewrite)| {
+            let Site::Inst(b, i) = site else { return false; };
+            !self.dead[index(b)][i] && matches!(rewrite, expr::Rewrite::MxcsrRounding(_))
+        });
+        let notes = [
+            elided.then_some("ABI-dead flags elided (assumes ABI-conforming callers)."),
+            open_abi_call.then_some("The standard ABI does not pass arithmetic flags as arguments to suspected open calls."),
+            self.elided_mxcsr_status.then_some("Unobserved MXCSR sticky-status updates elided; control checks and rounding kept (opaque ABI calls do not observe incoming status)."),
+            rounding.then_some("rm(x):bv3 = concat(0:bv1, x[13] ^ x[14], x[14]); x[14:13] 00/01/10/11 -> 000/010/011/001."),
+        ];
+        let mut notes = notes.into_iter().flatten();
+        if let Some(first) = notes.next() {
+            write!(out, "  // {first}")?;
+            for note in notes { write!(out, " {note}")?; }
             writeln!(out)?;
         }
         Ok(())
@@ -917,16 +1027,31 @@ impl<'a> Listing<'a, '_, '_> {
     }
 
     fn expression(&self, out: &mut impl Write, inst: &Inst, site: Option<Site>) -> io::Result<()> {
+        if let Some(rewrite) = site.and_then(|site| self.rewrites.get(&site)) {
+            return match rewrite {
+                expr::Rewrite::Multiply(base, factor) => {
+                    let width = factor.width();
+                    write!(out, "(")?;
+                    self.operand(out, base, false)?;
+                    if let Some(wide) = factor.as_biguint() {
+                        write!(out, " * 0x{wide:x}:{width})")
+                    } else {
+                        write!(out, " * {:#x}:{width})", factor.low_u64())
+                    }
+                }
+                expr::Rewrite::MxcsrRounding(capture) => {
+                    write!(out, "rm(")?;
+                    self.operand(out, capture, false)?;
+                    write!(out, ")")
+                }
+            };
+        }
         let args = inst.args.as_slice();
         match (&inst.op, args) {
             (Op::Const(bits), []) => return self.literal(out, bits, false),
             (Op::ReadReg(reg, width), []) => {
                 if let Some(site) = site && !self.opts.strict && let Some(origin) = self.param_origin(inst, site) {
-                    let name = self.reg(origin);
-                    if let Some(label) = self.param_label(&name, false) {
-                        return write!(out, "{}:{width}", identifier(label));
-                    }
-                    return write!(out, "entry_{name}:{width}");
+                    return write!(out, "{}:{width}", self.entry_name(origin));
                 }
                 let name = self.reg(*reg);
                 if inst.results.first().is_some_and(|b| self.folded.contains_key(&b.id)) {
@@ -990,6 +1115,9 @@ impl<'a> Listing<'a, '_, '_> {
             Binary::Ne => "!=",
             Binary::ULt | Binary::SLt => "<",
             Binary::ULe | Binary::SLe => "<=",
+            Binary::Shl if !self.opts.strict => "<<",
+            Binary::LShr if !self.opts.strict => ">>",
+            Binary::AShr if !self.opts.strict => ">>s",
             Binary::UDiv
             | Binary::SDiv
             | Binary::URem
@@ -1010,7 +1138,7 @@ impl<'a> Listing<'a, '_, '_> {
         if op == Binary::Add && !self.opts.strict {
             for (base, addend) in [(a, b), (b, a)] {
                 if let Some(bits) = self.values.bits(addend) && let Some(magnitude) = negative_addend(bits) {
-                    write!(out, "{width}(")?;
+                    write!(out, "(")?;
                     self.operand(out, base, false)?;
                     if let Some(wide) = magnitude.as_biguint() {
                         return write!(out, " - 0x{wide:x}:{width})");
@@ -1031,7 +1159,8 @@ impl<'a> Listing<'a, '_, '_> {
             self.operand(out, b, false)?;
             return write!(out, "))");
         }
-        write!(out, "{width}(")?;
+        if self.opts.strict || self.values.width(b) != width { write!(out, "{width}")?; }
+        write!(out, "(")?;
         self.operand(out, a, false)?;
         write!(out, " {operator} ")?;
         self.operand(out, b, false)?;
@@ -1057,7 +1186,7 @@ impl<'a> Listing<'a, '_, '_> {
             write!(out, "local_{displacement:x}")?;
         } else if let Some(&MemoryAddress::Field(base, offset)) = site.and_then(|site| self.addresses.get(&site)) {
             let field = self.field(base, offset).expect("planned field spelling");
-            self.object(out, base, site)?;
+            self.object(out, base)?;
             write!(
                 out,
                 "->{} /* {}:{width} ({})",
@@ -1074,7 +1203,7 @@ impl<'a> Listing<'a, '_, '_> {
         } else if !self.opts.strict && !store {
             write!(out, "*")?;
             if self.entry_param(addr).is_some() {
-                self.object(out, addr, site)?;
+                self.object(out, addr)?;
             } else if value(addr).is_some_and(|id| !self.folded.contains_key(&id)) {
                 self.operand(out, addr, true)?;
             } else {
@@ -1200,21 +1329,28 @@ impl<'a> Listing<'a, '_, '_> {
         register_unchanged(self.input, self.body, self.cfg, def.site, use_site, reg)
     }
 
-    fn object(&self, out: &mut impl Write, base: &Operand, site: Option<Site>) -> io::Result<()> {
+    fn object(&self, out: &mut impl Write, base: &Operand) -> io::Result<()> {
         if let Some(reg) = self.entry_param(base) {
-            let name = self.reg(reg);
-            if let Some(label) = self.param_label(&name, false) {
-                write!(out, "{}", identifier(label))
-            } else if self.values.def(base).is_some_and(|def| matches!(def.inst.op, Op::ReadReg(r, _) if r == reg))
-                && site.is_some_and(|site| self.register_current(base, site))
-            {
-                write!(out, "{name}")
-            } else {
-                write!(out, "entry_{name}")
-            }
+            write!(out, "{}", self.entry_name(reg))
         } else {
             self.operand(out, base, false)
         }
+    }
+
+    pub(super) fn entry_name(&self, reg: RegId) -> EntryName<'_> {
+        let name = self.reg(reg);
+        if self.entry_params.contains_key(&reg) && let Some(label) = self.param_label(&name, false)
+            && self.input.abi.all_arg_registers().all(|other| {
+                other == reg || {
+                    let other = self.reg(other);
+                    self.param_label(&other, false) != Some(label)
+                        && label.strip_prefix("entry_") != Some(&*other)
+                }
+            })
+        {
+            return EntryName::Alias(identifier(label));
+        }
+        EntryName::Register(name)
     }
 
     fn param_label(&self, name: &str, ty: bool) -> Option<&str> {
@@ -1297,10 +1433,9 @@ impl<'a> Listing<'a, '_, '_> {
         &self,
         out: &mut impl Write,
         dispatch: &Dispatch<'_, '_>,
-        site: Site,
     ) -> io::Result<()> {
         if dispatch.inline || self.entry_param(dispatch.base).is_some() {
-            self.object(out, dispatch.base, Some(site))?;
+            self.object(out, dispatch.base)?;
         } else {
             self.operand(out, dispatch.base, false)?;
         }
@@ -1368,31 +1503,35 @@ impl<'a> Listing<'a, '_, '_> {
     }
 
     fn trace(&self, out: &mut impl Write, site: Site, mut started: bool) -> io::Result<bool> {
-        let mut visit = |arg: &Operand| -> io::Result<()> {
+        let visit = |out: &mut _, arg: &Operand, started| {
             if value(arg).is_some_and(|id| self.folded.contains_key(&id)) {
-                started = self.trace(
-                    out,
-                    self.values.def(arg).expect("a folded SSA definition").site,
-                    started,
-                )?;
+                self.trace(out, self.values.def(arg).expect("a folded SSA definition").site, started)
+            } else {
+                Ok(started)
             }
-            Ok(())
         };
         match site {
             Site::Inst(b, i) => {
-                for arg in &self.body.blocks[index(b)].insts[i].args {
-                    visit(arg)?;
+                let args = &self.body.blocks[index(b)].insts[i].args;
+                if let Some(rewrite) = self.rewrites.get(&site) {
+                    let mut fuel = 8;
+                    for arg in args { started = self.trace_condition(out, arg, started, &mut fuel)?; }
+                    started = visit(out, resolve_alias(&self.aliases, rewrite.operand()), started)?;
+                } else {
+                    for arg in args { started = visit(out, arg, started)?; }
                 }
             }
             Site::Term(b) => {
                 if self.opts.strict {
-                    let mut status = Ok(());
+                    let mut status: io::Result<()> = Ok(());
                     self.body.blocks[index(b)].term.visit_operands(|arg| {
-                        if status.is_ok() { status = visit(arg); }
+                        if status.is_ok() {
+                            status = visit(out, arg, started).map(|next| { started = next; });
+                        }
                     });
                     status?;
                 } else {
-                    for arg in &self.rendered[index(b)] { visit(arg)?; }
+                    for arg in &self.rendered[index(b)] { started = visit(out, arg, started)?; }
                     if let Term::BranchIf { cond, .. } = &self.body.blocks[index(b)].term {
                         started = self.trace_condition(out, cond, started, &mut 32)?;
                     }

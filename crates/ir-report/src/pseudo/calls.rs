@@ -62,6 +62,7 @@ pub(super) struct CallArgs {
     pub observes_host: bool,
     pub extra_reads: BTreeSet<RegId>,
     direct_reads: BTreeSet<RegId>,
+    has_direct_witnesses: bool,
     candidate_reads: BTreeSet<RegId>,
     pub outputs: Vec<RegId>,
     assumed_preserved: Vec<RegId>,
@@ -98,6 +99,10 @@ fn displayed_input(abi: &Abi<'_>, reg: RegId) -> bool {
     reg != abi.stack_pointer && Some(reg) != abi.program_counter && Some(reg) != link
 }
 
+pub(super) fn indexed_speculative_input(input: &Input<'_>, reg: RegId) -> bool {
+    displayed_input(input.abi, reg) && (input.isa != "x86" || flag(input, reg, Width::B1) == 0)
+}
+
 pub(super) fn indexed_callee<'a>(input: &'a Input<'_>, callee: Address) -> Option<&'a FunctionSummary> {
     if locally_replaced(input, callee) { return None; }
     input.supplements.index?.summary(callee).filter(|r| r.failure.is_none())
@@ -114,11 +119,43 @@ fn indexed_transfer(input: &Input<'_>, row: &FunctionSummary) -> bool {
         && !row.declared && !row.declared_here && !row.proved_receipt && !row.proved_receipt_here && !row.linked_library
 }
 
+/// Only matched ABI-private reports may distinguish V20 register witnesses
+/// from the wider input inventory of an open call graph.
+pub(super) fn indexed_register_facts(input: &Input<'_>, row: &FunctionSummary) -> bool {
+    abi_elisions(input) && indexed_transfer(input, row)
+}
+
+pub(super) fn indexed_direct_inputs<'a>(input: &Input<'_>, row: &'a FunctionSummary) -> Option<&'a [u16]> {
+    (indexed_register_facts(input, row) && !row.direct_inputs_incomplete).then_some(&row.direct_inputs)
+}
+
+/// The link mode must come from the caller's link write, not the callee's PC.
+/// A candidate or a tail does not itself establish a link mode.
+pub(super) fn indexed_link_mode(input: &Input<'_>, block: &ir_core::ast::Block, target: Address) -> Option<bool> {
+    let arch_common::ReturnAddress::Interwork { reg: lr } = input.abi.return_address else { return None; };
+    if destination(&block.term) != Some(target) { return None; }
+    let write = block.insts.iter().rev().find(|inst| {
+        matches!(inst.op, Op::WriteReg(reg, _) if reg == lr)
+            || input.memory.register_effect(&inst.op) == RegisterEffect::Clobber
+    })?;
+    let (Op::WriteReg(_, width), [Operand::Imm(value)]) = (&write.op, write.args.as_slice()) else { return None; };
+    if *width != input.abi.pointer_width { return None; }
+    (input.abi.code_pointer)(value.low_u64()).map(|_| value.low_u64() & 1 != 0)
+}
+
+pub(super) fn indexed_host_observer(row: &FunctionSummary, link_mode: Option<bool>) -> bool {
+    let e = &row.effects;
+    row.unmodeled || row.unmodeled_here || e.unknown_call
+        || e.barrier || e.device_read || e.device_write || e.trap_resumes
+        || row.effects_mode.filter(|mode| Some(mode.bit) == link_mode)
+            .map_or(e.host_observer || e.unresolved_indirect, |mode| mode.host_observer || mode.unresolved_indirect)
+}
+
 pub(super) fn indexed_closed_transfer(input: &Input<'_>, row: &FunctionSummary) -> bool {
-    abi_elisions(input) && indexed_transfer(input, row) && index_registers_known(row) && !row.local_unresolved
+    indexed_register_facts(input, row) && index_registers_known(row) && !row.local_unresolved
         && row.effects_mode.is_none() && row.returns_mode.is_none()
         && !row.effects.guarded && !row.effects.range_specialized
-        && !row.effects.trap && !row.effects.barrier && !row.effects.device_read && !row.effects.device_write
+        && !row.effects.trap && !indexed_host_observer(row, None)
         // A caller's row need not identify the premises of a transitive
         // must-write inherited from a replacement. Certify live bodies or
         // image leaves with a complete transfer inventory.
@@ -208,6 +245,10 @@ fn indexed_call_matches(input: &Input<'_>, entry: Address, block: BlockId, tramp
 /// Architectural input demand is independent of which argument preparations
 /// can be spelled at the call site.
 impl CallArgs {
+    pub(super) fn witnesses_input(&self, reg: RegId) -> bool {
+        self.has_direct_witnesses && self.direct_reads.contains(&reg)
+    }
+
     pub fn assume_preserved(&mut self, reg: RegId) {
         if let Err(i) = self.assumed_preserved.binary_search(&reg) { self.assumed_preserved.insert(i, reg); }
     }
@@ -332,24 +373,30 @@ pub(super) fn call_evidence(
         let indexed = callee.filter(|_| resident.is_none()).and_then(|c| indexed_callee(input, c));
         let compatible = indexed.is_some_and(|row| indexed_transfer(input, row));
         let observes_host = observers.observes_call(entry, block, callee);
-        let known = callee.is_none_or(|c| !input.analysis.unmodeled.contains(&c))
+        let known = !observes_host && callee.is_none_or(|c| !input.analysis.unmodeled.contains(&c))
             && (live.is_some_and(|e| e.register_transfer_safe()
-                || abi_elisions(input) && !observes_host && e.trap && !e.unknown_call
+                || abi_elisions(input) && e.trap && !e.unknown_call
                     && !e.unresolved_indirect && e.fixed_return.is_none()
                     && callee.zip(resident).is_some_and(|(addr, body)| modeled_fp_guard_leaf(input, addr, body)))
-                // A trap row can witness inputs without covering what its
-                // callback observes. Keep that argument contract open.
-                || !observes_host && compatible
-                    && indexed.is_some_and(|row| !row.effects.trap && index_registers_known(row)));
+                || compatible && indexed.is_some_and(|row| {
+                    if abi_elisions(input) {
+                        let mode = row.effects_mode.filter(|mode| {
+                            callee.and_then(|target| indexed_link_mode(input, b, target)) == Some(mode.bit)
+                        });
+                        !row.direct_inputs_incomplete && (!row.local_unresolved || mode.is_some())
+                            && !mode.map_or(row.effects.unresolved_indirect, |mode| mode.unresolved_indirect)
+                    } else {
+                        !row.effects.trap && index_registers_known(row)
+                    }
+                }));
         let mut displayed = BTreeSet::new();
         let mut extra_reads = BTreeSet::new();
         let mut direct_reads = BTreeSet::new();
         let mut candidate_reads = BTreeSet::new();
         let mut snapshot_args = None::<SnapshotArgs>;
-        let mut add = |addr, summary: Option<&FunctionSummary>, displayed: &mut BTreeSet<RegId>,
-                       reads: &mut BTreeSet<RegId>, raw: &mut BTreeSet<RegId>| {
+        let mut add = |addr, summary: Option<&FunctionSummary>, direct| {
             if let Some(e) = effects.get(&addr) {
-                raw.extend(e.raw_register_inputs.iter().copied().filter(|&reg| {
+                extra_reads.extend(e.raw_register_inputs.iter().copied().filter(|&reg| {
                     reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter
                 }));
                 for reg in e.register_inputs.iter().copied().filter(|&reg| {
@@ -368,38 +415,49 @@ pub(super) fn call_evidence(
                                 })
                         })
                 }) {
-                    reads.insert(reg);
+                    if direct && (!abi_elisions(input) || e.direct_inputs_incomplete || e.direct_inputs.contains(&reg)) {
+                        direct_reads.insert(reg);
+                    } else {
+                        candidate_reads.insert(reg);
+                    }
                     displayed.insert(reg);
                 }
             } else if let Some(row) = summary {
-                reads.extend(row.inputs.iter().copied().map(RegId));
-                // A closed snapshot may spell arguments under its disclosed
-                // premises without witnessing a direct continuation read.
-                if index_registers_known(row) {
-                    displayed.extend(row.inputs.iter().copied().map(RegId).filter(|&reg| displayed_input(input.abi, reg)));
+                if let Some(inputs) = indexed_direct_inputs(input, row) {
+                    let reads = if direct { &mut direct_reads } else { &mut candidate_reads };
+                    reads.extend(inputs.iter().copied().map(RegId));
+                    displayed.extend(inputs.iter().copied().map(RegId).filter(|&reg| displayed_input(input.abi, reg)));
+                    // The wider inventory can keep preparations live, but
+                    // cannot witness a concrete continuation read.
+                    candidate_reads.extend(row.inputs.iter().copied().map(RegId).filter(|&reg| {
+                        inputs.binary_search(&reg.0).is_err() && indexed_speculative_input(input, reg)
+                    }));
+                } else {
+                    let reads = if direct { &mut direct_reads } else { &mut candidate_reads };
+                    reads.extend(row.inputs.iter().copied().map(RegId));
+                    if index_registers_known(row) {
+                        displayed.extend(row.inputs.iter().copied().map(RegId).filter(|&reg| displayed_input(input.abi, reg)));
+                    }
                 }
                 snapshot_args.get_or_insert_with(Default::default).add(row);
             }
         };
         if let Some(callee) = callee {
-            let reads = if indexed.is_some() && !compatible {
-                &mut candidate_reads
-            } else {
-                &mut direct_reads
-            };
-            add(callee, indexed, &mut displayed, reads, &mut extra_reads);
+            add(callee, indexed, indexed.is_none() || compatible);
         }
         if !known {
             for addr in indirect_records(input, entry, block, tails[n])
                 .filter(|r| r.completeness != Completeness::Open)
                 .flat_map(|r| r.targets.iter().copied().map(Address::from))
             {
-                add(addr, indexed_callee(input, addr), &mut displayed, &mut candidate_reads, &mut extra_reads);
+                add(addr, indexed_callee(input, addr), false);
             }
         }
         extra_reads.extend(direct_reads.iter().chain(&candidate_reads).copied());
         CallArgs {
             target: callee, known, observes_host, extra_reads, direct_reads, candidate_reads, snapshot_args,
+            has_direct_witnesses: live.is_some_and(|e| !e.direct_inputs_incomplete)
+                || indexed.is_some_and(|row| indexed_direct_inputs(input, row).is_some()),
             regs: displayed.into_iter().map(|reg| CallArg { reg, assignment: None, entry: None, live_after: false }).collect(),
             ..CallArgs::default()
         }
@@ -413,7 +471,7 @@ pub(super) struct CallArg {
     live_after: bool,
 }
 
-fn ordered_args(abi: &Abi<'_>, mut included: impl FnMut(RegId) -> bool) -> Vec<RegId> {
+pub(super) fn ordered_args(abi: &Abi<'_>, mut included: impl FnMut(RegId) -> bool) -> Vec<RegId> {
     if abi.arg_banks == ArgBankLayout::LeadingFpPrefix {
         return abi.fp_args.iter().chain(abi.args).copied().filter(|&r| included(r)).collect();
     }
@@ -740,6 +798,28 @@ impl<'a> Listing<'a, '_, '_> {
     }
 }
 
+struct CallNotes {
+    strict: bool,
+    started: bool,
+}
+
+impl CallNotes {
+    fn field(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let continued = std::mem::replace(&mut self.started, true);
+        out.write_all(if continued && !self.strict { b"; " } else { b" /* " })
+    }
+
+    fn end_field(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.strict { out.write_all(b" */")?; }
+        Ok(())
+    }
+
+    fn finish(self, out: &mut impl Write) -> io::Result<()> {
+        if self.started && !self.strict { out.write_all(b" */")?; }
+        Ok(())
+    }
+}
+
 impl Listing<'_, '_, '_> {
     pub fn call(&self, out: &mut impl Write, n: usize, term: &Term) -> io::Result<()> {
         let (context, target) = match term {
@@ -780,6 +860,8 @@ impl Listing<'_, '_, '_> {
         let signature = call.map(|c| &c.signature);
         let live = callee.and_then(|c| self.effects.get(&c));
         let dispatch = self.call_dispatch(n, term);
+        let detailed = self.opts.strict || self.opts.verbose;
+        let mut notes = CallNotes { strict: self.opts.strict, started: false };
         if !self.opts.strict {
             let args = &self.call_args[n];
             if self.mechanics.tails[n] { write!(out, "return tail_call ")?; }
@@ -795,10 +877,12 @@ impl Listing<'_, '_, '_> {
             write!(out, "{}", name(self.input, self.overlay, direct))?;
         } else if let Some(dispatch) = &dispatch {
             if dispatch.inline {
-                self.dispatch_name(out, dispatch, site)?;
-                write!(out, " /* ")?;
-                self.dispatch_details(out, dispatch)?;
-                write!(out, " */")?;
+                self.dispatch_name(out, dispatch)?;
+                if self.opts.strict {
+                    write!(out, " /* ")?;
+                    self.dispatch_details(out, dispatch)?;
+                    write!(out, " */")?;
+                }
             } else {
                 self.operand(out, target, false)?;
             }
@@ -868,7 +952,7 @@ impl Listing<'_, '_, '_> {
                     write!(out, " = ")?;
                     self.operand(out, &self.body.blocks[n].insts[i].args[0], false)?;
                 } else if let Some(origin) = entry {
-                    write!(out, " = entry_{}", self.reg(origin))?;
+                    write!(out, " = {}", self.entry_name(origin))?;
                 } else if let Some((lo, hi)) = ranges.and_then(|r| r.register(block, reg)).and_then(|v| v.unsigned())
                     && lo == hi && self.has_address_label(lo)
                 {
@@ -878,23 +962,31 @@ impl Listing<'_, '_, '_> {
                 if before && !after { write!(out, "}}")?; }
             }
             write!(out, ");")?;
-            if !args.known || !args.assumed_preserved.is_empty() || self.mechanics.tails[n] {
-                write!(out, " /* ")?;
-                if self.mechanics.tails[n] {
-                    let proven = args.target.is_some() || records().any(|r| r.kind == SiteKind::IndirectJump && r.completeness == Completeness::Exhaustive
-                        && !r.targets.is_empty() && r.targets.iter().copied().map(Address::from).all(|target| {
-                            target != self.entry && (self.input.functions.contains_key(&target) || indexed_callee(self.input, target).is_some())
-                        }));
-                    if proven { write!(out, "frame-verified; ")?; }
-                    else { write!(out, "frame-ready; open dispatch target (tail transfer assumed under ABI); ")?; }
-                }
-                if !args.known { write!(out, "open call: arity unproved; ")?; }
-                write!(out, "suspected {}", self.input.abi_name)?;
-                if !args.assumed_preserved.is_empty() {
-                    write!(out, "; assumed preserved:")?;
+            if self.mechanics.tails[n] {
+                notes.field(out)?;
+                let proven = args.target.is_some() || records().any(|r| r.kind == SiteKind::IndirectJump && r.completeness == Completeness::Exhaustive
+                    && !r.targets.is_empty() && r.targets.iter().copied().map(Address::from).all(|target| {
+                        target != self.entry && (self.input.functions.contains_key(&target) || indexed_callee(self.input, target).is_some())
+                    }));
+                if proven { write!(out, "frame-verified")?; }
+                else { write!(out, "frame-ready; open dispatch target (tail transfer assumed under ABI)")?; }
+            }
+            if !args.known {
+                notes.field(out)?;
+                write!(out, "open call: arity unproved; suspected {}", self.input.abi_name)?;
+            }
+            if args.observes_host {
+                notes.field(out)?;
+                write!(out, "host observes state")?;
+            }
+            if !args.assumed_preserved.is_empty() {
+                notes.field(out)?;
+                if self.opts.verbose {
+                    write!(out, "assumed preserved:")?;
                     for &reg in &args.assumed_preserved { write!(out, " {}", self.reg(reg))?; }
+                } else {
+                    write!(out, "ABI preservation assumed")?;
                 }
-                write!(out, " */")?;
             }
         }
         if self.opts.strict {
@@ -902,37 +994,39 @@ impl Listing<'_, '_, '_> {
         }
         if let Some(dispatch) = &dispatch {
             if !dispatch.inline {
-                write!(out, " /* captured dispatch: ")?;
-                self.dispatch_name(out, dispatch, site)?;
-                write!(out, "; ")?;
+                notes.field(out)?;
+                write!(out, "captured dispatch: ")?;
+                self.dispatch_name(out, dispatch)?;
+                if detailed {
+                    write!(out, "; ")?;
+                    self.dispatch_details(out, dispatch)?;
+                }
+                notes.end_field(out)?;
+            } else if self.opts.verbose && !self.opts.strict {
+                notes.field(out)?;
                 self.dispatch_details(out, dispatch)?;
-                write!(out, " */")?;
             }
             if self.opts.verbose || self.opts.strict
                 || !matches!(context, Operand::Imm(bits) if bits.low_u64() == u64::from(self.entry.context.0))
             {
-                write!(out, " /* captured context=")?;
+                notes.field(out)?;
+                write!(out, "captured context=")?;
                 self.operand(out, context, false)?;
                 write!(out, ", target=")?;
                 self.operand(out, target, false)?;
-                write!(out, " */")?;
+                notes.end_field(out)?;
             }
         }
-        if let Some(callee) = callee {
-            write!(
-                out,
-                " /* {}callee: {:#x} (ctx {})",
-                if direct.is_some() { "" } else { "proved " },
-                callee.pc,
-                callee.context.0
-            )?;
-            if direct.is_none() {
-                write!(out, " {}", name(self.input, self.overlay, callee))?;
-            }
-            write!(out, " */")?;
+        if let Some(callee) = callee && (detailed || direct.is_none()) {
+            notes.field(out)?;
+            write!(out, "{}callee:", if direct.is_some() { "" } else { "proved " })?;
+            if detailed { write!(out, " {:#x} (ctx {})", callee.pc, callee.context.0)?; }
+            if direct.is_none() { write!(out, " {}", name(self.input, self.overlay, callee))?; }
+            notes.end_field(out)?;
         }
         if !self.opts.strict && let Some(premises) = &self.call_args[n].snapshot_args {
-            write!(out, " /* snapshot arguments: index ABI/memory")?;
+            notes.field(out)?;
+            write!(out, "snapshot arguments: index ABI/memory")?;
             for (applies, premise) in [
                 (premises.declared, "declared-contract"),
                 (premises.receipt, "proved-receipt"),
@@ -940,7 +1034,6 @@ impl Listing<'_, '_, '_> {
             ] {
                 if applies { write!(out, "; {premise}")?; }
             }
-            write!(out, " */")?;
         }
         let mut evidence = false;
         for record in records() {
@@ -960,20 +1053,15 @@ impl Listing<'_, '_, '_> {
                 SiteOrigin::Table | SiteOrigin::TableRun => " table",
                 SiteOrigin::Constant | SiteOrigin::Param | SiteOrigin::Unclassified => "",
             };
-            write!(
-                out,
-                " /* {confidence}: {}{scope} targets",
-                record.targets.len()
-            )?;
-            if !self.opts.verbose && !self.opts.strict {
+            notes.field(out)?;
+            write!(out, "{confidence}: {}{scope} targets", record.targets.len())?;
+            if !detailed {
                 if let Some(slot) = record.evidence.slot {
                     write!(out, " ({slot})")?;
                 }
                 if !record.evidence.conditions.is_empty() {
                     write!(out, "; {}", record.evidence.conditions)?;
                 }
-                if !record.targets.is_empty() { write!(out, ", --verbose for list")?; }
-                write!(out, " */")?;
                 continue;
             }
             if let Some(slot) = record.evidence.slot {
@@ -999,27 +1087,28 @@ impl Listing<'_, '_, '_> {
                     Offset(table.stride.into())
                 )?;
             }
-            write!(out, " */")?;
+            notes.end_field(out)?;
         }
         if !evidence {
             for edge in legacy() {
                 if let Some(confidence) = edge.kind.indirect_confidence() {
                     evidence = true;
-                    write!(out, " /* {confidence}: {}", edge.kind)?;
-                    if let Some(location) = edge.location {
-                        write!(out, " from {location:#x}")?;
-                    }
-                    if self.opts.verbose || self.opts.strict {
+                    notes.field(out)?;
+                    write!(out, "{confidence}: {}", edge.kind)?;
+                    if detailed {
+                        if let Some(location) = edge.location {
+                            write!(out, " from {location:#x}")?;
+                        }
                         self.targets(out, [edge.target.into()].into_iter())?;
-                    } else {
-                        write!(out, ", --verbose for target")?;
                     }
-                    write!(out, " */")?;
+                    notes.end_field(out)?;
                 }
             }
         }
         if !evidence && direct.is_none() {
-            write!(out, " /* open indirect */")?;
+            notes.field(out)?;
+            write!(out, "open indirect")?;
+            notes.end_field(out)?;
         }
         if let Some(ranges) = ranges {
             for reg in self.input.abi.all_arg_registers().filter(|&r| {
@@ -1031,7 +1120,9 @@ impl Listing<'_, '_, '_> {
                         .register(block, reg)
                         .is_some_and(|v| v != ir_analysis::value::AbsVal::top(v.width()))
                 {
-                    write!(out, " /* proved: {} in [{lo}, {hi}] */", self.reg(reg))?;
+                    notes.field(out)?;
+                    write!(out, "proved: {} in [{lo}, {hi}]", self.reg(reg))?;
+                    notes.end_field(out)?;
                 }
             }
         }
@@ -1042,11 +1133,17 @@ impl Listing<'_, '_, '_> {
                 || e.unknown_memory_write
         });
         let snapshot_unknown = indexed.is_some_and(index_unknown);
-        if unknown { write!(out, " /* unknown effects */")?; }
-        if snapshot_unknown && (!unknown || self.opts.strict || self.opts.verbose) {
-            write!(out, " /* snapshot: unknown effects */")?;
+        if unknown {
+            notes.field(out)?;
+            write!(out, "unknown effects")?;
+            notes.end_field(out)?;
         }
-        Ok(())
+        if snapshot_unknown && (!unknown || detailed || self.call_args[n].snapshot_args.is_some()) {
+            notes.field(out)?;
+            write!(out, "snapshot: unknown effects")?;
+            notes.end_field(out)?;
+        }
+        notes.finish(out)
     }
 
     fn targets(
@@ -1118,6 +1215,22 @@ mod tests {
         let args: Vec<_> = ordered_args(&abi, |r| prepared.contains(&names[usize::from(r.0)]))
             .into_iter().map(|r| names[usize::from(r.0)]).collect();
         assert_eq!(format!("({})", args.join(", ")), expected);
+    }
+
+    #[test]
+    fn indexed_host_observation_depends_on_established_link_mode() {
+        let mut row = FunctionSummary {
+            effects: ir_index::EffectFlags { trap: true, ..Default::default() },
+            ..Default::default()
+        };
+        assert!(!indexed_host_observer(&row, None));
+        row.effects.host_observer = true;
+        row.effects_mode = Some(ir_index::LinkModeEffects { bit: true, ..Default::default() });
+        assert!(indexed_host_observer(&row, None));
+        assert!(indexed_host_observer(&row, Some(false)));
+        assert!(!indexed_host_observer(&row, Some(true)));
+        row.effects_mode = Some(ir_index::LinkModeEffects { bit: true, host_observer: true, ..Default::default() });
+        assert!(indexed_host_observer(&row, Some(true)));
     }
 
     #[test]

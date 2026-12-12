@@ -102,6 +102,8 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             let readonly = image.readonly();
             let mappings = image.mappings();
             let code = image.decode_ranges();
+            let scoped = executable::scoped_pseudo(&options, resources.index.is_some());
+            let scopes = if scoped { image.decode_scopes() } else { Vec::new() };
             let origin = origin.as_deref().expect("ELF origin");
             let names = executable::names(&image.functions, &image.imports);
             let lifter = crate::elf::analysis_lifter(mxcsr);
@@ -111,7 +113,7 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
             super::inspect_static(out, &options, Inspection {
                 label: &executable::label(Kind::Elf, mxcsr), target: Target::X86, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
-                decode_admission: Some(super::DecodeAdmission::ranges(&code)),
+                decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes }),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.code_end(at.pc).is_some() && (image.functions.contains_key(&at) || at == image.entry
                     || (at.context == arch_x86::LONG && (image.constructors.contains(&at.pc) || image.unwind.contains_key(&at.pc)))),
@@ -119,7 +121,10 @@ pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut W
                     instruction_starts: &|root| image.local_instruction_starts(root),
                     data_end: &|base, stop| image.table_data_end(base, stop),
                 }), resources: resources_opt,
-            }, |_, at| image.decode(at, None, &lifter), true, false)
+            }, |root, at| {
+                if scoped { executable::elf_decode(image, root, at, &lifter) }
+                else { image.decode(at, None, &lifter) }
+            }, true, false)
         }
         Image::Pe(image) => {
             executable::code_entry(entry.pc, |pc| image.code_end(pc))?;

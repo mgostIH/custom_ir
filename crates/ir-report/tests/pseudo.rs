@@ -25,7 +25,7 @@ use ir_report::{
     dossier::{Image, Input, Supplements},
     pseudo::{PresentationOverlay, PseudoOptions, render_pseudo_to_string},
 };
-use std::{collections::BTreeMap, io::Cursor, sync::Arc};
+use std::{collections::BTreeMap, fmt::Write as _, io::Cursor, sync::Arc};
 
 const ENTRY: Address = address(0x1000);
 const CALLEE: Address = address(0x2000);
@@ -60,6 +60,8 @@ fn reg_name(reg: RegId) -> Option<&'static str> {
         1 => Some("rcx"),
         2 => Some("rdx"),
         4 => Some("rsp"),
+        7 => Some("rdi"),
+        16 => Some("rip"),
         17 => Some("cf"),
         18 => Some("pf"),
         19 => Some("af"),
@@ -182,7 +184,7 @@ impl Fixture {
         render_pseudo_to_string(
             &Input {
                 module: "fixture",
-                isa: "x86",
+                isa: if abi.name == arch_gba::AAPCS.name { "gba" } else { "x86" },
                 abi_name: abi.name,
                 abi,
                 image: Image {
@@ -201,7 +203,11 @@ impl Fixture {
                 frame,
                 limits: Limits::default(),
                 supplements: Supplements {
-                    reg_names: Some(&reg_name),
+                    reg_names: Some(if abi.name == arch_gba::AAPCS.name {
+                        &|reg| arch_common::Lifter::register(&arch_gba::Gba, reg).map(|d| d.name)
+                    } else {
+                        &reg_name
+                    }),
                     register_admission: Some(ir_index::ImageAdmission::from_ranges(&[], FIXTURE_READONLY)),
                     index,
                     ..Supplements::default()
@@ -618,7 +624,7 @@ entry:
         text.contains("*%0 /* be align=4 */; // @0x1010"),
         "{text}"
     );
-    assert!(text.contains("device_write[3, bv32](bv32(bv32(%1 + 0x3:bv32) * 0x7:bv32)); // @0x1018 @0x101c @0x1020"), "{text}");
+    assert!(text.contains("device_write[3, bv32](((%1 + 0x3:bv32) * 0x7:bv32)); // @0x1018 @0x101c @0x1020"), "{text}");
     assert!(
         !text.contains("%2: bv32") && !text.contains("%3: bv32"),
         "{text}"
@@ -1059,7 +1065,7 @@ fn remapped_unsourced_snapshot_call_keeps_saved_rbx() {
                 reason: None, evidence: IndirectEvidence::default(),
             }]), ..Default::default() },
             FunctionSummary { entry: leaf.into(), effects: ir_index::EffectFlags {
-                barrier, ..Default::default()
+                barrier, host_observer: barrier, ..Default::default()
             }, ..Default::default() },
         ]);
         let text = live.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
@@ -1082,7 +1088,7 @@ fn unsourced_computed_call_keeps_carry_for_edge_only_indexed_observer() {
                 reads: None, location: None, args: vec![],
             }], ..Default::default() },
             FunctionSummary { entry: CALLEE.into(), effects: ir_index::EffectFlags {
-                barrier, ..Default::default()
+                barrier, host_observer: barrier, ..Default::default()
             }, ..Default::default() },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
@@ -1102,7 +1108,7 @@ fn snapshot_only_host_observer_keeps_carry_before_call() {
         let snapshot = Index {
             header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Default::default() },
             functions: vec![FunctionSummary { entry: CALLEE.into(), name: "indexed_target".into(),
-                effects: ir_index::EffectFlags { barrier, ..Default::default() }, ..Default::default() }],
+                effects: ir_index::EffectFlags { barrier, host_observer: barrier, ..Default::default() }, ..Default::default() }],
             ..Default::default()
         };
         let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap();
@@ -1142,7 +1148,7 @@ fn computed_call_to_snapshot_only_host_observer_keeps_carry() {
                     },
                     FunctionSummary { entry: CALLEE.into(), ..Default::default() },
                     FunctionSummary { entry: observer.into(),
-                        effects: ir_index::EffectFlags { barrier, ..Default::default() }, ..Default::default() },
+                        effects: ir_index::EffectFlags { barrier, host_observer: barrier, ..Default::default() }, ..Default::default() },
                 ],
                 ..Default::default()
             };
@@ -1192,26 +1198,43 @@ fn observer_site(source: u64, kind: SiteKind, targets: &[Address]) -> IndirectRe
 }
 
 #[test]
-fn snapshot_only_trap_can_observe_caller_spill_and_carry_without_callback_coverage() {
+fn v20_bare_trap_is_not_a_host_observer_but_real_hosts_keep_state() {
     let fixture = indexed_spill_caller();
-    let index = observer_index(vec![FunctionSummary {
-        entry: CALLEE.into(),
-        effects: ir_index::EffectFlags { trap: true, ..Default::default() },
-        ..Default::default()
-    }]);
-    for (frame, strict, observed) in [
-        (FrameContract::AbiPrivateLocals, false, true),
-        (FrameContract::StrictFlatMemory, false, true),
-        (FrameContract::AbiPrivateLocals, true, true),
+    let abi = Abi { program_counter: Some(RegId(16)), ..ABI };
+    for (trap, host_observer, barrier, device_read) in [
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
     ] {
-        let text = fixture.render_frame(
-            &PseudoOptions { strict, ..PseudoOptions::default() },
-            MemoryContract::Normal, None, Some(&index), frame,
-        );
-        assert_eq!(spill_store_at(&text, "@0x1008"), observed, "{text}");
-        let carry = if strict { "write_reg[cf, bv1] 1:bv1;" } else { "cf:bv1 = 0x1:bv1;" };
-        assert_eq!(text.contains(carry), observed, "{text}");
-        if !strict { assert!(text.contains("open call: arity unproved"), "{text}"); }
+        let host = host_observer || barrier || device_read;
+        let index = observer_index(vec![FunctionSummary {
+            entry: CALLEE.into(), name: "indexed_trap_target".into(),
+            effects: ir_index::EffectFlags { trap, host_observer: host, barrier, device_read, ..Default::default() },
+            indirect_sites: Some(vec![]), ..Default::default()
+        }]);
+        for (frame, memory, strict) in [
+            (FrameContract::AbiPrivateLocals, MemoryContract::Normal, false),
+            (FrameContract::StrictFlatMemory, MemoryContract::Normal, false),
+            (FrameContract::AbiPrivateLocals, MemoryContract::PreciseFaults, false),
+            (FrameContract::AbiPrivateLocals, MemoryContract::Normal, true),
+        ] {
+            let conservative = frame == FrameContract::StrictFlatMemory || memory != MemoryContract::Normal || strict;
+            let text = fixture.render_abi(
+                &PseudoOptions { strict, ..PseudoOptions::default() },
+                memory, None, Some(&index), (frame, &abi),
+            );
+            assert_eq!(spill_store_at(&text, "@0x1008"), conservative || host, "{text}");
+            let carry = if strict { "write_reg[cf, bv1] 1:bv1;" } else { "cf:bv1 = 0x1:bv1;" };
+            let pc = if strict { "write_reg[rip, bv64]" } else { "rip:bv64 = 0x1010:bv64;" };
+            assert_eq!(text.contains(carry), conservative || host, "{text}");
+            assert_eq!(text.contains(pc), conservative || host, "{text}");
+            if !conservative {
+                let call = text.lines().find(|line| line.contains("indexed_trap_target(")).unwrap();
+                assert_eq!(call.contains("host observes state"), host, "{text}");
+                assert_eq!(call.contains("open call: arity unproved"), host, "{text}");
+            }
+        }
     }
 }
 
@@ -1225,6 +1248,7 @@ entry:
     %call_sp: bv64 = sub %sp, 40:bv64
     write_reg[4, bv64] %call_sp
     write_reg[17, bv1] 1:bv1
+    write_reg[16, bv64] 4112:bv64
     call 0:bv32, 0x2000:bv64, done
 done:
     %restore: bv64 = read_mem[bv64, le, align=1] %slot
@@ -1246,12 +1270,12 @@ fn snapshot_only_relay_cycle_keeps_saved_rbx_and_carry_when_it_reaches_a_barrier
             FunctionSummary { entry: CALLEE.into(), calls: vec![ir_index::CallEdge {
                 target: relay.into(), kind: ir_index::EdgeKind::Direct, source: CALLEE.into(),
                 reads: None, location: None, args: vec![],
-            }], ..Default::default() },
+            }], effects: ir_index::EffectFlags { host_observer: barrier, ..Default::default() }, ..Default::default() },
             FunctionSummary { entry: relay.into(), indirect_sites: Some(vec![
                 observer_site(relay.pc, SiteKind::ComputedCall, &[CALLEE, leaf]),
-            ]), ..Default::default() },
+            ]), effects: ir_index::EffectFlags { host_observer: barrier, ..Default::default() }, ..Default::default() },
             FunctionSummary { entry: leaf.into(),
-                effects: ir_index::EffectFlags { barrier, ..Default::default() }, ..Default::default() },
+                effects: ir_index::EffectFlags { barrier, host_observer: barrier, ..Default::default() }, ..Default::default() },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(spill_store_at(&text, "@0x1008"), barrier, "{text}");
@@ -1420,7 +1444,7 @@ fn immediate_call_to_edge_only_indexed_trampoline_keeps_carry() {
                 ..Default::default()
             },
             FunctionSummary { entry: leaf.into(), effects: ir_index::EffectFlags {
-                barrier: true, ..Default::default()
+                barrier: true, host_observer: true, ..Default::default()
             }, ..Default::default() },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
@@ -1445,7 +1469,7 @@ fn first_pc_of_an_indirect_call_bundle_matches_indexed_host_observer() {
                 observer_site(pc, SiteKind::ComputedCall, &[CALLEE]),
             ]), ..Default::default() },
             FunctionSummary { entry: CALLEE.into(), effects: ir_index::EffectFlags {
-                barrier: true, ..Default::default()
+                barrier: true, host_observer: true, ..Default::default()
             }, ..Default::default() },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
@@ -1542,9 +1566,8 @@ done:
     };
     let text = fixture.render(&opts, MemoryContract::Normal, Some(&Overlay), Some(&index));
     for fragment in [
-        "fn named_entry()",
+        "fn named_entry(receiver: bv64",
         "// function comment",
-        "rcx=receiver",
         "receiver->callback /* +0x128:bv64",
         "[analyst note]",
         "global_slot /* 0x3090 */",
@@ -1553,7 +1576,6 @@ done:
         "Record::get(rdx",
         "@0x1040",
         "corroborated: 1 field targets",
-        "--verbose for list",
         "unknown effects",
         "@0x1050",
     ] {
@@ -1625,10 +1647,16 @@ done:
             ..Default::default()
         };
         let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap();
-        let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert!(text.lines().any(|line| line.contains("indirect(") && line.contains("(rcx = entry_rcx, rbx);")
-            && line.contains("arity unproved") && line.contains("corroborated: 1 table targets")
-            && line.contains(premise)), "{text}");
+        for verbose in [false, true] {
+            let text = fixture.render(&PseudoOptions { verbose, ..Default::default() }, MemoryContract::Normal, None, Some(&index));
+            let line = text.lines().find(|line| line.contains("indirect(") && line.contains("(rcx = entry_rcx, rbx);")).unwrap();
+            assert_eq!(line.matches("/*").count(), 1, "{text}");
+            assert_eq!(line.matches("*/").count(), 1, "{text}");
+            assert!(line.contains("arity unproved") && line.contains("corroborated: 1 table targets")
+                && line.contains(premise), "{text}");
+            assert_eq!(line.contains("from 0x3090"), verbose, "{text}");
+            assert_eq!(line.contains("0x2000"), verbose, "{text}");
+        }
     }
 }
 
@@ -1668,7 +1696,7 @@ fn resident_unmodeled_callee_keeps_arguments_open() {
     for body in ["trap_exit[unimplemented]", "trap[unimplemented]\nret"] {
         fixture.functions.insert(CALLEE, parse(&format!("fn @callee() -> () {{ entry: {body} }}")).unwrap());
         let text = fixture.show(false);
-        assert!(text.contains("callee(); /* open call: arity unproved; suspected win64 */"), "{text}");
+        assert!(text.contains("callee(); /* open call: arity unproved; suspected win64"), "{text}");
     }
 }
 
@@ -1728,16 +1756,16 @@ done:
     .pc(term(1), 0x1040);
     let pretty = fixture.show(false);
     assert!(
-        pretty.contains("rcx->field_28 /* +0x28:bv64 (Retypd)"),
+        pretty.contains("entry_rcx->field_28 /* +0x28:bv64 (Retypd)"),
         "{pretty}"
     );
     assert!(pretty.contains("be align=8 */; // @0x1010"), "{pretty}");
     assert!(
-        pretty.contains("rcx->field_28 /* +0x28; Retypd */(rcx = entry_rcx); /* open call: arity unproved; suspected win64 */"),
+        pretty.contains("entry_rcx->field_28(rcx = entry_rcx); /* open call: arity unproved; suspected win64"),
         "{pretty}"
     );
     assert!(
-        pretty.contains("%6(); /* open call: arity unproved; suspected win64 */ /* captured dispatch: entry_rcx->vtable_10->slot_58; vptr+0x10, slot+0x58; dispatch shape */"),
+        pretty.contains("%6(); /* open call: arity unproved; suspected win64; captured dispatch: entry_rcx->vtable_10->slot_58"),
         "{pretty}"
     );
     assert!(
@@ -2145,7 +2173,7 @@ done:
             if change.is_empty() {
                 assert!(
                     text.lines()
-                        .any(|line| line.trim_start().starts_with(&format!("receiver->{shape} /*"))),
+                        .any(|line| line.trim_start().starts_with(&format!("receiver->{shape}("))),
                     "{text}"
                 );
             } else {
@@ -2212,8 +2240,8 @@ done:
     ret %data
 }");
     let text = fixture.source(inst(2, 0), 0x1010, &[0x85, 0xc0]).show(false);
-    assert!(text.contains("(rcx); /* open call: arity unproved; suspected win64 */"), "{text}");
-    assert!(text.contains(")(); /* open call: arity unproved; suspected win64 */"), "{text}");
+    assert!(text.contains("(rcx); /* open call: arity unproved; suspected win64"), "{text}");
+    assert!(text.contains(")(); /* open call: arity unproved; suspected win64"), "{text}");
     assert_eq!(text.matches("read_input[0, bv16]()").count(), 1, "{text}");
     assert!(!text.contains("af:bv1 = "), "{text}");
 }
@@ -2233,7 +2261,7 @@ done:
     ret
 }").render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
     (FrameContract::AbiPrivateLocals, &abi));
-    assert!(text.contains("indirect(0x0:bv32, %0)(); /* open call: arity unproved; suspected win64 */"), "{text}");
+    assert!(text.contains("indirect(0x0:bv32, %0)(); /* open call: arity unproved; suspected win64"), "{text}");
 }
 
 #[test]
@@ -2370,7 +2398,7 @@ done:
     ret
 }").show(false);
     assert!(text.contains("rdx:bv64 = 0x8:bv64;"), "{text}");
-    assert!(text.contains(")(); /* open call: arity unproved; suspected win64 */"), "{text}");
+    assert!(text.contains(")(); /* open call: arity unproved; suspected win64"), "{text}");
 }
 
 #[test]
@@ -2392,7 +2420,7 @@ entry:
 }").unwrap());
     let text = fixture.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
         (FrameContract::AbiPrivateLocals, &abi));
-    assert!(text.contains("variadic(rax = 0x1:bv64);") && !text.contains("arity unproved"), "{text}");
+    assert!(text.contains("variadic(rax = 0x1:bv64);") && !text.contains("open call: arity unproved"), "{text}");
 }
 
 #[test]
@@ -2413,7 +2441,7 @@ done:
 }").render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
         (FrameContract::AbiPrivateLocals, &abi));
     assert!(text.lines().any(|line| line.contains("indirect(")
-        && line.contains(")(); /* open call: arity unproved; suspected win64 */")), "{text}");
+        && line.contains(")(); /* open call: arity unproved; suspected win64")), "{text}");
 }
 
 #[test]
@@ -2533,7 +2561,7 @@ zero:
     ret
 }");
     let text = fixture.show(false);
-    assert!(text.contains("(rax, rdx, cf) = indirect(") && text.contains("assumed preserved: rbx"), "{text}");
+    assert!(text.contains("(rax, rdx, cf) = indirect(") && text.contains("ABI preservation assumed"), "{text}");
     let strict = fixture.show(true);
     assert!(!strict.contains("assumed preserved:") && !strict.contains(") = indirect("), "{strict}");
 }
@@ -2558,7 +2586,7 @@ entry:
     ret
 }").unwrap());
     let text = fixture.show(false);
-    assert!(text.contains("rdx = helper(rbx = 0x7:bv64);") && !text.contains("arity unproved"), "{text}");
+    assert!(text.contains("rdx = helper(rbx = 0x7:bv64);") && !text.contains("open call: arity unproved"), "{text}");
     assert!(text.lines().any(|line| line.contains("rdx:bv64 =") && line.contains("rbx")), "{text}");
 }
 
@@ -2712,7 +2740,7 @@ entry:
     ret %bit
 }}")).unwrap());
         let text = fixture.show(false);
-        assert_eq!(text.contains("reader(mxcsr = bv32(%1 | zext32(%0)))"), observed, "{text}");
+        assert_eq!(text.contains("reader(mxcsr = (%1 | zext32(%0)))"), observed, "{text}");
         assert_eq!(text.contains("Unobserved MXCSR sticky-status updates elided"), !observed, "{text}");
     }
 }
@@ -2876,7 +2904,7 @@ entry:
             FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
                 observer_site(ENTRY.pc, SiteKind::IndirectJump, &[CALLEE]),
             ]), ..Default::default() },
-            FunctionSummary { entry: CALLEE.into(), inputs, ..Default::default() },
+            FunctionSummary { entry: CALLEE.into(), direct_inputs: inputs.clone(), inputs, ..Default::default() },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         let call = text.lines().find(|line| line.contains("return tail_call ")).expect(&text);
@@ -2937,7 +2965,7 @@ entry:
     ret %sp
 }").unwrap());
     let text = fixture.show(false);
-    assert!(text.contains("capture(rsp);") && !text.contains("arity unproved"), "{text}");
+    assert!(text.contains("capture(rsp);") && !text.contains("open call: arity unproved"), "{text}");
 
     fixture.functions.insert(CALLEE, parse("fn @frame_only() -> () {
 entry:
@@ -3017,7 +3045,7 @@ done:
 }").unwrap());
     let text = fixture.show(false);
     assert!(text.contains("partial(rax = 0x9:bv64);") && text.lines().any(|line| {
-        line.contains("partial(rax") && line.contains("arity unproved")
+        line.contains("partial(rax") && line.contains("open call: arity unproved")
     }), "{text}");
 }
 
@@ -3037,7 +3065,7 @@ entry:
     ret
 }").unwrap());
     let index = observer_index(vec![FunctionSummary { entry: address(0x3000).into(),
-        inputs: vec![2], ..Default::default() }]);
+        inputs: vec![2], direct_inputs: vec![2], ..Default::default() }]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("rdx = producer();") && text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
 }
@@ -3095,7 +3123,7 @@ next:
 }");
     for (memory, live) in [(MemoryContract::Normal, false), (MemoryContract::PreciseFaults, true)] {
         let text = fixture.render(&PseudoOptions::default(), memory, None, None);
-        let call = text.lines().find(|line| line.contains("arity unproved")).expect(&text);
+        let call = text.lines().find(|line| line.contains("open call: arity unproved")).expect(&text);
         assert_eq!(call.split(" = indirect").next().unwrap().contains("rax"), live, "{text}");
     }
 }
@@ -3212,7 +3240,7 @@ next:
             entry: CALLEE.into(), outputs: vec![0, 3], must_write_regs: vec![3],
             effects: ir_index::EffectFlags { unknown_call, ..Default::default() }, ..Default::default()
         }]);
-        let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+        let text = fixture.render(&PseudoOptions { verbose: true, ..Default::default() }, MemoryContract::Normal, None, Some(&index));
         let call = text.lines().find(|line| line.contains("callee: 0x2000")).expect(&text);
         assert_eq!(call.contains("assumed preserved: rbx"), unknown_call, "{text}");
         assert_eq!(call.contains("(rax, rbx) = "), !unknown_call, "{text}");
@@ -3250,7 +3278,7 @@ done:
     for (restore, clobber) in [("%restored", false), ("5:bv64", true)] {
         fixture.functions.insert(CALLEE, parse(&template.replace("RESTORE", restore)).unwrap());
         let text = fixture.show(false);
-        let call = text.lines().find(|line| line.contains("callee: 0x2000")).expect(&text);
+        let call = text.lines().find(|line| line.contains("partial(") && !line.trim_start().starts_with("fn ")).expect(&text);
         assert!(call.contains("arity unproved"), "{text}");
         assert_eq!(call.contains("(rax, rbx) = partial("), clobber, "{text}");
         if !clobber { assert!(call.contains("rax = partial("), "{text}"); }
@@ -3267,7 +3295,9 @@ done(%old: bv64):
     ret %old
 }");
     let text = fixture.show(false);
-    assert!(text.contains("assumed preserved: rbx") && text.contains("goto bb1(rbx:bv64)"), "{text}");
+    assert!(text.contains("ABI preservation assumed") && text.contains("goto bb1(rbx:bv64)"), "{text}");
+    let verbose = fixture.render(&PseudoOptions { verbose: true, ..Default::default() }, MemoryContract::Normal, None, None);
+    assert!(verbose.contains("assumed preserved: rbx"), "{verbose}");
     fixture.functions.insert(CALLEE, parse("fn @partial(%target: bv64) -> () {
 entry:
     write_reg[3, bv64] 5:bv64
@@ -3277,7 +3307,7 @@ next:
 }").unwrap());
     let text = fixture.show(false);
     assert!(text.contains("read_reg<bv64>(rbx);") && text.contains("goto bb1(%0)") && !text.lines().any(|line| {
-        line.contains("partial(") && line.contains("assumed preserved: rbx")
+        line.contains("partial(") && line.contains("ABI preservation assumed")
     }), "{text}");
 }
 
@@ -3336,14 +3366,15 @@ entry:
     ret
 }").unwrap());
     for (barrier, unknown_call, inputs) in [(true, false, vec![]), (false, true, vec![23]), (false, false, vec![23])] {
-        let index = observer_index(vec![FunctionSummary { entry: address(0x3000).into(), inputs,
-            effects: ir_index::EffectFlags { barrier, unknown_call, ..Default::default() }, ..Default::default() }]);
+        let host_observer = barrier || unknown_call;
+        let index = observer_index(vec![FunctionSummary { entry: address(0x3000).into(), direct_inputs: inputs.clone(), inputs,
+            effects: ir_index::EffectFlags { barrier, host_observer, unknown_call, ..Default::default() }, ..Default::default() }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert!(text.contains("mxcsr:bv32 = ") && text.lines().any(|line| line.contains("producer(") && line.contains("mxcsr")), "{text}");
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
-        assert_eq!(text.contains("rdx:bv64 = 0x9:bv64;"), barrier, "{text}");
-        assert_eq!(text.lines().any(|line| line.contains("producer(") && line.contains("rdx")), barrier, "{text}");
-        if unknown_call { assert!(text.lines().any(|line| line.contains("callee: 0x3000") && line.contains("arity unproved")), "{text}"); }
+        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), host_observer, "{text}");
+        assert_eq!(text.contains("rdx:bv64 = 0x9:bv64;"), host_observer, "{text}");
+        assert_eq!(text.lines().any(|line| line.contains("producer(") && line.contains("rdx")), host_observer, "{text}");
+        if unknown_call { assert!(text.lines().any(|line| line.contains("sub_3000(") && line.contains("arity unproved")), "{text}"); }
     }
     f.functions.insert(address(0x3000), parse("fn @wrapper() -> () {
 entry:
@@ -3351,10 +3382,10 @@ entry:
 done:
     ret
 }").unwrap());
-    let index = observer_index(vec![FunctionSummary { entry: address(0x4000).into(), inputs: vec![23],
-        effects: ir_index::EffectFlags { unknown_call: true, ..Default::default() }, ..Default::default() }]);
+    let index = observer_index(vec![FunctionSummary { entry: address(0x4000).into(), inputs: vec![23], direct_inputs: vec![23],
+        effects: ir_index::EffectFlags { unknown_call: true, host_observer: true, ..Default::default() }, ..Default::default() }]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-    assert!(text.contains("mxcsr = producer(") && text.contains("mxcsr:bv32 = "), "{text}");
+    assert!(text.contains("(rdx, mxcsr, cf) = producer(") && text.contains("mxcsr:bv32 = "), "{text}");
 }
 
 #[test]
@@ -3520,11 +3551,11 @@ done:
     let index = observer_index(vec![
         FunctionSummary { entry: address(0x3000).into(), outputs: vec![2], ..Default::default() },
         FunctionSummary { entry: address(0x4000).into(),
-            effects: ir_index::EffectFlags { barrier: true, ..Default::default() }, ..Default::default() },
+            effects: ir_index::EffectFlags { barrier: true, host_observer: true, ..Default::default() }, ..Default::default() },
     ]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("rdx = wrapper(") && text.lines().any(|line| {
-        line.contains("rdx = ") && line.contains("callee: 0x3000")
+        line.contains("rdx = ") && line.contains("sub_3000(")
     }), "{text}");
 }
 
@@ -3604,7 +3635,7 @@ entry:
     ]), ..Default::default() }]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("rbx = wrapper(") && text.contains("jump_indirect(")
-        && !text.contains("assumed preserved: rbx") && !text.contains("return tail_call"), "{text}");
+        && !text.contains("ABI preservation assumed") && !text.contains("return tail_call"), "{text}");
 }
 
 fn spill_store_at(text: &str, pc: &str) -> bool {
@@ -3636,7 +3667,7 @@ next:
             ..Default::default()
         }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert_eq!(text.contains("ABI inputs: rcx"), keeps_entry, "{text}");
+        assert_eq!(text.contains("entry_rcx: bv64"), keeps_entry, "{text}");
         assert_eq!(text.contains("return (entry_rcx:bv64);"), keeps_entry, "{text}");
         assert_eq!(text.lines().any(|line| line.trim_start().starts_with("rcx = ")), !keeps_entry, "{text}");
         if keeps_entry { assert!(text.contains("rest on the matched canonical snapshot"), "{text}"); }
@@ -3660,9 +3691,12 @@ entry:
 }";
     let render = |f: &Fixture| f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
         (FrameContract::AbiPrivateLocals, &abi));
+    let returns_pair = |text: &str| text.lines().any(|line| {
+        line.trim_start().starts_with("return (") && line.contains(", ")
+    });
     for (src, tuple) in [("%secondary", false), ("%x", true)] {
         let text = render(&Fixture::new(&body.replace("SOURCE", src)));
-        assert_eq!(text.lines().any(|line| line.trim_start().starts_with("return (")), tuple, "{text}");
+        assert_eq!(returns_pair(&text), tuple, "{text}");
         assert_eq!(text.contains("rdx:bv64 ="), !tuple, "{text}");
     }
     let indexed_caller = observer_index(vec![FunctionSummary { entry: CALLEE.into(), calls: vec![
@@ -3673,7 +3707,7 @@ entry:
         &PseudoOptions::default(), MemoryContract::Normal, None, Some(&indexed_caller),
         (FrameContract::AbiPrivateLocals, &abi),
     );
-    assert!(!indexed.contains("return (") && indexed.contains("rdx:bv64 ="), "{indexed}");
+    assert!(!returns_pair(&indexed) && indexed.contains("rdx:bv64 ="), "{indexed}");
     let mut f = Fixture::new("fn @caller() -> bv64 {
 entry:
     call 0:bv32, 0x2000:bv64, next
@@ -3683,7 +3717,7 @@ next:
 }");
     f.functions.insert(CALLEE, parse(&body.replace("SOURCE", "%secondary")).unwrap());
     let text = render(&f);
-    assert!(text.contains("rdx = callee(") && text.contains("return ("), "{text}");
+    assert!(text.contains("rdx = callee(") && returns_pair(&text), "{text}");
     f.functions.insert(ENTRY, parse("fn @caller() -> bv64 {
 entry:
     call 0:bv32, 0x2000:bv64, next
@@ -3693,7 +3727,7 @@ next:
 }").unwrap());
     let text = render(&f);
     let (_, callee) = text.split_once("fn callee(").unwrap();
-    assert!(!text.contains("rdx = callee(") && callee.contains("rdx:bv64 =") && !callee.contains("return ("), "{text}");
+    assert!(!text.contains("rdx = callee(") && callee.contains("rdx:bv64 =") && !returns_pair(callee), "{text}");
 }
 
 #[test]
@@ -3713,7 +3747,7 @@ done:
         FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
             observer_site(ENTRY.pc + 4, SiteKind::ComputedCall, &[CALLEE]),
         ]), ..Default::default() },
-        FunctionSummary { entry: CALLEE.into(), inputs: vec![2], ..Default::default() },
+        FunctionSummary { entry: CALLEE.into(), inputs: vec![2], direct_inputs: vec![2], ..Default::default() },
     ]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
@@ -3735,8 +3769,8 @@ entry:
     %b: bv{width} = add %x, {minimum}:bv{width}
     ret %a, %b
 }}")).show(false);
-        assert!(text.contains(&format!("bv{width}(%0 - {magnitude}:bv{width})"))
-            && text.contains(&format!("bv{width}(%0 + {minimum}:bv{width})")), "{text}");
+        assert!(text.contains(&format!("(%0 - {magnitude}:bv{width})"))
+            && text.contains(&format!("(%0 + {minimum}:bv{width})")), "{text}");
     }
 }
 
@@ -3855,7 +3889,7 @@ next:
             },
         ]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert!(text.contains("rbx = wrapper(") && !text.contains("assumed preserved: rbx"), "{text}");
+        assert!(text.contains("rbx = wrapper(") && !text.contains("ABI preservation assumed"), "{text}");
     }
 }
 
@@ -3930,7 +3964,7 @@ entry:
     let consumer = address(0x3000);
     let indexed: Vec<_> = [FrameContract::AbiPrivateLocals, FrameContract::StrictFlatMemory].into_iter().map(|frame| {
         let index = observer_index_with_frame(ir_index::SnapshotView::Canonical, false, "fixture", frame, vec![FunctionSummary {
-            entry: consumer.into(), name: "consumer".into(), inputs: vec![2],
+            entry: consumer.into(), name: "consumer".into(), inputs: vec![2], direct_inputs: vec![2],
             effects: ir_index::EffectFlags { unknown_call: true, ..Default::default() },
             ..Default::default()
         }]);
@@ -3950,7 +3984,7 @@ done:
     }
     let text = f.show(false);
     assert!(text.contains("rdx = producer("), "{text}");
-    assert!(text.lines().any(|line| line.contains("consumer(") && line.contains("arity unproved")), "{text}");
+    assert!(text.lines().any(|line| line.contains("consumer(") && line.contains("open call: arity unproved")), "{text}");
 }
 
 #[test]
@@ -4180,7 +4214,7 @@ done(%restore: bv64):
 }
 
 #[test]
-fn exact_indexed_inputs_stay_direct_when_an_open_child_lists_the_same_lane() {
+fn exact_indexed_inputs_distinguish_direct_and_speculative_lanes() {
     let mut f = Fixture::new("fn @caller() -> () {
 entry:
     call 0:bv32, 0x2000:bv64, next
@@ -4193,27 +4227,26 @@ done:
 entry:
     write_reg[1, bv64] 8:bv64
     write_reg[2, bv64] 9:bv64
+    write_reg[17, bv1] 1:bv1
+    write_reg[20, bv1] 1:bv1
     ret
 }").unwrap());
     let consumer = address(0x3000);
-    let child = address(0x4000);
-    let index = observer_index(vec![
-        FunctionSummary {
-            entry: consumer.into(), name: "consumer".into(), inputs: vec![1, 2],
-            effects: ir_index::EffectFlags { unknown_call: true, ..Default::default() },
-            calls: vec![ir_index::CallEdge { target: child.into(), kind: ir_index::EdgeKind::Direct,
-                source: consumer.into(), reads: None, location: None, args: vec![] }],
+    for incomplete in [false, true] {
+        let index = observer_index(vec![FunctionSummary {
+            entry: consumer.into(), name: "consumer".into(), inputs: vec![1, 2, 17, 20],
+            direct_inputs: vec![1, 17], direct_inputs_incomplete: incomplete,
             ..Default::default()
-        },
-        FunctionSummary {
-            entry: child.into(), inputs: vec![2],
-            effects: ir_index::EffectFlags { unknown_call: true, ..Default::default() },
-            ..Default::default()
-        },
-    ]);
-    let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-    assert!(text.contains("(rcx, rdx) = producer("), "{text}");
-    assert!(text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
+        }]);
+        let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+        let output = text.lines().find(|line| line.contains("producer(") && !line.trim_start().starts_with("fn ")).unwrap();
+        assert!(output.contains("rcx") && output.contains("cf"), "{text}");
+        assert_eq!(output.contains("rdx"), incomplete, "{text}");
+        assert_eq!(output.contains("zf"), incomplete, "{text}");
+        assert!(text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
+        assert_eq!(text.contains("zf:bv1 = 0x1:bv1;"), incomplete, "{text}");
+        assert!(text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
+    }
 }
 
 #[test]
@@ -4344,4 +4377,204 @@ done:
     let text = f.show(false);
     assert!(text.contains("cf = producer(") && text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
     assert!(text.contains("require_default_mxcsr() else {") && text.contains("trap[fp_control_state]();"), "{text}");
+}
+
+#[test]
+fn v20_exact_indexed_calls_respect_win64_and_sysv_contracts() {
+    let fixture = Fixture::new("fn @caller() -> () {
+entry:
+    write_reg[17, bv1] 1:bv1
+    call 0:bv32, 0x2000:bv64, next
+next:
+    ret
+}");
+    let sysv = Abi {
+        name: "sysv", arg_banks: ArgBankLayout::Independent,
+        args: &[RegId(7), RegId(6), RegId(2), RegId(1)],
+        call_stack_home: 0,
+        ..ABI
+    };
+    for (abi, other, reg, name) in [(&ABI, &sysv, 1, "rcx"), (&sysv, &ABI, 7, "rdi")] {
+        let mut semantic_contract = ir_index::SemanticContract::new(DIGEST, "x86", abi.name, Default::default());
+        semantic_contract.admission = ir_index::ImageAdmission::from_ranges(&[], FIXTURE_READONLY);
+        let snapshot = Index {
+            header: Header { semantic_contract, ..Default::default() },
+            functions: vec![FunctionSummary {
+                entry: CALLEE.into(), name: "callee".into(), inputs: vec![reg, 17], direct_inputs: vec![reg, 17],
+                indirect_sites: Some(vec![]), ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", other.name).is_err());
+        let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", abi.name).unwrap();
+        let text = fixture.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index),
+            (FrameContract::AbiPrivateLocals, abi));
+        let call = text.lines().find(|line| line.contains("callee(")).unwrap();
+        assert!(call.contains(&format!("{name} = entry_{name}")) && call.contains("cf"), "{text}");
+        assert!(!call.contains("arity unproved"), "{text}");
+    }
+}
+
+#[test]
+fn compact_open_signature_declares_only_witnessed_entry_aliases() {
+    let fixture = Fixture::new("fn @caller(%target: bv64, %dest: bv64) -> () {
+entry:
+    %payload: bv64 = read_reg[1, bv64]
+    write_mem[bv64, le, align=1] %dest, %payload
+    call 0:bv32, %target, next
+next:
+    ret
+}");
+    for (overlay, name) in [(None, "entry_rcx"), (Some(&Overlay as &dyn PresentationOverlay), "receiver")] {
+        for verbose in [false, true] {
+            let text = fixture.render(&PseudoOptions { verbose, ..Default::default() }, MemoryContract::Normal, overlay, None);
+            let signature = text.lines().find(|line| line.starts_with("fn ")).unwrap();
+            assert!(signature.contains(&format!("{name}: bv64")) && !signature.contains("entry_rdx"), "{text}");
+            assert!(signature.contains("...") && signature.contains("open entry, arity unproved"), "{text}");
+            assert!(text.contains(&format!("= {name}:bv64;")), "{text}");
+        }
+    }
+    let strict = fixture.show(true);
+    assert!(!strict.contains("entry_rcx") && strict.contains("read_reg[rcx, bv64]"), "{strict}");
+}
+
+#[test]
+fn compact_shift_and_shift_add_spelling_preserve_width_and_base() {
+    for (operation, spelling) in [("shl", "<<"), ("lshr", ">>"), ("ashr", ">>s")] {
+        let fixture = Fixture::new(&format!("fn @shift(%x: bv32, %n: bv32) -> bv32 {{
+entry:
+    %r: bv32 = {operation} %x, %n
+    ret %r
+}}"));
+        let text = fixture.show(false);
+        assert!(text.contains(&format!("(%0 {spelling} %1)")), "{text}");
+        let strict = fixture.show(true);
+        assert!(strict.contains(&format!("= {operation} %0, %1")) && !strict.contains("bv32(%0"), "{strict}");
+    }
+    for (amount, base, factor) in [(2, "%x", Some("0x5:bv32")), (0, "%x", None),
+        (2, "%y", None), (32, "%x", None)] {
+        let text = Fixture::new(&format!("fn @scale(%x: bv32, %y: bv32) -> bv32 {{
+entry:
+    %shift: bv32 = shl %x, {amount}:bv32
+    %sum: bv32 = add {base}, %shift
+    ret %sum
+}}")).show(false);
+        if let Some(factor) = factor {
+            assert!(text.contains(&format!("(%0 * {factor})")) && !text.contains(" << "), "{text}");
+        } else {
+            assert!(!text.contains(" * ") && text.contains(" << ") && text.contains(" + "), "{text}");
+        }
+    }
+    let text = Fixture::new("fn @two_shifts(%x: bv32) -> (bv32, bv32) {
+entry:
+    %a: bv32 = shl %x, 1:bv32
+    %b: bv32 = shl %x, 3:bv32
+    %far: bv32 = shl %x, 31:bv32
+    %sum: bv32 = add %a, %b
+    %wrapped: bv32 = add %far, %far
+    ret %sum, %wrapped
+}").show(false);
+    assert!(text.contains("(%0 * 0xa:bv32)") && text.contains("(%0 * 0x0:bv32)"), "{text}");
+    let text = Fixture::new("fn @difference(%x: bv64) -> bv64 {
+entry:
+    %shift: bv64 = shl %x, 3:bv64
+    %result: bv64 = sub %shift, %x
+    ret %result
+}").show(false);
+    assert!(text.contains("(%0 * 0x7:bv64)") && !text.contains(" << "), "{text}");
+    let text = Fixture::new("fn @mixed(%x: bv32) -> bv64 {
+entry:
+    %shift: bv32 = shl %x, 2:bv32
+    %left: bv64 = zext[bv64] %shift
+    %right: bv64 = zext[bv64] %x
+    %sum: bv64 = add %left, %right
+    ret %sum
+}").show(false);
+    assert!(!text.contains(" * ") && text.contains(" << ") && text.contains(" + "), "{text}");
+}
+
+#[test]
+fn compact_recursive_expressions_keep_bounded_nesting() {
+    const DEPTH: usize = 48;
+    let mut source = String::from("fn @deep(%seed: bv64, %mask: bv64) -> bv64 {\nentry:\n");
+    for i in 0..DEPTH {
+        let previous = if i == 0 { "%seed".to_owned() } else { format!("%x{}", i - 1) };
+        writeln!(source, "%x{i}: bv64 = xor {previous}, %mask").unwrap();
+    }
+    writeln!(source, "ret %x{}\n}}", DEPTH - 1).unwrap();
+    let text = Fixture::new(&source).show(false);
+    assert_eq!(text.matches(" ^ ").count(), DEPTH, "{text}");
+    assert!(text.lines().any(|line| line.contains(": bv64 =") && line.contains(" ^ ")), "{text}");
+    for line in text.lines() {
+        assert!(line.matches(" ^ ").count() <= 9, "{text}");
+    }
+}
+
+#[test]
+fn compact_mxcsr_rounding_shorthand_requires_the_exact_capture_and_bit_mapping() {
+    for (top, low, high, source, short) in [
+        (0, 13, 14, "%mxcsr", true),
+        (1, 13, 14, "%mxcsr", false),
+        (0, 12, 14, "%mxcsr", false),
+        (0, 13, 15, "%mxcsr", false),
+        (0, 13, 14, "%other", false),
+    ] {
+        let fixture = Fixture::new(&format!("fn @rounding(%other: bv32) -> bv3 {{
+entry:
+    %mxcsr: bv32 = read_reg[23, bv32]
+    %lo: bv1 = extract[{low}, bv1] {source}
+    %hi: bv1 = extract[{high}, bv1] %mxcsr
+    %mixed: bv1 = xor %lo, %hi
+    %pair: bv2 = concat %mixed, %hi
+    %mode: bv3 = concat {top}:bv1, %pair
+    ret %mode
+}}"));
+        let text = fixture.show(false);
+        assert_eq!(text.lines().any(|line| line.trim_start().starts_with("return ") && line.contains("rm(")), short, "{text}");
+        if short {
+            assert!(text.contains("00/01/10/11 -> 000/010/011/001"), "{text}");
+        } else {
+            assert!(text.contains("concat") && text.contains("extract"), "{text}");
+        }
+        let strict = fixture.show(true);
+        assert!(!strict.contains("rm(") && strict.contains("concat"), "{strict}");
+    }
+}
+
+#[test]
+fn v20_aapcs_link_mode_requires_a_matching_direct_link_write() {
+    let mut semantic_contract = ir_index::SemanticContract::new(DIGEST, "gba", "aapcs", Default::default());
+    semantic_contract.admission = ir_index::ImageAdmission::from_ranges(&[], FIXTURE_READONLY);
+    let snapshot = Index {
+        header: Header { semantic_contract, ..Default::default() },
+        functions: vec![FunctionSummary {
+            entry: CALLEE.into(), name: "arm_leaf".into(),
+            inputs: vec![0], direct_inputs: vec![0],
+            effects: ir_index::EffectFlags { unresolved_indirect: true, host_observer: true, ..Default::default() },
+            effects_mode: Some(ir_index::LinkModeEffects { bit: false, ..Default::default() }),
+            indirect_sites: Some(vec![]), ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let abi = &arch_gba::AAPCS;
+    let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "gba", abi.name).unwrap();
+    for (setup, closed) in [
+        ("write_reg[14, bv32] 0x1010:bv32", true),
+        ("write_reg[14, bv32] 0x1011:bv32", false),
+        ("", false),
+    ] {
+        let fixture = Fixture::new(&format!("fn @caller() -> () {{
+entry:
+    {setup}
+    call 0:bv32, 0x2000:bv32, next
+next:
+    ret
+}}"));
+        let text = fixture.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index),
+            (FrameContract::AbiPrivateLocals, abi));
+        let call = text.lines().find(|line| line.contains("arm_leaf(")).unwrap();
+        assert!(call.contains("r0"), "{text}");
+        assert_eq!(call.contains("host observes state"), !closed, "{text}");
+        assert_eq!(call.contains("arity unproved"), !closed, "{text}");
+    }
 }

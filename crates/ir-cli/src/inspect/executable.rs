@@ -258,6 +258,12 @@ pub(crate) fn bound_trace_classes(image: &crate::image_bytes::Image) -> Result<B
     Ok(trace_classes(objects))
 }
 
+/// Indexed compact reports use the same decoder admission as indexing.
+/// Strict and unindexed reports retain their original L1 decode.
+pub(super) fn scoped_pseudo(options: &Options, indexed: bool) -> bool {
+    indexed && options.format == crate::format::Format::Pseudo && !options.pseudo_strict
+}
+
 pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -300,7 +306,8 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 data_end: &|base, stop| image.table_data_end(base, stop),
             };
             let ranges = image.decode_ranges();
-            let scopes = if indexing { image.decode_scopes() } else { Vec::new() };
+            let scoped = indexing || scoped_pseudo(options, options.index_file.is_some());
+            let scopes = if scoped { image.decode_scopes() } else { Vec::new() };
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
                 decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes },
@@ -309,7 +316,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
                 local_tables: Some(local_tables),
             }, |root, at| {
-                if indexing { elf_decode(&image, root, at, &lifter) }
+                if scoped { elf_decode(&image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
             })
         }
