@@ -4,14 +4,14 @@ use crate::{
     frame,
     l3::{StatefulDisposition, state},
     literal,
-    model::{Affine, Graph, Inferred, Node, SketchFields},
+    model::{Affine, Field, Graph, Inferred, Node, SketchFields},
     project::{BoundSummaries, BoundSummary},
     solve,
     specialization::{Counts, Key},
     timing::{KernelPhases, Timer},
 };
 use arch_common::Abi;
-use ir_core::{ast::{BlockId, Function, Op, Term, TrapReason, Width}, provenance::Address, verify::verify};
+use ir_core::{ast::{BlockId, Function, Op, RegId, Term, TrapReason, Width}, provenance::Address, verify::verify};
 use ir_passes::ReadOnlyImage;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -167,6 +167,8 @@ fn connect(g: &mut Graph, site: &Signature, callee: &Signature, offset: usize) {
 pub struct Scheme {
     interface: Interface,
     constraints: Arc<summary::Summary>,
+    /// Solved generic input labels, before export compaction or reduction.
+    input_fields: Arc<[(RegId, Field)]>,
     candidate: bool,
     guarded: BTreeMap<Key, Arc<summary::Summary>>,
     /// The type summary was withheld (too large even without oversized callee
@@ -194,7 +196,8 @@ impl Scheme {
     }
 
     fn without_types(interface: Interface, returns: Arc<crate::value::ReturnValues>) -> Self {
-        Self { interface, constraints: Arc::default(), candidate: false, guarded: BTreeMap::new(), withheld: true, returns }
+        Self { interface, constraints: Arc::default(), input_fields: Arc::default(), candidate: false,
+            guarded: BTreeMap::new(), withheld: true, returns }
     }
 
     pub(crate) fn interface(&self) -> &Interface {
@@ -211,6 +214,10 @@ impl Scheme {
 
     pub fn variant_keys(&self) -> impl Iterator<Item = Key> + '_ {
         self.guarded.keys().copied()
+    }
+
+    pub(crate) fn has_input_field(&self, field: (RegId, Field)) -> bool {
+        self.input_fields.binary_search(&field).is_ok()
     }
 
     /// Type constraint nodes its installed variants hold.
@@ -1174,9 +1181,20 @@ fn analyze_impl(
             match projected {
                 Some(projected) if uses[i] != 0 => summaries[i] = Some(projected),
                 Some(projected) => if let Some((_, out)) = &mut exports {
+                    let addr = addresses[i];
+                    let input_fields = if guard.is_none() && fs[&addr].blocks.iter()
+                        .any(|block| block.insts.iter().any(|inst| inst.op == Op::Select))
+                    {
+                        interface.inputs.iter().flat_map(|(&reg, node)|
+                            solved.types[node.0].fields().map(move |(&field, _)| (reg, field))
+                        ).collect()
+                    } else {
+                        Arc::default()
+                    };
                     out.insert(addresses[i], Scheme {
                         interface: known[&addresses[i]].clone(),
                         constraints: Arc::new(projected),
+                        input_fields,
                         candidate: false,
                         guarded: BTreeMap::new(),
                         withheld: false,
@@ -1342,6 +1360,7 @@ mod tests {
         let imports = BTreeMap::from([(callee, Scheme {
             interface: Interface::default(),
             constraints: Arc::new(summary::Summary { reduced: true, widened: true, ..Default::default() }),
+            input_fields: Arc::default(),
             candidate: false,
             guarded: BTreeMap::new(),
             withheld: false,
@@ -1397,6 +1416,7 @@ mod tests {
         let mut imports = BTreeMap::from([(callee, Scheme {
             interface: Interface::default(),
             constraints: Arc::default(),
+            input_fields: Arc::default(),
             candidate: false,
             guarded: BTreeMap::new(),
             withheld: false,

@@ -10,7 +10,7 @@ use crate::{
 use arch_common::Abi;
 use ir_core::{ast::*, provenance::{Address, Provenance, Site}, verify::verify};
 use ir_passes::ReadOnlyImage;
-use std::{collections::{BTreeMap, BTreeSet, HashMap, VecDeque}, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque}, time::Duration};
 
 /// Total admitted keys per callee. Switch-dispatched accessors can use one
 /// exact selector per field; ranges share this budget without displacing them.
@@ -461,20 +461,31 @@ impl<'a> SelectUses<'a> {
             let value = values.operand(id, arg)?;
             Some(Bits::from_u64(value.width(), singleton(values, id, arg)?))
         };
-        let depends = |arg, id| self.affine(arg, id, base).0
-            .and_then(|value| self.defs.get(&value)).is_some_and(|(site, _)| choices.contains_key(site));
+        let depends = |arg, id| {
+            if singleton(base, id, arg).is_some() { return false; }
+            let mut pending = vec![arg];
+            let mut seen = HashSet::new();
+            while let Some(operand) = pending.pop() {
+                let Operand::Value(value) = operand else { continue };
+                let Some(&(site, inst)) = self.defs.get(value) else { continue };
+                if !seen.insert(*value) { continue; }
+                if choices.contains_key(&site) { return true; }
+                if inst.op.is_total_pure() {
+                    pending.extend(&inst.args);
+                }
+            }
+            false
+        };
         f.blocks.iter().enumerate().filter_map(|(i, block)| {
             let id = BlockId(i as u32);
             let Term::Call { context, target, .. } = &block.term else { return None };
-            if !(depends(context, id) || depends(target, id))
-                || (singleton(base, id, context).is_some() && singleton(base, id, target).is_some())
-            {
+            if singleton(base, id, context).is_some() && singleton(base, id, target).is_some() {
                 return None;
             }
             let c = constant(guarded, id, context)?;
             let t = constant(guarded, id, target)?;
             let address = Address { context: ContextId(c.low_u64() as u32), pc: t.low_u64() };
-            imported(address).then_some((id, (c, t)))
+            (imported(address) && (depends(context, id) || depends(target, id))).then_some((id, (c, t)))
         }).collect()
     }
 }
@@ -1172,7 +1183,8 @@ pub fn build(
                     destination(&b.term).and_then(|a| imports.get(&a))
                         .is_some_and(|s| s.applies(&values, id) && !s.applies(&base, id))
                 });
-            let fields = if decision { BTreeSet::new() } else { select_uses.argument_fields(f, context.abi, &base, &choices) };
+            let mut fields = if decision { BTreeSet::new() } else { select_uses.argument_fields(f, context.abi, &base, &choices) };
+            fields.retain(|&(chosen, excluded)| !export.has_input_field(chosen) || export.has_input_field(excluded));
             if !decision && fields.is_empty() {
                 continue;
             }
@@ -1311,7 +1323,7 @@ pub fn footprints(
         if *lane == (0, MAX_IDLE_CONSTANTS) {
             continue;
         }
-        let (slice, guarded, select_only, operand_only) = {
+        let (slice, guarded, decision, select_candidate, range_candidate) = {
             let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
             if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
                 Op::ReadReg(reg, width) | Op::WriteReg(reg, width) if reg == key.reg && width != key.width))
@@ -1335,15 +1347,15 @@ pub fn footprints(
             let direct = select_uses.direct_calls(f, reference, &values, &choices,
                 |target| imports.contains_key(&target) && effects.contains_key(&target));
             let decision = discriminates(f, reference, &values) || selects(&values) != *selected || !direct.is_empty();
-            let select_only = !decision && !choices.is_empty();
-            let operand_only = !decision && !select_only && key.is_range() && tightens_operands(f, context.abi, frame, reference, &values);
-            if !decision && !select_only && !operand_only {
+            let select_candidate = !decision && !choices.is_empty();
+            let range_candidate = !decision && key.is_range() && tightens_operands(f, context.abi, frame, reference, &values);
+            if !decision && !select_candidate && !range_candidate {
                 if lane.0 == 0 {
                     lane.1 += 1;
                 }
                 continue;
             }
-            if !select_only {
+            if decision || range_candidate {
                 lane.0 += 1;
             } else if lane.0 == 0 {
                 lane.1 += 1;
@@ -1355,7 +1367,7 @@ pub fn footprints(
             {
                 continue;
             }
-            (slice, guarded, select_only, operand_only)
+            (slice, guarded, decision, select_candidate, range_candidate)
         };
         let fs = BTreeMap::from([(addr, slice.function)]);
         let provenance = BTreeMap::from([(addr, slice.provenance)]);
@@ -1371,16 +1383,16 @@ pub fn footprints(
         if let Ok(mut summary) = crate::effects::summarize_variant(&fs, &analysis, context.abi, effects, Some(variants), &provenance, limits) {
             summary.relabel_leaf_sites(addr, &slice.canonical_blocks, slice.canonical_insts.as_deref());
             let Some(generic) = effects.get(&addr) else { continue };
-            if operand_only && summary.return_origins == generic.return_origins
-                && summary.memory_reads == generic.memory_reads && summary.memory_writes == generic.memory_writes
-                && summary.unknown_memory_read == generic.unknown_memory_read
-                && summary.unknown_memory_write == generic.unknown_memory_write
-            {
+            let range_improves = range_candidate && (summary.return_origins != generic.return_origins
+                || summary.memory_reads != generic.memory_reads || summary.memory_writes != generic.memory_writes
+                || summary.unknown_memory_read != generic.unknown_memory_read
+                || summary.unknown_memory_write != generic.unknown_memory_write);
+            let select_improves = select_candidate && improves_memory(&summary, generic);
+            if !(decision || range_improves || select_improves) {
                 continue;
             }
-            if select_only {
+            if select_improves && !range_candidate {
                 let lane = tried.get_mut(&(key.reg, key.is_range())).expect("attempted lane");
-                if !improves_memory(&summary, generic) { continue; }
                 lane.0 += 1;
             }
             if guarded {

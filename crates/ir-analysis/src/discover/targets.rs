@@ -315,7 +315,14 @@ impl<'f> Query<'_, 'f, '_> {
                         pairs.truncate();
                         return false;
                     }
-                    if !self.facts.reachable_edge(self.defs.function, edge.from, edge.index) { continue; }
+                    match self.facts.reachable_edge_metered(self.defs.function, edge.from, edge.index, &mut self.budget) {
+                        Some(false) => continue,
+                        Some(true) => {}
+                        None => {
+                            pairs.truncate();
+                            return false;
+                        }
+                    }
                     if !self.branch(scope, Choice::Incoming(at, edge), context, target, level, pairs) {
                         return false;
                     }
@@ -498,7 +505,18 @@ impl<'f> Query<'_, 'f, '_> {
                 // No destination assumptions may follow it to the predecessor.
                 let frame = incoming.condition.map(|(id, bit)| Assumption { choice: Choice::Value(id, bit), prior: None });
                 let pred = Scope { block: incoming.from, key: ScopeKey::Edge(incoming.from, incoming.index), assumptions: frame.as_ref() };
-                Some(self.eval(&incoming.edge.args[index], depth + 1, projection, pred))
+                let selected = self.eval(&incoming.edge.args[index], depth + 1, projection, pred);
+                // Later guards can bound an otherwise unenumerable incoming operand.
+                // Use that cover without projecting destination facts backwards.
+                if !selected.exhaustive && !selected.depends_on_memory && !selected.truncated
+                    && let Some(fact) = fact
+                {
+                    let bounded = enumerate(fact, &mut self.budget);
+                    if bounded.exhaustive || bounded.truncated {
+                        return Rc::new(bounded);
+                    }
+                }
+                Some(selected)
             }
             _ => None,
         };
@@ -528,10 +546,12 @@ impl<'f> Query<'_, 'f, '_> {
                 && !computed.exhaustive
                 && let Some(fact) = fact
             {
-                let bounded = enumerate(fact, &mut self.budget);
+                let mut bounded = enumerate(fact, &mut self.budget);
                 if bounded.exhaustive {
+                    bounded.merge_status(&computed);
                     return Rc::new(bounded);
                 }
+                computed.truncated |= bounded.truncated;
             }
             if let Some(fact) = fact {
                 computed.values.retain(|&v| fact.contains(v));
@@ -613,7 +633,8 @@ impl<'f> Query<'_, 'f, '_> {
         let mut out = Values { exhaustive: true, ..Values::default() };
         out.merge_status(&condition);
         let mut values = BTreeSet::new();
-        for &bit in &condition.values {
+        let bits = if condition.exhaustive { condition.values.as_slice() } else { &[0, 1] };
+        for &bit in bits {
             let arm = self.eval(&args[if bit == 0 { 2 } else { 1 }], depth, projection, scope);
             out.merge_status(&arm);
             for &value in &arm.values {
@@ -761,6 +782,47 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_guards_bound_wide_incoming_operands() {
+        let text = "fn @f(%x: bv32, %y: bv32) -> () {
+        entry:
+            jump join(%x, %y)
+        join(%ctx: bv32, %pc: bv32):
+            %valid_context: bv1 = ule %ctx, 1:bv32
+            br_if %valid_context, check_pc, stop
+        check_pc:
+            %valid_pc: bv1 = ule %pc, 1:bv32
+            br_if %valid_pc, dispatch, stop
+        dispatch:
+            indirect_jump %ctx, %pc
+        stop:
+            ret
+        }";
+        complete(query(text, &[]), &[(0, 0), (0, 1), (1, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn predecessor_use_list_visits_exhaust_the_query_budget() {
+        use std::fmt::Write as _;
+
+        let mut text = "fn @f(%c: bv1) -> () {
+        entry:
+            br_if %c, join(1:bv32, 10:bv32), other
+        other:
+        ".to_owned();
+        for i in 0..MAX_WORK {
+            writeln!(text, "%u{i}: bv1 = not %c").expect("write fixture instruction");
+        }
+        text.push_str("
+            jump join(2:bv32, 20:bv32)
+        join(%ctx: bv32, %pc: bv32):
+            indirect_jump %ctx, %pc
+        }");
+        let found = query(&text, &[]);
+        assert!(found.targets.is_empty());
+        assert!(found.truncated && !found.exhaustive && !found.missing_memory);
+    }
+
+    #[test]
     fn loop_predecessor_uses_its_own_parameter_values() {
         let text = "fn @f() -> () {
         entry:
@@ -800,6 +862,25 @@ mod tests {
         let found = query(text, &[(4096, &words[..4])]);
         assert_eq!(found.targets, addresses(&[(0, 100), (3, 300)]));
         assert!(!found.exhaustive && found.missing_memory && !found.truncated);
+    }
+
+    #[test]
+    fn incomplete_load_address_predicate_keeps_both_slots_and_status() {
+        for other in [4100, 1 << 20] {
+            let text = format!("fn @f() -> () {{
+            entry:
+                %byte: bv8 = read_mem[bv8, le, align=1] 256:bv32
+                %bit: bv1 = extract[0, bv1] %byte
+                %addr: bv32 = select %bit, 4096:bv32, {other}:bv32
+                %pc: bv32 = read_mem[bv32, le, align=4] %addr
+                indirect_jump 0:bv32, %pc
+            }}");
+            let first = 100u32.to_le_bytes();
+            let second = 200u32.to_le_bytes();
+            let found = query(&text, &[(4096, &first), (other, &second)]);
+            assert_eq!(found.targets, addresses(&[(0, 100), (0, 200)]));
+            assert!(!found.exhaustive && found.missing_memory && !found.truncated);
+        }
     }
 
     #[test]

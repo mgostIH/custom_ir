@@ -487,6 +487,100 @@ entry:
     Ok(())
 }
 
+fn specialization_fixture(
+    fns: &BTreeMap<Address, Function>, key: Key,
+) -> Result<(crate::Analysis, Scheme, Demand), String> {
+    let f = &fns[&GETTER];
+    let mut demand = Demand { interested: Catalog::inspect(f, &AAPCS).interested(|_| 0), ..Demand::default() };
+    demand.record(&AAPCS, key, 1, 0, &mut { MAX_REQUESTERS });
+    assert!(demand.requested());
+    let mut exports = BTreeMap::new();
+    let analysis = module::analyze_region(fns, &AAPCS, MAX_SOLVE_NODES, &BTreeMap::new(), None, module::Region {
+        imports: &BTreeMap::new(), wanted: &BTreeSet::from([GETTER]), exports: &mut exports, times: &mut AnalysisTimes::default(),
+        frame_contract: Default::default(), guard: None, counts: &mut Counts::default(), code: None, footprint_only: false,
+    })?;
+    let export = exports.remove(&GETTER).ok_or("missing generic type scheme")?;
+    Ok((analysis, export, demand))
+}
+
+#[test]
+fn selected_field_already_present_without_the_excluded_field_is_not_a_type_refinement() -> Result<(), String> {
+    let fns = BTreeMap::from([(GETTER, parse("fn @fields() -> () {
+entry:
+    %base: bv32 = read_reg[0, bv32]
+    %tag: bv32 = read_reg[1, bv32]
+    %zero: bv1 = eq %tag, 0:bv32
+    %eight: bv32 = xor 9:bv32, 1:bv32
+    %twelve: bv32 = xor 13:bv32, 1:bv32
+    %first: bv32 = add %base, %eight
+    %second: bv32 = add %base, %twelve
+    %selected: bv32 = select %zero, %first, %second
+    %from_selected: bv32 = read_mem[bv32, le, align=4] %selected
+    %fixed: bv32 = add %base, 8:bv32
+    %from_fixed: bv32 = read_mem[bv32, le, align=4] %fixed
+    ret
+}")?)]);
+    let key = Key::constant(SELECTOR, Width::B32, 0);
+    let (generic, mut export, demand) = specialization_fixture(&fns, key)?;
+    let reg = RegId(0);
+    let field = |offset| Field { offset, ..Field::observed(Width::B32, Endian::Little, AccessKind::Load) };
+    let ty = &generic.types[generic.signatures[&GETTER].inputs[&reg].0];
+    assert!(ty.field(&field(8)).is_some());
+    assert!(ty.field(&field(12)).is_none());
+    let context = RegisterContext { abi: &AAPCS, image: None };
+    let f = &fns[&GETTER];
+    let base = context.analyze(f, None, None)?;
+    let guarded = context.analyze(f, Some(key), None)?;
+    let uses = SelectUses::new(f);
+    let choices = uses.resolved(f, &base, &guarded);
+    assert_eq!(uses.argument_fields(f, &AAPCS, &base, &choices), BTreeSet::from([((reg, field(8)), (reg, field(12)))]));
+    let work = Build {
+        addr: GETTER, function: f, source: &Provenance::new(), context, frame: &generic.frames[&GETTER],
+        private_stack_values: false, demand: &demand, imports: &BTreeMap::new(), code: None,
+    };
+    assert!(build(work, &mut export, &mut AnalysisTimes::default(), &mut Counts::default()).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_cosmetic_select_does_not_hide_an_independent_range_refinement() -> Result<(), String> {
+    let fns = BTreeMap::from([(GETTER, parse("fn @lookup() -> () {
+entry:
+    %tag: bv32 = read_reg[1, bv32]
+    %small: bv1 = ule %tag, 3:bv32
+    %left: bv32 = xor 4096:bv32, 0:bv32
+    %right: bv32 = or 4096:bv32, 0:bv32
+    %fixed: bv32 = select %small, %left, %right
+    %byte: bv8 = read_mem[bv8, le, align=1] %fixed
+    %index: bv32 = and %tag, 7:bv32
+    %scaled: bv32 = shl %index, 2:bv32
+    %element: bv32 = add %scaled, 8192:bv32
+    write_mem[bv8, le, align=1] %element, %byte
+    ret
+}")?)]);
+    let key = Key { reg: SELECTOR, width: Width::B32, low: 0, high: 3 };
+    let (generic, export, demand) = specialization_fixture(&fns, key)?;
+    let summary = crate::effects::summarize_variant(
+        &fns, &generic, &AAPCS, &BTreeMap::new(), None, &BTreeMap::new(), Default::default(),
+    )?;
+    let bounds = |summary: &crate::effects::Effects| {
+        assert!(!summary.unknown_memory_write);
+        summary.memory_writes.iter().map(|region| region.stride.and_then(|stride| stride.index_bounds)).collect::<Vec<_>>()
+    };
+    assert_eq!(bounds(&summary), [Some((0, 7))]);
+    let context = RegisterContext { abi: &AAPCS, image: None };
+    let work = Build {
+        addr: GETTER, function: &fns[&GETTER], source: &Provenance::new(), context, frame: &generic.frames[&GETTER],
+        private_stack_values: false, demand: &demand, imports: &BTreeMap::new(), code: None,
+    };
+    let variants = footprints(work, &export, Footprints {
+        imports: &BTreeMap::from([(GETTER, Arc::new(summary))]),
+        variants: &BTreeMap::new(), limits: Default::default(),
+    }, &mut AnalysisTimes::default());
+    assert_eq!(bounds(variants.get(&key).ok_or("missing range footprint")?), [Some((0, 3))]);
+    Ok(())
+}
+
 #[test]
 fn resolving_a_selected_call_does_not_remove_an_eager_load() -> Result<(), String> {
     let f = parse("fn @call() -> () {
@@ -516,5 +610,31 @@ done:
     assert_eq!(destination(&block.term), Some(GETTER));
     assert!(block.insts.iter().any(|inst| matches!(inst.op, Op::ReadMem(_))));
     assert!(!block.insts.iter().any(|inst| inst.op.is_total_pure()));
+    Ok(())
+}
+
+#[test]
+fn resolving_a_selected_call_through_an_extract_cast_and_alignment_mask() -> Result<(), String> {
+    let f = parse("fn @call() -> () {
+entry:
+    %tag: bv32 = read_reg[1, bv32]
+    %zero: bv1 = eq %tag, 0:bv32
+    %pointer: bv32 = select %zero, 4096:bv32, 8193:bv32
+    %mode: bv1 = extract[0, bv1] %pointer
+    %context: bv32 = zext[bv32] %mode
+    %target: bv32 = and %pointer, 0xfffffffe:bv32
+    call %context, %target, done
+done:
+    ret
+}")?;
+    let context = RegisterContext { abi: &AAPCS, image: None };
+    let base = context.analyze(&f, None, None)?;
+    let guarded = context.analyze(&f, Some(Key::constant(SELECTOR, Width::B32, 0)), None)?;
+    let uses = SelectUses::new(&f);
+    let choices = uses.resolved(&f, &base, &guarded);
+    assert!(uses.direct_calls(&f, &base, &guarded, &choices, |_| false).is_empty());
+    let direct = uses.direct_calls(&f, &base, &guarded, &choices, |address| address == GETTER);
+    let slice = slice_impl(&f, &guarded, &Provenance::new(), &choices, &direct).ok_or("missing Select slice")?;
+    assert_eq!(destination(&slice.function.blocks[0].term), Some(GETTER));
     Ok(())
 }
