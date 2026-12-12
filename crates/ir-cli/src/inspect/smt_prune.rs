@@ -2,7 +2,7 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use ir_analysis::{frame::FrameContract, view::{IrView, PreparedFunction, PreparedModule}};
-use ir_core::{provenance::Address, verify::verify};
+use ir_core::{provenance::{Address, Provenance}, verify::verify};
 use ir_passes::ReadOnlyImage;
 use ir_report::pseudo::FunctionProofs;
 use ir_sat::{check::Scope, prune::{self, Budget}};
@@ -33,19 +33,24 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
     let readonly = ReadOnlyImage::new(readonly)?;
     let budget = Budget::default();
     let private = matches!(frame, FrameContract::AbiPrivateLocals).then_some(abi);
+    let proof_contract = |context| prune::Contract { readonly: &readonly, abi, context: Some(context), frame,
+        ordinary_ram: false };
     // Plan against the same original CFG. Apply only after releasing its borrow;
     // in the common no-change case the prepared module can stay borrowed.
     let mut patches = Vec::new();
+    let mut empty_provenance = Provenance::new();
     for (&entry, f) in module.functions.iter() {
         if roots.is_some_and(|roots| !roots.contains(&entry)) || f.blocks.len() > 256
             || f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > 4096
         { continue; }
         let prepared = PreparedFunction::new(Cow::Borrowed(f), &readonly, private, false)?;
         let scope = Scope::new(&prepared, budget.per_site);
-        let proof = prune::plan(&scope, abi, budget.sites, Some(entry.context))?;
+        let provenance = module.provenance.get(&entry).unwrap_or(&empty_provenance);
+        let contract = proof_contract(entry.context);
+        let proof = prune::plan(&scope, provenance, contract.abi, budget.sites, contract.context)?;
         if proof.changes_cfg() { patches.push((entry, proof)); }
         else if proof.has_constants() {
-            let constants = proof.into_constants(f, &readonly, private, false)?;
+            let constants = proof.into_constants(f, provenance, contract)?;
             notes.insert(entry, FunctionProofs { constants, branches: Vec::new(), receipt_premises: receipt_premises.clone() });
         }
     }
@@ -56,7 +61,8 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
         if !receipt_premises.is_empty() { contract.push_str(", "); contract.push_str(&receipt_premises); }
         for (entry, proof) in patches {
             let f = functions.get_mut(&entry).ok_or("prune plan lost its function")?;
-            let applied = proof.apply(f, provenance.entry(entry).or_default(), &readonly, private, false)?;
+            let src = provenance.get_mut(&entry).unwrap_or(&mut empty_provenance);
+            let applied = proof.apply(f, src, proof_contract(entry.context))?;
             let branches = applied.branches.into_iter().map(|branch| {
                 let from = branch.source.map_or_else(|| format!("pre-prune bb{}", branch.original_block.0), |at| format!("@{:#x}", at.pc));
                 let mut target = format!("pre-prune bb{}", branch.original_dead_target.0);
@@ -74,7 +80,7 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
 mod tests {
     use super::*;
     use ir_analysis::discover::{Discovery, Limits};
-    use ir_core::{ast::{BlockId, ContextId, Term}, provenance::{Provenance, Site, SourceInst}, text::parse};
+    use ir_core::{ast::{BlockId, ContextId, Term}, provenance::{Site, SourceInst}, text::parse};
     use ir_report::{dossier::{Image, Input, Supplements}, pseudo::{PseudoOptions, render_pseudo_to_string}};
 
     const ENTRY: Address = Address { context: ContextId(0), pc: 0x1000 };
@@ -184,7 +190,7 @@ mod tests {
             let f = parse(text)?;
             let readonly = ReadOnlyImage::new(&[])?;
             let prepared = PreparedFunction::new(Cow::Borrowed(&f), &readonly, None, false)?;
-            let proofs = prune::plan(&Scope::new(&prepared, limits), ABI, 4, None)?;
+            let proofs = prune::plan(&Scope::new(&prepared, limits), &Provenance::new(), ABI, 4, None)?;
             assert!(!proofs.changes_cfg() && !proofs.has_constants(), "{text}");
         }
         Ok(())

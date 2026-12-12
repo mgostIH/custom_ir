@@ -76,6 +76,92 @@ fn unresolved_transfers_and_effects_are_not_normal_returns() -> Result<(), Strin
 }
 
 #[test]
+fn shared_gate_cannot_hide_a_feasible_unresolved_transfer() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let selected = Input::Parameter(ValueId(1), None);
+    for (tail, cause) in [
+        ("indirect_jump 0:bv32, 0x100:bv32", Cause::IndirectExit),
+        ("call 0:bv32, 0x100:bv32, after", Cause::Call),
+    ] {
+        let f = parse(&BRANCH.replace("bypass:\n    ret 0:bv8", &format!("bypass:\n    {tail}")))?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+        let scope = Scope::new(&prepared, Limits::default());
+        // The only explicit reaching arm and the unresolved arm have opposite
+        // values of the unchanged gate. The opaque arm could enter the site.
+        let at = BlockId(1);
+        for input in [selected, Input::Register(RegId(42), None)] {
+            let verdict = analyze(&scope, at, &constant(42), input)?;
+            assert!(matches!(&verdict, Verdict::Unknown(Unknown::Imprecise(Some(loss))) if loss.cause == cause), "{verdict:?}");
+        }
+        assert!(matches!(analyze(&scope, at, &value(1), selected)?, Verdict::ValueDependent { .. }));
+    }
+
+    // The local CFG cannot reach the observation at all, but its unseen
+    // continuation prevents a proof of unreachability.
+    let f = parse(&BRANCH.replace("br_if %bit, observed, bypass", "br_if 0:bv1, observed, bypass")
+        .replace("bypass:\n    ret 0:bv8", "bypass:\n    indirect_jump 0:bv32, 0x100:bv32"))?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let scope = Scope::new(&prepared, Limits::default());
+    let verdict = analyze(&scope, BlockId(1), &constant(42), selected)?;
+    assert!(matches!(&verdict, Verdict::Unknown(Unknown::Imprecise(Some(loss))) if loss.cause == Cause::IndirectExit), "{verdict:?}");
+
+    let f = parse(&BRANCH.replace("br_if %bit, observed, bypass", "br_if 1:bv1, observed, bypass")
+        .replace("bypass:\n    ret 0:bv8", "bypass:\n    indirect_jump 0:bv32, 0x100:bv32"))?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let scope = Scope::new(&prepared, Limits::default());
+    assert_eq!(analyze(&scope, BlockId(1), &constant(42), selected)?, Verdict::Independent);
+    Ok(())
+}
+
+#[test]
+fn synthetic_notification_can_divert_before_the_observed_terminator() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for (before, site) in [("observed:\n    ", BlockId(1)), ("bypass:\n    ", BlockId(2))] {
+        let f = parse(&BRANCH.replace(before, &format!("{before}trap[unimplemented]\n    ")))?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+        let scope = Scope::new(&prepared, Limits::default());
+        for input in [Input::Parameter(ValueId(1), None), Input::Register(RegId(42), None)] {
+            let verdict = analyze(&scope, BlockId(1), &constant(42), input)?;
+            assert!(matches!(&verdict, Verdict::Unknown(Unknown::Imprecise(Some(loss)))
+                if loss.site == ir_core::provenance::Site::Inst(site, 0) && loss.cause == Cause::Event), "{verdict:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bypass_return_cannot_use_an_unrecorded_reply() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let selected = Input::Parameter(ValueId(0), Some((0, 1)));
+    for (read, missing) in [
+        ("read_input[1, bv8]", "unrecorded replay input"),
+        ("read_mem[bv8, le, align=1] 16:bv64", "unrecorded replay RAM byte"),
+    ] {
+        let f = parse(&BRANCH.replace("bypass:\n    ret 0:bv8", &format!("bypass:\n    %reply: bv8 = {read}\n    ret %reply")))?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, true)?;
+        let scope = Scope::new(&prepared, Limits::default());
+        let verdict = analyze(&scope, BlockId(1), &constant(42), selected)?;
+        assert!(matches!(&verdict, Verdict::Unknown(Unknown::Replay(why)) if why.contains(missing)), "{verdict:?}");
+    }
+    let image = ReadOnlyImage::new(&[(16, &[7])])?;
+    let f = parse(&BRANCH.replace("bypass:\n    ret 0:bv8",
+        "bypass:\n    %known: bv8 = read_mem[bv8, le, align=1] 16:bv64\n    ret %known"))?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let scope = Scope::new(&prepared, Limits::default());
+    assert!(matches!(analyze(&scope, BlockId(1), &constant(42), selected)?, Verdict::ExecutionDependent { .. }));
+
+    let f = parse(&BRANCH.replace("bypass:\n    ret 0:bv8",
+        "bypass:\n    %reg: bv8 = read_reg[3, bv8]\n    ret %reg"))?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let scope = Scope::new(&prepared, Limits::default());
+    let verdict = analyze(&scope, BlockId(1), &constant(42), selected)?;
+    let Verdict::ExecutionDependent { reaches, exits } = verdict else { return Err(format!("{verdict:?}")); };
+    assert_eq!(reaches.registers.get(&RegId(3)), Some(&Bits::from_u64(Width::B8, 0)));
+    assert_eq!(reaches.registers, exits.registers);
+    Ok(())
+}
+
+#[test]
 fn exhaustion_does_not_witness_a_bypass() -> Result<(), String> {
     let f = parse(&BRANCH.replace("bypass:\n    ret 0:bv8", "bypass:\n    jump exit\n  exit:\n    ret 0:bv8"))?;
     let image = ReadOnlyImage::new(&[])?;

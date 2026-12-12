@@ -422,3 +422,66 @@ fn guarded_receipt_declines_a_link_returning_inside_its_body() -> Result<(), Str
     }
     Ok(())
 }
+
+#[test]
+fn guarded_receipts_require_the_same_executable_even_without_readonly_spans() -> Result<(), String> {
+    use arch_common::{Lifter, Window};
+    use crate::{discover::Limits, frame::FrameContract, view::{CheckContract, CheckDiscovery, GuardedCalls, PreparedFunction, ValidatedSummaries}};
+
+    fn prepare<'a>(
+        bytes: &'a [u8], readonly: &'a ReadOnlyImage<'a>, receipts: &ValidatedSummaries<'_, 'a>,
+    ) -> Result<PreparedFunction<'a, 'a>, String> {
+        let caller = Address { pc: ENTRY.pc - 6, ..ENTRY };
+        let decode = |address: Address| {
+            let Some(offset) = address.pc.checked_sub(caller.pc).and_then(|n| usize::try_from(n).ok()) else { return Ok(None); };
+            if address.context != THUMB || offset >= bytes.len() { return Ok(None); }
+            arch_gba::Gba.lift(Window { address, bytes: &bytes[offset..] }).map(Some)
+        };
+        let discovery = CheckDiscovery::new(caller, &AAPCS, readonly, bytes, Limits::default(), decode, None, true)?;
+        let contract = CheckContract { frame: FrameContract::StrictFlatMemory, ordinary_ram: false, registers: &[] };
+        let (proof, _, _) = discovery.proof_function(caller, 100, Some(receipts), contract, decode)?;
+        Ok(proof)
+    }
+
+    let readonly = ReadOnlyImage::new(&[])?;
+    let first = [0x00, 0xf0, 0x01, 0xf8, 0x18, 0x47, 0x00, 0x20, 0x70, 0x47];
+    let mut second = first;
+    second[6] = 1;
+    let bind = |bytes: &[u8]| {
+        let r0 = RegisterBinding { register: 0, width: 32 };
+        let receipt = VerifiedSummary::seal_with_readonly(
+            ENTRY.into(), bytes, &bytes[6..], "specs/bound.ir".into(),
+            "fn @bound(%d: bv32) -> bv32 { entry: ret 1:bv32 }",
+            SummaryContract {
+                domain: "guarded result".into(), test_domain: "fixture".into(),
+                parameters: vec![r0], results: vec![r0], preserved: vec![], clobbers: vec![arch_gba::N.0, arch_gba::Z.0],
+                preconditions: vec![ValuePrecondition { register: 0, width: 32,
+                    constraint: ValueConstraint::UnsignedRange { min: 2, max: u32::MAX.into() } }],
+                stack: SummaryStack::None, bus: SummaryBus::Gba,
+            }, Verification::ExactSmtUnsat,
+            SummaryFootprint { register_reads: vec![0], register_writes: vec![0, arch_gba::N.0, arch_gba::Z.0],
+                ..Default::default() }, &AAPCS, &readonly,
+        )?;
+        let receipt = VerifiedSummary::seal_guarded(receipt, GuardedReturnBound { result: 0, divisor: 0, min: 2 })?;
+        Ok::<_, String>(BoundSummaries(BTreeMap::from([(ENTRY, receipt)])))
+    };
+    let a = bind(&first)?;
+    let b = bind(&second)?;
+    let a = ValidatedSummaries::new(&a, &readonly, &first)?;
+    let b = ValidatedSummaries::new(&b, &readonly, &second)?;
+    let wrong = prepare(&second, &readonly, &b)?;
+    assert_eq!(wrong.function(), prepare(&first, &readonly, &a)?.function());
+    assert!(GuardedCalls::from_receipts(wrong, &a).is_err_and(|e| e.contains("different proof image")));
+    let (a, a_calls) = GuardedCalls::from_receipts(prepare(&first, &readonly, &a)?, &a)?;
+    let (b, b_calls) = GuardedCalls::from_receipts(prepare(&second, &readonly, &b)?, &b)?;
+    assert_eq!(a.function(), b.function());
+    let a_calls = a_calls.ok_or("first executable has no guarded call")?;
+    let b_calls = b_calls.ok_or("second executable has no guarded call")?;
+    assert_eq!(a_calls.for_subject(&a)?.len(), 1);
+    assert_eq!(b_calls.for_subject(&b)?.len(), 1);
+    assert!(a_calls.for_subject(&b).is_err());
+    assert!(b_calls.for_subject(&a).is_err());
+    let detached = PreparedFunction::new(std::borrow::Cow::Owned(a.into_function()), &readonly, None, false)?;
+    assert!(a_calls.for_subject(&detached).is_err());
+    Ok(())
+}

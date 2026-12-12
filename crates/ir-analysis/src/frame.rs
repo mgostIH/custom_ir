@@ -169,6 +169,7 @@ pub struct Frame {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct EntryStack {
     reg: RegId,
+    pointer_width: Width,
     alignment: u16,
     word_width: Option<Width>,
 }
@@ -206,6 +207,11 @@ impl Frame {
     /// ABI stack register used for recovery; absent in a default, unrecovered frame.
     pub fn stack_pointer(&self) -> Option<RegId> {
         self.entry_stack.map(|entry| entry.reg)
+    }
+
+    /// Full physical width of the stack register used for recovery.
+    pub fn stack_pointer_width(&self) -> Option<Width> {
+        self.entry_stack.map(|entry| entry.pointer_width)
     }
 
     /// Entry stack-pointer alignment in bytes for the ABI used for recovery.
@@ -1430,6 +1436,7 @@ fn recover_pass(
         realigned_anchor: realigned,
         entry_stack: Some(EntryStack {
             reg: abi.stack_pointer,
+            pointer_width: abi.pointer_width,
             alignment: abi.stack_alignment,
             word_width: (word < abi.pointer_width).then_some(word),
         }),

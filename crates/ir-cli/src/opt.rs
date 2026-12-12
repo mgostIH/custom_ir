@@ -26,7 +26,7 @@ pub(super) struct Passes {
     pub smt_prune: bool,
 }
 
-pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
+pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, String> {
     let mut args = args.into_iter();
     let path = value("opt", &mut args)?;
     let mut seen = BTreeSet::new();
@@ -55,7 +55,21 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
 }
 
 pub(super) fn write(out: &mut impl Write, f: Function, format: Format, passes: Passes) -> Result<(), String> {
-    optimize(f, passes, false)?.write(out, format)
+    optimize(f, passes, false)?.write(out, format)?.into_result()
+}
+
+pub(super) enum Outcome {
+    Optimized,
+    Refuted(&'static str),
+}
+
+impl Outcome {
+    pub(super) fn into_result(self) -> Result<(), String> {
+        match self {
+            Self::Optimized => Ok(()),
+            Self::Refuted(pass) => Err(format!("--{pass}: Refuted (see replay witness in output)")),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -256,7 +270,7 @@ impl Refutation {
 }
 
 impl OptOutput {
-    pub(super) fn write(self, out: &mut impl Write, format: Format) -> Result<(), String> {
+    pub(super) fn write(self, out: &mut impl Write, format: Format) -> Result<Outcome, String> {
         let Self { function, report, proofs } = self;
         let io_error = |error: std::io::Error| error.to_string();
         if let Some(pass) = report.refuted() {
@@ -266,7 +280,7 @@ impl OptOutput {
                 Format::Ir | Format::Pseudo => report.write_text(out).map_err(io_error)?,
                 Format::IrJson => writeln!(out, "{}", json!({"opt_report": report.json()})).map_err(io_error)?,
             }
-            return Err(format!("--{}: Refuted (see replay witness in output)", pass.name()));
+            return Ok(Outcome::Refuted(pass.name()));
         }
         match format {
             Format::Ir => {
@@ -275,7 +289,8 @@ impl OptOutput {
                 writeln!(out, "{function}").map_err(io_error)
             }
             Format::Pseudo | Format::IrJson => render(function, format, proofs, &report, out),
-        }
+        }?;
+        Ok(Outcome::Optimized)
     }
 }
 
@@ -284,8 +299,11 @@ fn prune(f: &mut Function) -> Result<FunctionProofs, String> {
     let readonly = ReadOnlyImage::new(&[])?;
     let prepared = PreparedFunction::new(Cow::Borrowed(f), &readonly, None, false)?;
     let scope = Scope::new(&prepared, budget.per_site);
-    let plan = prune::plan(&scope, &standalone::ABI, budget.sites, None)?;
-    let applied = plan.apply(f, &mut Provenance::new(), &readonly, None, false)?;
+    let contract = prune::Contract { readonly: &readonly, abi: &standalone::ABI, context: None,
+        frame: FrameContract::StrictFlatMemory, ordinary_ram: false };
+    let mut provenance = Provenance::new();
+    let plan = prune::plan(&scope, &provenance, contract.abi, budget.sites, contract.context)?;
+    let applied = plan.apply(f, &mut provenance, contract)?;
     let branches: Vec<_> = applied.branches.into_iter().map(|branch| format!(
         "sat-smt pruned: bb{} -> bb{} unreachable (UNSAT under standalone-ir)",
         branch.original_block.0, branch.original_dead_target.0,
@@ -342,9 +360,13 @@ fn render(f: Function, format: Format, proofs: FunctionProofs, report: &OptRepor
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::*;
     use ir_core::{ast::Width, text::parse};
     use ir_eval::{Event, Executable, Exit, MachineEnv};
+
+    use crate::output::CliOutput;
 
     #[test]
     fn a_refuted_pass_emits_both_bodies_and_replays_ordinal_reads() -> Result<(), String> {
@@ -355,15 +377,41 @@ entry:
     %b: bv8 = read_mem[bv8, le, align=1] %addr
     ret %a, %b
 }";
-        let mut function = parse(before)?;
-        let wrong = parse(&before.replace("ret %a, %b", "ret %b, %a"))?;
-        let mut report = OptReport { validate: true, passes: Vec::new() };
-        apply_pass(&mut function, &mut report, Pass::Cse, |f| {
-            *f = wrong;
-            Ok(None)
-        })?;
+        let refute = || -> Result<OptOutput, String> {
+            let mut function = parse(before)?;
+            let wrong = parse(&before.replace("ret %a, %b", "ret %b, %a"))?;
+            let mut report = OptReport { validate: true, passes: Vec::new() };
+            apply_pass(&mut function, &mut report, Pass::Cse, |f| {
+                *f = wrong;
+                Ok(None)
+            })?;
+            Ok(OptOutput { function, report, proofs: FunctionProofs::default() })
+        };
+        struct BrokenPipe {
+            fail_on_write: bool,
+            wrote: bool,
+            flushed: bool,
+        }
+        impl Write for BrokenPipe {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.wrote = true;
+                if self.fail_on_write { Err(io::ErrorKind::BrokenPipe.into()) } else { Ok(buf.len()) }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed = true;
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        for fail_on_write in [true, false] {
+            let mut pipe = BrokenPipe { fail_on_write, wrote: false, flushed: false };
+            let result = CliOutput::run_to_verdict(&mut pipe, |out| refute()?.write(out, Format::IrJson))?;
+            assert!(matches!(result, Outcome::Refuted("cse")));
+            assert!(pipe.wrote);
+            assert_eq!(pipe.flushed, !fail_on_write);
+        }
         let mut bytes = Vec::new();
-        let result = OptOutput { function, report, proofs: FunctionProofs::default() }.write(&mut bytes, Format::IrJson);
+        let result = CliOutput::run_to_verdict(&mut bytes, |out| refute()?.write(out, Format::IrJson))?.into_result();
         assert!(result.expect_err("refutation must fail the command").contains("--cse: Refuted"));
         let payload: Value = serde_json::from_slice(&bytes).expect("refutation JSON");
         assert!(payload.get("functions").is_none(), "must not present the refuted body as optimized");

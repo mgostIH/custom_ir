@@ -2,12 +2,12 @@
 //! all entry inputs except the selected one equal.
 use std::collections::BTreeMap;
 
-use ir_core::{ast::{BlockId, Op, Operand, RegId, Term as Terminator, ValueId, Width}, provenance::Site};
+use ir_core::{ast::{BlockId, Function, Op, Operand, RegId, Term as Terminator, TrapReason, ValueId, Width}, provenance::Site};
 use ir_eval::Executable;
 use sat_smt::{Model, Term, Terms};
 
 use crate::{
-    check::{self, Budget, Imprecision, Loss, Scope, Unknown, Witness, replay},
+    check::{self, Budget, Cause, Imprecision, Loss, Scope, Unknown, Witness, replay},
     path::{self, Encode, Projection, query::{Answer, Queries}},
 };
 
@@ -26,7 +26,8 @@ pub enum Verdict {
     /// The input changes neither the value on jointly reaching runs nor
     /// whether a run reaches the observation instead of returning without it.
     Independent,
-    /// There is no local or opaque read of the input on a reachable block.
+    /// There is no local or opaque read of the input on a reachable block,
+    /// and no unresolved transfer can affect the observation.
     UnreadRegister,
     /// No execution reaches the observation.
     Unreachable,
@@ -83,6 +84,14 @@ pub fn analyze_with_register_width(
         return Err(format!("output is not in scope at the terminator of bb{}", at.0));
     }
     let mut selected_register = None;
+    let has_unresolved = || at != BlockId(0) && f.blocks.iter().enumerate().any(|(i, body)| {
+        // A certified ABI return exits this invocation, even though its target
+        // address is not known to the concrete replay.
+        let block = BlockId(i as u32);
+        block != at && path::unresolved_exit(&body.term).is_some()
+            && !path::machine_return(scope.frame(), block) && scope.facts().reachable(block)
+    });
+    let synthetic = unresolved_notification(f, at);
     let input = match input {
         Input::Register(reg, bits) => {
             let mut observed_width = None;
@@ -108,8 +117,8 @@ pub fn analyze_with_register_width(
                 // register has no term to vary, but opaque effects stay inexact.
                 (None, None) => (0, 1),
             };
-            if !scope.facts().reachable(at) { return Ok(Verdict::Unreachable); }
-            if !may_read {
+            if !may_read && synthetic.is_none() && !has_unresolved() {
+                if !scope.facts().reachable(at) { return Ok(Verdict::Unreachable); }
                 return Ok(match check::reach(scope, at)? {
                     check::Verdict::Proved => Verdict::Unreachable,
                     check::Verdict::Witnessed(_) => Verdict::UnreadRegister,
@@ -129,35 +138,58 @@ pub fn analyze_with_register_width(
             Selected::Memory(address..=end)
         }
     };
-    if !scope.facts().reachable(at) { return Ok(Verdict::Unreachable); }
+    let reachable = scope.facts().reachable(at);
+    if !reachable {
+        if let Some(loss) = synthetic {
+            return Ok(Verdict::Unknown(Unknown::Imprecise(Some(loss))));
+        }
+        if !has_unresolved() { return Ok(Verdict::Unreachable); }
+    }
     let params: Vec<_> = f.params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<_> = params.iter().chain(std::iter::once(output)).collect();
+    if !reachable {
+        let bypass = path::encode_dependence(scope, at, &outputs[..params.len()], true, selected_register, None)?;
+        let Encode::Projected(bypass) = bypass else {
+            return Ok(Verdict::Unknown(bypass.unknown().expect("encoding failure has a reason")));
+        };
+        let (exits, solver, budget) = Run::split(*bypass, false);
+        let mut q = Queries::from_budget(solver, budget);
+        return Ok(unresolved(scope, &mut q, &exits)?.map_or(Verdict::Unreachable, Verdict::Unknown));
+    }
     let left = path::encode_dependence(scope, at, &outputs, false, selected_register, None)?;
     let Encode::Projected(left) = left else {
         return Ok(Verdict::Unknown(left.unknown().expect("encoding failure has a reason")));
     };
     let (a, solver, budget) = Run::split(*left, true);
-    if solver.bool_value(a.guard) == Some(false) { return Ok(Verdict::Unreachable); }
-    let right = path::encode_dependence(scope, at, &outputs, false, selected_register, Some((solver, budget)))?;
-    let Encode::Projected(right) = right else {
-        return Ok(Verdict::Unknown(right.unknown().expect("encoding failure has a reason")));
-    };
-    let (b, solver, budget) = Run::split(*right, true);
-    let mut q = Queries::from_budget(solver, budget);
-    let t = q.terms();
-    let same_output = t.eq(a.word(), b.word());
-    let mut goal = vec![a.guard, b.guard, t.not(same_output)];
-    couple(t, &a, &b, &input, &mut goal);
-    let mut undecided = match pair(&mut q, goal, &a, &b)? {
-        Answer::Sat(model) => match witnesses(scope, at, output, &q, &model, &a, &b, &input) {
-            Ok((first, second)) => return Ok(Verdict::ValueDependent { first, second: Box::new(second) }),
-            Err(why) => Some(why),
-        },
-        Answer::Unsat => None,
-        Answer::Unknown(why) => Some(why),
-    };
-    drop(b);
-    // At entry there is no nontrapping normal return that avoids the site.
+    let never = solver.bool_value(a.guard) == Some(false);
+    if never && !has_unresolved() {
+        return Ok(synthetic.map_or(Verdict::Unreachable, |loss| Verdict::Unknown(Unknown::Imprecise(Some(loss)))));
+    }
+    let mut q;
+    let mut undecided = None;
+    if never {
+        q = Queries::from_budget(solver, budget);
+    } else {
+        let right = path::encode_dependence(scope, at, &outputs, false, selected_register, Some((solver, budget)))?;
+        let Encode::Projected(right) = right else {
+            return Ok(Verdict::Unknown(right.unknown().expect("encoding failure has a reason")));
+        };
+        let (b, solver, budget) = Run::split(*right, true);
+        q = Queries::from_budget(solver, budget);
+        let t = q.terms();
+        let same_output = t.eq(a.word(), b.word());
+        let mut goal = vec![a.guard, b.guard, t.not(same_output)];
+        couple(t, &a, &b, &input, &mut goal);
+        undecided = match pair(&mut q, goal, &a, &b)? {
+            Answer::Sat(model) => match witnesses(scope, at, output, &q, &model, &a, &b, &input) {
+                Ok((first, second)) => return Ok(Verdict::ValueDependent { first, second: Box::new(second) }),
+                Err(why) => Some(why),
+            },
+            Answer::Unsat => None,
+            Answer::Unknown(why) => Some(why),
+        };
+    }
+    // At entry there is no return or unresolved transfer that avoids the site.
     if at != BlockId(0) {
         let bypass = path::encode_dependence(scope, at, &outputs[..params.len()], true, selected_register, Some(q.into_parts()))?;
         let Encode::Projected(bypass) = bypass else {
@@ -165,7 +197,7 @@ pub fn analyze_with_register_width(
         };
         let (exits, solver, budget) = Run::split(*bypass, false);
         q = Queries::from_budget(solver, budget);
-        if q.terms().bool_value(exits.guard) != Some(false) {
+        if !never && q.terms().bool_value(exits.guard) != Some(false) {
             let mut goal = vec![a.guard, exits.guard];
             couple(q.terms(), &a, &exits, &input, &mut goal);
             let why = match pair(&mut q, goal, &a, &exits)? {
@@ -178,7 +210,16 @@ pub fn analyze_with_register_width(
             };
             undecided = undecided.or(why);
         }
+        // An unresolved transfer can yield either outcome, including on an
+        // arm determined by an unchanged input. Check it without paired guards.
+        if let Some(why) = unresolved(scope, &mut q, &exits)? {
+            return Ok(Verdict::Unknown(why));
+        }
     }
+    if let Some(loss) = synthetic {
+        return Ok(Verdict::Unknown(Unknown::Imprecise(Some(loss))));
+    }
+    if never { return Ok(Verdict::Unreachable); }
     Ok(match q.solve(&[a.guard])? {
         Answer::Unsat => Verdict::Unreachable,
         Answer::Sat(_) => undecided.map_or(Verdict::Independent, Verdict::Unknown),
@@ -186,8 +227,55 @@ pub fn analyze_with_register_width(
     })
 }
 
+fn unresolved(scope: &Scope<'_, '_>, q: &mut Queries, run: &Run) -> Result<Option<Unknown>, String> {
+    let losses = || run.losses.iter().filter(|(_, loss)| match (loss.site, loss.cause) {
+        (Site::Term(_), Cause::Call | Cause::Event) => true,
+        (Site::Term(block), Cause::IndirectExit) => !path::machine_return(scope.frame(), block),
+        _ => false,
+    });
+    let t = q.terms();
+    let guard = losses().fold(t.ff(), |guard, &(reach, _)| t.or2(guard, reach));
+    if t.bool_value(guard) == Some(false) { return Ok(None); }
+    Ok(match q.solve(&[guard])? {
+        Answer::Unsat => None,
+        Answer::Unknown(why) => Some(why),
+        Answer::Sat(model) => {
+            let loss = losses().find_map(|&(reach, ref loss)| {
+                (model.eval_bool(q.terms(), reach) == Some(true)).then(|| loss.clone())
+            });
+            Some(Unknown::Imprecise(loss))
+        }
+    })
+}
+
+/// A synthetic notification may stand for omitted semantics at any instruction
+/// in a pre-observation prefix, not merely at the end of a block. Without those
+/// semantics even a syntactically continuing block can divert or re-enter.
+fn unresolved_notification(f: &Function, at: BlockId) -> Option<Loss> {
+    let synthetic = |op: &Op| matches!(op, Op::Trap(reason) if !matches!(reason, TrapReason::Arch(_)));
+    if !f.blocks.iter().flat_map(|b| &b.insts).any(|i| synthetic(&i.op)) {
+        return None;
+    }
+    let mut seen = vec![false; f.blocks.len()];
+    let mut work = vec![BlockId(0)];
+    seen[0] = true;
+    while let Some(block) = work.pop() {
+        let body = &f.blocks[block.0 as usize];
+        if let Some(index) = body.insts.iter().position(|i| synthetic(&i.op)) {
+            return Some(Loss { site: Site::Inst(block, index), cause: Cause::Event });
+        }
+        if block == at { continue; }
+        for edge in body.term.edges() {
+            if !std::mem::replace(&mut seen[edge.block.0 as usize], true) {
+                work.push(edge.block);
+            }
+        }
+    }
+    None
+}
+
 /// Prefer a precise counterexample, but prove independence only on the entire
-/// overapproximation, including unresolved exits in the bypass projection.
+/// overapproximation.
 fn pair(q: &mut Queries, mut goal: Vec<Term>, a: &Run, b: &Run) -> Result<Answer, String> {
     let base = goal.len();
     goal.extend([a.precise, b.precise]);
@@ -228,19 +316,26 @@ fn witnesses(
     let mut first = a.witness(q, model).map_err(Unknown::Replay)?;
     let mut second = b.witness(q, model).map_err(Unknown::Replay)?;
     input.complete_pair(&mut first, &mut second);
-    if !input.only_varies(&first, &second) || (b.word.is_some() && first.values == second.values) {
-        return Err(Unknown::Replay("model does not distinguish the selected input and behavior".into()));
-    }
+    replay::complete_stack(scope, &mut first);
+    replay::complete_stack(scope, &mut second);
     let executable = Executable::new(scope.function()).map_err(Unknown::Replay)?;
     let site = Site::Term(at);
     let mut scope = *scope;
     scope.receipt_projection = false;
-    replay::at(&scope, &executable, site, &[output], &first).map_err(Unknown::Replay)?;
-    if b.word.is_some() {
-        replay::at(&scope, &executable, site, &[output], &second)
+    let value_pair = b.word.is_some();
+    replay::at(&scope, &executable, site, &[output], &mut first, value_pair).map_err(Unknown::Replay)?;
+    if value_pair {
+        replay::at(&scope, &executable, site, &[output], &mut second, true)
     } else {
-        replay::returns_without(&scope, &executable, site, &second)
+        replay::returns_without(&scope, &executable, site, &mut second)
     }.map_err(Unknown::Replay)?;
+    // Both replays use the same zero initialization for registers absent from
+    // both projections. Publish every such entry choice in both witnesses.
+    complete(&mut first.registers, &mut second.registers, |_, bits| bits.clone());
+    complete(&mut first.memory, &mut second.memory, |_, byte| *byte);
+    if !input.only_varies(&first, &second) || (b.word.is_some() && first.values == second.values) {
+        return Err(Unknown::Replay("model does not distinguish the selected input and behavior".into()));
+    }
     Ok((first, second))
 }
 

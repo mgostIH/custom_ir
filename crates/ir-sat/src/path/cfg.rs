@@ -1,6 +1,6 @@
-use ir_core::ast::{BlockId, Edge, Function, Term, TrapReason};
+use ir_core::ast::{BlockId, Edge, Function, Term};
 
-use super::{Budget, Stop};
+use super::{Budget, Stop, unresolved_exit};
 
 pub(super) struct Incoming<'f> {
     pub from: usize,
@@ -23,9 +23,7 @@ pub(super) struct Plan<'f> {
 
 /// An exact return or a transfer whose continuation is unknown.
 pub(super) fn ends_bypass(term: &Term) -> bool {
-    matches!(term, Term::Return(_) | Term::IndirectJump { .. } | Term::Call { .. }
-        | Term::TrapExit(TrapReason::Unimplemented | TrapReason::FpControlState
-            | TrapReason::FpSubnormal | TrapReason::FpRoundingMode))
+    matches!(term, Term::Return(_)) || unresolved_exit(term).is_some()
 }
 
 impl<'f> Plan<'f> {

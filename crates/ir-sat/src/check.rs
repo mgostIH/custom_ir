@@ -2,11 +2,11 @@
 //! projection (see [`crate::path`]). UNSAT over the projection is a proof for every
 //! normal execution from entry within the block bound; a SAT model is reported as a
 //! witness only where the projection is exact. Limits never imply either answer.
-use std::{borrow::Cow, collections::BTreeMap};
+use std::collections::BTreeMap;
 
-use arch_common::Abi;
-use ir_analysis::{frame::{Frame, FrameContract}, value::ValueAnalysis, view::{PreparedFunction, ValidatedSummaries}};
-use ir_core::{ast::{Binding, BlockId, Bits, Function, Inst, Op, Operand, RegId, Term as Terminator, ValueId, Width}, provenance::{Provenance, Site}};
+use ir_analysis::{frame::Frame, value::ValueAnalysis, view::PreparedFunction};
+use ir_core::{ast::{BlockId, Bits, Function, Op, Operand, RegId, Term as Terminator, Width}, provenance::Site};
+pub use ir_analysis::view::{GuardedCall, GuardedCalls};
 use ir_passes::ReadOnlyImage;
 use ir_eval::Executable;
 pub use num_bigint::BigInt;
@@ -111,10 +111,10 @@ pub struct Witness {
     pub registers: BTreeMap<RegId, Bits>,
     /// The checked operands' values, for assertions (the operand, then a compared value).
     pub values: Vec<Bits>,
-    /// The replies of the input reads the projection models, by instruction site (a
-    /// site runs at most once on the witness path; unlisted reads may reply anything).
+    /// Recorded input replies by instruction site; a site runs at most once on
+    /// the witness path. An input read without a recorded reply cannot be replayed.
     pub inputs: Vec<InputReply>,
-    /// Initial mutable RAM bytes explicitly selected by the projection.
+    /// Initial mutable RAM bytes recorded for replay.
     pub memory: BTreeMap<u64, u8>,
 }
 
@@ -126,15 +126,7 @@ pub struct InputReply {
     pub value: Bits,
 }
 
-/// An admitted normal-return relation with its divisor read before the call.
-pub struct GuardedCall {
-    pub divisor: Operand,
-    pub result: RegId,
-    pub width: Width,
-    pub minimum: u64,
-}
-
-/// Exact subject and projection contract shared by detached proof handles.
+/// Exact subject and projection contract of a detached pruning plan.
 pub(crate) struct SubjectIdentity<'i> {
     body: Function,
     readonly: Vec<(u64, &'i [u8])>,
@@ -165,52 +157,6 @@ impl<'i> SubjectIdentity<'i> {
     }
 }
 
-/// Normal-return relations derived from exact, image-bound receipts. This set
-/// cannot be constructed from caller-supplied relations.
-pub struct GuardedCalls<'i> {
-    subject: SubjectIdentity<'i>,
-    calls: BTreeMap<BlockId, GuardedCall>,
-}
-
-impl<'i> GuardedCalls<'i> {
-    /// Admit receipts at eligible call sites, inserting a read of each actual
-    /// entry divisor. The returned relations belong to the returned body only.
-    pub fn from_receipts<'a>(
-        prepared: PreparedFunction<'a, 'i>, receipts: &ValidatedSummaries<'_, 'i>,
-        provenance: &Provenance, abi: &Abi<'_>,
-    ) -> Result<(PreparedFunction<'a, 'i>, Option<Self>), String> {
-        let readonly = prepared.readonly();
-        if !std::ptr::eq(readonly, receipts.image()) { return Err("guarded receipt image is not the prepared image".into()); }
-        let ordinary_ram = prepared.ordinary_ram();
-        let private = prepared.frame().is_some();
-        let contract = if private { FrameContract::AbiPrivateLocals } else { FrameContract::StrictFlatMemory };
-        let claims = receipts.bound().guarded_calls(prepared.function(), provenance, abi, contract)?;
-        if claims.is_empty() { return Ok((prepared, None)); }
-        let mut function = prepared.into_function();
-        let fresh = function.params.iter().chain(function.blocks.iter().flat_map(|b| {
-            b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
-        })).map(|v| u64::from(v.id.0) + 1).max().unwrap_or(0);
-        let mut calls = BTreeMap::new();
-        for (fresh, (site, claim)) in (fresh..).zip(claims) {
-            let width = claim.scoped.width().ok_or("invalid guarded receipt width")?;
-            let ir_analysis::value::RemainderObligations::EntryDivisorAtLeast { min } = claim.scoped.obligations
-                else { return Err("invalid guarded receipt premise".into()); };
-            let id = ValueId(u32::try_from(fresh).map_err(|_| "receipt SSA identifier space exhausted")?);
-            function.blocks[site.0 as usize].insts.push(Inst {
-                results: vec![Binding { id, width }],
-                op: Op::ReadReg(RegId(claim.divisor), width),
-                args: Vec::new(),
-            });
-            calls.insert(site, GuardedCall { divisor: Operand::Value(id), result: RegId(claim.register), width, minimum: min });
-        }
-        let prepared = PreparedFunction::new(Cow::Owned(function), readonly, private.then_some(abi), ordinary_ram)?;
-        let subject = SubjectIdentity::new(&prepared);
-        Ok((prepared, Some(Self { subject, calls })))
-    }
-
-    pub fn calls(&self) -> &BTreeMap<BlockId, GuardedCall> { &self.calls }
-}
-
 /// A prepared function and a separate per-query budget. No independently
 /// supplied analysis or memory contract can certify another function.
 ///
@@ -239,11 +185,9 @@ impl<'a, 'i> Scope<'a, 'i> {
             receipt_projection: false, replay_steps: None }
     }
 
-    /// Attach exact receipt relations only to the body and contract they certify.
-    pub fn with_guarded_calls(mut self, calls: &'a GuardedCalls<'_>) -> Result<Self, String> {
-        calls.subject.check(self.function(), self.readonly(), self.ordinary_ram())?;
-        calls.subject.check_frame(self.frame())?;
-        self.guarded_calls = Some(&calls.calls);
+    /// Attach exact receipt relations only to the executable subject they certify.
+    pub fn with_guarded_calls(mut self, calls: &'a GuardedCalls) -> Result<Self, String> {
+        self.guarded_calls = Some(calls.for_subject(self.prepared)?);
         Ok(self)
     }
 
@@ -588,8 +532,6 @@ fn search(
         let mut t = sat_smt::Terms::new();
         ZERO_RAM.iter().chain(extra).find_map(|&(seed, fill)| {
             let w = replay::sample(scope, &executable, point, selected, seed, fill)?;
-            // Validate discovered RAM bytes with the standard host (no sampling fill).
-            if fill != 0 && replay::at_point(scope, &executable, point, selected, &w).is_err() { return None; }
             let values: Vec<_> = w.values.iter().map(|b| crate::word::constant(&mut t, b)).collect();
             let goal = bad(&mut t, &values);
             if goal.is_none_or(|x| t.bool_value(x) == Some(true)) {
@@ -725,6 +667,7 @@ fn first_loss(q: &Queries, model: &Model, losses: &[(Term, Loss)]) -> Option<Los
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use super::*;
     use ir_core::text::parse;
 
@@ -753,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn guarded_relation_handle_rejects_another_body_or_contract() -> Result<(), String> {
+    fn explicitly_assumed_guarded_relation_is_a_conditional_proof() -> Result<(), String> {
         let f = parse("fn @subject() -> bv32 {
             entry: call 0:bv32, 4:bv32, after
             after: %out: bv32 = read_reg[0, bv32]
@@ -765,25 +708,10 @@ mod tests {
         let calls = BTreeMap::from([(BlockId(0), GuardedCall {
             divisor: Operand::Imm(Bits::from_u64(Width::B32, 8)), result: RegId(0), width: Width::B32, minimum: 1,
         })]);
-        let handle = GuardedCalls { subject: scope.identity(), calls };
         let output = register_at_terminator(&f, BlockId(1), RegId(0))?;
         let check = |scope: &Scope<'_, '_>| assert(scope, BlockId(1), &output, Cmp::Ult, Rhs::constant(8));
         assert!(matches!(check(&scope)?, Verdict::Unknown(_)));
-        assert_eq!(check(&scope.with_guarded_calls(&handle)?)?, Verdict::Proved);
-        assert_eq!(check(&scope.with_assumed_guarded_calls(handle.calls())?)?, Verdict::Proved);
-        let other = PreparedFunction::new(Cow::Borrowed(&f), &image, None, true)?;
-        assert!(Scope::new(&other, Limits::default()).with_guarded_calls(&handle).is_err());
-        let renamed = Function { name: "other".into(), ..f.clone() };
-        let other = PreparedFunction::new(Cow::Owned(renamed), &image, None, false)?;
-        assert!(Scope::new(&other, Limits::default()).with_guarded_calls(&handle).is_err());
-        let mut mutated = f.clone();
-        mutated.blocks[0].term = Terminator::Call {
-            context: Operand::Imm(Bits::from_u64(Width::B32, 0)),
-            target: Operand::Imm(Bits::from_u64(Width::B32, 8)),
-            continuation: f.blocks[0].term.edges().next().ok_or("no return edge")?.clone(),
-        };
-        let other = PreparedFunction::new(Cow::Owned(mutated), &image, None, false)?;
-        assert!(Scope::new(&other, Limits::default()).with_guarded_calls(&handle).is_err());
+        assert_eq!(check(&scope.with_assumed_guarded_calls(&calls)?)?, Verdict::Proved);
         Ok(())
     }
 }

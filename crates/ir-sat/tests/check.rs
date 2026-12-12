@@ -326,8 +326,9 @@ fn unused_loads_constrain_private_stack_paths_by_their_faults() -> Result<(), St
         let text = load(address).replace("  entry:\n", "  entry:\n    %scaled: bv32 = shl %x, 2:bv32\n");
         let [reached] = frame_verdicts(&parse(&text)?, true, |scope| Ok(vec![reach(scope, BlockId(1))?]))?
             .try_into().map_err(|_| "one verdict")?;
-        let Verdict::Witnessed(Witness { params, .. }) = reached else { return Err(format!("{reached:?}")) };
-        assert!(params[0].low_u64() > 100, "{params:?}");
+        let Verdict::Witnessed(witness) = reached else { return Err(format!("{reached:?}")) };
+        let address = if address == "%scaled" { u64::from((witness.params[0].low_u64() as u32) << 2) } else { 0x1000 };
+        assert!((address..address + 4).all(|byte| witness.memory.contains_key(&byte)), "{witness:?}");
     }
     // A misaligned word load faults on every path.
     let misaligned = parse(&load("0x1002:bv32"))?;
@@ -343,7 +344,8 @@ fn unused_loads_constrain_private_stack_paths_by_their_faults() -> Result<(), St
 }")?;
     let [reached] = frame_verdicts(&narrow, true, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
         .try_into().map_err(|_| "one verdict")?;
-    assert!(matches!(reached, Verdict::Witnessed(_)), "{reached:?}");
+    let Verdict::Witnessed(witness) = reached else { return Err(format!("{reached:?}")) };
+    assert_eq!(witness.memory, (0..4).map(|address| (address, 0)).collect());
     // Stores outside the tracked frame cells fault like loads.
     let faulting = parse("fn @faulting() -> () {
   entry:
@@ -400,7 +402,7 @@ fn dead_load_completion_constrains_symbolic_entry_arguments() -> Result<(), Stri
             %unused: bv32 = read_mem[bv32, le, align=4] %p
             ret %p
     }")?;
-    let image = ReadOnlyImage::new(&[])?;
+    let image = ReadOnlyImage::new(&[(0, &[0; 256])])?;
     let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
     let scope = Scope::new(&prepared, Limits::default());
     let at = BlockId(0);
@@ -418,10 +420,100 @@ fn dead_load_completion_constrains_symbolic_entry_arguments() -> Result<(), Stri
     Ok(())
 }
 
+fn byte_stack_abi(displacement: arch_common::PointerDisplacement, alignment: u16) -> arch_common::Abi<'static> {
+    arch_common::Abi {
+        name: "test",
+        stack_pointer: ir_core::ast::RegId(7), program_counter: None, stack_alignment: alignment,
+        call_return_stack_adjust: 0, call_stack_home: 0, pointer_width: Width::B8, pointer_displacement: displacement,
+        return_address: arch_common::ReturnAddress::None, literal_pool_address: None, code_pointer: |_| None,
+        args: &[], results: &[], fp_args: &[], fp_results: &[],
+        arg_banks: arch_common::ArgBankLayout::Independent, callee_saved: &[],
+    }
+}
+
+#[test]
+fn concrete_loop_sample_uses_an_aligned_sign_extended_entry_stack_pointer() -> Result<(), String> {
+    use arch_common::PointerDisplacement;
+    use ir_core::ast::RegId;
+
+    let f = parse("fn @sample_stack() -> () {
+        entry:
+            %sp: bv8 = read_reg[7, bv8]
+            jump header(1:bv1)
+        header(%done: bv1):
+            br_if %done, exit, header(1:bv1)
+        exit:
+            ret
+    }")?;
+    let abi = byte_stack_abi(PointerDisplacement::SignExtended(Width::try_from(4)?), 2);
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, Some(&abi), false)?;
+    let scope = Scope::new(&prepared, Limits::default());
+    let verdict = reach(&scope, BlockId(1))?;
+    let Verdict::Witnessed(w) = verdict else { return Err(format!("{verdict:?}")); };
+    let sp = w.registers[&RegId(7)].low_u64();
+    assert!(sp.is_multiple_of(2) && (sp <= 7 || sp >= 248), "{sp:#x}");
+    Ok(())
+}
+
+#[test]
+fn reported_sample_branches_need_a_recorded_or_determined_reply() -> Result<(), String> {
+    use ir_sat::check::{CheckOptions, SiteReachability, assert_formula_report};
+
+    let image = ReadOnlyImage::new(&[])?;
+    for (read, ordinary_ram, reaches) in [
+        ("read_input[1, bv8]", false, false),
+        ("read_mem[bv8, le, align=1] 16:bv64", false, false),
+        ("read_mem[bv8, le, align=1] 16:bv64", true, true),
+    ] {
+        let f = parse(&format!("fn @sample_branch() -> () {{
+            entry:
+                %reply: bv8 = {read}
+                %zero: bv1 = eq %reply, 0:bv8
+                br_if %zero, observed, other
+            observed:
+                ret
+            other:
+                ret
+        }}"))?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, ordinary_ram)?;
+        let scope = Scope::new(&prepared, Limits::default());
+        let zero = Operand::Imm(Bits::from_u64(Width::B8, 0));
+        let report = assert_formula_report(&scope, BlockId(1), &[vec![(&zero, Cmp::Eq, Rhs::constant(0))]],
+            CheckOptions::default())?;
+        assert_eq!(report.verdict, Verdict::Proved);
+        if reaches {
+            assert_eq!(report.site_reachability, SiteReachability::Witnessed);
+            assert_eq!(report.reachability_witness.and_then(|w| w.memory.get(&16).copied()), Some(0));
+        } else {
+            assert_eq!(report.site_reachability, SiteReachability::Undetermined);
+            assert!(report.reachability_witness.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn observing_a_device_read_cannot_invent_its_reply() -> Result<(), String> {
+    use ir_sat::sink;
+
+    let f = parse("fn @device() -> () {
+        entry:
+            %reply: bv8 = device_read[3, bv8]
+            ret
+    }")?;
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let scope = Scope::new(&prepared, Limits::default());
+    let reports = sink::analyze(&scope, sink::Selector::Device, &Default::default(), |_| false)?;
+    assert!(matches!(&reports[0].result, sink::Verdict::Unknown(Unknown::Replay(why))
+        if why.contains("unmodeled architectural event")), "{reports:?}");
+    Ok(())
+}
+
 #[test]
 fn replay_rejects_a_private_stack_mapped_as_immutable_memory() -> Result<(), String> {
-    use arch_common::{Abi, PointerDisplacement, ReturnAddress};
-    use ir_core::ast::RegId;
+    use arch_common::PointerDisplacement;
     use ir_sat::{dep, sink, symabs};
 
     let f = parse("fn @private(%p: bv8) -> bv8 {
@@ -431,14 +523,7 @@ fn replay_rejects_a_private_stack_mapped_as_immutable_memory() -> Result<(), Str
             write_mem[bv8, le, align=1] %slot, %p
             ret %p
     }")?;
-    let abi = Abi {
-        name: "test",
-        stack_pointer: RegId(7), program_counter: None, stack_alignment: 1, call_return_stack_adjust: 0,
-        call_stack_home: 0, pointer_width: Width::B8, pointer_displacement: PointerDisplacement::Native,
-        return_address: ReturnAddress::None, literal_pool_address: None, code_pointer: |_| None,
-        args: &[], results: &[], fp_args: &[], fp_results: &[],
-        arg_banks: arch_common::ArgBankLayout::Independent, callee_saved: &[],
-    };
+    let abi = byte_stack_abi(PointerDisplacement::Native, 1);
     // Every possible concrete stack location is in the image. A model using the
     // spill abstraction must not be published, even when %p itself still matches.
     let image = ReadOnlyImage::new(&[(0, &[0; 256])])?;
@@ -902,7 +987,8 @@ fn unused_floating_point_data_matters_only_under_trap_subnormal() -> Result<(), 
     let image = ReadOnlyImage::new(&[])?;
     let [reached] = verdicts(&parse(&text("ieee"))?, &image, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
         .try_into().map_err(|_| "one verdict")?;
-    assert!(matches!(reached, Verdict::Witnessed(_)), "{reached:?}");
+    let Verdict::Witnessed(witness) = reached else { return Err(format!("{reached:?}")) };
+    assert_eq!(witness.memory, (0x1000..0x1004).map(|address| (address, 0)).collect());
     // The loaded word decides a subnormal trap, and it is not modeled.
     let [unknown] = verdicts(&parse(&text(TRAP_SUBNORMAL))?, &image, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
         .try_into().map_err(|_| "one verdict")?;

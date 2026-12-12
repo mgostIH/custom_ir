@@ -357,7 +357,7 @@ fn @scans() -> bv8 {
     let at = BlockId(3);
     let target = returned(&f, at);
     let image = ReadOnlyImage::new(&[])?;
-    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, true)?;
     let baseline = prepared.facts().operand(at, target).expect("return facts");
     let mut values = outcomes(&f, at, target, &mut Host(0))?;
     values.extend(outcomes(&f, at, target, &mut Host(1))?);

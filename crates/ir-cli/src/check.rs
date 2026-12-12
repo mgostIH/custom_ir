@@ -233,7 +233,7 @@ pub(crate) struct Subject<'a, 'i> {
     /// Entry-SP offset ranges the erased calls of applied summaries may write (their
     /// private windows below SP at each call).
     pub(crate) windows: Vec<Range<i64>>,
-    guarded_calls: Option<GuardedCalls<'i>>,
+    guarded_calls: Option<GuardedCalls>,
     receipts: Vec<ReceiptIdentity>,
 }
 
@@ -762,7 +762,7 @@ fn lift_with_receipts<'a, 'i>(
         }).collect();
         let proof = if receipt_use == ReceiptUse::Project {
             let validated = validated.ok_or("missing validated guarded receipts")?;
-            let (proof, calls) = GuardedCalls::from_receipts(proof, validated, &source, &AAPCS)?;
+            let (proof, calls) = GuardedCalls::from_receipts(proof, validated)?;
             guarded_calls = calls;
             proof
         } else {

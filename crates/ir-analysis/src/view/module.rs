@@ -9,7 +9,7 @@ use crate::{
 };
 use arch_common::{Abi, Lifted, RegDesc};
 use ir_core::{
-    ast::Function,
+    ast::{Binding, BlockId, Function, Inst, Op, Operand, RegId, ValueId, Width},
     provenance::{Address, Provenance},
 };
 use ir_passes::ReadOnlyImage;
@@ -17,6 +17,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
+    sync::Arc,
 };
 
 /// The exact decisions for this presentation, never a modification of discovery edges.
@@ -125,6 +126,14 @@ pub struct PreparedFunction<'a, 'i> {
     frame: Option<Frame>,
     readonly: &'a ReadOnlyImage<'i>,
     ordinary_ram: bool,
+    origin: Option<Box<ProofOrigin<'a, 'i>>>,
+}
+
+struct ProofOrigin<'a, 'i> {
+    bytes: &'i [u8],
+    abi: &'a Abi<'a>,
+    provenance: Provenance,
+    guarded_subject: Option<Arc<()>>,
 }
 
 impl<'a, 'i> PreparedFunction<'a, 'i> {
@@ -138,7 +147,7 @@ impl<'a, 'i> PreparedFunction<'a, 'i> {
     ) -> Result<Self, String> {
         let facts = value::analyze(&function)?;
         let frame = private_stack.map(|abi| frame::recover(&function, abi)).transpose()?;
-        Ok(Self { function, facts, frame, readonly, ordinary_ram })
+        Ok(Self { function, facts, frame, readonly, ordinary_ram, origin: None })
     }
 
     pub fn function(&self) -> &Function { &self.function }
@@ -168,6 +177,72 @@ impl<'a, 'i> ValidatedSummaries<'a, 'i> {
     pub fn image(&self) -> &'a ReadOnlyImage<'i> { self.image }
 
     pub fn bound(&self) -> &'a BoundSummaries { self.bound }
+}
+
+/// A normal-return relation with its divisor read before the call.
+pub struct GuardedCall {
+    pub divisor: Operand,
+    pub result: RegId,
+    pub width: Width,
+    pub minimum: u64,
+}
+
+/// Normal-return relations admitted for one executable proof subject.
+pub struct GuardedCalls {
+    subject: Arc<()>,
+    calls: BTreeMap<BlockId, GuardedCall>,
+}
+
+impl GuardedCalls {
+    /// Use the executable bytes, mapping, ABI and caller provenance sealed by
+    /// discovery, not caller-supplied substitutes. Insert a read of each actual
+    /// entry divisor and seal the resulting preparation with a fresh identity.
+    pub fn from_receipts<'a, 'i>(
+        prepared: PreparedFunction<'a, 'i>, receipts: &ValidatedSummaries<'_, 'i>,
+    ) -> Result<(PreparedFunction<'a, 'i>, Option<Self>), String> {
+        let origin = prepared.origin.as_ref().ok_or("guarded receipts require an executable proof origin")?;
+        if !std::ptr::eq(origin.bytes, receipts.bytes) || !std::ptr::eq(prepared.readonly, receipts.image) {
+            return Err("guarded receipts were bound to a different proof image or mapping".into());
+        }
+        let contract = if prepared.frame.is_some() { FrameContract::AbiPrivateLocals } else { FrameContract::StrictFlatMemory };
+        let claims = receipts.bound.guarded_calls(prepared.function(), &origin.provenance, origin.abi, contract)?;
+        if claims.is_empty() { return Ok((prepared, None)); }
+
+        let PreparedFunction { function, frame, readonly, ordinary_ram, origin, .. } = prepared;
+        let mut origin = origin.ok_or("missing executable proof origin")?;
+        let mut function = function.into_owned();
+        let fresh = function.params.iter().chain(function.blocks.iter().flat_map(|b| {
+            b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
+        })).map(|v| u64::from(v.id.0) + 1).max().unwrap_or(0);
+        let mut calls = BTreeMap::new();
+        for (fresh, (site, claim)) in (fresh..).zip(claims) {
+            let width = claim.scoped.width().ok_or("invalid guarded receipt width")?;
+            let value::RemainderObligations::EntryDivisorAtLeast { min } = claim.scoped.obligations
+                else { return Err("invalid guarded receipt premise".into()); };
+            let id = ValueId(u32::try_from(fresh).map_err(|_| "receipt SSA identifier space exhausted")?);
+            function.blocks[site.0 as usize].insts.push(Inst {
+                results: vec![Binding { id, width }],
+                op: Op::ReadReg(RegId(claim.divisor), width),
+                args: Vec::new(),
+            });
+            calls.insert(site, GuardedCall { divisor: Operand::Value(id), result: RegId(claim.register), width, minimum: min });
+        }
+        let mut prepared = PreparedFunction::new(Cow::Owned(function), readonly, frame.is_some().then_some(origin.abi), ordinary_ram)?;
+        let subject = Arc::new(());
+        origin.guarded_subject = Some(subject.clone());
+        prepared.origin = Some(origin);
+        Ok((prepared, Some(Self { subject, calls })))
+    }
+
+    pub fn calls(&self) -> &BTreeMap<BlockId, GuardedCall> { &self.calls }
+
+    pub fn for_subject(&self, prepared: &PreparedFunction<'_, '_>) -> Result<&BTreeMap<BlockId, GuardedCall>, String> {
+        let origin = prepared.origin.as_deref().and_then(|origin| origin.guarded_subject.as_ref());
+        if !origin.is_some_and(|origin| Arc::ptr_eq(origin, &self.subject)) {
+            return Err("guarded relations do not match the executable proof subject".into());
+        }
+        Ok(&self.calls)
+    }
 }
 
 /// Canonical IR for proof use, retaining the very ranges passed to discovery.
@@ -226,13 +301,18 @@ impl<'a, 'i> CheckDiscovery<'a, 'i> {
         // Check can observe registers outside the ABI result set, at any block.
         let module = prepare_module_with_observation(&self.body, abi, frame, IrView::Canonical, bound, support, true)?;
         let source = module.provenance.get(&entry).cloned().ok_or("missing proof provenance")?;
-        let (proof, log) = if frame == FrameContract::AbiPrivateLocals {
+        let (mut proof, log) = if frame == FrameContract::AbiPrivateLocals {
             module.into_check_function(entry, abi, limit, self.image)?
         } else {
             let mut functions = module.functions.into_owned();
             let function = functions.remove(&entry).ok_or("prepared module lost the function")?;
             (PreparedFunction::new(Cow::Owned(function), self.image, None, ordinary_ram)?, module.summary)
         };
+        if validated.is_some() {
+            proof.origin = Some(Box::new(ProofOrigin {
+                bytes: self.bytes, abi, provenance: source.clone(), guarded_subject: None,
+            }));
+        }
         Ok((proof, source, log))
     }
 }
@@ -387,7 +467,7 @@ impl<'m> PreparedModule<'m> {
             Cow::Borrowed(functions) => functions.get(&entry).cloned(),
             Cow::Owned(mut functions) => functions.remove(&entry),
         }.ok_or("prepared module lost the function")?;
-        Ok((PreparedFunction { function: Cow::Owned(function), facts, frame: Some(frame), readonly, ordinary_ram: true }, self.summary))
+        Ok((PreparedFunction { function: Cow::Owned(function), facts, frame: Some(frame), readonly, ordinary_ram: true, origin: None }, self.summary))
     }
 }
 

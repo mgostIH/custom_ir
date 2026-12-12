@@ -24,8 +24,11 @@ impl Default for Budget {
 }
 
 /// Only an exact feasible projection with an UNSAT alternative can produce these facts.
-pub struct Proofs<'i> {
+pub struct Proofs<'i, 'abi> {
     subject: SubjectIdentity<'i>,
+    provenance: Provenance,
+    abi: &'abi Abi<'abi>,
+    context: Option<ContextId>,
     branches: Vec<(BlockId, bool)>,
     constants: BTreeMap<ValueId, Bits>,
 }
@@ -42,33 +45,51 @@ pub struct PrunedBranch {
     pub dead_target_source: Option<Address>,
 }
 
-impl Proofs<'_> {
+/// Inputs required to consume a detached pruning plan.
+#[derive(Clone, Copy)]
+pub struct Contract<'a, 'i> {
+    pub readonly: &'a ReadOnlyImage<'i>,
+    /// The same ABI object passed to [`plan`].
+    pub abi: &'a Abi<'a>,
+    pub context: Option<ContextId>,
+    pub frame: FrameContract,
+    pub ordinary_ram: bool,
+}
+
+impl Proofs<'_, '_> {
     pub fn changes_cfg(&self) -> bool { !self.branches.is_empty() }
     pub fn has_constants(&self) -> bool { !self.constants.is_empty() }
 
     fn check_subject(
-        &self, function: &Function, readonly: &ReadOnlyImage<'_>, private_stack: Option<&Abi<'_>>, ordinary_ram: bool,
+        &self, function: &Function, provenance: &Provenance, contract: Contract<'_, '_>,
     ) -> Result<(), String> {
-        self.subject.check(function, readonly, ordinary_ram)?;
-        let frame = private_stack.map(|abi| ir_analysis::frame::recover(function, abi)).transpose()?;
+        self.subject.check(function, contract.readonly, contract.ordinary_ram)?;
+        if self.provenance != *provenance {
+            return Err("proof subject does not match the provenance".into());
+        }
+        if self.context != contract.context || !std::ptr::eq(self.abi, contract.abi) {
+            return Err("proof subject does not match the ABI or entry context".into());
+        }
+        let frame = matches!(contract.frame, FrameContract::AbiPrivateLocals)
+            .then(|| frame::recover(function, contract.abi)).transpose()?;
         self.subject.check_frame(frame.as_ref())
     }
 
-    /// Extract presentation constants without mutating the checked body.
+    /// Extract presentation constants only under the body, provenance and
+    /// contract that established them, without mutating the body.
     pub fn into_constants(
-        self, function: &Function, readonly: &ReadOnlyImage<'_>, private_stack: Option<&Abi<'_>>, ordinary_ram: bool,
+        self, function: &Function, provenance: &Provenance, contract: Contract<'_, '_>,
     ) -> Result<BTreeMap<ValueId, Bits>, String> {
-        self.check_subject(function, readonly, private_stack, ordinary_ram)?;
+        self.check_subject(function, provenance, contract)?;
         Ok(self.constants)
     }
 
-    /// Apply to the same body that generated these proofs. Keep SSA IDs intact and
-    /// remap every surviving site; only edges from removed predecessors disappear.
+    /// Apply only to the same body, provenance and contract that generated these
+    /// proofs. Keep SSA IDs intact and remap every surviving site.
     pub fn apply(
-        self, function: &mut Function, provenance: &mut Provenance, readonly: &ReadOnlyImage<'_>,
-        private_stack: Option<&Abi<'_>>, ordinary_ram: bool,
+        self, function: &mut Function, provenance: &mut Provenance, contract: Contract<'_, '_>,
     ) -> Result<AppliedProofs, String> {
-        self.check_subject(function, readonly, private_stack, ordinary_ram)?;
+        self.check_subject(function, provenance, contract)?;
         if self.branches.is_empty() {
             return Ok(AppliedProofs { branches: Vec::new(), constants: self.constants });
         }
@@ -146,7 +167,9 @@ fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<Option<B
 /// particular use: the renderer may inline it into any use.
 /// An optional machine context permits strict-memory return recovery for this
 /// body. It does not grant private memory assumptions to the projection.
-pub fn plan<'i>(scope: &Scope<'_, 'i>, abi: &Abi<'_>, sites: usize, context: Option<ContextId>) -> Result<Proofs<'i>, String> {
+pub fn plan<'i, 'abi>(
+    scope: &Scope<'_, 'i>, provenance: &Provenance, abi: &'abi Abi<'abi>, sites: usize, context: Option<ContextId>,
+) -> Result<Proofs<'i, 'abi>, String> {
     if scope.guarded_calls.is_some() || scope.receipt_projection {
         return Err("pruning does not admit scoped call relations or receipt-only projections".into());
     }
@@ -157,7 +180,8 @@ pub fn plan<'i>(scope: &Scope<'_, 'i>, abi: &Abi<'_>, sites: usize, context: Opt
         Some(_) | None => None,
     };
     let returns = scope.frame().or(strict_returns.as_ref());
-    let mut proofs = Proofs { subject: scope.identity(), branches: Vec::new(), constants: BTreeMap::new() };
+    let mut proofs = Proofs { subject: scope.identity(), provenance: provenance.clone(), abi, context,
+        branches: Vec::new(), constants: BTreeMap::new() };
     let synthetic_bailout = |reason| match reason {
         TrapReason::Unimplemented | TrapReason::FpControlState
         | TrapReason::FpSubnormal | TrapReason::FpRoundingMode => true,
@@ -225,41 +249,110 @@ pub fn plan<'i>(scope: &Scope<'_, 'i>, abi: &Abi<'_>, sites: usize, context: Opt
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
+    use std::{borrow::Cow, sync::Arc};
 
     use ir_analysis::view::PreparedFunction;
-    use ir_core::text::parse;
+    use ir_core::{provenance::SourceInst, text::parse};
 
     use super::*;
 
     #[test]
     fn detached_plan_requires_its_original_body_and_contract() -> Result<(), String> {
-        let f = parse("fn @subject(%x: bv8) -> bv8 {
+        let f = parse("fn @subject(%x: bv8) -> bv1 {
             entry:
                 %next: bv8 = add %x, 1:bv8
                 %p: bv8 = mul %x, %next
                 %odd: bv1 = trunc[bv1] %p
                 br_if %odd, dead, live
-            dead: ret 1:bv8
-            live: ret %x
+            dead: ret 1:bv1
+            live: ret %odd
         }")?;
         let image = ReadOnlyImage::new(&[])?;
         let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
         let scope = Scope::new(&prepared, Limits::default());
-        let proof = || plan(&scope, &arch_gba::AAPCS, 8, None);
-        let mut src = Provenance::new();
+        let abi = &arch_gba::AAPCS;
+        let contract = Contract { readonly: &image, abi, context: None, frame: FrameContract::StrictFlatMemory,
+            ordinary_ram: false };
+        let site = Site::Term(BlockId(0));
+        let source = Address { context: arch_gba::ARM, pc: 0x1000 };
+        let src = Provenance::from([(site, Arc::from([SourceInst { address: source, bytes: Box::new([0x10]) }]))]);
+        let proof = || plan(&scope, &src, abi, 8, None);
+        let mut applied_src = src.clone();
         let mut different = Function { name: "other".into(), ..f.clone() };
-        assert!(proof()?.apply(&mut different, &mut src, &image, None, false).is_err());
+        assert!(proof()?.apply(&mut different, &mut applied_src, contract).is_err());
         let mut mutated = f.clone();
         mutated.blocks[0].insts[0].args[1] = Operand::Imm(Bits::from_u64(ir_core::ast::Width::B8, 2));
-        assert!(proof()?.apply(&mut mutated, &mut src, &image, None, false).is_err());
+        assert!(proof()?.apply(&mut mutated, &mut applied_src, contract).is_err());
         assert!(matches!(mutated.blocks[0].term, Term::BranchIf { .. }));
         let mut matching = f.clone();
-        assert!(proof()?.apply(&mut matching, &mut src, &image, None, true).is_err());
-        let applied = proof()?.apply(&mut matching, &mut src, &image, None, false)?;
+        let wrong_memory = Contract { ordinary_ram: true, ..contract };
+        assert!(proof()?.apply(&mut matching, &mut applied_src, wrong_memory).is_err());
+        let mut stale = src.clone();
+        Arc::make_mut(stale.get_mut(&site).ok_or("missing source site")?)[0].bytes[0] = 0x11;
+        let stale_before = stale.clone();
+        assert_eq!(proof()?.apply(&mut matching, &mut stale, contract).err().as_deref(),
+            Some("proof subject does not match the provenance"));
+        assert_eq!(matching, f);
+        assert_eq!(stale, stale_before);
+        assert_eq!(proof()?.into_constants(&f, &stale, contract).err().as_deref(),
+            Some("proof subject does not match the provenance"));
+        assert!(!proof()?.into_constants(&f, &src, contract)?.is_empty());
+        let applied = proof()?.apply(&mut matching, &mut applied_src, contract)?;
         assert!(matches!(matching.blocks[0].term, Term::Jump(_)));
         assert_eq!(applied.branches[0].original_dead_target, BlockId(1));
+        assert_eq!(applied.branches[0].source, Some(source));
         ir_core::verify::verify(&matching)?;
+        Ok(())
+    }
+
+    #[test]
+    fn detached_strict_machine_return_plan_requires_its_abi_and_context() -> Result<(), String> {
+        let f = parse("fn @leaf(%x: bv32) -> () { entry:
+            %y: bv32 = add %x, 1:bv32
+            %p: bv32 = mul %x, %y
+            %odd: bv1 = trunc[bv1] %p
+            br_if %odd, dead, alive
+          dead:
+            trap_exit[42]
+          alive:
+            %result: bv32 = zext[bv32] %odd
+            write_reg[0, bv32] %result
+            %lr: bv32 = read_reg[14, bv32]
+            indirect_jump 0:bv32, %lr
+        }")?;
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+        let scope = Scope::new(&prepared, Limits::default());
+        let abi = &Abi {
+            return_address: arch_common::ReturnAddress::Link {
+                reg: ir_core::ast::RegId(14), contexts: &[arch_gba::ARM],
+            },
+            ..arch_gba::AAPCS
+        };
+        let context = Some(arch_gba::ARM);
+        let contract = Contract { readonly: &image, abi, context, frame: FrameContract::StrictFlatMemory,
+            ordinary_ram: false };
+        let src = Provenance::new();
+        let proof = || plan(&scope, &src, abi, 8, context);
+        let probe = proof()?;
+        assert!(probe.changes_cfg() && probe.has_constants());
+        let wrong_abi = Abi { return_address: arch_common::ReturnAddress::None, ..*abi };
+        for (admission_abi, admission_context) in [(&wrong_abi, context), (abi, Some(arch_gba::THUMB))] {
+            let rejected = plan(&scope, &src, admission_abi, 8, admission_context)?;
+            assert!(!rejected.changes_cfg() && !rejected.has_constants());
+        }
+        let copied_abi = *abi;
+        for (replay_abi, replay_context) in [(&wrong_abi, context), (&copied_abi, context), (abi, Some(arch_gba::THUMB)), (abi, None)] {
+            let mut matching = f.clone();
+            let mut provenance = src.clone();
+            let mismatch = Some("proof subject does not match the ABI or entry context");
+            let replay = Contract { abi: replay_abi, context: replay_context, ..contract };
+            assert_eq!(proof()?.apply(&mut matching, &mut provenance, replay).err().as_deref(), mismatch);
+            assert_eq!(matching, f);
+            assert_eq!(provenance, src);
+            assert_eq!(proof()?.into_constants(&f, &src, replay).err().as_deref(), mismatch);
+        }
+        assert!(!probe.into_constants(&f, &src, contract)?.is_empty());
         Ok(())
     }
 }

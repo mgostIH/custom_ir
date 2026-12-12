@@ -309,13 +309,29 @@ pub(crate) fn encode_site<'a>(
     encode_scope(scope, Target { block, before, outputs, bypass: false, selected_register: None }, coupled_ram, resume)
 }
 
-/// Project the selected observation, or all normal and unresolved exits whose
-/// prefixes avoid its block. Keep the selected register in both entry states.
+/// Project the selected observation, or returns whose prefixes avoid its block.
+/// A proved machine return is a possible (not replay-certified) bypass; other
+/// unresolved transfers in the bypass CFG are reported separately as losses.
+/// Keep the selected register in both entry states.
 pub(crate) fn encode_dependence<'a>(
     scope: &Scope<'a, '_>, at: BlockId, outputs: &[&Operand], bypass: bool, selected_register: Option<(RegId, Width)>,
     resume: Option<(Solver, QueryBudget<'a>)>,
 ) -> Result<Encode<'a>, String> {
     encode_scope(scope, Target { block: at, before: None, outputs, bypass, selected_register }, true, resume)
+}
+
+/// Exits that do not establish either a normal return or the end of execution.
+pub(crate) fn unresolved_exit(term: &Term) -> Option<Cause> {
+    match term {
+        Term::Call { .. } => Some(Cause::Call),
+        Term::IndirectJump { .. } => Some(Cause::IndirectExit),
+        Term::TrapExit(reason) if !matches!(reason, TrapReason::Arch(_)) => Some(Cause::Event),
+        Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => None,
+    }
+}
+
+pub(crate) fn machine_return(frame: Option<&Frame>, block: BlockId) -> bool {
+    frame.is_some_and(|frame| frame.machine_returns.contains_key(&block))
 }
 
 fn encode_scope<'a>(
@@ -406,7 +422,7 @@ fn build<'a>(
         target.prefix(BlockId(index as u32), body).iter().any(traps_by_literal_mode)
     }).collect();
     let plan = cfg::Plan::new(f, at, limits.max_blocks, &traps, target.bypass)?;
-    if target.before.is_none() && (!facts.reachable(at) || target.outputs.iter().any(|arg| facts.operand(at, arg).is_none())) {
+    if !target.bypass && target.before.is_none() && (!facts.reachable(at) || target.outputs.iter().any(|arg| facts.operand(at, arg).is_none())) {
         return Err(Stop::Unsupported);
     }
     let frame = frame.filter(|f| f.contract() == FrameContract::AbiPrivateLocals);
@@ -493,7 +509,7 @@ fn build<'a>(
         let never = enc.s.ff();
         return enc.finish(f, facts, target, never);
     }
-    enc.lower(f, facts, target, &plan, &needed, guarded_calls)
+    enc.lower(inputs, target, &plan, &needed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -769,13 +785,12 @@ impl<'b> Encoder<'_, '_, 'b> {
 
     fn lower(
         mut self,
-        f: &Function,
-        facts: &ValueAnalysis,
+        inputs: Inputs<'_, '_>,
         target: &Target<'_>,
         plan: &cfg::Plan<'_>,
         needed: &Slice,
-        guarded_calls: Option<&BTreeMap<BlockId, GuardedCall>>,
     ) -> ResultOf<Projection<'b>> {
+        let Inputs { function: f, facts, frame, guarded_calls, .. } = inputs;
         let at = target.block;
         let mut exits: Vec<Option<Exit>> = (0..f.blocks.len()).map(|_| None).collect();
         let mut bypass = self.s.ff();
@@ -839,13 +854,12 @@ impl<'b> Encoder<'_, '_, 'b> {
                 continue;
             }
             if target.bypass && cfg::ends_bypass(&body.term) {
-                match body.term {
-                    Term::Call { .. } => self.lose(reach, Site::Term(id), Cause::Call),
-                    Term::IndirectJump { .. } => self.lose(reach, Site::Term(id), Cause::IndirectExit),
-                    Term::TrapExit(_) => self.lose(reach, Site::Term(id), Cause::Event),
-                    Term::Return(_) | Term::Jump(_) | Term::BranchIf { .. } => {}
+                if let Some(cause) = unresolved_exit(&body.term) {
+                    self.lose(reach, Site::Term(id), cause);
                 }
-                bypass = self.s.or2(bypass, reach);
+                if matches!(body.term, Term::Return(_)) || machine_return(frame, id) {
+                    bypass = self.s.or2(bypass, reach);
+                }
                 continue;
             }
             // Completion and abstract facts filter executions, but never choose

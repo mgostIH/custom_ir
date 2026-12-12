@@ -87,7 +87,7 @@ match unless --allow-sha1-mismatch is set.
 Queries and filters:";
 
 /// Run the CLI on `args` (without the program name). Exit status: 0 on success;
-/// 1 on an error or (for `verify`/`check`) a counterexample; 2 on a `verify`/`check`
+/// 1 on an error or (for `opt`/`verify`/`check`) a counterexample; 2 on a `verify`/`check`
 /// error, and for `check` an unknown query.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter();
@@ -111,7 +111,11 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some((Some("eval"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("eval"), _)) => finish("eval", strings(rest).and_then(|args| stdout(|out| eval::run(args, out)))),
         Some((Some("opt"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
-        Some((Some("opt"), _)) => finish("opt", strings(rest).and_then(|args| stdout(|out| opt::run(args, out)))),
+        Some((Some("opt"), _)) => {
+            let result = strings(rest).and_then(|args|
+                CliOutput::run_to_verdict(io::stdout().lock(), |out| opt::run(args, out)));
+            finish("opt", result.and_then(opt::Outcome::into_result))
+        }
         Some((Some("trace-audit"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("trace-audit"), _)) => match strings(rest).and_then(|args|
             CliOutput::run_to_verdict(io::stdout().lock(), |out| trace_audit::run(args, out))) {
