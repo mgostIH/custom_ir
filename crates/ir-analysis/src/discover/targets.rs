@@ -731,6 +731,7 @@ impl<'f> Query<'_, 'f, '_> {
                     enumerate(fact, &mut self.budget)
                 };
                 if bounded.exhaustive {
+                    bounded.depends_on_memory |= computed.depends_on_memory;
                     bounded.rank_cover(&computed);
                     return Rc::new(bounded);
                 }
@@ -812,6 +813,14 @@ impl<'f> Query<'_, 'f, '_> {
                         });
                         work > self.budget
                     };
+                    // Try a bounded slice before spending the budget on an incomplete product.
+                    if let Some((fact, slice)) = constraint.bound.zip(constraint.distinct)
+                        && out.can_fallback_to_slice(over_budget())
+                        && let Some((lo, hi)) = slice.bound.unsigned()
+                        && hi - lo < MAX_CELLS.min(self.budget) as u64
+                    {
+                        return self.enumerate_slice(fact, slice);
+                    }
                     // This product cannot reach the cell cap. If its tuple
                     // walk cannot finish, leave work for the finite address fact.
                     if projection == Projection::LoadAddress
@@ -834,14 +843,6 @@ impl<'f> Query<'_, 'f, '_> {
                         })
                     {
                         return Values { exhaustive: false, truncated: true, ..out };
-                    }
-                    // Try a bounded slice before spending the budget on an incomplete product.
-                    if let Some((fact, slice)) = constraint.bound.zip(constraint.distinct)
-                        && out.can_fallback_to_slice(over_budget())
-                        && let Some((lo, hi)) = slice.bound.unsigned()
-                        && hi - lo < MAX_CELLS.min(self.budget) as u64
-                    {
-                        return self.enumerate_slice(fact, slice);
                     }
                     let range = bound.unwrap_or_else(|| AbsVal::top(inst.results[result].width)).unsigned();
                     let mut product = Product { inst, result, bound, range, tuple: [AbsVal::top(Width::B1); 3] };
@@ -972,7 +973,11 @@ impl<'f> Query<'_, 'f, '_> {
         // A complete boolean cover can prove the address set without
         // reading the predicate; each possible arm still needs a cover.
         let address_cover = projection == Projection::LoadAddress && self.defs.width(&args[0]) == Width::B1;
-        if !address_cover { out.merge_status(&condition); }
+        if address_cover {
+            out.depends_on_memory |= condition.depends_on_memory;
+        } else {
+            out.merge_status(&condition);
+        }
         let mut values = BTreeSet::new();
         for (predicate, bit) in condition.cases(true) {
             let arm = self.eval_bounded(&args[if bit == 0 { 2 } else { 1 }], depth, projection, scope,
@@ -1533,6 +1538,30 @@ mod tests {
             assert_eq!(found.targets.first(), Some(&Address { context: ContextId(0), pc: 200 }));
             complete(found, &[(0, 100), (0, 200)]);
         }
+    }
+
+    #[test]
+    fn address_slice_keeps_memory_backed_target_first() {
+        let text = "fn @f(%i: bv1, %x: bv11) -> () {
+        entry:
+            %input: bv32 = zext[bv32] %i
+            %slot: bv32 = add 256:bv32, %input
+            %selector: bv8 = read_mem[bv8, le, align=1] %slot
+            %p: bv1 = extract[0, bv1] %selector
+            %base: bv12 = select %p, 2050:bv12, 0:bv12
+            %offset: bv12 = zext[bv12] %x
+            %sum: bv12 = add %base, %offset
+            %bit: bv1 = extract[11, bv1] %sum
+            %index: bv32 = zext[bv32] %bit
+            %off: bv32 = shl %index, 2:bv32
+            %addr: bv32 = add 4096:bv32, %off
+            %pc: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %pc
+        }";
+        let words = [100u32, 200].map(u32::to_le_bytes).concat();
+        let found = query(text, &[(256, &[1]), (4096, &words)]);
+        assert_eq!(found.targets.first(), Some(&Address { context: ContextId(0), pc: 200 }));
+        complete(found, &[(0, 100), (0, 200)]);
     }
 
     #[test]
