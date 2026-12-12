@@ -840,6 +840,25 @@ impl<'f, 'i> Query<'_, 'f, 'i> {
         image.get(usize::try_from(lo - base).ok()?..=usize::try_from(last - base).ok()?)
     }
 
+    fn immutable_cover_readable(&self, load: ValueId, lo: u64, hi: u64, bytes: u64, align: u64) -> bool {
+        let Some(last) = hi.checked_add(bytes - 1) else { return false };
+        if self.table_extent.is_some_and(|(id, _, end)| id == load && last >= end) {
+            return false;
+        }
+        let ranges = self.image.ranges();
+        let mut ranges = ranges[ranges.partition_point(|&(base, _)| base <= lo).saturating_sub(1)..].iter();
+        let mut range = ranges.next();
+        for addr in (lo..=hi).step_by(align as usize) {
+            while range.is_some_and(|&(base, image)| addr >= base && addr - base >= image.len() as u64) {
+                range = ranges.next();
+            }
+            if !range.is_some_and(|&(base, image)| addr >= base && addr - base + bytes <= image.len() as u64) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn load_byte_cover(
         &mut self, inst: &Inst, access: Access, depth: usize, projection: Projection, scope: Scope<'_, 'f>,
     ) -> Option<Rc<Values>> {
@@ -862,16 +881,28 @@ impl<'f, 'i> Query<'_, 'f, 'i> {
         // A byte selector can collapse a large address cover to at most
         // 256 distinct indices. Scan only fully immutable spans without
         // materializing the intermediate addresses or exceeding the work cap.
-        // A partition may prove a much smaller address set than the block fact.
-        if scope.assumptions.is_some() && self.eval(address, depth, Projection::LoadAddress, scope).exhaustive {
-            return None;
-        }
-        self.budget = self.budget.checked_sub(bytes.len())?;
-        let mut present = [false; 256];
+        // A cheap precise projection can avoid the scan entirely. Protect
+        // both the scan and work for its consumers from an oversized probe.
+        let scan_cost = bytes.len();
+        let held = self.budget - (self.budget - scan_cost).min(MAX_CELLS);
+        self.budget -= held;
+        let probe = self.eval(address, depth, Projection::LoadAddress, scope);
+        self.budget += held;
+        if probe.exhaustive { return None; }
+        self.budget -= scan_cost;
+        let mut ranks = [None; 256];
         for &byte in bytes {
-            present[usize::from(byte)] = true;
+            ranks[usize::from(byte)] = Some(Speculative);
         }
-        let values = present.into_iter().zip(0_u64..).filter_map(|(seen, byte)| seen.then_some((Backed, byte))).collect();
+        for &(rank, addr) in &probe.values {
+            if rank != Backed { break; }
+            if (lo..=hi).contains(&addr) {
+                ranks[usize::from(bytes[(addr - lo) as usize])] = Some(Backed);
+            }
+        }
+        let mut values: Vec<_> = ranks.into_iter().zip(0_u64..)
+            .filter_map(|(rank, byte)| rank.map(|rank| (rank, byte))).collect();
+        values.sort_unstable();
         let raw = Rc::new(Values { values, exhaustive: true, depends_on_memory: true, ..Values::default() });
         self.byte_covers.insert(key, Rc::clone(&raw));
         Some(raw)
@@ -896,8 +927,12 @@ impl<'f, 'i> Query<'_, 'f, 'i> {
             if !bytes.is_power_of_two() || !align.is_power_of_two() || zero & (align - 1) != align - 1 {
                 return None;
             }
-            self.immutable_span(key.1, lo, hi, bytes)?;
-            Some(((hi - lo + 1) as usize * (MAX_WORK / MAX_CELLS)).min(self.budget / 2))
+            let slots = ((hi - lo) / align + 1) as usize;
+            let available = self.budget / 2;
+            if slots * 2 > available || !self.immutable_cover_readable(key.1, lo, hi, bytes, align) {
+                return None;
+            }
+            Some((slots * (MAX_WORK / MAX_CELLS)).min(available))
         }).unwrap_or(0);
         self.budget -= reserve;
         let mut addresses = self.eval(address, depth, Projection::LoadAddress, scope);
@@ -1142,6 +1177,10 @@ mod tests {
     use super::*;
 
     fn query(text: &str, ranges: &[(u64, &[u8])]) -> TargetSet {
+        query_with_budget(text, ranges, MAX_WORK)
+    }
+
+    fn query_with_budget(text: &str, ranges: &[(u64, &[u8])], budget: usize) -> TargetSet {
         let f = ir_core::text::parse(text).expect("parse target fixture");
         let facts = crate::value::analyze(&f).expect("analyze target fixture");
         let image = ReadOnlyImage::new(ranges).expect("valid image ranges");
@@ -1149,7 +1188,11 @@ mod tests {
             let Term::IndirectJump { context, target } = &b.term else { return None };
             Some((i, context, target))
         }).expect("indirect jump in fixture");
-        Definitions::new(&f).targets(&facts, BlockId(index as u32), &image, context, target, None)
+        Query {
+            facts: &facts, image: &image, defs: &Definitions::new(&f), memo: HashMap::new(),
+            loads: HashMap::new(), byte_covers: HashMap::new(), next_case: 0, budget,
+            results: Vec::new(), table_extent: None,
+        }.targets(BlockId(index as u32), context, target)
     }
 
     fn addresses(pairs: &[(u32, u64)]) -> BTreeSet<Address> {
@@ -1519,6 +1562,121 @@ mod tests {
         let found = query(text, &[(4096, &words[..4]), (4104, &words[8..])]);
         assert_targets(&found, &[(0, 100), (0, 300)]);
         assert!(!found.exhaustive && found.missing_memory && !found.truncated);
+    }
+
+    #[test]
+    fn precise_byte_addresses_exclude_interior_bytes_without_partitioning() {
+        for end in [6143, 8192] {
+            let text = format!("fn @f(%c: bv1) -> () {{
+            entry:
+                %slot: bv32 = select %c, 4096:bv32, {end}:bv32
+                %byte: bv8 = read_mem[bv8, le, align=1] %slot
+                %index: bv32 = zext[bv32] %byte
+                %addr: bv32 = add 16384:bv32, %index
+                %target: bv8 = read_mem[bv8, le, align=1] %addr
+                %pc: bv32 = zext[bv32] %target
+                indirect_jump 0:bv32, %pc
+            }}");
+            let mut selectors = vec![255; end - 4096 + 1];
+            selectors[0] = 0;
+            selectors[end - 4096] = 1;
+            complete(query(&text, &[(4096, &selectors), (16384, &[100, 200])]), &[(0, 100), (0, 200)]);
+        }
+    }
+
+    #[test]
+    fn partition_probe_leaves_work_for_large_byte_scan() {
+        let text = "fn @f(%i: bv32, %c: bv1) -> () {
+        entry:
+            %valid: bv1 = ult %i, 6144:bv32
+            br_if %valid, dispatch, stop
+        dispatch:
+            %slot: bv32 = add 4096:bv32, %i
+            %byte: bv8 = read_mem[bv8, le, align=1] %slot
+            %index: bv32 = zext[bv32] %byte
+            %addr: bv32 = add 16384:bv32, %index
+            %target: bv8 = read_mem[bv8, le, align=1] %addr
+            %loaded: bv32 = zext[bv32] %target
+            %pc: bv32 = select %c, %loaded, 300:bv32
+            %ctx: bv32 = zext[bv32] %c
+            indirect_jump %ctx, %pc
+        stop:
+            ret
+        }";
+        let mut selectors = [0; 6144];
+        selectors[6143] = 1;
+        complete(query(text, &[(4096, &selectors), (16384, &[100, 200])]), &[(0, 300), (1, 100), (1, 200)]);
+    }
+
+    #[test]
+    fn byte_scan_ranks_witnessed_destination_before_unobserved_destination() {
+        let text = "fn @f(%i: bv32, %p: bv1) -> () {
+        entry:
+            %valid: bv1 = ult %i, 2048:bv32
+            br_if %valid, dispatch, stop
+        dispatch:
+            %pick: bv32 = zext[bv32] %p
+            %predaddr: bv32 = add 256:bv32, %pick
+            %pred: bv8 = read_mem[bv8, le, align=1] %predaddr
+            %bit: bv1 = extract[0, bv1] %pred
+            %wide: bv32 = add 4096:bv32, %i
+            %slot: bv32 = select %bit, 6143:bv32, %wide
+            %byte: bv8 = read_mem[bv8, le, align=1] %slot
+            %idx: bv32 = zext[bv32] %byte
+            %addr: bv32 = add 8192:bv32, %idx
+            %value: bv8 = read_mem[bv8, le, align=1] %addr
+            %pc: bv32 = zext[bv32] %value
+            indirect_jump 0:bv32, %pc
+        stop:
+            ret
+        }";
+        let mut selectors = [0; 2048];
+        selectors[2047] = 1;
+        let found = query(text, &[(256, &[1]), (4096, &selectors), (8192, &[100, 200])]);
+        assert_eq!(found.targets, [Address { context: ContextId(0), pc: 200 }, Address { context: ContextId(0), pc: 100 }]);
+        complete(found, &[(0, 200), (0, 100)]);
+    }
+
+    #[test]
+    fn underfunded_load_cover_leaves_budget_for_exact_evaluation() {
+        let text = "fn @f(%x: bv5, %y: bv5, %c: bv1) -> () {
+        entry:
+            %lhs: bv32 = zext[bv32] %x
+            %rhs: bv32 = zext[bv32] %y
+            %shifted: bv32 = add 961:bv32, %rhs
+            %selected: bv32 = select %c, %rhs, %shifted
+            %addr: bv32 = add %lhs, %selected
+            %byte: bv8 = read_mem[bv8, le, align=1] %addr
+            %pc: bv32 = zext[bv32] %byte
+            indirect_jump 0:bv32, %pc
+        }";
+        let mut words = [255; 1024];
+        words[..63].fill(100);
+        words[961..].fill(200);
+        complete(query_with_budget(text, &[(0, &words)], 3750), &[(0, 100), (0, 200)]);
+    }
+
+    #[test]
+    fn guarded_load_address_cover_accepts_adjacent_image_ranges() {
+        let text = "fn @f(%x: bv10, %y: bv10) -> () {
+        entry:
+            %lhs: bv32 = zext[bv32] %x
+            %rhs: bv32 = zext[bv32] %y
+            %idx: bv32 = mul %lhs, %rhs
+            %valid: bv1 = ult %idx, 12:bv32
+            br_if %valid, dispatch, stop
+        dispatch:
+            %off: bv32 = shl %idx, 2:bv32
+            %addr: bv32 = add 4096:bv32, %off
+            %word: bv32 = read_mem[bv32, le, align=4] %addr
+            %pc: bv32 = add %word, 1:bv32
+            indirect_jump 0:bv32, %pc
+        stop:
+            ret
+        }";
+        let words: Vec<_> = (100..112u32).flat_map(u32::to_le_bytes).collect();
+        let expected: Vec<_> = (101..113).map(|pc| (0, pc)).collect();
+        complete(query(text, &[(4096, &words[..24]), (4120, &words[24..])]), &expected);
     }
 
     #[test]
