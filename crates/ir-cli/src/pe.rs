@@ -495,6 +495,7 @@ impl Executable {
         let mut entry_end = None;
         // A tail does not make its destination a vtable root. Validate a
         // bounded chain only until an ABI return, an image root or an eager IAT.
+        // A receiver-dependent tail is admissible only as the entry's own body.
         for _ in 0..4 {
             let rva = self.rva(pc)?;
             let section = self.backed_code(rva)?;
@@ -510,11 +511,14 @@ impl Executable {
                 limit = limit.min(self.rva(root.pc)?);
             }
             let (end, exit) = arch_x86::win64_leaf(self.backed(boundary, limit - boundary)?, self.base + u64::from(boundary), pc)?;
-            entry_end.get_or_insert(end);
             match exit {
-                LeafExit::Return => return entry_end,
-                LeafExit::Tail(target) => pc = target,
-                LeafExit::ImportSlot(slot) => return self.eager_binding(slot).and(entry_end),
+                LeafExit::Return => return entry_end.or(Some(end)),
+                LeafExit::Tail(target) => {
+                    entry_end.get_or_insert(end);
+                    pc = target;
+                }
+                LeafExit::ImportSlot(slot) => return self.eager_binding(slot).map(|_| entry_end.unwrap_or(end)),
+                LeafExit::VirtualTail => return entry_end.is_none().then_some(end),
             }
         }
         None
@@ -1346,6 +1350,53 @@ mod tests {
         let site = |offset| at(image.base, ENTRY_RVA + offset);
         assert_eq!(image.leaf_end(site(0x10)), Some(site(0x16).pc));
         assert_eq!(image.leaf_end(site(0x20)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn virtual_leaf_lifts_within_its_extent_without_resolving_the_tail() -> Result<(), String> {
+        use ir_analysis::discover::{Diagnostic, DiagnosticKind, Limits, Tails, discover_scoped};
+        use ir_core::ast::Term;
+        use pe_fixture::{CODE, Export, ExportTarget, PeBuilder};
+
+        let mut builder = PeBuilder::new(false);
+        builder.exports = vec![Export { ordinal: 1, name: None, target: ExportTarget::Code(ENTRY_RVA + 0x25) }];
+        let mut text = vec![0xcc; 0x40];
+        let thunk = [0x48, 0x8b, 0x01, 0x48, 0xff, 0x60, 0x18]; // mov rax,[rcx]; jmp [rax+24]
+        text[0x10..0x17].copy_from_slice(&thunk);
+        text[0x20..0x27].copy_from_slice(&thunk); // indirect jump straddles the export
+        text[0x30..0x32].copy_from_slice(&[0xeb, 0xde]); // direct backward tail to the thunk
+        text[0x39..0x3b].copy_from_slice(&[0xeb, 0x05]); // direct tail outside backed code
+        builder.section(".text", ENTRY_RVA, text.len() as u32, CODE, text);
+        let mut image = Executable::load(&builder.build(), None)?;
+        image.track_leaf_boundaries();
+        let site = |offset| at(image.base, ENTRY_RVA + offset);
+        let root = site(0x10);
+        let end = image.leaf_end(root).ok_or("virtual leaf was refused")?;
+        assert_eq!(end, site(0x17).pc);
+        for offset in [0x11, 0x20, 0x25, 0x30, 0x39] {
+            assert_eq!(image.leaf_end(site(offset)), None, "{offset:#x}");
+        }
+
+        let lifter = analysis_lifter(false);
+        let mut decoded = Vec::new();
+        let discovery = discover_scoped(&[root], &arch_x86::WIN64, &[], Limits::default(), |scope, at| {
+            if at.context != root.context || !(root.pc..end).contains(&at.pc) { return Ok(None); }
+            decoded.push(at);
+            image.decode_scoped(scope, at, &lifter)
+        }, None, Tails::REFUSED)?;
+        assert_eq!(decoded, [root, site(0x13)]);
+        assert_eq!(discovery.diagnostics, [Diagnostic {
+            function: root, source: site(0x13), target: None, kind: DiagnosticKind::ResidualIndirect,
+        }]);
+        assert_eq!(discovery.functions.len(), 1);
+        let body = &discovery.functions[&root];
+        assert_eq!(body.blocks.len(), 1);
+        assert!(matches!(body.blocks[0].term, Term::IndirectJump { .. }));
+        let [jump] = discovery.indirect_jumps(root) else { return Err("expected one virtual tail".into()); };
+        assert_eq!(jump.source, Some(site(0x13)));
+        assert!(jump.residual.is_some());
+        assert!(jump.exhaustive_targets.is_none());
         Ok(())
     }
 }

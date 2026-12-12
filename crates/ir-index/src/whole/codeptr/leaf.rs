@@ -310,6 +310,60 @@ mod tests {
     }
 
     #[test]
+    fn virtual_forwarder_extends_only_a_corroborated_prefix() {
+        use crate::Completeness;
+        use ir_analysis::codeptr::Evaluations;
+
+        let (installer_pc, owner, thunk, later, invalid) = (at(0x100), at(0x110), at(0x120), at(0x130), at(0x140));
+        let table = 0x1000;
+        let access = Access { width: Width::B64, endian: Endian::Little, align: 8 };
+        let mut reader = Facts::default();
+        for (i, offset) in [8, 16, 32].into_iter().enumerate() {
+            let block = BlockId(i as u32);
+            reader.dispatch_receivers.push((block, DispatchReceiver::Entry, Default::default()));
+            reader.sites.push(IndirectSite {
+                block, transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
+                extension: None, origin: Some(Origin::Slot { offset, vptr: Some(0), access, linked_table: None }),
+            });
+        }
+        let reader = collected(owner, reader);
+        let words = [owner, thunk, later, invalid, later];
+        for (anchored, opcode) in [(true, 0x01), (false, 0x01), (true, 0x02)] {
+            let thunk_code = [0x48, 0x8b, opcode, 0xff, 0x60, 0x08]; // [rcx] or [rdx]
+            let loader = LeafVtables {
+                word: &|slot| words.get(((slot - table) / 8) as usize).copied(),
+                leaf_end: &|entry| {
+                    let code = if entry == thunk { &thunk_code[..] } else if entry == later { &[0xc3] } else { return None };
+                    arch_x86::win64_leaf(code, entry.pc, entry.pc).map(|(end, _)| end)
+                },
+            };
+            let mut items = BTreeMap::from([(owner, reader.clone())]);
+            if anchored { items.insert(installer_pc, installer(&[table])); }
+            let known = |entry| entry == owner;
+            let joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0), &known,
+                &|pc| pc == owner.pc, None, &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
+            let admitted = anchored && opcode == 0x01;
+            let sites = &joined.records[&owner];
+            assert_eq!(sites.len(), 3);
+            for (i, (site, target)) in sites.iter().zip([thunk, later, later]).enumerate() {
+                if admitted && i < 2 {
+                    assert_eq!(site.completeness, Completeness::Corroborated);
+                    assert_eq!(site.reason.as_deref(), Some(REASON));
+                    assert_eq!(site.targets, [target.into()]);
+                } else {
+                    assert_eq!(site.completeness, Completeness::Open);
+                    assert!(site.targets.is_empty());
+                }
+            }
+            assert_eq!(joined.leaf_vtables.len(), if admitted { 2 } else { 0 });
+            if admitted {
+                let entry = &joined.leaf_vtables[&thunk];
+                assert_eq!((entry.end, entry.writer.base), (thunk.pc + thunk_code.len() as u64, table + 8));
+            }
+        }
+    }
+
+    #[test]
     fn truncated_competing_table_withholds_leaf_target() {
         let (owner, leaf, unsupported, alternate) = (at(0x110), at(0x120), at(0x130), at(0x140));
         let (good, competing) = (0x1000, 0x2000);
