@@ -1469,18 +1469,29 @@ fn shadowed_receipts_are_filtered_before_cli_and_mcp_bind_the_project() -> Resul
 
 #[test]
 fn why_reports_a_machine_reentry_source_after_receipt_projection() -> Result<(), Box<dyn std::error::Error>> {
+    // Cover both an explicit re-entry edge and a visit erased by substitution.
+    check_reentry_diagnostic(false)?;
+    check_reentry_diagnostic(true)
+}
+
+fn check_reentry_diagnostic(helper_reenters: bool) -> Result<(), Box<dyn std::error::Error>> {
     use arch_gba::AAPCS;
     use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
 
     let dir = TestDir::new();
-    let caller = [
+    let caller: &[u8] = if helper_reenters {
+        &[0x00, 0x29, 0x02, 0xd0, 0x00, 0xf0, 0x05, 0xf8, 0xfe, 0xe7,
+          0x01, 0x30, 0x70, 0x47] // cmp r1,#0; beq suffix; bl helper; b .; suffix: adds r0,#1; bx lr
+    } else { &[
         0x00, 0xf0, 0x06, 0xf8, // bl unconditionally summarized helper
         0x01, 0x30, // adds r0,#1, also the local call target
         0xff, 0xf7, 0xfd, 0xff, // bl -6 (0x08000104)
         0xfe, 0xe7, // b .
-    ];
-    let helper = [0x05, 0x20, 0x70, 0x47]; // movs r0,#5; bx lr
-    let rom = cartridge_fixture_with_code(&dir.0, &caller, &helper);
+    ] };
+    let helper = if helper_reenters {
+        [0x04, 0x20, 0xf9, 0xe7] // movs r0,#4; b caller+10, which returns 5
+    } else { [0x05, 0x20, 0x70, 0x47] };
+    let rom = cartridge_fixture_with_code(&dir.0, caller, &helper);
     let entry = ir_analysis::Pc(1, u64::from(ROOT) + caller.len() as u64 + 4);
     let fingerprint = cartridge_fixture_fingerprint(&dir.0, &rom)?;
     let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
@@ -1497,10 +1508,17 @@ fn why_reports_a_machine_reentry_source_after_receipt_projection() -> Result<(),
     fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
     fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_string(&receipt)?)?;
     let args = ["why", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
-        "--private-stack", "--bounds", "0x8000106:r0", "--format", "json"];
+        "--private-stack", "--bounds", if helper_reenters { "0x800010c:r0" } else { "0x8000106:r0" }, "--format", "json"];
     let plain: Value = serde_json::from_slice(&custom_ir(&args)?)?;
     let projected: Value = serde_json::from_slice(&custom_ir(&[args.as_slice(), &["--project", dir.path()]].concat())?)?;
     assert_eq!(projected["contract"]["scalar_receipt_projection"], true, "{projected}");
+    if helper_reenters {
+        let row = &projected["observations"][0];
+        assert_eq!(projected["contract"]["open_cfg_reason"], "substituted receipt does not rule out re-entry", "{projected}");
+        assert_eq!(row["decision"], "open_cfg", "{projected}");
+        assert!(row["outer"].is_null() && row["lifted_cfg_outer"].is_object(), "{projected}");
+        return Ok(());
+    }
     assert_ne!(plain["observations"][0]["block"], projected["observations"][0]["block"], "{plain}\n{projected}");
     for report in [plain, projected] {
         assert_eq!(report["contract"]["open_cfg_at"], json!([1,0x08000106]), "{report}");
