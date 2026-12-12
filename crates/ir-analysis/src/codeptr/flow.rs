@@ -111,9 +111,14 @@ struct Stack {
 }
 
 impl Stack {
-    fn recover(trace: &Local<'_>, order: &[BlockId]) -> Self {
+    fn recover(trace: &Local<'_>, order: &[BlockId]) -> Option<Self> {
         let abi = trace.abi;
         let mut stack = Self { entry: vec![Sp::Unreached; trace.f.blocks.len()], reads: BTreeMap::new() };
+        // A displacement proves location, not isolation. Once an address
+        // leaves this slice, a returned pointer can alias even a local.
+        // Reject forwarded block arguments rather than assuming anything
+        // about their uses in a later iteration.
+        let mut derived = BTreeSet::new();
         // A prologue can span several blocks (e.g. alignment checks).
         // Express each outgoing SP relative to the block that captured
         // it, not necessarily the block that commits the register write.
@@ -123,6 +128,17 @@ impl Stack {
             let body = &trace.f.blocks[id.0 as usize];
             let mut delta = Some((id, 0i64));
             for inst in &body.insts {
+                let from_stack = |op: &Operand| matches!(op, Operand::Value(v) if derived.contains(v));
+                if matches!(inst.op, Op::ReadReg(reg, _) if reg == abi.stack_pointer)
+                    || (inst.op.is_pure() && inst.args.iter().any(from_stack)) {
+                    // Condition codes from SP arithmetic are not addresses.
+                    derived.extend(inst.results.iter().filter(|v| v.width.bits() > 1).map(|v| v.id));
+                } else if matches!(inst.op, Op::WriteReg(reg, _) if reg != abi.stack_pointer)
+                    && from_stack(&inst.args[0])
+                    || matches!(inst.op, Op::WriteMem(_)) && from_stack(&inst.args[1])
+                    || matches!(inst.op, Op::DeviceWrite(..)) && inst.args.iter().any(from_stack) {
+                    return None;
+                }
                 if let Op::ReadReg(reg, width) = inst.op && reg == abi.stack_pointer && width == abi.pointer_width
                     && let Some(offset) = delta {
                     stack.reads.insert(inst.results[0].id, offset);
@@ -134,6 +150,11 @@ impl Stack {
                     delta = None;
                 }
             }
+            let mut exposed = false;
+            body.term.visit_operands(|arg| {
+                exposed |= matches!(arg, Operand::Value(v) if derived.contains(v));
+            });
+            if exposed { return None; }
             let (origin, mut offset) = delta.map_or((id, None), |(block, n)| (block, Some(n)));
             if matches!(body.term, Term::Call { .. }) {
                 offset = offset.and_then(|n| n.checked_add(i64::from(abi.call_return_stack_adjust)));
@@ -156,7 +177,7 @@ impl Stack {
                 pending.push(dest);
             }
         }
-        stack
+        Some(stack)
     }
 
     fn private(&self, trace: &Local<'_>, address: &Operand, width: Width) -> bool {
@@ -386,7 +407,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
         }
     }
     let trace = Local { f, abi, defs: definitions(f), pred, params: OnceCell::new() };
-    let stack = (contract == FrameContract::AbiPrivateLocals).then(|| Stack::recover(&trace, &order));
+    let stack = if contract == FrameContract::AbiPrivateLocals { Stack::recover(&trace, &order) } else { None };
     let mut slice = Slice { trace: &trace, reads: BTreeMap::new(), work: 1 << 19 };
     let mut out = Body::default();
     out.blocks.resize_with(f.blocks.len(), Block::default);

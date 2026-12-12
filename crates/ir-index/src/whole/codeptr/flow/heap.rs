@@ -179,17 +179,31 @@ impl World<'_, '_, '_> {
     // argument field. A partial write or an unknown payload kills the
     // old value even if no OutWrite could be produced. Missing bodies
     // remain opaque, subject to the explicit survival premise.
-    pub(super) fn overwrite(&self, mut d: Demand, block: BlockId, reg: RegId, field: i64,
+    pub(super) fn overwrite(&self, d: Demand, block: BlockId, reg: RegId, field: i64,
         work: &mut Work) -> Option<bool> {
         let Some(callee) = self.bodies[&d.owner].0.blocks[block.0 as usize].callee else { return Some(false) };
-        let Some(&(body, row)) = self.bodies.get(&callee) else { return Some(false) };
         if !self.touches(callee, reg, field, work)? { return Some(false); }
+        self.probe_write(d, block, callee, Base::Entry(reg), field, work)
+    }
+
+    pub(super) fn static_overwrite(&self, d: Demand, block: BlockId, cell: u64, work: &mut Work) -> Option<bool> {
+        let Some(callee) = self.bodies[&d.owner].0.blocks[block.0 as usize].callee else { return Some(false) };
+        let Some(writes) = self.static_writes.get(&callee) else { return Some(false) };
+        work.charge(writes.len())?;
+        if !writes.iter().any(|&(address, bits)| i64::try_from(i128::from(address) - i128::from(cell))
+            .is_ok_and(|delta| overlap(0, self.width.bits(), delta, bits))) { return Some(false); }
+        self.probe_write(d, block, callee, Base::Static(cell), 0, work)
+    }
+
+    fn probe_write(&self, mut d: Demand, block: BlockId, callee: Address, base: Base, field: i64,
+        work: &mut Work) -> Option<bool> {
+        let (body, row) = self.bodies[&callee];
         if row.unmodeled_here || row.effects_mode.is_some() { return Some(true); }
         if d.depth >= MAX_CALLS { work.limit("call depth")?; }
         d.bindings[d.depth] = Some((d.owner, block));
         d.depth += 1;
         d.owner = callee;
-        d.value = Path { index: d.value.index, ..Path::new(Base::Entry(reg)) };
+        d.value = Path { index: d.value.index, ..Path::new(base) };
         d.fields[0] = field;
         for &exit in &body.exits {
             work.push(Demand { at: At::end(exit), ..d })?;

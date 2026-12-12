@@ -129,7 +129,7 @@ fn registration_cell_is_bound_to_the_actual_not_another_global() -> Result<(), S
     let bodies = catalog.iter().map(|item| (Address::from(item.wire.entry), (item.flow.as_ref().expect("L1 slice"), &item.wire))).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
-        writes: BTreeMap::new(),
+        writes: BTreeMap::new(), static_writes: BTreeMap::new(),
         prefixes: &BTreeMap::new(), tables: BTreeSet::new(), image: &image, initial: None, loader: None,
         premises: &|_| Default::default(), this: RegId(1), width: Width::B64 };
     world.index();
@@ -171,7 +171,7 @@ fn sibling_fields_remain_separate_and_an_unknown_child_does_not_inherit_the_pare
     let bodies = catalog.iter().map(|item| (Address::from(item.wire.entry), (item.flow.as_ref().expect("L1 slice"), &item.wire))).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
-        writes: BTreeMap::new(),
+        writes: BTreeMap::new(), static_writes: BTreeMap::new(),
         prefixes: &BTreeMap::new(), tables: BTreeSet::new(), image: &image, initial: None, loader: None,
         premises: &|_| Default::default(), this: RegId(1), width: Width::B64 };
     let body = world.bodies[&at(1)].0;
@@ -197,6 +197,7 @@ fn test_world<'a, 'i>(catalog: &'a [CatalogEntry], image: &'a ReadOnlyImage<'i>,
     let bodies = catalog.iter().map(|item| (Address::from(item.wire.entry), (item.flow.as_ref().expect("L1 slice"), &item.wire))).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(), writes: BTreeMap::new(),
+        static_writes: BTreeMap::new(),
         prefixes, tables: BTreeSet::new(), image, initial: None, loader: None,
         premises: &|_| Default::default(), this: RegId(1), width: Width::B64 };
     world.index();
@@ -618,5 +619,183 @@ fn initialized_pointer_chain_is_attributed_but_a_constant_alone_is_not() -> Resu
     let chain = returned(&world, at(1))[&0x4000];
     assert!(chain.attributed() && chain.conditions.initial_data_section && chain.writer.is_none());
     assert!(!returned(&world, at(2))[&0x4000].attributed());
+    Ok(())
+}
+
+#[test]
+fn setter_payload_is_dereferenced_after_return_not_inside_the_setter() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for (p, payload, expected) in [
+        ("%p", "%arg", vec![0x5000]),
+        ("0x3000:bv64", "0x3000:bv64", vec![0x5000]),
+        ("%p", "%local", vec![]),
+    ] {
+        let catalog = [
+            local(at(1), &format!("
+                %parent: bv64 = read_reg[1, bv64]
+                %p: bv64 = read_reg[2, bv64]
+                %field: bv64 = add %parent, 8:bv64
+                call 0:bv32, 2:bv64, next
+              next:
+                write_mem[bv64, le, align=1] {p}, 0x5000:bv64
+                %q: bv64 = read_mem[bv64, le, align=1] %field
+                %vptr: bv64 = read_mem[bv64, le, align=1] %q
+                write_reg[0, bv64] %vptr
+                ret"), &image)?,
+            local(at(2), &format!("
+                %o: bv64 = read_reg[1, bv64]
+                %arg: bv64 = read_reg[2, bv64]
+                %local: bv64 = read_mem[bv64, le, align=1] 0x3100:bv64
+                write_mem[bv64, le, align=1] {payload}, 0x4000:bv64
+                %field: bv64 = add %o, 8:bv64
+                write_mem[bv64, le, align=1] %field, {payload}
+                ret"), &image)?,
+        ];
+        let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
+        assert_eq!(got.into_keys().collect::<Vec<_>>(), expected, "{payload}");
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_constructor_exit_does_not_mix_child_and_stamp_from_opposite_arms() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for (suffix, expected) in [("", vec![0x5000]),
+        ("write_mem[bv8, le, align=1] %p, 0:bv8", vec![])] {
+        let catalog = [
+            local(at(1), &format!("
+                %o: bv64 = read_reg[1, bv64]
+                %p: bv64 = read_reg[2, bv64]
+                %q: bv64 = read_reg[8, bv64]
+                %flag: bv1 = read_reg[9, bv1]
+                write_mem[bv64, le, align=1] %o, 0x4000:bv64
+                %child: bv64 = add %o, 8:bv64
+                br_if %flag, left, right
+              left:
+                write_mem[bv64, le, align=1] %p, 0x5000:bv64
+                write_mem[bv64, le, align=1] %child, %p
+                jump exit
+              right:
+                write_mem[bv64, le, align=1] %p, 0x6000:bv64
+                write_mem[bv64, le, align=1] %q, 0x5000:bv64
+                write_mem[bv64, le, align=1] %child, %q
+                jump exit
+              exit:
+                {suffix}
+                ret"), &image)?,
+            local(at(2), "ret", &image)?,
+        ];
+        let prefixes = BTreeMap::new();
+        let mut world = test_world(&catalog, &image, &prefixes);
+        let store = &world.bodies[&at(1)].0.blocks[0].stores[0];
+        let writer = Writer::new(at(1), BlockId(0), store).expect("stamp");
+        let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
+        world.members.insert(at(2), vec![stamp]);
+        world.anchors.insert(stamp.table, vec![stamp]);
+        let d = Demand::new(at(2), At::end(BlockId(0)), stamp.object)
+            .prepend(0).and_then(|d| d.prepend(8)).expect("child vptr");
+        let mut work = Work::new(MAX_SITE_WORK);
+        world.providers(d, &mut work).expect("bounded");
+        assert_eq!(work.tables.into_keys().collect::<Vec<_>>(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_end_publication_cannot_supply_a_cursor_pop_without_a_push() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let catalog = [local(at(1), "
+        %i: bv64 = read_reg[2, bv64]
+        %bit: bv64 = and %i, 1:bv64
+        %stride: bv64 = mul %bit, 8:bv64
+        %cell: bv64 = add 0x2000:bv64, %stride
+        write_mem[bv64, le, align=1] 0x3100:bv64, 0x5000:bv64
+        write_mem[bv64, le, align=1] 0x3008:bv64, 0x3100:bv64
+        write_mem[bv64, le, align=1] %cell, 0x3010:bv64
+        %end: bv64 = read_mem[bv64, le, align=1] 0x2000:bv64
+        %slot: bv64 = sub %end, 8:bv64
+        %item: bv64 = read_mem[bv64, le, align=1] %slot
+        write_mem[bv64, le, align=1] 0x2000:bv64, %slot
+        %vptr: bv64 = read_mem[bv64, le, align=1] %item
+        write_reg[0, bv64] %vptr
+        ret", &image)?];
+    assert!(returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1)).is_empty());
+    Ok(())
+}
+
+#[test]
+fn deferred_dereference_cannot_rebind_a_previous_iterations_capture() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for split in ["", "jump publish\npublish:"] {
+        let catalog = [local(at(1), &format!("
+            jump again
+          again:
+            %q: bv64 = read_mem[bv64, le, align=1] 0x2000:bv64
+            %p: bv64 = read_mem[bv64, le, align=1] 0x2010:bv64
+            write_mem[bv64, le, align=1] %p, 0x5000:bv64
+            {split}
+            write_mem[bv64, le, align=1] 0x2000:bv64, %p
+            %next: bv64 = read_mem[bv64, le, align=1] 0x2020:bv64
+            write_mem[bv64, le, align=1] 0x2010:bv64, %next
+            %v: bv64 = read_mem[bv64, le, align=1] %q
+            write_mem[bv64, le, align=1] %p, 0x6000:bv64
+            %cond: bv1 = read_reg[8, bv1]
+            br_if %cond, again, exit
+          exit:
+            write_reg[0, bv64] %v
+            ret"), &image)?];
+        let found = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
+        assert!(!found.contains_key(&0x5000));
+    }
+    Ok(())
+}
+
+#[test]
+fn escaped_stack_slot_may_alias_a_returned_object() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for exposure in ["write_reg[1, bv64] %slot",
+        "write_mem[bv64, le, align=1] 0x3000:bv64, %slot",
+        "jump publish(%slot)\npublish(%arg: bv64): write_reg[1, bv64] %arg"] {
+        let catalog = [local(at(1), &format!("
+            %sp: bv64 = read_reg[4, bv64]
+            %slot: bv64 = sub %sp, 16:bv64
+            {exposure}
+            call 0:bv32, 2:bv64, after
+          after:
+            %p: bv64 = read_reg[0, bv64]
+            write_mem[bv64, le, align=1] %p, 0x4000:bv64
+            write_mem[bv64, le, align=1] %slot, 0x5000:bv64
+            %v: bv64 = read_mem[bv64, le, align=1] %p
+            write_reg[0, bv64] %v
+            ret"), &image)?];
+        assert!(returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1)).is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_global_overwrite_supersedes_writable_initial_contents() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let bytes = 0x4000u64.to_le_bytes();
+    let spans = [(0x2000, bytes.as_slice())];
+    let data = ReadOnlyImage::new(&spans)?;
+    for (store, expected) in [
+        ("write_mem[bv64, le, align=1] 0x2000:bv64, 0x5000:bv64", vec![0x5000]),
+        ("write_mem[bv8, le, align=1] 0x2007:bv64, 0:bv8", vec![]),
+        ("write_mem[bv8, le, align=1] 0x2008:bv64, 0:bv8", vec![0x4000]),
+    ] {
+        let catalog = [
+            local(at(1), "call 0:bv32, 2:bv64, next
+              next:
+                %v: bv64 = read_mem[bv64, le, align=1] 0x2000:bv64
+                write_reg[0, bv64] %v
+                ret", &image)?,
+            local(at(2), &format!("{store}\nret"), &image)?,
+        ];
+        let prefixes = BTreeMap::new();
+        let mut world = test_world(&catalog, &image, &prefixes);
+        world.initial = Some(&data);
+        assert_eq!(returned(&world, at(1)).into_keys().collect::<Vec<_>>(), expected);
+    }
     Ok(())
 }
