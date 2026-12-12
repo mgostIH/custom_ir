@@ -86,6 +86,11 @@ pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
     }
 }
 
+pub(super) fn supports_witness_limit(option: &str) -> bool {
+    matches!(option, "--who-touches" | "--global-struct" | "--indirect-sites" | "--indirect-tables"
+        | "--transitive-effects" | "--call-paths" | "--open-breakdown" | "--xrefs")
+}
+
 impl Index {
     pub fn query(&self, option: &str, arg: Option<&str>, out: impl Write) -> Result<(), String> {
         self.query_with_project(option, arg, out, None)

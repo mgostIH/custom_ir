@@ -16,7 +16,7 @@ pub mod scorecard;
 mod semantic;
 pub use semantic::{AnalysisAssumptions, BootMemory, ElfPlacement, EntryIdentity, ExecutionMode, ImageAdmission, ImagePlacement, MemoryBusPolicy, MxcsrAssumption, PeLoaderModel, PltGotModel, RelroModel, SemanticContract, SnapshotView};
 mod session;
-pub use session::WorkspaceSession;
+pub use session::{QueryPresentation, WorkspaceSession};
 pub mod symbol;
 pub mod trace;
 pub mod whole;

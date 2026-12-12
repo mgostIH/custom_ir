@@ -1,17 +1,15 @@
 //! V20 evidence, not a reconstruction of the missing receiver def-use graph.
-//! Precedence: site-linked table, site cap, recognized return/import; then known
-//! arguments, matched stores, indexed paths, import arguments, mutable
+//! Site-linked tables and exact blockers take precedence. Then come recognized
+//! returns/imports, known arguments, site-linked stores, indexed paths, mutable
 //! callbacks, body-level blockers, and opaque/unattributed. No negative label
-//! proves unsolvability. An unlisted chain, a slot offset, or a transitive
-//! `linked_library` bit alone cannot identify its receiver or writer.
+//! proves unsolvability. Call adjacency, raw ABI registers and unlisted chains
+//! cannot identify a site's receiver or writer.
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 use ir_analysis::Pc;
-use ir_core::ast::RegId;
 use serde::Serialize;
 
-use crate::{CallArgValue, CallEdge, Completeness, FunctionSummary, Index, IndirectRecord, OriginKind,
-    OutWrite, PlaceRoot, SiteKind, SiteOrigin, UnknownCause};
+use crate::{Completeness, FunctionSummary, Index, IndirectRecord, OriginKind, SiteKind, SiteOrigin, UnknownCause};
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -91,22 +89,42 @@ struct ShapePath {
 
 fn shape_id(ty: &str) -> Option<usize> {
     let (_, id) = ty.rsplit_once(" -> S")?;
-    id.trim_end_matches(" [native]").parse().ok()
+    // Indexed fields append arithmetic and optional inclusive bounds after
+    // the shape ID. An interior view (`S1+8`) is not a plain shape edge.
+    id.split_whitespace().next()?.parse().ok()
 }
 
-fn at_site(ty: &str, Pc(ctx, pc): Pc) -> bool {
-    ty.split("(guest 0x").skip(1).any(|rest| {
-        let Some((addr, rest)) = rest.split_once("/ctx") else { return false };
-        let Some((context, _)) = rest.split_once(')') else { return false };
-        u64::from_str_radix(addr, 16) == Ok(pc) && context.parse::<u32>() == Ok(ctx)
-    })
+#[derive(Clone, Copy)]
+struct TransferSite {
+    owner: Pc,
+    source: Pc,
+}
+
+impl TransferSite {
+    fn matches(self, ty: &str) -> bool {
+        ty.split(" [observed ").skip(1).any(|witness| {
+            let Some((witness, _)) = witness.split_once(']') else { return false };
+            let Some((description, location)) = witness.rsplit_once(" @ ") else { return false };
+            // `layout::write_site` marks every imported origin. Its owner
+            // and guest addresses stay in the exporting image's coordinates.
+            if description.contains(" linked(") { return false; }
+            let Some((owner, site)) = location.split_once("/b") else { return false };
+            let Some((_, guest)) = site.split_once(" (guest ") else { return false };
+            parse_pc(owner) == Some(self.owner) && guest.strip_suffix(')').and_then(parse_pc) == Some(self.source)
+        })
+    }
+}
+
+fn parse_pc(label: &str) -> Option<Pc> {
+    let (address, context) = label.strip_prefix("0x")?.split_once("/ctx")?;
+    Some(Pc(context.parse().ok()?, u64::from_str_radix(address, 16).ok()?))
 }
 
 /// Retypd's V20 shape projection retains the tagged transfer use at some
 /// precise read types. Walk only local read fields, bounded to three loads;
 /// `S<n>` identifiers are row-local and are never compared across functions.
 fn shape_path(f: &FunctionSummary, s: &IndirectRecord) -> Option<ShapePath> {
-    let site = s.source?;
+    let site = TransferSite { owner: f.entry, source: s.source? };
     let mut found = None;
     let mut budget = 128;
     for (&register, ty) in &f.input_types {
@@ -118,7 +136,7 @@ fn shape_path(f: &FunctionSummary, s: &IndirectRecord) -> Option<ShapePath> {
     found
 }
 
-fn walk_shape(shapes: &[String], root: usize, site: Pc, path: ShapePath, found: &mut Option<ShapePath>,
+fn walk_shape(shapes: &[String], root: usize, site: TransferSite, path: ShapePath, found: &mut Option<ShapePath>,
     budget: &mut usize) -> Result<(), ()> {
     let Some((_, fields)) = shapes.get(root).and_then(|row| row.split_once(" {")) else { return Ok(()) };
     for field in fields.split(';') {
@@ -133,7 +151,7 @@ fn walk_shape(shapes: &[String], root: usize, site: Pc, path: ShapePath, found: 
             field: if path.depth == 0 { offset } else { path.field }, depth: path.depth + 1,
             stride: path.stride.or(indexed), ..path
         };
-        if ty.starts_with("code") && at_site(ty, site) {
+        if ty.starts_with("code") && site.matches(ty) {
             if found.is_some() { return Err(()); }
             let written = fields.split(';').any(|other| other.rsplit_once(" W:").is_some_and(|(prefix, _)| {
                 let mut words = prefix.split_whitespace().rev();
@@ -147,27 +165,31 @@ fn walk_shape(shapes: &[String], root: usize, site: Pc, path: ShapePath, found: 
     Ok(())
 }
 
-fn has_callback_shape(path: Option<ShapePath>, s: &IndirectRecord) -> bool {
-    path.is_some_and(|p| p.written || p.depth == 1 || (p.depth == 2 && p.field != 0
-        && s.evidence.slot.is_some_and(|slot| slot.vptr == Some(p.field))))
+fn has_callback_shape(path: Option<ShapePath>) -> bool {
+    // A nonzero vptr displacement can be an ordinary secondary vtable.
+    path.is_some_and(|p| p.written || p.depth == 1)
 }
 
-struct Facts<'a> {
-    index: &'a Index,
-    rows: BTreeMap<Pc, &'a FunctionSummary>,
-    callers: BTreeMap<Pc, Vec<(Pc, &'a CallEdge)>>,
+struct Facts {
+    unmodeled: BTreeSet<Pc>,
+    unmodeled_callers: BTreeMap<Pc, (Pc, Pc)>,
     imports: BTreeSet<u64>,
     exact_writes: BTreeMap<u64, (Pc, Option<Pc>)>,
-    abi: Option<&'static arch_common::Abi<'static>>,
 }
 
-impl<'a> Facts<'a> {
-    fn new(index: &'a Index) -> Self {
-        let mut callers = BTreeMap::<_, Vec<_>>::new();
+impl Facts {
+    fn new(index: &Index) -> Self {
+        let mut unmodeled = BTreeSet::new();
+        let mut unmodeled_callers = BTreeMap::new();
         let mut exact_writes = BTreeMap::new();
         for f in &index.functions {
-            for call in &f.calls {
-                if call.kind.is_direct() { callers.entry(call.target).or_default().push((f.entry, call)); }
+            if f.unmodeled_here {
+                unmodeled.insert(f.entry);
+                for call in f.calls.iter().filter(|call| call.kind.is_direct()) {
+                    let witness = (f.entry, call.source);
+                    let old = unmodeled_callers.entry(call.target).or_insert(witness);
+                    *old = (*old).min(witness);
+                }
             }
             for a in &f.accesses {
                 if a.write && let Some(addr) = a.direct_addr() {
@@ -177,48 +199,23 @@ impl<'a> Facts<'a> {
                 }
             }
         }
-        for incoming in callers.values_mut() {
-            incoming.sort_unstable_by_key(|(entry, call)| (*entry, call.source));
-        }
-        Self { index, rows: index.functions.iter().map(|f| (f.entry, f)).collect(), callers,
-            imports: index.objects.iter().filter_map(|o| o.import_entry().map(|pc| pc.1)).collect(), exact_writes,
-            abi: super::register_model(&index.header).map(|(_, abi)| abi) }
+        Self { unmodeled, unmodeled_callers,
+            imports: index.objects.iter().filter_map(|o| o.import_entry().map(|pc| pc.1)).collect(), exact_writes }
     }
 
-    fn receiver(&self, f: &FunctionSummary, s: &IndirectRecord, shape: Option<ShapePath>) -> Option<u16> {
+    fn receiver(f: &FunctionSummary, s: &IndirectRecord, shape: Option<ShapePath>) -> Option<u16> {
         if let Some(table) = s.evidence.parameter_table { return Some(table.register); }
         if let Some(path) = shape { return Some(path.register); }
         if s.origin != SiteOrigin::Param { return None; }
-        // A bare Param drops its register; prefer a unique at-site code input,
-        // otherwise only a single ABI argument input can disambiguate it.
-        if let Some(pc) = s.source {
-            let mut coded = f.input_types.iter().filter(|(_, ty)| ty.starts_with("code") && at_site(ty, pc));
-            if let Some((&r, _)) = coded.next() { return coded.next().is_none().then_some(r); }
-        }
-        let mut regs = f.inputs.iter().copied().filter(|&r| self.abi.is_none_or(|abi| abi.is_arg_register(RegId(r))));
-        let r = regs.next()?;
-        regs.next().is_none().then_some(r)
+        // A bare Param can be any live-in register, including a non-ABI
+        // input. Only a unique local code witness can recover the register.
+        let transfer = TransferSite { owner: f.entry, source: s.source? };
+        let mut coded = f.input_types.iter().filter(|(_, ty)| ty.starts_with("code") && transfer.matches(ty));
+        let (&r, _) = coded.next()?;
+        coded.next().is_none().then_some(r)
     }
 
-    fn is_address(&self, address: u64) -> bool {
-        address != 0 && (self.rows.contains_key(&Pc(0, address))
-            || self.index.objects.iter().any(|o| o.base == address && o.import_entry().is_none()))
-    }
-
-    fn stamp(&self, ow: &OutWrite) -> bool {
-        ow.dispatch_table.is_some() || ow.places.iter().any(|p| p.root == PlaceRoot::Constant && p.stride == 0 && p.base != 0)
-            || ow.value.as_ref().is_some_and(|v| v.unsigned.0 == v.unsigned.1 && self.is_address(v.unsigned.0))
-    }
-
-    fn external(&self, edge: &CallEdge) -> bool {
-        edge.kind.is_direct() && (self.imports.contains(&edge.target.1)
-            || self.index.header.semantic_contract.linked_exports.iter().any(|lib| {
-                let p = lib.placement;
-                edge.target.1.checked_sub(p.window).is_some_and(|off| off < p.end - p.start)
-            }))
-    }
-
-    fn classify(&self, f: &'a FunctionSummary, s: &'a IndirectRecord) -> (Bucket, Evidence<'a>) {
+    fn classify<'a>(&self, f: &'a FunctionSummary, s: &'a IndirectRecord) -> (Bucket, Evidence<'a>) {
         let reason = s.reason.as_deref().unwrap_or_default();
         if let Some(base) = s.evidence.linked_table {
             return (Bucket::CrossDll, Evidence { address: Some(base), ..evidence("linked_table") });
@@ -229,6 +226,13 @@ impl<'a> Facts<'a> {
         if blocked(reason) || s.evidence.writers_truncated {
             return (Bucket::Local, evidence(if blocked(reason) { reason } else { "site_writer_evidence_truncated" }));
         }
+        if let Some(cause) = f.unknown_sites.read.iter().chain(&f.unknown_sites.write)
+            .filter(|c| c.source.is_some() && c.source == s.source && matches!(c.cause,
+                UnknownCause::LoadDepthLimit | UnknownCause::OriginSetLimit | UnknownCause::RegionLimit | UnknownCause::ExportTruncation))
+            .min_by_key(|c| c.cause.as_str())
+        {
+            return (Bucket::Local, evidence(cause.cause.as_str()));
+        }
         if s.source.is_some_and(|pc| f.machine_return_sites.contains(&pc)) {
             return (Bucket::Opaque, evidence("machine_return_at_site"));
         }
@@ -236,50 +240,20 @@ impl<'a> Facts<'a> {
             return (Bucket::Opaque, Evidence { address: s.location, ..evidence("import_coordinate_at_site") });
         }
         let shape = shape_path(f, s);
-        let reg = self.receiver(f, s, shape);
+        let reg = Self::receiver(f, s, shape);
         let argument = reg.and_then(|r| f.caller_arguments.iter().find(|a| a.register == r && a.sites != 0));
-        if !has_callback_shape(shape, s) && shape.is_none_or(|p| p.depth < 3)
+        if !has_callback_shape(shape) && shape.is_none_or(|p| p.depth < 3)
             && let Some(a) = argument && let Some(&v) = a.constants.iter().find(|&&c| c != 0 && c != u64::MAX)
         {
             return (Bucket::Caller, Evidence { address: Some(v), register: reg, ..evidence("known_direct_argument_constant") });
         }
-        let incoming = self.callers.get(&f.entry).into_iter().flatten();
         let field = shape.map(|p| p.field).or_else(|| s.evidence.slot.and_then(|slot| slot.vptr))
             .or_else(|| s.evidence.parameter_table.map(|t| t.offset));
-        let calls = f.calls.iter().filter(|c| c.kind.is_direct() && before(c, s.source));
+        // A site writer carries the receiver binding. A call edge plus an
+        // OutWrite does not: PC order gives neither dominance nor liveness.
         if let Some(w) = s.evidence.writers.iter().filter(|w| w.function != f.entry).min_by_key(|w| (w.function, w.source)) {
             return (Bucket::Parent, Evidence { function: Some(w.function), pc: w.source, address: s.location,
                 offset: field, ..evidence("site_field_writer") });
-        }
-        for call in calls.clone() {
-            if let Some(provider) = self.rows.get(&call.target)
-                && let Some(ow) = provider.out_writes.iter().find(|ow| ow.return_min_bytes.is_none() && self.stamp(ow)
-                    && call.args.iter().any(|arg| arg.register == ow.register && match arg.value {
-                        CallArgValue::Param { reg: r, off } => reg == Some(r) && off.checked_add(ow.offset) == field,
-                        CallArgValue::Const { v } => s.location == Some(v.wrapping_add_signed(ow.offset)),
-                        CallArgValue::GlobalWord { .. } | CallArgValue::Frame { .. } => false,
-                    }))
-            {
-                return (Bucket::Parent, Evidence { function: Some(provider.entry), pc: Some(call.source), register: reg,
-                    offset: Some(ow.offset), ..evidence("direct_callee_stamps_matching_field") });
-            }
-        }
-        for &(caller, edge) in incoming.clone() {
-            let Some(r) = reg else { break };
-            let Some(arg) = edge.args.iter().find(|a| a.register == r) else { continue };
-            let Some(provider) = self.rows.get(&caller) else { continue };
-            for ctor in provider.calls.iter().filter(|c| c.kind.is_direct() && c.source.1 < edge.source.1) {
-                if let Some(row) = self.rows.get(&ctor.target)
-                    && row.out_writes.iter().any(|ow| ow.return_min_bytes.is_none() && Some(ow.offset) == field
-                        && self.stamp(ow) && ctor.args.iter().any(|a| a.register == ow.register && a.value == arg.value))
-                {
-                    let bucket = if shape.is_some_and(|p| p.depth == 2 && s.evidence.slot.is_some_and(|slot| slot.vptr == field)) {
-                        Bucket::Caller
-                    } else { Bucket::Parent };
-                    return (bucket, Evidence { function: Some(row.entry), pc: Some(ctor.source), register: reg,
-                        offset: field, ..evidence("direct_caller_passes_object_stamped_by_earlier_call") });
-                }
-            }
         }
         if let Some(a) = argument && let Some(o) = a.origins.iter().find(|o| matches!(o.kind, OriginKind::GlobalElement | OriginKind::CellElement)) {
             return (Bucket::Container, Evidence { register: reg, address: Some(o.base), stride: Some(o.stride),
@@ -293,33 +267,6 @@ impl<'a> Facts<'a> {
             return (Bucket::Container, Evidence { register: reg, offset: Some(path.field), stride: path.stride,
                 ..evidence("strided_shape_path_to_transfer") });
         }
-        for a in f.regular_accesses.iter().filter(|a| !a.write) {
-            let p = &a.place;
-            let root = p.cells().next();
-            let tied = match root.map_or(p.root, |c| c.root) {
-                PlaceRoot::EntryRegister => reg == Some(root.map_or(p.register, |c| c.register))
-                    && field == Some(root.map_or(p.offset, |c| c.offset)),
-                PlaceRoot::Constant | PlaceRoot::LoadedWord => s.location == Some(root.map_or(p.base, |c| c.base)),
-                PlaceRoot::LoadedThrough => false,
-            };
-            if tied && (p.stride != 0 || p.cells().any(|c| c.step != 0 || c.repeated)) {
-                return (Bucket::Container, Evidence { register: reg, address: s.location, offset: Some(p.offset),
-                    stride: (p.stride != 0).then_some(p.stride), ..evidence("regular_read_with_matching_root") });
-            }
-        }
-        if reg.is_some() && let Some(init) = f.linked_initializers.iter().find(|i| Some(i.register) == reg && Some(i.offset) == field
-            && s.block.is_some_and(|b| i.block < b))
-        {
-            return (Bucket::CrossDll, Evidence { register: reg, offset: Some(init.offset), address: Some(init.table),
-                ..evidence("linked_initializer_matching_register_and_offset") });
-        }
-        if shape.is_some_and(|p| p.depth == 2 && s.evidence.slot.is_some_and(|slot| slot.vptr == field))
-            && let Some(r) = reg && let Some(call) = calls.clone().find(|call| self.external(call)
-                && call.args.iter().any(|a| matches!(a.value, CallArgValue::Param { reg, off: 0 } if reg == r)))
-        {
-            return (Bucket::CrossDll, Evidence { function: Some(call.target), pc: Some(call.source), register: reg,
-                ..evidence("entry_receiver_passed_to_import") });
-        }
         if let Some(addr) = s.location
             && matches!(s.origin, SiteOrigin::Field | SiteOrigin::Table | SiteOrigin::TableRun)
         {
@@ -330,7 +277,7 @@ impl<'a> Facts<'a> {
                 return (Bucket::Mutable, Evidence { address: Some(addr), ..evidence("writable_initial_data_cell") });
             }
         }
-        if has_callback_shape(shape, s) {
+        if has_callback_shape(shape) {
             return (Bucket::Mutable, Evidence { register: reg, offset: field, ..evidence("callback_field_in_site_shape") });
         }
         if let Some(table) = s.evidence.parameter_table {
@@ -349,10 +296,12 @@ impl<'a> Facts<'a> {
         // unresolved transfer itself may set local_unresolved, and an
         // unrelated incomplete callee can set delegation_truncated.
         if f.unmodeled_here { return (Bucket::Local, evidence("unmodeled_here")); }
-        if let Some(&(caller, call)) = incoming.clone().find(|(caller, _)| self.rows.get(caller).is_some_and(|f| f.unmodeled_here)) {
-            return (Bucket::Local, Evidence { function: Some(caller), pc: Some(call.source), ..evidence("unmodeled_here_in_direct_caller") });
+        if let Some(&(caller, pc)) = self.unmodeled_callers.get(&f.entry) {
+            return (Bucket::Local, Evidence { function: Some(caller), pc: Some(pc), ..evidence("unmodeled_here_in_direct_caller") });
         }
-        if let Some(call) = calls.clone().find(|c| self.rows.get(&c.target).is_some_and(|f| f.unmodeled_here)) {
+        if let Some(call) = f.calls.iter().filter(|c| c.kind.is_direct() && self.unmodeled.contains(&c.target))
+            .min_by_key(|c| (c.target, c.source))
+        {
             return (Bucket::Local, Evidence { function: Some(call.target), pc: Some(call.source), ..evidence("unmodeled_here_in_direct_callee") });
         }
         if let Some(d) = f.diagnostics.iter().map(String::as_str).chain(f.failure.as_deref())
@@ -360,12 +309,6 @@ impl<'a> Facts<'a> {
                 && !d.starts_with("type analysis is partial: callee type constraints") && blocked(d))
         {
             return (Bucket::Local, evidence(d));
-        }
-        if let Some(cause) = f.unknown_sites.read.iter().chain(&f.unknown_sites.write)
-            .find(|c| c.source.is_some() && c.source == s.source && matches!(c.cause,
-                UnknownCause::LoadDepthLimit | UnknownCause::OriginSetLimit | UnknownCause::RegionLimit | UnknownCause::ExportTruncation))
-        {
-            return (Bucket::Local, evidence(cause.cause.as_str()));
         }
         if s.source.is_none() && f.delegation_truncated { return (Bucket::Local, evidence("delegation_truncated_at_unsourced_site")); }
         if s.source.is_none() && f.local_unresolved && s.kind != SiteKind::IndirectJump {
@@ -379,10 +322,6 @@ impl<'a> Facts<'a> {
         (Bucket::Opaque, evidence(if s.kind == SiteKind::IndirectJump { "residual_jump_without_receiver_evidence" }
             else { "no_attributable_v20_receiver_evidence" }))
     }
-}
-
-fn before(edge: &CallEdge, pc: Option<Pc>) -> bool {
-    pc.is_none_or(|pc| edge.source.0 == pc.0 && edge.source.1 < pc.1)
 }
 
 fn blocked(reason: &str) -> bool {
@@ -449,33 +388,198 @@ pub(super) fn write(index: &Index, limit: usize, json: bool, out: &mut impl Writ
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Access, CallerArgument, DispatchSlot, EdgeKind, FieldWriter, IndirectEvidence, ParameterTable, scorecard::Scorecard};
+    use crate::{Access, CallArgValue, CallEdge, CallSiteArg, CallerArgument, CauseSite, DispatchSlot, EdgeKind,
+        FieldWriter, Header, IndirectEvidence, OutWrite, ParameterTable, PlaceCell, PlaceRoot, RegularAccess,
+        ReturnPlace, SemanticContract, UnknownSites, scorecard::Scorecard};
 
     fn site(origin: SiteOrigin) -> IndirectRecord {
         IndirectRecord { block: Some(0), source: None, kind: SiteKind::ComputedCall, origin, completeness: Completeness::Open,
             location: None, reason: None, targets: Vec::new(), evidence: IndirectEvidence::default() }
     }
 
+    fn call(target: u64, source: u64, args: Vec<CallSiteArg>) -> CallEdge {
+        CallEdge { target: Pc(0, target), source: Pc(0, source), kind: EdgeKind::Direct, location: None, reads: None, args }
+    }
+
+    fn argument(register: u16) -> CallerArgument {
+        CallerArgument { register, sites: 1, value: None, constants: vec![0x3000], constants_truncated: false,
+            nonconstant_sites: 0, origins: Vec::new(), origins_truncated: false }
+    }
+
+    fn table(register: u16, offset: i64, stride: i64) -> ParameterTable {
+        ParameterTable { register, offset, stride, base_conversion: None, sign_extended_sum: None }
+    }
+
+    fn dispatch(vptr: i64) -> IndirectRecord {
+        let mut row = site(SiteOrigin::TableRun);
+        row.source = Some(Pc(0, 0x1030));
+        row.evidence.slot = Some(DispatchSlot { offset: 16, vptr: Some(vptr) });
+        row
+    }
+
+    fn dispatch_owner(s: IndirectRecord, root: &str, witness: &str) -> FunctionSummary {
+        FunctionSummary { entry: Pc(0, 0x1000), input_types: BTreeMap::from([(1, "ptr -> S0".into())]),
+            shapes: vec![format!("S0 {{ {root}; }}"), format!("S1 {{ +16 bv64 R:code {witness}; }}")],
+            indirect_sites: Some(vec![s]), ..Default::default() }
+    }
+
+    const LOCAL_TRANSFER: &str = "[observed call abi prepared=() read-after=() @ 0x1000/ctx0/b0.term (guest 0x1030/ctx0)]";
+
+    #[test]
+    fn linked_initializer_register_does_not_name_the_saved_entry_object() {
+        let mut s = dispatch(0);
+        s.block = Some(2);
+        let mut owner = dispatch_owner(s, "+0 bv64 R:ptr -> S1", LOCAL_TRANSFER);
+        // The function keeps entry r1, but passes a different object in r1.
+        owner.calls.push(CallEdge { kind: EdgeKind::DirectExternal,
+            ..call(0x7000, 0x1010, vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 0x8000 } }]) });
+        owner.linked_initializers.push(ir_analysis::effects::LinkedInitializer {
+            block: 1, register: 1, offset: 0, table: 0x9000, placed: true,
+        });
+        let index = Index { functions: vec![owner], ..Default::default() };
+        let result = report(&index, 5);
+        assert_eq!(result.buckets[Bucket::CrossDll as usize].count, 0);
+        assert_eq!(result.buckets[Bucket::Opaque as usize].count, 1);
+    }
+
+    #[test]
+    fn a_call_edge_cannot_attach_a_stamp_to_a_transfer() {
+        let mut sourced = dispatch(0);
+        sourced.evidence.parameter_table = Some(table(1, 0, 0));
+        let mut unsourced = sourced.clone();
+        unsourced.source = None;
+        let mut overflow = site(SiteOrigin::Param);
+        overflow.source = Some(Pc(0, 0x1030)); // Retained register, but no field coordinate.
+        let mut forwarded = site(SiteOrigin::Param);
+        forwarded.evidence.parameter_table = Some(table(1, 1, 0));
+        let index = Index { functions: vec![
+            FunctionSummary { entry: Pc(0, 0x1000), input_types: BTreeMap::from([(1, format!("code {LOCAL_TRANSFER}"))]),
+                calls: vec![
+                    // This call can be on a different branch; PC order is not dominance.
+                    call(0x2000, 0x1010, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: -1 } }]),
+                    call(0x2000, 0x1020, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: i64::MAX } }]),
+                    call(0x3000, 0x1040, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: -1 } }]),
+                ],
+                indirect_sites: Some(vec![sourced, unsourced, overflow]), ..Default::default() },
+            FunctionSummary { entry: Pc(0, 0x2000), out_writes: vec![OutWrite { register: 1, return_min_bytes: None,
+                offset: 1, bits: 64, big_endian: false, value: None, places: Vec::new(), dispatch_table: Some(0x8000) }],
+                ..Default::default() },
+            FunctionSummary { entry: Pc(0, 0x3000), indirect_sites: Some(vec![forwarded]), ..Default::default() },
+        ], ..Default::default() };
+        let result = report(&index, 5);
+        assert_eq!(result.open_sites, 4);
+        assert_eq!(result.buckets[Bucket::Parent as usize].count, 0);
+        assert_eq!(result.buckets[Bucket::Opaque as usize].count, 1);
+    }
+
+    #[test]
+    fn sole_abi_input_does_not_identify_bare_param_transfer() {
+        let header = Header { semantic_contract: SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()),
+            ..Default::default() };
+        let mut s = site(SiteOrigin::Param);
+        s.source = Some(Pc(0, 0x1030));
+        // RAX and RCX are both live, but only RCX (1) is an ABI argument.
+        let index = Index { header, functions: vec![FunctionSummary { entry: Pc(0, 0x1000), inputs: vec![0, 1],
+            caller_arguments: vec![argument(1)], indirect_sites: Some(vec![s]), ..Default::default() }], ..Default::default() };
+        let result = report(&index, 5);
+        assert_eq!(result.buckets[Bucket::Caller as usize].count, 0);
+        assert_eq!(result.buckets[Bucket::Opaque as usize].count, 1);
+    }
+
+    #[test]
+    fn indexed_shape_rejects_foreign_image_owner_and_source_coordinates() {
+        for location in [
+            " linked(aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) @ 0x1000/ctx0/b0.term (guest 0x1030/ctx0)",
+            " @ 0x2000/ctx0/b0.term (guest 0x1030/ctx0)",
+            " @ 0x1000/ctx1/b0.term (guest 0x1030/ctx0)",
+            " @ 0x1000/ctx0/b0.term (guest 0x1030/ctx1)",
+        ] {
+            let owner = dispatch_owner(dispatch(0), "stride +8*value +0 bv64 R:ptr -> S1 [native]",
+                &format!("[observed call abi prepared=() read-after=(){location}]"));
+            let index = Index { functions: vec![owner], ..Default::default() };
+            let result = report(&index, 5);
+            assert_eq!(result.buckets[Bucket::Container as usize].count, 0, "{location}");
+            assert_eq!(result.buckets[Bucket::Opaque as usize].count, 1, "{location}");
+        }
+    }
+
+    #[test]
+    fn secondary_vtable_is_not_a_mutable_callback_without_a_write() {
+        let owner = dispatch_owner(dispatch(24), "+24 bv64 R:ptr -> S1", LOCAL_TRANSFER);
+        let index = Index { functions: vec![owner], ..Default::default() };
+        let result = report(&index, 5);
+        assert_eq!(result.buckets[Bucket::Mutable as usize].count, 0);
+        let e = &result.buckets[Bucket::Opaque as usize].examples[0].evidence;
+        assert_eq!((e.register, e.offset), (Some(1), Some(24)));
+    }
+
+    #[test]
+    fn summary_chain_at_a_different_offset_does_not_hide_exact_cell_write() {
+        let mut s = site(SiteOrigin::Field);
+        s.location = Some(0x4000);
+        let owner = FunctionSummary { entry: Pc(0, 0x1000), indirect_sites: Some(vec![s]),
+            regular_accesses: vec![RegularAccess { write: false, bits: 64, place: ReturnPlace {
+                root: PlaceRoot::LoadedThrough, base: 0, register: 0, offset: 0, stride: 0, word: 0, loaded_bits: 0,
+                through: Some(PlaceCell { root: PlaceRoot::Constant, base: 0x4000, register: 0, offset: 8,
+                    step: 0, word: 0, bits: 64, loaded_bits: 0, repeated: true }), inner: Vec::new(), bounds: None,
+            } }], ..Default::default() };
+        let writer = FunctionSummary { entry: Pc(0, 0x2000), accesses: vec![Access {
+            base: 0x4000, width: 64, address_bits: 64, arithmetic: "native".into(), write: true, ..Default::default()
+        }], ..Default::default() };
+        let index = Index { functions: vec![owner, writer], ..Default::default() };
+        let result = report(&index, 5);
+        assert_eq!(result.buckets[Bucket::Container as usize].count, 0);
+        assert_eq!(result.buckets[Bucket::Mutable as usize].examples[0].evidence.function, Some(Pc(0, 0x2000)));
+    }
+
+    #[test]
+    fn residual_jump_uses_only_its_exact_blocker_not_another_sites_cause() {
+        let mut blocked = site(SiteOrigin::Unclassified);
+        blocked.source = Some(Pc(0, 0x1030));
+        blocked.kind = SiteKind::IndirectJump;
+        let mut unrelated = blocked.clone();
+        unrelated.source = Some(Pc(0, 0x1040));
+        let index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1000),
+            indirect_sites: Some(vec![blocked, unrelated]), unknown_sites: UnknownSites { read: vec![
+                CauseSite { block: 0, op: None, cause: UnknownCause::LoadDepthLimit, source: Some(Pc(0, 0x1030)) },
+            ], ..Default::default() }, ..Default::default() }], ..Default::default() };
+        let result = report(&index, 5);
+        assert_eq!(result.buckets[Bucket::Local as usize].examples[0].evidence.signal, "load_depth_limit");
+        assert_eq!(result.buckets[Bucket::Opaque as usize].examples[0].site_pc, Some(Pc(0, 0x1040)));
+    }
+
+    #[test]
+    fn displayed_callee_blocker_is_independent_of_call_order() {
+        let marked = |entry| FunctionSummary { entry: Pc(0, entry), unmodeled: true, unmodeled_here: true, ..Default::default() };
+        let mut index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1000),
+            calls: vec![call(0x3000, 0x1010, Vec::new()), call(0x2000, 0x1020, Vec::new())],
+            indirect_sites: Some(vec![dispatch(0)]), ..Default::default() }, marked(0x2000), marked(0x3000)],
+            ..Default::default() };
+        for _ in 0..2 {
+            let result = report(&index, 5);
+            let e = &result.buckets[Bucket::Local as usize].examples[0].evidence;
+            assert_eq!((e.function, e.pc), (Some(Pc(0, 0x2000)), Some(Pc(0, 0x1020))));
+            index.functions[0].calls.reverse();
+        }
+    }
+
     #[test]
     fn partitions_open_sites_and_keeps_address_order_in_limited_examples() {
-        let table = |stride| ParameterTable { register: 1, offset: 16, stride, base_conversion: None, sign_extended_sum: None };
         let mut caller = site(SiteOrigin::Param);
-        caller.evidence.parameter_table = Some(table(8)); // Caller evidence is stronger than the index alone.
-        let arg = CallerArgument { register: 1, sites: 1, value: None, constants: vec![0x3000], constants_truncated: false,
-            nonconstant_sites: 0, origins: Vec::new(), origins_truncated: false };
+        caller.evidence.parameter_table = Some(table(1, 16, 8)); // Caller evidence is stronger than the index alone.
         let mut parent = site(SiteOrigin::TableRun);
         parent.evidence.slot = Some(DispatchSlot { offset: 16, vptr: Some(0) });
         parent.evidence.writers.push(FieldWriter { function: Pc(0, 0x3000), source: Some(Pc(0, 0x3008)),
             block: 1, instruction: 0, target: Pc(0, 0x3020), base: 0, stride: 0, count: None, parameter: None,
             conditions: Default::default() });
         let mut container = site(SiteOrigin::Param);
-        container.evidence.parameter_table = Some(table(-8));
+        container.evidence.parameter_table = Some(table(1, 16, -8));
         let mut cross = site(SiteOrigin::TableRun);
         cross.evidence.linked_table = Some(0x7000);
         let mut mutable = site(SiteOrigin::Field);
         mutable.location = Some(0x8000);
         let mut local = site(SiteOrigin::Param);
-        local.evidence.parameter_table = Some(table(8));
+        local.evidence.parameter_table = Some(table(1, 16, 8));
         local.reason = Some("join_budget_capped".into()); // An explicit cap takes precedence.
         let mut opaque = site(SiteOrigin::Unclassified);
         opaque.kind = SiteKind::IndirectJump;
@@ -485,7 +589,7 @@ mod tests {
             mk(Pc(0, 0x1010), parent), mk(Pc(0, 0x1020), container), mk(Pc(0, 0x1030), cross),
             mk(Pc(0, 0x1040), mutable), mk(Pc(0, 0x1050), local), mk(Pc(2, 0x1060), opaque),
         ], ..Default::default() };
-        index.functions[1].caller_arguments.push(arg);
+        index.functions[1].caller_arguments.push(argument(1));
         index.functions[7].local_unresolved = true;
         index.functions.push(FunctionSummary { entry: Pc(0, 0x3000), accesses: vec![Access {
             base: 0x8000, width: 64, address_bits: 64, arithmetic: "native".into(), write: true, ..Default::default()
@@ -506,15 +610,15 @@ mod tests {
     }
 
     #[test]
-    fn indexed_shape_must_end_in_the_queried_transfer_not_a_nearby_callback() {
+    fn bounded_indexed_shape_must_end_in_the_queried_transfer_not_a_nearby_callback() {
         let mut indexed = site(SiteOrigin::TableRun);
         indexed.source = Some(Pc(0, 0x1030));
         let mut adjacent = indexed.clone();
         adjacent.source = Some(Pc(0, 0x1040));
         let row = FunctionSummary {
             entry: Pc(0, 0x1000), input_types: BTreeMap::from([(1, "ptr -> S0".into())]),
-            shapes: vec!["S0 { stride -8*value +16 bv64 R:ptr -> S1 [native]; }".into(),
-                "S1 { +0 bv64 R:code [observed call (guest 0x1030/ctx0)]; }".into()],
+            shapes: vec!["S0 { stride -8*value +16 bv64 R:ptr -> S1 [native] [0..3]; }".into(),
+                format!("S1 {{ +0 bv64 R:code {LOCAL_TRANSFER}; }}")],
             indirect_sites: Some(vec![indexed, adjacent]), delegation_truncated: true,
             diagnostics: vec!["via_call evidence truncated: cap".into(),
                 "type analysis is partial: callee type constraints were withheld or reduced for a budget".into()],

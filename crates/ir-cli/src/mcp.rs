@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, io::{self, BufRead, Write}};
 use std::path::Path;
 
 use ir_analysis::project::{Project, ProvedBodies};
-use ir_index::{Header, WorkspaceSession, display::contracts_sha256};
+use ir_index::{Header, QueryPresentation, WorkspaceSession, display::contracts_sha256};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -294,6 +294,8 @@ fn tools(writable: bool) -> Value {
     let ir_format = json!({"type": "string", "enum": ["ir", "pseudo", "ir-json"]});
     let ir = json!({"type": "string", "minLength": 1, "maxLength": standalone::MAX_INLINE_IR_BYTES,
         "description": "Verified L1 IR text, at most 262144 UTF-8 bytes."});
+    let witness_limit = json!({"type": "integer", "minimum": 0, "description": "Cap witnesses; 0 suppresses examples."});
+    let all_witnesses = json!({"type": "boolean", "description": "Show all witnesses; incompatible with witness_limit when true."});
     let mut tools = vec![
         tool("index_stats", "Report index statistics and full index metadata.", json!({}), &[]),
         tool("find_symbols", "Search raw and demangled function names and object names.",
@@ -301,9 +303,10 @@ fn tools(writable: bool) -> Value {
         function_tool("query_function", "Report a function's recorded signature, effects, accesses, returns and shapes.",
             "selector", json!({"format": format}), &[]),
         tool("query_index", "Run a read-only index query; --call-paths takes FROM and TO separated by a newline.",
-            json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string, "format": format}), &["option"]),
+            json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string, "format": format,
+                "witness_limit": witness_limit, "all_witnesses": all_witnesses}), &["option"]),
         tool("open_breakdown", "Partition the active index's open indirect sites by recorded evidence.",
-            json!({"format": format}), &[]),
+            json!({"format": format, "witness_limit": witness_limit, "all_witnesses": all_witnesses}), &[]),
         tool("index_scorecard", "Report deterministic index evaluation metrics as JSON.", json!({}), &[]),
         function_tool("query_call_sites", "Report paired arguments at known direct call sites of an indexed target.",
             "target", json!({}), &[]),
@@ -787,6 +790,10 @@ enum ImageAddress { Number(u64), Hex(String) }
 struct OpenBreakdown {
     #[serde(default)]
     format: Format,
+    #[serde(default, deserialize_with = "present_number")]
+    witness_limit: Option<usize>,
+    #[serde(default)]
+    all_witnesses: bool,
 }
 
 #[derive(Deserialize)]
@@ -797,6 +804,15 @@ struct Query {
     arg: Option<String>,
     #[serde(default)]
     format: Format,
+    #[serde(default, deserialize_with = "present_number")]
+    witness_limit: Option<usize>,
+    #[serde(default)]
+    all_witnesses: bool,
+}
+
+fn query_witness_limit(limit: Option<usize>, all: bool) -> Result<Option<usize>, InvalidParams> {
+    if all && limit.is_some() { return Err(invalid("witness_limit and all_witnesses are mutually exclusive")); }
+    Ok(if all { Some(usize::MAX) } else { limit })
 }
 
 fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -828,30 +844,31 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         .map(|value| value.as_bool().ok_or_else(|| invalid("include_contracts must be a boolean")))
         .transpose()?.unwrap_or(false);
     let mut out = Bounded::new(cap);
-    let mut query = |option: &str, arg: Option<&str>, format: Format| {
-        with_active(active, |active| active.session.query_with_trace(option, arg, &mut out, format == Format::Json,
-            overlay.value.as_ref(), trace.map(|t| t.trace)))
+    let mut query = |option: &str, arg: Option<&str>, format: Format, witness_limit| {
+        with_active(active, |active| active.session.query_with_presentation(option, arg, &mut out, QueryPresentation {
+            json: format == Format::Json, overlay: overlay.value.as_ref(), trace: trace.map(|t| t.trace), witness_limit,
+        }))
     };
     let mut query_error = false;
     let result = match name.as_str() {
         "index_stats" | "index_scorecard" if arguments.as_object().is_none_or(|a| !a.is_empty()) =>
             return Err(invalid("tool takes no arguments")),
-        "index_stats" => query("--stats", None, Format::Text),
+        "index_stats" => query("--stats", None, Format::Text, None),
         "find_symbols" => {
             let Find { pattern, json } = parse(arguments)?;
-            query("--find", Some(&pattern), if json { Format::Json } else { Format::Text })
+            query("--find", Some(&pattern), if json { Format::Json } else { Format::Text }, None)
         }
         "query_function" => {
             let Function { selector, format } = parse(arguments)?;
-            query("--function", Some(&function_target(selector)?), format)
+            query("--function", Some(&function_target(selector)?), format, None)
         }
         "query_call_sites" => {
             let CallSites { target } = parse(arguments)?;
-            query("--call-sites", Some(&function_target(target)?), Format::Json)
+            query("--call-sites", Some(&function_target(target)?), Format::Json, None)
         }
         "open_breakdown" => {
-            let OpenBreakdown { format } = parse(arguments)?;
-            query("--open-breakdown", None, format)
+            let OpenBreakdown { format, witness_limit, all_witnesses } = parse(arguments)?;
+            query("--open-breakdown", None, format, query_witness_limit(witness_limit, all_witnesses)?)
         }
         "read_image_bytes" => {
             let ReadImageBytes { address, length } = parse(arguments)?;
@@ -1008,7 +1025,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             writeln!(out, "overlay updated").map_err(|e| e.to_string())
         }
         "query_index" => {
-            let Query { option, arg, format } = parse(arguments)?;
+            let Query { option, arg, format, witness_limit, all_witnesses } = parse(arguments)?;
             if !QUERY_OPTIONS.contains(&option.as_str()) {
                 return Err(invalid("query option is not allowlisted"));
             }
@@ -1016,7 +1033,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--list-functions" | "--open-breakdown") {
                 return Err(invalid("query option does not support JSON"));
             }
-            query(&option, arg.as_deref(), format)
+            query(&option, arg.as_deref(), format, query_witness_limit(witness_limit, all_witnesses)?)
         }
         "index_scorecard" => with_active(active, |active| active.write_scorecard(&mut out)),
         _ => return Err(invalid("unknown tool")),

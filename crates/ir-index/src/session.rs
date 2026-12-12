@@ -3,7 +3,8 @@ use std::{fs::File, io::{BufReader, Write}, path::Path};
 
 use ir_analysis::project::Project;
 
-use crate::{Header, Index, driver::HardwareNames, query::{QueryOptions, supports_json, workspace::Selectors}, scorecard::Scorecard};
+use crate::{Header, Index, driver::HardwareNames, query::{QueryOptions, WitnessOptions, supports_json, supports_witness_limit,
+    workspace::Selectors}, scorecard::Scorecard};
 
 pub(crate) mod sha256;
 mod snapshot;
@@ -11,6 +12,17 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 use snapshot::Snapshot;
+
+/// Presentation controls for an already opened index. They do not add proof premises.
+#[derive(Clone, Copy, Default)]
+pub struct QueryPresentation<'a> {
+    pub json: bool,
+    pub overlay: Option<&'a crate::overlay::Overlay>,
+    pub trace: Option<&'a crate::trace::Trace>,
+    /// `None` uses the query default, `Some(0)` omits examples, and
+    /// `Some(usize::MAX)` requests every witness.
+    pub witness_limit: Option<usize>,
+}
 
 /// One validated source index. Targeted requests use its compact function
 /// directory; a seekable session reads and retains only the bodies it uses.
@@ -77,15 +89,20 @@ impl WorkspaceSession {
     pub fn query_with_overlay(&mut self, option: &str, arg: Option<&str>, out: impl Write, json: bool,
         overlay: Option<&crate::overlay::Overlay>,
     ) -> Result<(), String> {
-        self.query_with_trace(option, arg, out, json, overlay, None)
+        self.query_with_presentation(option, arg, out, QueryPresentation { json, overlay, ..Default::default() })
     }
 
-    /// Query with image-bound, existential trace annotations.
-    pub fn query_with_trace(&mut self, option: &str, arg: Option<&str>, out: impl Write, json: bool,
-        overlay: Option<&crate::overlay::Overlay>, trace: Option<&crate::trace::Trace>,
+    /// Query with image-bound, existential trace annotations and an optional witness cap.
+    pub fn query_with_presentation(&mut self, option: &str, arg: Option<&str>, out: impl Write,
+        presentation: QueryPresentation<'_>,
     ) -> Result<(), String> {
+        let QueryPresentation { json, overlay, trace, witness_limit } = presentation;
+        if witness_limit.is_some() && !supports_witness_limit(option) {
+            return Err(format!("{option} does not accept a witness limit"));
+        }
         if let Some(trace) = trace { trace.check_image(&self.header().semantic_contract.sha1)?; }
-        self.query_with_options(option, arg, out, None, None, QueryOptions { json, overlay, trace, ..Default::default() })
+        let witnesses = WitnessOptions { limit: witness_limit, ..Default::default() };
+        self.query_with_options(option, arg, out, None, None, QueryOptions { json, overlay, trace, witnesses, ..Default::default() })
     }
 
     /// Resolve a live inspection target using the same selectors as index queries.

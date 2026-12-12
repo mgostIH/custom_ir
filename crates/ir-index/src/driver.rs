@@ -598,15 +598,15 @@ impl IndexOptions {
         if result.max_depth.is_some() && !reach {
             return Err("--max-depth requires --transitive-effects or --call-paths".into());
         }
-        let tables = sites || reach || result.queries.iter().any(|(flag, _)| matches!(flag.as_str(), "--indirect-tables" | "--open-breakdown"));
-        let xrefs = result.queries.iter().any(|(flag, _)| flag == "--xrefs");
         if !globals && (result.witnesses.include_possible || result.witnesses.direction != Direction::Any
             || result.witnesses.offset.is_some() || result.witnesses.selector_breakdown) {
             return Err("witness filters require --who-touches or --global-struct".into());
         }
-        if !globals && !tables && !xrefs && (result.witnesses.all || result.witnesses.limit.is_some()) {
-            return Err("--all-witnesses and --witness-limit require --who-touches, --global-struct, --indirect-tables, \
-                --transitive-effects, --call-paths, --open-breakdown or --xrefs".into());
+        if (result.witnesses.all || result.witnesses.limit.is_some())
+            && !result.queries.iter().any(|(flag, _)| crate::query::supports_witness_limit(flag))
+        {
+            return Err("--all-witnesses and --witness-limit require --who-touches, --global-struct, --indirect-sites, \
+                --indirect-tables, --transitive-effects, --call-paths, --open-breakdown or --xrefs".into());
         }
         if result.witnesses.all && result.witnesses.limit.is_some() {
             return Err("--all-witnesses and --witness-limit are mutually exclusive".into());
