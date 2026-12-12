@@ -61,6 +61,7 @@ struct Values {
     // Unique by value and ordered by evidence, then value.
     values: Vec<Candidate>,
     exhaustive: bool,
+    approximated: bool,
     depends_on_memory: bool,
     missing_memory: bool,
     truncated: bool,
@@ -78,6 +79,7 @@ impl Values {
 
     fn merge_status(&mut self, rhs: &Self) {
         self.exhaustive &= rhs.exhaustive;
+        self.approximated |= rhs.approximated;
         self.depends_on_memory |= rhs.depends_on_memory;
         self.missing_memory |= rhs.missing_memory;
         self.truncated |= rhs.truncated;
@@ -85,7 +87,7 @@ impl Values {
     }
 
     fn can_fallback_to_slice(&self, product_over_budget: bool) -> bool {
-        (!self.exhaustive || product_over_budget) && !self.depends_on_memory && !self.depth_limited
+        (!self.exhaustive || self.approximated || product_over_budget) && !self.depends_on_memory && !self.depth_limited
     }
 
     fn cases(&self, boolean: bool) -> impl Iterator<Item = Candidate> + '_ {
@@ -694,7 +696,7 @@ impl<'f> Query<'_, 'f, '_> {
         };
         // A cap on whole words need not limit a pure slice. Use the
         // result fact in this scope, but keep unresolved loads and hard limits.
-        let sliced = if computed.can_fallback_to_slice(false)
+        let sliced = if !computed.exhaustive && computed.can_fallback_to_slice(false)
             && self.budget != 0 && let (Some(fact), Some(slice)) = (fact, distinct)
         {
             let sliced = self.enumerate_slice(fact, slice);
@@ -722,6 +724,7 @@ impl<'f> Query<'_, 'f, '_> {
                     enumerate(fact, &mut self.budget)
                 };
                 if bounded.exhaustive {
+                    bounded.approximated = true;
                     bounded.depends_on_memory |= computed.depends_on_memory;
                     bounded.depth_limited |= computed.depth_limited;
                     for candidate in &mut bounded.values {
@@ -1509,6 +1512,30 @@ mod tests {
         let words: Vec<_> = (100..112u32).flat_map(u32::to_le_bytes).collect();
         let expected: Vec<_> = (100..112).map(|pc| (0, pc)).collect();
         complete(query(text, &[(4096, &words)]), &expected);
+    }
+
+    #[test]
+    fn finite_address_operand_cover_allows_a_cheaper_slice() {
+        let text = "fn @f(%x: bv11, %y: bv7) -> () {
+        entry:
+            %valid: bv1 = ult %y, 74:bv7
+            br_if %valid, dispatch, stop
+        dispatch:
+            %lhs: bv11 = and %x, 63:bv11
+            %rhs: bv11 = zext[bv11] %y
+            %sum: bv11 = add %lhs, %rhs
+            %index: bv7 = extract[0, bv7] %sum
+            %off: bv32 = zext[bv32] %index
+            %addr: bv32 = add 4096:bv32, %off
+            %byte: bv8 = read_mem[bv8, le, align=1] %addr
+            %pc: bv32 = zext[bv32] %byte
+            indirect_jump 0:bv32, %pc
+        stop:
+            ret
+        }";
+        let bytes: Vec<_> = (0..128u8).collect();
+        let expected: Vec<_> = (0..128).map(|pc| (0, pc)).collect();
+        complete(query(text, &[(4096, &bytes)]), &expected);
     }
 
     #[test]
