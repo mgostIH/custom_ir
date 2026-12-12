@@ -553,6 +553,67 @@ fn exhaustive_trampoline_calls_compose_register_flow() -> Result<(), String> {
 }
 
 #[test]
+fn resident_trampoline_correlates_pc_carry_with_the_dispatch_target() -> Result<(), String> {
+    use super::{Transfers, summarize::summarize_impl};
+    use ir_core::{MemoryContract, ast::BlockId, text::parse};
+    use std::sync::Arc;
+
+    let abi = &arch_gba::AAPCS;
+    let pc = abi.program_counter.expect("ABI program counter");
+    let [caller, trampoline, first, second] = [4096, 8192, 12288, 16384].map(fixture_address);
+    let mut functions = BTreeMap::from([
+        (trampoline, parse("fn @trampoline() -> () {
+            entry: %target: bv32 = read_reg[3, bv32]
+                %low: bv1 = ult %target, 16384:bv32
+                br_if %low, overwrite, untouched
+            overwrite: write_reg[15, bv32] %target
+                indirect_jump 0:bv32, %target
+            untouched: indirect_jump 0:bv32, %target
+        }")?),
+        (first, parse("fn @first() -> bv32 {
+            entry: %pc: bv32 = read_reg[15, bv32]
+                ret %pc
+        }")?),
+        (second, parse("fn @second() -> bv32 {
+            entry: jump forever
+            forever: jump forever
+        }")?),
+    ]);
+    assert!(crate::codeptr::Trampoline::recognize(&functions[&trampoline], abi)
+        .is_some_and(|t| t.transparent(abi)));
+    let transfers = Transfers {
+        trampolines: BTreeMap::from([((caller, BlockId(0)), vec![first, second])]),
+        ..Transfers::default()
+    };
+    for continuation in ["ret 0:bv32", "%pc: bv32 = read_reg[15, bv32]\n ret %pc"] {
+        functions.insert(caller, parse(&format!("fn @caller(%pick: bv1) -> bv32 {{
+            entry: %target: bv32 = select %pick, 12288:bv32, 16384:bv32
+                write_reg[3, bv32] %target
+                call 0:bv32, 8192:bv32, done
+            done: {continuation}
+        }}"))?);
+        let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), None)?;
+        let imported = super::summarize(&functions, &analysis, abi)?[&first].clone().for_import();
+        let opaque = Effects { register_observer: true, ..imported.clone() };
+        let read_pc = functions.remove(&first).expect("resident target");
+        for (target, observed) in [(Some(imported), false), (Some(opaque), true), (None, false)] {
+            let imports: BTreeMap<_, _> = target.into_iter().map(|e| (first, Arc::new(e))).collect();
+            if imports.is_empty() { functions.insert(first, read_pc.clone()); }
+            let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), None)?;
+            let summary = summarize_impl(&functions, &analysis, abi,
+                Some(super::local::Imports { generic: &imports, variants: None }), &transfers, None, MemoryContract::Normal)?;
+            let effects = &summary.effects[&caller];
+            assert!(effects.can_return && !effects.register_inputs_open);
+            assert_eq!(effects.register_observer, observed);
+            assert_eq!(effects.must_write_regs.contains(&pc), !observed);
+            assert!(!effects.may_read_register(pc));
+            assert!(!effects.direct_inputs.contains(&pc));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn opaque_calls_observe_only_entry_registers_that_can_reach_them_unwritten() -> Result<(), String> {
     use ir_core::text::parse;
     let rcx = RegId(1);

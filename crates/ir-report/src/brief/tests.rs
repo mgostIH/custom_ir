@@ -310,11 +310,13 @@ fn incomplete_indexed_parameters_remain_open_and_linked_callee_facts_state_their
     }")?);
     let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
     let digest = "1234567890abcdef1234567890abcdef12345678";
-    for (unmodeled, failure) in [(true, None), (false, Some("unavailable".into())), (false, None)] {
+    for (linked, unmodeled, failure) in [
+        (true, true, None), (true, false, Some("unavailable".into())), (true, false, None), (false, false, None),
+    ] {
         let snapshot = Index {
             header: Header { semantic_contract: ir_index::SemanticContract::new(digest, "gba", "aapcs", Default::default()),
-                contracts: vec![LINKED_LIBRARY_CONTRACT.into()] },
-            functions: vec![FunctionSummary { entry: target.into(), name: "External".into(), linked_library: true,
+                contracts: linked.then(|| LINKED_LIBRARY_CONTRACT.into()).into_iter().collect() },
+            functions: vec![FunctionSummary { entry: target.into(), name: "External".into(), linked_library: linked,
                 unmodeled, failure: failure.clone(), ..Default::default() }],
             ..Default::default()
         };
@@ -322,10 +324,11 @@ fn incomplete_indexed_parameters_remain_open_and_linked_callee_facts_state_their
         let mut live = input(&discovery, &analysis);
         live.image.digest = Some(digest);
         live.supplements.index = Some(&index);
+        live.supplements.register_admission = Some(index.contract().admission);
         let pseudo = render_pseudo_to_string(&live, &PseudoOptions::default(), None)?;
         assert!(pseudo.contains("External();"), "{pseudo}");
-        assert_eq!(pseudo.contains("open call: arity unproved"), unmodeled || failure.is_some(), "{pseudo}");
-        if failure.is_none() {
+        assert_eq!(pseudo.contains("open call: arity unproved"), linked, "{pseudo}");
+        if linked && failure.is_none() {
             let mut annotation = Vec::new();
             indexed::write_target(&mut annotation, &live, target)?;
             let annotation = std::str::from_utf8(&annotation)?;

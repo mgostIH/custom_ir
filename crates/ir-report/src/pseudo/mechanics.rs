@@ -631,9 +631,13 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
     let mut pending = Vec::new();
     pending.extend(target);
     pending.extend(corroborated_targets(input, entry, block));
+    let mut unproved_replacement = false;
     while let Some(callee) = pending.pop() {
         if !seen.insert(callee) || input.analysis.preserves_at_call(callee, reg) { continue; }
         if input.analysis.closed_writes.contains_key(&callee) { return Preservation::Clobbered; }
+        // A selected replacement needs its own preservation evidence, even
+        // when encountered through a wrapper rather than at the call site.
+        unproved_replacement |= super::calls::locally_replaced(input, callee);
         if let Some(body) = input.functions.get(&callee) {
             if returning_clobber(input, callee, body, reg, &mut pending) { return Preservation::Clobbered; }
         } else if let Some(row) = super::calls::indexed_callee(input, callee) {
@@ -651,7 +655,7 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
                 .flat_map(|site| site.targets.iter().copied().map(Address::from)));
         }
     }
-    Preservation::Assumed
+    if unproved_replacement { Preservation::Unknown } else { Preservation::Assumed }
 }
 
 fn snapshot_preserves(input: &Input<'_>, row: &ir_index::FunctionSummary, reg: RegId) -> bool {

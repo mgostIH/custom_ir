@@ -988,6 +988,99 @@ fn root_only_index_does_not_import_overwrite_from_a_locally_replaced_callee() ->
     Ok(())
 }
 
+const PRESERVATION_LEAF: u32 = ROOT + 0x30;
+
+fn preservation_fixture(dir: &TestDir) -> Result<(Vec<u8>, PathBuf), String> {
+    let mut code = [0; 0x34];
+    // Both roots return r4 after the call, one directly and one through a wrapper.
+    code[..10].copy_from_slice(&[0x00, 0xb5, 0x00, 0xf0, 0x15, 0xf8, 0x20, 0x00, 0x00, 0xbd]);
+    code[0x10..0x1a].copy_from_slice(&[0x00, 0xb5, 0x00, 0xf0, 0x05, 0xf8, 0x20, 0x00, 0x00, 0xbd]);
+    code[0x20..0x28].copy_from_slice(&[0x00, 0xb5, 0x00, 0xf0, 0x05, 0xf8, 0x00, 0xbd]);
+    code[0x30..].copy_from_slice(&[0x05, 0x20, 0x70, 0x47]); // movs r0,#5; bx lr
+    let rom = write_cartridge_fixture(&dir.0, &code, &[
+        ("$t", ROOT, 0, 0),
+        ("direct_caller", ROOT | 1, 10, 0x12),
+        ("wrapped_caller", (ROOT + 0x10) | 1, 10, 0x12),
+        ("wrapper", (ROOT + 0x20) | 1, 8, 0x12),
+        ("leaf", PRESERVATION_LEAF | 1, 4, 0x12),
+    ]);
+    let index = dir.0.join("preservation.index");
+    run(&["--real", dir.path(), "--index-all", "--index-out", index.to_str().ok_or("non-UTF8 index path")?])?;
+    Ok((rom, index))
+}
+
+fn pseudo_call_line<'a>(text: &'a str, callee: &str) -> Result<&'a str, String> {
+    let call = format!("{callee}(");
+    text.lines().find(|line| line.contains(&call) && !line.trim_start().starts_with("fn "))
+        .ok_or_else(|| format!("missing call to {callee}: {text}"))
+}
+
+fn call_writes_r4(line: &str) -> bool {
+    line.split_once(" = ").is_some_and(|(outputs, _)| {
+        outputs.trim().trim_matches(['(', ')']).split(", ").any(|lane| lane == "r4")
+    })
+}
+
+#[test]
+fn pseudo_does_not_assume_preservation_for_a_clobbering_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new();
+    let (rom, index) = preservation_fixture(&dir)?;
+    let index = index.to_str().ok_or("non-UTF8 index path")?;
+    let base = ["--real", dir.path(), "--symbol", "direct_caller", "--format", "pseudo", "--index", index];
+    let native = String::from_utf8(run(&[&base[..], &["--root-only"]].concat())?)?;
+    assert!(pseudo_call_line(&native, "leaf")?.contains("assumed preserved: r4"), "{native}");
+
+    fs::create_dir(dir.0.join("facts"))?;
+    fs::write(dir.0.join("manifest.json"), serde_json::json!({
+        "version": 1, "sha1": rom_digest(&rom), "isa": "gba", "abi": "aapcs",
+        "contracts": ["declared-callee-contracts"],
+    }).to_string())?;
+    fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({
+        "address": [arch_gba::THUMB.0, PRESERVATION_LEAF], "evidence": "may change r4",
+        "reads": [], "writes": [4], "memory_reads": "none", "memory_writes": "none",
+    }).to_string())?;
+    for mode in [&[][..], &["--root-only"]] {
+        let text = String::from_utf8(run(&[&base[..], &["--project", dir.path()], mode].concat())?)?;
+        let call = pseudo_call_line(&text, "leaf")?;
+        assert!(call_writes_r4(call) && !call.contains("assumed preserved:"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn root_only_pseudo_does_not_assume_preservation_for_a_receipt_replacement() -> Result<(), Box<dyn std::error::Error>> {
+    use arch_gba::AAPCS;
+    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
+
+    let dir = TestDir::new();
+    let (rom, index) = preservation_fixture(&dir)?;
+    let index = index.to_str().ok_or("non-UTF8 index path")?;
+    let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
+    let receipt = VerifiedSummary::seal(ir_analysis::Pc(arch_gba::THUMB.0, u64::from(PRESERVATION_LEAF)),
+        &rom, &rom[0x130..], "specs/constant.ir".into(), spec, SummaryContract {
+            domain: "constant result".into(), test_domain: "fixture".into(), parameters: vec![],
+            results: vec![RegisterBinding { register: 0, width: 32 }],
+            preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
+            clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
+        }, Verification::ExactSmtUnsat,
+        SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?;
+    fs::create_dir_all(dir.0.join("facts/specs"))?;
+    fs::write(dir.0.join("manifest.json"), serde_json::json!({
+        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": "aapcs",
+    }).to_string())?;
+    fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
+    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_string(&receipt)?)?;
+    for (root, callee) in [("direct_caller", "leaf"), ("wrapped_caller", "wrapper")] {
+        let base = ["--real", dir.path(), "--symbol", root, "--format", "pseudo", "--index", index, "--root-only"];
+        let native = String::from_utf8(run(&base)?)?;
+        assert!(pseudo_call_line(&native, callee)?.contains("assumed preserved: r4"), "{native}");
+        let text = String::from_utf8(run(&[&base[..], &["--project", dir.path()]].concat())?)?;
+        let call = pseudo_call_line(&text, callee)?;
+        assert!(call_writes_r4(call) && !call.contains("assumed preserved:"), "{text}");
+    }
+    Ok(())
+}
+
 #[test]
 fn indexed_thumb_return_control_is_not_a_displayed_argument() -> Result<(), String> {
     let dir = TestDir::new();

@@ -4052,6 +4052,32 @@ done:
 }
 
 #[test]
+fn mismatched_readonly_snapshot_keeps_unlisted_argument_preparation() {
+    let fixture = Fixture::new("fn @caller() -> () {
+entry:
+    write_reg[1, bv64] 9:bv64
+    call 0:bv32, 0x2000:bv64, done
+done:
+    ret
+}");
+    for matches in [true, false] {
+        let mut semantic = ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default());
+        let (base, bytes) = FIXTURE_READONLY[0];
+        semantic.admission = ir_index::ImageAdmission::from_ranges(
+            &[], &[(base, if matches { bytes } else { &bytes[..3] })],
+        );
+        let index = observer_index_with_semantics(semantic, "fixture", vec![FunctionSummary {
+            entry: CALLEE.into(), name: "indexed_target".into(), inputs: vec![2], direct_inputs: vec![2],
+            indirect_sites: Some(vec![]), ..Default::default()
+        }]);
+        let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+        assert!(text.contains("rdx = entry_rdx"), "{text}");
+        assert_eq!(text.contains("0x9:bv64"), !matches, "{text}");
+        assert_eq!(text.contains("open call: arity unproved"), !matches, "{text}");
+    }
+}
+
+#[test]
 fn named_private_vtable_load_does_not_orphan_its_captured_dispatch_base() {
     let text = Fixture::new("fn @vcall(%out: bv64) -> () {
 entry:

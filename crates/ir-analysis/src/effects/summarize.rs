@@ -8,7 +8,7 @@ use super::summary::{Effects, PROPAGATED_REGIONS, Transfers, UnknownCause, Unkno
 use arch_common::Abi;
 use crate::Analysis;
 use crate::module::components::callee_first;
-use ir_core::ast::{BlockId, Function, RegId};
+use ir_core::ast::{BlockId, Function, RegId, Term};
 use ir_core::memory::MemoryContract;
 use ir_core::provenance::{Address, Provenance};
 use std::collections::{BTreeMap, VecDeque};
@@ -439,13 +439,14 @@ fn summarize_bodies<'a>(
                             registers::Target::Imported(_) => false,
                             registers::Target::Footprint(_) | registers::Target::Unknown => true,
                         };
-                        let unknown = call.through.is_empty().then_some(
-                            registers::CallTarget::unconditioned(registers::Target::Unknown),
-                        );
+                        let unknown = call.through.is_empty().then_some(registers::DispatchTarget {
+                            address: None, call: registers::CallTarget::unconditioned(registers::Target::Unknown),
+                        });
                         registers::Callees::Dispatch {
                             prefix: registers::DispatchPrefix { target: trampoline.target, open },
-                            targets: call.through.iter().map(move |&(_, callee)| register_target(callee, call.token))
-                                .chain(unknown),
+                            targets: call.through.iter().map(move |&(address, callee)| registers::DispatchTarget {
+                                address: Some(address), call: register_target(callee, call.token),
+                            }).chain(unknown),
                         }
                     }
                     Some(call) => {
@@ -455,7 +456,13 @@ fn summarize_bodies<'a>(
                 }
             });
     }
-    let legacy_register_inputs = apply_register_facts(&mut effects, register_graph.solve(false));
+    let exit_bounds = |body: usize, block: BlockId| {
+        let (&key, f) = bodies[body];
+        let Term::IndirectJump { context, target } = &f.blocks[block.0 as usize].term else { return [None; 2]; };
+        let ranges = &analysis.ranges[&key];
+        [ranges.operand(block, context), ranges.operand(block, target)]
+    };
+    let legacy_register_inputs = apply_register_facts(&mut effects, register_graph.solve_dispatch(false, exit_bounds));
     let policy = TransferPolicy { keep_origins, legacy_register_inputs };
     let limits: Vec<_> = effects
         .iter()

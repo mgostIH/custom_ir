@@ -83,7 +83,7 @@ impl SnapshotArgs {
     }
 }
 
-fn locally_replaced(input: &Input<'_>, entry: Address) -> bool {
+pub(super) fn locally_replaced(input: &Input<'_>, entry: Address) -> bool {
     input.discovery.is_declared(entry) || input.discovery.is_proved_receipt(entry)
         || input.supplements.project.is_some_and(|project| project.contracts.contains_key(&entry))
         || input.supplements.proved_receipts.is_some_and(|receipts| receipts.contains_key(&entry))
@@ -330,6 +330,7 @@ pub(super) fn call_evidence(
         let live = callee.and_then(|c| effects.get(&c));
         let resident = callee.and_then(|c| input.functions.get(&c));
         let indexed = callee.filter(|_| resident.is_none()).and_then(|c| indexed_callee(input, c));
+        let compatible = indexed.is_some_and(|row| indexed_transfer(input, row));
         let observes_host = observers.observes_call(entry, block, callee);
         let known = callee.is_none_or(|c| !input.analysis.unmodeled.contains(&c))
             && (live.is_some_and(|e| e.register_transfer_safe()
@@ -338,7 +339,8 @@ pub(super) fn call_evidence(
                     && callee.zip(resident).is_some_and(|(addr, body)| modeled_fp_guard_leaf(input, addr, body)))
                 // A trap row can witness inputs without covering what its
                 // callback observes. Keep that argument contract open.
-                || !observes_host && indexed.is_some_and(|row| !row.effects.trap && index_registers_known(row)));
+                || !observes_host && compatible
+                    && indexed.is_some_and(|row| !row.effects.trap && index_registers_known(row)));
         let mut displayed = BTreeSet::new();
         let mut extra_reads = BTreeSet::new();
         let mut direct_reads = BTreeSet::new();
@@ -380,7 +382,7 @@ pub(super) fn call_evidence(
             }
         };
         if let Some(callee) = callee {
-            let reads = if indexed.is_some_and(|row| !indexed_transfer(input, row)) {
+            let reads = if indexed.is_some() && !compatible {
                 &mut candidate_reads
             } else {
                 &mut direct_reads
@@ -832,7 +834,7 @@ impl Listing<'_, '_, '_> {
         let arguments_known = !resident_unmodeled && (live.is_some_and(|e| e.register_transfer_safe())
             || direct.is_some()
                 && (signature.is_some() && resident.is_some()
-                    || indexed.is_some() && !indexed_unmodeled));
+                    || indexed.is_some_and(|row| indexed_transfer(self.input, row) && index_registers_known(row))));
         if self.opts.strict {
             let mut regs = self.input.abi.all_arg_registers().filter(|&r| live_arg(r)).peekable();
             if !arguments_known {
