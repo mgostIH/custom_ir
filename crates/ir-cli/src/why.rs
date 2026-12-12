@@ -291,6 +291,10 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
 ) -> Result<Value, String> {
     use crate::inspect::{l3_audit::{Audit, Explanation}, bound::{Resources, render_with_audit}, options::Options};
 
+    if let (Some(project), Some(cartridge)) = (image.project_data, image.cartridge) {
+        crate::inspect::check_cartridge_executable_map(project, cartridge)?;
+    }
+
     let (isa, abi_name) = abi_name(image.image);
     let (mut summaries, mut immutable) = (Vec::new(), false);
     let empty = BoundSummaries::default();

@@ -33,11 +33,18 @@ const FIELD_ROOTS: &[&str] = &[
     "GetBackgroundEventAtPosition",
 ];
 
+pub(crate) fn check_cartridge_executable_map(
+    project: &ir_analysis::project::Project, cartridge: &ExecutableRom<'_, '_>,
+) -> Result<(), String> {
+    if project.summaries.is_empty() { return Ok(()); }
+    let code = ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
+    project.check_executable_map(&code.fingerprint())
+}
+
 pub(super) fn bind_summaries(
     project: &ir_analysis::project::Project, rom: &[u8], cartridge: &ExecutableRom<'_, '_>,
 ) -> Result<ir_analysis::project::BoundSummaries, String> {
-    let code = ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
-    project.check_executable_map(&code.fingerprint())?;
+    check_cartridge_executable_map(project, cartridge)?;
     let catalog = cartridge.function_catalog();
     let (isa, abi) = Target::Gba.identity();
     project.bind_summaries_with_readonly(rom, isa, abi, &AAPCS, cartridge.readonly(), |entry, len| {
@@ -61,6 +68,21 @@ pub(super) fn cartridge_code(cartridge: &ExecutableRom<'_, '_>) -> Vec<ir_analys
     }).collect()
 }
 
+pub(super) fn cartridge_scopes(catalog: &BTreeMap<Address, (String, u64)>) -> Vec<(ir_analysis::Pc, u64, u64)> {
+    catalog.iter().filter(|(_, (_, len))| *len != 0)
+        .map(|(&at, (_, len))| (at.into(), at.pc, at.pc.saturating_add(*len))).collect()
+}
+
+pub(super) fn scoped_decode(cartridge: &ExecutableRom<'_, '_>, catalog: &BTreeMap<Address, (String, u64)>,
+    lifter: &dyn Lifter, root: Address, at: Address,
+) -> Result<Option<Lifted>, String> {
+    let extent = catalog.get(&root).map(|(_, size)| *size).filter(|&size| size != 0);
+    let offset = at.pc.wrapping_sub(root.pc);
+    if extent.is_some_and(|size| offset >= size) { return Ok(None); }
+    Ok(cartridge.decode(at, lifter)?.filter(|unit| extent.is_none_or(|size|
+        offset.checked_add(unit.len as u64).is_some_and(|end| end <= size))))
+}
+
 /// ELF data symbols as index names for observations, not bounds or types.
 fn object_names(cartridge: &ExecutableRom<'_, '_>) -> Vec<ir_index::ObjectName> {
     cartridge.data_objects()
@@ -81,8 +103,7 @@ pub(crate) fn prove_cartridge_bodies(
     project: &ir_analysis::project::Project, rom: &[u8], cartridge: &ExecutableRom<'_, '_>,
     catalog: &BTreeMap<Address, (String, u64)>,
 ) -> Result<ir_analysis::project::ProvedBodies, String> {
-    let code = ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
-    project.check_executable_map(&code.fingerprint())?;
+    check_cartridge_executable_map(project, cartridge)?;
     let frame = super::index::project_contract(project, FrameContract::AbiPrivateLocals)?;
     let registers = (0..=arch_gba::T.0).map(ir_core::ast::RegId)
         .filter_map(|reg| Some((reg, Target::Gba.register_width(reg)?)));
@@ -169,34 +190,33 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 if let Some(last) = spans.last_mut().filter(|last| start <= last.1) { last.1 = last.1.max(end); }
                 else { spans.push((start, end)); }
             }
-            let scopes: Vec<_> = catalog.iter().filter(|(_, (_, len))| *len != 0)
-                .map(|(&at, (_, len))| (at.into(), at.pc, at.pc.saturating_add(*len))).collect();
+            let scopes = cartridge_scopes(catalog);
             return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
                 decode_admission: super::DecodeAdmission { ranges: &code, scopes: &scopes },
-                image,roots,names:&catalog_names,objects:object_names(cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&spans,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},true,|root, at| {
-                let extent=catalog.get(&root).map(|(_,size)|*size).filter(|&size|size!=0);
-                if extent.is_some_and(|size|at.pc.wrapping_sub(root.pc)>=size) {return Ok(None);}
-                let unit=cartridge.decode(at,lifter)?;
-                Ok(unit.filter(|u| extent.is_none_or(|size|
-                    (at.pc-root.pc).checked_add(u.len as u64).is_some_and(|end|end<=size))))
-            });
+                image,roots,names:&catalog_names,objects:object_names(cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&spans,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},true,
+                |root, at| scoped_decode(cartridge, catalog, lifter, root, at));
         }
         let selection=selection.ok_or("project-only ELF inspection requires an entry or --symbol; use --index-all for all functions")?;
-        return super::inspect(out, options, Inspection {
+        let scoped = super::executable::scoped_pseudo(options, callee_index.is_some());
+        let scopes = if scoped { cartridge_scopes(catalog) } else { Vec::new() };
+        return super::inspect_static(out, options, Inspection {
             label: QUERY_LABEL, target: Target::Gba, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
             image: Image {
                 origin: QUERY_ORIGIN,
                 digest: Some(&digest), mappings: &mappings, readonly: cartridge.readonly(),
                 placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM },
             },
-            decode_admission: Some(super::DecodeAdmission::ranges(&code)),
+            decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes }),
             initial_data: &[],
             frame: FrameContract::AbiPrivateLocals,
             index: callee_index.as_ref(),
             starts: &|at| catalog.contains_key(&at),
             local_tables: None,
             resources: None,
-        }, |address| cartridge.decode(address, lifter), true);
+        }, |root, at| {
+            if scoped { scoped_decode(cartridge, catalog, lifter, root, at) }
+            else { cartridge.decode(at, lifter) }
+        }, true, options.assume_aligned_loads);
     }
     let validated;
     let readonly=if let Some(cart)=&cartridge { cart.readonly() } else { validated=verified_rom(&elf,&rom)?; &validated };

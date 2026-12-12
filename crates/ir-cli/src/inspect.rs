@@ -19,7 +19,7 @@ mod index;
 pub(crate) mod l3_audit;
 pub(crate) mod options;
 mod real;
-pub(crate) use real::prove_cartridge_bodies;
+pub(crate) use real::{check_cartridge_executable_map, prove_cartridge_bodies};
 mod report;
 mod rom;
 pub(crate) mod slice_view;

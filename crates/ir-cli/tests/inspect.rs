@@ -1175,6 +1175,67 @@ fn indexed_thumb_return_control_is_not_a_displayed_argument() -> Result<(), Stri
     Ok(())
 }
 
+#[test]
+fn compact_cartridge_reports_admit_scoped_v20_register_evidence() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new();
+    // nop; movs r1,#9; bl odd_load; b .; nop
+    let caller = [0xc0, 0x46, 0x09, 0x21, 0x00, 0xf0, 0x04, 0xf8, 0xfe, 0xe7, 0xc0, 0x46];
+    cartridge_fixture_with_code(&dir.0, &caller, &[0x70, 0x47]); // bx lr
+    let file = dir.0.join("cartridge.index");
+    let index = file.to_str().ok_or("non-UTF8 index path")?;
+    run(&["--real", dir.path(), "--index-all", "--index-out", index])?;
+    let snapshot = ir_index::Index::read(std::io::BufReader::new(fs::File::open(&file)?))?;
+    let callee = snapshot.functions.iter().position(|row| row.name == "odd_load").ok_or("missing indexed callee")?;
+    assert!(snapshot.functions[callee].direct_inputs.contains(&14), "{:?}", snapshot.functions[callee]);
+    assert!(!snapshot.functions[callee].effects.arch_host_observer);
+    let args = ["--real", dir.path(), "--symbol", "arbitrary_root", "--root-only", "--format", "pseudo", "--index", index];
+    let render = || String::from_utf8(run(&args)?).map_err(|error| error.to_string());
+    let compact = render()?;
+    assert!(pseudo_call_line(&compact, "odd_load")?.contains("odd_load()"), "{compact}");
+    assert!(compact.contains("rest on the matched canonical snapshot"), "{compact}");
+    assert!(!compact.contains("r1:bv32 = 0x9:bv32;"), "{compact}");
+
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["mcp", "--real", dir.path(), "--index", index])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    {
+        use std::io::Write;
+        writeln!(mcp.stdin.take().ok_or("MCP stdin")?, "{}", json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"decompile_pseudo","arguments":{"target":"arbitrary_root"}}
+        }))?;
+    }
+    let reply = mcp.wait_with_output()?;
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    let replies = rows(&reply.stdout);
+    let result = &replies[0]["result"];
+    assert_eq!(result["isError"], false, "{replies:?}");
+    let body: Value = serde_json::from_str(result["content"][0]["text"].as_str().ok_or("MCP text")?)?;
+    assert_eq!(body["output"].as_str().ok_or("MCP output")?, compact);
+
+    // A positive architectural observer must keep the pre-call write.
+    let mut observing = snapshot.clone();
+    let row = &mut observing.functions[callee];
+    row.effects.arch_host_observer = true;
+    row.effects.host_observer = true;
+    if let Some(mode) = &mut row.effects_mode {
+        mode.arch_host_observer = true;
+        mode.host_observer = true;
+    }
+    observing.write(fs::File::create(&file)?)?;
+    let text = render()?;
+    assert!(text.contains("r1:bv32 = 0x9:bv32;"), "{text}");
+
+    // The unmodified row cannot prove absence under a different decode.
+    let mut incompatible = snapshot;
+    incompatible.header.semantic_contract.admission.code_sha256 = Some([0; 32]);
+    incompatible.write(fs::File::create(&file)?)?;
+    let text = render()?;
+    assert!(!text.contains("rest on the matched canonical snapshot"), "{text}");
+    assert!(text.contains("r1:bv32 = 0x9:bv32;"), "{text}");
+    Ok(())
+}
+
 fn write_cartridge_fixture(dir: &Path, text_bytes: &[u8], symbols: &[(&str, u32, u32, u8)]) -> Vec<u8> {
     let mut strings = vec![0];
     for (name, ..) in symbols {
@@ -1464,6 +1525,17 @@ fn shadowed_receipts_are_filtered_before_cli_and_mcp_bind_the_project() -> Resul
     fs::remove_file(dir.0.join("facts/contracts.jsonl"))?;
     let error = custom_ir(&check_args).expect_err("an unshadowed receipt still binds its exact target");
     assert!(error.contains("summary target SHA-1 mismatch"), "{error}");
+
+    let l3 = ["why", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
+        "--project", dir.path(), "--l3-projection", "--format", "json"];
+    fs::write(&receipts, serde_json::to_string(&receipt)?)?;
+    let report: Value = serde_json::from_slice(&custom_ir(&l3)?)?;
+    assert!(report["observations"].as_array().ok_or("missing L3 explanation")?
+        .iter().any(|row| row["decision"] == "eligible"), "{report}");
+    let mismatched = receipt.with_executable_map("0".repeat(40))?;
+    fs::write(&receipts, serde_json::to_string(&mismatched)?)?;
+    let error = custom_ir(&l3).expect_err("L3 should reject a receipt sealed for a different map");
+    assert!(error.contains("different executable mapping"), "{error}");
     Ok(())
 }
 
