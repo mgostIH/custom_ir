@@ -687,7 +687,8 @@ pub(super) fn summarize(
         regular_accesses.dedup();
         let effects_mode = local.link_mode_coverage().map(|(bit, (unresolved_indirect, unknown_read, unknown_write))| {
             LinkModeEffects { bit, unresolved_indirect, unknown_read, unknown_write,
-                host_observer: local.host_observer_for(Some(bit)) }
+                host_observer: local.host_observer_for(Some(bit)),
+                arch_host_observer: local.arch_host_observer_for(Some(bit)) }
         });
         let mut inputs: Vec<_> = sig.inputs.keys().map(|r| r.0).collect();
         inputs.extend(local.direct_inputs.iter().filter(|reg| !sig.inputs.contains_key(reg)).map(|r| r.0));
@@ -762,6 +763,7 @@ pub(super) fn summarize(
                 trap: local.trap,
                 trap_resumes: local.trap_resumes,
                 host_observer: local.host_observer_for(None),
+                arch_host_observer: local.arch_host_observer_for(None),
                 read_input: local.read_input,
                 guarded: local.guarded,
                 range_specialized: local.range_specialized,

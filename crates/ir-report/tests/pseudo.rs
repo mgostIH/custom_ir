@@ -1065,7 +1065,7 @@ fn remapped_unsourced_snapshot_call_keeps_saved_rbx() {
                 reason: None, evidence: IndirectEvidence::default(),
             }]), ..Default::default() },
             FunctionSummary { entry: leaf.into(), effects: ir_index::EffectFlags {
-                barrier, host_observer: barrier, ..Default::default()
+                barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default()
             }, ..Default::default() },
         ]);
         let text = live.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
@@ -1088,7 +1088,7 @@ fn unsourced_computed_call_keeps_carry_for_edge_only_indexed_observer() {
                 reads: None, location: None, args: vec![],
             }], ..Default::default() },
             FunctionSummary { entry: CALLEE.into(), effects: ir_index::EffectFlags {
-                barrier, host_observer: barrier, ..Default::default()
+                barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default()
             }, ..Default::default() },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
@@ -1105,13 +1105,8 @@ fn snapshot_only_host_observer_keeps_carry_before_call() {
         next: ret
     }");
     for barrier in [false, true] {
-        let snapshot = Index {
-            header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Default::default() },
-            functions: vec![FunctionSummary { entry: CALLEE.into(), name: "indexed_target".into(),
-                effects: ir_index::EffectFlags { barrier, host_observer: barrier, ..Default::default() }, ..Default::default() }],
-            ..Default::default()
-        };
-        let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap();
+        let index = observer_index(vec![FunctionSummary { entry: CALLEE.into(), name: "indexed_target".into(),
+            effects: ir_index::EffectFlags { barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default() }, ..Default::default() }]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
     }
@@ -1130,9 +1125,7 @@ fn computed_call_to_snapshot_only_host_observer_keeps_carry() {
     for (records, edges) in [(true, false), (false, true), (true, true)] {
         for barrier in [false, true] {
             let targets = if edges { vec![CALLEE.into()] } else { vec![CALLEE.into(), observer.into()] };
-            let snapshot = Index {
-                header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Default::default() },
-                functions: vec![
+            let index = observer_index(vec![
                     FunctionSummary {
                         entry: ENTRY.into(),
                         indirect_sites: records.then(|| vec![IndirectRecord {
@@ -1148,11 +1141,8 @@ fn computed_call_to_snapshot_only_host_observer_keeps_carry() {
                     },
                     FunctionSummary { entry: CALLEE.into(), ..Default::default() },
                     FunctionSummary { entry: observer.into(),
-                        effects: ir_index::EffectFlags { barrier, host_observer: barrier, ..Default::default() }, ..Default::default() },
-                ],
-                ..Default::default()
-            };
-            let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap();
+                        effects: ir_index::EffectFlags { barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default() }, ..Default::default() },
+            ]);
             let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
             assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
         }
@@ -1201,16 +1191,19 @@ fn observer_site(source: u64, kind: SiteKind, targets: &[Address]) -> IndirectRe
 fn v20_bare_trap_is_not_a_host_observer_but_real_hosts_keep_state() {
     let fixture = indexed_spill_caller();
     let abi = Abi { program_counter: Some(RegId(16)), ..ABI };
-    for (trap, host_observer, barrier, device_read) in [
-        (true, false, false, false),
-        (true, true, false, false),
-        (false, false, true, false),
-        (false, false, false, true),
+    for (trap, host_observer, barrier, device_read, unknown_call, trap_resumes) in [
+        (true, false, false, false, false, false),
+        (true, true, false, false, false, false),
+        (false, false, true, false, false, false),
+        (false, false, false, true, false, false),
+        (true, false, false, false, true, false),
+        (true, false, false, false, true, true),
     ] {
-        let host = host_observer || barrier || device_read;
+        let host = host_observer || barrier || device_read || trap_resumes;
         let index = observer_index(vec![FunctionSummary {
             entry: CALLEE.into(), name: "indexed_trap_target".into(),
-            effects: ir_index::EffectFlags { trap, host_observer: host, barrier, device_read, ..Default::default() },
+            effects: ir_index::EffectFlags { trap, host_observer: host || unknown_call,
+                arch_host_observer: host, barrier, device_read, unknown_call, trap_resumes, ..Default::default() },
             indirect_sites: Some(vec![]), ..Default::default()
         }]);
         for (frame, memory, strict) in [
@@ -1232,7 +1225,7 @@ fn v20_bare_trap_is_not_a_host_observer_but_real_hosts_keep_state() {
             if !conservative {
                 let call = text.lines().find(|line| line.contains("indexed_trap_target(")).unwrap();
                 assert_eq!(call.contains("host observes state"), host, "{text}");
-                assert_eq!(call.contains("open call: arity unproved"), host, "{text}");
+                assert_eq!(call.contains("open call: arity unproved"), host || unknown_call, "{text}");
             }
         }
     }
@@ -1270,12 +1263,12 @@ fn snapshot_only_relay_cycle_keeps_saved_rbx_and_carry_when_it_reaches_a_barrier
             FunctionSummary { entry: CALLEE.into(), calls: vec![ir_index::CallEdge {
                 target: relay.into(), kind: ir_index::EdgeKind::Direct, source: CALLEE.into(),
                 reads: None, location: None, args: vec![],
-            }], effects: ir_index::EffectFlags { host_observer: barrier, ..Default::default() }, ..Default::default() },
+            }], effects: ir_index::EffectFlags { host_observer: barrier, arch_host_observer: barrier, ..Default::default() }, ..Default::default() },
             FunctionSummary { entry: relay.into(), indirect_sites: Some(vec![
                 observer_site(relay.pc, SiteKind::ComputedCall, &[CALLEE, leaf]),
-            ]), effects: ir_index::EffectFlags { host_observer: barrier, ..Default::default() }, ..Default::default() },
+            ]), effects: ir_index::EffectFlags { host_observer: barrier, arch_host_observer: barrier, ..Default::default() }, ..Default::default() },
             FunctionSummary { entry: leaf.into(),
-                effects: ir_index::EffectFlags { barrier, host_observer: barrier, ..Default::default() }, ..Default::default() },
+                effects: ir_index::EffectFlags { barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default() }, ..Default::default() },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(spill_store_at(&text, "@0x1008"), barrier, "{text}");
@@ -1444,7 +1437,7 @@ fn immediate_call_to_edge_only_indexed_trampoline_keeps_carry() {
                 ..Default::default()
             },
             FunctionSummary { entry: leaf.into(), effects: ir_index::EffectFlags {
-                barrier: true, host_observer: true, ..Default::default()
+                barrier: true, host_observer: true, arch_host_observer: true, ..Default::default()
             }, ..Default::default() },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
@@ -1469,7 +1462,7 @@ fn first_pc_of_an_indirect_call_bundle_matches_indexed_host_observer() {
                 observer_site(pc, SiteKind::ComputedCall, &[CALLEE]),
             ]), ..Default::default() },
             FunctionSummary { entry: CALLEE.into(), effects: ir_index::EffectFlags {
-                barrier: true, host_observer: true, ..Default::default()
+                barrier: true, host_observer: true, arch_host_observer: true, ..Default::default()
             }, ..Default::default() },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
@@ -1897,6 +1890,7 @@ next:
     let leaf = address(0x3000);
     for (callee_body, leaf_body, observes_flags) in [
         (barrier, None, true),
+        ("fn @terminal_callback() -> () { entry: trap[2]\ntrap_exit[2] }", None, true),
         (wrapper, Some(barrier), true),
         (wrapper, Some("fn @recursive() -> () {
 entry:
@@ -2491,7 +2485,7 @@ done:
 }
 
 #[test]
-fn strict_flat_memory_preserves_flags_observed_by_callee_fp_fault() {
+fn callee_fp_fault_preserves_incoming_flags_in_both_frame_contracts() {
     let mut fixture = Fixture::new("fn @caller() -> () {
 entry:
     write_reg[20, bv1] 1:bv1
@@ -2504,10 +2498,11 @@ entry:
     %v: bv32, %flags: bv5 = fsqrt[f32, daz=off, ftz=off, nan=canonical, tininess=after, trap_subnormal=on] 1:bv32, 0:bv3
     ret
 }").unwrap());
-    let text = fixture.render_frame(&PseudoOptions::default(), MemoryContract::Normal, None, None,
-        FrameContract::StrictFlatMemory);
-    let (before, _) = text.split_once("callee();").unwrap();
-    assert!(before.contains("zf:bv1 = 0x1:bv1;"), "{text}");
+    for frame in [FrameContract::AbiPrivateLocals, FrameContract::StrictFlatMemory] {
+        let text = fixture.render_frame(&PseudoOptions::default(), MemoryContract::Normal, None, None, frame);
+        let (before, _) = text.split_once("callee();").unwrap();
+        assert!(before.contains("zf:bv1 = 0x1:bv1;"), "{text}");
+    }
 }
 
 #[test]
@@ -3368,12 +3363,12 @@ entry:
     for (barrier, unknown_call, inputs) in [(true, false, vec![]), (false, true, vec![23]), (false, false, vec![23])] {
         let host_observer = barrier || unknown_call;
         let index = observer_index(vec![FunctionSummary { entry: address(0x3000).into(), direct_inputs: inputs.clone(), inputs,
-            effects: ir_index::EffectFlags { barrier, host_observer, unknown_call, ..Default::default() }, ..Default::default() }]);
+            effects: ir_index::EffectFlags { barrier, host_observer, arch_host_observer: barrier, unknown_call, ..Default::default() }, ..Default::default() }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert!(text.contains("mxcsr:bv32 = ") && text.lines().any(|line| line.contains("producer(") && line.contains("mxcsr")), "{text}");
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), host_observer, "{text}");
-        assert_eq!(text.contains("rdx:bv64 = 0x9:bv64;"), host_observer, "{text}");
-        assert_eq!(text.lines().any(|line| line.contains("producer(") && line.contains("rdx")), host_observer, "{text}");
+        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
+        assert_eq!(text.contains("rdx:bv64 = 0x9:bv64;"), barrier, "{text}");
+        assert_eq!(text.lines().any(|line| line.contains("producer(") && line.contains("rdx")), barrier, "{text}");
         if unknown_call { assert!(text.lines().any(|line| line.contains("sub_3000(") && line.contains("arity unproved")), "{text}"); }
     }
     f.functions.insert(address(0x3000), parse("fn @wrapper() -> () {
@@ -3385,7 +3380,7 @@ done:
     let index = observer_index(vec![FunctionSummary { entry: address(0x4000).into(), inputs: vec![23], direct_inputs: vec![23],
         effects: ir_index::EffectFlags { unknown_call: true, host_observer: true, ..Default::default() }, ..Default::default() }]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-    assert!(text.contains("(rdx, mxcsr, cf) = producer(") && text.contains("mxcsr:bv32 = "), "{text}");
+    assert!(text.contains("mxcsr = producer(") && text.contains("mxcsr:bv32 = "), "{text}");
 }
 
 #[test]
@@ -3551,7 +3546,7 @@ done:
     let index = observer_index(vec![
         FunctionSummary { entry: address(0x3000).into(), outputs: vec![2], ..Default::default() },
         FunctionSummary { entry: address(0x4000).into(),
-            effects: ir_index::EffectFlags { barrier: true, host_observer: true, ..Default::default() }, ..Default::default() },
+            effects: ir_index::EffectFlags { barrier: true, host_observer: true, arch_host_observer: true, ..Default::default() }, ..Default::default() },
     ]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("rdx = wrapper(") && text.lines().any(|line| {
@@ -4574,7 +4569,7 @@ next:
             (FrameContract::AbiPrivateLocals, abi));
         let call = text.lines().find(|line| line.contains("arm_leaf(")).unwrap();
         assert!(call.contains("r0"), "{text}");
-        assert_eq!(call.contains("host observes state"), !closed, "{text}");
+        assert!(!call.contains("host observes state"), "{text}");
         assert_eq!(call.contains("arity unproved"), !closed, "{text}");
     }
 }

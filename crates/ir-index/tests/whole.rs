@@ -322,6 +322,7 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         let callee = summary(&index, CALLEE);
         assert!(callee.effects.unresolved_indirect);
         assert!(callee.effects.host_observer);
+        assert!(!callee.effects.arch_host_observer);
         assert_eq!(callee.direct_inputs, [0, 2, 14]);
         assert!(!callee.input_types.contains_key(&14));
         // Closed at a call that establishes the even link bit, and only there.
@@ -346,6 +347,7 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         let caller = summary(&index, MAIN);
         assert_eq!(caller.effects.unresolved_indirect, !matched);
         assert_eq!(caller.effects.host_observer, !matched);
+        assert!(!caller.effects.arch_host_observer);
         assert_eq!(caller.direct_inputs.contains(&2), matched);
         assert_eq!(caller.delegated_accesses.iter().any(|d| d.access.offset == 4), matched);
     }
@@ -366,7 +368,7 @@ fn witnessed_post_barrier_input_is_published_without_a_type_port() -> Result<(),
         Limits::default(), |entry| root(entry, &[(MAIN, program)]))?;
     assert_eq!(profile.failed_functions, 0);
     let row = summary(&rows, MAIN);
-    assert!(row.effects.host_observer && row.effects.barrier);
+    assert!(row.effects.host_observer && row.effects.arch_host_observer && row.effects.barrier);
     assert_eq!(row.direct_inputs, [0, 2]);
     assert!(row.inputs.contains(&2));
     assert!(row.input_types.contains_key(&0));
@@ -414,10 +416,12 @@ fn recursive_observations_and_closed_reads_survive_export_and_replay() -> Result
     for pc in [MAIN, CALLEE] {
         let row = summary(&rows, pc);
         assert!(row.effects.host_observer && row.effects.trap && row.effects.barrier, "{row:?}");
+        assert!(row.effects.arch_host_observer, "{row:?}");
         assert_eq!(row.direct_inputs, [0, 2], "{row:?}");
     }
     let open = summary(&rows, OTHER);
     assert!(open.effects.host_observer && open.effects.unknown_call, "{open:?}");
+    assert!(!open.effects.arch_host_observer, "{open:?}");
     assert_eq!(open.direct_inputs, [1, 4], "{open:?}");
     assert!(open.inputs.contains(&0) && !open.direct_inputs.contains(&0), "{open:?}");
 
@@ -454,9 +458,11 @@ fn recursive_observations_and_closed_reads_survive_export_and_replay() -> Result
         |entry| root(entry, &wrappers))?;
     let closed = summary(&rows, 0x8000);
     assert!(closed.linked_library && closed.effects.host_observer && !closed.effects.unknown_call, "{closed:?}");
+    assert!(closed.effects.arch_host_observer, "{closed:?}");
     assert_eq!(closed.direct_inputs, [0, 2], "{closed:?}");
     let open = summary(&rows, 0x9000);
     assert!(open.linked_library && open.effects.host_observer && open.inputs.contains(&1), "{open:?}");
+    assert!(!open.effects.arch_host_observer, "{open:?}");
     assert!(open.direct_inputs.is_empty(), "{open:?}");
     Ok(())
 }

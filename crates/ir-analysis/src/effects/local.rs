@@ -105,6 +105,8 @@ pub(super) struct Call<'a> {
     pub(super) returning_writes: Option<&'a BTreeSet<RegId>>,
     /// The caller can omit declared sink paths from the footprint at this call.
     pub(super) returning_scope: bool,
+    /// A declared sink path was pruned from the footprint, not from host observations.
+    pub(super) observation_only: bool,
     /// For a trampoline call with proved targets, each target and its summary:
     /// imported in place of `callee`'s memory effects and flags.
     pub(super) through: Vec<(Address, Callee<'a>)>,
@@ -193,6 +195,20 @@ fn normal_scope(f: &Function, key: Address, analysis: &Analysis) -> Scope {
         exit(id, b).or_else(|| returns(id, &b.term).then_some(true))
     }, edge));
     Scope { sinks, returning, saw_sink }
+}
+
+fn observes_host(inst: &ir_core::ast::Inst, block: BlockId, ranges: &ValueAnalysis, memory: MemoryContract) -> bool {
+    match inst.op {
+        Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => true,
+        // A synchronous FP exit can notify the host without an explicit trap.
+        Op::Fp(fp) => inst.args.last().and_then(|mode| ranges.operand(block, mode))
+            .and_then(AbsVal::unsigned).is_none_or(|(_, hi)| hi >= 4)
+            || (fp.policy.trap_subnormal && !matches!(fp.kind, FpKind::FromInt { .. })),
+        Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) => memory == MemoryContract::PreciseFaults,
+        Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+        | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
+        | Op::LaneMap { .. } | Op::ByteSelect | Op::ReadReg(..) | Op::WriteReg(..) | Op::Havoc(_) => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -319,7 +335,9 @@ pub(super) fn local<'a, 'r>(
         ..Effects::default()
     };
     effects.preserved_registers.clone_from(&frame.preserved_registers);
-    effects.host_observer = transfers.incomplete.contains(&key) && !transfers.register_cfg_complete.contains(&key);
+    effects.arch_host_observer = analysis.unmodeled.contains(&key);
+    effects.host_observer = effects.arch_host_observer
+        || (transfers.incomplete.contains(&key) && !transfers.register_cfg_complete.contains(&key));
     let conservative_exit = memory == MemoryContract::PreciseFaults
         || frame.contract() == crate::frame::FrameContract::StrictFlatMemory;
     if declared_noreturn { effects.preserved_registers.clear(); }
@@ -352,13 +370,47 @@ pub(super) fn local<'a, 'r>(
             continue;
         };
         let block = BlockId(n as u32);
+        let summarized = |target: Address, through_trampoline: bool| if let Some(&callee) = indices.get(&target) {
+            Some(Callee::Resident(callee))
+        } else {
+            imports.filter(|imports| imports.generic.contains_key(&target))
+                .map(|imports| {
+                    let key = imports.proved(target, ranges, block)
+                        .filter(|key| !through_trampoline || Some(key.reg) != abi.program_counter);
+                    Callee::Imported(target, key)
+                })
+        };
+        // Every proved target of a trampoline call, or none. The trampoline
+        // can change the PC before these callees enter.
+        let through = || transfers.trampolines.get(&(key, block)).and_then(|targets| {
+            targets.iter().map(|&target| Some((target, summarized(target, true)?))).collect::<Option<Vec<_>>>()
+        }).unwrap_or_default();
+        let terminal_observer = matches!(body.term, Term::TrapExit(reason)
+            if conservative_exit || reason == TrapReason::Unimplemented);
+        effects.arch_host_observer |= terminal_observer;
         if scope.sinks.as_ref().is_some_and(|sinks| sinks[n]) {
             // The memory projection omits these effects; it cannot exclude a
             // host observation on the omitted execution.
             effects.host_observer = true;
+            if !effects.arch_host_observer {
+                effects.arch_host_observer = body.insts.iter().any(|inst| observes_host(inst, block, ranges, memory));
+            }
             if let Some(target) = crate::extract::destination(&body.term) {
                 effects.direct_callees.insert(target);
                 effects.linked |= imports.and_then(|m| m.generic.get(&target)).is_some_and(|e| e.linked);
+                if matches!(body.term, Term::Call { .. })
+                    && let Some(callee) = summarized(target, false).or_else(|| {
+                        let record = analysis.calls.get(&(key, block))?.stateful.as_ref()?;
+                        if record.callee != target { return None; }
+                        record.effects().map(Callee::Stateful)
+                    })
+                {
+                    calls.push(Call {
+                        block, target, callee, regs: FxHashMap::default(), elements: FxHashMap::default(),
+                        alternatives: FxHashMap::default(), overwritten: BTreeSet::new(),
+                        token: None, returning_writes: None, returning_scope: false, observation_only: true, through: through(),
+                    });
+                }
             }
             continue;
         }
@@ -393,9 +445,9 @@ pub(super) fn local<'a, 'r>(
         for (i, inst) in body.insts.iter().enumerate() {
             state.apply(inst, &values);
             effects.register_observer |= MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Preserve;
-            if memory == MemoryContract::PreciseFaults && matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)) {
-                effects.host_observer = true;
-            }
+            let observes = observes_host(inst, block, ranges, memory);
+            effects.arch_host_observer |= observes;
+            effects.host_observer |= observes;
             let site = Site::Inst(block, i);
             let (access, regions, unknown, causes) = match inst.op {
                 Op::ReadReg(reg, _) => {
@@ -436,34 +488,23 @@ pub(super) fn local<'a, 'r>(
                 Op::Havoc(_) => continue,
                 Op::Trap(_) => {
                     effects.trap = true;
-                    effects.host_observer = true;
                     effects.trap_resumes |= i + 1 != body.insts.len() || !matches!(body.term, Term::TrapExit(_));
                     continue;
                 }
                 Op::Barrier(_) => {
                     effects.barrier = true;
-                    effects.host_observer = true;
                     continue;
                 }
                 Op::DeviceRead(..) => {
                     effects.device_read = true;
-                    effects.host_observer = true;
                     continue;
                 }
                 Op::DeviceWrite(..) => {
                     effects.device_write = true;
-                    effects.host_observer = true;
                     continue;
                 }
-                Op::Fp(fp) => {
-                    // This includes synchronous FP exits, which notify the host
-                    // without an explicit Trap instruction or TrapExit.
-                    let rounding_can_trap = inst.args.last().and_then(|mode| ranges.operand(block, mode))
-                        .and_then(AbsVal::unsigned).is_none_or(|(_, hi)| hi >= 4);
-                    let traps = rounding_can_trap
-                        || (fp.policy.trap_subnormal && !matches!(fp.kind, FpKind::FromInt { .. }));
-                    effects.trap |= traps;
-                    effects.host_observer |= traps;
+                Op::Fp(_) => {
+                    effects.trap |= observes;
                     continue;
                 }
                 Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
@@ -641,21 +682,7 @@ pub(super) fn local<'a, 'r>(
                     effects.direct_callees.insert(target);
                 }
                 let mut missing = UnknownCause::UnknownCall;
-                let summarized = |target: Address, through_trampoline: bool| if let Some(&callee) = indices.get(&target) {
-                    Some(Callee::Resident(callee))
-                } else {
-                    imports.filter(|imports| imports.generic.contains_key(&target))
-                        .map(|imports| {
-                            let key = imports.proved(target, ranges, block)
-                                .filter(|key| !through_trampoline || Some(key.reg) != abi.program_counter);
-                            Callee::Imported(target, key)
-                        })
-                };
-                // Every proved target of a trampoline call, or none. The
-                // trampoline can change the PC before these callees enter.
-                let through: Vec<_> = transfers.trampolines.get(&(key, block)).and_then(|targets| {
-                    targets.iter().map(|&target| Some((target, summarized(target, true)?))).collect::<Option<Vec<_>>>()
-                }).unwrap_or_default();
+                let through = through();
                 for &(target, _) in &through {
                     effects.transitive_callees.insert(target);
                 }
@@ -742,6 +769,7 @@ pub(super) fn local<'a, 'r>(
                                     && returning[continuation.block.0 as usize]))
                         }),
                         through,
+                        observation_only: false,
                     });
                 } else {
                     effects.unknown_call = true;
@@ -767,9 +795,9 @@ pub(super) fn local<'a, 'r>(
                     effects.cause_sites.both(Site::Term(block), UnknownCause::UnresolvedTransfer);
                 }
             }
-            Term::TrapExit(reason) => {
+            Term::TrapExit(_) => {
                 effects.trap = true;
-                effects.host_observer |= conservative_exit || *reason == TrapReason::Unimplemented;
+                effects.host_observer |= terminal_observer;
             }
             Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) => {}
         }

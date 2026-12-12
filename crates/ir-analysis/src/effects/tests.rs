@@ -778,6 +778,26 @@ fn mixed_returns_omit_declared_sink_effects_but_keep_sink_free_cycles() -> Resul
 }
 
 #[test]
+fn declared_sink_projection_keeps_the_callees_concrete_observation() -> Result<(), String> {
+    let caller = "fn @mixed(%return: bv1) -> () {
+        entry: br_if %return, done, sink
+        sink: call 0:bv32, 8192:bv32, done
+        done: ret
+    }";
+    let sink = "fn @sink() -> () { entry: trap[7]\ntrap_exit[7] }";
+    let [caller_pc, sink_pc] = [fixture_address(4096), fixture_address(8192)];
+    let functions = BTreeMap::from([
+        (caller_pc, ir_core::text::parse(caller)?), (sink_pc, ir_core::text::parse(sink)?),
+    ]);
+    let abi = &arch_gba::AAPCS;
+    let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), Some(sink_pc))?;
+    let effects = super::summarize(&functions, &analysis, abi)?;
+    let e = &effects[&caller_pc];
+    assert!(e.normal_return_only && e.arch_host_observer && !e.trap_resumes);
+    Ok(())
+}
+
+#[test]
 fn declared_sink_wrappers_must_reach_the_sink_instead_of_spinning() -> Result<(), String> {
     let effects = sink_fixture(&[
         (4096, "fn @sink_or_loop(%stop: bv1) -> () {

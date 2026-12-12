@@ -75,27 +75,44 @@ fn host_observer_must_cover_visible_effects_in_each_mode() -> Result<(), String>
     for effects in [
         EffectFlags { unresolved_indirect: true, ..Default::default() },
         EffectFlags { unknown_call: true, ..Default::default() },
+        EffectFlags { arch_host_observer: true, ..Default::default() },
+        EffectFlags { device_read: true, arch_host_observer: true, ..Default::default() },
+        EffectFlags { device_write: true, arch_host_observer: true, ..Default::default() },
+        EffectFlags { barrier: true, arch_host_observer: true, ..Default::default() },
+        EffectFlags { trap: true, trap_resumes: true, arch_host_observer: true, ..Default::default() },
+    ] {
+        index.functions[0].effects = effects;
+        assert!(index.write(Vec::new()).is_err_and(|error| error.contains("omit host observations")));
+    }
+    for mut effects in [
         EffectFlags { device_read: true, ..Default::default() },
         EffectFlags { device_write: true, ..Default::default() },
         EffectFlags { barrier: true, ..Default::default() },
         EffectFlags { trap: true, trap_resumes: true, ..Default::default() },
     ] {
+        effects.host_observer = true;
         index.functions[0].effects = effects;
-        assert!(index.write(Vec::new()).is_err_and(|error| error.contains("omit host observations")));
+        assert!(index.write(Vec::new()).is_err_and(|error| error.contains("omit architectural host observations")));
     }
     index.functions[0].effects = EffectFlags { trap: true, ..Default::default() };
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
 
     let row = &mut index.functions[0];
     row.effects = EffectFlags { unresolved_indirect: true, unknown_read: true, unknown_write: true, barrier: true,
-        host_observer: true, ..Default::default() };
+        host_observer: true, arch_host_observer: true, ..Default::default() };
     row.effects_mode = Some(LinkModeEffects { bit: true, ..Default::default() });
     assert!(index.write(Vec::new()).is_err_and(|error| error.contains("link-mode effects")));
-    index.functions[0].effects_mode.as_mut().expect("fixed mode").host_observer = true;
+    let mode = index.functions[0].effects_mode.as_mut().expect("fixed mode");
+    mode.host_observer = true;
+    assert!(index.write(Vec::new()).is_err_and(|error| error.contains("disagree on architectural host observations")));
+    index.functions[0].effects_mode.as_mut().expect("fixed mode").arch_host_observer = true;
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
 
     let row = &mut index.functions[0];
     row.effects.barrier = false;
+    row.effects.arch_host_observer = false;
+    assert!(index.write(Vec::new()).is_err_and(|error| error.contains("disagree on architectural host observations")));
+    let row = &mut index.functions[0];
     row.effects_mode = Some(LinkModeEffects { bit: true, ..Default::default() });
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
 
@@ -107,8 +124,16 @@ fn host_observer_must_cover_visible_effects_in_each_mode() -> Result<(), String>
     let bytes = wire(&index);
     assert_eq!(Index::read(bytes.as_slice())?.functions, index.functions);
     let text = String::from_utf8(bytes).expect("UTF-8 index records");
-    let bad = text.replacen("\"unresolved_indirect\":true,\"host_observer\":true}", "\"unresolved_indirect\":true}", 1);
+    let bad = text.replacen("\"unresolved_indirect\":true,\"host_observer\":true,\"arch_host_observer\":false}",
+        "\"unresolved_indirect\":true,\"arch_host_observer\":false}", 1);
     assert!(Index::read(bad.as_bytes()).is_err_and(|error| error.contains("link-mode effects") && error.contains("omit host observations")));
+    let field = ",\"arch_host_observer\":false";
+    assert_eq!(text.matches(field).count(), 2);
+    for (offset, _) in text.match_indices(field) {
+        let mut bad = text.clone();
+        bad.replace_range(offset..offset + field.len(), "");
+        assert!(Index::read(bad.as_bytes()).is_err_and(|error| error.contains("missing field `arch_host_observer`")));
+    }
     Ok(())
 }
 
@@ -1871,13 +1896,13 @@ fn call_graph() -> Index {
             ..function(pc(2), "Mid", vec![global(4, true)])
         },
         FunctionSummary {
-            effects: EffectFlags { device_write: true, host_observer: true, ..EffectFlags::default() },
+            effects: EffectFlags { device_write: true, host_observer: true, arch_host_observer: true, ..EffectFlags::default() },
             indirect_sites: Some(vec![]),
             ..function(pc(3), "Leaf", vec![Access { cell: true, cell_width: Some(32), ..access(0x3020, 8, 16, true, None) }])
         },
         FunctionSummary {
             calls: vec![edge(4, 4, EdgeKind::Direct, pc(3))],
-            effects: EffectFlags { device_write: true, host_observer: true, ..EffectFlags::default() },
+            effects: EffectFlags { device_write: true, host_observer: true, arch_host_observer: true, ..EffectFlags::default() },
             indirect_sites: Some(vec![]),
             ..function(pc(4), "Deep", vec![])
         },

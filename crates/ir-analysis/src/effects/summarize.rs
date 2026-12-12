@@ -144,6 +144,7 @@ fn transfer(
     changed |= add_flag(&mut into.trap, from.trap);
     changed |= add_flag(&mut into.host_observer, from.host_observer_for(call.token)
         || matches!(call.callee, Callee::Stateful(_)));
+    changed |= add_flag(&mut into.arch_host_observer, from.arch_host_observer_for(call.token));
     changed |= add_flag(&mut into.barrier, from.barrier);
     changed |= add_flag(&mut into.trap_resumes, from.trap_resumes);
     changed |= add_flag(&mut into.read_input, from.read_input);
@@ -229,6 +230,9 @@ fn transfer_through(
         }
     }
     let mut changed = before != (into.register_inputs.len(), into.register_outputs.len(), into.nested_clobbers.len());
+    let concrete = trampoline.arch_host_observer_for(call.token);
+    changed |= add_flag(&mut into.arch_host_observer, concrete);
+    changed |= add_flag(&mut into.host_observer, concrete);
     let entered = Call {
         regs: call.regs.iter().filter(|(reg, _)| !written.contains(reg)).map(|(&reg, &loc)| (reg, loc)).collect(),
         elements: call.elements.iter().filter(|(reg, _)| !written.contains(reg)).map(|(&reg, &element)| (reg, element)).collect(),
@@ -421,7 +425,7 @@ fn summarize_bodies<'a>(
         registers::CallTarget { target, open, mode_matches }
     };
     for (i, ((&key, f), sites)) in functions.iter().zip(&calls).enumerate() {
-        let mut sites = sites.iter().peekable();
+        let mut sites = sites.iter().filter(|call| !call.observation_only).peekable();
         let dead = |block: BlockId| transfers.dead.contains(&(key, block));
         let exits = registers::Exits {
             incomplete: transfers.incomplete.contains(&key) && !transfers.register_cfg_complete.contains(&key),
@@ -504,6 +508,19 @@ fn summarize_bodies<'a>(
         while let Some(caller) = work.pop() {
             let mut changed = false;
             for call in &calls[caller] {
+                if call.observation_only {
+                    let observed = std::iter::once(&call.callee).chain(call.through.iter().map(|(_, callee)| callee))
+                        .any(|callee| {
+                            let e = match *callee {
+                                Callee::Resident(i) => &effects[i],
+                                Callee::Imported(addr, key) => imports.expect("imported call").of(addr, key),
+                                Callee::Stateful(e) => e,
+                            };
+                            e.arch_host_observer_for(call.token)
+                        });
+                    changed |= add_flag(&mut effects[caller].arch_host_observer, observed);
+                    continue;
+                }
                 match call.callee {
                     _ if !call.through.is_empty() => {
                         changed |= transfer_through(&mut effects, (caller, call), imports, (kept, limits[caller], &component),

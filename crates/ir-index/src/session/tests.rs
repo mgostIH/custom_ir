@@ -16,7 +16,9 @@ fn fixture() -> Index {
     let mut index = Index {
         header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()), contracts: vec![] },
         functions: vec![
-            FunctionSummary { entry: callee, name: "?method@Scope@@YAXXZ".into(), blocks: 1, ops: 2, ..Default::default() },
+            FunctionSummary { entry: callee, name: "?method@Scope@@YAXXZ".into(), blocks: 1, ops: 2,
+                effects: crate::EffectFlags { host_observer: true, arch_host_observer: true, ..Default::default() },
+                ..Default::default() },
             FunctionSummary { entry: caller, name: "entry".into(), blocks: 2, ops: 3,
                 diagnostics: vec![VIA_CALL_TRUNCATED.into()],
                 partial_types: true, data_refs: vec![crate::DataRef { addr: import.1, source: Some(caller) }],
@@ -196,7 +198,10 @@ fn session_json_rejects_text_only_queries() {
             assert_eq!(status, archive_status);
             assert_eq!(out, archived);
             status.expect(flag);
-            serde_json::from_slice::<serde_json::Value>(&out).expect(flag);
+            let value: serde_json::Value = serde_json::from_slice(&out).expect(flag);
+            if flag == "--symbol" && arg == "Scope::method" {
+                assert_eq!(value["function"]["effects"]["arch_host_observer"].as_bool(), Some(true));
+            }
         }
     }
 }

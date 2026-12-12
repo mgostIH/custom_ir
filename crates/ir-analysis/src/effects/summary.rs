@@ -418,6 +418,9 @@ pub struct Effects {
     /// May expose host-visible state or reach an opaque transfer. When a
     /// fixed link mode is required, this is the observation in that mode.
     pub host_observer: bool,
+    /// A concrete host observation, independent of the incoming link mode.
+    /// Opaque transfers alone are not evidence of such an observation.
+    pub arch_host_observer: bool,
     pub barrier: bool,
     pub read_input: bool,
     /// A trap notification that execution continues past, here or in a
@@ -579,8 +582,13 @@ impl Effects {
 
     /// Opaque transfers and resumable or host-visible effects can expose machine state.
     pub fn host_observer_for(&self, token: Option<bool>) -> bool {
-        self.host_observer || self.unknown_call || self.device_read || self.device_write
-            || self.barrier || self.trap_resumes || self.coverage_for(token).0
+        self.host_observer || self.arch_host_observer_for(token) || self.unknown_call
+            || self.coverage_for(token).0
+    }
+
+    /// Concrete observations also count for callers outside a fixed link mode.
+    pub fn arch_host_observer_for(&self, _token: Option<bool>) -> bool {
+        self.arch_host_observer || self.device_read || self.device_write || self.barrier || self.trap_resumes
     }
 
     pub(super) fn inputs_closed_for(&self, token: Option<bool>) -> bool {
@@ -621,7 +629,7 @@ impl Effects {
     pub fn for_import(self) -> Self {
         let Self {
             register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
-            direct_inputs, direct_inputs_incomplete, register_inputs_open, host_observer,
+            direct_inputs, direct_inputs_incomplete, register_inputs_open, host_observer, arch_host_observer,
             returning_writes, returning_preserved,
             mut fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
@@ -649,7 +657,7 @@ impl Effects {
         }
         Self {
             register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
-            direct_inputs, direct_inputs_incomplete, register_inputs_open, host_observer,
+            direct_inputs, direct_inputs_incomplete, register_inputs_open, host_observer, arch_host_observer,
             returning_writes, returning_preserved,
             fixed_return,
             memory_reads, memory_writes, unresolved_indirect,

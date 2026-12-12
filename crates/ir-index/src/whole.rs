@@ -512,6 +512,7 @@ impl CatalogEntry {
         self.wire.local_unresolved = true;
         self.wire.effects.unknown_call = true;
         self.wire.effects.host_observer = true;
+        self.wire.effects.arch_host_observer = false;
         self.wire.effects.unknown_read = true;
         self.wire.effects.unknown_write = true;
     }
@@ -1713,7 +1714,7 @@ fn build_once(
         Some(fingerprint) => {
             use std::fmt::Write as _;
             let contract = reuse::hex_sha1(format!(
-                "{fingerprint}\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
+                "arch-host-observer-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
                  {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,

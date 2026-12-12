@@ -727,19 +727,21 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets)
     let mut local = BTreeSet::new();
     let indexed = input.supplements.index;
     let mut host_sites = BTreeSet::new();
-    let mut snapshot_targets = BTreeSet::new();
     for (&entry, body) in input.functions {
         let frame = input.analysis.frames.get(&entry);
         let ranges = input.analysis.ranges.get(&entry);
         let cfg = std::cell::OnceCell::new();
         let values = std::cell::OnceCell::new();
-        let provenance = input.provenance.get(&entry);
         let mut local_observer = input.analysis.unmodeled.contains(&entry);
         let mut cross_call = local_observer;
         for (n, block) in body.blocks.iter().enumerate() {
             let reachable = ranges.map_or_else(|| cfg.get_or_init(|| Cfg::new(body)).dominates(0, n),
                 |ranges| ranges.reachable(BlockId(n as u32)));
             let id = BlockId(n as u32);
+            if !abi_elisions(input) && matches!(block.term, Term::Call { .. }) {
+                host_sites.insert((entry, id));
+                cross_call |= reachable;
+            }
             if reachable && !(local_observer && cross_call) {
                 let omitted = matches!(block.term, Term::TrapExit(_)) && {
                     let cfg = cfg.get_or_init(|| Cfg::new(body));
@@ -749,18 +751,16 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets)
                 if !omitted {
                     // A lifted machine fault can observe its own frame, but is
                     // not evidence the callee can inspect its caller's private frame.
-                    let explicit_trap = |site| !abi_elisions(input) || term_bundle(provenance, site).is_empty();
-                    if matches!(block.term, Term::TrapExit(_)) {
+                    if let Term::TrapExit(reason) = block.term {
                         local_observer = true;
-                        cross_call |= explicit_trap(Site::Term(id));
+                        cross_call |= !abi_elisions(input) || reason == TrapReason::Unimplemented;
                     }
                     for inst in &block.insts {
                         if matches!(inst.op, Op::Fp(_)) {
                             let values = values.get_or_init(|| Values::new(body));
                             let observes = observes_snapshot(input, values, inst);
-                            let invalid_mode = inst.args.last().and_then(|mode| values.small(mode)).is_some_and(|mode| mode > 3);
                             local_observer |= observes;
-                            cross_call |= invalid_mode || !abi_elisions(input) && observes;
+                            cross_call |= observes;
                         } else if input.memory.register_effect(&inst.op) != RegisterEffect::Preserve {
                             local_observer = true;
                             // Unlike a bare lifted TrapExit, Op::Trap invokes
@@ -778,50 +778,24 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets)
                 Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) => continue,
             };
             for target in target.into_iter().chain(candidates.get(&(entry, id)).into_iter().flatten().copied()) {
-                let resident = input.functions.contains_key(&target);
-                if !resident && let Some(row) = calls::indexed_callee(input, target)
-                    && calls::indexed_register_facts(input, row)
-                {
-                    if calls::indexed_host_observer(row, calls::indexed_link_mode(input, block, target)) {
-                        host_sites.insert((entry, id));
-                        cross_call |= reachable;
+                if !input.functions.contains_key(&target) {
+                    if let Some(row) = indexed.and_then(|index| index.summary(target)) {
+                        // Matched rows summarize transitive observers. A failed
+                        // or incompatible row cannot prove their absence.
+                        if !calls::indexed_register_facts(input, row)
+                            || calls::indexed_host_observer(row, calls::indexed_link_mode(input, block, target), true)
+                        {
+                            host_sites.insert((entry, id));
+                            cross_call |= reachable;
+                        }
                     }
-                    // The typed row already includes transitive observers.
-                    continue;
-                }
-                if !resident && indexed.is_some() {
-                    snapshot_targets.insert(target);
-                }
-                if reachable && (resident || indexed.is_some()) {
+                } else if reachable {
                     callers.entry(target).or_default().push(entry);
                 }
             }
         }
         if local_observer { local.insert(entry); }
         if cross_call { observers.insert(entry); }
-    }
-    // Visit each referenced snapshot-only body once, then propagate observations
-    // through the combined graph, including cycles between live and indexed bodies.
-    if let Some(index) = indexed {
-        let mut work: Vec<_> = snapshot_targets.iter().copied().collect();
-        while let Some(entry) = work.pop() {
-            let Some(row) = index.summary(entry) else { continue; };
-            let e = &row.effects;
-            // Without the matching contract, a bare trap is not an elision proof.
-            if calls::indexed_host_observer(row, None) || e.barrier || e.device_read || e.device_write || e.trap {
-                observers.insert(entry);
-            }
-            let sites = row.indirect_sites.iter().flatten().filter(|site| {
-                matches!(site.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall)
-            });
-            let targets = row.calls.iter().map(|edge| edge.target).chain(sites.flat_map(|site| site.targets.iter().copied()));
-            for target in targets.map(Address::from) {
-                callers.entry(target).or_default().push(entry);
-                if !input.functions.contains_key(&target) && snapshot_targets.insert(target) {
-                    work.push(target);
-                }
-            }
-        }
     }
     let mut work: Vec<_> = observers.iter().copied().collect();
     while let Some(callee) = work.pop() {

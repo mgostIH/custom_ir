@@ -1034,33 +1034,36 @@ impl FunctionSummary {
 pub const FLAGS: usize = 18;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct EffectFlags {
     /// A non-return indirect transfer in this function or an analyzed callee.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub unresolved_indirect: bool,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub unknown_call: bool,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub unknown_read: bool,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub unknown_write: bool,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub device_read: bool,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub device_write: bool,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub barrier: bool,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub trap: bool,
     /// An explicit trap handler may resume execution.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub trap_resumes: bool,
     /// May expose host-visible state or reach an opaque transfer. A bare
     /// terminating fault does not imply this under the ABI-private normal contract.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub host_observer: bool,
-    #[serde(skip_serializing_if = "is_false")]
+    /// May expose architectural state to a concrete host observer; opacity
+    /// alone (unknown calls and unresolved transfers) does not imply this.
+    pub arch_host_observer: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub read_input: bool,
     /// Memory effects and out-writes of this row can depend on a callee
     /// summary restricted to a proved call-site interval whose branch was
@@ -1068,7 +1071,7 @@ pub struct EffectFlags {
     /// reloaded through a private frame slot. They hold under the private-stack
     /// value contract of the header; register facts, transfers and return
     /// values never rest on it.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub guarded: bool,
     /// Uses an effect summary selected by a proved range at a call site.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1088,6 +1091,8 @@ pub struct LinkModeEffects {
     pub unknown_write: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub host_observer: bool,
+    /// Like the row-wide flag, this must be explicit even when false.
+    pub arch_host_observer: bool,
 }
 
 impl EffectFlags {
@@ -2004,12 +2009,19 @@ impl FunctionSummary {
             return Err(format!("link-mode effects of {} omit opaque observations in other modes", self.entry));
         }
         let effects = &self.effects;
-        let observable = effects.unknown_call || effects.device_read || effects.device_write || effects.barrier || effects.trap_resumes;
+        let concrete = effects.device_read || effects.device_write || effects.barrier || effects.trap_resumes;
+        if concrete && !effects.arch_host_observer {
+            return Err(format!("effects of {} omit architectural host observations", self.entry));
+        }
+        let observable = effects.unknown_call || effects.arch_host_observer;
         if (observable || effects.unresolved_indirect) && !effects.host_observer {
             return Err(format!("effects of {} omit host observations", self.entry));
         }
         if self.effects_mode.is_some_and(|mode| (observable || mode.unresolved_indirect) && !mode.host_observer) {
             return Err(format!("link-mode effects of {} omit host observations", self.entry));
+        }
+        if self.effects_mode.is_some_and(|mode| mode.arch_host_observer != effects.arch_host_observer) {
+            return Err(format!("link-mode effects of {} disagree on architectural host observations", self.entry));
         }
         Ok(())
     }

@@ -53,17 +53,19 @@ fn host_observation_distinguishes_terminating_faults_from_callbacks() -> Result<
     use ir_analysis::{analyze_with_options, effects::summarize_with_memory, frame::FrameContract};
     use ir_core::MemoryContract;
     let cases = [
-        ("trap_exit[1]", true, false),
-        ("trap_exit[unimplemented]", true, true),
-        ("trap[1]\nret", true, true),
-        ("trap[1]\ntrap_exit[1]", true, true),
-        ("barrier[fence]\nret", false, true),
-        ("%v: bv8 = device_read[2, bv8]\nret", false, true),
-        ("device_write[3, bv8] 0:bv8\nret", false, true),
-        ("call 0:bv32, 32768:bv32, done\ndone: ret", false, true),
-        ("%target: bv32 = read_reg[4, bv32]\nindirect_jump 0:bv32, %target", false, true),
-        ("call 0:bv32, 4096:bv32, done\ndone: ret", true, false),
-        ("br_if 0:bv1, dead, done\ndead: barrier[fence]\nret\ndone: ret", false, false),
+        ("trap_exit[1]", true, false, false),
+        ("trap_exit[unimplemented]", true, true, true),
+        ("trap[1]\nret", true, true, true),
+        ("trap[1]\ntrap_exit[1]", true, true, true),
+        ("barrier[fence]\nret", false, true, true),
+        ("%v: bv8 = device_read[2, bv8]\nret", false, true, true),
+        ("device_write[3, bv8] 0:bv8\nret", false, true, true),
+        ("call 0:bv32, 32768:bv32, done\ndone: trap_exit[1]", true, true, false),
+        ("%target: bv32 = read_reg[4, bv32]\nindirect_jump 0:bv32, %target", false, true, false),
+        ("call 0:bv32, 4096:bv32, done\ndone: ret", true, false, false),
+        ("br_if 0:bv1, dead, done\ndead: barrier[fence]\nret\ndone: ret", false, false, false),
+        ("%r: bv32, %flags: bv5 = fadd[f32, ieee] 0:bv32, 0:bv32, 7:bv3\nret", true, true, true),
+        ("%r: bv32, %flags: bv5 = fadd[f32, ieee] 0:bv32, 0:bv32, 0:bv3\nret", false, false, false),
     ];
     let functions: BTreeMap<_, _> = cases.iter().enumerate().map(|(i, (instructions, ..))| {
         Ok((at(4096 + 16 * i as u64), parse(&format!("fn @f() -> () {{\nentry:\n{instructions}\n}}"))?))
@@ -75,11 +77,39 @@ fn host_observation_distinguishes_terminating_faults_from_callbacks() -> Result<
     ] {
         let analysis = analyze_with_options(&functions, &AAPCS, 100_000, &BTreeMap::new(), frame)?;
         let effects = summarize_with_memory(&functions, &analysis, &AAPCS, memory)?;
-        for ((_, got), (instructions, trap, observer)) in effects.iter().zip(cases) {
+        for ((_, got), (instructions, trap, observer, concrete)) in effects.iter().zip(cases) {
             let conservative_exit = trap && (frame != FrameContract::AbiPrivateLocals || memory != MemoryContract::Normal);
             assert_eq!(got.trap, trap, "{instructions}");
             assert_eq!(got.host_observer, observer || conservative_exit, "{instructions}: {frame:?} {memory:?}");
+            assert_eq!(got.arch_host_observer, concrete || conservative_exit, "{instructions}: {frame:?} {memory:?}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn concrete_host_observation_propagates_through_a_recursive_component() -> Result<(), String> {
+    let effects = run([
+        (4096, "fn @caller() -> () {
+            entry: call 0:bv32, 8192:bv32, done
+            done: ret
+        }"),
+        (8192, "fn @first() -> () {
+            entry: call 0:bv32, 12288:bv32, done
+            done: ret
+        }"),
+        (12288, "fn @second(%again: bv1) -> () {
+            entry: br_if %again, recurse, observe
+            recurse: call 0:bv32, 8192:bv32, done
+            observe: trap[1]
+                trap_exit[1]
+            done: ret
+        }"),
+    ])?;
+    for pc in [4096, 8192, 12288] {
+        let e = &effects[&at(pc)];
+        assert!(e.arch_host_observer && e.host_observer_for(None), "PC {pc}");
+        assert!(!e.trap_resumes, "PC {pc}");
     }
     Ok(())
 }
@@ -684,9 +714,11 @@ fn precise_x86_faults_block_an_otherwise_known_register_kill() -> Result<(), Str
     assert!(normal[&at(8192)].must_write_regs.contains(&reg));
     assert!(!normal[&at(4096)].register_inputs.contains(&reg));
     assert!(!normal[&at(8192)].host_observer && !normal[&at(4096)].host_observer);
+    assert!(!normal[&at(8192)].arch_host_observer && !normal[&at(4096)].arch_host_observer);
     assert!(precise[&at(8192)].must_write_regs.is_empty());
     assert!(precise[&at(4096)].register_inputs.contains(&reg));
     assert!(precise[&at(8192)].host_observer && precise[&at(4096)].host_observer);
+    assert!(precise[&at(8192)].arch_host_observer && precise[&at(4096)].arch_host_observer);
     Ok(())
 }
 

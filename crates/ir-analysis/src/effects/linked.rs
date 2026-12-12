@@ -82,6 +82,8 @@ struct WireEffects {
     memory_writes: Vec<WireRegion>,
     /// Set flags by name, in wire order.
     flags: Vec<String>,
+    /// Required even when false: the legacy host flag also reports opaque transfers.
+    arch_host_observer: bool,
     /// Old exports did not distinguish an empty witness set from a withheld one.
     #[serde(default = "previously_withheld")]
     parameter_accesses_withheld: bool,
@@ -553,6 +555,7 @@ impl ExportSummary {
                 memory_reads: regions(&effects.memory_reads),
                 memory_writes: regions(&effects.memory_writes),
                 flags: export_flags(effects),
+                arch_host_observer: effects.arch_host_observer_for(effects.out_write_mode()),
                 unknown_causes: effects.unknown_causes,
                 parameter_accesses_withheld: effects.parameter_accesses_truncated || !effects.parameter_accesses.is_empty(),
                 return_origins: effects.return_origins.iter()
@@ -600,6 +603,7 @@ impl ExportSummary {
                 flags: ["unknown_call", "unknown_memory_read", "unknown_memory_write", "can_return", "declared",
                     "host_observer", "register_inputs_open"]
                     .into_iter().filter(|&flag| !declared_noreturn || flag != "can_return").map(str::to_owned).collect(),
+                arch_host_observer: scheme.interface().unmodeled,
                 unknown_causes,
                 ..WireEffects::default()
             },
@@ -628,8 +632,12 @@ impl ExportSummary {
         // A bounded view replaces the generic indirect flag in the matching mode.
         let unresolved = wire.fixed_return.and_then(|(_, bounded)| bounded)
             .map_or_else(|| has("unresolved_indirect"), |[indirect, _, _]| indirect);
-        if !has("host_observer") && (unresolved
-            || ["unknown_call", "device_read", "device_write", "barrier", "trap_resumes"].into_iter().any(has))
+        let concrete = self.interface.unmodeled
+            || ["device_read", "device_write", "barrier", "trap_resumes"].into_iter().any(has);
+        if concrete && !wire.arch_host_observer {
+            return Err("linked summary effects omit architectural host observations".into());
+        }
+        if !has("host_observer") && (unresolved || has("unknown_call") || wire.arch_host_observer)
         {
             return Err("linked summary effects omit host observations".into());
         }
@@ -674,6 +682,7 @@ impl ExportSummary {
             returning_writes: wire.returning_writes.as_deref().map(reg_set),
             returning_preserved: reg_set(&wire.returning_preserved),
             fixed_return: wire.fixed_return.map(|(bit, bounded)| FixedReturnCoverage { bit, bounded: bounded.map(|[a, b, c]| (a, b, c)) }),
+            arch_host_observer: wire.arch_host_observer,
             unknown_causes: wire.unknown_causes,
             declared_noreturn: self.interface.declared_noreturn,
             parameter_accesses_truncated: wire.parameter_accesses_withheld,
@@ -808,14 +817,30 @@ mod tests {
                 ..Default::default()
             },
             Effects { trap: true, trap_resumes: true, ..Default::default() },
+            Effects { arch_host_observer: true, ..Default::default() },
         ] {
             let mut export = ExportSummary::new(&effects, &scheme);
             assert!(export.import(&[])?.0.host_observer);
             export.effects.flags.retain(|flag| flag != "host_observer");
             assert!(export.import(&[]).is_err_and(|error| error.contains("omit host observations")));
+            if effects.device_read || effects.device_write || effects.barrier || effects.trap_resumes {
+                let mut export = ExportSummary::new(&effects, &scheme);
+                assert!(export.import(&[])?.0.arch_host_observer);
+                export.effects.arch_host_observer = false;
+                assert!(export.import(&[]).is_err_and(|error| error.contains("omit architectural host observations")));
+            }
         }
+        let mut unattested = serde_json::to_value(ExportSummary::new(
+            &Effects { arch_host_observer: true, ..Default::default() }, &scheme,
+        )).map_err(|error| error.to_string())?;
+        unattested["effects"].as_object_mut().expect("export effects").remove("arch_host_observer");
+        assert!(serde_json::from_value::<ExportSummary>(unattested).is_err());
+        let mut unmodeled = ExportSummary::new(&Effects::default(), &scheme);
+        unmodeled.interface.unmodeled = true;
+        assert!(unmodeled.import(&[]).is_err_and(|error| error.contains("omit architectural host observations")));
         let (imported, _) = ExportSummary::new(&Effects { trap: true, ..Default::default() }, &scheme).import(&[])?;
         assert!(!imported.host_observer_for(None));
+        assert!(!imported.arch_host_observer_for(None));
 
         let effects = Effects {
             trap: true,
@@ -827,6 +852,13 @@ mod tests {
         assert!(!imported.host_observer_for(Some(true)));
         assert!(imported.host_observer_for(Some(false)));
         assert!(imported.host_observer_for(None));
+        for token in [None, Some(true), Some(false)] {
+            assert!(!imported.arch_host_observer_for(token));
+        }
+        let (imported, _) = ExportSummary::new(&Effects { arch_host_observer: true, ..effects }, &scheme).import(&[])?;
+        for token in [None, Some(true), Some(false)] {
+            assert!(imported.arch_host_observer_for(token));
+        }
         Ok(())
     }
 }

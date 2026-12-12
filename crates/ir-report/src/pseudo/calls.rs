@@ -143,19 +143,24 @@ pub(super) fn indexed_link_mode(input: &Input<'_>, block: &ir_core::ast::Block, 
     (input.abi.code_pointer)(value.low_u64()).map(|_| value.low_u64() & 1 != 0)
 }
 
-pub(super) fn indexed_host_observer(row: &FunctionSummary, link_mode: Option<bool>) -> bool {
+pub(super) fn indexed_host_observer(row: &FunctionSummary, link_mode: Option<bool>, compact: bool) -> bool {
     let e = &row.effects;
-    row.unmodeled || row.unmodeled_here || e.unknown_call
+    let mode = row.effects_mode.filter(|mode| Some(mode.bit) == link_mode);
+    row.failure.is_some() || row.unmodeled || row.unmodeled_here
         || e.barrier || e.device_read || e.device_write || e.trap_resumes
-        || row.effects_mode.filter(|mode| Some(mode.bit) == link_mode)
-            .map_or(e.host_observer || e.unresolved_indirect, |mode| mode.host_observer || mode.unresolved_indirect)
+        || if compact {
+            mode.map_or(e.arch_host_observer, |mode| mode.arch_host_observer)
+        } else {
+            e.unknown_call || mode.map_or(e.host_observer || e.unresolved_indirect,
+                |mode| mode.host_observer || mode.unresolved_indirect)
+        }
 }
 
 pub(super) fn indexed_closed_transfer(input: &Input<'_>, row: &FunctionSummary) -> bool {
     indexed_register_facts(input, row) && index_registers_known(row) && !row.local_unresolved
         && row.effects_mode.is_none() && row.returns_mode.is_none()
         && !row.effects.guarded && !row.effects.range_specialized
-        && !row.effects.trap && !indexed_host_observer(row, None)
+        && !row.effects.trap && !indexed_host_observer(row, None, false)
         // A caller's row need not identify the premises of a transitive
         // must-write inherited from a replacement. Certify live bodies or
         // image leaves with a complete transfer inventory.
@@ -383,7 +388,7 @@ pub(super) fn call_evidence(
                         let mode = row.effects_mode.filter(|mode| {
                             callee.and_then(|target| indexed_link_mode(input, b, target)) == Some(mode.bit)
                         });
-                        !row.direct_inputs_incomplete && (!row.local_unresolved || mode.is_some())
+                        !row.effects.unknown_call && !row.direct_inputs_incomplete && (!row.local_unresolved || mode.is_some())
                             && !mode.map_or(row.effects.unresolved_indirect, |mode| mode.unresolved_indirect)
                     } else {
                         !row.effects.trap && index_registers_known(row)
@@ -1223,14 +1228,19 @@ mod tests {
             effects: ir_index::EffectFlags { trap: true, ..Default::default() },
             ..Default::default()
         };
-        assert!(!indexed_host_observer(&row, None));
+        assert!(!indexed_host_observer(&row, None, true));
         row.effects.host_observer = true;
+        row.effects.unknown_call = true;
+        assert!(indexed_host_observer(&row, None, false));
+        assert!(!indexed_host_observer(&row, None, true));
+        row.effects.unknown_call = false;
+        row.effects.arch_host_observer = true;
         row.effects_mode = Some(ir_index::LinkModeEffects { bit: true, ..Default::default() });
-        assert!(indexed_host_observer(&row, None));
-        assert!(indexed_host_observer(&row, Some(false)));
-        assert!(!indexed_host_observer(&row, Some(true)));
-        row.effects_mode = Some(ir_index::LinkModeEffects { bit: true, host_observer: true, ..Default::default() });
-        assert!(indexed_host_observer(&row, Some(true)));
+        assert!(indexed_host_observer(&row, None, true));
+        assert!(indexed_host_observer(&row, Some(false), true));
+        assert!(!indexed_host_observer(&row, Some(true), true));
+        row.effects_mode = Some(ir_index::LinkModeEffects { bit: true, host_observer: true, arch_host_observer: true, ..Default::default() });
+        assert!(indexed_host_observer(&row, Some(true), true));
     }
 
     #[test]
