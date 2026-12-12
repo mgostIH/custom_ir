@@ -160,17 +160,10 @@ struct Refutation {
 }
 
 impl Validation {
-    fn not_proved(reason: String) -> Self {
-        // The equivalence API returns strings. Only its explicit domain exclusions
-        // are Unsupported; a solver or model failure is not a domain exclusion.
-        let detail = reason.strip_prefix("left: ").or_else(|| reason.strip_prefix("right: ")).unwrap_or(&reason);
-        match detail {
-            "SAT equivalence does not support floating point"
-            | "SAT equivalence compares executions; havoc leaves a value no execution determines"
-            | "SAT equivalence requires an acyclic CFG"
-            | "function parameter widths differ" => Self::Unsupported(reason),
-            _ if detail.starts_with("functions disagree on the width of register ") => Self::Unsupported(reason),
-            _ => Self::Inconclusive(reason),
+    fn not_proved(reason: equiv::EquivError) -> Self {
+        match reason {
+            equiv::EquivError::Unsupported(reason) => Self::Unsupported(reason),
+            equiv::EquivError::Internal(reason) => Self::Inconclusive(reason),
         }
     }
 
@@ -480,6 +473,7 @@ entry:
     #[test]
     fn solver_failures_are_inconclusive_with_the_exact_reason() {
         let reason = "AIG construction budget exhausted";
-        assert!(matches!(Validation::not_proved(reason.into()), Validation::Inconclusive(error) if error == reason));
+        assert!(matches!(Validation::not_proved(equiv::EquivError::Internal(reason.into())),
+            Validation::Inconclusive(error) if error == reason));
     }
 }

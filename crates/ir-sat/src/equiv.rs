@@ -120,16 +120,46 @@ pub enum Outcome {
     Inconclusive(Limit),
 }
 
+/// Why host-trace equivalence could not be decided, apart from work limits.
+#[derive(Debug)]
+pub enum EquivError {
+    Unsupported(String),
+    Internal(String),
+}
+
+impl EquivError {
+    fn at(self, side: &str) -> Self {
+        match self {
+            Self::Unsupported(error) => Self::Unsupported(format!("{side}: {error}")),
+            Self::Internal(error) => Self::Internal(format!("{side}: {error}")),
+        }
+    }
+}
+
+impl fmt::Display for EquivError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(error) | Self::Internal(error) => out.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for EquivError {}
+
+impl From<String> for EquivError {
+    fn from(error: String) -> Self { Self::Internal(error) }
+}
+
 enum Failure {
     Limit(Limit),
-    Error(String),
+    Error(EquivError),
 }
 
 impl Failure {
     fn at(self, side: &str) -> Self {
         match self {
-            Self::Error(error) => Self::Error(format!("{side}: {error}")),
-            limit => limit,
+            Self::Error(error) => Self::Error(error.at(side)),
+            Self::Limit(limit) => Self::Limit(limit),
         }
     }
 }
@@ -142,7 +172,7 @@ impl From<Limit> for Failure {
 
 impl From<String> for Failure {
     fn from(error: String) -> Self {
-        Self::Error(error)
+        Self::Error(error.into())
     }
 }
 
@@ -223,7 +253,7 @@ pub fn equivalence_with_contract(
 ) -> Result<Option<Counterexample>, String> {
     match run(left, right, contract, None) {
         Ok(witness) => Ok(witness),
-        Err(Failure::Error(error)) => Err(error),
+        Err(Failure::Error(error)) => Err(error.to_string()),
         Err(Failure::Limit(limit)) => Err(limit.to_string()),
     }
 }
@@ -234,7 +264,7 @@ pub fn equivalence_with_limits(
     right: &Function,
     contract: MemoryContract,
     limits: Limits,
-) -> Result<Outcome, String> {
+) -> Result<Outcome, EquivError> {
     match run(left, right, contract, Some(limits)) {
         Ok(None) => Ok(Outcome::Equivalent),
         Ok(Some(witness)) => Ok(Outcome::Different(Box::new(witness))),
@@ -260,11 +290,11 @@ fn run(
         .map(|p| p.width)
         .ne(right.params.iter().map(|p| p.width))
     {
-        return Err("function parameter widths differ".to_owned().into());
+        return Err(Failure::Error(EquivError::Unsupported("function parameter widths differ".into())));
     }
     let mut registers = BTreeMap::new();
-    let left_plan = plan(left, &mut registers, limits.is_some()).map_err(|error| Failure::Error(error).at("left"))?;
-    let right_plan = plan(right, &mut registers, limits.is_some()).map_err(|error| Failure::Error(error).at("right"))?;
+    let left_plan = plan(left, &mut registers, limits.is_some()).map_err(|error| Failure::Error(error.at("left")))?;
+    let right_plan = plan(right, &mut registers, limits.is_some()).map_err(|error| Failure::Error(error.at("right")))?;
     let registers: Vec<_> = registers.into_iter().collect();
     // Include the ordinal of the terminal observation, after the last host event.
     let aig = limits.map_or_else(Aig::default, |limits| Aig::bounded(limits.max_aig_nodes));
@@ -306,7 +336,7 @@ struct Plan {
     events: usize,
 }
 
-fn plan(function: &Function, registers: &mut BTreeMap<RegId, Width>, bounded: bool) -> Result<Plan, String> {
+fn plan(function: &Function, registers: &mut BTreeMap<RegId, Width>, bounded: bool) -> Result<Plan, EquivError> {
     if !bounded {
         verify(function)?;
     }
@@ -320,7 +350,7 @@ fn plan(function: &Function, registers: &mut BTreeMap<RegId, Width>, bounded: bo
     let mut order = Vec::with_capacity(incoming.len());
     let mut before = vec![0; incoming.len()];
     let mut events = 0;
-    if incoming.first().copied().ok_or("missing entry block")? == 0 {
+    if incoming.first().copied().ok_or_else(|| EquivError::Internal("missing entry block".into()))? == 0 {
         order.push(0);
     }
     let mut i = 0;
@@ -330,20 +360,21 @@ fn plan(function: &Function, registers: &mut BTreeMap<RegId, Width>, bounded: bo
         for inst in &body.insts {
             match classify(&inst.op) {
                 Instruction::Fp => {
-                    return Err("SAT equivalence does not support floating point".into());
+                    return Err(EquivError::Unsupported("SAT equivalence does not support floating point".into()));
                 }
                 Instruction::Havoc => {
-                    return Err("SAT equivalence compares executions; havoc leaves a value no execution determines".into());
+                    return Err(EquivError::Unsupported(
+                        "SAT equivalence compares executions; havoc leaves a value no execution determines".into(),
+                    ));
                 }
                 Instruction::ReadReg(id, width) | Instruction::WriteReg(id, width) => {
                     if registers
                         .insert(id, width)
                         .is_some_and(|prior| prior != width)
                     {
-                        return Err(format!(
-                            "functions disagree on the width of register {}",
-                            id.0
-                        ));
+                        return Err(EquivError::Unsupported(format!(
+                            "functions disagree on the width of register {}", id.0
+                        )));
                     }
                 }
                 Instruction::Host(_) => after += 1,
@@ -362,7 +393,7 @@ fn plan(function: &Function, registers: &mut BTreeMap<RegId, Width>, bounded: bo
         i += 1;
     }
     if order.len() != incoming.len() {
-        return Err("SAT equivalence requires an acyclic CFG".into());
+        return Err(EquivError::Unsupported("SAT equivalence requires an acyclic CFG".into()));
     }
     if bounded {
         verify(function)?;

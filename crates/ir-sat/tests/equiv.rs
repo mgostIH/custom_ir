@@ -371,10 +371,14 @@ fn @fp() -> () {
     let word = ir("fn @word() -> () { entry:\n write_reg[17, bv16] 7:bv16\n ret\n }");
     let error = equivalence(&byte, &word).expect_err("mismatched register widths");
     assert!(error.contains("width of register 17"), "{error}");
+    assert!(matches!(
+        equivalence_with_limits(&byte, &word, Normal, Limits::default()),
+        Err(ir_sat::equiv::EquivError::Unsupported(reason)) if reason.contains("width of register 17")
+    ));
 }
 
 #[test]
-fn limited_equivalence_never_accepts_an_exhausted_aig_or_sat_query() -> Result<(), String> {
+fn limited_equivalence_never_accepts_an_exhausted_aig_or_sat_query() -> Result<(), ir_sat::equiv::EquivError> {
     let left = ir("fn @logic(%a: bv2, %b: bv2) -> (bv2) {\n\
         entry:\n %r: bv2 = and %a, %b\n ret %r\n}");
     let right = ir("fn @logic(%a: bv2, %b: bv2) -> (bv2) {\n entry:\n ret %a\n}");
@@ -402,7 +406,7 @@ fn limited_equivalence_never_accepts_an_exhausted_aig_or_sat_query() -> Result<(
 }
 
 #[test]
-fn limits_bound_input_scanning_and_expanded_host_register_responses() -> Result<(), String> {
+fn limits_bound_input_scanning_and_expanded_host_register_responses() -> Result<(), ir_sat::equiv::EquivError> {
     use std::fmt::Write as _;
     let mut source = String::from("fn @events() -> () {\n entry:\n");
     for i in 0..32 {
