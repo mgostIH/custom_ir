@@ -50,7 +50,7 @@ class LinuxTraceTests(unittest.TestCase):
             (0x3000, 'rw-p', '[heap]'), (0x4000, 'rw-p', '[heap]'),
             (0x5000, 'rw-p', '[stack]'), (0x6000, 'rw-p', ''),
             (0x7000, 'r-xp', '/mapped/text'), (0x9000, 'rw-p', ''),
-            (0xa000, 'r--p', '[vvar]'),
+            (0xa000, 'rw-p', ''),
         ]]
         pages = {lo: bytearray(page) for lo, _, _, _, _ in maps if lo != 0xa000}
         struct.pack_into('<7Q', pages[0x5000], 0x100, 0x3010, 0x3020, 0x2000, 0x7000, 0x8000, 0x9001, 0xa000)
@@ -75,7 +75,7 @@ class LinuxTraceTests(unittest.TestCase):
                     return None
 
                 rows, note = linux_trace.snapshot_memory(
-                    read_memory, maps, registers, dict(config, pointer_chase_depth=depth))
+                    read_memory, maps, registers, dict(config, pointer_chase_depth=depth), image='/mapped/data')
                 self.assertEqual([int(row['addr'], 16) for row in rows], addresses)
                 self.assertEqual(actual_reads, reads)
                 self.assertEqual([row['writable'] for row in rows], [addr != 0x1000 for addr in addresses])
@@ -104,6 +104,65 @@ class LinuxTraceTests(unittest.TestCase):
                 rows, _ = linux_trace.snapshot_memory(read_memory, maps, registers, config)
                 self.assertEqual(reads, [(top - expected_size + page, expected_size - page), (top + page, page)])
                 self.assertEqual(sum(len(row['bytes_hex']) // 2 for row in rows), expected_size)
+
+    def test_snapshot_pointer_chase_skips_device_and_special_maps_before_budget(self):
+        labels = [('/dev/dri/renderD128', 'rw-p'), ('/dev/mem', 'rw-s'), ('/mapped/shared', 'rw-s'),
+                  ('[vvar]', 'r--p'), ('[vdso]', 'r--p'), ('[vsyscall]', 'r--p'), ('[vvar_vclock]', 'r--p'),
+                  ('/mapped/readonly', 'r--p'), ('/mapped/data', 'rw-p')]
+        maps = [(0x1000, 0x2000, 'rw-p', 0, '[stack]')]
+        registers = {'rsp': 0x1100}
+        for n, (label, mode) in enumerate(labels, 2):
+            maps.append((n * 0x1000, (n + 1) * 0x1000, mode, 0, label))
+            registers[f'r{n}'] = n * 0x1000
+        reads = []
+
+        def read_memory(addr, size):
+            reads.append((addr, size))
+            return bytes(size)
+
+        config = dict(stack_bytes=0, heap_bytes=0, memory=[('r5', 8)], pointer_chase_depth=1, pointer_chase_pages=1)
+        rows, _ = linux_trace.snapshot_memory(read_memory, maps, registers, config)
+        self.assertEqual(reads, [(0x1000, 0x1000), (0xa000, 0x1000)])
+        self.assertEqual([row['addr'] for row in rows], ['0x1000', '0xa000'])
+
+    def test_snapshot_pointer_chase_skips_pages_overlapping_immutable_elf(self):
+        phdrs = [
+            (1, 4, 0, 0x1000, 0, 0x300, 0x1100, 0x1000),  # read-only PT_LOAD with a zero-filled tail
+            (1, 6, 0x300, 0x3300, 0, 0x100, 0xd00, 0x1000),
+            (0x6474e552, 4, 0x300, 0x3300, 0, 0x100, 0xd00, 1),
+            (2, 6, 0x300, 0x3300, 0, 32, 32, 8),
+            (3, 4, 0x340, 0x3340, 0, 2, 2, 1),
+        ]
+        elf = bytearray(0x400)
+        elf[:7] = b'\x7fELF\x02\x01\x01'
+        struct.pack_into('<HH', elf, 16, 3, 62)
+        struct.pack_into('<Q', elf, 32, 64)
+        struct.pack_into('<HH', elf, 54, 56, len(phdrs))
+        for n, phdr in enumerate(phdrs):
+            struct.pack_into('<IIQQQQQQ', elf, 64 + n * 56, *phdr)
+        base = 0x800000
+        registers = {'rsp': 0x1100, 'rdi': base + 0x2200, 'rsi': base + 0x3010, 'rcx': base + 0x4000}
+        with tempfile.TemporaryDirectory() as work:
+            image = Path(work) / 'fixture.elf'
+            for eager in (False, True):
+                with self.subTest(eager=eager):
+                    struct.pack_into('<QQ', elf, 0x300, 0x6ffffffb if eager else 0, 1 if eager else 0)
+                    image.write_bytes(elf)
+                    _, _, _, protected = linux_trace.elf_layout(image)
+                    maps = [(0x1000, 0x2000, 'rw-p', 0, '[stack]'),
+                            (base + 0x1000, base + 0x5000, 'rw-p', 0, str(image))]
+                    reads = []
+
+                    def read_memory(addr, size):
+                        reads.append((addr, size))
+                        return bytes(size)
+
+                    config = dict(stack_bytes=0, heap_bytes=0, memory=[], pointer_chase_depth=1, pointer_chase_pages=1)
+                    rows, _ = linux_trace.snapshot_memory(read_memory, maps, registers, config, image=str(image),
+                                                         immutable=[(base + lo, base + hi) for lo, hi in protected])
+                    allowed = base + (0x4000 if eager else 0x3000)
+                    self.assertEqual(reads, [(0x1000, 0x1000), (allowed, 0x1000)])
+                    self.assertEqual([row['addr'] for row in rows], ['0x1000', hex(allowed)])
 
     @unittest.skipUnless(sys.platform == 'linux' and platform.machine() == 'x86_64'
                          and all(shutil.which(tool) for tool in ('cc', 'gdb', 'nm', 'objdump')),

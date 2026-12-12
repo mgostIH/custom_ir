@@ -29,6 +29,22 @@ BRANCH = re.compile(r'^\s*([0-9a-f]+):\s+(?:(?:bnd|notrack)\s+)?(callq?|jmpq?)\s
 PERF = re.compile(r'(?:^|\s)(?:0x)?([0-9a-fA-F]+)/(?:0x)?([0-9a-fA-F]+)/\S+')
 
 
+def elf_bind_now(binary, segments):
+    if not any(typ == 3 for typ, *_ in segments):  # PT_INTERP
+        return False
+    for typ, _, off, _, _, size, _, _ in segments:
+        if typ != 2:  # PT_DYNAMIC
+            continue
+        binary.seek(off)
+        for _ in range(size // 16):
+            tag, value = struct.unpack('<QQ', binary.read(16))
+            if tag == 0:  # DT_NULL
+                break
+            if tag == 24 or (tag == 30 and value & 8) or (tag == 0x6ffffffb and value & 1):
+                return True  # DT_BIND_NOW, DT_FLAGS/DF_BIND_NOW, DT_FLAGS_1/DF_1_NOW
+    return False
+
+
 def elf_layout(path):
     with path.open('rb') as binary:
         hdr = binary.read(64)
@@ -41,9 +57,15 @@ def elf_layout(path):
             raise ValueError('expected an x86-64 ELF executable with program headers')
         binary.seek(phoff)
         segments = [struct.unpack('<IIQQQQQQ', binary.read(56)) for _ in range(num)]
+        relro = [(va, (va + size) & -PAGE_SIZE) for typ, _, _, va, _, _, size, _ in segments
+                 if typ == 0x6474e552]  # PT_GNU_RELRO
+        # Snapshot replay treats RELRO as immutable only with eager binding.
+        eager_relro = [span for span in relro if span[0] < span[1]] if relro and elf_bind_now(binary, segments) else []
     origin = min(vaddr & ~4095 for typ, _, off, vaddr, *_ in segments if typ == 1 and off < 4096)
     code = [(vaddr, vaddr + size) for typ, flags, _, vaddr, _, size, _, _ in segments if typ == 1 and flags & 1]
-    return kind == 3, origin, code
+    protected = [(va, va + size) for typ, flags, _, va, _, _, size, _ in segments
+                 if typ == 1 and size and (flags & 1 or flags & 6 == 4)]
+    return kind == 3, origin, code, protected + eager_relro
 
 
 def instructions(text):
@@ -117,6 +139,33 @@ def proc_maps(pid):
     return result
 
 
+def chase_mappings(maps, image, immutable):
+    """Keep private data VMAs and carve out any pages with immutable image bytes."""
+    excluded = sorted((lo & -PAGE_SIZE, (hi + PAGE_SIZE - 1) & -PAGE_SIZE) for lo, hi in immutable)
+    i = 0
+    for lo, hi, mode, off, label in maps:
+        if mode not in ('r--p', 'rw-p'):
+            continue
+        if label.startswith('/'):
+            # The main ELF's lazy RELRO is live data even though the loader made it read-only.
+            if label.startswith('/dev/') or (mode != 'rw-p' and label != image):
+                continue
+        elif label not in ('', '[heap]', '[stack]') and not label.startswith('[anon:'):
+            continue
+        while i < len(excluded) and excluded[i][1] <= lo:
+            i += 1
+        start = lo
+        j = i
+        while j < len(excluded) and excluded[j][0] < hi:
+            low, high = excluded[j]
+            if start < low:
+                yield start, low, mode, off + start - lo, label
+            start = max(start, high)
+            j += 1
+        if start < hi:
+            yield start, hi, mode, off + start - lo, label
+
+
 def chase_pointer_pages(read_memory, maps, registers, regions, depth, page_budget):
     """Breadth-first from GPRs and seed bytes. All regions and mappings are page-aligned."""
     starts = [lo for lo, _, _, _, _ in maps]
@@ -140,7 +189,7 @@ def chase_pointer_pages(read_memory, maps, registers, regions, depth, page_budge
             if i < 0:
                 continue
             _, hi, mode, _, _ = maps[i]
-            if page >= hi or mode[0] != 'r' or mode[2] == 'x':
+            if page >= hi:
                 continue
             seen.add(page)
             attempted += 1
@@ -159,12 +208,14 @@ def chase_pointer_pages(read_memory, maps, registers, regions, depth, page_budge
             f'snapshot_bytes={seed_bytes + added * PAGE_SIZE}/{MAX_SNAPSHOT_BYTES}')
 
 
-def snapshot_memory(read_memory, maps, registers, config):
+def snapshot_memory(read_memory, maps, registers, config, *, image=None, immutable=()):
     """Read seed regions and optional chase pages. Unreadable probe pages return None."""
     rsp = registers['rsp']
     requests = [(max(0, rsp - config['stack_bytes']), rsp + 256)]
     requests.extend((registers[name] & ~255, registers[name] + size) for name, size in config['memory'])
     depth = config['pointer_chase_depth']
+    if depth:
+        maps = list(chase_mappings(maps, image, immutable))
     regions = []
     for lo, hi, mode, _, label in maps:
         if mode[0] != 'r' or mode[2] == 'x' or label.startswith('/'):
@@ -263,7 +314,8 @@ def capture(config):
             for i in range(16):
                 n = f'xmm{i}'
                 values[n] = int(gdb.parse_and_eval(f'${n}.uint128')) & ((1 << 128) - 1)
-            memory, note = snapshot_memory(read_memory, proc_maps(inferior.pid), registers, config)
+            memory, note = snapshot_memory(read_memory, proc_maps(inferior.pid), registers, config, image=path,
+                                           immutable=[(base + lo, base + hi) for lo, hi in config['protected']])
             snapshot = dict(kind='snapshot', id=config['snapshot_id'], entry_rva=hex(pc - base),
                             regs={name: hex(value) for name, value in values.items()}, memory=memory)
             if note is not None:
@@ -332,7 +384,7 @@ def main():
         if not 1 <= args.pointer_chase_pages <= MAX_POINTER_CHASE_PAGES:
             raise ValueError(f'--pointer-chase-pages must be in 1..{MAX_POINTER_CHASE_PAGES}')
         path = args.image.resolve(strict=True)
-        pie, origin, code = elf_layout(path)
+        pie, origin, code, protected = elf_layout(path)
         sha = digest_file(path)
         dump = subprocess.run(['objdump', '-d', '--no-show-raw-insn', str(path)], text=True, capture_output=True, check=True, timeout=30)
         sites = instructions(dump.stdout)
@@ -362,6 +414,7 @@ def main():
                 not 0 <= args.stack_bytes <= 1 << 20 or not 0 <= args.heap_bytes <= 1 << 20:
             raise ValueError('invalid stack/heap capture size or capture register')
         config = dict(image=str(path), image_sha1=sha, output=str(args.output.resolve()), origin=origin, pie=pie, code=code,
+                      protected=protected,
                       sites=selected, entry=args.entry, snapshot_id=args.snapshot_id, receiver=args.receiver, memory=memory,
                       stack_bytes=args.stack_bytes, heap_bytes=args.heap_bytes, observe=args.observe, max_stops=args.max_stops,
                       pointer_chase_depth=args.pointer_chase_depth, pointer_chase_pages=args.pointer_chase_pages,
