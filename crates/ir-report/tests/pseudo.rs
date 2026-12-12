@@ -4392,6 +4392,45 @@ entry:
 }
 
 #[test]
+fn computed_candidate_clobber_keeps_continuation_load_through_rbx() {
+    let mut f = Fixture::new("fn @caller(%target: bv64) -> bv64 {
+entry:
+    %incoming: bv64 = read_reg[4, bv64]
+    %slot: bv64 = sub %incoming, 16:bv64
+    write_reg[3, bv64] %slot
+    %push: bv64 = sub %incoming, 8:bv64
+    write_mem[bv64, le, align=1] %push, 0x1002:bv64
+    write_reg[4, bv64] %push
+    call 0:bv32, %target, next
+next:
+    %addr: bv64 = read_reg[3, bv64]
+    %v: bv64 = read_mem[bv64, le, align=1] %addr
+    ret %v
+}").source(inst(0, 4), 0x1000, &[0xff, 0xd0])
+        .source(term(0), 0x1000, &[0xff, 0xd0]);
+    let snapshot = observer_index(vec![
+        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+            observer_site(0x1000, SiteKind::ComputedCall, &[CALLEE]),
+        ]), ..Default::default() },
+        FunctionSummary { entry: CALLEE.into(), ..Default::default() },
+    ]);
+    for clobber in ["", "write_reg[3, bv64] %sp"] {
+        f.functions.insert(CALLEE, parse(&format!("fn @candidate() -> () {{
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    {clobber}
+    %delta: bv64 = add %sp, 8:bv64
+    write_reg[4, bv64] %delta
+    ret
+}}")).unwrap());
+        let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
+        let continuation = text.split("indirect(").nth(1).unwrap().split("fn candidate(").next().unwrap();
+        assert_eq!(continuation.contains("entry_rsp"), clobber.is_empty(), "{text}");
+        if !clobber.is_empty() { assert!(continuation.contains("rbx"), "{text}"); }
+    }
+}
+
+#[test]
 fn wrapper_preserves_possible_flag_without_binding_a_witnessed_output() {
     let mut f = Fixture::new("fn @caller() -> () {
 entry:

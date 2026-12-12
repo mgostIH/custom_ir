@@ -416,6 +416,10 @@ impl<'a> Listing<'a, '_, '_> {
                     .any(|target| {
                         !self.effects.get(&target).is_some_and(Effects::register_transfer_safe)
                             || self.input.analysis.return_stack_delta(target) != Some(expected)
+                            // Raw frame facts can also carry stack addresses in callee-saved registers.
+                            || self.input.abi.callee_saved.iter().copied().any(|reg| {
+                                reg != self.input.abi.stack_pointer && !self.input.analysis.preserves_at_call(target, reg)
+                            })
                     });
                 if candidate_adrift || delta.map_or(resident, |delta| delta != expected) {
                     work.extend(block.term.edges().map(|edge| index(edge.block)));
