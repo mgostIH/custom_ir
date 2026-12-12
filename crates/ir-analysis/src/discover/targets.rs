@@ -84,6 +84,10 @@ impl Values {
         self.depth_limited |= rhs.depth_limited;
     }
 
+    fn can_fallback_to_slice(&self) -> bool {
+        !self.exhaustive && !self.depends_on_memory && !self.depth_limited
+    }
+
     fn cases(&self, boolean: bool) -> impl Iterator<Item = Candidate> + '_ {
         let unseen: &[Candidate] = if !boolean || self.exhaustive {
             &[]
@@ -683,14 +687,14 @@ impl<'f> Query<'_, 'f, '_> {
                 if let Op::ReadMem(access) = inst.op && access.width.bits() <= 64 {
                     self.load(inst, access, depth + 1, scope)
                 } else {
-                    Rc::new(self.produce(inst, result, depth + 1, projection, scope, nontrivial(fact)))
+                    Rc::new(self.produce(inst, result, depth + 1, projection, scope, Constraint { bound: fact, distinct }))
                 }
             }
             None => Rc::new(Values::default()),
         };
         // A cap on whole words need not limit a pure slice. Use the
         // result fact in this scope, but keep unresolved loads and hard limits.
-        let sliced = if !computed.exhaustive && !computed.depends_on_memory && !computed.depth_limited
+        let sliced = if computed.can_fallback_to_slice()
             && self.budget != 0 && let (Some(fact), Some(slice)) = (fact, distinct)
         {
             let sliced = self.enumerate_slice(fact, slice);
@@ -740,8 +744,9 @@ impl<'f> Query<'_, 'f, '_> {
 
     fn produce(
         &mut self, inst: &'f Inst, result: usize, depth: usize, projection: Projection, scope: Scope<'_, 'f>,
-        bound: Option<AbsVal>,
+        constraint: Constraint<'f>,
     ) -> Values {
+        let bound = nontrivial(constraint.bound);
         match inst.op {
             Op::Select => self.select(&inst.args, depth, projection, scope, bound),
             Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
@@ -788,6 +793,15 @@ impl<'f> Query<'_, 'f, '_> {
                 }
                 let inputs = &inputs[..inst.args.len()];
                 if inputs.iter().all(|arg| arg.as_ref().is_some_and(|v| !v.values.is_empty())) {
+                    // An incomplete product cannot close the whole-word domain.
+                    // Try a bounded slice after checking every operand for memory and depth limits.
+                    if out.can_fallback_to_slice()
+                        && let Some((fact, slice)) = constraint.bound.zip(constraint.distinct)
+                        && let Some((lo, hi)) = slice.bound.unsigned()
+                        && hi - lo < MAX_CELLS.min(self.budget) as u64
+                    {
+                        return self.enumerate_slice(fact, slice);
+                    }
                     let range = bound.unwrap_or_else(|| AbsVal::top(inst.results[result].width)).unsigned();
                     let mut product = Product { inst, result, bound, range, tuple: [AbsVal::top(Width::B1); 3] };
                     let mut values = BTreeSet::new();
@@ -1203,6 +1217,25 @@ mod tests {
         }}");
             complete(query(&text, &[]), &[(1, 2), (1, 3), (2, 3)]);
         }
+    }
+
+    #[test]
+    fn dispatch_bounds_a_slice_of_a_two_input_sum() {
+        let text = "fn @f(%x: bv11, %y: bv11) -> () {
+        entry:
+            %a: bv12 = zext[bv12] %x
+            %b: bv12 = zext[bv12] %y
+            %sum: bv12 = add %a, %b
+            %part: bv2 = extract[10, bv2] %sum
+            %valid: bv1 = ule 2:bv2, %part
+            br_if %valid, dispatch, stop
+        dispatch:
+            %target: bv32 = zext[bv32] %part
+            indirect_jump 0:bv32, %target
+        stop:
+            ret
+        }";
+        complete(query(text, &[]), &[(0, 2), (0, 3)]);
     }
 
     #[test]
