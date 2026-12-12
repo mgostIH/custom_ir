@@ -1234,6 +1234,14 @@ fn write_cartridge_fixture(dir: &Path, text_bytes: &[u8], symbols: &[(&str, u32,
     rom
 }
 
+fn cartridge_fixture_fingerprint(dir: &Path, rom: &[u8]) -> Result<String, String> {
+    let bytes = fs::read(dir.join("pokeemerald.elf")).map_err(|e| e.to_string())?;
+    let elf = gba_image::parse_elf(&bytes)?;
+    let cartridge = gba_image::ExecutableRom::new(&elf, rom)?;
+    let map = ir_analysis::view::ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
+    Ok(map.fingerprint())
+}
+
 #[test]
 fn check_project_preserves_non_abi_return_register_writes() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TestDir::new();
@@ -1288,7 +1296,7 @@ fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<
         preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).chain([1]).collect(),
         clobbers: vec![2, 16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
     }, Verification::ExactSmtUnsat, SummaryFootprint { register_reads: vec![2], register_writes: vec![0, 2, 16, 17],
-        ..Default::default() }, &AAPCS)?;
+        ..Default::default() }, &AAPCS)?.with_executable_map(cartridge_fixture_fingerprint(&dir.0, &rom)?)?;
     fs::create_dir_all(dir.0.join("facts/specs"))?;
     fs::write(dir.0.join("manifest.json"), serde_json::to_vec(&json!({
         "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": AAPCS.name,
@@ -1384,6 +1392,7 @@ fn check_project_validates_and_applies_receipts_at_declared_entries() -> Result<
     let dir = TestDir::new();
     let caller = [0x00, 0xf0, 0x04, 0xf8, 0xfe, 0xe7, 0xc0, 0x46]; // bl LOAD; b .; nop
     let rom = cartridge_fixture_with_code(&dir.0, &caller, &[0x05, 0x20, 0x70, 0x47]); // movs r0,#5; bx lr
+    let fingerprint = cartridge_fixture_fingerprint(&dir.0, &rom)?;
     let entry = ir_analysis::Pc(1, u64::from(LOAD));
     let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
     let seal = |body: &[u8]| VerifiedSummary::seal(entry, &rom, body, "specs/constant.ir".into(), spec, SummaryContract {
@@ -1391,7 +1400,8 @@ fn check_project_validates_and_applies_receipts_at_declared_entries() -> Result<
         results: vec![RegisterBinding { register: 0, width: 32 }],
         preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
         clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
-    }, Verification::ExactSmtUnsat, SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS);
+    }, Verification::ExactSmtUnsat, SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?
+        .with_executable_map(fingerprint.clone());
     let receipt = seal(&rom[0x10c..0x110])?;
     fs::create_dir_all(dir.0.join("facts/specs"))?;
     fs::write(dir.0.join("manifest.json"), serde_json::json!({
@@ -1667,6 +1677,7 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
     for (divisor, mismatched) in [(Some(25), false), (Some(3), false), (None, false), (Some(25), true)] {
         let caller = body(divisor);
         let rom = cartridge_fixture_with_code(&dir.0, &caller, &callee);
+        let fingerprint = cartridge_fixture_fingerprint(&dir.0, &rom)?;
         let at = usize::try_from(ROOT - 0x0800_0000)? + caller.len() + 4;
         let bytes = if mismatched { &rom[at - 4..at] } else { &rom[at..] };
         let bound = VerifiedSummary::seal_with_readonly(
@@ -1689,7 +1700,8 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
             fs::write(project.join("manifest.json"), serde_json::to_vec(&json!({
                 "version": 1, "sha1": bound.record.image_sha1, "isa": "gba", "abi": AAPCS.name
             }))?)?;
-            fs::write(project.join("facts/summaries.jsonl"), serde_json::to_vec(&bound.record)?)?;
+            let receipt = bound.record.clone().with_executable_map(fingerprint.clone())?;
+            fs::write(project.join("facts/summaries.jsonl"), serde_json::to_vec(&receipt)?)?;
             let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
                 .args(["mcp", "--real", dir.path(), "--project"]).arg(&project)
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
@@ -1708,7 +1720,8 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
             assert_eq!(check["contract"]["private_stack"], true, "{check}");
             assert_eq!(check["observations"][0]["verdict"], "complete_bounds", "{check}");
         }
-        let receipt = VerifiedSummary::seal_guarded(bound, GuardedReturnBound { result: 0, divisor: 1, min: 4 })?.record;
+        let receipt = VerifiedSummary::seal_guarded(bound, GuardedReturnBound { result: 0, divisor: 1, min: 4 })?
+            .record.with_executable_map(fingerprint)?;
         fs::write(project.join("manifest.json"), serde_json::to_vec(&json!({
             "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": AAPCS.name
         }))?)?;
@@ -2084,6 +2097,7 @@ use ir_analysis::{Pc, project::VerifiedSummary};
     let dir = TestDir::new();
     // Both halfwords are bx lr; the first returns and the ELF extent is four bytes.
     let rom = cartridge_fixture_with_callee(&dir.0, [0x70, 0x47, 0x70, 0x47]);
+    let fingerprint = cartridge_fixture_fingerprint(&dir.0, &rom)?;
     let digest = rom_digest(&rom);
     let trace = dir.0.join("caller.trace");
     // Only the caller is sampled. Neither static report may pull in the
@@ -2136,7 +2150,8 @@ end\n")).map_err(|e| e.to_string())?;
     contract.preserved.sort_unstable();
     contract.preserved.dedup();
     let seal = |bytes| VerifiedSummary::seal(Pc(THUMB.0, u64::from(LOAD)), &rom, bytes, template.spec.clone(), spec,
-        contract.clone(), template.verification.clone(), template.footprint.clone(), &AAPCS);
+        contract.clone(), template.verification.clone(), template.footprint.clone(), &AAPCS)?
+        .with_executable_map(fingerprint.clone());
     let manifest = serde_json::json!({
         "version": 1, "sha1": digest, "isa": "gba", "abi": "aapcs",
         "contracts": ["abi-private-locals", "normal"],
@@ -2336,6 +2351,7 @@ fn bound_cartridge_reports_use_proved_receipts_and_neutral_identity() -> Result<
 
     let dir = TestDir::new();
     let rom = cartridge_fixture_with_callee(&dir.0, [0x05, 0x20, 0x70, 0x47]); // movs r0,#5; bx lr
+    let fingerprint = cartridge_fixture_fingerprint(&dir.0, &rom)?;
     let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
     let receipt = VerifiedSummary::seal(ir_analysis::Pc(1, u64::from(LOAD)), &rom, &rom[0x10c..0x110],
         "specs/constant.ir".into(), spec, SummaryContract {
@@ -2344,7 +2360,8 @@ fn bound_cartridge_reports_use_proved_receipts_and_neutral_identity() -> Result<
             preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
             clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
         }, Verification::ExactSmtUnsat,
-        SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?;
+        SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?
+        .with_executable_map(fingerprint.clone())?;
     fs::create_dir_all(dir.0.join("facts/specs"))?;
     fs::write(dir.0.join("manifest.json"), json!({"version":1,"sha1":receipt.image_sha1,"isa":"gba","abi":"aapcs"}).to_string())?;
     fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
@@ -2394,7 +2411,8 @@ fn bound_cartridge_reports_use_proved_receipts_and_neutral_identity() -> Result<
     let mut footprint = receipt.footprint;
     footprint.memory_writes.push(ir_analysis::project::ByteRange { start: 0x0200_0000, end: 0x0200_0004 });
     let receipt = VerifiedSummary::seal(ir_analysis::Pc(1, u64::from(LOAD)), &rom, &rom[0x10c..0x110],
-        "specs/constant.ir".into(), spec, receipt.contract, Verification::ExactSmtUnsat, footprint, &AAPCS)?;
+        "specs/constant.ir".into(), spec, receipt.contract, Verification::ExactSmtUnsat, footprint, &AAPCS)?
+        .with_executable_map(fingerprint)?;
     fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_string(&receipt)?)?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["mcp","--real",dir.path(),"--project",dir.path()])

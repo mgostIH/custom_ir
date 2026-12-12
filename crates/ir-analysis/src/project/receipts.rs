@@ -35,6 +35,9 @@ pub struct VerifiedSummary {
     /// Checked near return through the intact entry stack slot, advancing SP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stack_return: Option<StackReturnEvidence>,
+    /// Full executable address-to-image mapping used by the verifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executable_map_sha1: Option<String>,
     pub receipt_sha1: String,
 }
 
@@ -459,11 +462,13 @@ impl BoundSummaries {
     /// Validate every receipt's code against the same immutable mapping used
     /// to decode the proof, and require the ABI used when binding the receipt.
     pub(crate) fn check_executable<'i>(
-        &self, image: &'i [u8], abi: &Abi<'_>, matches_mapping: impl Fn(Address, &'i [u8]) -> bool,
+        &self, image: &'i [u8], abi: &Abi<'_>, executable_map_sha1: &str,
+        matches_mapping: impl Fn(Address, &'i [u8]) -> bool,
     ) -> Result<(), String> {
         if self.is_empty() { return Ok(()); }
         let abi_key = executable_abi(abi)?;
         for (&entry, summary) in self.iter() {
+            summary.record.check_executable_map(executable_map_sha1)?;
             let bound = summary.executable.as_ref().ok_or("receipt has no executable binding")?;
             if bound.abi != abi_key || !std::ptr::fn_addr_eq(bound.code_pointer, abi.code_pointer) {
                 return Err(format!("receipt {entry:?} was bound to a different proof ABI"));
@@ -690,7 +695,7 @@ impl VerifiedSummary {
         let mut receipt = Self {
             entry, image_sha1: sha1(image), body_len: body.len() as u64, body_sha1: sha1(body),
             spec, spec_sha1: sha1(spec_text.as_bytes()), contract, verification, footprint, immutable_read_offsets: Vec::new(),
-            guarded_return: None, stack_return, receipt_sha1: String::new(),
+            guarded_return: None, stack_return, executable_map_sha1: None, receipt_sha1: String::new(),
         };
         receipt.validate_fields()?;
         receipt.validate_abi(abi)?;
@@ -716,6 +721,23 @@ impl VerifiedSummary {
         Ok(bound)
     }
 
+    /// Bind the complete map actually used to decode the verified binary.
+    /// As with `seal`, the caller is responsible for issuing only proved claims.
+    pub fn with_executable_map(mut self, fingerprint: String) -> Result<Self, String> {
+        check_digest(&fingerprint)?;
+        self.executable_map_sha1 = Some(fingerprint);
+        self.receipt_sha1 = self.computed_seal()?;
+        Ok(self)
+    }
+
+    pub(super) fn check_executable_map(&self, fingerprint: &str) -> Result<(), String> {
+        match self.executable_map_sha1.as_deref() {
+            Some(map) if map == fingerprint => Ok(()),
+            Some(_) => Err(format!("receipt {} was proved under a different executable mapping", self.entry)),
+            None => Err(format!("receipt {} does not bind the verifier's executable mapping; re-export it", self.entry)),
+        }
+    }
+
     pub fn stack_return_adjust(&self) -> Option<u16> { self.stack_return.as_ref().map(|frame| frame.adjust) }
 
     pub(crate) fn check_call_return(&self, abi: &Abi<'_>) -> Result<(), String> {
@@ -739,6 +761,11 @@ impl VerifiedSummary {
             &self.body_sha1, &self.spec, &self.spec_sha1, &self.contract, &self.verification,
             &self.footprint,
         );
+        if let Some(map) = &self.executable_map_sha1 {
+            let bound = ("ir-analysis-summary-executable-map-v1", fields, &self.immutable_read_offsets,
+                &self.stack_return, self.guarded_return, map);
+            return serde_json::to_vec(&bound).map(|bytes| sha1(&bytes)).map_err(|error| error.to_string());
+        }
         if let Some(frame) = &self.stack_return {
             let bound = ("ir-analysis-summary-stack-return-v2", fields, &self.immutable_read_offsets, frame);
             return serde_json::to_vec(&bound).map(|bytes| sha1(&bytes)).map_err(|error| error.to_string());
@@ -776,6 +803,7 @@ impl VerifiedSummary {
     }
 
     fn validate_fields(&self) -> Result<(), String> {
+        if let Some(map) = &self.executable_map_sha1 { check_digest(map)?; }
         if self.body_len == 0 || self.entry.1.checked_add(self.body_len).is_none() {
             return Err("empty or overflowing summary target extent".into());
         }
@@ -1023,7 +1051,7 @@ fn disjoint_spans<K: Copy + Ord, T: Copy + Ord>(spans: impl Iterator<Item = (K, 
     Ok(())
 }
 
-pub(super) fn sha1(bytes: &[u8]) -> String {
+pub(crate) fn sha1(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(40);
     for byte in image_sha1(bytes) {

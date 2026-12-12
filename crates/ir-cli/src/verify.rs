@@ -120,40 +120,41 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
             // One snapshot of every input: what is proved is what a receipt seals.
             let spec_text = load::read_text(spec)?;
             let spec = ir_core::text::parse(&spec_text).map_err(|error| format!("{}: {error}", spec.display()))?;
-            let images = if let Guest::Elf { elf, rom, .. } = &guest { Some((load::read_elf(elf)?, load::read_rom(rom)?)) } else { None };
-            let symbol = if let Guest::Elf { entry: load::ElfEntry::Symbol(symbol), .. } = &guest { Some((*symbol).to_owned()) } else { None };
-            let (contract, binary) = if let Some((elf_bytes, image)) = &images {
-                let elf = gba_image::parse_elf(elf_bytes)?;
-                let cartridge = gba_image::ExecutableRom::new(&elf, image)?;
-                // `"from_rom"` regions copy the paired ELF/ROM's immutable matched bytes.
-                let contract = contract::read(contract, Some(cartridge.readonly()), options.max_bytes)?;
-                // The composed L1 replaces the L0, which is then not lifted.
-                let binary = match (options.callee_summary, &symbol, guest) {
-                    (Some(_), Some(symbol), _) => {
-                        composed = Some((elf_bytes.clone(), image.clone(), symbol.clone(), false));
-                        None
-                    }
-                    (_, _, Guest::Elf { entry, mode, .. }) => {
+            let (contract, binary, summary) = match guest {
+                Guest::Elf { elf, rom, entry, mode } => {
+                    let elf_bytes = load::read_elf(elf)?;
+                    let image = load::read_rom(rom)?;
+                    let elf = gba_image::parse_elf(&elf_bytes)?;
+                    let cartridge = gba_image::ExecutableRom::new(&elf, &image)?;
+                    // `"from_rom"` regions copy the paired ELF/ROM's immutable matched bytes.
+                    let contract = contract::read(contract, Some(cartridge.readonly()), options.max_bytes)?;
+                    if options.callee_summary.is_some() {
+                        // The composed L1 replaces the L0, so no lift or receipt source is made.
+                        let load::ElfEntry::Symbol(symbol) = entry else { return Err("--callee-summary needs --symbol".into()); };
+                        composed = Some((elf_bytes, image, symbol.to_owned(), false));
+                        (contract, None, None)
+                    } else {
                         writeln!(out, "View: {layer}{view}")?;
-                        Some(load::elf_guest(&cartridge, entry, mode, aligned, options.lift_budget)?)
+                        let entry_address = load::elf_entry(&cartridge, entry, mode)?;
+                        let code = load::executable_map(&cartridge)?;
+                        let binary = load::elf_guest(&code, entry_address, aligned, options.lift_budget)?;
+                        // Derive or refuse the receipt projection before the proof.
+                        let summary = if options.export_summary.is_some() {
+                            let load::ElfEntry::Symbol(symbol) = entry else { return Err("--export-summary needs --symbol".into()); };
+                            let source = export::from_contract((&cartridge, &code), (symbol, entry_address), &binary, &spec, spec_text, &contract)
+                                .map_err(|reason| format!("--export-summary refused before the proof: {reason}"))?;
+                            Some((source, image))
+                        } else {
+                            None
+                        };
+                        (contract, Some(binary), summary)
                     }
-                    (_, _, Guest::StackElf { .. } | Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture) => return Err("paired images without a GBA ELF guest".into()),
-                };
-                (contract, binary)
-            } else {
-                let contract = contract::read(contract, None, options.max_bytes)?;
-                writeln!(out, "View: {layer}{view}")?;
-                (contract, Some(load::guest(guest, aligned, options.lift_budget)?))
-            };
-            // An exact receipt of a supplied contract: derived (or refused) before the proof.
-            let summary = match (options.export_summary, symbol, images, &binary) {
-                (Some(_), Some(symbol), Some((elf, rom)), Some(lifted)) => {
-                    let source = export::from_contract(&elf, rom, &symbol, lifted, &spec, spec_text, &contract)
-                        .map_err(|reason| format!("--export-summary refused before the proof: {reason}"))?;
-                    Some(source)
                 }
-                (Some(_), ..) => return Err("--export-summary needs --elf, --rom and --symbol (or a real --demo)".into()),
-                (None, ..) => None,
+                guest @ (Guest::Ir(_) | Guest::StackElf { .. } | Guest::Raw { .. } | Guest::Fixture) => {
+                    let contract = contract::read(contract, None, options.max_bytes)?;
+                    writeln!(out, "View: {layer}{view}")?;
+                    (contract, Some(load::guest(guest, aligned, options.lift_budget)?), None)
+                }
             };
             (binary, spec, contract, demo::SamplePlan::Default, summary)
         }
@@ -349,7 +350,7 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                 if let Some(record) = record { record["artifacts"]["proof_manifest"] = serde_json::json!(manifest); }
                 writeln!(out, "Proof manifest: {} (every refutation DRAT-checked)", manifest.display())?;
             }
-            if let Some((source, dir)) = summary.zip(options.export_summary) {
+            if let Some(((source, rom), dir)) = summary.zip(options.export_summary) {
                 let evidence = evidence.ok_or("this certificate has no summary receipt form")?;
                 let fixed = match source.parametric(&binary, &contract, exact_limits) {
                     Ok(fixed) => fixed,
@@ -360,7 +361,7 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                         return Ok(Outcome::NotProved);
                     }
                 };
-                let bound = source.exact(narrowed, &kind, &fixed)?.write_guarded(dir, evidence, options.guarded_return)?;
+                let bound = source.exact(narrowed, &kind, &fixed)?.write_guarded(&rom, dir, evidence, options.guarded_return)?;
                 let receipt = &bound.record;
                 if let Some(record) = record {
                     record["artifacts"]["receipt"] = serde_json::json!({"file":dir.join("facts/summaries.jsonl"), "sha1":receipt.receipt_sha1, "entry":receipt.entry});
@@ -400,9 +401,9 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
         Verdict::DifferentialPassed { cases, elapsed_ms } => {
             if let Some(record) = record { record["test"] = serde_json::json!({"cases":cases,"seed":seed,"elapsed_ms":elapsed_ms}); }
             writeln!(out, "DIFFERENTIAL PASSED: {cases} cases in {elapsed_ms} ms (not a proof)")?;
-            if let Some((source, dir)) = summary.zip(options.export_summary) {
+            if let Some(((source, rom), dir)) = summary.zip(options.export_summary) {
                 let evidence = Verification::CraneliftDifferential { cases, seed: seed.expect("differential test seed") };
-                let receipt = source.write(dir, evidence)?.record;
+                let receipt = source.write(&rom, dir, evidence)?.record;
                 if let Some(record) = record {
                     record["artifacts"]["receipt"] = serde_json::json!({"file":dir.join("facts/summaries.jsonl"), "sha1":receipt.receipt_sha1, "entry":receipt.entry});
                 }
@@ -956,7 +957,9 @@ entry:
         let tmp = Temp::new()?;
         let elf = include_bytes!("verify/data/thumb.elf");
         tmp.file("pokeemerald.elf", elf)?;
-        let mut rom = demo::fixture_rom(&parse_elf(elf)?)?;
+        let parsed = parse_elf(elf)?;
+        let mut rom = demo::fixture_rom(&parsed)?;
+        let map_sha1 = load::executable_map(&gba_image::ExecutableRom::new(&parsed, &rom)?)?.fingerprint();
         let rom_path = tmp.file("pokeemerald.gba", &rom)?;
         let dir = tmp.path("receipt-project");
         let failed = tmp.path("failed-project");
@@ -974,6 +977,7 @@ entry:
         let project = Project::load(project_dir)?;
         assert_eq!(project.summaries.len(), 1);
         assert_eq!(project.summaries[0].verification, Verification::CraneliftDifferential { cases: 10_000, seed: 0x5eed_cafe });
+        assert_eq!(serde_json::to_value(&project.summaries[0])?["executable_map_sha1"], map_sha1);
         let index = project_dir.join("facts/summaries.jsonl");
         let original = fs::read(&index)?;
         assert_eq!(run(&good)?.0, Outcome::Success);
@@ -1007,7 +1011,9 @@ entry:
         let tmp = Temp::new()?;
         let elf = include_bytes!("verify/data/thumb.elf");
         tmp.file("pokeemerald.elf", elf)?;
-        tmp.file("pokeemerald.gba", &demo::fixture_rom(&gba_image::parse_elf(elf)?)?)?;
+        let parsed = gba_image::parse_elf(elf)?;
+        let rom = demo::fixture_rom(&parsed)?;
+        tmp.file("pokeemerald.gba", &rom)?;
         let checkout = tmp.0.to_str().ok_or("temporary path is not UTF-8")?;
         let checked = |args: &[&str]| -> Result<(Check, String)> {
             let mut out = Vec::new();
@@ -1021,6 +1027,8 @@ entry:
         assert!(out.contains("PROVED EQUIVALENT") && out.contains("(exact: "), "{out}");
         let receipt = &Project::load(Path::new(&exact))?.summaries[0];
         assert!(receipt.verification.is_exact());
+        let map_sha1 = load::executable_map(&gba_image::ExecutableRom::new(&parsed, &rom)?)?.fingerprint();
+        assert_eq!(serde_json::to_value(receipt)?["executable_map_sha1"], map_sha1);
         assert!(receipt.contract.test_domain.contains("SP=0x03007f00 and LR=0x0800ff01"), "{}", receipt.contract.test_domain);
         // The getter's call continuation (bb1 of its L1) folds into its entry block once
         // the summary replaces the call.
@@ -1061,7 +1069,7 @@ entry:
         let receipt = &Project::load(Path::new(&checksum))?.summaries[0];
         assert!(receipt.contract.test_domain.contains("its 1 input-dependent memory accesses are proved"), "{}", receipt.contract.test_domain);
         // Narrowing a register that already has a precondition keeps one guard.
-        let source = demo::load("CalculateChecksum", Some(Path::new(checkout)), false, false, 4096, true, false)?.export.ok_or("no export source")?;
+        let (source, _) = demo::load("CalculateChecksum", Some(Path::new(checkout)), false, false, 4096, true, false)?.export.ok_or("no export source")?;
         let narrowed = source.exact(Some((ir_core::ast::RegId(1), 0..=4)), "test", "test")?;
         let r1: Vec<_> = narrowed.projection.preconditions.iter().filter(|p| p.register == 1).map(|p| p.constraint).collect();
         assert_eq!(r1, [ir_analysis::project::ValueConstraint::UnsignedRange { min: 0, max: 4 }]);
@@ -1076,10 +1084,10 @@ entry:
             return Err("the fixture division loop did not prove".into());
         };
         let udiv = tmp.path("udiv");
-        let source = export.ok_or("no export source")?;
+        let (source, rom) = export.ok_or("no export source")?;
         let fixed = source.parametric(&binary, &contract, ExactLimits::default())?;
         let source = source.exact(None, "inductive", &fixed)?;
-        source.write(Path::new(&udiv), Verification::ExactInductive { queries: proof.queries.len() })?;
+        source.write(&rom, Path::new(&udiv), Verification::ExactInductive { queries: proof.queries.len() })?;
         let caller = ["--real", "--checkout", checkout, "--symbol", "__modsi3", "--private-stack", "--reach", "bb0"];
         let (_, text) = checked(&[&caller[..], &["--format", "json", "--callee-summary", &udiv]].concat())?;
         let events: serde_json::Value = serde_json::from_str(&text)?;
@@ -1153,9 +1161,9 @@ entry:
             return Err("the fixture division loop did not prove with its remainder".into());
         };
         let udiv = tmp.path("udiv");
-        let source = export.ok_or("no export source")?;
+        let (source, rom) = export.ok_or("no export source")?;
         let fixed = source.parametric(&binary, &contract, ExactLimits::default())?;
-        source.exact(None, "inductive", &fixed)?.write(Path::new(&udiv), Verification::ExactInductive { queries: proof.queries.len() })?;
+        source.exact(None, "inductive", &fixed)?.write(&rom, Path::new(&udiv), Verification::ExactInductive { queries: proof.queries.len() })?;
         let results: Vec<u16> = Project::load(Path::new(&udiv))?.summaries[0].contract.results.iter().map(|b| b.register).collect();
         assert_eq!(results, [0, 1]);
         let mut text = Vec::new();
@@ -1475,6 +1483,9 @@ entry:
             &["--demo", "__udivsi3", "--entry-range", "r0:0:1"],
             &["--demo", "__divsi3", "--real", "--fuzz", "--entry-range", "r0=0:1", "--export-summary", "project"],
             &["--demo", "__divsi3", "--real", "--proof-dir", "proof", "--export-summary", "project"],
+            &["--demo", "__divsi3", "--real", "--callee-summary", "callee", "--export-summary", "project"],
+            &["--elf", "game.elf", "--rom", "game.gba", "--symbol", "f", "--spec", "spec.ir", "--contract", "contract.json",
+                "--callee-summary", "callee", "--export-summary", "project"],
         ] {
             assert!(cli::parse(args).is_err(), "accepted {args:?}");
         }

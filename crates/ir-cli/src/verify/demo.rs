@@ -14,7 +14,7 @@ use ir_core::{
 use ir_sat::spec::{BinaryExit, Bus, Byte, Contract, LoopAnnotation, MemoryWord, Output, Region, RegionKind, Source, WordInit};
 use object::{Object, ObjectSection, ObjectSymbol};
 
-use super::load::{ElfEntry, elf_guest};
+use super::load::{ElfEntry, elf_entry, elf_guest, executable_map};
 use super::export;
 
 mod helpers;
@@ -102,7 +102,7 @@ pub(super) struct Loaded<B = Function> {
     pub spec: Function,
     pub contract: Contract,
     pub samples: SamplePlan,
-    pub export: Option<export::Source>,
+    pub export: Option<(export::Source, Vec<u8>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -160,7 +160,6 @@ pub(super) fn load_lifting(
         None => Cow::Owned(fixture_rom(&elf)?),
     };
     let symbol = elf.symbol_by_name(name).ok_or_else(|| format!("missing {name} in ELF"))?;
-    let entry = entry_address(symbol.address(), THUMB)?;
     let body_len = symbol.size();
     let libgcc = match demo {
         Demo::Helper(kind) if matches!(kind.plan(), SamplePlan::Division) => helper_layout(&elf, &rom, name, symbol.address() & !1, body_len)?,
@@ -172,7 +171,14 @@ pub(super) fn load_lifting(
         kind.extra_result(libgcc, scope).ok_or_else(|| format!("{name} in this image leaves no further result register exactly defined"))
     }).transpose()?;
     let cart = ExecutableRom::new(&elf, &rom)?;
-    let binary = lift_budget.map(|budget| elf_guest(&cart, ElfEntry::Symbol(name), Some(THUMB), assume_aligned_loads, budget)).transpose()?;
+    let (entry, binary, code) = if let Some(budget) = lift_budget {
+        let entry = elf_entry(&cart, ElfEntry::Symbol(name), Some(THUMB))?;
+        let code = executable_map(&cart)?;
+        let binary = elf_guest(&code, entry, assume_aligned_loads, budget)?;
+        (entry, Some(binary), Some(code))
+    } else {
+        (entry_address(symbol.address(), THUMB)?, None, None)
+    };
     let table = if matches!(demo, Demo::Helper(Kind::Item)) {
         Some(ItemTable::read(&elf, &cart, entry, body_len)?)
     } else {
@@ -220,11 +226,13 @@ pub(super) fn load_lifting(
         }
     };
     let export = if export_summary {
+        let executable_map = code.as_ref().ok_or("summary export requires the original ELF lift")?.fingerprint();
         let (projection, footprint) = summary_contract(demo, table.as_ref(), &contract, samples, assume_aligned_loads, extra)?;
         let catalog = cart.function_catalog();
         let readonly = cart.readonly().iter().map(|&(base, bytes)| (base, bytes.len())).collect();
         let rom = images.ok_or("summary export requires real paired ELF/ROM")?.rom;
-        Some(export::Source { name: name.to_owned(), entry, body_len, rom, catalog, readonly, spec_text: spec_text.into_owned(), projection, footprint })
+        Some((export::Source { name: name.to_owned(), entry, body_len, executable_map, catalog, readonly,
+            spec_text: spec_text.into_owned(), projection, footprint }, rom))
     } else {
         None
     };

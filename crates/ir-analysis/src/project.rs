@@ -10,7 +10,7 @@
 //! identity and projection scope, not declared bodies.
 pub mod contracts;
 mod receipts;
-pub(crate) use receipts::is_backed_by;
+pub(crate) use receipts::{is_backed_by, sha1};
 pub use contracts::{Allocation, CalleeContract};
 
 pub use receipts::{
@@ -398,6 +398,12 @@ impl Project {
             return Err(format!("project ISA/ABI mismatch: expected {}/{}, got {isa}/{abi}", self.manifest.isa, self.manifest.abi));
         }
         Ok(())
+    }
+
+    /// Require the full-map seal before using receipts with a matched executable.
+    /// Legacy records can be read but must be re-exported before admission here.
+    pub fn check_executable_map(&self, fingerprint: &str) -> Result<(), String> {
+        self.summaries.iter().try_for_each(|summary| summary.check_executable_map(fingerprint))
     }
 
     /// Check every receipt against the actual canonical image and resolve it

@@ -423,20 +423,43 @@ fn guarded_receipt_declines_a_link_returning_inside_its_body() -> Result<(), Str
     Ok(())
 }
 
+fn guarded_fixture(bytes: &[u8], body: &[u8], readonly: &ReadOnlyImage<'_>) -> Result<BoundSummary, String> {
+    let r0 = RegisterBinding { register: 0, width: 32 };
+    let receipt = VerifiedSummary::seal_with_readonly(
+        ENTRY.into(), bytes, body, "specs/bound.ir".into(),
+        "fn @bound(%d: bv32) -> bv32 { entry: ret 1:bv32 }",
+        SummaryContract {
+            domain: "guarded result".into(), test_domain: "fixture".into(),
+            parameters: vec![r0], results: vec![r0], preserved: vec![], clobbers: vec![arch_gba::N.0, arch_gba::Z.0],
+            preconditions: vec![ValuePrecondition { register: 0, width: 32,
+                constraint: ValueConstraint::UnsignedRange { min: 2, max: u32::MAX.into() } }],
+            stack: SummaryStack::None, bus: SummaryBus::Gba,
+        }, Verification::ExactSmtUnsat,
+        SummaryFootprint { register_reads: vec![0], register_writes: vec![0, arch_gba::N.0, arch_gba::Z.0],
+            ..Default::default() }, &AAPCS, readonly,
+    )?;
+    VerifiedSummary::seal_guarded(receipt, GuardedReturnBound { result: 0, divisor: 0, min: 2 })
+}
+
 #[test]
 fn guarded_receipts_require_the_same_executable_even_without_readonly_spans() -> Result<(), String> {
     use arch_common::Window;
     use crate::{discover::Limits, frame::FrameContract, view::{CheckContract, CheckDiscovery, ExecutableMap, GuardedCalls, PreparedFunction, ValidatedSummaries}};
+
+    fn code(bytes: &[u8], callee_offset: usize) -> Result<ExecutableMap<'_>, String> {
+        let caller = Address { pc: ENTRY.pc - 6, ..ENTRY };
+        ExecutableMap::new(bytes, [
+            (Window { address: caller, bytes: &bytes[..6] }, 2),
+            (Window { address: ENTRY, bytes: &bytes[callee_offset..callee_offset + 4] }, 2),
+        ])
+    }
 
     fn prepare<'a>(
         bytes: &'a [u8], readonly: &'a ReadOnlyImage<'a>, receipts: &ValidatedSummaries<'_, 'a>,
         abi: &'a Abi<'a>, callee_offset: usize,
     ) -> Result<PreparedFunction<'a, 'a>, String> {
         let caller = Address { pc: ENTRY.pc - 6, ..ENTRY };
-        let code = ExecutableMap::new(bytes, [
-            (Window { address: caller, bytes: &bytes[..6] }, 2),
-            (Window { address: ENTRY, bytes: &bytes[callee_offset..callee_offset + 4] }, 2),
-        ])?;
+        let code = code(bytes, callee_offset)?;
         let discovery = CheckDiscovery::new(caller, abi, readonly, &code, Limits::default(), &arch_gba::Gba, None, true)?;
         let contract = CheckContract { frame: FrameContract::StrictFlatMemory, ordinary_ram: false, registers: &[] };
         let (proof, _, _) = discovery.proof_function(caller, 100, Some(receipts), contract)?;
@@ -448,21 +471,8 @@ fn guarded_receipts_require_the_same_executable_even_without_readonly_spans() ->
     let mut second = first;
     second[6] = 1;
     let bind = |bytes: &[u8]| {
-        let r0 = RegisterBinding { register: 0, width: 32 };
-        let receipt = VerifiedSummary::seal_with_readonly(
-            ENTRY.into(), bytes, &bytes[6..10], "specs/bound.ir".into(),
-            "fn @bound(%d: bv32) -> bv32 { entry: ret 1:bv32 }",
-            SummaryContract {
-                domain: "guarded result".into(), test_domain: "fixture".into(),
-                parameters: vec![r0], results: vec![r0], preserved: vec![], clobbers: vec![arch_gba::N.0, arch_gba::Z.0],
-                preconditions: vec![ValuePrecondition { register: 0, width: 32,
-                    constraint: ValueConstraint::UnsignedRange { min: 2, max: u32::MAX.into() } }],
-                stack: SummaryStack::None, bus: SummaryBus::Gba,
-            }, Verification::ExactSmtUnsat,
-            SummaryFootprint { register_reads: vec![0], register_writes: vec![0, arch_gba::N.0, arch_gba::Z.0],
-                ..Default::default() }, &AAPCS, &readonly,
-        )?;
-        let receipt = VerifiedSummary::seal_guarded(receipt, GuardedReturnBound { result: 0, divisor: 0, min: 2 })?;
+        let mut receipt = guarded_fixture(bytes, &bytes[6..10], &readonly)?;
+        receipt.record = receipt.record.with_executable_map(code(bytes, 6)?.fingerprint())?;
         Ok::<_, String>(BoundSummaries(BTreeMap::from([(ENTRY, receipt)])))
     };
     let a = bind(&first)?;
@@ -490,5 +500,52 @@ fn guarded_receipts_require_the_same_executable_even_without_readonly_spans() ->
     assert!(b_calls.for_subject(&a).is_err());
     let detached = PreparedFunction::new(std::borrow::Cow::Owned(a.into_function()), &readonly, None, false)?;
     assert!(a_calls.for_subject(&detached).is_err());
+    Ok(())
+}
+
+#[test]
+fn guarded_receipt_rejects_tail_helper_remapped_outside_its_extent() -> Result<(), String> {
+    use arch_common::Window;
+    use crate::{discover::Limits, frame::FrameContract, view::{CheckContract, CheckDiscovery, ExecutableMap, GuardedCalls, ValidatedSummaries}};
+
+    let caller = Address { pc: ENTRY.pc - 6, ..ENTRY };
+    let helper = Address { pc: ENTRY.pc + 4, ..ENTRY };
+    // Caller BL; receipt body B to the tail helper, which lies outside the
+    // receipt's two-byte extent. The alternative helper returns seven, not zero.
+    let image = [0x00, 0xf0, 0x01, 0xf8, 0x18, 0x47, 0x00, 0xe0, 0, 0, 0, 0x20, 0x70, 0x47, 7, 0x20, 0x70, 0x47];
+    let readonly = ReadOnlyImage::new(&[])?;
+    let map = |offset| ExecutableMap::new(&image, [
+        (Window { address: caller, bytes: &image[..6] }, 2),
+        (Window { address: ENTRY, bytes: &image[6..8] }, 2),
+        (Window { address: helper, bytes: &image[offset..offset + 4] }, 2),
+    ]);
+    let original = map(10)?;
+    let remapped = map(14)?;
+    let mut receipt = guarded_fixture(&image, &image[6..8], &readonly)?;
+    let contract = || CheckContract {
+        frame: FrameContract::StrictFlatMemory, ordinary_ram: false, registers: &[],
+    };
+    let discovery = CheckDiscovery::new(caller, &AAPCS, &readonly, &original, Limits::default(), &arch_gba::Gba, None, true)?;
+    {
+        let legacy = BoundSummaries(BTreeMap::from([(ENTRY, receipt.clone())]));
+        let legacy = ValidatedSummaries::new(&legacy, &readonly, &image)?;
+        let error = discovery.proof_function(caller, 100, Some(&legacy), contract()).err()
+            .ok_or("admitted a receipt without its executable map")?;
+        assert!(error.contains("does not bind the verifier's executable mapping"), "{error}");
+    }
+    let sealed = receipt.record.with_executable_map(original.fingerprint())?;
+    receipt.record = serde_json::from_slice(&serde_json::to_vec(&sealed).map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
+    assert_eq!(receipt.record.computed_seal()?, receipt.record.receipt_sha1);
+    let bound = BoundSummaries(BTreeMap::from([(ENTRY, receipt)]));
+    let validated = ValidatedSummaries::new(&bound, &readonly, &image)?;
+    let (prepared, _, _) = discovery.proof_function(caller, 100, Some(&validated), contract())?;
+    let (prepared, calls) = GuardedCalls::from_receipts(prepared, &validated)?;
+    assert_eq!(calls.ok_or("original mapping did not admit its guarded call")?.for_subject(&prepared)?.len(), 1);
+    let wrong = CheckDiscovery::new(caller, &AAPCS, &readonly, &remapped, Limits::default(), &arch_gba::Gba, None, true)?;
+    assert_eq!(discovery.discovery().functions[&caller], wrong.discovery().functions[&caller]);
+    let error = wrong.proof_function(caller, 100, Some(&validated), contract()).err()
+        .ok_or("admitted a receipt after remapping its tail helper")?;
+    assert!(error.contains("different executable mapping"), "{error}");
     Ok(())
 }

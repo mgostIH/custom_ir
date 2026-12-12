@@ -7,11 +7,12 @@ use std::{
 };
 
 use arch_gba::{AAPCS, LR, PC, SP, T};
-use gba_image::{ExecutableRom, parse_elf, rom_bytes};
+use gba_image::{ExecutableRom, rom_bytes};
 use ir_analysis::project::{
     BoundSummary, ByteRange, Manifest, Project, RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack,
     ValueConstraint, ValuePrecondition, Verification, VerifiedSummary,
 };
+use ir_analysis::view::ExecutableMap;
 use ir_core::{
     ast::{Function, Op, Operand, RegId},
     provenance::Address,
@@ -22,7 +23,7 @@ pub(super) struct Source {
     pub name: String,
     pub entry: Address,
     pub body_len: u64,
-    pub rom: Vec<u8>,
+    pub executable_map: String,
     pub catalog: BTreeMap<Address, (String, u64)>,
     pub readonly: Vec<(u64, usize)>,
     pub spec_text: String,
@@ -74,33 +75,35 @@ impl Source {
     }
 
     /// Seals and appends the receipt with `verification` as its evidence.
-    pub(super) fn write(self, dir: &Path, verification: Verification) -> Result<BoundSummary, String> {
-        self.write_guarded(dir, verification, None)
+    pub(super) fn write(self, rom: &[u8], dir: &Path, verification: Verification) -> Result<BoundSummary, String> {
+        self.write_guarded(rom, dir, verification, None)
     }
 
     pub(super) fn write_guarded(
-        self, dir: &Path, verification: Verification, claim: Option<ir_analysis::project::GuardedReturnBound>,
+        self, rom: &[u8], dir: &Path, verification: Verification, claim: Option<ir_analysis::project::GuardedReturnBound>,
     ) -> Result<BoundSummary, String> {
-        let Self { name, entry, body_len, rom, catalog, readonly, spec_text, projection, footprint } = self;
+        let Self { name, entry, body_len, executable_map, catalog, readonly, spec_text, projection, footprint } = self;
         let fetch = |entry: Address, len: u64| {
             if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
                 return Err(format!("summary extent does not match executable ELF function {entry:?}"));
             }
-            rom_bytes(&rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
+            rom_bytes(rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
         };
-        let ranges = readonly.into_iter().map(|(base, len)| Ok((base, rom_bytes(&rom, base, len)?)))
+        let ranges = readonly.into_iter().map(|(base, len)| Ok((base, rom_bytes(rom, base, len)?)))
             .collect::<Result<Vec<_>, String>>()?;
         let image = ir_passes::ReadOnlyImage::new(&ranges)?;
         let bound = VerifiedSummary::seal_with_readonly(
-            entry.into(), &rom, fetch(entry, body_len)?, format!("specs/{name}.ir"), &spec_text,
+            entry.into(), rom, fetch(entry, body_len)?, format!("specs/{name}.ir"), &spec_text,
             projection, verification, footprint, &AAPCS, &image,
         )?;
-        let bound = match claim {
+        let mut bound = match claim {
             Some(claim) => VerifiedSummary::seal_guarded(bound, claim)?,
             None => bound,
         };
+        bound.record = bound.record.with_executable_map(executable_map.clone())?;
         append(dir, crate::inspect::target::Target::Gba.identity(), &bound.record, &spec_text, None, |project| {
-            project.bind_summaries_with_readonly(&rom, "gba", "aapcs", &AAPCS, &ranges, fetch).map(|_| ())
+            project.check_executable_map(&executable_map)?;
+            project.bind_summaries_with_readonly(rom, "gba", "aapcs", &AAPCS, &ranges, fetch).map(|_| ())
         })?;
         Ok(bound)
     }
@@ -117,23 +120,19 @@ impl Source {
 /// must end at the fixed SP and be entirely arbitrary (SP relocation does not generalize
 /// stack contents).
 pub(super) fn from_contract(
-    elf: &[u8], rom: Vec<u8>, symbol: &str, binary: &Function, spec: &Function, spec_text: String, contract: &Contract,
+    (cartridge, code): (&ExecutableRom<'_, '_>, &ExecutableMap<'_>), (symbol, entry): (&str, Address),
+    binary: &Function, spec: &Function, spec_text: String, contract: &Contract,
 ) -> Result<Source, String> {
     if contract.binary_bus != Bus::Gba {
         return Err("the contract's binary bus is flat; receipts are applied on the GBA bus".into());
     }
     // Widths, regions and the interface first: what follows assumes them valid.
     contract.validate(binary, spec)?;
-    let (entry, body_len, catalog, readonly) = {
-        let elf = parse_elf(elf)?;
-        let cartridge = ExecutableRom::new(&elf, &rom)?;
-        let entry = cartridge.select(&[symbol.to_owned()], &[], None)?.roots[0];
-        let catalog = cartridge.function_catalog();
-        let body_len = catalog.get(&entry).map(|(_, len)| *len)
-            .ok_or_else(|| format!("{symbol} is not an executable ELF function with a size"))?;
-        contract_rom_bytes(contract, cartridge.readonly())?;
-        (entry, body_len, catalog, cartridge.readonly().iter().map(|&(base, bytes)| (base, bytes.len())).collect())
-    };
+    let catalog = cartridge.function_catalog();
+    let body_len = catalog.get(&entry).map(|(_, len)| *len)
+        .ok_or_else(|| format!("{symbol} is not an executable ELF function with a size"))?;
+    contract_rom_bytes(contract, cartridge.readonly())?;
+    let readonly = cartridge.readonly().iter().map(|&(base, bytes)| (base, bytes.len())).collect();
     if !matches!(contract.binary_exit, BinaryExit::Indirect(_)) {
         return Err("receipts need the machine return: declare an indirect binary exit to the fixed LR".into());
     }
@@ -296,7 +295,7 @@ pub(super) fn from_contract(
         preconditions, stack, bus: SummaryBus::Gba,
     };
     let footprint = SummaryFootprint { register_reads, register_writes, memory_reads, memory_writes, ..SummaryFootprint::default() };
-    Ok(Source { name: symbol.to_owned(), entry, body_len, rom, catalog, readonly, spec_text, projection, footprint })
+    Ok(Source { name: symbol.to_owned(), entry, body_len, executable_map: code.fingerprint(), catalog, readonly, spec_text, projection, footprint })
 }
 
 fn names(registers: impl Iterator<Item = u16>) -> String {
@@ -537,6 +536,7 @@ impl Drop for Pending {
 
 #[cfg(test)]
 mod tests {
+    use gba_image::parse_elf;
     use ir_core::ast::{Bits, ContextId, Width};
     use ir_sat::spec::{Byte, Region};
 
@@ -570,9 +570,21 @@ mod tests {
     }
 
     fn export(guest: &str, contract: &Contract) -> Result<Source, String> {
+        export_with_spec(guest, IDENTITY, contract)
+    }
+
+    fn export_with_spec(guest: &str, spec_text: &str, contract: &Contract) -> Result<Source, String> {
+        use super::super::load::{ElfEntry, elf_entry, executable_map};
+
         let binary = ir_core::text::parse(guest).expect("guest parses");
-        let spec = ir_core::text::parse(IDENTITY).expect("spec parses");
-        from_contract(ELF, image(), "__udivsi3", &binary, &spec, IDENTITY.into(), contract)
+        let spec = ir_core::text::parse(spec_text).expect("spec parses");
+        let elf = parse_elf(ELF)?;
+        let rom = image();
+        let cartridge = ExecutableRom::new(&elf, &rom)?;
+        let code = executable_map(&cartridge)?;
+        let symbol = "__udivsi3";
+        let entry = elf_entry(&cartridge, ElfEntry::Symbol(symbol), None)?;
+        from_contract((&cartridge, &code), (symbol, entry), &binary, &spec, spec_text.into(), contract)
     }
 
     fn fix(c: &mut Contract, register: u16, value: u64) {
@@ -657,10 +669,7 @@ mod tests {
     #[test]
     fn unchanged_results_window_reads_and_malformed_domains_refuse() {
         let constant = "fn @seven() -> bv32 { entry: ret 7:bv32 }";
-        let export_with = |guest: &str, spec_text: &str, c: &Contract| {
-            let (binary, spec) = (ir_core::text::parse(guest).expect("guest"), ir_core::text::parse(spec_text).expect("spec"));
-            from_contract(ELF, image(), "__udivsi3", &binary, &spec, spec_text.into(), c)
-        };
+        let export_with = export_with_spec;
         let mut c = contract();
         c.spec_args.clear();
         fix(&mut c, 0, 7);

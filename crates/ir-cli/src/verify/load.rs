@@ -3,6 +3,7 @@ use std::{collections::{BTreeMap, BTreeSet, VecDeque}, path::Path};
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB, checked_assume_aligned_loads};
 use gba_image::{ExecutableRom, HEADER_END, OVERLAY_START, ROM, ROM_END, entry_address, parse_elf};
+use ir_analysis::view::ExecutableMap;
 use ir_core::{
     ast::{Binary, Binding, Bits, Block, BlockId, ContextId, Edge, Function, Inst, Op, Operand, Term, ValueId, Width},
     provenance::Address,
@@ -52,7 +53,8 @@ pub(super) fn guest(source: Guest<'_>, aligned: bool, budget: usize) -> Result<F
             let elf = parse_elf(&elf_bytes)?;
             let image = read_rom(rom)?;
             let cartridge = ExecutableRom::new(&elf, &image)?;
-            elf_guest(&cartridge, entry, mode, aligned, budget)
+            let code = executable_map(&cartridge)?;
+            elf_guest(&code, elf_entry(&cartridge, entry, mode)?, aligned, budget)
         }
         Guest::Raw { rom, entry, mode } => raw_guest(&read_rom(rom)?, entry, mode, aligned, budget),
         Guest::Fixture => raw_guest(&FIXTURE_ROM, FIXTURE_ENTRY, THUMB, aligned, budget),
@@ -60,18 +62,26 @@ pub(super) fn guest(source: Guest<'_>, aligned: bool, budget: usize) -> Result<F
     }
 }
 
-pub(super) fn elf_guest(
-    cartridge: &ExecutableRom<'_, '_>, entry: ElfEntry<'_>, mode: Option<ContextId>, aligned: bool,
-    budget: usize,
-) -> Result<Function, String> {
+pub(super) fn executable_map<'rom>(cartridge: &ExecutableRom<'_, 'rom>) -> Result<ExecutableMap<'rom>, String> {
+    ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())
+}
+
+pub(super) fn elf_entry(
+    cartridge: &ExecutableRom<'_, '_>, entry: ElfEntry<'_>, mode: Option<ContextId>,
+) -> Result<Address, String> {
     let selection = match entry {
         ElfEntry::Symbol(name) => cartridge.select(&[name.to_owned()], &[], mode)?,
         ElfEntry::Address(raw) => cartridge.select(&[], &[raw], mode)?,
     };
-    let entry = selection.roots[0];
+    Ok(selection.roots[0])
+}
+
+pub(super) fn elf_guest(
+    code: &ExecutableMap<'_>, entry: Address, aligned: bool, budget: usize,
+) -> Result<Function, String> {
     // ROM bytes here establish the executable image only. A data read, even an
     // ELF literal, is evaluated from the bytes declared in the interface contract.
-    lift(entry, aligned, budget, |address, lifter| cartridge.decode(address, lifter))
+    lift(entry, aligned, budget, |address, lifter| code.decode(address, lifter))
 }
 
 fn raw_guest(

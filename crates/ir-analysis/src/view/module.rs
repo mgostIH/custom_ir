@@ -274,6 +274,23 @@ impl<'i> ExecutableMap<'i> {
         Ok(Self { image, spans })
     }
 
+    /// Stable identity of all executable bytes' addresses, modes, backing
+    /// offsets and decode alignments. The receipt binds image contents separately.
+    pub fn fingerprint(&self) -> String {
+        let tag = b"ir-analysis-executable-map-v1";
+        let mut bytes = Vec::with_capacity(tag.len() + self.spans.len() * 29);
+        bytes.extend_from_slice(tag);
+        for &(span, alignment) in &self.spans {
+            let offset = span.bytes.as_ptr().addr() - self.image.as_ptr().addr();
+            bytes.extend_from_slice(&span.address.context.0.to_le_bytes());
+            bytes.extend_from_slice(&span.address.pc.to_le_bytes());
+            bytes.extend_from_slice(&(offset as u64).to_le_bytes());
+            bytes.extend_from_slice(&(span.bytes.len() as u64).to_le_bytes());
+            bytes.push(alignment);
+        }
+        crate::project::sha1(&bytes)
+    }
+
     fn window(&self, address: Address) -> Option<&'i [u8]> {
         let index = self.spans.partition_point(|(span, _)| span.address <= address).checked_sub(1)?;
         let (span, alignment) = self.spans[index];
@@ -301,7 +318,7 @@ impl<'i> ExecutableMap<'i> {
         })
     }
 
-    fn decode(&self, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
+    pub fn decode(&self, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
         self.window(address).map(|bytes| lifter.lift(Window { address, bytes })).transpose()
     }
 }
@@ -355,7 +372,9 @@ impl<'m, 'a, 'i> CheckDiscovery<'m, 'a, 'i> {
             if !std::ptr::eq(self.code.image, set.bytes) || !std::ptr::eq(self.image, set.image) {
                 return Err("validated receipts were bound to a different proof image or mapping".into());
             }
-            set.bound.check_executable(self.code.image, abi, |at, body| self.code.matches_extent(at, body))?;
+            if !set.bound.is_empty() {
+                set.bound.check_executable(self.code.image, abi, &self.code.fingerprint(), |at, body| self.code.matches_extent(at, body))?;
+            }
             Some(set.bound)
         } else { None };
         let support = support_inputs_with_outputs(&self.body, abi, frame, bound, registers, |roots, limits|

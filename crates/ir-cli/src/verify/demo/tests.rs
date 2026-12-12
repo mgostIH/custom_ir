@@ -148,6 +148,10 @@ fn division_helpers_match_native_edges_then_reject_bad_zero_specs() -> Result<()
 fn division_extra_receipt_drops_entry_r2_only_for_a_nonzero_divisor() -> Result<(), String> {
     use super::super::cli::EntryRange;
 
+    let elf = parse_elf(FIXTURE_ELF)?;
+    let rom = fixture_rom(&elf)?;
+    let executable_map = executable_map(&ExecutableRom::new(&elf, &rom)?)?.fingerprint();
+
     for (kind, dividend, quotient, magnitude) in [
         (Kind::UnsignedDiv, 39, 13, 13),
         (Kind::SignedDiv, 0xffff_ffd9, 0xffff_fff3, 13),
@@ -167,7 +171,8 @@ fn division_extra_receipt_drops_entry_r2_only_for_a_nonzero_divisor() -> Result<
             let (projection, footprint) = summary_contract(Demo::Helper(kind), None, &contract, kind.plan(), false, Some(extra))?;
             let source = export::Source {
                 name: String::new(), entry: Address { pc: ROM, context: THUMB }, body_len: 0,
-                rom: Vec::new(), catalog: Default::default(), readonly: Vec::new(), spec_text: extra.spec.to_owned(), projection, footprint,
+                executable_map: executable_map.clone(),
+                catalog: Default::default(), readonly: Vec::new(), spec_text: extra.spec.to_owned(), projection, footprint,
             }.exact(domain.map(|(r, lo, hi)| (r, lo..=hi)), "test", "test")?;
 
             let parameters = if needs_r2 { &[0, 1, 2][..] } else { &[0, 1][..] };

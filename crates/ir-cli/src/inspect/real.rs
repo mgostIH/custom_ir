@@ -13,7 +13,7 @@ use gba_image::{
 };
 use ir_report::brief::CalleeIndex;
 use ir_report::{dossier::Image, dossier::ImageMapping};
-use ir_analysis::frame::FrameContract;
+use ir_analysis::{frame::FrameContract, view::ExecutableMap};
 use ir_core::provenance::Address;
 use object::{
     Object, ObjectSection, ObjectSymbol, SectionIndex, SectionKind, elf::STT_FUNC,
@@ -36,6 +36,8 @@ const FIELD_ROOTS: &[&str] = &[
 pub(super) fn bind_summaries(
     project: &ir_analysis::project::Project, rom: &[u8], cartridge: &ExecutableRom<'_, '_>,
 ) -> Result<ir_analysis::project::BoundSummaries, String> {
+    let code = ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
+    project.check_executable_map(&code.fingerprint())?;
     let catalog = cartridge.function_catalog();
     let (isa, abi) = Target::Gba.identity();
     project.bind_summaries_with_readonly(rom, isa, abi, &AAPCS, cartridge.readonly(), |entry, len| {
@@ -79,6 +81,8 @@ pub(crate) fn prove_cartridge_bodies(
     project: &ir_analysis::project::Project, rom: &[u8], cartridge: &ExecutableRom<'_, '_>,
     catalog: &BTreeMap<Address, (String, u64)>,
 ) -> Result<ir_analysis::project::ProvedBodies, String> {
+    let code = ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
+    project.check_executable_map(&code.fingerprint())?;
     let frame = super::index::project_contract(project, FrameContract::AbiPrivateLocals)?;
     let registers = (0..=arch_gba::T.0).map(ir_core::ast::RegId)
         .filter_map(|reg| Some((reg, Target::Gba.register_width(reg)?)));
