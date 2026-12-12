@@ -226,7 +226,7 @@ pub(super) struct CallFlagReads {
     candidates: CallTargets,
     status_readers: BTreeSet<Address>,
     status_returns: BTreeSet<Address>,
-    flag_returns: BTreeMap<Address, u8>,
+    flag_returns: BTreeMap<Address, FlagReturns>,
     tails: BTreeMap<Address, Vec<bool>>,
     snapshots: BTreeMap<Address, HashSet<Site>>,
     indexed_writes: BTreeMap<Address, BTreeSet<RegId>>,
@@ -338,7 +338,7 @@ impl CallFlagReads {
         self.status_returns.contains(&owner)
     }
 
-    pub fn flags_at_return(&self, owner: Address) -> u8 {
+    pub fn flags_at_return(&self, owner: Address) -> FlagReturns {
         self.flag_returns.get(&owner).copied().unwrap_or_default()
     }
 
@@ -388,7 +388,7 @@ impl CallFlagReads {
             let mask = flag(input, reg, width);
             if mask != 0 {
                 for (&entry, &live) in &self.flag_returns {
-                    if live & mask != 0 { returns.entry(entry).or_default().insert(reg); }
+                    if live.possible & mask != 0 { returns.entry(entry).or_default().insert(reg); }
                 }
             } else if mxcsr(input, reg) {
                 for &entry in &self.status_returns { returns.entry(entry).or_default().insert(reg); }
@@ -806,9 +806,11 @@ fn host_observers(input: &Input<'_>, candidates: &CallTargets)
         let Some(row) = indexed.and_then(|index| index.summary(parent)) else { continue; };
         let targets = row.calls.iter().map(|edge| edge.target)
             .chain(row.indirect_sites.iter().flatten()
-                .filter(|site| matches!(site.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall))
+                .filter(|site| matches!(site.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall | SiteKind::IndirectJump))
                 .flat_map(|site| site.targets.iter().copied()));
-        for target in targets.map(Address::from) {
+        for target in targets.map(Address::from).filter(|target| {
+            input.functions.contains_key(target) || indexed.is_some_and(|index| index.summary(*target).is_some())
+        }) {
             callers.entry(target).or_default().push(parent);
             if !input.functions.contains_key(&target) {
                 if indexed.and_then(|index| index.summary(target)).is_some_and(|target| {
@@ -876,19 +878,55 @@ pub(super) fn abi_elisions(input: &Input<'_>) -> bool {
         && input.memory == ir_core::memory::MemoryContract::Normal
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct FlagReturns {
+    pub possible: u8,
+    pub witnessed: u8,
+}
+
+impl FlagReturns {
+    fn observed(bits: u8) -> Self { Self { possible: bits, witnessed: bits } }
+
+    fn union(&mut self, other: Self) -> bool {
+        let next = Self { possible: self.possible | other.possible, witnessed: self.witnessed | other.witnessed };
+        let changed = next != *self;
+        *self = next;
+        changed
+    }
+
+    fn masked(self, mask: u8) -> Self {
+        Self { possible: self.possible & mask, witnessed: self.witnessed & mask }
+    }
+}
+
+fn witnessed_flag_reads(input: &Input<'_>, effects: &BTreeMap<Address, Effects>,
+    target: Option<Address>, observed: Transfer, live: Transfer, snapshot: bool) -> u8
+{
+    if !abi_elisions(input) || snapshot { return live.reads; }
+    let Some(target) = target else { return observed.reads; };
+    if let Some(e) = effects.get(&target) {
+        return if e.direct_inputs_incomplete { observed.reads } else { flag_mask(input, &e.direct_inputs) };
+    }
+    if let Some(row) = calls::indexed_callee(input, target) {
+        let regs = calls::indexed_direct_inputs(input, row).unwrap_or(&row.inputs);
+        return regs.iter().fold(0, |mask, &reg| mask | flag(input, RegId(reg), Width::B1));
+    }
+    observed.reads
+}
+
 /// Conservative return-observation masks for the supplied module. Each edge
 /// carries only the output flags that can survive to the owner's caller.
-pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effects>, reads: &CallFlagReads) -> BTreeMap<Address, u8> {
+fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effects>, reads: &CallFlagReads) -> BTreeMap<Address, FlagReturns> {
     let abi = abi_elisions(input);
-    let mut masks = BTreeMap::<Address, u8>::new();
-    let mut all = 0;
+    let mut masks = BTreeMap::<Address, FlagReturns>::new();
+    let mut all = FlagReturns::default();
     let mut edges = BTreeMap::<Address, Vec<(Option<Address>, u8)>>::new();
     for (&owner, body) in input.functions {
         if !abi && let Some(index) = input.supplements.index {
             let outputs = index.summary(owner).into_iter().flat_map(|row| row.outputs.iter().copied());
             let bits = outputs.chain(index.continuation_reads(owner))
                 .fold(0, |m, r| m | flag(input, RegId(r), Width::B1));
-            if bits != 0 { *masks.entry(owner).or_default() |= bits; }
+            if bits != 0 { masks.entry(owner).or_default().union(FlagReturns::observed(bits)); }
         }
         let frame = input.analysis.frames.get(&owner);
         let provenance = input.provenance.get(&owner);
@@ -900,6 +938,7 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
         for (n, b) in body.blocks.iter().enumerate() {
             let id = BlockId(n as u32);
             let (mut transfer, mut exit) = (Transfer::default(), 0);
+            let mut witnessed = 0;
             match &b.term {
                 Term::Return(_) => exit = ALL_FLAGS,
                 Term::IndirectJump { .. } if frame.is_some_and(|f| f.machine_returns.contains_key(&id)) =>
@@ -909,15 +948,19 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
                     edges.entry(owner).or_default().push((target, ALL_FLAGS));
                     edges.entry(owner).or_default().extend(reads.tail_candidates(owner, id).iter().map(|&target| (Some(target), ALL_FLAGS)));
                     transfer = call_transfer(input, effects, target, reads, (owner, id));
+                    let observed = transfer;
                     transfer.reads |= reads.inputs(input, effects, owner, id, target)
                         .fold(0, |mask, reg| mask | flag(input, reg, Width::B1));
+                    witnessed = witnessed_flag_reads(input, effects, target, observed, transfer, reads.observes_call(owner, id, target));
                     exit = ALL_FLAGS;
                 }
                 Term::Call { continuation, .. } => {
                     let target = call_target(input, owner, id, &b.term);
                     transfer = call_transfer(input, effects, target, reads, (owner, id));
+                    let observed = transfer;
                     transfer.reads |= reads.inputs(input, effects, owner, id, target)
                         .fold(0, |mask, reg| mask | flag(input, reg, Width::B1));
+                    witnessed = witnessed_flag_reads(input, effects, target, observed, transfer, reads.observes_call(owner, id, target));
                     let continuation_id = continuation.block;
                     let resume = &body.blocks[index(continuation_id)];
                     let linked_tail = resume.insts.is_empty()
@@ -932,13 +975,19 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
             }
             if has_calls {
                 for edge in b.term.edges() { pred[index(edge.block)].push(n); }
-                transfers.push(b.insts.iter().enumerate().rev().fold(transfer, |acc, (i, inst)| {
+                let mut witnessed_transfer = Transfer {
+                    reads: if matches!(b.term, Term::Call { .. } | Term::IndirectJump { .. }) { witnessed } else { transfer.reads },
+                    ..transfer
+                };
+                let transfer = b.insts.iter().enumerate().rev().fold(transfer, |acc, (i, inst)| {
                     let mut value = inst_transfer(input, values.as_ref().expect("call body"), inst);
                     if value.reads == ALL_FLAGS && !reads.snapshots[&owner].contains(&Site::Inst(id, i)) {
                         value.reads = 0;
                     }
+                    witnessed_transfer = value.then(witnessed_transfer);
                     value.then(acc)
-                }));
+                });
+                transfers.push((transfer, witnessed_transfer));
                 exits.push(exit);
             }
         }
@@ -946,17 +995,19 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
 
         // Track local reads and values that can reach a return separately.
         // A subsequent call can read a flag and can also definitely kill it.
-        let mut live = vec![(0, 0); body.blocks.len()];
+        let mut live = vec![(FlagReturns::default(), 0); body.blocks.len()];
         let mut queued = vec![true; live.len()];
         let mut work: VecDeque<_> = (0..live.len()).rev().collect();
         while let Some(n) = work.pop_front() {
             queued[n] = false;
-            let (reads, passes) = body.blocks[n].term.edges().fold((0, exits[n]), |(r, p), edge| {
+            let (reads, passes) = body.blocks[n].term.edges().fold((FlagReturns::default(), exits[n]), |(mut r, p), edge| {
                 let (next_reads, next_passes) = live[index(edge.block)];
-                (r | next_reads, p | next_passes)
+                r.union(next_reads);
+                (r, p | next_passes)
             });
-            let transfer = transfers[n];
-            let before = (transfer.before(reads), passes & !transfer.kills);
+            let (possible, witnessed) = transfers[n];
+            let before = (FlagReturns { possible: possible.before(reads.possible), witnessed: witnessed.before(reads.witnessed) },
+                passes & !possible.kills);
             if before == live[n] { continue; }
             live[n] = before;
             for &p in &pred[n] {
@@ -964,7 +1015,7 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
             }
         }
         for (block, target, continuation, linked_tail) in calls {
-            let (observed, passes) = if linked_tail { (0, ALL_FLAGS) } else { live[continuation] };
+            let (observed, passes) = if linked_tail { (FlagReturns::default(), ALL_FLAGS) } else { live[continuation] };
             // Inferred call outputs are possible writes, not evidence that
             // the caller actually observes them.
             let candidates = if abi && target.is_none() {
@@ -972,40 +1023,38 @@ pub(super) fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effect
             } else { &[] };
             for target in candidates.iter().copied().map(Some).chain(candidates.is_empty().then_some(target)) {
                 if passes != 0 { edges.entry(owner).or_default().push((target, passes)); }
-                if observed != 0 {
-                    if let Some(target) = target { *masks.entry(target).or_default() |= observed; }
-                    else if !abi { all |= observed; }
+                if observed.possible != 0 {
+                    if let Some(target) = target { masks.entry(target).or_default().union(observed); }
+                    else if !abi { all.union(observed); }
                 }
             }
         }
     }
     let mut work: VecDeque<_> = masks.keys().copied().collect();
     while let Some(owner) = work.pop_front() {
-        let bits = masks[&owner] & !all;
-        if bits == 0 { continue; }
+        let bits = masks[&owner];
         for &(target, passes) in edges.get(&owner).into_iter().flatten() {
-            let carried = bits & passes;
-            if carried == 0 { continue; }
+            let carried = bits.masked(passes);
+            if carried.possible == 0 { continue; }
             if let Some(target) = target {
                 let mask = masks.entry(target).or_default();
-                if carried & !*mask != 0 {
-                    *mask |= carried;
+                if mask.union(carried) {
                     work.push_back(target);
                 }
             } else if !abi {
-                all |= carried;
+                all.union(carried);
             }
         }
     }
-    if all != 0 {
-        for &entry in input.functions.keys() { *masks.entry(entry).or_default() |= all; }
+    if all.possible != 0 {
+        for &entry in input.functions.keys() { masks.entry(entry).or_default().union(all); }
     }
     masks
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct FlagObservations<'a> {
-    pub callers: u8,
+    pub callers: FlagReturns,
     pub registers: Option<&'a BTreeSet<RegId>>,
     pub reads: &'a CallFlagReads,
 }
@@ -1028,10 +1077,10 @@ pub(super) fn flag_writes(
             .abi
             .all_result_registers()
             .chain(input.abi.callee_saved.iter().copied())
-            .fold(observations.callers, |m, r| m | flag(input, r, Width::B1)),
+            .fold(observations.callers.possible, |m, r| m | flag(input, r, Width::B1)),
         kills: 0,
     };
-    let abi_return = if abi_elisions(input) { Transfer { reads: observations.callers, kills: 0 } } else { abi_return };
+    let abi_return = if abi_elisions(input) { Transfer { reads: observations.callers.possible, kills: 0 } } else { abi_return };
     let inst_transfer = |inst: &Inst| inst_transfer(input, values, inst);
     let terms: Vec<_> = body
         .blocks
@@ -1059,7 +1108,7 @@ pub(super) fn flag_writes(
             }
             Term::IndirectJump { .. } if tails[n] => {
                 let read = if calls[n].observes_host || !x86_flag_input_elisions(input) { ALL_FLAGS }
-                    else { flag_mask(input, &calls[n].extra_reads) | observations.callers };
+                    else { flag_mask(input, &calls[n].extra_reads) | observations.callers.possible };
                 Transfer { reads: read, kills: 0 }
             }
             Term::IndirectJump { .. } | Term::TrapExit(_) => Transfer::OPAQUE,

@@ -1279,6 +1279,22 @@ fn snapshot_only_relay_cycle_keeps_saved_rbx_and_carry_when_it_reaches_a_barrier
 }
 
 #[test]
+fn record_only_indexed_tail_reaches_a_barrier() {
+    let fixture = indexed_spill_caller();
+    let leaf = address(0x2200);
+    let mut tail = observer_site(CALLEE.pc, SiteKind::IndirectJump, &[leaf]);
+    tail.source = None;
+    let snapshot = observer_index(vec![
+        FunctionSummary { entry: CALLEE.into(), indirect_sites: Some(vec![tail]), ..Default::default() },
+        FunctionSummary { entry: leaf.into(), effects: ir_index::EffectFlags {
+            barrier: true, host_observer: true, arch_host_observer: true, ..Default::default()
+        }, ..Default::default() },
+    ]);
+    let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
+    assert!(spill_store_at(&text, "@0x1008") && text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
+}
+
+#[test]
 fn immediate_call_to_indexed_trampoline_keeps_carry() {
     let source = 0x1010;
     let fixture = Fixture::new("fn @caller() -> () {
@@ -4283,11 +4299,87 @@ long:
 }
 
 #[test]
+fn computed_call_with_adjusting_candidate_keeps_actual_continuation_rsp() {
+    let mut f = Fixture::new("fn @caller(%target: bv64) -> bv64 {
+entry:
+    %incoming: bv64 = read_reg[4, bv64]
+    %push: bv64 = sub %incoming, 8:bv64
+    write_mem[bv64, le, align=1] %push, 0x1002:bv64
+    write_reg[4, bv64] %push
+    call 0:bv32, %target, next
+next:
+    %sp: bv64 = read_reg[4, bv64]
+    %slot: bv64 = sub %sp, 16:bv64
+    %v: bv64 = read_mem[bv64, le, align=1] %slot
+    ret %v
+}").source(inst(0, 2), 0x1000, &[0xff, 0xd0])
+        .source(term(0), 0x1000, &[0xff, 0xd0]);
+    f.functions.insert(CALLEE, parse("fn @candidate() -> () {
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %pc: bv64 = read_mem[bv64, le, align=1] %sp
+    %delta: bv64 = add %sp, 24:bv64
+    write_reg[4, bv64] %delta
+    indirect_jump 0:bv32, %pc
+}").unwrap());
+    let snapshot = observer_index(vec![
+        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+            observer_site(0x1000, SiteKind::ComputedCall, &[CALLEE]),
+        ]), ..Default::default() },
+        FunctionSummary { entry: CALLEE.into(), ..Default::default() },
+    ]);
+    let base = f.show(false);
+    let base_load = base.lines().find(|line| line.contains("= *(")).unwrap();
+    assert!(base_load.contains("entry_rsp"), "{base}");
+    let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
+    let caller = text.split("fn candidate(").next().unwrap();
+    let load = caller.lines().find(|line| line.contains("= *(")).unwrap();
+    assert!(load.contains("rsp:bv64") && !load.contains("entry_rsp") && !caller.contains("local_"), "{text}");
+}
+
+#[test]
+fn wrapper_preserves_possible_flag_without_binding_a_witnessed_output() {
+    let mut f = Fixture::new("fn @caller() -> () {
+entry:
+    call 0:bv32, 0x2000:bv64, consume
+consume:
+    call 0:bv32, 0x3000:bv64, done
+done:
+    ret
+}");
+    f.functions.insert(CALLEE, parse("fn @wrapper() -> () {
+entry:
+    call 0:bv32, 0x2100:bv64, done
+done:
+    ret
+}").unwrap());
+    f.functions.insert(address(0x2100), parse("fn @producer() -> () {
+entry:
+    write_reg[20, bv1] 1:bv1
+    ret
+}").unwrap());
+    for direct in [false, true] {
+        let snapshot = observer_index(vec![FunctionSummary {
+            entry: address(0x3000).into(),
+            inputs: vec![20], direct_inputs: if direct { vec![20] } else { vec![] },
+            ..Default::default()
+        }]);
+        let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
+        let producer_call = text.lines().find(|line| line.starts_with("    ") && line.contains("producer(")).unwrap();
+        assert_eq!(producer_call.contains("zf"), direct, "{text}");
+        assert!(text.contains("zf:bv1 = 0x1:bv1;"), "{text}");
+    }
+}
+
+#[test]
 fn entry_alias_cannot_shadow_architectural_register() {
-    struct Collision;
+    struct Collision(std::cell::Cell<usize>);
     impl PresentationOverlay for Collision {
         fn param_name(&self, _: Address, register: &str) -> Option<&str> {
-            (register == "rcx").then_some("rax")
+            (register == "rcx").then(|| {
+                self.0.set(self.0.get() + 1);
+                "rax"
+            })
         }
     }
     let f = Fixture::new("fn @caller() -> bv64 {
@@ -4298,7 +4390,9 @@ entry:
     %out: bv64 = xor %original, %new
     ret %out
 }");
-    let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, Some(&Collision), None);
+    let overlay = Collision(std::cell::Cell::new(0));
+    let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, Some(&overlay), None);
+    assert_eq!(overlay.0.get(), 1, "{text}");
     assert!(text.contains("fn caller(entry_rcx: bv64") && text.contains("entry_rcx:bv64"), "{text}");
     assert!(!text.contains("fn caller(rax:"), "{text}");
 }
@@ -4316,14 +4410,15 @@ done:
 }");
     let proofs = BTreeMap::from([(ENTRY, ir_report::pseudo::FunctionProofs {
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 0))]),
-        ..Default::default()
+        receipt_premises: "range /* signed */\nfinite".into(),
+        branches: Vec::new(),
     })]);
     let options = PseudoOptions { proofs: Some(&proofs), verbose: true, ..Default::default() };
     let text = f.render(&options, MemoryContract::Normal, Some(&Overlay), None);
     let site = text.lines().find(|line| line.contains("captured context=")).unwrap();
     assert_eq!(site.matches("/*").count(), 1, "{text}");
     assert_eq!(site.matches("*/").count(), 1, "{text}");
-    assert!(site.contains("(proved by sat-smt), target="), "{text}");
+    assert!(site.contains(r"(proved by sat-smt under range / * signed * /\nfinite), target="), "{text}");
 }
 
 #[test]

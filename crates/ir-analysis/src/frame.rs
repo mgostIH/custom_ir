@@ -166,6 +166,13 @@ pub struct Frame {
     call_stack_arguments: BTreeMap<BlockId, (i64, Vec<(RegId, i64)>)>,
 }
 
+impl Frame {
+    /// Common stack displacement at the recovered normal exits, if proved.
+    pub fn return_stack_delta(&self) -> Option<i64> {
+        self.exit_sp
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct EntryStack {
     reg: RegId,

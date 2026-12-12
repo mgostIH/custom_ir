@@ -414,7 +414,7 @@ pub(super) fn call_evidence(
                                     if let Some(&(_, semantic)) = ports.lanes.iter().find(|&&(lane, _)| lane == reg) {
                                         semantic
                                     } else {
-                                        let semantic = semantic_plumbing(input, target, body, reg, observers.flags_at_return(target), &ports.frame_sites);
+                                        let semantic = semantic_plumbing(input, target, body, reg, observers.flags_at_return(target).possible, &ports.frame_sites);
                                         ports.lanes.push((reg, semantic));
                                         semantic
                                     }
@@ -660,9 +660,12 @@ impl<'a> Listing<'a, '_, '_> {
         const DIRECT_WITNESSED: u8 = 1;
         const CANDIDATE_WITNESSED: u8 = 2;
         const IMPLICIT: u8 = 4;
-        let observed = |reg| observations.registers.is_some_and(|regs| regs.contains(&reg))
-            || observations.callers & flag(self.input, reg, Width::B1) != 0
-            || mxcsr(self.input, reg) && observations.reads.observes_mxcsr_return(self.entry);
+        let observed = |reg| {
+            let mask = flag(self.input, reg, Width::B1);
+            if mask != 0 { observations.callers.witnessed & mask != 0 }
+            else { observations.registers.is_some_and(|regs| regs.contains(&reg))
+                || mxcsr(self.input, reg) && observations.reads.observes_mxcsr_return(self.entry) }
+        };
         let snapshots = self.call_args.iter().any(|call| call.observes_host) || self.body.blocks.iter().enumerate().any(|(n, b)| {
             !hidden[n] && matches!(b.term, Term::TrapExit(_))
                 || b.insts.iter().any(|inst| super::facts::observes_snapshot(self.input, self.values, inst))
@@ -712,7 +715,10 @@ impl<'a> Listing<'a, '_, '_> {
                     || matches!(b.term, Term::TrapExit(_))
                     || matches!(b.term, Term::IndirectJump { .. }) && !returns && !self.mechanics.tails[n]);
                 let read = if read { DIRECT_WITNESSED }
-                    else if transfer && call.candidate_reads.contains(&reg) { CANDIDATE_WITNESSED }
+                    else if transfer && call.candidate_reads.contains(&reg)
+                        || !hidden[n] && (returns || tail_passes)
+                            && observations.callers.possible & flag(self.input, reg, Width::B1) != 0
+                    { CANDIDATE_WITNESSED }
                     else if transfer && call.reads(self.input, reg) { IMPLICIT }
                     else { 0 };
                 let mut state = (read, kill);

@@ -206,6 +206,7 @@ pub fn render_pseudo(
         if let Some(target) = diagnostic.target { write!(out, ", target {}", ir_analysis::Pc::from(target))?; }
         writeln!(out, ")")?;
     }
+    let register_names = std::cell::OnceCell::new();
     for (&entry, body) in input.functions {
         if selected(entry) {
             if input.discovery.is_declared(entry) {
@@ -272,6 +273,7 @@ pub fn render_pseudo(
                 overlay,
                 &image,
                 &effects,
+                &register_names,
                 facts::FlagObservations {
                     callers: flag_reads.flags_at_return(entry),
                     registers: caller_registers.get(&entry),

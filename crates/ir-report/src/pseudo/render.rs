@@ -22,7 +22,7 @@ use ir_index::display::Offset;
 use ir_passes::ReadOnlyImage;
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::{self, Write},
 };
@@ -119,6 +119,7 @@ pub(super) struct Listing<'a, 'i, 'o> {
     aliases: HashMap<ValueId, &'a Operand>,
     rewrites: HashMap<Site, expr::Rewrite<'a>>,
     entry_params: BTreeMap<RegId, Option<Width>>,
+    entry_aliases: HashMap<RegId, String>,
     elided_mxcsr_status: bool,
     noted_sites: RefCell<HashSet<Address>>,
     trace_sites: RefCell<HashSet<Address>>,
@@ -137,6 +138,7 @@ pub(super) fn function<'i>(
     overlay: Option<&dyn PresentationOverlay>,
     image: &ReadOnlyImage<'i>,
     effects: &BTreeMap<Address, Effects>,
+    register_names: &OnceCell<HashSet<&'static str>>,
     observations: FlagObservations<'_>,
 ) -> io::Result<()> {
     let cfg = Cfg::new(body);
@@ -245,13 +247,14 @@ pub(super) fn function<'i>(
         aliases: HashMap::new(),
         rewrites: HashMap::new(),
         entry_params: BTreeMap::new(),
+        entry_aliases: HashMap::new(),
         elided_mxcsr_status: false,
         noted_sites: RefCell::default(),
         trace_sites: RefCell::default(),
     };
     if !opts.strict {
         let host_observed = observations.reads.observes_host(entry);
-        listing.plan_memory_addresses(host_observed);
+        listing.plan_memory_addresses(host_observed, observations.reads);
         for (n, b) in body.blocks.iter().enumerate() {
             if let Some(base) = listing.call_dispatch(n, &b.term).map(|dispatch| dispatch.base) {
                 listing.rendered[n].push(base);
@@ -294,6 +297,7 @@ pub(super) fn function<'i>(
         listing.plan_expressions();
         if !listing.rewrites.is_empty() { listing.clean_producers(&hidden); }
         listing.plan_entry_params();
+        listing.plan_entry_aliases(register_names);
         listing.push_live_edges(&hidden);
         listing.fold(!host_observed && abi_elisions(input));
         listing.local_anchor = listing.addresses.iter().filter_map(|(&site, address)| {
@@ -387,7 +391,7 @@ pub(super) fn function<'i>(
 }
 
 impl<'a> Listing<'a, '_, '_> {
-    fn plan_memory_addresses(&mut self, host_observed: bool) {
+    fn plan_memory_addresses(&mut self, host_observed: bool, reads: &super::facts::CallFlagReads) {
         if abi_elisions(self.input)
             && self.input.abi.pointer_displacement == arch_common::PointerDisplacement::Native
             && let Some(frame) = self.input.analysis.frames.get(&self.entry)
@@ -406,7 +410,14 @@ impl<'a> Listing<'a, '_, '_> {
                 let id = BlockId(n as u32);
                 let delta = self.input.analysis.calls.get(&(self.entry, id)).and_then(ir_analysis::CallInfo::return_stack_delta);
                 let resident = self.call_args[n].target.is_some_and(|target| self.input.functions.contains_key(&target));
-                if delta.map_or(resident, |delta| delta != i64::from(self.input.abi.call_return_stack_adjust)) {
+                let expected = i64::from(self.input.abi.call_return_stack_adjust);
+                let candidate_adrift = reads.candidates_at(self.entry, id)
+                    .filter(|target| self.input.functions.contains_key(target))
+                    .any(|target| {
+                        !self.effects.get(&target).is_some_and(Effects::register_transfer_safe)
+                            || self.input.analysis.frames.get(&target).and_then(ir_analysis::frame::Frame::return_stack_delta) != Some(expected)
+                    });
+                if candidate_adrift || delta.map_or(resident, |delta| delta != expected) {
                     work.extend(block.term.edges().map(|edge| index(edge.block)));
                 }
             }
@@ -550,6 +561,27 @@ impl<'a> Listing<'a, '_, '_> {
                     });
                 self.entry_params.insert(reg, width);
             }
+        }
+    }
+
+    fn plan_entry_aliases(&mut self, register_names: &OnceCell<HashSet<&'static str>>) {
+        if self.overlay.is_none() { return; }
+        for &reg in self.entry_params.keys() {
+            let name = self.reg(reg);
+            let Some(label) = self.param_label(&name, false) else { continue; };
+            let alias = identifier(label);
+            let reserved = register_names.get_or_init(|| self.input.supplements.reg_names
+                .into_iter().flat_map(|names| (0..=u16::MAX).filter_map(move |id| names(RegId(id)))).collect());
+            if reserved.contains(alias.as_ref())
+                || label.strip_prefix("entry_") == Some(&*self.reg(self.input.abi.stack_pointer)) && self.has_entry_stack()
+                || self.input.abi.all_arg_registers().any(|other| other != reg && {
+                    let other = self.reg(other);
+                    self.param_label(&other, false) == Some(label) || label.strip_prefix("entry_") == Some(&*other)
+                })
+            {
+                continue;
+            }
+            self.entry_aliases.insert(reg, alias.into_owned());
         }
     }
 }
@@ -1041,8 +1073,19 @@ impl<'a> Listing<'a, '_, '_> {
 
     pub(super) fn note_operand(&self, out: &mut impl Write, arg: &Operand) -> io::Result<()> {
         let arg = resolve_alias(&self.aliases, arg);
-        if let Operand::Value(id) = arg && let Some(bits) = self.proofs().and_then(|proofs| proofs.constants.get(id)) {
-            return write!(out, "{bits}:{} (proved by sat-smt)", bits.width());
+        if let Operand::Value(id) = arg && let Some(proofs) = self.proofs()
+            && let Some(bits) = proofs.constants.get(id)
+        {
+            write!(out, "{bits}:{} (proved by sat-smt", bits.width())?;
+            if !proofs.receipt_premises.is_empty() {
+                let premises = note_text(&proofs.receipt_premises);
+                write!(out, " under ")?;
+                for (i, part) in premises.split("/*").enumerate() {
+                    if i != 0 { out.write_all(b"/ *")?; }
+                    out.write_all(part.as_bytes())?;
+                }
+            }
+            return write!(out, ")");
         }
         if value(arg).is_some_and(|id| self.folded.contains_key(&id)) {
             let mut rendered = Vec::new();
@@ -1451,24 +1494,8 @@ impl<'a> Listing<'a, '_, '_> {
     }
 
     pub(super) fn entry_name(&self, reg: RegId) -> EntryName<'_> {
-        let name = self.reg(reg);
-        if self.entry_params.contains_key(&reg) && let Some(label) = self.param_label(&name, false)
-            && !self.input.supplements.reg_names.is_some_and(|names| {
-                let alias = identifier(label);
-                (0..=u16::MAX).any(|id| names(RegId(id)) == Some(alias.as_ref()))
-            })
-            && (label.strip_prefix("entry_") != Some(&*self.reg(self.input.abi.stack_pointer)) || !self.has_entry_stack())
-            && self.input.abi.all_arg_registers().all(|other| {
-                other == reg || {
-                    let other = self.reg(other);
-                    self.param_label(&other, false) != Some(label)
-                        && label.strip_prefix("entry_") != Some(&*other)
-                }
-            })
-        {
-            return EntryName::Alias(identifier(label));
-        }
-        EntryName::Register(name)
+        self.entry_aliases.get(&reg).map_or_else(|| EntryName::Register(self.reg(reg)),
+            |name| EntryName::Alias(Cow::Borrowed(name)))
     }
 
     fn param_label(&self, name: &str, ty: bool) -> Option<&str> {
