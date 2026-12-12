@@ -340,7 +340,7 @@ pub fn reach_site_report(scope: &Scope<'_, '_>, site: Site) -> Result<CheckRepor
     let params: Vec<Operand> = scope.function().params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<&Operand> = params.iter().collect();
     let mut evidence = Evidence::default();
-    let verdict = search(scope, site, &outputs, 0, &mut evidence, |_, _| None)?;
+    let verdict = search(scope, observation_point(site), replay::Outputs { operands: &outputs, registers: &[] }, 0, &mut evidence, |_, _| None)?;
     evidence.unreachable = matches!(verdict, Verdict::Proved);
     Ok(evidence.report(verdict))
 }
@@ -408,7 +408,8 @@ pub fn assert_formula_report(
     let mut evidence = Evidence { unreachable: !scope.facts().reachable(at), ..Default::default() };
     if evidence.unreachable { return Ok(evidence.report(Verdict::Proved)); }
     let site = Site::Term(at);
-    let verdict = search(scope, site, &outputs, outputs.len() - params.len(), &mut evidence, |t, words| {
+    let outputs = replay::Outputs { operands: &outputs, registers: &[] };
+    let verdict = search(scope, observation_point(site), outputs, outputs.operands.len() - params.len(), &mut evidence, |t, words| {
         let mut holds = t.ff();
         for clause in &formula {
             let mut arm = t.tt();
@@ -421,17 +422,81 @@ pub fn assert_formula_report(
         }
         Some(t.not(holds))
     })?;
-    let mut report = evidence.report(verdict);
+    assertion_reachability(scope, observation_point(site), options, evidence.report(verdict))
+}
+
+/// One comparison against the live register bank at a pre-effect site.
+pub struct RegisterAtom {
+    pub register: RegId,
+    pub width: Width,
+    pub cmp: Cmp,
+    pub constant: BigInt,
+}
+
+/// Check a conjunction of live register comparisons immediately before `site`.
+/// Model values are checked by reading the same register bank during concrete replay.
+pub fn assert_registers_before(
+    scope: &Scope<'_, '_>, site: Site, atoms: &[RegisterAtom], options: CheckOptions,
+) -> Result<CheckReport, String> {
+    if atoms.is_empty() { return Err("empty register assertion".into()); }
+    let budget;
+    let scope = if options.require_reachable && scope.budget.is_none() {
+        let limits = scope.limits();
+        budget = path::SolverBudget::new(limits.max_calls, limits.max_ticks);
+        scope.with_solver_budget(&budget)
+    } else { *scope };
+    let mut registers = Vec::new();
+    let mut indices = BTreeMap::new();
+    let mut formula = Vec::with_capacity(atoms.len());
+    for atom in atoms {
+        let RegisterAtom { register, width, cmp, constant } = atom;
+        let (lo, hi) = cmp.constants(width.bits());
+        if *constant < lo || *constant > hi {
+            return Err(format!("constant {constant} does not fit the {}-bit operand of {}: {lo}..={hi}", width.bits(), cmp.symbol()));
+        }
+        let idx = *indices.entry(*register).or_insert_with(|| {
+            let idx = registers.len();
+            registers.push((*register, *width));
+            idx
+        });
+        if registers[idx].1 != *width { return Err("inconsistent register width".into()); }
+        formula.push((idx, atom));
+    }
+    let params: Vec<_> = scope.function().params.iter().map(|p| Operand::Value(p.id)).collect();
+    let operands: Vec<_> = params.iter().collect();
+    let outputs = replay::Outputs { operands: &operands, registers: &registers };
+    let point = replay::Point::Before(site);
+    let mut evidence = Evidence::default();
+    let verdict = search(&scope, point, outputs, registers.len(), &mut evidence, |t, words| {
+        let mut holds = t.tt();
+        for &(idx, atom) in &formula {
+            let rhs = constant(t, &atom.constant, atom.width);
+            let test = atom.cmp.holds(t, words[idx], rhs);
+            holds = t.and2(holds, test);
+        }
+        Some(t.not(holds))
+    })?;
+    assertion_reachability(&scope, point, options, evidence.report(verdict))
+}
+
+fn observation_point(site: Site) -> replay::Point {
+    match site { Site::Inst(..) => replay::Point::Before(site), Site::Term(_) => replay::Point::Observe(site) }
+}
+
+fn assertion_reachability(
+    scope: &Scope<'_, '_>, point: replay::Point, options: CheckOptions, mut report: CheckReport,
+) -> Result<CheckReport, String> {
+    let f = scope.function();
     if report.site_reachability == SiteReachability::Undetermined && matches!(report.verdict, Verdict::Proved) {
         // A cheap concrete attempt is evidence of execution, never of absence.
         let executable = Executable::new(f)?;
-        if let Some(witness) = replay::sample(scope, &executable, replay::Point::Observe(site), &[], 0, 0) {
+        if let Some(witness) = replay::sample(scope, &executable, point, replay::Outputs::default(), 0, 0) {
             report.site_reachability = SiteReachability::Witnessed;
             report.reachability_witness = Some(witness);
         }
     }
     if options.require_reachable && report.site_reachability == SiteReachability::Undetermined {
-        let reach = reach_site_report(scope, site)?;
+        let reach = reach_site_report(scope, point.site())?;
         report.site_reachability = reach.site_reachability;
         match reach.verdict {
             Verdict::Witnessed(witness) => report.reachability_witness = Some(witness),
@@ -515,15 +580,17 @@ fn constant(t: &mut sat_smt::Terms, value: &BigInt, width: Width) -> Term {
 /// `checked` outputs), or for any execution if `bad` is `None`.
 fn search(
     scope: &Scope<'_, '_>,
-    site: Site,
-    outputs: &[&Operand],
+    point: replay::Point,
+    outputs: replay::Outputs<'_>,
     checked: usize,
     evidence: &mut Evidence,
     bad: impl Fn(&mut sat_smt::Terms, &[Term]) -> Option<Term>,
 ) -> Result<Verdict, String> {
-    let encoded = path::encode_site(scope, site, outputs, false, None)?;
-    let point = match site { Site::Inst(..) => replay::Point::Before(site), Site::Term(_) => replay::Point::Observe(site) };
-    let selected = &outputs[outputs.len() - checked..];
+    let site = point.site();
+    let encoded = path::encode_observation(scope, site, outputs.operands, outputs.registers, false, None)?;
+    let selected_count = checked - outputs.registers.len();
+    let selected = &outputs.operands[outputs.operands.len() - selected_count..];
+    let observed = replay::Outputs { operands: selected, registers: outputs.registers };
     let sample = |looping, evidence: &mut Evidence| {
         const ZERO_RAM: &[(u64, u8)] = &[(0, 0), (1, 0), (u64::MAX, 0)];
         const NONZERO_RAM: &[(u64, u8)] = &[(1, 1), (u64::MAX, u8::MAX)];
@@ -531,7 +598,7 @@ fn search(
         let executable = Executable::new(scope.function()).ok()?;
         let mut t = sat_smt::Terms::new();
         ZERO_RAM.iter().chain(extra).find_map(|&(seed, fill)| {
-            let w = replay::sample(scope, &executable, point, selected, seed, fill)?;
+            let w = replay::sample(scope, &executable, point, observed, seed, fill)?;
             let values: Vec<_> = w.values.iter().map(|b| crate::word::constant(&mut t, b)).collect();
             let goal = bad(&mut t, &values);
             if goal.is_none_or(|x| t.bool_value(x) == Some(true)) {
@@ -547,6 +614,7 @@ fn search(
             return Ok(Verdict::Witnessed(w));
         }
         let Site::Term(at) = site else { return Ok(Verdict::Unknown(Unknown::Loop)); };
+        if !outputs.registers.is_empty() { return Ok(Verdict::Unknown(Unknown::Loop)); }
         return match induction::prove(scope, at, selected, &bad)? {
             Ok(report) => {
                 evidence.unreachable = report.site_unreachable;
@@ -575,9 +643,9 @@ fn search(
     match q.solve(&tried)? {
         Answer::Sat(model) => {
             let executable = Executable::new(scope.function())?;
-            let observation = replay::Observation { scope, executable: &executable, site, operands: &outputs[params.len()..],
+            let observation = replay::Observation { scope, executable: &executable, site, operands: selected,
                 entry: &entry, inputs: &inputs, memory: &entry_memory, ram_reads: &ram_reads, params, words: values };
-            return Ok(match observation.validate_point(&q, &model, point) {
+            return Ok(match observation.validate_point(&q, &model, point, outputs.registers) {
                 Ok(witness) => Verdict::Witnessed(witness),
                 Err(why) => Verdict::Unknown(why),
             });

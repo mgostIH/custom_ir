@@ -92,6 +92,15 @@ pub struct RetainedCall {
     pub site: Site,
     pub pc: Option<Address>,
     pub reason: String,
+    pub continuation: Option<ContinuationObservation>,
+}
+
+/// Observations that survive in the continuation after a proposed projection.
+#[derive(Debug)]
+pub struct ContinuationObservation {
+    pub block: BlockId,
+    pub registers: Vec<RegId>,
+    pub host_observations: Vec<&'static str>,
 }
 
 #[derive(Debug)]
@@ -107,6 +116,8 @@ struct Plan<'a> {
     unresolved: Vec<&'a ValuePrecondition>,
     reason: String,
 }
+
+type CallPlans<'a> = (Vec<Option<Plan<'a>>>, BTreeMap<BlockId, RetainedCall>, Vec<Option<&'a BoundSummary>>);
 
 /// Rebind a verified scalar spec at each eligible call under ABI result observation,
 /// without discarding private-stack effects. Use `substitute_with_projection` to
@@ -131,10 +142,34 @@ pub fn substitute_with_inputs(
     substitute_observing_writes(f, source, abi, summaries, projection, inputs, false)
 }
 
-pub(crate) fn substitute_observing_writes(
-    f: &mut Function, source: &Provenance, abi: &Abi<'_>, summaries: &BoundSummaries,
-    projection: Projection, inputs: &CalleeInputs, preserve_writes: bool,
-) -> Result<Substitution, String> {
+/// Run the same eligibility and continuation-liveness checks as L3 without
+/// constructing or cleaning up a projected function. Sites refer to the input.
+pub fn explain_calls(
+    f: &Function, source: &Provenance, abi: &Abi<'_>, summaries: &BoundSummaries,
+    projection: Projection, inputs: &CalleeInputs,
+) -> Result<(Vec<Application>, Vec<RetainedCall>), String> {
+    let (plans, retained, _) = plan_calls(f, source, abi, summaries, projection, inputs)?;
+    let eligible = plans.into_iter().enumerate().filter_map(|(n, plan)| {
+        let plan = plan?;
+        let site = Site::Term(BlockId(n as u32));
+        Some(Application {
+            callee: plan.callee, site, pc: call_pc(source, site),
+            mode: ApplicationMode::from(&plan.summary.record.verification), projection,
+            guarded: !plan.unresolved.is_empty(), contract: plan.summary.record.contract.clone(),
+            reason: plan.reason,
+        })
+    }).collect();
+    Ok((eligible, retained.into_values().collect()))
+}
+
+fn call_pc(source: &Provenance, site: Site) -> Option<Address> {
+    source.get(&site).and_then(|b| b.first()).map(|i| i.address)
+}
+
+fn plan_calls<'a>(
+    f: &Function, source: &Provenance, abi: &Abi<'_>, summaries: &'a BoundSummaries,
+    projection: Projection, inputs: &CalleeInputs,
+) -> Result<CallPlans<'a>, String> {
     verify(f)?;
     let mut plans: Vec<Option<Plan<'_>>> = (0..f.blocks.len()).map(|_| None).collect();
     let mut retained = BTreeMap::new();
@@ -143,7 +178,7 @@ pub(crate) fn substitute_observing_writes(
     let mut validated = BTreeMap::new();
     let mut guard_analysis = None;
     let mut guard_error = None;
-    let pc = |site| source.get(&site).and_then(|b| b.first()).map(|i| i.address);
+    let pc = |site| call_pc(source, site);
     for (n, block) in f.blocks.iter().enumerate() {
         if !matches!(block.term, Term::Call { .. }) { continue; }
         let id = BlockId(n as u32);
@@ -191,7 +226,7 @@ pub(crate) fn substitute_observing_writes(
         })();
         match result {
             Ok(plan) => plans[n] = Some(plan),
-            Err(reason) => { retained.insert(id, RetainedCall { callee, site, pc: pc(site), reason }); }
+            Err(reason) => { retained.insert(id, RetainedCall { callee, site, pc: pc(site), reason, continuation: None }); }
         }
     }
     drop(guard_analysis);
@@ -199,12 +234,30 @@ pub(crate) fn substitute_observing_writes(
     let covered: Vec<_> = plans.iter().map(|plan| plan.as_ref()
         .filter(|p| p.unresolved.is_empty()).map(|p| p.summary)).collect();
     if plans.iter().any(Option::is_some) {
-        for (n, reason) in liveness::reject(f, projection, &calls, &covered, &mut plans)? {
+        for (n, continuation) in liveness::reject(f, projection, &calls, &covered, &mut plans)? {
             let id = BlockId(n as u32);
             let site = Site::Term(id);
-            retained.insert(id, RetainedCall { callee: destination(&f.blocks[n].term), site, pc: pc(site), reason });
+            let reason = if continuation.registers.is_empty() {
+                format!("continuation can expose the unmodeled register bank at an opaque event or transfer ({})",
+                    continuation.host_observations.join(", "))
+            } else {
+                let names: Vec<_> = continuation.registers.iter().map(|reg| format!("r{}", reg.0)).collect();
+                format!("continuation may observe unmodeled register outputs: {}", names.join(", "))
+            };
+            retained.insert(id, RetainedCall { callee: destination(&f.blocks[n].term), site, pc: pc(site), reason,
+                continuation: Some(continuation) });
         }
     }
+    Ok((plans, retained, covered))
+}
+
+pub(crate) fn substitute_observing_writes(
+    f: &mut Function, source: &Provenance, abi: &Abi<'_>, summaries: &BoundSummaries,
+    projection: Projection, inputs: &CalleeInputs, preserve_writes: bool,
+) -> Result<Substitution, String> {
+    let (plans, mut retained, covered) = plan_calls(f, source, abi, summaries, projection, inputs)?;
+    let pc = |site| call_pc(source, site);
+    let calls = liveness::Calls { abi, summaries, inputs };
     let mut provenance = source.clone();
     let mut applied = Vec::new();
     let trim_writes = projection == Projection::AbiPrivate && !preserve_writes;
@@ -262,6 +315,7 @@ pub(crate) fn substitute_observing_writes(
                 retained.insert(original, RetainedCall {
                     callee: Some(record.callee), site: record.site, pc: record.pc,
                     reason: "original call remains on guard failure".into(),
+                    continuation: None,
                 });
             } else {
                 record.reason.push_str("; regenerated SSA eliminated the fallback");
@@ -290,8 +344,10 @@ fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Re
         return Err("guarded postcondition is not an executable result model".into());
     }
     record.check_call_return(abi)?;
-    if !matches!(c.stack, SummaryStack::None) && projection != Projection::AbiPrivate {
-        return Err("callee needs the ABI-private stack projection".into());
+    if let SummaryStack::AbiPrivate { below_sp } = c.stack
+        && projection != Projection::AbiPrivate
+    {
+        return Err(format!("callee needs the ABI-private stack projection ({below_sp} bytes below call SP)"));
     }
     validate_scalar_projection(summary)?;
     let s = summary.scalar_spec()?;
@@ -311,7 +367,10 @@ fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Re
     if abi.callee_saved.iter().any(|r| (!stack_return || *r != abi.stack_pointer) && !c.preserved.contains(&r.0))
         || (!stack_return && !c.preserved.contains(&abi.stack_pointer.0))
     {
-        return Err("receipt does not preserve all ABI callee-saved registers and does not model the required SP behavior".into());
+        let omitted: BTreeSet<_> = abi.callee_saved.iter().copied().chain([abi.stack_pointer])
+            .filter(|r| (!stack_return || *r != abi.stack_pointer) && !c.preserved.contains(&r.0))
+            .map(|r| r.0).collect();
+        return Err(format!("receipt does not preserve all ABI callee-saved registers or model required SP behavior: missing register IDs {omitted:?}"));
     }
     if c.preconditions.iter().any(|g| !c.parameters.iter().any(|p| p.register == g.register && p.width == g.width)) {
         return Err("guard does not bind a typed spec parameter".into());
@@ -331,7 +390,15 @@ pub(crate) fn validate_scalar_projection(summary: &BoundSummary) -> Result<(), S
     if !footprint.memory_writes.is_empty() || !footprint.relative_reads.is_empty() || !footprint.relative_writes.is_empty()
         || footprint.unknown_memory_read || footprint.unknown_memory_write || footprint.may_trap
     {
-        return Err("summary has nonprivate memory or observable effects; keep executable call for L2".into());
+        let causes = [
+            (!footprint.memory_writes.is_empty(), "absolute writes"),
+            (!footprint.relative_reads.is_empty(), "register-relative reads"),
+            (!footprint.relative_writes.is_empty(), "register-relative writes"),
+            (footprint.unknown_memory_read, "unknown memory reads"),
+            (footprint.unknown_memory_write, "unknown memory writes"),
+            (footprint.may_trap, "possible trap"),
+        ].into_iter().filter_map(|(present, cause)| present.then_some(cause)).collect::<Vec<_>>();
+        return Err(format!("summary has nonprivate memory or observable effects ({}); keep executable call for L2", causes.join(", ")));
     }
     let s = summary.scalar_spec()?;
     verify(s)?;

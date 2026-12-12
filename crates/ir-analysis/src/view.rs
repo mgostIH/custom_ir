@@ -67,17 +67,33 @@ pub(crate) struct Linked {
     pub terminators: Vec<Location>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Observation {
+    None,
+    Terminator,
+    Instruction,
+}
+
 pub(crate) fn with_sources(
     entry: Address,
     units: &BTreeMap<Address, Lifted>,
     image: &ir_passes::ReadOnlyImage<'_>,
     link_static: impl Fn(Address, BlockId) -> bool,
-    observe_terminators: bool,
+    observation: Observation,
 ) -> Result<Linked, String> {
-    let (mut function, source, locations) = ir_passes::cfg::link_with_sources(entry, units, link_static)?;
-    let canonicalize = if observe_terminators { ir_passes::canonicalize_observing_registers_with_sources }
-        else { ir_passes::canonicalize_with_sources };
-    let view = canonicalize(&mut function, &source, image)?;
+    use ir_passes::{canonicalize_observing_registers_with_sources, canonicalize_with_sources, cleanup_with_sources};
+    let (mut function, source, locations) = if matches!(observation, Observation::Instruction) {
+        ir_passes::cfg::link_with_phase_sources(entry, units, link_static)?
+    } else {
+        ir_passes::cfg::link_with_sources(entry, units, link_static)?
+    };
+    let view = match observation {
+        Observation::None => canonicalize_with_sources(&mut function, &source, image)?,
+        Observation::Terminator => canonicalize_observing_registers_with_sources(&mut function, &source, image)?,
+        // Register promotion may reorder or erase writes that still affect an
+        // intermediate machine phase. Cleanup keeps effect order and identity.
+        Observation::Instruction => cleanup_with_sources(&mut function, &source)?,
+    };
     Ok(Linked {
         function,
         provenance: view.provenance,

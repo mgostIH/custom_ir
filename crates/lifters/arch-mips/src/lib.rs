@@ -282,6 +282,12 @@ impl Lifter for Vr4300 {
 }
 
 impl Vr4300 {
+    /// Whether this control instruction's delay slot may be annulled.
+    /// Non-control instructions have no slot.
+    pub fn delay_slot(address: Address, bytes: &[u8]) -> Option<bool> {
+        Some(Control::decode(address.pc, word(bytes).ok()?)?.likely)
+    }
+
     /// Omit the dynamic Address Error (load) branch only under an explicit
     /// naturally-aligned-load precondition. Stores and fetches keep their traps.
     pub fn lift_with_load_contract(&self, w: Window<'_>, aligned_loads: bool) -> Result<Lifted, String> {

@@ -268,6 +268,7 @@ struct Target<'a> {
     block: BlockId,
     before: Option<usize>,
     outputs: &'a [&'a Operand],
+    register_outputs: &'a [(RegId, Width)],
     bypass: bool,
     selected_register: Option<(RegId, Width)>,
 }
@@ -299,6 +300,17 @@ pub(crate) fn encode_site<'a>(
     coupled_ram: bool,
     resume: Option<(Solver, QueryBudget<'a>)>,
 ) -> Result<Encode<'a>, String> {
+    encode_observation(scope, site, outputs, &[], coupled_ram, resume)
+}
+
+pub(crate) fn encode_observation<'a>(
+    scope: &Scope<'a, '_>,
+    site: Site,
+    outputs: &[&Operand],
+    register_outputs: &[(RegId, Width)],
+    coupled_ram: bool,
+    resume: Option<(Solver, QueryBudget<'a>)>,
+) -> Result<Encode<'a>, String> {
     let (block, before) = match site {
         Site::Inst(block, index) => (block, Some(index)),
         Site::Term(block) => (block, None),
@@ -306,7 +318,7 @@ pub(crate) fn encode_site<'a>(
     if scope.function().blocks.get(block.0 as usize).is_none_or(|body| before.is_some_and(|i| i >= body.insts.len())) {
         return Err(format!("invalid projection site {site:?}"));
     }
-    encode_scope(scope, Target { block, before, outputs, bypass: false, selected_register: None }, coupled_ram, resume)
+    encode_scope(scope, Target { block, before, outputs, register_outputs, bypass: false, selected_register: None }, coupled_ram, resume)
 }
 
 /// Project the selected observation, or returns whose prefixes avoid its block.
@@ -317,7 +329,7 @@ pub(crate) fn encode_dependence<'a>(
     scope: &Scope<'a, '_>, at: BlockId, outputs: &[&Operand], bypass: bool, selected_register: Option<(RegId, Width)>,
     resume: Option<(Solver, QueryBudget<'a>)>,
 ) -> Result<Encode<'a>, String> {
-    encode_scope(scope, Target { block: at, before: None, outputs, bypass, selected_register }, true, resume)
+    encode_scope(scope, Target { block: at, before: None, outputs, register_outputs: &[], bypass, selected_register }, true, resume)
 }
 
 /// Exits that do not establish either a normal return or the end of execution.
@@ -362,7 +374,7 @@ pub(crate) fn encode<'a>(
     let options = options.into();
     let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, guarded_calls: None,
         receipt_projection: false };
-    encode_target(inputs, Target { block: at, before: None, outputs, bypass: false, selected_register: None }, options, None)
+    encode_target(inputs, Target { block: at, before: None, outputs, register_outputs: &[], bypass: false, selected_register: None }, options, None)
 }
 
 fn encode_target<'a>(
@@ -501,13 +513,17 @@ fn build<'a>(
             }
         }
     }
+    for &(reg, width) in target.register_outputs {
+        let index = enc.regs.len();
+        enc.regs.entry(reg).or_insert((index, width));
+    }
     if let Some((reg, width)) = target.selected_register {
         let index = enc.regs.len();
         enc.regs.entry(reg).or_insert((index, width));
     }
     if plan.vacuous {
         let never = enc.s.ff();
-        return enc.finish(f, facts, target, never);
+        return enc.finish(f, facts, target, never, &[]);
     }
     enc.lower(inputs, target, &plan, &needed)
 }
@@ -550,7 +566,9 @@ fn dependencies(
     } else {
         f
     };
-    let graph = SliceGraph::build_bounded(sliced, policy, graph_work).map_err(|_| Stop::Limit(Budget::Ops))?;
+    let site = target.before.map_or(Site::Term(at), |i| Site::Inst(at, i));
+    let seeds: Vec<_> = target.register_outputs.iter().map(|&(reg, _)| Seed::RegisterBefore(site, reg)).collect();
+    let graph = SliceGraph::build_bounded_with_seeds(sliced, policy, &seeds, graph_work).map_err(|_| Stop::Limit(Budget::Ops))?;
     let mut needed = Slice::default();
     let mut work = Work(graph_work, Budget::Ops);
     let mut extend = |needed: &mut Slice, seed| -> ResultOf<()> {
@@ -567,6 +585,7 @@ fn dependencies(
             extend(&mut needed, Seed::Operand(arg))?;
         }
     }
+    for seed in seeds { extend(&mut needed, seed)?; }
     // Postdominance-based control dependencies need not include a branch whose
     // arms reconverge. Those branches still select incoming phi and register
     // values. Seed every predicate in the complete entry-to-site CFG as well.
@@ -835,7 +854,7 @@ impl<'b> Encoder<'_, '_, 'b> {
 
             if !is_false(&self.s, reach) {
                 for (i, inst) in target.prefix(id, body).iter().enumerate() {
-                    if !target.bypass && id == at && target.before.is_none() && terminal_trap(body, i) {
+                    if !target.bypass && id == at && target.before.is_none() && target.register_outputs.is_empty() && terminal_trap(body, i) {
                         continue;
                     }
                     let selected = needed.sites.contains(&Site::Inst(id, i));
@@ -848,7 +867,7 @@ impl<'b> Encoder<'_, '_, 'b> {
                 }
             }
             if !target.bypass && id == at {
-                return self.finish(f, facts, target, reach);
+                return self.finish(f, facts, target, reach, &state.regs);
             }
             if is_false(&self.s, reach) {
                 continue;
@@ -917,7 +936,7 @@ impl<'b> Encoder<'_, '_, 'b> {
             self.check()?;
             exits[block] = Some(Exit { guards, control, state });
         }
-        if target.bypass { self.finish(f, facts, target, bypass) } else { Err(Stop::Unsupported) }
+        if target.bypass { self.finish(f, facts, target, bypass, &[]) } else { Err(Stop::Unsupported) }
     }
 
     fn phi<'a>(&mut self, mut incoming: impl Iterator<Item = (Expr, &'a Operand)>) -> ResultOf<Expr> {
@@ -1672,6 +1691,7 @@ impl<'b> Encoder<'_, '_, 'b> {
         facts: &ValueAnalysis,
         target: &Target<'_>,
         guard: Expr,
+        registers: &[Expr],
     ) -> ResultOf<Projection<'b>> {
         // Frame metadata doesn't encode the caller's concrete ABI-valid stack
         // pointer domain. Independence from that pointer permits an ABI-valid
@@ -1681,7 +1701,7 @@ impl<'b> Encoder<'_, '_, 'b> {
             let site = target.before.map_or(Site::Term(target.block), |index| Site::Inst(target.block, index));
             self.lose(guard, site, Cause::StackPointer);
         }
-        let outputs = target.outputs.iter().map(|arg| {
+        let mut outputs = target.outputs.iter().map(|arg| {
             if is_false(&self.s, guard) {
                 // No value is observed; preserve the output arity and widths.
                 let at = target.block;
@@ -1696,6 +1716,19 @@ impl<'b> Encoder<'_, '_, 'b> {
                 self.operand(arg)
             }
         }).collect::<ResultOf<Vec<_>>>()?;
+        for &(reg, width) in target.register_outputs {
+            let word = if is_false(&self.s, guard) {
+                self.work.charge(usize::from(width.bits()))?;
+                self.s.bv_zero(u32::from(width.bits()))
+            } else {
+                registers[self.regs[&reg].0]
+            };
+            if self.stack_derived(word) {
+                let site = target.before.map_or(Site::Term(target.block), |index| Site::Inst(target.block, index));
+                self.lose(guard, site, Cause::StackPointer);
+            }
+            outputs.push(word);
+        }
         let imprecise = self.s.and2(guard, self.lost);
         let capped = self.s.and2(guard, self.capped);
         let uncapped = self.s.and2(guard, self.uncapped);

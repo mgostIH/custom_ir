@@ -350,14 +350,21 @@ fn function_tools_accept_exactly_one_nonempty_selector_name() {
         ("check_bounds", "target", "selector", "masked_result", json!({"query":"return:rax","private_stack":true})),
         ("check_assert", "target", "selector", "masked_result", json!({"query":"return:rax<=31","private_stack":true})),
         ("check_depends_on", "target", "selector", "masked_result", json!({"query":"return:rax:rcx","private_stack":true})),
+        ("challenge_observation", "target", "selector", "masked_result",
+            json!({"observation":{"kind":"inline","pc":"0x401355","claim":"rax <= 31"}})),
+        ("explain_why", "target", "selector", "masked_result", json!({"kind":"smt_proof"})),
     ] {
         let tool = tools.iter().find(|tool| tool["name"] == name).expect("advertised tool");
         let schema = &tool["inputSchema"];
         assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(schema["oneOf"], json!([{"required":[primary]},{"required":[alias]}]));
+        let mut alternatives = vec![json!({"required":[primary]}), json!({"required":[alias]})];
+        if name.starts_with("check_") { alternatives.push(json!({"required":["ir"]})); }
+        assert_eq!(schema["oneOf"], json!(alternatives));
         assert_eq!(schema["required"], match name {
             "slice_function" => json!(["direction", "seed"]),
             "specialize_function" => json!(["regs"]),
+            "challenge_observation" => json!(["observation"]),
+            "explain_why" => json!(["kind"]),
             _ if name.starts_with("check_") => json!(["query"]),
             _ => json!([]),
         });
@@ -416,7 +423,7 @@ fn lifecycle_and_queries_match_between_archive_and_qidx() {
         let listed = client.request("tools/list", json!({}));
         let tools = listed["result"]["tools"].as_array().expect("list tools");
         let schema = |name| &tools.iter().find(|t| t["name"] == name).expect("tool listed")["inputSchema"];
-        assert_eq!(schema("open_index")["required"], json!(["index_path"]));
+        assert!(tools.iter().all(|tool| tool["name"] != "open_index"));
         assert_eq!(schema("find_symbols")["properties"]["json"]["type"], "boolean");
         assert_eq!(schema("query_function")["properties"]["format"]["enum"], json!(["text", "json"]));
         assert!(schema("query_index")["properties"]["option"]["enum"].as_array().expect("options").contains(&json!("--callers")));
@@ -466,9 +473,9 @@ fn accepts_tool_request_metadata() {
     let dir = TempDir::new();
     let archive = dir.join("source.index");
     let header = symbol_index(&archive, 'a', &["original"]);
-    let mut client = Client::start(&[]);
+    let mut client = Client::start(&["--index", path_text(&archive)]);
     let response = client.request("tools/call", json!({
-        "name":"open_index", "arguments":{"index_path":archive}, "_meta":{"progressToken":"tok-1"}
+        "name":"index_stats", "_meta":{"progressToken":"tok-1"}
     }));
     assert_eq!(response["result"]["isError"], false, "{response}");
     let stats = client.tool("index_stats", json!({}), false);
@@ -477,7 +484,7 @@ fn accepts_tool_request_metadata() {
 }
 
 #[test]
-fn scorecard_uses_the_archive_bound_at_open() {
+fn scorecard_uses_the_archive_bound_at_startup() {
     let dir = TempDir::new();
     let archive = dir.join("source.index");
     let cache = dir.join("source.qidx");
@@ -486,10 +493,10 @@ fn scorecard_uses_the_archive_bound_at_open() {
     symbol_index(&replacement, 'b', &["replacement", "extra"]);
     ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v5 cache");
 
-    let mut archival = Client::start(&[]);
-    let mut seekable = Client::start(&[]);
-    archival.tool("open_index", json!({"index_path":archive}), false);
-    seekable.tool("open_index", json!({"index_path":archive, "cache_path":cache}), false);
+    let mut archival = Client::start(&["--index", path_text(&archive)]);
+    let mut seekable = Client::start(&["--index", path_text(&archive), "--cache", path_text(&cache)]);
+    archival.initialize("2025-11-25");
+    seekable.initialize("2025-11-25");
     fs::rename(&replacement, &archive).expect("replace archive path");
     for mut client in [archival, seekable] {
         let body = client.tool("index_scorecard", json!({}), false);
@@ -508,8 +515,8 @@ fn scorecard_rejects_changes_to_the_validated_qidx_source() {
     let cache = dir.join("source.qidx");
     let header = symbol_index(&archive, 'a', &["original"]);
     ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v5 cache");
-    let mut client = Client::start(&[]);
-    client.tool("open_index", json!({"index_path":archive, "cache_path":cache}), false);
+    let mut client = Client::start(&["--index", path_text(&archive), "--cache", path_text(&cache)]);
+    client.initialize("2025-11-25");
     symbol_index(&archive, 'b', &["changed in place"]);
     let failed = client.tool("index_scorecard", json!({}), true);
     assert_eq!(failed["metadata"]["sha1"], header.semantic_contract.sha1);
@@ -542,9 +549,9 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
     let second = dir.join("second.index");
     let cache = dir.join("first.qidx");
     let header = symbol_index(&first, 'a', &["ambiguous", "ambiguous", "_ZN2ns6Widget5buildEv"]);
-    let next = symbol_index(&second, 'b', &["replacement"]);
+    symbol_index(&second, 'b', &["replacement"]);
     ir_index::WorkspaceSession::write_query_cache(&first, &cache).expect("valid cache for first index");
-    let mut client = Client::start(&[]);
+    let mut client = Client::start(&["--index", path_text(&first), "--cache", path_text(&cache)]);
     client.initialize("2025-11-25");
     client.raw(b"");
     client.raw(b"{");
@@ -560,35 +567,25 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
         json!({"name":"no_such_tool"}),
         json!({"name":"find_symbols", "arguments":{"pattern":false}}),
         json!({"name":"query_index", "arguments":{"option":"--write-query-cache", "arg":cache}}),
-        json!({"name":"open_index", "arguments":{"index_path":first, "cache_path":null}}),
+        json!({"name":"open_index", "arguments":{"index_path":second, "cache_path":cache}}),
         json!({"name":"query_index", "arguments":{"option":"--indirect-sites", "arg":null}}),
         json!({"name":"query_function", "arguments":{"selector":"missing", "format":null}}),
         json!({"name":"find_symbols", "arguments":{"pattern":"missing", "json":null}}),
     ] {
         assert_eq!(client.request("tools/call", params)["error"]["code"], -32602);
     }
-    let none = client.tool("index_stats", json!({}), true);
-    assert!(none["metadata"].is_null());
-    assert!(output(&none).contains("no active index"));
-    let opened = client.tool("open_index", json!({"index_path":first, "cache_path":cache}), false);
     let metadata = json!({"sha1":header.semantic_contract.sha1,"isa":"x86","abi":"sysv",
         "view":"canonical","contracts":["test index contract"]});
-    assert_eq!(opened["metadata"], metadata);
+    assert_eq!(client.tool("index_stats", json!({}), false)["metadata"], metadata);
     for (selector, message) in [("missing", "missing"), ("ambiguous", "ambiguous")] {
         let failed = client.tool("query_function", json!({"selector":selector}), true);
         assert!(output(&failed).contains(message), "{failed}");
         assert_eq!(failed["metadata"], metadata);
     }
-    let mismatch = client.tool("open_index", json!({"index_path":second, "cache_path":cache}), true);
-    assert_eq!(mismatch["metadata"], metadata);
     let found = client.tool("find_symbols", json!({"pattern":"ns::Widget::build", "json":true}), false);
     let matches: Value = serde_json::from_str(output(&found)).expect("matches JSON");
     assert_eq!(matches["functions"][0]["demangled"], "ns::Widget::build");
     assert_eq!(found["metadata"], metadata);
-    let replaced = client.tool("open_index", json!({"index_path":second}), false);
-    assert_eq!(replaced["metadata"]["sha1"], next.semantic_contract.sha1);
-    let function = client.tool("query_function", json!({"selector":"replacement"}), false);
-    assert_eq!(function["metadata"], replaced["metadata"]);
     client.finish();
 
     let failed = binary().args(["mcp", "--index", path_text(&second), "--cache", path_text(&cache)])
@@ -1058,8 +1055,8 @@ fn mcp_snapshot_and_trace_are_startup_bound() {
     assert!(!startup.status.success());
     let mut mcp = Client::start(&args);
     mcp.initialize("2025-11-25");
-    let failure = mcp.tool("open_index", json!({"index_path":path_text(&wrong_index)}), true);
-    assert!(output(&failure).contains("trace image_sha1 mismatch"));
+    let failure = mcp.request("tools/call", json!({"name":"open_index","arguments":{"index_path":wrong_index}}));
+    assert_eq!(failure["error"]["code"], -32602, "{failure}");
     let result = mcp.tool("eval_snapshot", json!({"snapshot_id":"entry","regs":{"rdi":"0x25"}}), false);
     let replay: Value = serde_json::from_str(output(&result)).expect("snapshot result");
     assert_eq!(replay["final_regs"]["rax"], "0x25");
@@ -1185,6 +1182,14 @@ fn inline_opt_and_eval_match_cli_before_and_after_pruning() {
             fs::write(&residual, &cli).expect("optimized IR");
             optimized = Some(cli);
         }
+    }
+    for format in ["ir", "pseudo", "ir-json"] {
+        let cli = cli_output(&["opt",path_text(&source),"--simplify","--cse","--saturate","--smt-prune","--validate","--format",format]);
+        let tool = mcp.tool("opt_ir", json!({"ir":MBA,"simplify":true,"cse":true,"saturate":true,
+            "smt_prune":true,"validate":true,"format":format}), false);
+        assert_tool_bytes(&tool, &cli);
+        assert!(cli.contains("fixed_point") || cli.contains("budget_exhausted"), "{cli}");
+        assert!(cli.contains("validated") || cli.contains("Validated"), "{cli}");
     }
     for (file, ir, arg) in [(&source, MBA, "%a"), (&residual, optimized.as_deref().expect("residual"), "p0")] {
         for format in ["json", "text"] {
@@ -1344,7 +1349,7 @@ fn startup_console_images_match_native_slice_and_specialize() {
 }
 
 #[test]
-fn sandboxed_transforms_keep_the_startup_index_after_open_index() {
+fn sandboxed_transforms_reject_replacement_index_paths() {
     let dir = TempDir::new();
     let elf = dir.join("guest.elf");
     let index = dir.join("startup.index");
@@ -1360,8 +1365,8 @@ fn sandboxed_transforms_keep_the_startup_index_after_open_index() {
             ("specialize_function", json!({"target":"masked_result","regs":{"rdi":1}})),
         ];
         let before = requests.iter().map(|(tool, args)| mcp.tool(tool, args.clone(), false)).collect::<Vec<_>>();
-        let opened = mcp.tool("open_index", json!({"index_path":unrelated}), false);
-        assert_eq!(opened["metadata"]["sha1"], "a".repeat(40));
+        let rejected = mcp.request("tools/call", json!({"name":"open_index","arguments":{"index_path":unrelated}}));
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
         for ((tool, args), expected) in requests.into_iter().zip(before) {
             assert_eq!(mcp.tool(tool, args, false), expected);
             assert_eq!(expected["metadata"].is_object(), startup);
@@ -1567,5 +1572,139 @@ fn inline_eval_charges_only_the_taken_branch_edge() {
     let run: Value = serde_json::from_str(output(&result)).expect("eval result");
     assert_eq!(run["verdict"]["kind"], "Returned", "{run}");
     assert_eq!(run["steps"], 2);
+    mcp.finish();
+}
+
+#[test]
+fn check_reachability_and_dependence_are_byte_identical() {
+    let dir = TempDir::new();
+    let path = dir.join("check.elf");
+    let elf = path_text(&path);
+    fs::write(&path, eval_elf::image()).expect("ELF fixture");
+    let mut mcp = Client::start(&["--elf", elf]);
+    for (tool, flag, function, query, dependence, code) in [
+        ("check_assert", "--assert", "masked_result", "return:rax <= 31", None, 0),
+        ("check_bounds", "--bounds", "masked_result", "return:rax", None, 0),
+        ("check_depends_on", "--depends-on", "input_dependent", "return:rax:rdi", Some("value"), 1),
+    ] {
+        for format in ["text", "json"] {
+            let args = ["check","--elf",elf,"--symbol",function,flag,query,"--private-stack","--require-reachable","--format",format];
+            let cli = eval_elf::invoke(&args);
+            assert_eq!(cli.status.code(), Some(code), "{args:?}: {cli:?}");
+            let cli = String::from_utf8(cli.stdout).expect("CLI UTF-8");
+            let body = mcp.tool(tool, json!({"target":function,"query":query,"private_stack":true,
+                "require_reachable":true,"format":format}), false);
+            assert_tool_bytes(&body, &cli);
+            if format == "json" {
+                let report: Value = serde_json::from_str(&cli).expect("check report");
+                let row = &report["observations"][0];
+                assert_eq!(row["site_reachability"], "witnessed", "{report}");
+                assert_eq!(row["reachability_requirement"], "met", "{report}");
+                if let Some(kind) = dependence { assert_eq!(row["dependence_kind"], kind, "{report}"); }
+            }
+        }
+    }
+    mcp.finish();
+
+    // Machine exits remain indirect in guest IR. A standalone normal return on the
+    // nonobserving arm provides the concrete second run for execution dependence.
+    let ir = "fn @guarded(%p: bv1) -> bv1 { entry: br_if %p, observed, other
+        observed: ret %p
+        other: ret 0:bv1
+    }";
+    let source = dir.join("guarded.ir");
+    fs::write(&source, ir).expect("standalone IR");
+    let mut mcp = Client::start(&[]);
+    let query = "observed:%p:%p";
+    for format in ["text", "json"] {
+        let cli = eval_elf::invoke(&["check","--ir",path_text(&source),"--depends-on",query,"--require-reachable","--format",format]);
+        assert_eq!(cli.status.code(), Some(1), "{cli:?}");
+        let cli = String::from_utf8(cli.stdout).expect("CLI UTF-8");
+        let body = mcp.tool("check_depends_on", json!({"ir":ir,"query":query,"require_reachable":true,"format":format}), false);
+        assert_tool_bytes(&body, &cli);
+        if format == "json" {
+            let report: Value = serde_json::from_str(&cli).expect("check report");
+            let row = &report["observations"][0];
+            assert_eq!(row["dependence_kind"], "execution", "{report}");
+            assert_eq!(row["site_reachability"], "witnessed", "{report}");
+            assert_eq!(row["reachability_requirement"], "met", "{report}");
+        }
+    }
+    for args in [json!({"ir":ir,"query":query,"path":source}), json!({"ir":ir,"query":query,"target":"guarded"}),
+        json!({"ir":"é".repeat(131_073),"query":query})] {
+        let response = mcp.request("tools/call", json!({"name":"check_depends_on","arguments":args}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn challenge_and_why_match_cli_and_reject_request_paths() {
+    let dir = TempDir::new();
+    let (path, trace_path, overlay_path, index_path) =
+        (dir.join("guest.elf"), dir.join("trace.json"), dir.join("overlay.json"), dir.join("index.jsonl"));
+    let (elf, trace, overlay, index) = (path_text(&path), path_text(&trace_path), path_text(&overlay_path), path_text(&index_path));
+    let bytes = eval_elf::image();
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&path, bytes).expect("ELF fixture");
+    fs::write(&trace_path, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[
+        {"kind":"observation","entry_rva":"0x401350","site_rva":"0x401355","reg_ranges":{"rax":[0,31]},"non_null_regs":[]}
+    ]}).to_string()).expect("trace");
+    cli_output(&["overlay","init","--elf",elf,"--output",overlay]);
+    cli_output(&["overlay","import-trace","--elf",elf,"--trace",trace,"--overlay",overlay]);
+    eval_elf::build_index(elf, index);
+    let mut mcp = Client::start(&["--elf",elf,"--trace",trace,"--overlay",overlay,"--index",index]);
+    let inline = json!({"kind":"inline","pc":"0x401355","claim":"rax <= 31","observed_value":"7","source":"sample"});
+    let challenge = json!({"target":"masked_result","observation":inline});
+    let why = json!({"target":"opaque_call","kind":"smt_proof"});
+    for (tool, base) in [("challenge_observation", &challenge), ("explain_why", &why)] {
+        for key in ["path", "elf", "pe", "n64", "real", "trace", "overlay", "project", "index", "index_path"] {
+            let mut args = base.clone();
+            args[key] = json!("/dev/null");
+            let rejected = mcp.request("tools/call", json!({"name":tool,"arguments":args}));
+            assert_eq!(rejected["error"]["code"], -32602, "{tool}.{key}: {rejected}");
+        }
+    }
+    for (field, value) in [("path", json!(trace)), ("source", json!("é".repeat(513)))] {
+        let mut args = challenge.clone();
+        args["observation"][field] = value;
+        let rejected = mcp.request("tools/call", json!({"name":"challenge_observation","arguments":args}));
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    }
+
+    for format in ["text", "json"] {
+        for (observation, flags) in [
+            (inline.clone(), vec!["--pc","0x401355","--claim","rax <= 31","--observed-value","7","--source","sample"]),
+            (json!({"kind":"trace","pc":"0x401355"}), vec!["--trace",trace,"--pc","0x401355"]),
+            (json!({"kind":"overlay","pc":"0x401355"}), vec!["--overlay",overlay,"--pc","0x401355"]),
+        ] {
+            let mut args = vec!["challenge","--elf",elf,"--symbol","masked_result","--require-reachable","--format",format];
+            args.extend(flags);
+            let cli = cli_output(&args);
+            let body = mcp.tool("challenge_observation", json!({"target":"masked_result","observation":observation,
+                "require_reachable":true,"format":format}), false);
+            assert_tool_bytes(&body, &cli);
+        }
+        let args = ["challenge","--elf",elf,"--symbol","masked_result","--pc","0x401355","--claim","rax == 7",
+            "--observed-value","7","--require-reachable","--format",format];
+        let cli = eval_elf::invoke(&args);
+        assert_eq!(cli.status.code(), Some(1), "{cli:?}");
+        let body = mcp.tool("challenge_observation", json!({"target":"masked_result","observation":{
+            "kind":"inline","pc":"0x401355","claim":"rax == 7","observed_value":"7"},"require_reachable":true,"format":format}), false);
+        assert_tool_bytes(&body, &String::from_utf8(cli.stdout).expect("CLI UTF-8"));
+        for (kind, function, explanation) in [
+            ("guarded_return", "opaque_call", "guarded-return"),
+            ("l3_projection", "opaque_call", "l3-projection"),
+            ("smt_proof", "opaque_call", "smt-proof"),
+        ] {
+            let cli = cli_output(&["why","--elf",elf,"--index",index,"--symbol",function,"--kind",explanation,"--format",format]);
+            let body = mcp.tool("explain_why", json!({"target":function,"kind":kind,"format":format}), false);
+            assert_tool_bytes(&body, &cli);
+        }
+        let cli = cli_output(&["why","--elf",elf,"--index",index,"--symbol","masked_result","--bounds","return:rax","--private-stack","--format",format]);
+        let body = mcp.tool("explain_why", json!({"target":"masked_result","kind":"smt_proof","site":"return","value":"rax",
+            "private_stack":true,"format":format}), false);
+        assert_tool_bytes(&body, &cli);
+    }
     mcp.finish();
 }

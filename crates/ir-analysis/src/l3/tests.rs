@@ -226,6 +226,11 @@ fn private_stack_substitution_requires_the_image_bus() -> Result<(), String> {
         let spec = format!("fn @stack() -> bv32 {{ entry: ret {result}:bv32 }}");
         let bound = bound(abi, GBA_HELPER, STACK, &spec, c, vec![])?;
         let mut f = caller("", "write_reg[1, bv32] 0:bv32")?;
+        let (_, strict) = explain_calls(&f, &Provenance::new(), abi, &bound, Projection::NoPrivateStack, &CalleeInputs::default())?;
+        assert!(strict[0].reason.contains("4 bytes below call SP"), "{strict:?}");
+        let (eligible, private) = explain_calls(&f, &Provenance::new(), abi, &bound, Projection::AbiPrivate, &CalleeInputs::default())?;
+        assert_eq!(eligible.len(), usize::from(applies));
+        if !applies { assert!(private[0].reason.contains("different or unbound bus"), "{private:?}"); }
         let report = substitute_with_projection(&mut f, &Provenance::new(), abi, &bound, Projection::AbiPrivate)?;
         assert_eq!(report.applied.len(), usize::from(applies), "{bus:?}: {:?}", report.retained);
         if applies {
@@ -253,6 +258,14 @@ fn observed_flags_opaque_events_and_stateful_calls_stay_executable() -> Result<(
     for after in ["%n: bv1 = read_reg[16, bv1]", "barrier[fence]", "write_reg[16, bv1] 0:bv1\n%n: bv1 = read_reg[16, bv1]"] {
         let mut f = caller("", after)?;
         let retained = !after.starts_with("write_reg");
+        let (_, reasons) = explain_calls(&f, &source, abi, &bound_scalar, Projection::AbiPrivate, &CalleeInputs::default())?;
+        if after.starts_with("read") || after.starts_with("%n") {
+            assert!(reasons[0].reason.contains("r16"), "{reasons:?}");
+        } else if after.starts_with("barrier") {
+            assert!(reasons[0].reason.contains("opaque event"), "{reasons:?}");
+        } else {
+            assert!(reasons.is_empty(), "{reasons:?}");
+        }
         let report = substitute_with_projection(&mut f, &source, abi, &bound_scalar, Projection::AbiPrivate)?;
         assert_eq!(report.applied.is_empty(), retained, "{after}: {:?}", report.retained);
     }

@@ -205,7 +205,7 @@ fn import_observations(overlay: &mut Overlay, trace: ir_index::trace::Trace) -> 
     let mut existing: std::collections::BTreeMap<_, _> = std::mem::take(&mut overlay.hypotheses)
         .into_iter().map(|h| (h.id.clone(), h)).collect();
     let before = existing.len();
-    for row in trace.observations {
+    for row in trace.observations.into_values() {
         let entry = format!("{:#x}", row.entry);
         let site = row.site.map(|pc| format!("{pc:#x}"));
         let at = site.as_deref().unwrap_or("entry");

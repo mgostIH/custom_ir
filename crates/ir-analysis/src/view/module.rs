@@ -348,11 +348,24 @@ impl<'m, 'a, 'i> CheckDiscovery<'m, 'a, 'i> {
     pub fn new(entry: Address, abi: &'a Abi<'a>, image: &'a ReadOnlyImage<'i>, code: &'m ExecutableMap<'i>, limits: Limits,
         lifter: &'m dyn Lifter, resolver: Option<&mut dyn IndirectResolver>,
         observe_terminators: bool) -> Result<Self, String> {
+        let observation = if observe_terminators { super::Observation::Terminator } else { super::Observation::None };
+        Self::new_observing(entry, abi, image, code, limits, lifter, resolver, observation)
+    }
+
+    /// Retain the order and provenance of register effects inside each block.
+    pub fn new_phase(entry: Address, abi: &'a Abi<'a>, image: &'a ReadOnlyImage<'i>, code: &'m ExecutableMap<'i>, limits: Limits,
+        lifter: &'m dyn Lifter, resolver: Option<&mut dyn IndirectResolver>) -> Result<Self, String> {
+        Self::new_observing(entry, abi, image, code, limits, lifter, resolver, super::Observation::Instruction)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_observing(entry: Address, abi: &'a Abi<'a>, image: &'a ReadOnlyImage<'i>, code: &'m ExecutableMap<'i>, limits: Limits,
+        lifter: &'m dyn Lifter, resolver: Option<&mut dyn IndirectResolver>, observation: super::Observation) -> Result<Self, String> {
         if !image.ranges().iter().all(|(_,span)|crate::project::is_backed_by(code.image, span)) {
             return Err("discovery immutable ranges must be slices of the proof image".into());
         }
-        let body = discover_for_check(entry, abi, image.ranges(), limits, |at| code.decode(at, lifter), resolver, observe_terminators)?;
-        Ok(Self { body, image, code, lifter, abi, observe_terminators })
+        let body = discover_for_check(entry, abi, image.ranges(), limits, |at| code.decode(at, lifter), resolver, observation)?;
+        Ok(Self { body, image, code, lifter, abi, observe_terminators: !matches!(observation, super::Observation::None) })
     }
 
     pub fn discovery(&self) -> &Discovery { &self.body }

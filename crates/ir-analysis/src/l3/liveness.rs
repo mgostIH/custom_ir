@@ -1,36 +1,53 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use arch_common::{Abi, ReturnAddress};
-use ir_core::{MemoryContract, ast::*, memory::RegisterEffect, provenance::Provenance};
+use ir_core::{ast::*, provenance::Provenance};
 
 use crate::{
     extract::destination, frame::{self, FrameContract}, project::{BoundSummaries, BoundSummary},
     slice::{Seed, SliceGraph},
 };
 
-use super::{CalleeInputs, Plan, Projection};
+use super::{CalleeInputs, ContinuationObservation, Plan, Projection};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Live {
     regs: BTreeSet<RegId>,
     // Abi does not give a closed architectural register bank. A callback or
     // unresolved transfer can observe registers not mentioned anywhere in the IR.
-    opaque: bool,
+    opaque: u8,
+}
+
+const DEVICE: u8 = 1 << 0;
+const BARRIER: u8 = 1 << 1;
+const TRAP: u8 = 1 << 2;
+const FLOAT_FAULT: u8 = 1 << 3;
+const INDIRECT: u8 = 1 << 4;
+const CALL: u8 = 1 << 5;
+
+fn observations(opaque: u8) -> Vec<&'static str> {
+    [(DEVICE, "device callback"), (BARRIER, "host barrier"), (TRAP, "trap"),
+        (FLOAT_FAULT, "floating-point fault"), (INDIRECT, "unresolved indirect transfer"), (CALL, "unprojected call")]
+        .into_iter().filter_map(|(bit, name)| (opaque & bit != 0).then_some(name)).collect()
 }
 
 impl Live {
-    fn observe_all(&mut self, bank: &BTreeSet<RegId>) {
+    fn observe_all(&mut self, bank: &BTreeSet<RegId>, cause: u8) {
         self.regs.extend(bank.iter().copied());
-        self.opaque = true;
+        self.opaque |= cause;
     }
 
     fn step(&mut self, op: &Op, bank: &BTreeSet<RegId>) -> bool {
-        if let Op::ReadReg(r, _) = *op {
-            self.regs.insert(r);
-        } else if let Op::WriteReg(r, _) = *op {
-            return self.regs.remove(&r);
-        } else if MemoryContract::Normal.register_effect(op) != RegisterEffect::Preserve {
-            self.observe_all(bank);
+        match *op {
+            Op::ReadReg(reg, _) => { self.regs.insert(reg); }
+            Op::WriteReg(reg, _) => return self.regs.remove(&reg),
+            Op::DeviceRead(..) | Op::DeviceWrite(..) => self.observe_all(bank, DEVICE),
+            Op::Barrier(_) => self.observe_all(bank, BARRIER),
+            Op::Fp(_) => self.observe_all(bank, FLOAT_FAULT),
+            Op::Trap(_) => self.observe_all(bank, TRAP),
+            Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Const(_) | Op::Unary(_)
+            | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_)
+            | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect => {}
         }
         true
     }
@@ -53,7 +70,7 @@ impl Calls<'_> {
     fn observe(
         &self, term: &Term, covered: Option<&BoundSummary>, live: &mut Live, bank: &BTreeSet<RegId>,
     ) {
-        let Some(target) = destination(term) else { live.observe_all(bank); return; };
+        let Some(target) = destination(term) else { live.observe_all(bank, INDIRECT); return; };
         let summary = covered.or_else(|| self.summaries.get(&target));
         let (used, kills) = self.inputs.for_abi(&target, self.abi);
         if let Some(kills) = kills && !summary.is_some_and(|s| s.record.footprint.may_trap) {
@@ -78,7 +95,7 @@ impl Calls<'_> {
             if let Some(claim) = summary.record.guarded_return {
                 live.regs.insert(RegId(claim.divisor));
             }
-            if footprint.may_trap { live.observe_all(bank); }
+            if footprint.may_trap { live.observe_all(bank, TRAP); }
         }
     }
 }
@@ -124,7 +141,8 @@ impl Flow {
                 // Even a result used as a GBA return scratch is an ABI result.
                 live.regs.extend(self.abi_exit.iter().copied());
             }
-            Term::IndirectJump { .. } | Term::TrapExit(_) => live.observe_all(bank),
+            Term::IndirectJump { .. } => live.observe_all(bank, INDIRECT),
+            Term::TrapExit(_) => live.observe_all(bank, TRAP),
             Term::Call { .. } => call(n, term, &mut live),
             Term::BranchIf { .. } | Term::Jump(_) => {}
         }
@@ -184,7 +202,7 @@ impl ResultUses {
 
     fn transfer(&self, live: &mut Live, needed: &mut Vec<RegId>) {
         for (reg, inputs) in &self.returns {
-            if live.regs.remove(reg) || live.opaque { needed.extend(inputs); }
+            if live.regs.remove(reg) || live.opaque != 0 { needed.extend(inputs); }
         }
         live.regs.extend(needed.drain(..));
         live.regs.extend(&self.conditions);
@@ -197,7 +215,7 @@ impl ResultUses {
 pub(super) fn reject(
     f: &Function, projection: Projection, calls: &Calls<'_>, covered: &[Option<&BoundSummary>],
     plans: &mut [Option<Plan<'_>>],
-) -> Result<Vec<(usize, String)>, String> {
+) -> Result<Vec<(usize, ContinuationObservation)>, String> {
     let flow = Flow::new(f, calls.abi, projection)?;
     // Opaque callees can read incoming FP arguments even if they are absent
     // from every receipt. This is substitution liveness, not ABI input evidence.
@@ -246,7 +264,7 @@ pub(super) fn reject(
             } else if private {
                 calls.observe(term, None, live, &bank);
             } else {
-                live.observe_all(&bank);
+                live.observe_all(&bank, CALL);
             }
         });
         let before = rejected.len();
@@ -258,14 +276,12 @@ pub(super) fn reject(
             let unmodeled = live.regs.iter().filter(|r| {
                 !(c.preserved.contains(&r.0) || c.results.iter().any(|p| p.register == r.0)
                     || **r == calls.abi.stack_pointer && candidate.summary.record.stack_return_adjust().is_some())
-            }).map(|r| format!("r{}", r.0)).collect::<Vec<_>>();
-            let reason = if !unmodeled.is_empty() {
-                format!("continuation may observe unmodeled register outputs: {}", unmodeled.join(", "))
-            } else if live.opaque {
-                "continuation can expose the unmodeled register bank at an opaque event or transfer".into()
-            } else { continue; };
+            }).copied().collect::<Vec<_>>();
+            if unmodeled.is_empty() && live.opaque == 0 { continue; }
             *plan = None;
-            rejected.push((n, reason));
+            rejected.push((n, ContinuationObservation {
+                block: continuation.block, registers: unmodeled, host_observations: observations(live.opaque),
+            }));
         }
         if rejected.len() == before { return Ok(rejected); }
     }

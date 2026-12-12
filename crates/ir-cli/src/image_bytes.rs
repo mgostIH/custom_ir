@@ -55,8 +55,17 @@ impl Options {
     }
 
     pub(super) fn load_bound(self, auto: bool, bind: Option<SnapshotBinding<'_>>) -> Result<Option<Image>, String> {
+        self.load_with_data(auto, bind, false).map(|(image, _)| image)
+    }
+
+    pub(super) fn load_for_project(self, retain_file: bool) -> Result<(Option<Image>, Option<Vec<u8>>), String> {
+        self.load_with_data(false, None, retain_file)
+    }
+
+    fn load_with_data(self, auto: bool, bind: Option<SnapshotBinding<'_>>, retain_file: bool)
+        -> Result<(Option<Image>, Option<Vec<u8>>), String> {
         let Some((kind, path_text)) = self.image else {
-            return if self.base.is_some() { Err("--base requires --pe or --elf".into()) } else { Ok(None) };
+            return if self.base.is_some() { Err("--base requires --pe or --elf".into()) } else { Ok((None, None)) };
         };
         if self.base.is_some() && !matches!(kind, Kind::Pe | Kind::Elf) { return Err("--base requires --pe or --elf".into()); }
         if auto && !matches!(kind, Kind::Pe | Kind::Elf) { return Err("--base auto requires a relocatable image".into()); }
@@ -66,9 +75,18 @@ impl Options {
             return Err(format!("{}: expected a guest image file", path.display()));
         }
         let read = || fs::read(path).map_err(|error| format!("{}: {error}", path.display()));
+        let mut source = None;
         let image = match kind {
-            Kind::Pe => Image::Pe(crate::pe::Executable::load_bound(&read()?, self.base, auto, bind)?),
-            Kind::Elf => Image::Elf(crate::elf::Executable::load_bound(&read()?, self.base, auto, bind)?),
+            Kind::Pe | Kind::Elf => {
+                let bytes = read()?;
+                let image = if matches!(kind, Kind::Pe) {
+                    Image::Pe(crate::pe::Executable::load_bound(&bytes, self.base, auto, bind)?)
+                } else {
+                    Image::Elf(crate::elf::Executable::load_bound(&bytes, self.base, auto, bind)?)
+                };
+                source = retain_file.then_some(bytes);
+                image
+            }
             Kind::Real => {
                 let (bytes, elf) = if meta.is_dir() {
                     let images = gba_image::read_images(path)?.ok_or("guest image directory lacks its cartridge ELF or ROM")?;
@@ -90,7 +108,7 @@ impl Options {
                 Image::N64 { image, digest }
             }
         };
-        Ok(Some(image))
+        Ok((Some(image), source))
     }
 }
 

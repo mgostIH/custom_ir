@@ -47,14 +47,6 @@ impl State {
 
     pub fn writable(&self) -> bool { self.output.is_some() }
 
-    pub fn check_index(&self, index: &WorkspaceSession) -> Result<(), String> {
-        if let Some(overlay) = &self.value {
-            overlay.check_image(&index.header().semantic_contract.sha1, false)?;
-            overlay.check_base(crate::overlay::index_base(index.header()))?;
-        }
-        Ok(())
-    }
-
     pub fn write(&mut self, tool: &str, arguments: Value, index: Option<&mut WorkspaceSession>, image: Option<&Image>) -> Result<(), InvalidParams> {
         let mips = matches!(image, Some(Image::N64 { .. }))
             || index.as_ref().is_some_and(|index| (index.header().semantic_contract.isa.as_str(), index.header().semantic_contract.abi.as_str()) == ("mips", "o32"));

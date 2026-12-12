@@ -10,6 +10,7 @@ use std::{
     process::ExitCode,
 };
 
+mod challenge;
 pub mod check;
 mod diff;
 pub mod elf;
@@ -18,6 +19,7 @@ mod eval;
 mod eval_lift;
 mod eval_status;
 pub mod format;
+mod guest;
 mod image_bytes;
 pub mod inspect;
 mod learn;
@@ -32,6 +34,7 @@ mod scorecard;
 mod standalone;
 mod trace_audit;
 pub mod verify;
+mod why;
 
 use output::CliOutput;
 
@@ -56,6 +59,8 @@ Commands:
   overlay  Initialize or import image-bound presentation metadata
   verify   Prove or test an explicit interface between a lifted guest and an IR spec
   check    Decide reachability, bounds and assertions at block terminators of one function
+  challenge  Check a witnessed claim at its machine instruction phase
+  why       Explain guarded returns, retained calls and SMT proofs
   n64      Inspect the big-endian N64 boot payload (VR4300, O32)
   learn    Recover a helper-aware finite state machine under a declared input contract
   help     Print this help, or the options of one command: custom-ir help COMMAND
@@ -163,6 +168,18 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 Ok(check::Outcome::Unknown) => ExitCode::from(2),
             }
         }
+        Some((Some("challenge" | "why"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("challenge"), _)) => match strings(rest).and_then(|args|
+            CliOutput::run_to_verdict(io::stdout().lock(), |out| challenge::run(args, out))) {
+            Ok(check::Outcome::Holds) => ExitCode::SUCCESS,
+            Ok(check::Outcome::Refuted) => ExitCode::from(1),
+            Ok(check::Outcome::Unknown) => ExitCode::from(2),
+            Err(error) => {
+                eprintln!("custom-ir challenge: {error}");
+                ExitCode::from(2)
+            }
+        },
+        Some((Some("why"), _)) => finish("why", strings(rest).and_then(|args| stdout(|out| why::run(args, out)))),
         Some((Some("learn"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("learn"), _)) => finish("learn", stdout(|out| learn::run(&rest, out))),
         Some((_, other)) => finish("", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
@@ -196,6 +213,8 @@ fn help(command: Option<&OsString>) -> ExitCode {
             };
         }
         Some((Some("check"), _)) => check::USAGE,
+        Some((Some("challenge"), _)) => challenge::USAGE,
+        Some((Some("why"), _)) => why::USAGE,
         Some((Some("n64"), _)) => return finish("help", stdout(|out| n64::usage(out).map_err(|e| e.to_string()))),
         Some((Some("learn"), _)) => learn::USAGE,
         Some((_, other)) => return finish("help", Err(format!("unknown command {other:?}\n\n{USAGE}"))),

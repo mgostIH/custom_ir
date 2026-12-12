@@ -192,11 +192,13 @@ fn pe_check_and_inspect_share_the_loader_and_reject_mismatched_index_contracts()
     let entry_arg = format!("{relocated_entry:#x}");
     for (entry, extra, assume) in [
         (json!("entry_probe"), &["--symbol", "entry_probe"][..], false),
-        (json!(relocated_entry), &["--entry", &entry_arg, "--base", &base_arg, "--assume-default-mxcsr"][..], true),
+        (json!(entry_arg), &["--entry", &entry_arg, "--base", &base_arg, "--assume-default-mxcsr"][..], true),
     ] {
         let args = [&["check", "--pe", image, "--format", "json", "--emit-ir"][..], extra].concat();
         let report: Value = serde_json::from_str(&custom_ir(&args))?;
-        assert_eq!(report["subject"]["source"]["pe"], image);
+        assert_eq!(report["subject"]["source"]["kind"], "pe");
+        let sha1: String = arch_common::image_sha1(&fs::read(image)?).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(report["subject"]["source"]["sha1"], sha1);
         assert_eq!(report["subject"]["isa"], "x86");
         assert_eq!(report["subject"]["entry"], entry);
         assert_eq!(report["contract"]["readonly_tables"], true);

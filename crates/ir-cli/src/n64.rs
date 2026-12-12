@@ -213,16 +213,25 @@ fn boot_subranges<'a>(project: Option<&Project>, rom: Option<&'a image::Image>) 
 
 /// Prepare the same canonical root as inspection, without admitting mutable
 /// boot payload as a constant table or following calls into other functions.
-pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std::path::Path>, aligned: bool)
+pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std::path::Path>, aligned: bool, limits: Limits)
     -> Result<(ir_core::ast::Function, Address, String, ir_core::provenance::Provenance), String> {
     let image = image::Image::read(path)?;
     let project = project.map(Project::load).transpose()?;
-    check_loaded_root(&image, at, project.as_ref(), aligned, Limits { max_functions: 1, ..Limits::default() })
+    check_loaded_root(&image, at, project.as_ref(), aligned, limits, false)
 }
 
-pub(crate) fn check_loaded_root(image: &image::Image, at: &str, project: Option<&Project>, aligned: bool, limits: Limits)
+pub(crate) fn check_loaded_root(image: &image::Image, at: &str, project: Option<&Project>, aligned: bool, limits: Limits, phase: bool)
     -> Result<(ir_core::ast::Function, Address, String, ir_core::provenance::Provenance), String> {
-    let root = address(at)?;
+    let root = match address(at) {
+        Ok(root) => root,
+        Err(error) => {
+            let mut matching = project.into_iter().flat_map(|p| p.entries.iter())
+                .filter_map(|(&address, name)| (name == at).then_some(address));
+            let root = matching.next().ok_or(error)?;
+            if matching.next().is_some() { return Err(format!("ambiguous project entry {at:?}")); }
+            root
+        }
+    };
     let digest = dossier::sha1_hex(image.sha1);
     let span = image.kernel_range();
     let ranges = [CodeRange { context: MIPS.0, start: span.start, end: span.end }];
@@ -241,9 +250,11 @@ pub(crate) fn check_loaded_root(image: &image::Image, at: &str, project: Option<
     let decode = |addr| match code_end(code, addr) {
         Some(end) => image.decode_with_contract(addr, Some(end), aligned), None => Ok(None),
     };
-    let mut discovery = match project {
-        Some(p) => p.discover(&[root], &O32, &[], limits, decode, None)?,
-        None => discover(&[root], &O32, &[], limits, decode, None)?,
+    let mut discovery = match (phase, project) {
+        (true, _) => ir_analysis::discover::discover_scoped_phase(&[root], &O32, &[], limits,
+            |_, at| decode(at), None, ir_analysis::discover::Tails::REFUSED)?,
+        (false, Some(p)) => p.discover(&[root], &O32, &[], limits, decode, None)?,
+        (false, None) => discover(&[root], &O32, &[], limits, decode, None)?,
     };
     let function = discovery.functions.remove(&root).ok_or("no lifted root function")?;
     Ok((function, root, digest, discovery.provenance.remove(&root).unwrap_or_default()))
@@ -998,7 +1009,7 @@ mod tests {
         let err = cli(&["--rom", path.to_str().ok_or("non-UTF8 scratch path")?])
             .expect_err("oversized ROM must be rejected").to_string();
         assert!(err.contains("oversized.n64") && err.contains("byte limit"), "{err}");
-        let err = check_root(&path, "80000400", None, false).expect_err("oversized check ROM must be rejected");
+        let err = check_root(&path, "80000400", None, false, Limits::default()).expect_err("oversized check ROM must be rejected");
         assert!(err.contains("oversized.n64") && err.contains("byte limit"), "{err}");
         Ok(())
     }

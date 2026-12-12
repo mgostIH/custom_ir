@@ -11,7 +11,7 @@ use arch_common::{Abi, Lifted};
 use ir_core::{ast::*, provenance::{Address, Provenance, Site}};
 use ir_passes::{ReadOnlyImage, cfg};
 
-use crate::{frame, project::{TargetHint, TargetKind, TargetOrigin}, value, view::{self, Linked, Location}};
+use crate::{frame, project::{TargetHint, TargetKind, TargetOrigin}, value, view::{self, Linked, Location, Observation}};
 use dispatch::{Dispatch, GUARD_BLOCKS, ValueIds};
 use targets::Definitions;
 
@@ -320,7 +320,7 @@ struct Inputs<'a, 'i, 'r, 'o, D> {
     hints: &'o [TargetHint],
     declared: Declared<'o>,
     tails: Tails<'o>,
-    observe_terminators: bool,
+    observation: Observation,
 }
 
 /// Where a constant transfer may be a tail call (see [`discover`]): the
@@ -409,7 +409,7 @@ pub fn discover_with_observed(
     resolver: Option<&mut dyn IndirectResolver>,
     observed: &ObservedTargets,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[], Declared::NONE, Tails::REFUSED, false)
+    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[], Declared::NONE, Tails::REFUSED, Observation::None)
 }
 
 pub(crate) fn discover_for_check(
@@ -419,12 +419,12 @@ pub(crate) fn discover_for_check(
     limits: Limits,
     mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
-    observe_terminators: bool,
+    observation: Observation,
 ) -> Result<Discovery, String> {
     // Proof preparation can select strict flat memory after discovery.
     let tails = Tails { contract: frame::FrameContract::StrictFlatMemory, ..Tails::REFUSED };
     discover_inner(&[entry], abi, readonly, limits, |_, address| decode(address), resolver,
-        &ObservedTargets::default(), &[], Declared::NONE, tails, observe_terminators)
+        &ObservedTargets::default(), &[], Declared::NONE, tails, observation)
 }
 
 /// Like [`discover`], but the decoder receives the function entry whose code
@@ -441,7 +441,20 @@ pub fn discover_scoped(
     resolver: Option<&mut dyn IndirectResolver>,
     tails: Tails<'_>,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, false)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, Observation::None)
+}
+
+/// As [`discover_scoped`], without register promotion and with exact effect provenance.
+pub fn discover_scoped_phase(
+    entries: &[Address],
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+    resolver: Option<&mut dyn IndirectResolver>,
+    tails: Tails<'_>,
+) -> Result<Discovery, String> {
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, Observation::Instruction)
 }
 
 /// Like [`discover_scoped`], admitting each of `bodies` in place of what the
@@ -458,7 +471,7 @@ pub fn discover_with_declared(
     bodies: &BTreeMap<Address, Function>,
 ) -> Result<Discovery, String> {
     let declared = Declared { entry: &|entry| bodies.contains_key(&entry), bodies: Some(bodies) };
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], declared, Tails::REFUSED, false)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], declared, Tails::REFUSED, Observation::None)
 }
 
 /// Discovery with project hints and the entries the project declares
@@ -475,7 +488,7 @@ pub(crate) fn discover_with_hints(
     declared: Declared<'_>,
     tails: Tails<'_>,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared, tails, false)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared, tails, Observation::None)
 }
 
 fn hints_at(hints: &[TargetHint], source: Address) -> &[TargetHint] {
@@ -496,11 +509,11 @@ fn discover_inner(
     hints: &[TargetHint],
     declared: Declared<'_>,
     tails: Tails<'_>,
-    observe_terminators: bool,
+    observation: Observation,
 ) -> Result<Discovery, String> {
     let mut input = Inputs {
         abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, readonly, decode,
-        thunk_leaves: BTreeMap::new(), resolver, observed, hints, declared, tails, observe_terminators,
+        thunk_leaves: BTreeMap::new(), resolver, observed, hints, declared, tails, observation,
     };
     let mut result = Discovery::default();
     let mut pending = VecDeque::new();
@@ -1030,11 +1043,11 @@ impl Local {
         }
     }
 
-    fn link(&mut self, image: &ReadOnlyImage<'_>, observe_terminators: bool) -> Result<Linked,String> {
+    fn link(&mut self, image: &ReadOnlyImage<'_>, observation: Observation) -> Result<Linked,String> {
         let start = std::time::Instant::now();
         let linked = view::with_sources(self.entry, &self.units, image, |window, block| {
             !self.external_static.contains(&(window, block))
-        }, observe_terminators);
+        }, observation);
         self.canonical_time += start.elapsed();
         linked
     }
@@ -1044,7 +1057,7 @@ impl Local {
     {
         let mut instruction_starts = None;
         loop {
-            let linked = self.link(&input.image, input.observe_terminators)?;
+            let linked = self.link(&input.image, input.observation)?;
             let mut round = Round::default();
             let mut analysis = None;
             let mut definitions = None;
@@ -1312,7 +1325,7 @@ impl Local {
             }
             // Remove proven-dead residual arms only after the explored graph has
             // stabilized. New local backedges can otherwise invalidate earlier facts.
-            return self.link(&input.image, input.observe_terminators);
+            return self.link(&input.image, input.observation);
         }
     }
 

@@ -47,12 +47,20 @@ pub struct Memory {
     pub writable: bool,
 }
 
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Debug)]
 pub struct Observation {
     pub entry: u64,
     pub site: Option<u64>,
     pub reg_ranges: BTreeMap<String, [u64; 2]>,
     pub non_null_regs: BTreeSet<String>,
+    payload: Box<str>,
+}
+
+impl Observation {
+    /// The original observation record, without normalizing its addresses or spelling.
+    pub fn payload(&self) -> Result<serde_json::Value, String> {
+        serde_json::from_str(&self.payload).map_err(|error| error.to_string())
+    }
 }
 
 #[derive(Debug)]
@@ -65,7 +73,8 @@ pub struct Trace {
     pub edges: BTreeMap<u64, BTreeMap<Edge, u64>>,
     pub hits: BTreeMap<u64, u64>,
     pub snapshots: BTreeMap<String, Snapshot>,
-    pub observations: BTreeSet<Observation>,
+    /// Observation rows keyed by their zero-based index in the trace records.
+    pub observations: BTreeMap<usize, Observation>,
 }
 
 #[derive(Deserialize)]
@@ -124,7 +133,7 @@ fn record_array(text: &str) -> Option<&str> {
     None
 }
 
-fn document_records(mut input: &str, mut record: impl FnMut(Record) -> Result<(), String>) -> Result<(), String> {
+fn document_records(mut input: &str, mut record: impl FnMut(usize, &str, Record) -> Result<(), String>) -> Result<(), String> {
     for i in 0..=MAX_RECORDS {
         input = input.trim_start();
         if input.starts_with(']') { return Ok(()); }
@@ -133,7 +142,7 @@ fn document_records(mut input: &str, mut record: impl FnMut(Record) -> Result<()
         raw.next().ok_or("missing trace record")?.map_err(|e| e.to_string())?;
         let len = raw.byte_offset();
         if len > MAX_RECORD { return Err(format!("trace record {} exceeds record size cap", i + 1)); }
-        record(serde_json::from_str(&input[..len]).map_err(|e| e.to_string())?)?;
+        record(i, &input[..len], serde_json::from_str(&input[..len]).map_err(|e| e.to_string())?)?;
         let tail = input[len..].trim_start();
         if tail.starts_with(']') { return Ok(()); }
         input = tail.strip_prefix(',').ok_or("missing trace record separator")?;
@@ -200,14 +209,15 @@ impl Trace {
                 }
                 let error = |e| format!("trace line {}: {e}", line_no + 1);
                 let row = serde_json::from_str(line).map_err(|e| error(e.to_string()))?;
-                trace.push(row, &mut memory_left).map_err(error)?;
+                trace.push(i, line, row, &mut memory_left).map_err(error)?;
             }
             Ok(trace)
         } else {
             let Document { trace_version, image_sha1, module_base, truncated, .. } =
                 serde_json::from_str(text).map_err(|e| format!("invalid trace JSON or NDJSON header: {e}"))?;
             let mut trace = Self::new(Header { trace_version, image_sha1, module_base, truncated }, expected, image_base)?;
-            document_records(record_array(text).ok_or("trace records must be an array")?, |row| trace.push(row, &mut memory_left))?;
+            document_records(record_array(text).ok_or("trace records must be an array")?,
+                |i, raw, row| trace.push(i, raw, row, &mut memory_left))?;
             Ok(trace)
         }
     }
@@ -223,11 +233,11 @@ impl Trace {
         let module_base = header.module_base.get()?;
         let trace = Self { image_sha1: header.image_sha1.to_ascii_lowercase(), module_base, image_base: image_base.unwrap_or(module_base),
             truncated: header.truncated,
-            edges: BTreeMap::new(), hits: BTreeMap::new(), snapshots: BTreeMap::new(), observations: BTreeSet::new() };
+            edges: BTreeMap::new(), hits: BTreeMap::new(), snapshots: BTreeMap::new(), observations: BTreeMap::new() };
         Ok(trace)
     }
 
-    fn push(&mut self, row: Record, memory_left: &mut usize) -> Result<(), String> {
+    fn push(&mut self, index: usize, raw: &str, row: Record, memory_left: &mut usize) -> Result<(), String> {
         let (image, runtime) = (self.image_base, self.module_base);
         let addr = |rva: Address| -> Result<u64, String> {
             let rva = rva.get()?;
@@ -282,7 +292,10 @@ impl Trace {
                     if lo > hi { return Err("observation range has min > max".into()); }
                     ranges.insert(reg, [lo, hi]);
                 }
-                self.observations.insert(Observation { entry: addr(entry_rva)?, site: site_rva.map(addr).transpose()?, reg_ranges: ranges, non_null_regs });
+                self.observations.insert(index, Observation {
+                    entry: addr(entry_rva)?, site: site_rva.map(addr).transpose()?,
+                    reg_ranges: ranges, non_null_regs, payload: raw.into(),
+                });
             }
         }
         Ok(())

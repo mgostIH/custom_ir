@@ -1,4 +1,4 @@
-//! Newline-delimited MCP stdio transport for an already built index.
+//! Newline-delimited MCP stdio transport over startup-bound resources.
 use std::{collections::BTreeMap, fs, io::{self, BufRead, Write}};
 use std::path::Path;
 
@@ -12,7 +12,7 @@ use crate::eval;
 use crate::format::{Format as InspectFormat, IrFormat, TextFormat as Format};
 use crate::image_bytes::{self, Image, Options as ImageOptions};
 use crate::inspect::{bound as inspection, options::{Options as InspectOptions, View}, slice_view};
-use crate::{learn, opt, standalone};
+use crate::{challenge, guest, learn, opt, standalone, why};
 
 mod overlay;
 
@@ -20,17 +20,16 @@ pub(super) const USAGE: &str = "\
 Usage: custom-ir mcp [--index PATH [--cache PATH]] [(--pe|--elf|--real|--n64) PATH] [--max-output-bytes N]
                      [--project PATH] [--overlay PATH [--writable-overlay]] [--trace FILE]
 
-Serve one active, read-only index across MCP calls. Without --index, use
-open_index first. An explicit QIDX cache must match the source index.
+Serve one read-only index bound by --index. An explicit QIDX cache must match that index.
 read_image_bytes reads only the guest image loaded at startup, if supplied.
 eval_function, eval_call_sites, decompile_pseudo, export_ir, slice_function,
-specialize_function, learn_machine and check_* use only the startup-bound image.
-Call-site evaluation also requires a matching active index.
-Slice and specialization may consult only the index bound at startup, never an index opened by request.
+specialize_function, learn_machine, check_*, challenge_observation and explain_why use only startup-bound resources.
+The check tools also accept verified inline L1 IR in place of a function selector.
+Call-site evaluation requires a matching startup index.
 opt_ir and eval_ir accept verified inline L1 IR (up to 256 KiB) without an image
 or filesystem access. learn_machine accepts a bounded inline JSON contract;
 file-backed bodies are forbidden. These analysis tools accept no filesystem paths.
---project binds the inspection project and exact check receipts to a matched cartridge ELF and ROM at startup.
+--project binds the inspection project and exact check receipts to the startup image.
 Overlay tools write only with --overlay PATH and --writable-overlay at startup.
 Trace and snapshot reads use only --trace FILE from startup, bound to the guest image and index.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
@@ -85,48 +84,44 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     }
     let cap = cap.as_deref().map_or(Ok(DEFAULT_OUTPUT), str::parse::<usize>)
         .map_err(|_| "--max-output-bytes expects a nonnegative byte count")?.min(MAX_OUTPUT);
-    let image = image.load()?;
-    let elf = image.as_ref().map(eval::cartridge_elf).transpose()?.flatten();
-    let cartridge = match (image.as_ref(), elf.as_ref()) {
-        (Some(Image::Real { bytes, .. }), Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
-        _ => None,
-    };
+    let (image, source) = image.load_for_project(project.is_some())?;
     let project = project.as_deref().map(Path::new);
-    let mut project_data = None;
-    let receipts = if let Some(path) = project {
-        let (Some(Image::Real { bytes, .. }), Some(cartridge)) = (image.as_ref(), cartridge.as_ref()) else {
-            return Err("--project requires a startup --real directory with a matched ELF and ROM".into());
-        };
-        let loaded = Project::load(path)?;
-        let receipts = crate::check::bind_summaries(&loaded, cartridge, bytes)?;
-        // Check-only preconditions are valid for scoped checks, not body replacement.
-        let inspection = if loaded.summaries.iter().any(check_only_receipt) {
-            let mut eligible = loaded.clone();
-            eligible.summaries.retain(|receipt| !check_only_receipt(receipt));
-            std::borrow::Cow::Owned(eligible)
-        } else { std::borrow::Cow::Borrowed(&loaded) };
-        let proved = if inspection.summaries.is_empty() { Ok(ProvedBodies::default()) }
-            else { crate::inspect::prove_cartridge_bodies(&inspection, bytes, cartridge, &cartridge.function_catalog()) };
-        project_data = Some((loaded, proved));
-        Some(receipts)
-    } else { None };
-    let readonly = receipts.as_ref().map(|view| ir_passes::ReadOnlyImage::new(view.ranges.as_ref())).transpose()?;
-    let validated = match (&receipts, &readonly, image.as_ref()) {
-        (Some(view), Some(readonly), Some(Image::Real { bytes, .. })) =>
-            Some(ir_analysis::view::ValidatedSummaries::new(&view.bound, readonly, bytes)?),
-        _ => None,
+    let mut serve = |bound: Option<&BoundImage<'_, '_>>| {
+        let project_data = bound.and_then(|bound| bound.project_data.map(|loaded| {
+            let proved = if let (Image::Real { bytes, .. }, Some(cartridge)) = (bound.image, bound.cartridge) {
+                // Check-only preconditions are valid for scoped checks, not body replacement.
+                let inspection = if loaded.summaries.iter().any(check_only_receipt) {
+                    let mut eligible = loaded.clone();
+                    eligible.summaries.retain(|receipt| !check_only_receipt(receipt));
+                    std::borrow::Cow::Owned(eligible)
+                } else { std::borrow::Cow::Borrowed(loaded) };
+                if inspection.summaries.is_empty() { Ok(ProvedBodies::default()) }
+                else { crate::inspect::prove_cartridge_bodies(&inspection, bytes, cartridge, &cartridge.function_catalog()) }
+            } else { Ok(ProvedBodies::default()) };
+            (loaded, proved)
+        }));
+        let image = bound.map(|bound| bound.image);
+        let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
+        let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_bound(path, image,
+            active.as_ref().map(|a| a.session.header()))).transpose()?;
+        let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes).transpose()?;
+        let trace = trace.as_ref().zip(classes.as_ref()).map(|(trace, classes)| ir_report::pseudo::TracePresentation { trace, classes });
+        let mut overlay = overlay::State::open(overlay_path.as_ref().map(Into::into), writable_overlay, image,
+            active.as_ref().map(|active| &active.session))?;
+        serve_requests(&mut input, &mut out, &mut active, bound, project_data.as_ref(), &mut overlay, trace, cap)
     };
-    let bound = image.as_ref().map(|image| BoundImage {
-        image, cartridge: cartridge.as_ref(), receipts: validated.as_ref(), project,
-    });
-    let startup = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
-    let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_bound(path, image.as_ref(),
-        startup.as_ref().map(|a| a.session.header()))).transpose()?;
-    let classes = image.as_ref().filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes).transpose()?;
-    let trace = trace.as_ref().zip(classes.as_ref()).map(|(trace, classes)| ir_report::pseudo::TracePresentation { trace, classes });
-    let mut overlay = overlay::State::open(overlay_path.map(Into::into), writable_overlay, image.as_ref(),
-        startup.as_ref().map(|active| &active.session))?;
-    let mut indexes = Indexes { startup, opened: None };
+    match image.as_ref() {
+        Some(image) => guest::with_image(image, source, project, |bound| serve(Some(bound))),
+        None if project.is_some() => Err("--project requires a guest image bound at startup".into()),
+        None => serve(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_requests(mut input: impl BufRead, mut out: impl Write, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
+    project_data: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
+    trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
+) -> Result<(), String> {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -140,18 +135,13 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         } else if line.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(&line, &mut indexes, bound.as_ref(), project_data.as_ref(), &mut overlay, trace, cap)
+            respond(&line, active, bound, project_data, overlay, trace, cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
             out.write_all(b"\n").and_then(|()| out.flush()).map_err(|e| e.to_string())?;
         }
     }
-}
-
-struct Indexes {
-    startup: Option<Active>,
-    opened: Option<Active>,
 }
 
 fn check_only_receipt(receipt: &ir_analysis::project::VerifiedSummary) -> bool {
@@ -202,8 +192,8 @@ type InvalidParams = (i32, String);
 
 fn invalid(message: impl Into<String>) -> InvalidParams { (-32602, message.into()) }
 
-fn respond(line: &[u8], indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>,
-    project: Option<&(Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
+fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
+    project: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
 ) -> Option<Value> {
     let mut request: Value = match serde_json::from_slice(line) {
@@ -230,7 +220,7 @@ fn respond(line: &[u8], indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>
         "ping" | "tools/list" if !params.is_object() => Err(invalid("params must be an object")),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tools(overlay.writable())),
-        "tools/call" => call(params, indexes, bound, project, overlay, trace, cap),
+        "tools/call" => call(params, active, bound, project, overlay, trace, cap),
         _ => Err((-32601, "Method not found".into())),
     };
     Some(match result {
@@ -280,8 +270,6 @@ fn tools(writable: bool) -> Value {
     let ir = json!({"type": "string", "minLength": 1, "maxLength": standalone::MAX_INLINE_IR_BYTES,
         "description": "Verified L1 IR text, at most 262144 UTF-8 bytes."});
     let mut tools = vec![
-        tool("open_index", "Open or replace the active index, optionally with a validated QIDX cache.",
-            json!({"index_path": string, "cache_path": string}), &["index_path"]),
         tool("index_stats", "Report index statistics.", json!({}), &[]),
         tool("find_symbols", "Search raw and demangled function names and object names.",
             json!({"pattern": string, "json": {"type": "boolean"}}), &["pattern"]),
@@ -322,7 +310,7 @@ fn tools(writable: bool) -> Value {
                 "format": ir_format, "include_initial_data": boolean, "verbose": boolean,
                 "assume_default_mxcsr": boolean, "assume_aligned_loads": boolean}), &["regs"]),
         tool("opt_ir", "Optimize verified inline L1 IR without an image or disk access.",
-            json!({"ir": ir, "simplify": boolean, "cse": boolean, "saturate": boolean, "smt_prune": boolean,
+            json!({"ir": ir, "simplify": boolean, "cse": boolean, "saturate": boolean, "smt_prune": boolean, "validate": boolean,
                 "format": ir_format}), &["ir"]),
         tool("eval_ir", "Evaluate verified inline L1 IR in the standalone scratch-memory sandbox.",
             json!({"ir": ir, "abi": abi_schema(), "args": regs, "regs": regs, "buffers": buffers,
@@ -330,6 +318,18 @@ fn tools(writable: bool) -> Value {
         tool("learn_machine", "Learn a reset machine from the startup-bound image and a bounded inline contract; no bodies or paths.",
             json!({"contract": learn_schema(&literal, &regs), "assume_default_mxcsr": boolean,
                 "include_initial_data": boolean, "format": format}), &["contract"]),
+        function_tool("challenge_observation", "Check an observation at an exact instruction phase in the startup image.",
+            "target", json!({
+                "observation": observation_schema(),
+                "require_reachable": boolean, "format": format, "ram": boolean, "private_stack": boolean,
+                "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
+            }), &["observation"]),
+        function_tool("explain_why", "Explain a decision in the startup image, optionally using its startup project or index.",
+            "target", json!({
+                "kind": {"type": "string", "enum": ["guarded_return", "l3_projection", "smt_proof"]},
+                "site": string, "value": string, "format": format, "ram": boolean, "private_stack": boolean,
+                "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
+            }), &["kind"]),
     ];
     let limits = ir_sat::path::Limits::default();
     for (name, description) in [
@@ -338,8 +338,9 @@ fn tools(writable: bool) -> Value {
         ("check_assert", "Prove or refute a bit-vector formula: query is BLOCK:FORMULA."),
         ("check_depends_on", "Check dependence: query is BLOCK:OPERAND:INPUT."),
     ] {
-        tools.push(function_tool(name, description, "target", json!({
-            "query": string, "block": string,
+        let mut check = function_tool(name, &format!("{description} Alternatively pass inline IR instead of a function selector."), "target", json!({
+            "ir": ir, "query": string, "block": string,
+            "format": format, "require_reachable": boolean,
             "max_steps": count(MAX_CHECK_STEPS),
             "max_blocks": count(limits.max_blocks), "max_ops": count(limits.max_ops),
             "max_gates": count(limits.max_gates), "max_calls": count(limits.max_calls),
@@ -348,10 +349,26 @@ fn tools(writable: bool) -> Value {
             "inline_depth": {"type": "integer", "minimum": 0, "maximum": MAX_INLINE_DEPTH},
             "private_stack": boolean, "ram": boolean,
             "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
-        }), &["query"]));
+        }), &["query"]);
+        check["inputSchema"]["oneOf"].as_array_mut().expect("functional selectors").push(json!({"required":["ir"]}));
+        tools.push(check);
     }
     if writable { tools.extend(overlay::tools()); }
     json!({"tools": tools})
+}
+
+fn observation_schema() -> Value {
+    let text = |maximum| json!({"type": "string", "minLength": 1, "maxLength": maximum});
+    let pc = text(challenge::MAX_PC_BYTES);
+    let selected = |kind| json!({"type": "object", "additionalProperties": false,
+        "required": ["kind"], "oneOf": [{"required":["pc"]}, {"required":["record"]}],
+        "properties": {"kind": {"const": kind}, "pc": pc, "record": {"type": "integer", "minimum": 0}}});
+    json!({"oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["kind", "pc", "claim"],
+            "properties": {"kind": {"const": "inline"}, "pc": pc, "claim": text(challenge::MAX_CLAIM_BYTES),
+                "observed_value": text(challenge::MAX_VALUE_BYTES), "source": text(challenge::MAX_SOURCE_BYTES)}},
+        selected("trace"), selected("overlay")
+    ]})
 }
 
 fn abi_schema() -> Value { json!({"type": "string", "enum": ["sysv", "win64", "o32", "aapcs"]}) }
@@ -394,14 +411,6 @@ struct ToolCall {
 }
 
 fn empty_object() -> Value { json!({}) }
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Open {
-    index_path: String,
-    #[serde(default, deserialize_with = "present_string")]
-    cache_path: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -500,6 +509,8 @@ struct OptIr {
     saturate: bool,
     #[serde(default)]
     smt_prune: bool,
+    #[serde(default)]
+    validate: bool,
 }
 
 #[derive(Deserialize)]
@@ -568,13 +579,15 @@ fn inspect_options(name: &str, arguments: Value) -> Result<(String, InspectOptio
 }
 
 const MAX_INLINE_DEPTH: usize = 2;
-const MAX_CHECK_STEPS: usize = 8192;
+const MAX_CHECK_STEPS: usize = crate::check::DEFAULT_REPLAY_STEPS;
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Check {
     #[serde(default, alias = "selector", deserialize_with = "present_string")]
     target: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    ir: Option<String>,
     query: String,
     #[serde(default, deserialize_with = "present_string")]
     block: Option<String>,
@@ -586,6 +599,8 @@ struct Check {
     max_ticks: u64,
     max_table_bytes: usize,
     inline_depth: usize,
+    format: Format,
+    require_reachable: bool,
     private_stack: bool,
     ram: bool,
     assume_aligned_loads: bool,
@@ -595,10 +610,10 @@ struct Check {
 impl Default for Check {
     fn default() -> Self {
         let limits = ir_sat::path::Limits::default();
-        Self { target: None, query: String::new(), block: None, max_steps: MAX_CHECK_STEPS, max_blocks: limits.max_blocks,
+        Self { target: None, ir: None, query: String::new(), block: None, max_steps: MAX_CHECK_STEPS, max_blocks: limits.max_blocks,
             max_ops: limits.max_ops, max_gates: limits.max_gates, max_calls: limits.max_calls, max_ticks: limits.max_ticks,
             max_table_bytes: limits.max_table_cells, inline_depth: 0, private_stack: false, ram: false,
-            assume_aligned_loads: false, assume_default_mxcsr: false }
+            assume_aligned_loads: false, assume_default_mxcsr: false, format: Format::Json, require_reachable: false }
     }
 }
 
@@ -623,8 +638,51 @@ impl Check {
             replay_steps: self.max_steps,
             inline_depth: self.inline_depth, private_stack: self.private_stack, ordinary_ram: self.ram,
             aligned: self.assume_aligned_loads, mxcsr: self.assume_default_mxcsr,
+            require_reachable: self.require_reachable,
         })
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Challenge {
+    #[serde(alias = "selector")]
+    target: String,
+    observation: challenge::Observation,
+    #[serde(default)]
+    require_reachable: bool,
+    #[serde(default)]
+    format: Format,
+    #[serde(default)]
+    ram: bool,
+    #[serde(default)]
+    private_stack: bool,
+    #[serde(default)]
+    assume_aligned_loads: bool,
+    #[serde(default)]
+    assume_default_mxcsr: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Why {
+    #[serde(alias = "selector")]
+    target: String,
+    kind: String,
+    #[serde(default, deserialize_with = "present_string")]
+    site: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    value: Option<String>,
+    #[serde(default)]
+    format: Format,
+    #[serde(default)]
+    ram: bool,
+    #[serde(default)]
+    private_stack: bool,
+    #[serde(default)]
+    assume_aligned_loads: bool,
+    #[serde(default)]
+    assume_default_mxcsr: bool,
 }
 
 fn selector(target: &str) -> Result<(), InvalidParams> {
@@ -668,36 +726,18 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
     serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
 }
 
-fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>,
-    project: Option<&(Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
+fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
+    project: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let image = bound.map(|bound| bound.image);
     let ToolCall { name, arguments, .. } = parse(params)?;
-    let startup_only = matches!(name.as_str(), "slice_function" | "specialize_function");
-    let active = if startup_only || (name != "open_index" && indexes.opened.is_none()) {
-        &mut indexes.startup
-    } else {
-        &mut indexes.opened
-    };
     let mut out = Bounded::new(cap);
     let mut query = |option: &str, arg: Option<&str>, format: Format| {
         with_active(active, |active| active.session.query_with_trace(option, arg, &mut out, format == Format::Json,
             overlay.value.as_ref(), trace.map(|t| t.trace)))
     };
     let result = match name.as_str() {
-        "open_index" => {
-            let Open { index_path, cache_path } = parse(arguments)?;
-            Active::open(&index_path, cache_path.as_deref()).and_then(|next| {
-                overlay.check_index(&next.session)?;
-                if let Some(trace) = trace {
-                    trace.trace.check_image(&next.session.header().semantic_contract.sha1)?;
-                    image.ok_or("no startup-bound guest image")?.check_index(next.session.header())?;
-                }
-                *active = Some(next);
-                Ok(())
-            })
-        }
         "index_stats" | "index_scorecard" if arguments.as_object().is_none_or(|a| !a.is_empty()) =>
             return Err(invalid("tool takes no arguments")),
         "index_stats" => query("--stats", None, Format::Text),
@@ -755,7 +795,6 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
             let request: Check = parse(arguments)?;
             selector(&request.query)?;
             let settings = request.options()?;
-            let target = function_target(request.target)?;
             let flag = match name.as_str() {
                 "check_reach" => "--reach",
                 "check_bounds" => "--bounds",
@@ -769,15 +808,49 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
                 full = format!("{block}:{}", request.query);
                 &full
             } else { &request.query };
-            bound.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|bound|
-                bound.check(&mut out, &target, flag, query, settings).map(|_| ()))
+            if let Some(ir) = request.ir {
+                if request.target.is_some() || settings.private_stack || settings.mxcsr || settings.aligned || settings.inline_depth != 0 {
+                    return Err(invalid("inline IR cannot be combined with a function selector or guest contract flags"));
+                }
+                let parsed = standalone::inline(&ir).map_err(invalid)?;
+                crate::check::check_inline(&mut out, parsed, flag, query, settings, request.format).map(|_| ())
+            } else {
+                let target = function_target(request.target)?;
+                bound.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|bound|
+                    bound.check(&mut out, &target, flag, query, settings, request.format).map(|_| ()))
+            }
+        }
+        "challenge_observation" => {
+            let Challenge { target, observation, require_reachable, format, ram, private_stack,
+                assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr } = parse(arguments)?;
+            selector(&target)?;
+            let request = challenge::Request { observation, require_reachable };
+            request.validate().map_err(invalid)?;
+            let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
+            let evidence = challenge::Evidence { trace: trace.map(|t| t.trace), overlay: overlay.value.as_ref() };
+            bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
+                .and_then(|bound| challenge::bound(bound, &target, request, evidence, settings))
+                .and_then(|report| report.write(&mut out, format == Format::Json).map(|_| ()))
+        }
+        "explain_why" => {
+            let Why { target, kind, site, value, format, ram, private_stack,
+                assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr } = parse(arguments)?;
+            selector(&target)?;
+            if let Some(site) = &site { selector(site)?; }
+            if let Some(value) = &value { selector(value)?; }
+            let request = why::Request { kind: why::Kind::parse(&kind).map_err(invalid)?,
+                site: site.as_deref(), value: value.as_deref() };
+            let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
+            bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
+                .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), &target, request, settings))
+                .and_then(|report| why::write(&mut out, &report, format))
         }
         "decompile_pseudo" | "export_ir" | "slice_function" | "specialize_function" => {
             let (target, options) = inspect_options(&name, arguments)?;
             image.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|image| {
                 let proved = project.map(|(_, proved)| proved.as_ref()).transpose().map_err(Clone::clone)?;
                 let mut resources = inspection::Resources {
-                    index: None, project: project.map(|(project, _)| project), proved,
+                    index: None, project: project.map(|(project, _)| *project), proved,
                     overlay: overlay.value.as_ref(), trace,
                 };
                 let mut session = None;
@@ -798,9 +871,10 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
             })
         }
         "opt_ir" => {
-            let OptIr { ir, format, simplify, cse, saturate, smt_prune } = parse(arguments)?;
+            let OptIr { ir, format, simplify, cse, saturate, smt_prune, validate } = parse(arguments)?;
             let (function, _) = standalone::inline(&ir).map_err(invalid)?;
-            opt::write(&mut out, function, format, opt::Passes { simplify, cse, saturate, smt_prune })
+            opt::optimize(function, opt::Passes { simplify, cse, saturate, smt_prune }, validate)
+                .and_then(|optimized| optimized.write(&mut out, format)).map(|_| ())
         }
         "eval_ir" => {
             let request: eval::standalone_eval::IrRequest = parse(arguments)?;
@@ -838,9 +912,8 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
         out.extend(message.as_bytes());
     }
     let metadata = match name.as_str() {
-        "slice_function" | "specialize_function" => indexes.startup.as_ref(),
         "read_image_bytes" | "opt_ir" | "eval_ir" | "learn_machine" => None,
-        _ => indexes.opened.as_ref().or(indexes.startup.as_ref()),
+        _ => active.as_ref(),
     }.map(|active| HeaderMetadata::from(active.session.header()));
     let output = out.text();
     let text = serde_json::to_string(&ToolOutput {
@@ -850,7 +923,7 @@ fn call(params: Value, indexes: &mut Indexes, bound: Option<&BoundImage<'_, '_>>
 }
 
 fn with_active(active: &mut Option<Active>, f: impl FnOnce(&mut Active) -> Result<(), String>) -> Result<(), String> {
-    f(active.as_mut().ok_or("no active index; use open_index first")?)
+    f(active.as_mut().ok_or("no active index; use --index at startup")?)
 }
 
 #[derive(Serialize)]

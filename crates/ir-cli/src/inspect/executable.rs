@@ -123,6 +123,14 @@ pub(crate) fn elf_body_bytes<'a>(image: &elf::Executable, raw: &'a [u8], mapping
     file_body(raw, mappings, entry, len, actual)
 }
 
+pub(crate) fn pe_body_bytes<'a>(image: &pe::Executable, raw: &'a [u8], mappings: &[ImageMapping], entry: Address, len: u64) -> Result<&'a [u8], String> {
+    if image.functions.get(&entry).is_none_or(|&(_, size)| size != len) {
+        return Err(format!("receipt extent differs from the PE function at {entry:?}"));
+    }
+    let actual = image.code_bytes(entry, len).ok_or_else(|| format!("receipt extent is not executable at {entry:?}"))?;
+    file_body(raw, mappings, entry, len, actual)
+}
+
 fn bind_receipts<'a>(options: &mut Options, target: Target, raw: &'a [u8],
     fetch: impl Fn(Address, u64) -> Result<&'a [u8], String>,
 ) -> Result<(), String> {
@@ -329,13 +337,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             if leaf_enabled { image.track_leaf_boundaries(); }
             let readonly = image.readonly();
             let mappings = image.mappings();
-            bind_receipts(options, kind.target(), &bytes, |entry, len| {
-                if image.functions.get(&entry).is_none_or(|&(_, size)| size != len) {
-                    return Err(format!("receipt extent differs from the PE function at {entry:?}"));
-                }
-                let actual = image.code_bytes(entry, len).ok_or_else(|| format!("receipt extent is not executable at {entry:?}"))?;
-                file_body(&bytes, &mappings, entry, len, actual)
-            })?;
+            bind_receipts(options, kind.target(), &bytes, |entry, len| pe_body_bytes(&image, &bytes, &mappings, entry, len))?;
             let origin = image.origin(assume_mxcsr);
             let project = options.project.as_ref();
             let restricted;

@@ -20,6 +20,18 @@ pub(super) enum Point {
     ReturnWithout(Site),
 }
 
+impl Point {
+    pub(super) fn site(self) -> Site {
+        match self { Self::Before(site) | Self::Observe(site) | Self::ReturnWithout(site) => site }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Outputs<'a> {
+    pub operands: &'a [&'a Operand],
+    pub registers: &'a [(RegId, Width)],
+}
+
 pub(crate) struct Observation<'a, 'f, 'i> {
     pub scope: &'a Scope<'f, 'i>,
     pub executable: &'a Executable<'f>,
@@ -35,10 +47,12 @@ pub(crate) struct Observation<'a, 'f, 'i> {
 
 impl Observation<'_, '_, '_> {
     pub(crate) fn validate(&self, q: &Queries, model: &Model) -> Result<Witness, Unknown> {
-        self.validate_point(q, model, Point::Observe(self.site))
+        self.validate_point(q, model, Point::Observe(self.site), &[])
     }
 
-    pub(super) fn validate_point(&self, q: &Queries, model: &Model, point: Point) -> Result<Witness, Unknown> {
+    pub(super) fn validate_point(
+        &self, q: &Queries, model: &Model, point: Point, registers: &[(RegId, Width)],
+    ) -> Result<Witness, Unknown> {
         let mut witness = entry_witness(q, model, self.entry, self.inputs, self.memory, self.params, self.words)
             .map_err(Unknown::Replay)?;
         for &(address, byte) in self.ram_reads {
@@ -48,7 +62,7 @@ impl Observation<'_, '_, '_> {
             }
         }
         complete_stack(self.scope, &mut witness);
-        capture(self.scope, self.executable, point, self.operands, &mut witness, Completion::Host)
+        capture(self.scope, self.executable, point, Outputs { operands: self.operands, registers }, &mut witness, Completion::Host)
             .map_err(Unknown::Replay)?;
         Ok(witness)
     }
@@ -66,14 +80,14 @@ pub(crate) fn at(
     let completion = if complete_ram && (scope.ordinary_ram() || private_frame(scope).is_some()) {
         Completion::Ram
     } else { Completion::Registers };
-    capture(scope, executable, Point::Observe(site), outputs, witness, completion)
+    capture(scope, executable, Point::Observe(site), Outputs { operands: outputs, registers: &[] }, witness, completion)
 }
 
 /// Replay until an ordinary return, rejecting any visit to the observation.
 pub(crate) fn returns_without(
     scope: &Scope<'_, '_>, executable: &Executable<'_>, site: Site, witness: &mut Witness,
 ) -> Result<(), String> {
-    capture(scope, executable, Point::ReturnWithout(site), &[], witness, Completion::Registers)
+    capture(scope, executable, Point::ReturnWithout(site), Outputs::default(), witness, Completion::Registers)
 }
 
 enum Completion {
@@ -83,7 +97,7 @@ enum Completion {
 }
 
 fn capture(
-    scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: &[&Operand], witness: &mut Witness,
+    scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: Outputs<'_>, witness: &mut Witness,
     completion: Completion,
 ) -> Result<(), String> {
     let mut registers = BTreeMap::new();
@@ -105,10 +119,10 @@ fn capture(
 }
 
 fn check_point(
-    scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: &[&Operand], witness: &Witness,
+    scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: Outputs<'_>, witness: &Witness,
     initial: Initial<'_>,
 ) -> Result<(), String> {
-    let (Point::Before(site) | Point::Observe(site) | Point::ReturnWithout(site)) = point;
+    let site = point.site();
     let ignore_havoc = scope.receipt_projection && !matches!(point, Point::ReturnWithout(_));
     let actual = observe(scope, executable, point, outputs, witness, initial, ignore_havoc)?;
     if actual != witness.values {
@@ -140,7 +154,7 @@ pub(crate) fn complete_stack(scope: &Scope<'_, '_>, witness: &mut Witness) {
 
 /// One concrete attempt, not a proof by testing. Never resume unknown calls.
 pub(super) fn sample(
-    scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: &[&Operand], seed: u64, fill: u8,
+    scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: Outputs<'_>, seed: u64, fill: u8,
 ) -> Option<Witness> {
     let f = scope.function();
     let mut w = Witness { params: f.params.iter().map(|p| Bits::from_u64(p.width, seed)).collect(), ..Witness::default() };
@@ -149,6 +163,9 @@ pub(super) fn sample(
         if let ir_core::ast::Op::ReadReg(reg, width) = inst.op {
             w.registers.entry(reg).or_insert_with(|| Bits::from_u64(width, seed));
         }
+    }
+    for &(reg, width) in outputs.registers {
+        w.registers.entry(reg).or_insert_with(|| Bits::from_u64(width, seed));
     }
     let mut initialized = BTreeMap::new();
     let initial = if scope.ordinary_ram() || private_frame(scope).is_some() {
@@ -173,11 +190,11 @@ enum Initial<'a> {
 }
 
 fn observe(
-    scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: &[&Operand],
+    scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: Outputs<'_>,
     witness: &Witness, initial: Initial<'_>,
     ignore_havoc: bool,
 ) -> Result<Vec<Bits>, String> {
-    let (Point::Before(site) | Point::Observe(site) | Point::ReturnWithout(site)) = point;
+    let site = point.site();
     let avoid = matches!(point, Point::ReturnWithout(_));
     let inputs: HashMap<_, _> = witness.inputs.iter().map(|reply| (reply.site, reply)).collect();
     if inputs.len() != witness.inputs.len() {
@@ -225,7 +242,8 @@ fn observe(
         let mut expected = None;
         if reached {
             if avoid { return Err(format!("replay reached the observation at {site:?} instead of bypassing it")); }
-            for output in outputs { observed.push(value(&machine, output)?.clone()); }
+            for output in outputs.operands { observed.push(value(&machine, output)?.clone()); }
+            for &(reg, width) in outputs.registers { observed.push(host.register(reg, width)?); }
             if matches!(point, Point::Before(_)) { return Ok(observed); }
             match site {
                 Site::Inst(..) => host.accept_sink = true,
@@ -356,6 +374,20 @@ struct Host<'a, 'i> {
 }
 
 impl Host<'_, '_> {
+    fn register(&mut self, id: RegId, width: Width) -> Result<Bits, String> {
+        let value = if let Some(value) = self.registers.get(&id).or_else(|| self.witness.registers.get(&id)) {
+            value
+        } else if let Initial::Complete { registers, .. } = &mut self.initial {
+            registers.entry(id).or_insert_with(|| Bits::from_u64(width, 0))
+        } else {
+            return Err(format!("unrecorded replay register {}", id.0));
+        };
+        if value.width() != width {
+            return Err(format!("wrong width for replay register {}", id.0));
+        }
+        Ok(value.clone())
+    }
+
     fn immutable_byte(&self, address: u64) -> Option<u8> {
         let ranges = self.readonly.ranges();
         let index = ranges.partition_point(|&(base, _)| base <= address).checked_sub(1)?;
@@ -452,19 +484,7 @@ impl MachineEnv for Host<'_, '_> {
 
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         Ok(match event {
-            Event::ReadReg(id, width) => {
-                let value = if let Some(value) = self.registers.get(&id).or_else(|| self.witness.registers.get(&id)) {
-                    value
-                } else if let Initial::Complete { registers, .. } = &mut self.initial {
-                    registers.entry(id).or_insert_with(|| Bits::from_u64(width, 0))
-                } else {
-                    return Err(format!("unrecorded replay register {}", id.0));
-                };
-                if value.width() != width {
-                    return Err(format!("wrong width for replay register {}", id.0));
-                }
-                Some(value.clone())
-            }
+            Event::ReadReg(id, width) => Some(self.register(id, width)?),
             Event::WriteReg(id, value) => {
                 self.registers.insert(id, value.clone());
                 None

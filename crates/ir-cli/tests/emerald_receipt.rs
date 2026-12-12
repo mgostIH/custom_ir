@@ -281,6 +281,29 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
         "--export-summary", path(&receipts)])?;
     assert!(proof.contains("termination proved") && proof.contains("Guarded postcondition"), "{proof}");
     println!("{proof}");
+    let why = |symbol| -> Result<Value> {
+        let run = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args([
+            "why", "--kind", "guarded-return", "--real", path(&checkout), "--symbol", symbol,
+            "--project", path(&receipts), "--format", "json",
+        ]).output()?;
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        Ok(serde_json::from_slice(&run.stdout)?)
+    };
+    let nature = why("GetNatureFromPersonality")?;
+    let nature = nature["observations"].as_array().and_then(|rows| rows.iter().find(|r| r["callee"] == "__umodsi3"))
+        .ok_or("missing nature guarded receipt")?;
+    assert_eq!(nature["entry_divisor_min"], 4, "{nature}");
+    assert_eq!(nature["caller_divisor_facts"]["unsigned"], json!([25,25]), "{nature}");
+    assert_eq!(nature["discharge"], "discharged", "{nature}");
+    assert_eq!(nature["guarded_result_outer_unsigned"], json!([0,24]), "{nature}");
+    assert_eq!(nature["receipt"]["verification"]["kind"], "exact_inductive", "{nature}");
+    let random = why("ScrCmd_random")?;
+    let random = random["observations"].as_array().and_then(|rows| rows.iter().find(|r| r["callee"] == "__umodsi3"))
+        .ok_or("missing random guarded receipt")?;
+    assert_eq!(random["zero_divisor"], "may_be_zero", "{random}");
+    assert_eq!(random["discharge"], "not_discharged", "{random}");
+    assert!(random["guarded_result_outer_unsigned"].is_null(), "{random}");
+    println!("Emerald why nature: {nature}\nEmerald why random: {random}");
     let result = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args([
         "check", "--real", "--checkout", path(&checkout), "--symbol", "GetNatureFromPersonality",
         "--project", path(&receipts), "--bounds", "return:r0", "--format", "json",

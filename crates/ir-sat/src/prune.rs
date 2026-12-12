@@ -60,6 +60,12 @@ impl Proofs<'_, '_> {
     pub fn changes_cfg(&self) -> bool { !self.branches.is_empty() }
     pub fn has_constants(&self) -> bool { !self.constants.is_empty() }
 
+    /// Original branch terminators and the proved surviving condition values.
+    /// This does not claim that the rejected target is unreachable by other edges.
+    pub fn branch_decisions(&self) -> impl Iterator<Item = (BlockId, bool)> + '_ {
+        self.branches.iter().copied()
+    }
+
     fn check_subject(
         &self, function: &Function, provenance: &Provenance, contract: Contract<'_, '_>,
     ) -> Result<(), String> {
@@ -170,6 +176,20 @@ fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<Option<B
 pub fn plan<'i, 'abi>(
     scope: &Scope<'_, 'i>, provenance: &Provenance, abi: &'abi Abi<'abi>, sites: usize, context: Option<ContextId>,
 ) -> Result<Proofs<'i, 'abi>, String> {
+    plan_selected(scope, provenance, abi, sites, context, None)
+}
+
+/// Explain a particular branch under the same admission and proof rules as `plan`.
+pub fn plan_branch<'i, 'abi>(
+    scope: &Scope<'_, 'i>, provenance: &Provenance, abi: &'abi Abi<'abi>, context: Option<ContextId>, at: BlockId,
+) -> Result<Proofs<'i, 'abi>, String> {
+    plan_selected(scope, provenance, abi, 1, context, Some(at))
+}
+
+fn plan_selected<'i, 'abi>(
+    scope: &Scope<'_, 'i>, provenance: &Provenance, abi: &'abi Abi<'abi>, sites: usize, context: Option<ContextId>,
+    branch: Option<BlockId>,
+) -> Result<Proofs<'i, 'abi>, String> {
     if scope.guarded_calls.is_some() || scope.receipt_projection {
         return Err("pruning does not admit scoped call relations or receipt-only projections".into());
     }
@@ -207,6 +227,7 @@ pub fn plan<'i, 'abi>(
     for (n, b) in f.blocks.iter().enumerate() {
         let at = BlockId(n as u32);
         if !scope.facts().reachable(at) { continue; }
+        if branch.is_some_and(|selected| selected != at || !matches!(b.term, Term::BranchIf { .. })) { continue; }
         match &b.term {
             Term::BranchIf { cond, .. } if remaining > 0 && matches!(cond, Operand::Value(id) if !syntactic_constants.contains(id)) => {
                 remaining -= 1;
@@ -230,6 +251,7 @@ pub fn plan<'i, 'abi>(
         }
         if remaining == 0 { return Ok(proofs); }
     }
+    if branch.is_some() { return Ok(proofs); }
     for (n, b) in f.blocks.iter().enumerate() {
         let at = BlockId(n as u32);
         for (i, inst) in b.insts.iter().enumerate().filter(|(_, inst)| inst.op.is_total_pure()) {
@@ -277,6 +299,10 @@ mod tests {
         let source = Address { context: arch_gba::ARM, pc: 0x1000 };
         let src = Provenance::from([(site, Arc::from([SourceInst { address: source, bytes: Box::new([0x10]) }]))]);
         let proof = || plan(&scope, &src, abi, 8, None);
+        let selected = plan_branch(&scope, &src, abi, None, BlockId(0))?;
+        assert_eq!(selected.branch_decisions().collect::<Vec<_>>(), vec![(BlockId(0), false)]);
+        assert!(!selected.has_constants());
+        assert!(!plan_branch(&scope, &src, abi, None, BlockId(1))?.changes_cfg());
         let mut applied_src = src.clone();
         let mut different = Function { name: "other".into(), ..f.clone() };
         assert!(proof()?.apply(&mut different, &mut applied_src, contract).is_err());

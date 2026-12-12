@@ -1424,7 +1424,7 @@ fn check_project_validates_and_applies_receipts_at_declared_entries() -> Result<
     assert_eq!(applications.len(), 1, "{result}");
     assert_eq!(applications[0]["entry"], serde_json::to_value(entry)?);
     assert_eq!(result["view"], "summary_l1", "{result}");
-    assert_eq!(result["contract"]["callee_summary"], dir.path(), "{result}");
+    assert_eq!(result["contract"]["callee_summary"], true, "{result}");
     let text = String::from_utf8(custom_ir(&args)?)?;
     assert!(text.contains("callee summaries: 1 applied, 0 calls kept") && !text.contains("calls stay calls"), "{text}");
 
@@ -1738,7 +1738,7 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
             assert!(outcome.status.success(), "{report}");
             assert_eq!(report["guarded_receipt_calls"].as_array().ok_or("missing guarded calls")?.len(), 1, "{report}");
             assert_eq!(report["view"], "summary_l1", "{report}");
-            assert_eq!(report["contract"]["callee_summary"], json!(project), "{report}");
+            assert_eq!(report["contract"]["callee_summary"], true, "{report}");
             let header = report["report"].as_str().ok_or("missing text report")?;
             assert!(header.contains("guarded receipt postconditions: 1") && !header.contains("calls stay calls"), "{header}");
             let upper = report["observations"][0]["outer"]["unsigned"][1].as_u64().ok_or("missing bound")?;

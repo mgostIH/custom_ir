@@ -54,10 +54,6 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
     optimize(f, passes, seen.contains("--validate"))?.write(out, format)
 }
 
-pub(super) fn write(out: &mut impl Write, f: Function, format: Format, passes: Passes) -> Result<(), String> {
-    optimize(f, passes, false)?.write(out, format)?.into_result()
-}
-
 pub(super) enum Outcome {
     Optimized,
     Refuted(&'static str),

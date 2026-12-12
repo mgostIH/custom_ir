@@ -62,6 +62,8 @@ pub enum Seed<'a> {
     EntryRegister(RegId),
     /// Register state before the block terminator (not after a call).
     RegisterAtExit(BlockId, RegId),
+    /// Register state before the effect of this instruction or terminator.
+    RegisterBefore(Site, RegId),
 }
 
 /// The nodes reached in the requested direction, projected to public IR locations and inputs.
@@ -138,7 +140,7 @@ pub struct SliceGraph {
     values: HashMap<ValueId, NodeId>,
     blocks: Vec<BlockNodes>,
     register_inputs: HashMap<RegId, NodeId>,
-    exit_registers: HashMap<(BlockId, RegId), NodeId>,
+    observed_registers: HashMap<(Site, RegId), NodeId>,
 }
 
 impl SliceGraph {
@@ -161,6 +163,13 @@ impl SliceGraph {
         max_work: usize,
     ) -> Result<Self, String> {
         Builder::build(f, policy, &[], Budget(max_work))
+    }
+
+    /// Include additional observation roots in a caller-bounded graph.
+    pub fn build_bounded_with_seeds(
+        f: &Function, policy: MemoryPolicy<'_>, seeds: &[Seed<'_>], max_work: usize,
+    ) -> Result<Self, String> {
+        Builder::build(f, policy, seeds, Budget(max_work))
     }
 
     /// Include additional register roots in the bounded graph. Other seeds need no preparation.
@@ -224,7 +233,8 @@ impl SliceGraph {
             Seed::Operand(Operand::Value(id)) => self.values.get(id).copied(),
             Seed::TransferTarget(block) => self.blocks.get(block.0 as usize).and_then(|b| b.target),
             Seed::EntryRegister(reg) => self.register_inputs.get(&reg).copied(),
-            Seed::RegisterAtExit(block, reg) => self.exit_registers.get(&(block, reg)).copied(),
+            Seed::RegisterAtExit(block, reg) => self.observed_registers.get(&(Site::Term(block), reg)).copied(),
+            Seed::RegisterBefore(site, reg) => self.observed_registers.get(&(site, reg)).copied(),
             Seed::BranchCondition(block) => self
                 .blocks
                 .get(block.0 as usize)
@@ -544,7 +554,7 @@ impl Builder {
                 values: HashMap::new(),
                 blocks: Vec::with_capacity(f.blocks.len()),
                 register_inputs: HashMap::new(),
-                exit_registers: HashMap::new(),
+                observed_registers: HashMap::new(),
             },
             budget,
             writes: HashMap::new(),
@@ -602,7 +612,7 @@ impl Builder {
             });
         }
         regs.extend(seeds.iter().filter_map(|seed| match seed {
-            Seed::EntryRegister(reg) | Seed::RegisterAtExit(_, reg) => Some(*reg),
+            Seed::EntryRegister(reg) | Seed::RegisterAtExit(_, reg) | Seed::RegisterBefore(_, reg) => Some(*reg),
             Seed::Value(_) | Seed::Operand(_) | Seed::BranchCondition(_) | Seed::Site(_)
             | Seed::TransferTarget(_) => None,
         }));
@@ -756,14 +766,8 @@ impl Builder {
                     let input = b.input(Cell::Reg(reg))?;
                     b.graph.register_inputs.insert(reg, input);
                 }
-                Seed::RegisterAtExit(block, reg) => {
-                    let index = block.0 as usize;
-                    let body = f.blocks.get(index).ok_or("register seed names an unknown block")?;
-                    let state = b.node(Label::Site(Site::Term(block), SiteKind::Plain))?;
-                    b.observe(state, index, body.insts.len(), Cell::Reg(reg))?;
-                    b.edge(state, b.graph.blocks[index].control)?;
-                    b.graph.exit_registers.insert((block, reg), state);
-                }
+                Seed::RegisterAtExit(block, reg) => b.observe_register(f, Site::Term(block), reg)?,
+                Seed::RegisterBefore(site, reg) => b.observe_register(f, site, reg)?,
                 Seed::Value(_) | Seed::Operand(_) | Seed::BranchCondition(_) | Seed::Site(_)
                 | Seed::TransferTarget(_) => {}
             }
@@ -910,6 +914,21 @@ impl Builder {
     ) -> Result<(), String> {
         let dep = self.reaching(block, point, cell)?;
         self.edge(node, dep)
+    }
+
+    fn observe_register(&mut self, f: &Function, site: Site, reg: RegId) -> Result<(), String> {
+        let block = match site { Site::Inst(block, _) | Site::Term(block) => block.0 as usize };
+        let body = f.blocks.get(block).ok_or("register seed names an unknown block")?;
+        let point = match site {
+            Site::Inst(_, i) if i < body.insts.len() => i,
+            Site::Inst(..) => return Err("register seed names an unknown instruction".into()),
+            Site::Term(_) => body.insts.len(),
+        };
+        let state = self.node(Label::Site(site, SiteKind::Plain))?;
+        self.observe(state, block, point, Cell::Reg(reg))?;
+        self.edge(state, self.graph.blocks[block].control)?;
+        self.graph.observed_registers.insert((site, reg), state);
+        Ok(())
     }
 
     fn opaque(

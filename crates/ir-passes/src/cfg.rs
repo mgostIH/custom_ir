@@ -58,10 +58,28 @@ pub fn link_with_sources(
     units: &BTreeMap<Address, Lifted>,
     link_static: impl Fn(Address, BlockId) -> bool,
 ) -> Result<(Function, Provenance, BlockSources), String> {
+    link_sources(entry, units, link_static, super::readonly::tracked_event)
+}
+
+/// Preserve all effect locations, including reads and writes of the register bank.
+pub fn link_with_phase_sources(
+    entry: Address,
+    units: &BTreeMap<Address, Lifted>,
+    link_static: impl Fn(Address, BlockId) -> bool,
+) -> Result<(Function, Provenance, BlockSources), String> {
+    link_sources(entry, units, link_static, |op| !op.is_total_pure())
+}
+
+fn link_sources(
+    entry: Address,
+    units: &BTreeMap<Address, Lifted>,
+    link_static: impl Fn(Address, BlockId) -> bool,
+    keep: impl Fn(&Op) -> bool,
+) -> Result<(Function, Provenance, BlockSources), String> {
     let mut provenance = Provenance::new();
     let mut sources = Vec::new();
     let function = link_impl(entry, units, link_static, |window, start| {
-        record_provenance(&mut provenance, window, start, super::readonly::tracked_event);
+        record_provenance(&mut provenance, window, start, &keep);
         sources.extend(
             window
                 .blocks
