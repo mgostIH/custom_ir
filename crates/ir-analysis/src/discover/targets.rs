@@ -84,8 +84,8 @@ impl Values {
         self.depth_limited |= rhs.depth_limited;
     }
 
-    fn can_fallback_to_slice(&self) -> bool {
-        !self.exhaustive && !self.depends_on_memory && !self.depth_limited
+    fn can_fallback_to_slice(&self, product_over_budget: bool) -> bool {
+        (!self.exhaustive || product_over_budget) && !self.depends_on_memory && !self.depth_limited
     }
 
     fn cases(&self, boolean: bool) -> impl Iterator<Item = Candidate> + '_ {
@@ -694,7 +694,7 @@ impl<'f> Query<'_, 'f, '_> {
         };
         // A cap on whole words need not limit a pure slice. Use the
         // result fact in this scope, but keep unresolved loads and hard limits.
-        let sliced = if computed.can_fallback_to_slice()
+        let sliced = if computed.can_fallback_to_slice(false)
             && self.budget != 0 && let (Some(fact), Some(slice)) = (fact, distinct)
         {
             let sliced = self.enumerate_slice(fact, slice);
@@ -793,10 +793,11 @@ impl<'f> Query<'_, 'f, '_> {
                 }
                 let inputs = &inputs[..inst.args.len()];
                 if inputs.iter().all(|arg| arg.as_ref().is_some_and(|v| !v.values.is_empty())) {
-                    // An incomplete product cannot close the whole-word domain.
-                    // Try a bounded slice after checking every operand for memory and depth limits.
-                    if out.can_fallback_to_slice()
-                        && let Some((fact, slice)) = constraint.bound.zip(constraint.distinct)
+                    // Try a bounded slice before spending the budget on an incomplete product.
+                    if let Some((fact, slice)) = constraint.bound.zip(constraint.distinct)
+                        && out.can_fallback_to_slice(inputs.iter().flatten().fold(1_usize, |work, arg| {
+                            work.saturating_mul(arg.values.len())
+                        }) > self.budget)
                         && let Some((lo, hi)) = slice.bound.unsigned()
                         && hi - lo < MAX_CELLS.min(self.budget) as u64
                     {
@@ -1227,6 +1228,25 @@ mod tests {
             %b: bv12 = zext[bv12] %y
             %sum: bv12 = add %a, %b
             %part: bv2 = extract[10, bv2] %sum
+            %valid: bv1 = ule 2:bv2, %part
+            br_if %valid, dispatch, stop
+        dispatch:
+            %target: bv32 = zext[bv32] %part
+            indirect_jump 0:bv32, %target
+        stop:
+            ret
+        }";
+        complete(query(text, &[]), &[(0, 2), (0, 3)]);
+    }
+
+    #[test]
+    fn dispatch_bounds_a_slice_when_the_product_exceeds_budget() {
+        let text = "fn @f(%x: bv10, %y: bv10) -> () {
+        entry:
+            %a: bv12 = zext[bv12] %x
+            %b: bv12 = zext[bv12] %y
+            %sum: bv12 = add %a, %b
+            %part: bv2 = extract[9, bv2] %sum
             %valid: bv1 = ule 2:bv2, %part
             br_if %valid, dispatch, stop
         dispatch:
