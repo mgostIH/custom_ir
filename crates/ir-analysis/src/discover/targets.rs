@@ -1,4 +1,4 @@
-use std::{collections::{BTreeSet, HashMap}, rc::Rc};
+use std::{collections::{BTreeSet, HashMap, HashSet}, rc::Rc};
 
 use ir_core::{ast::*, provenance::Address};
 use ir_passes::ReadOnlyImage;
@@ -48,28 +48,57 @@ impl Values {
 struct Definition<'a> {
     width: Width,
     producer: Option<(&'a Inst, usize)>,
+    param: Option<(BlockId, usize)>,
 }
 
-pub(super) struct Definitions<'a>(HashMap<ValueId, Definition<'a>>);
+#[derive(Clone, Copy)]
+struct Incoming<'a> {
+    from: BlockId,
+    index: usize,
+    edge: &'a Edge,
+    condition: Option<(ValueId, u64)>,
+}
+
+pub(super) struct Definitions<'a> {
+    function: &'a Function,
+    values: HashMap<ValueId, Definition<'a>>,
+    incoming: Vec<Vec<Incoming<'a>>>,
+}
 
 impl<'a> Definitions<'a> {
     pub(super) fn new(f: &'a Function) -> Self {
-        let mut defs = HashMap::new();
-        for p in f.params.iter().chain(f.blocks.iter().flat_map(|b| &b.params)) {
-            defs.insert(p.id, Definition { width: p.width, producer: None });
+        let mut values = HashMap::new();
+        let mut incoming = vec![Vec::new(); f.blocks.len()];
+        for p in &f.params {
+            values.insert(p.id, Definition { width: p.width, producer: None, param: None });
         }
-        for i in f.blocks.iter().flat_map(|b| &b.insts) {
-            for (index, p) in i.results.iter().enumerate() {
-                defs.insert(p.id, Definition { width: p.width, producer: Some((i, index)) });
+        for (index, block) in f.blocks.iter().enumerate() {
+            let from = BlockId(index as u32);
+            for (index, p) in block.params.iter().enumerate() {
+                values.insert(p.id, Definition { width: p.width, producer: None, param: Some((from, index)) });
+            }
+            for inst in &block.insts {
+                for (index, p) in inst.results.iter().enumerate() {
+                    values.insert(p.id, Definition { width: p.width, producer: Some((inst, index)), param: None });
+                }
+            }
+            for (index, edge) in block.term.edges().enumerate() {
+                if f.blocks[edge.block.0 as usize].params.is_empty() { continue; }
+                let condition = if let Term::BranchIf { cond: Operand::Value(id), .. } = &block.term {
+                    Some((*id, u64::from(index == 0)))
+                } else {
+                    None
+                };
+                incoming[edge.block.0 as usize].push(Incoming { from, index, edge, condition });
             }
         }
-        Self(defs)
+        Self { function: f, values, incoming }
     }
 
     pub(super) fn width(&self, operand: &Operand) -> Width {
         match operand {
             Operand::Imm(bits) => bits.width(),
-            Operand::Value(id) => self.0[id].width,
+            Operand::Value(id) => self.values[id].width,
         }
     }
 
@@ -82,43 +111,15 @@ impl<'a> Definitions<'a> {
         target: &Operand,
         table_extent: Option<(ValueId, u64, u64)>,
     ) -> TargetSet {
-        let mut query = Query {
-            facts, block, image, defs: self, memo: HashMap::new(), budget: MAX_WORK,
-            results: Vec::new(), table_extent,
-        };
-        let context = query.eval(context, 0, Projection::Target);
-        if context.values.is_empty() || context.values.len() > MAX_CONTEXTS {
-            return TargetSet {
-                missing_memory: context.missing_memory,
-                truncated: context.truncated || context.values.len() > MAX_CONTEXTS,
-                ..TargetSet::default()
-            };
-        }
-        let target = query.eval(target, 0, Projection::Target);
-        let mut out = TargetSet {
-            exhaustive: context.exhaustive && target.exhaustive,
-            missing_memory: context.missing_memory || target.missing_memory,
-            truncated: context.truncated || target.truncated,
-            ..TargetSet::default()
-        };
-        for &ctx in &context.values {
-            // The IR verifier checks context width independently of pointer width.
-            let context = ContextId(ctx as u32);
-            for &pc in &target.values {
-                if out.targets.len() == MAX_CELLS {
-                    out.exhaustive = false;
-                    out.truncated = true;
-                    return out;
-                }
-                out.targets.insert(Address { context, pc });
-            }
-        }
-        out
+        Query {
+            facts, image, defs: self, memo: HashMap::new(), budget: MAX_WORK,
+            next_case: 0, results: Vec::new(), table_extent,
+        }.targets(block, context, target)
     }
 
     fn producer(&self, operand: &Operand) -> Option<&'a Inst> {
         let Operand::Value(id) = operand else { return None };
-        let (inst, result) = self.0.get(id)?.producer?;
+        let (inst, result) = self.values.get(id)?.producer?;
         (result == 0).then_some(inst)
     }
 
@@ -214,47 +215,308 @@ enum Projection {
     LoadAddress,
 }
 
+#[derive(Clone, Copy)]
+enum Choice<'f> {
+    Value(ValueId, u64),
+    Incoming(BlockId, Incoming<'f>),
+}
+
+#[derive(Clone, Copy)]
+struct Assumption<'s, 'f> {
+    choice: Choice<'f>,
+    prior: Option<&'s Self>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum ScopeKey {
+    Plain(BlockId),
+    Edge(BlockId, usize),
+    Case(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Scope<'s, 'f> {
+    block: BlockId,
+    key: ScopeKey,
+    assumptions: Option<&'s Assumption<'s, 'f>>,
+}
+
+impl<'s, 'f> Scope<'s, 'f> {
+    fn binding(self, id: ValueId, param: Option<(BlockId, usize)>) -> Option<Choice<'f>> {
+        std::iter::successors(self.assumptions, |frame| frame.prior).map(|frame| frame.choice)
+            .find(|choice| match *choice {
+                Choice::Value(source, _) => source == id,
+                Choice::Incoming(at, _) => param.is_some_and(|(block, _)| block == at),
+            })
+    }
+}
+
+enum Split {
+    Incoming(BlockId),
+    Value(ValueId, Rc<Values>),
+}
+
+struct Pairs {
+    out: TargetSet,
+    contexts: BTreeSet<ContextId>,
+}
+
+impl Pairs {
+    fn new() -> Self {
+        Self { out: TargetSet { exhaustive: true, ..TargetSet::default() }, contexts: BTreeSet::new() }
+    }
+
+    fn merge_status(&mut self, values: &Values) {
+        self.out.exhaustive &= values.exhaustive;
+        self.out.missing_memory |= values.missing_memory;
+        self.out.truncated |= values.truncated;
+    }
+
+    fn truncate(&mut self) {
+        self.out.exhaustive = false;
+        self.out.truncated = true;
+    }
+}
+
 struct Query<'a, 'f, 'i> {
     facts: &'a ValueAnalysis,
-    block: BlockId,
     image: &'a ReadOnlyImage<'i>,
     defs: &'a Definitions<'f>,
-    memo: HashMap<(ValueId, Projection), Rc<Values>>,
+    memo: HashMap<(ScopeKey, ValueId, Projection), Rc<Values>>,
+    next_case: usize,
     budget: usize,
     results: Vec<AbsVal>,
     table_extent: Option<(ValueId, u64, u64)>,
 }
 
-impl Query<'_, '_, '_> {
-    fn eval(&mut self, operand: &Operand, depth: usize, projection: Projection) -> Rc<Values> {
+impl<'f> Query<'_, 'f, '_> {
+    fn targets(&mut self, block: BlockId, context: &Operand, target: &Operand) -> TargetSet {
+        let scope = Scope { block, key: ScopeKey::Plain(block), assumptions: None };
+        let mut pairs = Pairs::new();
+        self.partition(scope, context, target, 0, &mut pairs);
+        pairs.out
+    }
+
+    fn partition(&mut self, scope: Scope<'_, 'f>, context: &Operand, target: &Operand, level: usize, pairs: &mut Pairs) -> bool {
+        let split = (level < MAX_DEPTH).then(|| self.split(scope, context, target)).flatten();
+        match split {
+            Some(Split::Value(id, values)) => {
+                pairs.merge_status(&values);
+                for &value in &values.values {
+                    if !self.branch(scope, Choice::Value(id, value), context, target, level, pairs) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Some(Split::Incoming(at)) => {
+                for &edge in &self.defs.incoming[at.0 as usize] {
+                    if !self.spend() {
+                        pairs.truncate();
+                        return false;
+                    }
+                    if !self.facts.reachable_edge(self.defs.function, edge.from, edge.index) { continue; }
+                    if !self.branch(scope, Choice::Incoming(at, edge), context, target, level, pairs) {
+                        return false;
+                    }
+                }
+                true
+            }
+            None => self.pair(scope, context, target, pairs),
+        }
+    }
+
+    fn branch(&mut self, scope: Scope<'_, 'f>, choice: Choice<'f>, context: &Operand, target: &Operand, level: usize, pairs: &mut Pairs) -> bool {
+        if !self.spend() {
+            pairs.truncate();
+            return false;
+        }
+        let frame = Assumption { choice, prior: scope.assumptions };
+        let key = ScopeKey::Case(self.next_case);
+        self.next_case += 1;
+        let scope = Scope { key, assumptions: Some(&frame), ..scope };
+        self.partition(scope, context, target, level + 1, pairs)
+    }
+
+    fn pair(&mut self, scope: Scope<'_, 'f>, context: &Operand, target: &Operand, pairs: &mut Pairs) -> bool {
+        let contexts = self.eval(context, 0, Projection::Target, scope);
+        pairs.merge_status(&contexts);
+        for &ctx in &contexts.values {
+            // The verifier checks context width independently of pointer width.
+            let context = ContextId(ctx as u32);
+            if pairs.contexts.len() == MAX_CONTEXTS && !pairs.contexts.contains(&context) {
+                pairs.out.targets.clear();
+                pairs.truncate();
+                return false;
+            }
+            pairs.contexts.insert(context);
+        }
+        if contexts.exhaustive && contexts.values.is_empty() { return true; }
+        let targets = self.eval(target, 0, Projection::Target, scope);
+        pairs.merge_status(&targets);
+        for &ctx in &contexts.values {
+            for &pc in &targets.values {
+                let address = Address { context: ContextId(ctx as u32), pc };
+                if !self.spend() || (pairs.out.targets.len() == MAX_CELLS && !pairs.out.targets.contains(&address)) {
+                    pairs.truncate();
+                    return false;
+                }
+                pairs.out.targets.insert(address);
+            }
+        }
+        true
+    }
+
+    fn spend(&mut self) -> bool {
+        let Some(left) = self.budget.checked_sub(1) else { return false };
+        self.budget = left;
+        true
+    }
+
+    fn split(&mut self, scope: Scope<'_, 'f>, context: &Operand, target: &Operand) -> Option<Split> {
+        let (Operand::Value(ctx), Operand::Value(pc)) = (context, target) else { return None };
+        if self.constant(scope, context).is_some() || self.constant(scope, target).is_some() {
+            return None;
+        }
+        let (left, left_arms) = self.sources(scope, *ctx, false);
+        let (right, right_arms) = self.sources(scope, *pc, false);
+        self.common_source(scope, &left, &right, true).or_else(|| {
+            if !left_arms && !right_arms { return None; }
+            let left = if left_arms { self.sources(scope, *ctx, true).0 } else { left };
+            let right = if right_arms { self.sources(scope, *pc, true).0 } else { right };
+            // An unchosen arm need not supply bytes. Speculative sources
+            // behind a Select are usable only if their domain is complete.
+            self.common_source(scope, &left, &right, false)
+        })
+    }
+
+    fn common_source(
+        &mut self,
+        scope: Scope<'_, 'f>,
+        context: &[(ValueId, usize)],
+        target: &[(ValueId, usize)],
+        allow_partial: bool,
+    ) -> Option<Split> {
+        let joins: HashSet<_> = context.iter().filter_map(|(id, _)| self.defs.values[id].param.map(|(at, _)| at)).collect();
+        if let Some(at) = target.iter().find_map(|(id, _)| {
+            let (at, _) = self.defs.values[id].param?;
+            joins.contains(&at).then_some(at)
+        }) {
+            return Some(Split::Incoming(at));
+        }
+        let depths: HashMap<_, _> = context.iter().copied().collect();
+        let mut common: Vec<_> = target.iter().copied().filter_map(|(id, depth)| {
+            Some((depth.max(*depths.get(&id)?), id))
+        }).collect();
+        common.sort_unstable();
+        let mut partial = None;
+        for (depth, id) in common {
+            let values = self.eval(&Operand::Value(id), depth, Projection::Target, scope);
+            if values.exhaustive {
+                return Some(Split::Value(id, values));
+            }
+            if allow_partial && partial.is_none() && !values.values.is_empty() {
+                partial = Some(Split::Value(id, values));
+            }
+        }
+        partial
+    }
+
+    fn sources(&mut self, scope: Scope<'_, 'f>, root: ValueId, include_arms: bool) -> (Vec<(ValueId, usize)>, bool) {
+        if scope.binding(root, self.defs.values[&root].param).is_some() {
+            return (Vec::new(), false);
+        }
+        let mut queue = vec![(root, 0)];
+        let mut seen = HashSet::from([root]);
+        let mut next = 0;
+        let mut has_arms = false;
+        while let Some(&(id, depth)) = queue.get(next) {
+            if depth >= MAX_DEPTH || !self.spend() { break; }
+            next += 1;
+            if self.constant(scope, &Operand::Value(id)).is_some() { continue; }
+            let Some((inst, _)) = self.defs.values[&id].producer else { continue };
+            if !matches!(inst.op, Op::ReadMem(access) if access.width.bits() <= 64) && !projectable(&inst.op) {
+                continue;
+            }
+            // Until the condition is known, neither arm is a required source.
+            let args = if inst.op == Op::Select {
+                let condition = self.eval(&inst.args[0], depth + 1, Projection::Target, scope);
+                match condition.values.as_slice() {
+                    [bit] if condition.exhaustive => &inst.args[if *bit == 0 { 2..3 } else { 1..2 }],
+                    _ if include_arms => &inst.args,
+                    _ => {
+                        has_arms |= inst.args[1..].iter().any(|arg| matches!(arg, Operand::Value(_)));
+                        &inst.args[..1]
+                    }
+                }
+            } else {
+                &inst.args
+            };
+            for arg in args {
+                if let Operand::Value(id) = arg && seen.insert(*id) && scope.binding(*id, self.defs.values[id].param).is_none() {
+                    queue.push((*id, depth + 1));
+                }
+            }
+        }
+        queue.truncate(next);
+        (queue, has_arms)
+    }
+
+    fn constant(&self, scope: Scope<'_, 'f>, operand: &Operand) -> Option<u64> {
+        let (lo, hi) = self.facts.operand(scope.block, operand)?.unsigned()?;
+        (lo == hi).then_some(lo)
+    }
+
+    fn eval(&mut self, operand: &Operand, depth: usize, projection: Projection, scope: Scope<'_, 'f>) -> Rc<Values> {
         match operand {
             Operand::Imm(bits) if bits.width().bits() <= 64 => {
                 Rc::new(Values::singleton(bits.low_u64()))
             }
             Operand::Imm(_) => Rc::new(Values::default()),
             Operand::Value(id) => {
-                if let Some(value) = self.memo.get(&(*id, projection)) {
-                    return Rc::clone(value);
+                if depth >= MAX_DEPTH { return Rc::new(Values::limited()); }
+                let key = (scope.key, *id, projection);
+                if let Some(value) = self.memo.get(&key) { return Rc::clone(value); }
+                if !self.spend() { return Rc::new(Values::limited()); }
+                let values = self.project(operand, *id, depth, projection, scope);
+                if !values.truncated {
+                    self.memo.insert(key, Rc::clone(&values));
                 }
-                if depth == MAX_DEPTH || self.budget == 0 {
-                    return Rc::new(Values::limited());
-                }
-                self.budget -= 1;
-                let values = self.project(operand, *id, depth, projection);
-                let values = Rc::new(values);
-                self.memo.insert((*id, projection), Rc::clone(&values));
                 values
             }
         }
     }
 
-    fn project(&mut self, operand: &Operand, id: ValueId, depth: usize, projection: Projection) -> Values {
-        let fact = self.facts.operand(self.block, operand);
-        if let Some((lo, hi)) = fact.and_then(AbsVal::unsigned) && lo == hi {
-            return Values::singleton(lo);
+    fn project(&mut self, operand: &Operand, id: ValueId, depth: usize, projection: Projection, scope: Scope<'_, 'f>) -> Rc<Values> {
+        let fact = self.facts.operand(scope.block, operand);
+        let definition = self.defs.values[&id];
+        let selected = match scope.binding(id, definition.param) {
+            Some(Choice::Value(_, value)) => Some(Rc::new(Values::singleton(value))),
+            Some(Choice::Incoming(_, incoming)) => {
+                let (_, index) = definition.param.expect("incoming binding is for a block parameter");
+                // A backedge evaluates its arguments in the previous execution.
+                // No destination assumptions may follow it to the predecessor.
+                let frame = incoming.condition.map(|(id, bit)| Assumption { choice: Choice::Value(id, bit), prior: None });
+                let pred = Scope { block: incoming.from, key: ScopeKey::Edge(incoming.from, incoming.index), assumptions: frame.as_ref() };
+                Some(self.eval(&incoming.edge.args[index], depth + 1, projection, pred))
+            }
+            _ => None,
+        };
+        if let Some(selected) = selected {
+            return if let Some(fact) = fact && selected.values.iter().any(|&value| !fact.contains(value)) {
+                let mut filtered = Values { exhaustive: true, ..Values::default() };
+                filtered.merge_status(&selected);
+                filtered.values.extend(selected.values.iter().copied().filter(|&value| fact.contains(value)));
+                Rc::new(filtered)
+            } else {
+                selected
+            };
         }
-        let mut computed = self.defs.0[&id].producer
-            .map_or_else(Values::default, |(inst, result)| self.produce(inst, result, depth + 1, projection));
+        if let Some((lo, hi)) = fact.and_then(AbsVal::unsigned) && lo == hi {
+            return Rc::new(Values::singleton(lo));
+        }
+        let mut computed = definition.producer
+            .map_or_else(Values::default, |(inst, result)| self.produce(inst, result, depth + 1, projection, scope));
         if computed.exhaustive || computed.depends_on_memory || computed.truncated {
             // A narrow interval alone is not evidence that every value occurs in
             // a table. Prefer the actual checked projection, intersected with the
@@ -268,21 +530,29 @@ impl Query<'_, '_, '_> {
             {
                 let bounded = enumerate(fact, &mut self.budget);
                 if bounded.exhaustive {
-                    return bounded;
+                    return Rc::new(bounded);
                 }
             }
             if let Some(fact) = fact {
                 computed.values.retain(|&v| fact.contains(v));
             }
-            return computed;
+            return Rc::new(computed);
         }
-        fact.map_or_else(Values::default, |fact| enumerate(fact, &mut self.budget))
+        if let Some(fact) = fact {
+            let bounded = enumerate(fact, &mut self.budget);
+            if bounded.exhaustive || computed.values.is_empty() {
+                return Rc::new(bounded);
+            }
+            computed.merge_status(&bounded);
+            computed.values.retain(|&v| fact.contains(v));
+        }
+        Rc::new(computed)
     }
 
-    fn produce(&mut self, inst: &Inst, result: usize, depth: usize, projection: Projection) -> Values {
+    fn produce(&mut self, inst: &Inst, result: usize, depth: usize, projection: Projection, scope: Scope<'_, 'f>) -> Values {
         match inst.op {
             Op::ReadMem(access) if access.width.bits() <= 64 => {
-                let addresses = self.eval(&inst.args[0], depth, Projection::LoadAddress);
+                let addresses = self.eval(&inst.args[0], depth, Projection::LoadAddress, scope);
                 let mut out = Values {
                     exhaustive: true,
                     depends_on_memory: true,
@@ -291,6 +561,11 @@ impl Query<'_, '_, '_> {
                 out.merge_status(&addresses);
                 let mut loaded = BTreeSet::new();
                 for &addr in &addresses.values {
+                    if !self.spend() {
+                        out.exhaustive = false;
+                        out.truncated = true;
+                        break;
+                    }
                     if self.table_extent.is_some_and(|(load, _, end)| load == inst.results[0].id
                         && addr.checked_add(u64::from(access.width.bits() / 8)).is_none_or(|past| past > end))
                     {
@@ -298,12 +573,6 @@ impl Query<'_, '_, '_> {
                         out.missing_memory = true;
                         continue;
                     }
-                    if self.budget == 0 {
-                        out.exhaustive = false;
-                        out.truncated = true;
-                        break;
-                    }
-                    self.budget -= 1;
                     if let Some(bits) = self.image.read(addr, access) {
                         loaded.insert(bits.low_u64());
                     } else {
@@ -314,12 +583,13 @@ impl Query<'_, '_, '_> {
                 out.values.extend(loaded);
                 out
             }
-            Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+            Op::Select => self.select(&inst.args, depth, projection, scope),
+            Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
             | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) => {
                 let mut inputs = [None, None, None];
                 let mut out = Values { exhaustive: true, ..Values::default() };
                 for (slot, arg) in inputs.iter_mut().zip(&inst.args) {
-                    let candidates = self.eval(arg, depth, projection);
+                    let candidates = self.eval(arg, depth, projection, scope);
                     out.merge_status(&candidates);
                     *slot = Some(candidates);
                 }
@@ -338,6 +608,27 @@ impl Query<'_, '_, '_> {
         }
     }
 
+    fn select(&mut self, args: &[Operand], depth: usize, projection: Projection, scope: Scope<'_, 'f>) -> Values {
+        let condition = self.eval(&args[0], depth, Projection::Target, scope);
+        let mut out = Values { exhaustive: true, ..Values::default() };
+        out.merge_status(&condition);
+        let mut values = BTreeSet::new();
+        for &bit in &condition.values {
+            let arm = self.eval(&args[if bit == 0 { 2 } else { 1 }], depth, projection, scope);
+            out.merge_status(&arm);
+            for &value in &arm.values {
+                if !self.spend() || (values.len() == MAX_CELLS && !values.contains(&value)) {
+                    out.truncated = true;
+                    out.exhaustive = false;
+                    break;
+                }
+                values.insert(value);
+            }
+        }
+        out.values.extend(values);
+        out
+    }
+
     fn product(
         &mut self,
         inputs: &[Option<Rc<Values>>],
@@ -347,12 +638,11 @@ impl Query<'_, '_, '_> {
         out: &mut Values,
         values: &mut BTreeSet<u64>,
     ) {
-        if self.budget == 0 || values.len() == MAX_CELLS {
+        if !self.spend() {
             out.exhaustive = false;
             out.truncated = true;
             return;
         }
-        self.budget -= 1;
         let index = inst.args.len() - inputs.len();
         if let Some((slot, rest)) = inputs.split_first() {
             let width = self.defs.width(&inst.args[index]);
@@ -360,22 +650,27 @@ impl Query<'_, '_, '_> {
             for &v in &slot.values {
                 tuple[index] = AbsVal::constant(width, v);
                 self.product(rest, tuple, inst, result, out, values);
-                if self.budget == 0 || values.len() == MAX_CELLS {
-                    // A subsequent tuple may not repeat any previous result.
-                    out.exhaustive = false;
-                    out.truncated = true;
-                    break;
-                }
+                if out.truncated && (self.budget == 0 || values.len() == MAX_CELLS) { break; }
             }
         } else {
             transfer_into(&inst.op, &tuple[..index], &inst.results, &mut self.results);
             if let Some((lo, hi)) = self.results[result].unsigned() && lo == hi {
+                if values.len() == MAX_CELLS && !values.contains(&lo) {
+                    out.exhaustive = false;
+                    out.truncated = true;
+                    return;
+                }
                 values.insert(lo);
             } else {
                 out.exhaustive = false;
             }
         }
     }
+}
+
+fn projectable(op: &Op) -> bool {
+    matches!(op, Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+        | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_))
 }
 
 fn enumerate(value: AbsVal, budget: &mut usize) -> Values {
@@ -401,4 +696,169 @@ fn enumerate(value: AbsVal, budget: &mut usize) -> Values {
         next = lo;
     }
     Values { values, exhaustive: true, ..Values::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(text: &str, ranges: &[(u64, &[u8])]) -> TargetSet {
+        let f = ir_core::text::parse(text).expect("parse target fixture");
+        let facts = crate::value::analyze(&f).expect("analyze target fixture");
+        let image = ReadOnlyImage::new(ranges).expect("valid image ranges");
+        let (index, context, target) = f.blocks.iter().enumerate().find_map(|(i, b)| {
+            let Term::IndirectJump { context, target } = &b.term else { return None };
+            Some((i, context, target))
+        }).expect("indirect jump in fixture");
+        Definitions::new(&f).targets(&facts, BlockId(index as u32), &image, context, target, None)
+    }
+
+    fn addresses(pairs: &[(u32, u64)]) -> BTreeSet<Address> {
+        pairs.iter().map(|&(context, pc)| Address { context: ContextId(context), pc }).collect()
+    }
+
+    fn complete(found: TargetSet, pairs: &[(u32, u64)]) {
+        assert_eq!(found.targets, addresses(pairs));
+        assert!(found.exhaustive && !found.missing_memory && !found.truncated);
+    }
+
+    #[test]
+    fn same_negated_and_unrelated_conditions() {
+        for (selector, arms, expected) in [
+            ("%c", "100:bv32, 200:bv32", &[(1, 100), (2, 200)][..]),
+            ("%not", "200:bv32, 100:bv32", &[(1, 100), (2, 200)][..]),
+            ("%d", "100:bv32, 200:bv32", &[(1, 100), (1, 200), (2, 100), (2, 200)][..]),
+        ] {
+            let text = format!("fn @f(%c: bv1, %d: bv1) -> () {{
+            entry:
+                %not: bv1 = not %c
+                %ctx: bv32 = select %c, 1:bv32, 2:bv32
+                %pc: bv32 = select {selector}, {arms}
+                indirect_jump %ctx, %pc
+            }}");
+            complete(query(&text, &[]), expected);
+        }
+    }
+
+    #[test]
+    fn reachable_incoming_edge_tuples_and_expressions() {
+        for expr in ["", "%addr: bv32 = add %pc, 100:bv32"] {
+            let (pc, expected) = if expr.is_empty() { ("%pc", [(1, 10), (2, 20)]) }
+                else { ("%addr", [(1, 110), (2, 120)]) };
+            let text = format!("fn @f(%c: bv1) -> () {{
+            entry:
+                br_if 1:bv1, split, impossible
+            split:
+                br_if %c, join(1:bv32, 10:bv32), join(2:bv32, 20:bv32)
+            impossible:
+                jump join(3:bv32, 30:bv32)
+            join(%ctx: bv32, %pc: bv32):
+                {expr}
+                indirect_jump %ctx, {pc}
+            }}");
+            complete(query(&text, &[]), &expected);
+        }
+    }
+
+    #[test]
+    fn loop_predecessor_uses_its_own_parameter_values() {
+        let text = "fn @f() -> () {
+        entry:
+            jump head(0:bv32, 100:bv32)
+        head(%ctx: bv32, %pc: bv32):
+            %again: bv1 = havoc[bv1]
+            br_if %again, next, exit
+        next:
+            %pred: bv32 = add %ctx, 200:bv32
+            jump head(1:bv32, %pred)
+        exit:
+            indirect_jump %ctx, %pc
+        }";
+        // The backedge's address uses the prior context (0 or 1), not the
+        // context it is about to pass to the header (always 1).
+        complete(query(text, &[]), &[(0, 100), (1, 200), (1, 201)]);
+    }
+
+    #[test]
+    fn table_word_bits_compose_with_a_shared_select() {
+        let text = "fn @f(%c: bv1, %i: bv1) -> () {
+        entry:
+            %index: bv32 = zext[bv32] %i
+            %off: bv32 = shl %index, 2:bv32
+            %addr: bv32 = add %off, 4096:bv32
+            %word: bv32 = read_mem[bv32, le, align=4] %addr
+            %ctx0: bv32 = and %word, 1:bv32
+            %pc0: bv32 = and %word, 4294967294:bv32
+            %ctx: bv32 = select %c, %ctx0, 3:bv32
+            %pc: bv32 = select %c, %pc0, 300:bv32
+            indirect_jump %ctx, %pc
+        }";
+        let words = [100u32, 201].map(u32::to_le_bytes).concat();
+        complete(query(text, &[(4096, &words)]), &[(0, 100), (1, 200), (3, 300)]);
+        let optional = text.replace("%pc: bv32 = select %c, %pc0, 300:bv32", "%pc: bv32 = add %pc0, 0:bv32");
+        complete(query(&optional, &[(4096, &words)]), &[(0, 100), (1, 200), (3, 100), (3, 200)]);
+        let found = query(text, &[(4096, &words[..4])]);
+        assert_eq!(found.targets, addresses(&[(0, 100), (3, 300)]));
+        assert!(!found.exhaustive && found.missing_memory && !found.truncated);
+    }
+
+    #[test]
+    fn separate_tables_use_the_same_index() {
+        let text = "fn @f(%i: bv1) -> () {
+        entry:
+            %index: bv32 = zext[bv32] %i
+            %off: bv32 = shl %index, 2:bv32
+            %ctx_addr: bv32 = add %off, 4096:bv32
+            %ctx: bv32 = read_mem[bv32, le, align=4] %ctx_addr
+            %pc_addr: bv32 = add %off, 8192:bv32
+            %pc: bv32 = read_mem[bv32, le, align=4] %pc_addr
+            indirect_jump %ctx, %pc
+        }";
+        let contexts = [1u32, 2].map(u32::to_le_bytes).concat();
+        let targets = [100u32, 200].map(u32::to_le_bytes).concat();
+        complete(query(text, &[(4096, &contexts), (8192, &targets)]), &[(1, 100), (2, 200)]);
+    }
+
+    #[test]
+    fn unresolved_arms_keep_the_other_pairs_and_status() {
+        for (insts, unknown, missing, truncated) in [
+            (String::new(), "%x".to_owned(), false, false),
+            ("%missing: bv32 = read_mem[bv32, le, align=4] 4096:bv32\n".to_owned(),
+                "%missing".to_owned(), true, false),
+            ((0..MAX_DEPTH).fold(String::new(), |mut insts, i| {
+                use std::fmt::Write as _;
+                let prev = if i == 0 { "%x".to_owned() } else { format!("%v{}", i - 1) };
+                writeln!(insts, "%v{i}: bv32 = add {prev}, 1:bv32").expect("write fixture instruction");
+                insts
+            }), format!("%v{}", MAX_DEPTH - 1), false, true),
+        ] {
+            let text = format!("fn @f(%c: bv1, %x: bv32) -> () {{
+            entry:
+                {insts}
+                %ctx: bv32 = select %c, 1:bv32, 2:bv32
+                %pc: bv32 = select %c, {unknown}, 200:bv32
+                indirect_jump %ctx, %pc
+            }}");
+            let found = query(&text, &[]);
+            assert_eq!(found.targets, addresses(&[(2, 200)]));
+            assert!(!found.exhaustive);
+            assert_eq!(found.missing_memory, missing);
+            assert_eq!(found.truncated, truncated);
+        }
+    }
+
+    #[test]
+    fn pair_and_context_caps_are_global() {
+        for (bits, expected) in [(3, MAX_CELLS), (4, 0)] {
+            let text = format!("fn @f(%c: bv{bits}, %p: bv11) -> () {{
+            entry:
+                %ctx: bv32 = zext[bv32] %c
+                %pc: bv32 = zext[bv32] %p
+                indirect_jump %ctx, %pc
+            }}");
+            let found = query(&text, &[]);
+            assert_eq!(found.targets.len(), expected);
+            assert!(!found.exhaustive && found.truncated && !found.missing_memory);
+        }
+    }
 }

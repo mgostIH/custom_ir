@@ -371,6 +371,74 @@ fn text_unit(text: &str) -> Result<Option<Lifted>, String> {
     Ok(Some(Lifted::new(ir_core::text::parse(text)?, BTreeMap::new(), 4)))
 }
 
+#[test]
+fn correlated_dispatch_only_explores_matching_context_and_pc() -> Result<(), String> {
+    let entry = at(ARM, 0x1000);
+    let arm = at(ARM, 0x2000);
+    let thumb = at(THUMB, 0x3000);
+    let selects = "fn @dispatch() -> () {
+      entry:
+        %x: bv32 = read_reg[4, bv32]
+        %c: bv1 = extract[0, bv1] %x
+        %not: bv1 = not %c
+        %ctx: bv32 = select %c, 0:bv32, 1:bv32
+        %pc: bv32 = select %not, 0x3000:bv32, 0x2000:bv32
+        call %ctx, %pc, after
+      after:
+        ret
+    }";
+    let join = "fn @dispatch() -> () {
+      entry:
+        %x: bv32 = read_reg[4, bv32]
+        %c: bv1 = extract[0, bv1] %x
+        br_if %c, joined(0:bv32, 0x1000:bv32), joined(1:bv32, 0x2000:bv32)
+      joined(%ctx: bv32, %offset: bv32):
+        %pc: bv32 = add %offset, 0x1000:bv32
+        call %ctx, %pc, after
+      after:
+        ret
+    }";
+    let table = "fn @dispatch() -> () {
+      entry:
+        %x: bv32 = read_reg[4, bv32]
+        %i: bv32 = and %x, 1:bv32
+        %off: bv32 = shl %i, 2:bv32
+        %addr: bv32 = add %off, 0x4000:bv32
+        %word: bv32 = read_mem[bv32, le, align=4] %addr
+        %ctx: bv32 = and %word, 1:bv32
+        %pc: bv32 = and %word, 0xfffffffe:bv32
+        call %ctx, %pc, after
+      after:
+        ret
+    }";
+    let words = [0x2000u32, 0x3001].map(u32::to_le_bytes).concat();
+    for (body, bytes, expected, exhaustive) in [
+        (selects, &[][..], &[arm, thumb][..], true),
+        (join, &[][..], &[arm, thumb][..], true),
+        (table, &words[..], &[arm, thumb][..], true),
+        (table, &words[..4], &[arm][..], false),
+    ] {
+        let mut decoded = BTreeSet::new();
+        let readonly = [(0x4000, bytes)];
+        let ranges = if bytes.is_empty() { &readonly[..0] } else { &readonly[..] };
+        let result = discover(&[entry], &AAPCS, ranges, Limits::default(), |address| {
+            decoded.insert(address);
+            if address == entry { return text_unit(body); }
+            assert!(expected.contains(&address), "spurious decode at {address:?} for {body}");
+            text_unit("fn @leaf() -> () {\n entry:\n ret\n}")
+        }, None)?;
+        assert_eq!(decoded, std::iter::once(entry).chain(expected.iter().copied()).collect());
+        assert_eq!(result.edges().iter().filter(|e| e.source == entry)
+            .map(|e| (e.target, e.evidence)).collect::<Vec<_>>(),
+            expected.iter().map(|&target| (target, EdgeEvidence::RomStatic { exhaustive })).collect::<Vec<_>>());
+        for kind in [DiagnosticKind::ReadOnlyBytesUnavailable, DiagnosticKind::ResidualIndirect] {
+            assert_eq!(result.diagnostics.iter().any(|d| d.source == entry && d.kind == kind), !exhaustive,
+                "{:#?}", result.diagnostics);
+        }
+    }
+    Ok(())
+}
+
 fn computed_decode(address: Address) -> Result<Option<Lifted>, String> {
     match address.pc {
         0x1000 => text_unit(COMPUTED_DISPATCH),
