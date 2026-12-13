@@ -320,13 +320,16 @@ fn tools(writable: bool) -> Value {
                 "assert":string,"bounds":string,"reach":string,"max_blocks":count(256)
             }}}), &["left_ir","right_ir"]),
         tool("index_stats", "Report index statistics and full index metadata.", json!({}), &[]),
-        tool("audit", "Known direct caller statistics or dead branch proofs on the matching startup image. No paths.",
-            json!({"mode":{"enum":["outlier_callers","arithmetic_anomalies"]},"format":format,
+        tool("audit", "Caller statistics, dead-branch & div0 SAT proofs, ROM-table target checks, or global write blast-radius on the startup image/index. No paths.",
+            json!({"mode":{"enum":["outlier_callers","arithmetic_anomalies","rom_table_targets","blast_radius"]},"format":format,
                 "min_callers":{"type":"integer","minimum":2},"min_majority":{"type":"number","exclusiveMinimum":0.5,"maximum":1},
                 "functions":{"type":"array","maxItems":audit::MAX_FUNCTIONS,
                     "items":{"type":"string","maxLength":SELECTOR_BYTES,"pattern":NON_BLANK}},
                 "max_functions":count(audit::MAX_FUNCTIONS),"max_results":count(audit::MAX_RESULTS),
-                "max_ticks":{"type":"integer","minimum":1,"maximum":ir_sat::path::Limits::default().max_ticks}}), &["mode"]),
+                "max_ticks":{"type":"integer","minimum":1,"maximum":ir_sat::path::Limits::default().max_ticks},
+                "max_oob_indices":count(audit::MAX_OOB_INDICES),
+                "site":{"type":"string","maxLength":64,"pattern":NON_BLANK},
+                "index_range":{"type":"string","maxLength":64,"pattern":NON_BLANK}}), &["mode"]),
         tool("find_symbols", "Search raw and demangled function names and object names.",
             json!({"pattern": string, "json": {"type": "boolean"}}), &["pattern"]),
         function_tool("query_function", "Report a function's recorded signature, effects, accesses, returns and shapes.",
@@ -901,7 +904,7 @@ fn query_witness_limit(limit: Option<usize>, all: bool) -> Result<Option<usize>,
     Ok(if all { Some(usize::MAX) } else { limit })
 }
 
-fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+pub(super) fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
 }
 

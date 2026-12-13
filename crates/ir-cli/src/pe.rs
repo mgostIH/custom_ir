@@ -460,6 +460,12 @@ impl Executable {
             .is_some_and(|i| end <= u64::from(self.readonly[i].1))
     }
 
+    pub(crate) fn writable_ram_region(&self, address: u64) -> Option<&'static str> {
+        let rva = self.rva(address)?;
+        let section = self.section(rva)?;
+        (section.start != 0 && section.flags & WRITE != 0 && section.flags & EXECUTE == 0).then_some("writable_section")
+    }
+
     fn immutable_word(&self, rva: u32) -> Option<u64> {
         let i = self.readonly.partition_point(|&(start, _)| start <= rva).checked_sub(1)?;
         (rva.checked_add(8)? <= self.readonly[i].1).then_some(())?;

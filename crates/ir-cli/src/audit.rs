@@ -1,10 +1,11 @@
-//! Index-backed statistics and independent, budgeted branch proofs.
-use std::{collections::BTreeSet, io::Write};
+//! Index-backed statistics, bounded SAT arithmetic/branch proofs, ROM-table target
+//! checks, and stride-preserving global write blast-radius queries.
+use std::{collections::{BTreeMap, BTreeSet}, io::Write};
 
 use ir_analysis::Pc;
-use ir_core::{ast::{BlockId, Term}, provenance::{Address, Site}};
-use ir_index::{WorkspaceSession, audit::outlier_callers};
-use ir_sat::{check::Scope, path::{Limits, SolverBudget}, prune};
+use ir_core::{ast::{Binary, BlockId, Op, Term}, provenance::{Address, Site}};
+use ir_index::{WorkspaceSession, audit::{blast_radius, outlier_callers, rom_table_candidates}};
+use ir_sat::{check::{Cmp, Rhs, Scope, Verdict}, path::{Limits, SolverBudget}, prune};
 use serde::{Deserialize, Serialize};
 
 use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, guest, image_bytes::{self, Image, value}};
@@ -13,26 +14,40 @@ pub(super) const USAGE: &str = "\
 Usage: custom-ir audit INDEX --outlier-callers [--min-majority P] [--min-callers N]
        custom-ir audit INDEX --arithmetic-anomalies (--elf|--pe|--real|--n64) PATH
                        [--function SELECTOR ...] [--max-functions N] [--max-ticks N]
-Both: [--cache QIDX] [--max-results N] [--format text|json]
+       custom-ir audit INDEX --rom-table-targets (--elf|--pe|--real|--n64) PATH
+                       [--function SELECTOR ...] [--max-oob-indices N]
+       custom-ir audit INDEX --blast-radius --function SELECTOR
+                       [--site PC] [--index-range LO..=HI]
+All: [--cache QIDX] [--max-results N] [--format text|json]
 
 Outliers: narrowest inclusive unsigned interval covering P (default 0.85,
 0.5 < P <= 1) of at least N (default 4) distinct known direct callers per
 callee input register. Ties are joined. Only exact indexed constants give site
 intervals; unknowns count in the denominator. This is not a precondition.
 
-Arithmetic anomalies: dead conditional edges only. Re-lift the matching image
-(--real DIR requires the matched cartridge ELF and ROM). No project receipts
-or inferred entry premises. Skip declared bodies and open CFGs. Check up to
-16 branches per function in context/PC order, default 16 functions (max 64),
-2000000 SAT ticks across the request. No proof is not evidence of feasibility.
-Both queries return up to 128 results by default (max 4096).";
+Arithmetic anomalies: dead conditional edges (UNSAT) and reachable division or
+modulo by zero (SAT with ir-eval replay verification). Re-lift the matching
+image (--real DIR requires the matched cartridge ELF and ROM). Skip declared
+bodies and open CFGs. Check up to 16 branches and 16 div/rem ops per function
+in context/PC order, default 16 functions (max 64), 2000000 SAT ticks across
+the request.
+
+ROM-table targets: scan indexed read-only dispatch tables over up to N
+(default 64, max 4096) out-of-range indices and flag decoded entries landing
+in writable RAM regions.
+
+Blast radius: intersect bounded writes of --function (preserving stride gaps;
+failing closed on unbounded writes) against the indexed global RAM map and
+report overlapped globals and downstream readers.
+All queries return up to 128 results by default (max 4096).";
 
 pub(super) const MAX_FUNCTIONS: usize = 64;
 pub(super) const MAX_RESULTS: usize = 4096;
+pub(super) const MAX_OOB_INDICES: usize = 4096;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Mode { OutlierCallers, ArithmeticAnomalies }
+pub(super) enum Mode { OutlierCallers, ArithmeticAnomalies, RomTableTargets, BlastRadius }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +67,44 @@ pub(super) struct Request {
     max_functions: Option<usize>,
     #[serde(default, deserialize_with = "crate::mcp::present_number")]
     max_ticks: Option<u64>,
+    #[serde(default, deserialize_with = "crate::mcp::present_number")]
+    max_oob_indices: Option<usize>,
+    #[serde(default, deserialize_with = "crate::mcp::present_string")]
+    site: Option<String>,
+    #[serde(default, deserialize_with = "crate::mcp::present_string")]
+    index_range: Option<String>,
+}
+
+fn parse_u64_num(text: &str) -> Option<u64> {
+    let t = text.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse().ok()
+    }
+}
+
+fn parse_index_range(text: &str) -> Result<(u64, u64), String> {
+    let (lo, hi) = text.split_once("..=")
+        .ok_or_else(|| format!("invalid --index-range {text:?}: expected LO..=HI"))?;
+    let lo = parse_u64_num(lo).ok_or_else(|| format!("invalid lower bound in --index-range {text:?}"))?;
+    let hi = parse_u64_num(hi).ok_or_else(|| format!("invalid upper bound in --index-range {text:?}"))?;
+    if lo > hi { return Err(format!("invalid --index-range {text:?}: lower bound exceeds upper bound")); }
+    Ok((lo, hi))
+}
+
+fn parse_site_pc(text: &str, default_ctx: u32) -> Result<Pc, String> {
+    if let Some((ctx, pc)) = text.split_once(':') {
+        let c: u32 = parse_u64_num(ctx).and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| format!("invalid context in --site {text:?}"))?;
+        let p = image_bytes::parse_address(pc)
+            .ok_or_else(|| format!("invalid address in --site {text:?}"))?;
+        Ok(Pc(c, p))
+    } else {
+        let p = image_bytes::parse_address(text)
+            .ok_or_else(|| format!("invalid --site {text:?}: expected hex PC or CTX:PC"))?;
+        Ok(Pc(default_ctx, p))
+    }
 }
 
 impl Request {
@@ -61,16 +114,20 @@ impl Request {
         }
         match self.mode {
             Mode::OutlierCallers => {
-                if self.max_ticks.is_some() || self.max_functions.is_some() || !self.functions.is_empty() {
-                    return Err("function selection and SAT budgets require --arithmetic-anomalies".into());
+                if self.max_ticks.is_some() || self.max_functions.is_some() || !self.functions.is_empty()
+                    || self.max_oob_indices.is_some() || self.site.is_some() || self.index_range.is_some()
+                {
+                    return Err("unsupported option for --outlier-callers".into());
                 }
                 if self.min_callers.is_some_and(|n| n < 2) || self.min_majority.is_some_and(|p| !(p > 0.5 && p <= 1.0)) {
                     return Err("min_callers must be at least 2 and min_majority in (0.5, 1]".into());
                 }
             }
             Mode::ArithmeticAnomalies => {
-                if self.min_majority.is_some() || self.min_callers.is_some() {
-                    return Err("majority thresholds require --outlier-callers".into());
+                if self.min_majority.is_some() || self.min_callers.is_some()
+                    || self.max_oob_indices.is_some() || self.site.is_some() || self.index_range.is_some()
+                {
+                    return Err("unsupported option for --arithmetic-anomalies".into());
                 }
                 let cap = self.max_functions.unwrap_or(16);
                 if !(1..=MAX_FUNCTIONS).contains(&cap) || self.functions.len() > cap {
@@ -80,6 +137,33 @@ impl Request {
                 if self.max_ticks.is_some_and(|n| !(1..=ticks).contains(&n)) {
                     return Err(format!("max_ticks must be in 1..={ticks}"));
                 }
+            }
+            Mode::RomTableTargets => {
+                if self.min_majority.is_some() || self.min_callers.is_some()
+                    || self.max_ticks.is_some() || self.max_functions.is_some()
+                    || self.site.is_some() || self.index_range.is_some()
+                {
+                    return Err("unsupported option for --rom-table-targets".into());
+                }
+                if self.functions.len() > MAX_FUNCTIONS {
+                    return Err(format!("at most {MAX_FUNCTIONS} function selectors supported"));
+                }
+                if self.max_oob_indices.is_some_and(|n| !(1..=MAX_OOB_INDICES).contains(&n)) {
+                    return Err(format!("max_oob_indices must be in 1..={MAX_OOB_INDICES}"));
+                }
+            }
+            Mode::BlastRadius => {
+                if self.min_majority.is_some() || self.min_callers.is_some()
+                    || self.max_ticks.is_some() || self.max_functions.is_some()
+                    || self.max_oob_indices.is_some()
+                {
+                    return Err("unsupported option for --blast-radius".into());
+                }
+                if self.functions.len() != 1 {
+                    return Err("--blast-radius requires exactly one --function selector".into());
+                }
+                if let Some(site) = &self.site { parse_site_pc(site, 0)?; }
+                if let Some(range) = &self.index_range { parse_index_range(range)?; }
             }
         }
         Ok(())
@@ -103,24 +187,75 @@ impl Request {
                 }
             }
             Mode::ArithmeticAnomalies => {
-                let image = bound.ok_or("dead branch proofs require a matching guest image")?;
+                let image = bound.ok_or("arithmetic anomaly proofs require a matching guest image")?;
                 image.image.check_index(session.header())?;
-                if image.project_data.is_some() { return Err("dead branch audit requires an image without a project".into()); }
+                if image.project_data.is_some() { return Err("arithmetic anomaly audit requires an image without a project".into()); }
                 if matches!(image.image, Image::Real { .. }) && image.cartridge.is_none() {
-                    return Err("dead branch audit requires a matched cartridge ELF and ROM".into());
+                    return Err("arithmetic anomaly audit requires a matched cartridge ELF and ROM".into());
                 }
                 let report = branches(session, image, &self.functions, self.max_functions.unwrap_or(16),
                     self.max_ticks.unwrap_or(2_000_000), limit)?;
                 if self.format == TextFormat::Json { return json(out, self.mode, &report); }
-                writeln!(out, "Functions: {}/{}; skipped: {}; branches checked: {}; SAT calls: {}; ticks: {}/{}; dead edges: {} (showing {})",
-                    report.visited, report.selected, report.skipped.len(), report.checked_branches, report.sat_calls,
-                    report.ticks, report.max_ticks, report.dead_edge_count, report.dead_edges.len()).map_err(|e| e.to_string())?;
+                writeln!(out, "Functions: {}/{}; skipped: {}; branches checked: {}; divisions checked: {}; SAT calls: {}; ticks: {}/{}; dead edges: {} (showing {}); div-zero: {} (showing {})",
+                    report.visited, report.selected, report.skipped.len(), report.checked_branches, report.checked_divisions,
+                    report.sat_calls, report.ticks, report.max_ticks, report.dead_edge_count, report.dead_edges.len(),
+                    report.div_zero_count, report.div_zeros.len()).map_err(|e| e.to_string())?;
                 for r in report.dead_edges {
                     write!(out, "{} bb{}", r.function, r.block).map_err(|e| e.to_string())?;
                     if let Some(pc) = r.pc { write!(out, " at {pc}").map_err(|e| e.to_string())?; }
                     writeln!(out, ": condition={} -> bb{} UNSAT", r.dead_condition, r.dead_target).map_err(|e| e.to_string())?;
                 }
+                for d in report.div_zeros {
+                    write!(out, "{} bb{}:{}", d.function, d.block, d.instruction).map_err(|e| e.to_string())?;
+                    if let Some(pc) = d.pc { write!(out, " at {pc}").map_err(|e| e.to_string())?; }
+                    writeln!(out, ": {} divisor==0 SAT (replayed={})", d.op, d.replayed).map_err(|e| e.to_string())?;
+                }
                 for (pc, why) in report.skipped { writeln!(out, "Skipped {pc}: {why}").map_err(|e| e.to_string())?; }
+            }
+            Mode::RomTableTargets => {
+                let image = bound.ok_or("--rom-table-targets requires a matching guest image")?;
+                image.image.check_index(session.header())?;
+                let report = rom_tables(session, image, &self.functions, self.max_oob_indices.unwrap_or(64), limit)?;
+                if self.format == TextFormat::Json { return json(out, self.mode, &report); }
+                writeln!(out, "Tables checked: {}; OOB entries checked: {}; writable RAM targets: {} (showing {})",
+                    report.tables_checked, report.entries_checked, report.ram_target_count, report.ram_targets.len())
+                    .map_err(|e| e.to_string())?;
+                for hit in report.ram_targets {
+                    write!(out, "table {:#x} (stride {}, in-bounds 0..{}) idx {} at {:#x} -> {:#x} ({}) in {}",
+                        hit.table_base, hit.stride, hit.in_bounds_count, hit.index, hit.entry_addr, hit.target,
+                        hit.region, hit.function).map_err(|e| e.to_string())?;
+                    if let Some(pc) = hit.site_pc { write!(out, " site {pc}").map_err(|e| e.to_string())?; }
+                    writeln!(out).map_err(|e| e.to_string())?;
+                }
+            }
+            Mode::BlastRadius => {
+                let entry = session.select_entry(&self.functions[0], None)?;
+                let site = self.site.as_deref().map(|s| parse_site_pc(s, entry.0)).transpose()?;
+                let range = self.index_range.as_deref().map(parse_index_range).transpose()?;
+                let index = session.report_snapshot()?;
+                let report = blast_radius(index, entry, site, range, limit)?;
+                if self.format == TextFormat::Json { return json(out, self.mode, &report); }
+                writeln!(out, "Function {} ({}): writes {} (bounded {}, unbounded {}); overlapped globals: {} (showing {})",
+                    report.function, report.function_name, report.writes_considered, report.bounded_writes,
+                    report.unbounded_writes, report.overlap_count, report.overlaps.len()).map_err(|e| e.to_string())?;
+                for ov in report.overlaps {
+                    write!(out, "  global {:#x}", ov.global_base).map_err(|e| e.to_string())?;
+                    if let Some(name) = &ov.global_name { write!(out, " ({name})").map_err(|e| e.to_string())?; }
+                    write!(out, " [{:#x}..{:#x}) overlap [{:#x}..{:#x}) readers({})",
+                        ov.global_span.0, ov.global_span.1, ov.overlap_span.0, ov.overlap_span.1,
+                        ov.downstream_readers.len()).map_err(|e| e.to_string())?;
+                    if !ov.downstream_readers.is_empty() {
+                        write!(out, ": ").map_err(|e| e.to_string())?;
+                        for (i, r) in ov.downstream_readers.iter().take(8).enumerate() {
+                            if i > 0 { write!(out, ", ").map_err(|e| e.to_string())?; }
+                            write!(out, "{}({})", r.name, r.function).map_err(|e| e.to_string())?;
+                        }
+                        if ov.downstream_readers.len() > 8 {
+                            write!(out, ", +{} more", ov.downstream_readers.len() - 8).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    writeln!(out).map_err(|e| e.to_string())?;
+                }
             }
         }
         Ok(())
@@ -143,6 +278,18 @@ struct DeadEdge {
     dead_target: u32,
 }
 
+#[derive(Serialize)]
+struct DivZero {
+    function: Pc,
+    block: u32,
+    instruction: usize,
+    pc: Option<Pc>,
+    op: &'static str,
+    replayed: bool,
+    entry_registers: BTreeMap<String, String>,
+    entry_memory: BTreeMap<String, u8>,
+}
+
 #[derive(Default, Serialize)]
 struct BranchReport {
     selected: usize,
@@ -157,6 +304,68 @@ struct BranchReport {
     omitted_branches: usize,
     dead_edge_count: usize,
     dead_edges: Vec<DeadEdge>,
+    checked_divisions: usize,
+    omitted_divisions: usize,
+    div_zero_count: usize,
+    div_zeros: Vec<DivZero>,
+}
+
+#[derive(Serialize)]
+struct RomTableHit {
+    function: Pc,
+    site_pc: Option<Pc>,
+    table_base: u64,
+    stride: u64,
+    in_bounds_count: u64,
+    index: u64,
+    entry_addr: u64,
+    raw_word: u64,
+    target: u64,
+    region: &'static str,
+}
+
+#[derive(Default, Serialize)]
+struct RomTableReport {
+    max_oob_indices: usize,
+    tables_checked: usize,
+    entries_checked: usize,
+    ram_target_count: usize,
+    ram_targets: Vec<RomTableHit>,
+}
+
+fn rom_tables(
+    session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selectors: &[String],
+    max_oob_indices: usize, limit: usize,
+) -> Result<RomTableReport, String> {
+    let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
+    let index = session.report_snapshot()?;
+    let candidates = rom_table_candidates(index, &selected);
+    let mut report = RomTableReport { max_oob_indices, ..Default::default() };
+    for c in candidates {
+        let ptr_bytes = usize::from(c.ptr_bits / 8);
+        if image.image.read_readonly_word(c.table_base, ptr_bytes, c.big_endian).is_none() {
+            continue;
+        }
+        report.tables_checked += 1;
+        let end = c.in_bounds_count.saturating_add(max_oob_indices as u64);
+        for idx in c.in_bounds_count..end {
+            let Some(entry_addr) = idx.checked_mul(c.stride).and_then(|off| c.table_base.checked_add(off)) else { break; };
+            let Some(raw_word) = image.image.read_readonly_word(entry_addr, ptr_bytes, c.big_endian) else { break; };
+            report.entries_checked += 1;
+            let target = image.image.normalize_code_target(raw_word);
+            if let Some(region) = image.image.writable_ram_region(target) {
+                report.ram_target_count += 1;
+                if report.ram_targets.len() < limit {
+                    report.ram_targets.push(RomTableHit {
+                        function: c.function, site_pc: c.site_pc, table_base: c.table_base,
+                        stride: c.stride, in_bounds_count: c.in_bounds_count, index: idx,
+                        entry_addr, raw_word, target, region,
+                    });
+                }
+            }
+        }
+    }
+    Ok(report)
 }
 
 fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selectors: &[String],
@@ -195,6 +404,26 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
                         dead_target: if live { no.block.0 } else { yes.block.0 } });
                 }
             }
+            let div_sites = ordered_divisions(scope.function(), &subject.provenance, policy.sites, &mut report);
+            for (pc, at, idx, op_name) in div_sites {
+                if exhausted() { report.omitted_divisions += 1; continue; }
+                report.checked_divisions += 1;
+                let verdict = check_division_zero(&scope, at, idx)?;
+                let Verdict::Witnessed(witness) = verdict else { continue; };
+                report.div_zero_count += 1;
+                if report.div_zeros.len() < limit {
+                    let entry_registers = witness.registers.iter()
+                        .map(|(r, v)| (format!("reg{}", r.0), check::hex(v)))
+                        .collect();
+                    let entry_memory = witness.memory.iter()
+                        .map(|(addr, &byte)| (format!("{addr:#x}"), byte))
+                        .collect();
+                    report.div_zeros.push(DivZero {
+                        function: f.entry, block: at.0, instruction: idx, pc, op: op_name,
+                        replayed: true, entry_registers, entry_memory,
+                    });
+                }
+            }
             Ok(())
         });
         if let Err(why) = result { report.skipped.push((f.entry, why)); }
@@ -202,6 +431,116 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
     report.budget_exhausted = exhausted();
     (report.sat_calls, report.ticks) = budget.work();
     Ok(report)
+}
+
+fn is_zero_operand(f: &ir_core::ast::Function, op: &ir_core::ast::Operand) -> bool {
+    match op {
+        ir_core::ast::Operand::Imm(k) => k.to_le_bytes().iter().all(|&b| b == 0),
+        ir_core::ast::Operand::Value(id) => f.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+            inst.results.iter().any(|r| r.id == *id)
+                && matches!(&inst.op, Op::Const(k) if k.to_le_bytes().iter().all(|&b| b == 0))
+        }),
+    }
+}
+
+fn zero_compared_operand<'a>(f: &'a ir_core::ast::Function, cond: &'a ir_core::ast::Operand, depth: usize)
+    -> Option<&'a ir_core::ast::Operand> {
+    if depth == 0 { return None; }
+    let ir_core::ast::Operand::Value(id) = *cond else { return None; };
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if inst.results.iter().any(|r| r.id == id) {
+                return match inst.op {
+                    Op::Binary(Binary::Eq | Binary::Ne) => match inst.args.as_slice() {
+                        [a, b] if is_zero_operand(f, b) => Some(a),
+                        [a, b] if is_zero_operand(f, a) => Some(b),
+                        _ => None,
+                    },
+                    Op::Binary(Binary::Or) => inst.args.iter()
+                        .find_map(|a| zero_compared_operand(f, a, depth - 1)),
+                    Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+                    | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
+                    | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..)
+                    | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
+                    | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
+                    | Op::DeviceWrite(..) => None,
+                };
+            }
+        }
+    }
+    None
+}
+
+fn is_zero_div_trap_block(b: &ir_core::ast::Block) -> bool {
+    matches!(b.term, Term::TrapExit(_))
+        || b.insts.iter().any(|i| matches!(i.op, Op::Trap(_) | Op::ReadInput(..)))
+}
+
+fn division_guard_pred(f: &ir_core::ast::Function, at: BlockId) -> Option<(BlockId, &ir_core::ast::Operand)> {
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let pred = BlockId(bi as u32);
+        let Term::BranchIf { cond, yes, no } = &b.term else { continue; };
+        let alt = if yes.block == at { no.block } else if no.block == at { yes.block } else { continue; };
+        if !is_zero_div_trap_block(&f.blocks[alt.0 as usize]) { continue; }
+        if let Some(raw_divisor) = zero_compared_operand(f, cond, 3) {
+            return Some((pred, raw_divisor));
+        }
+    }
+    None
+}
+
+/// Check whether a division/remainder instruction can execute with a zero divisor.
+/// Lifters (e.g. x86 `div`/`idiv`, MIPS `div`/`divu`) emit an internal
+/// zero-divisor guard branch to a trap/unpredictable block immediately before
+/// the `udiv`/`sdiv` block; when present, assert `divisor != 0` at that guard
+/// terminator so the check sees the pre-guard divisor rather than the non-zero arm.
+fn check_division_zero(
+    scope: &Scope<'_, '_>, at: BlockId, idx: usize,
+) -> Result<Verdict, String> {
+    let f = scope.function();
+    if let Some((pred, raw_divisor)) = division_guard_pred(f, at) {
+        return ir_sat::check::assert(scope, pred, raw_divisor, Cmp::Ne, Rhs::constant(0));
+    }
+    let divisor = &f.blocks[at.0 as usize].insts[idx].args[1];
+    ir_sat::check::assert_before(scope, Site::Inst(at, idx), divisor, Cmp::Ne, Rhs::constant(0))
+}
+
+fn ordered_divisions(f: &ir_core::ast::Function, source: &ir_core::provenance::Provenance,
+    cap: usize, report: &mut BranchReport) -> Vec<(Option<Pc>, BlockId, usize, &'static str)> {
+    let mut sites = Vec::new();
+    let mut seen_pcs = BTreeSet::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let at = BlockId(bi as u32);
+        for (ii, inst) in b.insts.iter().enumerate() {
+            let op_name = match inst.op {
+                Op::Binary(Binary::UDiv) => "udiv",
+                Op::Binary(Binary::SDiv) => "sdiv",
+                Op::Binary(Binary::URem) => "urem",
+                Op::Binary(Binary::SRem) => "srem",
+                Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+                | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
+                | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..)
+                | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
+                | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
+                | Op::DeviceWrite(..) => continue,
+            };
+            let pc = source.get(&Site::Inst(at, ii))
+                .or_else(|| division_guard_pred(f, at).and_then(|(pred, _)| source.get(&Site::Term(pred))))
+                .or_else(|| source.get(&Site::Term(at)))
+                .and_then(|s| s.last()).map(|i| Pc::from(i.address));
+            // One machine division instruction can emit both quotient and remainder ops across split blocks.
+            if let Some(p) = pc && !seen_pcs.insert(p) { continue; }
+            sites.push((pc, at, ii, op_name));
+        }
+    }
+    let key = |&(pc, at, ii, _): &(Option<Pc>, BlockId, usize, &'static str)| (pc.is_none(), pc, at, ii);
+    if sites.len() > cap {
+        report.omitted_divisions += sites.len() - cap;
+        sites.select_nth_unstable_by_key(cap, key);
+        sites.truncate(cap);
+    }
+    sites.sort_unstable_by_key(key);
+    sites
 }
 
 fn ordered_branches(f: &ir_core::ast::Function, source: &ir_core::provenance::Provenance,
@@ -229,6 +568,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut image = image_bytes::Options::default();
     let (mut cache, mut mode, mut format) = (None, None, None);
     let (mut max_results, mut min_callers, mut min_majority, mut max_functions, mut max_ticks) = (None, None, None, None, None);
+    let (mut max_oob_indices, mut site, mut index_range) = (None, None, None);
     let mut functions = Vec::new();
     while let Some(flag) = args.next() {
         if image.take(&flag, &mut args)? { continue; }
@@ -237,6 +577,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         let repeated = match flag.as_str() {
             "--outlier-callers" => mode.replace(Mode::OutlierCallers).is_some(),
             "--arithmetic-anomalies" => mode.replace(Mode::ArithmeticAnomalies).is_some(),
+            "--rom-table-targets" => mode.replace(Mode::RomTableTargets).is_some(),
+            "--blast-radius" => mode.replace(Mode::BlastRadius).is_some(),
             "--cache" => cache.replace(next()?).is_some(),
             "--format" => format.replace(match next()?.as_str() {
                 "text" => TextFormat::Text, "json" => TextFormat::Json, _ => return Err("--format expects text or json".into()),
@@ -247,14 +589,19 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--min-majority" => min_majority.replace(next()?.parse().map_err(|_| format!("invalid value for {flag}"))?).is_some(),
             "--max-functions" => max_functions.replace(next()?.parse().map_err(bad)?).is_some(),
             "--max-ticks" => max_ticks.replace(next()?.parse().map_err(bad)?).is_some(),
+            "--max-oob-indices" => max_oob_indices.replace(next()?.parse().map_err(bad)?).is_some(),
+            "--site" => site.replace(next()?).is_some(),
+            "--index-range" => index_range.replace(next()?).is_some(),
             _ => return Err(format!("unknown audit option {flag}")),
         };
         if repeated { return Err(format!("repeated or conflicting {flag}")); }
     }
     let request = Request { mode: mode.ok_or(USAGE)?, format: format.unwrap_or_default(), max_results,
-        min_majority, min_callers, functions, max_functions, max_ticks };
+        min_majority, min_callers, functions, max_functions, max_ticks, max_oob_indices, site, index_range };
     request.validate()?;
-    if matches!(request.mode, Mode::OutlierCallers) && image.is_set() { return Err("--outlier-callers uses only the index".into()); }
+    if matches!(request.mode, Mode::OutlierCallers | Mode::BlastRadius) && image.is_set() {
+        return Err("this audit mode uses only the index".into());
+    }
     let mut session = crate::query::open(&path, cache.as_deref())?;
     match image.load()? {
         Some(image) => guest::with_image(&image, None, None, |bound| request.execute(&mut session, Some(bound), out)),

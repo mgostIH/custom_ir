@@ -737,6 +737,13 @@ impl Executable {
             .is_some_and(|i| address.checked_add(len as u64).is_some_and(|end| end <= self.eval_readonly[i].1))
     }
 
+    pub(crate) fn writable_ram_region(&self, address: u64) -> Option<&'static str> {
+        if self.immutable_bytes(address, 1) || self.code.iter().any(|&(s, e, _)| address >= s && address < e) {
+            return None;
+        }
+        self.data_ranges.iter().any(|&(s, e)| address >= s && address < e).then_some("writable_section")
+    }
+
     /// File offset and length of each decodable span.
     pub fn mappings(&self) -> Vec<ir_report::dossier::ImageMapping> {
         self.code.iter().map(|&(start, end, file_offset)| ir_report::dossier::ImageMapping {

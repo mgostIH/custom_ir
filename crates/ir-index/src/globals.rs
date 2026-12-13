@@ -47,7 +47,7 @@ impl Form {
     }
 
     /// A single monotone progression when neither modular arithmetic step wraps over the bound.
-    fn progression(self, access: &Access) -> Option<Progression> {
+    pub(super) fn progression(self, access: &Access) -> Option<Progression> {
         let (lo, hi) = access.bounds?;
         let low_base = match self {
             Self::Native => i128::from(access.base),
@@ -158,6 +158,21 @@ impl Progression {
         let lo = (range.start + 1).saturating_sub(self.width).max(self.first);
         let hi = (range.end - 1).min(self.last);
         lo <= hi && self.first + (lo - self.first).div_ceil(self.step) * self.step <= hi
+    }
+
+    /// Exact `[start, end)` byte envelope of the elements of this strided progression
+    /// that actually intersect `range` (never claiming untouched gaps).
+    pub(super) fn overlap_span(self, range: &Range<u128>) -> Option<(u64, u64)> {
+        if range.start >= range.end { return None; }
+        let lo = (range.start + 1).saturating_sub(self.width).max(self.first);
+        let hi = (range.end - 1).min(self.last);
+        if lo > hi { return None; }
+        let first_elem = self.first + (lo - self.first).div_ceil(self.step) * self.step;
+        if first_elem > hi { return None; }
+        let last_elem = self.first + ((hi - self.first) / self.step) * self.step;
+        let ov_start = first_elem.max(range.start);
+        let ov_end = (last_elem + self.width).min(range.end);
+        (ov_start < ov_end).then_some((ov_start as u64, ov_end.min(u128::from(u64::MAX)) as u64))
     }
 }
 

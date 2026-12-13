@@ -201,6 +201,55 @@ impl Image {
         Some(self.preview(address, span, length))
     }
 
+    /// Read a concrete 4- or 8-byte word from immutable image bytes (or mapped N64 boot bytes).
+    pub(crate) fn read_readonly_word(&self, address: u64, bytes: usize, big_endian: bool) -> Option<u64> {
+        if !matches!(bytes, 4 | 8) { return None; }
+        let (placed, span) = self.locate(address)?;
+        let immutable = match self {
+            Self::Pe(image) => image.immutable_bytes(placed, bytes),
+            Self::Elf(image) => image.immutable_bytes(placed, bytes),
+            Self::Real { .. } => placed >= gba_image::FOLDABLE_START,
+            Self::N64 { .. } => true,
+        };
+        if !immutable { return None; }
+        let raw = span.bytes.get(..bytes)?;
+        Some(match (bytes, big_endian) {
+            (4, false) => u64::from(u32::from_le_bytes(raw.try_into().ok()?)),
+            (4, true) => u64::from(u32::from_be_bytes(raw.try_into().ok()?)),
+            (8, false) => u64::from_le_bytes(raw.try_into().ok()?),
+            (8, true) => u64::from_be_bytes(raw.try_into().ok()?),
+            _ => unreachable!(),
+        })
+    }
+
+    /// Whether `address` lies inside a writable RAM region of this target's memory map.
+    pub(crate) fn writable_ram_region(&self, address: u64) -> Option<&'static str> {
+        match self {
+            Self::Pe(image) => image.writable_ram_region(address),
+            Self::Elf(image) => image.writable_ram_region(address),
+            Self::Real { .. } => match address {
+                0x0200_0000..0x0204_0000 => Some("ewram"),
+                0x0300_0000..0x0300_8000 => Some("iwram"),
+                _ => None,
+            },
+            Self::N64 { image, .. } => {
+                let addr = u32::try_from(address).map_or(address, |w| i64::from(w as i32) as u64);
+                let rdram = (0xffff_ffff_8000_0000..0xffff_ffff_8080_0000).contains(&addr)
+                    || (0xffff_ffff_a000_0000..0xffff_ffff_a080_0000).contains(&addr);
+                (rdram && !image.kernel_range().contains(&addr)).then_some("rdram")
+            }
+        }
+    }
+
+    /// Normalize a raw table entry word to a jump/call target address under ISA pointer rules.
+    pub(crate) fn normalize_code_target(&self, raw: u64) -> u64 {
+        match self {
+            Self::Real { .. } => raw & !1,
+            Self::N64 { .. } => i64::from(raw as u32 as i32) as u64,
+            Self::Pe(_) | Self::Elf(_) => raw,
+        }
+    }
+
     fn preview(&self, address: u64, span: Span<'_>, length: usize) -> ImagePreview {
         let immutable = match self {
             Self::Pe(image) => image.immutable_bytes(address, length),

@@ -1693,10 +1693,81 @@ fn audit_cli_and_mcp_share_index_budgets_and_json() {
         json!({"mode":"outlier_callers","min_majority":null}), json!({"mode":"arithmetic_anomalies","max_functions":null}),
         json!({"mode":"arithmetic_anomalies","max_ticks":null}), json!({"mode":"arithmetic_anomalies","min_callers":null}),
         json!({"mode":"outlier_callers","max_ticks":null}),
+        json!({"mode":"rom_table_targets","max_oob_indices":null}),
+        json!({"mode":"blast_radius","functions":["mutate_initial"],"site":null}),
+        json!({"mode":"blast_radius","functions":["mutate_initial"],"index_range":null}),
     ] {
         let reply = mcp.request("tools/call", json!({"name":"audit","arguments":args}));
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
     }
+    mcp.finish();
+}
+
+#[test]
+fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
+    let dir = TempDir::new();
+    let elf_path = dir.join("planted.elf");
+    let index_path = dir.join("planted.index");
+    let (elf, index) = (path_text(&elf_path), path_text(&index_path));
+    let mut bytes = eval_elf::image();
+    // 1. Plant reachable div0 in `opaque` (0x401150, size 22): xor edx,edx; div edi; ret
+    bytes[0x1150..0x1155].copy_from_slice(&[0x31, 0xd2, 0xf7, 0xf7, 0xc3]);
+    // 2. Plant guarded div in `alias_frame` (0x401370, size 21): test edi,edi; jz +4; xor edx,edx; div edi; ret
+    bytes[0x1370..0x1379].copy_from_slice(&[0x85, 0xff, 0x74, 0x04, 0x31, 0xd2, 0xf7, 0xf7, 0xc3]);
+    // 3. Plant ROM jump table at RODATA+0x40 (0x402040): [consume, consume, DATA(writable!)]
+    //    and dispatcher in `decrypt` (0x4010c0, size 25):
+    //    cmp edi, 2; jae +12; mov edi, edi; mov rax, [rdi*8 + 0x402040]; jmp rax; ret
+    bytes[0x2040..0x2048].copy_from_slice(&0x401140u64.to_le_bytes());
+    bytes[0x2048..0x2050].copy_from_slice(&0x401140u64.to_le_bytes());
+    bytes[0x2050..0x2058].copy_from_slice(&0x403000u64.to_le_bytes());
+    bytes[0x10c0..0x10d2].copy_from_slice(&[
+        0x83, 0xff, 0x02, 0x73, 0x0c, 0x89, 0xff,
+        0x48, 0x8b, 0x04, 0xfd, 0x40, 0x20, 0x40, 0x00, 0xff, 0xe0, 0xc3,
+    ]);
+    fs::write(elf, bytes).expect("write planted ELF");
+    eval_elf::build_index(elf, index);
+    let mut mcp = Client::start(&["--index", index, "--elf", elf]);
+    mcp.initialize("2025-11-25");
+
+    // A. Planted reachable div0 -> SAT + replayed witness (rdi == 0); guarded div -> 0 findings.
+    let cli_div0 = cli_output(&["audit", index, "--arithmetic-anomalies", "--elf", elf,
+        "--function", "opaque", "--format", "json"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"arithmetic_anomalies","functions":["opaque"],"format":"json"}), false), &cli_div0);
+    let div0: Value = serde_json::from_str(&cli_div0).expect("div0 json");
+    assert_eq!(div0["div_zero_count"], 1, "{div0}");
+    assert_eq!(div0["div_zeros"][0]["op"], "udiv");
+    assert_eq!(div0["div_zeros"][0]["replayed"], true);
+    assert_eq!(div0["div_zeros"][0]["entry_registers"]["reg7"], "0x0");
+
+    let cli_safe = cli_output(&["audit", index, "--arithmetic-anomalies", "--elf", elf,
+        "--function", "alias_frame", "--format", "json"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"arithmetic_anomalies","functions":["alias_frame"],"format":"json"}), false), &cli_safe);
+    let safe: Value = serde_json::from_str(&cli_safe).expect("safe div json");
+    assert_eq!(safe["checked_divisions"], 1, "{safe}");
+    assert_eq!(safe["div_zero_count"], 0, "{safe}");
+
+    // B. Planted ROM-table writable-RAM target at OOB index 2 (0x402050 -> 0x403000 in writable_section).
+    let cli_rom = cli_output(&["audit", index, "--rom-table-targets", "--elf", elf,
+        "--function", "decrypt", "--max-oob-indices", "4", "--format", "json"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"rom_table_targets","functions":["decrypt"],"max_oob_indices":4,"format":"json"}), false), &cli_rom);
+    let rom: Value = serde_json::from_str(&cli_rom).expect("rom table json");
+    assert_eq!(rom["tables_checked"], 1, "{rom}");
+    assert_eq!(rom["ram_target_count"], 1, "{rom}");
+    assert_eq!(rom["ram_targets"][0]["table_base"], 0x402040);
+    assert_eq!(rom["ram_targets"][0]["in_bounds_count"], 2);
+    assert_eq!(rom["ram_targets"][0]["index"], 2);
+    assert_eq!(rom["ram_targets"][0]["target"], 0x403000);
+    assert_eq!(rom["ram_targets"][0]["region"], "writable_section");
+
+    // C. Blast-radius on `mutate_initial` (writes & reads DATA at 0x403000).
+    let cli_blast = cli_output(&["audit", index, "--blast-radius", "--function", "mutate_initial", "--format", "json"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"blast_radius","functions":["mutate_initial"],"format":"json"}), false), &cli_blast);
+    let blast: Value = serde_json::from_str(&cli_blast).expect("blast json");
+    assert_eq!(blast["overlap_count"], 1, "{blast}");
+    assert_eq!(blast["overlaps"][0]["global_base"], 0x403000);
+    assert_eq!(blast["overlaps"][0]["overlap_span"], json!([0x403000, 0x403001]));
+    assert!(blast["overlaps"][0]["downstream_readers"].as_array().expect("readers")
+        .iter().any(|r| r["name"] == "mutate_initial"), "{blast}");
     mcp.finish();
 }
 

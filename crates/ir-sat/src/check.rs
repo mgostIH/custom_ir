@@ -410,6 +410,50 @@ pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, r
     Ok(assert_formula(scope, at, &[vec![(operand, cmp, rhs)]])?.0)
 }
 
+/// Whether `operand cmp rhs` holds immediately before instruction `site` on every
+/// execution reaching it. `Witnessed` carries a replay-verified concrete execution
+/// reaching `site` where the comparison fails.
+pub fn assert_before(scope: &Scope<'_, '_>, site: Site, operand: &Operand, cmp: Cmp, rhs: Rhs<'_>) -> Result<Verdict, String> {
+    let f = scope.function();
+    let (at, inst_idx) = match site {
+        Site::Inst(block, index) => {
+            let body = f.blocks.get(block.0 as usize).ok_or_else(|| format!("block {} does not exist", block.0))?;
+            if index >= body.insts.len() {
+                return Err(format!("instruction {index} does not exist in bb{}", block.0));
+            }
+            (block, index)
+        }
+        Site::Term(block) => return assert(scope, block, operand, cmp, rhs),
+    };
+    let width = ir_core::verify::width_at_inst(f, operand, at, inst_idx)?.ok_or_else(|| match operand {
+        Operand::Value(id) => format!("%{} is not in scope before bb{}:{inst_idx}", id.0, at.0),
+        Operand::Imm(_) => "an immediate has no scope".into(),
+    })?;
+    let params: Vec<_> = f.params.iter().map(|p| Operand::Value(p.id)).collect();
+    let mut outputs: Vec<_> = params.iter().collect();
+    outputs.push(operand);
+    match &rhs {
+        Rhs::Constant(value) => cmp.validate_constant(width, value)?,
+        Rhs::Value(other) => {
+            let other_width = ir_core::verify::width_at_inst(f, other, at, inst_idx)?
+                .ok_or_else(|| format!("compared operand is not in scope before bb{}:{inst_idx}", at.0))?;
+            if other_width != width {
+                return Err(format!("compared values have different widths: {} and {} bits", width.bits(), other_width.bits()));
+            }
+            outputs.push(other);
+        }
+    }
+    if !scope.facts().reachable(at) { return Ok(Verdict::Proved); }
+    let checked = outputs.len() - params.len();
+    let outputs = replay::Outputs { operands: &outputs, registers: &[] };
+    let mut evidence = Evidence::default();
+    search(scope, observation_point(site), outputs, checked, &[], &mut evidence, |t, words| {
+        let right = match &rhs { Rhs::Constant(n) => constant(t, n, width), Rhs::Value(_) => words[1] };
+        let holds = cmp.holds(t, words[0], right);
+        Some(t.not(holds))
+    })
+}
+
 /// Disjunction of conjunctions. Operand observations in a counterexample
 /// follow source order, excluding literal right-hand sides.
 pub type Atom<'a> = (&'a Operand, Cmp, Rhs<'a>);
@@ -856,6 +900,34 @@ mod tests {
         let check = |scope: &Scope<'_, '_>| assert(scope, BlockId(1), &output, Cmp::Ult, Rhs::constant(8));
         assert!(matches!(check(&scope)?, Verdict::Unknown(_)));
         assert_eq!(check(&scope.with_assumed_guarded_calls(&calls)?)?, Verdict::Proved);
+        Ok(())
+    }
+
+    #[test]
+    fn assert_before_finds_reachable_div_zero_and_proves_guarded_div_safe() -> Result<(), String> {
+        let unsafe_div = parse("fn @div_open(%x: bv32, %d: bv32) -> bv32 {
+            entry: %q: bv32 = udiv %x, %d
+                   ret %q
+        }")?;
+        let image = ReadOnlyImage::new(&[])?;
+        let prep = PreparedFunction::new(Cow::Borrowed(&unsafe_div), &image, None, false)?;
+        let scope = Scope::new(&prep, Limits::default());
+        let divisor = &unsafe_div.blocks[0].insts[0].args[1];
+        let Verdict::Witnessed(w) = assert_before(&scope, Site::Inst(BlockId(0), 0), divisor, Cmp::Ne, Rhs::constant(0))?
+            else { panic!("expected concrete div0 witness"); };
+        assert_eq!(w.params[1].low_u64(), 0);
+
+        let safe_div = parse("fn @div_guarded(%x: bv32, %d: bv32) -> bv32 {
+            entry: %ok: bv1 = ne %d, 0:bv32
+                   br_if %ok, body, zero
+            body:  %q: bv32 = udiv %x, %d
+                   ret %q
+            zero:  ret 0:bv32
+        }")?;
+        let prep = PreparedFunction::new(Cow::Borrowed(&safe_div), &image, None, false)?;
+        let scope = Scope::new(&prep, Limits::default());
+        let divisor = &safe_div.blocks[1].insts[0].args[1];
+        assert_eq!(assert_before(&scope, Site::Inst(BlockId(1), 0), divisor, Cmp::Ne, Rhs::constant(0))?, Verdict::Proved);
         Ok(())
     }
 }

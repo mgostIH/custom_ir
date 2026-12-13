@@ -522,6 +522,19 @@ pub fn width_at_terminator(function: &Function, operand: &Operand, block: BlockI
     Ok(operand_width(operand, &defs, &dominance, index, body.insts.len()).ok())
 }
 
+/// The width of `operand` immediately before instruction `inst` of `block`, where it
+/// must be in scope. `None` when it is undefined or out of scope there.
+pub fn width_at_inst(function: &Function, operand: &Operand, block: BlockId, inst: usize) -> Result<Option<Width>, String> {
+    let index = block.0 as usize;
+    let body = function.blocks.get(index).ok_or_else(|| format!("block {} does not exist", block.0))?;
+    if inst > body.insts.len() {
+        return Err(format!("instruction {inst} does not exist in bb{}", block.0));
+    }
+    let dominance = dominator_intervals(&cfg(function)?);
+    let defs = definitions(function)?;
+    Ok(operand_width(operand, &defs, &dominance, index, inst).ok())
+}
+
 /// Verify CFG reachability, SSA definitions and uses, and all operation signatures.
 pub fn verify(function: &Function) -> Result<(), String> {
     let entry = function
