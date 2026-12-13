@@ -494,6 +494,20 @@ impl CatalogEntry {
         }
     }
 
+    fn verify_flow_exits(&mut self) {
+        let Some(body) = &mut self.flow else { return };
+        let verified = |block: &ir_analysis::codeptr::flow::Block| block.machine_exit
+            .is_none_or(|pc| self.wire.machine_return_sites.contains(&pc.into()));
+        body.exits.retain(|&id| {
+            let block = &mut body.blocks[id.0 as usize];
+            if verified(block) { return true; }
+            // A sourced jump that is not a return still transfers control.
+            block.unresolved_tail = block.callee.is_none();
+            false
+        });
+        body.results.retain(|&(id, ..)| verified(&body.blocks[id.0 as usize]));
+    }
+
     fn failed(&mut self, why: String) {
         self.wire.failure = Some(why);
         // A failed function certifies no register value and describes no body.
@@ -1894,7 +1908,10 @@ fn build_once(
                 if !record.entries().eq(ordered.iter().map(|&i| Pc::from(addresses[i]))) {
                     return Err(Miss::Unavailable);
                 }
-                record.compare(inputs, digest)
+                let record = record.compare(inputs, digest)?;
+                record.validate_with_model(None, frame_contract == FrameContract::StrictFlatMemory)
+                    .map_err(|_| Miss::Unavailable)?;
+                Ok(record)
             }).collect()
         }
     };
@@ -2603,12 +2620,7 @@ fn build_once(
     profile.canonical_cache = cache.finish();
     let collected: BTreeMap<Address, codeptr::Collected> = addresses.iter().zip(catalog.iter_mut())
         .filter_map(|(&a, item)| {
-            if let Some(body) = &mut item.flow {
-                let verified = |id: BlockId| body.blocks[id.0 as usize].machine_exit
-                    .is_none_or(|pc| item.wire.machine_return_sites.contains(&pc.into()));
-                body.exits.retain(|&id| verified(id));
-                body.results.retain(|&(id, ..)| verified(id));
-            }
+            item.verify_flow_exits();
             Some((a, item.code.take()?))
         }).collect();
     if let Some(products) = products.as_deref_mut() && exports.is_some() {

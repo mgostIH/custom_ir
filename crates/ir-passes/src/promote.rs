@@ -55,6 +55,9 @@ fn transfer(b: &Block, known: &mut Facts, contract: MemoryContract) {
     for i in &b.insts {
         match register_op(&i.op, contract) {
             RegisterOp::Read(r, _) => {
+                if contract == MemoryContract::PreciseFaults && !known.contains_key(&r) {
+                    known.values_mut().for_each(|dirty| *dirty = false);
+                }
                 known.entry(r).or_insert(false);
             }
             RegisterOp::Write(r, _) => {
@@ -228,11 +231,17 @@ fn flush(cache: &Cache, out: &mut Vec<Inst>, need: impl Fn(RegId) -> bool) {
     }
 }
 
+fn observe(cache: &mut Cache, out: &mut Vec<Inst>) {
+    flush(cache, out, |_| true);
+    for cell in cache.values_mut() { cell.dirty = false; }
+}
+
 /// Remove unused, infallible register reads. After cleanup this
 /// removes the reads of an idiom that ignores its operand (`xor eax, eax`),
 /// and promotion's entry reads where cleanup removed the paths that needed
 /// them; a read left behind would be a register input the function never had.
 pub(crate) fn drop_unused_reads(f: &mut Function, contract: MemoryContract) {
+    if contract == MemoryContract::PreciseFaults { return; }
     let mut used = HashSet::new();
     let mut note = |operand: &Operand| {
         if let Operand::Value(id) = operand {
@@ -329,6 +338,8 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_term
                     if let Some(cell) = cache.get(&r) {
                         aliases.insert(id, cell.value.clone());
                     } else {
+                        // Only a cache miss reaches the fallible host read.
+                        if contract == MemoryContract::PreciseFaults { observe(&mut cache, &mut insts); }
                         cache.insert(
                             r,
                             Cell {
@@ -353,12 +364,7 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_term
                 RegisterOp::Other(effect) => {
                     match effect {
                         RegisterEffect::Preserve => {}
-                        RegisterEffect::Observe => {
-                            flush(&cache, &mut insts, |_| true);
-                            for cell in cache.values_mut() {
-                                cell.dirty = false;
-                            }
-                        }
+                        RegisterEffect::Observe => observe(&mut cache, &mut insts),
                         RegisterEffect::Clobber => {
                             flush(&cache, &mut insts, |_| true);
                             cache.clear();

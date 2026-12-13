@@ -2088,7 +2088,7 @@ impl FunctionSummary {
                         let p = lib.placement;
                         let inside = |pc: u64| pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start);
                         inside(table) && inside(last) && addresses.iter().copied().all(inside)
-                            && site.targets.iter().any(|target| inside(target.1))
+                            && site.targets.iter().any(|target| inside(target.1) && !(table..=last).contains(&target.1))
                     })
                 })
             };

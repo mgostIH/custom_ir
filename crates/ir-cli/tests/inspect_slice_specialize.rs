@@ -428,17 +428,20 @@ fn closed_image_prunes_only_permanent_reads_and_keeps_leaf_fault_pc() -> Result<
             "--specialize",&format!("rdi={pointer}"),"--closed-image","--include-initial-data","--format","ir-json"]))?;
         assert_eq!(report["contracts"]["specialization"]["pruned_reads"], pruned);
     }
-    let residual = stdout(&["inspect","--elf",elf,"--entry","401370","--specialize","--closed-image",
-        "--inline-leaves","--saturate","--format","ir"]);
-    assert!(String::from_utf8_lossy(&residual).contains("inlined_calls=1"));
     let ir = scratch.0.join("residual.ir");
-    fs::write(&ir, residual)?;
     let args = ["eval","--elf",elf,"--entry","0x401370","--reg","rdi=0x900000","--format","json"];
     let original: Value = serde_json::from_slice(&stdout(&args))?;
     let replay: Vec<_> = args.into_iter().chain(["--ir",ir.to_str().ok_or("IR path")?]).collect();
-    let result: Value = serde_json::from_slice(&stdout(&replay))?;
-    assert_eq!(result["verdict"], original["verdict"]);
-    assert_eq!(result["final_regs"], original["final_regs"]);
-    assert_eq!(result["verdict"]["pc"], serde_json::json!([0, 0x4012a0]));
+    for (bindings, expected) in [(&[][..], "inlined_calls=0"), (&["rdi=0x900000"][..], "inlined_calls=1")] {
+        let inspect = [&["inspect","--elf",elf,"--entry","401370","--specialize"][..], bindings,
+            &["--closed-image","--inline-leaves","--saturate","--format","ir"]].concat();
+        let residual = stdout(&inspect);
+        assert!(String::from_utf8_lossy(&residual).contains(expected));
+        fs::write(&ir, residual)?;
+        let result: Value = serde_json::from_slice(&stdout(&replay))?;
+        assert_eq!(result["verdict"], original["verdict"]);
+        assert_eq!(result["final_regs"], original["final_regs"]);
+        assert_eq!(result["verdict"]["pc"], serde_json::json!([0, 0x4012a0]));
+    }
     Ok(())
 }

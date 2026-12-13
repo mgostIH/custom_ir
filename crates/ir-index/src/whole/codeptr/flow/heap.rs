@@ -15,7 +15,7 @@ impl ProbeMode {
 
     fn opaque(self, work: &mut Work) -> Probe {
         if self == Self::Strict { return Probe::Conflict; }
-        work.open_call_preservation = true;
+        work.conditions.open_call_preservation = true;
         Probe::Clear
     }
 }
@@ -292,7 +292,11 @@ impl World<'_, '_, '_> {
             if owner != callee { break; }
             if Some(root) == own { continue; }
             let (coordinate, field, conditions, bound) = match root {
-                WriteRoot::Unknown => {
+                // A modeled store with a lost coordinate is not an open
+                // call. No exported stamp may cross it, even transitively.
+                WriteRoot::Unknown if work.exporting || mode == ProbeMode::Strict => return Some(Probe::Conflict),
+                WriteRoot::Unknown => continue,
+                WriteRoot::OpaqueCall => {
                     // This premise covers only the unknown part of the call.
                     // Keep checking every modeled write on the same edge.
                     let opaque = mode.opaque(work);
@@ -309,6 +313,7 @@ impl World<'_, '_, '_> {
                         if work.exporting || mode == ProbeMode::Strict { return Some(Probe::Conflict); }
                         continue;
                     };
+                    join_conditions(&mut work.conditions, arg.conditions.into());
                     let (origin, bound) = match (base, arg.base) {
                         (Base::Static(_), Base::Static(other)) => (i128::from(other), Some(other)),
                         (a, b) if a == b => (i128::from(arg.offset), None),
@@ -325,6 +330,8 @@ impl World<'_, '_, '_> {
             let relative = if root == WriteRoot::Static { demand } else { Span::scalar(field, self.width.bits()) };
             let mut matched = false;
             for span in writes {
+                work.conditions.stack_frame |= span.stack_frame;
+                work.conditions.open_call_preservation |= span.open_call_preservation;
                 if bound.is_some_and(|address| !span.fits(address, self.width)) { return Some(Probe::Conflict); }
                 if !span.overlaps(relative, self.width) { continue; }
                 if span.indexed || !matches!(probe, Probe::Clear) { return Some(Probe::Conflict); }
@@ -340,6 +347,7 @@ impl World<'_, '_, '_> {
         let (own, actual, offset) = match base {
             Base::Entry(reg) => {
                 let Some(arg) = call.argument(reg) else { return Some(false) };
+                join_conditions(&mut work.conditions, arg.conditions.into());
                 if arg.index.stride != 0 { return Some(true); }
                 let offset = native(i128::from(arg.offset) + i128::from(field), self.width);
                 (WriteRoot::Entry(reg), arg.base, offset)

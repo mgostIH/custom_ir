@@ -145,13 +145,18 @@ impl Builder<'_, '_, '_> {
         term: &mut Term, forks: usize) -> Result<bool, String> {
         let Term::Call { continuation, .. } = term else { unreachable!() };
         let saved = (self.next, self.stats);
-        // Inputs belong to their machine frame. Architectural status
-        // reads remain guarded even across a spliced boundary. A known
-        // register fact at this call rules out an earlier opaque copy.
+        // A later cleanup can turn arithmetic into a copy (e.g. x + 0),
+        // eliminating the sandbox's opaque-use check. Require known inputs
+        // before removing a machine return, not just a pure result opcode.
+        let results = self.policy.closed.result_regs;
+        let check_inputs = results.iter().any(|bank| !bank.is_empty());
         let splice = self.policy.closed.inline_leaves
             && self.caller_copies.iter().all(|reg| before.regs.contains_key(reg))
-            && !leaf.function.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::ReadInput(..)))
-            && copied_results(&leaf.function, self.policy.closed.result_regs).is_empty();
+            && !leaf.function.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(i.op, Op::ReadInput(..))
+                    || check_inputs && matches!(i.op, Op::ReadReg(reg, _) if !before.regs.contains_key(&reg))
+            })
+            && copied_results(&leaf.function, results).is_empty();
         let tree = self.trace(address, leaf, before, splice);
         let inline = splice && tree.as_ref().is_some_and(|tree| {
             tree.ops <= self.budget.max_ops - self.ops && tree.blocks.len() <= self.budget.max_blocks - self.stats.specialized_blocks

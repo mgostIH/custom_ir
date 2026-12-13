@@ -227,8 +227,8 @@ pub fn cleanup_with_sources(f: &mut Function, source: &Provenance) -> Result<Vie
 }
 
 /// Promotion reorders register commits and deletes redundant reads. Track
-/// surviving status reads by their stable SSA result, not by event order:
-/// precise replay can insert a validity trap at the original read PC.
+/// surviving reads by their stable SSA result, not by event order: an
+/// unbound register or invalid status bit faults at the original read PC.
 fn transform_with_sources(
     f: &mut Function,
     source: &Provenance,
@@ -238,13 +238,13 @@ fn transform_with_sources(
 ) -> Result<ViewSources, String> {
     verify(f)?;
     let keep = |op: &Op| if promotion.is_some() { tracked_event(op) } else { !op.is_total_pure() };
-    let status = |op: &Op| promotion == Some(MemoryContract::PreciseFaults) && matches!(op, Op::ReadReg(_, Width::B1));
+    let precise_read = |op: &Op| promotion == Some(MemoryContract::PreciseFaults) && matches!(op, Op::ReadReg(..));
     let mut reads = HashMap::new();
     let mut origins: Vec<_> = f.blocks.iter().enumerate().map(|(index, block)| {
         let term = BlockId(index as u32);
         let events = block.insts.iter().enumerate()
             .filter(|&(index, inst)| {
-                if status(&inst.op) && let Some(bundle) = source.get(&Site::Inst(term, index)) {
+                if precise_read(&inst.op) && let Some(bundle) = source.get(&Site::Inst(term, index)) {
                     reads.insert(inst.results[0].id, bundle);
                 }
                 keep(&inst.op)
@@ -278,7 +278,7 @@ fn transform_with_sources(
                 && let Some(bundle) = events.next().ok_or("analysis view lost an event origin")?
             {
                 provenance.insert(Site::Inst(id, index), bundle);
-            } else if status(&inst.op) && let Some(&bundle) = reads.get(&inst.results[0].id) {
+            } else if precise_read(&inst.op) && let Some(&bundle) = reads.get(&inst.results[0].id) {
                 provenance.insert(Site::Inst(id, index), bundle.clone());
             }
         }

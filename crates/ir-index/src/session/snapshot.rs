@@ -311,6 +311,7 @@ mod tests {
             for (offset, targets, valid) in [
                 (8, vec![linked], true), (-8, vec![linked], false), (4, vec![linked], false),
                 (1024, vec![linked], false), (8, vec![], false), (8, vec![Pc(0, 0x3000)], false),
+                (8, vec![Pc(0, 0x2008)], false), (8, vec![Pc(0, 0x200f)], false), (8, vec![Pc(0, 0x2010)], true),
             ] {
                 let mut forged = index.clone();
                 let mut evidence = crate::IndirectEvidence {

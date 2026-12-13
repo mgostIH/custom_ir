@@ -1856,6 +1856,9 @@ fn check_leaf_after_call(overwrite: &str, expected: Completeness) -> Result<(), 
         assert!(row.targets.is_empty() && !joined.targets.contains(&at(2)));
     } else {
         assert_eq!(row.targets, [at(2).into()]);
+        assert!(row.evidence.conditions.open_call_preservation);
+        assert!(row.evidence.writers[0].conditions.open_call_preservation);
+        assert_eq!(joined.edges[&owner][0].kind, EdgeKind::IndirectAbi);
         assert_eq!(row.reason.as_deref(), Some("local_stamp_assuming_fields_unchanged"));
     }
     assert_eq!(joined.leaf_vtables[&at(2)].writer.base, 0x4008);
@@ -1992,6 +1995,32 @@ fn identical_indexed_address_kills_only_its_own_previous_definition() -> Result<
 }
 
 #[test]
+fn rejected_sourced_tail_is_not_a_write_free_return() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let target = at(2);
+    let body = parse("fn @tail() -> () { entry:
+        %q: bv64 = read_reg[2, bv64]
+        indirect_jump 0:bv32, %q
+    }")?;
+    let mut sources = Provenance::new();
+    sources.insert(Site::Term(BlockId(0)), vec![SourceInst { address: target, bytes: Box::default() }].into());
+    for verified in [false, true] {
+        let mut helper = CatalogEntry::new(target, String::new());
+        helper.flow = flow::collect(&body, &arch_x86::WIN64, FrameContract::AbiPrivateLocals, &sources, &|_, _| None);
+        if verified { helper.wire.machine_return_sites.push(target.into()); }
+        helper.verify_flow_exits();
+        let catalog = [local(at(1), "call 0:bv32, 2:bv64, out\nout: ret", &image)?, helper];
+        let tables = BTreeMap::new();
+        let world = test_world(&catalog, &image, &tables);
+        let call = &world.bodies[&at(1)].0.blocks[0];
+        let mut work = Work::new(MAX_SITE_WORK);
+        let probe = world.coordinate(call, Base::Static(0x4000), 0, &mut work).expect("bounded");
+        assert_eq!(matches!(probe, Probe::Clear), verified);
+    }
+    Ok(())
+}
+
+#[test]
 fn exporting_a_stamp_requires_preservation_inside_the_exporter() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let mut stores = collected();
@@ -2015,6 +2044,19 @@ fn exporting_a_stamp_requires_preservation_inside_the_exporter() -> Result<(), S
         ("2:bv64", "call 0:bv32, 99:bv64, out
           out: write_mem[bv64, le, align=1] 0x8000:bv64, 0:bv64
             ret", None),
+        ("2:bv64", "%q: bv64 = read_mem[bv64, le, align=1] 0x8000:bv64
+            write_mem[bv64, le, align=1] %q, 0:bv64
+            ret", None),
+        ("2:bv64", "%p: bv64 = read_reg[1, bv64]
+            %slot: bv64 = add %p, 8:bv64
+            %q: bv64 = read_mem[bv64, le, align=1] %slot
+            write_mem[bv64, le, align=1] %q, 0:bv64
+            ret", None),
+        // A projected setter loses its coordinate at an intermediate binding.
+        ("2:bv64", "%q: bv64 = read_mem[bv64, le, align=1] 0x8000:bv64
+            write_reg[1, bv64] %q
+            call 0:bv32, 3:bv64, out
+          out: ret", None),
     ] {
         let catalog = [
             local(at(1), &format!("%p: bv64 = read_reg[1, bv64]
@@ -2023,6 +2065,9 @@ fn exporting_a_stamp_requires_preservation_inside_the_exporter() -> Result<(), S
               after: write_reg[0, bv64] %p
                 ret"), &image)?,
             local(at(2), helper, &image)?,
+            local(at(3), "%q: bv64 = read_reg[1, bv64]
+                write_mem[bv64, le, align=1] %q, 0:bv64
+                ret", &image)?,
         ];
         let world = test_world(&catalog, &image, &runs.tables);
         let mut budget = MAX_IMAGE_WORK;
@@ -2036,11 +2081,41 @@ fn exporting_a_stamp_requires_preservation_inside_the_exporter() -> Result<(), S
             assert!(stamps.is_empty(), "{helper}: {stamps:?}");
         }
     }
+    // Saving the pointer across a call *before* installation requires
+    // preservation only for the later disjoint address, not the stamp.
+    for write in ["write_mem[bv64, le, align=1] %slot, 0:bv64",
+        "write_reg[1, bv64] %slot\ncall 0:bv32, 2:bv64, out\nout:"] {
+        let catalog = [
+            local(at(1), &format!("%p: bv64 = read_reg[1, bv64]
+                write_reg[3, bv64] %p
+                call 0:bv32, 99:bv64, install
+              install:
+                write_mem[bv64, le, align=1] %p, 0x4000:bv64
+                %saved: bv64 = read_reg[3, bv64]
+                %slot: bv64 = add %saved, 8:bv64
+                {write}
+                write_reg[0, bv64] %p
+                ret"), &image)?,
+            local(at(2), "%q: bv64 = read_reg[1, bv64]
+                write_mem[bv64, le, align=1] %q, 0:bv64
+                ret", &image)?,
+        ];
+        let world = test_world(&catalog, &image, &runs.tables);
+        let mut budget = MAX_IMAGE_WORK;
+        let stamps = world.stamps(at(1), world.bodies[&at(1)].0, &mut budget).expect("bounded");
+        assert!(stamps.iter().any(|s| s.returned && s.table == 0x4000), "{write}: {stamps:?}");
+        assert!(stamps.iter().all(|s| s.open_call_preservation), "{write}: {stamps:?}");
+    }
     for (wrapper, overwrite, expected) in [
         (true, "", true),
         (true, "write_mem[bv64, le, align=1] %p, 0x5000:bv64", false),
         (false, "%q: bv64 = read_reg[2, bv64]\nwrite_mem[bv64, le, align=1] %q, 0:bv64", false),
         (false, "%q: bv64 = add %p, 8:bv64\nwrite_mem[bv64, le, align=1] %q, 0:bv64", true),
+        (false, "%i: bv64 = read_reg[2, bv64]
+            %x: bv64 = and %i, 1:bv64
+            %s: bv64 = mul %x, 8:bv64
+            %slot: bv64 = add %p, %s
+            write_mem[bv64, le, align=1] %slot, 0:bv64", false),
     ] {
         let maker = "write_mem[bv64, le, align=1] %p, 0x4000:bv64";
         let (install, result) = if wrapper {

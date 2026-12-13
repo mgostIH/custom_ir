@@ -109,6 +109,25 @@ fn cached_undefined_flags_trap_at_the_read_even_when_dead() {
 }
 
 #[test]
+fn uncached_register_fault_observes_prior_commits_at_the_read_pc() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    // mov r10d,42; mov eax,edi; ret
+    bytes[0x1370..0x1379].copy_from_slice(&[0x41,0xba,42,0,0,0,0x89,0xf8,0xc3]);
+    fs::write(&fixture.elf, bytes).expect("register fault fixture");
+    let native = fixture.checked(&["--entry","0x401370"]);
+    assert_eq!(native["verdict"]["kind"], "UnmodeledEvent");
+    assert_eq!(native["verdict"]["pc"], json!([0, 0x401376]));
+    assert_eq!(native["final_regs"]["r10"], "0x2a");
+    for extra in [&["--closed-image"][..], &["--closed-image","--inline-leaves","--saturate"]] {
+        let path = specialize(&fixture, "0x401370", extra);
+        let replay = fixture.checked(&["--entry","0x401370","--ir",text(&path)]);
+        assert_eq!(replay["verdict"], native["verdict"]);
+        assert_eq!(replay["final_regs"], native["final_regs"]);
+    }
+}
+
+#[test]
 fn precise_joins_do_not_speculate_unbound_registers() {
     let fixture = Fixture::new(false);
     for (code, reg) in [
@@ -131,6 +150,26 @@ fn precise_joins_do_not_speculate_unbound_registers() {
             assert_eq!(replay["verdict"], native["verdict"]);
             assert_eq!(replay["final_regs"], native["final_regs"]);
         }
+    }
+}
+
+#[test]
+fn leaf_identity_cleanup_cannot_elide_an_opaque_use() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    // mov ecx,0; call 401150; mov eax,7; ret
+    bytes[0x1370..0x1380].copy_from_slice(&[0xb9,0,0,0,0,0xe8,0xd6,0xfd,0xff,0xff,0xb8,7,0,0,0,0xc3]);
+    // lea rax,[rbx+rcx]; ret
+    bytes[0x1150..0x1155].copy_from_slice(&[0x48,0x8d,0x04,0x0b,0xc3]);
+    fs::write(&fixture.elf, bytes).expect("opaque arithmetic fixture");
+    let native = fixture.checked(&["--entry","0x401370"]);
+    assert_eq!(native["verdict"]["kind"], "UnmodeledEvent");
+    assert_eq!(native["verdict"]["pc"], json!([0, 0x401150]));
+    for extra in [&["--closed-image","--inline-leaves"][..], &["--closed-image","--inline-leaves","--saturate"]] {
+        let path = specialize(&fixture, "0x401370", extra);
+        let replay = fixture.checked(&["--entry","0x401370","--ir",text(&path)]);
+        assert_eq!(replay["verdict"], native["verdict"]);
+        assert_eq!(replay["final_regs"], native["final_regs"]);
     }
 }
 

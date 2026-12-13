@@ -287,21 +287,34 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
 fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
     let entries = BTreeMap::from([(GETTER, "getter".to_owned())]);
     let exports = BTreeSet::from([GETTER]);
-    let (_, _, mut products) = build_exporting(&entries, &AAPCS, &[], Limits::default(),
-        BuildOptions { reusable: Some("test"), exports: Some(&exports), ..Default::default() }, root)?;
-    let record = &mut products.components[0];
-    record.validate()?;
+    let options = BuildOptions { reusable: Some("test"), exports: Some(&exports), ..Default::default() };
+    let (cold, _, products) = build_exporting(&entries, &AAPCS, &[], Limits::default(), options, root)?;
+    let mut table = crate::ReuseTable {
+        fingerprint: "test".into(), schedule: products.schedule, components: products.components, ..Default::default()
+    };
+    let check = |table: &crate::ReuseTable, reused| -> Result<(), String> {
+        let (rows, profile, rebuilt) = build_exporting(&entries, &AAPCS, &[], Limits::default(),
+            BuildOptions { reuse: Some(table), ..options }, root)?;
+        assert_eq!(rows, cold);
+        assert_eq!(profile.reused_sccs, reused);
+        rebuilt.components[0].validate()
+    };
+    check(&table, 1)?;
+    let record = &mut table.components[0];
     record.members[0].row.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
         returned: false, register: 0, offset: 0, table: 0x4000, writer: GETTER.into(),
         store: GETTER.into(), stack_frame: false, open_call_preservation: false,
     });
     assert!(record.validate().expect_err("post-join receiver").contains("post-join receiver stamps"));
+    check(&table, 0)?;
+    let record = &mut table.components[0];
     record.members[0].row.receiver_stamps.clear();
     let summary = record.members[0].export.as_mut().expect("exported getter");
     summary.flow = Some(Box::new(ir_analysis::codeptr::flow::ExportFlow {
         entry: GETTER.into(), stamps: Vec::new(), extents: Vec::new(),
     }));
     assert!(record.validate().expect_err("post-join cache entry").contains("post-join export flow"));
+    check(&table, 0)?;
     Ok(())
 }
 

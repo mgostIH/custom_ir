@@ -183,7 +183,7 @@ impl Demand {
 // register. Use a wide intermediate for both signed displacements and
 // unsigned image addresses. Indexed spans are kills, not scalar stamps.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum WriteRoot { Unknown, Static, Entry(RegId) }
+enum WriteRoot { Unknown, OpaqueCall, Static, Entry(RegId) }
 
 // Signed representative of a native displacement. Subtract before
 // reducing: adjacent byte ranges may straddle either signed endpoint.
@@ -196,11 +196,14 @@ struct Span {
     start: i128,
     bytes: u64,
     indexed: bool,
+    stack_frame: bool,
+    open_call_preservation: bool,
 }
 
 impl Span {
     fn scalar(offset: i64, bits: u16) -> Self {
-        Self { start: i128::from(offset), bytes: u64::from(bits.div_ceil(8)), indexed: false }
+        Self { start: i128::from(offset), bytes: u64::from(bits.div_ceil(8)), indexed: false,
+            stack_frame: false, open_call_preservation: false }
     }
 
     fn fits(self, base: u64, width: Width) -> bool {
@@ -217,6 +220,8 @@ impl Span {
         self.start += i128::from(path.offset);
         self.bytes += u64::from(path.index.stride) * u64::from(path.index.last);
         self.indexed |= path.index.stride != 0;
+        self.stack_frame |= path.conditions.stack_frame;
+        self.open_call_preservation |= path.conditions.open_call_preservation;
         match path.base {
             Base::Entry(reg) => {
                 self.start = i128::from(native(self.start, width));
@@ -277,9 +282,10 @@ impl World<'_, '_, '_> {
                 if let Some(target) = block.callee && self.bodies.contains_key(&target) {
                     self.callers.entry(target).or_default().push((owner, id));
                 }
-                if block.indirect_call || block.unresolved_tail || block.clobber.is_some()
+                if block.clobber.is_some() { effects.push((owner, WriteRoot::Unknown, None)); }
+                if block.indirect_call || block.unresolved_tail
                     || block.callee.is_some_and(|target| !self.bodies.contains_key(&target)) {
-                    effects.push((owner, WriteRoot::Unknown, None));
+                    effects.push((owner, WriteRoot::OpaqueCall, None));
                 }
                 for store in &block.stores {
                     if store.local.is_none() {
@@ -331,7 +337,7 @@ impl World<'_, '_, '_> {
             let Some(callers) = self.callers.get(&owner) else { continue };
             for &(caller, id) in callers {
                 match root {
-                    WriteRoot::Unknown | WriteRoot::Static => effects.push((caller, root, effect)),
+                    WriteRoot::Unknown | WriteRoot::OpaqueCall | WriteRoot::Static => effects.push((caller, root, effect)),
                     WriteRoot::Entry(reg) => {
                         let call = &self.bodies[&caller].0.blocks[id.0 as usize];
                         let bound = call.argument(reg).and_then(|arg| match effect {
@@ -717,6 +723,8 @@ impl World<'_, '_, '_> {
             } else { None };
             for store in b.stores.iter().rev().filter(|s| s.index < at.index) {
                 if definition.is_some_and(|index| store.index <= index) { break; }
+                // Disjointness depends on the address derivation too.
+                if let Some(address) = store.address { join_conditions(&mut work.conditions, address.conditions.into()); }
                 // Exported stamps carry no disjointness premise. A caller
                 // can pass the same object in distinct argument registers,
                 // or a callee can return an alias of a saved argument.
@@ -767,12 +775,14 @@ impl World<'_, '_, '_> {
                         work.stop(d, At { index: store.index, ..at }, Blocker::UnresolvedReceiver)?;
                         continue 'path;
                     };
+                    // A may-hit on one element cannot establish or preserve
+                    // an exported scalar installation.
+                    if work.exporting && hit && !exact { continue 'path; }
                     if hit && !d.requires_element()
                         && let Some(value) = store.value && let Some(writer) = Writer::new(d.owner, at.block, store) {
                         if d.count > 1 && !self.ordered(d.owner, writer.at, d.at, work)? { continue; }
                         let mut next = d.loaded(value, Some(writer));
                         if next.count > 0 && !self.ordered(d.owner, d.at, next.at, work)? { continue 'path; }
-                        next.proof.include(address.conditions.into());
                         next.proof.container = Some((delta, offset));
                         work.push(next)?;
                     }
@@ -790,7 +800,6 @@ impl World<'_, '_, '_> {
                         work.publications += 1;
                     }
                     if next.count > 0 && !self.ordered(d.owner, d.at, next.at, work)? { continue 'path; }
-                    next.proof.include(address.conditions.into());
                     work.push(next)?;
                 } else { work.stop(d, At { index: store.index, ..at }, Blocker::UnresolvedReceiver)?; }
                 continue 'path;
@@ -926,6 +935,9 @@ impl World<'_, '_, '_> {
                 Base::Result(block, reg) => self.enter_result(d, block, reg, work)?,
             }
         }
+        // A shared predecessor may be visited just once for multiple
+        // paths. Every candidate must disclose the query's premises.
+        for proof in work.tables.values_mut() { proof.include(work.conditions); }
         Some(())
     }
 
@@ -997,15 +1009,13 @@ struct Work {
     publications: usize,
     lookup: Option<i64>,
     exporting: bool,
-    // One query per exit and field. Predecessors can share a visited
-    // state, so join opaque-call premises even on a revisited path.
-    open_call_preservation: bool,
+    conditions: CodePtrConditions,
 }
 
 impl Work {
     fn new(remaining: usize) -> Self {
         Self { remaining, pending: Vec::new(), tables: BTreeMap::new(), limited_by: "work", stop: None,
-            publications: 0, lookup: None, exporting: false, open_call_preservation: false }
+            publications: 0, lookup: None, exporting: false, conditions: Default::default() }
     }
 
     // Keep a concrete frontier of the deepest derivation, never a union
