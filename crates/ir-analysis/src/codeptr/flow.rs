@@ -110,6 +110,9 @@ pub struct Body {
     pub assumes_private_frame: bool,
     pub blocks: Vec<Block>,
     pub reads: BTreeMap<At, (Path, Access)>,
+    /// Function-local SSA operands of a scaled address addition. Absent
+    /// for loop cursors: a repeated cursor may name a different element.
+    pub indexed_addresses: BTreeMap<At, [ValueId; 2]>,
     pub exits: Vec<BlockId>,
     pub results: Vec<(BlockId, RegId, Path)>,
     pub partial_writes: BTreeMap<At, (Option<Address>, Interval)>,
@@ -329,6 +332,7 @@ struct Slice<'s, 'f> {
     trace: &'s Local<'f>,
     stack: Option<&'s Stack>,
     reads: BTreeMap<At, (Path, Access)>,
+    indexed_addresses: BTreeMap<At, [ValueId; 2]>,
     work: usize,
     loss: Option<(Blocker, At)>,
 }
@@ -427,7 +431,7 @@ impl Slice<'_, '_> {
                 if !self.reads.contains_key(&at) {
                     let path = if let Operand::Value(id) = address && !t.defs.contains_key(id) {
                         self.parameter(*id, depth - 1, false, true)?
-                    } else { self.address(address, block, depth - 1)? };
+                    } else { self.address(address, at, depth - 1)? };
                     self.reads.insert(at, (path, *access));
                 }
                 Some(Path::new(Base::Load(at)))
@@ -444,8 +448,8 @@ impl Slice<'_, '_> {
         }
     }
 
-    fn address(&mut self, value: &Operand, block: BlockId, depth: u8) -> Option<Path> {
-        if let Some(path) = self.operand(value, block, depth, false) { return Some(path); }
+    fn address(&mut self, value: &Operand, at: At, depth: u8) -> Option<Path> {
+        if let Some(path) = self.operand(value, at.block, depth, false) { return Some(path); }
         if depth == 0 { return None; }
         let inst = self.trace.defining(value)?;
         let (Op::Binary(Binary::Add), [a, b]) = (&inst.op, inst.args.as_slice()) else { return None };
@@ -453,7 +457,14 @@ impl Slice<'_, '_> {
             Some(index) => (a, index),
             None => (b, self.trace.subscript(a)?),
         };
-        Some(Path { index, ..self.operand(base, block, depth - 1, false)? })
+        let path = self.operand(base, at.block, depth - 1, false)?;
+        let identity = match (a, b, value) {
+            (Operand::Value(x), Operand::Value(y), _) => [*x.min(y), *x.max(y)],
+            (_, _, Operand::Value(id)) => [*id, *id],
+            _ => return None,
+        };
+        self.indexed_addresses.insert(at, identity);
+        Some(Path { index, ..path })
     }
 }
 
@@ -490,7 +501,8 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
     }
     let trace = Local { f, abi, defs: definitions(f), pred, params: OnceCell::new() };
     let stack = if contract == FrameContract::AbiPrivateLocals { Stack::recover(&trace, &order) } else { None };
-    let mut slice = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(), work: 1 << 19, loss: None };
+    let mut slice = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
+        indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None };
     let mut out = Body::default();
     out.blocks.resize_with(f.blocks.len(), Block::default);
     for (n, b) in f.blocks.iter().enumerate() {
@@ -512,7 +524,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 continue;
             }
             slice.loss = None;
-            let address = slice.address(&inst.args[0], id, 24);
+            let address = slice.address(&inst.args[0], at, 24);
             let address_loss = region.and_then(Result::err).or_else(|| slice.loss.map(|(reason, _)| reason));
             let value = if access.width == abi.pointer_width && address.is_some() {
                 slice.operand(&inst.args[1], id, 24, false)
@@ -562,6 +574,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
         if slice.work == 0 { return None; }
     }
     out.reads = slice.reads;
+    out.indexed_addresses = slice.indexed_addresses;
     for (b, parents) in out.blocks.iter_mut().zip(trace.pred) { b.predecessors = parents; }
     Some(out)
 }

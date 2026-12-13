@@ -160,8 +160,8 @@ impl World<'_, '_, '_> {
     }
 
     // The getter establishes a descriptor, not the contents of its slot.
-    // Check the initialized word at the callback load (not the getter's
-    // return or the publication), through both the SSA and static names.
+    // Check both the callback observation and any independent publisher
+    // prefix. The consumer may have a second, SSA name for the descriptor.
     pub(super) fn initial_callback(&self, mut d: Demand, table: u64, offset: i64, work: &mut Work) -> Option<bool> {
         let body = self.bodies[&d.owner].0;
         d.fields[0] = offset;
@@ -205,7 +205,8 @@ impl World<'_, '_, '_> {
             for &prev in &block.predecessors {
                 let call = &body.blocks[prev.0 as usize];
                 if !matches!(self.coordinate(call, Base::Static(table), offset, work)?, Probe::Clear)
-                    || !matches!(self.coordinate(call, d.value.base, offset, work)?, Probe::Clear) {
+                    || (d.value.base != Base::Static(table)
+                        && !matches!(self.coordinate(call, d.value.base, offset, work)?, Probe::Clear)) {
                     work.stop(d, At::end(prev), Blocker::InterveningCallClobber)?;
                     return Some(false);
                 }

@@ -1114,12 +1114,15 @@ fn returns_first_argument(item: &mut CatalogEntry) {
 #[test]
 fn returned_static_address_cannot_hide_a_write_through_an_argument() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
-    for (arg, expected) in [(0x2000, vec![]), (0x2008, vec![0x4000])] {
+    for (arg, overwrite, expected) in [(0x2000, "", vec![]), (0x2008, "", vec![0x4000]),
+        (0x2008, "write_mem[bv64, le, align=1] 0x2000:bv64, 0x6000:bv64", vec![0x6000]),
+        (0x2008, "write_mem[bv8, le, align=1] 0x2007:bv64, 0:bv8", vec![])] {
         let catalog = [
             local(at(1), &format!("write_reg[1, bv64] {arg}:bv64
                 call 0:bv32, 2:bv64, after
               after:
                 %q: bv64 = read_reg[0, bv64]
+                {overwrite}
                 %v: bv64 = read_mem[bv64, le, align=1] %q
                 write_reg[0, bv64] %v
                 ret"), &image)?,
@@ -1875,6 +1878,110 @@ fn conditional_call_still_checks_modeled_effects_alongside_opaque_effects() -> R
         ];
         let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
         assert_eq!(got.into_keys().collect::<Vec<_>>(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_publisher_must_preserve_the_initialized_callback() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let mut descriptor = [0; 16];
+    descriptor[8..].copy_from_slice(&0x100u64.to_le_bytes());
+    let spans = [(0x4000, descriptor.as_slice())];
+    let initial = ReadOnlyImage::new(&spans)?;
+    for (address, expected) in [(0x4000, true), (0x4008, false)] {
+        let catalog = [
+            local(at(1), "%p: bv64 = read_mem[bv64, le, align=1] 0x2000:bv64
+                %field: bv64 = add %p, 8:bv64
+                %cb: bv64 = read_mem[bv64, le, align=1] %field
+                call 0:bv32, %cb, done
+              done: ret", &image)?,
+            local(at(2), &format!("write_mem[bv64, le, align=1] {address}:bv64, 0x200:bv64
+                write_mem[bv64, le, align=1] 0x2000:bv64, 0x4000:bv64
+                ret"), &image)?,
+        ];
+        let mut reader = collected();
+        let block = BlockId(0);
+        reader.sources.insert(block, at(1).into());
+        reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(ContextId(0))),
+            conditions: Default::default(), extension: None, origin: None });
+        let items = BTreeMap::from([(at(1), reader), (at(0x100), collected())]);
+        let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, Some(&initial), None, &|_| Default::default());
+        let row = &joined.records[&at(1)][0];
+        if expected {
+            assert_eq!(row.targets, [at(0x100).into()]);
+            assert!(row.evidence.conditions.initial_data_section);
+        } else {
+            assert!(row.targets.is_empty());
+            let loss = FlowLoss::for_site(row, &joined.leaf_relays[&at(1)]).expect("publisher store");
+            assert_eq!((loss.owner, loss.blocker), (at(2).into(), Blocker::CallbackSlotOverwrite));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_parent_overwrite_blocks_the_ordinary_child_walk() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for (kill, intact) in [("", true), ("write_mem[bv64, le, align=1] %slot, 0:bv64", false)] {
+        let catalog = [
+            local(at(1), &format!("%parent: bv64 = read_reg[1, bv64]
+                %child: bv64 = read_reg[2, bv64]
+                write_mem[bv64, le, align=1] %parent, 0x4000:bv64
+                write_mem[bv64, le, align=1] %child, 0x5000:bv64
+                %field: bv64 = add %parent, 16:bv64
+                write_mem[bv64, le, align=1] %field, %child
+                %start: bv64 = add %parent, 8:bv64
+                %i: bv64 = read_reg[8, bv64]
+                %bit: bv64 = and %i, 1:bv64
+                %scaled: bv64 = mul %bit, 8:bv64
+                %slot: bv64 = add %start, %scaled
+                {kill}
+                ret"), &image)?,
+            local(at(2), "ret", &image)?,
+        ];
+        let prefixes = BTreeMap::new();
+        let mut world = test_world(&catalog, &image, &prefixes);
+        let store = &world.bodies[&at(1)].0.blocks[0].stores[0];
+        let writer = Writer::new(at(1), BlockId(0), store).expect("stamp");
+        let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
+        world.members.insert(at(2), vec![stamp]);
+        world.anchors.insert(stamp.table, vec![stamp]);
+        let d = Demand::new(at(2), At::end(BlockId(0)), stamp.object).prepend(0)
+            .and_then(|d| d.prepend(16)).expect("child vptr");
+        let mut work = Work::new(MAX_SITE_WORK);
+        world.providers(d, &mut work).expect("bounded");
+        assert_eq!(work.tables.contains_key(&0x5000), intact);
+    }
+    Ok(())
+}
+
+#[test]
+fn identical_indexed_address_kills_only_its_own_previous_definition() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for (second, read, expected) in [
+        ("%slot", "%slot", vec![0x5000]), ("%same", "%slot", vec![0x5000]),
+        ("%other", "%slot", vec![0x4000, 0x5000]), ("%slot", "%other", vec![0x5000]),
+    ] {
+        let catalog = [local(at(1), &format!("%a: bv64 = read_reg[1, bv64]
+            %i: bv64 = read_reg[2, bv64]
+            %j: bv64 = read_reg[8, bv64]
+            %x: bv64 = and %i, 1:bv64
+            %y: bv64 = and %j, 1:bv64
+            %s: bv64 = mul %x, 8:bv64
+            %t: bv64 = mul %y, 8:bv64
+            %slot: bv64 = add %a, %s
+            %same: bv64 = add %s, %a
+            %other: bv64 = add %a, %t
+            write_mem[bv64, le, align=1] %slot, 0x4000:bv64
+            write_mem[bv64, le, align=1] {second}, 0x5000:bv64
+            %v: bv64 = read_mem[bv64, le, align=1] {read}
+            write_reg[0, bv64] %v
+            ret"), &image)?];
+        let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
+        assert_eq!(got.into_keys().collect::<Vec<_>>(), expected, "{second} {read}");
     }
     Ok(())
 }

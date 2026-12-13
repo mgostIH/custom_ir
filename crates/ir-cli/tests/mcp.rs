@@ -324,6 +324,17 @@ fn why_indirect_site_uses_only_bound_index_and_matches_cli() {
         if format == "json" { assert_eq!(cli, report); }
     }
     bound.finish();
+
+    let mut archive = Index::read(BufReader::new(File::open(index).expect("index"))).expect("read index");
+    let function = archive.functions.iter_mut().find(|f| f.entry == Pc(0, 0x401180)).expect("indexed body");
+    function.indirect_sites.as_mut().expect("sites")[0].block = None;
+    archive.write(File::create(index).expect("index")).expect("write folded site");
+    let folded = cli_output(&["why","--indirect-site","--index",index,"--site","0x401180","--format","text"]);
+    assert!(folded.contains("folded @ 0x401180:"));
+    let mut client = Client::start(&["--index",index]);
+    let args = json!({"kind":"indirect_site","site":"0x401180","format":"text"});
+    assert_tool_bytes(&client.tool("explain_why", args, false), &folded);
+    client.finish();
 }
 
 #[test]

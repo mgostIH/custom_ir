@@ -525,7 +525,8 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
         if let Some(rows) = report["observations"].as_array() {
             if rows.is_empty() { writeln!(out, "  No matching evidence.")?; }
             for row in rows {
-                write!(out, "  bb{}", row["block"])?;
+                if row["block"].is_null() { write!(out, "  folded")?; }
+                else { write!(out, "  bb{}", row["block"])?; }
                 if let Some(pc) = row["pc"].as_str() { write!(out, " @ {pc}")?; }
                 match str_at("kind") {
                     "indirect-site" => {

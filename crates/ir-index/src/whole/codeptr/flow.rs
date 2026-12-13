@@ -116,6 +116,9 @@ struct Demand {
     count: usize,
     bindings: [Option<(Address, BlockId)>; MAX_CALLS],
     depth: usize,
+    // A cross-function registry publication is a second observation of
+    // the initialized slot, independent of how its payload is resolved.
+    publisher: Option<(Address, At)>,
     hops: usize,
     proof: Evidence,
 }
@@ -127,7 +130,7 @@ impl Demand {
 
     fn new(owner: Address, at: At, value: Path) -> Self {
         Self { owner, at, value, fields: [0; 3], count: 0, bindings: [None; MAX_CALLS], depth: 0,
-            hops: 0, proof: Evidence::default(), element: None, observations: [None; 3] }
+            hops: 0, proof: Evidence::default(), element: None, observations: [None; 3], publisher: None }
     }
 
     fn prepend(mut self, offset: i64) -> Option<Self> {
@@ -435,10 +438,20 @@ impl World<'_, '_, '_> {
             work.push(Demand { value: Path { index: d.value.index, ..value }, proof: next.proof, ..d })?;
         } else {
             if d.count != 0 {
+                // A fixed return address aliases the caller's static cell.
+                // Re-read at the caller's observation; reaching the call
+                // will check its competing argument and static effects.
+                if let Some(&(_, _, path)) = body.results.iter().find(|(_, r, p)| *r == reg && matches!(p.base, Base::Static(_))) {
+                    if body.results.iter().filter(|(_, r, _)| *r == reg).count() != body.exits.len()
+                        || body.results.iter().any(|&(_, r, other)| r == reg && other.base != path.base)
+                        || !self.ordered(d.owner, At::end(block), d.at, work)? { return Some(()); }
+                    let Some(value) = path.shift(d.value.offset, self.width) else { return Some(()) };
+                    return work.push(Demand { value: Path { index: d.value.index, ..value }, proof: next.proof, ..d });
+                }
                 let field = native(i128::from(d.value.offset) + i128::from(d.fields[0]), self.width);
                 for &(_, result, path) in &body.results {
                     if result != reg { continue; }
-                    if matches!(path.base, Base::Entry(_) | Base::Static(_)) {
+                    if matches!(path.base, Base::Entry(_)) {
                         let field = native(i128::from(path.offset) + i128::from(field), self.width);
                         if self.alias_conflict(call, path.base, field, work)? { return Some(()); }
                     }
@@ -581,6 +594,7 @@ impl World<'_, '_, '_> {
                         continue 'exit;
                     };
                     if address.base != anchor.object.base { continue; }
+                    if address.index.stride != 0 { continue 'exit; }
                     let at = At { block: id, index: store.index };
                     if self.overlap(0, address.offset, store.access.width.bits()) {
                         if at != anchor.writer.at { continue 'exit; }
@@ -599,7 +613,7 @@ impl World<'_, '_, '_> {
                         continue 'exit;
                     }
                     if child.is_none() && self.overlap(offset, address.offset, store.access.width.bits()) {
-                        if address.offset == offset && address.index.stride == 0 && store.access.width == self.width
+                        if address.offset == offset && store.access.width == self.width
                             && store.access.endian == Endian::Little && let Some(mut value) = store.value
                             && let Some(writer) = Writer::new(owner, id, store)
                         {
@@ -648,6 +662,7 @@ impl World<'_, '_, '_> {
         let mode = if cell.is_some() { heap::ProbeMode::Strict } else { heap::ProbeMode::for_base(d.value.base) };
         let mut pending = vec![(d.at, Kills::default())];
         let mut visited = BTreeSet::new();
+        let mut indexed_defs = BTreeSet::new();
         let mut fallback = None;
         'path: while let Some((at, mut killed)) = pending.pop() {
             let b = &body.blocks[at.block.0 as usize];
@@ -665,6 +680,7 @@ impl World<'_, '_, '_> {
             let definition = if let Base::Load(point) = d.value.base && point.block == at.block {
                 Some(point.index)
             } else { None };
+            let mut local_defs = BTreeSet::new();
             for store in b.stores.iter().rev().filter(|s| s.index < at.index) {
                 if definition.is_some_and(|index| store.index <= index) { break; }
                 let Some(address) = store.address else {
@@ -689,19 +705,35 @@ impl World<'_, '_, '_> {
                 };
                 let Some(delta) = delta else { continue };
                 if address.index.stride != 0 || d.value.index.stride != 0 {
-                    let Some(hit) = killed.match_store((d.value, offset), (address, delta), store.access, self.width, work)? else {
+                    // A fixed SSA address on the unique predecessor chain
+                    // kills only older writes through that exact expression.
+                    // It says nothing about other elements of the family.
+                    let point = At { index: store.index, ..at };
+                    let identity = body.indexed_addresses.get(&point)
+                        .filter(|_| address.index.stride != 0 && store.access.width == self.width
+                            && store.access.endian == Endian::Little);
+                    let ordered = identity.is_some() && self.ordered(d.owner, point, d.at, work)?;
+                    if let Some(&id) = identity {
+                        let definitions = if ordered { &mut indexed_defs } else { &mut local_defs };
+                        if !definitions.insert(id) { continue; }
+                    }
+                    let exact = ordered && offset == delta && d.value.index == address.index
+                        && identity == body.indexed_addresses.get(&d.at);
+                    let Some(hit) = (if exact && killed == Kills::default() { Some(true) }
+                        else { killed.match_store((d.value, offset), (address, delta), store.access, self.width, work)? }) else {
                         work.stop(d, At { index: store.index, ..at }, Blocker::UnresolvedReceiver)?;
                         continue 'path;
                     };
                     if hit && !d.requires_element()
                         && let Some(value) = store.value && let Some(writer) = Writer::new(d.owner, at.block, store) {
-                        if d.count > 1 && !self.ordered(d.owner, writer.at, d.at, work)? { continue; }
+                        if d.count > 1 && !ordered && !self.ordered(d.owner, writer.at, d.at, work)? { continue; }
                         let mut next = d.loaded(value, Some(writer));
-                        if next.count > 0 && !self.ordered(d.owner, d.at, next.at, work)? { continue; }
+                        if next.count > 0 && !self.ordered(d.owner, d.at, next.at, work)? { continue 'path; }
                         next.proof.include(address.conditions.into());
                         next.proof.container = Some((delta, offset));
                         work.push(next)?;
                     }
+                    if exact { continue 'path; }
                     continue;
                 }
                 if !self.overlap(offset, delta, store.access.width.bits()) { continue; }
@@ -776,7 +808,10 @@ impl World<'_, '_, '_> {
                         if writer.owner == d.owner { continue; }
                         work.publications += 1;
                         let mut next = d.loaded(value, Some(writer));
-                        if next.count == 0 { next.proof.registration = Some(cell); }
+                        if next.count == 0 {
+                            next.proof.registration = Some(cell);
+                            next.publisher.get_or_insert((writer.owner, writer.at));
+                        }
                         next.proof.include(conditions);
                         next.owner = writer.owner;
                         next.at = writer.at;
@@ -809,7 +844,7 @@ impl World<'_, '_, '_> {
             d.proof.include(d.value.conditions.into());
             if !seen.insert((d.owner, d.at, d.value.base, d.value.offset, d.value.index, d.fields, d.element,
                 d.count, d.bindings, d.observations, (d.proof.conditions, d.proof.container, d.proof.writer,
-                    d.proof.initialized, d.proof.attributed(), d.proof.registration))) { continue; }
+                    d.proof.initialized, d.proof.attributed(), d.proof.registration, d.publisher))) { continue; }
             if d.observations[0].is_some() {
                 self.resume(d, work)?;
                 continue;
@@ -824,6 +859,11 @@ impl World<'_, '_, '_> {
                     if let Some(offset) = work.lookup {
                         if d.proof.registration.is_none() { continue; }
                         if !self.initial_callback(Demand { hops: d.hops + 1, ..start }, table, offset, work)? { continue; }
+                        if let Some((owner, at)) = d.publisher {
+                            let mut publisher = Demand::new(owner, at, Path::new(Base::Static(table)));
+                            publisher.hops = d.hops + 1;
+                            if !self.initial_callback(publisher, table, offset, work)? { continue; }
+                        }
                     }
                     d.proof.installation = d.proof.writer.is_some_and(|writer| self.installation(writer, table));
                     work.tables.entry(table).and_modify(|proof| { proof.merge(d.proof); }).or_insert(d.proof);
