@@ -63,7 +63,7 @@ fn spill_and_object_layouts_preserve_only_intact_dispatch_evidence() -> Result<(
                     let items = BTreeMap::from([(owner, reader), (method, collected())]);
                     let mut joined = super::super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
                         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
-                    resolve(&catalog, &items, &mut joined, abi, &image, None, None, &|_| Default::default());
+                    resolve(&catalog, &items, &mut joined, abi, &image, None, None, &|_| Default::default(), Transport::default());
                     let row = &joined.records[&owner][0];
                     let case = format!("{w} {reg} {layout} {mutation}");
                     if mutation == "intact" {

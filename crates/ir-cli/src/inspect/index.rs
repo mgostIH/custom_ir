@@ -503,7 +503,7 @@ pub(super) fn build(
         ExportTable { image: extent, symbols, tables: products.dispatch_tables }
     });
     let linked_bases: BTreeSet<_> = functions.iter().flat_map(|row| row.indirect_sites.iter().flatten())
-        .filter_map(|site| site.evidence.linked_table)
+        .flat_map(|site| site.evidence.linked_table.into_iter().chain(site.evidence.linked_exports.iter().map(|e| e.stamp.table)))
         .chain(exports.iter().flat_map(|exports| exports.tables.iter()).map(|table| table.base))
         .collect();
     let linked_dispatch: Vec<_> = linking.tables.into_values().filter(|table| linked_bases.contains(&table.base)).collect();

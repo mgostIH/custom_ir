@@ -3,12 +3,17 @@
 use super::*;
 
 impl Stack {
-    // A returned alias may outlive the call. Propagate each distinct home
-    // extent from its continuations only, including paths around backedges.
-    pub(super) fn home_exposures(&mut self, trace: &Local<'_>, order: &[BlockId]) -> Option<()> {
+    // A home alias may outlive the call. Bounded argument accesses can
+    // also invalidate reloads, but never before this call's continuation.
+    pub(super) fn call_exposures(&mut self, trace: &Local<'_>, order: &[BlockId]) -> Option<()> {
         let abi = trace.abi;
         let mut seeds = BTreeMap::<Interval, Vec<BlockId>>::new();
+        for (&(id, _), &region) in &self.bounded {
+            let Term::Call { continuation, .. } = &trace.f.blocks[id.0 as usize].term else { return None };
+            seeds.entry(region).or_default().push(continuation.block);
+        }
         for &id in order {
+            if abi.call_stack_home == 0 { break; }
             let body = &trace.f.blocks[id.0 as usize];
             let Term::Call { continuation, .. } = &body.term else { continue };
             let next = continuation.block.0 as usize;
@@ -38,7 +43,8 @@ impl Stack {
 
     // Propagate stack taint independently of exact offsets. A join with
     // a non-stack value is still a possible stack alias.
-    pub(super) fn escapes(&mut self, trace: &Local<'_>, order: &[BlockId]) -> Option<()> {
+    pub(super) fn escapes(&mut self, trace: &Local<'_>, order: &[BlockId],
+        lookup: &dyn Fn(Address, RegId) -> Option<crate::memory::AccessExtent>) -> Option<()> {
         let mut derived = BTreeSet::new();
         let mut flags = BTreeSet::new();
         let mut fuel = 1usize << 19;
@@ -48,6 +54,7 @@ impl Stack {
                 let i = id.0 as usize;
                 let body = &trace.f.blocks[i];
                 fuel = fuel.checked_sub(body.insts.len() + 1)?;
+                let mut borrowed = false;
                 for (index, inst) in body.insts.iter().enumerate() {
                     let tainted = |op: &Operand| matches!(op, Operand::Value(v) if derived.contains(v));
                     if matches!(inst.op, Op::ReadReg(r, _) if r == trace.abi.stack_pointer || flags.contains(&r))
@@ -61,6 +68,17 @@ impl Stack {
                     } else if matches!(inst.op, Op::WriteReg(r, _) if r != trace.abi.stack_pointer) && tainted(&inst.args[0])
                         || matches!(inst.op, Op::WriteMem(_)) && tainted(&inst.args[1])
                         || matches!(inst.op, Op::DeviceWrite(..)) && inst.args.iter().any(tainted) {
+                        if let Op::WriteReg(reg, width) = inst.op && width == trace.abi.pointer_width
+                            && trace.abi.args.contains(&reg) && let Some(callee) = destination(&body.term)
+                            && trace.stack_address(&inst.args[0], &self.reads).is_some()
+                        {
+                            self.requests.insert((callee, reg));
+                            if !borrowed && let Some(region) = self.borrow(trace, At { block: id, index }, reg, &inst.args[0], lookup) {
+                                borrowed = true;
+                                self.bounded.insert((id, reg), region);
+                                continue;
+                            }
+                        }
                         self.exposed[i] = self.exposed[i].min(index);
                     }
                 }
@@ -80,6 +98,10 @@ impl Stack {
             }
             if !changed { break; }
         }
+        Some(())
+    }
+
+    pub(super) fn propagate(&mut self, trace: &Local<'_>, order: &[BlockId]) {
         let mut pending: Vec<_> = order.iter().copied().filter(|id| self.exposed[id.0 as usize] != usize::MAX).collect();
         while let Some(id) = pending.pop() {
             let term = &trace.f.blocks[id.0 as usize].term;
@@ -88,7 +110,6 @@ impl Stack {
                 if *first != 0 { *first = 0; pending.push(edge.block); }
             }
         }
-        Some(())
     }
 }
 

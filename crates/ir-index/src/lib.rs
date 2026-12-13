@@ -182,6 +182,10 @@ pub struct FunctionSummary {
     pub delegation_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<String>,
+    /// Observed immutable table installations relative to an input shape.
+    /// They need not be the last writes on every path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receiver_stamps: Vec<ir_analysis::codeptr::flow::Stamp>,
     #[serde(default, skip_serializing_if = "EffectFlags::is_empty")]
     pub effects: EffectFlags,
     /// Local roots only; empty for inherited flags. Export truncation can
@@ -673,6 +677,16 @@ impl IndirectRecord {
     }
 }
 
+/// Import binding in the caller, with the export, installation and table
+/// addresses all in one relocated library window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedStamp {
+    pub binding: Pc,
+    pub entry: Pc,
+    pub stamp: ir_analysis::codeptr::flow::Stamp,
+}
+
 /// Supplemental provenance, not a proof of target-set completeness.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -692,12 +706,14 @@ pub struct IndirectEvidence {
     /// its library window. `slot` and `targets` describe the selected word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_table: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_exports: Vec<LinkedStamp>,
 }
 
 impl IndirectEvidence {
     fn is_empty(&self) -> bool {
         self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
-            && self.slot.is_none() && self.linked_table.is_none()
+            && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty()
     }
 }
 
@@ -1304,7 +1320,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 20;
+pub const CURRENT_SCHEMA_VERSION: u32 = 21;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -1465,6 +1481,13 @@ impl ExportTable {
                     self.tables.binary_search_by_key(&base, |table| table.base).ok()
                         .is_some_and(|i| self.tables[i].matches(bits, big_endian))
                 })?;
+                if let Some(flow) = &summary.flow && (Some(flow.entry) != export.entry
+                    || !(start..end).contains(&flow.entry.1) || entries.get(&flow.entry).is_none_or(|row| row.failure.is_some())
+                    || flow.stamps.iter().any(|s| !(start..end).contains(&s.store.1) || !(start..end).contains(&s.writer.1)
+                        || s.writer.0 != s.store.0 || entries.get(&s.writer).is_none_or(|row| row.failure.is_some())
+                        || !(start..end).contains(&s.table) || dispatch::layout(&self.tables, s.table).is_none())) {
+                    return Err("invalid linked flow entry, witness or table".into());
+                }
             }
         }
         Ok(())
@@ -2038,6 +2061,12 @@ impl FunctionSummary {
         let function = self;
         function.validate_refs()?;
         function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
+        if function.receiver_stamps.len() > 16 || !function.receiver_stamps.is_sorted_by(|a, b| a < b)
+            || function.receiver_stamps.iter().any(|s| s.returned || s.writer != function.entry
+                || s.store.0 != function.entry.0 || !(0..=65535).contains(&s.offset)
+                || !function.input_types.contains_key(&s.register)) {
+            return Err(format!("invalid receiver layout in {}", function.entry));
+        }
         if function.call_args_truncated && !function.calls.iter().any(|edge| edge.kind.is_direct()) {
             return Err(format!("invalid call-site argument truncation in {}", function.entry));
         }
@@ -2193,6 +2222,21 @@ impl Index {
                 return Err(format!("invalid linked object initializer in {}", function.entry));
             }
             for site in function.indirect_sites.iter().flatten() {
+                if !site.evidence.linked_exports.is_empty() && (site.completeness != Completeness::Corroborated
+                    || !site.evidence.conditions.linked_library || site.evidence.linked_exports.len() > 16
+                    || site.evidence.linked_exports.iter().any(|e| {
+                        let stamp = e.stamp;
+                        let Some(range) = window(stamp.table) else { return true };
+                        [e.entry, stamp.writer, stamp.store].iter().any(|pc| window(pc.1) != Some(range))
+                            || !(0..=65535).contains(&stamp.offset)
+                            || stamp.stack_frame && !site.evidence.conditions.stack_frame
+                            || stamp.open_call_preservation && !site.evidence.conditions.open_call_preservation
+                            || dispatch::layout(&self.linked_dispatch, stamp.table)
+                                .and_then(|t| t.slot(site.evidence.slot?.offset))
+                                .is_none_or(|target| !site.targets.contains(&target))
+                    })) {
+                    return Err(format!("invalid linked export witness in {}", function.entry));
+                }
                 if let Some(table) = site.evidence.linked_table {
                     let valid = dispatch::layout(&self.linked_dispatch, table).is_some_and(|layout| {
                         site.evidence.slot.and_then(|slot| layout.slot(slot.offset))

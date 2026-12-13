@@ -62,6 +62,8 @@ pub struct ExportSummary {
     returns: WireReturns,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     structure: Option<crate::module::wire::Structure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<Box<crate::codeptr::flow::ExportFlow>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -570,6 +572,7 @@ impl ExportSummary {
             },
             interface: WireInterface::new(scheme.interface()),
             structure: Some(crate::module::wire::Structure::export(scheme)),
+            flow: None,
             returns: WireReturns {
                 mode: returns.mode(),
                 values: returns.iter().filter_map(|(reg, value)| Some((reg.0, WireValue::new(value)?))).collect(),
@@ -610,6 +613,7 @@ impl ExportSummary {
             interface: WireInterface::new(&interface),
             returns: WireReturns { mode: returns.mode(), remainder_claims, never: declared_noreturn, ..WireReturns::default() },
             structure: None,
+            flow: None,
         })
     }
 
@@ -622,6 +626,13 @@ impl ExportSummary {
     /// Validate the register observations and scoped claims without binding an image.
     pub fn validate(&self) -> Result<(), String> {
         let wire = &self.effects;
+        if let Some(flow) = &self.flow && (self.uses_declared_contract() || self.interface.unmodeled && !flow.extents.is_empty()
+            || flow.extents.len() > 16 || !flow.extents.is_sorted_by(|a, b| a.register < b.register)
+            || flow.extents.iter().any(|e| e.bytes == 0 || e.alias == Some(e.register))
+            || flow.stamps.len() > 16 || !flow.stamps.is_sorted_by(|a, b| a < b)
+            || flow.stamps.iter().any(|s| !(0..=65535).contains(&s.offset))) {
+            return Err("invalid linked value-flow summary".into());
+        }
         if !wire.direct_inputs.is_empty() && (!wire.direct_inputs.is_sorted_by(|a, b| a < b)
             || !wire.register_inputs.is_sorted()
             || wire.direct_inputs.iter().any(|reg| wire.register_inputs.binary_search(reg).is_err()))

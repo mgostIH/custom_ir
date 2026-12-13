@@ -347,6 +347,9 @@ impl World<'_, '_, '_> {
         // A cursor names several possible observations; a setter affecting
         // even one cannot be replayed as a scalar update to the family.
         let index = d.value.index;
+        if mode == ProbeMode::Conditional && call.callee.is_some_and(|a| self.links.stamps.contains_key(&a))
+            && block != d.at.block && self.ordered(d.owner, At::end(block), d.at, work)?
+            && self.linked_stamp(call, None, d, work)? { return Some(true); }
         if index.stride != 0 {
             for i in 0..=index.last {
                 work.charge(1)?;

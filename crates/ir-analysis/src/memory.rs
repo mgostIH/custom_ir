@@ -23,6 +23,17 @@ impl Interval {
     pub fn overlaps(self, other: Self) -> bool { self.start < other.end && other.start < self.end }
 }
 
+/// Exclusive upper byte bound of all accesses derived from an entry register.
+/// A returned copy requires a caller-side kill before *any* observation.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessExtent {
+    pub register: u16,
+    pub bytes: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<u16>,
+}
+
 /// Canonical union of statically bounded exposures. A pointer address on its
 /// own is not an interval: unknown extents must invalidate isolation instead.
 #[derive(Default)]

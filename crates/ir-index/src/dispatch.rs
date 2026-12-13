@@ -5,7 +5,7 @@ use ir_core::{ast::{Access, Endian, Width}, provenance::Address};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_TABLES: usize = 4096;
-const MAX_WORDS: usize = 128;
+pub(crate) const MAX_WORDS: usize = 128;
 
 /// A bounded prefix of an immutable dispatch table. Offsets are implicit:
 /// target `i` is at `base + i * (bits / 8)`. This is not a size claim.

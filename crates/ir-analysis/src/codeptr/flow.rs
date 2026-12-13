@@ -5,8 +5,32 @@ use super::*;
 use ir_core::provenance::Provenance;
 use crate::memory::{Exposures, Interval, Object, Root};
 
+mod extent;
 mod parameters;
 mod stack;
+
+/// Non-excluding object observations, separate from semantic out-writes.
+/// Coordinates are native to the exporter until a checked binding places them.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportFlow {
+    pub entry: crate::Pc,
+    pub extents: Vec<crate::memory::AccessExtent>,
+    pub stamps: Vec<Stamp>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stamp {
+    pub returned: bool,
+    pub register: u16,
+    pub offset: i64,
+    pub table: u64,
+    pub writer: crate::Pc,
+    pub store: crate::Pc,
+    pub stack_frame: bool,
+    pub open_call_preservation: bool,
+}
 
 /// Missing premises of the conditional value-flow analysis, not target exclusions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -109,8 +133,14 @@ impl Block {
 #[derive(Default)]
 pub struct Body {
     pub assumes_private_frame: bool,
+    pub extents: Vec<crate::memory::AccessExtent>,
+    pub requests: BTreeSet<(Address, RegId)>,
+    pub bounded: Vec<(BlockId, RegId, Interval)>,
     pub blocks: Vec<Block>,
     pub reads: BTreeMap<At, (Path, Access)>,
+    /// Direct same-width copies from a constant address. The consumer
+    /// still has to verify the source bytes are immutable.
+    pub copies: BTreeMap<At, u64>,
     /// Function-local SSA operands of a scaled address addition. Absent
     /// for loop cursors: a repeated cursor may name a different element.
     pub indexed_addresses: BTreeMap<At, [ValueId; 2]>,
@@ -157,16 +187,19 @@ struct Stack {
     // First unbounded escape in each block. Zero on entry if any path
     // has already exposed an address. Never guess a pointee size.
     exposed: Vec<usize>,
+    requests: BTreeSet<(Address, RegId)>,
+    bounded: BTreeMap<(BlockId, RegId), Interval>,
 }
 
 impl Stack {
-    fn recover(trace: &Local<'_>, order: &[BlockId]) -> Option<Self> {
+    fn recover(trace: &Local<'_>, order: &[BlockId], lookup: &dyn Fn(Address, RegId) -> Option<crate::memory::AccessExtent>) -> Option<Self> {
         let abi = trace.abi;
         let n = trace.f.blocks.len();
         let mut stack = Self {
             entry: vec![Sp::Unreached; n], reads: BTreeMap::new(),
             outgoing: (0..n).map(|_| Exposures::default()).collect(),
             exposed: vec![usize::MAX; n],
+            requests: BTreeSet::new(), bounded: BTreeMap::new(),
         };
         // A forwarded SSA parameter is an equation, not an escape.
         // Its sources must agree, including at a loop fixed point.
@@ -227,10 +260,11 @@ impl Stack {
         // The continuation SP includes call_return_stack_adjust. Even
         // with no explicit address argument, the callee can return a
         // pointer into its home area. A conflicting join loses the proof.
-        if abi.call_stack_home != 0 {
-            stack.home_exposures(trace, order)?;
+        stack.escapes(trace, order, lookup)?;
+        if abi.call_stack_home != 0 || !stack.bounded.is_empty() {
+            stack.call_exposures(trace, order)?;
         }
-        stack.escapes(trace, order)?;
+        stack.propagate(trace, order);
         Some(stack)
     }
 
@@ -483,7 +517,8 @@ fn combine(found: &mut Option<Path>, value: Path, nullable: bool) -> Option<()> 
 /// Syntactic alternatives only. The catalog is shared by cold analysis and
 /// replay. Do not solve frame/value analysis again: ordinary returns are L1
 /// terms; machine exits must subsequently match the SCC's verified sites.
-pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &Provenance) -> Option<Body> {
+pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &Provenance,
+    lookup: &dyn Fn(Address, RegId) -> Option<crate::memory::AccessExtent>) -> Option<Body> {
     if !matches!(abi.pointer_width.bits(), 32 | 64) || f.blocks.len() > 4096 || reentered(f) { return None; }
     let mut pred = vec![Vec::new(); f.blocks.len()];
     let mut reached = vec![false; f.blocks.len()];
@@ -501,10 +536,10 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
         }
     }
     let trace = Local { f, abi, defs: definitions(f), pred, params: OnceCell::new() };
-    let stack = if contract == FrameContract::AbiPrivateLocals { Stack::recover(&trace, &order) } else { None };
+    let stack = if contract == FrameContract::AbiPrivateLocals { Stack::recover(&trace, &order, lookup) } else { None };
     let mut slice = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
         indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None };
-    let mut out = Body::default();
+    let mut out = Body { extents: extent::extents(&trace), ..Default::default() };
     out.blocks.resize_with(f.blocks.len(), Block::default);
     for (n, b) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
@@ -530,6 +565,13 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             let value = if access.width == abi.pointer_width && address.is_some() {
                 slice.operand(&inst.args[1], id, 24, false)
             } else { None };
+            if matches!(address, Some(Path { base: Base::Static(_), .. }))
+                && let Some(read) = trace.defining(&inst.args[1])
+                && let Op::ReadMem(src) = read.op && src.width == access.width && src.endian == access.endian
+                && let [Operand::Imm(base)] = read.args.as_slice() && base.width() == abi.pointer_width
+            {
+                out.copies.insert(at, base.low_u64());
+            }
             let source = sources.get(&site).and_then(|bundle| match bundle.as_ref() {
                 [single] => Some(single.address), _ => None,
             });
@@ -577,6 +619,11 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
     }
     out.reads = slice.reads;
     out.indexed_addresses = slice.indexed_addresses;
+    if let Some(stack) = stack {
+        out.requests = stack.requests;
+        out.bounded = stack.bounded.into_iter().map(|((id, reg), region)| (id, reg, region)).collect();
+        out.assumes_private_frame |= !out.bounded.is_empty();
+    }
     for (b, parents) in out.blocks.iter_mut().zip(trace.pred) { b.predecessors = parents; }
     Some(out)
 }

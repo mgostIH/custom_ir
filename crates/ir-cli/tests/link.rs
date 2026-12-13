@@ -844,6 +844,7 @@ fn factory_dll() -> Vec<u8> {
     code.resize(0x70, 0xcc);
     code.extend([0xb8, 42, 0, 0, 0, 0xc3]); // method
     image.section(".text", 0x1000, 0x200, CODE, code);
+    image.dir64.push(0x6000);
     image.section(".rdata", 0x6000, 0x100, READ_ONLY, (LIBRARY_BASE + 0x1070).to_le_bytes().to_vec());
     image.build()
 }
@@ -877,6 +878,21 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     custom_ir(&["pe", &library, "--index-all", "--index-exports", "--index-out", &bare_path]);
     let bare = read(&bare_path)?;
     assert!(row(&bare, "make").out_writes.is_empty() && !row(&bare, "make").declared);
+    for overwrite in [false, true] {
+        fs::write(&host, factory_host(true, overwrite))?;
+        custom_ir(&["pe", &host, "--index-all", "--link", &format!("factory.dll={bare_path}"), "--index-out", &index]);
+        let linked = read(&index)?;
+        let site = row(&linked, "use_object").indirect_sites.iter().flatten()
+            .find(|s| s.evidence.slot.is_some()).expect("indirect dispatch");
+        assert_eq!(site.completeness == ir_index::Completeness::Corroborated, !overwrite, "{site:?}");
+        assert_eq!(site.evidence.linked_exports.len(), usize::from(!overwrite));
+        if !overwrite {
+            let witness = site.evidence.linked_exports[0];
+            assert!(witness.stamp.returned && site.evidence.conditions.linked_library);
+            assert_eq!(witness.stamp.store.1 - witness.entry.1, 0x67);
+            assert_eq!(site.targets[0].1 - witness.entry.1, 0x70);
+        }
+    }
     let project = scratch.0.join("project");
     fs::create_dir_all(project.join("facts"))?;
     fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({

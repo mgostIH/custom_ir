@@ -71,8 +71,8 @@ def main():
     image = digest(args.checkout / 'pokeemerald.gba', 'sha1')
     with gzip.open(args.index, 'rt') as f:
         hdr = json.loads(next(f))
-        if hdr.get('version') != 20:
-            p.error(f"unsupported index version {hdr.get('version')} (expected 20)")
+        if hdr.get('version') != 21:
+            p.error(f"unsupported index version {hdr.get('version')} (expected 21)")
         contract = hdr['header']['semantic_contract']
         if contract['sha1'] != image or contract['isa'] != 'gba':
             p.error('index/image mismatch')

@@ -240,6 +240,10 @@ impl Cache {
         body
     }
 
+    pub fn artifact(&mut self, stored: &Stored) -> Option<(Function, Option<Provenance>)> {
+        decode(self.bytes(stored)?)
+    }
+
     pub fn take(shared: &Mutex<Self>, stored: Stored) -> Option<(Function, Option<Provenance>)> {
         let artifact = RELOAD_BYTES.with_borrow_mut(|scratch| Self::shared_bytes(shared, &stored, scratch).map(decode));
         let profile = &mut super::schedule::lock(shared).profile;

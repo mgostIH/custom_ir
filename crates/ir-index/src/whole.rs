@@ -626,7 +626,12 @@ fn catalog_entry(
         if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
             if guarded.image.is_some() && let Some(source) = found.provenance.get(&entry) {
                 let start = Instant::now();
-                item.flow = ir_analysis::codeptr::flow::collect(f, guarded.abi, contract, source);
+                item.flow = ir_analysis::codeptr::flow::collect(f, guarded.abi, contract, source, &|_, _| None);
+                if let Some(body) = &mut item.flow && !body.extents.is_empty()
+                    && (body.exits.is_empty() || body.blocks[0].machine_exit.is_some_and(|pc|
+                        !item.diagnostics.iter().any(|d| d.source == pc && d.kind == DiagnosticKind::MachineReturn))) {
+                    body.extents.clear();
+                }
                 item.times.abstract_analysis += start.elapsed();
             }
             if digests {
@@ -1548,6 +1553,38 @@ fn build_once(
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
+    // Narrow only callers with a concrete request and a verified leaf.
+    // This pass, like the rest of the flow catalog, also runs on SCC replay.
+    let mut extents = BTreeMap::new();
+    for (&entry, item) in addresses.iter().zip(&catalog) {
+        if let Some(body) = &item.flow {
+            for &e in &body.extents { extents.insert((entry, ir_core::ast::RegId(e.register)), e); }
+        }
+    }
+    for (&entry, (summary, _)) in linked.into_iter().flatten() {
+        if linked_source(entry).is_none() { continue; }
+        if let Some(flow) = &summary.flow {
+            for &e in &flow.extents {
+                if e.alias.is_none_or(|r| abi.results.contains(&ir_core::ast::RegId(r))) {
+                    extents.insert((entry, ir_core::ast::RegId(e.register)), e);
+                }
+            }
+        }
+    }
+    for (&entry, item) in addresses.iter().zip(&mut catalog) {
+        if !item.flow.as_ref().is_some_and(|body| body.requests.iter().any(|k| extents.contains_key(k))) { continue; }
+        let (body, sources) = match item.canonical.as_ref().and_then(|stored| cache.artifact(stored)) {
+            Some(artifact) => artifact,
+            None => {
+                cache.profile.reloads += 1;
+                reload_uncached(entry, item, &mut load)?
+            }
+        };
+        if let Some(sources) = sources {
+            item.flow = ir_analysis::codeptr::flow::collect(&body, abi, frame_contract, &sources,
+                &|callee, reg| extents.get(&(callee, reg)).copied());
+        }
+    }
     let trampolines: BTreeMap<Address, ir_analysis::codeptr::Trampoline> = addresses.iter().zip(&catalog)
         .filter_map(|(&a, item)| Some((a, item.trampoline.clone()?))).collect();
     let known_entry = |a: Address| indices.contains_key(&a) && !rejected_seeds.contains(&a);
@@ -1725,7 +1762,7 @@ fn build_once(
         Some(fingerprint) => {
             use std::fmt::Write as _;
             let contract = reuse::hex_sha1(format!(
-                "arch-host-observer-v3/projected-call-footprint-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
+                "arch-host-observer-v3/projected-call-footprint-v1/flow-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
                  {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,
@@ -2580,7 +2617,10 @@ fn build_once(
     };
     let mut joined = codeptr::join(&collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables, initial_data);
     if let Some(image) = image {
-        codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, leaf_vtables, &marked);
+        let transport = codeptr::flow::Transport { imports: linked, sources: linked_sources, tables: Some(linked_tables),
+            products: products.as_deref_mut().filter(|_| exports.is_some()) };
+        codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, leaf_vtables, &marked, transport);
+        codeptr::flow::record_layouts(&mut catalog, &joined, abi);
     }
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without

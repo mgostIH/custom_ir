@@ -18,6 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod constructor;
 mod heap;
+mod linked;
+mod registry;
+pub(in crate::whole) use linked::Transport;
 
 const MAX_ALTERNATIVES: usize = 16;
 const MAX_CALLS: usize = 5;
@@ -63,13 +66,14 @@ struct Evidence {
     postcondition: bool,
     initialized: bool,
     installation: bool,
+    linked: Option<crate::LinkedStamp>,
 }
 
 impl Evidence {
     fn include(&mut self, from: CodePtrConditions) { join_conditions(&mut self.conditions, from); }
 
     fn attributed(self) -> bool {
-        self.initialized || self.writer.is_some() || self.returned.is_some() || self.caller.is_some()
+        self.initialized || self.writer.is_some() || self.returned.is_some() || self.caller.is_some() || self.linked.is_some()
     }
 
     fn rank(self) -> (bool, bool, bool, bool) {
@@ -89,6 +93,7 @@ impl Evidence {
     }
 
     fn reason(self, dispatch: bool) -> &'static str {
+        if self.linked.is_some() { return "linked_export_stamp_assuming_fields_unchanged"; }
         if self.registration.is_some() && !dispatch { return "registration_flow_assuming_fields_unchanged"; }
         if self.container.is_some() { "container_flow_assuming_elements_unchanged" }
         else if self.parent.is_some() { "child_stamp_assuming_fields_unchanged" }
@@ -247,6 +252,7 @@ struct World<'a, 'i, 'data> {
     premises: &'a dyn Fn(Address) -> CodePtrConditions,
     this: RegId,
     width: Width,
+    links: linked::Bindings<'a>,
 }
 
 impl World<'_, '_, '_> {
@@ -421,7 +427,10 @@ impl World<'_, '_, '_> {
     fn enter_result(&self, d: Demand, block: BlockId, reg: RegId, work: &mut Work) -> Option<()> {
         let call = &self.bodies[&d.owner].0.blocks[block.0 as usize];
         let Some(callee) = call.callee else { return work.stop(d, At::end(block), Blocker::ExternalBoundary) };
-        let Some(&(body, row)) = self.bodies.get(&callee) else { return work.stop(d, At::end(block), Blocker::ExternalBoundary) };
+        let Some(&(body, row)) = self.bodies.get(&callee) else {
+            if self.linked_stamp(call, Some(reg), d, work)? { return Some(()); }
+            return work.stop(d, At::end(block), Blocker::ExternalBoundary);
+        };
         if row.effects_mode.is_some() || row.returns_mode.is_some() || row.unmodeled_here {
             return work.stop(d, At::end(block), Blocker::ExternalBoundary);
         }
@@ -435,7 +444,7 @@ impl World<'_, '_, '_> {
         next.proof.include((self.premises)(callee));
         // The modeled return may be a precise entry-relative alias even when
         // the local slice could not see through a callee in the wrapper.
-        if !row.effects.guarded && !row.unmodeled
+        if !work.exporting && !row.effects.guarded && !row.unmodeled
             && let Some(origin) = row.return_origins.iter().find(|r| r.register == reg.0)
             && let [place] = origin.places.as_slice() && place.root == PlaceRoot::EntryRegister
             && place.word == 0 && place.stride == 0
@@ -502,7 +511,7 @@ impl World<'_, '_, '_> {
         d: Demand, work: &mut Work) -> Option<bool> {
         // A postcondition on an intermediate pointer does not answer
         // the next load. Follow the actual value through the body.
-        if d.count != 1 { return Some(false); }
+        if work.exporting || d.count != 1 { return Some(false); }
         if row.effects.guarded || row.effects_mode.is_some() || row.unmodeled || d.value.index.stride != 0 { return Some(false); }
         let width = self.width.bits();
         for out in &row.out_writes {
@@ -540,6 +549,7 @@ impl World<'_, '_, '_> {
             else { work.stop(Demand { owner: caller, ..d }, At::end(block), Blocker::MissingCallerBinding)?; }
             return Some(());
         }
+        if work.exporting { return Some(()); }
         if reg == self.this && d.count != 0 && d.value.index.stride == 0 && let Some(anchors) = self.members.get(&d.owner) {
             if anchors.len() > MAX_ALTERNATIVES { return work.limit("member tables"); }
             let offset = native(i128::from(d.value.offset) + i128::from(d.fields[0]), self.width);
@@ -809,6 +819,7 @@ impl World<'_, '_, '_> {
                 Some(())
             }
             Base::Static(base) => {
+                if work.exporting { return Some(()); }
                 if d.depth != 0 {
                     d.depth -= 1;
                     let (caller, block) = d.bindings[d.depth].take()?;
@@ -967,12 +978,13 @@ struct Work {
     stop: Option<Stop>,
     publications: usize,
     lookup: Option<i64>,
+    exporting: bool,
 }
 
 impl Work {
     fn new(remaining: usize) -> Self {
         Self { remaining, pending: Vec::new(), tables: BTreeMap::new(), limited_by: "work", stop: None,
-            publications: 0, lookup: None }
+            publications: 0, lookup: None, exporting: false }
     }
 
     // Keep a concrete frontier of the deepest derivation, never a union
@@ -1116,6 +1128,11 @@ impl World<'_, '_, '_> {
         known: &dyn Fn(Address) -> bool) -> Option<(Address, Option<u64>)> {
         let bytes = u64::from(self.width.bits()/8);
         let slot = table.checked_add_signed(query.offset)?;
+        if let Some(linked) = proof.linked {
+            if !query.dispatch || linked.stamp.table != table || !slot.is_multiple_of(u64::from(query.access.align.max(1))) { return None; }
+            let target = Address::from(self.links.tables?.get(&table)?.slot(query.offset)?);
+            return (target.context == owner.context).then_some((target, None));
+        }
         if !Span::scalar(query.offset, self.width.bits()).fits(table, self.width) { return None; }
         if query.lookup && proof.registration.is_none() { return None; }
         if !slot.is_multiple_of(u64::from(query.access.align.max(1))) { return None; }
@@ -1157,10 +1174,34 @@ impl World<'_, '_, '_> {
     }
 }
 
+pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &Joined, abi: &Abi<'_>) {
+    let Some(&this) = abi.args.first() else { return };
+    for item in catalog {
+        let row = &mut item.wire;
+        if row.failure.is_some() || row.unmodeled_here || !row.input_types.get(&this.0).is_some_and(|ty| ty.contains(" -> S")) { continue; }
+        let Some(body) = &item.flow else { continue };
+        for store in body.blocks.iter().flat_map(|b| &b.stores) {
+            let (Some(addr), Some(value), Some(source)) = (store.address, store.value, store.source) else { continue };
+            let Base::Static(table) = value.base else { continue };
+            if addr.base != Base::Entry(this) || addr.index.stride != 0 || !(0..=65535).contains(&addr.offset)
+                || store.access.width != abi.pointer_width || store.access.endian != Endian::Little
+                || joined.prefixes.get(&table).is_none_or(|run| run.words.len() < 2) { continue; }
+            row.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
+                register: this.0, returned: false, writer: row.entry, store: source.into(), table, offset: addr.offset,
+                stack_frame: body.assumes_private_frame || addr.conditions.stack_frame || value.conditions.stack_frame,
+                open_call_preservation: addr.conditions.open_call_preservation || value.conditions.open_call_preservation,
+            });
+            if row.receiver_stamps.len() == MAX_ALTERNATIVES { break; }
+        }
+        row.receiver_stamps.sort_unstable();
+        row.receiver_stamps.dedup();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<Address, Collected>,
     joined: &mut Joined, abi: &Abi<'_>, image: &ReadOnlyImage<'_>, initial: Option<&ReadOnlyImage<'_>>,
-    loader: Option<leaf::LeafVtables<'_>>, premises: &dyn Fn(Address) -> CodePtrConditions) {
+    loader: Option<leaf::LeafVtables<'_>>, premises: &dyn Fn(Address) -> CodePtrConditions, transport: Transport<'_>) {
     let Some(&this) = abi.args.first() else { return };
     // A later unsupported terminator is not on the backwards slice of
     // an earlier call. Never export stores or returns from such a body.
@@ -1169,9 +1210,17 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     let tables = collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
-        writes: BTreeMap::new(),
+        writes: BTreeMap::new(), links: transport.bind(abi),
         prefixes: &joined.prefixes, tables, image, initial, loader, premises, this, width: abi.pointer_width };
     world.index();
+    let registry = registry::Registry::build(&world, catalog);
+    for (&owner, &(body, _)) in &world.bodies {
+        for &(id, reg, region) in &body.bounded {
+            let Some(callee) = body.blocks[id.0 as usize].callee else { continue };
+            joined.leaf_relays.entry(owner).or_default().push(format!(
+                "bounded-stack-access bb{} callee={:#x} r{} [{},{})", id.0, callee.pc, reg.0, region.start(), region.end()));
+        }
+    }
     let known = |a| collected.contains_key(&a) || joined.leaf_vtables.contains_key(&a);
     // Keep the original admission set frozen for every demand. A new
     // structural root cannot provide evidence for another demand.
@@ -1206,6 +1255,32 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 continue;
             }
             let site = site_for(item, row);
+            if let Some(site) = site && let Some(source) = row.source && row.targets.is_empty()
+                && let Some(cell) = registry.lookup(owner, site)
+                && writers + cell.writers.len() <= MAX_WRITERS_PER_FUNCTION && edges + cell.targets.len() <= MAX_FUNCTION_EDGES {
+                let before = row.evidence.conditions.abi();
+                join_conditions(&mut row.evidence.conditions, cell.conditions);
+                row.reason = Some("singleton_global_assuming_no_external_runtime_registration_override".into());
+                row.completeness = Completeness::Corroborated;
+                row.evidence.writers.clone_from(&cell.writers);
+                for &target in &cell.targets {
+                    row.targets.push(target.into());
+                    let kind = joined_edge_kind(EdgeKind::IndirectField, cell.conditions.initial_data_section, false);
+                    joined.edges.entry(owner).or_default().push(CallEdge { target: target.into(), kind,
+                        source, reads: None, location: row.location, args: Vec::new() });
+                    joined.targets.insert(target);
+                }
+                writers += cell.writers.len();
+                edges += cell.targets.len();
+                profile.edges += cell.targets.len();
+                profile.writer_witnesses += cell.writers.len();
+                profile.flow_sites += 1;
+                profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
+                profile.uncorroborated -= 1;
+                profile.partial += 1;
+                profile.open -= 1;
+                continue;
+            }
             let (Some(source), Some(site), Some(query)) = (row.source, site, site.and_then(|site| world.query(owner, site)))
                 else {
                     let mut loss = FlowLoss::new(row, owner.into(), Blocker::UnresolvedReceiver);
@@ -1262,7 +1337,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     candidates.entry(target).and_modify(|(base, old, _)| {
                         if old.merge(proof) { *base = table; }
                     }).or_insert((table, proof, end));
-                } else if query.dispatch && world.tables.contains(&table) {
+                } else if query.dispatch && (world.tables.contains(&table) || proof.linked.is_some()) {
                     let slot = query.offset as usize / usize::from(world.width.bits()/8);
                     let words = world.prefixes.get(&table).map_or(0, |run| run.words.len());
                     let blocked = if slot < words && words >= 2 { &mut unadmitted } else { &mut short };
@@ -1310,6 +1385,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 join_conditions(&mut row.evidence.conditions, proof.conditions);
                 row.targets.push(target.into());
                 let slot = table.checked_add_signed(query.offset).expect("validated dispatch slot");
+                if let Some(linked) = proof.linked {
+                    row.evidence.linked_exports.push(linked);
+                    row.evidence.slot.get_or_insert(crate::DispatchSlot { offset: query.offset, vptr: None });
+                }
                 if let Some(writer) = proof.writer {
                     let writer = writer.record(slot, target, proof.conditions);
                     if let Some(end) = end {
@@ -1321,7 +1400,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 }
                 let kind = if proof.conditions.abi() { EdgeKind::IndirectAbi }
                     else if query.dispatch { EdgeKind::IndirectTableRun } else { EdgeKind::IndirectParam };
-                let kind = joined_edge_kind(kind, proof.conditions.initial_data_section, false);
+                let kind = joined_edge_kind(kind, proof.conditions.initial_data_section, proof.linked.is_some());
                 joined.edges.entry(owner).or_default().push(CallEdge { target: target.into(), kind,
                     source, reads: None, location: Some(slot), args: Vec::new() });
                 joined.targets.insert(target);
@@ -1339,6 +1418,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     world.structural_leaves(&shapes, &mut leaves, &known, leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len()));
     profile.leaf_vtable_roots += leaves.len();
     joined.leaf_vtables.append(&mut leaves);
+    if let Some(products) = transport.products { world.publish(products, collected, &joined.leaf_vtables); }
 }
 
 #[cfg(test)]

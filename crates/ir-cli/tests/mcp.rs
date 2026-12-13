@@ -1002,7 +1002,7 @@ fn scorecard_uses_the_archive_bound_at_startup() {
     let replacement = dir.join("replacement.index");
     let header = symbol_index(&archive, 'a', &["original"]);
     symbol_index(&replacement, 'b', &["replacement", "extra"]);
-    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v5 cache");
+    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v6 cache");
 
     let mut archival = Client::start(&["--index", path_text(&archive)]);
     let mut seekable = Client::start(&["--index", path_text(&archive), "--cache", path_text(&cache)]);
@@ -1025,7 +1025,7 @@ fn scorecard_rejects_changes_to_the_validated_qidx_source() {
     let archive = dir.join("source.index");
     let cache = dir.join("source.qidx");
     let header = symbol_index(&archive, 'a', &["original"]);
-    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v5 cache");
+    ir_index::WorkspaceSession::write_query_cache(&archive, &cache).expect("build QIDX v6 cache");
     let mut client = Client::start(&["--index", path_text(&archive), "--cache", path_text(&cache)]);
     client.initialize("2025-11-25");
     symbol_index(&archive, 'b', &["changed in place"]);

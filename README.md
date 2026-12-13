@@ -191,14 +191,23 @@ at a specific indirect site. The resulting `linked-library` candidate names
 the library's table and slot; it does not close the site or prove it executes.
 An unresolved slot or conflicting initializer is not a linked target.
 
-Intra-image whole-program indexing also runs a bounded backward demand
+Whole-program indexing also runs a bounded backward demand
 value-flow pass over transient canonical L1 summaries (`ir-analysis::codeptr::flow`
 and `ir-index::whole::codeptr::flow`) to corroborate open dispatch sites from
 constructor/factory return stamps, virtual-method `this` bindings, local/caller
 stamps, parent→child fields, finite-stride elements, and immutable
-initialized-word chains. All value-flow candidates are emitted strictly as
-`Corroborated` under explicit unchanged-field or unchanged-vptr premises (never
-`Exhaustive`) and require no schema or QIDX format bump.
+initialized-word chains. `--link` carries bounded receiver and return stamps
+with their installation witnesses. `why --indirect-site` identifies the
+library and original export, store and table addresses. `query INDEX
+--function NAME` pairs observed receiver table stores with inferred shapes;
+these observations are not declarations of C types.
+
+An exact, nonescaping pointer argument to a leaf helper can leave unrelated
+stack slots private. Unknown extents and live return aliases do not qualify.
+A singleton callback cell needs an accounted write set; an unknown store or
+unresolved writer prevents that inference. Its candidates assume no external
+runtime registration override. All value-flow candidates are `Corroborated`,
+never `Exhaustive`; they cannot exclude other runtime targets.
 
 V18 carries bounded fresh-object evidence. Runtime packs are opt-in declarations,
 not proofs of runtime bytes: `noreturn` ends the normal continuation and
@@ -279,9 +288,9 @@ effects; a possible clobber is not a definite result.
   word identities by sampling and rewrites only on a sat-smt UNSAT proof.
   MCP `specialize_function` accepts optional `regs` and `inline_leaves`;
   both it and `opt_ir` accept `probe`. Use `why --indirect-site`
-  (and MCP `why_indirect_site`) to inspect structured flow-loss frontiers on
+  (and MCP `explain_why` with `kind: "indirect_site"`) to inspect flow evidence and loss frontiers on
   open indirect call/jump sites.
-- `mcp` serves a retained Schema V20 archive or QIDX v5 session over stdio.
+- `mcp` serves a retained Schema V21 archive or QIDX v6 session over stdio.
   Configure `--index`, optional `--cache`, the guest image, optional
   `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
   analysis accepts zero request-supplied filesystem paths. Tools include
@@ -699,9 +708,9 @@ custom-ir pe Game.exe --index-all --jobs 12 --index-out game.index
 
 ### Seekable index queries
 
-Indexes use Schema V20; rebuild V19 indexes rather than opening them with
-the V20 reader. `custom-ir query INDEX --write-query-cache PATH` builds a
-QIDX v5 sidecar bound to the archive's exact bytes, schema, and typed
+Indexes use Schema V21; rebuild older indexes rather than opening them with
+the V21 reader. `custom-ir query INDEX --write-query-cache PATH` builds a
+QIDX v6 sidecar bound to the archive's exact bytes, schema, and typed
 `SemanticContract`. It does not rewrite the archive. Use
 `custom-ir query INDEX --cache PATH --function NAME` for a
 targeted lookup or `custom-ir query INDEX --cache PATH --batch` for a
