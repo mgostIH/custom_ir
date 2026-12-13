@@ -15,6 +15,7 @@ use ir_analysis::globals::Accesses;
 use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, RegisterFact, RegularAccess, ReturnOrigin, ReturnPlace, ReturnRemainder, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
 
+mod fields;
 mod references;
 pub(super) use references::{call_site_args, data_refs};
 
@@ -591,8 +592,9 @@ pub(super) fn summarize(
     sources: &BTreeMap<Address, Provenance>,
     analysis: &Analysis,
     region: &RegionEffects,
-    pointer: Width,
+    abi: &Abi<'_>,
 ) -> Result<BTreeMap<Address, FunctionSummary>, String> {
+    let pointer = abi.pointer_width;
     let mut roots = Vec::new();
     let (layout, layout_budget) = if analysis.types.is_empty() {
         (Layout::without_types(analysis), None)
@@ -697,6 +699,7 @@ pub(super) fn summarize(
             entry: entry.into(),
             blocks: count(f.blocks.len()),
             ops: count(f.blocks.iter().map(|b| b.insts.len()).sum()),
+            param_fields: fields::collect(f, region, entry, abi, &inputs, |site| payload_hint(fs, analysis, &layout, entry, site)),
             inputs,
             direct_inputs: local.direct_inputs.iter().map(|r| r.0).collect(),
             direct_inputs_incomplete: local.direct_inputs_incomplete,

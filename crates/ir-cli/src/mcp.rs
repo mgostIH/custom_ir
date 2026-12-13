@@ -118,10 +118,16 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         }));
         let image = bound.map(|bound| bound.image);
         let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
-        let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_bound(path, image,
-            active.as_ref().map(|a| a.session.header()))).transpose()?;
-        let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes).transpose()?;
-        let trace = trace.as_ref().zip(classes.as_ref()).map(|(trace, classes)| ir_report::pseudo::TracePresentation { trace, classes });
+        let trace = trace_path.as_deref().map(|path| {
+            let header = active.as_ref().map(|a| a.session.header());
+            match (image, header) {
+                (None, Some(header)) => crate::trace_audit::load_indexed(path, header),
+                _ => crate::trace_audit::load_bound(path, image, header),
+            }
+        }).transpose()?;
+        let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes)
+            .transpose()?.unwrap_or_default();
+        let trace = trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes });
         let mut overlay = overlay::State::open(overlay_path.as_ref().map(Into::into), writable_overlay, image,
             active.as_ref().map(|active| &active.session))?;
         serve_requests(&mut input, &mut out, &mut active, bound, project_data.as_ref(), &mut overlay, trace, cap)
@@ -269,6 +275,8 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 // Unicode White_Space, matching Rust's trim; ECMAScript \s has a different set.
 const NON_BLANK: &str = r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
 const SELECTOR_BYTES: usize = 1024;
+const MAX_LANDMARKS: usize = 16;
+const MAX_HOPS: usize = 16;
 
 fn function_tool(name: &str, description: &str, primary: &str, properties: Value, required: &[&str]) -> Value {
     let alias = if primary == "target" { "selector" } else { "target" };
@@ -308,6 +316,7 @@ fn tools(writable: bool) -> Value {
         standalone::MAX_INLINE_WIDTH, standalone::MAX_INLINE_LANES));
     let witness_limit = json!({"type": "integer", "minimum": 0, "description": "Cap witnesses; 0 suppresses examples."});
     let all_witnesses = json!({"type": "boolean", "description": "Show all witnesses; incompatible with witness_limit when true."});
+    let subject = json!({"type":"string","maxLength":SELECTOR_BYTES,"pattern":NON_BLANK});
     let mut tools = vec![
         tool("compare_functions", "Compare two inline L1 functions. Independent check query or cumulative return/events/ram observations; no paths.",
             json!({"left_ir":comparison_ir,"right_ir":comparison_ir,"options":{"type":"object","additionalProperties":false,"properties":{
@@ -337,6 +346,14 @@ fn tools(writable: bool) -> Value {
         tool("query_index", "Run a read-only index query; --call-paths takes FROM and TO separated by a newline.",
             json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string, "format": format,
                 "witness_limit": witness_limit, "all_witnesses": all_witnesses}), &["option"]),
+        tool("query_field_accesses", "Observed direct sites and constant-routed callers of a global, table or function input.",
+            json!({"selector":subject,"offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
+                "writes_only":boolean,"reads_only":boolean,"format":format}), &["selector"]),
+        tool("query_layout", "Observed installations, Retypd shapes and field readers/writers.",
+            json!({"selector":subject,"format":format}), &["selector"]),
+        tool("query_touches", "Intersect direct-call neighborhoods of globals, ranges, entries and fields. Filters by the startup trace when bound.",
+            json!({"landmarks":{"type":"array","minItems":1,"maxItems":MAX_LANDMARKS,"items":subject},
+                "hops":{"type":"integer","minimum":0,"maximum":MAX_HOPS},"format":format}), &["landmarks"]),
         tool("open_breakdown", "Partition the active index's open indirect sites by recorded evidence.",
             json!({"format": format, "witness_limit": witness_limit, "all_witnesses": all_witnesses}), &[]),
         tool("index_scorecard", "Report deterministic index evaluation metrics as JSON.", json!({}), &[]),
@@ -899,6 +916,75 @@ struct Query {
     all_witnesses: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fields {
+    selector: String,
+    #[serde(default, deserialize_with = "present_string")]
+    offset: Option<String>,
+    #[serde(default)]
+    writes_only: bool,
+    #[serde(default)]
+    reads_only: bool,
+    #[serde(default)]
+    format: Format,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Layout {
+    selector: String,
+    #[serde(default)]
+    format: Format,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Touches {
+    landmarks: Vec<String>,
+    #[serde(default, deserialize_with = "present_number")]
+    hops: Option<usize>,
+    #[serde(default)]
+    format: Format,
+}
+
+fn object_query(name: &str, arguments: Value) -> Result<ir_index::driver::IndexOptions, InvalidParams> {
+    // Construct only the supported flag/value pairs, never accept a flag
+    // vector or project/image path from a request.
+    let mut flags = Vec::new();
+    let format = match name {
+        "query_field_accesses" => {
+            let f: Fields = parse(arguments)?;
+            selector(&f.selector)?;
+            flags.extend(["--field-accesses".into(), f.selector]);
+            if let Some(offset) = f.offset { flags.extend(["--offset".into(), offset]); }
+            if f.writes_only { flags.push("--writes-only".into()); }
+            if f.reads_only { flags.push("--reads-only".into()); }
+            f.format
+        }
+        "query_layout" => {
+            let l: Layout = parse(arguments)?;
+            selector(&l.selector)?;
+            flags.extend(["--layout".into(), l.selector]);
+            l.format
+        }
+        _ => {
+            let t: Touches = parse(arguments)?;
+            if !(1..=MAX_LANDMARKS).contains(&t.landmarks.len()) || t.hops.is_some_and(|h| h > MAX_HOPS) {
+                return Err(invalid(format!("expected 1..={MAX_LANDMARKS} landmarks and at most {MAX_HOPS} hops")));
+            }
+            for value in t.landmarks {
+                selector(&value)?;
+                flags.extend(["--touches".into(), value]);
+            }
+            if let Some(hops) = t.hops { flags.extend(["--hops".into(), hops.to_string()]); }
+            t.format
+        }
+    };
+    if format == Format::Json { flags.extend(["--format".into(), "json".into()]); }
+    ir_index::driver::IndexOptions::peel_query("bound", flags).map_err(invalid)
+}
+
 fn query_witness_limit(limit: Option<usize>, all: bool) -> Result<Option<usize>, InvalidParams> {
     if all && limit.is_some() { return Err(invalid("witness_limit and all_witnesses are mutually exclusive")); }
     Ok(if all { Some(usize::MAX) } else { limit })
@@ -1000,6 +1086,14 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         "query_call_sites" => {
             let CallSites { target } = parse(arguments)?;
             query("--call-sites", Some(&function_target(target)?), Format::Json, None)
+        }
+        "query_field_accesses" | "query_layout" | "query_touches" => {
+            let options = object_query(&name, arguments)?;
+            with_active(active, |active| {
+                let hardware = crate::inspect::indexed_hardware(&active.session.header().semantic_contract.isa);
+                options.run_session_query_with_trace(&mut active.session, &mut out, hardware, None,
+                    overlay.value.as_ref(), trace.map(|t| t.trace))
+            })
         }
         "open_breakdown" => {
             let OpenBreakdown { format, witness_limit, all_witnesses } = parse(arguments)?;

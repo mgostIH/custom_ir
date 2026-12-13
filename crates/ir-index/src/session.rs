@@ -32,6 +32,7 @@ pub struct QueryPresentation<'a> {
 /// the file handles it opens, not to subsequent replacements of their paths.
 pub struct WorkspaceSession {
     backing: Backing,
+    atlas: Option<Box<crate::query::objects::Atlas>>,
 }
 
 enum Backing {
@@ -46,7 +47,7 @@ impl WorkspaceSession {
         let index = File::open(path).map(BufReader::new).map_err(|e| e.to_string())
             .and_then(Index::read).map_err(|e| format!("{}: {e}", path.display()))?;
         let (selectors, ordinals) = Selectors::build(&index);
-        Ok(Self { backing: Backing::Archive { index: Box::new(index), selectors, ordinals, stats: None } })
+        Ok(Self { backing: Backing::Archive { index: Box::new(index), selectors, ordinals, stats: None }, atlas: None })
     }
 
     /// Open an explicit cache after checking its schema, directory integrity
@@ -54,7 +55,7 @@ impl WorkspaceSession {
     /// decoding or rendering; unrequested body bytes are not read.
     pub fn open_with_cache(source: impl AsRef<Path>, cache: impl AsRef<Path>) -> Result<Self, String> {
         let snapshot = Snapshot::open(source.as_ref(), cache.as_ref())?;
-        Ok(Self { backing: Backing::Seekable(Box::new(snapshot)) })
+        Ok(Self { backing: Backing::Seekable(Box::new(snapshot)), atlas: None })
     }
 
     /// Build a deterministic cache at a new path. Never replaces an existing
@@ -157,6 +158,15 @@ impl WorkspaceSession {
                 }
                 Backing::Seekable(snapshot) => snapshot.query_function(value, hardware, options.json, &mut out),
             };
+        }
+        if matches!(option, "--field-accesses" | "--layout" | "--touches") {
+            let index: &Index = match &mut self.backing {
+                Backing::Archive { index, .. } => index,
+                Backing::Seekable(snapshot) => snapshot.full_index()?,
+            };
+            if self.atlas.is_none() { self.atlas = Some(Box::new(crate::query::objects::Atlas::build(index)?)); }
+            return index.query_with_options(option, arg, out, project, hardware,
+                QueryOptions { atlas: self.atlas.as_deref(), ..options });
         }
         // Project overlays change function selection; whole-graph requests
         // need the input rows themselves, not just the selector directory.

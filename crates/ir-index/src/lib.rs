@@ -166,6 +166,13 @@ pub struct FunctionSummary {
     pub failure: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accesses: Vec<Access>,
+    /// Local parameter-relative observations, never imported may-effects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_fields: Vec<ParamField>,
+    /// Immutable dispatch prefixes containing this entry: (table, slot index).
+    /// Membership suggests an ABI receiver, not a declaration of its type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_slots: Vec<(u64, u16)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegated_accesses: Vec<DelegatedAccess>,
     /// Places of this function's own memory operations that `accesses`
@@ -1266,6 +1273,40 @@ pub struct Access {
     pub type_hint: Option<FieldType>,
 }
 
+const MAX_PARAM_FIELDS: usize = 1024;
+const MAX_FIELD_GUARDS: usize = 8;
+const MAX_METHOD_SLOTS: usize = 64;
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamField {
+    pub site: (u32, u32),
+    pub register: u16,
+    pub offset: i64,
+    pub width: u16,
+    pub write: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Pc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_hint: Option<FieldType>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub guarded: bool,
+    /// Conjunction in control-flow order. Empty means no route certified.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guards: Vec<FieldGuard>,
+}
+
+/// Test of the low `width` bits of an unchanged entry register.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldGuard {
+    pub block: u32,
+    pub register: u16,
+    pub width: u16,
+    pub equal: bool,
+    pub value: u64,
+}
+
 impl Access {
     fn direct_addr(&self) -> Option<u64> {
         if self.cell || self.stride != 0 { return None; }
@@ -1603,6 +1644,10 @@ fn fit_record(summary: &FunctionSummary) -> (Cow<'_, FunctionSummary>, bool) {
         return (Cow::Borrowed(summary), false);
     }
     let mut fitted = summary.clone();
+    if !fitted.param_fields.is_empty() {
+        fitted.param_fields.clear();
+        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+    }
     if !fitted.data_refs.is_empty() {
         fitted.data_refs.clear();
         fitted.data_refs_truncated = true;
@@ -2069,6 +2114,31 @@ impl Index {
 }
 
 impl FunctionSummary {
+    fn validate_fields(&self, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>) -> Result<(), String> {
+        if self.param_fields.is_empty() && self.method_slots.is_empty() { return Ok(()); }
+        let valid_reg = |r, width| self.inputs.binary_search(&r).is_ok() && model.is_none_or(|(lifter, abi)| {
+            let reg = ir_core::ast::RegId(r);
+            abi.is_arg_register(reg) && lifter.register(reg).is_some_and(|d| d.width.bits() >= width)
+        });
+        let key = |p: &ParamField| (p.site, p.register, p.offset);
+        let step = model.map_or(4, |(_, abi)| u64::from(abi.pointer_displacement.word_width(abi.pointer_width).bits() / 8));
+        if self.failure.is_some() || !self.inputs.is_sorted() || self.param_fields.len() > MAX_PARAM_FIELDS
+            || !self.param_fields.is_sorted_by(|a, b| key(a) < key(b))
+            || self.param_fields.iter().any(|p| p.site.0 >= self.blocks || p.site.1 >= self.ops
+                || !valid_reg(p.register, 1) || p.width == 0 || p.guarded && !self.effects.guarded
+                || p.guards.len() > MAX_FIELD_GUARDS || p.guards.iter().enumerate().any(|(i, g)|
+                    g.block >= self.blocks || g.block == p.site.0 || g.register == p.register
+                    || !(1..=64).contains(&g.width) || u128::from(g.value) >> g.width != 0
+                    || !valid_reg(g.register, g.width) || p.guards[..i].iter().any(|h| h.block == g.block)))
+            || self.method_slots.len() > MAX_METHOD_SLOTS || !self.method_slots.is_sorted_by(|a, b| a < b)
+            || self.method_slots.iter().any(|&(base, slot)| base == 0 || !base.is_multiple_of(step)
+                || usize::from(slot) >= dispatch::MAX_WORDS || base.checked_add((u64::from(slot) + 1) * step).is_none())
+        {
+            return Err(format!("invalid parameter field or method slot in {}", self.entry));
+        }
+        Ok(())
+    }
+
     fn eligible_fresh_writer(&self) -> bool {
         self.failure.is_none() && !self.unmodeled && !self.unmodeled_here && !self.declared_here
             && !self.proved_receipt && !self.proved_receipt_here && self.effects_mode.is_none() && self.returns_mode.is_none()
@@ -2131,6 +2201,7 @@ impl FunctionSummary {
     fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
         function.validate_refs()?;
+        function.validate_fields(query::register_model(header))?;
         function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
         if !self.fresh_stores.is_empty() && (!self.eligible_fresh_writer()
             || !self.fresh_stores.is_sorted_by(|a, b| (a.block, a.instruction) < (b.block, b.instruction))
@@ -2140,6 +2211,7 @@ impl FunctionSummary {
         }
         if function.receiver_stamps.len() > 16 || !function.receiver_stamps.is_sorted_by(|a, b| a < b)
             || function.receiver_stamps.iter().any(|s| s.returned || s.writer != function.entry
+                || s.table == 0
                 || s.store.0 != function.entry.0 || !(0..=65535).contains(&s.offset)
                 || !function.input_types.contains_key(&s.register)) {
             return Err(format!("invalid receiver layout in {}", function.entry));

@@ -127,6 +127,9 @@ pub struct Transfers {
 
 pub struct RegionEffects {
     pub effects: BTreeMap<Address, Effects>,
+    /// Local observations withheld from the interprocedural walk. Never
+    /// export these: an opaque transfer prohibits delegating this summary.
+    pub(super) withheld_sites: BTreeMap<Address, BTreeMap<ParameterAccess, u8>>,
     pub globals: Globals,
     pub delegated: BTreeMap<Address, BTreeSet<GroundedAccess>>,
     /// Functions whose delegated evidence is a deterministic subset, and why.
@@ -138,6 +141,15 @@ pub struct RegionEffects {
     /// Direct calls using a range variant, only where the indexed caller's
     /// unconditioned body proves its precondition.
     pub range_uses: Vec<RangeUse>,
+}
+
+impl RegionEffects {
+    /// This body's sites only, including observations in opaque bodies but
+    /// excluding projected witnesses from any other function or call depth.
+    pub fn local_parameter_accesses(&self, owner: Address) -> impl Iterator<Item = (&MemoryRegion, &LeafAccess)> {
+        self.withheld_sites.get(&owner).unwrap_or_else(|| &self.effects[&owner].parameter_accesses)
+            .iter().filter_map(|(access, &distance)| (distance == 0).then_some((&access.region, &access.leaf)))
+    }
 }
 
 pub const MAX_RANGE_USES: usize = 128;

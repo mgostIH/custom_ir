@@ -1789,7 +1789,7 @@ fn build_once(
         Some(fingerprint) => {
             use std::fmt::Write as _;
             let contract = reuse::hex_sha1(format!(
-                "arch-host-observer-v3/projected-call-footprint-v1/flow-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?}\n\
+                "arch-host-observer-v3/projected-call-footprint-v1/flow-v1/param-fields-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?}\n\
                  {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,
@@ -2168,7 +2168,7 @@ fn build_once(
                     let records = effects::summarize_region_with_variants(fs, &analysis, abi, &*imports, Some(&footprint_variants),
                         &transfers, sources, delegation)
                         .and_then(|mut region| {
-                        let mut records = record::summarize(fs, sources, &analysis, &region, abi.pointer_width)?;
+                        let mut records = record::summarize(fs, sources, &analysis, &region, abi)?;
                         let effects = &mut region.effects;
                         // Finish every fallible step before writing rows or accumulating caller evidence.
                         if !fs.keys().eq(records.keys()) {
@@ -2663,7 +2663,7 @@ fn build_once(
         for (owner, store) in joined.records.values().flatten().filter_map(crate::IndirectRecord::fresh_writer) {
             catalog[indices[&owner.into()]].wire.fresh_stores.push(store);
         }
-        codeptr::flow::record_layouts(&mut catalog, &joined, abi);
+        codeptr::flow::record_layouts(&mut catalog, &joined, abi, image, leaf_vtables.is_some(), &indices);
     }
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without

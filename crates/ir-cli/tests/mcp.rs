@@ -2827,3 +2827,126 @@ fn numeric_check_targets_and_bounded_challenges_match_cli() {
     }
     mcp.finish();
 }
+
+#[test]
+fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
+    use ir_analysis::codeptr::flow::Stamp;
+    use ir_index::{Access, CallArgValue, CallEdge, CallSiteArg, EdgeKind, FieldGuard, FieldType, ObjectName, ParamField};
+    let dir = TempDir::new();
+    let (source, cache, trace) = (dir.join("object.jsonl"), dir.join("object.qidx"), dir.join("trace.json"));
+    let (path, qidx, capture) = (path_text(&source), path_text(&cache), path_text(&trace));
+    let pc = |at| Pc(0, at);
+    let edge = |source, target, args| CallEdge { source: pc(source), target: pc(target),
+        kind: EdgeKind::Direct, location: None, reads: None, args };
+    let stamp = |offset, table| Stamp { register: 0, offset, table, writer: pc(0x1000),
+        store: pc(0x1000 + offset as u64), returned: false, stack_frame: false, open_call_preservation: false };
+    let global = |base| Access { base, width: 16, address_bits: 32, arithmetic: "native".into(), ..Default::default() };
+    let param = |write| ParamField { site: (1, u32::from(write)), register: 0, offset: 4, width: 32, write,
+        source: Some(pc(if write { 0x2014 } else { 0x2010 })), type_hint: Some(FieldType::Ptr), guarded: false,
+        guards: vec![FieldGuard { block: 0, register: 1, equal: true, width: 8, value: 7 }] };
+    let digest = "a".repeat(40);
+    let index = Index {
+        header: Header { semantic_contract: ir_index::SemanticContract::new(&digest, "gba", arch_gba::AAPCS.name,
+            ir_index::ImagePlacement::Cartridge { load_base: 0 }), ..Default::default() },
+        functions: vec![
+            FunctionSummary { entry: pc(0x1000), name: "Construct".into(), blocks: 1, ops: 2, inputs: vec![0],
+                input_types: [(0, "ptr -> S0".into())].into(), shapes: vec!["S0 { +0 bv32 W:ptr; +8 bv32 W:ptr; }".into()],
+                receiver_stamps: vec![stamp(0, 0x7000), stamp(8, 0x7200)], ..Default::default() },
+            FunctionSummary { entry: pc(0x2000), name: "SetField".into(), blocks: 2, ops: 4, inputs: vec![0, 1],
+                method_slots: vec![(0x7000, 1)], param_fields: vec![param(false), param(true)],
+                input_types: [(0, "ptr -> S0".into())].into(), shapes: vec!["S0 { +4 bv32 R:ptr; +4 bv32 W:ptr; }".into()],
+                ..Default::default() },
+            FunctionSummary { entry: pc(0x3000), name: "Handler".into(), blocks: 2, ops: 2,
+                accesses: vec![global(0x9000)], calls: vec![
+                    edge(0x3010, 0x2000, vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 0x107 } }]),
+                    edge(0x3020, 0x4000, vec![])], ..Default::default() },
+            FunctionSummary { entry: pc(0x4000), name: "Input".into(), blocks: 1, ops: 2,
+                accesses: vec![global(0x04000130), Access { cell: true, offset: 12, write: true, ..global(0x9200) }],
+                ..Default::default() },
+            FunctionSummary { entry: pc(0x5000), name: "Root".into(), blocks: 2, ops: 2,
+                calls: vec![edge(0x5010, 0x3000, vec![]), edge(0x5020, 0x2000, vec![])], ..Default::default() },
+        ],
+        objects: vec![ObjectName { base: 0x9000, size: 2, name: "State".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    index.write(File::create(&source).expect("archive")).expect("write fixture");
+    cli_output(&["query", path, "--write-query-cache", qidx]);
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":digest,"module_base":4096,
+        "records":[{"kind":"hit","rva":"0x5000","count":1}]}).to_string()).expect("trace");
+    let landmarks = ["0x04000131", "0x9000..=0x9001", "Input", "0x7000+0x4", "State"];
+    let flags: Vec<_> = landmarks.iter().flat_map(|&s| ["--touches", s]).collect();
+    let candidates = |opts: &[&str]| {
+        let text = cli_output(&[&["query", path, "--format", "json"][..], &flags, opts].concat());
+        serde_json::from_str::<Value>(&text).expect("landmarks")["candidates"].take()
+    };
+    let all = candidates(&[]);
+    assert_eq!(all.as_array().expect("intersection").len(), 2);
+    assert_eq!(all[0]["entry"], json!(pc(0x3000)));
+    assert_eq!(all[0]["witnesses"][3]["evidence"], "via-dispatcher");
+    assert_eq!(all[1]["witnesses"][0]["path"], json!([pc(0x5000), pc(0x3000), pc(0x4000)]));
+    assert_eq!(all[1]["witnesses"][0]["calls"], json!([pc(0x5010), pc(0x3020)]));
+    assert_eq!(candidates(&["--hops", "0"]), json!([]));
+    assert_eq!(candidates(&["--hops", "1"]), json!([all[0]]));
+    assert_eq!(candidates(&["--trace", capture]), json!([all[1]]));
+    assert_eq!(candidates(&["--touches", "0x9002..0x9003"]), json!([]));
+    for cached in [false, true] {
+        let mut args = vec!["--index", path, "--trace", capture];
+        if cached { args.extend(["--cache", qidx]); }
+        let mut client = Client::start(&args);
+        for format in ["json", "text"] {
+            let compare = |client: &mut Client, tool, mut request: Value, flags: &[&str]| {
+                request["format"] = json!(format);
+                let cli = cli_output(&[&["query", path, "--trace", capture, "--format", format][..], flags].concat());
+                assert_tool_bytes(&client.tool(tool, request, false), &cli);
+                if format == "json" { serde_json::from_str::<Value>(&cli).expect("query JSON") } else { Value::Null }
+            };
+            let accesses = compare(&mut client, "query_field_accesses",
+                json!({"selector":"Construct","offset":"+0x4","writes_only":true}),
+                &["--field-accesses","Construct","--offset","+0x4","--writes-only"]);
+            let layout = compare(&mut client, "query_layout", json!({"selector":"0x7000"}), &["--layout","0x7000"]);
+            let cell = compare(&mut client, "query_layout", json!({"selector":"0x9200"}), &["--layout","0x9200"]);
+            compare(&mut client, "query_touches", json!({"landmarks":landmarks,"hops":2}), &[&flags[..], &["--hops","2"]].concat());
+            if format == "json" {
+                assert_eq!(accesses["accesses"].as_array().expect("accesses").len(), 2);
+                assert_eq!(accesses["accesses"][0]["provenance"], "direct");
+                assert_eq!(accesses["accesses"][1]["provenance"], "via-dispatcher");
+                assert_eq!(accesses["accesses"][1]["selector_constants"], json!([[1, 0x107]]));
+                assert_eq!(layout["installations"][1]["stamp"]["offset"], 8);
+                assert_eq!(layout["installations"][1]["stamp"]["table"], 0x7200);
+                assert_eq!(layout["retypd"][0]["owner"], json!(pc(0x1000)));
+                assert_eq!(layout["fields"][1]["readers"][0]["function"], json!(pc(0x2000)));
+                assert_eq!(layout["fields"][1]["writers"][1]["function"], json!(pc(0x3000)));
+                assert_eq!(layout["fields"][1]["type_hints"], json!(["ptr"]));
+                assert_eq!(cell["fields"][0]["root"], "pointee");
+                assert_eq!(cell["fields"][0]["offset"], 12);
+            }
+        }
+        for (name, arguments) in [
+            ("query_field_accesses", json!({"selector":null})),
+            ("query_field_accesses", json!({"selector":"x","offset":null})),
+            ("query_field_accesses", json!({"selector":"x","writes_only":null})),
+            ("query_field_accesses", json!({"selector":"x","offset":"4"})),
+            ("query_field_accesses", json!({"selector":"x","writes_only":true,"reads_only":true})),
+            ("query_layout", json!({"selector":"x","format":null})),
+            ("query_layout", json!({"selector":"x","index":path})),
+            ("query_touches", json!({"landmarks":["x"],"trace":capture})),
+            ("query_touches", json!({"landmarks":["x"],"hops":null})),
+            ("query_touches", json!({"landmarks":["x"],"hops":17})),
+            ("query_touches", json!({"landmarks":[]})),
+            ("query_touches", json!({"landmarks":[null]})),
+            ("query_touches", json!({"landmarks":vec!["x";17]})),
+        ] {
+            let response = client.request("tools/call", json!({"name":name,"arguments":arguments}));
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+        }
+        client.finish();
+    }
+    let mut capped = Client::start(&["--index", path, "--max-output-bytes", "20"]);
+    for (name, arguments) in [("query_layout", json!({"selector":"Construct"})),
+        ("query_field_accesses", json!({"selector":"Construct"})), ("query_touches", json!({"landmarks":["Input"]}))] {
+        let result = capped.tool(name, arguments, false);
+        assert_eq!(output(&result).len(), 20);
+        assert_eq!(result["truncated"], true);
+    }
+    capped.finish();
+}

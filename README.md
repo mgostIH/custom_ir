@@ -397,6 +397,25 @@ evidence unpaired with individual accesses and not exhaustive. Groups without
 address-sized constants come first, then those not truncated to a byte or
 halfword, then those with the fewest nonconstant call sites.
 
+`query INDEX --field-accesses SELECTOR [--offset +0x4] [--writes-only]`
+lists observed sites for a global, pointer cell, dispatch table or function.
+Append `:rN` to a function to select an input register explicitly. `direct`
+names the operation itself; `via-dispatcher` names a known direct caller
+whose **same call site** supplied constants satisfying the recorded branch
+tests. Unknown selectors do not qualify. This is not an execution proof or
+an exhaustive list. `--layout SELECTOR` groups fields with observed widths,
+Retypd hints, table installations and sample readers/writers. A nested stamp
+can also be a secondary table; these observations do not declare a C type.
+
+Repeat `--touches LANDMARK` to find entries within `--hops N` indexed calls
+(default two) of **every** landmark. Use an entry, symbol, hardware register,
+address, `START..END` or `START..=END` byte range, or `SELECTOR+0x4` field.
+Results include shortest call-site paths (indirect candidates are conditional), ranked by total then maximum
+distance. `--trace FILE` requires an observed candidate entry PC, not an
+observed path. All three queries accept `--format text|json`. MCP exposes
+`query_field_accesses`, `query_layout` and `query_touches` (one to sixteen
+`landmarks`, at most sixteen `hops`); only startup can supply a trace.
+
 A project whose manifest lists `"declared-callee-contracts"` may declare in
 `facts/contracts.jsonl` what a function does, for a host or firmware call the
 lifter cannot model: one object per function with `address` `[context, pc]`,

@@ -537,3 +537,54 @@ fn declared_sink_excludes_only_its_cold_normal_return_paths() -> Result<(), Stri
     assert!(stopping.declared && stopping.effects.unknown_read && stopping.effects.unknown_write, "{stopping:?}");
     Ok(())
 }
+
+#[test]
+fn guarded_field_calls_are_site_paired_and_replay_byte_identically() -> Result<(), String> {
+    use crate::{Header, Index as Snapshot, SemanticContract};
+    use serde_json::{Value, json};
+    let entries = BTreeMap::from([(CALLER, "caller".to_owned()), (GETTER, "SetField".to_owned())]);
+    let fingerprint = "b".repeat(40);
+    let build = |jobs, reuse| {
+        let options = BuildOptions { jobs, reusable: Some(&fingerprint), reuse, ..Default::default() };
+        let (functions, profile, products) = build_exporting(&entries, &AAPCS, &[], Limits::default(), options, root)?;
+        let index = Snapshot {
+            header: Header { semantic_contract: SemanticContract::new(&"a".repeat(40), "gba", AAPCS.name, Default::default()),
+                contracts: vec![] },
+            functions, reuse: Some(crate::ReuseTable { fingerprint: fingerprint.clone(), schedule: products.schedule,
+                components: products.components, ..Default::default() }), ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        index.write(&mut bytes)?;
+        Ok::<_, String>((bytes, profile))
+    };
+    let (serial, _) = build(1, None)?;
+    let (parallel, _) = build(12, None)?;
+    assert_eq!(serial, parallel);
+    let mut index = Snapshot::read(serial.as_slice())?;
+    let (warm, profile) = build(12, index.reuse.as_ref())?;
+    assert_eq!(profile.reused_sccs, 2);
+    assert_eq!(profile.reuse_misses, ReuseMisses::default());
+    assert_eq!(warm, serial);
+    let query = |index: &Snapshot| -> Result<Value, String> {
+        let mut out = Vec::new();
+        index.query_with_options("--field-accesses", Some("SetField"), &mut out, None, None,
+            crate::query::QueryOptions { json: true, ..Default::default() })?;
+        serde_json::from_slice(&out).map_err(|e| e.to_string())
+    };
+    let report = query(&index)?;
+    let rows = report["accesses"].as_array().expect("accesses");
+    assert_eq!(rows.len(), 3, "{report}");
+    assert_eq!(rows[0]["function"], json!(ir_analysis::Pc::from(GETTER)));
+    assert_eq!(rows[0]["provenance"], "direct");
+    assert_eq!(rows[1]["provenance"], "via-dispatcher");
+    assert_eq!(rows[1]["offset"], 4);
+    assert_eq!(rows[1]["selector_constants"], json!([[1, 0]]));
+    assert_eq!(rows[2]["offset"], 8);
+    assert_eq!(rows[2]["provenance"], "direct");
+    let caller = index.functions.iter_mut().find(|f| f.entry == CALLER.into()).expect("caller");
+    caller.calls[0].args.clear();
+    let unknown = query(&index)?;
+    assert_eq!(unknown["accesses"].as_array().expect("accesses").len(), 2);
+    assert!(unknown["accesses"].as_array().expect("accesses").iter().all(|r| r["provenance"] == "direct"));
+    Ok(())
+}

@@ -110,6 +110,10 @@ macro_rules! query_usage {
         --explain-unknown TARGET   Local memory causes, unknown direct callees, and shortest paths to roots\n    \
         --callers TARGET | --callees TARGET | --function TARGET\n      \
         --xrefs TARGET | --refs-from FUNC | --call-sites TARGET\n      \
+        --field-accesses SELECTOR [--offset +0xN] [--reads-only|--writes-only]\n      \
+        --layout SELECTOR          Observed fields of a global, table, or function (optional :rN input)\n      \
+        --touches LANDMARK [--touches LANDMARK ...] [--hops N]  Intersect direct callers (default 2)\n      \
+        LANDMARK: global, range, function, or SELECTOR+0xN; --trace filters observed entry PCs\n      \
         TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
         --list-functions           List indexed functions by entry address\n    \
         --function TARGET          One function's recorded signature, effects, accesses and failure\n      \
@@ -275,6 +279,8 @@ pub struct IndexOptions {
     include_local: bool,
     witnesses: WitnessOptions,
     max_depth: Option<usize>,
+    hops: Option<usize>,
+    landmarks: Vec<String>,
     /// `--format json` with a query that supports structured output.
     json: bool,
     /// `--index-reusable`: record what each component leaves behind.
@@ -439,6 +445,16 @@ impl IndexOptions {
                     let (from, to) = (end()?, end()?);
                     result.queries.push((flag.into(), Some(format!("{from}\n{to}"))));
                 }
+                "--touches" => {
+                    let landmark = value()?.into_string().map_err(|_| "--touches requires UTF-8")?;
+                    if landmark.trim().is_empty() { return Err("--touches requires a nonempty landmark".into()); }
+                    if result.queries.iter().any(|(q, _)| q == flag) { result.landmarks.push(landmark); }
+                    else { result.queries.push((flag.into(), Some(landmark))); }
+                }
+                "--hops" => {
+                    let hops = value()?.to_str().and_then(|s| s.parse().ok()).ok_or("--hops expects a nonnegative decimal depth")?;
+                    if result.hops.replace(hops).is_some() { return Err("repeated --hops".into()); }
+                }
                 "--max-depth" => {
                     let depth = value()?.to_str().and_then(|s| s.parse().ok())
                         .ok_or("--max-depth expects a nonnegative decimal call depth")?;
@@ -458,6 +474,7 @@ impl IndexOptions {
                     result.queries.push((flag.into(), count));
                 }
                 "--who-touches" | "--global-struct" | "--callers" | "--callees"
+                | "--field-accesses" | "--layout"
                 | "--find" | "--function" | "--address" | "--transitive-effects" | "--explain-unknown"
                 | "--xrefs" | "--refs-from" | "--call-sites" => {
                     let query = value()?
@@ -537,7 +554,7 @@ impl IndexOptions {
                 rest.drain(at..at + 2);
                 if result.json && (result.queries.is_empty() || !result.queries.iter().all(|(flag, _)| supports_json(flag, result.witnesses))) {
                     return Err("--format json requires --function, --list-functions, --find, --explain-unknown, --xrefs, \
-                        --refs-from, --call-sites, --global-struct, --open-breakdown, or --who-touches with --selector-breakdown".into());
+                        --refs-from, --call-sites, --global-struct, --field-accesses, --layout, --touches, --open-breakdown, or --who-touches with --selector-breakdown".into());
                 }
             }
             let indexing = [
@@ -598,9 +615,13 @@ impl IndexOptions {
         if result.max_depth.is_some() && !reach {
             return Err("--max-depth requires --transitive-effects or --call-paths".into());
         }
-        if !globals && (result.witnesses.include_possible || result.witnesses.direction != Direction::Any
-            || result.witnesses.offset.is_some() || result.witnesses.selector_breakdown) {
-            return Err("witness filters require --who-touches or --global-struct".into());
+        if result.hops.is_some() && !result.queries.iter().any(|(q, _)| q == "--touches") {
+            return Err("--hops requires --touches".into());
+        }
+        let fields = result.queries.iter().any(|(q, _)| q == "--field-accesses");
+        if !globals && (result.witnesses.include_possible || result.witnesses.selector_breakdown
+            || !fields && (result.witnesses.direction != Direction::Any || result.witnesses.offset.is_some())) {
+            return Err("witness filters require --who-touches or --global-struct; direction and offset also support --field-accesses".into());
         }
         if (result.witnesses.all || result.witnesses.limit.is_some())
             && !result.queries.iter().any(|(flag, _)| crate::query::supports_witness_limit(flag))
@@ -705,8 +726,9 @@ impl IndexOptions {
         Ok(())
     }
 
-    fn query_options(&self) -> QueryOptions<'static> {
+    fn query_options(&self) -> QueryOptions<'_> {
         QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth,
+            hops: self.hops, landmarks: &self.landmarks,
             json: self.json, ..Default::default() }
     }
 
@@ -784,7 +806,7 @@ impl IndexOptions {
     }
 }
 
-fn parse_offset(text: &str) -> Option<i128> {
+pub(crate) fn parse_offset(text: &str) -> Option<i128> {
     let (sign, value) = match text.as_bytes().first()? {
         b'+' => (1, &text[1..]),
         b'-' => (-1, &text[1..]),

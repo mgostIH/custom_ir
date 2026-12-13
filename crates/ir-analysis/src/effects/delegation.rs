@@ -113,6 +113,7 @@ fn region(
         CellGround::default()
     });
     let mut delegated = BTreeMap::new();
+    let mut withheld_sites = BTreeMap::new();
     if walk_calls {
         let eligible: Vec<_> = addresses.iter().map(|a| {
             let e = &effects[a];
@@ -153,6 +154,9 @@ fn region(
                     }
                 }
                 let summary = effects.get_mut(&owner).expect("resident effects");
+                if !eligible[root] && !summary.parameter_accesses.is_empty() {
+                    withheld_sites.insert(owner, std::mem::take(&mut summary.parameter_accesses));
+                }
                 summary.parameter_accesses = relative;
                 summary.parameter_accesses_truncated = truncated.is_some() && eligible[root];
                 if !concrete.is_empty() {
@@ -188,7 +192,7 @@ fn region(
         places.sort_unstable_by_key(|&(reg, _)| reg);
         Some(((caller, call.block), places))
     }).collect();
-    Ok(RegionEffects { effects, globals, delegated, delegation_truncated, arguments, range_uses })
+    Ok(RegionEffects { effects, withheld_sites, globals, delegated, delegation_truncated, arguments, range_uses })
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]

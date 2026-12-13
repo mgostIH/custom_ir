@@ -8,6 +8,7 @@ use ir_core::ast::{RegId, Width};
 use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, fmt, io::{self, Write}, ops::Range};
 
 mod lookup;
+pub(crate) mod objects;
 mod reach;
 mod selector_evidence;
 mod references;
@@ -70,6 +71,9 @@ pub(super) struct QueryOptions<'a> {
     pub(super) include_local: bool,
     /// Call-depth bound of the call-graph queries.
     pub(super) max_depth: Option<usize>,
+    pub(super) hops: Option<usize>,
+    pub(super) landmarks: &'a [String],
+    pub(super) atlas: Option<&'a objects::Atlas>,
     /// Print structured query output instead of its text view.
     pub(super) json: bool,
     pub(super) image: Option<&'a crate::display::ImageReader<'a>>,
@@ -80,6 +84,7 @@ pub(super) struct QueryOptions<'a> {
 pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
     match option {
         "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown" | "--list-functions"
+        | "--field-accesses" | "--layout" | "--touches"
         | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--open-breakdown" => true,
         "--who-touches" => witnesses.selector_breakdown,
         _ => false,
@@ -132,6 +137,8 @@ impl Index {
             }
         }
         let result = match option {
+            "--field-accesses" | "--layout" | "--touches" =>
+                return objects::render(self, &names, option, required()?, options, &mut out),
             "--callers" | "--callees" => self.query_calls(&names, option, required()?, options.include_local, &mut out),
             "--who-touches" | "--global-struct" => {
                 let value = required()?;

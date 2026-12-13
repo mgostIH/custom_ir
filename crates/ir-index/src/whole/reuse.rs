@@ -188,11 +188,12 @@ impl SccRecord {
                 || s.evidence.writers.iter().any(|w| w.conditions.fresh_unaliased)) {
                 return Err(format!("post-join freshness in component {}", self.digest));
             }
-            if !member.row.receiver_stamps.is_empty() {
-                return Err(format!("post-join receiver stamps in component {}", self.digest));
+            if !member.row.receiver_stamps.is_empty() || !member.row.method_slots.is_empty() {
+                return Err(format!("post-join receiver stamps or method slots in component {}", self.digest));
             }
             member.row.validate_out_writes()?;
             member.row.validate_refs()?;
+            member.row.validate_fields(model)?;
             member.row.validate_input_observations(conservative)?;
             if member.row.calls.iter().chain(member.edges.iter().map(|(_, edge)| edge))
                 .any(|edge| !edge.validate_args(member.row.failure.is_some(), model))

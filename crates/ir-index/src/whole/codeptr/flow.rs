@@ -1263,9 +1263,13 @@ impl World<'_, '_, '_> {
     }
 }
 
-pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &Joined, abi: &Abi<'_>) {
+pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &Joined, abi: &Abi<'_>,
+    image: &ReadOnlyImage<'_>, loader_checked: bool, indices: &BTreeMap<Address, usize>) {
     let Some(&this) = abi.args.first() else { return };
-    for item in catalog {
+    let word = abi.pointer_displacement.word_width(abi.pointer_width);
+    let step = u64::from(word.bits() / 8);
+    let mut prefixes = BTreeMap::new();
+    for item in &mut *catalog {
         let row = &mut item.wire;
         row.fresh_stores.sort_unstable();
         row.fresh_stores.dedup();
@@ -1275,8 +1279,24 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &Jo
             let (Some(addr), Some(value), Some(source)) = (store.address, store.value, store.source) else { continue };
             let Base::Static(table) = value.base else { continue };
             if addr.base != Base::Entry(this) || addr.index.stride != 0 || !(0..=65535).contains(&addr.offset)
-                || store.access.width != abi.pointer_width || store.access.endian != Endian::Little
-                || joined.prefixes.get(&table).is_none_or(|run| run.words.len() < 2) { continue; }
+                || value.index.stride != 0 || value.offset != 0 || table == 0 || !table.is_multiple_of(step)
+                || store.access.width != word { continue; }
+            // A PE prefix needs the loader's relocation checks. Else require
+            // immutable words naming actual catalog entries; never infer a
+            // target from executable-looking bytes or scan beyond a hole.
+            if prefixes.len() >= crate::dispatch::MAX_TABLES && !prefixes.contains_key(&table) { continue; }
+            let prefix = prefixes.entry(table).or_insert_with(|| {
+                if loader_checked {
+                    return joined.prefixes.get(&table).map(|p| p.words.iter().copied()
+                        .take(crate::dispatch::MAX_WORDS).collect::<Vec<_>>()).unwrap_or_default();
+                }
+                (0..crate::dispatch::MAX_WORDS).map_while(|slot| {
+                    let at = table.checked_add(step * slot as u64)?;
+                    let raw = image.read(at, store.access)?.low_u64();
+                    (abi.code_pointer)(raw).filter(|target| indices.contains_key(target))
+                }).collect()
+            });
+            if prefix.len() < 2 { continue; }
             row.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
                 register: this.0, returned: false, writer: row.entry, store: source.into(), table, offset: addr.offset,
                 stack_frame: body.assumes_private_frame || addr.conditions.stack_frame || value.conditions.stack_frame,
@@ -1286,6 +1306,21 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &Jo
         }
         row.receiver_stamps.sort_unstable();
         row.receiver_stamps.dedup();
+    }
+    // Two adjacent table starts may have no intervening null word.
+    let mut tables = prefixes.into_iter().peekable();
+    while let Some((table, mut prefix)) = tables.next() {
+        if let Some((next, _)) = tables.peek() {
+            prefix.truncate(((next - table) / step).min(prefix.len() as u64) as usize);
+        }
+        if prefix.len() < 2 { continue; }
+        for (slot, target) in prefix.into_iter().enumerate() {
+            let Some(&i) = indices.get(&target) else { continue };
+            let row = &mut catalog[i].wire;
+            if row.failure.is_none() && row.method_slots.len() < crate::MAX_METHOD_SLOTS {
+                row.method_slots.push((table, slot as u16));
+            }
+        }
     }
 }
 

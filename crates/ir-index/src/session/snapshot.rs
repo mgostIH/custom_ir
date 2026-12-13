@@ -254,6 +254,56 @@ mod tests {
     use crate::WorkspaceSession;
 
     #[test]
+    fn both_readers_validate_field_and_guard_geometry() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{FieldGuard, ParamField, Pc};
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("archive");
+        let cache = dir.path().join("cache");
+        let index = Index {
+            header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "gba", arch_gba::AAPCS.name,
+                Default::default()), contracts: vec![] },
+            functions: vec![FunctionSummary { entry: Pc(0, 0x1000), name: "field".into(), blocks: 2, ops: 3,
+                inputs: vec![0, 1], method_slots: vec![(0x5000, 0)],
+                param_fields: vec![ParamField { site: (1, 0), register: 0, offset: 4, width: 32, write: true,
+                    source: None, type_hint: None, guarded: false,
+                    guards: vec![FieldGuard { block: 0, register: 1, width: 8, equal: true, value: 7 }] }],
+                ..Default::default() }], ..Default::default()
+        };
+        let mut archive = Vec::new();
+        index.write(&mut archive)?;
+        std::fs::write(&source, &archive)?;
+        for mutation in 0..=7 {
+            let mut altered = index.clone();
+            let f = &mut altered.functions[0];
+            match mutation {
+                0 => {}
+                1 => f.param_fields[0].width = 0,
+                2 => f.param_fields[0].site.0 = 2,
+                3 => f.param_fields[0].guards[0].value = 256,
+                4 => f.param_fields[0].guards[0].register = 0,
+                5 => f.param_fields.push(f.param_fields[0].clone()),
+                6 => f.method_slots[0].1 = 128,
+                _ => f.method_slots[0].0 = 3,
+            }
+            let body = serde_json::to_string(f)?;
+            let bytes = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[0])?, &body);
+            let read = Index::read(bytes.as_bytes());
+            assert_eq!(read.is_ok(), mutation == 0, "archive mutation {mutation}");
+            write_snapshot(altered, digest(&archive), &mut File::create(&cache)?)?;
+            let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+            let mut out = Vec::new();
+            let result = session.query("--function", Some("field"), &mut out);
+            assert_eq!(result.is_ok(), mutation == 0, "QIDX mutation {mutation}: {result:?}");
+            if mutation == 0 {
+                let crate::session::Backing::Seekable(s) = &session.backing else { unreachable!() };
+                assert_eq!(s.decoded[&0], index.functions[0]);
+                assert_eq!(read?.functions, index.functions);
+            } else { assert!(out.is_empty()); }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn query_cache_v1_is_rejected_even_for_a_v17_archive() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("archive");

@@ -1257,6 +1257,10 @@ fn opaque_callees_and_mixed_caller_origins_cannot_be_attributed() -> Result<(), 
         let caller = summary(&functions, MAIN);
         assert!(caller.delegated_accesses.is_empty(), "{caller:?}");
         assert_eq!(caller.accesses.iter().filter(|a| a.base == CELL).count(), 1);
+        if callee == unknown {
+            let [field] = summary(&functions, CALLEE).param_fields.as_slice() else { panic!("missing local read") };
+            assert_eq!((field.register, field.offset, field.width, field.write), (0, 0, 32, false));
+        }
     }
     Ok(())
 }
@@ -1345,9 +1349,13 @@ fn cached_sweep_reuses_all_canonical_roots_and_preserves_index_bytes() -> Result
     Ok(())
 }
 
-fn snapshot(mut functions: Vec<FunctionSummary>) -> Result<(Index, Vec<u8>), String> {
+fn snapshot(functions: Vec<FunctionSummary>) -> Result<(Index, Vec<u8>), String> {
+    snapshot_for(functions, "gba", AAPCS.name)
+}
+
+fn snapshot_for(mut functions: Vec<FunctionSummary>, isa: &str, abi: &str) -> Result<(Index, Vec<u8>), String> {
     functions.sort_unstable_by_key(|f| f.entry);
-    let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()),
+    let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), isa, abi, Default::default()),
         contracts: vec![] }, functions, ..Index::default() };
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
@@ -2019,7 +2027,7 @@ fn site_inventory_o32_cell_has_word_storage_and_full_width_address_geometry() ->
             Ok(Some(Lifted::new(parse(text)?, BTreeMap::new(), 4)))
         }, None)
     })?;
-    let (index, _) = snapshot(functions)?;
+    let (index, _) = snapshot_for(functions, "mips", arch_mips::O32.name)?;
     let owner = index.functions.iter().find(|f| f.entry == main.into()).expect("caller");
     let fields = owner.accesses.iter().filter(|a| a.cell).collect::<Vec<_>>();
     assert_eq!(fields.len(), 2, "{owner:?}");
@@ -2344,12 +2352,15 @@ fn o32_word_sums_keep_their_arithmetic_and_unplaceable_witnesses_are_counted() -
     let [via] = top.delegated_accesses.as_slice() else { panic!("one leaf field: {:?}", top.delegated_accesses) };
     assert_eq!((via.access.base, via.access.offset, via.access.field_offset), (0xffff_ffff_8036_1160, 8, Some(0x20)));
     assert!(!top.delegation_truncated && !top.effects.unknown_read, "{top:?}");
-    let (index, _) = snapshot(functions)?;
+    let (index, _) = snapshot_for(functions, "mips", arch_mips::O32.name)?;
     let mut out = Vec::new();
     index.query("--function", Some("leaf"), &mut out)?;
     let report = String::from_utf8(out).map_err(|e| e.to_string())?;
-    // The shared snapshot helper labels registers as a GBA image would.
-    assert!(report.contains("the caller's entry r4 +0x8 added in the low 32 bits and sign-extended (1 site)"), "{report}");
+    assert!(report.contains("the caller's entry $a0 +0x8 added in the low 32 bits and sign-extended (1 site)"), "{report}");
+    let mut fields = Vec::new();
+    index.query("--field-accesses", Some("0x80361160"), &mut fields)?;
+    let fields = String::from_utf8(fields).map_err(|e| e.to_string())?;
+    assert!(fields.contains("pointee +0x20 32b read direct leaf@"), "{fields}");
 
     // An inner sum that, with the leaf's displacement, has no single field
     // coordinate: the region is still exact, the witness row is not written,
@@ -2361,7 +2372,7 @@ fn o32_word_sums_keep_their_arithmetic_and_unplaceable_witnesses_are_counted() -
     assert!(top.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED) && d.contains("omitted 1 delegated witnesses whose coordinate has no index form")),
         "{:?}", top.diagnostics);
     assert_eq!(origins(&row(&functions, leaf)), [origin(ir_index::OriginKind::CallerParameter, 0, 4, 0x7fff_fffc, 32)]);
-    snapshot(functions)?;
+    snapshot_for(functions, "mips", arch_mips::O32.name)?;
     Ok(())
 }
 
