@@ -220,11 +220,54 @@ type InvalidParams = (i32, String);
 
 fn invalid(message: impl Into<String>) -> InvalidParams { (-32602, message.into()) }
 
+// serde_json::Value normally keeps the last occurrence. Check keys while
+// streaming every map, before that loss of information. Propagate a flag
+// rather than a syntax error so a valid request retains its JSON-RPC id.
+struct RequestValue(Value, bool);
+
+impl<'de> serde::Deserialize<'de> for RequestValue {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RequestValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("a JSON value") }
+            fn visit_bool<E>(self, v: bool) -> Result<RequestValue, E> { Ok(RequestValue(v.into(), false)) }
+            fn visit_i64<E>(self, v: i64) -> Result<RequestValue, E> { Ok(RequestValue(v.into(), false)) }
+            fn visit_u64<E>(self, v: u64) -> Result<RequestValue, E> { Ok(RequestValue(v.into(), false)) }
+            fn visit_f64<E>(self, v: f64) -> Result<RequestValue, E> { Ok(RequestValue(v.into(), false)) }
+            fn visit_str<E>(self, v: &str) -> Result<RequestValue, E> { Ok(RequestValue(v.into(), false)) }
+            fn visit_unit<E>(self) -> Result<RequestValue, E> { Ok(RequestValue(Value::Null, false)) }
+            fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<RequestValue, S::Error> {
+                let mut values = Vec::new();
+                let mut duplicate = false;
+                while let Some(RequestValue(value, nested)) = seq.next_element()? {
+                    duplicate |= nested;
+                    values.push(value);
+                }
+                Ok(RequestValue(Value::Array(values), duplicate))
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<RequestValue, M::Error> {
+                let mut fields = serde_json::Map::new();
+                let mut duplicate = false;
+                while let Some((key, RequestValue(value, nested))) = map.next_entry::<String, RequestValue>()? {
+                    duplicate |= nested;
+                    match fields.entry(key) {
+                        serde_json::map::Entry::Vacant(slot) => { slot.insert(value); }
+                        serde_json::map::Entry::Occupied(_) => duplicate = true,
+                    }
+                }
+                Ok(RequestValue(Value::Object(fields), duplicate))
+            }
+        }
+        decoder.deserialize_any(Visitor)
+    }
+}
+
 fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
 ) -> Option<Value> {
-    let mut request: Value = match serde_json::from_slice(line) {
+    let RequestValue(mut request, duplicate) = match serde_json::from_slice(line) {
         Ok(request) => request,
         Err(_) => return Some(rpc_error(Value::Null, -32700, "Parse error")),
     };
@@ -238,6 +281,7 @@ fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'
     if !(id.is_string() || id.is_number() || id.is_null()) {
         return bad_request();
     }
+    if duplicate { return Some(rpc_error(id, -32602, "duplicate JSON object key")); }
     let params = fields.remove("params").unwrap_or_else(|| json!({}));
     let result = match method.as_str() {
         "initialize" => match params.get("protocolVersion").and_then(Value::as_str) {

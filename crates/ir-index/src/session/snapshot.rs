@@ -30,6 +30,7 @@ struct Directory {
     objects: Vec<ObjectName>,
     selectors: Selectors,
     stats: String,
+    slots: Vec<(u64, u16, crate::Pc)>,
 }
 
 struct Row {
@@ -42,6 +43,7 @@ pub(super) struct Snapshot {
     pub(super) stats: String,
     pub(super) selectors: Selectors,
     rows: Vec<Row>,
+    slots: Vec<(u64, u16, crate::Pc)>,
     cache: File,
     archive: File,
     archive_digest: [u8; 32],
@@ -93,7 +95,8 @@ impl Snapshot {
         let (size, bytes) = bytes.split_first_chunk().ok_or_else(|| invalid("missing query directory size"))?;
         let json_size = usize::try_from(u64::from_le_bytes(*size)).map_err(invalid)?;
         let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
-        let Directory { header: cache_header, annotations, objects, selectors, stats } = serde_json::from_slice(json)?;
+        let Directory { header: cache_header, annotations, objects, selectors, stats, slots } = serde_json::from_slice(json)?;
+        Index::validate_slots(&slots).map_err(invalid)?;
         source_header.semantic_contract.validate(&objects).map_err(invalid)?;
         if version != source_version || cache_header.semantic_contract != source_header.semantic_contract {
             return Err(invalid("query cache directory header disagrees with source archive"));
@@ -113,7 +116,7 @@ impl Snapshot {
         }).collect::<io::Result<_>>()?;
         if previous != offset { return Err(invalid("query body extents do not reach the directory")); }
         let index = Index { header: source_header, annotations, objects, version, ..Default::default() };
-        Ok(Self { index, stats, selectors, rows, cache, archive, archive_digest, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
+        Ok(Self { index, stats, selectors, rows, slots, cache, archive, archive_digest, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
     }
 
     pub(super) fn write(source: &Path, output: &Path) -> Result<(), String> {
@@ -156,6 +159,9 @@ impl Snapshot {
                 return Err(invalid("query body identity does not match directory"));
             }
             body.validate_row(&self.index.header).map_err(invalid)?;
+            if body.slot_claims(self.index.slot_bits()).any(|claim| self.slots.binary_search(&claim).is_err()) {
+                return Err(invalid("query body disagrees with immutable slot directory"));
+            }
             row.insert(body);
         }
         Ok(())
@@ -201,6 +207,7 @@ fn write_snapshot(index: Index, fingerprint: [u8; 32], out: &mut (impl Write + S
         rows.extend_from_slice(&digest(&buffer));
     }
     let directory = Directory {
+        slots: index.slot_inventory(),
         header: index.header, annotations: index.annotations, objects: index.objects, selectors,
         stats: String::from_utf8(stats).map_err(invalid)?,
     };
@@ -272,7 +279,7 @@ mod tests {
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
-        for mutation in 0..=7 {
+        for mutation in 0..=11 {
             let mut altered = index.clone();
             let f = &mut altered.functions[0];
             match mutation {
@@ -283,7 +290,30 @@ mod tests {
                 4 => f.param_fields[0].guards[0].register = 0,
                 5 => f.param_fields.push(f.param_fields[0].clone()),
                 6 => f.method_slots[0].1 = 128,
-                _ => f.method_slots[0].0 = 3,
+                7 => f.method_slots[0].0 = 3,
+                8 => {
+                    f.ops = 4;
+                    f.param_fields[0].site.1 = 3;
+                    let mut other = f.param_fields[0].clone();
+                    other.site.0 = 0;
+                    other.guards.clear();
+                    f.param_fields.insert(0, other);
+                }
+                9..=11 => {
+                    f.input_types.insert(0, "ptr -> S0".into());
+                    f.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
+                        register: 0, table: 0x5000, writer: f.entry, store: f.entry, returned: false,
+                        offset: 0, stack_frame: false, open_call_preservation: false,
+                    });
+                    f.method_slots.clear();
+                    f.param_fields.clear();
+                    match mutation {
+                        9 => f.failure = Some("failed".into()),
+                        10 => f.unmodeled_here = true,
+                        _ => f.inputs.clear(),
+                    }
+                }
+                _ => unreachable!(),
             }
             let body = serde_json::to_string(f)?;
             let bytes = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[0])?, &body);
@@ -300,6 +330,36 @@ mod tests {
                 assert_eq!(read?.functions, index.functions);
             } else { assert!(out.is_empty()); }
         }
+        let mut forged = index.clone();
+        let mut other = forged.functions[0].clone();
+        other.entry.1 += 4;
+        forged.functions.push(other);
+        let mut valid = forged.clone();
+        valid.functions[1].method_slots[0].1 = 1;
+        let mut bytes = vec![];
+        valid.write(&mut bytes)?;
+        let altered = std::str::from_utf8(&bytes)?.replace(&serde_json::to_string(&valid.functions[1])?,
+            &serde_json::to_string(&forged.functions[1])?);
+        assert!(Index::read(altered.as_bytes()).expect_err("conflicting archive slot").contains("slot owners"));
+        assert!(forged.write(Vec::new()).expect_err("conflicting slot").contains("slot owners"));
+        write_snapshot(forged, digest(&archive), &mut File::create(&cache)?)?;
+        assert!(WorkspaceSession::open_with_cache(&source, &cache).is_err());
+        let mut unknown = index.clone();
+        unknown.header.semantic_contract.abi = "unknown".into();
+        assert!(unknown.functions[0].validate_row(&unknown.header).is_err());
+        // A body cannot create its own ABI by claiming arbitrary input lanes.
+        let body = serde_json::to_string(&unknown.functions[0])?;
+        unknown.functions[0].param_fields.clear();
+        unknown.functions[0].method_slots.clear();
+        let mut clean = Vec::new();
+        unknown.write(&mut clean)?;
+        let altered = std::str::from_utf8(&clean)?.replace(&serde_json::to_string(&unknown.functions[0])?, &body);
+        assert!(Index::read(altered.as_bytes()).is_err());
+        std::fs::write(&source, &clean)?;
+        unknown.functions[0] = index.functions[0].clone();
+        write_snapshot(unknown, digest(&clean), &mut File::create(&cache)?)?;
+        let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+        assert!(session.query("--function", Some("field"), &mut Vec::new()).is_err());
         Ok(())
     }
 
@@ -540,6 +600,7 @@ mod tests {
                 row.delegated_accesses.push(crate::DelegatedAccess {
                     access: crate::Access { width: 8, address_bits: 64, arithmetic: "native".into(), ..Default::default() },
                     block: 0, callee: row.entry, leaf: row.entry, leaf_site: (0, 0), leaf_source: None,
+                    leaf_field: None, tail: Vec::new(),
                 });
             } else {
                 row.proved_receipt_here = true;

@@ -25,6 +25,8 @@ pub struct LeafVtableEntry {
     pub end: u64,
     pub table: u64,
     pub writer: FieldWriter,
+    pub method_slots: Vec<(u64, u16)>,
+    pub method_slots_truncated: bool,
 }
 
 pub(super) const REASON: &str = "receiver_corroborated_leaf_vtable";
@@ -165,6 +167,7 @@ impl Runs {
                     if let Some(&Some(end)) = ends.get(&target) {
                         runs.entries.entry(target).or_insert_with(|| LeafVtableEntry {
                             end, table, writer: witness(writer, table + index as u64 * 8, target),
+                            method_slots: Vec::new(), method_slots_truncated: false,
                         });
                         if runs.entries.len() > MAX_LEAVES { return Self::default(); }
                     }

@@ -320,7 +320,7 @@ fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
             BuildOptions { reuse: Some(table), ..options }, root)?;
         assert_eq!(rows, cold);
         assert_eq!(profile.reused_sccs, reused);
-        rebuilt.components[0].validate()
+        rebuilt.components[0].validate_with_model(Some((&arch_gba::Gba, &AAPCS)), false)
     };
     check(&table, 1)?;
     let record = &mut table.components[0];
@@ -336,7 +336,8 @@ fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
     summary.flow = Some(Box::new(ir_analysis::codeptr::flow::ExportFlow {
         entry: GETTER.into(), stamps: Vec::new(), extents: Vec::new(), fresh: None,
     }));
-    assert!(record.validate().expect_err("post-join cache entry").contains("post-join export flow"));
+    assert!(record.validate_with_model(Some((&arch_gba::Gba, &AAPCS)), false)
+        .expect_err("post-join cache entry").contains("post-join export flow"));
     check(&table, 0)?;
     Ok(())
 }
@@ -586,5 +587,39 @@ fn guarded_field_calls_are_site_paired_and_replay_byte_identically() -> Result<(
     let unknown = query(&index)?;
     assert_eq!(unknown["accesses"].as_array().expect("accesses").len(), 2);
     assert!(unknown["accesses"].as_array().expect("accesses").iter().all(|r| r["provenance"] == "direct"));
+    Ok(())
+}
+
+#[test]
+fn empty_initializer_admission_changes_component_evidence() -> Result<(), String> {
+    let entries = BTreeMap::from([(GETTER, "getter".into())]);
+    let opts = BuildOptions { reusable: Some("test"), ..Default::default() };
+    let (_, _, old) = build_exporting(&entries, &AAPCS, &[], Limits::default(), opts, root)?;
+    let reuse = crate::ReuseTable { fingerprint: "test".into(), schedule: old.schedule, components: old.components, ..Default::default() };
+    let restricted = BuildOptions { all_image_roots: Some(false), ..opts };
+    let (_, _, cold) = build_exporting(&entries, &AAPCS, &[], Limits::default(), restricted, root)?;
+    let (_, profile, rebuilt) = build_exporting(&entries, &AAPCS, &[], Limits::default(),
+        BuildOptions { reuse: Some(&reuse), ..restricted }, root)?;
+    assert_eq!(profile.reused_sccs, 0);
+    assert_eq!(profile.reuse_misses.contract_changed, 1);
+    assert_ne!(rebuilt.components[0].digest, reuse.components[0].digest);
+    assert_eq!(rebuilt.components, cold.components);
+    Ok(())
+}
+
+#[test]
+fn field_inventory_distinguishes_full_from_truncated() -> Result<(), String> {
+    let entries = BTreeMap::from([(GETTER, "many".to_owned())]);
+    for extra in [0, 1] {
+        let stores = "write_mem[bv8, le, align=1] %p, 1:bv8\n".repeat(crate::MAX_PARAM_FIELDS + extra);
+        let text = format!("fn @many() -> () {{ entry: %p: bv32 = read_reg[0, bv32]\n{stores}ret }}");
+        let (rows, _, _) = build_exporting(&entries, &AAPCS, &[], Limits::default(), Default::default(), |entry| {
+            discover(&[entry], &AAPCS, &[], Limits::default(), |_| {
+                Ok(Some(Lifted::new(parse(&text)?, Provenance::new(), 4)))
+            }, None)
+        })?;
+        assert_eq!(rows[0].param_fields.len(), crate::MAX_PARAM_FIELDS);
+        assert_eq!(rows[0].param_fields_truncated, extra != 0);
+    }
     Ok(())
 }

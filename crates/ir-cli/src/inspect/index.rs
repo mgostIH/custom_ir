@@ -44,7 +44,7 @@ pub(super) struct Input<'a> {
     pub dispatch_data: &'a [(u64, u64)],
     pub data_ranges: &'a [(u64, u64)],
     pub initial_data: &'a [(u64, &'a [u8])],
-    pub leaf_vtables: Option<whole::LeafVtables<'a>>,
+    pub leaf_vtables: Option<(whole::LeafVtables<'a>, bool)>,
     pub rtti_truncated: bool,
     pub local_tables: Option<ir_analysis::discover::LocalTables<'a>>,
 }
@@ -282,6 +282,8 @@ pub(super) fn build(
         rtti_truncated,
         local_tables,
     } = input;
+    let layout_loader = leaf_vtables.map(|(loader, _)| loader);
+    let leaf_vtables = leaf_vtables.and_then(|(loader, discover)| discover.then_some(loader));
     let sha1 = image.digest.ok_or("index requires an image digest")?;
     let (isa, abi_name) = target.identity();
     let project = options.project.as_ref();
@@ -397,6 +399,7 @@ pub(super) fn build(
     build.data_ranges = data_ranges;
     build.initial_data = initial_data;
     build.leaf_vtables = leaf_vtables;
+    build.layout_loader = layout_loader;
     let exported_entries: BTreeSet<Address> = exports.iter().filter_map(|export| export.entry.map(Address::from)).collect();
     if options.index_exports {
         build.exports = Some(&exported_entries);
@@ -463,6 +466,7 @@ pub(super) fn build(
             jobs: build.jobs,
             data_ranges,
             object_bases: Some(&object_bases),
+            layout_loader,
             discover: concurrent.then_some(whole::Discoverer(&discover)),
             reusable: build.reusable,
             reuse: build.reuse.and_then(|table| table.leaf.as_deref().or_else(|| {
@@ -476,8 +480,13 @@ pub(super) fn build(
             fingerprint: fingerprint.to_owned(), schedule: leaf_products.schedule, evicted: leaf_products.evicted,
             evaluations_refused: leaf_products.evaluations_refused, components: leaf_products.components, leaf: None,
         }));
+        let leaves = &mut products.leaf_vtables;
         for row in &mut rows {
-            let leaf = &leaves[&Address::from(row.entry)];
+            let leaf = leaves.get_mut(&Address::from(row.entry)).expect("structural leaf");
+            if row.failure.is_none() {
+                row.method_slots = std::mem::take(&mut leaf.method_slots);
+                row.method_slots_truncated = leaf.method_slots_truncated;
+            }
             let writer = leaf.writer.source.expect("structural entry has a sourced vptr store");
             row.diagnostics.push(format!("pe-leaf-vtable: table={:#x} slot={:#x} vptr-store={:#x} body-end={:#x}",
                 leaf.table, leaf.writer.base, writer.1, leaf.end));

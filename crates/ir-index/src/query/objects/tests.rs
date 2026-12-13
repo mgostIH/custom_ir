@@ -1,0 +1,175 @@
+use super::*;
+use crate::{Access, CallSiteArg, DelegatedAccess, EdgeKind, Header, ObjectName, SemanticContract};
+use serde_json::{Value, json};
+
+fn pc(at: u64) -> Pc { Pc(0, at) }
+
+fn function(at: u64, name: &str) -> FunctionSummary {
+    FunctionSummary { entry: pc(at), name: name.into(), blocks: 2, ops: 4, inputs: vec![0, 1, 2], ..Default::default() }
+}
+
+fn index(functions: Vec<FunctionSummary>) -> Index {
+    Index { header: Header { semantic_contract: SemanticContract::new(&"a".repeat(40), "gba", arch_gba::AAPCS.name,
+        Default::default()), ..Default::default() }, functions, ..Default::default() }
+}
+
+fn field(register: u16, offset: i64) -> ParamField {
+    ParamField { site: (1, 0), register, offset, width: 32, write: true, source: Some(pc(0x108)),
+        guarded: false, type_hint: None, guards: Vec::new() }
+}
+
+fn global(base: u64, offset: i64) -> Access {
+    Access { base, offset, width: 32, address_bits: 32, arithmetic: "native".into(), write: true, ..Default::default() }
+}
+
+fn edge(source: u64, target: u64, args: Vec<CallSiteArg>) -> CallEdge {
+    CallEdge { source: pc(source), target: pc(target), kind: EdgeKind::Direct, location: None, reads: None, args }
+}
+
+fn query(index: &Index, option: &str, name: &str, hops: usize) -> Result<Value, String> {
+    let mut out = Vec::new();
+    index.query_with_options(option, Some(name), &mut out, None, None,
+        QueryOptions { json: true, hops: Some(hops), ..Default::default() })?;
+    serde_json::from_slice(&out).map_err(|e| e.to_string())
+}
+
+#[test]
+fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), String> {
+    let mut leaf = function(0x100, "Accessor");
+    leaf.param_fields = vec![field(0, 4), field(2, 4)];
+    let bind = |caller: u64, name, base, tail: Vec<(Pc, Option<Pc>)>| {
+        let mut f = function(caller, name);
+        let callee = if tail.is_empty() { 0x100 } else { 0x500 };
+        let call = caller + 8;
+        f.calls.push(edge(call, callee, vec![CallSiteArg { register: 2, value: CallArgValue::Const { v: base } }]));
+        f.delegated_accesses.push(DelegatedAccess { access: Access { source: Some(pc(call)), ..global(base, 4) },
+            block: 0, callee: pc(callee), leaf: pc(0x100), leaf_site: (1, 0), leaf_source: Some(pc(0x108)),
+            leaf_field: Some((2, 4)), tail });
+        f
+    };
+    let mut relay = function(0x500, "Relay");
+    relay.calls.push(edge(0x508, 0x100, vec![CallSiteArg { register: 2, value: CallArgValue::Param { reg: 2, off: 0 } }]));
+    let idx = index(vec![leaf, bind(0x200, "First", 0x9000, vec![]), bind(0x300, "Second", 0xa000, vec![]),
+        bind(0x400, "Nested", 0x9000, vec![(pc(0x100), Some(pc(0x508)))]), relay]);
+    let mut bytes = vec![];
+    idx.write(&mut bytes)?;
+    let idx = Index::read(bytes.as_slice())?;
+    let hits = query(&idx, "--field-accesses", "0x9000", 0)?;
+    assert_eq!(hits["accesses"][0]["register"], 2);
+    let paths = |hops| query(&idx, "--touches", "0x9000+0x4", hops).map(|mut v| v["candidates"].take());
+    assert_eq!(paths(0)?, json!([]));
+    let one = paths(1)?;
+    assert_eq!(one.as_array().expect("witnesses").len(), 1);
+    assert_eq!(one[0]["witnesses"][0]["path"], json!([pc(0x200), pc(0x100)]));
+    let two = paths(2)?;
+    assert_eq!(two.as_array().expect("witnesses").len(), 2);
+    assert_eq!(two[1]["witnesses"][0]["calls"], json!([pc(0x408), pc(0x508)]));
+    Ok(())
+}
+
+#[test]
+fn forwarding_uses_native_displacements_and_exact_selector_edge() -> Result<(), String> {
+    let mut leaf = function(0x100, "Setter");
+    let mut guarded = field(0, -0x8000_0000);
+    guarded.guards.push(FieldGuard { block: 0, register: 1, width: 8, equal: true, value: 7 });
+    leaf.param_fields.push(guarded);
+    let call = |at, value: Option<u64>| {
+        let mut args = vec![CallSiteArg { register: 0, value: CallArgValue::Param { reg: 0, off: -0x8000_0000 } }];
+        if let Some(v) = value { args.push(CallSiteArg { register: 1, value: CallArgValue::Const { v } }); }
+        edge(at, 0x100, args)
+    };
+    let mut forward = function(0x200, "Forward");
+    forward.calls = vec![call(0x208, None)];
+    let mut wrong = function(0x300, "Other");
+    wrong.calls = vec![call(0x308, Some(9))];
+    let mut known = function(0x400, "Known");
+    known.calls = vec![call(0x408, Some(5)), call(0x408, Some(0x107))];
+    let idx = index(vec![leaf, forward, wrong, known]);
+    let hits = query(&idx, "--field-accesses", "Forward", 1)?;
+    let hits = hits["accesses"].as_array().expect("direct conditional placement");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["offset"], 0);
+    assert_eq!(hits[0]["provenance"], "direct");
+    assert_eq!(query(&idx, "--layout", "Forward", 0)?["fields"][0]["offset"], 0);
+    assert_eq!(query(&idx, "--field-accesses", "Other", 0)?["accesses"], json!([]));
+    let matched = query(&idx, "--field-accesses", "Known", 1)?;
+    assert_eq!(matched["accesses"][1]["selector_constants"], json!([[1, 0x107]]));
+    let paths = query(&idx, "--touches", "Setter-0x80000000", 1)?;
+    let paths = paths["candidates"].as_array().expect("callers");
+    assert_eq!(paths.len(), 2);
+    assert_eq!(paths[1]["entry"], json!(pc(0x400)));
+    assert_eq!(paths[1]["total_hops"], 1);
+    assert_eq!(compose(&arch_mips::O32, i64::from(i32::MAX), 1), None);
+    Ok(())
+}
+
+#[test]
+fn vptr_is_storage_not_adjustment_and_slot_ordinals_survive() -> Result<(), String> {
+    let mut ctor = function(0x200, "Ctor");
+    ctor.receiver_stamps.push(Stamp { register: 0, offset: 8, writer: ctor.entry, store: pc(0x208), table: 0x7000,
+        returned: false, stack_frame: false, open_call_preservation: false });
+    ctor.input_types.insert(0, "ptr -> S0".into());
+    let mut method = function(0x100, "Method");
+    method.method_slots.push((0x7000, 3));
+    method.param_fields.push(field(0, 4));
+    let mut idx = index(vec![method, ctor]);
+    let layout = query(&idx, "--layout", "Ctor", 0)?;
+    assert_eq!(layout["methods"], json!([[0x7000, 3, pc(0x100)]]));
+    assert_eq!(layout["fields"][0]["offset"], 4);
+    assert_eq!(layout["fields"][1]["offset"], 8);
+    for slots in [true, false] {
+        idx.functions[0].method_slots_truncated = slots;
+        idx.functions[0].param_fields_truncated = !slots;
+        let mut bytes = vec![];
+        idx.write(&mut bytes)?;
+        let decoded = Index::read(bytes.as_slice())?;
+        for option in ["--layout", "--field-accesses", "--touches"] {
+            assert_eq!(query(&decoded, option, "Ctor", 0)?["truncated"], true);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pointer_cells_do_not_inherit_the_enclosing_symbol_or_shadow_hex_names() -> Result<(), String> {
+    let mut owner = function(0x100, "fade");
+    owner.param_fields.push(field(0, 4));
+    for (base, offset) in [(0x9000, 8), (0x9008, 24)] {
+        owner.accesses.push(Access { cell: true, cell_width: Some(32), ..global(base, offset) });
+    }
+    let mut idx = index(vec![owner, function(0xfade, "Different")]);
+    idx.objects.push(ObjectName { base: 0x9000, size: 16, name: "beef".into(), ..Default::default() });
+    for (name, offset) in [("0x9000", 8), ("0x9008", 24), ("fade", 4)] {
+        let layout = query(&idx, "--layout", name, 0)?;
+        let fields = layout["fields"].as_array().expect("fields");
+        assert_eq!(fields.len(), 1, "{name}");
+        assert_eq!(fields[0]["offset"], offset);
+    }
+    assert_eq!(query(&idx, "--touches", "fade", 0)?["candidates"][0]["entry"], json!(pc(0x100)));
+    idx.objects[0].name = "fade".into();
+    assert!(query(&idx, "--layout", "fade", 0).is_err());
+    assert_eq!(query(&idx, "--layout", "global:fade", 0)?["fields"].as_array().expect("fields").len(), 2);
+    assert_eq!(query(&idx, "--layout", "fn:fade", 0)?["fields"][0]["offset"], 4);
+    Ok(())
+}
+
+#[test]
+fn typed_call_targets_do_not_union_with_jumps_or_require_a_source() -> Result<(), String> {
+    use crate::{Completeness, IndirectRecord, SiteKind, SiteOrigin};
+    let mut owner = function(0x100, "Owner");
+    let record = |kind, source, target| IndirectRecord { block: None, source, kind, origin: SiteOrigin::Field,
+        completeness: Completeness::Corroborated, location: None, reason: None, targets: vec![pc(target)],
+        evidence: crate::IndirectEvidence { conditions: crate::CodePtrConditions { stack_frame: true, ..Default::default() },
+            ..Default::default() } };
+    owner.indirect_sites = Some(vec![record(SiteKind::ComputedCall, Some(pc(0x108)), 0x200),
+        record(SiteKind::IndirectJump, Some(pc(0x108)), 0x300), record(SiteKind::ComputedCall, None, 0x400)]);
+    for target in [0x200, 0x300] { owner.calls.push(CallEdge { kind: EdgeKind::IndirectField, ..edge(0x108, target, vec![]) }); }
+    let idx = index(vec![owner, function(0x200, "Called"), function(0x300, "Jumped"), function(0x400, "Unsourced")]);
+    let paths = |name| query(&idx, "--touches", name, 1).map(|mut result| result["candidates"].take());
+    assert_eq!(paths("Called")?[1]["entry"], json!(pc(0x100)));
+    assert_eq!(paths("Jumped")?.as_array().expect("targets").len(), 1);
+    let path = paths("Unsourced")?;
+    assert_eq!(path[1]["witnesses"][0]["calls"], json!([null]));
+    assert_eq!(path[1]["witnesses"][0]["call_conditions"][0]["stack_frame"], true);
+    Ok(())
+}

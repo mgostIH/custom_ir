@@ -667,6 +667,8 @@ pub(super) fn summarize(
                 leaf: witness.leaf.function.into(),
                 leaf_site: witness.leaf.site,
                 leaf_source: witness.leaf.source.map(Pc::from),
+                leaf_field: witness.leaf.field,
+                tail: witness.tail.iter().map(|&(target, pc)| (target.into(), pc.map(Pc::from))).collect(),
             })
         }).collect();
         if delegated_accesses.len() != selected {
@@ -695,11 +697,13 @@ pub(super) fn summarize(
         let mut inputs: Vec<_> = sig.inputs.keys().map(|r| r.0).collect();
         inputs.extend(local.direct_inputs.iter().filter(|reg| !sig.inputs.contains_key(reg)).map(|r| r.0));
         inputs.sort_unstable();
+        let (param_fields, param_fields_truncated) = fields::collect(f, region, entry, abi, &inputs,
+            |site| payload_hint(fs, analysis, &layout, entry, site));
         records.insert(entry, FunctionSummary {
             entry: entry.into(),
             blocks: count(f.blocks.len()),
             ops: count(f.blocks.iter().map(|b| b.insts.len()).sum()),
-            param_fields: fields::collect(f, region, entry, abi, &inputs, |site| payload_hint(fs, analysis, &layout, entry, site)),
+            param_fields, param_fields_truncated,
             inputs,
             direct_inputs: local.direct_inputs.iter().map(|r| r.0).collect(),
             direct_inputs_incomplete: local.direct_inputs_incomplete,

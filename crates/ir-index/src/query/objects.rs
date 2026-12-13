@@ -7,6 +7,8 @@ use serde::Serialize;
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 mod touches;
+#[cfg(test)]
+mod tests;
 
 const SCOPE: &str = "Observed static sites, not exhaustive. Table membership and parameter bindings are conditional, not object identity. A matching selector witnesses a route, not execution. Retypd shapes are capabilities, not C declarations.";
 const MAX_JOIN: usize = 1 << 20;
@@ -14,9 +16,10 @@ const MAX_JOIN: usize = 1 << 20;
 #[derive(Default)]
 pub(crate) struct Atlas {
     rows: BTreeMap<Pc, usize>,
-    // Callee -> caller row and edge. Only known direct calls, not candidates.
-    incoming: BTreeMap<Pc, Vec<(usize, usize)>>,
-    methods: BTreeMap<u64, BTreeSet<Pc>>,
+    incoming: BTreeMap<Pc, Vec<(usize, CallRef)>>,
+    methods: BTreeMap<u64, Vec<(u16, Pc)>>,
+    tails: Vec<Vec<(Pc, Option<Pc>)>>,
+    truncated: bool,
     stamps: BTreeMap<u64, BTreeSet<Installation>>,
     installed: BTreeMap<Pc, BTreeSet<Installation>>,
     globals: Vec<Global>,
@@ -24,6 +27,12 @@ pub(crate) struct Atlas {
     spans: Vec<(u64, u128, usize)>,
     touches: BTreeMap<u64, Vec<(Pc, Option<Pc>, u16)>>,
 }
+
+#[derive(Clone, Copy)]
+enum CallRef { Edge(usize), Indirect(usize) }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Subject { Function(Pc), Object(Selector) }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Installation {
@@ -35,6 +44,7 @@ struct Installation {
 #[derive(Default)]
 struct Global {
     base: u64,
+    cell: bool,
     fields: BTreeMap<i128, Vec<Hit>>,
 }
 
@@ -56,6 +66,14 @@ struct Hit {
     dispatcher: Option<Pc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     binding: Option<(Pc, Option<Pc>)>,
+    // Ordinals retain the exact observation and call, even when multiple
+    // observations share a PC. They are internal to the retained snapshot.
+    #[serde(skip)]
+    field: Option<usize>,
+    #[serde(skip)]
+    route: Option<usize>,
+    #[serde(skip)]
+    tail: Option<usize>,
 }
 
 impl Atlas {
@@ -67,27 +85,29 @@ impl Atlas {
 
     pub(crate) fn build(index: &Index) -> Result<Self, String> {
         let mut a = Self::default();
+        let mut calls = BTreeMap::new();
         for (link, _) in &index.header.semantic_contract.linked_factories {
             a.stamp(link.binding, "linked-factory", link.stamp);
         }
         for (i, f) in index.functions.iter().enumerate() {
             a.rows.insert(f.entry, i);
-            let indirect: BTreeSet<_> = f.indirect_sites.iter().flatten()
-                .filter(|s| matches!(s.kind, crate::SiteKind::ComputedCall | crate::SiteKind::TrampolineCall))
-                .filter_map(|s| s.source).collect();
-            for (j, edge) in f.calls.iter().enumerate().filter(|(_, e)| e.kind.is_call()
-                || e.kind.indirect_confidence().is_some() && indirect.contains(&e.source)) {
-                a.incoming.entry(edge.target).or_default().push((i, j));
+            a.truncated |= f.param_fields_truncated || f.method_slots_truncated || f.delegation_truncated;
+            for (j, edge) in f.calls.iter().enumerate().filter(|(_, e)| e.kind.is_call()) {
+                a.incoming.entry(edge.target).or_default().push((i, CallRef::Edge(j)));
+                if edge.kind.is_direct() {
+                    // A delegated placement has a PC, not an edge ordinal.
+                    // Conflicting tuples at that identity cannot certify it.
+                    calls.entry((f.entry, edge.source, edge.target)).and_modify(|prior: &mut Option<usize>| {
+                        if prior.is_some_and(|k| f.calls[k].args != edge.args) { *prior = None; }
+                    }).or_insert(Some(j));
+                }
             }
-            for &(table, _) in &f.method_slots { a.methods.entry(table).or_default().insert(f.entry); }
             for &stamp in &f.receiver_stamps { a.stamp(f.entry, "receiver-store", stamp); }
-            for site in f.indirect_sites.iter().flatten() {
+            for (j, site) in f.indirect_sites.iter().flatten().enumerate() {
                 for link in &site.evidence.linked_exports { a.stamp(link.binding, "linked-export", link.stamp); }
-                if let Some(slot) = site.evidence.slot {
-                    for writer in &site.evidence.writers {
-                        if writer.stride == 0 && writer.count == Some(1) && writer.base >= slot.offset.unsigned_abs() {
-                            a.methods.entry(slot.table(writer.base)).or_default().insert(writer.target);
-                        }
+                if matches!(site.kind, crate::SiteKind::ComputedCall | crate::SiteKind::TrampolineCall) {
+                    for &target in &site.targets {
+                        a.incoming.entry(target).or_default().push((i, CallRef::Indirect(j)));
                     }
                 }
             }
@@ -97,8 +117,10 @@ impl Atlas {
                 }
             }
         }
-        for table in index.linked_dispatch.iter().chain(index.exports.iter().flat_map(|e| &e.tables)) {
-            a.methods.entry(table.base).or_default().extend(&table.targets);
+        let slots = index.slot_inventory();
+        Index::validate_slots(&slots)?;
+        for (base, slot, target) in slots {
+            a.methods.entry(base).or_default().push((slot, target));
         }
         for flow in index.exports.iter().flat_map(|e| &e.symbols).filter_map(|s| s.summary.as_ref()?.flow.as_ref()) {
             for &stamp in &flow.stamps { a.stamp(flow.entry, "export-flow", stamp); }
@@ -106,11 +128,16 @@ impl Atlas {
         for layout in globals::synthesize(index)? {
             if layout.fields.is_empty() { continue; }
             let id = a.globals.len();
-            let mut group = Global { base: layout.base, ..Default::default() };
-            for &anchor in &layout.anchors { a.groups.entry(anchor).or_default().push(id); }
-            for range in layout.direct_bytes.iter().cloned().chain(layout.extent.map(|e| e.bytes()))
-                .chain(layout.cell.map(|c| c.storage())) {
-                a.spans.push((range.start as u64, range.end, id));
+            let mut group = Global { base: layout.base, cell: layout.cell.is_some(), fields: BTreeMap::new() };
+            if let Some(cell) = layout.cell {
+                let bytes = cell.storage();
+                a.groups.entry(bytes.start as u64).or_default().push(id);
+                a.spans.push((bytes.start as u64, bytes.end, id));
+            } else {
+                for &anchor in &layout.anchors { a.groups.entry(anchor).or_default().push(id); }
+                for range in layout.direct_bytes.iter().cloned().chain(layout.extent.map(|e| e.bytes())) {
+                    a.spans.push((range.start as u64, range.end, id));
+                }
             }
             for (&field, observations) in &layout.fields {
                 let offset = field_offset(&layout, field, layout.base);
@@ -119,7 +146,7 @@ impl Atlas {
                     let mut hit = Hit { offset, root: if access.cell { "pointee" } else { "global" },
                         width: field.width, write: access.write, function: site.function.entry, source: access.source,
                         provenance: "direct", register: None, site: None, type_hint: access.type_hint, guarded: access.guarded,
-                        stride: field.stride, dispatcher: None, binding: None };
+                        stride: field.stride, dispatcher: None, binding: None, field: None, route: None, tail: None };
                     if let Some(via) = site.via_call {
                         // A placement alone never makes the caller a reader or
                         // writer. Keep the actual operation and its binding.
@@ -127,14 +154,34 @@ impl Atlas {
                         hit.source = via.leaf_source;
                         hit.site = Some(via.leaf_site);
                         hit.binding = Some((site.function.entry, access.source));
-                        if let Some(leaf) = a.row(index, via.leaf)
-                            && let Some(p) = leaf.param_fields.iter().find(|p| p.site == via.leaf_site && !p.guards.is_empty()) {
-                            let Some(source) = access.source else { continue };
-                            if via.callee != via.leaf || !site.function.calls.iter().any(|e| e.source == source
-                                && e.target == via.leaf && matches_route(p, e)) { continue; }
-                            hit.register = Some(p.register);
-                            hit.type_hint = p.type_hint;
-                            group.fields.entry(offset).or_default().push(hit.routed(site.function.entry, source));
+                        if !via.tail.is_empty() {
+                            hit.tail = Some(a.tails.len());
+                            let mut path = Vec::with_capacity(via.tail.len() + 1);
+                            path.push((via.callee, access.source));
+                            path.extend_from_slice(&via.tail);
+                            a.tails.push(path);
+                        }
+                        if let Some((register, displacement)) = via.leaf_field
+                            && let Some(leaf) = a.row(index, via.leaf)
+                            && let Ok(n) = leaf.param_fields.binary_search_by_key(&(via.leaf_site, register, displacement),
+                                |p| (p.site, p.register, p.offset)) {
+                            let p = &leaf.param_fields[n];
+                            if p.width != hit.width || p.write != hit.write { continue; }
+                            hit.register = Some(register);
+                            hit.field = Some(n);
+                            hit.type_hint = p.type_hint.or(hit.type_hint);
+                            let (owner, source) = via.tail.last().map_or((site.function.entry, access.source), |&(_, source)| {
+                                let owner = via.tail.iter().rev().nth(1).map_or(via.callee, |h| h.0);
+                                (owner, source)
+                            });
+                            if let Some(source) = source && let Some(&Some(j)) = calls.get(&(owner, source, via.leaf))
+                                && let Some(caller) = a.row(index, owner) {
+                                match route(p, &caller.calls[j]) {
+                                    Route::Excluded => continue,
+                                    Route::Matched => group.fields.entry(offset).or_default().push(hit.routed(owner, source, j)),
+                                    Route::Unknown => {}
+                                }
+                            }
                         }
                     }
                     group.fields.entry(offset).or_default().push(hit);
@@ -156,18 +203,36 @@ fn argument(edge: &CallEdge, reg: u16) -> Option<CallArgValue> {
     edge.args.iter().find(|a| a.register == reg).map(|a| a.value)
 }
 
-fn matches_route(p: &ParamField, edge: &CallEdge) -> bool {
-    edge.kind.is_direct() && !p.guards.is_empty() && p.guards.iter().all(|test| {
-        let Some(CallArgValue::Const { v }) = argument(edge, test.register) else { return false };
+enum Route { Matched, Excluded, Unknown }
+
+fn route(p: &ParamField, edge: &CallEdge) -> Route {
+    if !edge.kind.is_direct() || p.guards.is_empty() { return Route::Unknown; }
+    let mut result = Route::Matched;
+    for test in &p.guards {
+        let Some(CallArgValue::Const { v }) = argument(edge, test.register) else { result = Route::Unknown; continue };
         let mask = u64::MAX >> (64 - test.width);
-        (v & mask == test.value) == test.equal
-    })
+        if (v & mask == test.value) != test.equal { return Route::Excluded; }
+    }
+    result
+}
+
+fn compose(abi: &arch_common::Abi<'_>, outer: i64, inner: i64) -> Option<i128> {
+    let shift = 64 - abi.pointer_displacement.word_width(abi.pointer_width).bits();
+    let signed = |v: i64| (v << shift) >> shift;
+    let sum = outer.wrapping_add(inner);
+    match abi.pointer_displacement {
+        arch_common::PointerDisplacement::Native => Some(signed(sum).into()),
+        // A noncanonical outer displacement or a word sum leaving the
+        // contiguous signed window cannot describe a single O32 field.
+        arch_common::PointerDisplacement::SignExtended(_) =>
+            (signed(outer) == outer && signed(inner) == inner && signed(sum) == sum).then_some(sum.into()),
+    }
 }
 
 impl Hit {
-    fn routed(self, caller: Pc, source: Pc) -> Self {
+    fn routed(self, caller: Pc, source: Pc, edge: usize) -> Self {
         Self { function: caller, source: Some(source), dispatcher: Some(self.function),
-            provenance: "via-dispatcher", ..self }
+            provenance: "via-dispatcher", route: Some(edge), ..self }
     }
 }
 
@@ -176,7 +241,7 @@ struct View {
     fields: BTreeSet<Hit>,
     stamps: BTreeSet<Installation>,
     inputs: BTreeSet<(Pc, u16)>,
-    methods: BTreeSet<(u64, Pc)>,
+    methods: BTreeSet<(u64, u16, Pc)>,
     work: usize,
 }
 
@@ -200,6 +265,28 @@ impl<'a> Lookup<'a, '_> {
         self.index.select_function(self.names, value, self.names.indexed_functions())
     }
 
+    fn resolve(&self, name: &str) -> Result<Subject, String> {
+        if let Some(name) = name.strip_prefix("fn:") { return self.function(name).map(Subject::Function); }
+        if let Some(name) = name.strip_prefix("global:") {
+            return self.index.select_global_point(self.names, name).map(Subject::Object);
+        }
+        let named = self.index.resolve_named_global(self.names, name)?;
+        if !name.starts_with("0x") && !name.starts_with("0X") {
+            let exact = self.index.matching_functions(self.names, name, super::NameTier::Exact);
+            if !exact.is_empty() {
+                if named.is_some() { return Err(format!("ambiguous {name:?}: use fn:{name} or global:{name}")); }
+                if exact.len() == 1 { return Ok(Subject::Function(*exact.first().expect("single match"))); }
+                return Err(format!("ambiguous function {name:?}: qualify with @PC/context"));
+            }
+        }
+        if let Some(selector) = named { return Ok(Subject::Object(selector)); }
+        if let Some(at) = address(&self.index.header, name)
+            && !self.atlas.rows.keys().chain(self.atlas.incoming.keys()).any(|pc| pc.1 == at) {
+            return Ok(Subject::Object(Selector::Address(at)));
+        }
+        self.function(name).map(Subject::Function)
+    }
+
     fn subject(&self, value: &str, offset: Option<i128>, direction: Direction) -> Result<View, String> {
         let mut view = View::default();
         let mut tables = BTreeSet::new();
@@ -207,87 +294,90 @@ impl<'a> Lookup<'a, '_> {
         let (name, register) = if let Some((name, r)) = value.rsplit_once(":r") && !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit()) {
             (name, Some(r.parse::<u16>().map_err(|_| "invalid parameter register")?))
         } else { (value, None) };
-        let named = self.index.resolve_named_global(self.names, name)?;
-        let numeric = address(&self.index.header, name);
-        let point = named.or_else(|| numeric.map(Selector::Address));
-        let entry = if register.is_some() || point.is_none() || named.is_none() && numeric.is_some_and(|at|
-            self.index.functions.iter().any(|f| f.entry.1 == at)) {
-            Some(self.function(name)?)
-        } else { None };
-        if let Some(entry) = entry {
+        let subject = if register.is_some() {
+            Subject::Function(self.function(name.strip_prefix("fn:").unwrap_or(name))?)
+        } else { self.resolve(name)? };
+        if let Subject::Function(entry) = subject {
             let f = self.atlas.row(self.index, entry).ok_or_else(|| format!("no indexed body for {entry}"))?;
             if let Some(reg) = register {
                 if !f.inputs.contains(&reg) { return Err(format!("no input r{reg} at {entry}")); }
-                inputs.insert((entry, reg, 0i64));
+                inputs.insert((entry, reg));
             } else {
                 let stamps = self.atlas.installed.get(&entry);
                 for s in stamps.into_iter().flatten() {
-                    tables.insert((s.stamp.table, s.stamp.offset));
+                    tables.insert(s.stamp.table);
                     view.stamps.insert(*s);
                 }
-                for &(table, _) in &f.method_slots { tables.insert((table, 0)); }
-                let receiver = self.names.abi.and_then(|abi| abi.args.first()).map(|r| r.0);
-                let first = receiver.filter(|r| f.param_fields.iter().any(|p| p.register == *r))
-                    .or_else(|| f.param_fields.first().map(|p| p.register));
-                if let Some(r) = first { inputs.insert((entry, r, 0)); }
+                for &(table, _) in &f.method_slots { tables.insert(table); }
+                let first = self.names.abi.and_then(|abi| abi.args.iter().find(|r| f.inputs.contains(&r.0)))
+                    .map(|r| r.0).or_else(|| f.param_fields.first().map(|p| p.register));
+                if let Some(r) = first { inputs.insert((entry, r)); }
             }
-        } else if let Some(selector) = point {
+        } else if let Subject::Object(selector) = subject {
             let base = selector.start();
             if self.atlas.methods.contains_key(&base) || self.atlas.stamps.contains_key(&base) {
-                tables.insert((base, 0));
+                tables.insert(base);
             } else {
                 self.global(selector, offset, &mut view)?;
             }
         }
-        for (table, adjustment) in tables {
+        for table in tables {
             for s in self.atlas.stamps.get(&table).into_iter().flatten() {
                 view.charge()?;
                 view.stamps.insert(*s);
-                if !s.stamp.returned && s.stamp.offset == adjustment && (adjustment == 0 || Some(s.owner) == entry) {
-                    inputs.insert((s.owner, s.stamp.register, 0));
+                if !s.stamp.returned && (s.stamp.offset == 0 || subject == Subject::Function(s.owner)) {
+                    inputs.insert((s.owner, s.stamp.register));
                     view.stamps.extend(self.atlas.installed.get(&s.owner).into_iter().flatten().copied());
                 }
             }
             if let Some(reg) = self.names.abi.and_then(|abi| abi.args.first()) {
-                for &method in self.atlas.methods.get(&table).into_iter().flatten() {
+                for &(slot, method) in self.atlas.methods.get(&table).into_iter().flatten() {
                     view.charge()?;
-                    inputs.insert((method, reg.0, adjustment));
-                    view.methods.insert((table, method));
+                    // Storage of a vptr does not adjust the call receiver.
+                    inputs.insert((method, reg.0));
+                    view.methods.insert((table, slot, method));
                 }
             }
         }
-        for (owner, reg, displacement) in inputs {
+        for (owner, reg) in inputs {
             let Some(f) = self.atlas.row(self.index, owner) else { continue };
             view.inputs.insert((owner, reg));
-            for p in f.param_fields.iter().filter(|p| p.register == reg) {
+            for (n, p) in f.param_fields.iter().enumerate() {
                 view.charge()?;
-                let relative = i128::from(displacement) + i128::from(p.offset);
+                if p.register != reg { continue; }
+                let relative = i128::from(p.offset);
                 if offset.is_some_and(|o| o != relative) || !direction.accepts(p.write) { continue; }
-                let hit = parameter(owner, p, relative);
+                let hit = parameter(owner, p, n, relative);
                 view.fields.insert(hit);
                 if p.guards.is_empty() { continue; }
-                for &(i, j) in self.atlas.incoming.get(&owner).into_iter().flatten() {
+                for &(i, call) in self.atlas.incoming.get(&owner).into_iter().flatten() {
                     view.charge()?;
+                    let CallRef::Edge(j) = call else { continue };
                     let caller = &self.index.functions[i];
                     let e = &caller.calls[j];
-                    if matches_route(p, e) { view.fields.insert(hit.routed(caller.entry, e.source)); }
+                    if matches!(route(p, e), Route::Matched) { view.fields.insert(hit.routed(caller.entry, e.source, j)); }
                 }
             }
             // A method can pass its receiver to an out-of-line accessor.
             // Restrict attribution to this exact caller and argument tuple.
-            for edge in f.calls.iter().filter(|e| e.kind.is_direct()) {
+            let Some(abi) = self.names.abi else { continue };
+            for (j, edge) in f.calls.iter().enumerate() {
+                view.charge()?;
+                if !edge.kind.is_direct() { continue; }
                 let Some(callee) = self.atlas.row(self.index, edge.target) else { continue };
                 for arg in &edge.args {
                     let CallArgValue::Param { reg: source, off } = arg.value else { continue };
                     if source != reg { continue; }
-                    for p in &callee.param_fields {
+                    for (n, p) in callee.param_fields.iter().enumerate() {
                         view.charge()?;
-                        if p.register != arg.register || !p.guards.is_empty() && !matches_route(p, edge) { continue; }
-                        let relative = i128::from(displacement) + i128::from(off) + i128::from(p.offset);
-                        let mut hit = parameter(callee.entry, p, relative);
+                        if p.register != arg.register { continue; }
+                        let route = route(p, edge);
+                        if matches!(route, Route::Excluded) { continue; }
+                        let Some(relative) = compose(abi, off, p.offset) else { continue };
+                        let mut hit = parameter(callee.entry, p, n, relative);
                         hit.binding = Some((owner, Some(edge.source)));
                         view.fields.insert(hit);
-                        if !p.guards.is_empty() { view.fields.insert(hit.routed(owner, edge.source)); }
+                        if matches!(route, Route::Matched) { view.fields.insert(hit.routed(owner, edge.source, j)); }
                     }
                 }
             }
@@ -302,7 +392,8 @@ impl<'a> Lookup<'a, '_> {
                 let width = abi.pointer_displacement.word_width(abi.pointer_width).bits();
                 view.fields.insert(Hit { offset: stamp.offset.into(), root: "receiver", width,
                     write: true, function: stamp.writer, source: Some(stamp.store), provenance: "direct", register: Some(stamp.register),
-                    site: None, type_hint: None, guarded: stamp.stack_frame, stride: 0, dispatcher: None, binding: None });
+                    site: None, type_hint: None, guarded: stamp.stack_frame, stride: 0, dispatcher: None, binding: None,
+                    field: None, route: None, tail: None });
             }
         }
         view.fields.retain(|h| direction.accepts(h.write) && offset.is_none_or(|o| h.offset == o));
@@ -313,17 +404,20 @@ impl<'a> Lookup<'a, '_> {
         let range = selector.bytes();
         let mut groups = BTreeSet::new();
         for (_, ids) in self.atlas.groups.range(selector.start()..).take_while(|(k, _)| u128::from(**k) < range.end) {
-            groups.extend(ids.iter().copied());
+            for &id in ids { view.charge()?; groups.insert(id); }
         }
         for &(start, end, id) in &self.atlas.spans {
+            view.charge()?;
             if u128::from(start) >= range.end { break; }
             if range.start < end { groups.insert(id); }
         }
         for id in groups {
             let group = &self.atlas.globals[id];
+            if let Selector::Human(_, kind) = selector && group.cell != (kind == super::ObjectKind::Cell) { continue; }
             let bias = i128::from(group.base) - i128::from(selector.start());
             for (&at, hits) in &group.fields {
-                if offset.is_some_and(|o| at != o && at + bias != o) { continue; }
+                view.charge()?;
+                if offset.is_some_and(|o| (if group.cell { at } else { at + bias }) != o) { continue; }
                 for &hit in hits {
                     view.charge()?;
                     let offset = if hit.root == "pointee" { at } else { at + bias };
@@ -335,10 +429,10 @@ impl<'a> Lookup<'a, '_> {
     }
 }
 
-fn parameter(function: Pc, p: &ParamField, offset: i128) -> Hit {
+fn parameter(function: Pc, p: &ParamField, field: usize, offset: i128) -> Hit {
     Hit { offset, root: "receiver", width: p.width, write: p.write, function, source: p.source,
         provenance: "direct", register: Some(p.register), site: Some(p.site), type_hint: p.type_hint,
-        guarded: p.guarded, stride: 0, dispatcher: None, binding: None }
+        guarded: p.guarded, stride: 0, dispatcher: None, binding: None, field: Some(field), route: None, tail: None }
 }
 
 #[derive(Serialize)]
@@ -354,12 +448,11 @@ struct AccessRow<'a> {
 impl Lookup<'_, '_> {
     fn access(&self, hit: Hit) -> AccessRow<'_> {
         let owner = hit.dispatcher.unwrap_or(hit.function);
-        let guards = self.atlas.row(self.index, owner).and_then(|f| f.param_fields.iter()
-            .find(|p| Some(p.site) == hit.site && Some(p.register) == hit.register))
+        let guards = self.atlas.row(self.index, owner).and_then(|f| f.param_fields.get(hit.field?))
             .map_or(&[][..], |p| p.guards.as_slice());
         let mut selector_constants = Vec::new();
-        if hit.dispatcher.is_some() && let Some(f) = self.atlas.row(self.index, hit.function)
-            && let Some(edge) = f.calls.iter().find(|e| e.target == owner && Some(e.source) == hit.source && e.kind.is_direct()) {
+        if let Some(j) = hit.route && let Some(f) = self.atlas.row(self.index, hit.function) {
+            let edge = &f.calls[j];
             for arg in &edge.args {
                 if guards.iter().any(|g| g.register == arg.register) && let CallArgValue::Const { v } = arg.value {
                     selector_constants.push((arg.register, v));
@@ -437,20 +530,23 @@ impl Lookup<'_, '_> {
             #[derive(Serialize)]
             struct Layout<'a> {
                 query: &'static str, selector: &'a str, scope: &'static str,
-                installations: &'a BTreeSet<Installation>, methods: &'a BTreeSet<(u64, Pc)>,
+                truncated: bool, installations: &'a BTreeSet<Installation>, methods: &'a BTreeSet<(u64, u16, Pc)>,
                 retypd: Vec<Shape<'a>>, fields: Vec<Field<'a>>,
             }
             serde_json::to_writer(&mut *out, &Layout { query: "layout", selector, scope: SCOPE, installations: &view.stamps,
-                methods: &view.methods, retypd: shapes, fields: fields.into_values().collect() })?;
+                truncated: self.atlas.truncated, methods: &view.methods, retypd: shapes, fields: fields.into_values().collect() })?;
             return writeln!(out);
         }
         writeln!(out, "Layout {selector}\n{SCOPE}")?;
+        if self.atlas.truncated { writeln!(out, "Image field or slot inventory truncated")?; }
         for s in &view.stamps {
             let stamp = s.stamp;
             writeln!(out, "  {} {} {}r{}{:+#x} table={:#x} writer={} store={} (conditional)", s.evidence,
                 s.owner, if stamp.returned { "return " } else { "" }, stamp.register, stamp.offset, stamp.table, stamp.writer, stamp.store)?;
         }
-        for &(table, method) in &view.methods { writeln!(out, "  table={table:#x} method={}", self.label(method))?; }
+        for &(table, slot, method) in &view.methods {
+            writeln!(out, "  table={table:#x} slot={slot} method={}", self.label(method))?;
+        }
         for s in shapes { writeln!(out, "  Retypd {} r{} {}: {}", s.owner, s.register, s.input, s.shape)?; }
         for field in fields.into_values() {
             for row in field.readers.iter().chain(&field.writers) { row.text(out)?; }
@@ -479,9 +575,10 @@ pub(super) fn render<'a>(index: &'a Index, names: &Names<'a>, option: &str, sele
             serde_json::to_writer(&mut *out, selector)?;
             write!(out, ",\"scope\":")?;
             serde_json::to_writer(&mut *out, SCOPE)?;
-            write!(out, ",\"accesses\":[")?;
+            write!(out, ",\"truncated\":{},\"accesses\":[", atlas.truncated)?;
         } else {
             writeln!(out, "Field accesses {selector} sites={}\n{SCOPE}", view.fields.len())?;
+            if atlas.truncated { writeln!(out, "Image field or slot inventory truncated")?; }
         }
         for (i, hit) in view.fields.into_iter().enumerate() {
             let row = lookup.access(hit);

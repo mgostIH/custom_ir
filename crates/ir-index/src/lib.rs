@@ -169,10 +169,14 @@ pub struct FunctionSummary {
     /// Local parameter-relative observations, never imported may-effects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_fields: Vec<ParamField>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub param_fields_truncated: bool,
     /// Immutable dispatch prefixes containing this entry: (table, slot index).
     /// Membership suggests an ABI receiver, not a declaration of its type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub method_slots: Vec<(u64, u16)>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub method_slots_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegated_accesses: Vec<DelegatedAccess>,
     /// Places of this function's own memory operations that `accesses`
@@ -1340,6 +1344,12 @@ pub struct DelegatedAccess {
     pub leaf_site: (u32, u32),
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_source: Option<Pc>,
+    /// Original fixed parameter lane and displacement, before projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_field: Option<(u16, i64)>,
+    /// Forwarding calls after `callee`: (target, call PC when known).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tail: Vec<(Pc, Option<Pc>)>,
 }
 
 pub use ir_analysis::effects::MAX_CAUSE_SITES;
@@ -1646,6 +1656,12 @@ fn fit_record(summary: &FunctionSummary) -> (Cow<'_, FunctionSummary>, bool) {
     let mut fitted = summary.clone();
     if !fitted.param_fields.is_empty() {
         fitted.param_fields.clear();
+        fitted.param_fields_truncated = true;
+        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+    }
+    if !fitted.method_slots.is_empty() {
+        fitted.method_slots.clear();
+        fitted.method_slots_truncated = true;
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
     if !fitted.data_refs.is_empty() {
@@ -2114,16 +2130,52 @@ impl Index {
 }
 
 impl FunctionSummary {
+    fn eligible_receiver(&self, receiver: u16) -> bool {
+        self.failure.is_none() && !self.unmodeled_here && self.blocks != 0 && self.ops != 0
+            && self.inputs.contains(&receiver)
+            && self.input_types.get(&receiver).is_some_and(|ty| ty.contains(" -> S"))
+    }
+
+    fn slot_claims(&self, bits: u16) -> impl Iterator<Item = (u64, u16, Pc)> + '_ {
+        let direct = self.method_slots.iter().map(|&(table, slot)| (table, slot, self.entry));
+        direct.chain(self.indirect_sites.iter().flatten().flat_map(move |site| {
+            site.evidence.writers.iter().filter_map(move |writer| {
+                let slot = site.evidence.slot?;
+                let ordinal = dispatch::slot_index(slot.offset, bits)?;
+                let table = writer.base.checked_sub(slot.offset as u64)?;
+                (writer.stride == 0 && writer.count == Some(1) && table != 0
+                    && table.is_multiple_of(u64::from(bits / 8))).then_some((table, ordinal as u16, writer.target))
+            })
+        }))
+    }
+
     fn validate_fields(&self, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>) -> Result<(), String> {
-        if self.param_fields.is_empty() && self.method_slots.is_empty() { return Ok(()); }
-        let valid_reg = |r, width| self.inputs.binary_search(&r).is_ok() && model.is_none_or(|(lifter, abi)| {
+        if self.delegated_accesses.iter().any(|d| d.tail.len() >= 8
+            || d.tail.last().map_or(d.callee, |hop| hop.0) != d.leaf
+            || d.leaf_field.is_some_and(|(r, _)| !model.is_some_and(|(_, abi)| abi.is_arg_register(ir_core::ast::RegId(r))))) {
+            return Err(format!("invalid delegated field path in {}", self.entry));
+        }
+        if self.param_fields.is_empty() && self.method_slots.is_empty() && !self.param_fields_truncated
+            && !self.method_slots_truncated { return Ok(()); }
+        let Some((lifter, abi)) = model else { return Err(format!("field inventory without a recognized ABI in {}", self.entry)); };
+        let valid_reg = |r, width| {
             let reg = ir_core::ast::RegId(r);
-            abi.is_arg_register(reg) && lifter.register(reg).is_some_and(|d| d.width.bits() >= width)
-        });
+            self.inputs.binary_search(&r).is_ok() && abi.is_arg_register(reg)
+                && lifter.register(reg).is_some_and(|d| d.width.bits() >= width)
+        };
         let key = |p: &ParamField| (p.site, p.register, p.offset);
-        let step = model.map_or(4, |(_, abi)| u64::from(abi.pointer_displacement.word_width(abi.pointer_width).bits() / 8));
+        let step = u128::from(abi.pointer_displacement.word_width(abi.pointer_width).bits() / 8);
+        // Sorted sites imply a minimum number of operations in every
+        // represented block. No two blocks may spend the same operations.
+        let needed: u64 = self.param_fields.chunk_by(|a, b| a.site.0 == b.site.0)
+            .map(|block| 1 + u64::from(block.last().expect("nonempty chunk").site.1)).sum();
         if self.failure.is_some() || !self.inputs.is_sorted() || self.param_fields.len() > MAX_PARAM_FIELDS
+            || needed > u64::from(self.ops)
             || !self.param_fields.is_sorted_by(|a, b| key(a) < key(b))
+            || self.param_fields.windows(2).any(|pair| {
+                let (a, b) = (&pair[0], &pair[1]);
+                a.site == b.site && (a.width, a.write, a.source) != (b.width, b.write, b.source)
+            })
             || self.param_fields.iter().any(|p| p.site.0 >= self.blocks || p.site.1 >= self.ops
                 || !valid_reg(p.register, 1) || p.width == 0 || p.guarded && !self.effects.guarded
                 || p.guards.len() > MAX_FIELD_GUARDS || p.guards.iter().enumerate().any(|(i, g)|
@@ -2131,8 +2183,9 @@ impl FunctionSummary {
                     || !(1..=64).contains(&g.width) || u128::from(g.value) >> g.width != 0
                     || !valid_reg(g.register, g.width) || p.guards[..i].iter().any(|h| h.block == g.block)))
             || self.method_slots.len() > MAX_METHOD_SLOTS || !self.method_slots.is_sorted_by(|a, b| a < b)
-            || self.method_slots.iter().any(|&(base, slot)| base == 0 || !base.is_multiple_of(step)
-                || usize::from(slot) >= dispatch::MAX_WORDS || base.checked_add((u64::from(slot) + 1) * step).is_none())
+            || self.method_slots.iter().any(|&(base, slot)| base == 0 || !u128::from(base).is_multiple_of(step)
+                || usize::from(slot) >= dispatch::MAX_WORDS
+                || u128::from(base) + (u128::from(slot) + 1) * step > 1u128 << abi.pointer_width.bits())
         {
             return Err(format!("invalid parameter field or method slot in {}", self.entry));
         }
@@ -2211,9 +2264,12 @@ impl FunctionSummary {
         }
         if function.receiver_stamps.len() > 16 || !function.receiver_stamps.is_sorted_by(|a, b| a < b)
             || function.receiver_stamps.iter().any(|s| s.returned || s.writer != function.entry
-                || s.table == 0
-                || s.store.0 != function.entry.0 || !(0..=65535).contains(&s.offset)
-                || !function.input_types.contains_key(&s.register)) {
+                || s.table == 0 || !query::register_model(header).is_some_and(|(_, abi)| {
+                    let step = u64::from(abi.pointer_displacement.word_width(abi.pointer_width).bits() / 8);
+                    abi.args.first().is_some_and(|reg| reg.0 == s.register) && s.table.is_multiple_of(step)
+                        && function.eligible_receiver(s.register)
+                })
+                || s.store.0 != function.entry.0 || !(0..=65535).contains(&s.offset)) {
             return Err(format!("invalid receiver layout in {}", function.entry));
         }
         // Targeted QIDX reads have the header but not the dispatch tables.
@@ -2373,6 +2429,28 @@ impl FunctionSummary {
 }
 
 impl Index {
+    fn slot_bits(&self) -> u16 {
+        query::register_model(&self.header).map_or(0, |(_, abi)| abi.pointer_displacement.word_width(abi.pointer_width).bits())
+    }
+
+    /// A single ordering and identity for row, linked and export claims.
+    fn slot_inventory(&self) -> Vec<(u64, u16, Pc)> {
+        let bits = self.slot_bits();
+        let mut slots: Vec<_> = self.functions.iter().flat_map(|f| f.slot_claims(bits)).collect();
+        for table in self.linked_dispatch.iter().chain(self.exports.iter().flat_map(|e| &e.tables)) {
+            slots.extend(table.targets.iter().enumerate().map(|(i, &pc)| (table.base, i as u16, pc)));
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    fn validate_slots(slots: &[(u64, u16, Pc)]) -> Result<(), String> {
+        if !slots.is_sorted_by(|a, b| (a.0, a.1) < (b.0, b.1)) {
+            return Err("conflicting immutable dispatch slot owners".into());
+        }
+        Ok(())
+    }
 
     fn validate(&self) -> Result<(), String> {
         let header = &self.header;
@@ -2484,6 +2562,9 @@ impl Index {
                 if !entries.get(&delegated.leaf).is_some_and(|leaf| leaf.failure.is_none() && block < leaf.blocks && op < leaf.ops) {
                     return Err(invalid("invalid leaf site"));
                 }
+                if delegated.tail.iter().any(|(target, _)| !entries.get(target).is_some_and(|row| row.failure.is_none())) {
+                    return Err(invalid("missing forwarding target"));
+                }
                 if !seen.insert(delegated) {
                     return Err(invalid("duplicate delegation"));
                 }
@@ -2500,6 +2581,7 @@ impl Index {
                 return Err(format!("duplicate index object {} at {:#x}", object.name, object.base));
             }
         }
+        Self::validate_slots(&self.slot_inventory())?;
         Ok(())
     }
 }

@@ -639,13 +639,17 @@ pub(super) fn local<'a, 'r>(
                 effects.parameter_accesses.insert(ParameterAccess {
                     region,
                     leaf: LeafAccess {
+                        field: if let RegionBase::Register(reg) = region.base
+                            && abi.is_arg_register(reg) && region.stride.is_none() {
+                            region.arithmetic.object_offset(region.offset).map(|offset| (reg.0, offset))
+                        } else { None },
                         function: key,
                         site: (block.0, u32::try_from(i).map_err(|_| "memory witness site exceeds u32")?),
                         source,
                         width: access.width,
                         write: matches!(inst.op, Op::WriteMem(_)),
                     },
-                }, 0);
+                }, Box::default());
             }
         }
         let constant = |arg| {

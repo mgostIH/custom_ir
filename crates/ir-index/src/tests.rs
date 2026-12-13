@@ -782,6 +782,7 @@ fn delegation_fixture() -> Index {
         leaf: leaf.entry,
         leaf_site: (0, 0),
         leaf_source: Some(Pc(1, 0x304)),
+        leaf_field: None, tail: vec![(leaf.entry, None)],
     };
     caller.delegated_accesses = vec![
         read.clone(),
@@ -1438,6 +1439,7 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
         leaf: Pc(0, 0x1000),
         leaf_site: (0, leaf),
         leaf_source: None,
+        leaf_field: None, tail: Vec::new(),
     };
     let witnesses: Vec<_> = (0..3).flat_map(|n| [witness(4, n), witness(8, n)]).collect();
     let base = FunctionSummary {

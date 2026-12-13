@@ -1,5 +1,5 @@
 use super::delegation::summarize_region;
-use super::summary::{DelegationLimits, Effects, ParameterAccess, RegionEffects, Transfers, Truncation};
+use super::summary::{AccessPath, DelegationLimits, Effects, ParameterAccess, RegionEffects, Transfers, Truncation};
 use arch_gba::{AAPCS, ARM};
 use ir_core::{ast::Function, provenance::Address, text::parse};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,8 +54,8 @@ fn region(fs: &BTreeMap<Address, Function>, limits: DelegationLimits) -> Result<
     summarize_region(fs, &analysis, &AAPCS, &BTreeMap::new(), &Transfers::default(), &BTreeMap::new(), limits)
 }
 
-fn fields(accesses: &BTreeMap<ParameterAccess, u8>) -> BTreeMap<i64, u8> {
-    accesses.iter().map(|(a, &d)| (a.region.offset, d)).collect()
+fn fields(accesses: &BTreeMap<ParameterAccess, AccessPath>) -> BTreeMap<i64, u8> {
+    accesses.iter().map(|(a, path)| (a.region.offset, path.len() as u8)).collect()
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn diamond_routes_with_different_paths_each_keep_their_witnesses() -> Result<(),
     assert!(region.delegation_truncated.is_empty(), "{:?}", region.delegation_truncated);
     let at_root: BTreeMap<i64, u8> = region.effects[&r].parameter_accesses.iter()
         .filter(|(access, _)| access.leaf.function == x)
-        .map(|(access, &distance)| (access.region.offset, distance))
+        .map(|(access, path)| (access.region.offset, path.len() as u8))
         .collect();
     // R -> A -> X, and R -> A -> B -> C -> X with the shifted pointer.
     assert_eq!(at_root, BTreeMap::from([(8, 2), (24, 4)]));

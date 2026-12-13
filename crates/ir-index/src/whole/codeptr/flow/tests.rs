@@ -34,6 +34,48 @@ fn collected() -> Collected {
 }
 
 #[test]
+fn receiver_word_uses_abi_geometry_and_immutable_boundaries() -> Result<(), String> {
+    for (abi, table, instruction, target, bytes) in [
+        (&arch_mips::O32, 0xffff_ffff_8000_1000, "write_mem[bv32, be, align=1] %p, 0x80001000:bv32",
+            0xffff_ffff_8000_2000, 0x8000_2000u32.to_be_bytes().repeat(2)),
+        (&arch_x86::WIN64, u64::MAX - 15, "write_mem[bv64, le, align=1] %p, 0xfffffffffffffff0:bv64",
+            0x2000, 0x2000u64.to_le_bytes().repeat(2)),
+        (&arch_x86::WIN64, 0x3000, "write_mem[bv64, le, align=1] %p, 0x3000:bv64",
+            0x2000, 0x2000u64.to_le_bytes().repeat(crate::MAX_METHOD_SLOTS + 1)),
+    ] {
+        let spans = [(table, bytes.as_slice())];
+        let image = ReadOnlyImage::new(&spans)?;
+        let receiver = abi.args[0].0;
+        let step = usize::from(abi.pointer_displacement.word_width(abi.pointer_width).bits() / 8);
+        let cut = BTreeSet::from([table + step as u64]);
+        for boundary in [None, Some(&cut)] {
+            let mut item = local_abi(at(0x100), &format!("%p: bv64 = read_reg[{receiver}, bv64]\n{instruction}\nret"), abi)?;
+            item.wire.inputs = vec![receiver];
+            item.wire.input_types.insert(receiver, "ptr -> S0".into());
+            item.wire.blocks = 1;
+            item.wire.ops = 2;
+            let mut catalog = [item, CatalogEntry::new(at(target), "method".into())];
+            let mut joined = super::super::join(&BTreeMap::new(), &Evaluations::new(&BTreeMap::new(), 0),
+                &|_| true, &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+            let options = crate::whole::BuildOptions { object_bases: boundary, ..Default::default() };
+            record_layouts(&mut catalog, &mut joined, abi, &image, &options, &BTreeMap::from([(at(target), 1)]));
+            if boundary.is_some() {
+                assert!(catalog[0].wire.receiver_stamps.is_empty());
+                assert!(catalog[1].wire.method_slots.is_empty());
+            } else {
+                assert_eq!(catalog[0].wire.receiver_stamps[0].table, table);
+                let count = bytes.len() / step;
+                assert_eq!(catalog[1].wire.method_slots_truncated, count > crate::MAX_METHOD_SLOTS);
+                assert!(catalog[1].wire.method_slots.iter().copied().eq(
+                    (0..count.min(crate::MAX_METHOD_SLOTS)).map(|n| (table, n as u16))));
+                catalog[1].wire.validate_fields(crate::query::abi_lifter(abi).map(|l| (l, abi)))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn returned_constructor_replaces_base_and_requires_validated_prefix() -> Result<(), String> {
     let (owner, constructor, wrapper, method) = (at(0x100), at(0x200), at(0x300), at(0x400));
     let bytes = [owner.pc, method.pc].map(u64::to_le_bytes).concat();
@@ -116,6 +158,11 @@ fn returned_constructor_replaces_base_and_requires_validated_prefix() -> Result<
         } else {
             assert_eq!(row.completeness, Completeness::Open);
             assert_eq!(joined.profile.flow_prefix_blocked, usize::from(!prefix || (!catalogued && !bounded)));
+        }
+        if expected && !catalogued {
+            record_layouts(&mut [], &mut joined, &arch_x86::WIN64, &image,
+                &crate::whole::BuildOptions { leaf_vtables: Some(loader), ..Default::default() }, &BTreeMap::new());
+            assert_eq!(joined.leaf_vtables[&method].method_slots, [(0x2000, 1)]);
         }
     }
     Ok(())

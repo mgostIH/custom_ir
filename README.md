@@ -399,17 +399,23 @@ halfword, then those with the fewest nonconstant call sites.
 
 `query INDEX --field-accesses SELECTOR [--offset +0x4] [--writes-only]`
 lists observed sites for a global, pointer cell, dispatch table or function.
+`--field-writers SELECTOR` is shorthand for `--field-accesses SELECTOR --writes-only`.
+Use `fn:NAME` or `global:NAME` to disambiguate exact names, including hex-looking names.
 Append `:rN` to a function to select an input register explicitly. `direct`
 names the operation itself; `via-dispatcher` names a known direct caller
 whose **same call site** supplied constants satisfying the recorded branch
-tests. Unknown selectors do not qualify. This is not an execution proof or
+tests. Unknown selectors retain the conditional direct operation but do not
+qualify as dispatcher routes. This is not an execution proof or
 an exhaustive list. `--layout SELECTOR` groups fields with observed widths,
 Retypd hints, table installations and sample readers/writers. A nested stamp
 can also be a secondary table; these observations do not declare a C type.
+`truncated` flags an incomplete field or slot inventory anywhere in the image.
 
 Repeat `--touches LANDMARK` to find entries within `--hops N` indexed calls
 (default two) of **every** landmark. Use an entry, symbol, hardware register,
 address, `START..END` or `START..=END` byte range, or `SELECTOR+0x4` field.
+A field binding costs its actual call hops. Other callers of the same accessor
+do not inherit that binding.
 Results include shortest call-site paths (indirect candidates are conditional), ranked by total then maximum
 distance. `--trace FILE` requires an observed candidate entry PC, not an
 observed path. All three queries accept `--format text|json`. MCP exposes

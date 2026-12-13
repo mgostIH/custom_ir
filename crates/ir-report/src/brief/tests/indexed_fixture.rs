@@ -208,6 +208,7 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
     };
     let delegated = |offset, write, op| DelegatedAccess {
         access: cell(offset, write), block: 0, callee: relay.into(), leaf: leaf.into(), leaf_site: (0, op), leaf_source: None,
+        leaf_field: None, tail: vec![(leaf.into(), None)],
     };
     let callee = |entry: Address, name: &str| FunctionSummary {
         entry: entry.into(), name: name.into(), blocks: 1, ops: 4, ..FunctionSummary::default()

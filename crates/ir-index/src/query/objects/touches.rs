@@ -7,52 +7,97 @@ use std::collections::btree_map::Entry;
 
 const SCOPE: &str = "Shortest indexed call paths to observed sites or entries, not exhaustive. Indirect and candidate edges are conditional. Trace filtering requires an observed entry PC; it does not show that a path executed or exclude other modes.";
 
+// Bound suffixes are indivisible. A leaf reached through a specific
+// binding must never become a free seed for all its other callers.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Prefix {
+    target: Pc,
+    call: Option<Pc>,
+    tail: Option<usize>,
+}
+
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Step {
     distance: usize,
     next: Option<Pc>,
     site: Option<Pc>,
     evidence: &'static str,
+    conditions: crate::CodePtrConditions,
+    prefix: Option<Prefix>,
 }
 
-type Tree = BTreeMap<Pc, Step>;
+impl Step {
+    fn local(site: Option<Pc>, evidence: &'static str) -> Self {
+        Self { distance: 0, next: None, site, evidence, conditions: Default::default(), prefix: None }
+    }
+}
 
-fn seed(tree: &mut Tree, owner: Pc, site: Option<Pc>, evidence: &'static str) {
-    let step = Step { distance: 0, next: None, site, evidence };
+#[derive(Default)]
+struct Tree {
+    paths: BTreeMap<Pc, Step>,
+    // Guarded leaf operations count for the leaf itself, but may be
+    // entered only through the separately certified calling routes.
+    guarded: BTreeMap<Pc, Step>,
+}
+
+fn seed(tree: &mut BTreeMap<Pc, Step>, owner: Pc, step: Step) {
     tree.entry(owner).and_modify(|old| *old = (*old).min(step)).or_insert(step);
 }
 
+fn charge(work: &mut usize, amount: usize) -> Result<(), String> {
+    *work = work.checked_sub(amount).ok_or("call neighborhood exceeds work cap; narrow landmarks or reduce --hops")?;
+    Ok(())
+}
+
 impl Lookup<'_, '_> {
-    fn seeds(&self, value: &str) -> Result<Tree, String> {
-        let mut tree = Tree::new();
+    fn seeds(&self, value: &str, hops: usize, work: &mut usize) -> Result<Tree, String> {
+        let mut tree = Tree::default();
         if let Some(pos) = value.rfind(['+', '-']) && let Some(offset) = parse_offset(&value[pos..]) {
             if pos == 0 { return Err("missing field selector".into()); }
-            for h in self.subject(&value[..pos], Some(offset), Direction::Any)?.fields {
-                seed(&mut tree, h.function, h.source, h.provenance);
+            let view = self.subject(&value[..pos], Some(offset), Direction::Any)?;
+            charge(work, view.work)?;
+            for h in view.fields {
+                charge(work, 1)?;
+                let target = h.dispatcher.unwrap_or(h.function);
+                let field = self.atlas.row(self.index, target).and_then(|f| f.param_fields.get(h.field?));
+                let guarded = field.is_some_and(|p| !p.guards.is_empty());
+                if let Some((caller, call)) = h.binding.or_else(|| h.dispatcher.map(|_| (h.function, h.source))) {
+                    // A conditional placement is retained by --layout, not
+                    // promoted to a caller witness without a matching route.
+                    if guarded && h.dispatcher.is_none() { continue; }
+                    let distance = h.tail.map_or(1, |i| self.atlas.tails[i].len());
+                    if distance > hops { continue; }
+                    let site = field.map_or(h.source, |p| p.source);
+                    let evidence = if h.dispatcher.is_some() { "via-dispatcher" } else { "bound" };
+                    let prefix = Some(Prefix { target, call, tail: h.tail });
+                    seed(&mut tree.paths, caller, Step { distance, prefix, ..Step::local(site, evidence) });
+                } else {
+                    let seeds = if guarded { &mut tree.guarded } else { &mut tree.paths };
+                    seed(seeds, target, Step::local(h.source, h.provenance));
+                }
             }
             return Ok(tree);
         }
         let global = if value.contains("..") {
             self.index.select_global(self.names, value)?
-        } else if let Some(global) = self.index.resolve_named_global(self.names, value)? {
-            global
-        } else if let Some(at) = address(&self.index.header, value)
-            && !self.index.functions.iter().any(|f| f.entry.1 == at)
-            && !self.atlas.incoming.keys().any(|pc| pc.1 == at) {
-            Selector::Address(at)
         } else {
-            seed(&mut tree, self.function(value)?, None, "entry");
-            return Ok(tree);
+            match self.resolve(value)? {
+                Subject::Object(selector) => selector,
+                Subject::Function(pc) => {
+                    charge(work, 1)?;
+                    seed(&mut tree.paths, pc, Step::local(None, "entry"));
+                    return Ok(tree);
+                }
+            }
         };
         let span = global.bytes();
-        // Width is in bits and bounded by u16. Account for a selector inside
-        // a wider access, using u128 for the last byte of the address space.
         let first = global.start().saturating_sub(u64::from(u16::MAX).div_ceil(8) - 1);
         for (&at, hits) in self.atlas.touches.range(first..) {
             if u128::from(at) >= span.end { break; }
+            charge(work, 1 + hits.len())?;
             for &(owner, source, width) in hits {
                 if u128::from(at) + u128::from(width).div_ceil(8) > span.start {
-                    seed(&mut tree, owner, source, "direct");
+                    seed(&mut tree.paths, owner, Step::local(source, "direct"));
                 }
             }
         }
@@ -60,26 +105,48 @@ impl Lookup<'_, '_> {
     }
 
     fn paths(&self, value: &str, hops: usize, work: &mut usize) -> Result<Tree, String> {
-        let mut tree = self.seeds(value)?;
-        let mut frontier: Vec<_> = tree.keys().copied().collect();
-        for distance in 1..=hops {
-            if frontier.is_empty() { break; }
-            let mut next = Vec::new();
+        let mut tree = self.seeds(value, hops, work)?;
+        // Initial costs range from zero to the bounded forwarding depth.
+        // Process buckets in distance order; a cheaper path may supersede
+        // a previously queued bound seed, never a settled node.
+        let mut buckets = BTreeMap::<usize, Vec<Pc>>::new();
+        for (&pc, step) in &tree.paths { buckets.entry(step.distance).or_default().push(pc); }
+        while let Some((distance, frontier)) = buckets.pop_first() {
+            if distance >= hops { break; }
             for target in frontier {
+                if tree.paths[&target].distance != distance { continue; }
                 for &(row, edge) in self.atlas.incoming.get(&target).into_iter().flatten() {
-                    *work = work.checked_sub(1).ok_or("call neighborhood exceeds work cap; reduce --hops")?;
+                    charge(work, 1)?;
                     let f = &self.index.functions[row];
-                    let call = &f.calls[edge];
-                    let step = Step { distance, next: Some(target), site: Some(call.source), evidence: call.kind.as_str() };
-                    match tree.entry(f.entry) {
-                        Entry::Vacant(slot) => { slot.insert(step); next.push(f.entry); }
-                        Entry::Occupied(mut slot) => if step < *slot.get() { slot.insert(step); },
+                    let (site, evidence, conditions) = match edge {
+                        CallRef::Edge(j) => {
+                            let e = &f.calls[j];
+                            (Some(e.source), e.kind.as_str(), Default::default())
+                        }
+                        CallRef::Indirect(j) => {
+                            let s = &f.indirect_sites.as_ref().expect("typed site")[j];
+                            let kind = match s.kind {
+                                crate::SiteKind::ComputedCall => "computed-call",
+                                crate::SiteKind::TrampolineCall => "trampoline-call",
+                                crate::SiteKind::IndirectJump => unreachable!("not a call"),
+                            };
+                            (s.source, kind, s.evidence.conditions)
+                        }
+                    };
+                    let step = Step { distance: distance + 1, next: Some(target), site, evidence, conditions, prefix: None };
+                    match tree.paths.entry(f.entry) {
+                        Entry::Vacant(slot) => { slot.insert(step); }
+                        Entry::Occupied(mut slot) => {
+                            if step >= *slot.get() { continue; }
+                            let previous = slot.insert(step);
+                            if previous.distance == step.distance { continue; }
+                        }
                     }
+                    buckets.entry(step.distance).or_default().push(f.entry);
                 }
             }
-            frontier = next;
         }
-        *work = work.checked_sub(tree.len()).ok_or("call neighborhood exceeds work cap; reduce --hops")?;
+        charge(work, tree.paths.len() + tree.guarded.len())?;
         Ok(tree)
     }
 }
@@ -88,7 +155,7 @@ fn observed(trace: &Trace) -> BTreeSet<u64> {
     trace.hits.keys().copied().chain(trace.edges.keys().copied())
         .chain(trace.edges.values().flat_map(|edges| edges.keys().map(|e| e.dst)))
         .chain(trace.snapshots.values().map(|s| s.entry))
-        .chain(trace.observations.values().flat_map(|o| [Some(o.entry), o.site].into_iter().flatten())).collect()
+        .chain(trace.observations.values().map(|o| o.site.unwrap_or(o.entry))).collect()
 }
 
 #[derive(Serialize)]
@@ -96,26 +163,41 @@ struct Witness<'a> {
     landmark: &'a str,
     distance: usize,
     path: Vec<Pc>,
-    calls: Vec<Pc>,
+    calls: Vec<Option<Pc>>,
+    call_conditions: Vec<crate::CodePtrConditions>,
     call_kinds: Vec<&'static str>,
     site: Option<Pc>,
     evidence: &'static str,
 }
 
-fn witness<'a>(landmark: &'a str, tree: &Tree, mut entry: Pc) -> Witness<'a> {
-    let distance = tree[&entry].distance;
+fn witness<'a>(landmark: &'a str, tree: &Tree, mut entry: Pc, atlas: &Atlas) -> Witness<'a> {
+    let mut step = tree.guarded.get(&entry).copied().unwrap_or_else(|| tree.paths[&entry]);
+    let distance = step.distance;
     let mut path = Vec::with_capacity(distance + 1);
     let mut calls = Vec::with_capacity(distance);
     let mut call_kinds = Vec::with_capacity(distance);
+    let mut call_conditions = Vec::with_capacity(distance);
+    path.push(entry);
     loop {
-        path.push(entry);
-        let step = tree[&entry];
         let Some(next) = step.next else {
-            return Witness { landmark, distance, path, calls, call_kinds, site: step.site, evidence: step.evidence };
+            if let Some(prefix) = step.prefix {
+                let one = [(prefix.target, prefix.call)];
+                let suffix = prefix.tail.map_or(one.as_slice(), |i| atlas.tails[i].as_slice());
+                for &(target, source) in suffix {
+                    path.push(target);
+                    calls.push(source);
+                    call_kinds.push("direct");
+                    call_conditions.push(Default::default());
+                }
+            }
+            return Witness { landmark, distance, path, calls, call_kinds, call_conditions, site: step.site, evidence: step.evidence };
         };
-        calls.push(step.site.expect("call site"));
+        calls.push(step.site);
         call_kinds.push(step.evidence);
+        call_conditions.push(step.conditions);
         entry = next;
+        path.push(entry);
+        step = tree.paths[&entry];
     }
 }
 
@@ -135,11 +217,11 @@ pub(super) fn render(lookup: &Lookup<'_, '_>, first: &str, options: QueryOptions
     let trees = landmarks.iter().map(|s| lookup.paths(s, hops, &mut work)).collect::<Result<Vec<_>, _>>()?;
     let active = options.trace.map(observed);
     let mut rank = Vec::new();
-    let smallest = trees.iter().min_by_key(|t| t.len()).expect("first landmark");
-    for &entry in smallest.keys() {
+    let smallest = trees.iter().min_by_key(|t| t.paths.len() + t.guarded.len()).expect("first landmark");
+    for &entry in smallest.paths.keys().chain(smallest.guarded.keys().filter(|pc| !smallest.paths.contains_key(pc))) {
         if !lookup.atlas.rows.contains_key(&entry) || active.as_ref().is_some_and(|set| !set.contains(&entry.1)) { continue; }
         if let Some((total, max)) = trees.iter().try_fold((0, 0), |(sum, max), t| {
-            let d = t.get(&entry)?.distance;
+            let d = t.guarded.get(&entry).or_else(|| t.paths.get(&entry))?.distance;
             Some((sum + d, max.max(d)))
         }) { rank.push((total, max, entry.1, entry)); }
     }
@@ -148,15 +230,16 @@ pub(super) fn render(lookup: &Lookup<'_, '_>, first: &str, options: QueryOptions
         if options.json {
             write!(out, "{{\"query\":\"touches\",\"scope\":")?;
             serde_json::to_writer(&mut *out, SCOPE)?;
-            write!(out, ",\"hops\":{hops},\"trace_filtered\":{},\"landmarks\":", active.is_some())?;
+            write!(out, ",\"hops\":{hops},\"trace_filtered\":{},\"truncated\":{},\"landmarks\":", active.is_some(), lookup.atlas.truncated)?;
             serde_json::to_writer(&mut *out, &landmarks)?;
             write!(out, ",\"candidates\":[")?;
         } else {
             writeln!(out, "Touches {landmarks:?} hops={hops} trace_filtered={} candidates={}\n{SCOPE}", active.is_some(), rank.len())?;
+            if lookup.atlas.truncated { writeln!(out, "Image field or slot inventory truncated")?; }
         }
         for (i, &(total_hops, max_hops, _, entry)) in rank.iter().enumerate() {
             let row = Candidate { entry, label: lookup.label(entry), total_hops, max_hops,
-                witnesses: landmarks.iter().zip(&trees).map(|(name, tree)| witness(name, tree, entry)).collect() };
+                witnesses: landmarks.iter().zip(&trees).map(|(name, tree)| witness(name, tree, entry, lookup.atlas)).collect() };
             if options.json {
                 if i != 0 { write!(out, ",")?; }
                 serde_json::to_writer(&mut *out, &row)?;
@@ -164,8 +247,11 @@ pub(super) fn render(lookup: &Lookup<'_, '_>, first: &str, options: QueryOptions
                 writeln!(out, "{} total={total_hops} max={max_hops}", row.label)?;
                 for w in row.witnesses {
                     write!(out, "  {} distance={}: {entry}", w.landmark, w.distance)?;
-                    for ((site, kind), pc) in w.calls.iter().zip(&w.call_kinds).zip(&w.path[1..]) {
-                        write!(out, " --{kind}@{site}--> {pc}")?;
+                    for (i, &pc) in w.path[1..].iter().enumerate() {
+                        write!(out, " --{}@", w.call_kinds[i])?;
+                        if let Some(site) = w.calls[i] { write!(out, "{site}")?; } else { write!(out, "no_pc")?; }
+                        if !w.call_conditions[i].is_empty() { write!(out, " {}", w.call_conditions[i])?; }
+                        write!(out, "--> {pc}")?;
                     }
                     write!(out, " {}", w.evidence)?;
                     if let Some(site) = w.site { write!(out, " at {site}")?; }
@@ -177,4 +263,18 @@ pub(super) fn render(lookup: &Lookup<'_, '_>, first: &str, options: QueryOptions
         Ok(())
     };
     emit().map_err(|e| e.to_string())
+}
+
+#[test]
+fn repeated_overlapping_hits_are_metered_before_deduplication() -> Result<(), String> {
+    let index = Index::default();
+    let names = index.query_names(None, None);
+    let mut atlas = Atlas::default();
+    atlas.touches.insert(0x9000, vec![(Pc(0, 0x100), None, 32); 32]);
+    let lookup = Lookup { index: &index, names: &names, atlas: &atlas };
+    let mut budget = 16;
+    assert!(matches!(lookup.paths("0x9000..0x9004", 0, &mut budget), Err(e) if e.contains("work cap")));
+    let mut budget = 64;
+    assert_eq!(lookup.paths("0x9000..0x9004", 0, &mut budget)?.paths.len(), 1);
+    Ok(())
 }

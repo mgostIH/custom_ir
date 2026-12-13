@@ -5,7 +5,7 @@ use super::local::{Call, Callee, ImportedEffects, Imports, Variants};
 use super::origin::{Location, signed};
 use super::summarize::{Budget, Run, summarize_impl};
 use super::summary::{
-    DelegationLimits, Effects, GroundedAccess, MAX_RANGE_USES, ParameterAccess, Place, RangeUse,
+    AccessPath, DelegationLimits, Effects, GroundedAccess, MAX_RANGE_USES, ParameterAccess, Place, RangeUse,
     RegionEffects, Transfers, Truncation,
 };
 use arch_common::Abi;
@@ -137,6 +137,7 @@ fn region(
                     let granted = budget.0;
                     let mut walk = Delegation {
                         analysis, imports, calls: &calls, addresses: &addresses, effects: &effects,
+                        sources, chain: Vec::new(),
                         component: &component, eligible: &eligible, root, ground: &ground,
                         width: abi.pointer_width, budget: &mut budget,
                         relative: &mut relative, concrete: &mut concrete,
@@ -237,10 +238,12 @@ struct Delegation<'a, 'call> {
     ground: &'a CellGround,
     width: Width,
     budget: &'a mut Budget,
-    relative: &'a mut BTreeMap<ParameterAccess, u8>,
+    sources: &'a BTreeMap<Address, Provenance>,
+    chain: Vec<(Address, Option<Address>)>,
+    relative: &'a mut BTreeMap<ParameterAccess, AccessPath>,
     concrete: &'a mut BTreeSet<GroundedAccess>,
     /// Accesses in the current first callee's entry frame, at their shortest distance from the root.
-    frame: BTreeMap<ParameterAccess, u8>,
+    frame: BTreeMap<ParameterAccess, AccessPath>,
     /// Expansions of each state below the current first callee; none is
     /// dominated by another.
     expanded: HashMap<(Node, Projection), Vec<Expansion>>,
@@ -262,7 +265,7 @@ impl Delegation<'_, '_> {
 
     fn walk_calls(&mut self, seen: &mut [bool]) -> Result<(), String> {
         let calls = self.calls;
-        let mut frames = HashMap::<Node, BTreeMap<ParameterAccess, u8>>::new();
+        let mut frames = HashMap::<Node, BTreeMap<ParameterAccess, AccessPath>>::new();
         for first in &calls[self.root] {
             self.budget.spend(1)?;
             let Some(node) = self.node(first, seen) else { continue };
@@ -275,9 +278,9 @@ impl Delegation<'_, '_> {
                     slot.insert(std::mem::take(&mut self.frame))
                 }
             };
-            for (&access, &distance) in frame.iter() {
+            for (&access, tail) in frame.iter() {
                 self.budget.spend(1)?;
-                self.forward(first, access, distance);
+                self.forward(first, access, tail);
             }
         }
         Ok(())
@@ -341,6 +344,13 @@ impl Delegation<'_, '_> {
         }
     }
 
+    fn hop(&self, owner: usize, call: &Call<'_>) -> (Address, Option<Address>) {
+        let source = self.sources.get(&self.addresses[owner])
+            .and_then(|p| p.get(&ir_core::provenance::Site::Term(call.block)))
+            .and_then(|bundle| if let [inst] = bundle.as_ref() { Some(inst.address) } else { None });
+        (call.target, source)
+    }
+
     fn expand(&mut self, at: usize, projection: &Projection, depth: usize, seen: &mut [bool]) -> Result<(), String> {
         let (effects, calls) = (self.effects, self.calls);
         // A peer in this SCC might already have its own expanded export. Use
@@ -354,7 +364,9 @@ impl Delegation<'_, '_> {
             let Some(node) = self.node(call, seen) else { continue };
             // No register reaches the first callee: nothing below can project.
             let Some(next) = self.compose(projection, call)? else { continue };
+            self.chain.push(self.hop(at, call));
             self.enter(node, Some(next), depth + 1, seen)?;
+            self.chain.pop();
         }
         Ok(())
     }
@@ -377,10 +389,9 @@ impl Delegation<'_, '_> {
     }
 
     fn observe(&mut self, effects: &Effects, projection: &Projection, depth: usize, local_only: bool) -> Result<(), String> {
-        for (&access, &distance) in &effects.parameter_accesses {
+        for (&access, tail) in &effects.parameter_accesses {
             self.budget.spend(1)?;
-            let total = usize::from(distance) + depth;
-            if total > DELEGATED_HOPS || (local_only && distance != 0) {
+            if tail.len() + depth > DELEGATED_HOPS || (local_only && !tail.is_empty()) {
                 continue;
             }
             let mut access = access;
@@ -390,8 +401,9 @@ impl Delegation<'_, '_> {
                 let Some(region) = access.region.at(outer) else { continue };
                 access.region = region;
             }
-            let total = total as u8;
-            self.frame.entry(access).and_modify(|d| *d = (*d).min(total)).or_insert(total);
+            if self.frame.get(&access).is_none_or(|old| old.len() > self.chain.len() + tail.len()) {
+                self.frame.insert(access, [self.chain.as_slice(), tail].concat().into_boxed_slice());
+            }
         }
         Ok(())
     }
@@ -401,7 +413,7 @@ impl Delegation<'_, '_> {
     /// through the generating flows of the type graph, as local pointee fields
     /// are; otherwise by the exact argument location: a global address, a
     /// loaded cell, or an element of a strided sequence based on either.
-    fn forward(&mut self, first: &Call<'_>, access: ParameterAccess, distance: u8) {
+    fn forward(&mut self, first: &Call<'_>, access: ParameterAccess, tail: &AccessPath) {
         let Some(reg) = access.region.base.register() else { return };
         let placed = first.place(reg, access.region);
         // Only an access at the argument itself is a field of what the argument points to.
@@ -426,10 +438,13 @@ impl Delegation<'_, '_> {
                 (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_)
                     | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_), _) => None,
             };
-            self.concrete.insert(GroundedAccess { region, anchor, block: first.block, callee: first.target, leaf: access.leaf });
+            self.concrete.insert(GroundedAccess { region, anchor, block: first.block, callee: first.target,
+                leaf: access.leaf, tail: tail.clone() });
         }
-        if self.eligible[self.root] && let Some(next) = first.parameter(access) {
-            self.relative.entry(next).and_modify(|d| *d = (*d).min(distance)).or_insert(distance);
+        if self.eligible[self.root] && let Some(next) = first.parameter(access)
+            && self.relative.get(&next).is_none_or(|old| old.len() > tail.len() + 1) {
+            let first = self.hop(self.root, first);
+            self.relative.insert(next, std::iter::once(first).chain(tail.iter().copied()).collect());
         }
     }
 }

@@ -1194,7 +1194,7 @@ impl World<'_, '_, '_> {
                 if (loader.word)(slot) != Some(target) { break; }
                 let Some(end) = (loader.leaf_end)(target) else { break };
                 let writer = stamp.writer.record(slot, target, conditions);
-                leaves.insert(target, leaf::LeafVtableEntry { end, table, writer });
+                leaves.insert(target, leaf::LeafVtableEntry { end, table, writer, method_slots: Vec::new(), method_slots_truncated: false });
             }
         }
     }
@@ -1263,64 +1263,91 @@ impl World<'_, '_, '_> {
     }
 }
 
-pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &Joined, abi: &Abi<'_>,
-    image: &ReadOnlyImage<'_>, loader_checked: bool, indices: &BTreeMap<Address, usize>) {
+pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mut Joined, abi: &Abi<'_>,
+    image: &ReadOnlyImage<'_>, options: &crate::whole::BuildOptions<'_>, indices: &BTreeMap<Address, usize>) {
     let Some(&this) = abi.args.first() else { return };
     let word = abi.pointer_displacement.word_width(abi.pointer_width);
     let step = u64::from(word.bits() / 8);
+    let loader = options.layout_loader.or(options.leaf_vtables);
+    // Include every independently verified prefix, even if its installer
+    // wasn't a retained receiver row or the target is a separate leaf root.
+    for (&table, run) in &joined.prefixes {
+        for (slot, &target) in run.words.iter().take(crate::dispatch::MAX_WORDS).enumerate() {
+            if let Some(leaf) = joined.leaf_vtables.get_mut(&target) {
+                if leaf.method_slots.len() < crate::MAX_METHOD_SLOTS {
+                    leaf.method_slots.push((table, slot as u16));
+                } else { leaf.method_slots_truncated = true; }
+            }
+        }
+    }
     let mut prefixes = BTreeMap::new();
     for item in &mut *catalog {
         let row = &mut item.wire;
         row.fresh_stores.sort_unstable();
         row.fresh_stores.dedup();
-        if row.failure.is_some() || row.unmodeled_here || !row.input_types.get(&this.0).is_some_and(|ty| ty.contains(" -> S")) { continue; }
+        if !row.eligible_receiver(this.0) { continue; }
         let Some(body) = &item.flow else { continue };
         for store in body.blocks.iter().flat_map(|b| &b.stores) {
-            let (Some(addr), Some(value), Some(source)) = (store.address, store.value, store.source) else { continue };
+            let value = store.value.or_else(|| store.pointer_word.map(|word| Path::new(Base::Static(word))));
+            let (Some(addr), Some(value), Some(source)) = (store.address, value, store.source) else { continue };
             let Base::Static(table) = value.base else { continue };
             if addr.base != Base::Entry(this) || addr.index.stride != 0 || !(0..=65535).contains(&addr.offset)
                 || value.index.stride != 0 || value.offset != 0 || table == 0 || !table.is_multiple_of(step)
                 || store.access.width != word { continue; }
             // A PE prefix needs the loader's relocation checks. Else require
-            // immutable words naming actual catalog entries; never infer a
-            // target from executable-looking bytes or scan beyond a hole.
-            if prefixes.len() >= crate::dispatch::MAX_TABLES && !prefixes.contains_key(&table) { continue; }
+            // immutable words naming actual catalog entries.
+            if prefixes.len() >= crate::dispatch::MAX_TABLES && !prefixes.contains_key(&table) {
+                row.method_slots_truncated = true;
+                continue;
+            }
             let prefix = prefixes.entry(table).or_insert_with(|| {
-                if loader_checked {
-                    return joined.prefixes.get(&table).map(|p| p.words.iter().copied()
-                        .take(crate::dispatch::MAX_WORDS).collect::<Vec<_>>()).unwrap_or_default();
-                }
-                (0..crate::dispatch::MAX_WORDS).map_while(|slot| {
+                let end = options.data_ranges.partition_point(|&(start, _)| start <= table).checked_sub(1)
+                    .map(|i| options.data_ranges[i].1).filter(|&end| table < end);
+                if !options.data_ranges.is_empty() && end.is_none() { return Vec::new(); }
+                let next = options.object_bases.and_then(|bases| bases.range((std::ops::Bound::Excluded(table),
+                    std::ops::Bound::Unbounded)).next().copied());
+                let limit = end.into_iter().chain(next).min().map_or(1u128 << abi.pointer_width.bits(), u128::from);
+                (0..=crate::dispatch::MAX_WORDS).map_while(|slot| {
                     let at = table.checked_add(step * slot as u64)?;
+                    if u128::from(at) + u128::from(step) > limit { return None; }
                     let raw = image.read(at, store.access)?.low_u64();
-                    (abi.code_pointer)(raw).filter(|target| indices.contains_key(target))
+                    let target = (abi.code_pointer)(raw)?;
+                    if let Some(loader) = loader && (loader.word)(at) != Some(target) { return None; }
+                    (indices.contains_key(&target) || joined.leaf_vtables.contains_key(&target)).then_some(target)
                 }).collect()
             });
             if prefix.len() < 2 { continue; }
+            if prefix.len() > crate::dispatch::MAX_WORDS { row.method_slots_truncated = true; }
+            if row.receiver_stamps.len() == MAX_ALTERNATIVES { row.method_slots_truncated = true; break; }
             row.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
                 register: this.0, returned: false, writer: row.entry, store: source.into(), table, offset: addr.offset,
                 stack_frame: body.assumes_private_frame || addr.conditions.stack_frame || value.conditions.stack_frame,
                 open_call_preservation: addr.conditions.open_call_preservation || value.conditions.open_call_preservation,
             });
-            if row.receiver_stamps.len() == MAX_ALTERNATIVES { break; }
         }
         row.receiver_stamps.sort_unstable();
         row.receiver_stamps.dedup();
     }
     // Two adjacent table starts may have no intervening null word.
+    let mut admitted = BTreeSet::new();
     let mut tables = prefixes.into_iter().peekable();
     while let Some((table, mut prefix)) = tables.next() {
         if let Some((next, _)) = tables.peek() {
             prefix.truncate(((next - table) / step).min(prefix.len() as u64) as usize);
         }
         if prefix.len() < 2 { continue; }
-        for (slot, target) in prefix.into_iter().enumerate() {
+        admitted.insert(table);
+        for (slot, target) in prefix.into_iter().take(crate::dispatch::MAX_WORDS).enumerate() {
             let Some(&i) = indices.get(&target) else { continue };
             let row = &mut catalog[i].wire;
-            if row.failure.is_none() && row.method_slots.len() < crate::MAX_METHOD_SLOTS {
+            if row.failure.is_some() { continue; }
+            if row.method_slots.len() < crate::MAX_METHOD_SLOTS {
                 row.method_slots.push((table, slot as u16));
-            }
+            } else { row.method_slots_truncated = true; }
         }
+    }
+    for item in catalog {
+        item.wire.receiver_stamps.retain(|stamp| admitted.contains(&stamp.table));
     }
 }
 
@@ -1525,7 +1552,8 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 if let Some(writer) = proof.writer {
                     let writer = writer.record(slot, target, proof.conditions);
                     if let Some(end) = end {
-                        leaves.entry(target).or_insert(leaf::LeafVtableEntry { end, table, writer });
+                        leaves.entry(target).or_insert(leaf::LeafVtableEntry { end, table, writer,
+                            method_slots: Vec::new(), method_slots_truncated: false });
                     }
                     row.evidence.writers.push(writer);
                     profile.writer_witnesses += 1;

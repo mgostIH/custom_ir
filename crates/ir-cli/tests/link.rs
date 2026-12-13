@@ -619,6 +619,25 @@ fn dispatch_dll() -> Vec<u8> {
     image.build()
 }
 
+#[test]
+fn restricted_pe_layout_still_requires_relocated_words() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let (dll, archive) = (scratch.path("dispatch.dll"), scratch.path("restricted.index"));
+    let mut bytes = dispatch_dll();
+    let head = [LIBRARY_BASE + 0x1060, 0, LIBRARY_BASE + 0x1070].map(u64::to_le_bytes).concat();
+    let table = bytes.windows(head.len()).position(|w| w == head).expect("rdata table");
+    bytes[table + 8..table + 16].copy_from_slice(&(LIBRARY_BASE + 0x1070).to_le_bytes());
+    fs::write(&dll, bytes)?;
+    custom_ir(&["pe", &dll, "--index-all", "--max-functions", "64", "--index-out", &archive]);
+    let index = read(&archive)?;
+    for rva in [0x1000, 0x1060, 0x1070] {
+        let f = index.functions.iter().find(|f| f.entry.1 == LIBRARY_BASE + rva).expect("catalogued");
+        assert!(f.failure.is_none());
+        assert!(f.receiver_stamps.is_empty() && f.method_slots.is_empty());
+    }
+    Ok(())
+}
+
 fn dispatch_host() -> Vec<u8> {
     fn rip(code: &mut Vec<u8>, start: i32, opcode: &[u8], target: i32) {
         code.extend(opcode);

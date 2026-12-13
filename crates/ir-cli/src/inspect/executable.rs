@@ -256,7 +256,7 @@ struct Loaded<'a> {
     dispatch_data: Vec<(u64, u64)>,
     data_ranges: &'a [(u64, u64)],
     initial_data: Vec<(u64, &'a [u8])>,
-    leaf_loader: Option<&'a pe::Executable>,
+    leaf_loader: Option<(&'a pe::Executable, bool)>,
     local_tables: Option<ir_analysis::discover::LocalTables<'a>>,
 }
 
@@ -409,7 +409,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,
                 local_tables: None,
-                leaf_loader: leaf_enabled.then_some(&image), rtti_truncated,
+                leaf_loader: Some((&image, leaf_enabled)), rtti_truncated,
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
             }, |root, at| {
                 if specializing {
@@ -461,9 +461,10 @@ fn run_loaded(
     if options.index.index_out.is_some() {
         let label = |&at: &Address| (at, names.get(&at).cloned().unwrap_or_else(|| format!("{:#x}", at.pc)));
         let roots = if selected.is_empty() { starts.iter().map(label).collect() } else { selected.iter().map(label).collect() };
-        let word = |slot| leaf_loader?.table_word(slot);
-        let leaf_end = |entry| leaf_loader?.leaf_end(entry);
-        let leaf_vtables = leaf_loader.map(|_| ir_index::whole::LeafVtables { word: &word, leaf_end: &leaf_end });
+        // Even a restricted catalog must check PE fixups at every word.
+        let word = |slot| leaf_loader?.0.table_word(slot);
+        let leaf_end = |entry| leaf_loader?.0.leaf_end(entry);
+        let leaf_vtables = leaf_loader.map(|(_, discover)| (ir_index::whole::LeafVtables { word: &word, leaf_end: &leaf_end }, discover));
         return super::index::build(out, options, super::index::Input {
             target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs,
             decode_admission,

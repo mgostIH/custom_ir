@@ -108,6 +108,9 @@ pub struct Store {
     /// establishes a value for a reload through an escaped address.
     pub local: Option<Interval>,
     pub value: Option<Path>,
+    /// A narrow ABI pointer word stored from a constant. Not a full-width
+    /// register value and therefore never a forwarding or alias proof.
+    pub pointer_word: Option<u64>,
     pub access: Access,
     pub source: Option<Address>,
 }
@@ -645,6 +648,20 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 && (address.is_some() || matches!(inst.args[1], Operand::Imm(_))) {
                 slice.operand(&inst.args[1], id, 24, false)
             } else { None };
+            let pointer_word = match abi.pointer_displacement {
+                arch_common::PointerDisplacement::SignExtended(word) if access.width == word => {
+                    let raw = match &inst.args[1] {
+                        Operand::Imm(bits) => Some(bits.low_u64()),
+                        operand => trace.defining(operand).and_then(|op| match (&op.op, op.args.as_slice()) {
+                            (Op::Trunc(_) | Op::Extract { lo: 0, .. }, [Operand::Imm(bits)]) => Some(bits.low_u64()),
+                            _ => None,
+                        }),
+                    };
+                    let shift = 64 - word.bits();
+                    raw.map(|v| (((v << shift) as i64) >> shift) as u64)
+                }
+                arch_common::PointerDisplacement::Native | arch_common::PointerDisplacement::SignExtended(_) => None,
+            };
             if matches!(address, Some(Path { base: Base::Static(_), .. }))
                 && let Some(read) = trace.defining(&inst.args[1])
                 && let Op::ReadMem(src) = read.op && src.width == access.width && src.endian == access.endian
@@ -663,7 +680,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             });
             let local = interval.filter(|&r| Stack::frame_region(abi, r) && region == Some(Err(Blocker::UnknownStackExtent)));
             out.assumes_private_frame |= local.is_some();
-            block.stores.push(Store { index, address, address_loss, local, value, access, source });
+            block.stores.push(Store { index, address, address_loss, local, value, pointer_word, access, source });
         }
         if matches!(b.term, Term::IndirectJump { .. })
             && let Some(bundle) = sources.get(&Site::Term(id))

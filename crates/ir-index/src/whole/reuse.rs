@@ -188,7 +188,7 @@ impl SccRecord {
                 || s.evidence.writers.iter().any(|w| w.conditions.fresh_unaliased)) {
                 return Err(format!("post-join freshness in component {}", self.digest));
             }
-            if !member.row.receiver_stamps.is_empty() || !member.row.method_slots.is_empty() {
+            if !member.row.receiver_stamps.is_empty() || !member.row.method_slots.is_empty() || member.row.method_slots_truncated {
                 return Err(format!("post-join receiver stamps or method slots in component {}", self.digest));
             }
             member.row.validate_out_writes()?;

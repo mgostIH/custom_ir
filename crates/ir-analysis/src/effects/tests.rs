@@ -232,6 +232,7 @@ fn access(n: u64) -> ParameterAccess {
         region: Location::new(RegionBase::Register(RegId(0)), Width::B32)
             .shift(i64::try_from(n).expect("small offset")).region(Width::B32, None),
         leaf: LeafAccess {
+            field: Some((0, n as i64)),
             function: Address { context: ContextId(0), pc: 0x1000 },
             site: (0, 0),
             source: None,
@@ -243,26 +244,27 @@ fn access(n: u64) -> ParameterAccess {
 
 #[test]
 fn imported_parameter_accesses_are_capped_by_distance_then_order() {
+    let path = |hops| vec![(access(0).leaf.function, None); hops].into_boxed_slice();
     let total = PROPAGATED_PARAMETER_ACCESSES as u64 + 40;
     // Distances descend with the key, so key order alone would keep the farthest.
     let accesses: BTreeMap<_, _> = (0..total)
-        .map(|n| (access(n), u8::try_from((total - 1 - n) % 8).expect("bounded distance")))
+        .map(|n| (access(n), path(((total - 1 - n) % 8) as usize)))
         .collect();
     let effects = Effects { parameter_accesses: accesses.clone(), ..Effects::default() };
     let imported = effects.for_import();
     assert_eq!(imported.parameter_accesses.len(), PROPAGATED_PARAMETER_ACCESSES);
     assert!(!imported.unknown_memory_read && !imported.unknown_memory_write);
     assert!(imported.parameter_accesses_truncated, "the export cap omits witnesses");
-    let worst_kept = imported.parameter_accesses.values().max().copied().expect("nonempty");
-    for (access, distance) in &accesses {
-        if *distance < worst_kept {
-            assert_eq!(imported.parameter_accesses.get(access), Some(distance), "closer witness dropped");
+    let worst_kept = imported.parameter_accesses.values().map(|p| p.len()).max().expect("nonempty");
+    for (access, path) in &accesses {
+        if path.len() < worst_kept {
+            assert_eq!(imported.parameter_accesses.get(access), Some(path), "closer witness dropped");
         }
     }
     // Deterministic and idempotent on an already bounded summary.
     let again = Effects { parameter_accesses: accesses, ..Effects::default() }.for_import();
     assert_eq!(again.parameter_accesses, imported.parameter_accesses);
-    let small: BTreeMap<_, _> = (0..4).map(|n| (access(n), 3)).collect();
+    let small: BTreeMap<_, _> = (0..4).map(|n| (access(n), path(3))).collect();
     let kept = Effects { parameter_accesses: small.clone(), ..Effects::default() }.for_import();
     assert_eq!(kept.parameter_accesses, small);
     assert!(!kept.parameter_accesses_truncated);

@@ -18,6 +18,8 @@ pub struct LeafAccess {
     pub source: Option<Address>,
     pub width: Width,
     pub write: bool,
+    /// Original fixed ABI lane, before any forwarding or grounding.
+    pub field: Option<(u16, i64)>,
 }
 
 /// One access relative to the entry value of an argument register, with the
@@ -29,10 +31,13 @@ pub struct ParameterAccess {
     pub(super) leaf: LeafAccess,
 }
 
+/// Shortest recorded forwarding chain: (callee, call PC when sourced).
+pub type AccessPath = Box<[(Address, Option<Address>)]>;
+
 /// A callee's parameter-relative access placed at a direct call site of the
 /// caller: the region's base is a global address or a loaded pointer cell.
 /// It witnesses a call path to the leaf operation, not a local access.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct GroundedAccess {
     pub region: MemoryRegion,
     /// The constant address the caller passed (or the zero-index address of the
@@ -42,6 +47,8 @@ pub struct GroundedAccess {
     pub block: BlockId,
     pub callee: Address,
     pub leaf: LeafAccess,
+    /// Calls after the grounding call, ending at the leaf.
+    pub tail: AccessPath,
 }
 
 /// One memory operation of a function's own body whose address the region
@@ -129,7 +136,7 @@ pub struct RegionEffects {
     pub effects: BTreeMap<Address, Effects>,
     /// Local observations withheld from the interprocedural walk. Never
     /// export these: an opaque transfer prohibits delegating this summary.
-    pub(super) withheld_sites: BTreeMap<Address, BTreeMap<ParameterAccess, u8>>,
+    pub(super) withheld_sites: BTreeMap<Address, BTreeMap<ParameterAccess, AccessPath>>,
     pub globals: Globals,
     pub delegated: BTreeMap<Address, BTreeSet<GroundedAccess>>,
     /// Functions whose delegated evidence is a deterministic subset, and why.
@@ -148,7 +155,7 @@ impl RegionEffects {
     /// excluding projected witnesses from any other function or call depth.
     pub fn local_parameter_accesses(&self, owner: Address) -> impl Iterator<Item = (&MemoryRegion, &LeafAccess)> {
         self.withheld_sites.get(&owner).unwrap_or_else(|| &self.effects[&owner].parameter_accesses)
-            .iter().filter_map(|(access, &distance)| (distance == 0).then_some((&access.region, &access.leaf)))
+            .iter().filter_map(|(access, path)| path.is_empty().then_some((&access.region, &access.leaf)))
     }
 }
 
@@ -473,8 +480,8 @@ pub struct Effects {
     /// Not populated from transitive effects or inferred pointee types.
     pub exact_values: BTreeMap<ValueId, u64>,
     // Site-bearing proofs, separate from the may-region lattice and its widening.
-    // Values are the shortest known simple forwarding distances to the leaf.
-    pub parameter_accesses: BTreeMap<ParameterAccess, u8>,
+    // Keep one shortest simple forwarding path per location, not all paths.
+    pub parameter_accesses: BTreeMap<ParameterAccess, AccessPath>,
     /// `parameter_accesses` omits witnesses: a delegated walk stopped at its
     /// dedicated budget here or in an observed callee, or the export cap applied.
     pub parameter_accesses_truncated: bool,
@@ -773,12 +780,12 @@ fn exported(regions: BTreeSet<MemoryRegion>) -> (BTreeSet<MemoryRegion>, bool) {
     }
 }
 
-fn bounded_parameter_accesses(accesses: BTreeMap<ParameterAccess, u8>) -> BTreeMap<ParameterAccess, u8> {
+fn bounded_parameter_accesses(accesses: BTreeMap<ParameterAccess, AccessPath>) -> BTreeMap<ParameterAccess, AccessPath> {
     if accesses.len() <= PROPAGATED_PARAMETER_ACCESSES {
         return accesses;
     }
     let mut ranked: Vec<_> = accesses.into_iter().collect();
-    ranked.sort_unstable_by_key(|&(access, distance)| (distance, access));
+    ranked.sort_unstable_by_key(|(access, path)| (path.len(), *access));
     ranked.truncate(PROPAGATED_PARAMETER_ACCESSES);
     ranked.into_iter().collect()
 }

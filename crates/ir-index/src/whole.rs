@@ -1320,6 +1320,9 @@ pub struct BuildOptions<'a> {
     /// Recover structural leaf vtables after executable analysis, never as
     /// semantic callees in the catalog.
     pub leaf_vtables: Option<LeafVtables<'a>>,
+    /// Loader word admission applies to restricted catalogs and leaf passes
+    /// too, independently of whether discovering new roots is permitted.
+    pub layout_loader: Option<LeafVtables<'a>>,
 }
 
 /// A [`Discover`] callback in [`BuildOptions`].
@@ -1507,7 +1510,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, data_ranges, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, data_ranges, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
     let mut arg_registers: Vec<_> = abi.all_arg_registers().collect();
     arg_registers.sort_unstable();
     arg_registers.dedup();
@@ -1566,6 +1569,7 @@ fn build_once(
     }
     // A mapped image without any initialized writable bytes is still an
     // image. Don't fall back to the unscoped field join for its BSS.
+    let coverage = all_image_roots;
     let initial_data = (!initial_data.is_empty() || all_image_roots.is_some()).then_some(&initial_data);
     let all_image_roots = all_image_roots == Some(true);
     // The registry needs every body, even in a writable-only image.
@@ -1789,7 +1793,7 @@ fn build_once(
         Some(fingerprint) => {
             use std::fmt::Write as _;
             let contract = reuse::hex_sha1(format!(
-                "arch-host-observer-v3/projected-call-footprint-v1/flow-v1/param-fields-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?}\n\
+                "arch-host-observer-v3/projected-call-footprint-v1/flow-v2/param-fields-v2\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
                  {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,
@@ -1798,9 +1802,11 @@ fn build_once(
             // These inputs are shared by all regions. Hash the normalized
             // byte ranges that analysis actually sees, not the caller's ordering.
             let mut evidence = format!("{addresses:?}\n{rejected_seeds:?}\n{trampolines:?}\n{}", leaf_vtables.is_some()).into_bytes();
+            evidence.push(u8::from(layout_loader.is_some()));
             serde_json::to_writer(&mut evidence, &(data_ranges, object_bases.filter(|bases| !bases.is_empty()), linked_tables))
                 .map_err(|e| e.to_string())?;
             for ranges in [image, initial_data] {
+                evidence.push(u8::from(ranges.is_some()));
                 let ranges = ranges.map_or(&[][..], ReadOnlyImage::ranges);
                 evidence.extend((ranges.len() as u64).to_le_bytes());
                 for &(base, bytes) in ranges {
@@ -2663,7 +2669,7 @@ fn build_once(
         for (owner, store) in joined.records.values().flatten().filter_map(crate::IndirectRecord::fresh_writer) {
             catalog[indices[&owner.into()]].wire.fresh_stores.push(store);
         }
-        codeptr::flow::record_layouts(&mut catalog, &joined, abi, image, leaf_vtables.is_some(), &indices);
+        codeptr::flow::record_layouts(&mut catalog, &mut joined, abi, image, &options, &indices);
     }
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without

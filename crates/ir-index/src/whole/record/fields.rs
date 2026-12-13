@@ -5,23 +5,22 @@ use crate::{FieldGuard, ParamField, MAX_FIELD_GUARDS, MAX_PARAM_FIELDS};
 use ir_core::ast::{Binary, Inst, Operand, Unary};
 
 pub(super) fn collect(f: &Function, summary: &RegionEffects, entry: Address, abi: &Abi<'_>, inputs: &[u16],
-    hint: impl Fn(Site) -> Option<crate::FieldType>) -> Vec<ParamField> {
+    hint: impl Fn(Site) -> Option<crate::FieldType>) -> (Vec<ParamField>, bool) {
+    let mut truncated = false;
     let mut fields = Vec::new();
     let effects = &summary.effects[&entry];
-    for (region, leaf) in summary.local_parameter_accesses(entry) {
-        let RegionBase::Register(reg) = region.base else { continue };
-        if !abi.is_arg_register(reg) || region.stride.is_some()
-            || inputs.binary_search(&reg.0).is_err() { continue; }
-        let Some(offset) = region.arithmetic.object_offset(region.offset) else { continue };
+    for (_, leaf) in summary.local_parameter_accesses(entry) {
+        let Some((register, offset)) = leaf.field else { continue };
+        if !abi.is_arg_register(RegId(register)) || inputs.binary_search(&register).is_err() { continue; }
+        if fields.len() == MAX_PARAM_FIELDS { truncated = true; break; }
         let site = Site::Inst(BlockId(leaf.site.0), leaf.site.1 as usize);
-        fields.push(ParamField { site: leaf.site, register: reg.0, offset, width: leaf.width.bits(),
+        fields.push(ParamField { site: leaf.site, register, offset, width: leaf.width.bits(),
             write: leaf.write, source: leaf.source.map(Into::into), type_hint: hint(site),
             guarded: effects.guarded_sites.contains(&site), guards: Vec::new() });
-        if fields.len() == MAX_PARAM_FIELDS { break; }
     }
     fields.sort_unstable();
     fields.dedup();
-    if fields.is_empty() || !f.blocks.iter().any(|b| matches!(b.term, Term::BranchIf { .. })) { return fields; }
+    if fields.is_empty() || !f.blocks.iter().any(|b| matches!(b.term, Term::BranchIf { .. })) { return (fields, truncated); }
     let mut parents = vec![None; f.blocks.len()];
     for (i, b) in f.blocks.iter().enumerate() {
         for edge in b.term.edges() {
@@ -29,7 +28,7 @@ pub(super) fn collect(f: &Function, summary: &RegionEffects, entry: Address, abi
             *parent = Some(if parent.is_some() { usize::MAX } else { i });
         }
     }
-    if parents[0].is_some() { return fields; }
+    if parents[0].is_some() { return (fields, truncated); }
     let mut budget = 32_768usize;
     for group in fields.chunk_by_mut(|a, b| a.site.0 == b.site.0) {
         if budget == 0 { break; }
@@ -40,7 +39,7 @@ pub(super) fn collect(f: &Function, summary: &RegionEffects, entry: Address, abi
             if guards.iter().all(|g| g.register != field.register) { field.guards.clone_from(&guards); }
         }
     }
-    fields
+    (fields, truncated)
 }
 
 fn route(f: &Function, parents: &[Option<usize>], mut child: usize, budget: &mut usize) -> Option<Vec<FieldGuard>> {
@@ -125,7 +124,8 @@ impl<'a> Slice<'a, '_> {
                 (Op::ReadReg(reg, bits), []) if bits.bits() >= width => {
                     while self.has_instruction()? {
                         let op = &self.previous()?.op;
-                        if matches!(op, Op::WriteReg(dst, _) if dst == reg) || matches!(op, Op::Trap(_)) { return None; }
+                        if matches!(op, Op::WriteReg(dst, _) if dst == reg)
+                            || MemoryContract::Normal.register_effect(op) == RegisterEffect::Clobber { return None; }
                     }
                     break reg.0;
                 }
@@ -134,4 +134,27 @@ impl<'a> Slice<'a, '_> {
         };
         Some(FieldGuard { block, register, width, equal, value })
     }
+}
+
+#[test]
+fn entry_selector_does_not_cross_host_clobbers() -> Result<(), String> {
+    for clobber in ["", "barrier[23]", "device_write[9, bv8] 0:bv8"] {
+        let f = ir_core::text::parse(&format!("fn @dispatch() -> () {{
+            entry:
+              %p: bv32 = read_reg[0, bv32]
+              {clobber}
+              %s: bv32 = read_reg[1, bv32]
+              %c: bv1 = eq %s, 7:bv32
+              br_if %c, store, done
+            store:
+              write_mem[bv8, le, align=1] %p, 1:bv8
+              ret
+            done:
+              ret
+        }}"))?;
+        let mut budget = 100;
+        let guard = route(&f, &[None, Some(0), Some(0)], 1, &mut budget);
+        assert_eq!(guard.is_some(), clobber.is_empty(), "{clobber}");
+    }
+    Ok(())
 }

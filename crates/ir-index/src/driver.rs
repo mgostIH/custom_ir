@@ -111,6 +111,7 @@ macro_rules! query_usage {
         --callers TARGET | --callees TARGET | --function TARGET\n      \
         --xrefs TARGET | --refs-from FUNC | --call-sites TARGET\n      \
         --field-accesses SELECTOR [--offset +0xN] [--reads-only|--writes-only]\n      \
+        --field-writers SELECTOR [--offset +0xN]  Shorthand for --field-accesses with --writes-only\n      \
         --layout SELECTOR          Observed fields of a global, table, or function (optional :rN input)\n      \
         --touches LANDMARK [--touches LANDMARK ...] [--hops N]  Intersect direct callers (default 2)\n      \
         LANDMARK: global, range, function, or SELECTOR+0xN; --trace filters observed entry PCs\n      \
@@ -474,12 +475,19 @@ impl IndexOptions {
                     result.queries.push((flag.into(), count));
                 }
                 "--who-touches" | "--global-struct" | "--callers" | "--callees"
-                | "--field-accesses" | "--layout"
+                | "--field-accesses" | "--field-writers" | "--layout"
                 | "--find" | "--function" | "--address" | "--transitive-effects" | "--explain-unknown"
                 | "--xrefs" | "--refs-from" | "--call-sites" => {
                     let query = value()?
                         .into_string()
                         .map_err(|_| format!("{flag} requires UTF-8"))?;
+                    let flag = if flag == "--field-writers" {
+                        if result.witnesses.direction != Direction::Any {
+                            return Err("--field-writers already specifies --writes-only".into());
+                        }
+                        result.witnesses.direction = Direction::Writes;
+                        "--field-accesses"
+                    } else { flag };
                     result.queries.push((flag.into(), Some(query)));
                 }
                 "--include-local" => {

@@ -2894,7 +2894,8 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
     index.write(File::create(&source).expect("archive")).expect("write fixture");
     cli_output(&["query", path, "--write-query-cache", qidx]);
     fs::write(&trace, json!({"trace_version":1,"image_sha1":digest,"module_base":4096,
-        "records":[{"kind":"hit","rva":"0x5000","count":1}]}).to_string()).expect("trace");
+        "records":[{"kind":"hit","rva":"0x5000","count":1},
+            {"kind":"observation","entry_rva":"0x3000","site_rva":"0x3008","reg_ranges":{"r0":[0,1]},"non_null_regs":[]}]}).to_string()).expect("trace");
     let landmarks = ["0x04000131", "0x9000..=0x9001", "Input", "0x7000+0x4", "State"];
     let flags: Vec<_> = landmarks.iter().flat_map(|&s| ["--touches", s]).collect();
     let candidates = |opts: &[&str]| {
@@ -2905,6 +2906,9 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
     assert_eq!(all.as_array().expect("intersection").len(), 2);
     assert_eq!(all[0]["entry"], json!(pc(0x3000)));
     assert_eq!(all[0]["witnesses"][3]["evidence"], "via-dispatcher");
+    assert_eq!(all[0]["witnesses"][3]["distance"], 1);
+    assert_eq!(all[0]["witnesses"][3]["calls"], json!([pc(0x3010)]));
+    assert_eq!(all[1]["witnesses"][3]["path"], json!([pc(0x5000), pc(0x3000), pc(0x2000)]));
     assert_eq!(all[1]["witnesses"][0]["path"], json!([pc(0x5000), pc(0x3000), pc(0x4000)]));
     assert_eq!(all[1]["witnesses"][0]["calls"], json!([pc(0x5010), pc(0x3020)]));
     assert_eq!(candidates(&["--hops", "0"]), json!([]));
@@ -2915,6 +2919,10 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
         let mut args = vec!["--index", path, "--trace", capture];
         if cached { args.extend(["--cache", qidx]); }
         let mut client = Client::start(&args);
+        client.raw(br#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"query_touches","arguments":{"landmarks":["Input"],"hops":17,"h\u006fps":1}}}"#);
+        let duplicate = client.receive();
+        assert_eq!(duplicate["id"], 77);
+        assert_eq!(duplicate["error"]["code"], -32602);
         for format in ["json", "text"] {
             let compare = |client: &mut Client, tool, mut request: Value, flags: &[&str]| {
                 request["format"] = json!(format);
@@ -2925,6 +2933,8 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
             let accesses = compare(&mut client, "query_field_accesses",
                 json!({"selector":"Construct","offset":"+0x4","writes_only":true}),
                 &["--field-accesses","Construct","--offset","+0x4","--writes-only"]);
+            compare(&mut client, "query_field_accesses", json!({"selector":"Construct","offset":"+0x4","writes_only":true}),
+                &["--field-writers","Construct","--offset","+0x4"]);
             let layout = compare(&mut client, "query_layout", json!({"selector":"0x7000"}), &["--layout","0x7000"]);
             let cell = compare(&mut client, "query_layout", json!({"selector":"0x9200"}), &["--layout","0x9200"]);
             compare(&mut client, "query_touches", json!({"landmarks":landmarks,"hops":2}), &[&flags[..], &["--hops","2"]].concat());
