@@ -111,8 +111,21 @@ fn unsupported_status_expression_cannot_disable_validity_checks() {
           %zf:bv1 = read_reg[20, bv1]
           ret
     }").expect("inline status expression");
-    let result = fixture.eval(&["--entry","0x401370","--ir",text(&path),"--input","0=0"]);
-    assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains("undefined x86 status"));
+    let report = fixture.checked(&["--entry","0x401370","--ir",text(&path),"--input","0=0"]);
+    assert_eq!(report["verdict"]["kind"], "Trapped", "{report}");
+    assert_eq!(report["verdict"]["reason"], "Unimplemented", "{report}");
+}
+
+#[test]
+fn zero_count_shift_executes_without_hitting_untaken_undefined_flag_select() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    // mov eax, 7; shl eax, cl; ret
+    bytes[0x1370..0x1378].copy_from_slice(&[0xb8, 0x07, 0x00, 0x00, 0x00, 0xd3, 0xe0, 0xc3]);
+    fs::write(&fixture.elf, bytes).expect("write shift fixture");
+    let report = fixture.checked(&["--entry", "0x401370", "--reg", "rcx=0"]);
+    assert_eq!(report["verdict"]["kind"], "Returned", "{report}");
+    assert_eq!(report["final_regs"]["rax"], "0x7", "{report}");
 }
 
 #[test]
