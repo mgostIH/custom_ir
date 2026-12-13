@@ -648,9 +648,19 @@ impl BoundImage<'_, '_> {
                         Image::Pe(image) => image.decode_scoped(root, at, &lifter),
                         Image::Real { .. } | Image::N64 { .. } => unreachable!(),
                     }, |_, _| Err("instruction overlaps unverified loader bytes".into()))?;
-                    if let Some(unit) = &mut unit { crate::eval_lift::prepare_x86(unit)?; }
+                    if let Some(unit) = &mut unit {
+                        crate::audit::mark_div_zero_guards(unit);
+                        crate::eval_lift::prepare_x86(unit)?;
+                    }
                     Ok(unit)
                 }, use_subject);
+        }
+        if let Image::N64 { image, .. } = self.image {
+            let root = crate::n64::check_loaded_root_with_hook(
+                image, &root, self.project_data, options.source.aligned(), discovery_limits(true), false,
+                Some(crate::audit::mark_div_zero_guards),
+            )?;
+            return with_n64_subject(&options, root, use_subject);
         }
         self.prepare_subject(&options, false, use_subject)
     }

@@ -3,8 +3,14 @@
 use std::{collections::{BTreeMap, BTreeSet}, io::Write};
 
 use ir_analysis::Pc;
-use ir_core::{ast::{Binary, BlockId, Op, Term}, provenance::{Address, Site}};
+use ir_core::{
+    ast::{Binary, Binding, Block, BlockId, Edge, Inst, Op, Operand, Term, ValueId, Width},
+    provenance::{Address, Site},
+};
 use ir_index::{WorkspaceSession, audit::{blast_radius, outlier_callers, rom_table_candidates}};
+
+const AUDIT_DIV0_UDIV: u32 = 0x4155_4430;
+const AUDIT_DIV0_SDIV: u32 = 0x4155_4431;
 use ir_sat::{check::{Cmp, Rhs, Scope, Verdict}, path::{Limits, SolverBudget}, prune};
 use serde::{Deserialize, Serialize};
 
@@ -244,10 +250,11 @@ impl Request {
                 let index = session.report_snapshot()?;
                 let report = blast_radius(index, entry, site, range, limit)?;
                 if self.format == TextFormat::Json { return json(out, self.mode, &report); }
-                writeln!(out, "Function {} ({}): writes {} (bounded {}, unbounded {}, unlisted {}, delegation_truncated={}); overlapped globals: {} (showing {})",
+                writeln!(out, "Function {} ({}): writes {} (bounded {}, unbounded {}, unlisted {}, delegation_truncated={}); overlapped globals: {} (showing {}){}",
                     report.function, report.function_name, report.writes_considered, report.bounded_writes,
                     report.unbounded_writes, report.unlisted_writes, report.delegation_truncated,
-                    report.overlap_count, report.overlaps.len()).map_err(|e| e.to_string())?;
+                    report.overlap_count, report.overlaps.len(),
+                    if report.work_truncated { " [work cap reached]" } else { "" }).map_err(|e| e.to_string())?;
                 for ov in report.overlaps {
                     write!(out, "  global {:#x}", ov.global_base).map_err(|e| e.to_string())?;
                     if let Some(name) = &ov.global_name { write!(out, " ({name})").map_err(|e| e.to_string())?; }
@@ -357,7 +364,14 @@ fn rom_tables(
     let mut report = RomTableReport { max_oob_indices, ..Default::default() };
     for c in candidates {
         let ptr_bytes = usize::from(c.ptr_bits / 8);
-        if image.image.read_readonly_word(c.table_base, ptr_bytes, c.big_endian).is_none() {
+        let first_probe = match c.in_bounds_range {
+            Some((lo, _)) => match lo.checked_mul(c.stride).and_then(|off| c.table_base.checked_add(off)) {
+                Some(addr) => addr,
+                None => continue,
+            },
+            None => c.table_base,
+        };
+        if image.image.read_readonly_word(first_probe, ptr_bytes, c.big_endian).is_none() {
             continue;
         }
         let Some(bounds @ (_, hi)) = c.in_bounds_range else {
@@ -375,7 +389,7 @@ fn rom_tables(
             let Some(entry_addr) = idx.checked_mul(c.stride).and_then(|off| c.table_base.checked_add(off)) else { break; };
             let Some(raw_word) = image.image.read_readonly_word(entry_addr, ptr_bytes, c.big_endian) else { break; };
             report.entries_checked += 1;
-            let Some(decoded) = image.image.decode_code_target(raw_word, c.ptr_bits) else { continue; };
+            let Some(decoded) = image.image.decode_code_target(raw_word, c.ptr_bits, c.site_pc, c.function.0) else { continue; };
             if let Some(region) = image.image.writable_ram_region(decoded.pc) {
                 report.ram_target_count += 1;
                 if report.ram_targets.len() < limit {
@@ -429,10 +443,10 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
                 }
             }
             let div_sites = ordered_divisions(scope.function(), &subject.provenance, policy.sites, &mut report);
-            for (pc, at, idx, op_name) in div_sites {
+            for (pc, at, idx, op_name, marked_div0) in div_sites {
                 if exhausted() { report.omitted_divisions += 1; continue; }
                 report.checked_divisions += 1;
-                let verdict = if op_name == "div_trap" {
+                let verdict = if marked_div0 {
                     ir_sat::check::reach(&scope, at)?
                 } else {
                     check_division_zero(&scope, at, idx)?
@@ -513,12 +527,178 @@ fn operand_matches_divisor(
     for b in &f.blocks {
         for inst in &b.insts {
             if inst.results.iter().any(|r| r.id == div_id) {
-                return matches!(inst.op, Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::Extract { .. })
+                // Only zero-preserving extensions preserve `x == 0 <=> ext(x) == 0`.
+                return matches!(inst.op, Op::ZExt(_) | Op::SExt(_))
                     && inst.args.first().is_some_and(|a| operand_matches_divisor(f, candidate, a, depth - 1));
             }
         }
     }
     false
+}
+
+fn zero_eq_operand<'a>(f: &'a ir_core::ast::Function, cond: &'a Operand) -> Option<&'a Operand> {
+    let Operand::Value(id) = *cond else { return None; };
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if inst.results.iter().any(|r| r.id == id) {
+                return if matches!(inst.op, Op::Binary(Binary::Eq)) {
+                    match inst.args.as_slice() {
+                        [a, b] if is_zero_operand(f, b) => Some(a),
+                        [a, b] if is_zero_operand(f, a) => Some(b),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+            }
+        }
+    }
+    None
+}
+
+fn zero_ne_operand<'a>(f: &'a ir_core::ast::Function, cond: &'a Operand) -> Option<&'a Operand> {
+    let Operand::Value(id) = *cond else { return None; };
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if inst.results.iter().any(|r| r.id == id) {
+                return if matches!(inst.op, Op::Binary(Binary::Ne)) {
+                    match inst.args.as_slice() {
+                        [a, b] if is_zero_operand(f, b) => Some(a),
+                        [a, b] if is_zero_operand(f, a) => Some(b),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+            }
+        }
+    }
+    None
+}
+
+fn or_zero_eq_subcond(f: &ir_core::ast::Function, cond: &Operand, divisor: &Operand) -> Option<Operand> {
+    let Operand::Value(id) = *cond else { return None; };
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if inst.results.iter().any(|r| r.id == id) && matches!(inst.op, Op::Binary(Binary::Or)) {
+                for arg in &inst.args {
+                    if let Some(raw) = zero_eq_operand(f, arg) && operand_matches_divisor(f, raw, divisor, 3) {
+                        return Some(arg.clone());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn marked_div0_op(b: &Block) -> Option<(usize, &'static str)> {
+    b.insts.iter().enumerate().find_map(|(i, inst)| {
+        if inst.op == Op::ReadInput(AUDIT_DIV0_UDIV, Width::B8) { Some((i, "udiv")) }
+        else if inst.op == Op::ReadInput(AUDIT_DIV0_SDIV, Width::B8) { Some((i, "sdiv")) }
+        else { None }
+    })
+}
+
+/// Tag the exact zero-divisor guard arm in a freshly lifted instruction unit before
+/// cleanup can fold constant-zero divisions or merge them with quotient-overflow traps.
+pub(crate) fn mark_div_zero_guards(unit: &mut arch_common::Lifted) {
+    let has_div = unit.function.blocks.iter().flat_map(|b| &b.insts)
+        .any(|i| matches!(i.op, Op::Binary(Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem)));
+    if !has_div { return; }
+    let mut next_id = unit.function.params.iter()
+        .chain(unit.function.blocks.iter().flat_map(|b| b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))))
+        .map(|r| r.id.0).max().unwrap_or(0).saturating_add(1);
+
+    enum Action {
+        Prepend { alt: BlockId, tag: u32, src: Option<std::sync::Arc<[ir_core::provenance::SourceInst]>> },
+        SplitMipsSigned { pred: BlockId, alt: BlockId, zero_cond: Operand, tag: u32, src: Option<std::sync::Arc<[ir_core::provenance::SourceInst]>> },
+    }
+    let mut actions = Vec::new();
+    let mut handled_preds = BTreeSet::new();
+    let f = &unit.function;
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let at = BlockId(bi as u32);
+        let Some((div_idx, signed, divisor)) = b.insts.iter().enumerate().find_map(|(ii, i)| {
+            if matches!(i.op, Op::Binary(Binary::UDiv | Binary::URem)) { Some((ii, false, &i.args[1])) }
+            else if matches!(i.op, Op::Binary(Binary::SDiv | Binary::SRem)) { Some((ii, true, &i.args[1])) }
+            else { None }
+        }) else { continue; };
+        let tag = if signed { AUDIT_DIV0_SDIV } else { AUDIT_DIV0_UDIV };
+        for (pi, pb) in f.blocks.iter().enumerate() {
+            let pred = BlockId(pi as u32);
+            let Term::BranchIf { cond, yes, no } = &pb.term else { continue; };
+            let src = unit.provenance.get(&Site::Inst(at, div_idx))
+                .or_else(|| unit.provenance.get(&Site::Term(pred)))
+                .or_else(|| unit.provenance.get(&Site::Term(at)))
+                .cloned();
+            if yes.block == at && is_zero_div_trap_block(&f.blocks[no.block.0 as usize])
+                && zero_ne_operand(f, cond).is_some_and(|raw| operand_matches_divisor(f, raw, divisor, 3))
+                && handled_preds.insert(pred)
+            {
+                actions.push(Action::Prepend { alt: no.block, tag, src });
+                break;
+            }
+            if no.block == at && is_zero_div_trap_block(&f.blocks[yes.block.0 as usize]) {
+                if zero_eq_operand(f, cond).is_some_and(|raw| operand_matches_divisor(f, raw, divisor, 3))
+                    && handled_preds.insert(pred)
+                {
+                    actions.push(Action::Prepend { alt: yes.block, tag, src });
+                    break;
+                }
+                if f.blocks[yes.block.0 as usize].params.is_empty()
+                    && let Some(zero_cond) = or_zero_eq_subcond(f, cond, divisor)
+                    && handled_preds.insert(pred)
+                {
+                    actions.push(Action::SplitMipsSigned { pred, alt: yes.block, zero_cond, tag, src });
+                    break;
+                }
+            }
+        }
+    }
+
+    for action in actions {
+        let marker = Inst {
+            results: vec![Binding { id: ValueId(next_id), width: Width::B8 }],
+            op: Op::ReadInput(match &action { Action::Prepend { tag, .. } | Action::SplitMipsSigned { tag, .. } => *tag }, Width::B8),
+            args: Vec::new(),
+        };
+        next_id = next_id.saturating_add(1);
+        match action {
+            Action::Prepend { alt, src, .. } => {
+                let len = unit.function.blocks[alt.0 as usize].insts.len();
+                for i in (0..len).rev() {
+                    if let Some(bundle) = unit.provenance.remove(&Site::Inst(alt, i)) {
+                        unit.provenance.insert(Site::Inst(alt, i + 1), bundle);
+                    }
+                }
+                unit.function.blocks[alt.0 as usize].insts.insert(0, marker);
+                if let Some(bundle) = src { unit.provenance.insert(Site::Inst(alt, 0), bundle); }
+            }
+            Action::SplitMipsSigned { pred, alt, zero_cond, src, .. } => {
+                let mark_bb = BlockId(unit.function.blocks.len() as u32);
+                unit.function.blocks.push(Block {
+                    params: Vec::new(),
+                    insts: vec![marker],
+                    term: Term::Jump(Edge { block: alt, args: Vec::new() }),
+                });
+                if let Some(bundle) = src { unit.provenance.insert(Site::Inst(mark_bb, 0), bundle); }
+                let split_bb = BlockId(unit.function.blocks.len() as u32);
+                unit.function.blocks.push(Block {
+                    params: Vec::new(),
+                    insts: Vec::new(),
+                    term: Term::BranchIf {
+                        cond: zero_cond,
+                        yes: Edge { block: mark_bb, args: Vec::new() },
+                        no: Edge { block: alt, args: Vec::new() },
+                    },
+                });
+                if let Term::BranchIf { yes, .. } = &mut unit.function.blocks[pred.0 as usize].term {
+                    yes.block = split_bb;
+                }
+            }
+        }
+    }
 }
 
 fn division_guard_pred<'a>(
@@ -555,9 +735,21 @@ fn check_division_zero(
 }
 
 fn ordered_divisions(f: &ir_core::ast::Function, source: &ir_core::provenance::Provenance,
-    cap: usize, report: &mut BranchReport) -> Vec<(Option<Pc>, BlockId, usize, &'static str)> {
+    cap: usize, report: &mut BranchReport) -> Vec<(Option<Pc>, BlockId, usize, &'static str, bool)> {
     let mut sites = Vec::new();
     let mut seen_pcs = BTreeSet::new();
+    // Pass 1: cause-specific zero-divisor sites preserved through cleanup.
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let at = BlockId(bi as u32);
+        if let Some((idx, op_name)) = marked_div0_op(b) {
+            let pc = source.get(&Site::Inst(at, idx))
+                .or_else(|| source.get(&Site::Term(at)))
+                .and_then(|s| s.last()).map(|i| Pc::from(i.address));
+            if let Some(p) = pc && !seen_pcs.insert(p) { continue; }
+            sites.push((pc, at, idx, op_name, true));
+        }
+    }
+    // Pass 2: fallback for unguarded/standalone IR divisions without a marked guard arm.
     for (bi, b) in f.blocks.iter().enumerate() {
         let at = BlockId(bi as u32);
         for (ii, inst) in b.insts.iter().enumerate() {
@@ -577,26 +769,11 @@ fn ordered_divisions(f: &ir_core::ast::Function, source: &ir_core::provenance::P
                 .or_else(|| division_guard_pred(f, at, &inst.args[1]).and_then(|(pred, _)| source.get(&Site::Term(pred))))
                 .or_else(|| source.get(&Site::Term(at)))
                 .and_then(|s| s.last()).map(|i| Pc::from(i.address));
-            // One machine division instruction can emit both quotient and remainder ops across split blocks.
             if let Some(p) = pc && !seen_pcs.insert(p) { continue; }
-            sites.push((pc, at, ii, op_name));
+            sites.push((pc, at, ii, op_name, false));
         }
     }
-    // Second pass: catch constant-zero divisions whose div/rem arm was pruned by cleanup, leaving a direct div-fault trap.
-    for (bi, b) in f.blocks.iter().enumerate() {
-        let at = BlockId(bi as u32);
-        let trap_idx = b.insts.iter().position(|i| matches!(i.op, Op::Trap(ir_core::ast::TrapReason::Arch(6))))
-            .or_else(|| matches!(b.term, Term::TrapExit(ir_core::ast::TrapReason::Arch(6))).then_some(b.insts.len()));
-        if let Some(ti) = trap_idx {
-            let pc = source.get(&Site::Term(at)).and_then(|s| s.last()).map(|i| Pc::from(i.address));
-            let already_seen = pc.is_some_and(|p| seen_pcs.contains(&p));
-            if !already_seen {
-                if let Some(p) = pc { seen_pcs.insert(p); }
-                sites.push((pc, at, ti, "div_trap"));
-            }
-        }
-    }
-    let key = |&(pc, at, ii, _): &(Option<Pc>, BlockId, usize, &'static str)| (pc.is_none(), pc, at, ii);
+    let key = |&(pc, at, ii, _, _): &(Option<Pc>, BlockId, usize, &'static str, bool)| (pc.is_none(), pc, at, ii);
     if sites.len() > cap {
         report.omitted_divisions += sites.len() - cap;
         sites.select_nth_unstable_by_key(cap, key);
@@ -609,7 +786,13 @@ fn ordered_divisions(f: &ir_core::ast::Function, source: &ir_core::provenance::P
 fn ordered_branches(f: &ir_core::ast::Function, source: &ir_core::provenance::Provenance,
     cap: usize, report: &mut BranchReport) -> Vec<(Option<Pc>, BlockId)> {
     let mut sites: Vec<_> = f.blocks.iter().enumerate().filter_map(|(i, b)| {
-        if !matches!(b.term, Term::BranchIf { .. }) { return None; }
+        let Term::BranchIf { yes, no, .. } = &b.term else { return None; };
+        // Exclude internal zero-divisor guard branches targeted at marked div0 blocks.
+        if marked_div0_op(&f.blocks[yes.block.0 as usize]).is_some()
+            || marked_div0_op(&f.blocks[no.block.0 as usize]).is_some()
+        {
+            return None;
+        }
         let at = BlockId(i as u32);
         let pc = source.get(&Site::Term(at)).and_then(|b| b.last()).map(|inst| Pc::from(inst.address));
         Some((pc, at))

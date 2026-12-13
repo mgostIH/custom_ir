@@ -135,6 +135,41 @@ pub struct RomTableCandidate {
     pub in_bounds_range: Option<(u64, u64)>,
 }
 
+fn matches_table_location(a: &Access, coord: u64, table_base: u64) -> Option<u64> {
+    if coord == table_base {
+        return Some(coord);
+    }
+    if let Some((lo, _)) = a.bounds
+        && lo > 0
+        && a.stride > 0
+        && lo.checked_mul(a.stride as u64).and_then(|off| coord.checked_add(off)) == Some(table_base)
+    {
+        return Some(coord);
+    }
+    None
+}
+
+fn find_matching_table_read<'a>(
+    reads: &'a [(&'a Access, u64)], table_base: u64, site_pc: Option<Pc>,
+) -> Option<(&'a Access, u64)> {
+    let mut matches = reads.iter().filter_map(|&(a, coord)| {
+        matches_table_location(a, coord, table_base).map(|base| (a, base))
+    });
+    let first = matches.next()?;
+    let rest: Vec<_> = matches.collect();
+    if rest.is_empty() {
+        return Some(first);
+    }
+    if let Some(src) = site_pc {
+        let mut by_src = std::iter::once(first).chain(rest).filter(|&(a, _)| a.source == Some(src));
+        let exact = by_src.next()?;
+        if by_src.next().is_none() {
+            return Some(exact);
+        }
+    }
+    None
+}
+
 /// Collect indexed dispatch-table candidates (`ROM[base + idx * stride]`) that carry
 /// an explicit non-slot indirect-site witness and positive stride geometry.
 /// Missing index bounds are preserved as `None` (never synthesized from target counts).
@@ -157,23 +192,16 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
         }).collect();
         for edge in &f.calls {
             if edge.kind != crate::EdgeKind::IndirectTable { continue; }
-            let matched = if let Some(table_base) = edge.location {
-                let exact = bounded_ptr_reads.iter().find(|&&(a, coord)| coord == table_base || a.base == table_base);
-                let (stride, ptr_bits, bounds) = match exact {
-                    Some(&(a, _)) => (a.stride as u64, a.width, a.bounds),
-                    None => (default_stride, default_bits, None),
-                };
-                Some((table_base, stride, ptr_bits, bounds))
-            } else {
-                let mut it = bounded_ptr_reads.iter().filter(|&&(a, _)| a.bounds.is_some());
-                it.next().filter(|_| it.next().is_none()).map(|&(a, coord)| (coord, a.stride as u64, a.width, a.bounds))
+            let Some(table_base) = edge.location else { continue; };
+            let (base, stride, ptr_bits, in_bounds_range) = match find_matching_table_read(&bounded_ptr_reads, table_base, Some(edge.source)) {
+                Some((a, coord)) => (coord, a.stride as u64, a.width, a.bounds),
+                None => (table_base, default_stride, default_bits, None),
             };
-            let Some((table_base, stride, ptr_bits, in_bounds_range)) = matched else { continue; };
             if stride == 0 { continue; }
-            let key = (table_base, f.entry, stride, ptr_bits);
+            let key = (base, f.entry, Some(edge.source), stride, ptr_bits, in_bounds_range);
             if seen.insert(key) {
                 out.push(RomTableCandidate {
-                    table_base, function: f.entry, site_pc: Some(edge.source), stride, ptr_bits,
+                    table_base: base, function: f.entry, site_pc: Some(edge.source), stride, ptr_bits,
                     big_endian: default_be, in_bounds_range,
                 });
             }
@@ -181,16 +209,14 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
         for site in f.indirect_sites.iter().flatten() {
             if site.evidence.slot.is_some() { continue; }
             let matched = if let Some(table_base) = site.location {
-                let exact = bounded_ptr_reads.iter().find(|&&(a, coord)| coord == table_base || a.base == table_base);
-                let (stride, ptr_bits, bounds) = match exact {
-                    Some(&(a, _)) => (a.stride as u64, a.width, a.bounds),
-                    None => (default_stride, default_bits, None),
+                let (base, stride, ptr_bits, bounds) = match find_matching_table_read(&bounded_ptr_reads, table_base, site.source) {
+                    Some((a, coord)) => (coord, a.stride as u64, a.width, a.bounds),
+                    None => (table_base, default_stride, default_bits, None),
                 };
-                Some((table_base, stride, ptr_bits, bounds))
+                Some((base, stride, ptr_bits, bounds))
             } else if site.origin == crate::SiteOrigin::Table || site.kind == crate::SiteKind::IndirectJump {
-                // ROM jump table without explicit site.location: prefer exact source match,
-                // then a unique Code-typed table read in `f`, and only for closed/table-origin
-                // sites fall back to a unique bounded pointer-width table read.
+                // Without explicit site.location, require either exact source PC match or a unique
+                // Retypd Code-typed table read (never borrow an unrelated integer/data array).
                 let by_source = site.source.and_then(|src| {
                     let mut it = bounded_ptr_reads.iter().filter(|&&(a, _)| a.source == Some(src));
                     let first = it.next()?;
@@ -201,24 +227,15 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
                     let first = it.next()?;
                     it.next().is_none().then_some(*first)
                 };
-                let unique_bounded = || {
-                    if site.origin != crate::SiteOrigin::Table && site.completeness == crate::Completeness::Open {
-                        return None;
-                    }
-                    let mut it = bounded_ptr_reads.iter().filter(|&&(a, _)| a.bounds.is_some());
-                    let first = it.next()?;
-                    it.next().is_none().then_some(*first)
-                };
                 by_source
                     .or_else(unique_code)
-                    .or_else(unique_bounded)
                     .map(|(a, coord)| (coord, a.stride as u64, a.width, a.bounds))
             } else {
                 None
             };
             let Some((table_base, stride, ptr_bits, in_bounds_range)) = matched else { continue; };
             if stride == 0 { continue; }
-            let key = (table_base, f.entry, stride, ptr_bits);
+            let key = (table_base, f.entry, site.source, stride, ptr_bits, in_bounds_range);
             if seen.insert(key) {
                 out.push(RomTableCandidate {
                     table_base, function: f.entry, site_pc: site.source, stride, ptr_bits,
@@ -292,8 +309,21 @@ fn classify_write(access: &Access, index_range: Option<(u64, u64)>) -> Option<Wr
     }
 }
 
-fn footprint_range_overlap(fp: &WriteFootprint, target: &std::ops::Range<u128>) -> Result<Option<(u64, u64)>, ()> {
+enum OverlapErr {
+    Unsupported,
+    BudgetExceeded,
+}
+
+fn charge_work(work: &mut usize, amount: usize) -> Result<(), OverlapErr> {
+    *work = work.saturating_add(amount);
+    if *work > MAX_BLAST_WORK { Err(OverlapErr::BudgetExceeded) } else { Ok(()) }
+}
+
+fn footprint_range_overlap(
+    fp: &WriteFootprint, target: &std::ops::Range<u128>, work: &mut usize,
+) -> Result<Option<(u64, u64)>, OverlapErr> {
     if target.start >= target.end { return Ok(None); }
+    charge_work(work, 1)?;
     match fp {
         WriteFootprint::Direct(r) => {
             let lo = r.start.max(target.start);
@@ -302,7 +332,9 @@ fn footprint_range_overlap(fp: &WriteFootprint, target: &std::ops::Range<u128>) 
         }
         WriteFootprint::Strided(prog) => Ok(prog.overlap_inclusive(target)),
         WriteFootprint::Wrapped(form, bounded) => {
-            if target.end.saturating_sub(target.start) > 4096 { return Err(()); }
+            let span = target.end.saturating_sub(target.start);
+            if span > 4096 { return Err(OverlapErr::Unsupported); }
+            charge_work(work, span as usize)?;
             let mut first = None;
             let mut last = 0u64;
             for addr in target.start..target.end {
@@ -317,44 +349,73 @@ fn footprint_range_overlap(fp: &WriteFootprint, target: &std::ops::Range<u128>) 
     }
 }
 
-fn footprint_obs_overlap(fp: &WriteFootprint, obs: &globals::Observation<'_>) -> Result<Option<(u64, u64)>, ()> {
+fn footprint_obs_overlap(
+    fp: &WriteFootprint, obs: &globals::Observation<'_>, work: &mut usize,
+) -> Result<Option<(u64, u64)>, OverlapErr> {
+    charge_work(work, 1)?;
     if let Some(bytes) = obs.bytes() {
-        return footprint_range_overlap(fp, &bytes);
+        return footprint_range_overlap(fp, &bytes, work);
     }
     if let Some(other_prog) = obs.progression() {
         return match fp {
             WriteFootprint::Direct(r) => Ok(other_prog.overlap_inclusive(r)),
-            WriteFootprint::Strided(prog) => prog.overlap_progression(other_prog),
-            WriteFootprint::Wrapped(..) => Err(()),
+            WriteFootprint::Strided(prog) => prog.overlap_progression(other_prog, work, MAX_BLAST_WORK).map_err(|()| {
+                if *work > MAX_BLAST_WORK { OverlapErr::BudgetExceeded } else { OverlapErr::Unsupported }
+            }),
+            WriteFootprint::Wrapped(..) => Err(OverlapErr::Unsupported),
         };
     }
     if let globals::Coordinate::Cell(cell) = obs.coordinate {
-        return footprint_range_overlap(fp, &cell.storage());
+        return footprint_range_overlap(fp, &cell.storage(), work);
     }
-    Ok(None)
+    // Bounded modular/wrapping strided observation: test exact hit per written byte for direct writes;
+    // fail closed (Unsupported) for bounded geometries we cannot intersect exactly.
+    if obs.access.stride != 0 {
+        if obs.access.bounds.is_none() {
+            return Ok(None);
+        }
+        let Ok(form) = globals::Form::validate(obs.access) else { return Err(OverlapErr::Unsupported); };
+        if let WriteFootprint::Direct(r) = fp {
+            let span = r.end.saturating_sub(r.start);
+            if span > 4096 { return Err(OverlapErr::Unsupported); }
+            charge_work(work, span as usize)?;
+            let mut first = None;
+            let mut last = 0u64;
+            for addr in r.start..r.end {
+                let a = addr as u64;
+                if form.strided_hits(obs.access, a) {
+                    first.get_or_insert(a);
+                    last = a;
+                }
+            }
+            return Ok(first.map(|lo| (lo, last)));
+        }
+        return Err(OverlapErr::Unsupported);
+    }
+    Err(OverlapErr::Unsupported)
 }
 
 fn layout_envelope(layout: &globals::Layout<'_>) -> Option<(u64, u64)> {
-    if let Some(extent) = layout.extent {
-        let r = extent.bytes();
-        return (r.start < r.end).then_some((r.start as u64, (r.end - 1) as u64));
-    }
-    if !layout.direct_bytes.is_empty() {
-        let start = layout.direct_bytes.first()?.start;
-        let end = layout.direct_bytes.last()?.end;
-        return (start < end).then_some((start as u64, (end - 1) as u64));
-    }
-    if let Some(cell) = layout.cell {
-        let r = cell.storage();
-        return (r.start < r.end).then_some((r.start as u64, (r.end - 1) as u64));
-    }
     let mut lo = u128::MAX;
     let mut hi = 0u128;
+    let mut include = |r: std::ops::Range<u128>| {
+        if r.start < r.end {
+            lo = lo.min(r.start);
+            hi = hi.max(r.end);
+        }
+    };
+    if let Some(extent) = layout.extent {
+        include(extent.bytes());
+    }
+    if let (Some(first), Some(last)) = (layout.direct_bytes.first(), layout.direct_bytes.last()) {
+        include(first.start..last.end);
+    }
+    if let Some(cell) = layout.cell {
+        include(cell.storage());
+    }
     for obs in layout.observations() {
         if let Some(prog) = obs.progression() {
-            let env = prog.envelope();
-            lo = lo.min(env.start);
-            hi = hi.max(env.end);
+            include(prog.envelope());
         }
     }
     if lo < hi { Some((lo as u64, (hi - 1) as u64)) } else { Some((layout.base, layout.base)) }
@@ -412,8 +473,7 @@ pub fn blast_radius(
         let mut staged: Vec<StagedHit> = Vec::new();
         let mut failed = false;
         for layout in &layouts {
-            work += 1;
-            if work > MAX_BLAST_WORK {
+            if charge_work(&mut work, 1).is_err() {
                 report.work_truncated = true;
                 break 'writes;
             }
@@ -421,34 +481,42 @@ pub fn blast_radius(
             let mut hit_lo = u64::MAX;
             let mut hit_hi = 0u64;
             let mut touched = false;
+            // Intersect the union of ALL footprints belonging to this layout (extent, direct spans,
+            // pointer cell, AND strided/modular observations).
             if let Some(extent) = layout.extent {
-                match footprint_range_overlap(&fp, &extent.bytes()) {
+                match footprint_range_overlap(&fp, &extent.bytes(), &mut work) {
                     Ok(Some((lo, hi))) => { touched = true; hit_lo = hit_lo.min(lo); hit_hi = hit_hi.max(hi); }
                     Ok(None) => {}
-                    Err(()) => { failed = true; break; }
+                    Err(OverlapErr::BudgetExceeded) => { report.work_truncated = true; break 'writes; }
+                    Err(OverlapErr::Unsupported) => { failed = true; break; }
                 }
-            } else if !layout.direct_bytes.is_empty() {
-                for span in &layout.direct_bytes {
-                    match footprint_range_overlap(&fp, span) {
-                        Ok(Some((lo, hi))) => { touched = true; hit_lo = hit_lo.min(lo); hit_hi = hit_hi.max(hi); }
-                        Ok(None) => {}
-                        Err(()) => { failed = true; break; }
-                    }
-                }
-            } else if let Some(cell) = layout.cell {
-                match footprint_range_overlap(&fp, &cell.storage()) {
+            }
+            for span in &layout.direct_bytes {
+                match footprint_range_overlap(&fp, span, &mut work) {
                     Ok(Some((lo, hi))) => { touched = true; hit_lo = hit_lo.min(lo); hit_hi = hit_hi.max(hi); }
                     Ok(None) => {}
-                    Err(()) => { failed = true; break; }
+                    Err(OverlapErr::BudgetExceeded) => { report.work_truncated = true; break 'writes; }
+                    Err(OverlapErr::Unsupported) => { failed = true; break; }
                 }
-            } else {
-                // Sparse unnamed strided layout: intersect exact observations, never a dense envelope!
-                for obs in layout.observations() {
-                    match footprint_obs_overlap(&fp, obs) {
-                        Ok(Some((lo, hi))) => { touched = true; hit_lo = hit_lo.min(lo); hit_hi = hit_hi.max(hi); }
-                        Ok(None) => {}
-                        Err(()) => { failed = true; break; }
-                    }
+            }
+            if failed { break; }
+            if let Some(cell) = layout.cell {
+                match footprint_range_overlap(&fp, &cell.storage(), &mut work) {
+                    Ok(Some((lo, hi))) => { touched = true; hit_lo = hit_lo.min(lo); hit_hi = hit_hi.max(hi); }
+                    Ok(None) => {}
+                    Err(OverlapErr::BudgetExceeded) => { report.work_truncated = true; break 'writes; }
+                    Err(OverlapErr::Unsupported) => { failed = true; break; }
+                }
+            }
+            for obs in layout.observations() {
+                // Direct observations are already represented in `layout.direct_bytes`.
+                if obs.bytes().is_some() && !layout.direct_bytes.is_empty() { continue; }
+                if layout.cell.is_some() && matches!(obs.coordinate, globals::Coordinate::Cell(_)) { continue; }
+                match footprint_obs_overlap(&fp, obs, &mut work) {
+                    Ok(Some((lo, hi))) => { touched = true; hit_lo = hit_lo.min(lo); hit_hi = hit_hi.max(hi); }
+                    Ok(None) => {}
+                    Err(OverlapErr::BudgetExceeded) => { report.work_truncated = true; break 'writes; }
+                    Err(OverlapErr::Unsupported) => { failed = true; break; }
                 }
             }
             if failed { break; }
@@ -456,14 +524,15 @@ pub fn blast_radius(
             // Attribute ONLY readers whose actual read observation intersects this write.
             let mut readers = BTreeSet::new();
             for obs in layout.observations().filter(|obs| !obs.access.write) {
-                match footprint_obs_overlap(&fp, obs) {
+                match footprint_obs_overlap(&fp, obs, &mut work) {
                     Ok(Some(_)) => {
                         readers.insert(DownstreamReader {
                             function: obs.function.entry, name: obs.function.name.clone(),
                         });
                     }
                     Ok(None) => {}
-                    Err(()) => { failed = true; break; }
+                    Err(OverlapErr::BudgetExceeded) => { report.work_truncated = true; break 'writes; }
+                    Err(OverlapErr::Unsupported) => { failed = true; break; }
                 }
             }
             if failed { break; }
@@ -615,6 +684,115 @@ mod tests {
         let tables = rom_table_candidates(&index, &BTreeSet::new());
         assert_eq!(tables.len(), 1);
         assert_eq!((tables[0].table_base, tables[0].in_bounds_range), (0x0800_1000, None));
+
+        // Mixed direct + strided layout: direct read at B and strided read at B+16*i; write at B+32 must hit!
+        let mixed_idx = Index {
+            functions: vec![
+                FunctionSummary {
+                    entry: Pc(1, 0x5000), name: "mixed_writer".into(),
+                    accesses: vec![make_access(0x0200_0420, 0, 0, 32, None, true, Pc(1, 0x5010))],
+                    ..Default::default()
+                },
+                FunctionSummary {
+                    entry: Pc(1, 0x6000), name: "mixed_reader".into(),
+                    accesses: vec![
+                        make_access(0x0200_0400, 0, 0, 32, None, false, Pc(1, 0x6010)),
+                        make_access(0x0200_0400, 0, 16, 32, Some((0, 3)), false, Pc(1, 0x6020)),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mixed_rep = blast_radius(&mixed_idx, Pc(1, 0x5000), None, None, 16)?;
+        let mixed_hit = mixed_rep.overlaps.iter().find(|o| o.global_base == 0x0200_0400).expect("mixed layout hit");
+        assert_eq!(mixed_hit.overlap_inclusive, (0x0200_0420, 0x0200_0423));
+        assert_eq!(mixed_hit.downstream_readers.len(), 1);
+        assert_eq!(mixed_hit.downstream_readers[0].name, "mixed_reader");
+
+        // Modular/wrapping 32-bit read (0xffff_fffc + 4*i, i=0..=1) must overlap direct write at 0!
+        let wrap_idx = Index {
+            functions: vec![
+                FunctionSummary {
+                    entry: Pc(1, 0x7000), name: "zero_writer".into(),
+                    accesses: vec![make_access(0, 0, 0, 32, None, true, Pc(1, 0x7010))],
+                    ..Default::default()
+                },
+                FunctionSummary {
+                    entry: Pc(1, 0x8000), name: "wrap_reader".into(),
+                    accesses: vec![make_access(0xffff_fffc, 0, 4, 32, Some((0, 1)), false, Pc(1, 0x8010))],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let wrap_rep = blast_radius(&wrap_idx, Pc(1, 0x7000), None, None, 16)?;
+        let wrap_hit = wrap_rep.overlaps.iter().find(|o| o.global_base == 0xffff_fffc).expect("wrapping layout hit");
+        assert_eq!(wrap_hit.overlap_inclusive, (0, 3));
+        assert_eq!(wrap_hit.downstream_readers[0].name, "wrap_reader");
+
+        // Single-element 8-byte write at 0x100 stride 4 vs 1-byte strided reads at 0x104..=0x10b must clamp at 0x107!
+        let clamp_idx = Index {
+            functions: vec![
+                FunctionSummary {
+                    entry: Pc(1, 0x9000), name: "one_elem_writer".into(),
+                    accesses: vec![make_access(0x100, 0, 4, 64, Some((0, 0)), true, Pc(1, 0x9010))],
+                    ..Default::default()
+                },
+                FunctionSummary {
+                    entry: Pc(1, 0xa000), name: "byte_reader".into(),
+                    accesses: vec![make_access(0x104, 0, 1, 8, Some((0, 7)), false, Pc(1, 0xa010))],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let clamp_rep = blast_radius(&clamp_idx, Pc(1, 0x9000), None, None, 16)?;
+        let clamp_hit = clamp_rep.overlaps.iter().find(|o| o.global_base == 0x104).expect("clamped reader hit");
+        assert_eq!(clamp_hit.overlap_inclusive, (0x104, 0x107));
+
+        // Nonzero lower bound (B+8*i, i=1..=2 recorded at location B+8) recovers base B and bounds (1, 2);
+        // location-less closed jump with an unrelated untyped array read MUST NOT emit a ROM table candidate.
+        let rom_idx = Index {
+            functions: vec![
+                FunctionSummary {
+                    entry: Pc(0, 0x1000), name: "nonzero_lo".into(),
+                    accesses: vec![Access {
+                        base: 0x402000, offset: 0, stride: 8, width: 64, address_bits: 64,
+                        arithmetic: "native".into(), bounds: Some((1, 2)), write: false, cell: false,
+                        source: Some(Pc(0, 0x1010)), field_offset: None, cell_width: None,
+                        guarded: false, index_kind: None, places: 0, type_hint: None,
+                    }],
+                    indirect_sites: Some(vec![IndirectRecord {
+                        block: Some(0), source: Some(Pc(0, 0x1020)), kind: SiteKind::ComputedCall,
+                        origin: SiteOrigin::Table, completeness: Completeness::Exhaustive,
+                        location: Some(0x402008), reason: None, targets: vec![Pc(0, 0x1100)],
+                        evidence: Default::default(),
+                    }]),
+                    ..Default::default()
+                },
+                FunctionSummary {
+                    entry: Pc(0, 0x2000), name: "unrelated_array".into(),
+                    accesses: vec![Access {
+                        base: 0x403000, offset: 0, stride: 8, width: 64, address_bits: 64,
+                        arithmetic: "native".into(), bounds: Some((0, 3)), write: false, cell: false,
+                        source: Some(Pc(0, 0x2010)), field_offset: None, cell_width: None,
+                        guarded: false, index_kind: None, places: 0, type_hint: None,
+                    }],
+                    indirect_sites: Some(vec![IndirectRecord {
+                        block: Some(0), source: Some(Pc(0, 0x2020)), kind: SiteKind::IndirectJump,
+                        origin: SiteOrigin::Unclassified, completeness: Completeness::Exhaustive,
+                        location: None, reason: None, targets: vec![Pc(0, 0x2030)],
+                        evidence: Default::default(),
+                    }]),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let rom_cands = rom_table_candidates(&rom_idx, &BTreeSet::new());
+        assert_eq!(rom_cands.len(), 1, "{rom_cands:?}");
+        assert_eq!((rom_cands[0].table_base, rom_cands[0].in_bounds_range), (0x402000, Some((1, 2))));
         Ok(())
     }
 }

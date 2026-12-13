@@ -242,17 +242,38 @@ impl Image {
         }
     }
 
-    /// Decode and validate a raw table entry word into an ISA `(context, pc)` target.
-    /// Rejects misaligned ARM/MIPS words and non-canonical 64-bit addresses.
-    pub(crate) fn decode_code_target(&self, raw: u64, ptr_bits: u16) -> Option<ir_core::provenance::Address> {
+    /// Decode and validate a raw table entry word into an ISA `(context, pc)` target
+    /// using the consuming transfer's ISA context and instruction mode (e.g. on ARMv4T
+    /// GBA, `LDR pc` does not interwork while `BX` interworks on bit 0).
+    pub(crate) fn decode_code_target(
+        &self, raw: u64, ptr_bits: u16, site: Option<ir_analysis::Pc>, function_ctx: u32,
+    ) -> Option<ir_core::provenance::Address> {
         use ir_core::{ast::ContextId, provenance::Address};
         match self {
             Self::Real { .. } => {
                 if ptr_bits != 32 || raw > u64::from(u32::MAX) { return None; }
-                if raw & 1 != 0 {
+                let ctx = site.map_or(function_ctx, |s| s.0);
+                let interworks = match site {
+                    Some(s) if s.0 == arch_gba::ARM.0 => self.locate(s.1)
+                        .and_then(|(_, span)| span.bytes.get(..4))
+                        .and_then(|b| b.try_into().ok().map(u32::from_le_bytes))
+                        .is_some_and(|w| (w & 0x0fff_fff0) == 0x012f_ff10),
+                    Some(s) if s.0 == arch_gba::THUMB.0 => self.locate(s.1)
+                        .and_then(|(_, span)| span.bytes.get(..2))
+                        .and_then(|b| b.try_into().ok().map(u16::from_le_bytes))
+                        .is_some_and(|hw| (hw & 0xff87) == 0x4700),
+                    _ => false,
+                };
+                if interworks {
+                    if raw & 1 != 0 {
+                        Some(Address { context: arch_gba::THUMB, pc: raw & !1 })
+                    } else {
+                        Some(Address { context: arch_gba::ARM, pc: raw & !3 })
+                    }
+                } else if ctx == arch_gba::THUMB.0 {
                     Some(Address { context: arch_gba::THUMB, pc: raw & !1 })
                 } else {
-                    (raw & 3 == 0).then_some(Address { context: arch_gba::ARM, pc: raw })
+                    Some(Address { context: arch_gba::ARM, pc: raw & !3 })
                 }
             }
             Self::N64 { .. } => {

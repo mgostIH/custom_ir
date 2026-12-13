@@ -237,6 +237,13 @@ pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std:
 
 pub(crate) fn check_loaded_root(image: &image::Image, at: &str, project: Option<&Project>, aligned: bool, limits: Limits, phase: bool)
     -> Result<CheckRoot, String> {
+    check_loaded_root_with_hook(image, at, project, aligned, limits, phase, None)
+}
+
+pub(crate) fn check_loaded_root_with_hook(
+    image: &image::Image, at: &str, project: Option<&Project>, aligned: bool, limits: Limits, phase: bool,
+    hook: Option<fn(&mut Lifted)>,
+) -> Result<CheckRoot, String> {
     let root = match address(at) {
         Ok(root) => root,
         Err(error) => {
@@ -262,8 +269,13 @@ pub(crate) fn check_loaded_root(image: &image::Image, at: &str, project: Option<
     } else { None };
     let code = clipped.as_deref().unwrap_or(&ranges);
     if code_end(code, root).is_none() { return Err("entry outside admitted boot code".into()); }
-    let decode = |addr| match code_end(code, addr) {
-        Some(end) => image.decode_with_contract(addr, Some(end), aligned), None => Ok(None),
+    let decode = |addr| {
+        let mut unit = match code_end(code, addr) {
+            Some(end) => image.decode_with_contract(addr, Some(end), aligned)?,
+            None => None,
+        };
+        if let (Some(f), Some(u)) = (hook, unit.as_mut()) { f(u); }
+        Ok(unit)
     };
     let mut discovery = match (phase, project) {
         (true, _) => ir_analysis::discover::discover_scoped_phase(&[root], &O32, &[], limits,

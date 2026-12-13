@@ -1714,6 +1714,12 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     bytes[0x1150..0x1155].copy_from_slice(&[0x31, 0xd2, 0xf7, 0xf7, 0xc3]);
     // 2. Plant guarded div in `alias_frame` (0x401370, size 21): test edi,edi; jz +4; xor edx,edx; div edi; ret
     bytes[0x1370..0x1379].copy_from_slice(&[0x85, 0xff, 0x74, 0x04, 0x31, 0xd2, 0xf7, 0xf7, 0xc3]);
+    // 2b. Plant #DE quotient overflow (NOT div0!) in `opaque_call` (0x401320, size 27):
+    //     mov edx, 1; xor eax, eax; mov ecx, 1; div ecx; ret
+    bytes[0x1320..0x132f].copy_from_slice(&[0xba, 1, 0, 0, 0, 0x31, 0xc0, 0xb9, 1, 0, 0, 0, 0xf7, 0xf1, 0xc3]);
+    // 2c. Plant constant-zero div in `caller_read_frame` (0x4012e0, size 24):
+    //     xor edx, edx; xor edi, edi; div edi; ret
+    bytes[0x12e0..0x12e7].copy_from_slice(&[0x31, 0xd2, 0x31, 0xff, 0xf7, 0xf7, 0xc3]);
     // 3. Plant ROM jump table at RODATA+0x40 (0x402040): [consume, consume, DATA(writable!)]
     //    and dispatcher in `decrypt` (0x4010c0, size 25):
     //    cmp edi, 2; jae +12; mov edi, edi; mov rax, [rdi*8 + 0x402040]; jmp rax; ret
@@ -1745,6 +1751,22 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     let safe: Value = serde_json::from_str(&cli_safe).expect("safe div json");
     assert_eq!(safe["checked_divisions"], 1, "{safe}");
     assert_eq!(safe["div_zero_count"], 0, "{safe}");
+
+    // #DE quotient overflow (`EDX:EAX=1:0, ECX=1, div ecx`) must NOT be reported as div0.
+    let cli_ovf = cli_output(&["audit", index, "--arithmetic-anomalies", "--elf", elf,
+        "--function", "opaque_call", "--format", "json"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"arithmetic_anomalies","functions":["opaque_call"],"format":"json"}), false), &cli_ovf);
+    let ovf: Value = serde_json::from_str(&cli_ovf).expect("ovf json");
+    assert_eq!(ovf["div_zero_count"], 0, "{ovf}");
+
+    // Constant-zero divisor (`xor edi, edi; div edi`) survives cleanup and replays cleanly.
+    let cli_cz = cli_output(&["audit", index, "--arithmetic-anomalies", "--elf", elf,
+        "--function", "caller_read_frame", "--format", "json"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"arithmetic_anomalies","functions":["caller_read_frame"],"format":"json"}), false), &cli_cz);
+    let cz: Value = serde_json::from_str(&cli_cz).expect("const-zero json");
+    assert_eq!(cz["div_zero_count"], 1, "{cz}");
+    assert_eq!(cz["div_zeros"][0]["op"], "udiv");
+    assert_eq!(cz["div_zeros"][0]["replayed"], true);
 
     // B. Planted ROM-table writable-RAM target at OOB index 2 (0x402050 -> 0x403000 in writable_section).
     let cli_rom = cli_output(&["audit", index, "--rom-table-targets", "--elf", elf,

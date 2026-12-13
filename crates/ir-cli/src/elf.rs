@@ -318,7 +318,13 @@ impl Executable {
         writable_sections.extend(image.unverified_ranges.iter().copied());
         let concrete_relro = immutable(eval_relro.into_iter().collect(), &image.unverified_ranges);
         image.eval_relro = !concrete_relro.is_empty();
-        image.writable_segments = immutable(writable.clone(), &concrete_relro);
+        // Runtime-protected RELRO pages are non-writable after loader setup regardless of lazy binding or unverified bytes.
+        let protected_relro: Vec<_> = if interpreter || (pie && header.e_entry(endian) == 0 && !executable_at_zero) {
+            relro.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        image.writable_segments = immutable(writable.clone(), &protected_relro);
         image.eval_readonly = immutable(immutable(readonly.clone(), &writable_sections)
             .into_iter().chain(concrete_relro).collect(), &[]);
         if interpreter || (pie && header.e_entry(endian) == 0 && !executable_at_zero) {
