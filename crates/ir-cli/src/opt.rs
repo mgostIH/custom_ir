@@ -11,9 +11,10 @@ use serde_json::{Value, json};
 use crate::{format::IrFormat as Format, image_bytes::value, standalone};
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir opt FILE.ir [--specialize] [--simplify] [--cse] [--saturate] [--smt-prune] [--validate] [--format ir|pseudo|ir-json]
+Usage: custom-ir opt FILE.ir [--specialize] [--simplify] [--cse] [--saturate] [--probe] [--smt-prune] [--validate] [--format ir|pseudo|ir-json]
 Verify one standalone L1 function. With no pass flags, print the input function unchanged except for formatting.
-Passes run in this order: polyvariant specialization (internal constants only), simplify, CSE, algebraic saturation, bounded SMT pruning. Unknown proofs do not rewrite IR.
+Pass order: internal specialization, simplify, CSE, algebraic saturation, probe-then-prove, bounded SMT pruning.
+--probe (included in --saturate) rewrites pure words only on sat-smt UNSAT. Unknown proofs do not rewrite IR.
 --validate checks each enabled pass against its input under the Normal memory contract, within fixed work limits.
 A refutation reports a replayable witness and exits nonzero; unsupported or inconclusive checks report why.
 The default format is ir. Standalone IR has no image, external callee bodies, or ABI assumptions.";
@@ -24,6 +25,7 @@ pub(super) struct Passes {
     pub simplify: bool,
     pub cse: bool,
     pub saturate: bool,
+    pub probe: bool,
     pub smt_prune: bool,
 }
 
@@ -42,7 +44,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
                     _ => return Err("--format expects ir, pseudo or ir-json".into()),
                 };
             }
-            "--specialize" | "--simplify" | "--cse" | "--saturate" | "--smt-prune" | "--validate" => (),
+            "--specialize" | "--simplify" | "--cse" | "--saturate" | "--probe" | "--smt-prune" | "--validate" => (),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
         if !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
@@ -50,6 +52,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
     let (f, _) = standalone::load(Path::new(&path))?;
     let passes = Passes {
         specialize: seen.contains("--specialize"),
+        probe: seen.contains("--probe"),
         simplify: seen.contains("--simplify"), cse: seen.contains("--cse"),
         saturate: seen.contains("--saturate"), smt_prune: seen.contains("--smt-prune"),
     };
@@ -71,12 +74,13 @@ impl Outcome {
 }
 
 #[derive(Clone, Copy)]
-enum Pass { Specialize, Simplify, Cse, Saturate, SmtPrune }
+enum Pass { Specialize, Simplify, Cse, Saturate, Probe, SmtPrune }
 
 impl Pass {
     fn name(self) -> &'static str {
         match self {
             Self::Specialize => "specialize",
+            Self::Probe => "probe",
             Self::Simplify => "simplify", Self::Cse => "cse",
             Self::Saturate => "saturate", Self::SmtPrune => "smt-prune",
         }
@@ -95,21 +99,27 @@ pub(super) fn optimize(mut function: Function, passes: Passes, validate: bool) -
     for (enabled, pass) in [
         (passes.specialize, Pass::Specialize),
         (passes.simplify, Pass::Simplify), (passes.cse, Pass::Cse),
-        (passes.saturate, Pass::Saturate), (passes.smt_prune, Pass::SmtPrune),
+        (passes.saturate, Pass::Saturate), (passes.probe && !passes.saturate, Pass::Probe),
+        (passes.smt_prune, Pass::SmtPrune),
     ] {
         if !enabled { continue; }
         apply_pass(&mut function, &mut report, pass, |f| match pass {
             Pass::Specialize => {
                 *f = ir_passes::specialize::specialize(f, &Provenance::new(), &BTreeMap::new(),
                     &ReadOnlyImage::new(&[])?, MemoryContract::Normal, Default::default())?.function;
-                simplify::simplify(f).map(|()| None)
+                simplify::simplify(f).map(|()| (None, None))
             }
-            Pass::Simplify => simplify::simplify(f).map(|()| None),
-            Pass::Cse => simplify::cse(f).map(|()| None),
-            Pass::Saturate => saturate::saturate(f).map(Some),
+            Pass::Simplify => simplify::simplify(f).map(|()| (None, None)),
+            Pass::Cse => simplify::cse(f).map(|()| (None, None)),
+            Pass::Saturate | Pass::Probe => {
+                let stops = matches!(pass, Pass::Saturate).then(|| saturate::saturate(f)).transpose()?;
+                let stats = ir_sat::probe::simplify(f, &mut Provenance::new())?;
+                if stats.proved != 0 { simplify::simplify(f)?; }
+                Ok((stops, Some(stats)))
+            }
             Pass::SmtPrune => {
                 proofs = prune(f)?;
-                Ok(None)
+                Ok((None, None))
             }
         })?;
         if report.refuted().is_some() { break; }
@@ -121,11 +131,15 @@ fn apply_pass(
     f: &mut Function,
     report: &mut OptReport,
     pass: Pass,
-    apply: impl FnOnce(&mut Function) -> Result<Option<SaturationStops>, String>,
+    apply: impl FnOnce(&mut Function) -> Result<(Option<SaturationStops>, Option<ir_sat::probe::Stats>), String>,
 ) -> Result<(), String> {
-    let limits = equiv::Limits::default();
+    // Independent validation bit-blasts the whole before/after pair. Give
+    // word identities a bounded carry-chain proof even when sat-smt solved
+    // their local miters without bit-blasting.
+    let mut limits = equiv::Limits::default();
+    if matches!(pass, Pass::Probe | Pass::Saturate) { limits.max_sat_ticks = 64_000_000; }
     let before = report.validate.then(|| limits.check_input(f).map(|()| f.clone()));
-    let saturation = apply(f).and_then(|stops| verify(f).map(|()| stops))
+    let (saturation, probe) = apply(f).and_then(|stops| verify(f).map(|()| stops))
         .map_err(|error| format!("--{}: {error}", pass.name()))?;
     let validation = before.map(|before| match before {
         Err(limit) => Validation::Inconclusive(limit.to_string()),
@@ -138,8 +152,8 @@ fn apply_pass(
             Err(reason) => Validation::not_proved(reason),
         },
     });
-    if saturation.is_some() || validation.is_some() {
-        report.passes.push(PassReport { pass, saturation, validation });
+    if saturation.is_some() || validation.is_some() || probe.is_some() {
+        report.passes.push(PassReport { pass, saturation, probe, validation });
     }
     Ok(())
 }
@@ -152,6 +166,7 @@ pub(super) struct OptReport {
 struct PassReport {
     pass: Pass,
     saturation: Option<SaturationStops>,
+    probe: Option<ir_sat::probe::Stats>,
     validation: Option<Validation>,
 }
 
@@ -190,6 +205,16 @@ fn saturation_reason(stops: SaturationStops) -> &'static str {
     if stops == SaturationStops::default() { "fixed_point" } else { "budget_exhausted" }
 }
 
+pub(super) fn probe_json(stats: ir_sat::probe::Stats) -> Value {
+    json!({"proved": stats.proved, "rejected": stats.rejected, "unknown": stats.unknown,
+        "ticks": stats.ticks, "budget_hit": stats.budget_hit})
+}
+
+pub(super) fn write_probe(out: &mut impl Write, stats: ir_sat::probe::Stats) -> std::io::Result<()> {
+    writeln!(out, "// sat-smt probe: proved={}; rejected={}; unknown={}; ticks={}; budget_hit={}",
+        stats.proved, stats.rejected, stats.unknown, stats.ticks, stats.budget_hit)
+}
+
 impl OptReport {
     fn refuted(&self) -> Option<Pass> {
         self.passes.last().filter(|pass| matches!(pass.validation, Some(Validation::Refuted(_))))
@@ -201,6 +226,7 @@ impl OptReport {
     fn json(&self) -> Value {
         let passes: Vec<_> = self.passes.iter().map(|pass| {
             let mut item = json!({"pass": pass.pass.name()});
+            if let Some(stats) = pass.probe { item["probe"] = probe_json(stats); }
             if let Some(stops) = pass.saturation {
                 item["saturation"] = json!({
                     "stop_reason": saturation_reason(stops),
@@ -228,6 +254,7 @@ impl OptReport {
         if self.validate { writeln!(out, "// Opt validation contract: Normal")?; }
         for pass in &self.passes {
             let name = pass.pass.name();
+            if let Some(stats) = pass.probe { write_probe(out, stats)?; }
             if let Some(stops) = pass.saturation {
                 writeln!(out, "// Opt {name} stop: {} (tuple-limited regions: {}, iteration-limited regions: {})",
                     saturation_reason(stops), stops.tuple_limited_regions, stops.iteration_limited_regions)?;
@@ -386,7 +413,7 @@ entry:
             let mut report = OptReport { validate: true, passes: Vec::new() };
             apply_pass(&mut function, &mut report, Pass::Cse, |f| {
                 *f = wrong;
-                Ok(None)
+                Ok((None, None))
             })?;
             Ok(OptOutput { function, report, proofs: FunctionProofs::default() })
         };

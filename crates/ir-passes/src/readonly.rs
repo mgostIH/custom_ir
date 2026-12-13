@@ -149,7 +149,17 @@ pub fn canonicalize_with_sources(
     source: &Provenance,
     image: &ReadOnlyImage<'_>,
 ) -> Result<ViewSources, String> {
-    canonicalize_registers(f, source, image, false)
+    canonicalize_registers(f, source, image, MemoryContract::Normal, false)
+}
+
+/// Canonicalization for executable residuals whose faulting accesses expose
+/// the architectural register snapshot as well as the original source PC.
+pub fn canonicalize_faults_with_sources(
+    f: &mut Function,
+    source: &Provenance,
+    image: &ReadOnlyImage<'_>,
+) -> Result<ViewSources, String> {
+    canonicalize_registers(f, source, image, MemoryContract::PreciseFaults, false)
 }
 
 /// Like [`canonicalize_with_sources`], but also commit register values at local
@@ -159,18 +169,19 @@ pub fn canonicalize_observing_registers_with_sources(
     source: &Provenance,
     image: &ReadOnlyImage<'_>,
 ) -> Result<ViewSources, String> {
-    canonicalize_registers(f, source, image, true)
+    canonicalize_registers(f, source, image, MemoryContract::Normal, true)
 }
 
 fn canonicalize_registers(
     f: &mut Function,
     source: &Provenance,
     image: &ReadOnlyImage<'_>,
+    contract: MemoryContract,
     observe_terminators: bool,
 ) -> Result<ViewSources, String> {
     transform_with_sources(
         f, source, tracked_event, true,
-        |f| super::promote::registers(f, MemoryContract::Normal, observe_terminators),
+        |f| super::promote::registers(f, contract, observe_terminators),
         |addr, access| image.read(addr, access),
     )
 }

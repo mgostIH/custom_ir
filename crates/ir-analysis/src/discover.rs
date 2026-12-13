@@ -464,6 +464,19 @@ pub fn discover_scoped(
     discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, Observation::None)
 }
 
+/// Like [`discover_scoped`], committing registers before faulting operations.
+pub fn discover_scoped_precise(
+    entries: &[Address],
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+    resolver: Option<&mut dyn IndirectResolver>,
+    tails: Tails<'_>,
+) -> Result<Discovery, String> {
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, Observation::Faults)
+}
+
 /// As [`discover_scoped`], without register promotion and with exact effect provenance.
 pub fn discover_scoped_phase(
     entries: &[Address],

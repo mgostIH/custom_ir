@@ -38,6 +38,18 @@ impl Choices {
                 self.0.insert(b.id, Choice { source: *b, values: [Bits::from_u64(b.width, 0), Bits::from_u64(b.width, 1)] });
             }
         }
+        // The data lane of x - x - borrow is a predicate mask even
+        // when the flags are live at a precise observation boundary.
+        if let (Op::Sbb, [x, y, Operand::Value(id)]) = (&inst.op, inst.args.as_slice())
+            && x == y && inst.results[0].width.bits() <= 64
+        {
+            let result = inst.results[0];
+            self.0.insert(result.id, Choice {
+                source: Binding { id: *id, width: Width::B1 },
+                values: [Bits::from_u64(result.width, 0), Bits::from_u64(result.width, u64::MAX)],
+            });
+            return Ok(());
+        }
         let [result] = inst.results.as_slice() else { return Ok(()) };
         if result.width == Width::B1 || result.width.bits() > 64 || !inst.op.is_total_pure() { return Ok(()); }
         if let (Op::Select, [Operand::Value(id), Operand::Imm(a), Operand::Imm(b)]) = (&inst.op, inst.args.as_slice()) {
@@ -83,4 +95,18 @@ impl Choices {
         }
         None
     }
+}
+
+// The first alignment check remains executable. Only its equality edge
+// establishes the congruence, including when SP does not meet the ABI.
+pub(super) fn alignment(term: &Term, insts: &[Inst], scope: &Scope) -> Option<(bool, (u16, u64))> {
+    let Term::BranchIf { cond: Operand::Value(id), .. } = term else { return None };
+    let def = |id| insts.iter().rev().find(|i| matches!(i.results.as_slice(), [b] if b.id == id));
+    let test = def(*id)?;
+    let Op::Binary(cmp @ (Binary::Eq | Binary::Ne)) = test.op else { return None };
+    let [Operand::Value(low), Operand::Imm(bits)] = test.args.as_slice() else { return None };
+    let extract = def(*low)?;
+    let Op::Extract { lo: 0, width } = extract.op else { return None };
+    let offset = scope.frame(&extract.args[0])?;
+    Some((cmp == Binary::Eq, (width.bits(), bits.low_u64().wrapping_sub(offset))))
 }

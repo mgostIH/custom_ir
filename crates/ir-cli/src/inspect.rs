@@ -205,6 +205,8 @@ fn inspect_static_with_audit(
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let mut discovered = if let Some(project) = project {
         project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
+    } else if options.specialize.closed_image {
+        ir_analysis::discover::discover_scoped_precise(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
     } else {
         discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
     };
@@ -263,20 +265,21 @@ fn report_discovery(
             let unit = decode(entry, source.address).ok()??;
             let resume = unit.direct_call.map(|c| c.resume).or_else(|| unit.computed_call.map(|c| c.resume))?;
             if leaves.len() >= 16 && !leaves.contains_key(&target) { return None; }
-            let function = leaves.entry(target).or_insert_with(|| {
+            let (function, provenance) = leaves.entry(target).or_insert_with(|| {
                 // No ambient data assumptions in the leaf: transfer uses the
                 // caller's current store facts, not the initial image anew.
                 let limits = ir_analysis::discover::Limits { max_functions: 1,
                     max_blocks_per_function: options.limits.max_blocks_per_function.min(256), max_indirect_targets: 0 };
-                let mut leaf = discover_scoped(&[target], abi, &[], limits, |root, at| {
+                let mut leaf = ir_analysis::discover::discover_scoped_precise(&[target], abi, &[], limits, |root, at| {
                     if root == target { decode(root, at) } else { Ok(None) }
                 }, None, ir_analysis::discover::Tails::REFUSED).ok()?;
                 if leaf.diagnostics.iter().any(|d| !matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn)) {
                     return None;
                 }
-                leaf.functions.remove(&target).map(std::sync::Arc::new)
+                Some((std::sync::Arc::new(leaf.functions.remove(&target)?),
+                    std::sync::Arc::new(leaf.provenance.remove(&target)?)))
             }).clone()?;
-            Some(ir_passes::specialize::Leaf { function, resume })
+            Some(ir_passes::specialize::Leaf { function, provenance, resume })
         };
         return specialize_view::write(out, &options.specialize, options.format, specialize_view::Context {
             entry, module: label, image, initial_data: module.initial_data, target: target.identity(), lifter: target.lifter(),

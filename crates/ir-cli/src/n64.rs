@@ -49,7 +49,7 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-js
                      --slice-only: non-executable L1 excerpt; requires --format brief and --slice (no match: no L1 body).\n\
                      --summary-only: brief evidence and function headers without L1 blocks; not with --slice-only.\n\
                      --slice-to SPEC | --slice-from SPEC: one root, text or json; see inspect --help for selectors.\n\
-                     --specialize REG=VAL: verified residual L1, text|ir|pseudo|ir-json.\n\
+                     --specialize [REG=VAL] [--probe]: verified residual L1, text|ir|pseudo|ir-json.\n\
                      Indexing follows entries and reachable code in the mapped boot payload only; it does not scan the ROM.";
 
 /// The full `custom-ir n64` usage, including the shared index flags.
@@ -528,8 +528,13 @@ pub fn run(
                 let spec = args.next().and_then(|v| v.into_string().ok()).filter(|v| !v.starts_with("--")).ok_or("slice requires a selector")?;
                 direction_slice = Some(slice_view::Query::new(direction, spec)?);
             }
-            Some("--specialize") => specialize.add(&args.next().and_then(|v| v.into_string().ok())
-                .filter(|v| !v.starts_with("--")).ok_or("--specialize requires REG=VAL")?)?,
+            Some("--specialize") => {
+                specialize.requested = true;
+                if args.peek().is_some_and(|v| !v.as_encoded_bytes().starts_with(b"--")) {
+                    specialize.add(&args.next().and_then(|v| v.into_string().ok()).ok_or("expected REG=VAL")?)?;
+                }
+            }
+            Some("--probe") => specialize.probe = true,
             Some("--saturate") if !specialize.saturate => specialize.saturate = true,
             Some("--include-initial-data") => return Err("--include-initial-data requires ELF or PE specialization".into()),
             Some("--slice-only") => slice_only = true,

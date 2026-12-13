@@ -10,6 +10,7 @@ pub mod promote;
 mod readonly;
 pub use readonly::{
     ReadOnlyImage, ViewSources, canonicalize_observing_registers_with_sources, canonicalize_with_sources,
+    canonicalize_faults_with_sources,
     clean_with_pack_sources, cleanup_with_sources, fold_readonly_memory,
     fold_readonly_memory_with_sites, saturate_with_fact_sources, saturate_with_pack_sources,
 };

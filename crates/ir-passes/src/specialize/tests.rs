@@ -350,7 +350,7 @@ fn concrete_ram_tracks_endian_subranges_and_invalidates_unknown_aliases() -> Res
               ret %v
         }}"))?;
         let image = ReadOnlyImage::new(&[])?;
-        let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &image, Budget::default(), &mut |_, _| None)?;
+        let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &image, Budget::default(), Closed::default(), &mut |_, _| None)?;
         assert_eq!(r.stats.folded_reads, usize::from(folded));
         let open = specialize(&f, &Provenance::new(), &BTreeMap::new(), &image, MemoryContract::Normal, Budget::default())?;
         assert_eq!(open.stats.folded_reads, 0);
@@ -379,7 +379,7 @@ fn different_memory_histories_cannot_share_a_specialized_join() -> Result<(), St
           %v:bv8 = read_mem[bv8, le, align=1] 4096:bv64
           ret %v
     }")?;
-    let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, Budget::default(), &mut |_, _| None)?;
+    let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, Budget::default(), Closed::default(), &mut |_, _| None)?;
     assert_eq!(r.stats.folded_reads, 2);
     for take in [0, 1] {
         let args = [Bits::from_u64(Width::B1, take)];
@@ -404,10 +404,10 @@ fn exhausted_work_skips_leaf_resolution_and_verification() -> Result<(), String>
     for (max_steps, expected) in [(10, 0), (11, 1)] {
         let mut lookups = 0;
         let budget = Budget { max_steps, ..Budget::default() };
-        let r = specialize_closed(&caller, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, budget,
+        let r = specialize_closed(&caller, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, budget, Closed::default(),
             &mut |_, _| {
                 lookups += 1;
-                Some(Leaf { function: invalid.clone(), resume: Address { context: ContextId(0), pc: 123 } })
+                Some(Leaf { function: invalid.clone(), provenance: Arc::default(), resume: Address { context: ContextId(0), pc: 123 } })
             })?;
         assert_eq!(lookups, expected);
         assert!(r.stats.budget_hit && r.stats.specialized_blocks == 1 && r.stats.general_blocks == 1);
@@ -437,11 +437,118 @@ fn leaf_exit_must_match_the_resume_and_every_path_must_agree() -> Result<(), Str
               write_reg[1, bv64] {other}:bv64
               indirect_jump 0:bv32, {pc}:bv64
         }}"))?);
-        let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, Budget::default(),
-            &mut |_, _| Some(Leaf { function: leaf.clone(), resume: Address { context: ContextId(0), pc: 123 } }))?;
+        let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, Budget::default(), Closed::default(),
+            &mut |_, _| Some(Leaf { function: leaf.clone(), provenance: Arc::default(), resume: Address { context: ContextId(0), pc: 123 } }))?;
         assert!(matches!(r.function.blocks[0].term, Term::Call { .. }));
         assert!(matches!(&r.function.blocks[1].term, Term::Return(ret) if imm(&ret[0]).is_some() == constant));
         assert_eq!(replay(&r.function, Host::default(), &[])?, replay(&f, Host::default(), &[])?);
+    }
+    Ok(())
+}
+
+#[test]
+fn symbolic_frame_overlap_escape_and_alignment() -> Result<(), String> {
+    for (store, folded) in [
+        ("", true),
+        ("write_mem[bv8, le, align=1] %inside, 170:bv8", true),
+        ("write_mem[bv8, le, align=1] %inside, %dynamic", false),
+        ("write_mem[bv8, le, align=1] %alias, 170:bv8", false),
+        ("write_mem[bv8, le, align=1] 4089:bv64, 170:bv8", false),
+    ] {
+        let f = parse(&format!("fn @stack(%alias:bv64, %dynamic:bv8) -> bv32 {{
+            entry:
+              %sp:bv64 = read_reg[4, bv64]
+              %p:bv64 = sub %sp, 8:bv64
+              write_mem[bv32, be, align=1] %p, 0x11223344:bv32
+              write_reg[5, bv64] %p
+              jump join(%p)
+            join(%slot:bv64):
+              %q:bv64 = read_reg[5, bv64]
+              %inside:bv64 = add %q, 1:bv64
+              {store}
+              %v:bv32 = read_mem[bv32, le, align=4] %slot
+              ret %v
+        }}"))?;
+        let closed = Closed { stack_pointer: Some(RegId(4)), ..Default::default() };
+        let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?,
+            Budget::default(), closed, &mut |_, _| None)?;
+        assert_eq!(r.stats.folded_reads, usize::from(folded));
+        for sp in [4096, 4097, 8192] {
+            let host = Host { regs: BTreeMap::from([(RegId(4), u64_bits(sp))]), ..Default::default() };
+            let args = [u64_bits(4089), Bits::from_u64(Width::B8, 77)];
+            let expected = replay(&f, host.clone(), &args);
+            if sp == 4097 { assert_eq!(expected, Err("alignment fault".into())); }
+            assert_eq!(replay(&r.function, host, &args), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inlining_requires_a_proven_resume_on_all_paths() -> Result<(), String> {
+    let f = parse("fn @caller() -> bv64 {
+        entry:
+          %sp:bv64 = read_reg[4, bv64]
+          write_mem[bv64, le, align=1] %sp, 123:bv64
+          call 0:bv32, 99:bv64, resume
+        resume:
+          %result:bv64 = read_reg[1, bv64]
+          ret %result
+    }")?;
+    for (pc, inline) in [(123, true), (124, false)] {
+        let body = Arc::new(parse(&format!("fn @leaf() -> () {{
+            entry:
+              %sp:bv64 = read_reg[4, bv64]
+              %return:bv64 = read_mem[bv64, le, align=1] %sp
+              %take:bv1 = read_reg[2, bv1]
+              br_if %take, a, b
+            a:
+              write_reg[1, bv64] 111:bv64
+              indirect_jump 0:bv32, %return
+            b:
+              write_reg[1, bv64] 222:bv64
+              indirect_jump 0:bv32, {pc}:bv64
+        }}"))?);
+        let closed = Closed { stack_pointer: Some(RegId(4)), inline_leaves: true, ..Default::default() };
+        let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?,
+            Budget::default(), closed, &mut |_, _| Some(Leaf { function: body.clone(), provenance: Arc::default(),
+                resume: Address { context: ContextId(0), pc: 123 } }))?;
+        assert_eq!(r.stats.inlined_calls, usize::from(inline));
+        if inline {
+            for (take, want) in [(0, 222), (1, 111)] {
+                let host = Host { regs: BTreeMap::from([(RegId(2), Bits::from_u64(Width::B1, take))]), ..Default::default() };
+                assert_eq!(replay(&r.function, host, &[])?.0, Exit::Return(vec![u64_bits(want)]));
+            }
+        } else { assert!(matches!(r.function.blocks[0].term, Term::Call { .. })); }
+    }
+    Ok(())
+}
+
+#[test]
+fn taken_alignment_guard_only_constrains_its_own_successor() -> Result<(), String> {
+    let f = parse("fn @guards() -> bv64 {
+        entry:
+          %sp:bv64 = read_reg[4, bv64]
+          %bits:bv4 = extract[0, bv4] %sp
+          %bad:bv1 = ne %bits, 8:bv4
+          br_if %bad, unaligned, next
+        next:
+          %frame:bv64 = sub %sp, 8:bv64
+          %low:bv4 = extract[0, bv4] %frame
+          %ok:bv1 = eq %low, 0:bv4
+          br_if %ok, aligned, unaligned
+        aligned:
+          ret 1:bv64
+        unaligned:
+          ret 0:bv64
+    }")?;
+    let closed = Closed { stack_pointer: Some(RegId(4)), ..Default::default() };
+    let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?,
+        Budget::default(), closed, &mut |_, _| None)?;
+    assert_eq!(r.stats.folded_branches, 1);
+    for sp in 0..16 {
+        let host = Host { regs: BTreeMap::from([(RegId(4), u64_bits(sp))]), ..Default::default() };
+        assert_eq!(replay(&r.function, host.clone(), &[])?, replay(&f, host, &[])?);
     }
     Ok(())
 }

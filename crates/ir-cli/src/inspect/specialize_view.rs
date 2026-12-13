@@ -13,13 +13,16 @@ use crate::format::Format;
 #[derive(Default)]
 pub(crate) struct Query {
     values: Vec<(String, String)>,
+    pub(crate) requested: bool,
+    pub(crate) inline_leaves: bool,
+    pub(crate) probe: bool,
     pub(crate) include_initial_data: bool,
     pub(crate) closed_image: bool,
     pub(crate) saturate: bool,
 }
 
 impl Query {
-    pub(crate) fn enabled(&self) -> bool { !self.values.is_empty() }
+    pub(crate) fn enabled(&self) -> bool { self.requested }
 
     pub(crate) fn add(&mut self, binding: &str) -> Result<(), String> {
         let bad = || format!("invalid --specialize binding {binding:?}; expected REG=DECIMAL or REG=0xHEX");
@@ -95,10 +98,13 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         merged.as_slice()
     } else { image.readonly };
     let readonly = ReadOnlyImage::new(ranges)?;
-    let memory = MemoryContract::Normal;
+    let memory = if query.closed_image { MemoryContract::PreciseFaults } else { MemoryContract::Normal };
     let budget = Budget::default();
     let mut residual = if query.closed_image {
-        specialize::specialize_closed(f, source, &bindings, &readonly, budget, resolve)?
+        let immutable = ReadOnlyImage::new(image.readonly)?;
+        let closed = specialize::Closed { stack_pointer: Some(abi.stack_pointer), immutable: Some(immutable),
+            inline_leaves: query.inline_leaves };
+        specialize::specialize_closed(f, source, &bindings, &readonly, budget, closed, resolve)?
     } else {
         specialize::specialize(f, source, &bindings, &readonly, memory, budget)?
     };
@@ -110,16 +116,29 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         let cleanup = if saturate {
             ir_passes::saturate_with_pack_sources(&mut residual.function, &residual.provenance,
                 &Default::default(), ir_passes::saturate::RulePacks::IDIOMS)?
+        } else if query.closed_image {
+            // Eliminate stale commits at removed immutable reads and linked
+            // call boundaries. Do not introduce any new image assumptions.
+            ir_passes::canonicalize_faults_with_sources(&mut residual.function, &residual.provenance, &ReadOnlyImage::new(&[])?)?
         } else {
             ir_passes::cleanup_with_sources(&mut residual.function, &residual.provenance)?
         };
         residual.provenance = cleanup.provenance;
         residual.blocks = cleanup.terminators.into_iter().map(|origin| residual.blocks[origin.0 as usize]).collect();
     }
+    let mut probe = ir_sat::probe::Stats::default();
+    if query.probe || query.saturate {
+        probe = ir_sat::probe::simplify(&mut residual.function, &mut residual.provenance)?;
+        if probe.proved != 0 {
+            let cleanup = ir_passes::cleanup_with_sources(&mut residual.function, &residual.provenance)?;
+            residual.provenance = cleanup.provenance;
+            residual.blocks = cleanup.terminators.into_iter().map(|origin| residual.blocks[origin.0 as usize]).collect();
+        }
+    }
     ir_core::verify::verify(&residual.function)?;
     let stats = residual.stats;
     let premise = if query.closed_image {
-        "Entry registers and spans match. Ordinary memory is flat byte RAM; input events do not change bytes. Local calls execute the exact linked bodies without interposition. Calls, accesses and faults are retained."
+        "Entry registers and spans match. Ordinary memory is flat byte RAM; input events do not change bytes. Local calls execute the exact linked bodies without interposition. Immutable image reads are always mapped, fault-free and unobservable. Other accesses and alignment traps are retained."
     } else {
         "Specified registers and byte spans match at function entry; ordinary memory is byte RAM within admitted spans, and disjoint ordinary accesses cannot change them. Original read events and faults are retained; opaque effects and possibly aliasing writes invalidate byte facts."
     };
@@ -140,6 +159,9 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
             stats.folded_targets, stats.budget_hit).map_err(io_error)?;
         writeln!(out, "// closed_image={}; saturate={}; memo_hits={}; widened={}; split_edges={}; summarized_calls={}",
             query.closed_image, query.saturate, stats.memo_hits, stats.widened, stats.split_edges, stats.summarized_calls).map_err(io_error)?;
+        writeln!(out, "// inline_leaves={}; inlined_calls={}; pruned_reads={}; forwarded_slots={}",
+            query.inline_leaves, stats.inlined_calls, stats.pruned_reads, stats.forwarded_slots).map_err(io_error)?;
+        if query.probe || query.saturate { crate::opt::write_probe(out, probe).map_err(io_error)?; }
         for issue in discovery.diagnostics.iter().filter(|d| d.function == entry) {
             writeln!(out, "// before specialization: {:?} at {:#x}/ctx{}", issue.kind, issue.source.pc, issue.source.context.0).map_err(io_error)?;
         }
@@ -206,6 +228,9 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         "closed_image":query.closed_image, "saturate":query.saturate,
         "memo_hits":stats.memo_hits, "widened":stats.widened, "split_edges":stats.split_edges,
         "summarized_calls":stats.summarized_calls,
+        "inline_leaves":query.inline_leaves, "inlined_calls":stats.inlined_calls,
+        "pruned_reads":stats.pruned_reads, "forwarded_slots":stats.forwarded_slots,
+        "probe":(query.probe || query.saturate).then(|| crate::opt::probe_json(probe)),
         "block_origins":residual.blocks,
         "discovery_diagnostics":discovery.diagnostics.iter().filter(|d| d.function == entry).map(|d| json!({
             "kind":format!("{:?}",d.kind),"source":format!("{:#x}",d.source.pc),"context":d.source.context.0,

@@ -356,12 +356,12 @@ fn tools(writable: bool) -> Value {
                 "format": format, "assume_default_mxcsr": boolean, "assume_aligned_loads": boolean,
                 "mem2reg": boolean, "strict_flat_memory": boolean, "full_memory": boolean}), &["direction", "seed"]),
         function_tool("specialize_function", "Specialize one canonical L1 root from the startup-bound image.",
-            "target", json!({"regs": {"minProperties": 1, "type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal},
+            "target", json!({"regs": {"type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal},
                 "format": ir_format, "include_initial_data": boolean, "verbose": boolean,
-                "closed_image": boolean, "saturate": boolean, "smt_prune": boolean,
-                "assume_default_mxcsr": boolean, "assume_aligned_loads": boolean}), &["regs"]),
+                "closed_image": boolean, "inline_leaves": boolean, "saturate": boolean, "probe": boolean, "smt_prune": boolean,
+                "assume_default_mxcsr": boolean, "assume_aligned_loads": boolean}), &[]),
         tool("opt_ir", "Optimize verified inline L1 IR without an image or disk access.",
-            json!({"ir": ir, "specialize": boolean, "simplify": boolean, "cse": boolean, "saturate": boolean, "smt_prune": boolean, "validate": boolean,
+            json!({"ir": ir, "specialize": boolean, "simplify": boolean, "cse": boolean, "saturate": boolean, "probe": boolean, "smt_prune": boolean, "validate": boolean,
                 "format": ir_format}), &["ir"]),
         tool("eval_ir", "Evaluate inline L1 in scratch memory, or with entry in the startup-bound ELF/PE sandbox.",
             json!({"ir": ir, "abi": abi_schema(), "args": regs, "regs": regs, "buffers": buffers,
@@ -553,6 +553,7 @@ struct Slice {
 struct Specialize {
     #[serde(default, alias = "selector", deserialize_with = "present_string")]
     target: Option<String>,
+    #[serde(default)]
     regs: BTreeMap<String, eval::Literal>,
     #[serde(default)]
     format: IrFormat,
@@ -560,6 +561,10 @@ struct Specialize {
     include_initial_data: bool,
     #[serde(default)]
     closed_image: bool,
+    #[serde(default)]
+    inline_leaves: bool,
+    #[serde(default)]
+    probe: bool,
     #[serde(default)]
     saturate: bool,
     #[serde(default)]
@@ -586,6 +591,8 @@ struct OptIr {
     cse: bool,
     #[serde(default)]
     saturate: bool,
+    #[serde(default)]
+    probe: bool,
     #[serde(default)]
     smt_prune: bool,
     #[serde(default)]
@@ -637,14 +644,16 @@ fn inspect_options(name: &str, arguments: Value) -> Result<(String, InspectOptio
         }
         "specialize_function" => {
             let Specialize { target, regs, format, include_initial_data, assume_default_mxcsr, assume_aligned_loads,
-                verbose, closed_image, saturate, smt_prune } = parse(arguments)?;
+                verbose, closed_image, inline_leaves, saturate, probe, smt_prune } = parse(arguments)?;
             if verbose && !matches!(format, IrFormat::Pseudo) { return Err(invalid("verbose requires pseudo format")); }
             if smt_prune && !matches!(format, IrFormat::Pseudo) { return Err(invalid("smt_prune requires pseudo format")); }
-            if !(1..=eval::MAX_REGS).contains(&regs.len()) {
-                return Err(invalid(format!("regs must have 1..={} bindings", eval::MAX_REGS)));
-            }
+            if regs.len() > eval::MAX_REGS { return Err(invalid(format!("at most {} bindings", eval::MAX_REGS))); }
+            if inline_leaves && !closed_image { return Err(invalid("inline_leaves requires closed_image")); }
             let mut options = InspectOptions::bound(format.into(), assume_default_mxcsr, assume_aligned_loads);
             options.verbose = verbose;
+            options.specialize.requested = true;
+            options.specialize.inline_leaves = inline_leaves;
+            options.specialize.probe = probe;
             options.specialize.include_initial_data = include_initial_data;
             options.specialize.closed_image = closed_image;
             options.specialize.saturate = saturate;
@@ -1066,9 +1075,9 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             Ok(())
         }
         "opt_ir" => {
-            let OptIr { ir, format, specialize, simplify, cse, saturate, smt_prune, validate } = parse(arguments)?;
+            let OptIr { ir, format, specialize, simplify, cse, saturate, probe, smt_prune, validate } = parse(arguments)?;
             let (function, _) = standalone::inline(&ir).map_err(invalid)?;
-            opt::optimize(function, opt::Passes { specialize, simplify, cse, saturate, smt_prune }, validate)
+            opt::optimize(function, opt::Passes { specialize, simplify, cse, saturate, probe, smt_prune }, validate)
                 .and_then(|optimized| optimized.write(&mut out, format)).map(|_| ())
         }
         "eval_ir" => {

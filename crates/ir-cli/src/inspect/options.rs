@@ -63,10 +63,12 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
       return includes ABI result registers backward; indirect observes the target before a call
       reg selects final values at returns backward, and the external register value forward
       --index may validate image identity but does not contribute dependencies
-  --specialize REG=VAL          Bind an entry register to an unsigned decimal or hex value (repeatable)
+  --specialize [REG=VAL]        Discover internal constants; optionally bind entry registers (repeatable)
                                 One canonical root; outputs verified residual L1 (text|ir|pseudo|ir-json)
   --closed-image                ELF/PE specialization: flat byte RAM, nonmutating inputs and exact local calls
-  --saturate                    Apply algebraic saturation and cleanup to the specialized function
+  --inline-leaves               Inline bounded verified local leaves under --closed-image
+  --probe                       Propose pure word identities and require sat-smt UNSAT before substitution
+  --saturate                    Apply algebraic saturation and --probe to the specialized function
   --include-initial-data        ELF/PE specialization only: also assume the loader's initial writable bytes
   --summary-only                Brief evidence and per-function signature/effect headers, no L1
                                 blocks; requires --format brief; not with --slice-only
@@ -195,6 +197,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--pseudo-strict" => options.pseudo_strict = true,
             "--smt-prune" => options.smt_prune = true,
             "--closed-image" => options.specialize.closed_image = true,
+            "--inline-leaves" => options.specialize.inline_leaves = true,
+            "--probe" => options.specialize.probe = true,
             "--saturate" => options.specialize.saturate = true,
             "--view" => {
                 let selected = match value()?.as_str() {
@@ -254,7 +258,12 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 let direction = if arg == "--slice-to" { slice_view::Direction::Backward } else { slice_view::Direction::Forward };
                 options.direction_slice = Some(slice_view::Query::new(direction, value()?)?);
             }
-            "--specialize" => options.specialize.add(&value()?)?,
+            "--specialize" => {
+                options.specialize.requested = true;
+                if args.peek().is_some_and(|s| !s.starts_with("--")) {
+                    options.specialize.add(&args.next().expect("peeked binding"))?;
+                }
+            }
             "--include-initial-data" if !options.specialize.include_initial_data => options.specialize.include_initial_data = true,
             "--slice-only" => options.slice_only = true,
             "--summary-only" => options.summary_only = true,
@@ -457,6 +466,10 @@ pub(crate) fn validate_analysis_formats(format: Format, directional: bool, speci
     if specialize.include_initial_data && !specialize.enabled() {
         return Err("--include-initial-data requires --specialize".into());
     }
+    if specialize.inline_leaves && !specialize.closed_image {
+        return Err("--inline-leaves requires --closed-image".into());
+    }
+    if specialize.probe && !specialize.enabled() { return Err("--probe requires --specialize".into()); }
     if (specialize.closed_image || specialize.saturate) && !specialize.enabled() {
         return Err("--closed-image and --saturate require --specialize".into());
     }

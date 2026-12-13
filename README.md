@@ -269,12 +269,16 @@ effects; a possible clobber is not a definite result.
   guards are separate from unmodeled instructions; `--assume-default-mxcsr`
   omits those guards under the default-control precondition.
   Use `--slice-to` for a backward slice or `--slice-from` for a forward
-  slice, as text or JSON. Use `--specialize REG=VAL` to bind a constant
-  entry input (repeatable) for budgeted polyvariant binding-time partial
-  evaluation (`--closed-image` opts into linked leaf transfer and flat byte-RAM
-  forwarding; `--include-initial-data` opts into initial image data; `--saturate`
-  runs proved rewrites on the residual). Specialization emits verified residual
-  L1 and fails closed if it exhausts its budget. Use `why --indirect-site`
+  slice, as text or JSON. Use `--specialize` to discover internal constants,
+  optionally repeating `--specialize REG=VAL` for known entry registers.
+  `--closed-image` enables symbolic stack and flat byte-RAM forwarding and
+  assumes exact local calls and fault-free, unobservable immutable image reads.
+  `--inline-leaves` additionally splices verified leaf paths with proved return
+  targets. `--include-initial-data` admits writable bytes only at entry.
+  In `opt` and specialization, `--probe` (included in `--saturate`) proposes
+  word identities by sampling and rewrites only on a sat-smt UNSAT proof.
+  MCP `specialize_function` accepts optional `regs` and `inline_leaves`;
+  both it and `opt_ir` accept `probe`. Use `why --indirect-site`
   (and MCP `why_indirect_site`) to inspect structured flow-loss frontiers on
   open indirect call/jump sites.
 - `mcp` serves a retained Schema V20 archive or QIDX v5 session over stdio.

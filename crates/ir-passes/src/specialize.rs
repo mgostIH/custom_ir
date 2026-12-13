@@ -15,8 +15,9 @@ use crate::ReadOnlyImage;
 
 mod control;
 mod facts;
+mod forward;
 mod leaf;
-use facts::State;
+use facts::{Fact, Scope, State};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -47,6 +48,9 @@ pub struct Stats {
     pub widened: usize,
     pub split_edges: usize,
     pub summarized_calls: usize,
+    pub inlined_calls: usize,
+    pub pruned_reads: usize,
+    pub forwarded_slots: usize,
     pub budget_hit: bool,
 }
 
@@ -68,34 +72,51 @@ pub fn specialize(
     f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'_>,
     memory: MemoryContract, budget: Budget,
 ) -> Result<Residual, String> {
-    specialize_impl(f, source, bindings, image, memory, budget, None)
+    specialize_impl(f, source, bindings, image, budget, Policy { memory, closed: Closed::default(), resolve: None })
 }
 
 /// Exact installed machine body and the call site's architectural resume point.
 /// A normal exit must be a machine jump to this point; not an ABI prediction.
 pub struct Leaf {
     pub function: Arc<Function>,
+    pub provenance: Arc<Provenance>,
     pub resume: Address,
 }
 
 pub type ResolveLeaf<'a> = dyn FnMut(BlockId, Address) -> Option<Leaf> + 'a;
 
+#[derive(Default)]
+pub struct Closed<'a> {
+    /// Only 64-bit entry pointers are tracked. Does not imply alignment.
+    pub stack_pointer: Option<RegId>,
+    /// Permanently mapped, immutable, fault-free byte RAM, without observable
+    /// read callbacks. Never include initial writable data here.
+    pub immutable: Option<ReadOnlyImage<'a>>,
+    pub inline_leaves: bool,
+}
+
+struct Policy<'a, 'i, 'r> {
+    memory: MemoryContract,
+    closed: Closed<'i>,
+    resolve: Option<&'a mut ResolveLeaf<'r>>,
+}
+
 /// Additional closed-image premises: ordinary accesses use flat, unaliased
 /// byte RAM; input events do not change memory; each resolved call executes
 /// exactly the supplied verified body (no interposition or implicit effects).
-/// Only concrete, fully covered store bytes are forwarded. The address can be
-/// copied arbitrarily: every write through any unknown alias kills all facts.
-/// Unresolved calls always clobber. Calls and memory events stay in the IR.
-pub fn specialize_closed(
-    f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'_>,
-    budget: Budget, resolve: &mut ResolveLeaf<'_>,
+/// Stores are forwarded only on successful paths, byte for byte. Unknown
+/// writes kill all mutable facts. Calls stay opaque unless a verified leaf
+/// has been explored completely, including its architectural return target.
+pub fn specialize_closed<'i>(
+    f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'i>,
+    budget: Budget, closed: Closed<'i>, resolve: &mut ResolveLeaf<'_>,
 ) -> Result<Residual, String> {
-    specialize_impl(f, source, bindings, image, MemoryContract::Normal, budget, Some(resolve))
+    specialize_impl(f, source, bindings, image, budget, Policy { memory: MemoryContract::PreciseFaults, closed, resolve: Some(resolve) })
 }
 
-fn specialize_impl(
-    f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'_>,
-    memory: MemoryContract, budget: Budget, resolve: Option<&mut ResolveLeaf<'_>>,
+fn specialize_impl<'i>(
+    f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'i>,
+    budget: Budget, policy: Policy<'_, 'i, '_>,
 ) -> Result<Residual, String> {
     verify(f)?;
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
@@ -112,12 +133,15 @@ fn specialize_impl(
         stats: Stats { general_blocks: f.blocks.len(), budget_hit: true, ..Stats::default() },
     };
     let Some(live) = live_ins(f, &mut steps) else { return Ok(unchanged()) };
+    let mut initial = State { image: !image.is_empty(), ..Default::default() };
+    if let Some(sp) = policy.closed.stack_pointer { initial.regs.insert(sp, Fact::Frame(0)); }
+    initial.regs.extend(bindings.iter().map(|(&reg, bits)| (reg, Fact::Constant(bits.clone()))));
     let mut builder = Builder {
-        input: f, source, image, memory, budget, steps,
+        input: f, source, image, policy, budget, steps,
         params: HashMap::with_capacity(f.params.len()),
         blocks: Vec::new(), provenance: Provenance::new(), pending: Vec::new(),
         general: vec![None; f.blocks.len()], variants: (0..f.blocks.len()).map(|_| Vec::new()).collect(),
-        selectors: f.blocks.iter().zip(&live).map(|(b, uses)| control::selectors(b, uses)).collect(), live, resolve,
+        selectors: f.blocks.iter().zip(&live).map(|(b, uses)| control::selectors(b, uses)).collect(), live,
         stats: Stats::default(), ops: 0, next: 0, scratch: Vec::new(),
     };
     let mut params = Vec::with_capacity(f.params.len());
@@ -126,14 +150,16 @@ fn specialize_impl(
         builder.params.insert(param.id, Operand::Value(output.id));
         params.push(output);
     }
-    let initial = State { regs: bindings.clone(), image: !image.is_empty(), ..Default::default() };
     let entry = builder.admit(BlockId(0), Some(initial), Vec::new(), 0)?;
     if entry.0 != 0 || builder.stats.budget_hit { return Ok(unchanged()); }
     while let Some(pending) = builder.pending.pop() { builder.emit(pending)?; }
     let (blocks, origins) = builder.blocks.into_iter().map(|(origin, block)| {
         (block.expect("each allocated residual block was emitted"), origin)
     }).unzip();
-    let function = Function { name: f.name.clone(), params, returns: f.returns.clone(), blocks };
+    let mut function = Function { name: f.name.clone(), params, returns: f.returns.clone(), blocks };
+    if let Some(sp) = builder.policy.closed.stack_pointer && !builder.stats.budget_hit {
+        builder.stats.forwarded_slots = forward::forward(&mut function, sp, &mut builder.steps);
+    }
     verify(&function)?;
     Ok(Residual { function, provenance: builder.provenance, blocks: origins, stats: builder.stats })
 }
@@ -197,7 +223,7 @@ fn spend(steps: &mut usize, work: usize) -> Option<()> {
 struct Variant {
     id: BlockId,
     state: State,
-    incoming: Vec<Option<Bits>>,
+    incoming: Vec<Option<Fact>>,
     forks: usize,
     dynamic_branch: bool,
 }
@@ -211,7 +237,7 @@ struct Builder<'a, 'i, 'r> {
     input: &'a Function,
     source: &'a Provenance,
     image: &'a ReadOnlyImage<'i>,
-    memory: MemoryContract,
+    policy: Policy<'a, 'i, 'r>,
     budget: Budget,
     steps: usize,
     live: Vec<BTreeMap<ValueId, Width>>,
@@ -222,7 +248,6 @@ struct Builder<'a, 'i, 'r> {
     general: Vec<Option<BlockId>>,
     variants: Vec<Vec<Variant>>,
     selectors: Vec<Vec<usize>>,
-    resolve: Option<&'a mut ResolveLeaf<'r>>,
     stats: Stats,
     ops: usize,
     next: u64,
@@ -236,7 +261,7 @@ impl Builder<'_, '_, '_> {
         Ok(Binding { id, width })
     }
 
-    fn admit(&mut self, origin: BlockId, state: Option<State>, mut incoming: Vec<Option<Bits>>, forks: usize) -> Result<BlockId, String> {
+    fn admit(&mut self, origin: BlockId, state: Option<State>, mut incoming: Vec<Option<Fact>>, forks: usize) -> Result<BlockId, String> {
         let i = origin.0 as usize;
         let block = &self.input.blocks[i];
         let ops = block.insts.len() + 1;
@@ -264,6 +289,7 @@ impl Builder<'_, '_, '_> {
                     && (prior.dynamic_branch || selectors.iter().all(|&n| incoming[n] == prior.incoming[n]))
                     && spend(&mut self.steps, cost).is_some()
                     && prior.state.image == state.image && prior.state.ram == state.ram
+                    && (prior.dynamic_branch || prior.state.frame == state.frame)
                 {
                     widen = Some(prior);
                 }
@@ -272,7 +298,7 @@ impl Builder<'_, '_, '_> {
                 for (value, old) in incoming.iter_mut().zip(&prior.incoming) {
                     if value != old { *value = None; }
                 }
-                state.regs.retain(|r, v| prior.state.regs.get(r) == Some(v));
+                state.intersect(&prior.state);
                 self.stats.widened += 1;
                 for prior in variants {
                     if spend(&mut self.steps, cost).is_none() { break; }
@@ -319,12 +345,66 @@ impl Builder<'_, '_, '_> {
         }
     }
 
-    fn edge(&mut self, edge: &mut Edge, vars: &HashMap<ValueId, Operand>, state: Option<State>, forks: usize) -> Result<(), String> {
+    fn edge(&mut self, edge: &mut Edge, scope: &Scope, state: Option<State>, forks: usize) -> Result<(), String> {
         let origin = edge.block;
-        edge.args.extend(self.live[origin.0 as usize].keys().map(|v| self.operand(&Operand::Value(*v), vars)));
-        let incoming = if state.is_some() { edge.args.iter().map(|arg| imm(arg).cloned()).collect() } else { Vec::new() };
+        edge.args.extend(self.live[origin.0 as usize].keys().map(|v| self.operand(&Operand::Value(*v), &scope.vars)));
+        let incoming = if state.is_some() { edge.args.iter().map(|arg| scope.fact(arg)).collect() } else { Vec::new() };
         edge.block = self.admit(origin, state, incoming, forks)?;
         Ok(())
+    }
+
+    /// Shared by root clones and leaf paths. A frame hit changes only uses
+    /// *after* the access; the check, memory operation and PC remain intact.
+    fn instruction(&mut self, inst: &Inst, scope: &mut Scope, state: Option<&mut State>) -> Result<Option<Inst>, String> {
+        let args: Vec<_> = inst.args.iter().map(|arg| self.operand(arg, &scope.vars)).collect();
+        let op = &inst.op;
+        let mut replace = None;
+        if let Some(s) = state {
+            if !op.is_total_pure() {
+                if let Op::ReadMem(access) = op && let Some(addr) = imm(&args[0])
+                    && addr.width() == Width::B64
+                    && let Some(bits) = self.policy.closed.immutable.as_ref().and_then(|m| m.read(addr.low_u64(), *access))
+                {
+                    scope.vars.insert(inst.results[0].id, Operand::Imm(bits));
+                    self.stats.folded_reads += 1;
+                    self.stats.pruned_reads += 1;
+                    return Ok(None);
+                }
+                replace = s.event(op, scope, &args, self.image, self.policy.memory, self.policy.resolve.is_some());
+                self.stats.folded_reads += usize::from(matches!(op, Op::ReadMem(_)) && replace.is_some());
+            } else if matches!(op, Op::Select) && let Some(test) = imm(&args[0]) {
+                scope.vars.insert(inst.results[0].id, args[if test.low_u64() == 0 { 2 } else { 1 }].clone());
+                return Ok(None);
+            } else if let Op::Extract { lo: 0, width } = op && width.bits() <= s.low.0
+                && let Some(offset) = scope.frame(&args[0])
+            {
+                scope.vars.insert(inst.results[0].id, Operand::Imm(Bits::from_u64(*width, offset.wrapping_add(s.low.1))));
+                return Ok(None);
+            } else if let Some(offset) = scope.relative(op, &args) {
+                replace = Some(Fact::Frame(offset));
+            } else {
+                let mut concrete = [None; 3];
+                if args.len() <= concrete.len() && args.iter().zip(&mut concrete).all(|(arg, out)| {
+                    *out = imm(arg);
+                    out.is_some()
+                }) {
+                    let zero = Bits::from_u64(Width::B1, 0);
+                    let refs = concrete.map(|v| v.unwrap_or(&zero));
+                    eval_pure(op, &refs[..args.len()], &mut self.scratch).map_err(String::from)?;
+                    for (result, value) in inst.results.iter().zip(self.scratch.drain(..)) {
+                        scope.vars.insert(result.id, Operand::Imm(value));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        let mut results = Vec::with_capacity(inst.results.len());
+        for result in &inst.results {
+            let binding = self.binding(result.width)?;
+            scope.bind(result.id, binding.id, replace.take().as_ref());
+            results.push(binding);
+        }
+        Ok(Some(Inst { results, op: op.clone(), args }))
     }
 
     fn emit(&mut self, pending: Pending) -> Result<(), String> {
@@ -339,63 +419,27 @@ impl Builder<'_, '_, '_> {
         let mut choices = control::Choices::default();
         let track_choices = state.is_some() && self.ops < self.budget.max_ops
             && block.term.edges().any(|e| !self.selectors[e.block.0 as usize].is_empty());
-        let mut vars = HashMap::new();
+        let mut scope = Scope::default();
         let mut params = Vec::with_capacity(block.params.len() + self.live[i].len());
         let live = std::mem::take(&mut self.live[i]);
         for (n, (key, width)) in block.params.iter().map(|b| (b.id, b.width)).chain(live.iter().map(|(&id, &w)| (id, w))).enumerate() {
             let param = self.binding(width)?;
-            let arg = pending.variant.and_then(|v| self.variants[i][v].incoming[n].as_ref())
-                .map_or(Operand::Value(param.id), |bits| Operand::Imm(bits.clone()));
-            vars.insert(key, arg);
+            scope.bind(key, param.id, pending.variant.and_then(|v| self.variants[i][v].incoming[n].as_ref()));
             params.push(param);
         }
         self.live[i] = live;
         let mut insts = Vec::with_capacity(block.insts.len());
-        let zero = Bits::from_u64(Width::B1, 0);
         for (point, inst) in block.insts.iter().enumerate() {
-            let args: Vec<_> = inst.args.iter().map(|arg| self.operand(arg, &vars)).collect();
-            let mut replace = None;
-            if let Some(s) = &mut state {
-                let op = &inst.op;
-                if !op.is_total_pure() {
-                    let mut inputs = [None; 2];
-                    for (dst, arg) in inputs.iter_mut().zip(&args) { *dst = imm(arg); }
-                    replace = s.event(op, &inputs, self.image, self.memory, self.resolve.is_some());
-                    self.stats.folded_reads += usize::from(matches!(op, Op::ReadMem(_)) && replace.is_some());
-                } else if matches!(op, Op::Select) && let Some(test) = imm(&args[0]) {
-                    vars.insert(inst.results[0].id, args[if test.low_u64() == 0 { 2 } else { 1 }].clone());
-                    continue;
-                } else {
-                    // L1 total pure operations have at most three operands.
-                    let mut concrete = [None; 3];
-                    if args.len() <= concrete.len() && args.iter().zip(&mut concrete).all(|(arg, out)| {
-                        *out = imm(arg);
-                        out.is_some()
-                    }) {
-                        let refs = concrete.map(|v| v.unwrap_or(&zero));
-                        eval_pure(op, &refs[..args.len()], &mut self.scratch).map_err(String::from)?;
-                        for (result, value) in inst.results.iter().zip(self.scratch.drain(..)) {
-                            vars.insert(result.id, Operand::Imm(value));
-                        }
-                        continue;
-                    }
-                }
-            }
-            let results = inst.results.iter().map(|result| {
-                let binding = self.binding(result.width)?;
-                vars.insert(result.id, replace.as_ref().map_or(Operand::Value(binding.id), |b| Operand::Imm(b.clone())));
-                Ok(binding)
-            }).collect::<Result<_, String>>()?;
+            let Some(output) = self.instruction(inst, &mut scope, state.as_mut())? else { continue };
             if let Some(bundle) = self.source.get(&Site::Inst(origin, point)) {
                 self.provenance.insert(Site::Inst(id, insts.len()), bundle.clone());
             }
-            let output = Inst { results, op: inst.op.clone(), args };
-            if track_choices && replace.is_none() { choices.record(&output, &mut self.scratch)?; }
+            if track_choices { choices.record(&output, &mut self.scratch)?; }
             insts.push(output);
         }
         let mut term = block.term.clone();
         term.visit_operands_mut(|arg| {
-            if matches!(arg, Operand::Value(_)) { *arg = self.operand(arg, &vars); }
+            if matches!(arg, Operand::Value(_)) { *arg = self.operand(arg, &scope.vars); }
         });
         let decision = if let Term::BranchIf { cond: Operand::Imm(cond), .. } = &term && state.is_some() {
             Some(cond.low_u64() != 0)
@@ -413,21 +457,19 @@ impl Builder<'_, '_, '_> {
         {
             self.stats.folded_targets += 1;
         }
+        let mut connected = false;
         if let Term::Call { context, target, .. } = &term && let Some(s) = &mut state {
             let before = std::mem::take(s);
-            if let (Some(resolve), Some(context), Some(target)) = (&mut self.resolve, imm(context), imm(target))
+            if let (Some(resolve), Some(context), Some(target)) = (&mut self.policy.resolve, imm(context), imm(target))
                 && spend(&mut self.steps, 1).is_some()
                 && let Some(leaf) = resolve(origin, Address { context: ContextId(context.low_u64() as u32), pc: target.low_u64() })
                 && leaf::reserve_verification(&leaf.function, &mut self.steps).is_some()
             {
                 verify(&leaf.function)?;
-                if let Some(after) = leaf::transfer(&leaf, before, self.image, &mut self.steps) {
-                    *s = after;
-                    self.stats.summarized_calls += 1;
-                }
+                connected = self.link_leaf(origin, &leaf, before, &scope, &mut term, forks)?;
             }
         }
-        if track_choices && let Term::Jump(edge) = &mut term {
+        if !connected && track_choices && let Term::Jump(edge) = &mut term {
             let dest = edge.block.0 as usize;
             if spend(&mut self.steps, 1 + edge.args.len() + self.live[dest].len()).is_some()
                 && let Some((source, mut no)) = choices.split(edge, &self.selectors[dest])
@@ -445,11 +487,15 @@ impl Builder<'_, '_, '_> {
                 self.stats.split_edges += 1;
             }
         }
-        {
+        if !connected {
+            let guard = control::alignment(&term, &insts, &scope);
             let forks = forks + usize::from(matches!(term, Term::BranchIf { .. }));
             let mut edges = term.edges_mut().peekable();
             while let Some(edge) = edges.next() {
-                self.edge(edge, &vars, if edges.peek().is_some() { state.clone() } else { state.take() }, forks)?;
+                let yes = edges.peek().is_some();
+                let mut next = if yes { state.clone() } else { state.take() };
+                if let (Some(s), Some((taken, low))) = (&mut next, guard) && yes == taken { s.low = low; }
+                self.edge(edge, &scope, next, forks)?;
             }
         }
         if let Some(bundle) = self.source.get(&Site::Term(origin)) {

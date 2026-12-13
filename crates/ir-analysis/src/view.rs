@@ -70,6 +70,7 @@ pub(crate) struct Linked {
 #[derive(Clone, Copy)]
 pub(crate) enum Observation {
     None,
+    Faults,
     Terminator,
     Instruction,
 }
@@ -89,6 +90,7 @@ pub(crate) fn with_sources(
     };
     let view = match observation {
         Observation::None => canonicalize_with_sources(&mut function, &source, image)?,
+        Observation::Faults => ir_passes::canonicalize_faults_with_sources(&mut function, &source, image)?,
         Observation::Terminator => canonicalize_observing_registers_with_sources(&mut function, &source, image)?,
         // Register promotion may reorder or erase writes that still affect an
         // intermediate machine phase. Cleanup keeps effect order and identity.
