@@ -168,12 +168,10 @@ impl Atlas {
                             path.extend(via.tail.iter().map(|&(target, _, source)| (target, source)));
                             a.tails.push(path);
                         }
-                        if let Some((register, displacement)) = via.leaf_field
-                            && let Some(leaf) = a.row(index, via.leaf)
-                            && let Ok(n) = leaf.param_fields.binary_search_by_key(&(via.leaf_site, register, displacement),
-                                |p| (p.site, p.register, p.offset)) {
+                        if let Some((register, _)) = via.leaf_field {
+                            let Some(leaf) = a.row(index,via.leaf) else { continue };
+                            let Some(n) = leaf.leaf_certificate(via) else { continue };
                             let p = &leaf.param_fields[n];
-                            if p.width != hit.width || p.write != hit.write { continue; }
                             hit.register = Some(register);
                             hit.field = Some(n);
                             hit.type_hint = p.type_hint.or(hit.type_hint);

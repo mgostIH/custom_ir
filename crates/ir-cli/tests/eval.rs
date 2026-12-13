@@ -618,6 +618,18 @@ fn @root() -> () {
 }
 
 #[test]
+fn dynamic_jump_cannot_authorize_an_arbitrary_tail() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    bytes[0x1370..0x1372].copy_from_slice(&[0xff,0xe0]); // jmp rax
+    fs::write(&fixture.elf,bytes).expect("fixture");
+    let ir = fixture.dir.join("dynamic.ir");
+    fs::write(&ir,"// call-site bb0 0x401370/ctx0\nfn @tail() -> () { entry: call 0:bv32, 0x401180:bv64, next\n next: ret }").expect("ir");
+    let out = fixture.eval(&["--entry","0x401370","--reg","rax=0x401140","--ir",text(&ir)]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("matching tail jump"),"{out:?}");
+}
+
+#[test]
 fn exported_tail_call_reuses_the_callers_return_boundary() {
     let fixture = Fixture::new(false);
     let mut bytes = fixture::image();

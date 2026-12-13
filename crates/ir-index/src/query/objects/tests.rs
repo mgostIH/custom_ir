@@ -42,6 +42,7 @@ fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), Str
         let callee = if tail.is_empty() { 0x100 } else { 0x500 };
         let call = caller + 8;
         f.calls.push(edge(call, callee, vec![CallSiteArg { register: 2, value: CallArgValue::Const { v: base } }]));
+        f.call_facts.direct.push((0,pc(callee),Some(pc(call))));
         f.delegated_accesses.push(DelegatedAccess { access: Access { source: Some(pc(call)), ..global(base, 4) },
             block: 0, callee: pc(callee), leaf: pc(0x100), leaf_site: (1, 0), leaf_source: Some(pc(0x108)),
             leaf_field: Some((2, 4)), tail });
@@ -49,6 +50,7 @@ fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), Str
     };
     let mut relay = function(0x500, "Relay");
     relay.calls.push(edge(0x508, 0x100, vec![CallSiteArg { register: 2, value: CallArgValue::Param { reg: 2, off: 0, arithmetic: Default::default() } }]));
+    relay.call_facts.direct.push((0,pc(0x100),Some(pc(0x508))));
     let idx = index(vec![leaf, bind(0x200, "First", 0x9000, vec![]), bind(0x300, "Second", 0xa000, vec![]),
         bind(0x400, "Nested", 0x9000, vec![(pc(0x100), 0, Some(pc(0x508)))]), relay]);
     let mut bytes = vec![];
@@ -64,6 +66,12 @@ fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), Str
     let two = paths(2)?;
     assert_eq!(two.as_array().expect("witnesses").len(), 2);
     assert_eq!(two[1]["witnesses"][0]["calls"], json!([pc(0x408), pc(0x508)]));
+    let mut missing = idx.clone();
+    missing.functions[0].param_fields.pop();
+    assert!(missing.validate().is_err());
+    missing.functions[0].param_fields_truncated = true;
+    missing.validate()?;
+    assert_eq!(query(&missing,"--touches","0x9000+0x4",2)?["candidates"], json!([]));
     Ok(())
 }
 

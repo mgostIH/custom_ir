@@ -2196,6 +2196,20 @@ impl FunctionSummary {
         Ok(())
     }
 
+    fn has_call(&self, block: u32, target: Pc, source: Option<Pc>) -> bool {
+        let sites = &self.call_facts.direct;
+        sites.binary_search_by_key(&block, |s| s.0).is_ok_and(|i|
+            sites[i].1 == target && (source.is_none() || sites[i].2 == source))
+    }
+
+    fn leaf_certificate(&self, d: &DelegatedAccess) -> Option<usize> {
+        let (reg, offset) = d.leaf_field?;
+        let n = self.param_fields.binary_search_by_key(&(d.leaf_site,reg,offset), |p| (p.site,p.register,p.offset)).ok()?;
+        let p = &self.param_fields[n];
+        (p.width == d.access.width && p.write == d.access.write
+            && d.leaf_source.is_none_or(|pc| p.source == Some(pc))).then_some(n)
+    }
+
     fn validate_delegations<'a>(&'a self, lookup: impl Fn(Pc) -> Option<&'a Self>) -> Result<(), String> {
         let invalid = |e| format!("delegated access in {}: {e}", self.entry);
         let mut seen = BTreeSet::new();
@@ -2208,13 +2222,16 @@ impl FunctionSummary {
                 if owner.failure.is_some() || block >= owner.blocks { return Err(invalid("invalid caller block")); }
                 if visited[..=i].contains(&target) { return Err(invalid("cyclic forwarding path")); }
                 visited[i + 1] = target;
-                if let Some(pc) = source && !owner.calls.iter().any(|e| e.kind.is_direct() && e.source == pc && e.target == target) {
+                if !owner.has_call(block,target,source) {
                     return Err(invalid("disconnected direct call"));
                 }
                 owner = lookup(target).filter(|row| row.failure.is_none()).ok_or_else(|| invalid("missing or failed callee"))?;
             }
             let (block, op) = d.leaf_site;
             if owner.entry != d.leaf || block >= owner.blocks || op >= owner.ops { return Err(invalid("invalid leaf site")); }
+            if d.leaf_field.is_some() && !owner.param_fields_truncated && owner.leaf_certificate(d).is_none() {
+                return Err(invalid("missing leaf field certificate"));
+            }
         }
         Ok(())
     }
@@ -2523,22 +2540,11 @@ impl Index {
         Ok(())
     }
 
-    fn validate(&self) -> Result<(), String> {
-        let header = &self.header;
-        header.semantic_contract.validate(&self.objects)?;
-        self.annotations.validate()?;
-        let mut entries = BTreeMap::new();
-        for function in &self.functions {
-            if entries.insert(function.entry, function).is_some() {
-                return Err(format!("duplicate index function entry {}", function.entry));
-            }
-            function.validate_row(header)?;
-        }
-        let linked = &header.semantic_contract.linked_exports;
-        let mut witness_images = BTreeSet::new();
+    /// Validate the complete table geometry before trusting any slot. Both
+    /// cold and targeted readers must exclude code witnesses in table data.
+    fn validate_linked_layout(&self) -> Result<impl Fn(u64) -> Option<(u64,u64)> + use<>, String> {
         let mut windows = BTreeMap::new();
-        for library in linked {
-            witness_images.insert(library.sha1.parse::<ir_analysis::model::SourceImage>()?);
+        for library in &self.header.semantic_contract.linked_exports {
             let placement = library.placement;
             let end = placement.window + (placement.end - placement.start);
             if windows.insert(placement.window, end).is_some() {
@@ -2548,7 +2554,7 @@ impl Index {
         if !windows.iter().is_sorted_by(|(_, end), (start, _)| end <= start) {
             return Err("overlapping linked-library windows".into());
         }
-        let window = |address| windows.range(..=address).next_back().filter(|&(_, end)| address < *end)
+        let window = move |address| windows.range(..=address).next_back().filter(|&(_, end)| address < *end)
             .map(|(&start, &end)| (start, end));
         let witnesses = &self.linked_dispatch_entries;
         if self.linked_dispatch.len() > dispatch::MAX_TABLES
@@ -2571,6 +2577,26 @@ impl Index {
         if !linked_dispatch_fits(&self.linked_dispatch, witnesses) {
             return Err("linked dispatch record exceeds byte budget".into());
         }
+        Ok(window)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let header = &self.header;
+        header.semantic_contract.validate(&self.objects)?;
+        self.annotations.validate()?;
+        let mut entries = BTreeMap::new();
+        for function in &self.functions {
+            if entries.insert(function.entry, function).is_some() {
+                return Err(format!("duplicate index function entry {}", function.entry));
+            }
+            function.validate_row(header)?;
+        }
+        let linked = &header.semantic_contract.linked_exports;
+        let mut witness_images = BTreeSet::new();
+        for library in linked {
+            witness_images.insert(library.sha1.parse::<ir_analysis::model::SourceImage>()?);
+        }
+        let window = self.validate_linked_layout()?;
         if let Some(exports) = &self.exports {
             exports.validate(&entries, &self.linked_dispatch, header)?;
         }
@@ -2602,6 +2628,13 @@ impl Index {
             summary.validate_witness_sources(|image| witness_images.contains(&image))?;
         }
         for caller in &self.functions { caller.validate_delegations(|pc| entries.get(&pc).copied())?; }
+        if let Some(reuse) = &self.reuse {
+            for table in std::iter::once(reuse).chain(reuse.leaf.as_deref()) {
+                let rows: BTreeMap<_,_> = table.components.iter().flat_map(whole::SccRecord::rows)
+                    .map(|row| (row.entry,row)).collect();
+                for row in rows.values() { row.validate_delegations(|pc| rows.get(&pc).copied())?; }
+            }
+        }
         let mut symbols = BTreeSet::new();
         for object in &self.objects {
             if object.name.trim().is_empty() || object.end() > 1u128 << 64

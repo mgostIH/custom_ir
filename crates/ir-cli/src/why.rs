@@ -110,6 +110,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let (mut input, mut kind, mut site, mut operand, mut index) = (guest::Input::default(), None, None, None, None);
     let mut synthesize = false;
     let mut trace = None;
+    let mut trace_base = None;
     let mut args = args.into_iter().peekable();
     while let Some(flag) = args.next() {
         let next = match flag.as_str() {
@@ -117,8 +118,9 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--synthesize" => { synthesize = true; continue; }
             "--kind" => Kind::parse(&value(&flag, &mut args)?)?,
             "--guarded-return" | "--l3-projection" | "--smt-prune" | "--indirect-site" => Kind::parse(&flag[2..])?,
-            "--site" | "--at" | "--value" | "--index" | "--trace" => {
-                let slot = match flag.as_str() { "--value" => &mut operand, "--index" => &mut index, "--trace" => &mut trace, _ => &mut site };
+            "--site" | "--at" | "--value" | "--index" | "--trace" | "--trace-base" => {
+                let slot = match flag.as_str() { "--value" => &mut operand, "--index" => &mut index,
+                    "--trace" => &mut trace, "--trace-base" => &mut trace_base, _ => &mut site };
                 if slot.replace(value(&flag, &mut args)?).is_some() { return Err(format!("repeated {flag}")); }
                 continue;
             }
@@ -141,9 +143,10 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     if synthesize && request.value.is_none() { return Err("synthesis requires SMT bounds".into()); }
     request.validate()?;
     let mut session = index.map(WorkspaceSession::open).transpose()?;
+    let trace_base = crate::trace_audit::trace_base(trace_base.as_deref(), trace.is_some())?;
     let trace = trace.map(|path| {
         if !matches!(request.kind, Kind::IndirectSite) { return Err("--trace requires --indirect-site".into()); }
-        crate::trace_audit::load_indexed(&path, session.as_ref().ok_or("--trace requires --index")?.header())
+        crate::trace_audit::load_at(&path, session.as_ref().ok_or("--trace requires --index")?.header(), trace_base)
     }).transpose()?;
     if matches!(request.kind, Kind::IndirectSite) && let Some((target, format)) = input.index_only() {
         let session = session.as_mut().ok_or("indirect-site requires --index")?;

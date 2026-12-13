@@ -130,6 +130,11 @@ pub(super) struct Collected {
 }
 
 impl Collected {
+    pub(super) fn computed_blocks(&self) -> BTreeSet<u32> {
+        self.facts.sites.iter().map(|s| s.block.0)
+            .chain(self.discovery.folded_calls.iter().map(|(b,_)| b.0)).collect()
+    }
+
     /// Every location names at least one cell of one to eight bytes.
     pub(super) fn validate(&self) -> Result<(), String> {
         let facts = &self.facts;
@@ -1662,6 +1667,13 @@ pub(super) struct Joined {
     pub leaf_vtables: BTreeMap<Address, leaf::LeafVtableEntry>,
     prefixes: BTreeMap<u64, leaf::Run>,
     pub leaf_relays: BTreeMap<Address, Vec<String>>,
+}
+
+impl Joined {
+    pub(super) fn recover_layouts(&mut self, loader: leaf::LeafVtables<'_>, collected: &BTreeMap<Address, Collected>,
+        known: &dyn Fn(Address) -> bool, premises: &dyn Fn(Address) -> CodePtrConditions) {
+        self.prefixes = leaf::Runs::recover(loader, collected, known, premises, None).tables;
+    }
 }
 
 #[cfg(test)]

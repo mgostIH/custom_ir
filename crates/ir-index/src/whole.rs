@@ -1802,7 +1802,7 @@ fn build_once(
         Some(fingerprint) => {
             use std::fmt::Write as _;
             let contract = reuse::hex_sha1(format!(
-                "arch-host-observer-v3/projected-call-footprint-v1/flow-v2/param-fields-v3\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
+                "arch-host-observer-v3/projected-call-footprint-v1/flow-v2/param-fields-v3/canonical-calls-v2\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
                  {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,
@@ -1910,6 +1910,18 @@ fn build_once(
         reuse::hex_sha1(text.as_bytes())
     });
     use reuse::Miss;
+    // All component workers can resolve imported call identities without
+    // reloading another body or guessing the issuer of a Thumb BL bundle.
+    let mut call_sites = BTreeMap::new();
+    for item in &catalog {
+        for edge in &item.edges {
+            if edge.wire.kind == EdgeKind::Direct && let Some(block) = edge.site {
+                call_sites.entry((item.wire.entry, block.0, edge.wire.target))
+                    .and_modify(|pc| { if *pc != Some(edge.wire.source) { *pc = None; } })
+                    .or_insert(Some(edge.wire.source));
+            }
+        }
+    }
     let mut plan = match reuse {
         None => vec![Err(Miss::Unavailable); components.len()],
         Some(old) if Some(old.fingerprint.as_str()) != fingerprint => vec![Err(Miss::Contract); components.len()],
@@ -1934,6 +1946,23 @@ fn build_once(
                 let model = model.ok_or(Miss::Unavailable)?;
                 record.validate_with_model(Some(model), frame_contract == FrameContract::StrictFlatMemory)
                     .map_err(|_| Miss::Unavailable)?;
+                for (member, &i) in record.members.iter().zip(&ordered) {
+                    if !member.row.call_facts.direct.iter().copied().eq(catalog[i].direct.iter().map(|&(b, target)| {
+                        let target = Pc::from(target);
+                        (b.0, target, call_sites.get(&(member.row.entry,b.0,target)).copied().flatten())
+                    })) { return Err(Miss::Unavailable); }
+                    for d in &member.row.delegated_accesses {
+                        let mut owner = member.row.entry;
+                        for &(target,block,source) in std::iter::once(&(d.callee,d.block,d.access.source)).chain(&d.tail) {
+                            let Some(&j) = indices.get(&owner.into()) else { return Err(Miss::Unavailable) };
+                            if !catalog[j].direct.contains(&(BlockId(block),target.into()))
+                                || source.is_some() && call_sites.get(&(owner,block,target)) != Some(&source) {
+                                return Err(Miss::Unavailable);
+                            }
+                            owner = target;
+                        }
+                    }
+                }
                 Ok(record)
             }).collect()
         }
@@ -2000,17 +2029,7 @@ fn build_once(
     }
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
     let mut caller_arguments = BTreeMap::<Address, BTreeMap<u16, record::ArgumentUse>>::new();
-    // All component workers can resolve imported call identities without
-    // reloading another body or guessing the issuer of a Thumb BL bundle.
-    let mut call_sites = BTreeMap::new();
     for item in &catalog {
-        for edge in &item.edges {
-            if edge.wire.kind == EdgeKind::Direct && let Some(block) = edge.site {
-                call_sites.entry((item.wire.entry, block.0, edge.wire.target))
-                    .and_modify(|pc| { if *pc != Some(edge.wire.source) { *pc = None; } })
-                    .or_insert(Some(edge.wire.source));
-            }
-        }
         // Continuation reads at computed-call sites, and at transfers whose target is
         // only witnessed or hinted as an entry, are not aggregated (as at indirect sites
         // below): caller-dead conclusions for their targets would not cover them.
@@ -2261,6 +2280,10 @@ fn build_once(
                             }
                             let mut summary = records.remove(&a).expect("checked coverage");
                             summary.call_facts = std::mem::take(&mut item.wire.call_facts);
+                            summary.call_facts.direct = item.direct.iter().map(|&(b,target)| {
+                                let target = Pc::from(target);
+                                (b.0, target, call_sites.get(&(summary.entry,b.0,target)).copied().flatten())
+                            }).collect();
                             // Site facts survive the SCC cache before the whole-image
                             // join supplies targets. Never propagate these into caller joins.
                             if !effect.linked && declared_body(&a).is_none() && proved_body(&a).is_none() {
@@ -2311,7 +2334,8 @@ fn build_once(
                                 codeptr::call_preserves_entry_vptr(callee, modeled, args, &analysis.frames[&a], abi)
                             };
                             let shared = codeptr::Shared { abi, image, initial_data, entry: &known_entry, entry_pc: &known_entry_pc,
-                                trampolines: &*evaluations, dispatch: leaf_vtables.is_some(), preserves_entry_vptr: &preserves_entry_vptr };
+                                trampolines: &*evaluations, dispatch: leaf_vtables.is_some() || layout_loader.is_some(),
+                                preserves_entry_vptr: &preserves_entry_vptr };
                             evaluations.watch();
                             item.code = Some(codeptr::collect(a, &fs[&a], &analysis, sources, &shared,
                                 std::mem::take(&mut item.code_discovery), &effect.dispatch_loads));
@@ -2682,6 +2706,11 @@ fn build_once(
         }
     };
     let mut joined = codeptr::join(&collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables, initial_data);
+    if leaf_vtables.is_none() && let Some(loader) = layout_loader {
+        // Limited PE indexing disables new roots, not callback rejection
+        // or the receiver/store evidence required for layout membership.
+        joined.recover_layouts(loader, &collected, &known_entry, &marked);
+    }
     if let Some(image) = image {
         let mut transport = codeptr::flow::Transport { all_image_roots, imports: linked, sources: linked_sources, tables: Some(linked_tables),
             products: products.as_deref_mut().filter(|_| exports.is_some()), ..Default::default() };

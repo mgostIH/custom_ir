@@ -347,6 +347,12 @@ fn replay_accepts_only_the_live_exit_of_a_constant_delayed_branch() -> Result<()
         assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
         assert_eq!(result["final_regs"]["$v0"], format!("{live:#x}"));
     }
+    word(&mut image,BOOT,0x0410_0003); // bltzal zero,+3: taken exit infeasible
+    word(&mut image,BOOT+4,0x2402_0001);
+    std::fs::write(&path,&image)?;
+    std::fs::write(&ir,format!("// call-site bb0 {ENTRY:#x}/ctx0\nfn @dead() -> () {{ entry: call 0:bv32, {:#x}:bv64, next\n next: ret }}", ENTRY+16))?;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(args).output()?;
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("infeasible machine call"),"{out:?}");
     std::fs::remove_file(ir)?;
     std::fs::remove_file(path)?;
     Ok(())

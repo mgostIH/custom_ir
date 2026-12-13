@@ -306,6 +306,9 @@ target:
             self.assertEqual(samples[-2]['callee_rva'], rvas['target'])
             self.assertEqual(samples[-1]['kind'], 'mem_range')
             self.assertEqual(int(samples[-1]['max_addr'], 16) - int(samples[-1]['min_addr'], 16), 7)
+            seed.write_text(seed.read_text().replace('0x42"', '0xffffffffffffffff"'))
+            _, samples, _ = capture('negative.jsonl', 2, '--call-samples', '--vptr-samples', '--seed', str(seed))
+            self.assertEqual(samples[-1]['regs']['rdi'], '0xffffffffffffffff')
             randomized, branches, _ = capture('aslr.jsonl', 1, '--keep-aslr')
             self.assertEqual(branches, [])
             if 'Error disabling address space randomization' not in stderr and Path('/proc/sys/kernel/randomize_va_space').read_text().strip() != '0':
@@ -355,7 +358,7 @@ class MgbaTraceTests(unittest.TestCase):
                 C = {PLATFORM = {GBA = 1}}
                 local pc = 0x08000002
                 emu = { platform=function() return 1 end, romSize=function() return 64 end,
-                    readRegister=function(_,k) return ({pc=pc,cpsr=32,r0=0x0e000003})[k] end,
+                    readRegister=function(_,k) return ({pc=pc,cpsr=32,r0=0x0f000003})[k] end,
                     read16=function() return 0x6000 end, step=function() pc=pc+2 end }
                 local cfg = {image_sha1=string.rep('a',40),steps=1,mem_ranges=true}
                 print(irTrace(cfg))
@@ -365,7 +368,7 @@ class MgbaTraceTests(unittest.TestCase):
             cmd = ['lua', str(source)] if shutil.which('lua') else ['rpm', '--eval', "%{lua:dofile('run.lua')}"]
             text = subprocess.check_output(cmd, cwd=work, text=True, timeout=5)
             rows = [json.loads(line) for line in text.splitlines() if line.strip()]
-            self.assertEqual((rows[-1]['min_addr'],rows[-1]['max_addr']), ('0xe000003','0xe000003'))
+            self.assertEqual((rows[-1]['min_addr'],rows[-1]['max_addr']), ('0xf000003','0xf000003'))
             self.assertEqual(dest.read_text(), 'existing')
 
     def test_bus_access_overflow_is_not_published(self):

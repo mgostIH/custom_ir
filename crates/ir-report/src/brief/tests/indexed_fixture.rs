@@ -219,12 +219,14 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
         functions: vec![
             FunctionSummary {
                 entry: target.into(), name: "Wrapper".into(), blocks: 2, ops: 2,
+                call_facts: ir_index::trace::CallFacts { direct: vec![(0,relay.into(),None)], ..Default::default() },
                 accesses: vec![cell(8, false)],
                 delegated_accesses: vec![delegated(0x490, false, 1), delegated(0x490, true, 2), delegated(-4, false, 3)],
                 diagnostics: vec![format!("{VIA_CALL_TRUNCATED}: omitted 7 of 10 delegated witnesses"), "unrelated".into()],
                 ..FunctionSummary::default()
             },
-            callee(relay, "Relay"),
+            FunctionSummary { call_facts: ir_index::trace::CallFacts { direct: vec![(0,leaf.into(),None)], ..Default::default() },
+                ..callee(relay, "Relay") },
             callee(leaf, "Leaf"),
         ],
         objects: vec![ObjectName { base: CELL, size: 4, name: "gCellPtr".into(), provenance: Some(ir_index::ObjectProvenance::Elf) }],

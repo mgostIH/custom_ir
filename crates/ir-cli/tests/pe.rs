@@ -441,6 +441,11 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     custom_ir(&["pe", path_arg(&exe), "--index-all", "--index-out", path_arg(&catalog), "--max-functions", "100",
         "--profile-out", path_arg(&catalog_profile)]);
     let catalog = Index::read(fs::read(catalog)?.as_slice())?;
+    for limited in &catalog.functions {
+        if let Some(full) = index.functions.iter().find(|f| f.entry == limited.entry) {
+            assert_eq!(limited.method_slots,full.method_slots,"admission changed at {}",limited.entry);
+        }
+    }
     let callee = catalog.functions.iter().find(|f| f.entry.1 == va(OTHER_MEMBER)).expect("catalog callee");
     assert!(callee.caller_dead.contains(&0), "{callee:?}");
     assert!(row(OTHER_MEMBER).expect("merged callee").caller_dead.is_empty());

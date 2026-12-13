@@ -566,6 +566,13 @@ fn guarded_field_calls_are_site_paired_and_replay_byte_identically() -> Result<(
     assert_eq!(profile.reused_sccs, 2);
     assert_eq!(profile.reuse_misses, ReuseMisses::default());
     assert_eq!(warm, serial);
+    let mut forged = index.reuse.clone().expect("reusable");
+    let component = forged.components.iter_mut().find(|c| c.entries().any(|e| e == GETTER.into())).expect("getter");
+    let getter = &mut component.members.iter_mut().find(|m| m.row.entry == GETTER.into()).expect("getter").row;
+    getter.call_facts.computed.push((getter.blocks-1,vec![(0,42)]));
+    assert!(component.validate(&AAPCS).is_err());
+    let (_,rejected) = build(12,Some(&forged))?;
+    assert!(rejected.reanalyzed_sccs > 0);
     let query = |index: &Snapshot| -> Result<Value, String> {
         let mut out = Vec::new();
         index.query_with_options("--field-accesses", Some("SetField"), &mut out, None, None,

@@ -22,7 +22,7 @@ local function transfer(op)
     local base = reg('r' .. (math.floor(op / 8) % 8))
     local addr = (base + (math.floor(op / 64) % 32) * width) % 0x100000000
     -- The 8-bit save bus uses the unaligned byte address even for STR/LDR.
-    if addr >= 0x0e000000 and addr < 0x0e010000 then width = 1 end
+    if addr >= 0x0e000000 and addr < 0x10000000 then width = 1 end
     addr = addr - addr % width
     return addr, addr + width - 1, math.floor(op / 2048) % 2 == 0
 end

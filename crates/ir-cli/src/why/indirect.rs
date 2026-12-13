@@ -29,13 +29,13 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     let entry = target.map(|t| session.select_entry(t, None)).transpose()?;
     let snapshot = session.report_snapshot()?;
     let block = block_selector(site);
-    let pc = pc_selector(site);
+    let pc = pc_selector(site).map(|p| ir_index::trace::Code::new(&snapshot.header.semantic_contract.isa, p, None));
     if entry.is_none() && block.is_some() { return Err("bbN needs a function selector".into()); }
     let mut matching = snapshot.functions.iter().filter(|f| entry.is_none_or(|e| f.entry == e))
         .flat_map(|f| f.indirect_sites.iter().flatten().map(move |row| (f, row)))
         .filter(|(_, row)| match block {
             Some(id) => row.block == Some(id.0),
-            None => row.source.is_some_and(|p| Some(p.1) == pc),
+            None => row.source.is_some_and(|p| pc.is_some_and(|code| code.matches(p))),
         });
     let (function, row) = matching.next().ok_or_else(|| format!("no indexed indirect site at {site}"))?;
     if matching.next().is_some() { return Err(format!("ambiguous indirect site {site}; select a unique function and site")); }
@@ -98,7 +98,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     });
     if let Some(trace) = trace {
         let observation = &mut report["observations"][0];
-        crate::trace_audit::explain(snapshot, trace, row, observation)?;
+        crate::trace_audit::explain(snapshot, trace, function.entry, row, observation)?;
         if row.completeness == Completeness::Open && missing.is_none() && observation["trace_consistency"] == "open" {
             observation["missing_premise"] = "Establish a static reaching definition for the observed transfer; no narrower derivation was recorded.".into();
         }

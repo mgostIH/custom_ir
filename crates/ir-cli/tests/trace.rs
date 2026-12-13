@@ -88,6 +88,13 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let query = String::from_utf8(query.stdout).expect("query text");
     assert!(query.contains("0x5003/ctx0 ComputedCall Field Open targets=0\n  Corroborated (observed-trace) -> 0x5020 hit 1×"), "{query}");
     // Missing non-exclusive candidates add witnesses, never contradictions.
+    // Neither a complete-looking catalog nor a single indexed owner
+    // excludes an unindexed entry into this tail. V1 lacks that evidence.
+    fs::write(&trace, format!("{rows}{}",edge(5,33,"indirect_call"))).expect("unattributed");
+    let unbound = fixture::invoke(&args);
+    assert!(unbound.status.success(),"{unbound:?}");
+    rows = rows.replacen(r#""trace_version":1"#,r#""trace_version":2"#,1);
+    let edge = |src,dst,kind| format!("{}\n",json!({"kind":"edge","owner_rva":0,"src_rva":src,"dst_rva":dst,"edge_kind":kind,"count":1}));
     for (src, dst) in [(7, 35), (11, 38), (12, 39), (13, 31)] { rows += &edge(src, dst, "indirect_call"); }
     rows += &edge(5, 33, "indirect_call");
     rows += &edge(6, 34, "indirect_call");
@@ -125,13 +132,13 @@ fn computed_call_argument_is_a_site_fact_even_without_a_known_target() {
     fixture::build_index(path(&elf), path(&index));
     let archive = Index::read(fs::read(&index).expect("index").as_slice()).expect("read");
     ir_index::WorkspaceSession::write_query_cache(&index, &cache).expect("cache");
-    for (actual, status) in [(42,0), (41,1)] {
+    for (owner,actual,status) in [(None,7,0),(Some(0x4010c0),42,0),(Some(0x4010c0),41,1)] {
         fs::write(&trace, json!({"trace_version":2,"image_sha1":archive.header.semantic_contract.sha1,"module_base":0,
-            "records":[{"kind":"call_sample","site_rva":"0x4010c5","callee_rva":"0x401180","regs":{"rdi":actual}}]}).to_string()).expect("trace");
+            "records":[{"kind":"call_sample","owner_rva":owner,"site_rva":"0x4010c5","callee_rva":"0x401180","regs":{"rdi":actual}}]}).to_string()).expect("trace");
         let audit = fixture::invoke(&["trace-audit",path(&index),path(&trace),"--format","json"]);
         assert_eq!(audit.status.code(), Some(status), "{audit:?}");
         let report = String::from_utf8(audit.stdout).expect("json");
-        assert_eq!(report.contains("argument rdi="), actual != 42, "{report}");
+        assert_eq!(report.contains("argument rdi="), status == 1, "{report}");
     }
 }
 

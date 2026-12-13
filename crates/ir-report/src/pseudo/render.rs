@@ -1787,14 +1787,17 @@ impl<'a> Listing<'a, '_, '_> {
     fn runtime_notes(&self, out: &mut impl Write, address: Address) -> io::Result<()> {
         let Some(presentation) = self.input.supplements.trace else { return Ok(()); };
         let trace = presentation.trace;
-        let hits = trace.hits.get(&address.pc);
-        let edges = trace.edges.get(&address.pc);
-        if hits.is_none() && edges.is_none() || !self.trace_sites.borrow_mut().insert(address) { return Ok(()); }
+        let hits = trace.hits_at(address.into());
+        let mut observed = trace.edges_at(address.into(),self.entry.into())
+            .filter(|(edge, _)| edge.kind != ir_index::trace::EdgeKind::DirectCall).peekable();
+        if hits.is_none() && observed.peek().is_none() || !self.trace_sites.borrow_mut().insert(address) { return Ok(()); }
         if let Some(hits) = hits { write!(out, " /* trace: hit {hits}× */")?; }
-        if let Some(edges) = edges {
-            let mut observed = edges.iter().filter(|(edge, _)| edge.kind != ir_index::trace::EdgeKind::DirectCall);
+        if observed.peek().is_some() {
             for (edge, count) in observed.by_ref().take(8) {
-                write!(out, " /* Corroborated ({}) -> {:#x} hit {count}×", ir_index::trace::PROVENANCE, edge.dst)?;
+                let dst = trace.code(edge.dst,edge.dst_context);
+                write!(out, " /* Corroborated ({}) -> {:#x}", ir_index::trace::PROVENANCE, dst.0)?;
+                if let Some(ctx) = dst.1 { write!(out,"/ctx{ctx}")?; }
+                write!(out," hit {count}×")?;
                 if let Some(vptr) = edge.vptr {
                     write!(out, " vptr={vptr:#x}")?;
                     if let Some(class) = presentation.classes.get(&vptr) {
@@ -1825,8 +1828,8 @@ impl<'a> Listing<'a, '_, '_> {
             let notes = self.site_notes(src.address);
             let at = src.address;
             let observed = self.input.supplements.trace.is_some_and(|p| !self.trace_sites.borrow().contains(&at)
-                && (p.trace.hits.contains_key(&at.pc) || p.trace.edges.get(&at.pc).is_some_and(|edges|
-                    edges.keys().any(|edge| edge.kind != ir_index::trace::EdgeKind::DirectCall))));
+                && (p.trace.hits_at(at.into()).is_some() || p.trace.edges_at(at.into(),self.entry.into())
+                    .any(|(edge,_)| edge.kind != ir_index::trace::EdgeKind::DirectCall)));
             if notes.0.is_none() && notes.1.is_none() && !observed { continue; }
             written.insert(src.address);
             write!(out, "  // elided site @{:#x}", src.address.pc)?;

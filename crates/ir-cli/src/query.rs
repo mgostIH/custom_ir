@@ -17,14 +17,16 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     let mut overlay = OverlayOptions::default();
     let mut project = None;
     let mut trace_path = None;
+    let mut trace_base = None;
     let mut flags = Vec::new();
     while let Some(arg) = args.next() {
         if image.take(&arg, &mut args)? { continue; }
         if overlay.take(&arg, &mut args)? { continue; }
         match arg.as_str() {
-            "--trace" => {
-                if trace_path.replace(crate::overlay::argument(&arg, &mut args)?).is_some() {
-                    return Err("repeated --trace".into());
+            "--trace" | "--trace-base" => {
+                let slot = if arg == "--trace" { &mut trace_path } else { &mut trace_base };
+                if slot.replace(crate::overlay::argument(&arg, &mut args)?).is_some() {
+                    return Err(format!("repeated {arg}"));
                 }
             }
             "--batch" => {
@@ -55,11 +57,12 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
             _ => flags.push(arg),
         }
     }
+    let trace_base = crate::trace_audit::trace_base(trace_base.as_deref(), trace_path.is_some())?;
     if !batch && (keep_going || batch_format.is_some()) {
         return Err("--keep-going and --batch-format require --batch".into());
     }
     if let Some(output) = output {
-        if batch || cache.is_some() || !flags.is_empty() || image.is_set()
+        if batch || cache.is_some() || !flags.is_empty() || image.is_set() || trace_path.is_some()
             || overlay.path.is_some() || overlay.allow_mismatch || project.is_some() {
             return Err("--write-query-cache cannot be combined with queries, --cache, or --batch".into());
         }
@@ -83,7 +86,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     let image = image.load()?;
     let mut session = open(&source, cache.as_deref())?;
     if let Some(image) = &image { image.check_index(session.header())?; }
-    let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_indexed(path, session.header())).transpose()?;
+    let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_at(path, session.header(), trace_base)).transpose()?;
     let sidecar = overlay.load(project.as_deref().map(std::path::Path::new), Some(&session.header().semantic_contract.sha1))?;
     if let Some(overlay) = &sidecar {
         overlay.check_base(image.as_ref().map(Image::load_base).or_else(|| crate::overlay::index_base(session.header())))?;

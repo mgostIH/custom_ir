@@ -64,8 +64,13 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let mut trace_base = None;
     let mut writable_overlay = false;
     let mut image = ImageOptions::default();
-    let mut args = args.into_iter();
+    let mut auto = false;
+    let mut args = args.into_iter().peekable();
     while let Some(flag) = args.next() {
+        if flag == "--base" && args.next_if(|s| s == "auto").is_some() {
+            if std::mem::replace(&mut auto,true) { return Err("repeated --base".into()); }
+            continue;
+        }
         if image.take(&flag, &mut args)? { continue; }
         if flag == "--writable-overlay" {
             if std::mem::replace(&mut writable_overlay, true) { return Err("repeated --writable-overlay".into()); }
@@ -92,13 +97,48 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     }
     let cap = cap.as_deref().map_or(Ok(DEFAULT_OUTPUT), str::parse::<usize>)
         .map_err(|_| "--max-output-bytes expects a nonnegative byte count")?.min(MAX_OUTPUT);
-    let (image, source) = image.load_for_project(project.is_some())?;
-    let trace_base = trace_base.as_deref().map(|text| ir_index::overlay::parse_address(text)
-        .ok_or("--trace-base expects hex")).transpose()?;
-    if trace_base.is_some() && (trace_path.is_none() || image.is_some() || index.is_none()) {
+    let trace_base = crate::trace_audit::trace_base(trace_base.as_deref(), trace_path.is_some())?;
+    if trace_base.is_some() && (image.is_set() || index.is_none()) {
         return Err("--trace-base requires index-only startup with --trace".into());
     }
+    if auto && (!image.executable() || image.base().is_some() || trace_path.is_none()) {
+        return Err("--base auto requires a relocatable image and --trace, without another --base".into());
+    }
+    let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
+    let header = active.as_ref().map(|a| a.session.header());
+    let mut capture = None;
+    // As in eval --snapshot, place an unbased PIE before interpreting
+    // runtime register or memory words. Never reopen the trace per request.
+    let (image, source) = if let Some(path) = trace_path.as_deref().filter(|_| image.executable() && image.base().is_none()) {
+        image.load_with_data(auto, Some(&mut |digest| {
+            let trace = match header.and_then(crate::trace_audit::index_base) {
+                Some(base) if !auto => ir_index::trace::Trace::load(Path::new(path), digest, base)?,
+                _ => ir_index::trace::Trace::load_runtime(Path::new(path), digest)?,
+            };
+            let base = trace.image_base;
+            capture = Some(trace.bind_isa("x86")?);
+            Ok(base)
+        }), project.is_some())?
+    } else { image.load_for_project(project.is_some())? };
+    let trace = if let Some(trace) = capture {
+        let image = image.as_ref().ok_or("missing executable")?;
+        if let Some(header) = header { image.check_index(header)?; }
+        if trace.image_base != image.load_base() { return Err("trace base does not match fixed image".into()); }
+        Some(trace)
+    } else {
+        trace_path.as_deref().map(|path| match (image.as_ref(), header) {
+            (None, Some(header)) => crate::trace_audit::load_at(path, header, trace_base),
+            _ => crate::trace_audit::load_bound(path, image.as_ref(), header),
+        }).transpose()?
+    };
     let project = project.as_deref().map(Path::new);
+    let index_project = if image.is_none() && let Some(path) = project {
+        let contract = &header.ok_or("--project requires a startup image or index")?.semantic_contract;
+        let loaded = Project::load(path)?;
+        loaded.check_image(&contract.sha1, &contract.isa, &contract.abi)?;
+        loaded.check_placement(contract.placement.load_base())?;
+        Some(loaded)
+    } else { None };
     let mut serve = |bound: Option<&BoundImage<'_, '_>>| {
         if let Some(bound) = bound
             && let Some(project) = bound.project_data
@@ -122,16 +162,8 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
                 else { crate::inspect::prove_cartridge_bodies(&inspection, bytes, cartridge, &cartridge.function_catalog()) }
             } else { Ok(ProvedBodies::default()) };
             (loaded, proved)
-        }));
+        })).or_else(|| index_project.as_ref().map(|p| (p,Ok(ProvedBodies::default()))));
         let image = bound.map(|bound| bound.image);
-        let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
-        let trace = trace_path.as_deref().map(|path| {
-            let header = active.as_ref().map(|a| a.session.header());
-            match (image, header) {
-                (None, Some(header)) => crate::trace_audit::load_at(path, header, trace_base),
-                _ => crate::trace_audit::load_bound(path, image, header),
-            }
-        }).transpose()?;
         let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes)
             .transpose()?.unwrap_or_default();
         let trace = trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes });
@@ -141,7 +173,6 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     };
     match image.as_ref() {
         Some(image) => guest::with_image(image, source, project, |bound| serve(Some(bound))),
-        None if project.is_some() => Err("--project requires a guest image bound at startup".into()),
         None => serve(None),
     }
 }
@@ -1120,6 +1151,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
     let mut query = |option: &str, arg: Option<&str>, format: Format, witness_limit| {
         with_active(active, |active| active.session.query_with_presentation(option, arg, &mut out, QueryPresentation {
             json: format == Format::Json, overlay: overlay.value.as_ref(), trace: trace.map(|t| t.trace), witness_limit,
+            project: project.map(|(loaded, _)| *loaded),
         }))
     };
     let mut query_error = false;

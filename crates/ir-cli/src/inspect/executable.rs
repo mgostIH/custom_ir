@@ -365,8 +365,11 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                     && project.contracts.values().any(|c| c.allocator.is_some())
                     && project.contracts.keys().all(|a| a.context == LONG && image.imports.contains_key(&a.pc))
             });
-            let leaf_enabled = indexing && selected.is_empty() && !options.index.max_functions_explicit && full_image;
-            if leaf_enabled { image.track_leaf_boundaries(); }
+            // A catalog-only run still needs to recognize valid intervening
+            // leaf bodies when validating the prefix of a known method.
+            let check_layouts = indexing && selected.is_empty() && full_image;
+            if check_layouts { image.track_leaf_boundaries(); }
+            let leaf_enabled = check_layouts && !options.index.max_functions_explicit;
             let specializing = options.specialize.enabled();
             let readonly = if specializing { image.eval_readonly() } else { image.readonly() };
             let mappings = image.mappings();

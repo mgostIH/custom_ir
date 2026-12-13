@@ -3,7 +3,7 @@ use std::{collections::{BTreeMap, BTreeSet}, io::Write, path::Path};
 
 use ir_analysis::Pc;
 use ir_index::{Completeness, FlowLoss, FunctionSummary, Header, Index, IndirectRecord, WorkspaceSession,
-    trace::{CallSample, EdgeKind, PROVENANCE, Trace, Vptr, VptrSample}};
+    trace::{CallSample, Code, EdgeKind, PROVENANCE, Trace, Vptr, VptrSample}};
 use serde_json::{Value, json};
 use serde::Serialize;
 
@@ -15,6 +15,13 @@ Compare runtime edges, calls and receiver samples with the static inventory; dis
 pub(crate) fn index_base(header: &Header) -> Option<u64> {
     let contract = &header.semantic_contract;
     (contract.placement != ir_index::ImagePlacement::Unmapped || contract.isa != "x86").then(|| contract.placement.load_base())
+}
+
+pub(super) fn trace_base(value: Option<&str>, has_trace: bool) -> Result<Option<u64>, String> {
+    value.map(|s| {
+        if !has_trace { return Err("--trace-base requires --trace".into()); }
+        ir_index::overlay::parse_address(s).ok_or_else(|| "--trace-base expects hex".into())
+    }).transpose()
 }
 
 pub(crate) fn load_indexed(path: &str, header: &Header) -> Result<Trace, String> {
@@ -72,7 +79,7 @@ impl Status {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Witness<'a> {
     Edge { target: u64, edge_kind: EdgeKind, count: u64, vptr: Option<u64>,
-        src_context: Option<u32>, dst_context: Option<u32>, vptr_offset: Option<i64> },
+        src_context: Option<u32>, dst_context: Option<u32>, vptr_offset: Option<i64>, vptr_at_load: bool, witnessed_owner: Option<u64> },
     CallSample { sample: &'a CallSample },
     VptrSample { sample: &'a VptrSample },
 }
@@ -94,10 +101,20 @@ impl Witness<'_> {
         }
     }
 
+    fn owner(self) -> Option<u64> {
+        match self {
+            Self::Edge { witnessed_owner, .. } => witnessed_owner,
+            Self::CallSample { sample } => sample.owner,
+            Self::VptrSample { sample } => sample.owner,
+        }
+    }
+
     fn matches(self, site: &IndirectRecord) -> bool {
         match self {
             Self::Edge { edge_kind, .. } => edge_kind.matches(site.kind),
-            Self::CallSample { .. } => EdgeKind::IndirectCall.matches(site.kind),
+            // A sample reports the machine destination, not the logical
+            // transfer performed later by a register trampoline.
+            Self::CallSample { .. } => site.kind == ir_index::SiteKind::ComputedCall,
             Self::VptrSample { .. } => true,
         }
     }
@@ -106,7 +123,8 @@ impl Witness<'_> {
 fn witnesses(trace: &Trace, pc: u64) -> impl Iterator<Item = Witness<'_>> {
     let edges = trace.edges.get(&pc).into_iter().flatten().filter(|(e, _)| e.kind != EdgeKind::DirectCall)
         .map(|(e, &count)| Witness::Edge { target: e.dst, edge_kind: e.kind, count, vptr: e.vptr,
-            src_context: e.src_context, dst_context: e.dst_context, vptr_offset: e.vptr_offset });
+            src_context: e.src_context, dst_context: e.dst_context, vptr_offset: e.vptr_offset,
+            vptr_at_load: e.vptr_at_load, witnessed_owner: e.owner });
     let calls = trace.call_samples.get(&pc).into_iter().flatten().map(|sample| Witness::CallSample { sample });
     let receivers = trace.vptr_samples.get(&pc).into_iter().flatten().map(|sample| Witness::VptrSample { sample });
     edges.chain(calls).chain(receivers)
@@ -119,6 +137,7 @@ struct Row<'a> {
     witness: Witness<'a>,
     status: Status,
     owner: Option<Pc>,
+    root_witnessed: bool,
     reasons: Vec<String>,
 }
 
@@ -167,7 +186,8 @@ struct Sites<'a> {
 struct Audit<'a> {
     index: &'a Index,
     trace: &'a Trace,
-    callees: BTreeMap<Pc, &'a FunctionSummary>,
+    callees: BTreeMap<u64, Vec<&'a FunctionSummary>>,
+    methods: BTreeMap<(u64, i64), Pc>,
     remaining: usize,
 }
 
@@ -177,25 +197,27 @@ impl Audit<'_> {
         Ok(())
     }
 
-    fn code(&self, pc: u64, context: Option<u32>) -> (u64, Option<u32>) {
-        match self.index.header.semantic_contract.isa.as_str() {
-            "gba" if pc & 1 != 0 => (pc & !1, Some(arch_gba::THUMB.0)),
-            "mips" => (pc as i32 as i64 as u64, context),
-            _ => (pc, context),
-        }
+    fn observed_callee(&self, dst: Option<Code>) -> Option<&FunctionSummary> {
+        let dst = dst?;
+        let mut candidates = self.callees.get(&dst.0)?.iter().copied().filter(|f| dst.matches(f.entry));
+        let first = candidates.next()?;
+        candidates.next().is_none().then_some(first)
     }
 
     fn classify<'a>(&mut self, raw: u64, witness: Witness<'a>, sites: &Sites<'_>) -> Result<Row<'a>, String> {
         self.charge(1 + sites.indirect.len() + sites.direct.len())?;
         let (src_ctx, dst_ctx) = witness.contexts();
-        let (source, context) = self.code(raw, src_ctx);
-        let dst = witness.target().map(|n| self.code(n, dst_ctx));
-        let matches = |p: Pc| dst.is_some_and(|(n,c)| p.1 == n && c.is_none_or(|id| id == p.0));
-        let mut row = Row { source, witness, status: Status::UnmatchedSite, owner: None, reasons: Vec::new() };
-        let mut indirect = sites.indirect.iter().copied().filter(|(_, s)| witness.matches(s)
-            && context.is_none_or(|c| s.source.is_some_and(|p| p.0 == c)));
-        let mut direct = sites.direct.iter().copied().filter(|(_, e)| matches!(witness, Witness::CallSample { .. })
-            && context.is_none_or(|c| e.source.0 == c));
+        let at = self.trace.code(raw, src_ctx);
+        let source = at.0;
+        let dst = witness.target().map(|n| self.trace.code(n, dst_ctx));
+        let matches = |p: Pc| dst.is_some_and(|d| d.matches(p));
+        let root = witness.owner().map(|n| self.trace.code(n,None));
+        let candidate = |f: &FunctionSummary| root.is_none_or(|r| r.matches(f.entry));
+        let mut row = Row { source, witness, status: Status::UnmatchedSite, owner: None, root_witnessed: false, reasons: Vec::new() };
+        let mut indirect = sites.indirect.iter().copied().filter(|(f, s)| candidate(f) && witness.matches(s)
+            && s.source.is_some_and(|p| at.matches(p)));
+        let mut direct = sites.direct.iter().copied().filter(|(f, e)| candidate(f) && matches!(witness, Witness::CallSample { .. })
+            && at.matches(e.source));
         let site = indirect.next();
         let edge = direct.next();
         if indirect.next().is_some() || direct.next().is_some()
@@ -206,12 +228,15 @@ impl Audit<'_> {
         }
         if let Some((owner, site)) = site {
             row.owner = Some(owner.entry);
+            // A single *indexed* owner does not exclude entering a shared
+            // tail via an unindexed root. Never borrow that owner's bounds.
+            row.root_witnessed = root.is_some() || at.matches(owner.entry);
             let evidence = &site.evidence;
             self.charge(site.targets.len() * 2 + evidence.writers.len())?;
             let mut matching = site.targets.iter().copied().filter(|&p| matches(p));
             let target = matching.next();
             let mut gap = site.completeness == Completeness::Open;
-            let excludes = excludes_unlisted(site);
+            let excludes = row.root_witnessed && excludes_unlisted(site);
             if dst.is_some() && target.is_none() {
                 if excludes {
                     row.reasons.push(if site.completeness == Completeness::Exhaustive { "target excluded by Closed (Exhaustive) site" }
@@ -220,31 +245,38 @@ impl Audit<'_> {
             }
             if let Witness::CallSample { sample } = witness {
                 let facts = &owner.call_facts.computed;
-                let args = site.block.and_then(|b| facts.binary_search_by_key(&b, |f| f.0).ok())
+                let args = site.block.filter(|_| row.root_witnessed).and_then(|b| facts.binary_search_by_key(&b, |f| f.0).ok())
                     .map_or(&[][..], |i| facts[i].1.as_slice());
-                let callee = target.filter(|_| matching.next().is_none()).and_then(|p| self.callees.get(&p).copied());
-                self.charge(args.len() + callee.map_or(0, |f| f.returns.len()))?;
-                sample.check(&self.index.header, self.trace, args.iter().copied(), callee, &mut row.reasons);
+                self.charge(args.len() + self.observed_callee(dst).map_or(0, |f| f.returns.len()))?;
+                sample.check(&self.index.header, self.trace, args.iter().copied(), self.observed_callee(dst), &mut row.reasons);
             }
             let ptr = match witness {
-                Witness::Edge { vptr: Some(p), vptr_offset, .. } => Some((Vptr::Module(p), vptr_offset)),
-                Witness::VptrSample { sample } => Some((sample.vptr, sample.vptr_offset)),
+                Witness::Edge { vptr: Some(p), vptr_offset, vptr_at_load, .. } => Some((Vptr::Module(p), vptr_offset, vptr_at_load)),
+                Witness::VptrSample { sample } => Some((sample.vptr, sample.vptr_offset, sample.vptr_at_load)),
                 Witness::Edge { .. } | Witness::CallSample { .. } => None,
             };
             // Writer inventories are display prefixes. A retained A -> X is
             // positive evidence about A, never a proof that B is impossible.
-            if let (Some((ptr, Some(offset))), Some(slot)) = (ptr, evidence.slot)
+            if let (Some((ptr, Some(offset), at_load)), Some(slot)) = (ptr, evidence.slot)
                 && slot.vptr == Some(offset) {
                 let mut words = evidence.writers.iter().filter(|w| Vptr::Module(slot.table(w.base)) == ptr).map(|w| w.target);
-                let word = ptr.recorded_target(self.index, slot).or_else(|| {
+                let local = match ptr {
+                    Vptr::Module(base) => self.methods.get(&(base,slot.offset)).copied(),
+                    Vptr::External(_) => None,
+                };
+                let word = local.or_else(|| ptr.recorded_target(self.index, slot)).or_else(|| {
                     let first = words.next()?;
                     words.all(|p| p == first).then_some(first)
                 });
+                // A later probe can observe a replacement table. Only the
+                // load actually feeding this transfer is refuting evidence.
+                let decisive = at_load && row.root_witnessed;
                 if let Some(word) = word {
                     if dst.is_some() && !matches(word) || excludes && !site.targets.contains(&word) {
-                        row.reasons.push(format!("vptr disagrees with recorded dispatch slot target {word}"));
+                        if decisive { row.reasons.push(format!("vptr disagrees with recorded dispatch slot target {word}")); }
+                        else { gap = true; }
                     }
-                } else if evidence.linked_table.is_some() && matches!(ptr, Vptr::Module(_)) {
+                } else if decisive && evidence.linked_table.is_some() && matches!(ptr, Vptr::Module(_)) {
                     row.reasons.push("in-module vptr disagrees with linked-image dispatch table".into());
                 } else if dst.is_none() { gap = true; }
             } else if dst.is_none() { gap = true; }
@@ -253,18 +285,18 @@ impl Audit<'_> {
                 else { Status::MatchedCorroborated };
         } else if let (Some((owner, edge)), Witness::CallSample { sample }) = (edge, witness) {
             row.owner = Some(owner.entry);
+            row.root_witnessed = root.is_some() || at.matches(owner.entry);
             let redirects = &owner.call_facts.redirects;
             let original = redirects.binary_search_by_key(&edge.source, |r| r.0).ok().map(|i| redirects[i].2);
             let machine = original.unwrap_or(edge.target);
             let legacy_external = original.is_none() && edge.kind == ir_index::EdgeKind::DirectExternal
                 && matches!(self.index.header.semantic_contract.placement, ir_index::ImagePlacement::Pe32Plus { .. });
             if !matches(machine) && !legacy_external { row.reasons.push("callee disagrees with machine call target".into()); }
-            let callee = self.callees.get(&machine).copied().filter(|_| matches(machine));
-            self.charge(edge.args.len() + callee.map_or(0, |f| f.returns.len()))?;
-            let args = edge.args.iter().filter_map(|a| {
+            self.charge(edge.args.len() + self.observed_callee(dst).map_or(0, |f| f.returns.len()))?;
+            let args = edge.args.iter().filter(|_| row.root_witnessed).filter_map(|a| {
                 if let ir_index::CallArgValue::Const { v } = a.value { Some((a.register, v)) } else { None }
             });
-            sample.check(&self.index.header, self.trace, args, callee, &mut row.reasons);
+            sample.check(&self.index.header, self.trace, args, self.observed_callee(dst), &mut row.reasons);
             row.status = if matches(machine) { Status::MatchedClosed } else { Status::NewlyWitnessedOpen };
         }
         if !row.reasons.is_empty() { row.status = Status::Discrepancy; }
@@ -272,11 +304,11 @@ impl Audit<'_> {
     }
 }
 
-pub(super) fn explain(index: &Index, trace: &Trace, site: &IndirectRecord, row: &mut Value) -> Result<(), String> {
+pub(super) fn explain(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRecord, row: &mut Value) -> Result<(), String> {
     let mut targets = BTreeSet::new();
     let (mut calls, mut receivers, mut discrepancies, mut edges) = (Vec::new(),Vec::new(),Vec::new(),Vec::new());
     let (mut ambiguous, mut newly) = (false, false);
-    for r in compare(index, trace, Some(site))?.rows {
+    for r in compare(index, trace, Some((owner,site)))?.rows {
         targets.extend(r.witness.target());
         match r.witness {
             Witness::CallSample { sample } => calls.push(sample),
@@ -307,15 +339,19 @@ pub(super) fn explain(index: &Index, trace: &Trace, site: &IndirectRecord, row: 
 #[derive(Default)]
 struct Comparison<'a> { counts: Counts, rows: Vec<Row<'a>>, open_sites: Vec<Value> }
 
-fn compare<'a>(index: &Index, trace: &'a Trace, selected: Option<&IndirectRecord>) -> Result<Comparison<'a>, String> {
-    let mut audit = Audit { index, trace, callees: BTreeMap::new(), remaining: 4_000_000 };
+fn compare<'a>(index: &Index, trace: &'a Trace, selected: Option<(Pc,&IndirectRecord)>) -> Result<Comparison<'a>, String> {
+    let mut audit = Audit { index, trace, callees: BTreeMap::new(), methods: BTreeMap::new(), remaining: 4_000_000 };
     let mut sites = BTreeMap::new();
     let sources: BTreeSet<_> = trace.edges.keys().chain(trace.call_samples.keys()).chain(trace.vptr_samples.keys())
-        .copied().filter(|&pc| selected.is_none_or(|s| s.source.is_some_and(|p| p.1 == audit.code(pc,None).0))).collect();
-    for &pc in &sources { sites.entry(audit.code(pc,None).0).or_insert_with(Sites::default); }
+        .copied().filter(|&pc| selected.is_none_or(|(_,s)| s.source.is_some_and(|p| p.1 == trace.code(pc,None).0))).collect();
+    for &pc in &sources { sites.entry(trace.code(pc,None).0).or_insert_with(Sites::default); }
     let returns = trace.call_samples.values().flatten().any(|s| s.return_reg.is_some());
+    let word = match index.header.semantic_contract.isa.as_str() { "x86" => 8, _ => 4 };
     for f in &index.functions {
-        if returns { audit.callees.insert(f.entry, f); }
+        if returns { audit.callees.entry(f.entry.1).or_default().push(f); }
+        for &(table, slot) in &f.method_slots {
+            audit.methods.insert((table, i64::from(slot) * word), f.entry);
+        }
         for site in f.indirect_sites.iter().flatten() {
             if let Some(src) = site.source && let Some(s) = sites.get_mut(&src.1) { s.indirect.push((f, site)); }
         }
@@ -329,11 +365,12 @@ fn compare<'a>(index: &Index, trace: &'a Trace, selected: Option<&IndirectRecord
     let mut result = Comparison::default();
     let mut explained = BTreeSet::new();
     for raw in sources {
-        let source = audit.code(raw,None).0;
+        let source = trace.code(raw,None).0;
         let candidates = &sites[&source];
         for witness in witnesses(trace, raw) {
-            let context = audit.code(raw, witness.contexts().0).1;
-            if let Some(site) = selected && (!witness.matches(site) || context.is_some_and(|c| site.source.is_none_or(|p| p.0 != c))) { continue; }
+            let context = trace.code(raw, witness.contexts().0).1;
+            if let Some((owner,site)) = selected && (!witness.matches(site) || context.is_some_and(|c| site.source.is_none_or(|p| p.0 != c))
+                || witness.owner().is_some_and(|n| !trace.code(n,None).matches(owner))) { continue; }
             let row = audit.classify(raw, witness, candidates)?;
             if selected.is_none() && row.status == Status::NewlyWitnessedOpen && let Some(owner) = row.owner
                 && let Some(&(f, site)) = candidates.indirect.iter().find(|(f, site)| f.entry == owner && witness.matches(site)

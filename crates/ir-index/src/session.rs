@@ -17,6 +17,7 @@ use snapshot::Snapshot;
 #[derive(Clone, Copy, Default)]
 pub struct QueryPresentation<'a> {
     pub json: bool,
+    pub project: Option<&'a Project>,
     pub overlay: Option<&'a crate::overlay::Overlay>,
     pub trace: Option<&'a crate::trace::Trace>,
     /// `None` uses the query default, `Some(0)` omits examples, and
@@ -97,13 +98,13 @@ impl WorkspaceSession {
     pub fn query_with_presentation(&mut self, option: &str, arg: Option<&str>, out: impl Write,
         presentation: QueryPresentation<'_>,
     ) -> Result<(), String> {
-        let QueryPresentation { json, overlay, trace, witness_limit } = presentation;
+        let QueryPresentation { json, project, overlay, trace, witness_limit } = presentation;
         if witness_limit.is_some() && !supports_witness_limit(option) {
             return Err(format!("{option} does not accept a witness limit"));
         }
         if let Some(trace) = trace { trace.check_image(&self.header().semantic_contract.sha1)?; }
         let witnesses = WitnessOptions { limit: witness_limit, ..Default::default() };
-        self.query_with_options(option, arg, out, None, None, QueryOptions { json, overlay, trace, witnesses, ..Default::default() })
+        self.query_with_options(option, arg, out, project, None, QueryOptions { json, overlay, trace, witnesses, ..Default::default() })
     }
 
     /// Resolve a live inspection target using the same selectors as index queries.

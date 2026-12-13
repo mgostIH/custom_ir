@@ -32,13 +32,17 @@ the module). Only RVA fields move. Register values, `receiver_addr`,
 `vptr_value`, and memory range endpoints are raw runtime values.
 V2 `edge` accepts `src_context`/`dst_context`; samples use `site_context`
 and calls also accept `callee_context` (ARM 0, Thumb 1). Omitted contexts
-are unknown. Ambiguous owners are reported, not assigned by best match.
-For `edge` and `vptr_sample`, supply signed `vptr_offset` only for a verified
-receiver displacement. An untagged word cannot contradict a slot. Missing
-corroborated candidates without an exclusion premise are newly witnessed,
+V2 calls, edges and vptr samples can carry `owner_rva` when the capture
+witnesses the function entry leading to the site. A sole indexed owner is
+not proof: away from entry, unattributed witnesses cannot refute caller
+arguments or root-specific exclusions. For `edge` and `vptr_sample`, supply
+signed `vptr_offset` for a verified receiver displacement. Set `vptr_at_load`
+only when observing the load that actually feeds this transfer. The GDB and
+Lua pre-transfer probes never assert this. Missing
 not discrepancies. Untyped call constants are compared only at equal bases.
 For an unplaced index, use `trace-audit --base HEX` or index-only MCP startup
-`--trace FILE --trace-base HEX`.
+`--trace FILE --trace-base HEX`. CLI `query` and `why` take `--trace-base`
+too. For snapshot replay, an unplaced PIE uses the captured runtime base.
 
 Edge kinds: `indirect_call`, `indirect_jump`, `direct_call`. `vptr_rva`, snapshot
 `note`, and observation `site_rva` are optional. `rva` fields are relative to the

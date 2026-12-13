@@ -15,13 +15,17 @@ pub type ComputedArgs = (u32, Vec<(u16, u64)>);
 pub struct CallFacts {
     pub computed: Vec<ComputedArgs>,
     pub redirects: Vec<(Pc, Pc, Pc)>,
+    /// Canonical direct terminators (block, destination, unique PC if known).
+    /// A source-less hop must still name a genuine block and destination.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct: Vec<(u32, Pc, Option<Pc>)>,
 }
 
 impl CallFacts {
-    pub(crate) fn is_empty(&self) -> bool { self.computed.is_empty() && self.redirects.is_empty() }
+    pub(crate) fn is_empty(&self) -> bool { self.computed.is_empty() && self.redirects.is_empty() && self.direct.is_empty() }
 
     fn blocks(sites: &[crate::IndirectRecord]) -> BTreeSet<u32> {
-        sites.iter().filter(|s| EdgeKind::IndirectCall.matches(s.kind)).filter_map(|s| s.block).collect()
+        sites.iter().filter(|s| s.kind == crate::SiteKind::ComputedCall).filter_map(|s| s.block).collect()
     }
 
     pub(crate) fn retain_sites(&mut self, sites: &[crate::IndirectRecord], calls: &[crate::CallEdge]) {
@@ -40,6 +44,10 @@ impl CallFacts {
         calls: impl IntoIterator<Item=&'a crate::CallEdge>, joined: bool) -> Result<(), String> {
         if self.is_empty() { return Ok(()); }
         let error = || format!("invalid machine call facts in {}", row.entry);
+        let direct: BTreeSet<_> = calls.into_iter().filter(|e| e.kind.is_direct()).map(|e| (e.source, e.target)).collect();
+        if !self.direct.is_sorted_by(|a,b| a.0 < b.0) || self.direct.iter().any(|&(block,target,source)|
+            block >= row.blocks || source.is_some_and(|pc| !direct.contains(&(pc,target)))) { return Err(error()); }
+        if self.computed.is_empty() && self.redirects.is_empty() { return Ok(()); }
         let (arch, abi) = model.ok_or_else(error)?;
         let blocks = (joined && !self.computed.is_empty()).then(|| Self::blocks(row.indirect_sites.as_deref().unwrap_or_default()));
         if row.failure.is_some() || !self.computed.is_sorted_by(|a,b| a.0 < b.0)
@@ -49,12 +57,9 @@ impl CallFacts {
                     let reg = ir_core::ast::RegId(r);
                     !abi.is_arg_register(reg) || arch.register(reg).is_none_or(|d| u128::from(v) >> d.width.bits().min(64) != 0)
                 })) { return Err(error()); }
-        if !self.redirects.is_empty() {
-            let direct: BTreeSet<_> = calls.into_iter().filter(|e| e.kind.is_direct()).map(|e| (e.source, e.target)).collect();
-            if !self.redirects.is_sorted_by(|a,b| a.0 < b.0)
-                || self.redirects.iter().any(|&(s,t,m)| t == m || !direct.contains(&(s,t))
-                    || (abi.code_pointer)(m.1).is_none_or(|a| Pc::from(a) != m)) { return Err(error()); }
-        }
+        if !self.redirects.is_sorted_by(|a,b| a.0 < b.0)
+            || self.redirects.iter().any(|&(s,t,m)| t == m || !direct.contains(&(s,t))
+                || (abi.code_pointer)(m.1).is_none_or(|a| Pc::from(a) != m)) { return Err(error()); }
         Ok(())
     }
 }
@@ -87,6 +92,8 @@ pub struct Edge {
     pub src_context: Option<u32>,
     pub dst_context: Option<u32>,
     pub vptr_offset: Option<i64>,
+    pub vptr_at_load: bool,
+    pub owner: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -127,6 +134,7 @@ pub struct CallSample {
     pub return_reg: Option<u64>,
     pub site_context: Option<u32>,
     pub callee_context: Option<u32>,
+    pub owner: Option<u64>,
 }
 
 impl CallSample {
@@ -181,10 +189,13 @@ pub struct VptrSample {
     pub vptr: Vptr,
     pub site_context: Option<u32>,
     pub vptr_offset: Option<i64>,
+    pub vptr_at_load: bool,
+    pub owner: Option<u64>,
 }
 
 #[derive(Debug)]
 pub struct Trace {
+    isa: &'static str,
     pub trace_version: u32,
     pub image_sha1: String,
     /// Runtime origin used by the producer. Memory and registers are not rebased.
@@ -279,15 +290,16 @@ fn document_records(mut input: &str, mut record: impl FnMut(usize, &str, Record)
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Record {
     Edge { src_rva: Address, dst_rva: Address, edge_kind: EdgeKind, count: u64, vptr_rva: Option<Address>,
-        src_context: Option<u32>, dst_context: Option<u32>, vptr_offset: Option<i64> },
+        src_context: Option<u32>, dst_context: Option<u32>, vptr_offset: Option<i64>,
+        owner_rva: Option<Address>, vptr_at_load: Option<bool> },
     Hit { rva: Address, count: u64 },
     Snapshot { id: String, entry_rva: Address, regs: BTreeMap<String, String>, memory: Vec<MemoryRow>, note: Option<String> },
     Observation { entry_rva: Address, site_rva: Option<Address>, reg_ranges: BTreeMap<String, [Address; 2]>, non_null_regs: BTreeSet<String> },
     CallSample { site_rva: Address, callee_rva: Address, regs: SampleRegs, return_reg: Option<Address>,
-        site_context: Option<u32>, callee_context: Option<u32> },
+        site_context: Option<u32>, callee_context: Option<u32>, owner_rva: Option<Address> },
     MemRange { pc_rva: Address, min_addr: Address, max_addr: Address, stride: Option<Address>, write: bool },
     VptrSample { site_rva: Address, receiver_addr: Address, vptr_rva: Option<Address>, vptr_value: Option<Address>,
-        site_context: Option<u32>, vptr_offset: Option<i64> },
+        site_context: Option<u32>, vptr_offset: Option<i64>, owner_rva: Option<Address>, #[serde(default)] vptr_at_load: bool },
 }
 
 struct SampleRegs(BTreeMap<String, u64>);
@@ -325,28 +337,70 @@ fn check_digest(digest: &str, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A machine PC with optional execution context. A missing context is not
+/// evidence for either mode when resolving a unique indexed destination.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Code(pub u64, pub Option<u32>);
+
+impl Code {
+    pub fn new(isa: &str, pc: u64, context: Option<u32>) -> Self {
+        match isa {
+            "gba" if pc & 1 != 0 => Self(pc & !1, Some(arch_gba::THUMB.0)),
+            "mips" => Self(pc as i32 as i64 as u64, context),
+            _ => Self(pc, context),
+        }
+    }
+
+    pub fn matches(self, p: Pc) -> bool { self.0 == p.1 && self.1.is_none_or(|id| id == p.0) }
+}
+
 impl Trace {
     /// Check both coordinate systems before any architecture-specific cast.
-    pub fn bind_isa(self, isa: &str) -> Result<Self, String> {
-        let narrow = matches!(isa, "gba" | "mips");
-        let word = |n: u64| !narrow || u32::try_from(n).is_ok();
-        let pc = |n: u64| word(n) && word(self.module_base + (n - self.image_base));
-        let context = |c: Option<u32>| c.is_none_or(|c| c == 0 || isa == "gba" && c == 1);
+    pub fn bind_isa(mut self, isa: &str) -> Result<Self, String> {
+        self.isa = match isa { "gba" => "gba", "mips" => "mips", _ => "x86" };
+        let word = |n: u64| isa != "gba" || u32::try_from(n).is_ok();
+        let coordinate = |n: u64| match isa {
+            "mips" => u32::try_from(n).is_ok() || n as i32 as i64 as u64 == n,
+            _ => word(n),
+        };
+        let pc = |n: u64| coordinate(n) && coordinate(self.module_base + (n - self.image_base));
+        let context = |c: Option<u32>| c.is_none_or(|c| c == 0 || matches!(isa,"gba"|"mips") && c == 1);
         let code = |n, c| pc(n) && context(c) && !(isa == "gba" && n & 1 != 0 && c == Some(0));
-        if !word(self.module_base) || !word(self.image_base) || !self.hits.keys().copied().all(pc)
+        if !coordinate(self.module_base) || !coordinate(self.image_base) || !self.hits.keys().copied().all(pc)
             || self.edges.iter().any(|(&s, edges)| edges.keys().any(|e| !code(s,e.src_context)
-                || !code(e.dst,e.dst_context) || !e.vptr.is_none_or(pc)))
+                || !code(e.dst,e.dst_context) || !e.vptr.is_none_or(pc) || !e.owner.is_none_or(pc)))
             || self.call_samples.iter().any(|(&s, samples)| samples.iter().any(|c| !code(s,c.site_context)
-                || !code(c.callee,c.callee_context) || !c.return_reg.is_none_or(word) || !c.regs.values().copied().all(word)))
+                || !code(c.callee,c.callee_context) || !c.owner.is_none_or(pc) || !c.return_reg.is_none_or(word) || !c.regs.values().copied().all(word)))
             || self.vptr_samples.iter().any(|(&s, samples)| samples.iter().any(|v| !code(s,v.site_context)
-                || !word(v.receiver_addr) || !match v.vptr { Vptr::Module(p) => pc(p), Vptr::External(p) => word(p) }))
+                || !v.owner.is_none_or(pc) || !word(v.receiver_addr) || !match v.vptr { Vptr::Module(p) => pc(p), Vptr::External(p) => word(p) }))
             || self.mem_ranges.iter().any(|(&s, ranges)| !pc(s) || ranges.iter().any(|m| !word(m.max_addr) || !m.stride.is_none_or(word)))
             || self.observations.values().any(|o| !pc(o.entry) || !o.site.is_none_or(pc) || o.reg_ranges.values().any(|r| !word(r[1])))
-            || self.snapshots.values().any(|s| !pc(s.entry) || narrow && (s.regs.values().any(|v| u32::from_str_radix(&v[2..],16).is_err())
+            || self.snapshots.values().any(|s| !pc(s.entry) || matches!(isa,"gba"|"mips") && (s.regs.values().any(|v|
+                u64::from_str_radix(&v[2..],16).map_or(true, |v| !word(v)))
                 || s.memory.iter().any(|m| !word(m.addr + (m.bytes.len() - 1) as u64)))) {
             return Err(format!("invalid trace context or out-of-width coordinate/register for {isa}"));
         }
         Ok(self)
+    }
+
+    pub fn code(&self, pc: u64, context: Option<u32>) -> Code { Code::new(self.isa, pc, context) }
+
+    fn spellings(&self, at: Pc) -> impl Iterator<Item=u64> {
+        let other = match self.isa {
+            "gba" if at.0 == arch_gba::THUMB.0 => Some(at.1 | 1),
+            "mips" => Some(u64::from(at.1 as u32)),
+            _ => None,
+        };
+        std::iter::once(at.1).chain(other.filter(|&n| n != at.1))
+    }
+
+    pub fn hits_at(&self, at: Pc) -> Option<u64> {
+        self.spellings(at).filter_map(|n| self.hits.get(&n).copied()).reduce(u64::saturating_add)
+    }
+
+    pub fn edges_at(&self, at: Pc, owner: Pc) -> impl Iterator<Item=(&Edge, &u64)> {
+        self.spellings(at).flat_map(move |n| self.edges.get(&n).into_iter().flatten().filter(move |(edge, _)|
+            self.code(n,edge.src_context).matches(at) && edge.owner.is_none_or(|o| self.code(o,None).matches(owner))))
     }
 
     pub fn load(path: &Path, image_sha1: &str, image_base: u64) -> Result<Self, String> {
@@ -409,7 +463,7 @@ impl Trace {
         if !crate::is_sha1(&header.image_sha1) { return Err("trace image_sha1 must be 40 hexadecimal digits".into()); }
         check_digest(&header.image_sha1, expected)?;
         let module_base = header.module_base.get()?;
-        let trace = Self { image_sha1: header.image_sha1.to_ascii_lowercase(), module_base, image_base: image_base.unwrap_or(module_base),
+        let trace = Self { isa: "", image_sha1: header.image_sha1.to_ascii_lowercase(), module_base, image_base: image_base.unwrap_or(module_base),
             trace_version: header.trace_version, call_samples: BTreeMap::new(), mem_ranges: BTreeMap::new(), vptr_samples: BTreeMap::new(),
             truncated: header.truncated,
             edges: BTreeMap::new(), hits: BTreeMap::new(), snapshots: BTreeMap::new(), observations: BTreeMap::new() };
@@ -426,10 +480,10 @@ impl Trace {
         match row {
             Record::CallSample { .. } | Record::MemRange { .. } | Record::VptrSample { .. } if self.trace_version < 2 =>
                 return Err("sample records require trace_version 2".into()),
-            Record::CallSample { site_rva, callee_rva, regs, return_reg, site_context, callee_context } => {
+            Record::CallSample { site_rva, callee_rva, regs, return_reg, site_context, callee_context, owner_rva } => {
                 self.call_samples.entry(addr(site_rva)?).or_default().push(CallSample {
                     callee: addr(callee_rva)?, regs: regs.0, return_reg: return_reg.map(Address::get).transpose()?,
-                    site_context, callee_context,
+                    site_context, callee_context, owner: owner_rva.map(addr).transpose()?,
                 });
             }
             Record::MemRange { pc_rva, min_addr, max_addr, stride, write } => {
@@ -439,21 +493,24 @@ impl Trace {
                     min_addr, max_addr, stride: stride.map(Address::get).transpose()?, write,
                 });
             }
-            Record::VptrSample { site_rva, receiver_addr, vptr_rva, vptr_value, vptr_offset, site_context } => {
+            Record::VptrSample { site_rva, receiver_addr, vptr_rva, vptr_value, vptr_offset, site_context, owner_rva, vptr_at_load } => {
                 let vptr = match (vptr_rva, vptr_value) {
                     (Some(rva), None) => Vptr::Module(addr(rva)?),
                     (None, Some(value)) => Vptr::External(value.get()?),
                     _ => return Err("vptr sample requires exactly one of vptr_rva or vptr_value".into()),
                 };
                 self.vptr_samples.entry(addr(site_rva)?).or_default().push(VptrSample {
-                    receiver_addr: receiver_addr.get()?, vptr, vptr_offset, site_context,
+                    receiver_addr: receiver_addr.get()?, vptr, vptr_offset, site_context, vptr_at_load, owner: owner_rva.map(addr).transpose()?,
                 });
             }
-            Record::Edge { src_rva, dst_rva, edge_kind, count, vptr_rva, src_context, dst_context, vptr_offset } => {
-                if self.trace_version == 1 && (src_context.is_some() || dst_context.is_some() || vptr_offset.is_some())
-                    || vptr_offset.is_some() && vptr_rva.is_none() { return Err("invalid edge context or vptr offset".into()); }
+            Record::Edge { src_rva, dst_rva, edge_kind, count, vptr_rva, src_context, dst_context, vptr_offset, owner_rva, vptr_at_load } => {
+                if self.trace_version == 1 && (src_context.is_some() || dst_context.is_some() || vptr_offset.is_some()
+                    || owner_rva.is_some() || vptr_at_load.is_some())
+                    || (vptr_offset.is_some() || vptr_at_load.is_some()) && vptr_rva.is_none() {
+                    return Err("invalid edge context, owner or vptr evidence".into());
+                }
                 let key = Edge { dst: addr(dst_rva)?, kind: edge_kind, vptr: vptr_rva.map(addr).transpose()?,
-                    src_context, dst_context, vptr_offset };
+                    src_context, dst_context, vptr_offset, owner: owner_rva.map(addr).transpose()?, vptr_at_load: vptr_at_load.unwrap_or(false) };
                 add(self.edges.entry(addr(src_rva)?).or_default().entry(key).or_default(), count)?;
             }
             Record::Hit { rva, count } => add(self.hits.entry(addr(rva)?).or_default(), count)?,
@@ -539,10 +596,24 @@ mod tests {
             r#"{"kind":"snapshot","id":"x","entry_rva":4,"regs":{"r0":"0x100000000"},"memory":[]}"#,
         ] {
             let text = format!(r#"{{"trace_version":2,"image_sha1":"{SHA}","module_base":16,"records":[{record}]}}"#);
-            for isa in ["gba", "mips", "x86"] {
+            for isa in ["gba", "x86"] {
                 assert_eq!(Trace::parse(&text,SHA,0).expect("wire").bind_isa(isa).is_ok(),isa=="x86","{record}");
             }
         }
+    }
+
+    #[test]
+    fn mips_registers_are_wide_but_code_is_canonical_and_context_sensitive() {
+        let text = format!(r#"{{"trace_version":2,"image_sha1":"{SHA}","module_base":0,"records":[
+            {{"kind":"call_sample","site_rva":"0x80004200","callee_rva":"0xffffffff80004210","regs":{{"$sp":"0xffffffff803ff000"}},"return_reg":"0xffffffffffffffff","site_context":1}},
+            {{"kind":"edge","src_rva":"0x80004200","src_context":1,"dst_rva":4,"edge_kind":"indirect_call","count":1}}
+        ]}}"#);
+        let load = |s: &str| Trace::parse(s,SHA,0).expect("wire").bind_isa("mips");
+        let trace = load(&text).expect("valid O32");
+        let at = Pc(1,0xffff_ffff_8000_4200);
+        assert_eq!(trace.edges_at(at,at).count(),1);
+        assert_eq!(trace.edges_at(Pc(0,at.1),at).count(),0);
+        assert!(load(&text.replace("0x80004200","0x180004200")).is_err());
     }
 
     #[test]
@@ -571,7 +642,7 @@ mod tests {
             let trace = Trace::parse(&input, SHA, 0x1000).expect("valid trace");
             assert!(!trace.truncated);
             assert_eq!(trace.edges[&0x1004][&Edge { dst: 0x1010, kind: EdgeKind::IndirectCall, vptr: Some(0x1014),
-                src_context: None, dst_context: None, vptr_offset: None }], 4);
+                src_context: None, dst_context: None, vptr_offset: None, owner: None, vptr_at_load: false }], 4);
             assert_eq!(trace.snapshots["capture"].entry, 0x1004);
             assert_eq!(trace.snapshots["capture"].memory[0].addr, 0x9100);
             assert_eq!(trace.snapshots["capture"].memory[0].bytes, [0xa1, 0xb2]);

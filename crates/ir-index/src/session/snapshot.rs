@@ -98,10 +98,8 @@ impl Snapshot {
         let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
         let Directory { header: cache_header, annotations, objects, selectors, stats, slots, linked_dispatch } = serde_json::from_slice(json)?;
         Index::validate_slots(&slots).map_err(invalid)?;
-        if linked_dispatch.len() > crate::dispatch::MAX_TABLES
-            || !linked_dispatch.is_sorted_by(|a, b| a.geometry().zip(b.geometry()).is_some_and(|((_, end), (start, _))| end <= start))
-            || linked_dispatch.iter().any(|t| t.geometry().is_none() || t.targets.iter().enumerate()
-                .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
+        if linked_dispatch.iter().any(|t| t.targets.iter().enumerate()
+            .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
             return Err(invalid("linked dispatch disagrees with immutable slot directory"));
         }
         source_header.semantic_contract.validate(&objects).map_err(invalid)?;
@@ -122,7 +120,12 @@ impl Snapshot {
             Ok(Row { end, digest: digest.try_into().expect("fixed record digest size") })
         }).collect::<io::Result<_>>()?;
         if previous != offset { return Err(invalid("query body extents do not reach the directory")); }
-        let index = Index { header: source_header, annotations, objects, linked_dispatch, version, ..Default::default() };
+        // V7 stores referenced code witnesses in its immutable slot directory.
+        let mut linked_dispatch_entries: Vec<_> = linked_dispatch.iter().flat_map(|t| t.targets.iter().copied()).collect();
+        linked_dispatch_entries.sort_unstable();
+        linked_dispatch_entries.dedup();
+        let index = Index { header: source_header, annotations, objects, linked_dispatch, linked_dispatch_entries, version, ..Default::default() };
+        drop(index.validate_linked_layout().map_err(invalid)?);
         Ok(Self { index, stats, selectors, rows, slots, cache, archive, archive_digest, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
     }
 
@@ -284,13 +287,15 @@ mod tests {
         edge.source = Pc(0, 0x210);
         edge.target = index.functions[2].entry;
         index.functions[1].calls.push(edge);
+        index.functions[1].call_facts.direct[0].2 = Some(Pc(0,0x210));
+        index.functions[1].blocks = 2;
         let caller = &mut index.functions[0];
         caller.delegated_accesses.truncate(1);
         caller.delegated_accesses[0].tail[0].2 = Some(Pc(0, 0x210));
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
-        for case in 0..=6 {
+        for case in 0..=7 {
             let mut altered = index.clone();
             let path = &mut altered.functions[0].delegated_accesses[0];
             match case {
@@ -300,6 +305,7 @@ mod tests {
                 3 => path.tail.insert(0, (path.callee, 0, None)),
                 4 => path.access.source = Some(Pc(0, 0x210)),
                 5 => path.leaf_site.1 = 4,
+                7 => { path.tail[0].1 = 1; path.tail[0].2 = None; }
                 _ => path.block = 2,
             }
             let text = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[0])?,
@@ -577,6 +583,12 @@ mod tests {
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
         let linked = Pc(0, 0x2100);
+        let mut overlap = index.clone();
+        overlap.linked_dispatch[0].targets[1] = Pc(0,0x2008);
+        overlap.linked_dispatch_entries[0] = Pc(0,0x2008);
+        assert!(overlap.validate().is_err());
+        write_snapshot(overlap, digest(&archive), &mut File::create(&cache)?)?;
+        assert!(WorkspaceSession::open_with_cache(&source,&cache).is_err());
         for exports in [false, true] {
             for (offset, targets, valid) in [
                 (8, vec![linked], true), (-8, vec![linked], false), (4, vec![linked], false),

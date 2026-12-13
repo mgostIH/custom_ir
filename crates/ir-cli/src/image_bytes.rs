@@ -64,7 +64,9 @@ impl Options {
         self.load_with_data(false, None, retain_file)
     }
 
-    fn load_with_data(self, auto: bool, bind: Option<SnapshotBinding<'_>>, retain_file: bool)
+    pub(super) fn executable(&self) -> bool { matches!(self.image, Some((Kind::Elf | Kind::Pe, _))) }
+
+    pub(super) fn load_with_data(self, auto: bool, bind: Option<SnapshotBinding<'_>>, retain_file: bool)
         -> Result<(Option<Image>, Option<Vec<u8>>), String> {
         let Some((kind, path_text)) = self.image else {
             return if self.base.is_some() { Err("--base requires --pe or --elf".into()) } else { Ok((None, None)) };

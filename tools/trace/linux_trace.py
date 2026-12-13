@@ -483,7 +483,7 @@ def capture(config):
                     raise ValueError('receiver displacement overflow')
                 observed = word(addr)
                 vptr = observed - base if any(lo <= observed < hi for lo, hi in backing) else None
-            except gdb.MemoryError:
+            except (gdb.MemoryError, ValueError):
                 vptr = None
             step_transfer(gdb)
             dst = reg('pc')

@@ -123,7 +123,7 @@ fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term
     unit.provenance = ir_passes::canonicalize_with_sources(&mut unit.function, &unit.provenance, image)?.provenance;
     let matches = |operand: &Operand, expected: u64| match operand {
         Operand::Imm(bits) => bits.low_u64() == expected,
-        Operand::Value(_) => true,
+        Operand::Value(_) => false,
     };
     // The branch PC can differ from the source of a delay-slot guard.
     // Take the evidence from the matching exit, not the entry block.
@@ -183,7 +183,7 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
         let Some(term @ Term::Call { continuation, .. }) = function.blocks.get(block.0 as usize).map(|b| &b.term)
             else { return Err("invalid call-site block".into()) };
         if provenance.contains_key(&IrSite::Term(block)) { return Err("duplicate call-site block".into()); }
-        let unit = guard_loader_bytes(guest.image, at, || guest.decode_machine(entry, at),
+        let mut unit = guard_loader_bytes(guest.image, at, || guest.decode_machine(entry, at),
             |_, _| Err("call-site overlaps unverified loader bytes".into()))?.ok_or("unavailable call site")?;
         let call = unit.direct_call.map(|c| (c.block, c.resume)).or_else(|| unit.computed_call.map(|c| (c.block, c.resume)));
         let bundle = if let Some((site, resume)) = call {
@@ -205,6 +205,12 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
                 }) != Some(resume)
             {
                 return Err("call-site fallthrough differs from decoded resume".into());
+            }
+            // Metadata describes the taken exit even for a statically
+            // false conditional link. Check its original terminator survives.
+            if unit.function.blocks.len() > 1 {
+                let view = ir_passes::canonicalize_with_sources(&mut unit.function, &unit.provenance, image.as_ref().map_err(Clone::clone)?)?;
+                if !view.terminators.contains(&site) { return Err("infeasible machine call exit".into()); }
             }
             parts
         } else {

@@ -777,6 +777,8 @@ pub(crate) fn delegation_fixture() -> Index {
     let mut leaf = function(Pc(1, 0x300), "Leaf", Vec::new());
     leaf.blocks = 1;
     leaf.ops = 4;
+    caller.call_facts.direct = vec![(0,callee.entry,Some(Pc(0,0x110))),(1,callee.entry,Some(Pc(0,0x110)))];
+    callee.call_facts.direct = vec![(0,leaf.entry,None)];
     let read = DelegatedAccess {
         access: cell(0x500, 2, false, Some(Pc(0, 0x110))),
         block: 0,
@@ -1444,6 +1446,7 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
     };
     let witnesses: Vec<_> = (0..3).flat_map(|n| [witness(4, n), witness(8, n)]).collect();
     let base = FunctionSummary {
+        call_facts: trace::CallFacts { direct: vec![(0,Pc(0,0x1000),None)], ..Default::default() },
         entry: Pc(0, 0x2000), blocks: 1, delegated_accesses: witnesses.clone(), ..FunctionSummary::default()
     };
     let bytes = |delegated_accesses: &[DelegatedAccess], diagnostics: &[&str]| record_bytes(&FunctionSummary {

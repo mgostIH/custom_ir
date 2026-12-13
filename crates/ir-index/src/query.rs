@@ -335,10 +335,13 @@ impl Index {
                 if let Some(reason) = &site.reason { write!(out, " reason={reason}")?; }
                 for target in site.targets.iter().take(opts.limit()) { write!(out, " {target}")?; }
                 writeln!(out)?;
-                if let Some(edges) = trace.and_then(|trace| trace.edges.get(&site.source?.1)) {
-                    let mut observed = edges.iter().filter(|(edge, _)| edge.kind.matches(site.kind));
+                if let (Some(trace), Some(at)) = (trace, site.source) {
+                    let mut observed = trace.edges_at(at, f.entry).filter(|(edge, _)| edge.kind.matches(site.kind));
                     for (edge, count) in observed.by_ref().take(opts.limit()) {
-                        write!(out, "  Corroborated ({}) -> {:#x} hit {count}×", crate::trace::PROVENANCE, edge.dst)?;
+                        let dst = trace.code(edge.dst, edge.dst_context);
+                        write!(out, "  Corroborated ({}) -> {:#x}", crate::trace::PROVENANCE, dst.0)?;
+                        if let Some(ctx) = dst.1 { write!(out,"/ctx{ctx}")?; }
+                        write!(out," hit {count}×")?;
                         if let Some(vptr) = edge.vptr { write!(out, " vptr={vptr:#x}")?; }
                         writeln!(out)?;
                     }

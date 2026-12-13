@@ -195,6 +195,18 @@ impl SccRecord {
             member.row.validate_out_writes()?;
             member.row.validate_refs()?;
             member.row.call_facts.validate(&member.row, model, member.edges.iter().map(|(_, edge)| edge), false)?;
+            if !member.row.call_facts.computed.is_empty() {
+                let blocks = member.code.as_ref().ok_or("computed arguments without call evidence")?.computed_blocks();
+                if member.row.call_facts.computed.iter().any(|(b,_)| !blocks.contains(b)) {
+                    return Err(format!("computed argument on a non-call block in component {}",self.digest));
+                }
+            }
+            for (block,edge) in &member.edges {
+                if edge.kind.is_direct() && let Some(block) = block
+                    && !member.row.has_call(block.0,edge.target,Some(edge.source)) {
+                    return Err(format!("disconnected direct edge in component {}",self.digest));
+                }
+            }
             member.row.validate_fields(model)?;
             member.row.validate_input_observations(conservative)?;
             if member.row.calls.iter().chain(member.edges.iter().map(|(_, edge)| edge))
@@ -216,6 +228,10 @@ impl SccRecord {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn rows(&self) -> impl Iterator<Item=&FunctionSummary> {
+        self.members.iter().map(|m| &m.row)
     }
 
     /// Members' entries, in the component's order.

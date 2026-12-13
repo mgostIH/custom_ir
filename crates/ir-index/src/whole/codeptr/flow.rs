@@ -1290,7 +1290,7 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
                 || store.access.width != word { continue; }
             // A PE prefix needs the loader's relocation checks. Else require
             // immutable words naming actual catalog entries.
-            if options.leaf_vtables.is_some() && !prefixes.contains_key(&table) { continue; }
+            if loader.is_some() && !prefixes.contains_key(&table) { continue; }
             if prefixes.len() >= crate::dispatch::MAX_TABLES && !prefixes.contains_key(&table) {
                 row.method_slots_truncated = true;
                 continue;
@@ -1307,7 +1307,6 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
                     if u128::from(at) + u128::from(step) > limit { return None; }
                     let raw = image.read(at, store.access)?.low_u64();
                     let target = (abi.code_pointer)(raw)?;
-                    if let Some(loader) = loader && (loader.word)(at) != Some(target) { return None; }
                     (indices.contains_key(&target) || joined.leaf_vtables.contains_key(&target)).then_some(target)
                 }).collect::<Vec<_>>().into()
             });
