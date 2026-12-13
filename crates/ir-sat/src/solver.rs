@@ -46,8 +46,15 @@ impl Cdcl {
     /// A single solve over permanent clauses, never under assumptions, within
     /// `max_ticks` of work (including the work of adding the clauses).
     pub(crate) fn search_with_proof(mut self, max_ticks: u64) -> Result<Search, String> {
+        if self.ticks() > max_ticks {
+            return Ok(Search::Limit);
+        }
         self.backend.set_tick_limit(Some(max_ticks));
         let status = self.backend.solve();
+        // A terminal result can precede the backend's next budget poll.
+        if self.ticks() > max_ticks {
+            return Ok(Search::Limit);
+        }
         self.backend.finish_proof().map_err(|e| format!("writing DRAT proof: {e}"))?;
         self.answer(status)
     }

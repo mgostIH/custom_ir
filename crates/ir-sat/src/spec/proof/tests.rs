@@ -172,6 +172,7 @@ fn false_assertion_is_a_real_refutation() -> Result<(), String> {
     s.assert(t);
     s.assert(f);
     let cnf = s.certified_cnf(0).map_err(|e| e.to_string())?;
+    assert_eq!(query(cnf.cnf(), 1).err().as_deref(), Some("SAT proof query tick limit exhausted"));
     let Certified::Unsat(proof) = query(cnf.cnf(), 1_000_000)? else {
         return Err("false assertion produced SAT".into());
     };
