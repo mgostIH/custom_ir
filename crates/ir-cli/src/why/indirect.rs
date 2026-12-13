@@ -29,7 +29,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     let entry = target.map(|t| session.select_entry(t, None)).transpose()?;
     let snapshot = session.report_snapshot()?;
     let block = block_selector(site);
-    let pc = pc_selector(site).map(|p| ir_index::trace::Code::new(&snapshot.header.semantic_contract.isa, p, None));
+    let pc = pc_selector(site).map(|p| ir_index::trace::Code::selector(&snapshot.header.semantic_contract.isa, p)).transpose()?;
     if entry.is_none() && block.is_some() { return Err("bbN needs a function selector".into()); }
     let mut matching = snapshot.functions.iter().filter(|f| entry.is_none_or(|e| f.entry == e))
         .flat_map(|f| f.indirect_sites.iter().flatten().map(move |row| (f, row)))

@@ -1550,6 +1550,39 @@ pub struct ReuseTable {
     pub leaf: Option<Box<ReuseTable>>,
 }
 
+impl ReuseTable {
+    /// Omit a failed or oversized component together with the transitive
+    /// users of its delegation certificates. Do not rely on record order.
+    fn publishable(&self, buffer: &mut Vec<u8>) -> Vec<&whole::SccRecord> {
+        let mut missing = Vec::new();
+        let mut keep: Vec<_> = self.components.iter().map(|data| {
+            buffer.clear();
+            let record: BorrowedRecord<'_> = Record::Component { data };
+            let ok = data.rows().all(|row| row.failure.is_none())
+                && serde_json::to_writer(&mut *buffer, &record).is_ok() && buffer.len() < MAX_RECORD_BYTES;
+            if !ok { missing.extend(data.entries()); }
+            ok
+        }).collect();
+        if !missing.is_empty() {
+            let mut users = BTreeMap::<Pc,Vec<usize>>::new();
+            for (i, component) in self.components.iter().enumerate().filter(|(i,_)| keep[*i]) {
+                for d in component.rows().flat_map(|row| &row.delegated_accesses) {
+                    for target in std::iter::once(d.callee).chain(d.tail.iter().map(|t| t.0)) {
+                        let list = users.entry(target).or_default();
+                        if list.last() != Some(&i) { list.push(i); }
+                    }
+                }
+            }
+            while let Some(entry) = missing.pop() {
+                for &i in users.get(&entry).into_iter().flatten() {
+                    if std::mem::take(&mut keep[i]) { missing.extend(self.components[i].entries()); }
+                }
+            }
+        }
+        self.components.iter().zip(keep).filter_map(|(data,ok)| ok.then_some(data)).collect()
+    }
+}
+
 /// Forty hexadecimal digits.
 fn is_sha1(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
@@ -1753,26 +1786,26 @@ enum Stop {
 /// Index lines framed sequentially under the byte and record limits, then
 /// parsed a batch at a time on several threads. Records and errors surface in
 /// the order a one-line-at-a-time reader meets them.
-struct Records<R> {
+struct Records<R, T = OwnedRecord> {
     input: R,
     line: usize,
     remaining: usize,
     /// Each parsed line with the byte budget left after it.
-    ready: std::collections::VecDeque<(Result<OwnedRecord, String>, usize)>,
+    ready: std::collections::VecDeque<(Result<T, String>, usize)>,
     stop: Option<Stop>,
     /// Bytes of an unfinished line were read before the stop.
     partial: bool,
     end: bool,
 }
 
-impl<R: BufRead> Records<R> {
+impl<R: BufRead, T: serde::de::DeserializeOwned + Send> Records<R,T> {
     fn new(input: R) -> Self {
         // Header and data rows share MAX_INDEX_BYTES, as when writing; only the
         // trailer may use the extra allowance.
         Self { input, line: 1, remaining: MAX_INDEX_BYTES + TRAILER_ALLOWANCE, ready: Default::default(), stop: None, partial: false, end: false }
     }
 
-    fn next(&mut self) -> Result<Option<(OwnedRecord, usize)>, String> {
+    fn next(&mut self) -> Result<Option<(T, usize)>, String> {
         loop {
             if let Some((record, remaining)) = self.ready.pop_front() {
                 return record.map(|record| Some((record, remaining)));
@@ -1848,7 +1881,7 @@ impl<R: BufRead> Records<R> {
         }
         let parse = |(range, line, _): &(Range<usize>, usize, usize)| {
             let bytes = &bytes[range.clone()];
-            serde_json::from_slice::<OwnedRecord>(bytes).or_else(|error| {
+            serde_json::from_slice::<T>(bytes).or_else(|error| {
                 if *line == 1 {
                     // Report the wire version even when a foreign schema's header
                     // cannot be decoded into this version's header fields.
@@ -1980,12 +2013,7 @@ impl Index {
             if !is_sha1(&table.schedule) {
                 return Err("a reuse table's schedule digest is no SHA-1".into());
             }
-            // A component too large for a record is left out: a later build
-            // analyzes it again.
-            let fits: Vec<&whole::SccRecord> = table.components.iter().filter(|&data| {
-                let row: BorrowedRecord<'_> = Record::Component { data };
-                serde_json::to_vec(&row).is_ok_and(|bytes| bytes.len() < MAX_RECORD_BYTES)
-            }).collect();
+            let fits = table.publishable(&mut buffer);
             record(&mut out, &mut buffer, &mut remaining, Record::Reuse {
                 fingerprint: table.fingerprint.clone(), schedule: table.schedule.clone(), evicted: table.evicted,
                 leaf: partition != 0,
@@ -2013,13 +2041,36 @@ impl Index {
         }
     }
 
-    fn read_header(mut input: impl BufRead) -> Result<(u32, Header), String> {
-        fn first(input: impl BufRead) -> Result<(u32, Header), String> {
-            let Some((Record::Header { version, header, .. }, _)) = Records::new(input).next()? else {
+    /// QIDX v7 has slot claims but no independent code witnesses. Read the
+    /// source record under the normal framing limits, skipping function data.
+    fn read_metadata(mut input: impl BufRead) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Metadata {
+            kind: String, version: Option<u32>, header: Option<Header>,
+            tables: Option<Vec<DispatchTable>>, entries: Option<Vec<Pc>>,
+        }
+        fn first(input: impl BufRead) -> Result<Index, String> {
+            let mut rows = Records::<_,Metadata>::new(input);
+            let Some((Metadata { kind, version: Some(version), header: Some(header), .. }, _)) = rows.next()? else {
                 return Err("missing index header".into());
             };
+            if kind != "header" { return Err("missing index header".into()); }
             check_schema_version(version)?;
-            Ok((version, header))
+            let mut index = Index { version, header, ..Default::default() };
+            if !index.header.semantic_contract.linked_exports.is_empty() {
+                while let Some((r,_)) = rows.next()? {
+                    match r.kind.as_str() {
+                        "object" | "function" => continue,
+                        "linked_dispatch" => {
+                            index.linked_dispatch = r.tables.ok_or("missing linked tables")?;
+                            index.linked_dispatch_entries = r.entries.ok_or("missing linked code witnesses")?;
+                        }
+                        _ => (),
+                    }
+                    break;
+                }
+            }
+            Ok(index)
         }
         if input.fill_buf().map_err(|e| e.to_string())?.first() == Some(&0x1f) {
             first(std::io::BufReader::new(flate2::bufread::MultiGzDecoder::new(input)))
@@ -2029,7 +2080,7 @@ impl Index {
     }
 
     fn read_jsonl(input: impl BufRead) -> Result<Self, String> {
-        let mut records = Records::new(input);
+        let mut records = Records::<_>::new(input);
         let within_rows = |remaining: usize| {
             if remaining < TRAILER_ALLOWANCE { Err("index exceeds total byte limit".to_owned()) } else { Ok(()) }
         };
@@ -2177,6 +2228,23 @@ impl FunctionSummary {
         self.method_slots.iter().map(|&(table, slot)| (table, slot, self.entry))
     }
 
+    fn validate_linked_row(&self, tables: &[DispatchTable], windows: &LinkedWindows) -> Result<(), String> {
+        let valid = |initializer: &ir_analysis::effects::LinkedInitializer| {
+            initializer.block < self.blocks && windows.at(initializer.table).is_some()
+        };
+        let field = |initializer: &ir_analysis::effects::LinkedInitializer| (initializer.block, initializer.register, initializer.offset);
+        let too_many = self.linked_initializers.chunk_by(|a, b| a.block == b.block)
+            .any(|block| block.len() > ir_analysis::effects::MAX_OUT_WRITES);
+        if !self.linked_initializers.is_empty() && (!self.linked_library || self.failure.is_some()
+            || too_many || !self.linked_initializers.is_sorted_by(|a, b| field(a) < field(b))
+            || !self.linked_initializers.iter().all(valid))
+            || self.out_writes.iter().any(|field| field.dispatch_table.is_some_and(|table| windows.at(table).is_none()))
+        {
+            return Err(format!("invalid linked object initializer in {}", self.entry));
+        }
+        self.validate_linked_slots(tables)
+    }
+
     fn validate_linked_slots(&self, tables: &[DispatchTable]) -> Result<(), String> {
         for site in self.indirect_sites.iter().flatten() {
             if site.evidence.linked_exports.iter().any(|e| {
@@ -2229,8 +2297,10 @@ impl FunctionSummary {
             }
             let (block, op) = d.leaf_site;
             if owner.entry != d.leaf || block >= owner.blocks || op >= owner.ops { return Err(invalid("invalid leaf site")); }
-            if d.leaf_field.is_some() && !owner.param_fields_truncated && owner.leaf_certificate(d).is_none() {
-                return Err(invalid("missing leaf field certificate"));
+            if let Some((reg,offset)) = d.leaf_field && owner.leaf_certificate(d).is_none() {
+                let retained = owner.param_fields.binary_search_by_key(&(d.leaf_site,reg,offset),
+                    |p| (p.site,p.register,p.offset)).is_ok();
+                if retained || !owner.param_fields_truncated { return Err(invalid("missing or conflicting leaf field certificate")); }
             }
         }
         Ok(())
@@ -2542,7 +2612,7 @@ impl Index {
 
     /// Validate the complete table geometry before trusting any slot. Both
     /// cold and targeted readers must exclude code witnesses in table data.
-    fn validate_linked_layout(&self) -> Result<impl Fn(u64) -> Option<(u64,u64)> + use<>, String> {
+    fn validate_linked_layout(&self) -> Result<LinkedWindows, String> {
         let mut windows = BTreeMap::new();
         for library in &self.header.semantic_contract.linked_exports {
             let placement = library.placement;
@@ -2554,8 +2624,8 @@ impl Index {
         if !windows.iter().is_sorted_by(|(_, end), (start, _)| end <= start) {
             return Err("overlapping linked-library windows".into());
         }
-        let window = move |address| windows.range(..=address).next_back().filter(|&(_, end)| address < *end)
-            .map(|(&start, &end)| (start, end));
+        let windows = LinkedWindows(windows);
+        let model = query::register_model(&self.header);
         let witnesses = &self.linked_dispatch_entries;
         if self.linked_dispatch.len() > dispatch::MAX_TABLES
             || !self.linked_dispatch.is_sorted_by(|a, b| {
@@ -2564,9 +2634,11 @@ impl Index {
             || witnesses.is_empty() != self.linked_dispatch.is_empty()
             || !witnesses.is_sorted_by(|a, b| a < b)
             // Every slot must name a witness, and no witness may be in any table.
-            || witnesses.iter().any(|pc| window(pc.1).is_none() || dispatch::contains_address(&self.linked_dispatch, pc.1))
+            || witnesses.iter().any(|pc| windows.at(pc.1).is_none() || dispatch::contains_address(&self.linked_dispatch, pc.1))
             || self.linked_dispatch.iter().any(|table| {
-                !table.geometry().and_then(|(base, end)| Some((end, window(base)?)))
+                model.is_none_or(|(_, abi)| !table.matches(abi.pointer_displacement.word_width(abi.pointer_width).bits(),
+                    self.header.semantic_contract.isa == "mips"))
+                || !table.geometry().and_then(|(base, end)| Some((end, windows.at(base)?)))
                     .is_some_and(|(end, (lo, hi))| end <= hi && table.targets.iter().all(|target| {
                         (lo..hi).contains(&target.1) && witnesses.binary_search(target).is_ok()
                     }))
@@ -2577,7 +2649,7 @@ impl Index {
         if !linked_dispatch_fits(&self.linked_dispatch, witnesses) {
             return Err("linked dispatch record exceeds byte budget".into());
         }
-        Ok(window)
+        Ok(windows)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -2602,20 +2674,7 @@ impl Index {
         }
         for function in &self.functions {
             function.validate_fresh_writers(|pc| entries.get(&pc).copied())?;
-            let valid_initializer = |initializer: &ir_analysis::effects::LinkedInitializer| {
-                initializer.block < function.blocks && window(initializer.table).is_some()
-            };
-            let field = |initializer: &ir_analysis::effects::LinkedInitializer| (initializer.block, initializer.register, initializer.offset);
-            let too_many = function.linked_initializers.chunk_by(|a, b| a.block == b.block)
-                .any(|block| block.len() > ir_analysis::effects::MAX_OUT_WRITES);
-            if !function.linked_initializers.is_empty() && (!function.linked_library || function.failure.is_some()
-                || too_many || !function.linked_initializers.is_sorted_by(|a, b| field(a) < field(b))
-                || !function.linked_initializers.iter().all(valid_initializer))
-                || function.out_writes.iter().any(|field| field.dispatch_table.is_some_and(|table| window(table).is_none()))
-            {
-                return Err(format!("invalid linked object initializer in {}", function.entry));
-            }
-            function.validate_linked_slots(&self.linked_dispatch)?;
+            function.validate_linked_row(&self.linked_dispatch, &window)?;
             for scope in function.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref())
                 .chain(function.remainder_uses.iter().map(|site| &site.claim.scoped)) {
                 if let ir_analysis::value::RemainderTransport::Linked { image_sha1 } = &scope.basis.transport
@@ -2648,6 +2707,14 @@ impl Index {
         }
         Self::validate_slots(&self.slot_inventory())?;
         Ok(())
+    }
+
+}
+struct LinkedWindows(BTreeMap<u64,u64>);
+
+impl LinkedWindows {
+    fn at(&self, address: u64) -> Option<(u64,u64)> {
+        self.0.range(..=address).next_back().filter(|&(_, end)| address < *end).map(|(&start, &end)| (start,end))
     }
 }
 

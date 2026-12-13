@@ -611,7 +611,7 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
     let overlong = vec![b' '; MAX_RECORD_BYTES + 1];
     assert!(Index::read(Cursor::new(overlong)).expect_err("invalid or ambiguous request").contains("byte limit"));
     let limited = |remaining, line| {
-        let mut records = Records::new(Cursor::new(&bytes));
+        let mut records = Records::<_>::new(Cursor::new(&bytes));
         (records.remaining, records.line) = (remaining, line);
         records.next().map(|_| ()).expect_err("oversized record")
     };
@@ -1088,15 +1088,22 @@ fn linked_dispatch_reexports_require_code_entries_outside_all_table_spans() -> R
     ]);
     index.header.semantic_contract.linked_exports.push(dependency);
     let method = Pc(0, window + 0x100);
-    let table = |base| DispatchTable { base, bits: 64, big_endian: false, targets: vec![method] };
+    let table = |base| DispatchTable { base, bits: 32, big_endian: false, targets: vec![method] };
     index.linked_dispatch = vec![table(window + 0x200), table(window + 0x300)];
     index.linked_dispatch_entries = vec![method];
     index.exports = Some(ExportTable { image: (0x1000, 0x2000), symbols: Vec::new(), tables: index.linked_dispatch.clone() });
     let bytes = wire(&index);
     let archive = Index::read(bytes.as_slice())?;
     assert_eq!(archive.linked_dispatch_entries, vec![method]);
+    for (bits,big_endian) in [(64,false), (32,true)] {
+        let mut invalid = archive.clone();
+        invalid.linked_dispatch[0].bits = bits;
+        invalid.linked_dispatch[0].big_endian = big_endian;
+        invalid.exports = None;
+        assert!(invalid.write(Vec::new()).expect_err("foreign pointer format").contains("invalid linked dispatch layout"));
+    }
 
-    for (bad_target, claim_entry) in [(Pc(1, method.1), false), (Pc(0, window + 0x304), true)] {
+    for (bad_target, claim_entry) in [(Pc(1, method.1), false), (Pc(0, window + 0x302), true)] {
         let mut invalid = archive.clone();
         invalid.linked_dispatch[0].targets[0] = bad_target;
         invalid.exports.as_mut().expect("re-exports").tables.clone_from(&invalid.linked_dispatch);
@@ -1109,6 +1116,7 @@ fn linked_dispatch_reexports_require_code_entries_outside_all_table_spans() -> R
 #[test]
 fn linked_dispatch_record_budget_covers_full_width_tables_and_entry_witnesses() -> Result<(), String> {
     let mut index = make_index();
+    index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default());
     // Both components of every PC and every table base take their max decimal width.
     let window = u64::MAX - 0xff_ffff;
     let dependency = whole::LinkedLibrary {
@@ -1124,14 +1132,14 @@ fn linked_dispatch_record_budget_covers_full_width_tables_and_entry_witnesses() 
         for i in range {
             let targets: Vec<_> = (0..128).map(|j| Pc(u32::MAX, window + 0x40_0000 + (128 * i + j) * 8)).collect();
             index.linked_dispatch_entries.extend_from_slice(&targets);
-            index.linked_dispatch.push(DispatchTable { base: window + i * 1024, bits: 64, big_endian: true, targets });
+            index.linked_dispatch.push(DispatchTable { base: window + i * 1024, bits: 64, big_endian: false, targets });
         }
     };
     let mut compact = index.clone();
     let witness = Pc(0, window + 0x40_0000);
     compact.linked_dispatch_entries.push(witness);
     compact.linked_dispatch = (0..4096).map(|i| DispatchTable {
-        base: window + i * 1024, bits: 64, big_endian: true, targets: vec![witness; 128],
+        base: window + i * 1024, bits: 64, big_endian: false, targets: vec![witness; 128],
     }).collect();
     let bytes = wire(&compact);
     assert!(bytes.len() < MAX_RECORD_BYTES);
@@ -1139,7 +1147,7 @@ fn linked_dispatch_record_budget_covers_full_width_tables_and_entry_witnesses() 
     assert_eq!(decoded.linked_dispatch, compact.linked_dispatch);
     assert_eq!(decoded.linked_dispatch_entries, vec![witness]);
 
-    add_tables(&mut index, 0..1900);
+    add_tables(&mut index, 0..1902);
     let bytes = wire(&index);
     let largest = bytes.split_inclusive(|&byte| byte == b'\n').map(<[u8]>::len).max().expect("archive records");
     assert!((MAX_RECORD_BYTES - 128 * 1024..=MAX_RECORD_BYTES).contains(&largest), "{largest}");
@@ -1148,11 +1156,30 @@ fn linked_dispatch_record_budget_covers_full_width_tables_and_entry_witnesses() 
     assert_eq!(decoded.linked_dispatch_entries, index.linked_dispatch_entries);
 
     // A small increase still fits the geometry caps, but not the combined budget.
-    add_tables(&mut index, 1900..1920);
+    add_tables(&mut index, 1902..1920);
     let mut output = Vec::new();
     let error = index.write(&mut output).expect_err("oversized dispatch layout");
     assert!(error.contains("linked dispatch record exceeds byte budget") && output.is_empty(), "{error}");
     Ok(())
+}
+
+#[test]
+fn retained_leaf_direction_cannot_be_overridden_by_truncation() {
+    let mut index = delegation_fixture();
+    let owner = &mut index.functions[0];
+    owner.delegated_accesses.truncate(1);
+    owner.delegated_accesses[0].leaf_field = Some((0,2));
+    let leaf = &mut index.functions[2];
+    leaf.param_fields_truncated = true;
+    leaf.inputs = vec![0];
+    leaf.param_fields.push(ParamField { site:(0,0), register:0, offset:2, width:16, write:false,
+        arithmetic:Default::default(), source:Some(Pc(1,0x304)), type_hint:None, guarded:false, guards:Vec::new() });
+    let validate = |index: &Index| index.functions[0].validate_delegations(|pc| index.functions.iter().find(|f| f.entry == pc));
+    validate(&index).expect("matching retained field");
+    index.functions[2].param_fields[0].write = true;
+    assert!(validate(&index).is_err());
+    index.functions[2].param_fields.clear();
+    validate(&index).expect("missing truncated certificate");
 }
 
 #[test]

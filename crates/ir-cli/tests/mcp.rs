@@ -757,7 +757,17 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
                 json!({"kind":"edge","src_rva":site,"dst_rva":260,"vptr_rva":8192,"vptr_offset":8,"edge_kind":"indirect_call","count":1}),
                 json!({"kind":"call_sample","site_rva":site,"callee_rva":if bad { 264 } else { 256 },"regs":{"r1":7}})]);
         }
-        for r in &mut records { r["owner_rva"] = json!(0); }
+        for r in &mut records {
+            r["owner_rva"] = json!(0);
+            r["owner_context"] = json!(0);
+            if r["kind"] == "edge" {
+                r["src_context"] = json!(0);
+                r["dst_context"] = json!(0);
+            } else {
+                r["site_context"] = json!(0);
+                if r["kind"] == "call_sample" { r["callee_context"] = json!(0); }
+            }
+        }
         fs::write(trace, json!({"trace_version":2,"image_sha1":sha,"module_base":"0x1000","records":records}).to_string()).expect("trace");
         let mut mcp = Client::start(&["--index",index,"--trace",trace]);
         for site in ["0x1010","0x1014"] {
@@ -765,7 +775,8 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
             assert_tool_bytes(&mcp.tool("explain_why",json!({"kind":"indirect_site","site":site,"format":"json"}),false), &cli);
             let row = &serde_json::from_str::<Value>(&cli).expect("report")["observations"][0];
             assert_eq!(row["trace_consistency"], if bad { "discrepancy" } else { "consistent" });
-            assert_eq!(row["discrepancies"].as_array().expect("issues").len(), if !bad { 0 } else if site == "0x1010" { 2 } else { 3 });
+            // The displayed writer at 0x2000 alone does not certify immutable contents.
+            assert_eq!(row["discrepancies"].as_array().expect("issues").len(), if !bad { 0 } else if site == "0x1010" { 1 } else { 2 });
             assert_eq!(row["site"]["targets"], json!([pc(0x1100),pc(0x1104)]));
         }
         let cli = eval_elf::invoke(&["trace-audit",index,trace,"--format","json"]);
@@ -773,27 +784,39 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
         let text = String::from_utf8(cli.stdout).expect("json");
         assert_tool_bytes(&mcp.tool("trace_audit",json!({"format":"json"}),bad), &text);
         let audit: Value = serde_json::from_str(&text).expect("audit");
-        assert_eq!(audit["counts"]["discrepancies"], if bad { 6 } else { 0 });
+        assert_eq!(audit["counts"]["discrepancies"], if bad { 4 } else { 0 });
         assert_eq!(audit["counts"]["newly_witnessed_open"], usize::from(bad));
         if bad { assert!(text.contains("vptr disagrees") && text.contains("argument r1=")); }
         mcp.finish();
     }
-    let records = [json!({"kind":"edge","owner_rva":0,"src_rva":20,"dst_rva":256,"edge_kind":"indirect_call","src_context":0,"dst_context":1,"count":1}),
-        json!({"kind":"call_sample","owner_rva":0,"site_rva":20,"callee_rva":257,"regs":{"r1":7}}),
+    let records = [json!({"kind":"edge","owner_rva":0,"owner_context":0,"src_rva":20,"dst_rva":256,"edge_kind":"indirect_call","src_context":0,"dst_context":1,"count":1}),
+        json!({"kind":"call_sample","owner_rva":0,"owner_context":0,"site_rva":20,"site_context":0,"callee_rva":257,"regs":{"r1":7}}),
         // The transfer was already loaded when a new table was installed.
-        json!({"kind":"edge","owner_rva":0,"src_rva":20,"dst_rva":260,"vptr_rva":4096,"vptr_offset":8,"edge_kind":"indirect_call","count":1}),
-        json!({"kind":"call_sample","site_rva":32,"callee_rva":256,"regs":{"r1":7}}),
+        json!({"kind":"edge","owner_rva":0,"owner_context":0,"src_rva":20,"src_context":0,"dst_context":0,"dst_rva":260,"vptr_rva":12288,"vptr_offset":8,"edge_kind":"indirect_call","count":1}),
+        json!({"kind":"call_sample","owner_rva":0,"site_rva":32,"callee_rva":256,"regs":{"r1":7}}),
+        json!({"kind":"call_sample","site_rva":32,"site_context":0,"callee_rva":256,"callee_context":0,"regs":{"r1":7}}),
         json!({"kind":"call_sample","site_rva":20,"site_context":1,"callee_rva":256,"regs":{"r1":7}})];
     fs::write(trace,json!({"trace_version":2,"image_sha1":sha,"module_base":4096,"records":records}).to_string()).expect("contexts");
     let run = eval_elf::invoke(&["trace-audit",index,trace,"--format","json"]);
     let report: Value = serde_json::from_slice(&run.stdout).expect("context checks");
     assert_eq!(report["counts"]["discrepancies"],2);
+    assert_eq!(report["counts"]["ambiguous"],1);
     assert_eq!(report["counts"]["unmatched_site"],1);
     let touches = cli_output(&["query",index,"--trace",trace,"--touches","callee","--hops","0","--format","json"]);
     assert_eq!(serde_json::from_str::<Value>(&touches).expect("touches")["candidates"].as_array().expect("entries").len(),1);
     fs::write(trace,json!({"trace_version":2,"image_sha1":sha,"module_base":4096,"records":[records[0]]}).to_string()).expect("thumb");
     let touches = cli_output(&["query",index,"--trace",trace,"--touches","callee","--hops","0","--format","json"]);
     assert_eq!(serde_json::from_str::<Value>(&touches).expect("touches")["candidates"],json!([]));
+    for (sample,expected) in [
+        (json!({"kind":"hit","rva":256,"count":1}), 0),
+        (json!({"kind":"hit","rva":256,"context":0,"count":1}), 1),
+        (json!({"kind":"snapshot","id":"T","entry_rva":256,"regs":{"t":"0x1"},"memory":[]}), 0),
+        (json!({"kind":"mem_range","pc_rva":256,"context":1,"min_addr":4,"max_addr":7,"write":false}), 0),
+    ] {
+        fs::write(trace,json!({"trace_version":2,"image_sha1":sha,"module_base":4096,"records":[sample]}).to_string()).expect("mode");
+        let result = cli_output(&["query",index,"--trace",trace,"--touches","callee","--hops","0","--format","json"]);
+        assert_eq!(serde_json::from_str::<Value>(&result).expect("touches")["candidates"].as_array().expect("entries").len(),expected);
+    }
 }
 
 #[test]
@@ -2563,6 +2586,11 @@ fn bound_object_queries_resolve_project_aliases_like_cli() {
     let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "mips", "o32", Default::default()),
         ..Default::default() }, functions: vec![FunctionSummary { entry, name: "original".into(), ..Default::default() }], ..Default::default() };
     index.write(File::create(&archive).expect("archive")).expect("index");
+    let mut overlay = ir_index::overlay::Overlay::new(&sha).expect("overlay");
+    overlay.functions.insert(ir_index::overlay::pc_key(entry).to_string(), ir_index::overlay::FunctionNote {
+        name: Some("FromOverlay".into()), ..Default::default()
+    });
+    overlay.write_atomic(&project.join("overlay.json")).expect("default overlay");
     let (path, project) = (path_text(&archive), path_text(&project));
     let mut client = Client::start(&["--index", path, "--n64", path_text(&rom), "--project", project]);
     for (flag, name, args) in [
@@ -2579,6 +2607,9 @@ fn bound_object_queries_resolve_project_aliases_like_cli() {
     }
     client.finish();
     let mut client = Client::start(&["--index",path,"--project",project]);
+    let cli = cli_output(&["query",path,"--project",project,"--list-functions","--format","json"]);
+    assert!(cli.contains("FromOverlay"),"{cli}");
+    assert_tool_bytes(&client.tool("query_index",json!({"option":"--list-functions","format":"json"}),false), &cli);
     for (flag,tool,args) in [
         ("--function","query_function",json!({"selector":"ProjectAlias","format":"json"})),
         ("--call-sites","query_call_sites",json!({"target":"ProjectAlias"})),
@@ -3176,7 +3207,7 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
     index.write(File::create(&source).expect("archive")).expect("write fixture");
     cli_output(&["query", path, "--write-query-cache", qidx]);
     fs::write(&trace, json!({"trace_version":2,"image_sha1":digest,"module_base":4096,
-        "records":[{"kind":"call_sample","site_rva":"0x3008","callee_rva":"0x5000","regs":{"r0":1}},
+        "records":[{"kind":"call_sample","site_rva":"0x3008","callee_rva":"0x5000","callee_context":0,"regs":{"r0":1}},
             {"kind":"mem_range","pc_rva":"0x3008","min_addr":"0x3000","max_addr":"0x3004","write":false},
             {"kind":"vptr_sample","site_rva":"0x3010","receiver_addr":"0x3000","vptr_rva":"0x3000"},
             {"kind":"observation","entry_rva":"0x3000","site_rva":"0x3008","reg_ranges":{"r0":[0,1]},"non_null_regs":[]}]}).to_string()).expect("trace");

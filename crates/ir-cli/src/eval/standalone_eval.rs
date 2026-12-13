@@ -111,7 +111,26 @@ fn valid_address(guest: &Guest<'_, '_>, at: Address) -> bool {
     pointer.and_then(guest.abi.code_pointer) == Some(at)
 }
 
-fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term, image: &ir_passes::ReadOnlyImage<'_>)
+// A jump through a register may be constant only in its predecessor's
+// context. Rediscover once from the machine entry, without supplied IR.
+fn resolved_tails(guest: &Guest<'_, '_>, entry: Address, spans: &[(u64,&[u8])]) -> Result<BTreeSet<(Address,Address)>,String> {
+    use ir_analysis::discover::{Limits, Tails, discover_scoped};
+    let found = discover_scoped(&[entry], guest.abi, spans, Limits { max_functions: 1, ..Limits::default() },
+        |root, at| {
+            if root != entry { return Ok(None); }
+            guard_loader_bytes(guest.image, at, || guest.decode_machine(root, at), |_, _| Ok(None))
+        }, None, Tails::REFUSED)?;
+    let body = found.functions.get(&entry).ok_or("missing machine entry")?;
+    let sources = found.provenance.get(&entry).ok_or("missing machine provenance")?;
+    Ok(body.blocks.iter().enumerate().filter_map(|(i,b)| {
+        let dest = ir_analysis::extract::destination(&b.term)?;
+        let at = sources.get(&IrSite::Term(BlockId(i as u32)))?.first()?.address;
+        Some((at,dest))
+    }).collect())
+}
+
+fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term, image: &ir_passes::ReadOnlyImage<'_>,
+    resolved: impl Fn(Address) -> bool)
     -> Result<ir_core::provenance::Bundle, String>
 {
     use ir_core::ast::Operand;
@@ -123,7 +142,7 @@ fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term
     unit.provenance = ir_passes::canonicalize_with_sources(&mut unit.function, &unit.provenance, image)?.provenance;
     let matches = |operand: &Operand, expected: u64| match operand {
         Operand::Imm(bits) => bits.low_u64() == expected,
-        Operand::Value(_) => false,
+        Operand::Value(_) => resolved(dest),
     };
     // The branch PC can differ from the source of a delay-slot guard.
     // Take the evidence from the matching exit, not the entry block.
@@ -142,6 +161,7 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
     let mut provenance = Provenance::new();
     let spans = std::cell::LazyCell::new(|| concrete_readonly(guest.image));
     let image = std::cell::LazyCell::new(|| ir_passes::ReadOnlyImage::new(&spans));
+    let tails = std::cell::LazyCell::new(|| resolved_tails(guest, entry, &spans));
     let address = |text: &str| -> Result<Address, String> {
         let (pc, context) = text.split_once("/ctx").ok_or("missing site context")?;
         let at = Address { pc: u64::from_str_radix(pc, 16).map_err(|_| "invalid site PC")?,
@@ -217,7 +237,8 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
             // Discovery links an eligible jump as a call and a synthetic
             // empty return with identical source. Reconstruct only that pair.
             let next = &function.blocks[continuation.block.0 as usize];
-            let bundle = tail_bundle(guest, unit, at, term, image.as_ref().map_err(Clone::clone)?)?;
+            let bundle = tail_bundle(guest, unit, at, term, image.as_ref().map_err(Clone::clone)?,
+                |dest| tails.as_ref().is_ok_and(|set| set.contains(&(at,dest))))?;
             if !next.params.is_empty() || !next.insts.is_empty() || !matches!(&next.term, Term::Return(v) if v.is_empty())
             {
                 return Err("call-site PC is neither a machine call nor a matching tail jump".into());

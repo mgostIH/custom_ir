@@ -343,7 +343,8 @@ class MgbaTraceTests(unittest.TestCase):
         self.assertIn(2, [row.get('trace_version') for row in rows])
         kinds = {row['kind']: set(row) - {'kind'} for row in rows if 'kind' in row}
         self.assertEqual(kinds['call_sample'], {'site_rva', 'callee_rva', 'regs', 'site_context', 'callee_context'})
-        self.assertEqual(kinds['mem_range'], {'pc_rva', 'min_addr', 'max_addr', 'write'})
+        self.assertEqual(kinds['hit'], {'rva', 'context', 'count'})
+        self.assertEqual(kinds['mem_range'], {'pc_rva', 'context', 'min_addr', 'max_addr', 'write'})
         self.assertEqual(kinds['vptr_sample'], {'site_rva', 'receiver_addr', 'vptr_rva', 'site_context'})
 
     @unittest.skipUnless(shutil.which('lua') or shutil.which('rpm'), 'requires Lua or RPM embedded Lua')
@@ -369,6 +370,7 @@ class MgbaTraceTests(unittest.TestCase):
             text = subprocess.check_output(cmd, cwd=work, text=True, timeout=5)
             rows = [json.loads(line) for line in text.splitlines() if line.strip()]
             self.assertEqual((rows[-1]['min_addr'],rows[-1]['max_addr']), ('0xf000003','0xf000003'))
+            self.assertEqual([row['context'] for row in rows if 'kind' in row], [1, 1])
             self.assertEqual(dest.read_text(), 'existing')
 
     def test_bus_access_overflow_is_not_published(self):

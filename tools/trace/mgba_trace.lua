@@ -63,12 +63,13 @@ function irTrace(config)
             end
             emu:step()
             local dst, dstThumb = instruction()
-            emit('{"kind":"hit","rva":%s,"count":1}', rva(pc))
+            local srcCtx = thumb and 1 or 0
+            emit('{"kind":"hit","rva":%s,"context":%s,"count":1}', rva(pc), srcCtx)
             if lo and dst == pc + 2 then
-                emit('{"kind":"mem_range","pc_rva":%s,"min_addr":%s,"max_addr":%s,"write":%s}', rva(pc), hex(lo), hex(hi), tostring(write))
+                emit('{"kind":"mem_range","pc_rva":%s,"context":%s,"min_addr":%s,"max_addr":%s,"write":%s}', rva(pc), srcCtx, hex(lo), hex(hi), tostring(write))
             end
             if site and inside(dst) then
-                local srcCtx, dstCtx = thumb and 1 or 0, dstThumb and 1 or 0
+                local dstCtx = dstThumb and 1 or 0
                 emit('{"kind":"edge","src_rva":%s,"dst_rva":%s,"src_context":%s,"dst_context":%s,"edge_kind":"%s","count":1}',
                      rva(pc), rva(dst), srcCtx, dstCtx, site.call and 'indirect_call' or 'indirect_jump')
                 if regs then

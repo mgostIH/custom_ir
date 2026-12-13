@@ -450,6 +450,8 @@ struct CatalogEntry {
     size: Footprint,
     canonical: Option<cache::Stored>,
     direct: Vec<(BlockId, Address)>,
+    /// Canonical call blocks eligible for computed arguments on SCC replay.
+    computed: Vec<u32>,
     guarded: specialization::Catalog,
     edges: Vec<LocatedEdge>,
     diagnostics: Vec<Diagnostic>,
@@ -480,6 +482,7 @@ impl CatalogEntry {
             size: Footprint::default(),
             canonical: None,
             direct: Vec::new(),
+            computed: Vec::new(),
             guarded: specialization::Catalog::default(),
             edges: Vec::new(),
             diagnostics: Vec::new(),
@@ -661,6 +664,11 @@ fn catalog_entry(
                 item.times.abstract_analysis += start.elapsed();
             }
             if digests {
+                item.computed = f.blocks.iter().enumerate().filter_map(|(i,b)| {
+                    let block = BlockId(i as u32);
+                    (matches!(b.term,Term::Call { .. }) &&
+                        (destination(&b.term).is_none() || item.code_discovery.folded_call(block))).then_some(block.0)
+                }).collect();
                 item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}", found.provenance.get(&entry)).as_bytes()));
             }
             if let Some(limit) = encode {
@@ -1947,6 +1955,9 @@ fn build_once(
                 record.validate_with_model(Some(model), frame_contract == FrameContract::StrictFlatMemory)
                     .map_err(|_| Miss::Unavailable)?;
                 for (member, &i) in record.members.iter().zip(&ordered) {
+                    if member.row.call_facts.computed.iter().any(|(b,_)| catalog[i].computed.binary_search(b).is_err()) {
+                        return Err(Miss::Unavailable);
+                    }
                     if !member.row.call_facts.direct.iter().copied().eq(catalog[i].direct.iter().map(|&(b, target)| {
                         let target = Pc::from(target);
                         (b.0, target, call_sites.get(&(member.row.entry,b.0,target)).copied().flatten())
@@ -2719,7 +2730,10 @@ fn build_once(
             let item = &catalog[indices[&entry]];
             (Footprint::of(&f) == item.size && direct_calls(&f).eq(item.direct.iter().copied())).then_some(f)
         });
-        codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, leaf_vtables, &marked, transport);
+        // Prefix validation still needs leaf boundaries in a limited catalog;
+        // flow may use its validated words but must not publish new roots.
+        let loader = leaf_vtables.or_else(|| layout_loader.map(|l| LeafVtables { word: l.word, leaf_end: &|_| None }));
+        codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, loader, &marked, transport);
         for (owner, store) in joined.records.values().flatten().filter_map(crate::IndirectRecord::fresh_writer) {
             catalog[indices[&owner.into()]].wire.fresh_stores.push(store);
         }

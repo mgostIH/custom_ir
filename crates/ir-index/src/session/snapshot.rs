@@ -45,6 +45,7 @@ pub(super) struct Snapshot {
     pub(super) selectors: Selectors,
     rows: Vec<Row>,
     slots: Vec<(u64, u16, crate::Pc)>,
+    windows: crate::LinkedWindows,
     cache: File,
     archive: File,
     archive_digest: [u8; 32],
@@ -80,13 +81,13 @@ impl Snapshot {
         let mut reader = DigestReader::new(&mut archive);
         let source_metadata = {
             let mut input = BufReader::new(&mut reader);
-            let header = Index::read_header(&mut input);
-            // Fingerprint the entire raw archive, but decode only its header.
+            let header = Index::read_metadata(&mut input);
+            // Fingerprint the entire raw archive, decoding only binding metadata.
             io::copy(&mut input, &mut io::sink())?;
             header
         };
         if reader.finish() != archive_digest { return Err(invalid("query cache source SHA-256 mismatch")); }
-        let (source_version, source_header) = source_metadata.map_err(invalid)?;
+        let mut index = source_metadata.map_err(invalid)?;
         cache.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; length];
         cache.read_exact(&mut bytes)?;
@@ -102,8 +103,8 @@ impl Snapshot {
             .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
             return Err(invalid("linked dispatch disagrees with immutable slot directory"));
         }
-        source_header.semantic_contract.validate(&objects).map_err(invalid)?;
-        if version != source_version || cache_header.semantic_contract != source_header.semantic_contract {
+        index.header.semantic_contract.validate(&objects).map_err(invalid)?;
+        if version != index.version || cache_header.semantic_contract != index.header.semantic_contract {
             return Err(invalid("query cache directory header disagrees with source archive"));
         }
         selectors.validate().map_err(invalid)?;
@@ -120,13 +121,11 @@ impl Snapshot {
             Ok(Row { end, digest: digest.try_into().expect("fixed record digest size") })
         }).collect::<io::Result<_>>()?;
         if previous != offset { return Err(invalid("query body extents do not reach the directory")); }
-        // V7 stores referenced code witnesses in its immutable slot directory.
-        let mut linked_dispatch_entries: Vec<_> = linked_dispatch.iter().flat_map(|t| t.targets.iter().copied()).collect();
-        linked_dispatch_entries.sort_unstable();
-        linked_dispatch_entries.dedup();
-        let index = Index { header: source_header, annotations, objects, linked_dispatch, linked_dispatch_entries, version, ..Default::default() };
-        drop(index.validate_linked_layout().map_err(invalid)?);
-        Ok(Self { index, stats, selectors, rows, slots, cache, archive, archive_digest, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
+        if index.linked_dispatch != linked_dispatch { return Err(invalid("linked tables disagree with source archive")); }
+        index.annotations = annotations;
+        index.objects = objects;
+        let windows = index.validate_linked_layout().map_err(invalid)?;
+        Ok(Self { index, stats, selectors, rows, slots, windows, cache, archive, archive_digest, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
     }
 
     pub(super) fn write(source: &Path, output: &Path) -> Result<(), String> {
@@ -169,7 +168,7 @@ impl Snapshot {
                 return Err(invalid("query body identity does not match directory"));
             }
             body.validate_row(&self.index.header).map_err(invalid)?;
-            body.validate_linked_slots(&self.index.linked_dispatch).map_err(invalid)?;
+            body.validate_linked_row(&self.index.linked_dispatch, &self.windows).map_err(invalid)?;
             if body.slot_claims().any(|claim| self.slots.binary_search(&claim).is_err()) {
                 return Err(invalid("query body disagrees with immutable slot directory"));
             }
@@ -589,6 +588,18 @@ mod tests {
         assert!(overlap.validate().is_err());
         write_snapshot(overlap, digest(&archive), &mut File::create(&cache)?)?;
         assert!(WorkspaceSession::open_with_cache(&source,&cache).is_err());
+        let mut fabricated = index.clone();
+        fabricated.linked_dispatch[0].targets[1] = Pc(0,0x2200);
+        write_snapshot(fabricated, digest(&archive), &mut File::create(&cache)?)?;
+        assert!(WorkspaceSession::open_with_cache(&source,&cache).is_err());
+        let mut outside = index.clone();
+        outside.functions[0].linked_library = true;
+        outside.functions[0].out_writes.push(crate::OutWrite { register: 1, return_min_bytes: None,
+            offset: 0, bits: 64, big_endian: false, value: None, places: vec![], dispatch_table: Some(0x3000) });
+        assert!(outside.validate().is_err());
+        write_snapshot(outside, digest(&archive), &mut File::create(&cache)?)?;
+        let mut session = WorkspaceSession::open_with_cache(&source,&cache)?;
+        assert!(session.query("--function",Some("entry"),&mut Vec::new()).is_err());
         for exports in [false, true] {
             for (offset, targets, valid) in [
                 (8, vec![linked], true), (-8, vec![linked], false), (4, vec![linked], false),

@@ -30,16 +30,19 @@ accepts scalar call arguments (1–64 distinct registers, optional scalar
 and receiver samples with exactly one of `vptr_rva` or `vptr_value` (outside
 the module). Only RVA fields move. Register values, `receiver_addr`,
 `vptr_value`, and memory range endpoints are raw runtime values.
-V2 `edge` accepts `src_context`/`dst_context`; samples use `site_context`
-and calls also accept `callee_context` (ARM 0, Thumb 1). Omitted contexts
-V2 calls, edges and vptr samples can carry `owner_rva` when the capture
-witnesses the function entry leading to the site. A sole indexed owner is
+V2 `edge` accepts `src_context`/`dst_context`; `call_sample` and `vptr_sample`
+use `site_context`, and calls also accept `callee_context`. `hit` and
+`mem_range` use `context` (ARM 0, Thumb 1). On a multi-mode ISA, an untagged
+PC without a known context is only a candidate, not an exact execution hit.
+V2 calls, edges and vptr samples can carry `owner_rva` and `owner_context`
+when the capture witnesses the entry leading to the site. A sole indexed owner is
 not proof: away from entry, unattributed witnesses cannot refute caller
 arguments or root-specific exclusions. For `edge` and `vptr_sample`, supply
 signed `vptr_offset` for a verified receiver displacement. Set `vptr_at_load`
 only when observing the load that actually feeds this transfer. The GDB and
-Lua pre-transfer probes never assert this. Missing
-not discrepancies. Untyped call constants are compared only at equal bases.
+Lua pre-transfer probes never assert this. A displayed writer alone does not
+prove immutable table contents. Missing evidence is not a discrepancy.
+Untyped call constants are compared only at equal bases.
 For an unplaced index, use `trace-audit --base HEX` or index-only MCP startup
 `--trace FILE --trace-base HEX`. CLI `query` and `why` take `--trace-base`
 too. For snapshot replay, an unplaced PIE uses the captured runtime base.

@@ -167,7 +167,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes)
             .transpose()?.unwrap_or_default();
         let trace = trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes });
-        let mut overlay = overlay::State::open(overlay_path.as_ref().map(Into::into), writable_overlay, image,
+        let mut overlay = overlay::State::open(overlay_path.as_ref().map(Into::into), project, writable_overlay, image,
             active.as_ref().map(|active| &active.session))?;
         serve_requests(&mut input, &mut out, &mut active, bound, project_data.as_ref(), &mut overlay, trace, cap)
     };

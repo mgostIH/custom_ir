@@ -153,30 +153,36 @@ impl Lookup<'_, '_> {
     }
 }
 
-fn observed(trace: &Trace) -> BTreeSet<crate::trace::Code> {
-    let mut seen: BTreeSet<_> = trace.hits.keys().chain(trace.mem_ranges.keys()).copied()
-        .chain(trace.snapshots.values().map(|s| s.entry))
-        .chain(trace.observations.values().map(|o| o.site.unwrap_or(o.entry))).map(|pc| trace.code(pc,None)).collect();
+fn observed(trace: &Trace) -> BTreeSet<Pc> {
+    let mut seen = BTreeSet::new();
+    let mut record = |pc,context| seen.extend(trace.exact(trace.code(pc,context)));
+    for &pc in trace.hits.keys() { record(pc,None); }
+    for &Pc(ctx,pc) in trace.contextual_hits.keys() { record(pc,Some(ctx)); }
+    for (&pc,ranges) in &trace.mem_ranges {
+        for m in ranges { record(pc,m.context); }
+    }
+    for o in trace.observations.values() { record(o.site.unwrap_or(o.entry),None); }
     for (&src, edges) in &trace.edges {
         for e in edges.keys() {
-            seen.insert(trace.code(src,e.src_context));
-            seen.insert(trace.code(e.dst,e.dst_context));
-            seen.extend(e.owner.map(|o| trace.code(o,None)));
+            record(src,e.src_context);
+            record(e.dst,e.dst_context);
+            if let Some(o) = e.owner { record(o,e.owner_context); }
         }
     }
     for (&src, calls) in &trace.call_samples {
         for c in calls {
-            seen.insert(trace.code(src,c.site_context));
-            seen.insert(trace.code(c.callee,c.callee_context));
-            seen.extend(c.owner.map(|o| trace.code(o,None)));
+            record(src,c.site_context);
+            record(c.callee,c.callee_context);
+            if let Some(o) = c.owner { record(o,c.owner_context); }
         }
     }
     for (&src, probes) in &trace.vptr_samples {
         for p in probes {
-            seen.insert(trace.code(src,p.site_context));
-            seen.extend(p.owner.map(|o| trace.code(o,None)));
+            record(src,p.site_context);
+            if let Some(o) = p.owner { record(o,p.owner_context); }
         }
     }
+    seen.extend(trace.snapshots.values().filter_map(|s| trace.exact(trace.snapshot_pc(s))));
     seen
 }
 
@@ -241,8 +247,7 @@ pub(super) fn render(lookup: &Lookup<'_, '_>, first: &str, options: QueryOptions
     let mut rank = Vec::new();
     let smallest = trees.iter().min_by_key(|t| t.paths.len() + t.guarded.len()).expect("first landmark");
     for &entry in smallest.paths.keys().chain(smallest.guarded.keys().filter(|pc| !smallest.paths.contains_key(pc))) {
-        if !lookup.atlas.rows.contains_key(&entry) || active.as_ref().is_some_and(|set|
-            !set.contains(&crate::trace::Code(entry.1,None)) && !set.contains(&crate::trace::Code(entry.1,Some(entry.0)))) { continue; }
+        if !lookup.atlas.rows.contains_key(&entry) || active.as_ref().is_some_and(|set| !set.contains(&entry)) { continue; }
         if let Some((total, max)) = trees.iter().try_fold((0, 0), |(sum, max), t| {
             let d = t.guarded.get(&entry).or_else(|| t.paths.get(&entry))?.distance;
             Some((sum + d, max.max(d)))

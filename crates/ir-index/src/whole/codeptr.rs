@@ -131,7 +131,7 @@ pub(super) struct Collected {
 
 impl Collected {
     pub(super) fn computed_blocks(&self) -> BTreeSet<u32> {
-        self.facts.sites.iter().map(|s| s.block.0)
+        self.facts.sites.iter().filter(|s| !matches!(s.transfer,Some(Transfer::Trampoline(_)))).map(|s| s.block.0)
             .chain(self.discovery.folded_calls.iter().map(|(b,_)| b.0)).collect()
     }
 
@@ -1691,6 +1691,18 @@ mod tests {
     }
 
     #[test]
+    fn trampoline_is_not_a_computed_argument_site() {
+        let thunk = Address { context: ContextId(0), pc: 0x100 };
+        let mut facts = Facts::default();
+        facts.sites.push(IndirectSite { block: BlockId(1), transfer: Some(Transfer::Trampoline(thunk)),
+            origin: None, extension: None, conditions: Default::default() });
+        let mut code = Collected { facts, sources: BTreeMap::new(), writer_sources: BTreeMap::new(),
+            discovery: Discovered::default(), callbacks: Default::default() };
+        code.discovery.folded_calls.push((BlockId(2), thunk));
+        assert_eq!(code.computed_blocks(),BTreeSet::from([2]));
+    }
+
+    #[test]
     fn partially_resolved_linked_tail_jump_round_trips_both_targets() -> Result<(), String> {
         check_partially_resolved_linked_tail_jump(false)
     }
@@ -1745,7 +1757,7 @@ mod tests {
                         name: "dependency".into(), sha1: "0".repeat(40), exports_sha256: "0".repeat(64), bound: 1, declared: false,
                         placement: ir_analysis::effects::Placement { start: 0, end: 0x100, window: 0x1000 },
                     }],
-                    ..crate::SemanticContract::new(&"1".repeat(40), "arm", "aapcs", Default::default())
+                    ..crate::SemanticContract::new(&"1".repeat(40), "gba", arch_gba::AAPCS.name, Default::default())
                 },
                 contracts: Vec::new(),
             },

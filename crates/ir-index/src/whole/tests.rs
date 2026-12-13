@@ -220,6 +220,39 @@ fn variants_stay_resident_for_direct_callers_the_planner_did_not_scan() -> Resul
 }
 
 #[test]
+fn omitted_components_do_not_leave_dangling_delegations_or_failed_callers() -> Result<(), String> {
+    let mut index = crate::tests::delegation_fixture();
+    let mut components: Vec<_> = index.functions.iter().cloned().enumerate().map(|(i,row)| {
+        let inputs = reuse::InputDigests {
+            body: format!("{i:040x}"), contract: "2".repeat(40), declaration: "3".repeat(40),
+            callee: "4".repeat(40), specialization: "5".repeat(40), evidence: "6".repeat(40),
+        };
+        SccRecord { digest: inputs.digest(), inputs,
+            members: vec![reuse::MemberRecord { row, returning_saved: 0, edges: Vec::new(), code: None, export: None }],
+            uses: BTreeMap::new(), passed: Vec::new(), variant_nodes: 0, trampoline_lookups: 0 }
+    }).collect();
+    // The oversized dependency is reached through the relay, not the
+    // caller's first edge. Retain the unrelated, independently valid relay.
+    components[2].members[0].row.name = "x".repeat(crate::MAX_RECORD_BYTES);
+    index.reuse = Some(crate::ReuseTable { schedule: "a".repeat(40), components, ..Default::default() });
+    let roundtrip = |index: &crate::Index| -> Result<Vec<Pc>,String> {
+        let mut bytes = Vec::new();
+        index.write(&mut bytes)?;
+        Ok(crate::Index::read(bytes.as_slice())?.reuse.expect("table").components.iter().flat_map(SccRecord::entries).collect())
+    };
+    assert_eq!(roundtrip(&index)?, [index.functions[1].entry]);
+    let table = index.reuse.as_mut().expect("table");
+    table.components[2].members[0].row.name.clear();
+    let failed = &mut table.components[0].members[0];
+    failed.edges.push((Some(BlockId(0)),failed.row.calls[0].clone()));
+    failed.row.delegated_accesses.clear();
+    failed.row.failure = Some("failed analysis".into());
+    failed.row.call_facts = Default::default();
+    assert_eq!(roundtrip(&index)?, [index.functions[1].entry,index.functions[2].entry]);
+    Ok(())
+}
+
+#[test]
 fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
     let snapshot = |slot: Option<crate::DispatchSlot>| -> Result<String, String> {
         let site = crate::IndirectRecord {

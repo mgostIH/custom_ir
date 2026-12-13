@@ -17,15 +17,13 @@ pub(super) struct State {
 }
 
 impl State {
-    pub fn open(path: Option<PathBuf>, writable: bool, image: Option<&Image>, index: Option<&WorkspaceSession>) -> Result<Self, String> {
-        let Some(path) = path else {
-            if writable { return Err("--writable-overlay requires --overlay PATH".into()); }
-            return Ok(Self { value: None, output: None });
-        };
+    pub fn open(path: Option<PathBuf>, project: Option<&std::path::Path>, writable: bool,
+        image: Option<&Image>, index: Option<&WorkspaceSession>) -> Result<Self, String> {
         let digest = image.map(Image::digest).or_else(|| index.map(|i| i.header().semantic_contract.sha1.as_str()));
         let value = if writable {
+            let path = path.as_deref().ok_or("--writable-overlay requires --overlay PATH")?;
             let digest = digest.ok_or("--writable-overlay requires a startup image or index")?;
-            if let Some(overlay) = Overlay::read_optional(&path)? {
+            if let Some(overlay) = Overlay::read_optional(path)? {
                 overlay
             } else {
                 let mut overlay = Overlay::new(digest)?;
@@ -33,7 +31,10 @@ impl State {
                     .or_else(|| index.and_then(|index| crate::overlay::index_base(index.header())));
                 overlay
             }
-        } else { Overlay::read(&path)? };
+        } else if let Some(path) = &path { Overlay::read(path)? }
+        else if let Some(dir) = project && let Some(value) = Overlay::read_optional(&dir.join("overlay.json"))? {
+            value
+        } else { return Ok(Self { value: None, output: None }); };
         if let Some(image) = image {
             value.check_image(image.digest(), false)?;
             value.check_base(Some(image.load_base()))?;
@@ -42,7 +43,7 @@ impl State {
             value.check_image(&index.header().semantic_contract.sha1, false)?;
             value.check_base(crate::overlay::index_base(index.header()))?;
         }
-        Ok(Self { value: Some(value), output: writable.then_some(path) })
+        Ok(Self { value: Some(value), output: path.filter(|_| writable) })
     }
 
     pub fn writable(&self) -> bool { self.output.is_some() }

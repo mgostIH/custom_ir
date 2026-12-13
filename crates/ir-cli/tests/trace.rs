@@ -143,6 +143,49 @@ fn computed_call_argument_is_a_site_fact_even_without_a_known_target() {
 }
 
 #[test]
+fn contextless_returns_are_candidates_and_local_layouts_cannot_satisfy_linked_identity() {
+    let scratch = Scratch::new();
+    let index = scratch.0.join("contexts.index");
+    let trace = scratch.0.join("contexts.trace");
+    let sha = "e".repeat(40);
+    let mut contract = ir_index::SemanticContract::new(&sha,"gba",arch_gba::AAPCS.name,
+        ir_index::ImagePlacement::Cartridge { load_base:0 });
+    contract.linked_exports.push(ir_index::whole::LinkedLibrary {
+        name:"dependency".into(), sha1:"b".repeat(40), exports_sha256:"c".repeat(64), bound:1, declared:false,
+        placement:ir_analysis::effects::Placement { start:0,end:0x1000,window:0x2000 },
+    });
+    let linked = Pc(0,0x2100);
+    let open = IndirectRecord { source:Some(Pc(0,0x1000)),block:Some(0),kind:SiteKind::ComputedCall,
+        origin:SiteOrigin::Field,completeness:Completeness::Open,location:None,reason:None,targets:vec![],evidence:Default::default() };
+    let dispatch = IndirectRecord { source:Some(Pc(0,0x1004)),block:Some(1),origin:SiteOrigin::TableRun,
+        completeness:Completeness::Corroborated,targets:vec![linked],evidence:ir_index::IndirectEvidence {
+            slot:Some(ir_index::DispatchSlot { offset:0,vptr:Some(0) }), linked_table:Some(0x2000),
+            conditions:ir_index::CodePtrConditions { linked_library:true,..Default::default() }, ..Default::default()
+        },..open.clone() };
+    Index { header:Header { semantic_contract:contract,..Default::default() },
+        functions:vec![FunctionSummary { entry:Pc(0,0x1000), name:"owner".into(), blocks:2, ops:2,
+            indirect_sites:Some(vec![open,dispatch]),..Default::default() },
+            FunctionSummary { entry:Pc(0,0x1100), name:"target".into(), blocks:1, ops:1,
+                returns:vec![ir_index::RegisterFact { register:0,bits:32,unsigned:(42,42),signed:(42,42),known_zero:0,known_one:0 }],
+                method_slots:vec![(0x3000,0)],..Default::default() }],
+        linked_dispatch:vec![ir_index::DispatchTable { base:0x2000,bits:32,big_endian:false,targets:vec![linked] }],
+        linked_dispatch_entries:vec![linked],..Default::default()
+    }.write(fs::File::create(&index).expect("index")).expect("archive");
+    fs::write(&trace,json!({"trace_version":2,"image_sha1":sha,"module_base":0,"records":[
+        {"kind":"call_sample","site_rva":4096,"site_context":0,"callee_rva":4352,"regs":{"r1":0},"return_reg":41},
+        {"kind":"call_sample","site_rva":4096,"site_context":0,"callee_rva":4352,"callee_context":0,"regs":{"r1":0},"return_reg":41},
+        {"kind":"vptr_sample","site_rva":4100,"site_context":0,"owner_rva":4096,"owner_context":0,"receiver_addr":8,
+         "vptr_rva":12288,"vptr_offset":0,"vptr_at_load":true}
+    ]}).to_string()).expect("trace");
+    let run = fixture::invoke(&["trace-audit",path(&index),path(&trace),"--format","json"]);
+    let report: Value = serde_json::from_slice(&run.stdout).expect("audit");
+    assert_eq!(report["counts"]["ambiguous"],1,"{report}");
+    assert_eq!(report["counts"]["discrepancies"],2,"{report}");
+    assert!(report.to_string().contains("callee register bound"));
+    assert!(report.to_string().contains("linked-image dispatch table"));
+}
+
+#[test]
 fn audit_comparison_budget_rejects_large_cross_products() {
     let scratch = Scratch::new();
     let index = scratch.0.join("bounded.index");

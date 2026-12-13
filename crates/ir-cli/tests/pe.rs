@@ -446,6 +446,16 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
             assert_eq!(limited.method_slots,full.method_slots,"admission changed at {}",limited.entry);
         }
     }
+    let project = scratch.0.join("restricted");
+    fs::create_dir(&project)?;
+    fs::write(project.join("manifest.json"),serde_json::to_vec(&serde_json::json!({
+        "version":1, "sha1":index.header.semantic_contract.sha1,"isa":"x86","abi":"win64","load_base":IMAGE_BASE,
+        "memory":[{"kind":"immutable","start":va(ENTRY_RVA),"end":va(ENTRY_RVA)+16}]
+    }))?)?;
+    let restricted = scratch.0.join("restricted.index");
+    custom_ir(&["pe",path_arg(&exe),"--project",path_arg(&project),"--index-all","--index-out",path_arg(&restricted)]);
+    let restricted = Index::read(fs::read(restricted)?.as_slice())?;
+    assert!(restricted.functions.iter().all(|f| f.method_slots.is_empty()));
     let callee = catalog.functions.iter().find(|f| f.entry.1 == va(OTHER_MEMBER)).expect("catalog callee");
     assert!(callee.caller_dead.contains(&0), "{callee:?}");
     assert!(row(OTHER_MEMBER).expect("merged callee").caller_dead.is_empty());
