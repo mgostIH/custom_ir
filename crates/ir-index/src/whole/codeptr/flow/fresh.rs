@@ -2,7 +2,7 @@
 //! conditional heap witness can substitute for a failed certificate.
 use super::*;
 use crate::whole::{BuildOptions, Products};
-use ir_analysis::{codeptr::flow::fresh::{self, Leaf, ObjectState, Source}, effects::ExportSummary, project::Allocation};
+use ir_analysis::{codeptr::flow::fresh::{self, ObjectState, Source}, effects::ExportSummary, project::Allocation};
 use ir_core::ast::Function;
 
 #[derive(Default)]
@@ -33,16 +33,6 @@ impl Transport<'_> {
         }
         if sources.is_empty() { return; }
         self.facts.sources.extend(sources.keys().copied());
-        let leaf = |callee| {
-            let item = &catalog[*indices.get(&callee)?];
-            let row = &item.wire;
-            let body = item.flow.as_ref()?;
-            let [block] = body.blocks.as_slice() else { return None };
-            if row.failure.is_some() || row.unmodeled || row.effects.host_observer || row.direct_inputs_incomplete
-                || row.effects_mode.is_some() || row.returns_mode.is_some() || row.proved_receipt
-                || body.exits != [BlockId(0)] || block.callee.is_some() || block.clobber.is_some() { return None; }
-            Some(Leaf { body, inputs: &row.inputs, kills: &row.must_write_regs })
-        };
         let mut budget = MAX_IMAGE_WORK;
         for group in components {
             let [i] = group.as_slice() else { continue };
@@ -63,7 +53,17 @@ impl Transport<'_> {
             let Some(left) = budget.checked_sub(item.size.items) else { continue };
             budget = left;
             let Some(f) = load(owner) else { continue };
-            let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, |a| sources.get(&a).copied(), leaf);
+            let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, |a| sources.get(&a).copied(), |callee| {
+                let item = &catalog[*indices.get(&callee)?];
+                let row = &item.wire;
+                let body = item.flow.as_ref()?;
+                if row.failure.is_some() || row.unmodeled_here || row.effects.host_observer || row.direct_inputs_incomplete
+                    || row.effects_mode.is_some() || row.returns_mode.is_some() || row.proved_receipt || row.declared_here
+                    || body.exits.is_empty() || body.blocks.len() > 64 { return None; }
+                budget = budget.checked_sub(item.size.items)?;
+                Some((body, load(callee)?))
+            });
+            if let Some(summary) = verified.forwarded { sources.insert(owner, Source::Forwarded(summary)); }
             self.facts.reads.extend(verified.reads.into_iter().map(|(at, obj)| ((owner, at), obj)));
             let Some(result) = verified.returned else { continue };
             self.facts.sources.insert(owner);

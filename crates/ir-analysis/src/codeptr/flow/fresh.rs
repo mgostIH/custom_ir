@@ -4,6 +4,11 @@
 use super::*;
 use crate::{memory::Freshness, project::Allocation};
 
+mod call;
+mod forward;
+mod join;
+use forward::Forwarded;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ObjectState {
     pub origin: Freshness,
@@ -15,21 +20,15 @@ pub struct ObjectState {
 #[derive(Clone, Copy)]
 pub enum Source {
     Declared(Allocation),
+    Forwarded(Forwarded),
     Factory(ObjectState),
 }
 
 #[derive(Default)]
 pub struct Certificates {
+    pub forwarded: Option<Forwarded>,
     pub returned: Option<ObjectState>,
     pub reads: BTreeMap<At, ObjectState>,
-}
-
-/// An argument can be lent only to an all-use-checked leaf. Its register
-/// footprint must include *all* reads, not just inferred formal arguments.
-pub struct Leaf<'a> {
-    pub body: &'a Body,
-    pub inputs: &'a [u16],
-    pub kills: &'a [u16],
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -52,6 +51,7 @@ struct State {
     // An aligned out-parameter must be read on the zero-status arm and
     // cleared before another call or return. Never generalize it to a spill.
     slot: Option<Interval>,
+    spill: Option<(Interval, Value)>,
     success: bool,
 }
 
@@ -83,45 +83,6 @@ impl State {
             open_call_preservation: false });
         Some(())
     }
-
-    fn call(&mut self, callee: Address, leaf: Option<Leaf<'_>>, abi: &Abi<'_>) -> Option<()> {
-        if self.slot.is_some() { return None; }
-        let mut borrowed = None;
-        for (&reg, &value) in &self.registers {
-            if !value.alias() { continue; }
-            // Even a preserved register may be read. An opaque callee
-            // cannot be crossed with a live alias in any machine register.
-            let leaf = leaf.as_ref()?;
-            if reg.0 >= 64 { return None; }
-            if leaf.body.leaf_reads & (1 << reg.0) == 0 && !leaf.inputs.contains(&reg.0) { continue; }
-            let Value::Pointer(offset) = value else { return None };
-            if borrowed.is_some() { return None; }
-            let extent = leaf.body.extents.iter().find(|e| e.register == reg.0)?;
-            self.access(offset, extent.bytes)?;
-            borrowed = Some((reg, offset, extent.alias));
-        }
-        if let Some((reg, origin, _)) = borrowed {
-            let [block] = leaf.as_ref()?.body.blocks.as_slice() else { return None };
-            for write in &block.stores {
-                let address = write.address?;
-                if address.base != Base::Entry(reg) || address.index.stride != 0 { return None; }
-                self.store(callee, block, write.index, origin.checked_add(address.offset)?, write.access)?;
-            }
-        }
-        self.registers.retain(|reg, value| {
-            if leaf.as_ref().is_some_and(|l| l.kills.contains(&reg.0)) { return false; }
-            if abi.callee_saved.contains(reg) && reg.0 < 64
-                && leaf.as_ref().is_some_and(|l| l.body.leaf_writes & (1 << reg.0) == 0) { return true; }
-            // A may-write is not a kill. Keep possible stale copies, but
-            // never read one back as an exact object coordinate.
-            if !value.alias() { return false; }
-            *value = Value::Derived;
-            true
-        });
-        if let Some((_, _, Some(alias))) = borrowed { self.registers.insert(RegId(alias), Value::Derived); }
-        if let Some(stamp) = &mut self.object.stamp { stamp.open_call_preservation = true; }
-        Some(())
-    }
 }
 
 fn test(op: &Op, args: &[Operand], state: &State) -> Option<Value> {
@@ -143,16 +104,50 @@ struct Walk<'a> {
     trace: Local<'a>,
     body: &'a Body,
     stack: Option<Stack>,
+    frame: FrameContract,
+    /// An ancestor has a live private spill. Any access that might reach
+    /// it, including a stack argument read, must stop the proof.
+    hidden: bool,
     work: usize,
 }
 
 impl Walk<'_> {
+    fn recover_stack(&mut self) -> Option<&Stack> {
+        if self.frame != FrameContract::AbiPrivateLocals { return None; }
+        if self.stack.is_none() {
+            let order: Vec<_> = (0..self.body.blocks.len()).map(|i| BlockId(i as u32)).collect();
+            self.trace.pred = self.body.blocks.iter().map(|b| b.predecessors.clone()).collect();
+            self.stack = Stack::recover(&self.trace, &order, &|_, _| None);
+        }
+        self.stack.as_ref()
+    }
+
+    fn cell(&self, address: &Operand, width: Width) -> Option<Interval> {
+        self.stack.as_ref()?.interval(&self.trace, address, width)
+    }
+
+    fn disjoint(&self, address: &Operand, width: Width, state: &State) -> Option<()> {
+        if !self.hidden && state.spill.is_none() { return Some(()); }
+        let region = self.cell(address, width)?;
+        if self.hidden && region.end() > i64::from(self.trace.abi.call_return_stack_adjust) { return None; }
+        if state.spill.is_some_and(|(slot, _)| slot.overlaps(region)) { return None; }
+        Some(())
+    }
+
     fn start(&mut self, id: BlockId, callee: Address, source: Source) -> Option<State> {
         let width = self.trace.abi.pointer_width;
         let block = &self.body.blocks[id.0 as usize];
         let mut registers = BTreeMap::new();
         let mut slot = None;
         let object = match source {
+            Source::Forwarded(summary) => {
+                let arg = block.argument(summary.size)?;
+                let Base::Static(min_bytes) = arg.base else { return None };
+                if arg.index.stride != 0 || arg.offset != 0 { return None; }
+                let origin = Freshness { allocator: summary.allocator.into(), bits: width.bits(),
+                    min_bytes, register: summary.result.0, nullable: summary.nullable, depth: summary.depth, aliases: 0 };
+                ObjectState { origin, stamp: None, binding: None }
+            }
             Source::Factory(object) => {
                 for bit in 0..64 {
                     if object.origin.aliases & (1u64 << bit) != 0 { registers.insert(RegId(bit), Value::Derived); }
@@ -190,15 +185,19 @@ impl Walk<'_> {
         };
         if !object.origin.valid_for(self.trace.abi) { return None; }
         if slot.is_none() { registers.insert(RegId(object.origin.register), Value::Pointer(0)); }
-        Some(State { object, registers, values: BTreeMap::new(), slot, success: !object.origin.nullable && slot.is_none() })
+        Some(State { object, registers, values: BTreeMap::new(), slot, spill: None,
+            success: !object.origin.nullable && slot.is_none() })
     }
 
-    fn block(&mut self, id: BlockId, state: &mut State, out: &mut Certificates) -> Option<()> {
+    fn block(&mut self, id: BlockId, state: &mut State, mut out: Option<&mut Certificates>) -> Option<()> {
         let width = self.trace.abi.pointer_width;
         let b = &self.trace.f.blocks[id.0 as usize];
         self.work = self.work.checked_sub(1 + b.insts.len())?;
         for (index, inst) in b.insts.iter().enumerate() {
             let at = At { block: id, index };
+            if let Some((cell, _)) = state.spill {
+                self.stack.as_ref()?.private(self.trace.abi, at, cell).ok()?;
+            }
             let arg = |i| inst.args.get(i).and_then(|a| state.value(a));
             let derived = || inst.args.iter().any(|a| state.value(a).is_some_and(Value::alias));
             let result = match inst.op {
@@ -217,15 +216,24 @@ impl Walk<'_> {
                     None
                 }
                 Op::WriteMem(access) => {
-                    // Includes private spills: they might become stack arguments later.
-                    if arg(1).is_some_and(Value::alias) { return None; }
-                    if let Some(slot) = state.slot {
+                    if let Some(alias) = arg(1).filter(|v| v.alias()) {
+                        if arg(0).is_some() || state.slot.is_some() || access.width != width || access.endian != Endian::Little { return None; }
+                        self.recover_stack()?;
+                        let cell = self.cell(&inst.args[0], width)?;
+                        self.stack.as_ref()?.private(self.trace.abi, at, cell).ok()?;
+                        if cell.end() > 0 || state.spill.is_some_and(|(prev, _)| prev != cell) { return None; }
+                        state.spill = Some((cell, alias));
+                    } else if let Some(slot) = state.slot {
                         let region = self.stack.as_ref()?.interval(&self.trace, &inst.args[0], access.width)?;
                         if slot != region || !state.success || access.width != width { return None; }
                         state.slot = None;
                     } else if let Some(value) = arg(0) {
                         let Value::Pointer(offset) = value else { return None };
                         state.store(self.owner, &self.body.blocks[id.0 as usize], index, offset, access)?;
+                    } else if access.width == width && state.spill.is_some_and(|(c, _)| self.cell(&inst.args[0], width) == Some(c)) {
+                        state.spill = None;
+                    } else {
+                        self.disjoint(&inst.args[0], access.width, state)?;
                     }
                     None
                 }
@@ -234,20 +242,28 @@ impl Walk<'_> {
                         let region = self.stack.as_ref()?.interval(&self.trace, &inst.args[0], access.width)?;
                         if slot != region || !state.success || access.width != width || access.endian != Endian::Little { return None; }
                         Some(Value::Pointer(0))
+                    } else if let Some((cell, alias)) = state.spill
+                        && self.cell(&inst.args[0], access.width) == Some(cell) {
+                        if access.width != width || access.endian != Endian::Little { return None; }
+                        Some(alias)
                     } else {
                         if let Some(value) = arg(0) {
                             let Value::Pointer(offset) = value else { return None };
                             state.access(offset, access.width.bits().div_ceil(8))?;
-                            if offset == 0 && access.width == width && access.endian == Endian::Little && state.object.stamp.is_some() {
+                            if offset == 0 && access.width == width && access.endian == Endian::Little
+                                && state.object.stamp.is_some() && let Some(out) = out.as_deref_mut() {
                                 out.reads.insert(at, state.object);
                             }
+                        } else {
+                            self.disjoint(&inst.args[0], access.width, state)?;
                         }
                         None
                     }
                 }
                 // Ordinary inputs cannot observe the register bank or SSA
                 // temporaries. A live out-cell, in contrast, is in RAM.
-                Op::ReadInput(..) | Op::Havoc(_) if inst.args.is_empty() && state.slot.is_none() => None,
+                Op::ReadInput(..) | Op::Havoc(_) if inst.args.is_empty() && state.slot.is_none()
+                    && state.spill.is_none() && !self.hidden => None,
                 _ if inst.op.is_total_pure() => {
                     if let Some(value) = test(&inst.op, &inst.args, state) { Some(value) }
                     else if !derived() { None }
@@ -269,6 +285,9 @@ impl Walk<'_> {
                 for result in &inst.results { state.values.insert(result.id, value); }
             }
         }
+        if let Some((cell, _)) = state.spill {
+            self.stack.as_ref()?.private(self.trace.abi, At { block: id, index: b.insts.len() }, cell).ok()?;
+        }
         Some(())
     }
 }
@@ -276,11 +295,11 @@ impl Walk<'_> {
 /// Every successful exit must return the same unescaped generation. A
 /// separate, explicit null return does not certify any storage.
 pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, frame: FrameContract,
-    source: impl Fn(Address) -> Option<Source>, leaf: impl Fn(Address) -> Option<Leaf<'a>>) -> Certificates {
+    source: impl Fn(Address) -> Option<Source>, mut load: impl FnMut(Address) -> Option<(&'a Body, Function)>) -> Certificates {
     let mut out = Certificates::default();
     if f.blocks.len() != body.blocks.len() || f.blocks.len() > 512 { return out; }
     let trace = Local { f, abi, defs: definitions(f), pred: Vec::new(), params: OnceCell::new() };
-    let mut walk = Walk { owner, trace, body, stack: None, work: 32768 };
+    let mut walk = Walk { owner, trace, body, stack: None, frame, hidden: false, work: 32768 };
     let mut exits = BTreeMap::new();
     let edges: Vec<Vec<_>> = body.blocks.iter().map(|b| b.predecessors.iter().map(|p| p.0 as usize).collect()).collect();
     let repeated: BTreeSet<_> = crate::module::components::callee_first(&edges).into_iter()
@@ -290,24 +309,28 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
         let Term::Call { continuation, .. } = &f.blocks[n].term else { continue };
         let Some(callee) = block.callee else { continue };
         let Some(birth) = source(callee) else { continue };
-        if repeated.contains(&n) { continue; }
-        if matches!(birth, Source::Declared(Allocation::AlignedOut { .. })) && frame == FrameContract::AbiPrivateLocals {
-            let order: Vec<_> = (0..body.blocks.len()).map(|i| BlockId(i as u32)).collect();
-            if walk.stack.is_none() {
-                walk.trace.pred = body.blocks.iter().map(|b| b.predecessors.clone()).collect();
-                walk.stack = Stack::recover(&walk.trace, &order, &|_, _| None);
-            }
+        if !matches!(birth, Source::Factory(_)) && let Some(summary) = forward::prove(&walk.trace, body, id, callee, birth) {
+            out.forwarded = Some(summary);
         }
+        if repeated.contains(&n) { continue; }
+        if matches!(birth, Source::Declared(Allocation::AlignedOut { .. })) && walk.recover_stack().is_none() { continue; }
         let Some(state) = walk.start(id, callee, birth) else { continue };
         let mut paths = vec![(id, continuation, state)];
         while let Some((prev, edge, mut state)) = paths.pop() {
             let id = edge.block;
             let b = &f.blocks[id.0 as usize];
-            if body.blocks[id.0 as usize].predecessors.as_slice() != [prev] || !b.params.is_empty() { continue; }
-            if walk.block(id, &mut state, &mut out).is_none() { continue; }
+            if repeated.contains(&(id.0 as usize)) { continue; }
+            let Some(join) = join::enter(f, body, abi, prev, edge, &mut state) else { continue };
+            if !matches!(join, join::Join::Continue) { state.success = false; }
+            if walk.block(id, &mut state, Some(&mut out)).is_none() { continue; }
+            if let join::Join::NonNull(next) = join {
+                state.success = true;
+                paths.push((id, next, state));
+                continue;
+            }
             if body.exits.contains(&id) {
                 let Some(&reg) = abi.results.first() else { continue };
-                if state.slot.is_some() || state.registers.get(&reg) != Some(&Value::Pointer(0)) { continue; }
+                if state.slot.is_some() || state.spill.is_some() || state.registers.get(&reg) != Some(&Value::Pointer(0)) { continue; }
                 let mut object = state.object;
                 let Some(aliases) = state.registers.iter().filter(|(r, v)| **r != reg && v.alias())
                     .try_fold(0u64, |mask, (r, _)| Some(mask | 1u64.checked_shl(r.0.into())?)) else { continue };
@@ -320,8 +343,7 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             }
             match &b.term {
                 Term::Call { continuation, .. } => {
-                    let Some(callee) = body.blocks[id.0 as usize].callee else { continue };
-                    if state.call(callee, leaf(callee), abi).is_some() { paths.push((id, continuation, state)); }
+                    if walk.call(id, &mut state, 0, &mut load).is_some() { paths.push((id, continuation, state)); }
                 }
                 Term::Jump(edge) => paths.push((id, edge, state)),
                 Term::BranchIf { cond, yes, no } if yes.block != no.block => {

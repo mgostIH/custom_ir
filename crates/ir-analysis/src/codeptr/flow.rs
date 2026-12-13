@@ -142,10 +142,6 @@ pub enum CopySource {
 #[derive(Default)]
 pub struct Body {
     pub assumes_private_frame: bool,
-    /// All register reads, including non-argument registers and dead values.
-    /// Used only for single-block, call-free bodies.
-    leaf_reads: u64,
-    leaf_writes: u64,
     pub extents: Vec<crate::memory::AccessExtent>,
     pub requests: BTreeSet<(Address, RegId)>,
     pub bounded: Vec<(BlockId, RegId, Interval)>,
@@ -552,12 +548,6 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
     let mut slice = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
         indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None };
     let mut out = Body { extents: extent::extents(&trace), ..Default::default() };
-    if let [block] = f.blocks.as_slice() && matches!(block.term, Term::Return(_) | Term::IndirectJump { .. }) {
-        for inst in &block.insts {
-            if let Op::ReadReg(r, _) = inst.op && r.0 < 64 { out.leaf_reads |= 1 << r.0; }
-            if let Op::WriteReg(r, _) = inst.op && r.0 < 64 { out.leaf_writes |= 1 << r.0; }
-        }
-    }
     out.blocks.resize_with(f.blocks.len(), Block::default);
     for (n, b) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
