@@ -1507,8 +1507,7 @@ impl MachineEnv for Host<'_> {
                     None => self.store(addr, access, value).map(|()| None),
                 }
             }
-            Event::ReadInput(id, width) => self
-                .in_inline_root
+            Event::ReadInput(id, width) => (!self.meter_ir || self.in_inline_root)
                 .then(|| self.config.inputs.get(&id))
                 .flatten()
                 .filter(|v| v.width() == width)
