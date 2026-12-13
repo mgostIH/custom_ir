@@ -125,6 +125,8 @@ impl World<'_, '_, '_> {
                             // A method replacing its incoming vptr cannot
                             // publish on behalf of its old receiver family.
                             if self.rebound.contains(&owner) || anchors.len() > MAX_ALTERNATIVES { continue; }
+                            let mut put = put;
+                            join_conditions(&mut put.conditions, self.writes[&owner].conditions);
                             for anchor in anchors {
                                 let mut put = put;
                                 join_conditions(&mut put.conditions, anchor.conditions);
@@ -312,7 +314,7 @@ impl World<'_, '_, '_> {
                 }
                 WriteRoot::Entry(reg) => {
                     let Some(arg) = call.argument(reg) else {
-                        if work.exporting || mode == ProbeMode::Strict { return Some(Probe::Conflict); }
+                        if work.exporting || matches!(mode.opaque(work), Probe::Conflict) { return Some(Probe::Conflict); }
                         continue;
                     };
                     join_conditions(&mut work.conditions, arg.conditions.into());

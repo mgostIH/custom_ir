@@ -1181,8 +1181,8 @@ impl World<'_, '_, '_> {
         if !slot.fits(table, self.width) { return false; }
         slot.start += i128::from(table);
         for summary in self.writes.values() {
-            let Some(writes) = summary.roots.get(&WriteRoot::Static) else { continue };
             proof.include(summary.conditions);
+            let Some(writes) = summary.roots.get(&WriteRoot::Static) else { continue };
             if writes.as_ref().is_none_or(|spans| spans.iter().any(|s| s.overlaps(slot, self.width))) {
                 return false;
             }

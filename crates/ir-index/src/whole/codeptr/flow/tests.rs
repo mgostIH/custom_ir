@@ -303,13 +303,29 @@ fn mutable_siblings_and_containers_are_qualified_by_member_table_and_field() -> 
             write_reg[0, bv64] %vptr
             ret"), &image)?);
     }
+    // Only method 15 needs the helper's private frame and saved receiver
+    // address to exclude a vptr rebind after publishing its child.
+    catalog.push(local(at(18), "%sp: bv64 = read_reg[4, bv64]
+        %slot: bv64 = sub %sp, 8:bv64
+        write_mem[bv64, le, align=1] %slot, 0:bv64
+        %self: bv64 = read_reg[1, bv64]
+        write_reg[3, bv64] %self
+        call 0:bv32, 19:bv64, done
+      done:
+        %saved: bv64 = read_reg[3, bv64]
+        %other: bv64 = add %saved, 16:bv64
+        write_mem[bv64, le, align=1] %other, 0:bv64
+        ret", &image)?);
+    catalog.push(local(at(19), "ret", &image)?);
     for (id, field, table) in [(15, 40, 0xc000), (16, 48, 0xd000), (17, 40, 0xe000)] {
+        let after = if id == 15 { "call 0:bv32, 18:bv64, done\ndone:" } else { "" };
         catalog.push(local(at(id), &format!("
             %obj: bv64 = read_reg[1, bv64]
             %field: bv64 = add %obj, {field}:bv64
             %child: bv64 = read_reg[2, bv64]
             write_mem[bv64, le, align=1] %child, {table}:bv64
             write_mem[bv64, le, align=1] %field, %child
+            {after}
             ret"), &image)?);
     }
     let prefixes = BTreeMap::new();
@@ -331,6 +347,9 @@ fn mutable_siblings_and_containers_are_qualified_by_member_table_and_field() -> 
             .and_then(|d| d.prepend(field)).expect("child vptr");
         let mut work = Work::new(MAX_SITE_WORK);
         world.providers(query, &mut work).expect("bounded");
+        let conditions = work.tables[&expected].conditions;
+        assert_eq!(conditions.stack_frame, expected == 0xc000);
+        assert_eq!(conditions.open_call_preservation, expected == 0xc000);
         assert_eq!(work.tables.into_keys().collect::<Vec<_>>(), vec![expected]);
     }
     Ok(())
@@ -1892,6 +1911,30 @@ fn conditional_call_still_checks_modeled_effects_alongside_opaque_effects() -> R
 }
 
 #[test]
+fn missing_setter_binding_requires_open_call_preservation() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let catalog = [
+        local(at(1), "%p: bv64 = read_reg[1, bv64]
+            %q: bv64 = read_reg[2, bv64]
+            %flag: bv1 = eq %q, 0:bv64
+            %arg: bv64 = select %flag, %p, %q
+            write_mem[bv64, le, align=1] %p, 0x4000:bv64
+            write_reg[1, bv64] %arg
+            call 0:bv32, 2:bv64, out
+          out:
+            %table: bv64 = read_mem[bv64, le, align=1] %p
+            write_reg[0, bv64] %table
+            ret", &image)?,
+        local(at(2), "%arg: bv64 = read_reg[1, bv64]
+            write_mem[bv64, le, align=1] %arg, 0:bv64
+            ret", &image)?,
+    ];
+    let tables = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
+    assert!(tables[&0x4000].conditions.open_call_preservation);
+    Ok(())
+}
+
+#[test]
 fn disjoint_callback_and_wrapper_writes_keep_address_premises() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let tables = BTreeMap::new();
@@ -1946,6 +1989,12 @@ fn independent_publisher_must_preserve_the_initialized_callback() -> Result<(), 
             local(at(2), &format!("write_mem[bv64, le, align=1] {address}:bv64, 0x200:bv64
                 write_mem[bv64, le, align=1] 0x2000:bv64, 0x4000:bv64
                 ret"), &image)?,
+            // No static span survives, but excluding this write relies on
+            // the private frame contract even outside the reader's path.
+            local(at(3), "%sp: bv64 = read_reg[4, bv64]
+                %slot: bv64 = sub %sp, 8:bv64
+                write_mem[bv64, le, align=1] %slot, 0:bv64
+                ret", &image)?,
         ];
         let mut reader = collected();
         let block = BlockId(0);
@@ -1960,6 +2009,7 @@ fn independent_publisher_must_preserve_the_initialized_callback() -> Result<(), 
         if expected {
             assert_eq!(row.targets, [at(0x100).into()]);
             assert!(row.evidence.conditions.initial_data_section);
+            assert!(row.evidence.conditions.stack_frame);
         } else {
             assert!(row.targets.is_empty());
             let loss = FlowLoss::for_site(row, &joined.leaf_relays[&at(1)]).expect("publisher store");

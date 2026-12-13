@@ -46,15 +46,14 @@ impl Path {
     fn safe_to_splice(&mut self, inst: &Inst, opaque: &mut HashSet<ValueId>) -> bool {
         let tainted = inst.args.iter().any(|arg| matches!(arg, Operand::Value(id)
             if matches!(self.scope.vars[id], Operand::Value(v) if opaque.contains(&v))));
-        if let Op::WriteReg(reg, _) = inst.op {
-            self.opaque_regs.insert(reg, tainted);
-            return true;
-        }
-        // A non-copy use must retain the sandbox's check, including the
-        // discarded arm of a select. Inputs belong to the native frame.
+        // Even a copy to a register or memory exports the token to caller
+        // cleanup, where a later faulting use might fold away.
         if tainted || matches!(inst.op, Op::ReadInput(..))
             || MemoryContract::PreciseFaults.register_effect(&inst.op) == RegisterEffect::Clobber {
             return false;
+        }
+        if let Op::WriteReg(reg, _) = inst.op {
+            self.opaque_regs.insert(reg, false);
         }
         if matches!(inst.op, Op::ReadReg(..) | Op::ReadMem(_))
             && let Operand::Value(value) = self.scope.vars[&inst.results[0].id]

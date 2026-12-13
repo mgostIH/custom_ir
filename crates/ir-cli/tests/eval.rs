@@ -201,6 +201,27 @@ fn leaf_cannot_fold_an_opaque_spill_into_a_register_copy() {
 }
 
 #[test]
+fn leaf_copy_to_scratch_register_keeps_callers_opaque_use_fault() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    // call 401180; xor r10,rbx; ret. The leaf copies RBX to R10.
+    bytes[0x1370..0x1379].copy_from_slice(&[0xe8,0x0b,0xfe,0xff,0xff,0x49,0x31,0xda,0xc3]);
+    bytes[0x1180..0x1184].copy_from_slice(&[0x49,0x89,0xda,0xc3]);
+    fs::write(&fixture.elf, bytes).expect("scratch copy fixture");
+    let native = fixture.checked(&["--entry","0x401370"]);
+    assert_eq!(native["verdict"]["kind"], "UnmodeledEvent");
+    assert_eq!(native["verdict"]["pc"], json!([0, 0x401375]));
+    // Pure arithmetic has no diagnostic-site directive in standalone IR.
+    let expected = json!({"kind":"UnmodeledEvent", "detail":native["verdict"]["detail"], "pc":null});
+    for extra in [&["--closed-image","--inline-leaves"][..], &["--closed-image","--inline-leaves","--saturate"]] {
+        let path = specialize(&fixture, "0x401370", extra);
+        let replay = fixture.checked(&["--entry","0x401370","--ir",text(&path)]);
+        assert_eq!(replay["verdict"], expected);
+        assert_eq!(replay["final_regs"], native["final_regs"]);
+    }
+}
+
+#[test]
 fn leaf_identity_cleanup_cannot_elide_an_opaque_use() {
     let fixture = Fixture::new(false);
     let mut bytes = fixture::image();
