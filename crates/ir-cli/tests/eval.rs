@@ -217,6 +217,28 @@ fn joined_arithmetic_flag_preserves_defined_arm_and_traps_undefined_arm() {
 }
 
 #[test]
+fn dead_total_division_on_undefined_flags_does_not_trap() {
+    let fixture = Fixture::new(false);
+    let path = fixture.dir.join("dead_udiv.ir");
+    fs::write(&path, "fn @dead_udiv() -> () {
+      entry:
+        %flags:bv16 = read_input[0, bv16]
+        %q:bv16 = udiv %flags, 0:bv16
+        %v:bv16 = select 1:bv1, 7:bv16, %q
+        %out:bv64 = zext[bv64] %v
+        write_reg[0, bv64] %out
+        %sp:bv64 = read_reg[4, bv64]
+        %target:bv64 = read_mem[bv64, le, align=1] %sp
+        %next:bv64 = add %sp, 8:bv64
+        write_reg[4, bv64] %next
+        indirect_jump 0:bv32, %target
+    }").expect("dead udiv IR");
+    let report = fixture.checked(&["--entry", "0x401370", "--ir", text(&path)]);
+    assert_eq!(report["verdict"]["kind"], "Returned", "{report}");
+    assert_eq!(report["final_regs"]["rax"], "0x7", "{report}");
+}
+
+#[test]
 fn inline_and_native_frames_share_status_validity_in_both_directions() {
     for redefine in [true, false] {
         let fixture = Fixture::new(false);

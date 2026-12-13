@@ -569,8 +569,8 @@ struct Engine {
     bodies: Vec<Address>,
     /// Relational segments use independent host replies after the cut.
     induction_step: bool,
-    /// True if any symbolic load fell back to an unconstrained large-image array.
-    used_abstract_image: bool,
+    /// Path-guarded conditions where a symbolic load selected an unconstrained large-image array.
+    abstract_image_hits: Vec<Term>,
 }
 
 impl Engine {
@@ -613,7 +613,7 @@ impl Engine {
             after_calls: BTreeMap::new(),
             bodies: contract.calls.as_ref().map(|calls| calls.bodies.keys().copied().collect()).unwrap_or_default(),
             induction_step: false,
-            used_abstract_image: false,
+            abstract_image_hits: Vec::new(),
         })
     }
 
@@ -924,18 +924,25 @@ impl Engine {
                             }
                         } else {
                             let mut value: Option<Term> = None;
-                            let mut used_abstract = false;
+                            let mut hits = Vec::new();
                             for i in (0..count).rev() {
                                 let k = match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u64;
                                 let offset = s.bv_u64(k, 64);
                                 let at = s.bvadd(address, offset);
                                 let byte = match comparison {
-                                    Some((side, image)) => side.load(s, at, state.memory, image, &mut used_abstract),
+                                    Some((side, image)) => {
+                                        let (byte, hit) = side.load(s, at, state.memory, image);
+                                        if let Some(hit) = hit {
+                                            let guarded = s.and2(state.path, hit);
+                                            hits.push(guarded);
+                                        }
+                                        byte
+                                    }
                                     None => s.select(state.memory, at),
                                 };
                                 value = Some(match value { None => byte, Some(high) => s.concat(high, byte) });
                             }
-                            self.used_abstract_image |= used_abstract;
+                            self.abstract_image_hits.extend(hits);
                             let value = value.ok_or("empty memory access")?;
                             state.values.insert(inst.results[0].id, value);
                         }

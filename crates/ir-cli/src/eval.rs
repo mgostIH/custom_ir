@@ -29,7 +29,7 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
     [--input ID=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--inspect-mem REG[:LEN]]... [--assume-default-mxcsr] [--include-initial-data]
     [--max-steps N] [--format text|json]
-    Replay machine L1 with image mappings, stack, call-site provenance and explicit read_input values.
+    Replay machine L1 with image mappings, stack, call-site provenance and explicit root read_input values.
     Status checks apply to reads present in L1, not dead reads removed before export.
 
 For standalone IR, use name, %name or %N for SSA names or IDs, and N or pN for positions.

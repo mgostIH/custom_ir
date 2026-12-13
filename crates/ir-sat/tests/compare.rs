@@ -250,5 +250,42 @@ fn large_immutable_image_cannot_certify_vacuous_canonical_domain() -> Result<(),
         ..Contract::default()
     };
     assert!(matches!(run(body, body, &c_zeros)?, Verdict::Equivalent(_)));
+
+    // Lockstep entry loading from an all-ones large span cannot certify an empty step domain.
+    let vacuous_loop = "fn @loop_store(%i:bv64) -> bv8 {
+        entry:
+          %off:bv64 = and %i, 1:bv64
+          %ptr:bv64 = add 16384:bv64, %off
+          %b:bv8 = read_mem[bv8, le, align=1] %ptr
+          %w:bv64 = zext[bv64] %b
+          %addr:bv64 = shl %w, 47:bv64
+          jump head(%addr)
+        head(%p:bv64):
+          write_mem[bv8, le, align=1] %p, 0:bv8
+          jump head(%p)
+    }";
+    let vacuous_step = run(vacuous_loop, vacuous_loop, &c_ones)?;
+    assert!(
+        matches!(vacuous_step, Verdict::Unknown { kind: "loop", ref reason } if reason.contains("cannot confirm concrete canonical step")),
+        "{vacuous_step:?}"
+    );
+
+    // An unrelated large span at 0x4000 must not block lockstep on reads confined to i & 1.
+    let disjoint_loop = "fn @loop_disjoint(%i:bv64, %n:bv64) -> bv8 {
+        entry:
+          jump head(%n, 0:bv8)
+        head(%rem:bv64, %acc:bv8):
+          %done:bv1 = eq %rem, 0:bv64
+          br_if %done, exit, step
+        step:
+          %addr:bv64 = and %i, 1:bv64
+          %v:bv8 = read_mem[bv8, le, align=1] %addr
+          %next_acc:bv8 = add %acc, %v
+          %next_rem:bv64 = sub %rem, 1:bv64
+          jump head(%next_rem, %next_acc)
+        exit:
+          ret %acc
+    }";
+    assert!(matches!(run(disjoint_loop, disjoint_loop, &c_ones)?, Verdict::Equivalent(Proof::Lockstep { .. })));
     Ok(())
 }

@@ -94,7 +94,7 @@ impl ImageIr<'_> {
         }
         for (id, value) in self.inputs {
             value.validate()?;
-            let width = *widths.get(&id).ok_or_else(|| format!("unknown input {id}"))?;
+            let width = *widths.get(&id).ok_or_else(|| format!("unknown root input {id}"))?;
             cfg.inputs.insert(id, Bits::parse(width, &value.into_spelling())?);
         }
         let provenance = replay_provenance(self.text, &function, guest, entry)?;

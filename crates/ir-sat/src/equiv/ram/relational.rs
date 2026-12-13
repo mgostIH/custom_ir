@@ -96,21 +96,38 @@ impl Engine {
         Ok([run(0, a)?, run(1, b)?])
     }
 
+    fn no_abstract_image(&mut self) -> Option<Term> {
+        if self.abstract_image_hits.is_empty() {
+            return None;
+        }
+        let any = self.s.or(&self.abstract_image_hits);
+        Some(self.s.not(any))
+    }
+
     fn require_domain(
         &mut self, fs: [&Function; 2], c: &Contract, limits: RamLimits, extra: &[Term], stop_at: Option<[usize; 2]>,
     ) -> Result<(), String> {
         if !self.canonical_48 { return Ok(()); }
-        let mut conj = Vec::with_capacity(1 + extra.len());
+        let mut conj = Vec::with_capacity(2 + extra.len());
         conj.push(self.domain);
         conj.extend_from_slice(extra);
-        let Some(model) = solve(&mut self.s, &conj)? else {
-            return Err("contract: no joint canonical execution".into());
-        };
-        if self.used_abstract_image {
-            // Confirm that the abstract-image SAT witness stays inside the
+        if let Some(concrete_only) = self.no_abstract_image() {
+            conj.push(concrete_only);
+            if solve(&mut self.s, &conj)?.is_some() {
+                return Ok(());
+            }
+            conj.pop();
+            let Some(model) = solve(&mut self.s, &conj)? else {
+                return Err("contract: no joint canonical execution".into());
+            };
+            // Confirm that an abstract-image SAT witness stays inside the
             // canonical domain under actual loader bytes.
             self.witness_until(&model, fs, &BTreeMap::new(), limits, Some(c), stop_at)
                 .map_err(|_| "contract: cannot confirm concrete canonical execution across large immutable image".to_string())?;
+            return Ok(());
+        }
+        if solve(&mut self.s, &conj)?.is_none() {
+            return Err("contract: no joint canonical execution".into());
         }
         Ok(())
     }
@@ -240,13 +257,10 @@ pub(crate) fn induct(fs: [&Function; 2], headers: [usize; 2], c: &Contract, limi
     };
     let pre = [fresh(&mut e.s, a, 0, memory[0]), fresh(&mut e.s, b, 1, memory[1])];
     e.induction_step = true;
-    e.used_abstract_image = false;
     e.reads.clear();
     e.host_registers.clear();
     let step = e.pair(fs, c, limits, Some(headers), pre.clone().map(Some))?;
-    if e.canonical_48 && e.used_abstract_image {
-        return Err("contract: cannot confirm concrete canonical step across large immutable image".into());
-    }
+    let no_abstract_step = if e.canonical_48 { e.no_abstract_image() } else { None };
     let domain = e.s.and2(domain, e.domain);
     let mut bad = e.violation(&step, c);
     let s = &mut e.s;
@@ -277,6 +291,11 @@ pub(crate) fn induct(fs: [&Function; 2], headers: [usize; 2], c: &Contract, limi
             // termination or multi-iteration canonical-trace existence from entry.
             if solve(s, &[domain, hypothesis])?.is_none() {
                 return Err("contract: empty paired step domain".into());
+            }
+            if let Some(concrete_only) = no_abstract_step
+                && solve(s, &[domain, hypothesis, concrete_only])?.is_none()
+            {
+                return Err("contract: cannot confirm concrete canonical step across large immutable image".into());
             }
             if solve(s, &[domain, hypothesis, bad])?.is_none() { return Ok(facts.len()); }
             return Err("paired cut, memory or exit relation not inductive".into());

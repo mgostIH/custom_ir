@@ -75,12 +75,17 @@ pub(super) struct Options {
     format: TextFormat,
 }
 
+fn options_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Options, D::Error> {
+    let map = serde_json::Map::<String, Value>::deserialize(deserializer)?;
+    serde_json::from_value(Value::Object(map)).map_err(serde::de::Error::custom)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Inline {
     left_ir: String,
     right_ir: String,
-    #[serde(default)] options: Options,
+    #[serde(default, deserialize_with = "options_object")] options: Options,
 }
 
 impl Inline {

@@ -93,32 +93,48 @@ impl Side<'_> {
             + self.table.as_ref().map_or(0, |t| t.bytes.len())
     }
 
-    pub(crate) fn has_large_image(&self) -> bool {
-        self.image.0.iter().any(|(_, bytes)| bytes.len() > MAX_TABLE)
+    pub(crate) fn large_overlap(&self, s: &mut Terms, start: Term, count: usize) -> Option<Term> {
+        let mut any: Option<Term> = None;
+        for &(base, bytes) in self.image.0 {
+            if bytes.len() <= MAX_TABLE {
+                continue;
+            }
+            let first = s.bv_u64(base.saturating_sub((count - 1) as u64), 64);
+            let last = s.bv_u64(base + bytes.len() as u64 - 1, 64);
+            let lo = s.bvuge(start, first);
+            let hi = s.bvuge(last, start);
+            let hit = s.and2(lo, hi);
+            any = Some(match any { None => hit, Some(prev) => s.or2(prev, hit) });
+        }
+        any
     }
 
     // Overapproximate large symbolic image lookups by a stable read-only array.
     // An UNSAT result covers the actual image; replay always uses its exact bytes.
-    pub(crate) fn load(&self, s: &mut Terms, at: Term, ram: Term, image: Option<Term>, used_abstract: &mut bool) -> Term {
+    // Returns the loaded byte and an optional predicate indicating that an
+    // unconstrained large-span array was selected.
+    pub(crate) fn load(&self, s: &mut Terms, at: Term, ram: Term, image: Option<Term>) -> (Term, Option<Term>) {
         if let Some(addr) = s.bv_value(at) {
-            return match self.byte(addr.low_u64()) {
+            let byte = match self.byte(addr.low_u64()) {
                 Some(byte) => s.bv_u64(byte.into(), 8),
                 None => s.select(ram, at),
             };
+            return (byte, None);
         }
         let mut byte = s.select(ram, at);
-        if let Some(image) = image && self.has_large_image() {
-            *used_abstract = true;
-            let hit = self.overlap(s, at, 1);
+        let mut abstract_hit = None;
+        if let Some(image) = image && let Some(hit) = self.large_overlap(s, at, 1) {
             let immutable = s.select(image, at);
             byte = s.ite(hit, immutable, byte);
+            abstract_hit = Some(hit);
         }
         for &(base, bytes) in self.image.0 {
             if bytes.len() <= MAX_TABLE {
                 byte = Table::lookup(s, base, bytes, at, byte);
             }
         }
-        self.table.as_ref().map_or(byte, |t| Table::lookup(s, t.base, &t.bytes, at, byte))
+        let byte = self.table.as_ref().map_or(byte, |t| Table::lookup(s, t.base, &t.bytes, at, byte));
+        (byte, abstract_hit)
     }
 }
 

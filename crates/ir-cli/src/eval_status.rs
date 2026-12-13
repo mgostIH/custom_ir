@@ -20,15 +20,6 @@ fn is_imm_bool(op: &Operand, expected: bool) -> bool {
     matches!(op, Operand::Imm(bits) if bits.width() == Width::B1 && (bits.low_u64() != 0) == expected)
 }
 
-fn is_total_non_trapping(op: &Op) -> bool {
-    op.is_total_pure()
-        && !matches!(
-            op,
-            Op::Binary(Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem)
-                | Op::LaneMap { op: Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem, .. }
-        )
-}
-
 struct Alloc {
     used: BTreeSet<ValueId>,
     next: u64,
@@ -95,7 +86,7 @@ fn plan_tracking(unit: &mut Lifted, alloc: &mut Alloc) -> Result<Tracking, &'sta
         changed = false;
         for block in &unit.function.blocks {
             for inst in &block.insts {
-                if is_total_non_trapping(&inst.op)
+                if inst.op.is_total_pure()
                     && inst.args.iter().any(|a| matches!(a, Operand::Value(id) if tracked.contains(id)))
                 {
                     for res in &inst.results {
@@ -121,7 +112,7 @@ fn plan_tracking(unit: &mut Lifted, alloc: &mut Alloc) -> Result<Tracking, &'sta
         changed = false;
         for block in &unit.function.blocks {
             for inst in &block.insts {
-                if !is_total_non_trapping(&inst.op) || inst.results.is_empty() || !tracked.contains(&inst.results[0].id) {
+                if !inst.op.is_total_pure() || inst.results.is_empty() || !tracked.contains(&inst.results[0].id) {
                     continue;
                 }
                 let is_false = |arg: &Operand| matches!(arg, Operand::Value(id) if const_false.contains(id));
@@ -158,7 +149,7 @@ fn plan_tracking(unit: &mut Lifted, alloc: &mut Alloc) -> Result<Tracking, &'sta
     let mut inst_valid_id = BTreeMap::<(BlockId, usize), ValueId>::new();
     for (i, block) in unit.function.blocks.iter().enumerate() {
         for (idx, inst) in block.insts.iter().enumerate() {
-            if is_total_non_trapping(&inst.op)
+            if inst.op.is_total_pure()
                 && !inst.results.is_empty()
                 && tracked.contains(&inst.results[0].id)
                 && !const_false.contains(&inst.results[0].id)
@@ -326,7 +317,7 @@ pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
                 _ => {
                     if let Some(&vid) = tracking.inst_valid_id.get(&(first, index)) {
                         valid_target = Some(vid);
-                    } else if !is_total_non_trapping(&inst.op)
+                    } else if !inst.op.is_total_pure()
                         && let Some(cond) = combine_valid(&inst.args, &tracking.shadows, &mut blocks[current.0 as usize].insts, &mut alloc)?
                     {
                         current = emit_guard(blocks, &mut unit.provenance, current, cond, &bundle);
