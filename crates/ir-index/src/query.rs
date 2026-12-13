@@ -901,15 +901,24 @@ fn select_entry(
     }
 }
 
+// Both archive admission and in-memory replay must use the same widths.
+const REGISTER_MODELS: &[(&str, &dyn Lifter, &Abi<'_>)] = &[
+    ("gba", &arch_gba::Gba, &arch_gba::AAPCS),
+    ("mips", &arch_mips::Vr4300, &arch_mips::O32),
+    ("x86", &arch_x86::X86, &arch_x86::SYSV),
+    ("x86", &arch_x86::X86, &arch_x86::WIN64),
+];
+
+pub(super) fn abi_lifter(abi: &Abi<'_>) -> Option<&'static dyn Lifter> {
+    REGISTER_MODELS.iter().find_map(|&(_, lifter, model)|
+        (model.name == abi.name && model.pointer_width == abi.pointer_width).then_some(lifter))
+}
+
 /// The register names and ABI of the image an index was built for.
 pub(super) fn register_model(header: &Header) -> Option<(&'static dyn Lifter, &'static Abi<'static>)> {
-    match (header.semantic_contract.isa.as_str(), header.semantic_contract.abi.as_str()) {
-        ("gba", "aapcs") => Some((&arch_gba::Gba, &arch_gba::AAPCS)),
-        ("mips", "o32") => Some((&arch_mips::Vr4300, &arch_mips::O32)),
-        ("x86", "sysv") => Some((&arch_x86::X86, &arch_x86::SYSV)),
-        ("x86", "win64") => Some((&arch_x86::X86, &arch_x86::WIN64)),
-        _ => None,
-    }
+    let contract = &header.semantic_contract;
+    REGISTER_MODELS.iter().find_map(|&(isa, lifter, abi)|
+        (isa == contract.isa && abi.name == contract.abi).then_some((lifter, abi)))
 }
 
 struct RegisterList<'a, 'b>(&'a Names<'b>, &'a [u16]);

@@ -8,6 +8,21 @@ use ir_passes::{ReadOnlyImage, canonicalize_observing_registers_with_sources, cf
 
 pub(super) const MAX_BLOCKS: usize = 4096;
 
+/// Normalize reads of one machine instruction before linking. A zeroing
+/// XOR has no input; an earlier instruction reading that register still
+/// must fault if it is unbound. Every output site has the same source PC.
+pub(super) fn normalize_x86(unit: &mut Lifted) -> Result<(), String> {
+    let bundle = unit.provenance.values().next().cloned().ok_or("x86 instruction has no provenance")?;
+    canonicalize_observing_registers_with_sources(&mut unit.function, &unit.provenance, &ReadOnlyImage::new(&[])?)?;
+    unit.provenance.clear();
+    for (id, block) in unit.function.blocks.iter().enumerate() {
+        let id = BlockId(id as u32);
+        unit.provenance.extend((0..block.insts.len()).map(|i| (Site::Inst(id, i), bundle.clone())));
+        unit.provenance.insert(Site::Term(id), bundle.clone());
+    }
+    Ok(())
+}
+
 pub(super) fn body(
     entry: Address, width: Width, x86: bool, mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
 ) -> Result<Option<ResolvedFunction>, String> {
@@ -18,20 +33,7 @@ pub(super) fn body(
     while let Some(at) = pending.pop_front() {
         let Some(mut unit) = decode(at)? else { continue };
         attach_call(&mut unit, width)?;
-        if x86 {
-            // Within one instruction, a repeated read is the same value (e.g. zeroing XOR).
-            // Never promote across instructions: that can hoist untaken-path register reads and
-            // change an execution with unspecified inputs. Every resulting site still belongs
-            // to this one machine instruction, including the first effect at a stop boundary.
-            let bundle = unit.provenance.values().next().cloned().ok_or("x86 instruction has no provenance")?;
-            canonicalize_observing_registers_with_sources(&mut unit.function, &unit.provenance, &ReadOnlyImage::new(&[])?)?;
-            unit.provenance.clear();
-            for (id, block) in unit.function.blocks.iter().enumerate() {
-                let id = BlockId(id as u32);
-                unit.provenance.extend((0..block.insts.len()).map(|i| (Site::Inst(id, i), bundle.clone())));
-                unit.provenance.insert(Site::Term(id), bundle.clone());
-            }
-        }
+        if x86 { normalize_x86(&mut unit)?; }
         let (blocks, exits) = cfg::window_exits(at, &unit)?;
         remaining = remaining.checked_sub(blocks).ok_or("eval lifted block limit reached")?;
         units.insert(at, unit);

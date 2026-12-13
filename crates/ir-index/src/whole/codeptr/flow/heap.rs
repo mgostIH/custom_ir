@@ -166,6 +166,7 @@ impl World<'_, '_, '_> {
     // prefix. The consumer may have a second, SSA name for the descriptor.
     pub(super) fn initial_callback(&self, mut d: Demand, table: u64, offset: i64, work: &mut Work) -> Option<bool> {
         let body = self.bodies[&d.owner].0;
+        work.conditions.stack_frame |= body.assumes_private_frame;
         d.fields[0] = offset;
         d.count = 1;
         let Some((_, Some(slot))) = Span::scalar(offset, self.width.bits()).bind(Path::new(Base::Static(table)), self.width) else {
@@ -183,6 +184,7 @@ impl World<'_, '_, '_> {
                 return Some(false);
             }
             for store in block.stores.iter().rev().filter(|store| store.index < at.index) {
+                work.examine(store);
                 if body.disjoint_local(store, Base::Static(table)) { continue; }
                 let point = At { index: store.index, ..at };
                 let Some(addr) = store.address else {
@@ -281,22 +283,22 @@ impl World<'_, '_, '_> {
         mode: ProbeMode, work: &mut Work) -> Option<Probe> {
         if call.indirect_call { return Some(mode.opaque(work)); }
         let Some(callee) = call.callee else { return Some(Probe::Clear) };
-        if !self.bodies.contains_key(&callee) { return Some(mode.opaque(work)); }
+        let Some(summary) = self.writes.get(&callee) else { return Some(mode.opaque(work)); };
+        join_conditions(&mut work.conditions, summary.conditions);
         let mut demand = Span::scalar(offset, self.width.bits());
         if let Base::Static(address) = base {
             if !demand.fits(address, self.width) { return Some(Probe::Conflict); }
             demand.start += i128::from(address);
         }
         let mut probe = Probe::Clear;
-        for (&(owner, root), writes) in self.writes.range((callee, WriteRoot::Unknown)..) {
-            if owner != callee { break; }
+        for (&root, writes) in &summary.roots {
             if Some(root) == own { continue; }
             let (coordinate, field, conditions, bound) = match root {
-                // A modeled store with a lost coordinate is not an open
-                // call. No exported stamp may cross it, even transitively.
-                WriteRoot::Unknown if work.exporting || mode == ProbeMode::Strict => return Some(Probe::Conflict),
-                WriteRoot::Unknown => continue,
-                WriteRoot::OpaqueCall => {
+                // A missing local body or lost write coordinate is never
+                // exportable. Ordinary heap witnesses may still rely on
+                // explicit call preservation; static probes remain strict.
+                WriteRoot::Unknown if work.exporting => return Some(Probe::Conflict),
+                WriteRoot::Unknown | WriteRoot::OpaqueCall => {
                     // This premise covers only the unknown part of the call.
                     // Keep checking every modeled write on the same edge.
                     let opaque = mode.opaque(work);
@@ -330,8 +332,6 @@ impl World<'_, '_, '_> {
             let relative = if root == WriteRoot::Static { demand } else { Span::scalar(field, self.width.bits()) };
             let mut matched = false;
             for span in writes {
-                work.conditions.stack_frame |= span.stack_frame;
-                work.conditions.open_call_preservation |= span.open_call_preservation;
                 if bound.is_some_and(|address| !span.fits(address, self.width)) { return Some(Probe::Conflict); }
                 if !span.overlaps(relative, self.width) { continue; }
                 if span.indexed || !matches!(probe, Probe::Clear) { return Some(Probe::Conflict); }

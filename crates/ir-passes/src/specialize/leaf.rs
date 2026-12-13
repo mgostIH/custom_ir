@@ -1,12 +1,14 @@
 //! Explore a bounded tree of leaf paths. Commit none of it unless every
 //! normal exit is proved to resume at this particular architectural call site.
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use super::*;
 
 #[derive(Clone, Default)]
 struct Path {
     scope: Scope,
     state: State,
+    // Last write on this trace. A missing register still has its entry value.
+    opaque_regs: BTreeMap<RegId, bool>,
 }
 
 // Verification inspects the whole body, not just the feasible paths explored
@@ -22,36 +24,49 @@ pub(super) fn reserve_verification(f: &Function, steps: &mut usize) -> Option<()
     Some(())
 }
 
-/// Only register and memory reads can produce opaque tokens. A block
-/// parameter may carry one too. Check the caller as well: a leaf need
-/// not overwrite a result that is already opaque at the call site.
+// A caller expression can become a copy during cleanup. Until the call
+// site proves a value, any nonliteral result write can carry a token.
 pub(super) fn copied_results(f: &Function, results: [&[RegId]; 2]) -> std::collections::BTreeSet<RegId> {
     let mut copies = std::collections::BTreeSet::new();
     if results.iter().all(|bank| bank.is_empty()) { return copies; }
-    let mut sources = std::collections::HashSet::new();
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
         if let Op::WriteReg(reg, _) = inst.op && results.iter().any(|bank| bank.contains(&reg))
-            && let Operand::Value(id) = inst.args[0]
+            && matches!(inst.args[0], Operand::Value(_))
         {
-            sources.insert(id);
-        }
-    }
-    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-        if sources.is_empty() { return copies; }
-        if !matches!(inst.op, Op::ReadReg(..) | Op::ReadMem(_) | Op::Select) {
-            for binding in &inst.results { sources.remove(&binding.id); }
-        }
-    }
-    if !sources.is_empty() {
-        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-            if let Op::WriteReg(reg, _) = inst.op && results.iter().any(|bank| bank.contains(&reg))
-                && let Operand::Value(id) = inst.args[0] && sources.contains(&id)
-            {
-                copies.insert(reg);
-            }
+            copies.insert(reg);
         }
     }
     copies
+}
+
+impl Path {
+    // Check original operands, even if specialization just folded the op.
+    // Emitted IDs are unique across the trace tree. Block arguments alias
+    // them directly, so only register state needs copying on a fork.
+    fn safe_to_splice(&mut self, inst: &Inst, opaque: &mut HashSet<ValueId>) -> bool {
+        let tainted = inst.args.iter().any(|arg| matches!(arg, Operand::Value(id)
+            if matches!(self.scope.vars[id], Operand::Value(v) if opaque.contains(&v))));
+        if let Op::WriteReg(reg, _) = inst.op {
+            self.opaque_regs.insert(reg, tainted);
+            return true;
+        }
+        // A non-copy use must retain the sandbox's check, including the
+        // discarded arm of a select. Inputs belong to the native frame.
+        if tainted || matches!(inst.op, Op::ReadInput(..))
+            || MemoryContract::PreciseFaults.register_effect(&inst.op) == RegisterEffect::Clobber {
+            return false;
+        }
+        if matches!(inst.op, Op::ReadReg(..) | Op::ReadMem(_))
+            && let Operand::Value(value) = self.scope.vars[&inst.results[0].id]
+            && !self.scope.frames.contains_key(&value)
+            && !matches!(inst.op, Op::ReadReg(reg, _) if self.opaque_regs.get(&reg) == Some(&false))
+        {
+            // Neither a folded constant nor a known frame address. In
+            // particular, a load can recover a caller's opaque spill.
+            opaque.insert(value);
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -65,11 +80,18 @@ struct Tree {
 fn jump(block: BlockId) -> Edge { Edge { block, args: Vec::new() } }
 
 impl Builder<'_, '_, '_> {
-    fn trace(&mut self, address: Address, leaf: &Leaf, state: State, inline: bool) -> Option<Tree> {
+    fn trace(&mut self, address: Address, leaf: &Leaf, state: State, splice: &mut bool) -> Option<Tree> {
         let f = &leaf.function;
         if !f.params.is_empty() || !f.returns.is_empty() { return None; }
         let mut tree = Tree::default();
-        let mut pending = VecDeque::from([(BlockId(0), Path { scope: Scope::default(), state })]);
+        let mut opaque = HashSet::new();
+        let mut path = Path { state, ..Default::default() };
+        if *splice {
+            for &reg in &self.caller_copies {
+                if !path.state.regs.contains_key(&reg) { path.opaque_regs.insert(reg, true); }
+            }
+        }
+        let mut pending = VecDeque::from([(BlockId(0), path)]);
         let mut remaining = 128usize;
         while let Some((origin, mut path)) = pending.pop_front() {
             let visits = self.leaf_visits.entry((address, origin)).or_default();
@@ -84,10 +106,12 @@ impl Builder<'_, '_, '_> {
             spend(&mut self.steps, 1 + block.insts.len() + block.params.len())?;
             let index = tree.blocks.len();
             let id = BlockId(u32::try_from(self.blocks.len() + index).ok()?);
-            let mut insts = if inline { Vec::with_capacity(block.insts.len()) } else { Vec::new() };
+            let mut insts = if *splice { Vec::with_capacity(block.insts.len()) } else { Vec::new() };
             for (point, inst) in block.insts.iter().enumerate() {
                 spend(&mut self.steps, inst.args.len() + inst.results.len())?;
-                if let Some(output) = self.instruction(inst, &mut path.scope, Some(&mut path.state)).ok()? && inline {
+                let output = self.instruction(inst, &mut path.scope, Some(&mut path.state)).ok()?;
+                if *splice && !path.safe_to_splice(inst, &mut opaque) { *splice = false; }
+                if let Some(output) = output && *splice {
                     if let Some(bundle) = leaf.provenance.get(&Site::Inst(origin, point)) {
                         tree.provenance.insert(Site::Inst(id, insts.len()), bundle.clone());
                     }
@@ -96,6 +120,9 @@ impl Builder<'_, '_, '_> {
             }
             let mut term = block.term.clone();
             term.visit_operands_mut(|arg| *arg = self.operand(arg, &path.scope.vars));
+            if matches!(term, Term::BranchIf { cond: Operand::Value(v), .. } if opaque.contains(&v)) {
+                *splice = false;
+            }
             if let Term::BranchIf { cond: Operand::Imm(cond), yes, no } = term {
                 term = Term::Jump(if cond.low_u64() == 0 { no } else { yes });
                 self.stats.folded_branches += 1;
@@ -108,7 +135,8 @@ impl Builder<'_, '_, '_> {
                     while let Some(edge) = edges.next() {
                         let child = if edges.peek().is_some() {
                             let path = paths.as_ref()?;
-                            spend(&mut self.steps, path.scope.vars.len() + path.scope.frames.len() + path.state.cost())?;
+                            spend(&mut self.steps, path.scope.vars.len() + path.scope.frames.len()
+                                + path.opaque_regs.len() + path.state.cost())?;
                             path.clone()
                         } else { paths.take()? };
                         let next = id.0.checked_add(1 + u32::try_from(pending.len()).ok()?)?;
@@ -125,12 +153,16 @@ impl Builder<'_, '_, '_> {
                 }
                 Term::IndirectJump { context, target } => {
                     if imm(context)?.low_u64() != u64::from(leaf.resume.context.0) || imm(target)?.low_u64() != leaf.resume.pc { return None; }
+                    if *splice && self.policy.closed.result_regs.iter().copied().flatten()
+                        .any(|reg| path.opaque_regs.get(reg) == Some(&true)) {
+                        *splice = false;
+                    }
                     tree.exits.push((index, path.state));
                 }
                 Term::TrapExit(_) => (),
                 Term::Call { .. } | Term::Return(_) => return None,
             }
-            if inline {
+            if *splice {
                 if let Some(bundle) = leaf.provenance.get(&Site::Term(origin)) {
                     tree.provenance.insert(Site::Term(id), bundle.clone());
                 }
@@ -145,19 +177,8 @@ impl Builder<'_, '_, '_> {
         term: &mut Term, forks: usize) -> Result<bool, String> {
         let Term::Call { continuation, .. } = term else { unreachable!() };
         let saved = (self.next, self.stats);
-        // A later cleanup can turn arithmetic into a copy (e.g. x + 0),
-        // eliminating the sandbox's opaque-use check. Require known inputs
-        // before removing a machine return, not just a pure result opcode.
-        let results = self.policy.closed.result_regs;
-        let check_inputs = results.iter().any(|bank| !bank.is_empty());
-        let splice = self.policy.closed.inline_leaves
-            && self.caller_copies.iter().all(|reg| before.regs.contains_key(reg))
-            && !leaf.function.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i.op, Op::ReadInput(..))
-                    || check_inputs && matches!(i.op, Op::ReadReg(reg, _) if !before.regs.contains_key(&reg))
-            })
-            && copied_results(&leaf.function, results).is_empty();
-        let tree = self.trace(address, leaf, before, splice);
+        let mut splice = self.policy.closed.inline_leaves;
+        let tree = self.trace(address, leaf, before, &mut splice);
         let inline = splice && tree.as_ref().is_some_and(|tree| {
             tree.ops <= self.budget.max_ops - self.ops && tree.blocks.len() <= self.budget.max_blocks - self.stats.specialized_blocks
         });

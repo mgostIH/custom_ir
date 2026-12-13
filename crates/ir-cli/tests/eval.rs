@@ -128,6 +128,24 @@ fn uncached_register_fault_observes_prior_commits_at_the_read_pc() {
 }
 
 #[test]
+fn zeroing_idioms_have_no_register_input_but_prior_reads_still_fault() {
+    let fixture = Fixture::new(false);
+    for (prefix, verdict) in [(&[][..], "Returned"), (&[0x89,0xf8][..], "UnmodeledEvent")] {
+        // [mov eax,edi;] pxor xmm0,xmm0; xor edi,edi; mov eax,edi; ret
+        let code = [prefix, &[0x66,0x0f,0xef,0xc0,0x31,0xff,0x89,0xf8,0xc3]].concat();
+        let mut bytes = fixture::image();
+        bytes[0x1370..0x1370 + code.len()].copy_from_slice(&code);
+        fs::write(&fixture.elf, bytes).expect("zeroing fixture");
+        let native = fixture.checked(&["--entry","0x401370"]);
+        assert_eq!(native["verdict"]["kind"], verdict);
+        let path = specialize(&fixture, "0x401370", &["--closed-image","--inline-leaves","--saturate"]);
+        let replay = fixture.checked(&["--entry","0x401370","--ir",text(&path)]);
+        assert_eq!(replay["verdict"], native["verdict"]);
+        assert_eq!(replay["final_regs"], native["final_regs"]);
+    }
+}
+
+#[test]
 fn precise_joins_do_not_speculate_unbound_registers() {
     let fixture = Fixture::new(false);
     for (code, reg) in [
@@ -147,6 +165,35 @@ fn precise_joins_do_not_speculate_unbound_registers() {
         for extra in [&[][..], &["--closed-image"]] {
             let path = specialize(&fixture, "0x401390", extra);
             let replay = fixture.checked(&[&args[..], &["--ir", text(&path)]].concat());
+            assert_eq!(replay["verdict"], native["verdict"]);
+            assert_eq!(replay["final_regs"], native["final_regs"]);
+        }
+    }
+}
+
+#[test]
+fn leaf_cannot_fold_an_opaque_spill_into_a_register_copy() {
+    let fixture = Fixture::new(false);
+    for (prefix, leaf) in [
+        // push rbx; mov ecx,0; mov esi,0. Reload into rcx; lea rax,[rcx+rsi].
+        (&[0x53,0xb9,0,0,0,0,0xbe,0,0,0,0][..], [0x48,0x8b,0x4c,0x24,8,0x48,0x8d,4,0x31,0xc3]),
+        // mov r10d,0; mov ecx,0; push rbx. Reload into r10; lea rax,[r10+rcx].
+        (&[0x41,0xba,0,0,0,0,0xb9,0,0,0,0,0x53][..], [0x4c,0x8b,0x54,0x24,8,0x49,0x8d,4,0x0a,0xc3]),
+    ] {
+        let mut bytes = fixture::image();
+        let call = 0x1390 + prefix.len();
+        bytes[0x1390..call].copy_from_slice(prefix);
+        bytes[call] = 0xe8;
+        bytes[call+1..call+5].copy_from_slice(&(0x1150 - (call + 5) as i32).to_le_bytes());
+        bytes[call+5..call+12].copy_from_slice(&[0x5b,0xb8,7,0,0,0,0xc3]);
+        bytes[0x1150..0x115a].copy_from_slice(&leaf);
+        fs::write(&fixture.elf, bytes).expect("opaque spill fixture");
+        let native = fixture.checked(&["--entry","0x401390"]);
+        assert_eq!(native["verdict"]["kind"], "UnmodeledEvent");
+        assert_eq!(native["verdict"]["pc"], json!([0, 0x401155]));
+        for extra in [&["--closed-image","--inline-leaves"][..], &["--closed-image","--inline-leaves","--saturate"]] {
+            let path = specialize(&fixture, "0x401390", extra);
+            let replay = fixture.checked(&["--entry","0x401390","--ir",text(&path)]);
             assert_eq!(replay["verdict"], native["verdict"]);
             assert_eq!(replay["final_regs"], native["final_regs"]);
         }

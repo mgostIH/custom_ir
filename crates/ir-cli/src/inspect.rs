@@ -197,6 +197,18 @@ fn inspect_static_with_audit(
         return audit.run(l3_audit::Source { entry, abi, view: IrView::Canonical, readonly: image.readonly,
             project, bodies: &declared.bodies, limits, tails, resolve_indirect, restrict_support: true }, decode);
     }
+    let normalize = options.specialize.enabled() && matches!(target, Target::X86 | Target::Win64);
+    let mut decode = |root, at| -> Result<_, String> {
+        let mut unit = decode(root, at)?;
+        // Match native replay for both roots and leaves. Discovery still
+        // needs the original call blocks to attach their continuations.
+        if normalize && let Some(unit) = &mut unit
+            && unit.direct_call.is_none() && unit.computed_call.is_none()
+        {
+            crate::eval_lift::normalize_x86(unit)?;
+        }
+        Ok(unit)
+    };
     let mut resolver = PathSatResolver::default();
     let mut discover_decode = |root, at| {
         if indexed_roots && !roots.contains(&root) { return Ok(None); }

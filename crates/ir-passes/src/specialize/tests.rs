@@ -500,7 +500,7 @@ fn inlining_requires_a_proven_resume_on_all_paths() -> Result<(), String> {
             entry:
               %sp:bv64 = read_reg[4, bv64]
               %return:bv64 = read_mem[bv64, le, align=1] %sp
-              %take:bv1 = read_reg[2, bv1]
+              %take:bv1 = eq %sp, 0:bv64
               br_if %take, a, b
             a:
               write_reg[1, bv64] 111:bv64
@@ -516,7 +516,7 @@ fn inlining_requires_a_proven_resume_on_all_paths() -> Result<(), String> {
         assert_eq!(r.stats.inlined_calls, usize::from(inline));
         if inline {
             for (take, want) in [(0, 222), (1, 111)] {
-                let host = Host { regs: BTreeMap::from([(RegId(2), Bits::from_u64(Width::B1, take))]), ..Default::default() };
+                let host = Host { regs: BTreeMap::from([(RegId(4), u64_bits(if take == 0 { 8 } else { 0 }))]), ..Default::default() };
                 assert_eq!(replay(&r.function, host, &[])?.0, Exit::Return(vec![u64_bits(want)]));
             }
         } else { assert!(matches!(r.function.blocks[0].term, Term::Call { .. })); }

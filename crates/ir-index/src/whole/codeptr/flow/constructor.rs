@@ -23,6 +23,7 @@ impl World<'_, '_, '_> {
             work.charge(1 + block.stores.len())?;
             if block.clobber.is_some() { return Some(false); }
             for write in block.stores.iter().rev().filter(|w| w.index < at.index) {
+                work.examine(write);
                 if body.disjoint_local(write, parent) { continue; }
                 let Some(addr) = write.address else { return Some(false) };
                 if addr.base != parent { continue; }
@@ -55,6 +56,7 @@ impl World<'_, '_, '_> {
                 if !matches!(self.coordinate(block, root, offset, work)?, Probe::Clear) { continue 'path; }
             }
             for store in block.stores.iter().rev() {
+                work.examine(store);
                 if id == put.at.block && store.index == put.at.index { return Some(true); }
                 if body.disjoint_local(store, parent) && body.disjoint_local(store, payload) { continue; }
                 let Some(addr) = store.address else { continue 'path };

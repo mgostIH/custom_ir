@@ -1894,6 +1894,7 @@ fn build_once(
         None => vec![Err(Miss::Unavailable); components.len()],
         Some(old) if Some(old.fingerprint.as_str()) != fingerprint => vec![Err(Miss::Contract); components.len()],
         Some(old) => {
+            let model = crate::query::abi_lifter(abi).map(|lifter| (lifter, abi));
             // A changed input digest cannot be used to find the old record.
             // Match on the stable, sorted entries actually analyzed instead.
             let by_entry: BTreeMap<_, _> = old.components.iter()
@@ -1909,7 +1910,9 @@ fn build_once(
                     return Err(Miss::Unavailable);
                 }
                 let record = record.compare(inputs, digest)?;
-                record.validate_with_model(None, frame_contract == FrameContract::StrictFlatMemory)
+                // Without a width model we cannot certify cached arguments.
+                let model = model.ok_or(Miss::Unavailable)?;
+                record.validate_with_model(Some(model), frame_contract == FrameContract::StrictFlatMemory)
                     .map_err(|_| Miss::Unavailable)?;
                 Ok(record)
             }).collect()

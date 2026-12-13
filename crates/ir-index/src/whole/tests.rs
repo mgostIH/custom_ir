@@ -359,6 +359,35 @@ fn writable_only_image_recovers_a_singleton_copy() -> Result<(), String> {
 }
 
 #[test]
+fn replay_validates_direct_arguments_with_the_active_register_model() -> Result<(), String> {
+    use crate::{CallArgValue, CallSiteArg};
+    let entries = BTreeMap::from([(CALLER, "caller".to_owned())]);
+    let options = BuildOptions { reusable: Some("test"), ..Default::default() };
+    let (cold, _, products) = build_exporting(&entries, &AAPCS, &[], Limits::default(), options, root)?;
+    let mut table = crate::ReuseTable {
+        fingerprint: "test".into(), schedule: products.schedule, components: products.components, ..Default::default()
+    };
+    let (_, warm, _) = build_exporting(&entries, &AAPCS, &[], Limits::default(),
+        BuildOptions { reuse: Some(&table), ..options }, root)?;
+    assert_eq!(warm.reused_sccs, 2);
+    for arg in [
+        CallSiteArg { register: u16::MAX, value: CallArgValue::Const { v: 0 } },
+        CallSiteArg { register: 1, value: CallArgValue::Param { reg: u16::MAX, off: 0 } },
+        CallSiteArg { register: 1, value: CallArgValue::Const { v: 1 << 32 } },
+    ] {
+        let caller = table.components.iter_mut().flat_map(|record| &mut record.members)
+            .find(|member| member.row.entry == CALLER.into()).expect("caller");
+        caller.edges[0].1.args = vec![arg];
+        let (rows, profile, _) = build_exporting(&entries, &AAPCS, &[], Limits::default(),
+            BuildOptions { reuse: Some(&table), ..options }, root)?;
+        assert_eq!(rows, cold);
+        assert_eq!(profile.reused_sccs, 0);
+        assert_eq!(profile.reuse_misses.unavailable, 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn reuse_attributes_a_changed_specialization_request_to_its_callee() -> Result<(), String> {
     let entries = BTreeMap::from([(CALLER, "caller".to_owned())]);
     let build = |selector, reuse| {

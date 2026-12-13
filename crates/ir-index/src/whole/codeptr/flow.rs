@@ -185,6 +185,14 @@ impl Demand {
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum WriteRoot { Unknown, OpaqueCall, Static, Entry(RegId) }
 
+// Presence denotes a local catalog entry, even without a usable body.
+// Premises apply to the absence of writes too (notably private spills).
+#[derive(Default)]
+struct WriteSummary {
+    conditions: CodePtrConditions,
+    roots: BTreeMap<WriteRoot, Option<BTreeSet<Span>>>,
+}
+
 // Signed representative of a native displacement. Subtract before
 // reducing: adjacent byte ranges may straddle either signed endpoint.
 fn native(n: i128, width: Width) -> i64 {
@@ -196,14 +204,11 @@ struct Span {
     start: i128,
     bytes: u64,
     indexed: bool,
-    stack_frame: bool,
-    open_call_preservation: bool,
 }
 
 impl Span {
     fn scalar(offset: i64, bits: u16) -> Self {
-        Self { start: i128::from(offset), bytes: u64::from(bits.div_ceil(8)), indexed: false,
-            stack_frame: false, open_call_preservation: false }
+        Self { start: i128::from(offset), bytes: u64::from(bits.div_ceil(8)), indexed: false }
     }
 
     fn fits(self, base: u64, width: Width) -> bool {
@@ -220,8 +225,6 @@ impl Span {
         self.start += i128::from(path.offset);
         self.bytes += u64::from(path.index.stride) * u64::from(path.index.last);
         self.indexed |= path.index.stride != 0;
-        self.stack_frame |= path.conditions.stack_frame;
-        self.open_call_preservation |= path.conditions.open_call_preservation;
         match path.base {
             Base::Entry(reg) => {
                 self.start = i128::from(native(self.start, width));
@@ -248,8 +251,7 @@ struct World<'a, 'i, 'data> {
     members: BTreeMap<Address, Vec<Anchor>>,
     anchors: BTreeMap<u64, Vec<Anchor>>,
     rebound: BTreeSet<Address>,
-    // Missing = no modeled writes. None = opaque or over cap.
-    writes: BTreeMap<(Address, WriteRoot), Option<BTreeSet<Span>>>,
+    writes: BTreeMap<Address, WriteSummary>,
     heap: heap::Heap,
     publications: BTreeMap<Object, Vec<(Writer, Path, CodePtrConditions)>>,
     prefixes: &'a BTreeMap<u64, leaf::Run>,
@@ -268,9 +270,15 @@ impl World<'_, '_, '_> {
         Span::scalar(field, self.width.bits()).overlaps(Span::scalar(offset, bits), self.width)
     }
 
-    fn index(&mut self) {
+    fn index(&mut self, catalog: &[CatalogEntry]) {
         let mut effects = Vec::new();
+        for item in catalog {
+            let owner = Address::from(item.wire.entry);
+            self.writes.insert(owner, WriteSummary::default());
+            if !self.bodies.contains_key(&owner) { effects.push((owner, WriteRoot::Unknown, None)); }
+        }
         for (&owner, &(body, row)) in &self.bodies {
+            let mut conditions = CodePtrConditions { stack_frame: body.assumes_private_frame, ..Default::default() };
             if row.unmodeled_here || row.effects_mode.is_some() { effects.push((owner, WriteRoot::Unknown, None)); }
             for out in &row.out_writes {
                 if out.return_min_bytes.is_none() {
@@ -279,15 +287,16 @@ impl World<'_, '_, '_> {
             }
             for (i, block) in body.blocks.iter().enumerate() {
                 let id = BlockId(i as u32);
-                if let Some(target) = block.callee && self.bodies.contains_key(&target) {
+                if let Some(target) = block.callee && self.writes.contains_key(&target) {
                     self.callers.entry(target).or_default().push((owner, id));
                 }
                 if block.clobber.is_some() { effects.push((owner, WriteRoot::Unknown, None)); }
                 if block.indirect_call || block.unresolved_tail
-                    || block.callee.is_some_and(|target| !self.bodies.contains_key(&target)) {
+                    || block.callee.is_some_and(|target| !self.writes.contains_key(&target)) {
                     effects.push((owner, WriteRoot::OpaqueCall, None));
                 }
                 for store in &block.stores {
+                    if let Some(address) = store.address { join_conditions(&mut conditions, address.conditions.into()); }
                     if store.local.is_none() {
                         let (root, span) = store.address
                             .and_then(|addr| Span::scalar(0, store.access.width.bits()).bind(addr, self.width))
@@ -320,13 +329,15 @@ impl World<'_, '_, '_> {
                     }
                 }
             }
+            self.writes.get_mut(&owner).expect("catalogued body").conditions = conditions;
         }
         // Propagate novel effects all the way through forwarding wrappers.
         // Binding an argument to a constant changes its coordinate to
         // static on that call edge only. Overflow is absorbing, including
         // in recursive groups with nonzero forwarding displacements.
         while let Some((owner, root, mut effect)) = effects.pop() {
-            let slot = self.writes.entry((owner, root)).or_insert_with(|| Some(BTreeSet::new()));
+            let summary = self.writes.get_mut(&owner).expect("catalogued effect");
+            let slot = summary.roots.entry(root).or_insert_with(|| Some(BTreeSet::new()));
             let Some(cells) = slot else { continue };
             if let Some(cell) = effect {
                 if !cells.insert(cell) { continue; }
@@ -340,13 +351,17 @@ impl World<'_, '_, '_> {
                     WriteRoot::Unknown | WriteRoot::OpaqueCall | WriteRoot::Static => effects.push((caller, root, effect)),
                     WriteRoot::Entry(reg) => {
                         let call = &self.bodies[&caller].0.blocks[id.0 as usize];
-                        let bound = call.argument(reg).and_then(|arg| match effect {
-                            Some(span) => span.bind(arg, self.width),
-                            None => match arg.base {
-                                Base::Entry(r) => Some((WriteRoot::Entry(r), None)),
-                                Base::Static(_) => Some((WriteRoot::Static, None)),
-                                Base::Load(_) | Base::Result(..) => None,
-                            },
+                        let bound = call.argument(reg).and_then(|arg| {
+                            let summary = self.writes.get_mut(&caller).expect("catalogued caller");
+                            join_conditions(&mut summary.conditions, arg.conditions.into());
+                            match effect {
+                                Some(span) => span.bind(arg, self.width),
+                                None => match arg.base {
+                                    Base::Entry(r) => Some((WriteRoot::Entry(r), None)),
+                                    Base::Static(_) => Some((WriteRoot::Static, None)),
+                                    Base::Load(_) | Base::Result(..) => None,
+                                },
+                            }
                         });
                         let (root, span) = bound.unwrap_or((WriteRoot::Unknown, None));
                         effects.push((caller, root, span));
@@ -354,12 +369,26 @@ impl World<'_, '_, '_> {
                 }
             }
         }
+        // Close premises separately: a wrapper may add no new spans, or
+        // have hit its span cap before a conditional binding was seen.
+        let mut pending: Vec<_> = self.writes.iter().filter_map(|(&owner, summary)|
+            summary.conditions.abi().then_some(owner)).collect();
+        while let Some(owner) = pending.pop() {
+            let Some(callers) = self.callers.get(&owner) else { continue };
+            let conditions = self.writes[&owner].conditions;
+            for &(caller, _) in callers {
+                let summary = self.writes.get_mut(&caller).expect("catalogued caller");
+                let before = summary.conditions;
+                join_conditions(&mut summary.conditions, conditions);
+                if summary.conditions != before { pending.push(caller); }
+            }
+        }
         // Any function whose modeled effects (including through direct callees)
         // may overwrite `this+0` can rebind its vptr and must not publish
         // children under its original stamped class.
         let vptr = Span::scalar(0, self.width.bits());
         for &owner in self.bodies.keys() {
-            if let Some(slot) = self.writes.get(&(owner, WriteRoot::Entry(self.this)))
+            if let Some(slot) = self.writes[&owner].roots.get(&WriteRoot::Entry(self.this))
                 && slot.as_ref().is_none_or(|spans| spans.iter().any(|s| s.overlaps(vptr, self.width)))
             {
                 self.rebound.insert(owner);
@@ -602,6 +631,7 @@ impl World<'_, '_, '_> {
     fn child(&self, d: Demand, anchor: Anchor, offset: i64, work: &mut Work) -> Option<()> {
         let owner = anchor.writer.owner;
         let body = self.bodies[&owner].0;
+        work.conditions.stack_frame |= body.assumes_private_frame;
         self.initial_children(d, anchor, offset, work)?;
         let mut parent = Demand { owner, value: anchor.object, ..d };
         parent.fields[0] = offset;
@@ -618,6 +648,7 @@ impl World<'_, '_, '_> {
                 work.charge(1 + b.stores.len())?;
                 if b.clobber.is_some() { continue 'exit; }
                 for store in b.stores.iter().rev() {
+                    work.examine(store);
                     let Some(address) = store.address else {
                         if body.disjoint_local(store, anchor.object.base) { continue; }
                         work.stop(parent, At { block: id, index: store.index },
@@ -645,11 +676,9 @@ impl World<'_, '_, '_> {
                     }
                     if child.is_none() && self.overlap(offset, address.offset, store.access.width.bits()) {
                         if address.offset == offset && store.access.width == self.width
-                            && store.access.endian == Endian::Little && let Some(mut value) = store.value
+                            && store.access.endian == Endian::Little && let Some(value) = store.value
                             && let Some(writer) = Writer::new(owner, id, store)
                         {
-                            value.conditions.open_call_preservation |= address.conditions.open_call_preservation;
-                            value.conditions.stack_frame |= address.conditions.stack_frame;
                             child = Some(Write::Store(writer, value));
                         } else { continue 'exit; }
                     }
@@ -723,8 +752,7 @@ impl World<'_, '_, '_> {
             } else { None };
             for store in b.stores.iter().rev().filter(|s| s.index < at.index) {
                 if definition.is_some_and(|index| store.index <= index) { break; }
-                // Disjointness depends on the address derivation too.
-                if let Some(address) = store.address { join_conditions(&mut work.conditions, address.conditions.into()); }
+                work.examine(store);
                 // Exported stamps carry no disjointness premise. A caller
                 // can pass the same object in distinct argument registers,
                 // or a callee can return an alias of a saved argument.
@@ -1018,6 +1046,12 @@ impl Work {
             publications: 0, lookup: None, exporting: false, conditions: Default::default() }
     }
 
+    // Even skipping a disjoint write uses its address derivation.
+    fn examine(&mut self, store: &Store) {
+        self.conditions.stack_frame |= store.local.is_some();
+        if let Some(addr) = store.address { join_conditions(&mut self.conditions, addr.conditions.into()); }
+    }
+
     // Keep a concrete frontier of the deepest derivation, never a union
     // of premises from incompatible alternatives. First in traversal wins ties.
     fn stop(&mut self, d: Demand, at: At, blocker: Blocker) -> Option<()> {
@@ -1142,12 +1176,13 @@ impl World<'_, '_, '_> {
         }
     }
 
-    fn static_callback_unwritten(&self, table: u64, offset: i64) -> bool {
+    fn static_callback_unwritten(&self, table: u64, offset: i64, proof: &mut Evidence) -> bool {
         let mut slot = Span::scalar(offset, self.width.bits());
         if !slot.fits(table, self.width) { return false; }
         slot.start += i128::from(table);
-        for (&(_, root), writes) in &self.writes {
-            if root != WriteRoot::Static { continue; }
+        for summary in self.writes.values() {
+            let Some(writes) = summary.roots.get(&WriteRoot::Static) else { continue };
+            proof.include(summary.conditions);
             if writes.as_ref().is_none_or(|spans| spans.iter().any(|s| s.overlaps(slot, self.width))) {
                 return false;
             }
@@ -1170,7 +1205,7 @@ impl World<'_, '_, '_> {
         if !query.dispatch {
             let read = InitialRead { offset: query.offset, access: query.access };
             let (pc, writable) = callback::initialized_word((Some(self.image), self.initial), table, read)?;
-            if writable && !self.static_callback_unwritten(table, query.offset) { return None; }
+            if writable && !self.static_callback_unwritten(table, query.offset, proof) { return None; }
             proof.conditions.initial_data_section |= writable;
             let target = Address { pc, context: owner.context };
             return known(target).then_some((target, None));
@@ -1243,7 +1278,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
         writes: BTreeMap::new(), links: transport.bind(abi),
         prefixes: &joined.prefixes, tables, image, initial, loader, premises, this, width: abi.pointer_width };
-    world.index();
+    world.index(catalog);
     let registry = if transport.all_image_roots && joined.leaf_vtables.is_empty() {
         registry::Registry::build(&world, catalog, collected, abi)
     } else { registry::Registry::default() };

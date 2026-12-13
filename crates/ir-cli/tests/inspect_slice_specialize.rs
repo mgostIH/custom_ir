@@ -432,16 +432,28 @@ fn closed_image_prunes_only_permanent_reads_and_keeps_leaf_fault_pc() -> Result<
     let args = ["eval","--elf",elf,"--entry","0x401370","--reg","rdi=0x900000","--format","json"];
     let original: Value = serde_json::from_slice(&stdout(&args))?;
     let replay: Vec<_> = args.into_iter().chain(["--ir",ir.to_str().ok_or("IR path")?]).collect();
-    for (bindings, expected) in [(&[][..], "inlined_calls=0"), (&["rdi=0x900000"][..], "inlined_calls=1")] {
+    // Even a bound pointer does not prove its loaded bytes non-opaque.
+    for bindings in [&[][..], &["rdi=0x900000"][..]] {
         let inspect = [&["inspect","--elf",elf,"--entry","401370","--specialize"][..], bindings,
             &["--closed-image","--inline-leaves","--saturate","--format","ir"]].concat();
         let residual = stdout(&inspect);
-        assert!(String::from_utf8_lossy(&residual).contains(expected));
+        assert!(String::from_utf8_lossy(&residual).contains("inlined_calls=0"));
         fs::write(&ir, residual)?;
         let result: Value = serde_json::from_slice(&stdout(&replay))?;
         assert_eq!(result["verdict"], original["verdict"]);
         assert_eq!(result["final_regs"], original["final_regs"]);
         assert_eq!(result["verdict"]["pc"], serde_json::json!([0, 0x4012a0]));
     }
+    // Immutable image bytes do prove a concrete result.
+    let residual = stdout(&["inspect","--elf",elf,"--entry","401370","--specialize","rdi=0x402000",
+        "--closed-image","--inline-leaves","--saturate","--format","ir"]);
+    assert!(String::from_utf8_lossy(&residual).contains("inlined_calls=1"));
+    fs::write(&ir, residual)?;
+    let args = ["eval","--elf",elf,"--entry","0x401370","--reg","rdi=0x402000","--format","json"];
+    let original: Value = serde_json::from_slice(&stdout(&args))?;
+    let replay: Vec<_> = args.into_iter().chain(["--ir",ir.to_str().ok_or("IR path")?]).collect();
+    let result: Value = serde_json::from_slice(&stdout(&replay))?;
+    assert_eq!(result["verdict"], original["verdict"]);
+    assert_eq!(result["final_regs"], original["final_regs"]);
     Ok(())
 }

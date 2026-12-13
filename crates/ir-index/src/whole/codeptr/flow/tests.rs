@@ -140,7 +140,7 @@ fn registration_cell_is_bound_to_the_actual_not_another_global() -> Result<(), S
         writes: BTreeMap::new(),
         prefixes: &BTreeMap::new(), tables: BTreeSet::new(), image: &image, initial: None, loader: None,
         premises: &|_| Default::default(), this: RegId(1), width: Width::B64 };
-    world.index();
+    world.index(&catalog);
     let mut work = Work::new(MAX_SITE_WORK);
     let query = Demand::new(at(3), At::end(BlockId(0)), Path::new(Base::Entry(RegId(1))));
     world.providers(query, &mut work).expect("bounded call and publication");
@@ -185,6 +185,7 @@ fn sibling_fields_remain_separate_and_an_unknown_child_does_not_inherit_the_pare
         writes: BTreeMap::new(),
         prefixes: &BTreeMap::new(), tables: BTreeSet::new(), image: &image, initial: None, loader: None,
         premises: &|_| Default::default(), this: RegId(1), width: Width::B64 };
+    world.index(&catalog);
     let body = world.bodies[&at(1)].0;
     let writer = Writer::new(at(1), BlockId(0), &body.blocks[0].stores[0]).expect("parent store");
     let object = Path::new(Base::Entry(RegId(1)));
@@ -210,13 +211,13 @@ fn test_world<'a, 'i>(catalog: &'a [CatalogEntry], image: &'a ReadOnlyImage<'i>,
 
 fn test_world_width<'a, 'i>(catalog: &'a [CatalogEntry], image: &'a ReadOnlyImage<'i>,
     prefixes: &'a BTreeMap<u64, leaf::Run>, width: Width) -> World<'a, 'i, 'i> {
-    let bodies = catalog.iter().map(|item| (Address::from(item.wire.entry), (item.flow.as_ref().expect("L1 slice"), &item.wire))).collect();
+    let bodies = catalog.iter().filter_map(|item| Some((Address::from(item.wire.entry), (item.flow.as_ref()?, &item.wire)))).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         links: Default::default(),
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(), writes: BTreeMap::new(),
         prefixes, tables: BTreeSet::new(), image, initial: None, loader: None,
         premises: &|_| Default::default(), this: RegId(1), width };
-    world.index();
+    world.index(catalog);
     world
 }
 
@@ -1891,6 +1892,44 @@ fn conditional_call_still_checks_modeled_effects_alongside_opaque_effects() -> R
 }
 
 #[test]
+fn disjoint_callback_and_wrapper_writes_keep_address_premises() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let tables = BTreeMap::new();
+    // Both paths use a saved address across a modeled no-op, so the
+    // preservation premise comes solely from the address derivation.
+    for action in [
+        "write_mem[bv64, le, align=1] %saved, 0:bv64\nret",
+        "write_reg[1, bv64] %saved\ncall 0:bv32, 3:bv64, done\ndone: ret",
+    ] {
+        let catalog = [
+            local(at(1), "call 0:bv32, 2:bv64, done\ndone: ret", &image)?,
+            local(at(2), &format!("write_reg[3, bv64] 0x4000:bv64
+                call 0:bv32, 4:bv64, write
+              write:
+                %saved: bv64 = read_reg[3, bv64]
+                {action}"), &image)?,
+            local(at(3), "%q: bv64 = read_reg[1, bv64]
+                write_mem[bv64, le, align=1] %q, 0:bv64
+                ret", &image)?,
+            local(at(4), "ret", &image)?,
+        ];
+        let world = test_world(&catalog, &image, &tables);
+        let mut work = Work::new(MAX_SITE_WORK);
+        let call = &world.bodies[&at(1)].0.blocks[0];
+        let result = world.coordinate(call, Base::Entry(RegId(1)), 0, &mut work).expect("bounded");
+        assert!(matches!(result, Probe::Clear));
+        assert!(work.conditions.open_call_preservation);
+        let mut work = Work::new(MAX_SITE_WORK);
+        let demand = Demand::new(at(2), At::end(BlockId(1)), Path::new(Base::Static(0x4000)));
+        if action.starts_with("write_mem") {
+            assert_eq!(world.initial_callback(demand, 0x4000, 8, &mut work), Some(true));
+            assert!(work.conditions.open_call_preservation);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn independent_publisher_must_preserve_the_initialized_callback() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let mut descriptor = [0; 16];
@@ -2030,6 +2069,46 @@ fn exporting_a_stamp_requires_preservation_inside_the_exporter() -> Result<(), S
     let items = BTreeMap::from([(at(2), stores)]);
     let loader = leaf::LeafVtables { word: &|slot| (slot == 0x4000).then_some(at(2)), leaf_end: &|_| None };
     let runs = leaf::Runs::recover(loader, &items, &|_| true, &|_| Default::default(), None);
+    for through_wrapper in [false, true] {
+        let callee = if through_wrapper { 3 } else { 2 };
+        let owner = || local(at(1), &format!("%p: bv64 = read_reg[1, bv64]
+            write_mem[bv64, le, align=1] %p, 0x4000:bv64
+            call 0:bv32, {callee}:bv64, out
+          out: write_reg[0, bv64] %p
+            ret"), &image);
+        for (helper, private) in [
+            ("%sp: bv64 = read_reg[4, bv64]
+              %slot: bv64 = sub %sp, 8:bv64
+              write_mem[bv64, le, align=1] %slot, 0:bv64
+              ret", true),
+            ("jump entry", false),
+            ("%q: bv64 = read_mem[bv64, le, align=1] 0x8000:bv64
+              write_mem[bv64, le, align=1] %q, 0:bv64
+              ret", false),
+        ] {
+            let catalog = [owner()?, local(at(2), helper, &image)?,
+                local(at(3), "call 0:bv32, 2:bv64, out\nout: ret", &image)?];
+            assert_eq!(catalog[1].flow.is_none(), helper == "jump entry");
+            let world = test_world(&catalog, &image, &runs.tables);
+            let body = world.bodies[&at(1)].0;
+            let mut budget = MAX_IMAGE_WORK;
+            let stamps = world.stamps(at(1), body, &mut budget).expect("bounded");
+            if private {
+                assert!(stamps.iter().any(|s| s.returned && s.table == 0x4000));
+                assert!(stamps.iter().all(|s| s.stack_frame && !s.open_call_preservation));
+            } else {
+                assert!(stamps.is_empty(), "{helper}: {stamps:?}");
+                let mut work = Work::new(MAX_SITE_WORK);
+                let demand = Demand::new(at(1), At::end(BlockId(1)), Path::new(Base::Entry(RegId(1))))
+                    .prepend(0).expect("field");
+                world.providers(demand, &mut work).expect("bounded");
+                assert!(work.tables[&0x4000].conditions.open_call_preservation, "{helper}");
+                let mut strict = Work::new(MAX_SITE_WORK);
+                let probe = world.coordinate(&body.blocks[0], Base::Entry(RegId(1)), 0, &mut strict).expect("bounded");
+                assert!(matches!(probe, Probe::Conflict));
+            }
+        }
+    }
     // Keep %p live in SSA, not a saved register: only the probe can
     // supply the open-call premise. Check both direct and nested effects.
     for (callee, helper, expected) in [
