@@ -114,7 +114,8 @@ impl World<'_, '_, '_> {
                 let store = &block.stores[block.stores.binary_search_by_key(&writer.at.index, |s| s.index).ok()?];
                 if !store.value.is_some_and(|p| p.base == Base::Static(table)) { continue; }
                 stamps.insert(Stamp { returned, register: reg.0, offset, table, writer: writer.owner.into(), store: writer.source.into(),
-                    stack_frame: proof.conditions.stack_frame, open_call_preservation: proof.conditions.open_call_preservation });
+                    stack_frame: proof.conditions.stack_frame,
+                    open_call_preservation: work.open_call_preservation || proof.conditions.open_call_preservation });
                 if stamps.len() > MAX_ALTERNATIVES { return None; }
             }
             Some(())

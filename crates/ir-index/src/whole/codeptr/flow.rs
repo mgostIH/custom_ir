@@ -695,7 +695,7 @@ impl World<'_, '_, '_> {
         // A setter's entry-relative coordinate can still name a registry
         // cell through its active bindings. Keep the static policy there.
         let cell = self.registration_cell(&d);
-        let mode = if cell.is_some() || work.exporting { heap::ProbeMode::Strict } else { heap::ProbeMode::for_base(d.value.base) };
+        let mode = if cell.is_some() { heap::ProbeMode::Strict } else { heap::ProbeMode::for_base(d.value.base) };
         let mut pending = vec![(d.at, Kills::default(), BTreeSet::<[ir_core::ast::ValueId; 2]>::new())];
         let mut visited = BTreeSet::new();
         let mut fallback = None;
@@ -997,12 +997,15 @@ struct Work {
     publications: usize,
     lookup: Option<i64>,
     exporting: bool,
+    // One query per exit and field. Predecessors can share a visited
+    // state, so join opaque-call premises even on a revisited path.
+    open_call_preservation: bool,
 }
 
 impl Work {
     fn new(remaining: usize) -> Self {
         Self { remaining, pending: Vec::new(), tables: BTreeMap::new(), limited_by: "work", stop: None,
-            publications: 0, lookup: None, exporting: false }
+            publications: 0, lookup: None, exporting: false, open_call_preservation: false }
     }
 
     // Keep a concrete frontier of the deepest derivation, never a union

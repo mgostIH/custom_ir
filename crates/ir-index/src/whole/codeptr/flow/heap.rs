@@ -13,8 +13,10 @@ impl ProbeMode {
         if matches!(base, Base::Static(_)) { Self::Strict } else { Self::Conditional }
     }
 
-    fn opaque(self) -> Probe {
-        match self { Self::Strict => Probe::Conflict, Self::Conditional => Probe::Clear }
+    fn opaque(self, work: &mut Work) -> Probe {
+        if self == Self::Strict { return Probe::Conflict; }
+        work.open_call_preservation = true;
+        Probe::Clear
     }
 }
 
@@ -277,9 +279,9 @@ impl World<'_, '_, '_> {
     // competing writes on this edge, even if it also has opaque effects.
     fn probe(&self, call: &Block, base: Base, offset: i64, own: Option<WriteRoot>,
         mode: ProbeMode, work: &mut Work) -> Option<Probe> {
-        if call.indirect_call { return Some(mode.opaque()); }
+        if call.indirect_call { return Some(mode.opaque(work)); }
         let Some(callee) = call.callee else { return Some(Probe::Clear) };
-        if !self.bodies.contains_key(&callee) { return Some(mode.opaque()); }
+        if !self.bodies.contains_key(&callee) { return Some(mode.opaque(work)); }
         let mut demand = Span::scalar(offset, self.width.bits());
         if let Base::Static(address) = base {
             if !demand.fits(address, self.width) { return Some(Probe::Conflict); }
@@ -290,8 +292,13 @@ impl World<'_, '_, '_> {
             if owner != callee { break; }
             if Some(root) == own { continue; }
             let (coordinate, field, conditions, bound) = match root {
-                WriteRoot::Unknown if mode == ProbeMode::Conditional => continue,
-                WriteRoot::Unknown => return Some(Probe::Conflict),
+                WriteRoot::Unknown => {
+                    // This premise covers only the unknown part of the call.
+                    // Keep checking every modeled write on the same edge.
+                    let opaque = mode.opaque(work);
+                    if matches!(opaque, Probe::Conflict) { return Some(opaque); }
+                    continue;
+                }
                 WriteRoot::Static => {
                     if work.exporting && !matches!(base, Base::Static(_)) { return Some(Probe::Conflict); }
                     if !matches!(base, Base::Static(_)) { continue; }

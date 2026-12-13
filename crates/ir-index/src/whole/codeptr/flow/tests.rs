@@ -2001,6 +2001,41 @@ fn exporting_a_stamp_requires_preservation_inside_the_exporter() -> Result<(), S
     let items = BTreeMap::from([(at(2), stores)]);
     let loader = leaf::LeafVtables { word: &|slot| (slot == 0x4000).then_some(at(2)), leaf_end: &|_| None };
     let runs = leaf::Runs::recover(loader, &items, &|_| true, &|_| Default::default(), None);
+    // Keep %p live in SSA, not a saved register: only the probe can
+    // supply the open-call premise. Check both direct and nested effects.
+    for (callee, helper, expected) in [
+        ("99:bv64", "ret", Some(true)),
+        ("%p", "ret", Some(true)),
+        ("2:bv64", "ret", Some(false)),
+        ("2:bv64", "call 0:bv32, 99:bv64, out\nout: ret", Some(true)),
+        ("2:bv64", "%q: bv64 = read_reg[2, bv64]
+            call 0:bv32, 99:bv64, out
+          out: write_mem[bv64, le, align=1] %q, 0:bv64
+            ret", None),
+        ("2:bv64", "call 0:bv32, 99:bv64, out
+          out: write_mem[bv64, le, align=1] 0x8000:bv64, 0:bv64
+            ret", None),
+    ] {
+        let catalog = [
+            local(at(1), &format!("%p: bv64 = read_reg[1, bv64]
+                write_mem[bv64, le, align=1] %p, 0x4000:bv64
+                call 0:bv32, {callee}, after
+              after: write_reg[0, bv64] %p
+                ret"), &image)?,
+            local(at(2), helper, &image)?,
+        ];
+        let world = test_world(&catalog, &image, &runs.tables);
+        let mut budget = MAX_IMAGE_WORK;
+        let stamps = world.stamps(at(1), world.bodies[&at(1)].0, &mut budget).expect("bounded");
+        if let Some(open) = expected {
+            for returned in [false, true] {
+                assert!(stamps.iter().any(|s| s.returned == returned && s.table == 0x4000), "{callee} {helper}: {stamps:?}");
+            }
+            assert!(stamps.iter().all(|s| s.open_call_preservation == open), "{callee} {helper}: {stamps:?}");
+        } else {
+            assert!(stamps.is_empty(), "{helper}: {stamps:?}");
+        }
+    }
     for (wrapper, overwrite, expected) in [
         (true, "", true),
         (true, "write_mem[bv64, le, align=1] %p, 0x5000:bv64", false),
