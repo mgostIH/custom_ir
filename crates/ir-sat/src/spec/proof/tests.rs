@@ -93,7 +93,7 @@ fn replay_drup(variables: usize, mut clauses: Vec<Vec<i32>>, proof: &[u8]) -> Re
 }
 
 /// `x + y = (x ^ y) + 2 (x & y)` on 4-bit words, as an eagerly encoded refutation.
-fn miter(holds: bool) -> Result<(sat_smt::Solver, sat_smt::CertifiedCnf), String> {
+fn carry_claim(holds: bool) -> (sat_smt::Solver, sat_smt::Term) {
     let mut s = sat_smt::Solver::new();
     let (x, y) = (s.declare_bv("x", 4), s.declare_bv("y", 4));
     let sum = s.bvadd(x, y);
@@ -103,9 +103,42 @@ fn miter(holds: bool) -> Result<(sat_smt::Solver, sat_smt::CertifiedCnf), String
     let alternative = s.bvadd(xor, carries);
     let equal = s.eq(sum, alternative);
     let claim = if holds { s.not(equal) } else { equal };
+    (s, claim)
+}
+
+fn miter(holds: bool) -> Result<(sat_smt::Solver, sat_smt::CertifiedCnf), String> {
+    let (mut s, claim) = carry_claim(holds);
     s.assert(claim);
     let cnf = s.certified_cnf(0).map_err(|e| e.to_string())?;
     Ok((s, cnf))
+}
+
+#[test]
+fn a_populated_family_does_not_supply_an_eager_proof() -> Result<(), String> {
+    use sat_smt::{SolveResult, UnsatCert};
+    let (mut s, claim) = carry_claim(true);
+    s.set_exhaustive_limit(0);
+    s.config_mut().prop_steps = 0;
+    let (a, b) = (s.declare_bv("a", 8), s.declare_bv("b", 8));
+    let guard = s.bvult(a, b);
+    s.assert(guard);
+    s.begin_family();
+    assert!(s.check_sat().model().is_some());
+    let calls = s.stats().sat_calls;
+    assert!(calls > 0 && s.stats().gates > 0);
+    assert!(matches!(s.check_sat_assuming(&[claim]), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+    assert_eq!(s.stats().sat_calls, calls);
+    let base = s.certified_cnf(0).map_err(|e| e.to_string())?;
+    assert!(matches!(query(base.cnf(), 1_000_000)?, Certified::Sat(_)));
+
+    s.assert(claim);
+    let eager = s.certified_cnf(0).map_err(|e| e.to_string())?;
+    let Certified::Unsat(proof) = query(eager.cnf(), 1_000_000)? else {
+        return Err("asserted carry miter must be refuted".into());
+    };
+    let (variables, clauses) = read_dimacs(&proof.dimacs)?;
+    assert!(!rup(variables, &clauses, &[]));
+    replay_drup(variables, clauses, &proof.drat)
 }
 
 #[test]

@@ -291,7 +291,8 @@ pub enum Certificate {
     /// A text DRAT refutation of exactly the eagerly instantiated miter CNF, from a
     /// fresh proof-logging solve: checkable offline.
     Drat(Proof),
-    /// `sat-smt` UNSAT: word-level rewriting, then CDCL with lazily added theory lemmas.
+    /// Trusted `sat-smt` verdict from word-level rewriting alone or CDCL
+    /// with theory lemmas. Not a replayable DRAT proof.
     SmtUnsat,
     /// `sat-smt` evaluated every point of a finite over-approximation of the inputs.
     Exhaustive { domain_size: u128 },

@@ -52,8 +52,6 @@ pub(crate) struct QueryBudget<'a> {
     /// Work for the whole family: CDCL ticks plus four per bit-blasted gate.
     max_ticks: u64,
     shared: Option<&'a SolverBudget>,
-    gate_limit_is_tick_bound: bool,
-    engine_used: bool,
     /// ROM table bytes the family's encodings left (`None` before the first).
     table_bytes_left: Option<usize>,
 }
@@ -114,8 +112,7 @@ impl<'a> Queries<'a> {
 
 impl<'a> QueryBudget<'a> {
     pub(crate) fn new(max_calls: usize, max_ticks: u64) -> Self {
-        Self { calls: 0, max_calls, max_ticks, shared: None, gate_limit_is_tick_bound: false,
-            engine_used: false, table_bytes_left: None }
+        Self { calls: 0, max_calls, max_ticks, shared: None, table_bytes_left: None }
     }
 
     pub(crate) fn with_shared(mut self, shared: Option<&'a SolverBudget>) -> Self {
@@ -145,35 +142,22 @@ impl<'a> QueryBudget<'a> {
         if self.calls == self.max_calls || shared_calls == 0 {
             return Ok(Answer::Unknown(Unknown::Budget(Budget::Calls)));
         }
-        let affordable_gates = remaining / TICKS_PER_GATE;
-        if affordable_gates == 0 {
+        if remaining < TICKS_PER_GATE {
             return Ok(Answer::Unknown(Unknown::Budget(Budget::Ticks)));
         }
-        // The incremental engine snapshots its lifetime gate cap on creation.
-        // Cap it before the first check, and decline later checks rather than
-        // let the existing engine start with a gate allowance we cannot fund.
-        let gate_limit = solver.config().gate_limit;
-        if !self.engine_used {
-            self.gate_limit_is_tick_bound |= affordable_gates < gate_limit;
-            solver.config_mut().gate_limit = gate_limit.min(affordable_gates);
-        } else if gate_limit.saturating_sub(solver.stats().gates) > affordable_gates {
-            return Ok(Answer::Unknown(Unknown::Budget(Budget::Ticks)));
-        }
+        // The solver applies this check's tick allowance to *new* gates;
+        // cached literals don't have to fund the unused lifetime gate cap.
         self.calls += 1;
         if let Some(budget) = self.shared { budget.calls.set(budget.calls.get() + 1); }
         solver.set_tick_limit(Some(remaining));
         solver.set_exhaustive_limit(EXHAUSTIVE_POINTS.min(u128::from(remaining)));
         let result = solver.check_sat_assuming(assumptions);
-        // Word-level SAT/UNSAT can finish without ever creating the engine.
-        // An early engine failure may have happened even before its first gate.
-        self.engine_used |= solver.stats().sat_calls != 0 || solver.stats().gates != 0
-            || matches!(&result, SolveResult::Unknown(Reason::Internal(_) | Reason::TermLimit));
         let spent = Self::used(solver).saturating_sub(before);
         if let Some(budget) = self.shared { budget.ticks.set(budget.ticks.get().saturating_add(spent)); }
-        self.finish(result, spent, remaining)
+        Self::finish(result, spent, remaining)
     }
 
-    fn finish(&self, result: SolveResult, spent: u64, remaining: u64) -> Result<Answer, String> {
+    fn finish(result: SolveResult, spent: u64, remaining: u64) -> Result<Answer, String> {
         // The locked sat_solver checks its budgets at term/refinement boundaries,
         // not at each gate. Charge the actual work, but discard *every* verdict
         // past the allowance, including a SAT witness or an UNSAT proof.
@@ -186,7 +170,6 @@ impl<'a> QueryBudget<'a> {
             SolveResult::Unknown(Reason::Internal(error)) => return Err(format!("sat-smt: {error}")),
             SolveResult::Unknown(Reason::TickLimit) => Answer::Unknown(Unknown::Budget(Budget::Ticks)),
             SolveResult::Unknown(Reason::RefinementLimit) => Answer::Unknown(Unknown::Budget(Budget::Refinements)),
-            SolveResult::Unknown(Reason::GateLimit) if self.gate_limit_is_tick_bound => Answer::Unknown(Unknown::Budget(Budget::Ticks)),
             SolveResult::Unknown(Reason::GateLimit) => Answer::Unknown(Unknown::Budget(Budget::Gates)),
             SolveResult::Unknown(Reason::TermLimit) => Answer::Unknown(Unknown::Budget(Budget::Terms)),
             SolveResult::Unknown(Reason::Incomplete(why)) => Answer::Unknown(Unknown::Incomplete(why)),
@@ -260,15 +243,36 @@ mod tests {
         let mut unsat = pigeons(sat_smt::Config::default());
         let contradiction = unsat.check_sat();
         assert!(matches!(contradiction, SolveResult::Unsat(_)));
-        let budget = QueryBudget::new(1, u64::MAX);
         for (result, spent) in [(result, QueryBudget::used(&sat)), (contradiction, QueryBudget::used(&unsat))] {
             assert!(spent > 0);
-            assert!(matches!(budget.finish(result, spent, spent - 1)?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
+            assert!(matches!(QueryBudget::finish(result, spent, spent - 1)?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
         }
         // Exercise an actual gate-encoding overrun in the locked backend too.
         let mut query = Queries::new(pigeons(sat_smt::Config::default()), 1, 200);
         assert!(matches!(query.solve(&[])?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
         assert!(QueryBudget::used(&query.solver) > 200);
+        Ok(())
+    }
+
+    #[test]
+    fn a_seed_does_not_reserve_all_remaining_gates() -> Result<(), String> {
+        let mut solver = Solver::with_config(sat_smt::Config { prop_steps: 0, ..Default::default() });
+        let x = solver.declare_bv("x", 32);
+        let y = solver.declare_bv("y", 32);
+        let guard = solver.bvult(x, y);
+        let opposite = solver.not(guard);
+        // Fund the seed's CDCL preprocessing but far fewer than the default
+        // five million lifetime gates. No sibling needs any additional gate.
+        let mut query = Queries::new(solver, 3, 1_000_000);
+        query.begin_family(guard);
+        let seed = query.solve(&[])?;
+        assert!(matches!(seed, Answer::Sat(_)), "{seed:?}");
+        let gates = query.solver.stats().gates;
+        assert!(gates > 0 && query.solver.stats().cdcl_ticks > 0);
+        assert!(matches!(query.solve(&[opposite])?, Answer::Unsat));
+        let no = query.terms().ff();
+        assert!(matches!(query.solve(&[no])?, Answer::Unsat));
+        assert_eq!(query.solver.stats().gates, gates);
         Ok(())
     }
 
