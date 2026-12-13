@@ -96,6 +96,7 @@ pub struct Block {
     pub target: Option<Path>,
     pub target_loss: Option<(Blocker, At)>,
     pub indirect_call: bool,
+    pub unresolved_tail: bool,
     first_escape: usize,
 }
 
@@ -552,6 +553,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             block.callee = destination(&b.term);
             if block.callee.is_none() {
                 block.indirect_call = matches!(b.term, Term::Call { .. });
+                block.unresolved_tail = matches!(b.term, Term::IndirectJump { .. }) && block.machine_exit.is_none();
                 slice.loss = None;
                 block.target = slice.operand(target, id, 24, false);
                 if block.target.is_none() { block.target_loss = slice.loss; }

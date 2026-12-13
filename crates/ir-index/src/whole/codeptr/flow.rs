@@ -268,7 +268,7 @@ impl World<'_, '_, '_> {
                 if let Some(target) = block.callee && self.bodies.contains_key(&target) {
                     self.callers.entry(target).or_default().push((owner, id));
                 }
-                if block.indirect_call || block.clobber.is_some()
+                if block.indirect_call || block.unresolved_tail || block.clobber.is_some()
                     || block.callee.is_some_and(|target| !self.bodies.contains_key(&target)) {
                     effects.push((owner, WriteRoot::Unknown, None));
                 }
@@ -337,6 +337,17 @@ impl World<'_, '_, '_> {
                         effects.push((caller, root, span));
                     }
                 }
+            }
+        }
+        // Any function whose modeled effects (including through direct callees)
+        // may overwrite `this+0` can rebind its vptr and must not publish
+        // children under its original stamped class.
+        let vptr = Span::scalar(0, self.width.bits());
+        for &owner in self.bodies.keys() {
+            if let Some(slot) = self.writes.get(&(owner, WriteRoot::Entry(self.this)))
+                && slot.as_ref().is_none_or(|spans| spans.iter().any(|s| s.overlaps(vptr, self.width)))
+            {
+                self.rebound.insert(owner);
             }
         }
         // Unlike the family scan, never look past an unvalidated prefix word.
@@ -438,11 +449,11 @@ impl World<'_, '_, '_> {
             work.push(Demand { value: Path { index: d.value.index, ..value }, proof: next.proof, ..d })?;
         } else {
             if d.count != 0 {
-                // A fixed return address aliases the caller's static cell.
-                // Re-read at the caller's observation; reaching the call
-                // will check its competing argument and static effects.
+                // Only handle direct (depth == 0) static returns; nested
+                // forwarding wrappers would lose the outer dereference point.
                 if let Some(&(_, _, path)) = body.results.iter().find(|(_, r, p)| *r == reg && matches!(p.base, Base::Static(_))) {
-                    if body.results.iter().filter(|(_, r, _)| *r == reg).count() != body.exits.len()
+                    if d.depth != 0
+                        || body.results.iter().filter(|(_, r, _)| *r == reg).count() != body.exits.len()
                         || body.results.iter().any(|&(_, r, other)| r == reg && other.base != path.base)
                         || !self.ordered(d.owner, At::end(block), d.at, work)? { return Some(()); }
                     let Some(value) = path.shift(d.value.offset, self.width) else { return Some(()) };
@@ -652,6 +663,17 @@ impl World<'_, '_, '_> {
 
     fn read(&self, d: Demand, work: &mut Work) -> Option<()> {
         let body = self.bodies[&d.owner].0;
+        // If this read dereferences a direct call that returns a fixed static
+        // address, normalize to the static cell *before* scanning local stores
+        // so caller-side static overwrites (`*q = A; *G = B; v = *q`) are
+        // observed in program order alongside alias stores.
+        if let Base::Result(block, reg) = d.value.base
+            && let Some(callee) = body.blocks[block.0 as usize].callee
+            && let Some(&(callee_body, _)) = self.bodies.get(&callee)
+            && callee_body.results.iter().any(|(_, r, p)| *r == reg && matches!(p.base, Base::Static(_)))
+        {
+            return self.enter_result(d, block, reg, work);
+        }
         let offset = native(i128::from(d.value.offset) + i128::from(d.fields[0]), self.width);
         if let Base::Static(base) = d.value.base && !Span::scalar(offset, self.width.bits()).fits(base, self.width) {
             return work.stop(d, d.at, Blocker::UnknownAddressStore);
@@ -660,14 +682,13 @@ impl World<'_, '_, '_> {
         // cell through its active bindings. Keep the static policy there.
         let cell = self.registration_cell(&d);
         let mode = if cell.is_some() { heap::ProbeMode::Strict } else { heap::ProbeMode::for_base(d.value.base) };
-        let mut pending = vec![(d.at, Kills::default())];
+        let mut pending = vec![(d.at, Kills::default(), BTreeSet::<[ir_core::ast::ValueId; 2]>::new())];
         let mut visited = BTreeSet::new();
-        let mut indexed_defs = BTreeSet::new();
         let mut fallback = None;
-        'path: while let Some((at, mut killed)) = pending.pop() {
+        'path: while let Some((at, mut killed, mut local_defs)) = pending.pop() {
             let b = &body.blocks[at.block.0 as usize];
             work.charge(1 + b.stores.len() + b.predecessors.len())?;
-            if !visited.insert((at, killed)) {
+            if !visited.insert((at, killed, local_defs.clone())) {
                 if b.predecessors.contains(&at.block) { work.stop(d, at, Blocker::LoopCarriedSummary)?; }
                 continue;
             }
@@ -680,7 +701,6 @@ impl World<'_, '_, '_> {
             let definition = if let Base::Load(point) = d.value.base && point.block == at.block {
                 Some(point.index)
             } else { None };
-            let mut local_defs = BTreeSet::new();
             for store in b.stores.iter().rev().filter(|s| s.index < at.index) {
                 if definition.is_some_and(|index| store.index <= index) { break; }
                 let Some(address) = store.address else {
@@ -693,7 +713,7 @@ impl World<'_, '_, '_> {
                     work.stop(d, At { index: store.index, ..at }, Blocker::UnknownAddressStore)?;
                     continue 'path;
                 }
-                if d.depth != 0 && mode == heap::ProbeMode::Strict && address.base != d.value.base
+                if mode == heap::ProbeMode::Strict && address.base != d.value.base
                     && matches!(address.base, Base::Load(_) | Base::Result(..)) {
                     work.stop(d, At { index: store.index, ..at }, Blocker::UnknownAddressStore)?;
                     continue 'path;
@@ -705,19 +725,18 @@ impl World<'_, '_, '_> {
                 };
                 let Some(delta) = delta else { continue };
                 if address.index.stride != 0 || d.value.index.stride != 0 {
-                    // A fixed SSA address on the unique predecessor chain
-                    // kills only older writes through that exact expression.
-                    // It says nothing about other elements of the family.
+                    // Carry per-path identical SSA indexed address kills across
+                    // predecessor chains and CFG joins without strong-updating
+                    // distinct elements of the summary family.
                     let point = At { index: store.index, ..at };
                     let identity = body.indexed_addresses.get(&point)
                         .filter(|_| address.index.stride != 0 && store.access.width == self.width
                             && store.access.endian == Endian::Little);
-                    let ordered = identity.is_some() && self.ordered(d.owner, point, d.at, work)?;
                     if let Some(&id) = identity {
-                        let definitions = if ordered { &mut indexed_defs } else { &mut local_defs };
-                        if !definitions.insert(id) { continue; }
+                        if !local_defs.insert(id) { continue; }
+                        if local_defs.len() > MAX_ALTERNATIVES { continue 'path; }
                     }
-                    let exact = ordered && offset == delta && d.value.index == address.index
+                    let exact = offset == delta && d.value.index == address.index
                         && identity == body.indexed_addresses.get(&d.at);
                     let Some(hit) = (if exact && killed == Kills::default() { Some(true) }
                         else { killed.match_store((d.value, offset), (address, delta), store.access, self.width, work)? }) else {
@@ -726,7 +745,7 @@ impl World<'_, '_, '_> {
                     };
                     if hit && !d.requires_element()
                         && let Some(value) = store.value && let Some(writer) = Writer::new(d.owner, at.block, store) {
-                        if d.count > 1 && !ordered && !self.ordered(d.owner, writer.at, d.at, work)? { continue; }
+                        if d.count > 1 && !self.ordered(d.owner, writer.at, d.at, work)? { continue; }
                         let mut next = d.loaded(value, Some(writer));
                         if next.count > 0 && !self.ordered(d.owner, d.at, next.at, work)? { continue 'path; }
                         next.proof.include(address.conditions.into());
@@ -756,7 +775,7 @@ impl World<'_, '_, '_> {
             for &prev in &b.predecessors {
                 if matches!(d.value.base, Base::Result(block, _) if block == prev) { killed.join(&mut fallback); continue; }
                 if self.call_write(d, prev, offset, mode, work)? { continue; }
-                pending.push((At::end(prev), killed));
+                pending.push((At::end(prev), killed, local_defs.clone()));
             }
         }
         let Some(killed) = fallback else { return Some(()) };
@@ -1080,6 +1099,19 @@ impl World<'_, '_, '_> {
         }
     }
 
+    fn static_callback_unwritten(&self, table: u64, offset: i64) -> bool {
+        let mut slot = Span::scalar(offset, self.width.bits());
+        if !slot.fits(table, self.width) { return false; }
+        slot.start += i128::from(table);
+        for (&(_, root), writes) in &self.writes {
+            if root != WriteRoot::Static { continue; }
+            if writes.as_ref().is_none_or(|spans| spans.iter().any(|s| s.overlaps(slot, self.width))) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn target(&self, owner: Address, table: u64, query: &Query, proof: &mut Evidence,
         known: &dyn Fn(Address) -> bool) -> Option<(Address, Option<u64>)> {
         let bytes = u64::from(self.width.bits()/8);
@@ -1090,6 +1122,7 @@ impl World<'_, '_, '_> {
         if !query.dispatch {
             let read = InitialRead { offset: query.offset, access: query.access };
             let (pc, writable) = callback::initialized_word((Some(self.image), self.initial), table, read)?;
+            if writable && !self.static_callback_unwritten(table, query.offset) { return None; }
             proof.conditions.initial_data_section |= writable;
             let target = Address { pc, context: owner.context };
             return known(target).then_some((target, None));
