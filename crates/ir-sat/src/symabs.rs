@@ -212,7 +212,8 @@ fn refine(
         return Ok(report);
     };
     report.outer = Some(outer);
-    let seed = match query.solve(&[guard])? {
+    query.begin_family(guard);
+    let seed = match query.solve(&[])? {
         Answer::Sat(model) => model,
         Answer::Unsat => {
             report.outer = None;
@@ -244,7 +245,6 @@ fn refine(
     }
     let mut search = Search {
         word,
-        guard,
         outer,
         inner: AbsVal::constant(baseline.width(), value),
         observation,
@@ -281,7 +281,6 @@ fn refine(
 
 struct Search<'a, 'f, 'i> {
     word: Term,
-    guard: Term,
     outer: AbsVal,
     // The abstract hull of all observed models, not a set of reachable values.
     inner: AbsVal,
@@ -335,7 +334,7 @@ impl Search<'_, '_, '_> {
         let value = t.extract(self.word, idx, idx);
         let wanted = t.bv_u64(u64::from(try_one), 1);
         let lit = t.eq(value, wanted);
-        match query.solve(&[self.guard, lit])? {
+        match query.solve(&[lit])? {
             Answer::Sat(model) => return self.observe(query, &model),
             Answer::Unsat => {
                 let (zero, one) = if try_one { (bit, 0) } else { (0, bit) };
@@ -377,7 +376,7 @@ impl Search<'_, '_, '_> {
         let prefix = t.extract(self.word, width - 1, split);
         let wanted = t.bv_u64(pattern >> split, width - split);
         let lit = t.eq(prefix, wanted);
-        match query.solve(&[self.guard, lit])? {
+        match query.solve(&[lit])? {
             Answer::Sat(model) => return self.observe(query, &model),
             Answer::Unsat => {
                 // The worse half starts at inner's prefix followed by zeros.

@@ -85,6 +85,12 @@ impl<'a> Queries<'a> {
         self.solver.assert(fact);
     }
 
+    /// Fix the common guard for every subsequent probe on this projection.
+    pub(crate) fn begin_family(&mut self, guard: Term) {
+        self.solver.assert(guard);
+        self.solver.begin_family();
+    }
+
     pub(crate) fn solve(&mut self, assumptions: &[Term]) -> Result<Answer, String> {
         self.budget.solve(&mut self.solver, assumptions)
     }
