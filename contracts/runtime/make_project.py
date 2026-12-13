@@ -129,10 +129,24 @@ def elf_function_names(path, sha1, placement):
             check=True, capture_output=True, encoding="utf-8", errors="surrogateescape",
             env={**environ, "LC_ALL": "C"},
         )
-    if result.stderr:
-        raise ValueError(f"cannot verify ELF symbol tables: {result.stderr.strip()}")
+        relocs = subprocess.run(
+            ["readelf", "--wide", "--relocs", "--", snapshot.name],
+            check=True, capture_output=True, encoding="utf-8", errors="surrogateescape",
+            env={**environ, "LC_ALL": "C"},
+        )
+    if result.stderr or relocs.stderr:
+        err = (result.stderr or relocs.stderr).strip()
+        raise ValueError(f"cannot verify ELF symbol/relocation tables: {err}")
     names = {}
     resolvers = set()
+    for line in relocs.stdout.split("\n"):
+        columns = line.split()
+        if len(columns) >= 4 and columns[2] == "R_X86_64_IRELATIVE":
+            addend = int(columns[3], 16)
+            placed = bias + addend
+            if placed >= 1 << 64:
+                raise ValueError("ELF IRELATIVE resolver address overflow")
+            resolvers.add(placed)
     for line in result.stdout.split("\n"):
         columns = line.split(maxsplit=7)
         if len(columns) not in (7, 8) or columns[3] not in ("FUNC", "IFUNC") or not columns[6].isdigit():

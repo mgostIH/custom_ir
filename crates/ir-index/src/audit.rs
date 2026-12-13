@@ -446,19 +446,26 @@ pub fn blast_radius(
         work_truncated: false, overlap_count: 0, overlaps: Vec::new(),
     };
     struct HitAccum {
+        global_base: u64,
         name: Option<String>,
+        env_lo: u64,
+        env_hi: u64,
         ov_lo: u64,
         ov_hi: u64,
         write_sites: BTreeSet<Option<Pc>>,
         readers: BTreeSet<DownstreamReader>,
     }
     struct StagedHit {
-        key: (u64, u64, u64),
+        layout_idx: usize,
+        global_base: u64,
+        env_lo: u64,
+        env_hi: u64,
         ov_lo: u64,
         ov_hi: u64,
         readers: BTreeSet<DownstreamReader>,
     }
-    let mut hits: BTreeMap<(u64, u64, u64), HitAccum> = BTreeMap::new();
+    let envelopes: Vec<Option<(u64, u64)>> = layouts.iter().map(layout_envelope).collect();
+    let mut hits: BTreeMap<usize, HitAccum> = BTreeMap::new();
     let mut work = 0usize;
     'writes: for write in writes {
         let Some(fp) = classify_write(write, index_range) else {
@@ -467,12 +474,12 @@ pub fn blast_radius(
         };
         let mut staged: Vec<StagedHit> = Vec::new();
         let mut failed = false;
-        for layout in &layouts {
+        for (layout_idx, layout) in layouts.iter().enumerate() {
             if charge_work(&mut work, 1).is_err() {
                 report.work_truncated = true;
                 break 'writes;
             }
-            let Some((env_lo, env_hi)) = layout_envelope(layout) else { continue; };
+            let Some((env_lo, env_hi)) = envelopes[layout_idx] else { continue; };
             let mut hit_lo = u64::MAX;
             let mut hit_hi = 0u64;
             let mut touched = false;
@@ -504,6 +511,10 @@ pub fn blast_radius(
                 }
             }
             for obs in layout.observations() {
+                if charge_work(&mut work, 1).is_err() {
+                    report.work_truncated = true;
+                    break 'writes;
+                }
                 // Direct observations are already represented in `layout.direct_bytes`.
                 if obs.bytes().is_some() && !layout.direct_bytes.is_empty() { continue; }
                 if layout.cell.is_some() && matches!(obs.coordinate, globals::Coordinate::Cell(_)) { continue; }
@@ -518,7 +529,12 @@ pub fn blast_radius(
             if !touched { continue; }
             // Attribute ONLY readers whose actual read observation intersects this write.
             let mut readers = BTreeSet::new();
-            for obs in layout.observations().filter(|obs| !obs.access.write) {
+            for obs in layout.observations() {
+                if charge_work(&mut work, 1).is_err() {
+                    report.work_truncated = true;
+                    break 'writes;
+                }
+                if obs.access.write { continue; }
                 match footprint_obs_overlap(&fp, obs, &mut work) {
                     Ok(Some(_)) => {
                         readers.insert(DownstreamReader {
@@ -531,9 +547,11 @@ pub fn blast_radius(
                 }
             }
             if failed { break; }
-            // Ensure wrapped/modular overlaps never lie outside their reported display envelope.
-            let (env_lo, env_hi) = (env_lo.min(hit_lo), env_hi.max(hit_hi));
-            staged.push(StagedHit { key: (layout.base, env_lo, env_hi), ov_lo: hit_lo, ov_hi: hit_hi, readers });
+            staged.push(StagedHit {
+                layout_idx, global_base: layout.base,
+                env_lo: env_lo.min(hit_lo), env_hi: env_hi.max(hit_hi),
+                ov_lo: hit_lo, ov_hi: hit_hi, readers,
+            });
         }
         if failed {
             // Atomic fail-closed: discard ALL staged hits for this write.
@@ -541,11 +559,14 @@ pub fn blast_radius(
             continue;
         }
         report.bounded_writes += 1;
-        for StagedHit { key, ov_lo, ov_hi, readers } in staged {
-            let entry = hits.entry(key).or_insert_with(|| HitAccum {
-                name: object_names.get(&key.0).map(|s| (*s).to_owned()),
-                ov_lo, ov_hi, write_sites: BTreeSet::new(), readers: BTreeSet::new(),
+        for StagedHit { layout_idx, global_base, env_lo, env_hi, ov_lo, ov_hi, readers } in staged {
+            let entry = hits.entry(layout_idx).or_insert_with(|| HitAccum {
+                global_base,
+                name: object_names.get(&global_base).map(|s| (*s).to_owned()),
+                env_lo, env_hi, ov_lo, ov_hi, write_sites: BTreeSet::new(), readers: BTreeSet::new(),
             });
+            entry.env_lo = entry.env_lo.min(env_lo);
+            entry.env_hi = entry.env_hi.max(env_hi);
             entry.ov_lo = entry.ov_lo.min(ov_lo);
             entry.ov_hi = entry.ov_hi.max(ov_hi);
             entry.write_sites.insert(write.source);
@@ -553,9 +574,12 @@ pub fn blast_radius(
         }
     }
     report.overlap_count = hits.len();
-    for ((global_base, env_lo, env_hi), hit) in hits.into_iter().take(limit) {
+    let mut rows: Vec<HitAccum> = hits.into_values().collect();
+    rows.sort_by_key(|h| (h.global_base, h.env_lo, h.env_hi));
+    for hit in rows.into_iter().take(limit) {
         report.overlaps.push(BlastOverlap {
-            global_base, global_name: hit.name, global_envelope_inclusive: (env_lo, env_hi),
+            global_base: hit.global_base, global_name: hit.name,
+            global_envelope_inclusive: (hit.env_lo, hit.env_hi),
             overlap_inclusive: (hit.ov_lo, hit.ov_hi),
             write_sites: hit.write_sites.into_iter().collect(),
             downstream_readers: hit.readers.into_iter().collect(),
