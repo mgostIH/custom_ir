@@ -13,10 +13,17 @@ pub(super) fn validity(reg: RegId) -> Option<RegId> {
 
 fn boolean(value: bool) -> Bits { Bits::from_u64(Width::B1, u64::from(value)) }
 
+fn fresh(next: &mut u64) -> Result<ValueId, &'static str> {
+    let id = u32::try_from(*next).map_err(|_| "no fresh SSA ID for x86 status guard")?;
+    *next += 1;
+    Ok(ValueId(id))
+}
+
 /// The lifter exposes undefined status bits as direct extracts from a host input.
 /// Replace that input only when none of its values can escape a status write.
-/// More complicated undefined expressions remain a fail-closed sandbox event.
-fn isolated_flags(unit: &mut Lifted, next: &mut u32) -> Option<(BTreeSet<ValueId>, BTreeMap<ValueId, Operand>)> {
+/// An unsupported expression must not make any undefined write look valid.
+fn isolated_flags(unit: &mut Lifted, next: &mut u64) -> Result<(BTreeSet<ValueId>, BTreeMap<ValueId, Operand>), &'static str> {
+    const UNSUPPORTED: &str = "unsupported propagation of undefined x86 status";
     let insts = || unit.function.blocks.iter().flat_map(|b| &b.insts);
     let roots: BTreeSet<_> = insts().filter(|i| i.op == Op::ReadInput(UNDEFINED_FLAGS, Width::B16))
         .flat_map(|i| i.results.iter().map(|r| r.id)).collect();
@@ -25,7 +32,7 @@ fn isolated_flags(unit: &mut Lifted, next: &mut u32) -> Option<(BTreeSet<ValueId
         let has_root = |arg: &Operand| matches!(arg, Operand::Value(id) if roots.contains(id));
         for inst in insts().filter(|inst| inst.args.iter().any(has_root)) {
             if !matches!((&inst.op, inst.args.as_slice()), (Op::Extract { width: Width::B1, .. }, [Operand::Value(_)])) {
-                return None;
+                return Err(UNSUPPORTED);
             }
             for result in &inst.results { shadows.insert(result.id, Operand::Imm(boolean(false))); }
         }
@@ -34,7 +41,7 @@ fn isolated_flags(unit: &mut Lifted, next: &mut u32) -> Option<(BTreeSet<ValueId
         let mut forwards = BTreeMap::<ValueId, Vec<ValueId>>::new();
         for edge in unit.function.blocks.iter().flat_map(|b| b.term.edges()) {
             for (arg, param) in edge.args.iter().zip(&unit.function.blocks[edge.block.0 as usize].params) {
-                if has_root(arg) { return None; }
+                if has_root(arg) { return Err(UNSUPPORTED); }
                 if param.width == Width::B1 && let Operand::Value(id) = arg {
                     forwards.entry(*id).or_default().push(param.id);
                 }
@@ -44,8 +51,7 @@ fn isolated_flags(unit: &mut Lifted, next: &mut u32) -> Option<(BTreeSet<ValueId
         while let Some(id) = pending.pop() {
             for &param in forwards.get(&id).into_iter().flatten() {
                 if let std::collections::btree_map::Entry::Vacant(slot) = shadows.entry(param) {
-                    slot.insert(Operand::Value(ValueId(*next)));
-                    *next += 1;
+                    slot.insert(Operand::Value(fresh(next)?));
                     pending.push(param);
                 }
             }
@@ -53,7 +59,7 @@ fn isolated_flags(unit: &mut Lifted, next: &mut u32) -> Option<(BTreeSet<ValueId
         let has_bit = |arg: &Operand| matches!(arg, Operand::Value(id) if shadows.contains_key(id));
         for inst in insts().filter(|inst| inst.args.iter().any(has_bit)) {
             if !matches!(inst.op, Op::WriteReg(reg, Width::B1) if validity(reg).is_some()) {
-                return None;
+                return Err(UNSUPPORTED);
             }
         }
         for block in &unit.function.blocks {
@@ -63,7 +69,7 @@ fn isolated_flags(unit: &mut Lifted, next: &mut u32) -> Option<(BTreeSet<ValueId
                 Term::Return(values) => values.iter().any(escapes),
                 Term::Call { context, target, .. } | Term::IndirectJump { context, target } => escapes(context) || escapes(target),
                 Term::Jump(_) | Term::TrapExit(_) => false,
-            } { return None; }
+            } { return Err(UNSUPPORTED); }
         }
         // A joined bit is undefined only on the incoming paths which
         // actually supplied an undefined value.
@@ -82,7 +88,7 @@ fn isolated_flags(unit: &mut Lifted, next: &mut u32) -> Option<(BTreeSet<ValueId
             }
         }
     }
-    Some((roots, shadows))
+    Ok((roots, shadows))
 }
 
 fn status_bit_validity(value: &Operand, shadows: &BTreeMap<ValueId, Operand>) -> Operand {
@@ -93,13 +99,14 @@ fn status_bit_validity(value: &Operand, shadows: &BTreeMap<ValueId, Operand>) ->
 /// A validity shadow survives calls and stop snapshots like a register. The trap
 /// is unimplemented (not infeasible) for symbolic execution as well.
 #[allow(clippy::wildcard_enum_match_arm, reason = "only status register operations and their named undefined input are rewritten")]
-pub(super) fn guard(unit: &mut Lifted) {
-    let is_status = |op: &Op| matches!(op, Op::ReadReg(reg, _) | Op::WriteReg(reg, _) if validity(*reg).is_some());
-    if !unit.function.blocks.iter().flat_map(|b| &b.insts).any(|i| is_status(&i.op)) { return; }
+pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
+    let is_status = |op: &Op| matches!(op, Op::ReadReg(reg, _) | Op::WriteReg(reg, _) if validity(*reg).is_some())
+        || matches!(op, Op::ReadInput(UNDEFINED_FLAGS, Width::B16));
+    if !unit.function.blocks.iter().flat_map(|b| &b.insts).any(|i| is_status(&i.op)) { return Ok(()); }
     let mut next = unit.function.params.iter().chain(unit.function.blocks.iter().flat_map(|b| {
         b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
-    })).map(|r| r.id.0).max().map_or(0, |max| max + 1);
-    let (roots, shadows) = isolated_flags(unit, &mut next).unwrap_or_default();
+    })).map(|r| u64::from(r.id.0) + 1).max().unwrap_or(0);
+    let (roots, shadows) = isolated_flags(unit, &mut next)?;
     let mut source = mem::take(&mut unit.provenance);
     let blocks = &mut unit.function.blocks;
     for ordinal in 0..blocks.len() {
@@ -121,13 +128,19 @@ pub(super) fn guard(unit: &mut Lifted) {
                         inst.op = Op::WriteReg(shadow, Width::B1);
                         inst.args[0] = valid;
                     } else {
+                        // Fuel may expire between any two operations. Hide a
+                        // joined carrier before writing it and publish its
+                        // path-specific validity only after the write.
+                        if matches!(valid, Operand::Value(_)) {
+                            blocks[current.0 as usize].insts.push(Inst { results: Vec::new(),
+                                op: Op::WriteReg(shadow, Width::B1), args: vec![Operand::Imm(boolean(false))] });
+                        }
                         shadow_write = Some(Inst { results: Vec::new(), op: Op::WriteReg(shadow, Width::B1), args: vec![valid] });
                     }
                 }
                 Op::ReadReg(reg, Width::B1) if validity(reg).is_some() => {
                     let shadow = validity(reg).expect("status register");
-                    let valid = Binding { id: ValueId(next), width: Width::B1 };
-                    next += 1;
+                    let valid = Binding { id: fresh(&mut next)?, width: Width::B1 };
                     let after = BlockId(blocks.len() as u32);
                     let trap = BlockId(after.0 + 1);
                     let block = &mut blocks[current.0 as usize];
@@ -155,9 +168,29 @@ pub(super) fn guard(unit: &mut Lifted) {
         if let Some(call) = &mut unit.direct_call && call.block == first { call.block = current; }
         if let Some(call) = &mut unit.computed_call && call.block == first { call.block = current; }
     }
+    Ok(())
 }
 
 pub(super) fn may_be_undefined(body: &ir_core::ast::Function, reg: RegId) -> bool {
     validity(reg).is_some_and(|id| body.blocks.iter().flat_map(|b| &b.insts)
         .any(|i| i.op == Op::WriteReg(id, Width::B1) && !matches!(&i.args[..], [Operand::Imm(bits)] if bits.low_u64() == 1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximum_ssa_id_cannot_wrap_status_bindings() -> Result<(), String> {
+        let body = ir_core::text::parse("fn @status() -> () {
+            entry:
+              %0:bv64 = read_reg[0, bv64]
+              %4294967295:bv1 = read_reg[20, bv1]
+              ret
+        }")?;
+        ir_core::verify::verify(&body)?;
+        let mut unit = Lifted::new(body, Default::default(), 0);
+        assert!(guard(&mut unit).is_err());
+        Ok(())
+    }
 }

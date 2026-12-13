@@ -30,6 +30,7 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
     [--inspect-mem REG[:LEN]]... [--assume-default-mxcsr] [--include-initial-data]
     [--max-steps N] [--format text|json]
     Replay machine L1 with image mappings, stack, call-site provenance and explicit read_input values.
+    Status checks apply to reads present in L1, not dead reads removed before export.
 
 For standalone IR, use name, %name or %N for SSA names or IDs, and N or pN for positions.
 Positions take precedence over bare SSA names. Registers use numeric IDs (N or rN), or
@@ -345,7 +346,7 @@ impl<'a, 'e> Guest<'a, 'e> {
 
     pub(super) fn decode(&self, root: Address, at: Address) -> Result<Option<Lifted>, String> {
         let mut unit = self.decode_machine(root, at)?;
-        if self.x86() && let Some(unit) = &mut unit { status::guard(unit); }
+        if self.x86() && let Some(unit) = &mut unit { status::guard(unit)?; }
         Ok(unit)
     }
 

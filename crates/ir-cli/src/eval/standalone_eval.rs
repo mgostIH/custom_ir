@@ -101,7 +101,7 @@ impl ImageIr<'_> {
         // Validate architectural register IDs before introducing private
         // shadows. Guarding also remaps provenance across split blocks.
         let mut root = Lifted::new(function, provenance, 0);
-        if guest.x86() { status::guard(&mut root); }
+        if guest.x86() { status::guard(&mut root)?; }
         Ok(ResolvedFunction { function: root.function.into(), provenance: root.provenance.into() })
     }
 }
@@ -113,20 +113,28 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
     let mut provenance = Provenance::new();
     let address = |pc| u64::from_str_radix(pc, 16).map(|pc| Address { pc, ..entry }).map_err(|_| "invalid site PC");
     for line in text.lines() {
-        if let Some(line) = line.strip_prefix("// mem-site bb") {
-            let (location, pc) = line.split_once(" 0x").ok_or("invalid mem-site metadata")?;
-            let (block, index) = location.split_once(':').ok_or("invalid mem-site location")?;
-            let block = BlockId(block.parse().map_err(|_| "invalid mem-site block")?);
-            let index: usize = index.parse().map_err(|_| "invalid mem-site index")?;
-            let inst = function.blocks.get(block.0 as usize).and_then(|b| b.insts.get(index));
-            if !matches!(inst.map(|i| &i.op), Some(Op::ReadMem(_) | Op::WriteMem(_))) {
-                return Err("mem-site does not identify a memory operation".into());
-            }
+        if let Some((line, trap)) = line.strip_prefix("// mem-site bb").map(|s| (s, false))
+            .or_else(|| line.strip_prefix("// trap-site bb").map(|s| (s, true)))
+        {
+            let (location, pc) = line.split_once(" 0x").ok_or("invalid diagnostic site metadata")?;
+            let (block, index) = location.split_once(':').map_or((location, None), |(b, n)| (b, Some(n)));
+            let block = BlockId(block.parse().map_err(|_| "invalid diagnostic site block")?);
+            let body = function.blocks.get(block.0 as usize).ok_or("missing diagnostic site block")?;
+            let site = if let Some(index) = index {
+                let index: usize = index.parse().map_err(|_| "invalid diagnostic site index")?;
+                let op = &body.insts.get(index).ok_or("missing diagnostic site instruction")?.op;
+                if !matches!((trap, op), (true, Op::Trap(_)) | (false, Op::ReadMem(_) | Op::WriteMem(_))) {
+                    return Err("diagnostic site does not match the operation".into());
+                }
+                IrSite::Inst(block, index)
+            } else if trap && matches!(body.term, Term::TrapExit(_)) {
+                IrSite::Term(block)
+            } else { return Err("invalid diagnostic terminator site".into()); };
             // Diagnostic attribution only. No instruction bytes or transfer
             // authority are inferred from this comment.
             let point = SourceInst { address: address(pc)?, bytes: Box::default() };
-            if provenance.insert(IrSite::Inst(block, index), [point].into()).is_some() {
-                return Err("duplicate mem-site".into());
+            if provenance.insert(site, [point].into()).is_some() {
+                return Err("duplicate diagnostic site".into());
             }
             continue;
         }
@@ -153,13 +161,14 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
             // empty return with identical source. Reconstruct only that pair.
             let next = &function.blocks[continuation.block.0 as usize];
             let bundle = unit.provenance.get(&IrSite::Term(BlockId(0))).ok_or("missing tail provenance")?;
-            let target = bundle.last().filter(|s| s.address == at).and_then(arch_x86::direct_jump_target);
-            if target.is_none() || target != ir_analysis::extract::destination(term)
+            let target = ir_analysis::extract::destination(term);
+            if !bundle.last().zip(target).is_some_and(|(s, target)| s.address == at && arch_x86::matches_tail_jump(s, target))
+                || !unit.function.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. }))
                 || !next.params.is_empty() || !next.insts.is_empty() || !matches!(&next.term, Term::Return(v) if v.is_empty())
             {
                 return Err("call-site PC is neither a machine call nor a matching tail jump".into());
             }
-            if provenance.insert(IrSite::Term(continuation.block), bundle.clone()).is_some() {
+            if provenance.entry(IrSite::Term(continuation.block)).or_insert_with(|| bundle.clone()) != bundle {
                 return Err("ambiguous tail continuation".into());
             }
             bundle

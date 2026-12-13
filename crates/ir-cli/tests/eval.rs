@@ -87,6 +87,32 @@ fn joined_status_keeps_path_specific_validity_across_inline_blocks() {
     let undefined = replay("rdi=0");
     assert_eq!(undefined["verdict"]["kind"], "Trapped", "{undefined}");
     assert!(undefined["final_regs"]["zf"].is_null());
+
+    // At eight steps we have reached the join. Stopping between the
+    // shadow and carrier writes must never expose the undefined zero.
+    for (fuel, zf) in [("8", json!("0x1")), ("9", Value::Null), ("10", Value::Null)] {
+        let stopped = fixture.checked(&["--entry","0x401370","--ir",text(&path),"--reg","rdi=0",
+            "--reg","zf=1","--input","0=0","--max-steps",fuel]);
+        assert_eq!(stopped["verdict"]["kind"], "StepLimit", "{stopped}");
+        assert_eq!(stopped["final_regs"]["zf"], zf, "{stopped}");
+    }
+}
+
+#[test]
+fn unsupported_status_expression_cannot_disable_validity_checks() {
+    let fixture = Fixture::new(false);
+    let path = fixture.dir.join("unsupported.ir");
+    fs::write(&path, "fn @status() -> () {
+        entry:
+          %flags:bv16 = read_input[0, bv16]
+          %undefined:bv1 = extract[6, bv1] %flags
+          %extra:bv1 = xor %undefined, 1:bv1
+          write_reg[20, bv1] %undefined
+          %zf:bv1 = read_reg[20, bv1]
+          ret
+    }").expect("inline status expression");
+    let result = fixture.eval(&["--entry","0x401370","--ir",text(&path),"--input","0=0"]);
+    assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains("undefined x86 status"));
 }
 
 #[test]
@@ -198,6 +224,83 @@ fn exported_tail_call_reuses_the_callers_return_boundary() {
     fs::write(&fixture.elf, bytes).expect("other tail");
     let run = fixture.eval(&["--entry","0x401370","--ir",text(&path)]);
     assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("matching tail jump"));
+}
+
+#[test]
+fn replay_accepts_shared_tail_continuations_only_for_identical_sources() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    // Two distinct jumps to the same entry.
+    bytes[0x1370..0x137a].copy_from_slice(&[0xe9,0x0b,0xfe,0xff,0xff,0xe9,0x06,0xfe,0xff,0xff]);
+    fs::write(&fixture.elf, bytes).expect("tail sites");
+    let path = fixture.dir.join("shared.ir");
+    let root = "// call-site bb1 0x401370
+fn @root() -> () {
+    bb0:
+      %x:bv64 = read_reg[7, bv64]
+      %zero:bv1 = eq %x, 0:bv64
+      br_if %zero, bb1, bb2
+    bb1:
+      call 0:bv32, 0x401180:bv64, bb3
+    bb2:
+      call 0:bv32, 0x401180:bv64, bb3
+    bb3:
+      ret
+}";
+    fs::write(&path, format!("// call-site bb2 0x401370\n{root}")).expect("memoized tail");
+    for (input, value) in [("rdi=0", "0x0"), ("rdi=42", "0x2a")] {
+        let result = fixture.checked(&["--entry","0x401370","--ir",text(&path),"--reg",input]);
+        assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
+        assert_eq!(result["final_regs"]["rax"], value);
+    }
+    fs::write(&path, format!("// call-site bb2 0x401375\n{root}")).expect("conflicting sites");
+    let run = fixture.eval(&["--entry","0x401370","--ir",text(&path),"--reg","rdi=42"]);
+    assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("ambiguous tail continuation"));
+}
+
+#[test]
+fn exported_conditional_and_computed_tails_preserve_the_return_boundary() {
+    for code in [
+        &[0x85,0xff,0x0f,0x85,0x08,0xfe,0xff,0xff,0xb8,7,0,0,0,0xc3][..], // test edi,edi; jne 401180; return 7
+        &[0xb8,0x80,0x11,0x40,0,0xff,0xe0], // mov eax,401180; jmp rax
+        &[0xff,0x25,0xca,0x0c,0,0], // jmp [402040]
+    ] {
+        let fixture = Fixture::new(false);
+        let mut bytes = fixture::image();
+        bytes[0x1370..0x1370+code.len()].copy_from_slice(code);
+        bytes[0x2040..0x2048].copy_from_slice(&0x401180u64.to_le_bytes());
+        fs::write(&fixture.elf, bytes).expect("tail image");
+        let path = export(&fixture, "0x401370");
+        let ir = fs::read_to_string(&path).expect("exported tail");
+        assert!(ir.contains("call 0:bv32"), "{ir}");
+        let args = ["--entry","0x401370","--reg","rdi=79"];
+        let native = fixture.checked(&args);
+        let inline = fixture.checked(&[&args[..], &["--ir",text(&path)]].concat());
+        assert_eq!(inline["verdict"]["kind"], "Returned", "{inline}");
+        assert_eq!(inline["final_regs"]["rax"], "0x4f");
+        assert_eq!(inline["final_regs"]["rsp"], native["final_regs"]["rsp"]);
+    }
+}
+
+#[test]
+fn trap_operation_and_terminator_retain_the_instruction_pc() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    bytes[0x1370..0x1373].copy_from_slice(&[0x90,0x0f,0x0b]); // nop; ud2
+    fs::write(&fixture.elf, bytes).expect("trap image");
+    let path = export(&fixture, "0x401370");
+    let native = fixture.checked(&["--entry","0x401370"]);
+    assert_eq!(native["verdict"]["kind"], "Trapped");
+    assert_eq!(native["verdict"]["pc"], json!([0, 0x401371]));
+    let replay = || fixture.checked(&["--entry","0x401370","--ir",text(&path)]);
+    assert_eq!(replay()["verdict"], native["verdict"]);
+    // A trap event stops execution before its paired exit. Exercise the
+    // exit independently as well, including its exported source location.
+    let ir = fs::read_to_string(&path).expect("exported trap");
+    let exit_only = ir.lines().filter(|line| !line.trim_start().starts_with("trap[")
+        && !(line.starts_with("// trap-site bb") && line.contains(':'))).collect::<Vec<_>>().join("\n");
+    fs::write(&path, exit_only).expect("trap terminator");
+    assert_eq!(replay()["verdict"], native["verdict"]);
 }
 
 #[test]

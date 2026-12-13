@@ -48,16 +48,18 @@ pub(crate) fn without_analysis(out: &mut impl Write, prepared: &PreparedModule<'
 pub(crate) fn replay_sites(out: &mut impl Write, body: &Function, provenance: &Provenance) -> std::io::Result<()> {
     for (i, block) in body.blocks.iter().enumerate() {
         for (index, inst) in block.insts.iter().enumerate() {
-            if matches!(inst.op, ir_core::ast::Op::ReadMem(_) | ir_core::ast::Op::WriteMem(_))
-                && let Some(at) = provenance.get(&Site::Inst(BlockId(i as u32), index)).and_then(|b| b.first())
-            {
-                writeln!(out, "// mem-site bb{i}:{index} {:#x}", at.address.pc)?;
+            let kind = if matches!(inst.op, ir_core::ast::Op::ReadMem(_) | ir_core::ast::Op::WriteMem(_)) { "mem" }
+                else if matches!(inst.op, ir_core::ast::Op::Trap(_)) { "trap" }
+                else { continue };
+            if let Some(at) = provenance.get(&Site::Inst(BlockId(i as u32), index)).and_then(|b| b.first()) {
+                writeln!(out, "// {kind}-site bb{i}:{index} {:#x}", at.address.pc)?;
             }
         }
-        if matches!(block.term, Term::Call { .. })
-            && let Some(at) = provenance.get(&Site::Term(BlockId(i as u32))).and_then(|b| b.last())
-        {
+        let Some(bundle) = provenance.get(&Site::Term(BlockId(i as u32))) else { continue };
+        if matches!(block.term, Term::Call { .. }) && let Some(at) = bundle.last() {
             writeln!(out, "// call-site bb{i} {:#x}", at.address.pc)?;
+        } else if matches!(block.term, Term::TrapExit(_)) && let Some(at) = bundle.first() {
+            writeln!(out, "// trap-site bb{i} {:#x}", at.address.pc)?;
         }
     }
     Ok(())
