@@ -49,7 +49,7 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-js
                      --slice-only: non-executable L1 excerpt; requires --format brief and --slice (no match: no L1 body).\n\
                      --summary-only: brief evidence and function headers without L1 blocks; not with --slice-only.\n\
                      --slice-to SPEC | --slice-from SPEC: one root, text or json; see inspect --help for selectors.\n\
-                     --specialize [REG=VAL] [--probe]: verified residual L1, text|ir|pseudo|ir-json.\n\
+                     --specialize [REG=VAL] [--closed-image] [--probe]: verified residual L1, text|ir|pseudo|ir-json.\n\
                      Indexing follows entries and reachable code in the mapped boot payload only; it does not scan the ROM.";
 
 /// The full `custom-ir n64` usage, including the shared index flags.
@@ -287,6 +287,9 @@ fn inspect(
 ) -> Result<(), Box<dyn Error>> {
     let entry = roots[0];
     let transform = output.direction_slice.is_some() || output.specialize.enabled();
+    if output.specialize.closed_image && scan.project.is_some() {
+        return Err("--closed-image does not admit project memory or body replacements".into());
+    }
     let indexed_roots = output.root_only && scan.index.is_some() || transform;
     let limits = crate::inspect::root_limits(limits, roots, indexed_roots);
     let mut decode = decode;
@@ -366,7 +369,7 @@ fn inspect(
             lifter: &arch_mips::Vr4300, abi: &O32, discovery: &d, names, reg_names: &dossier::reg_name,
             frame, limits, aligned_loads: output.aligned, verbose: output.verbose,
             assume_default_mxcsr: ir_index::MxcsrAssumption::Checked,
-            smt_prune: output.smt_prune,
+            strict: output.strict, smt_prune: output.smt_prune,
         }, &mut |_, _| None)?);
     }
     let support=if indexed_roots { Default::default() } else { ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
@@ -536,6 +539,7 @@ pub fn run(
                     specialize.add(&args.next().and_then(|v| v.into_string().ok()).ok_or("expected REG=VAL")?)?;
                 }
             }
+            Some("--closed-image") => specialize.closed_image = true,
             Some("--probe") => specialize.probe = true,
             Some("--saturate") if !specialize.saturate => specialize.saturate = true,
             Some("--include-initial-data") => return Err("--include-initial-data requires ELF or PE specialization".into()),

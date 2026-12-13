@@ -17,7 +17,7 @@ mod control;
 mod facts;
 mod forward;
 mod leaf;
-use facts::{Fact, Scope, State};
+use facts::{Fact, Frame, Scope, State};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -87,7 +87,7 @@ pub type ResolveLeaf<'a> = dyn FnMut(BlockId, Address) -> Option<Leaf> + 'a;
 
 #[derive(Default)]
 pub struct Closed<'a> {
-    /// Only 64-bit entry pointers are tracked. Does not imply alignment.
+    /// Track native 32- or 64-bit entry pointers without assuming alignment.
     pub stack_pointer: Option<RegId>,
     /// Permanently mapped, immutable, fault-free byte RAM, without observable
     /// read callbacks. Never include initial writable data here.
@@ -96,6 +96,20 @@ pub struct Closed<'a> {
     /// Integer and FP result banks checked for opaque values on each
     /// machine return. Neither bank may hold opaque tokens at entry.
     pub result_regs: [&'a [RegId]; 2],
+    /// Additional machine call premises. Absent for generic L1.
+    pub leaf_abi: Option<LeafAbi<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct LeafAbi<'a> {
+    /// [entry SP - bytes, entry SP) is nonwrapping and disjoint from the image.
+    pub private_bytes: u64,
+    /// At root entry these registers cannot carry opaque save/restore tokens.
+    pub arguments: &'a [RegId],
+    /// Partial reads of an opaque spill fault, never produce a narrower token.
+    pub min_token_width: Width,
+    /// Reserved validity source handled identically in root and leaf replay.
+    pub status_input: (u32, Width),
 }
 
 struct Policy<'a, 'i, 'r> {
@@ -122,7 +136,13 @@ fn specialize_impl<'i>(
     budget: Budget, policy: Policy<'_, 'i, '_>,
 ) -> Result<Residual, String> {
     verify(f)?;
+    let mut stack_width = None;
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Op::ReadReg(reg, width) | Op::WriteReg(reg, width) = inst.op
+            && Some(reg) == policy.closed.stack_pointer && matches!(width, Width::B32 | Width::B64)
+        {
+            stack_width = Some(width);
+        }
         if let Op::ReadReg(reg, width) | Op::WriteReg(reg, width) = inst.op
             && bindings.get(&reg).is_some_and(|bits| bits.width() != width)
         {
@@ -137,8 +157,20 @@ fn specialize_impl<'i>(
     };
     let Some(live) = live_ins(f, &mut steps) else { return Ok(unchanged()) };
     let mut initial = State { image: !image.is_empty(), ..Default::default() };
-    if let Some(sp) = policy.closed.stack_pointer { initial.regs.insert(sp, Fact::Frame(0)); }
+    if let Some(abi) = policy.closed.leaf_abi {
+        initial.regs.extend(abi.arguments.iter().map(|&reg| (reg, Fact::Defined)));
+    }
     initial.regs.extend(bindings.iter().map(|(&reg, bits)| (reg, Fact::Constant(bits.clone()))));
+    if let Some((sp, width)) = policy.closed.stack_pointer.zip(stack_width) {
+        // Preserve the frame identity across calls, even when the caller
+        // supplied a concrete stack address. Use its bits for alignment tests.
+        if policy.closed.leaf_abi.is_some() && let Some(base) = bindings.get(&sp) {
+            initial.low = (width.bits(), base.low_u64());
+        }
+        if policy.closed.leaf_abi.is_some() || !bindings.contains_key(&sp) {
+            initial.regs.insert(sp, Fact::Frame(Frame::entry(width)));
+        }
+    }
     let caller_copies = if policy.closed.inline_leaves {
         leaf::copied_results(f, policy.closed.result_regs)
     } else { Default::default() };
@@ -371,7 +403,7 @@ impl Builder<'_, '_, '_> {
         if let Some(s) = state {
             if !op.is_total_pure() {
                 if let Op::ReadMem(access) = op && let Some(addr) = imm(&args[0])
-                    && addr.width() == Width::B64
+                    && matches!(addr.width(), Width::B32 | Width::B64)
                     && let Some(bits) = self.policy.closed.immutable.as_ref().and_then(|m| m.read(addr.low_u64(), *access))
                 {
                     scope.vars.insert(inst.results[0].id, Operand::Imm(bits));
@@ -379,15 +411,16 @@ impl Builder<'_, '_, '_> {
                     self.stats.pruned_reads += 1;
                     return Ok(None);
                 }
-                replace = s.event(op, scope, &args, self.image, self.policy.memory, self.policy.resolve.is_some());
-                self.stats.folded_reads += usize::from(matches!(op, Op::ReadMem(_)) && replace.is_some());
+                replace = s.event(op, scope, &args, self.image, &self.policy);
+                self.stats.folded_reads += usize::from(matches!(op, Op::ReadMem(_)) && matches!(replace, Some(Fact::Constant(_))));
             } else if matches!(op, Op::Select) && let Some(test) = imm(&args[0]) {
                 scope.vars.insert(inst.results[0].id, args[if test.low_u64() == 0 { 2 } else { 1 }].clone());
                 return Ok(None);
             } else if let Op::Extract { lo: 0, width } = op && width.bits() <= s.low.0
                 && let Some(offset) = scope.frame(&args[0])
+                && width.bits() <= offset.low_bits()
             {
-                scope.vars.insert(inst.results[0].id, Operand::Imm(Bits::from_u64(*width, offset.wrapping_add(s.low.1))));
+                scope.vars.insert(inst.results[0].id, Operand::Imm(Bits::from_u64(*width, offset.offset.wrapping_add(s.low.1))));
                 return Ok(None);
             } else if let Some(offset) = scope.relative(op, &args) {
                 replace = Some(Fact::Frame(offset));

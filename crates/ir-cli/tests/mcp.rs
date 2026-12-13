@@ -1702,6 +1702,13 @@ fn slice_and_specialize_match_cli_without_reopening_the_image() {
             "include_initial_data":true,"assume_default_mxcsr":true,"verbose":format == "pseudo"}), false);
         assert_tool_bytes(&tool, &cli);
     }
+    let strict = cli_output(&["inspect","--elf",elf,"--symbol","masked_result",
+        "--specialize","--format","pseudo","--pseudo-strict"]);
+    assert!(strict.contains("write_reg[zf, bv1]") && strict.contains("memory=PreciseFaults"), "{strict}");
+    let tool = mcp.tool("specialize_function", json!({"target":"masked_result","format":"pseudo","strict":true}), false);
+    assert_tool_bytes(&tool, &strict);
+    let compact = cli_output(&["inspect","--elf",elf,"--symbol","masked_result","--specialize","--format","pseudo"]);
+    assert!(!compact.contains("zf:bv1") && compact.contains("return "), "{compact}");
     for format in ["ir", "pseudo", "ir-json"] {
         let cli = cli_output(&["inspect","--elf",elf,"--function","inline_decode","--specialize",
             "--closed-image","--inline-leaves","--probe","--format",format]);
@@ -1987,6 +1994,9 @@ fn startup_console_images_match_native_slice_and_specialize() {
         let binding = format!("{reg}=12");
         let spec = cli_output(&[&cli[..], &["--entry",entry,"--specialize",&binding,"--format","ir-json"]].concat());
         assert_tool_bytes(&mcp.tool("specialize_function", json!({"target":entry,"regs":{(reg):12},"format":"ir-json"}), false), &spec);
+        let closed = cli_output(&[&cli[..], &["--entry",entry,"--specialize",&binding,"--closed-image","--format","ir"]].concat());
+        assert_tool_bytes(&mcp.tool("specialize_function", json!({"target":entry,"regs":{(reg):12},
+            "closed_image":true,"format":"ir"}), false), &closed);
         mcp.finish();
     }
 }

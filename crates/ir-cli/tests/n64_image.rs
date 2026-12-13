@@ -219,3 +219,38 @@ fn inspect_n64_backward_return_includes_delay_slot_result_write() -> Result<(), 
         (&serde_json::json!("n64"), &serde_json::json!("mips"), &serde_json::json!("o32")));
     Ok(())
 }
+
+#[test]
+fn closed_boot_payload_specializes_big_endian_load_and_replays() -> Result<(), Box<dyn std::error::Error>> {
+    let mut image = rom(HEADER_PC, BOOT + 36);
+    // Save ra in t0, load the word in the call delay slot, then return
+    // via t0. The leaf increments v0 before resuming at the caller's jr.
+    for (i, code) in [0x03e0_4021, JAL + 1, 0x8c82_0000, 0x0100_0008, 0,
+        0x2442_0001, 0x03e0_0008, 0, 0x1234_5678].into_iter().enumerate()
+    {
+        word(&mut image, BOOT + i * 4, code);
+    }
+    let path = std::env::temp_dir().join(format!("n64-closed-{}.z64", std::process::id()));
+    let ir = path.with_extension("ir");
+    std::fs::write(&path, image)?;
+    let file = path.to_str().ok_or("ROM path")?;
+    let run = |args: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(args).output();
+    let result = run(&["n64","--n64",file,"--immutable-boot-payload","--closed-image",
+        "--specialize","$a0=0xffffffff80004220","--format","ir"])?;
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("pruned_reads=1"));
+    std::fs::write(&ir, result.stdout)?;
+    let args = ["eval","--n64",file,"--entry","0x80004200","--reg","a0=0xffffffff80004220","--include-initial-data","--format","json"];
+    let native = run(&args)?;
+    let replay = run(&[&args[..], &["--ir",ir.to_str().ok_or("IR path")?]].concat())?;
+    std::fs::remove_file(ir)?;
+    std::fs::remove_file(path)?;
+    assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
+    let native: serde_json::Value = serde_json::from_slice(&native.stdout)?;
+    let replay: serde_json::Value = serde_json::from_slice(&replay.stdout)?;
+    assert_eq!(native["verdict"]["kind"], "Returned", "{native}");
+    assert_eq!(native["final_regs"]["$v0"], "0x12345679");
+    assert_eq!(replay["verdict"], native["verdict"]);
+    assert_eq!(replay["final_regs"], native["final_regs"]);
+    Ok(())
+}

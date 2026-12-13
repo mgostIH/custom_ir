@@ -302,7 +302,7 @@ fn report_discovery(
             abi, discovery: discovered, names: Some(names), reg_names: target.reg_names(), frame, limits: options.limits,
             aligned_loads: aligned && matches!(target, Target::Gba), verbose: options.verbose,
             assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
-            smt_prune: options.smt_prune,
+            strict: options.pseudo_strict, smt_prune: options.smt_prune,
         }, &mut resolve);
     }
     let bound = options.bound.as_ref();

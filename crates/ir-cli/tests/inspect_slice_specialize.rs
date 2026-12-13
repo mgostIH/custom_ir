@@ -115,7 +115,6 @@ fn conflicting_or_malformed_cli_requests_fail_closed() -> Result<(), Box<dyn std
         (&["--specialize", "rdi=0b1"], "invalid --specialize binding"),
         (&["--specialize", "rdi=18446744073709551616"], "does not fit"),
         (&["--specialize", "rdi=3", "--specialize", "rdi=4"], "conflicting --specialize bindings"),
-        (&["--specialize", "rdi=3", "--pseudo-strict", "--format", "pseudo"], "cannot be combined"),
         (&["--slice-to", "return", "--include-initial-data"], "requires --specialize"),
     ];
     for (suffix, message) in suffixes {
@@ -455,5 +454,39 @@ fn closed_image_prunes_only_permanent_reads_and_keeps_leaf_fault_pc() -> Result<
     let result: Value = serde_json::from_slice(&stdout(&replay))?;
     assert_eq!(result["verdict"], original["verdict"]);
     assert_eq!(result["final_regs"], original["final_regs"]);
+    Ok(())
+}
+
+#[test]
+fn private_frame_leaf_retains_dynamic_data_and_first_fault() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("frame-leaf")?;
+    // sub rsp,24; mov [rsp],rdi; mov rdi,rsp; call leaf; add rsp,24; ret
+    let path = synthetic_elf(&scratch, &[
+        0x48,0x83,0xec,0x18, 0x48,0x89,0x3c,0x24, 0x48,0x89,0xe7,
+        0xe8,0xd0,0xfd,0xff,0xff, 0x48,0x83,0xc4,0x18,0xc3,
+    ], &[])?;
+    let mut bytes = fs::read(&path)?;
+    // mov rdx,[rdi]; mov eax,[rdx]; xor eax,7; mov [rdi+8],eax; ret
+    bytes[0x1150..0x115c].copy_from_slice(&[0x48,0x8b,0x17,0x8b,0x02,0x83,0xf0,7,0x89,0x47,8,0xc3]);
+    fs::write(&path, &bytes)?;
+    let elf = path.to_str().ok_or("ELF path")?;
+    let args = ["inspect","--elf",elf,"--entry","401370","--specialize","--closed-image","--inline-leaves","--format","ir"];
+    let ir = scratch.0.join("frame.ir");
+    let residual = stdout(&args);
+    assert!(String::from_utf8_lossy(&residual).contains("inlined_calls=1"));
+    fs::write(&ir, residual)?;
+    for (flag, arg, kind) in [("--buf-hex", "rdi=2a000000", "Returned"), ("--reg", "rdi=0x900000", "UnmappedRead")] {
+        let run = ["eval","--elf",elf,"--entry","0x401370",flag,arg,"--format","json"];
+        let native: Value = serde_json::from_slice(&stdout(&run))?;
+        let replay: Value = serde_json::from_slice(&stdout(&[&run[..], &["--ir",ir.to_str().ok_or("IR path")?]].concat()))?;
+        assert_eq!(native["verdict"]["kind"], kind);
+        assert_eq!(replay["verdict"], native["verdict"]);
+        assert_eq!(replay["final_regs"], native["final_regs"]);
+        if kind == "UnmappedRead" { assert_eq!(replay["verdict"]["pc"], serde_json::json!([0, 0x401153])); }
+    }
+    // A write straddling the upper edge is not a private-frame access.
+    bytes[0x115a] = 22;
+    fs::write(&path, bytes)?;
+    assert!(String::from_utf8_lossy(&stdout(&args)).contains("inlined_calls=0"));
     Ok(())
 }

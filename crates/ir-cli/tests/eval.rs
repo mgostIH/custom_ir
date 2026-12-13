@@ -754,6 +754,35 @@ fn thumb_eval_preserves_opaque_callee_saved_spills_but_rejects_data_use() {
 }
 
 #[test]
+fn thumb_rom_load_and_paired_call_replay_from_the_first_halfword() {
+    let fixture = Fixture::new(false);
+    let rom = fixture.dir.join("paired.gba");
+    let ir = fixture.dir.join("paired.ir");
+    let mut image = vec![0; 0x100];
+    // push {r4,lr}; ldr r0,[r0]; bl +8; pop {r4,pc}; ...; adds r0,#1; bx lr
+    image.extend([0xb510u16,0x6800,0xf000,0xf804,0xbd10,0,0,0,0x3001,0x4770,0x5678,0x1234]
+        .into_iter().flat_map(u16::to_le_bytes));
+    fs::write(&rom, image).expect("cartridge");
+    let residual = fixture::invoke(&["inspect","--rom",text(&rom),"--thumb","--entry","08000100",
+        "--specialize","r0=0x08000114","--closed-image","--format","ir"]);
+    assert!(residual.status.success(), "{}", String::from_utf8_lossy(&residual.stderr));
+    assert!(String::from_utf8_lossy(&residual.stdout).contains("pruned_reads=1"));
+    fs::write(&ir, residual.stdout).expect("specialized IR");
+    let run = |extra: &[&str]| {
+        let args = ["eval","--real",text(&rom),"--entry","0x08000101","--reg","r0=0x08000114","--format","json"];
+        let result = fixture::invoke(&[&args[..], extra].concat());
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        serde_json::from_slice::<Value>(&result.stdout).expect("verdict")
+    };
+    let native = run(&[]);
+    let replay = run(&["--ir", text(&ir)]);
+    assert_eq!(native["verdict"]["kind"], "Returned", "{native}");
+    assert_eq!(native["final_regs"]["r0"], "0x12345679");
+    assert_eq!(replay["verdict"], native["verdict"]);
+    assert_eq!(replay["final_regs"], native["final_regs"]);
+}
+
+#[test]
 fn inspecting_thumb_sp_reports_opaque_spill_omissions_in_json_and_text() {
     let fixture = Fixture::new(false);
     let rom = fixture.dir.join("inspect-spill.gba");

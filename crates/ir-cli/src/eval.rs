@@ -25,7 +25,7 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
   or: custom-ir eval --ir FILE.ir [--abi o32|aapcs|sysv|win64]
     [--arg NAME=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--inspect-mem REG[:LEN]]... [--max-steps N] [--format text|json]
-  or: custom-ir eval --ir FILE.ir (--elf|--pe) PATH [--base HEX] --entry TARGET
+  or: custom-ir eval --ir FILE.ir (--elf|--pe|--real|--n64) PATH [--base HEX] --entry TARGET
     [--input ID=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--inspect-mem REG[:LEN]]... [--assume-default-mxcsr] [--include-initial-data]
     [--max-steps N] [--format text|json]
@@ -1481,7 +1481,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         {
             return Err("image-backed --ir requires ordinary single-entry replay options".into());
         }
-        let image = image.load()?.ok_or("image-backed --ir requires ELF or PE")?;
+        let image = image.load()?.ok_or("image-backed --ir requires a guest image")?;
         let data = ir_core::io::read_file(path.as_ref(), crate::standalone::MAX_INLINE_IR_BYTES)
             .map_err(|e| e.to_string())?;
         let text = std::str::from_utf8(&data).map_err(|e| e.to_string())?;

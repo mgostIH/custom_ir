@@ -83,7 +83,8 @@ pub(crate) fn replay_sites(out: &mut impl Write, body: &Function, provenance: &P
             }
         }
         let Some(bundle) = provenance.get(&Site::Term(BlockId(i as u32))) else { continue };
-        if matches!(block.term, Term::Call { .. }) && let Some(at) = bundle.last() {
+        // A paired call must be decoded from its first instruction.
+        if matches!(block.term, Term::Call { .. }) && let Some(at) = bundle.first() {
             writeln!(out, "// call-site bb{i} {:#x}", at.address.pc)?;
         } else if let Some(kind) = diagnostic_term(&block.term) && let Some(at) = bundle.first() {
             writeln!(out, "// {kind}-site bb{i} {:#x}", at.address.pc)?;

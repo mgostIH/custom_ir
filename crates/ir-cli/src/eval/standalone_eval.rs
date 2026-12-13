@@ -70,7 +70,6 @@ pub(super) struct ImageIr<'a> {
 
 pub(super) fn image_eval(image: &Image, text: &str, inputs: BTreeMap<u32, Literal>, opts: SingleOptions) -> Result<Value, String> {
     opts.validate()?;
-    if !matches!(image, Image::Elf(_) | Image::Pe(_)) { return Err("image-backed IR requires ELF or PE".into()); }
     if inputs.len() > MAX_REGS { return Err("too many read_input bindings".into()); }
     single_with_allocator(image, None, &opts, Allocator::default(), None, Some(ImageIr { text, inputs }))
 }
@@ -151,19 +150,32 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
         let call = unit.direct_call.map(|c| (c.block, c.resume)).or_else(|| unit.computed_call.map(|c| (c.block, c.resume)));
         let bundle = if let Some((site, resume)) = call {
             let bundle = unit.provenance.get(&IrSite::Term(site)).ok_or("missing machine call provenance")?;
-            if !bundle.last().is_some_and(|s| s.address == at && !s.bytes.is_empty() && resume.context == at.context
-                && at.pc.checked_add(s.bytes.len() as u64) == Some(resume.pc))
+            // Paired instructions already carry a multi-part bundle. A
+            // delayed transfer labels slot effects separately, so include
+            // their decoded source in the fallthrough witness as well.
+            let parts = if matches!(guest.image, Image::N64 { .. }) {
+                let [branch] = bundle.as_ref() else { return Err("invalid delayed call bundle".into()) };
+                let slot = at.pc.checked_add(4).ok_or("call-site offset overflows")?;
+                let point = unit.provenance.values().flat_map(|b| b.iter())
+                    .find(|s| s.address == Address { pc: slot, ..at }).ok_or("missing decoded delay slot")?;
+                [branch.clone(), point.clone()].into()
+            } else { bundle.clone() };
+            if resume.context != at.context || at.pc.checked_add(unit.len as u64) != Some(resume.pc)
+                || parts.iter().try_fold(at, |pc, s| {
+                    if pc != s.address || s.bytes.is_empty() { return None; }
+                    Some(Address { pc: pc.pc.checked_add(s.bytes.len() as u64)?, ..pc })
+                }) != Some(resume)
             {
                 return Err("call-site fallthrough differs from decoded resume".into());
             }
-            bundle
+            parts
         } else {
             // Discovery links an eligible jump as a call and a synthetic
             // empty return with identical source. Reconstruct only that pair.
             let next = &function.blocks[continuation.block.0 as usize];
             let bundle = unit.provenance.get(&IrSite::Term(BlockId(0))).ok_or("missing tail provenance")?;
             let target = ir_analysis::extract::destination(term);
-            if !bundle.last().zip(target).is_some_and(|(s, target)| s.address == at && arch_x86::matches_tail_jump(s, target))
+            if !guest.x86() || !bundle.last().zip(target).is_some_and(|(s, target)| s.address == at && arch_x86::matches_tail_jump(s, target))
                 || !unit.function.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. }))
                 || !next.params.is_empty() || !next.insts.is_empty() || !matches!(&next.term, Term::Return(v) if v.is_empty())
             {
@@ -172,9 +184,9 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
             if provenance.entry(IrSite::Term(continuation.block)).or_insert_with(|| bundle.clone()) != bundle {
                 return Err("ambiguous tail continuation".into());
             }
-            bundle
+            bundle.clone()
         };
-        provenance.insert(IrSite::Term(block), bundle.clone());
+        provenance.insert(IrSite::Term(block), bundle);
     }
     if function.blocks.iter().enumerate().any(|(i, b)| matches!(b.term, Term::Call { .. })
         && !provenance.contains_key(&IrSite::Term(BlockId(i as u32))))

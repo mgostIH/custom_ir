@@ -190,8 +190,8 @@ fn canonical_domain_guards_access_endpoints_stores_and_near_targets() -> Result<
 }
 
 #[test]
-fn concrete_image_replay_cannot_publish_an_invalid_target_or_access() -> Result<(), String> {
-    // The symbolic image may choose any byte; the actual one forces bit 47.
+fn exact_image_excludes_noncanonical_paths_from_comparison() -> Result<(), String> {
+    // The true byte forces bit 47. Only the skip path is in the domain.
     let ranges = [(0x4000, &[1_u8; 4096][..])];
     let image = ir_passes::ReadOnlyImage::new(&ranges)?;
     let c = Contract { canonical_48: true, sides: [Side::default(), Side { image: (&image).into(), ..Side::default() }],
@@ -209,7 +209,7 @@ fn concrete_image_replay_cannot_publish_an_invalid_target_or_access() -> Result<
             skip: ret 0:bv8
         }}");
         let result = run("fn @g(%p:bv64) -> bv8 { entry: ret 0:bv8 }", &right, &c)?;
-        assert!(matches!(result, Verdict::Unknown { kind: "replay", ref reason } if reason.contains("noncanonical")), "{result:?}");
+        assert!(matches!(result, Verdict::Equivalent(_)), "{result:?}");
     }
     Ok(())
 }
@@ -266,7 +266,7 @@ fn large_immutable_image_cannot_certify_vacuous_canonical_domain() -> Result<(),
     }";
     let vacuous_step = run(vacuous_loop, vacuous_loop, &c_ones)?;
     assert!(
-        matches!(vacuous_step, Verdict::Unknown { kind: "loop", ref reason } if reason.contains("cannot confirm concrete canonical step")),
+        matches!(vacuous_step, Verdict::Unknown { kind: "loop", ref reason } if reason.contains("empty paired step domain")),
         "{vacuous_step:?}"
     );
 
@@ -315,7 +315,7 @@ fn large_immutable_image_cannot_certify_vacuous_canonical_domain() -> Result<(),
     };
     assert!(matches!(run(overlay_loop, overlay_loop, &c_overlay)?, Verdict::Equivalent(Proof::Lockstep { .. })));
 
-    // A valid 257-byte span ending at u64::MAX must not overflow when encoding large_overlap.
+    // A valid 257-byte span ending at u64::MAX must not overflow.
     let top = [(u64::MAX - 256, &[0_u8; 257][..])];
     let img_top = ir_passes::ReadOnlyImage::new(&top)?;
     let c_top = Contract {
@@ -327,5 +327,39 @@ fn large_immutable_image_cannot_certify_vacuous_canonical_domain() -> Result<(),
         ..Contract::default()
     };
     assert!(matches!(run(disjoint_loop, disjoint_loop, &c_top)?, Verdict::Equivalent(Proof::Lockstep { .. })));
+    Ok(())
+}
+
+#[test]
+fn symbolic_word_table_matches_arithmetic_until_high_entry_changes() -> Result<(), String> {
+    let direct = "fn @direct(%i:bv32) -> bv32 {
+        entry:
+          %n:bv32 = and %i, 255:bv32
+          %result:bv32 = mul %n, 257:bv32
+          ret %result
+    }";
+    let lookup = "fn @lookup(%i:bv32) -> bv32 {
+        entry:
+          %n:bv32 = and %i, 255:bv32
+          %offset:bv32 = shl %n, 2:bv32
+          %p:bv32 = add %offset, 4096:bv32
+          %result:bv32 = read_mem[bv32, le, align=4] %p
+          ret %result
+    }";
+    let mut bytes: Vec<_> = (0..256u32).flat_map(|i| (i * 257).to_le_bytes()).collect();
+    for changed in [false, true] {
+        if changed { bytes[4 * 247 + 3] ^= 1; }
+        let ranges = [(4096, bytes.as_slice())];
+        let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+        let c = Contract { sides: [Side::default(), Side { image: (&image).into(), ..Side::default() }], ..Contract::default() };
+        let result = run(direct, lookup, &c)?;
+        if changed {
+            let Verdict::Divergent(d) = result else { panic!("{result:?}") };
+            assert_eq!(d.first, "return[0]");
+            assert_eq!(d.replay.inputs[0].low_u64() & 255, 247);
+        } else {
+            assert!(matches!(result, Verdict::Equivalent(_)), "{result:?}");
+        }
+    }
     Ok(())
 }

@@ -77,8 +77,8 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
     let mxcsr = options.assume_default_mxcsr;
     let aligned = options.assume_aligned_loads;
     let x86 = matches!(image, Image::Elf(_) | Image::Pe(_));
-    if !x86 && (mxcsr || options.specialize.include_initial_data || options.specialize.closed_image) {
-        return Err("assume_default_mxcsr, closed_image and specialization include_initial_data require ELF or PE".into());
+    if !x86 && (mxcsr || options.specialize.include_initial_data || options.specialize.inline_leaves) {
+        return Err("assume_default_mxcsr, inline_leaves and specialization include_initial_data require ELF or PE".into());
     }
     if x86 && aligned { return Err("assume_aligned_loads is not available for ELF or PE".into()); }
     let origin = match image {

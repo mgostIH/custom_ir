@@ -78,6 +78,7 @@ pub(crate) struct Context<'a> {
     pub(crate) aligned_loads: bool,
     pub(crate) assume_default_mxcsr: ir_index::MxcsrAssumption,
     pub(crate) verbose: bool,
+    pub(crate) strict: bool,
     pub(crate) smt_prune: bool,
 }
 
@@ -85,7 +86,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     resolve: &mut specialize::ResolveLeaf<'_>,
 ) -> Result<(), String> {
     let Context { entry, module, image, initial_data, target: (isa, abi_name), lifter, abi, discovery,
-        names, reg_names, frame, limits, aligned_loads, assume_default_mxcsr, verbose, smt_prune } = context;
+        names, reg_names, frame, limits, aligned_loads, assume_default_mxcsr, verbose, strict, smt_prune } = context;
     if discovery.is_declared(entry) || discovery.is_proved_receipt(entry) {
         return Err("--specialize requires a lifted L1 body, not a declared or receipt replacement".into());
     }
@@ -100,10 +101,15 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     let readonly = ReadOnlyImage::new(ranges)?;
     let memory = MemoryContract::PreciseFaults;
     let budget = Budget::default();
+    let leaf_abi = (query.inline_leaves && frame == FrameContract::AbiPrivateLocals
+        && matches!(abi.return_address, arch_common::ReturnAddress::Stack { .. })).then_some(specialize::LeafAbi {
+            private_bytes: 4096, arguments: abi.args, min_token_width: ir_core::ast::Width::B64,
+            status_input: (arch_x86::UNDEFINED_FLAGS, ir_core::ast::Width::B16),
+        });
     let mut residual = if query.closed_image {
         let immutable = ReadOnlyImage::new(image.readonly)?;
         let closed = specialize::Closed { stack_pointer: Some(abi.stack_pointer), immutable: Some(immutable),
-            inline_leaves: query.inline_leaves, result_regs: [abi.results, abi.fp_results] };
+            inline_leaves: query.inline_leaves, result_regs: [abi.results, abi.fp_results], leaf_abi };
         specialize::specialize_closed(f, source, &bindings, &readonly, budget, closed, resolve)?
     } else {
         specialize::specialize(f, source, &bindings, &readonly, memory, budget)?
@@ -138,9 +144,12 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     ir_core::verify::verify(&residual.function)?;
     let stats = residual.stats;
     let premise = if query.closed_image {
-        "Entry registers and spans match. Ordinary memory is flat byte RAM; input events do not change bytes. Local calls execute the exact linked bodies without interposition. Immutable image reads are always mapped, fault-free and unobservable. Other accesses and alignment traps are retained."
+        let closed = "Entry registers and spans match. Ordinary memory is flat byte RAM; input events do not change bytes. Local calls execute the exact linked bodies without interposition. Immutable image reads are always mapped, fault-free and unobservable. Other accesses and alignment traps are retained.";
+        if let Some(abi) = leaf_abi {
+            Cow::Owned(format!("{closed} The private {} bytes below entry SP do not wrap or overlap image spans. ABI arguments are not opaque save tokens.", abi.private_bytes))
+        } else { Cow::Borrowed(closed) }
     } else {
-        "Specified registers and byte spans match at function entry; ordinary memory is byte RAM within admitted spans, and disjoint ordinary accesses cannot change them. Original read events and faults are retained; opaque effects and possibly aliasing writes invalidate byte facts."
+        Cow::Borrowed("Specified registers and byte spans match at function entry; ordinary memory is byte RAM within admitted spans, and disjoint ordinary accesses cannot change them. Original read events and faults are retained; opaque effects and possibly aliasing writes invalidate byte facts.")
     };
     let render_regs = || bindings.iter().map(|(&reg, value)| {
         (reg_names(reg).expect("binding was resolved by the target lifter"), value)
@@ -170,6 +179,13 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
             writeln!(out, "{}", residual.function).map_err(io_error)?;
             return Ok(());
         }
+    }
+    // Normal-memory promotion is only a presentation step, never a premise
+    // for specialization, strict pseudo or executable export.
+    let display = format == Format::Pseudo && !strict && frame == FrameContract::AbiPrivateLocals;
+    if display {
+        let normal = ir_passes::canonicalize_with_sources(&mut residual.function, &residual.provenance, &ReadOnlyImage::new(&[])?)?;
+        residual.provenance = normal.provenance;
     }
     let direct_calls = |body: &ir_core::ast::Function| -> std::collections::BTreeSet<_> {
         body.blocks.iter().filter_map(|block| ir_analysis::extract::destination(&block.term)).collect()
@@ -207,6 +223,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     // Do not feed entry-only bytes or the original CFG's computed-transfer
     // evidence back into render-time analyses of the residual site IDs.
     let analysis = ir_analysis::analyze_with_options(functions, abi, 100_000, provenance, frame)?;
+    let memory = if display { MemoryContract::Normal } else { memory };
     let input = Input {
         module, isa, abi_name, abi, image: Image { readonly: &[], ..image }, discovery: &Discovery::default(),
         view: IrView::Canonical, functions, provenance, analysis: &analysis, memory, frame, limits,
@@ -214,7 +231,10 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
             assume_default_mxcsr, report_roots: Some(&report_roots), residual_entry, ..Default::default() },
     };
     if format == Format::Pseudo {
-        return super::write_pseudo(out, &input, PseudoOptions { verbose, proofs: proofs.as_ref(), ..Default::default() }, None);
+        if display {
+            writeln!(out, "// Pseudo only: ordinary fault snapshots omitted; executable L1 retains them.").map_err(io_error)?;
+        }
+        return super::write_pseudo(out, &input, PseudoOptions { strict, verbose, proofs: proofs.as_ref(), ..Default::default() }, None);
     }
     let metadata = json!({
         "premise": premise,

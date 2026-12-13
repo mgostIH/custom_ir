@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ir_core::ast::{Access, Function, RegId, Width};
 use ir_passes::ReadOnlyImage;
-use sat_smt::{Term, Terms};
+use sat_smt::{RomId, RomTable, Term, Terms};
 
 use crate::equiv::{PrivateStack, RamCounterexample, RamExit, RamLimits, relational};
 pub use relational::register_widths;
@@ -22,7 +22,8 @@ pub enum Observe {
     Ram,
 }
 
-pub const MAX_TABLE: usize = 256;
+/// Total construction work per relational segment, including copied ROM bytes.
+pub const SEGMENT_WORK: usize = 250_000;
 
 #[derive(Debug)]
 pub struct Table {
@@ -35,17 +36,6 @@ impl Table {
 
     pub(crate) fn byte(&self, at: u64) -> Option<u8> {
         self.bytes.get(usize::try_from(at.checked_sub(self.base)?).ok()?).copied()
-    }
-
-    fn lookup(s: &mut Terms, base: u64, bytes: &[u8], at: Term, fallback: Term) -> Term {
-        let mut result = fallback;
-        for (i, &byte) in bytes.iter().enumerate() {
-            let addr = s.bv_u64(base + i as u64, 64);
-            let hit = s.eq(addr, at);
-            let value = s.bv_u64(byte.into(), 8);
-            result = s.ite(hit, value, result);
-        }
-        result
     }
 }
 
@@ -88,68 +78,58 @@ impl Side<'_> {
         })
     }
 
-    pub(crate) fn lookup_cost(&self) -> usize {
-        self.image.0.iter().map(|(_, bytes)| if bytes.len() <= MAX_TABLE { bytes.len() } else { 1 }).sum::<usize>()
-            + self.table.as_ref().map_or(0, |t| t.bytes.len())
-    }
-
-    pub(crate) fn large_overlap(&self, s: &mut Terms, start: Term, count: usize) -> Option<Term> {
-        let mut any: Option<Term> = None;
-        for &(base, bytes) in self.image.0 {
-            if bytes.len() <= MAX_TABLE {
-                continue;
-            }
-            let first = s.bv_u64(base.saturating_sub((count - 1) as u64), 64);
-            let last = s.bv_u64(base + (bytes.len() - 1) as u64, 64);
-            let lo = s.bvuge(start, first);
-            let hi = s.bvuge(last, start);
-            let hit = s.and2(lo, hi);
-            any = Some(match any { None => hit, Some(prev) => s.or2(prev, hit) });
+    /// Materialize only the reachable part of each span. On non-faulting
+    /// paths the last byte cannot wrap. Explicit overlays take priority.
+    pub(crate) fn prepare_read(&self, s: &mut Terms, address: Term, count: usize,
+        roms: &mut ReadTables, work: &mut usize) -> Result<(), String> {
+        roms.active.clear();
+        if s.bv_value(address).is_some() { return Ok(()); }
+        let (lo, hi) = s.domain(address).map_or((0, u64::MAX), |d| (d.lo, d.hi));
+        let last = hi.saturating_add(count as u64 - 1);
+        for (explicit, (base, bytes)) in self.image.0.iter().copied().map(|r| (false, r))
+            .chain(self.table.iter().map(|t| (true, (t.base, t.bytes.as_slice()))))
+        {
+            let from = lo.max(base);
+            let to = last.min(base + (bytes.len() - 1) as u64);
+            if from > to { continue; }
+            let key = (explicit, from, to);
+            let id = match roms.cache.entry(key) {
+                std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let slice = &bytes[(from - base) as usize..=(to - base) as usize];
+                    *work = work.saturating_add(slice.len());
+                    if *work > SEGMENT_WORK { return Err("table work budget exhausted".into()); }
+                    *slot.insert(s.add_rom(RomTable::new(from, slice)))
+                }
+            };
+            roms.active.push(id);
         }
-        any
+        Ok(())
     }
 
-    // Overapproximate large symbolic image lookups by a stable read-only array.
-    // An UNSAT result covers the actual image; replay always uses its exact bytes.
-    // Returns the loaded byte and an optional predicate indicating that an
-    // unconstrained large-span array was selected.
-    pub(crate) fn load(&self, s: &mut Terms, at: Term, ram: Term, image: Option<Term>) -> (Term, Option<Term>) {
+    pub(crate) fn load(&self, s: &mut Terms, at: Term, ram: Term, roms: &ReadTables) -> Term {
         if let Some(addr) = s.bv_value(at) {
-            let byte = match self.byte(addr.low_u64()) {
+            return match self.byte(addr.low_u64()) {
                 Some(byte) => s.bv_u64(byte.into(), 8),
                 None => s.select(ram, at),
             };
-            return (byte, None);
         }
+        // Per-byte guards preserve partial overlaps, including reads spanning
+        // two different tables and ordinary RAM.
         let mut byte = s.select(ram, at);
-        let mut abstract_hit = None;
-        if let Some(image) = image && let Some(hit) = self.large_overlap(s, at, 1) {
-            let immutable = s.select(image, at);
-            byte = s.ite(hit, immutable, byte);
-            abstract_hit = Some(hit);
+        for &rom in &roms.active {
+            let hit = s.rom_in_bounds(rom, at, 1);
+            let value = s.rom_read(rom, at, 1, sat_smt::Endian::Little);
+            byte = s.ite(hit, value, byte);
         }
-        for &(base, bytes) in self.image.0 {
-            if bytes.len() <= MAX_TABLE {
-                byte = Table::lookup(s, base, bytes, at, byte);
-            }
-        }
-        let byte = match &self.table {
-            Some(t) => {
-                if let Some(hit) = abstract_hit {
-                    let first = s.bv_u64(t.base, 64);
-                    let last = s.bv_u64(t.last(), 64);
-                    let lo = s.bvuge(at, first);
-                    let hi = s.bvuge(last, at);
-                    let covered = s.and2(lo, hi);
-                    let uncovered = s.not(covered);
-                    abstract_hit = Some(s.and2(hit, uncovered));
-                }
-                Table::lookup(s, t.base, &t.bytes, at, byte)
-            }
-            None => byte,
-        };
-        (byte, abstract_hit)
+        byte
     }
+}
+
+#[derive(Default)]
+pub(crate) struct ReadTables {
+    cache: BTreeMap<(bool, u64, u64), RomId>,
+    active: Vec<RomId>,
 }
 
 #[derive(Debug, Default)]
@@ -238,7 +218,7 @@ pub(crate) fn first_difference(c: &Contract, w: &RamCounterexample, faults: &[Op
 pub fn compare(left: &Function, right: &Function, contract: &Contract, limits: RamLimits) -> Verdict {
     let unknown = |kind, reason: String| Verdict::Unknown { kind, reason };
     for side in &contract.sides {
-        if let Some(t) = &side.table && (!(1..=MAX_TABLE).contains(&t.bytes.len())
+        if let Some(t) = &side.table && (t.bytes.is_empty()
             || t.base.checked_add((t.bytes.len() - 1) as u64).is_none())
         {
             return unknown("contract", "invalid immutable byte range".into());

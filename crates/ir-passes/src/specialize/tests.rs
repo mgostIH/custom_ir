@@ -596,3 +596,53 @@ fn leaf_visit_cap_is_shared_across_calls_to_the_same_body() -> Result<(), String
     assert_eq!(r.function.blocks.iter().filter(|b| matches!(b.term, Term::Call { .. })).count(), 1);
     Ok(())
 }
+
+#[test]
+fn narrow_stack_and_immutable_words_preserve_both_byte_orders() -> Result<(), String> {
+    let spans = [(4096, &[1, 2, 3, 4][..])];
+    for (endian, word) in [("le", 0x04030201), ("be", 0x01020304)] {
+        for (reg, setup) in [
+            (32, "%base:bv32 = sub %sp, 4:bv32"),
+            (64, "%n:bv32 = trunc[bv32] %sp\n %p:bv32 = sub %n, 4:bv32\n %base:bv64 = sext[bv64] %p"),
+        ] {
+            let f = parse(&format!("fn @word() -> bv32 {{
+                entry:
+                  %sp:bv{reg} = read_reg[4, bv{reg}]
+                  {setup}
+                  %rom:bv32 = read_mem[bv32, {endian}, align=4] 4096:bv32
+                  write_mem[bv32, {endian}, align=4] %base, %rom
+                  %q:bv{reg} = add %base, 0:bv{reg}
+                  %v:bv32 = read_mem[bv32, {endian}, align=4] %q
+                  ret %v
+            }}"))?;
+            let closed = Closed { stack_pointer: Some(RegId(4)), immutable: Some(ReadOnlyImage::new(&spans)?), ..Default::default() };
+            let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&spans)?, Budget::default(), closed, &mut |_, _| None)?;
+            assert_eq!((r.stats.folded_reads, r.stats.pruned_reads), (2, 1));
+            let width = if reg == 32 { Width::B32 } else { Width::B64 };
+            for sp in [0x8000, 0x8001, 0x8000_0000] {
+                let host = Host { regs: BTreeMap::from([(RegId(4), Bits::from_u64(width, sp))]),
+                    ram: (4096..4100).zip(1..=4).collect(), ..Host::default() };
+                let expected = replay(&f, host.clone(), &[]).map(|p| p.0);
+                if sp == 0x8000 { assert_eq!(expected, Ok(Exit::Return(vec![Bits::from_u64(Width::B32, word)]))); }
+                assert_eq!(replay(&r.function, host, &[]).map(|p| p.0), expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wrapping_pointer_is_not_a_wrapping_memory_access() -> Result<(), String> {
+    let f = parse("fn @wrap() -> bv8 {
+        entry:
+          %sp:bv32 = read_reg[4, bv32]
+          %last:bv32 = sub %sp, 1:bv32
+          write_mem[bv16, le, align=1] %last, 0xffff:bv16
+          %v:bv8 = read_mem[bv8, le, align=1] %sp
+          ret %v
+    }")?;
+    let closed = Closed { stack_pointer: Some(RegId(4)), ..Default::default() };
+    let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, Budget::default(), closed, &mut |_, _| None)?;
+    assert_eq!(r.stats.folded_reads, 0);
+    Ok(())
+}

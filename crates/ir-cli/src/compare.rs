@@ -40,7 +40,7 @@ Stage 2: relational behavior
       For binaries [SP - BYTES, SP + 8) must lie in one 48-bit canonical half.
   --left-table ADDR:DATA         Immutable overlay at hexadecimal ADDR. DATA: hex bytes
   --right-table ADDR:DATA        for IR, decimal byte count from loader read-only ranges
-      for ELF/PE (1..256). Selects exact symbolic lookup. Stores touching an overlay fault.
+      for ELF/PE. Symbolic reads use exact bytes within the segment work budget.
   --max-blocks N                 Per path or induction segment, 1..256 (default 64)
   --format text|json             Default text. Status 0 proof/agreement, 1 difference or
       failed assertion, 2 unknown/error. No termination or multi-iteration
@@ -183,13 +183,13 @@ fn overlay(text: Option<&str>, image: Option<&ir_passes::ReadOnlyImage<'_>>) -> 
     let (address, data) = text.split_once(':').ok_or("expected table ADDR:DATA")?;
     let base = image_bytes::parse_address(address).ok_or("invalid table address")?;
     let bytes = if let Some(image) = image {
-        let n = data.parse::<usize>().ok().filter(|n| (1..=compare::MAX_TABLE).contains(n)).ok_or("invalid table length")?;
+        let n = data.parse::<usize>().ok().filter(|n| (1..=compare::SEGMENT_WORK).contains(n)).ok_or("invalid table length")?;
         image.ranges().iter().find_map(|&(at, bytes)| {
             let start = usize::try_from(base.checked_sub(at)?).ok()?;
             bytes.get(start..)?.get(..n)
         }).ok_or("table is not wholly in a loader read-only span")?.to_vec()
     } else {
-        if data.is_empty() || data.len() > 2 * compare::MAX_TABLE || !data.len().is_multiple_of(2)
+        if data.is_empty() || data.len() > 2 * compare::SEGMENT_WORK || !data.len().is_multiple_of(2)
             || !data.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid hexadecimal table bytes".into()); }
         (0..data.len()).step_by(2).map(|i| u8::from_str_radix(&data[i..i+2], 16).expect("hex byte")).collect()
     };

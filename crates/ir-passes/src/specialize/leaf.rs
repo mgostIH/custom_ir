@@ -11,6 +11,26 @@ struct Path {
     opaque_regs: BTreeMap<RegId, bool>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct CallFrame {
+    depth: u64,
+    passed: bool,
+}
+
+impl CallFrame {
+    fn new(state: &State, closed: &Closed<'_>) -> Self {
+        let Some((sp, abi)) = closed.stack_pointer.zip(closed.leaf_abi) else { return Self::default() };
+        let Some(Fact::Frame(base)) = state.regs.get(&sp) else { return Self::default() };
+        let depth = base.depth();
+        if depth > abi.private_bytes { return Self::default(); }
+        let passed = abi.arguments.iter().any(|reg| {
+            matches!(state.regs.get(reg), Some(Fact::Frame(arg))
+                if arg.same_base(*base) && (1..depth).contains(&arg.depth()))
+        });
+        Self { depth, passed }
+    }
+}
+
 // Verification inspects the whole body, not just the feasible paths explored
 // by transfer. Charge from collection lengths before visiting their contents.
 pub(super) fn reserve_verification(f: &Function, steps: &mut usize) -> Option<()> {
@@ -43,21 +63,46 @@ impl Path {
     // Check original operands, even if specialization just folded the op.
     // Emitted IDs are unique across the trace tree. Block arguments alias
     // them directly, so only register state needs copying on a fork.
-    fn safe_to_splice(&mut self, inst: &Inst, opaque: &mut HashSet<ValueId>) -> bool {
+    fn safe_to_splice(&mut self, inst: &Inst, opaque: &mut HashSet<ValueId>, abi: Option<LeafAbi<'_>>, call: CallFrame) -> bool {
         let tainted = inst.args.iter().any(|arg| matches!(arg, Operand::Value(id)
             if matches!(self.scope.vars[id], Operand::Value(v) if opaque.contains(&v))));
         // Even a copy to a register or memory exports the token to caller
         // cleanup, where a later faulting use might fold away.
-        if tainted || matches!(inst.op, Op::ReadInput(..))
+        if tainted || matches!(inst.op, Op::ReadInput(id, w) if abi.is_none_or(|a| a.status_input != (id, w)))
             || MemoryContract::PreciseFaults.register_effect(&inst.op) == RegisterEffect::Clobber {
             return false;
         }
+        if let Some(abi) = abi {
+            let frame = |arg: &Operand| match arg {
+                Operand::Value(id) => self.scope.frame(&self.scope.vars[id]),
+                Operand::Imm(_) => None,
+            };
+            if let Op::ReadMem(access) | Op::WriteMem(access) = inst.op {
+                if let Some(addr) = frame(&inst.args[0]) && !addr.within(call.depth, access) { return false; }
+                // A frame handler can follow a known non-token pointer to
+                // narrower data. Partial overlaps fault at the retained load;
+                // only a whole, same-width spill can return an opaque value.
+                if call.passed && matches!(inst.op, Op::ReadMem(_)) && access.width.bits() < abi.min_token_width.bits()
+                    && let Operand::Value(value) = self.scope.vars[&inst.results[0].id]
+                {
+                    self.scope.defined.insert(value);
+                }
+            } else if inst.op.is_total_pure() && inst.args.iter().any(|arg| frame(arg).is_some())
+                && frame(&Operand::Value(inst.results[0].id)).is_none()
+            {
+                // Do not lose the bound by transforming a frame pointer into
+                // an arbitrary integer before using it as a new address.
+                return false;
+            }
+        }
         if let Op::WriteReg(reg, _) = inst.op {
             self.opaque_regs.insert(reg, false);
+            if abi.is_some() { self.state.regs.entry(reg).or_insert(Fact::Defined); }
         }
         if matches!(inst.op, Op::ReadReg(..) | Op::ReadMem(_))
             && let Operand::Value(value) = self.scope.vars[&inst.results[0].id]
             && !self.scope.frames.contains_key(&value)
+            && !self.scope.defined.contains(&value)
             && !matches!(inst.op, Op::ReadReg(reg, _) if self.opaque_regs.get(&reg) == Some(&false))
         {
             // Neither a folded constant nor a known frame address. In
@@ -85,6 +130,8 @@ impl Builder<'_, '_, '_> {
         let mut tree = Tree::default();
         let mut opaque = HashSet::new();
         let mut path = Path { state, ..Default::default() };
+        let abi = self.policy.closed.leaf_abi;
+        let call = CallFrame::new(&path.state, &self.policy.closed);
         if *splice {
             for &reg in &self.caller_copies {
                 if !path.state.regs.contains_key(&reg) { path.opaque_regs.insert(reg, true); }
@@ -109,7 +156,7 @@ impl Builder<'_, '_, '_> {
             for (point, inst) in block.insts.iter().enumerate() {
                 spend(&mut self.steps, inst.args.len() + inst.results.len())?;
                 let output = self.instruction(inst, &mut path.scope, Some(&mut path.state)).ok()?;
-                if *splice && !path.safe_to_splice(inst, &mut opaque) { *splice = false; }
+                if *splice && !path.safe_to_splice(inst, &mut opaque, abi, call) { *splice = false; }
                 if let Some(output) = output && *splice {
                     if let Some(bundle) = leaf.provenance.get(&Site::Inst(origin, point)) {
                         tree.provenance.insert(Site::Inst(id, insts.len()), bundle.clone());
@@ -135,7 +182,7 @@ impl Builder<'_, '_, '_> {
                         let child = if edges.peek().is_some() {
                             let path = paths.as_ref()?;
                             spend(&mut self.steps, path.scope.vars.len() + path.scope.frames.len()
-                                + path.opaque_regs.len() + path.state.cost())?;
+                                + path.scope.defined.len() + path.opaque_regs.len() + path.state.cost())?;
                             path.clone()
                         } else { paths.take()? };
                         let next = id.0.checked_add(1 + u32::try_from(pending.len()).ok()?)?;

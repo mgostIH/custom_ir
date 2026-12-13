@@ -108,5 +108,6 @@ pub(super) fn alignment(term: &Term, insts: &[Inst], scope: &Scope) -> Option<(b
     let extract = def(*low)?;
     let Op::Extract { lo: 0, width } = extract.op else { return None };
     let offset = scope.frame(&extract.args[0])?;
-    Some((cmp == Binary::Eq, (width.bits(), bits.low_u64().wrapping_sub(offset))))
+    if width.bits() > offset.low_bits() { return None; }
+    Some((cmp == Binary::Eq, (width.bits(), bits.low_u64().wrapping_sub(offset.offset))))
 }

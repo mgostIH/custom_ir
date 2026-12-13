@@ -132,7 +132,8 @@ relational binary comparison, nonwrapping accesses and near targets must be
 RAM on each side; stores touching them fault. `--private-stack REG:BYTES:ALIGN`
 hides a frame; `[SP-BYTES, SP+8)` must be nonwrapping, disjoint from both
 immutable images and, for binaries, within one canonical half. Use
-`--left-table` or `--right-table` for explicit immutable bytes.
+`--left-table` or `--right-table` for explicit immutable bytes. Symbolic
+reads use exact loader and overlay bytes within the segment work budget.
 See `help compare` for premises.
 `Equivalent` requires complete paths (optionally after bounded loop
 specialization and explicit `--zero-extend REG:BITS` entry premises enforced in
@@ -288,14 +289,19 @@ effects; a possible clobber is not a definite result.
   optionally repeating `--specialize REG=VAL` for known entry registers.
   Specialization preserves precise fault snapshots and uses `eval`'s immutable
   ELF/PE mappings rather than static import bindings.
-  `--closed-image` enables symbolic stack and flat byte-RAM forwarding and
-  assumes exact local calls and fault-free, unobservable immutable image reads.
-  `--inline-leaves` additionally splices verified leaf paths with proved return
-  targets, retaining calls with frame-local inputs or cross-frame status
-  dependencies. `--include-initial-data` admits writable bytes only at entry.
+  Non-strict ABI pseudo may omit ordinary fault snapshots and dead flags;
+  `--pseudo-strict` shows the precise residual. `--closed-image` enables
+  symbolic stack and flat byte-RAM forwarding, assuming exact local calls
+  and fault-free, unobservable immutable reads. For N64, opt into immutable
+  boot bytes with `--immutable-boot-payload`; replay with `eval --ir` and
+  `--include-initial-data`. Cartridge replay takes `eval --real PATH --ir FILE`.
+  ELF/PE `--inline-leaves` splices verified leaf paths with proved return
+  targets, retaining calls with unresolved frame bounds or opaque data.
+  The ABI premise excludes image aliases in the 4 KiB below entry SP.
+  `--include-initial-data` admits writable bytes only at entry.
   In `opt` and specialization, `--probe` (included in `--saturate`) proposes
   word identities by sampling and rewrites only on a sat-smt UNSAT proof.
-  MCP `specialize_function` accepts optional `regs` and `inline_leaves`;
+  MCP `specialize_function` accepts optional `regs`, `strict` and `inline_leaves`;
   both it and `opt_ir` accept `probe`. Use `why --indirect-site`
   (and MCP `explain_why` with `kind: "indirect_site"`) to inspect flow evidence and loss frontiers on
   open indirect call/jump sites.

@@ -30,7 +30,7 @@ use sat_smt::{Config, Model, SolveResult, Solver, Term, Terms};
 use super::ObservationKind;
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
-use crate::compare::{Fault, Side};
+use crate::compare::{Fault, ReadTables, SEGMENT_WORK, Side};
 
 pub(crate) mod relational;
 
@@ -569,8 +569,6 @@ struct Engine {
     bodies: Vec<Address>,
     /// Relational segments use independent host replies after the cut.
     induction_step: bool,
-    /// Path-guarded conditions where a symbolic load selected an unconstrained large-image array.
-    abstract_image_hits: Vec<Term>,
 }
 
 impl Engine {
@@ -613,7 +611,6 @@ impl Engine {
             after_calls: BTreeMap::new(),
             bodies: contract.calls.as_ref().map(|calls| calls.bodies.keys().copied().collect()).unwrap_or_default(),
             induction_step: false,
-            abstract_image_hits: Vec::new(),
         })
     }
 
@@ -820,7 +817,7 @@ impl Engine {
     }
 
     fn segment(&mut self, f: &Function, limits: RamLimits, header: Option<usize>, resume: Option<State>,
-        comparison: Option<(&Side<'_>, Option<Term>)>,
+        comparison: Option<&Side<'_>>,
     ) -> Result<Summary, String> {
         let s = &mut self.s;
         let none = s.ff();
@@ -842,7 +839,7 @@ impl Engine {
         };
         let depths = Depths::new(s, 1);
         paths.push(s, Cursor { state: start, block: first, depths, epoch: 0 });
-        let lookup_cost = comparison.map_or(0, |(side, _)| side.lookup_cost());
+        let mut roms = ReadTables::default();
         let mut work = 0usize;
         'path: while let Some(Cursor { mut state, block, depths, epoch }) = paths.pop(&mut self.s) {
             if header == Some(block) && !stepping {
@@ -859,7 +856,7 @@ impl Engine {
             let body = &f.blocks[block];
             if comparison.is_some() {
                 work = work.saturating_add(body.insts.len() + state.events.len() + state.values.len() + state.registers.len());
-                if work > 250_000 || self.s.over_limit() {
+                if work > SEGMENT_WORK || self.s.over_limit() {
                     return Err("segment work budget exhausted".into());
                 }
             }
@@ -887,17 +884,17 @@ impl Engine {
                             })
                         }));
                         let write = matches!(inst.op, Op::WriteMem(_));
-                        if let Some((side, _)) = overlay {
+                        if let Some(side) = overlay {
                             let bytes = usize::from(access.width.bits() / 8);
-                            let spans = side.image.0.len();
+                            let spans = side.image.0.len() + usize::from(side.table.is_some());
+                            work = work.saturating_add(spans.saturating_mul(if write { 1 } else { bytes }));
+                            if work > SEGMENT_WORK { return Err("table work budget exhausted".into()); }
                             if write {
-                                work = work.saturating_add(spans);
                                 let overlap = side.overlap(&mut self.s, address, bytes);
                                 fault = self.s.or2(fault, overlap);
                             } else {
-                                work = work.saturating_add(bytes.saturating_mul(lookup_cost));
+                                side.prepare_read(&mut self.s, address, bytes, &mut roms, &mut work)?;
                             }
-                            if work > 250_000 { return Err("table work budget exhausted".into()); }
                         }
                         let s = &mut self.s;
                         let faulted = s.and2(state.path, fault);
@@ -933,25 +930,16 @@ impl Engine {
                             }
                         } else {
                             let mut value: Option<Term> = None;
-                            let mut hits = Vec::new();
                             for i in (0..count).rev() {
                                 let k = match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u64;
                                 let offset = s.bv_u64(k, 64);
                                 let at = s.bvadd(address, offset);
                                 let byte = match overlay {
-                                    Some((side, image)) => {
-                                        let (byte, hit) = side.load(s, at, state.memory, image);
-                                        if let Some(hit) = hit {
-                                            let guarded = s.and2(state.path, hit);
-                                            hits.push(guarded);
-                                        }
-                                        byte
-                                    }
+                                    Some(side) => side.load(s, at, state.memory, &roms),
                                     None => s.select(state.memory, at),
                                 };
                                 value = Some(match value { None => byte, Some(high) => s.concat(high, byte) });
                             }
-                            self.abstract_image_hits.extend(hits);
                             let value = value.ok_or("empty memory access")?;
                             state.values.insert(inst.results[0].id, value);
                         }
@@ -1082,13 +1070,6 @@ impl Engine {
         &self, model: &Model, functions: [&Function; 2], bodies: &BTreeMap<Address, Function>, limits: RamLimits,
         comparison: Option<&crate::compare::Contract>,
     ) -> Result<(RamCounterexample, [Option<Fault>; 2]), String> {
-        self.witness_until(model, functions, bodies, limits, comparison, None)
-    }
-
-    fn witness_until(
-        &self, model: &Model, functions: [&Function; 2], bodies: &BTreeMap<Address, Function>, limits: RamLimits,
-        comparison: Option<&crate::compare::Contract>, stop_at: Option<[usize; 2]>,
-    ) -> Result<(RamCounterexample, [Option<Fault>; 2]), String> {
         let s: &Terms = &self.s;
         let value = |t: Term| -> Result<Bits, String> {
             bits_of(&model.eval_bv(s, t).ok_or("missing model value")?)
@@ -1133,9 +1114,8 @@ impl Engine {
             calls: &calls, seen_calls: Vec::new(), seen_host: BTreeMap::new(),
         });
         let mut exits = Vec::new();
-        for (i, (f, host)) in functions.into_iter().zip(&mut hosts).enumerate() {
-            let cut = stop_at.map(|cuts| BlockId(cuts[i] as u32));
-            exits.push(replay(f, bodies, &inputs, host, fuel, cut)?);
+        for (f, host) in functions.into_iter().zip(&mut hosts) {
+            exits.push(replay(f, bodies, &inputs, host, fuel)?);
         }
         if comparison.is_some() {
             let events = hosts.iter().map(|h| h.events.len()).sum::<usize>();
@@ -1185,17 +1165,10 @@ fn canonical_address(address: u64) -> bool {
 
 /// Runs `f` on `host`: a call to a supplied body runs the body until its `ret`; any other
 /// call goes to the host.
-fn replay(f: &Function, bodies: &BTreeMap<Address, Function>, inputs: &[Bits], host: &mut Host<'_>, fuel: usize, stop_at: Option<BlockId>) -> Result<RamExit, String> {
+fn replay(f: &Function, bodies: &BTreeMap<Address, Function>, inputs: &[Bits], host: &mut Host<'_>, fuel: usize) -> Result<RamExit, String> {
     let mut stack = vec![Executable::new(f)?.start(inputs)?];
     for _ in 0..fuel {
-        let at_root = stack.len() == 1;
         let machine = stack.last_mut().ok_or("RAM replay lost its call stack")?;
-        if at_root
-            && let Some(cut) = stop_at
-            && matches!(machine.site(), Some(ir_core::provenance::Site::Inst(b, 0) | ir_core::provenance::Site::Term(b)) if b == cut)
-        {
-            return Ok(RamExit::Return(Vec::new()));
-        }
         let step = match machine.step(host) {
             Ok(step) => step,
             Err(_) if host.fault.is_some() => return Ok(RamExit::Fault),

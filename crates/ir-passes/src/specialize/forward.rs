@@ -6,7 +6,7 @@ use super::*;
 #[derive(Clone, Default)]
 struct Trace {
     regs: BTreeMap<RegId, Operand>,
-    slots: BTreeMap<u64, (Access, Operand)>,
+    slots: BTreeMap<Frame, (Access, Operand)>,
 }
 
 impl Scope {
@@ -39,7 +39,7 @@ pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> (usize,
                     let id = inst.results[0].id;
                     if let Some(value) = trace.regs.get(&reg) { scope.vars.insert(id, value.clone()); }
                     else {
-                        if reg == sp && width == Width::B64 { scope.frames.insert(id, 0); }
+                        if reg == sp && matches!(width, Width::B32 | Width::B64) { scope.frames.insert(id, Frame::entry(width)); }
                         trace.regs.insert(reg, Operand::Value(id));
                     }
                 }
@@ -50,8 +50,8 @@ pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> (usize,
                     if spend(steps, trace.slots.len()).is_none() { return (forwarded, true); }
                     // Modular distances catch both directions of overlap, even
                     // across offset zero or when the actual base is unaligned.
-                    trace.slots.retain(|&start, (old, _)| start.wrapping_sub(offset) >= len
-                        && offset.wrapping_sub(start) >= u64::from(old.width.bits() / 8));
+                    trace.slots.retain(|&start, (old, _)| start.same_base(offset) && start.distance(offset) >= len
+                        && offset.distance(start) >= u64::from(old.width.bits() / 8));
                     trace.slots.insert(offset, (access, inst.args[1].clone()));
                 }
                 Op::ReadMem(access) => {
@@ -64,11 +64,11 @@ pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> (usize,
                     }
                 }
                 Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_) => continue 'blocks,
-                Op::Binary(_) | Op::Adc | Op::Sbb => {
+                Op::Binary(_) | Op::Adc | Op::Sbb | Op::Trunc(_) | Op::SExt(_) | Op::Extract { .. } => {
                     if let Some(offset) = scope.relative(&inst.op, &inst.args) { scope.frames.insert(inst.results[0].id, offset); }
                 }
-                Op::Const(_) | Op::Unary(_) | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_)
-                | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_)
+                Op::Const(_) | Op::Unary(_) | Op::Select | Op::Concat | Op::ZExt(_)
+                | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_)
                 | Op::ReadInput(..) | Op::Havoc(_) => (),
             }
         }

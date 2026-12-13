@@ -358,13 +358,13 @@ fn tools(writable: bool) -> Value {
                 "mem2reg": boolean, "strict_flat_memory": boolean, "full_memory": boolean}), &["direction", "seed"]),
         function_tool("specialize_function", "Specialize one canonical L1 root from the startup-bound image.",
             "target", json!({"regs": {"type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal},
-                "format": ir_format, "include_initial_data": boolean, "verbose": boolean,
+                "format": ir_format, "include_initial_data": boolean, "verbose": boolean, "strict": boolean,
                 "closed_image": boolean, "inline_leaves": boolean, "saturate": boolean, "probe": boolean, "smt_prune": boolean,
                 "assume_default_mxcsr": boolean, "assume_aligned_loads": boolean}), &[]),
         tool("opt_ir", "Optimize verified inline L1 IR without an image or disk access.",
             json!({"ir": ir, "specialize": boolean, "simplify": boolean, "cse": boolean, "saturate": boolean, "probe": boolean, "smt_prune": boolean, "validate": boolean,
                 "format": ir_format}), &["ir"]),
-        tool("eval_ir", "Evaluate inline L1 in scratch memory, or with entry in the startup-bound ELF/PE sandbox.",
+        tool("eval_ir", "Evaluate inline L1 in scratch memory, or with entry in the startup-bound guest image sandbox.",
             json!({"ir": ir, "abi": abi_schema(), "args": regs, "regs": regs, "buffers": buffers,
                 "entry": literal, "inputs": regs, "include_initial_data": boolean, "assume_default_mxcsr": boolean,
                 "inspect_mem": inspections, "max_steps": count(eval::MAX_STEPS), "format": format}), &["ir"]),
@@ -593,6 +593,8 @@ struct Specialize {
     #[serde(default)]
     assume_aligned_loads: bool,
     #[serde(default)]
+    strict: bool,
+    #[serde(default)]
     verbose: bool,
 }
 
@@ -663,13 +665,17 @@ fn inspect_options(name: &str, arguments: Value) -> Result<(String, InspectOptio
         }
         "specialize_function" => {
             let Specialize { target, regs, format, include_initial_data, assume_default_mxcsr, assume_aligned_loads,
-                verbose, closed_image, inline_leaves, saturate, probe, smt_prune } = parse(arguments)?;
+                verbose, strict, closed_image, inline_leaves, saturate, probe, smt_prune } = parse(arguments)?;
+            if strict && (!matches!(format, IrFormat::Pseudo) || smt_prune) {
+                return Err(invalid("strict requires pseudo format without smt_prune"));
+            }
             if verbose && !matches!(format, IrFormat::Pseudo) { return Err(invalid("verbose requires pseudo format")); }
             if smt_prune && !matches!(format, IrFormat::Pseudo) { return Err(invalid("smt_prune requires pseudo format")); }
             if regs.len() > eval::MAX_REGS { return Err(invalid(format!("at most {} bindings", eval::MAX_REGS))); }
             if inline_leaves && !closed_image { return Err(invalid("inline_leaves requires closed_image")); }
             let mut options = InspectOptions::bound(format.into(), assume_default_mxcsr, assume_aligned_loads);
             options.verbose = verbose;
+            options.pseudo_strict = strict;
             options.specialize.requested = true;
             options.specialize.inline_leaves = inline_leaves;
             options.specialize.probe = probe;

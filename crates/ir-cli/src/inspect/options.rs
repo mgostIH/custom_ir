@@ -65,8 +65,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
       --index may validate image identity but does not contribute dependencies
   --specialize [REG=VAL]        Discover internal constants; optionally bind entry registers (repeatable)
                                 One canonical root, precise fault snapshots; outputs verified residual L1 (text|ir|pseudo|ir-json)
-  --closed-image                ELF/PE specialization: flat byte RAM, nonmutating inputs and exact local calls
-  --inline-leaves               Inline bounded verified local leaves without frame-local inputs under --closed-image
+  --closed-image                Specialize flat byte RAM with nonmutating inputs and exact local calls
+  --inline-leaves               ELF/PE: splice verified leaves under --closed-image; private 4 KiB below SP disjoint from image
   --probe                       Propose pure word identities and require sat-smt UNSAT before substitution
   --saturate                    Apply algebraic saturation and --probe to the specialized function
   --include-initial-data        ELF/PE specialization only: also assume the loader's initial writable bytes
@@ -348,8 +348,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     let has_queries = !options.symbols.is_empty() || !options.entries.is_empty();
     let executable = matches!(source.as_deref(), Some("--elf" | "--pe"));
-    if options.specialize.closed_image && !executable {
-        return Err("--closed-image requires ELF or PE specialization".into());
+    if options.specialize.inline_leaves && !executable {
+        return Err("--inline-leaves requires ELF or PE specialization".into());
     }
     if options.specialize.include_initial_data && !executable {
         return Err("--include-initial-data requires ELF or PE specialization".into());
@@ -476,8 +476,8 @@ pub(crate) fn validate_analysis_formats(format: Format, directional: bool, speci
     if directional && specialize.enabled() {
         return Err("--slice-to/--slice-from and --specialize are mutually exclusive".into());
     }
-    if (directional || specialize.enabled()) && (indexing || strict) {
-        return Err("directional slicing and specialization cannot be combined with index building or --pseudo-strict".into());
+    if (directional || specialize.enabled()) && indexing || directional && strict {
+        return Err("directional slicing and specialization cannot be combined with index building; slicing excludes --pseudo-strict".into());
     }
     if directional && !matches!(format, Format::Text | Format::Json) || !directional && format == Format::Json {
         return Err("directional slicing takes --format text or json; json requires --slice-to or --slice-from".into());
