@@ -316,3 +316,38 @@ fn word_abi_opaque_identity_and_delayed_tail_replay() -> Result<(), Box<dyn std:
     std::fs::remove_file(path)?;
     Ok(())
 }
+
+#[test]
+fn replay_accepts_only_the_live_exit_of_a_constant_delayed_branch() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::temp_dir().join(format!("n64-branch-{}.z64", std::process::id()));
+    let ir = path.with_extension("ir");
+    let mut image = rom(HEADER_PC, BOOT + 24);
+    // Both destinations are valid functions. Only the predicate rules one out.
+    for offset in [8, 16] {
+        word(&mut image, BOOT + offset, 0x03e0_0008); // jr ra
+        word(&mut image, BOOT + offset + 4, 0x2402_0000 | offset as u32); // addiu v0,zero,offset
+    }
+    let args = ["eval","--n64",path.to_str().ok_or("ROM path")?,"--entry","0x80004200",
+        "--ir",ir.to_str().ok_or("IR path")?,"--format","json"];
+    // bne / beq zero,zero,+3; nop
+    for (branch, live, dead) in [(0x1400_0003, 8, 16), (0x1000_0003, 16, 8)] {
+        word(&mut image, BOOT, branch);
+        std::fs::write(&path, &image)?;
+        let run = |offset: u64| {
+            std::fs::write(&ir, format!("// call-site bb0 {ENTRY:#x}/ctx0
+                fn @tail() -> () {{ entry: call 0:bv32, {:#x}:bv64, next
+                next: ret }}", ENTRY + offset))?;
+            std::process::Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(args).output()
+        };
+        let invalid = run(dead)?;
+        assert!(!invalid.status.success() && String::from_utf8_lossy(&invalid.stderr).contains("matching tail jump"));
+        let valid = run(live)?;
+        assert!(valid.status.success(), "{}", String::from_utf8_lossy(&valid.stderr));
+        let result: serde_json::Value = serde_json::from_slice(&valid.stdout)?;
+        assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
+        assert_eq!(result["final_regs"]["$v0"], format!("{live:#x}"));
+    }
+    std::fs::remove_file(ir)?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}

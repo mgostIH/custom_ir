@@ -111,20 +111,16 @@ fn valid_address(guest: &Guest<'_, '_>, at: Address) -> bool {
     pointer.and_then(guest.abi.code_pointer) == Some(at)
 }
 
-fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term)
+fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term, image: &ir_passes::ReadOnlyImage<'_>)
     -> Result<ir_core::provenance::Bundle, String>
 {
     use ir_core::ast::Operand;
     let invalid = "call-site PC is neither a machine call nor a matching tail jump";
     let dest = ir_analysis::extract::destination(term)
         .filter(|&dest| unit.explicit_jump && valid_address(guest, dest)).ok_or(invalid)?;
-    // ARM PC reads use the pipeline value. Fold the decoded window, not
-    // the supplied IR, so BX pc and literal-pool loads have exact targets.
-    if matches!(guest.image, Image::Real { .. }) {
-        let spans = concrete_readonly(guest.image);
-        let image = ir_passes::ReadOnlyImage::new(&spans)?;
-        unit.provenance = ir_passes::canonicalize_with_sources(&mut unit.function, &unit.provenance, &image)?.provenance;
-    }
+    // Prune constant branches and resolve local targets on the decoded
+    // window, never on supplied IR. Only surviving exits can justify a tail.
+    unit.provenance = ir_passes::canonicalize_with_sources(&mut unit.function, &unit.provenance, image)?.provenance;
     let matches = |operand: &Operand, expected: u64| match operand {
         Operand::Imm(bits) => bits.low_u64() == expected,
         Operand::Value(_) => true,
@@ -144,6 +140,8 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
 {
     use ir_core::provenance::{Provenance, SourceInst};
     let mut provenance = Provenance::new();
+    let spans = std::cell::LazyCell::new(|| concrete_readonly(guest.image));
+    let image = std::cell::LazyCell::new(|| ir_passes::ReadOnlyImage::new(&spans));
     let address = |text: &str| -> Result<Address, String> {
         let (pc, context) = text.split_once("/ctx").ok_or("missing site context")?;
         let at = Address { pc: u64::from_str_radix(pc, 16).map_err(|_| "invalid site PC")?,
@@ -213,7 +211,7 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
             // Discovery links an eligible jump as a call and a synthetic
             // empty return with identical source. Reconstruct only that pair.
             let next = &function.blocks[continuation.block.0 as usize];
-            let bundle = tail_bundle(guest, unit, at, term)?;
+            let bundle = tail_bundle(guest, unit, at, term, image.as_ref().map_err(Clone::clone)?)?;
             if !next.params.is_empty() || !next.insts.is_empty() || !matches!(&next.term, Term::Return(v) if v.is_empty())
             {
                 return Err("call-site PC is neither a machine call nor a matching tail jump".into());
