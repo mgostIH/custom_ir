@@ -1850,15 +1850,15 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     // 2c. Plant constant-zero div in `caller_read_frame` (0x4012e0, size 24):
     //     xor edx, edx; xor edi, edi; div edi; ret
     bytes[0x12e0..0x12e7].copy_from_slice(&[0x31, 0xd2, 0x31, 0xff, 0xf7, 0xf7, 0xc3]);
-    // 3. Plant ROM jump table at RODATA+0x40 (0x402040): [consume, consume, DATA(writable!)]
+    // 3. Plant ROM dispatch table at RODATA+0x40 (0x402040): [consume, input_dependent, DATA(writable!)]
     //    and dispatcher in `decrypt` (0x4010c0, size 25):
-    //    cmp edi, 2; jae +12; mov edi, edi; mov rax, [rdi*8 + 0x402040]; jmp rax; ret
+    //    cmp edi, 2; jae +12; mov edi, edi; mov rax, [rdi*8 + 0x402040]; call rax; ret
     bytes[0x2040..0x2048].copy_from_slice(&0x401140u64.to_le_bytes());
     bytes[0x2048..0x2050].copy_from_slice(&0x401180u64.to_le_bytes());
     bytes[0x2050..0x2058].copy_from_slice(&0x403000u64.to_le_bytes());
     bytes[0x10c0..0x10d2].copy_from_slice(&[
         0x83, 0xff, 0x02, 0x73, 0x0c, 0x89, 0xff,
-        0x48, 0x8b, 0x04, 0xfd, 0x40, 0x20, 0x40, 0x00, 0xff, 0xe0, 0xc3,
+        0x48, 0x8b, 0x04, 0xfd, 0x40, 0x20, 0x40, 0x00, 0xff, 0xd0, 0xc3,
     ]);
     fs::write(elf, bytes).expect("write planted ELF");
     eval_elf::build_index(elf, index);

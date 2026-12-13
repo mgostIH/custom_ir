@@ -215,21 +215,14 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
                 };
                 Some((base, stride, ptr_bits, bounds))
             } else if site.origin == crate::SiteOrigin::Table || site.kind == crate::SiteKind::IndirectJump {
-                // Without explicit site.location, require either exact source PC match or a unique
-                // Retypd Code-typed table read (never borrow an unrelated integer/data array).
+                // Without explicit site.location, require an exact instruction-PC match between
+                // the transfer and the table load (never borrow an unrelated read in the function).
                 let by_source = site.source.and_then(|src| {
                     let mut it = bounded_ptr_reads.iter().filter(|&&(a, _)| a.source == Some(src));
                     let first = it.next()?;
                     it.next().is_none().then_some(*first)
                 });
-                let unique_code = || {
-                    let mut it = bounded_ptr_reads.iter().filter(|&&(a, _)| a.type_hint == Some(crate::FieldType::Code));
-                    let first = it.next()?;
-                    it.next().is_none().then_some(*first)
-                };
-                by_source
-                    .or_else(unique_code)
-                    .map(|(a, coord)| (coord, a.stride as u64, a.width, a.bounds))
+                by_source.map(|(a, coord)| (coord, a.stride as u64, a.width, a.bounds))
             } else {
                 None
             };
@@ -333,8 +326,9 @@ fn footprint_range_overlap(
         WriteFootprint::Strided(prog) => Ok(prog.overlap_inclusive(target)),
         WriteFootprint::Wrapped(form, bounded) => {
             let span = target.end.saturating_sub(target.start);
-            if span > 4096 { return Err(OverlapErr::Unsupported); }
-            charge_work(work, span as usize)?;
+            let inner = span.saturating_mul(u128::from(bounded.width.div_ceil(8)).max(1));
+            if inner > 4096 { return Err(OverlapErr::Unsupported); }
+            charge_work(work, inner as usize)?;
             let mut first = None;
             let mut last = 0u64;
             for addr in target.start..target.end {
@@ -359,8 +353,8 @@ fn footprint_obs_overlap(
     if let Some(other_prog) = obs.progression() {
         return match fp {
             WriteFootprint::Direct(r) => Ok(other_prog.overlap_inclusive(r)),
-            WriteFootprint::Strided(prog) => prog.overlap_progression(other_prog, work, MAX_BLAST_WORK).map_err(|()| {
-                if *work > MAX_BLAST_WORK { OverlapErr::BudgetExceeded } else { OverlapErr::Unsupported }
+            WriteFootprint::Strided(prog) => prog.overlap_progression(other_prog, work, MAX_BLAST_WORK).map_err(|exhausted| {
+                if exhausted { OverlapErr::BudgetExceeded } else { OverlapErr::Unsupported }
             }),
             WriteFootprint::Wrapped(..) => Err(OverlapErr::Unsupported),
         };
@@ -377,8 +371,9 @@ fn footprint_obs_overlap(
         let Ok(form) = globals::Form::validate(obs.access) else { return Err(OverlapErr::Unsupported); };
         if let WriteFootprint::Direct(r) = fp {
             let span = r.end.saturating_sub(r.start);
-            if span > 4096 { return Err(OverlapErr::Unsupported); }
-            charge_work(work, span as usize)?;
+            let inner = span.saturating_mul(u128::from(obs.access.width.div_ceil(8)).max(1));
+            if inner > 4096 { return Err(OverlapErr::Unsupported); }
+            charge_work(work, inner as usize)?;
             let mut first = None;
             let mut last = 0u64;
             for addr in r.start..r.end {
@@ -536,6 +531,8 @@ pub fn blast_radius(
                 }
             }
             if failed { break; }
+            // Ensure wrapped/modular overlaps never lie outside their reported display envelope.
+            let (env_lo, env_hi) = (env_lo.min(hit_lo), env_hi.max(hit_hi));
             staged.push(StagedHit { key: (layout.base, env_lo, env_hi), ov_lo: hit_lo, ov_hi: hit_hi, readers });
         }
         if failed {

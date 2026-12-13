@@ -135,17 +135,17 @@ def elf_function_names(path, sha1, placement):
     resolvers = set()
     for line in result.stdout.split("\n"):
         columns = line.split(maxsplit=7)
-        if len(columns) != 8 or columns[3] not in ("FUNC", "IFUNC") or not columns[6].isdigit():
+        if len(columns) not in (7, 8) or columns[3] not in ("FUNC", "IFUNC") or not columns[6].isdigit():
             continue
+        placed = bias + int(columns[1], 16)
+        if placed >= 1 << 64:
+            raise ValueError("ELF symbol address overflow")
+        if columns[3] == "IFUNC":
+            resolvers.add(placed)
         # readelf renders GNU version suffixes on dynamic symbols. Include
         # those definitions in the ambiguity check under the unversioned name.
-        name = columns[7].partition("@")[0]
+        name = columns[7].partition("@")[0] if len(columns) == 8 else ""
         if name:
-            placed = bias + int(columns[1], 16)
-            if placed >= 1 << 64:
-                raise ValueError("ELF symbol address overflow")
-            if columns[3] == "IFUNC":
-                resolvers.add(placed)
             names.setdefault(name, set()).add(placed)
     return names, resolvers, code
 
@@ -171,7 +171,7 @@ def bind_local(rows, bound, imported, by_symbol, elf_names):
     named = {}
     for row in rows:
         kind = row.get("kind")
-        if kind in ("exports", "reuse", "end"):
+        if kind in ("linked_dispatch", "exports", "reuse", "end"):
             break
         if kind != "function":
             raise ValueError(f"unexpected index record {kind!r}")
@@ -233,14 +233,15 @@ def bind(index, pack, include_local_symbols=False, *, elf=None):
         imported = set()
         # The ELF and PE loaders emit zero-size objects only for bound imports.
         # The writer places all objects before the first function or trailer.
+        import_prov = "pe_import" if abi == "win64" else "elf_import"
         for row in rows:
             kind = row.get("kind")
-            if kind in ("function", "exports", "reuse", "end"):
+            if kind in ("function", "linked_dispatch", "exports", "reuse", "end"):
                 break
             if kind != "object":
                 raise ValueError(f"unexpected index record {kind!r}")
             obj = row["data"]
-            if obj["size"] != 0:
+            if obj.get("provenance") != import_prov or obj["size"] != 0:
                 continue
             if include_local_symbols:
                 imported.add(obj["base"])

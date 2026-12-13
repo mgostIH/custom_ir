@@ -177,9 +177,10 @@ impl Progression {
     }
 
     /// Exact inclusive overlap `[first_byte, last_byte]` between two strided
-    /// progressions (returning `None` if their elements never touch, or `Err(())`
-    /// if the exact congruence search exceeds the per-call or shared budget).
-    pub(super) fn overlap_progression(self, other: Self, work: &mut usize, cap: usize) -> Result<Option<(u64, u64)>, ()> {
+    /// progressions (returning `None` if their elements never touch, `Err(false)` if
+    /// the single pair exceeds its per-pair bound, or `Err(true)` if the shared
+    /// work budget is exhausted).
+    pub(super) fn overlap_progression(self, other: Self, work: &mut usize, cap: usize) -> Result<Option<(u64, u64)>, bool> {
         let env_lo = self.first.max(other.first);
         let env_hi = (self.last + self.width).min(other.last + other.width);
         if env_lo >= env_hi { return Ok(None); }
@@ -190,9 +191,12 @@ impl Progression {
         let k_hi = (hi_bound - a.first) / a.step;
         if k_lo > k_hi { return Ok(None); }
         let count = k_hi.saturating_sub(k_lo).saturating_add(1);
-        if count > 4096 || (*work).saturating_add(count as usize) > cap {
+        if count > 4096 {
+            return Err(false);
+        }
+        if (*work).saturating_add(count as usize) > cap {
             *work = cap.saturating_add(1);
-            return Err(());
+            return Err(true);
         }
         *work += count as usize;
         let mut first = None;
