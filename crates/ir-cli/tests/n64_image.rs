@@ -280,7 +280,7 @@ fn word_abi_opaque_identity_and_delayed_tail_replay() -> Result<(), Box<dyn std:
     word(&mut image, BOOT, 0x0800_1084);
     word(&mut image, BOOT + 4, ADDIU);
     word(&mut image, BOOT + 16, 0x03e0_0008);
-    std::fs::write(&path, image)?;
+    std::fs::write(&path, &image)?;
     let body = "// call-site bb0 0xffffffff80004200/ctx0
         fn @tail() -> () { entry:
         write_reg[2, bv64] 0x1234:bv64
@@ -292,6 +292,26 @@ fn word_abi_opaque_identity_and_delayed_tail_replay() -> Result<(), Box<dyn std:
     assert_eq!(output["final_regs"]["$v0"], "0x1234");
     std::fs::write(&ir, body.replace("80004210","80004214"))?;
     assert!(!run(&replay)?.status.success());
+    // The slot's alignment check owns block zero, not the transfer.
+    word(&mut image, BOOT + 4, 0x8c82_0000); // lw v0,0(a0)
+    std::fs::write(&path, &image)?;
+    let load = body.replace("write_reg[2, bv64] 0x1234:bv64", "%addr: bv64 = read_reg[4, bv64]
+        %word: bv32 = read_mem[bv32, be, align=4] %addr
+        %v: bv64 = sext[bv64] %word
+        write_reg[2, bv64] %v");
+    std::fs::write(&ir, load)?;
+    let data = ["--buf-hex", "a0=00005678"];
+    let native: serde_json::Value = serde_json::from_slice(&run(&[&args[..], &data].concat())?.stdout)?;
+    let output: serde_json::Value = serde_json::from_slice(&run(&[&replay[..], &data].concat())?.stdout)?;
+    assert_eq!(native["verdict"]["kind"], "Returned");
+    assert_eq!(native["final_regs"]["$v0"], "0x5678");
+    assert_eq!(output["verdict"], native["verdict"]);
+    assert_eq!(output["final_regs"]["$v0"], native["final_regs"]["$v0"]);
+    word(&mut image, BOOT, 0x0000_0008); // jr $zero cannot target 0x80004210
+    word(&mut image, BOOT + 4, 0);
+    std::fs::write(&path, image)?;
+    let invalid = run(&replay)?;
+    assert!(!invalid.status.success() && String::from_utf8_lossy(&invalid.stderr).contains("matching tail jump"));
     std::fs::remove_file(ir)?;
     std::fs::remove_file(path)?;
     Ok(())

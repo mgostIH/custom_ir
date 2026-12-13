@@ -1080,7 +1080,7 @@ impl Local {
             }
             // Another function's entry waits for the tail-call check in `recover`.
             if target != self.entry && !self.resumes.contains(&site) && !self.units.contains_key(&target)
-                && input.tails.enabled && (input.tails.starts)(target)
+                && unit.explicit_jump && input.tails.enabled && (input.tails.starts)(target)
             {
                 self.deferred.insert(site, target);
                 continue;
@@ -1169,7 +1169,7 @@ impl Local {
                             && ((input.tails.starts)(callee) || self.refused(input, callee)),
                     };
                     // The call's continuation takes a block of the budget.
-                    let ready = (deferred || refused) && !self.not_tails.contains(&site)
+                    let ready = self.units[&site.0].explicit_jump && (deferred || refused) && !self.not_tails.contains(&site)
                         && self.blocks < input.limits.max_blocks_per_function && tail_ready(&linked, id);
                     if ready && self.tail_call(site) {
                         round.grew = true;

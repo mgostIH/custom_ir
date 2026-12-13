@@ -642,12 +642,15 @@ impl BoundImage<'_, '_> {
             let spans = crate::eval::concrete_readonly(self.image);
             return with_executable_subject(&options, entry, self.abi(), &spans,
                 (root.clone(), self.image.digest()), (false, None),
-                |root, at| crate::eval::guard_loader_bytes(self.image, at, || match self.image {
-                    Image::Elf(image) => executable::elf_decode(image, root, at, &lifter),
-                    Image::Pe(image) => image.decode_scoped(root, at, &lifter),
-                    Image::Real { .. } | Image::N64 { .. } => unreachable!(),
-                },
-                    |_, _| Err("instruction overlaps unverified loader bytes".into())), use_subject);
+                |root, at| {
+                    let mut unit = crate::eval::guard_loader_bytes(self.image, at, || match self.image {
+                        Image::Elf(image) => executable::elf_decode(image, root, at, &lifter),
+                        Image::Pe(image) => image.decode_scoped(root, at, &lifter),
+                        Image::Real { .. } | Image::N64 { .. } => unreachable!(),
+                    }, |_, _| Err("instruction overlaps unverified loader bytes".into()))?;
+                    if let Some(unit) = &mut unit { crate::eval_lift::prepare_x86(unit)?; }
+                    Ok(unit)
+                }, use_subject);
         }
         self.prepare_subject(&options, false, use_subject)
     }

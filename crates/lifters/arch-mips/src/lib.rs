@@ -179,19 +179,6 @@ impl Control {
         Some(b.bin(op, l, r))
     }
 }
-/// Only decoded branches without a link may reuse the incoming return address.
-pub fn matches_tail_jump(source: &SourceInst, target: Address) -> bool {
-    let at = source.address;
-    if source.bytes.len() != 4 || at.context != target.context || o32_code_pointer(target.pc) != Some(target) {
-        return false;
-    }
-    let Some(ctrl) = word(&source.bytes).ok().and_then(|w| Control::decode(at.pc, w)) else { return false };
-    ctrl.link.is_none() && (match ctrl.target {
-        Target::Direct(pc) => target.pc == pc,
-        Target::Register(_) => true,
-    } || !matches!(ctrl.test, Test::Always) && target.pc == at.pc.wrapping_add(8))
-}
-
 fn bundle(address: Address, bytes: &[u8]) -> Bundle {
     vec![SourceInst {
         address,
@@ -310,10 +297,12 @@ impl Vr4300 {
         let raw = word(w.bytes)?;
         let pc = w.address.pc;
         let mut b = Builder::new(bundle(w.address, &w.bytes[..4]), aligned_loads);
+        let mut jump = false;
         let (len, (direct_call, computed_call)) = if pc & 3 != 0 {
             b.trap(TrapReason::Arch(4));
             (4, (None, None))
         } else if let Some(ctrl) = Control::decode(pc, raw) {
+            jump = matches!(ctrl.link, None | Some(0));
             let slot = word(&w.bytes[4..])?;
             let source = bundle(
                 Address {
@@ -331,6 +320,7 @@ impl Vr4300 {
             (4, (None, None))
         };
         let (function, provenance) = b.finish();
-        Ok(Lifted::new(function, provenance, len).with_direct_call(direct_call).with_computed_call(computed_call))
+        Ok(Lifted::new(function, provenance, len).with_direct_call(direct_call)
+            .with_computed_call(computed_call).with_explicit_jump(jump))
     }
 }

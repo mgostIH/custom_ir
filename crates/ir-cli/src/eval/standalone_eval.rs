@@ -106,6 +106,39 @@ impl ImageIr<'_> {
     }
 }
 
+fn valid_address(guest: &Guest<'_, '_>, at: Address) -> bool {
+    let pointer = if matches!(guest.image, Image::Real { .. }) { interwork_return(at) } else { Some(at.pc) };
+    pointer.and_then(guest.abi.code_pointer) == Some(at)
+}
+
+fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term)
+    -> Result<ir_core::provenance::Bundle, String>
+{
+    use ir_core::ast::Operand;
+    let invalid = "call-site PC is neither a machine call nor a matching tail jump";
+    let dest = ir_analysis::extract::destination(term)
+        .filter(|&dest| unit.explicit_jump && valid_address(guest, dest)).ok_or(invalid)?;
+    // ARM PC reads use the pipeline value. Fold the decoded window, not
+    // the supplied IR, so BX pc and literal-pool loads have exact targets.
+    if matches!(guest.image, Image::Real { .. }) {
+        let spans = concrete_readonly(guest.image);
+        let image = ir_passes::ReadOnlyImage::new(&spans)?;
+        unit.provenance = ir_passes::canonicalize_with_sources(&mut unit.function, &unit.provenance, &image)?.provenance;
+    }
+    let matches = |operand: &Operand, expected: u64| match operand {
+        Operand::Imm(bits) => bits.low_u64() == expected,
+        Operand::Value(_) => true,
+    };
+    // The branch PC can differ from the source of a delay-slot guard.
+    // Take the evidence from the matching exit, not the entry block.
+    unit.function.blocks.iter().enumerate().find_map(|(i, block)| {
+        let Term::IndirectJump { context, target } = &block.term else { return None };
+        if !matches(context, dest.context.0.into()) || !matches(target, dest.pc) { return None; }
+        unit.provenance.get(&IrSite::Term(BlockId(i as u32)))
+            .filter(|bundle| bundle.first().is_some_and(|s| s.address == at)).cloned()
+    }).ok_or_else(|| invalid.into())
+}
+
 fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, entry: Address)
     -> Result<ir_core::provenance::Provenance, String>
 {
@@ -115,9 +148,7 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
         let (pc, context) = text.split_once("/ctx").ok_or("missing site context")?;
         let at = Address { pc: u64::from_str_radix(pc, 16).map_err(|_| "invalid site PC")?,
             context: ir_core::ast::ContextId(context.parse().map_err(|_| "invalid site context")?) };
-        let pointer = if matches!(guest.image, Image::Real { .. }) { interwork_return(at).ok_or("invalid site context")? }
-            else { at.pc };
-        if (guest.abi.code_pointer)(pointer) != Some(at) { return Err("invalid site PC/context".into()); }
+        if !valid_address(guest, at) { return Err("invalid site PC/context".into()); }
         Ok(at)
     };
     for line in text.lines() {
@@ -182,21 +213,15 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
             // Discovery links an eligible jump as a call and a synthetic
             // empty return with identical source. Reconstruct only that pair.
             let next = &function.blocks[continuation.block.0 as usize];
-            let bundle = unit.provenance.get(&IrSite::Term(BlockId(0))).ok_or("missing tail provenance")?;
-            let target = ir_analysis::extract::destination(term);
-            if !bundle.first().zip(target).is_some_and(|(s, target)| s.address == at && match guest.image {
-                Image::Elf(_) | Image::Pe(_) => arch_x86::matches_tail_jump(s, target),
-                Image::Real { .. } => arch_gba::matches_tail_jump(s, target),
-                Image::N64 { .. } => arch_mips::matches_tail_jump(s, target),
-            }) || !unit.function.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. }))
-                || !next.params.is_empty() || !next.insts.is_empty() || !matches!(&next.term, Term::Return(v) if v.is_empty())
+            let bundle = tail_bundle(guest, unit, at, term)?;
+            if !next.params.is_empty() || !next.insts.is_empty() || !matches!(&next.term, Term::Return(v) if v.is_empty())
             {
                 return Err("call-site PC is neither a machine call nor a matching tail jump".into());
             }
-            if provenance.entry(IrSite::Term(continuation.block)).or_insert_with(|| bundle.clone()) != bundle {
+            if provenance.entry(IrSite::Term(continuation.block)).or_insert_with(|| bundle.clone()) != &bundle {
                 return Err("ambiguous tail continuation".into());
             }
-            bundle.clone()
+            bundle
         };
         provenance.insert(IrSite::Term(block), bundle);
     }

@@ -1915,3 +1915,52 @@ fn arm_and_thumb_tail_replay_checks_machine_destination() -> std::io::Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn arm_tail_replay_distinguishes_pc_writes_from_sequential_execution() -> std::io::Result<()> {
+    let f = Fixture::new(false);
+    let rom = f.dir.join("pc.gba");
+    let ir = f.dir.join("pc.ir");
+    let args = ["--real",text(&rom),"--entry","0x08000100","--ir",text(&ir)];
+    for (opcode, literal, target) in [
+        (0xe59f_f000u32, 0x0800_0110u32, 0x0800_0110), // ldr pc,[pc]
+        (0xe12f_ff1f, 0xe12f_ff1e, 0x0800_0108),      // bx pc
+    ] {
+        let mut image = vec![0; 0x114];
+        image[0x100..0x104].copy_from_slice(&opcode.to_le_bytes());
+        image[0x108..0x10c].copy_from_slice(&literal.to_le_bytes());
+        image[0x110..].copy_from_slice(&0xe12f_ff1eu32.to_le_bytes());
+        fs::write(&rom, &image)?;
+        let body = format!("// call-site bb0 0x8000100/ctx0\nfn @tail() -> () {{
+            entry: call 0:bv32, {target:#x}:bv32, done\n done: ret }}");
+        fs::write(&ir, &body)?;
+        assert_eq!(console_eval(&args)["verdict"]["kind"], "Returned");
+        fs::write(&ir, body.replace(&format!("{target:#x}"), "0x8000104"))?;
+        assert!(!fixture::invoke(&[&["eval"][..], &args].concat()).status.success());
+        image[0x100..0x104].copy_from_slice(&0xe1a0_0000u32.to_le_bytes()); // mov r0,r0
+        fs::write(&rom, image)?;
+        assert!(!fixture::invoke(&[&["eval"][..], &args].concat()).status.success());
+    }
+    Ok(())
+}
+
+#[test]
+fn branch_proof_stops_at_undefined_overflow_read() -> Result<(), Box<dyn std::error::Error>> {
+    let f = Fixture::new(false);
+    let mut bytes = fixture::image();
+    // mov eax,1; shl eax,2; jo taken; ret; taken: ret
+    bytes[0x1150..0x115c].copy_from_slice(&[0xb8,1,0,0,0,0xc1,0xe0,2,0x70,1,0xc3,0xc3]);
+    fs::write(&f.elf, bytes)?;
+    fixture::build_index(text(&f.elf), text(&f.index));
+    let native = f.checked(&["--entry","0x401150"]);
+    assert_eq!(native["verdict"]["kind"], "Trapped");
+    assert_eq!(native["verdict"]["pc"], json!([0,0x401158]));
+    let result = fixture::invoke(&["audit", text(&f.index), "--elf", text(&f.elf),
+        "--function","opaque","--arithmetic-anomalies","--format","json"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let report: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(report["checked_branches"], 0, "{report}");
+    assert_eq!(report["dead_edges"], json!([]));
+    assert!(report["skipped"][0][1].as_str().is_some_and(|why| why.contains("0x401158")), "{report}");
+    Ok(())
+}

@@ -24,19 +24,6 @@ pub fn instruction_starts(bytes: &[u8], entry: u64) -> impl Iterator<Item = u64>
         .map_while(|inst| (!inst.is_invalid()).then(|| inst.ip()))
 }
 
-/// Check a tail transfer against one jump, not the implicit fallthrough
-/// of an unrelated instruction. Either arm of a conditional may be linked.
-/// For register/memory jumps the destination comes from the supplied L1.
-pub fn matches_tail_jump(source: &SourceInst, target: Address) -> bool {
-    if target.context != LONG || !canonical(target.pc) { return false; }
-    let inst = Decoder::with_ip(64, &source.bytes, source.address.pc, DecoderOptions::NONE).decode();
-    inst.len() == source.bytes.len() && (
-        matches!(inst.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64) && target.pc == inst.near_branch_target()
-        || inst.is_jcc_short_or_near() && (target.pc == inst.near_branch_target() || target.pc == inst.next_ip())
-        || inst.code() == Code::Jmp_rm64
-    )
-}
-
 /// Lossless x86-64 lifter. Use this to retain the original L0 and byte provenance.
 pub struct X86;
 
@@ -330,8 +317,11 @@ impl Lifter for AnalysisView {
             }
             provenance.insert(Site::Term(id), bundle.clone());
         }
+        let jump = supported && (matches!(i.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64 | Code::Jmp_rm64)
+            || i.is_jcc_short_or_near());
         Ok(Lifted::new(function, provenance, len)
             .with_direct_call(direct_call)
-            .with_computed_call(computed_call))
+            .with_computed_call(computed_call)
+            .with_explicit_jump(jump))
     }
 }

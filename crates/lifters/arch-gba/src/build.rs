@@ -240,6 +240,9 @@ impl Builder {
             Val::Ssa(result)
         })
     }
+    pub(crate) fn has_target(&self) -> bool {
+        matches!(self.flow, Flow::Target { .. })
+    }
     pub(crate) fn finish(mut self, next: u32) -> Vec<Block> {
         self.finish_exit(next);
         self.blocks

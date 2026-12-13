@@ -22,13 +22,24 @@ pub struct Lifted {
     pub original_call_target: Option<Address>,
     /// The architecture's recognized computed (register-target) call exit, if any.
     pub computed_call: Option<ComputedCall>,
+    /// The window performs an explicit, non-linking control transfer.
+    /// Either exit of a conditional jump can be a tail. A sequential
+    /// instruction's implicit next PC and a call's resume cannot.
+    pub explicit_jump: bool,
     /// Number of original bytes consumed. Bytes beyond this belong to subsequent windows.
     pub len: usize,
 }
 
 impl Lifted {
     pub fn new(function: Function, provenance: Provenance, len: usize) -> Self {
-        Self { function, provenance, len, direct_call: None, original_call_target: None, computed_call: None }
+        // Abstract IR has explicit jumps. Machine lifters distinguish those
+        // from the implicit advancement they also encode as IndirectJump.
+        Self { function, provenance, len, direct_call: None, original_call_target: None, computed_call: None, explicit_jump: true }
+    }
+
+    pub fn with_explicit_jump(mut self, jump: bool) -> Self {
+        self.explicit_jump = jump;
+        self
     }
 
     pub fn with_direct_call(mut self, call: Option<DirectCall>) -> Self {

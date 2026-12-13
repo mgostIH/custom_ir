@@ -54,6 +54,21 @@ fn function(blocks: Vec<Block>) -> Function {
     }
 }
 
+#[test]
+fn instruction_width_requires_an_instruction_not_a_terminator() -> Result<(), String> {
+    use ir_core::verify::{width_at_inst, width_at_terminator};
+    let mut f = function(vec![block(Term::Return(vec![]))]);
+    let bb = BlockId(0);
+    assert!(width_at_inst(&f, &imm(B32), bb, 0).is_err());
+    f.blocks[0].insts.push(Inst { op: Op::Const(Bits::from_u64(B32, 1)), results: vec![binding(0, B32)], args: vec![] });
+    verify(&f)?;
+    assert_eq!(width_at_inst(&f, &imm(B32), bb, 0)?, Some(B32));
+    assert_eq!(width_at_inst(&f, &value(0), bb, 0)?, None);
+    assert!(width_at_inst(&f, &value(0), bb, 1).is_err());
+    assert_eq!(width_at_terminator(&f, &value(0), bb)?, Some(B32));
+    Ok(())
+}
+
 fn rejected(f: &Function, diagnostic: &str) {
     let error = verify(f).expect_err("malformed IR must be rejected");
     assert!(

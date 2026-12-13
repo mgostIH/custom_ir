@@ -527,7 +527,7 @@ pub fn width_at_terminator(function: &Function, operand: &Operand, block: BlockI
 pub fn width_at_inst(function: &Function, operand: &Operand, block: BlockId, inst: usize) -> Result<Option<Width>, String> {
     let index = block.0 as usize;
     let body = function.blocks.get(index).ok_or_else(|| format!("block {} does not exist", block.0))?;
-    if inst > body.insts.len() {
+    if inst >= body.insts.len() {
         return Err(format!("instruction {inst} does not exist in bb{}", block.0));
     }
     let dominance = dominator_intervals(&cfg(function)?);

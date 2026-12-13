@@ -29,6 +29,21 @@ fn exit_at(result: &Discovery, entry: Address, address: Address, test: impl Fn(&
 const ARM_BASE: u64 = 0x0800_0000;
 
 #[test]
+fn arm_tail_requires_an_explicit_pc_write() -> Result<(), String> {
+    let entry = at(ARM, ARM_BASE);
+    // Both reach the same unavailable PC. Only ldr pc,[pc] transfers control.
+    let literal = ((ARM_BASE + 4) as u32).to_le_bytes();
+    for (word, tail) in [(0xe59f_f000u32, true), (0xe1a0_0000, false)] {
+        let result = discover(&[entry], &AAPCS, &[(ARM_BASE + 8, &literal)], Limits::default(), |address| {
+            if address != entry { return Ok(None); }
+            Gba.lift(Window { address, bytes: &word.to_le_bytes() }).map(Some)
+        }, None)?;
+        assert_eq!(exit_at(&result, entry, entry, |term| matches!(term, Term::Call { .. })), tail);
+    }
+    Ok(())
+}
+
+#[test]
 fn arm_call_and_readonly_pool_resolve_without_linear_sweeping() -> Result<(), String> {
     let entry = at(ARM, ARM_BASE);
     let callee = at(ARM, ARM_BASE + 0x20);
