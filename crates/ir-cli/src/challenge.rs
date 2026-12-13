@@ -386,7 +386,7 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: &str, request: Request, 
     }
     let (limits, replay_steps, aligned) = (settings.limits, settings.replay_steps, settings.aligned);
     let required = request.require_reachable || settings.require_reachable;
-    image.with_subject(target, settings, true, |subject, arch, budget| {
+    image.with_subject(target.into(), settings, true, |subject, arch, budget| {
         let mips = matches!(image.image, Image::N64 { .. });
         let gba = matches!(image.image, Image::Real { .. });
         let entry = subject.entry.ok_or("challenge requires a machine function entry")?;

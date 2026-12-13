@@ -47,7 +47,7 @@ fn hidden_snapshot_is_not_a_replayed_difference() -> Result<(), String> {
 
 #[test]
 fn immutable_byte_overlap_and_wrap_are_atomic_faults() -> Result<(), String> {
-    let c = Contract { sides: [Side { table: Some(Table { base: 4, bytes: vec![99] }) }, Side::default()], ..Contract::default() };
+    let c = Contract { sides: [Side { table: Some(Table { base: 4, bytes: vec![99] }), ..Side::default() }, Side::default()], ..Contract::default() };
     let store = |at| format!("fn @f() -> () {{ entry:
         write_mem[bv16, le, align=1] {at}:bv64, 1:bv16
         ret
@@ -116,9 +116,61 @@ fn private_spills_across_a_table_lowering_need_only_public_ram_equality() -> Res
     let branch = f(1, "%even:bv1 = eq %idx, 0:bv32\n br_if %even, save(3:bv8), save(5:bv8)");
     let table = f(8, "%at:bv32 = add %idx, 4096:bv32\n %byte:bv8 = read_mem[bv8, le, align=1] %at\n jump save(%byte)");
     let c = Contract { private_stack: Some(ir_sat::equiv::PrivateStack { sp: RegId(4), frame: 8, alignment: 8 }),
-        observe: Observe::Ram, sides: [Side::default(), Side { table: Some(Table { base: 4096, bytes: vec![3, 5] }) }],
+        observe: Observe::Ram, sides: [Side::default(), Side { table: Some(Table { base: 4096, bytes: vec![3, 5] }), ..Side::default() }],
         ..Contract::default() };
     let result = run(&branch, &table, &c)?;
     assert!(matches!(result, Verdict::Equivalent(Proof::Lockstep { .. })), "{result:?}");
+    Ok(())
+}
+
+#[test]
+fn canonical_domain_guards_access_endpoints_stores_and_near_targets() -> Result<(), String> {
+    let binary = Contract { canonical_48: true, ..Contract::default() };
+    for (op, addr) in [
+        ("%v:bv16 = read_mem[bv16, le, align=1] %a", "0x7fffffffffff"),
+        ("write_mem[bv8, le, align=1] %a, 1:bv8", "0xffff7fffffffffff"),
+        ("indirect_jump 0:bv32, %a", "0x800000000000"),
+    ] {
+        let terminal = if op.starts_with("indirect") { "" } else { "\n ret 1:bv8" };
+        let left = format!("fn @f(%a:bv64) -> bv8 {{
+            entry:
+              %invalid:bv1 = eq %a, {addr}:bv64
+              br_if %invalid, special, valid
+            special:
+              {op}{terminal}
+            valid: ret 0:bv8
+        }}");
+        let right = "fn @g(%a:bv64) -> bv8 { entry: ret 0:bv8 }";
+        assert!(matches!(run(&left, right, &Contract::default())?, Verdict::Divergent(_)), "{left}");
+        assert!(matches!(run(&left, right, &binary)?, Verdict::Equivalent(_)), "{left}");
+        let high = left.replace(addr, "0xffff800000000000");
+        let Verdict::Divergent(d) = run(right, &high, &binary)? else { panic!("{high}") };
+        assert_eq!(d.replay.inputs[0].low_u64(), 0xffff800000000000);
+    }
+    Ok(())
+}
+
+#[test]
+fn concrete_image_replay_cannot_publish_an_invalid_target_or_access() -> Result<(), String> {
+    // The symbolic image may choose any byte; the actual one forces bit 47.
+    let ranges = [(0x4000, &[1_u8; 4096][..])];
+    let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+    let c = Contract { canonical_48: true, sides: [Side::default(), Side { image: (&image).into(), ..Side::default() }],
+        ..Contract::default() };
+    for terminal in ["indirect_jump 0:bv32, %address", "%v:bv8 = read_mem[bv8, le, align=1] %address\n ret 1:bv8"] {
+        let right = format!("fn @f(%p:bv64) -> bv8 {{
+            entry:
+              %selected:bv1 = eq %p, 16384:bv64
+              br_if %selected, lookup, skip
+            lookup:
+              %b:bv8 = read_mem[bv8, le, align=1] %p
+              %w:bv64 = zext[bv64] %b
+              %address:bv64 = shl %w, 47:bv64
+              {terminal}
+            skip: ret 0:bv8
+        }}");
+        let result = run("fn @g(%p:bv64) -> bv8 { entry: ret 0:bv8 }", &right, &c)?;
+        assert!(matches!(result, Verdict::Unknown { kind: "replay", ref reason } if reason.contains("noncanonical")), "{result:?}");
+    }
     Ok(())
 }

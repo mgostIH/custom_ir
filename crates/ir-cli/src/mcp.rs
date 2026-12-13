@@ -299,11 +299,15 @@ fn tools(writable: bool) -> Value {
     let ir_format = json!({"type": "string", "enum": ["ir", "pseudo", "ir-json"]});
     let ir = json!({"type": "string", "minLength": 1, "maxLength": standalone::MAX_INLINE_IR_BYTES,
         "description": "Verified L1 IR text, at most 262144 UTF-8 bytes."});
+    let mut comparison_ir = ir.clone();
+    comparison_ir["description"] = json!(format!(
+        "Verified inline L1 IR, at most {} UTF-8 bytes, {} blocks and {} instructions per function.",
+        standalone::MAX_INLINE_IR_BYTES, crate::compare::MAX_INLINE_BLOCKS, crate::compare::MAX_INLINE_INSTS));
     let witness_limit = json!({"type": "integer", "minimum": 0, "description": "Cap witnesses; 0 suppresses examples."});
     let all_witnesses = json!({"type": "boolean", "description": "Show all witnesses; incompatible with witness_limit when true."});
     let mut tools = vec![
         tool("compare_functions", "Compare two inline L1 functions. Independent check query or cumulative return/events/ram observations; no paths.",
-            json!({"left_ir":ir,"right_ir":ir,"options":{"type":"object","additionalProperties":false,"properties":{
+            json!({"left_ir":comparison_ir,"right_ir":comparison_ir,"options":{"type":"object","additionalProperties":false,"properties":{
                 "format":format,"observe":{"enum":["return","events","ram"]},
                 "registers":{"type":"array","items":string,"maxItems":64},
                 "private_stack":{"type":"string","description":"regN:frame_bytes:alignment"},
@@ -976,7 +980,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             } else {
                 let target = function_target(request.target)?;
                 bound.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|bound|
-                    bound.check(&mut out, &target, flag, query, settings, request.format))
+                    bound.check(&mut out, target.as_str().into(), flag, query, settings, request.format))
             };
             match status {
                 Ok(crate::check::ReportStatus::Verdict(_)) => Ok(()),

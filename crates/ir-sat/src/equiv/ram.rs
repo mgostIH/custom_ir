@@ -7,7 +7,8 @@
 //! or wraps the address space faults, which ends the run and exposes RAM but not registers.
 //! Input reads, device events and barriers observe live RAM and remain ordered. Devices
 //! and barriers also observe and may replace the register bank. These events do not
-//! modify RAM, and their responses are shared by ordinal. Calls follow an explicit
+//! modify RAM. Read replies match by (ordinal, width), replacement banks by ordinal.
+//! Calls follow an explicit
 //! [`CallContract`] (rejected without one). Floating-point operations are exact; traps,
 //! floating-point ones included, are rejected unless no input reaches them.
 //!
@@ -29,7 +30,7 @@ use sat_smt::{Config, Model, SolveResult, Solver, Term, Terms};
 use super::ObservationKind;
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
-use crate::compare::{Fault, Table};
+use crate::compare::{Fault, Side};
 
 pub(crate) mod relational;
 
@@ -551,6 +552,7 @@ struct Engine {
     host_registers: BTreeMap<usize, BTreeMap<RegId, Term>>,
     tags: HashMap<ObservationKind, u64>,
     domain: Term,
+    canonical_48: bool,
     /// Frame exclusions of accesses after a branch on the entry stack pointer: assumed
     /// only while looking for a difference (see `PrivateStack`).
     relaxed: Term,
@@ -601,6 +603,7 @@ impl Engine {
         };
         Ok(Self {
             relaxed: s.tt(), s, params, initial, memory, reads: BTreeMap::new(), tags: HashMap::new(), domain, window,
+            canonical_48: false,
             host_registers: BTreeMap::new(),
             deps: window.map(|(_, _, sp)| SpDeps { sp, memo: HashMap::new() }),
             sp_reg: contract.private_stack.map(|stack| stack.sp),
@@ -771,6 +774,14 @@ impl Engine {
         let end = s.bvadd(wide, last);
         let carry = s.extract(end, 64, 64);
         let wraps = is_set(s, carry);
+        if self.canonical_48 {
+            let last = s.extract(end, 63, 0);
+            let valid = canonical_interval(s, address, last);
+            let no_wrap = s.not(wraps);
+            let valid = s.and2(valid, no_wrap);
+            let premise = s.implies(path, valid);
+            self.domain = s.and2(self.domain, premise);
+        }
         let misaligned = s.not(aligned);
         let fault = s.or2(misaligned, wraps);
         // An empty frame has nothing to keep other accesses out of.
@@ -806,7 +817,7 @@ impl Engine {
     }
 
     fn segment(&mut self, f: &Function, limits: RamLimits, header: Option<usize>, resume: Option<State>,
-        comparison: Option<&crate::compare::Side>,
+        comparison: Option<(&Side<'_>, Option<Term>)>,
     ) -> Result<Summary, String> {
         let s = &mut self.s;
         let none = s.ff();
@@ -828,7 +839,7 @@ impl Engine {
         };
         let depths = Depths::new(s, 1);
         paths.push(s, Cursor { state: start, block: first, depths, epoch: 0 });
-        let table = comparison.and_then(|side| side.table.as_ref());
+        let lookup_cost = comparison.map_or(0, |(side, _)| side.lookup_cost());
         let mut work = 0usize;
         'path: while let Some(Cursor { mut state, block, depths, epoch }) = paths.pop(&mut self.s) {
             if header == Some(block) && !stepping {
@@ -864,13 +875,15 @@ impl Engine {
                         let address = low(s, raw, 64);
                         let mut fault = self.access(state.path, address, raw, state.sp_branched, *access)?;
                         let write = matches!(inst.op, Op::WriteMem(_));
-                        if let Some(table) = table {
+                        if let Some((side, _)) = comparison {
                             let bytes = usize::from(access.width.bits() / 8);
+                            let spans = side.image.0.len();
                             if write {
-                                let overlap = table.overlap(&mut self.s, address, bytes);
+                                work = work.saturating_add(spans);
+                                let overlap = side.overlap(&mut self.s, address, bytes);
                                 fault = self.s.or2(fault, overlap);
                             } else {
-                                work = work.saturating_add(bytes * table.bytes.len());
+                                work = work.saturating_add(bytes.saturating_mul(lookup_cost));
                             }
                             if work > 250_000 { return Err("table work budget exhausted".into()); }
                         }
@@ -912,8 +925,10 @@ impl Engine {
                                 let k = match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u64;
                                 let offset = s.bv_u64(k, 64);
                                 let at = s.bvadd(address, offset);
-                                let byte = s.select(state.memory, at);
-                                let byte = table.map_or(byte, |t| t.load(s, at, byte));
+                                let byte = match comparison {
+                                    Some((side, image)) => side.load(s, at, state.memory, image),
+                                    None => s.select(state.memory, at),
+                                };
                                 value = Some(match value { None => byte, Some(high) => s.concat(high, byte) });
                             }
                             let value = value.ok_or("empty memory access")?;
@@ -1005,6 +1020,11 @@ impl Engine {
                     let context = low(s, context, 32);
                     let target = state.operand(s, target);
                     let target = low(s, target, 64);
+                    if self.canonical_48 {
+                        let canonical = canonical_interval(s, target, target);
+                        let premise = s.implies(state.path, canonical);
+                        self.domain = s.and2(self.domain, premise);
+                    }
                     finish(s, &mut summary, state, JUMP, &[], Some((context, target)));
                 }
                 ast::Term::Call { context, target, continuation } => {
@@ -1057,7 +1077,11 @@ impl Engine {
             let registers = after.iter().map(|(&id, &t)| Ok((id, value(t)?))).collect::<Result<BTreeMap<_, _>, String>>()?;
             Ok((ordinal, registers))
         }).collect::<Result<BTreeMap<_, _>, String>>()?;
-        let (memory, default_byte) = array(self.memory);
+        let (mut memory, default_byte) = array(self.memory);
+        if let Some(c) = comparison {
+            // No mutable input at addresses shadowed in both images.
+            memory.retain(|&addr, _| c.sides.iter().any(|side| side.byte(addr).is_none()));
+        }
         let window = match self.window {
             Some((lo, size, _)) => Some((model.eval_bv(s, lo).ok_or("missing frame bound")?.low_u64(), size)),
             None => None,
@@ -1074,10 +1098,11 @@ impl Engine {
             frame: window.map(|(lo, size)| (lo.wrapping_add(size), size)), sp: self.sp_reg,
         };
         let initial_ram = ReplayRam { bytes: Rc::new(memory.clone()), default: default_byte };
-        let tables = comparison.map_or([None; 2], |c| c.sides.each_ref().map(|side| side.table.as_ref()));
-        let mut hosts = tables.map(|table| Host {
+        let sides = comparison.map_or([None; 2], |c| c.sides.each_ref().map(Some));
+        let mut hosts = sides.map(|side| Host {
             memory: initial_ram.clone(), registers: registers.clone(), reads: &host_reads, host_registers: &host_registers,
-            events: Vec::new(), fault: None, table, calls: &calls, seen_calls: Vec::new(), seen_host: BTreeMap::new(),
+            events: Vec::new(), fault: None, side, canonical_48: self.canonical_48,
+            calls: &calls, seen_calls: Vec::new(), seen_host: BTreeMap::new(),
         });
         let mut exits = Vec::new();
         for (f, host) in functions.into_iter().zip(&mut hosts) {
@@ -1116,6 +1141,19 @@ impl Engine {
     }
 }
 
+// For a non-wrapping interval the endpoints must lie in the same canonical half.
+fn canonical_interval(s: &mut Terms, start: Term, end: Term) -> Term {
+    let low_max = s.bv_u64((1 << 47) - 1, 64);
+    let high_min = s.bv_u64(u64::MAX << 47, 64);
+    let low = s.bvule(end, low_max);
+    let high = s.bvuge(start, high_min);
+    s.or2(low, high)
+}
+
+fn canonical_address(address: u64) -> bool {
+    ((address << 16) as i64 >> 16) as u64 == address
+}
+
 /// Runs `f` on `host`: a call to a supplied body runs the body until its `ret`; any other
 /// call goes to the host.
 fn replay(f: &Function, bodies: &BTreeMap<Address, Function>, inputs: &[Bits], host: &mut Host<'_>, fuel: usize) -> Result<RamExit, String> {
@@ -1135,7 +1173,12 @@ fn replay(f: &Function, bodies: &BTreeMap<Address, Function>, inputs: &[Bits], h
                 }
                 stack.pop();
             }
-            Step::Exit(Exit::IndirectJump(address)) => return Ok(RamExit::IndirectJump(address)),
+            Step::Exit(Exit::IndirectJump(address)) => {
+                if host.canonical_48 && !canonical_address(address.pc) {
+                    return Err("RAM replay: noncanonical near target".into());
+                }
+                return Ok(RamExit::IndirectJump(address));
+            }
             Step::Exit(Exit::Call(target)) => match bodies.get(&target) {
                 Some(body) => stack.push(Executable::new(body)?.start(&[])?),
                 None => host.call(target)?,
@@ -1292,7 +1335,8 @@ struct Host<'a> {
     host_registers: &'a BTreeMap<usize, BTreeMap<RegId, Bits>>,
     events: Vec<(ObservationKind, Option<Bits>)>,
     fault: Option<Fault>,
-    table: Option<&'a Table>,
+    side: Option<&'a Side<'a>>,
+    canonical_48: bool,
     calls: &'a CallReplay<'a>,
     seen_calls: Vec<SeenCall>,
     seen_host: BTreeMap<usize, (ReplayRam, BTreeMap<RegId, Bits>)>,
@@ -1301,8 +1345,13 @@ struct Host<'a> {
 impl Host<'_> {
     fn range(&mut self, address: u64, access: Access, write: bool) -> Result<u64, String> {
         let count = u64::from(access.width.bits() / 8);
+        if self.canonical_48 && (!canonical_address(address)
+            || !address.checked_add(count - 1).is_some_and(canonical_address))
+        {
+            return Err("RAM replay: noncanonical memory range".into());
+        }
         if !address.is_multiple_of(u64::from(access.align)) || address.checked_add(count - 1).is_none()
-            || write && self.table.is_some_and(|t| address <= t.last() && address + (count - 1) >= t.base)
+            || write && self.side.is_some_and(|s| s.ranges().any(|(lo, hi)| address <= hi && address + (count - 1) >= lo))
         {
             self.fault = Some(Fault { address, access, write });
             return Err(format!("memory fault at {address:#x}"));
@@ -1388,7 +1437,7 @@ impl MachineEnv for Host<'_> {
                 let count = self.range(address, access, false)?;
                 let bytes: Vec<u8> = (0..count).map(|i| {
                     let at = address + i;
-                    self.table.and_then(|t| t.byte(at)).unwrap_or_else(|| self.memory.byte(at))
+                    self.side.and_then(|s| s.byte(at)).unwrap_or_else(|| self.memory.byte(at))
                 }).collect();
                 Some(match access.endian {
                     Endian::Little => Bits::from_le_bytes(access.width, &bytes),

@@ -1,10 +1,11 @@
 //! Relational checking of two verified L1 subjects. Inputs are matched by parameter
-//! position, register identity, RAM address and host-response ordinal. An immutable
+//! position, register identity, RAM address and host-read (ordinal, width). An immutable
 //! overlay belongs to the program, not to the shared mutable RAM. The contract does
 //! not silently equate different addresses, ignore a fault, or assume termination.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use ir_core::ast::{Access, Function, RegId};
+use ir_core::ast::{Access, Function, RegId, Width};
+use ir_passes::ReadOnlyImage;
 use sat_smt::{Term, Terms};
 
 use crate::equiv::{PrivateStack, RamCounterexample, RamExit, RamLimits, relational};
@@ -36,22 +37,10 @@ impl Table {
         self.bytes.get(usize::try_from(at.checked_sub(self.base)?).ok()?).copied()
     }
 
-    /// The caller checks address wrap separately.
-    pub(crate) fn overlap(&self, s: &mut Terms, start: Term, count: usize) -> Term {
-        let first = s.bv_u64(self.base.saturating_sub((count - 1) as u64), 64);
-        let last = s.bv_u64(self.last(), 64);
-        let lo = s.bvuge(start, first);
-        let hi = s.bvuge(last, start);
-        s.and2(lo, hi)
-    }
-
-    pub(crate) fn load(&self, s: &mut Terms, at: Term, fallback: Term) -> Term {
-        if let Some(address) = s.bv_value(at) {
-            return self.byte(address.low_u64()).map_or(fallback, |byte| s.bv_u64(byte.into(), 8));
-        }
+    fn lookup(s: &mut Terms, base: u64, bytes: &[u8], at: Term, fallback: Term) -> Term {
         let mut result = fallback;
-        for (i, &byte) in self.bytes.iter().enumerate() {
-            let addr = s.bv_u64(self.base + i as u64, 64);
+        for (i, &byte) in bytes.iter().enumerate() {
+            let addr = s.bv_u64(base + i as u64, 64);
             let hit = s.eq(addr, at);
             let value = s.bv_u64(byte.into(), 8);
             result = s.ite(hit, value, result);
@@ -60,20 +49,87 @@ impl Table {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Side {
-    pub table: Option<Table>,
+/// Validated, borrowed loader bytes, including spans used by discovery folding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Immutable<'a>(pub(crate) &'a [(u64, &'a [u8])]);
+
+impl<'a> From<&'a ReadOnlyImage<'_>> for Immutable<'a> {
+    fn from(image: &'a ReadOnlyImage<'_>) -> Self { Self(image.ranges()) }
 }
 
 #[derive(Debug, Default)]
-pub struct Contract {
+pub struct Side<'a> {
+    pub table: Option<Table>,
+    pub image: Immutable<'a>,
+}
+
+impl Side<'_> {
+    pub(crate) fn ranges(&self) -> impl Iterator<Item = (u64, u64)> {
+        self.image.0.iter().map(|&(base, bytes)| (base, base + (bytes.len() - 1) as u64))
+            .chain(self.table.iter().map(|t| (t.base, t.last())))
+    }
+
+    pub(crate) fn byte(&self, at: u64) -> Option<u8> {
+        if let Some(byte) = self.table.as_ref().and_then(|t| t.byte(at)) { return Some(byte); }
+        let i = self.image.0.partition_point(|&(base, _)| base <= at).checked_sub(1)?;
+        let (base, bytes) = self.image.0[i];
+        bytes.get(usize::try_from(at - base).ok()?).copied()
+    }
+
+    /// The caller checks address wrap separately.
+    pub(crate) fn overlap(&self, s: &mut Terms, start: Term, count: usize) -> Term {
+        self.ranges().fold(s.ff(), |any, (first, last)| {
+            let first = s.bv_u64(first.saturating_sub((count - 1) as u64), 64);
+            let last = s.bv_u64(last, 64);
+            let lo = s.bvuge(start, first);
+            let hi = s.bvuge(last, start);
+            let hit = s.and2(lo, hi);
+            s.or2(any, hit)
+        })
+    }
+
+    pub(crate) fn lookup_cost(&self) -> usize {
+        self.image.0.iter().map(|(_, bytes)| if bytes.len() <= MAX_TABLE { bytes.len() } else { 1 }).sum::<usize>()
+            + self.table.as_ref().map_or(0, |t| t.bytes.len())
+    }
+
+    // Overapproximate large symbolic image lookups by a stable read-only array.
+    // An UNSAT result covers the actual image; replay always uses its exact bytes.
+    pub(crate) fn load(&self, s: &mut Terms, at: Term, ram: Term, image: Option<Term>) -> Term {
+        if let Some(addr) = s.bv_value(at) {
+            return match self.byte(addr.low_u64()) {
+                Some(byte) => s.bv_u64(byte.into(), 8),
+                None => s.select(ram, at),
+            };
+        }
+        let mut byte = s.select(ram, at);
+        if let Some(image) = image {
+            let hit = self.overlap(s, at, 1);
+            let immutable = s.select(image, at);
+            byte = s.ite(hit, immutable, byte);
+        }
+        for &(base, bytes) in self.image.0 {
+            if bytes.len() <= MAX_TABLE {
+                byte = Table::lookup(s, base, bytes, at, byte);
+            }
+        }
+        self.table.as_ref().map_or(byte, |t| Table::lookup(s, t.base, &t.bytes, at, byte))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Contract<'a> {
     pub observe: Observe,
     pub registers: BTreeSet<RegId>,
+    /// Register widths supplied by the ABI, even when both bodies preserve a cell.
+    pub entry_widths: BTreeMap<RegId, Width>,
+    /// Require every addressed byte and indirect jump target to be sign-extended from bit 47.
+    pub canonical_48: bool,
     /// Only hides the window from observation, without assuming away any aliases.
     /// SP is aligned, with room for the frame below and eight bytes above; this
     /// whole stack range must be disjoint from both immutable overlays.
     pub private_stack: Option<PrivateStack>,
-    pub sides: [Side; 2],
+    pub sides: [Side<'a>; 2],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -9,31 +9,36 @@ use ir_sat::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, image_bytes::{self, Image}, standalone};
+use crate::{check::{self, BoundImage, BoundOptions, ElfRoot}, format::TextFormat, image_bytes::{self, Image}, standalone};
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir compare --left-ir FILE --right-ir FILE [OPTIONS]
        custom-ir compare --left-elf FILE --left-symbol NAME --right-elf FILE --right-symbol NAME [OPTIONS]
 Each side also accepts --SIDE-pe FILE, --SIDE-entry 0xPC instead of a symbol, and --SIDE-base HEX.
 Compare supplied L1 or closed canonical x86-64 discovery L1 of one ABI, not whole images.
+Binary inputs require 48-bit canonical access ranges and near targets. Immutable
+loader bytes override shared mutable RAM on each side. Writes to them fault.
   --assert BLOCK:FORMULA | --bounds BLOCK:OPERAND | --reach BLOCK
       Independent check queries with byte RAM, synthesis and required site witnesses.
       Agreement concerns only this property, not behavioral equivalence.
+      DifferentOuterBounds compares enclosures only, not exact reachable ranges.
   --observe return|events|ram     Cumulative: exit including target, returned values,
       selected registers and first memory fault; then ordered host events with public
-      snapshots; then final public RAM. Default return. Host responses shared by ordinal.
+      snapshots; then final public RAM. Default return. Host reads match by (ordinal, width).
   --register REG                 Repeatable; defaults to first ABI result for binaries,
       no registers for standalone IR. Use regN or an architectural name for binaries.
   --private-stack REG:BYTES:ALIGN Hide [entry SP - BYTES, SP); aligned entry SP with room
-      for that frame and 8 bytes above it, disjoint from both tables. Aliases still modeled.
+      for that frame and 8 bytes above it, disjoint from immutable bytes. Aliases still modeled.
   --left-table ADDR:DATA         Immutable overlay at hexadecimal ADDR. DATA: hex bytes
   --right-table ADDR:DATA        for IR, decimal byte count from loader read-only ranges
-      for ELF/PE (1..256). Stores touching an overlay fault. Other L1 accesses use flat RAM.
+      for ELF/PE (1..256). Selects exact symbolic lookup. Stores touching an overlay fault.
   --max-blocks N                 Per path or induction segment, 1..256 (default 64)
   --format text|json             Default text. Status 0 proof/agreement, 1 difference or
       failed assertion, 2 unknown/error. No termination claim for lockstep proofs.";
 
 const FORMAT: &str = "custom-ir-compare-v1";
+pub(super) const MAX_INLINE_BLOCKS: usize = 256;
+pub(super) const MAX_INLINE_INSTS: usize = 2048;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -62,8 +67,8 @@ impl Inline {
     pub(super) fn write(self, out: &mut impl Write) -> Result<(), String> {
         let parse = |text: &str| {
             let pair = standalone::inline(text)?;
-            if pair.0.blocks.len() > 256 || pair.0.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > 2048 {
-                return Err("inline comparison exceeds 256 blocks or 2048 instructions".to_owned());
+            if pair.0.blocks.len() > MAX_INLINE_BLOCKS || pair.0.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > MAX_INLINE_INSTS {
+                return Err(format!("inline comparison exceeds {MAX_INLINE_BLOCKS} blocks or {MAX_INLINE_INSTS} instructions"));
             }
             Ok(Source::Ir(pair))
         };
@@ -71,11 +76,19 @@ impl Inline {
     }
 }
 
+enum Target { Symbol(String), Entry(u64) }
+
+impl Target {
+    fn root(&self) -> ElfRoot<'_> {
+        match self { Self::Symbol(name) => ElfRoot::Symbol(name), Self::Entry(pc) => ElfRoot::Entry(*pc) }
+    }
+}
+
 #[derive(Default)]
 struct Input {
     ir: Option<String>,
     image: image_bytes::Options,
-    target: Option<String>,
+    target: Option<Target>,
 }
 
 impl Input {
@@ -90,7 +103,7 @@ impl Input {
 
 enum Source {
     Ir((Function, Names)),
-    Machine(Box<Image>, String),
+    Machine(Box<Image>, Target),
 }
 
 fn bound(image: &Image) -> BoundImage<'_, '_> {
@@ -105,34 +118,36 @@ impl Source {
         let settings = BoundOptions { synthesize: true, require_reachable: true, ..settings() };
         match self {
             Self::Ir(pair) => check::check_inline(&mut bytes, pair, flag, query, settings, TextFormat::Json)?,
-            Self::Machine(img, target) => bound(&img).check(&mut bytes, &target, flag, query, settings, TextFormat::Json)?,
+            Self::Machine(img, target) => bound(&img).check(&mut bytes, target.root(), flag, query, settings, TextFormat::Json)?,
         };
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
 
-    fn prepare(self, table: Option<&str>) -> Result<Subject, String> {
+    fn with_prepared<T>(self, table: Option<&str>, f: impl FnOnce(Subject<'_>) -> Result<T, String>) -> Result<T, String> {
         match self {
             Self::Ir((function, _)) => {
                 let label = format!("standalone IR (@{})", function.name);
-                Ok(Subject { label, function, table: overlay(table, None)?, open: None })
+                let side = Side { table: overlay(table, None)?, ..Side::default() };
+                f(Subject { label: &label, function: &function, side, open: None })
             }
             Self::Machine(img, target) => {
                 let image = bound(&img);
-                image.with_subject(&target, settings(), false, |subject, _, _| {
+                image.with_subject(target.root(), settings(), false, |subject, _, _| {
                     let open = check::open_transfer(subject, image.abi())?.map(|issue| issue.to_string());
-                    let table = overlay(table, Some(subject.prepared.readonly()))?;
-                    Ok(Subject { label: subject.label.clone(), function: subject.prepared.function().clone(), open, table })
+                    let readonly = subject.prepared.readonly();
+                    let side = Side { table: overlay(table, Some(readonly))?, image: readonly.into() };
+                    f(Subject { label: &subject.label, function: subject.prepared.function(), open, side })
                 })
             }
         }
     }
 }
 
-struct Subject {
-    label: String,
-    function: Function,
+struct Subject<'a> {
+    label: &'a str,
+    function: &'a Function,
     open: Option<String>,
-    table: Option<Table>,
+    side: Side<'a>,
 }
 
 fn overlay(text: Option<&str>, image: Option<&ir_passes::ReadOnlyImage<'_>>) -> Result<Option<Table>, String> {
@@ -153,7 +168,7 @@ fn overlay(text: Option<&str>, image: Option<&ir_passes::ReadOnlyImage<'_>>) -> 
     Ok(Some(Table { base, bytes }))
 }
 
-fn set(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), String> {
+fn set(slot: &mut Option<Target>, value: Target, flag: &str) -> Result<(), String> {
     if slot.replace(value).is_some() { return Err(format!("repeated or conflicting {flag}")); }
     Ok(())
 }
@@ -185,10 +200,10 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
                     else { return Err(format!("unknown option {flag}")); };
                 match field {
                     "ir" => input.ir = Some(value),
-                    "symbol" => set(&mut input.target, value, &flag)?,
+                    "symbol" => set(&mut input.target, Target::Symbol(value), &flag)?,
                     "entry" => {
                         let pc = image_bytes::parse_address(&value).ok_or("expected hexadecimal entry")?;
-                        set(&mut input.target, format!("0x{pc:x}"), &flag)?;
+                        set(&mut input.target, Target::Entry(pc), &flag)?;
                     }
                     "elf" | "pe" | "base" => { input.image.take(&format!("--{field}"), &mut std::iter::once(value))?; }
                     _ => return Err(format!("unknown option {flag}")),
@@ -253,7 +268,13 @@ fn property_report(sources: [Source; 2], flag: &str, query: &str) -> Value {
     let mut report = match (status(&l), status(&r)) {
         (Some(_), Some(_)) if flag != "--reach" && (a["site_reachability"] != "witnessed" || b["site_reachability"] != "witnessed") =>
             unknown("reachability", "both observation sites require concrete witnesses"),
-        (Some(true), Some(true)) if flag == "--bounds" && a["outer"] != b["outer"] => json!({"verdict":"DifferentBounds"}),
+        (Some(true), Some(true)) if flag == "--bounds" && a["outer"] != b["outer"] => {
+            if [a, b].iter().all(|row| row["projection_exact"] == true && row["verdict"] == "complete_bounds") {
+                json!({"verdict":"DifferentBounds"})
+            } else {
+                json!({"verdict":"DifferentOuterBounds","note":"Unequal outer enclosures do not establish different reachable ranges."})
+            }
+        }
         (Some(true), Some(true)) => json!({"verdict":"Agreement"}),
         (Some(false), Some(false)) => json!({"verdict":"BothFailed"}),
         (Some(false), Some(true)) => json!({"verdict":"LeftFailed"}),
@@ -273,6 +294,8 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     if o.registers.len() > 64 { return Err("at most 64 observed registers".into()); }
     let mut registers = o.registers.iter().map(|name| reg(name)).collect::<Result<BTreeSet<_>, _>>()?;
     if registers.is_empty() && let Some(abi) = abi { registers.extend(abi.results.first()); }
+    let entry_widths = abi.into_iter().flat_map(|abi| abi.results.iter().copied()
+        .filter(|id| registers.contains(id)).map(|id| (id, abi.pointer_width))).collect();
     let private_stack = if let Some(stack) = &o.private_stack {
         let mut parts = stack.split(':');
         let sp = reg(parts.next().expect("register"))?;
@@ -288,14 +311,19 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     if !(1..=256).contains(&max_blocks) { return Err("expected 1..256 blocks".into()); }
     let limits = RamLimits { max_blocks, ..RamLimits::default() };
     let [left, right] = sources;
-    let l = left.prepare(o.left_table.as_deref())?;
-    let r = right.prepare(o.right_table.as_deref())?;
+    left.with_prepared(o.left_table.as_deref(), |l| right.with_prepared(o.right_table.as_deref(), |r| {
+        let c = Contract { registers, observe, private_stack, entry_widths, canonical_48: abi.is_some(), ..Contract::default() };
+        compare_subjects(l, r, c, abi.map(|a| a.name), mode, limits)
+    }))
+}
+
+fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi: Option<&str>, mode: &str, limits: RamLimits) -> Result<Value, String> {
     let subjects = [&l, &r].map(|s| json!({"label":s.label,
         "l1_sha1":crate::inspect::target::hex_digest(arch_common::image_sha1(s.function.to_string().as_bytes())),
-        "immutable_overlay":s.table.as_ref().map(|t| json!({"base":format!("{:#x}",t.base),"bytes":t.bytes}))}));
-    let c = Contract { registers, observe, private_stack, sides: [Side { table: l.table }, Side { table: r.table }] };
+        "immutable_overlay":s.side.table.as_ref().map(|t| json!({"base":format!("{:#x}",t.base),"bytes":t.bytes}))}));
+    c.sides = [l.side, r.side];
     let mut report = if let Some(reason) = l.open.or(r.open) { unknown("open_cfg", &reason) } else {
-        match compare::compare(&l.function, &r.function, &c, limits) {
+        match compare::compare(l.function, r.function, &c, limits) {
             Verdict::Equivalent(proof) => {
                 let proof = match proof {
                     Proof::Complete => json!({"method":"complete_paths"}),
@@ -309,18 +337,18 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     };
     report["subjects"] = subjects.into();
     report["contract"] = json!({
-        "scope":if abi.is_some() { "closed canonical x86-64 discovery L1; loader immutable folding; dynamic memory and near targets assumed canonical" }
+        "scope":if abi.is_some() { "closed canonical x86-64 discovery L1; loader immutable bytes override mutable RAM; access ranges and near targets sign-extended from bit 47" }
             else { "supplied L1; indirect jumps are terminal" },
-        "abi":abi.map(|abi| abi.name), "observe":mode,
+        "abi":abi, "observe":mode, "abi_register_widths":c.entry_widths,
         "inputs":"shared parameters by position, registers by id, mutable RAM by address, host reads by ordinal and width; devices/barriers replace registers by ordinal",
         "parameter_widths":l.function.params.iter().map(|p|p.width).collect::<Vec<_>>(),
         "return_widths":l.function.returns, "registers":c.registers.iter().map(|r|r.0).collect::<Vec<_>>(),
         "exit":"kind, control target, returned values, selected nonfault registers, first fault address and access; no termination claim",
-        "events":if observe == Observe::Return { "hidden" } else { "ordered inputs/devices/barriers with public RAM; devices/barriers also see all registers" },
+        "events":if c.observe == Observe::Return { "hidden" } else { "ordered inputs/devices/barriers with public RAM; devices/barriers also see all registers" },
         "memory":"flat 64-bit byte RAM; misalignment, wrapped accesses and writes overlapping side-local immutable overlays fault",
-        "final_public_ram":observe == Observe::Ram,
-        "private_stack":private_stack.map(|p|json!({"register":p.sp.0,"bytes":p.frame,"alignment":p.alignment,
-            "premise":"[SP-bytes,SP+8) nonwrapping and disjoint from both overlays; [SP-bytes,SP) hidden; aliases modeled"})),
+        "final_public_ram":c.observe == Observe::Ram,
+        "private_stack":c.private_stack.map(|p|json!({"register":p.sp.0,"bytes":p.frame,"alignment":p.alignment,
+            "premise":"[SP-bytes,SP+8) nonwrapping and disjoint from immutable bytes on both sides; [SP-bytes,SP) hidden; aliases modeled"})),
         "limits":{"blocks_per_segment":limits.max_blocks,"states_per_segment":limits.max_states,"ticks":limits.max_ticks,"gates":limits.max_gates}
     });
     Ok(report)

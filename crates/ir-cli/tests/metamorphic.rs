@@ -88,7 +88,8 @@ fn bidirectional_recurrences_and_boundary_mutations() -> Result<(), String> {
             assert_eq!(result, check::Verdict::Proved, "{program}");
             assert!(trace.take().iter().any(|s| s.contributed), "{program}");
             let bad = program.replace(&format!("mul %i, {stride}"), &format!("mul %i, {}", stride + 1));
-            assert_ne!(assert_result(&bad, Cmp::Eq, 0)?.0, check::Verdict::Proved, "{bad}");
+            let result = assert_result(&bad, Cmp::Eq, 0)?.0;
+            assert!(matches!(result, check::Verdict::Witnessed(_)), "{bad}: {result:?}");
         }
     }
     for (start, end, cmp, rhs) in [(126, 128, Cmp::Sge, 0), (254, 0, Cmp::Uge, 254)] {
@@ -102,7 +103,8 @@ fn bidirectional_recurrences_and_boundary_mutations() -> Result<(), String> {
               jump loop(%next)
             exit: ret %i
         }}");
-        assert_ne!(assert_result(&text, cmp, rhs)?.0, check::Verdict::Proved);
+        let result = assert_result(&text, cmp, rhs)?.0;
+        assert!(matches!(result, check::Verdict::Witnessed(_)), "{text}: {result:?}");
     }
     Ok(())
 }
@@ -197,7 +199,7 @@ fn relocated_tables_match_branches_until_a_single_bit_changes() -> Result<(), St
               %y:bv8 = read_mem[bv8, le, align=1] %a
               ret %y
         }}");
-        let side = |base, byte| Side { table: Some(Table { base, bytes: vec![7, byte] }) };
+        let side = |base, byte| Side { table: Some(Table { base, bytes: vec![7, byte] }), ..Side::default() };
         for lhs in [branch, &table(256)] {
             let left = if lhs == branch { Side::default() } else { side(256, 42) };
             let mut c = Contract { sides: [left, side(base, 42)], observe: Observe::Ram, ..Contract::default() };

@@ -168,13 +168,19 @@ fn compare_inline_matches_cli_bytes_and_refuses_paths() {
     fs::write(&left, a).expect("left");
     let mut mcp = Client::start(&[]);
     let list = mcp.request("tools/list", json!({}));
-    assert!(list["result"]["tools"].as_array().expect("tools").iter().any(|t| t["name"] == "compare_functions"));
+    let schema = list["result"]["tools"].as_array().expect("tools").iter()
+        .find(|t| t["name"] == "compare_functions").expect("comparison schema");
+    for side in ["left_ir", "right_ir"] {
+        let description = schema["inputSchema"]["properties"][side]["description"].as_str().expect("description");
+        assert!(description.contains("2048 instructions") && description.contains("256 blocks"), "{description}");
+    }
     for (rhs, flag, value, option, status, verdict) in [
         (a, "--observe", "events", "observe", 0, "Equivalent"),
         (&b, "--observe", "return", "observe", 1, "Divergent"),
         (&b, "--assert", "return:%y<=7", "assert", 1, "RightFailed"),
         (a, "--assert", "return:%y<=7", "assert", 0, "Agreement"),
         (a, "--bounds", "return:%y", "bounds", 0, "Agreement"),
+        (&b, "--bounds", "return:%y", "bounds", 1, "DifferentBounds"),
         (a, "--assert", "return:%missing", "assert", 2, "Unknown"),
     ] {
         fs::write(&right, rhs).expect("right");
@@ -197,12 +203,18 @@ fn compare_inline_matches_cli_bytes_and_refuses_paths() {
     }), false);
     let report: Value = serde_json::from_str(output(&mismatch)).expect("report");
     assert_eq!(report["blocker"]["kind"], "contract", "{report}");
+    let repeated = |n| format!("fn @many() -> () {{ entry:\n{}ret\n}}", "write_reg[0, bv8] 1:bv8\n".repeat(n));
+    let at_cap = mcp.tool("compare_functions", json!({
+        "left_ir":repeated(2048),"right_ir":repeated(1),"options":{"registers":["reg0"],"format":"json"}
+    }), false);
+    assert_eq!(serde_json::from_str::<Value>(output(&at_cap)).expect("report")["verdict"], "Equivalent");
     for arguments in [
         json!({"left_ir":a,"right_ir":a,"path":left}),
         json!({"left_ir":path_text(&left),"right_ir":a}),
         json!({"left_ir":a,"right_ir":a,"options":{"left_elf":left}}),
         json!({"left_ir":a,"right_ir":a,"options":{"max_blocks":257}}),
         json!({"left_ir":a,"right_ir":"x".repeat(262145)}),
+        json!({"left_ir":a,"right_ir":repeated(2049)}),
     ] {
         let reply = mcp.request("tools/call", json!({"name":"compare_functions","arguments":arguments}));
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
@@ -225,6 +237,83 @@ fn compare_binary_requires_closed_machine_control() {
         assert_eq!(report["verdict"], expected, "{report}");
         if expected == "Unknown" { assert_eq!(report["blocker"]["kind"], "open_cfg", "{report}"); }
     }
+}
+
+#[test]
+fn compare_preserves_hex_symbol_identity_and_unchanged_abi_result() {
+    let dir = TempDir::new();
+    let path = dir.join("typed.elf");
+    let mut image = eval_elf::image();
+    let at = image.windows(14).position(|w| w == b"masked_result\0").expect("symbol");
+    image[at..at + 9].copy_from_slice(b"0x401000\0");
+    fs::write(&path, image).expect("image");
+    let file = path_text(&path);
+    let compare = |symbol: &str, entry: &str, extra: &[&str]| {
+        let run = binary().args(["compare","--left-elf",file,"--left-symbol",symbol,
+            "--right-elf",file,"--right-entry",entry,"--format","json"]).args(extra).output().expect("CLI");
+        serde_json::from_slice::<Value>(&run.stdout).unwrap_or_else(|_| panic!("{run:?}"))
+    };
+    let report = compare("0x401000", "0x401350", &[]);
+    assert_eq!(report["verdict"], "Equivalent", "{report}");
+    assert_eq!(report["subjects"][0]["label"], report["subjects"][1]["label"]);
+    let report = compare("0x401000", "0x401350", &["--assert", "return:rax<=31"]);
+    assert_eq!(report["verdict"], "Agreement", "{report}");
+    assert_eq!(report["left"]["subject"]["entry"], "0x401000");
+    for extra in [&[][..], &["--register", "rax"]] {
+        let report = compare("consume", "0x401140", extra);
+        assert_eq!(report["verdict"], "Equivalent", "{report}");
+        assert_eq!(report["contract"]["abi_register_widths"]["0"], 64);
+    }
+}
+
+#[test]
+fn compare_elf_uses_the_loader_for_dynamic_and_folded_reads() {
+    let dir = TempDir::new();
+    let path = dir.join("reads.elf");
+    let mut image = eval_elf::image();
+    let shared = [0x48, 0x81, 0xff, 0, 0x20, 0x40, 0, 0x75, 1, 0xc3, 0x31, 0xc0, 0xc3];
+    // Both return zero unless RDI == 0x402000. Read through RDI vs RIP-relative.
+    let dynamic = [&[0x0f, 0xb6, 0x07][..], &shared].concat();
+    let folded = [&[0x0f, 0xb6, 0x05, 0x59, 0x0c, 0, 0][..], &shared].concat();
+    image[0x1380..0x1380 + dynamic.len()].copy_from_slice(&dynamic);
+    image[0x13a0..0x13a0 + folded.len()].copy_from_slice(&folded);
+    // The invalid read precedes a different result, not a modeled RAM fault.
+    let invalid = [0x48,0xb8,0,0,0,0,0,0x80,0,0,0x0f,0xb6,0x00,0xc3];
+    image[0x13c0..0x13c0 + invalid.len()].copy_from_slice(&invalid);
+    fs::write(&path, image).expect("image");
+    let compare = |left: &str, extra: &[&str]| {
+        let run = binary().args(["compare","--left-elf",path_text(&path),"--left-entry",left,
+            "--right-elf",path_text(&path),"--right-entry","0x4013a0","--format","json"]).args(extra).output().expect("CLI");
+        serde_json::from_slice::<Value>(&run.stdout).unwrap_or_else(|_| panic!("{run:?}"))
+    };
+    let report = compare("0x401380", &[]);
+    assert_eq!(report["verdict"], "Equivalent", "{report}");
+    let report = compare("0x401380", &["--left-table","402000:1"]);
+    assert_eq!(report["verdict"], "Equivalent", "{report}");
+    let report = compare("0x4013c0", &[]);
+    assert_eq!(report["blocker"]["kind"], "contract", "{report}");
+}
+
+#[test]
+fn compare_distinguishes_inductive_enclosures_from_exact_bounds() {
+    let scan = "fn @scan(%skip:bv1) -> bv8 {
+        entry: br_if %skip, exit(2:bv8), header(0:bv8)
+        header(%i:bv8):
+          %more:bv1 = ult %i, 8:bv8
+          br_if %more, next, exit(%i)
+        next:
+          %new:bv8 = add %i, 1:bv8
+          jump header(%new)
+        exit(%ret:bv8): ret %ret
+    }";
+    let mut mcp = Client::start(&[]);
+    for format in ["json","text"] {
+        let tool = mcp.tool("compare_functions", json!({"left_ir":scan,"right_ir":scan.replace("8:bv8","9:bv8"),
+            "options":{"bounds":"exit:%ret","format":format}}), false);
+        let body = output(&tool);
+        assert!(body.contains("DifferentOuterBounds") && body.contains("inductive_projection"), "{body}");
+    }
+    mcp.finish();
 }
 
 #[test]

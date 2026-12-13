@@ -24,7 +24,12 @@ pub fn register_widths(fs: [&Function; 2]) -> Result<BTreeMap<RegId, Width>, Str
 }
 
 fn engine(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Engine, String> {
-    let bank = register_widths(fs)?;
+    let mut bank = register_widths(fs)?;
+    for (&id, &width) in &c.entry_widths {
+        if bank.insert(id, width).is_some_and(|w| w != width) {
+            return Err(format!("contract: reg{} disagrees with ABI width", id.0));
+        }
+    }
     if let Some(id) = c.registers.iter().find(|id| !bank.contains_key(id)) {
         return Err(format!("contract: reg{} has no declared width", id.0));
     }
@@ -36,17 +41,22 @@ fn engine(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Engine,
     let mut e = Engine::new(Solver::with_config(config), fs[0], &bank, &contract)?;
     // Visibility only: even an arbitrary computed address can alias a frame slot.
     e.deps = None;
+    e.canonical_48 = c.canonical_48;
     if let Some((lo, _, sp)) = e.window {
         let s = &mut e.s;
         let sp = low(s, sp, 64);
         let last = s.bv_u64(u64::MAX - 7, 64);
         let room = s.bvuge(last, sp);
         e.domain = s.and2(e.domain, room);
-        for table in c.sides.iter().filter_map(|side| side.table.as_ref()) {
-            let start = s.bv_u64(table.base, 64);
-            let end = s.bv_u64(table.last(), 64);
-            let seven = s.bv_u64(7, 64);
-            let top = s.bvadd(sp, seven);
+        let seven = s.bv_u64(7, 64);
+        let top = s.bvadd(sp, seven);
+        if c.canonical_48 {
+            let canonical = canonical_interval(s, lo, top);
+            e.domain = s.and2(e.domain, canonical);
+        }
+        for (start, end) in c.sides.iter().flat_map(Side::ranges) {
+            let start = s.bv_u64(start, 64);
+            let end = s.bv_u64(end, 64);
             let below = s.bvult(top, start);
             let above = s.bvult(end, lo);
             let outside = s.or2(below, above);
@@ -69,8 +79,13 @@ fn solve(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, String> 
 impl Engine {
     fn pair(&mut self, fs: [&Function; 2], c: &Contract, limits: RamLimits, cuts: Option<[usize; 2]>,
         starts: [Option<State>; 2]) -> Result<[Summary; 2], String> {
+        let left = (!c.sides[0].image.0.is_empty()).then(|| self.s.declare_array("left_image", 64, 8));
+        let right = if c.sides[1].image == c.sides[0].image { left } else {
+            (!c.sides[1].image.0.is_empty()).then(|| self.s.declare_array("right_image", 64, 8))
+        };
         let mut run = |i: usize, start| {
-            let mut out = self.segment(fs[i], limits, cuts.map(|h| h[i]), start, Some(&c.sides[i]))?;
+            let view = (&c.sides[i], [left, right][i]);
+            let mut out = self.segment(fs[i], limits, cuts.map(|h| h[i]), start, Some(view))?;
             out.registers = self.initial.keys().zip(&out.registers)
                 .filter_map(|(id, &t)| c.registers.contains(id).then_some(t)).collect();
             if c.observe != Observe::Ram { out.memory = self.memory; }
@@ -79,6 +94,13 @@ impl Engine {
         };
         let [a, b] = starts;
         Ok([run(0, a)?, run(1, b)?])
+    }
+
+    fn require_domain(&mut self) -> Result<(), String> {
+        if self.canonical_48 && solve(&mut self.s, &[self.domain])?.is_none() {
+            return Err("contract: no joint canonical execution".into());
+        }
+        Ok(())
     }
 
     fn violation(&mut self, [l, r]: &[Summary; 2], c: &Contract) -> Term {
@@ -113,6 +135,7 @@ type Replay = (RamCounterexample, [Option<Fault>; 2]);
 pub(crate) fn complete(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Option<Replay>, String> {
     let mut e = engine(fs, c, limits)?;
     let sides = e.pair(fs, c, limits, None, [None, None])?;
+    e.require_domain()?;
     let [l, r] = &sides;
     let bad = e.violation(&sides, c);
     let Some(mut model) = solve(&mut e.s, &[e.domain, bad])? else { return Ok(None); };
@@ -168,6 +191,7 @@ fn candidates(s: &mut Terms, seeds: [&State; 2], pre: &[State; 2], post: [&State
 pub(crate) fn induct(fs: [&Function; 2], headers: [usize; 2], c: &Contract, limits: RamLimits) -> Result<usize, String> {
     let mut e = engine(fs, c, limits)?;
     let entry = e.pair(fs, c, limits, Some(headers), [None, None])?;
+    e.require_domain()?;
     let bad = e.violation(&entry, c);
     if solve(&mut e.s, &[e.domain, bad])?.is_some() { return Err("entry segments did not align".into()); }
     let [Some(a), Some(b)] = entry.each_ref().map(|x| x.cut.as_ref()) else { return Err("missing paired cut".into()); };
@@ -205,6 +229,7 @@ pub(crate) fn induct(fs: [&Function; 2], headers: [usize; 2], c: &Contract, limi
     e.reads.clear();
     e.host_registers.clear();
     let step = e.pair(fs, c, limits, Some(headers), pre.clone().map(Some))?;
+    let domain = e.s.and2(domain, e.domain);
     let mut bad = e.violation(&step, c);
     let s = &mut e.s;
     let mut facts = Vec::new();

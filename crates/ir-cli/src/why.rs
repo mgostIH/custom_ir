@@ -173,7 +173,7 @@ pub(crate) fn bound(
     let abi = image.abi();
     let (limits, replay, ordinary_ram, aligned, mxcsr) = (settings.limits, settings.replay_steps, settings.ordinary_ram, settings.aligned, settings.mxcsr);
     let synthesize = settings.synthesize;
-    selected_image.with_subject(&selected_target, settings, false, |subject, arch, budget| {
+    selected_image.with_subject(selected_target.as_ref().into(), settings, false, |subject, arch, budget| {
         let at = request.site.map(|site| match request.kind {
             Kind::GuardedReturn => operation_site(subject.prepared.function(), &subject.provenance, site, Operation::Call),
             Kind::Smt if pruning_only => operation_site(subject.prepared.function(), &subject.provenance, site, Operation::Branch),
