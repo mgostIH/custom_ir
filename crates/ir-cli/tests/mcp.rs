@@ -668,6 +668,39 @@ fn why_indirect_site_uses_only_bound_index_and_matches_cli() {
     }
     bound.finish();
 
+    let trace_path = dir.join("v2.ndjson");
+    let capture = path_text(&trace_path);
+    fs::write(capture, json!({"trace_version":2,"image_sha1":parsed["image_sha1"],"module_base":0,"records":[
+        {"kind":"edge","src_rva":"0x401180","dst_rva":"0x401190","edge_kind":"indirect_call","count":1},
+        {"kind":"call_sample","site_rva":"0x401180","callee_rva":"0x401180","regs":{"rdi":"0x401180"}},
+        {"kind":"vptr_sample","site_rva":"0x401180","receiver_addr":8192,"vptr_value":8}
+    ]}).to_string()).expect("v2");
+    let mut traced = Client::start(&["--index",index,"--elf",elf,"--trace",capture]);
+    for format in ["json", "text"] {
+        let cli = cli_output(&["why","--indirect-site","--index",index,"--trace",capture,"--site","0x401180","--format",format]);
+        let args = json!({"kind":"indirect_site","site":"0x401180","format":format});
+        assert_tool_bytes(&traced.tool("explain_why", args, false), &cli);
+        let audit = cli_output(&["trace-audit",index,capture,"--format",format]);
+        assert_tool_bytes(&traced.tool("trace_audit", json!({"format":format}), false), &audit);
+        if format == "json" {
+            let report: Value = serde_json::from_str(&cli).expect("open site");
+            let runtime = &report["observations"][0];
+            assert_eq!(runtime["site"], row["site"]);
+            assert_eq!(runtime["frontier"], row["frontier"]);
+            assert_eq!(runtime["missing_premise"], row["missing_premise"]);
+            assert_eq!(runtime["trace_consistency"], "open");
+            assert_eq!(runtime["observed_targets"], json!([0x401180,0x401190]));
+            assert_eq!(runtime["vptr_samples"][0]["vptr"]["external"], 8);
+            assert_eq!(runtime["call_samples"][0]["regs"]["rdi"], 0x401180);
+            assert_eq!(serde_json::from_str::<Value>(&audit).expect("audit")["open_sites"][0]["frontier"], row["frontier"]);
+        }
+    }
+    for (name, args) in [("trace_audit",json!({"trace":capture})),
+        ("explain_why",json!({"kind":"indirect_site","site":"0x401180","trace":capture}))] {
+        assert_eq!(traced.request("tools/call",json!({"name":name,"arguments":args}))["error"]["code"], -32602);
+    }
+    traced.finish();
+
     let mut archive = Index::read(BufReader::new(File::open(index).expect("index"))).expect("read index");
     let function = archive.functions.iter_mut().find(|f| f.entry == Pc(0, 0x401180)).expect("indexed body");
     function.indirect_sites.as_mut().expect("sites")[0].block = None;
@@ -678,6 +711,58 @@ fn why_indirect_site_uses_only_bound_index_and_matches_cli() {
     let args = json!({"kind":"indirect_site","site":"0x401180","format":"text"});
     assert_tool_bytes(&client.tool("explain_why", args, false), &folded);
     client.finish();
+}
+
+#[test]
+fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
+    use ir_index::{CallEdge, CallSiteArg, CallArgValue, Completeness, DispatchSlot, EdgeKind, FieldWriter, IndirectRecord, SiteKind, SiteOrigin};
+    let dir = TempDir::new();
+    let (index, trace) = (dir.join("dispatch.index"), dir.join("dispatch.json"));
+    let sha = "a".repeat(40);
+    let pc = |addr| Pc(0, addr);
+    let sites = [Completeness::Corroborated, Completeness::Exhaustive].into_iter().enumerate().map(|(i, completeness)| {
+        let mut site = IndirectRecord { block: None, source: Some(pc(0x1010 + i as u64 * 4)), kind: SiteKind::ComputedCall,
+            origin: SiteOrigin::TableRun, completeness, location: None, reason: None, targets: vec![pc(0x1100)], evidence: Default::default() };
+        site.evidence.slot = Some(DispatchSlot { offset: 4, vptr: Some(0) });
+        site.evidence.writers.push(FieldWriter { function: pc(0x1000), source: Some(pc(0x1004)), block: 0, instruction: 0,
+            target: pc(0x1100), base: 0x2004, stride: 0, count: Some(1), parameter: None, conditions: Default::default() });
+        site
+    }).collect();
+    let archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "gba", arch_gba::AAPCS.name,
+        ir_index::ImagePlacement::Cartridge { load_base: 0x1000 }), ..Default::default() },
+        functions: vec![FunctionSummary { entry: pc(0x1000), name: "owner".into(), blocks: 1, ops: 4,
+            calls: vec![CallEdge { source: pc(0x1020), target: pc(0x1100), kind: EdgeKind::Direct, location: None, reads: None,
+                args: vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 42 } }] }],
+            indirect_sites: Some(sites), ..Default::default() },
+            FunctionSummary { entry: pc(0x1100), name: "callee".into(), blocks: 1, ops: 1, inputs: vec![1], ..Default::default() }],
+        ..Default::default() };
+    archive.write(File::create(&index).expect("archive")).expect("index");
+    let (index, trace) = (path_text(&index), path_text(&trace));
+    for bad in [false, true] {
+        let mut records = vec![json!({"kind":"call_sample","site_rva":32,"callee_rva":256,"regs":{"r1":if bad { 41 } else { 42 }}})];
+        for site in [16,20] {
+            records.extend([json!({"kind":"vptr_sample","site_rva":site,"receiver_addr":"0x9000","vptr_rva":if bad { 4097 } else { 4096 }}),
+                json!({"kind":"call_sample","site_rva":site,"callee_rva":if bad { 260 } else { 256 },"regs":{"r1":7}})]);
+        }
+        fs::write(trace, json!({"trace_version":2,"image_sha1":sha,"module_base":"0x9000","records":records}).to_string()).expect("trace");
+        let mut mcp = Client::start(&["--index",index,"--trace",trace]);
+        for site in ["0x1010","0x1014"] {
+            let cli = cli_output(&["why","--indirect-site","--index",index,"--site",site,"--trace",trace,"--format","json"]);
+            assert_tool_bytes(&mcp.tool("explain_why",json!({"kind":"indirect_site","site":site,"format":"json"}),false), &cli);
+            let row = &serde_json::from_str::<Value>(&cli).expect("report")["observations"][0];
+            assert_eq!(row["trace_consistency"], if bad { "discrepancy" } else { "consistent" });
+            assert_eq!(row["discrepancies"].as_array().expect("issues").len(), if bad { 2 } else { 0 });
+            assert_eq!(row["site"]["targets"], json!([pc(0x1100)]));
+        }
+        let cli = eval_elf::invoke(&["trace-audit",index,trace,"--format","json"]);
+        assert_eq!(cli.status.code(), Some(i32::from(bad)), "{cli:?}");
+        let text = String::from_utf8(cli.stdout).expect("json");
+        assert_tool_bytes(&mcp.tool("trace_audit",json!({"format":"json"}),bad), &text);
+        let audit: Value = serde_json::from_str(&text).expect("audit");
+        assert_eq!(audit["counts"]["discrepancies"], if bad { 5 } else { 0 });
+        if bad { assert!(text.contains("vptr disagrees") && text.contains("argument r1=")); }
+        mcp.finish();
+    }
 }
 
 #[test]
@@ -2621,6 +2706,66 @@ fn open_loop_retains_instruction_replay_but_scopes_universal_results() {
 }
 
 #[test]
+fn replayed_reach_seeds_bind_the_image_and_recheck_the_concrete_prefix() {
+    let dir = TempDir::new();
+    let (elf, seed) = (dir.join("seed.elf"), dir.join("seed.json"));
+    let (elf, seed) = (path_text(&elf), path_text(&seed));
+    let mut bytes = eval_elf::image();
+    // cmp byte ptr [rdi], 42; jne other; mov eax, 1; ret; other: ret
+    bytes[0x10c0..0x10cc].copy_from_slice(&[0x80,0x3f,42,0x75,6,0xb8,1,0,0,0,0xc3,0xc3]);
+    fs::write(elf, bytes).expect("seed image");
+    let mut mcp = Client::start(&["--elf",elf]);
+    let args = ["check","--elf",elf,"--entry","0x4010c0","--ram","--reach","0x4010ca","--emit-seed",seed,"--format","json"];
+    let cli = cli_output(&args);
+    let body = mcp.tool("check_reach",json!({"target":"0x4010c0","query":"0x4010ca","ram":true,"emit_seed":true}),false);
+    assert_tool_bytes(&body, &cli);
+    let report: Value = serde_json::from_str(&cli).expect("check");
+    let bytes = fs::read(seed).expect("seed");
+    let mut payload: Value = serde_json::from_slice(&bytes).expect("seed JSON");
+    assert_eq!(report["seed"], payload);
+    assert_eq!(payload["provenance"], "smt-replayed-witness");
+    assert_eq!(payload["replayed"], true);
+    let addr = u64::from_str_radix(payload["registers"]["rdi"].as_str().expect("rdi").trim_start_matches("0x"),16).expect("address");
+    assert_eq!(payload["memory"][addr.to_string()], 42);
+    let replay = ["eval","--elf",elf,"--seed",seed,"--format","json"];
+    let result: Value = serde_json::from_str(&cli_output(&replay)).expect("replay");
+    assert_eq!(result["verdict"], "reached");
+    assert_eq!(result["witness"], report["observations"][0]["witness"]);
+    assert!(!eval_elf::invoke(&args).status.success());
+    assert_eq!(fs::read(seed).expect("existing seed"), bytes);
+    payload["memory"][addr.to_string()] = json!(41);
+    fs::write(seed, payload.to_string()).expect("modified seed");
+    assert!(!eval_elf::invoke(&replay).status.success(), "changed branch must not report replay");
+    fs::remove_file(seed).expect("delete seed");
+    for query in ["bb0", "return"] {
+        let cli = cli_output(&["check","--elf",elf,"--symbol","masked_result","--private-stack","--reach",query,"--emit-seed",seed,"--format","json"]);
+        let body = mcp.tool("check_reach",json!({"target":"masked_result","query":query,"private_stack":true,"emit_seed":true}),false);
+        assert_tool_bytes(&body, &cli);
+        let result: Value = serde_json::from_str(&cli_output(&replay)).expect("replay");
+        assert_eq!(result["witness"], serde_json::from_str::<Value>(&cli).expect("check")["observations"][0]["witness"]);
+        fs::remove_file(seed).expect("delete seed");
+    }
+    for (function, query, cap) in [("opaque","bb2","8192"),("masked_result","0x401355","1")] {
+        let cli = eval_elf::invoke(&["check","--elf",elf,"--symbol",function,"--private-stack","--reach",query,"--max-steps",cap,"--emit-seed",seed,"--format","json"]);
+        assert!(!cli.status.success() && !Path::new(seed).exists(), "{cli:?}");
+        let body = mcp.tool("check_reach",json!({"target":function,"query":query,"private_stack":true,"max_steps":cap.parse::<usize>().expect("cap"),"emit_seed":true}),false);
+        assert_tool_bytes(&body, &String::from_utf8(cli.stdout).expect("json"));
+        let report: Value = serde_json::from_str(output(&body)).expect("report");
+        assert!(report.get("seed").is_none());
+        assert_eq!(report["observations"][0]["verdict"], if cap == "1" { "unknown" } else { "unreachable" });
+    }
+    for (name, args) in [("check_reach",json!({"emit_seed":seed})), ("check_reach",json!({"emit_seed":null})),
+        ("check_reach",json!({"emit_seed":true,"format":"text"})), ("check_bounds",json!({"emit_seed":false}))] {
+        let mut args = args;
+        args["target"] = json!("masked_result");
+        args["query"] = json!("bb0");
+        let r = mcp.request("tools/call",json!({"name":name,"arguments":args}));
+        assert_eq!(r["error"]["code"],-32602);
+    }
+    mcp.finish();
+}
+
+#[test]
 fn check_reachability_and_dependence_are_byte_identical() {
     let dir = TempDir::new();
     let path = dir.join("check.elf");
@@ -2893,8 +3038,10 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
     };
     index.write(File::create(&source).expect("archive")).expect("write fixture");
     cli_output(&["query", path, "--write-query-cache", qidx]);
-    fs::write(&trace, json!({"trace_version":1,"image_sha1":digest,"module_base":4096,
-        "records":[{"kind":"hit","rva":"0x5000","count":1},
+    fs::write(&trace, json!({"trace_version":2,"image_sha1":digest,"module_base":4096,
+        "records":[{"kind":"call_sample","site_rva":"0x3008","callee_rva":"0x5000","regs":{"r0":1}},
+            {"kind":"mem_range","pc_rva":"0x3008","min_addr":"0x3000","max_addr":"0x3004","write":false},
+            {"kind":"vptr_sample","site_rva":"0x3010","receiver_addr":"0x3000","vptr_rva":"0x3000"},
             {"kind":"observation","entry_rva":"0x3000","site_rva":"0x3008","reg_ranges":{"r0":[0,1]},"non_null_regs":[]}]}).to_string()).expect("trace");
     let landmarks = ["0x04000131", "0x9000..=0x9001", "Input", "0x7000+0x4", "State"];
     let flags: Vec<_> = landmarks.iter().flat_map(|&s| ["--touches", s]).collect();

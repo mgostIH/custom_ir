@@ -5,7 +5,7 @@ use std::{
 
 use serde::{Deserialize, de::IgnoredAny};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const PROVENANCE: &str = "observed-trace";
 const MAX_FILE: usize = 16 << 20;
 const MAX_RECORD: usize = 3 << 20;
@@ -63,8 +63,69 @@ impl Observation {
     }
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct CallSample {
+    pub callee: u64,
+    pub regs: BTreeMap<String, u64>,
+    pub return_reg: Option<u64>,
+}
+
+impl CallSample {
+    /// Only actual arguments at this exact call are comparable. The callee's
+    /// `caller_arguments` join describes known direct calls, not every caller.
+    pub fn check(&self, header: &crate::Header, owner: &crate::FunctionSummary, pc: crate::Pc,
+        target: crate::Pc, callee: Option<&crate::FunctionSummary>, issues: &mut Vec<String>) {
+        let Some((arch, abi)) = crate::query::register_model(header) else { return };
+        for edge in owner.calls.iter().filter(|e| e.source == pc && e.target == target) {
+            for arg in &edge.args {
+                let crate::CallArgValue::Const { v } = arg.value else { continue };
+                let Some(reg) = arch.register(ir_core::ast::RegId(arg.register)) else { continue };
+                if let Some(&actual) = self.regs.get(reg.name) && actual != v {
+                    issues.push(format!("argument {}={actual:#x} disagrees with site constant {v:#x}", reg.name));
+                }
+            }
+        }
+        if let (Some(value), Some(result), Some(callee)) = (self.return_reg, abi.results.first(), callee)
+            && callee.returns_mode.is_none()
+            && let Some(fact) = callee.returns.iter().find(|f| f.register == result.0)
+            && !fact.admits(value)
+        {
+            issues.push(format!("return {value:#x} disagrees with callee register bound {fact:?}"));
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct MemRange {
+    pub min_addr: u64,
+    pub max_addr: u64,
+    pub stride: Option<u64>,
+    pub write: bool,
+}
+
+/// Module coordinates have already been normalized. External values have no
+/// static image coordinate, even if they alias a static address numerically.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Vptr { Module(u64), External(u64) }
+
+impl Vptr {
+    /// The table prefix may be absent, or too short. Absence isn't exclusion.
+    pub fn recorded_target(self, index: &crate::Index, slot: crate::DispatchSlot) -> Option<crate::Pc> {
+        let Self::Module(base) = self else { return None };
+        crate::dispatch::layout(&index.exports.as_ref()?.tables, base)?.slot(slot.offset)
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct VptrSample {
+    pub receiver_addr: u64,
+    pub vptr: Vptr,
+}
+
 #[derive(Debug)]
 pub struct Trace {
+    pub trace_version: u32,
     pub image_sha1: String,
     /// Runtime origin used by the producer. Memory and registers are not rebased.
     pub module_base: u64,
@@ -75,6 +136,10 @@ pub struct Trace {
     pub snapshots: BTreeMap<String, Snapshot>,
     /// Observation rows keyed by their zero-based index in the trace records.
     pub observations: BTreeMap<usize, Observation>,
+    /// Keyed by static source PC, retaining capture order within each site.
+    pub call_samples: BTreeMap<u64, Vec<CallSample>>,
+    pub mem_ranges: BTreeMap<u64, Vec<MemRange>>,
+    pub vptr_samples: BTreeMap<u64, Vec<VptrSample>>,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +222,33 @@ enum Record {
     Hit { rva: Address, count: u64 },
     Snapshot { id: String, entry_rva: Address, regs: BTreeMap<String, String>, memory: Vec<MemoryRow>, note: Option<String> },
     Observation { entry_rva: Address, site_rva: Option<Address>, reg_ranges: BTreeMap<String, [Address; 2]>, non_null_regs: BTreeSet<String> },
+    CallSample { site_rva: Address, callee_rva: Address, regs: SampleRegs, return_reg: Option<Address> },
+    MemRange { pc_rva: Address, min_addr: Address, max_addr: Address, stride: Option<Address>, write: bool },
+    VptrSample { site_rva: Address, receiver_addr: Address, vptr_rva: Option<Address>, vptr_value: Option<Address> },
+}
+
+struct SampleRegs(BTreeMap<String, u64>);
+
+impl<'de> Deserialize<'de> for SampleRegs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+        struct Regs;
+        impl<'de> Visitor<'de> for Regs {
+            type Value = SampleRegs;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("sample registers") }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<SampleRegs, M::Error> {
+                let mut regs = BTreeMap::new();
+                while let Some((reg, value)) = map.next_entry::<String, Address>()? {
+                    if regs.len() == MAX_REGS || !name(&reg) || regs.insert(reg, value.get().map_err(M::Error::custom)?).is_some() {
+                        return Err(M::Error::custom("invalid, duplicate or excessive call sample registers"));
+                    }
+                }
+                if regs.is_empty() { return Err(M::Error::custom("empty call sample registers")); }
+                Ok(SampleRegs(regs))
+            }
+        }
+        d.deserialize_map(Regs)
+    }
 }
 
 #[derive(Deserialize)]
@@ -227,11 +319,12 @@ impl Trace {
     }
 
     fn new(header: Header, expected: &str, image_base: Option<u64>) -> Result<Self, String> {
-        if header.trace_version != VERSION { return Err(format!("unsupported trace_version {}; expected {VERSION}", header.trace_version)); }
+        if !(1..=VERSION).contains(&header.trace_version) { return Err(format!("unsupported trace_version {}; expected 1 or {VERSION}", header.trace_version)); }
         if !crate::is_sha1(&header.image_sha1) { return Err("trace image_sha1 must be 40 hexadecimal digits".into()); }
         check_digest(&header.image_sha1, expected)?;
         let module_base = header.module_base.get()?;
         let trace = Self { image_sha1: header.image_sha1.to_ascii_lowercase(), module_base, image_base: image_base.unwrap_or(module_base),
+            trace_version: header.trace_version, call_samples: BTreeMap::new(), mem_ranges: BTreeMap::new(), vptr_samples: BTreeMap::new(),
             truncated: header.truncated,
             edges: BTreeMap::new(), hits: BTreeMap::new(), snapshots: BTreeMap::new(), observations: BTreeMap::new() };
         Ok(trace)
@@ -245,6 +338,28 @@ impl Trace {
             image.checked_add(rva).ok_or_else(|| "trace RVA overflows static address space".into())
         };
         match row {
+            Record::CallSample { .. } | Record::MemRange { .. } | Record::VptrSample { .. } if self.trace_version < 2 =>
+                return Err("sample records require trace_version 2".into()),
+            Record::CallSample { site_rva, callee_rva, regs, return_reg } => {
+                self.call_samples.entry(addr(site_rva)?).or_default().push(CallSample {
+                    callee: addr(callee_rva)?, regs: regs.0, return_reg: return_reg.map(Address::get).transpose()?,
+                });
+            }
+            Record::MemRange { pc_rva, min_addr, max_addr, stride, write } => {
+                let (min_addr, max_addr) = (min_addr.get()?, max_addr.get()?);
+                if min_addr > max_addr { return Err("memory range has min_addr > max_addr".into()); }
+                self.mem_ranges.entry(addr(pc_rva)?).or_default().push(MemRange {
+                    min_addr, max_addr, stride: stride.map(Address::get).transpose()?, write,
+                });
+            }
+            Record::VptrSample { site_rva, receiver_addr, vptr_rva, vptr_value } => {
+                let vptr = match (vptr_rva, vptr_value) {
+                    (Some(rva), None) => Vptr::Module(addr(rva)?),
+                    (None, Some(value)) => Vptr::External(value.get()?),
+                    _ => return Err("vptr sample requires exactly one of vptr_rva or vptr_value".into()),
+                };
+                self.vptr_samples.entry(addr(site_rva)?).or_default().push(VptrSample { receiver_addr: receiver_addr.get()?, vptr });
+            }
             Record::Edge { src_rva, dst_rva, edge_kind, count, vptr_rva } => {
                 let key = Edge { dst: addr(dst_rva)?, kind: edge_kind, vptr: vptr_rva.map(addr).transpose()? };
                 add(self.edges.entry(addr(src_rva)?).or_default().entry(key).or_default(), count)?;
@@ -332,6 +447,41 @@ mod tests {
             assert_eq!(trace.snapshots["capture"].entry, 0x1004);
             assert_eq!(trace.snapshots["capture"].memory[0].addr, 0x9100);
             assert_eq!(trace.snapshots["capture"].memory[0].bytes, [0xa1, 0xb2]);
+        }
+    }
+
+    #[test]
+    fn samples_are_v2_only_and_only_module_coordinates_move() {
+        let rows = [
+            r#"{"kind":"call_sample","site_rva":4,"callee_rva":"0x10","regs":{"rdi":"0x9000"},"return_reg":3}"#,
+            r#"{"kind":"mem_range","pc_rva":4,"min_addr":16,"max_addr":"0x20","stride":0,"write":false}"#,
+            r#"{"kind":"vptr_sample","site_rva":4,"receiver_addr":42,"vptr_rva":"0x20"}"#,
+            r#"{"kind":"vptr_sample","site_rva":4,"receiver_addr":42,"vptr_value":"0x20"}"#,
+        ];
+        let h = format!(r#""trace_version":2,"image_sha1":"{SHA}","module_base":"0x9000""#);
+        for text in [format!("{{{h},\"records\":[{}]}}", rows.join(",")), format!("{{{h}}}\n{}", rows.join("\n"))] {
+            let t = Trace::parse(&text, SHA, 0x1000).expect("v2");
+            let call = &t.call_samples[&0x1004][0];
+            assert_eq!((call.callee, call.regs["rdi"], call.return_reg), (0x1010, 0x9000, Some(3)));
+            let m = &t.mem_ranges[&0x1004][0];
+            assert_eq!((m.min_addr, m.max_addr, m.stride, m.write), (16, 32, Some(0), false));
+            let v = &t.vptr_samples[&0x1004];
+            assert_eq!((v[0].receiver_addr, v[0].vptr, v[1].vptr), (42, Vptr::Module(0x1020), Vptr::External(32)));
+        }
+        for row in rows {
+            assert!(Trace::parse(&format!("{{{h}}}\n{row}").replace("version\":2", "version\":1"), SHA, 0).is_err());
+            assert!(Trace::parse(&format!("{{{h}}}\n{}", row.replacen('{', "{\"extra\":1,", 1)), SHA, 0).is_err());
+            assert!(Trace::parse(&format!("{{{h}}}\n{row}"), SHA, u64::MAX).is_err());
+        }
+        let registers = (0..=MAX_REGS).map(|i| format!(r#""r{i}":1"#)).collect::<Vec<_>>().join(",");
+        for row in [
+            rows[0].replace(r#""rdi":"0x9000""#, &registers), rows[0].replace(r#""rdi":"0x9000""#, ""),
+            rows[0].replace(r#""rdi":"0x9000""#, r#""a":1,"a":2"#), rows[0].replace("0x10", "0xffffffffffffffff"),
+            rows[1].replace(":16", ":33"), rows[1].replace(":0,", ":-1,"),
+            rows[2].replace("0x20", "0xffffffffffffffff"), rows[2].replace(":42", ":42,\"vptr_value\":2"),
+            rows[2].replace(r#","vptr_rva":"0x20""#, ""),
+        ] {
+            assert!(Trace::parse(&format!("{{{h}}}\n{row}"), SHA, 0).is_err(), "{row}");
         }
     }
 

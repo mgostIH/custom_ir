@@ -154,6 +154,8 @@ impl Lookup<'_, '_> {
 fn observed(trace: &Trace) -> BTreeSet<u64> {
     trace.hits.keys().copied().chain(trace.edges.keys().copied())
         .chain(trace.edges.values().flat_map(|edges| edges.keys().map(|e| e.dst)))
+        .chain(trace.call_samples.keys().chain(trace.mem_ranges.keys()).chain(trace.vptr_samples.keys()).copied())
+        .chain(trace.call_samples.values().flatten().map(|sample| sample.callee))
         .chain(trace.snapshots.values().map(|s| s.entry))
         .chain(trace.observations.values().map(|o| o.site.unwrap_or(o.entry))).collect()
 }

@@ -26,6 +26,7 @@ MAX_SNAPSHOT_REGIONS = 256
 MAX_POINTER_CHASE_DEPTH = 2
 MAX_POINTER_CHASE_PAGES = MAX_SNAPSHOT_BYTES // PAGE_SIZE
 REGS = 'rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15'.split()
+ARG_REGS = 'rdi rsi rdx rcx r8 r9'.split()
 FLAGS = dict(cf=0, pf=2, af=4, zf=6, sf=7, of=11)
 BRANCH = re.compile(r'^\s*([0-9a-f]+):\s+(?:(?:bnd|notrack)\s+)?(callq?|jmpq?)\s+(\*?)[^\s]')
 PERF = re.compile(r'(?:^|\s)(?:0x)?([0-9a-fA-F]+)/(?:0x)?([0-9a-fA-F]+)/\S+')
@@ -109,9 +110,52 @@ def trace_rows(hits, edges):
         yield row
 
 
+def seed_arguments(path, sha, entry):
+    """Project a replayed SysV witness onto native integer argument registers only."""
+    with path.open('rb') as f:
+        data = f.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        raise ValueError('seed exceeds size cap')
+    seed = json.loads(data)
+    if not isinstance(seed, dict) or seed.get('seed_version') != 1 or seed.get('replayed') is not True or \
+            seed.get('provenance') != 'smt-replayed-witness' or seed.get('image_sha1') != sha or \
+            seed.get('isa') != 'x86' or seed.get('abi') != 'sysv':
+        raise ValueError('expected replayed x86 SysV seed for this image')
+
+    def word(value):
+        if not isinstance(value, str) or not re.fullmatch('0x[0-9a-fA-F]{1,16}', value):
+            raise ValueError('invalid seed word')
+        return int(value, 16)
+
+    rva = word(seed['entry']) - word(seed['image_base'])
+    if rva < 0 or entry is not None and rva != entry:
+        raise ValueError('seed entry mismatch')
+    regs = seed['registers']
+    if not isinstance(regs, dict) or len(regs) > 64:
+        raise ValueError('invalid seed registers')
+    args = {name: word(regs[name]) for name in ARG_REGS if name in regs}
+    if not args:
+        raise ValueError('seed contains no integer argument registers')
+    if len(args) != len(regs) or seed['memory'] or seed['inputs']:
+        print('linux_trace: projecting seed onto SysV integer arguments only; use eval --seed for exact replay', file=sys.stderr)
+    return rva, args
+
+
+def samples(config, site, dst, regs, receiver, observed, vptr, sp):
+    if config['call_samples'] and regs and dst is not None:
+        yield dict(kind='call_sample', site_rva=hex(site), callee_rva=hex(dst), regs=regs)
+    if config['mem_ranges'] and regs and sp is not None:
+        # A completed near CALL pushed its 8-byte return address. Do not
+        # mistake debugger reads of candidate receivers for guest accesses.
+        yield dict(kind='mem_range', pc_rva=hex(site), min_addr=hex(sp), max_addr=hex(sp + 7), write=True)
+    if config['vptr_samples'] and observed is not None:
+        pointer = dict(vptr_rva=hex(vptr)) if vptr is not None else dict(vptr_value=hex(observed))
+        yield dict(kind='vptr_sample', site_rva=hex(site), receiver_addr=hex(receiver), **pointer)
+
+
 def write_trace(path, sha, base, rows, *, truncated=False):
     # Check before publishing; do not replace existing traces.
-    header = dict(trace_version=1, image_sha1=sha, module_base=hex(base))
+    header = dict(trace_version=2, image_sha1=sha, module_base=hex(base))
     if truncated:
         header['truncated'] = True
     wire = [json.dumps(header, separators=(',', ':'))]
@@ -327,6 +371,7 @@ def capture(config):
     for pc in sorted(set(sites) | ({entry} if entry is not None else set())):
         gdb.Breakpoint(f'*{pc:#x}', internal=True)
     hits, edges = Counter(), Counter()
+    sampled = []
     snapshot, observation, native = None, None, None
     stop = None
     steps = 0
@@ -349,6 +394,8 @@ def capture(config):
             stop[3].delete()
             stop = None
         if pc == entry and snapshot is None:
+            for name, value in config['seed_args'].items():
+                gdb.execute(f'set ${name} = {value:#x}', to_string=True)
             registers = {name: reg(name) for name in REGS}
             flags = reg('eflags')
             values = {**registers, 'mxcsr': reg('mxcsr'), **{n: (flags >> bit) & 1 for n, bit in FLAGS.items()}}
@@ -373,8 +420,13 @@ def capture(config):
             stop = (ret, registers['rsp'] + 8, gdb.selected_thread().global_num, gdb.Breakpoint(f'*{ret:#x}', internal=True))
         if pc in sites:
             hits[pc - base] += 1
+            call = sites[pc] == 'indirect_call' and (config['call_samples'] or config['mem_ranges'])
+            regs = {name: hex(reg(name)) for name in ARG_REGS} if call else None
+            old_sp = reg('rsp') if call else None
+            receiver = reg(config['receiver'])
+            observed = None
             try:
-                observed = word(reg(config['receiver']))
+                observed = word(receiver)
                 vptr = observed - base if any(lo <= observed < hi for lo, hi in backing) else None
             except gdb.MemoryError:
                 vptr = None
@@ -382,15 +434,21 @@ def capture(config):
             if gdb.selected_thread() is None:
                 break
             dst = reg('pc')
-            if any(lo <= dst - base < hi for lo, hi in config['code']):
+            in_image = any(lo <= dst - base < hi for lo, hi in config['code'])
+            if in_image:
                 edges[pc - base, dst - base, sites[pc], vptr] += 1
+            sp = reg('rsp') if call else None
+            sampled.extend(samples(config, pc - base, dst - base if in_image else None, regs,
+                                   receiver, observed, vptr, sp if call and sp + 8 == old_sp else None))
+            if len(sampled) + len(edges) + len(hits) > MAX_RECORDS:
+                raise ValueError('sample count exceeds ir-trace bounds')
             ready = dst != pc and (dst in sites or dst == entry or stop and dst == stop[0])
         elif pc != entry and native is None and (not stop or pc != stop[0]):
             raise ValueError(f'unexpected debugger stop at {pc:#x}')
     if not truncated and entry is not None and (snapshot is None or native is None):
         raise ValueError('selected entry did not complete a native return')
     rows = (row for row in (snapshot, observation) if row is not None)
-    write_trace(config['output'], config['image_sha1'], base, chain(rows, trace_rows(hits, edges)), truncated=truncated)
+    write_trace(config['output'], config['image_sha1'], base, chain(rows, trace_rows(hits, edges), sampled), truncated=truncated)
     if truncated:
         print(f'linux_trace: GDB stop budget ({config["max_stops"]}) exhausted; wrote a truncated trace', file=sys.stderr)
     print(f'ir-trace module_base={base:#x} edges={len(edges)} edge_hits={sum(edges.values())} '
@@ -406,6 +464,10 @@ def main():
     p.add_argument('--module-base', type=lambda s: int(s, 16), help='required with --perf-script (0 for ET_EXEC)')
     p.add_argument('--site', type=lambda s: int(s, 16), action='append', default=[], help='ELF virtual address/RVA (repeatable); default all indirect sites')
     p.add_argument('--entry', type=lambda s: int(s, 16), help='ELF virtual address/RVA for one entry snapshot')
+    p.add_argument('--seed', type=Path, help='set SysV integer arguments on first entry from a replayed check seed')
+    p.add_argument('--call-samples', action='store_true', help='record SysV integer arguments before in-image indirect calls')
+    p.add_argument('--mem-ranges', action='store_true', help='record native call return-address stack writes')
+    p.add_argument('--vptr-samples', action='store_true', help='record receiver words including external values')
     p.add_argument('--snapshot-id', default='entry')
     p.add_argument('--stack-bytes', type=int, default=4096, help='bytes below SP, plus 256 above')
     p.add_argument('--heap-bytes', type=int, default=0, help='maximum bytes from the start of [heap]')
@@ -423,13 +485,20 @@ def main():
     try:
         if args.perf_script and args.keep_aslr:
             raise ValueError('--keep-aslr cannot be combined with --perf-script')
-        if args.pointer_chase_depth and (args.entry is None or args.perf_script):
+        if args.perf_script and (args.seed or args.call_samples or args.mem_ranges or args.vptr_samples):
+            raise ValueError('samples and seed arguments require GDB')
+        if args.pointer_chase_depth and (args.entry is None and not args.seed or args.perf_script):
             raise ValueError('--pointer-chase-depth requires a GDB --entry snapshot')
         if not 1 <= args.pointer_chase_pages <= MAX_POINTER_CHASE_PAGES:
             raise ValueError(f'--pointer-chase-pages must be in 1..{MAX_POINTER_CHASE_PAGES}')
         path = args.image.resolve(strict=True)
         pie, origin, code, protected = elf_layout(path)
         sha = digest_file(path)
+        seed_args = {}
+        if args.seed:
+            args.entry, seed_args = seed_arguments(args.seed, sha, args.entry)
+            if not any(lo <= args.entry < hi for lo, hi in code):
+                raise ValueError('seed entry outside executable image')
         dump = subprocess.run(['objdump', '-d', '--no-show-raw-insn', str(path)], text=True, capture_output=True, check=True, timeout=30)
         sites = instructions(dump.stdout)
         if args.perf_script:
@@ -459,6 +528,7 @@ def main():
             raise ValueError('invalid stack/heap capture size or capture register')
         config = dict(image=str(path), image_sha1=sha, output=str(args.output.resolve()), origin=origin, pie=pie, code=code,
                       protected=protected,
+                      seed_args=seed_args, call_samples=args.call_samples, mem_ranges=args.mem_ranges, vptr_samples=args.vptr_samples,
                       sites=selected, entry=args.entry, snapshot_id=args.snapshot_id, receiver=args.receiver, memory=memory,
                       stack_bytes=args.stack_bytes, heap_bytes=args.heap_bytes, observe=args.observe, max_stops=args.max_stops,
                       pointer_chase_depth=args.pointer_chase_depth, pointer_chase_pages=args.pointer_chase_pages,
@@ -469,7 +539,7 @@ def main():
         rest = args.args[1:] if args.args[:1] == ['--'] else args.args
         subprocess.run(['gdb', '--batch', '-nx', '-iex', 'set auto-load off', '-ex', 'python ' + cmd,
                         '--args', str(path), *rest], check=True, timeout=120)
-    except (OSError, ValueError, KeyError, struct.error, subprocess.SubprocessError) as err:
+    except (OSError, ValueError, KeyError, RecursionError, struct.error, subprocess.SubprocessError) as err:
         print(f'linux_trace: {err}', file=sys.stderr)
         return 1
     return 0

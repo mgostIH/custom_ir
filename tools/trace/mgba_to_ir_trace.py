@@ -51,6 +51,7 @@ def parse(infile):
         raise ValueError('missing initial CPU state')
     entry, _, regs = cpu(initial[1:])
     memory, hits, edges = [], Counter(), Counter()
+    accesses = set()
     row = next(rows)
     while row[0] == 'ram':
         _, addr, data = row
@@ -96,13 +97,17 @@ def parse(infile):
                     raise ValueError('edge does not match the recorded step and result')
                 if ROM <= src < ROM_END and ROM <= dst < ROM_END:
                     edges[src, dst] += 1
-            case ['read' | 'write', *_] if step and result is None:
-                pass
+            case ['read' | 'write' as operation, size, address, value] if step and result is None:
+                addr, size = int(address, 16), int(size)
+                if size not in (1, 2, 4) or not 0 <= addr <= (1 << 32) - size or not 0 <= int(value, 16) < 1 << (size * 8):
+                    raise ValueError('invalid bus access')
+                if ROM <= step[0] < ROM_END:
+                    accesses.add((step[0], addr, addr + size - 1, operation == 'write'))
             case ['dma' | 'irq', *_] if not step or result:
                 pass
             case _:
                 raise ValueError(f'unexpected mGBA record {row[0]}')
-        if len(hits) + len(edges) + 1 > MAX_ROWS:
+        if len(hits) + len(edges) + len(accesses) + 1 > MAX_ROWS:
             raise ValueError('ir-trace record cap exceeded')
         previous = row[0]
         row = next(rows)
@@ -122,19 +127,21 @@ def parse(infile):
     if ROM <= entry < ROM_END:
         snapshot = dict(kind='snapshot', id='initial', entry_rva=hex(entry - ROM), regs=regs, memory=memory,
                         note='mGBA initial boundary, before any recorded DMA or IRQ events; not a bus replay')
-    return meta[2], snapshot, hits, edges
+    return meta[2], snapshot, hits, edges, accesses
 
 
 def convert(src, dst):
     with src.open('rb') as infile:
-        digest, snapshot, hits, edges = parse(infile)
-    output = [dict(trace_version=1, image_sha1=digest, module_base=hex(ROM))]
+        digest, snapshot, hits, edges, accesses = parse(infile)
+    output = [dict(trace_version=2, image_sha1=digest, module_base=hex(ROM))]
     if snapshot:
         output.append(snapshot)
     output.extend(dict(kind='hit', rva=hex(pc - ROM), count=n) for pc, n in sorted(hits.items()))
     # The mGBA stream witnesses dynamic PC updates, not an ABI call/link classification.
     output.extend(dict(kind='edge', src_rva=hex(src - ROM), dst_rva=hex(dst - ROM), edge_kind='indirect_jump', count=n)
                   for (src, dst), n in sorted(edges.items()))
+    output.extend(dict(kind='mem_range', pc_rva=hex(pc - ROM), min_addr=hex(lo), max_addr=hex(hi), write=write)
+                  for pc, lo, hi, write in sorted(accesses))
     text = ''.join(json.dumps(row, separators=(',', ':'), sort_keys=True) + '\n' for row in output)
     if len(text) > 16 << 20:
         raise ValueError('ir-trace output exceeds 16 MiB')

@@ -3,7 +3,7 @@ use super::*;
 use ir_analysis::codeptr::flow::Blocker;
 use ir_index::{Completeness, FlowLoss};
 
-fn premise(reason: Blocker) -> &'static str {
+pub(crate) fn premise(reason: Blocker) -> &'static str {
     match reason {
         Blocker::StackEscapeVeto => "Prove the stack bytes disjoint from the exposed call area.",
         Blocker::UnknownStackExtent => "Bound the accessible stack interval and prove it private at this point.",
@@ -24,7 +24,8 @@ fn premise(reason: Blocker) -> &'static str {
     }
 }
 
-pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site: &str) -> Result<Value, String> {
+pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site: &str,
+    trace: Option<&ir_index::trace::Trace>) -> Result<Value, String> {
     let entry = target.map(|t| session.select_entry(t, None)).transpose()?;
     let snapshot = session.report_snapshot()?;
     let block = block_selector(site);
@@ -84,7 +85,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
             "fresh_unaliased":"only derived references can access this allocation; unrelated addresses and calls cannot read or write it before escape",
             "min_bytes":proof.min_bytes,"non_escape":"through dispatch-table load"})
     });
-    Ok(json!({"schema":"custom-ir-why-v1", "kind":"indirect-site", "entry":function.entry,
+    let mut report = json!({"schema":"custom-ir-why-v1", "kind":"indirect-site", "entry":function.entry,
         "function":function.name,"image_sha1":contract.sha1,
         "contract":{"isa":contract.isa,"abi":contract.abi,"assumptions":contract.assumptions},
         "observations":[{"block":row.block, "pc":row.source.map(|p| format!("{:#x}",p.1)),
@@ -94,7 +95,15 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
         "note": if row.completeness == Completeness::Open && loss.is_none() {
             "This snapshot has no recorded value-flow derivation for the open site."
         } else { "Open and corroborated sites do not exclude other targets. The frontier is one conditional derivation, not a proof of reachability." }
-    }))
+    });
+    if let Some(trace) = trace {
+        let observation = &mut report["observations"][0];
+        crate::trace_audit::explain(snapshot, trace, function, row, observation);
+        if row.completeness == Completeness::Open && missing.is_none() && observation["trace_consistency"] == "open" {
+            observation["missing_premise"] = "Establish a static reaching definition for the observed transfer; no narrower derivation was recorded.".into();
+        }
+    }
+    Ok(report)
 }
 
 fn shape_view(ty: &str) -> Option<(usize, i64)> {

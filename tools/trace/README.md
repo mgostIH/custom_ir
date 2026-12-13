@@ -1,4 +1,4 @@
-# ir-trace v1 starter adapters
+# ir-trace v2 adapters
 
 Traces are existential observations from one execution. They never close an
 indirect site and never supply `check` premises. Only capture processes and
@@ -14,12 +14,22 @@ hex strings; use hex strings for 64-bit values. Register values are `0x`-prefixe
 hex, including vectors. Unknown fields and mismatched SHA-1 are rejected.
 
 ```jsonl
-{"trace_version":1,"image_sha1":"0123456789abcdef0123456789abcdef01234567","module_base":"0x9000"}
+{"trace_version":2,"image_sha1":"0123456789abcdef0123456789abcdef01234567","module_base":"0x9000"}
 {"kind":"hit","rva":"0x100","count":142}
 {"kind":"edge","src_rva":"0x100","dst_rva":"0x180","edge_kind":"indirect_call","count":7,"vptr_rva":"0x300"}
 {"kind":"snapshot","id":"entry","entry_rva":"0x180","regs":{"rsp":"0x90001008","rdi":"0x90002000"},"memory":[{"addr":"0x90001008","bytes_hex":"0090000000000000","writable":true}]}
 {"kind":"observation","entry_rva":"0x180","site_rva":"0x195","reg_ranges":{"rax":["0x1","0x8"]},"non_null_regs":["rax"]}
+{"kind":"call_sample","site_rva":"0x100","callee_rva":"0x180","regs":{"rdi":"0x2"},"return_reg":"0x3"}
+{"kind":"mem_range","pc_rva":"0x100","min_addr":"0xff00","max_addr":"0xff07","write":true}
+{"kind":"vptr_sample","site_rva":"0x100","receiver_addr":"0x8200","vptr_rva":"0x300"}
 ```
+
+Version 1 accepts the first four record kinds only. Version 2 additionally
+accepts scalar call arguments (1–64 distinct registers, optional scalar
+`return_reg` value), inclusive memory ranges (`stride` optional unsigned),
+and receiver samples with exactly one of `vptr_rva` or `vptr_value` (outside
+the module). Only RVA fields move. Register values, `receiver_addr`,
+`vptr_value`, and memory range endpoints are raw runtime values.
 
 Edge kinds: `indirect_call`, `indirect_jump`, `direct_call`. `vptr_rva`, snapshot
 `note`, and observation `site_rva` are optional. `rva` fields are relative to the
@@ -48,7 +58,7 @@ snapshot, and 4 MiB total decoded snapshot memory. Counts must be positive.
 Python 3.11+, GNU objdump, and GDB built with Python support. Find the entry and
 indirect site virtual addresses using `nm -n` and `objdump -d` on the binary.
 Use `--site` repeatedly to select indirect instructions, or omit it to trace
-all such sites (maximum 256). GDB single-steps each stop to witness the actual
+all such sites (maximum 4096 automatic or 256 explicitly selected). GDB single-steps each stop to witness the actual
 target; only in-module executable destinations are recorded. The receiver
 register defaults to `rdi`; a readable in-module pointer is a candidate vptr,
 not a class proof. `--memory REG:SIZE` explicitly selects anonymous memory;
@@ -62,6 +72,24 @@ custom-ir trace-audit "$INDEX" run.ndjson
 custom-ir query "$INDEX" --indirect-sites --trace run.ndjson
 custom-ir eval --elf "$IMAGE" --base "$RUNTIME_BASE" --snapshot run.ndjson --snapshot-id entry --format json
 ```
+
+Add `--call-samples` for pre-call SysV integer arguments, `--mem-ranges`
+for CALL return-address stack writes, and `--vptr-samples` for readable
+receiver words (select a valid `--receiver` for the site). Use
+`custom-ir why --indirect-site --index "$INDEX" --site "$SITE_PC" --trace run.ndjson`
+to compare observations against the recorded derivation.
+
+```sh
+custom-ir check --elf "$IMAGE" --entry "$ENTRY" --reach "$BLOCK" --emit-seed seed.json
+custom-ir eval --elf "$IMAGE" --seed seed.json --format json
+python3 tools/trace/linux_trace.py --image "$IMAGE" --seed seed.json --output seeded.ndjson --call-samples
+```
+
+`eval` replays the concrete checked prefix. In GDB `--seed` instead sets
+the witnessed SysV integer argument registers once at the matching entry
+(implicit `--entry`, adjusted for load bias). It does not replace the live
+stack, install solver RAM or translate pointer arguments. Use scalar inputs;
+native execution is a new experiment, not evidence of replay until observed.
 
 Omit `--base` for fixed-address ELF. For hardware branch stacks, when supported
 and permitted by the kernel:
@@ -79,6 +107,21 @@ source instruction; perf samples may overlap and are not exact hit totals.
 
 ## mGBA
 
+In the mGBA scripting console, pause a loaded GBA ROM, load `mgba_trace.lua`
+and invoke the following with the actual ROM SHA-1 and selected ROM offsets:
+
+```lua
+irTrace{image_sha1=sha, output=path, steps=4096, mem_ranges=true,
+        sites={[callRva]={call=true, receiver='r0'}, [jumpRva]={}}}
+```
+
+This advances up to 16384 instructions, marks the trace truncated, records
+ROM hits and samples the actual next PC at user-identified unconditional
+indirect transfer sites. Only mark an ABI call with `call=true`. Optional
+`receiver` reads an aligned word from work RAM or ROM; `mem_ranges` covers
+Thumb immediate-offset loads/stores only. Use a new output path. For bus
+events and initial RAM, convert a native instruction capture instead:
+
 ```sh
 python3 tools/trace/mgba_to_ir_trace.py capture.txt run.ndjson
 ```
@@ -86,6 +129,7 @@ python3 tools/trace/mgba_to_ir_trace.py capture.txt run.ndjson
 The input is `mgba-trace 1 gba-le` from `tools/capture_mgba.py`. The adapter
 preserves the ROM SHA-1, counts step hits and dynamic PC updates, and exports
 initial registers and RAM **before** any recorded DMA/IRQ boundary events.
+It exports distinct CPU bus accesses at ROM PCs as `mem_range`, not DMA.
 Its `edge` records do not distinguish ABI calls from jumps; they are emitted
 as `indirect_jump`. It does not replace the mGBA bus/IRQ replay driver.
 

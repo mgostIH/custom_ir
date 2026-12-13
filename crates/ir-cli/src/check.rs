@@ -65,7 +65,8 @@ function whose name contains it; --entry takes an absolute loaded address.
 reserved MXCSR bits clear at each modeled SSE instruction; RC and flags stay dynamic.
 
 Queries (repeatable):
-  --reach bbN|0xPC         reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
+  --reach bbN|0xPC|return  reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
+  --emit-seed FILE         export one replayed image-backed SMT reach witness to a new file
   --bounds bbN:%V          proved unsigned/signed bounds and known bits of %V (exit 0),
                            unreachable (exit 1), or no projection (exit 2; value-analysis facts only)
                            Loop bounds are outer only: they do not supply witnesses.
@@ -243,6 +244,9 @@ fn explicit_pc(text: &str) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
+#[derive(Clone, Copy)]
+enum SeedOutput<'a> { File(&'a Path), Inline }
+
 struct Options<'a> {
     source: Source<'a>,
     queries: Vec<Query<'a>>,
@@ -250,6 +254,7 @@ struct Options<'a> {
     budget: Option<&'a SolverBudget>,
     replay_steps: Option<usize>,
     emit_ir: bool,
+    seed: Option<SeedOutput<'a>>,
     synthesize: bool,
     telemetry: Option<&'a Path>,
     require_reachable: bool,
@@ -266,6 +271,7 @@ pub(crate) struct Subject<'a, 'i> {
     pub(crate) label: String,
     pub(crate) entry: Option<Address>,
     image_sha1: Option<String>,
+    image_base: u64,
     pub(crate) prepared: PreparedFunction<'a, 'i>,
     names: Option<Names>,
     pub(crate) provenance: Provenance,
@@ -537,7 +543,7 @@ fn report_standalone(out: &mut impl Write, options: &Options<'_>, function: Func
     let label = format!("standalone IR (@{})", function.name);
     let prepared = PreparedFunction::new(Cow::Owned(function), &image, None, options.ordinary_ram)?;
     let subject = Subject {
-        label, prepared, names: Some(names), entry: None, image_sha1: None, provenance: Provenance::new(),
+        label, prepared, names: Some(names), entry: None, image_sha1: None, image_base: 0, provenance: Provenance::new(),
         reentry_call: None,
         redirected_calls: Vec::new(),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
@@ -553,7 +559,7 @@ pub(super) fn check_inline(out: &mut impl Write, (function, names): (Function, N
     let options = Options {
         source: Source::Ir(None), queries: vec![parse_query(flag, query)?], limits: settings.limits,
         budget: Some(&budget), replay_steps: Some(settings.replay_steps), emit_ir: false,
-        synthesize: settings.synthesize, telemetry: None,
+        synthesize: settings.synthesize, telemetry: None, seed: None,
         require_reachable: settings.require_reachable, json: format == crate::format::TextFormat::Json,
         private_stack: false, ordinary_ram: settings.ordinary_ram, inline_depth: 0, summaries: None,
     };
@@ -568,7 +574,7 @@ fn with_n64_subject<T>(options: &Options<'_>, root: crate::n64::CheckRoot,
     let prepared = PreparedFunction::new(Cow::Owned(f), &image, options.private_stack.then_some(&O32), options.ordinary_ram)?;
     let aligned = options.source.aligned();
     let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
-        entry: Some(root), image_sha1: Some(digest), prepared, names: None, provenance, reentry_call,
+        entry: Some(root), image_sha1: Some(digest), image_base: 0, prepared, names: None, provenance, reentry_call,
         redirected_calls: Vec::new(),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
         trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new() };
@@ -595,6 +601,7 @@ pub(super) struct BoundOptions {
     pub mxcsr: bool,
     pub require_reachable: bool,
     pub synthesize: bool,
+    pub emit_seed: bool,
 }
 
 pub(super) const DEFAULT_REPLAY_STEPS: usize = 8192;
@@ -602,7 +609,7 @@ pub(super) const DEFAULT_REPLAY_STEPS: usize = 8192;
 impl Default for BoundOptions {
     fn default() -> Self {
         Self { limits: Limits::default(), replay_steps: DEFAULT_REPLAY_STEPS, inline_depth: 0,
-            private_stack: false, ordinary_ram: false, aligned: false, mxcsr: false, require_reachable: false, synthesize: false }
+            private_stack: false, ordinary_ram: false, aligned: false, mxcsr: false, require_reachable: false, synthesize: false, emit_seed: false }
     }
 }
 
@@ -641,7 +648,7 @@ impl BoundImage<'_, '_> {
             let lifter = crate::elf::analysis_lifter(false);
             let spans = crate::eval::concrete_readonly(self.image);
             return with_executable_subject(&options, entry, self.abi(), &spans,
-                (root.clone(), self.image.digest()), (false, None),
+                (root.clone(), self.image.digest(), self.image.load_base()), (false, None),
                 |root, at| {
                     let mut unit = crate::eval::guard_loader_bytes(self.image, at, || match self.image {
                         Image::Elf(image) => executable::elf_decode(image, root, at, &lifter),
@@ -666,7 +673,7 @@ impl BoundImage<'_, '_> {
     }
 
     fn options<'a>(&'a self, root: BoundRoot<'a>, settings: BoundOptions, budget: &'a SolverBudget) -> Result<Options<'a>, String> {
-        let BoundOptions { limits, replay_steps, inline_depth, private_stack, ordinary_ram, aligned, mxcsr, require_reachable, synthesize } = settings;
+        let BoundOptions { limits, replay_steps, inline_depth, private_stack, ordinary_ram, aligned, mxcsr, require_reachable, synthesize, emit_seed } = settings;
         if mxcsr && !matches!(self.image, Image::Elf(_) | Image::Pe(_)) {
             return Err("assume_default_mxcsr requires an ELF or PE image".into());
         }
@@ -679,7 +686,7 @@ impl BoundImage<'_, '_> {
         Ok(Options {
             source: Source::Bound { image: self.image, root, aligned, mxcsr },
             queries: Vec::new(), limits, budget: Some(budget), replay_steps: Some(replay_steps), emit_ir: false, json: false,
-            synthesize, telemetry: None,
+            synthesize, telemetry: None, seed: emit_seed.then_some(SeedOutput::Inline),
             require_reachable, private_stack: private_stack || self.receipts.is_some(), ordinary_ram, inline_depth, summaries: None,
         })
     }
@@ -740,7 +747,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
             let spans = project_spans(project, &spans);
             let lifter = crate::elf::analysis_lifter(mxcsr);
             with_executable_subject(options, entry, Kind::Elf.target().abi(), &spans,
-                (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest), (phase, project),
+                (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, image.base), (phase, project),
                 |root, at| executable::elf_decode(image, root, at, &lifter), use_subject)
         }
         LoadedExecutable::Pe(image) => {
@@ -753,7 +760,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
             let lifter = crate::pe::analysis_lifter(mxcsr);
             let decoder = PeDecoder::new(image, &spans, &lifter, project)?;
             with_executable_subject(options, entry, Kind::Pe.target().abi(), &spans,
-                (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest), (phase, project),
+                (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, image.base), (phase, project),
                 |root, at| decoder.decode(root, at), use_subject)
         }
     }
@@ -762,7 +769,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
 #[allow(clippy::too_many_arguments)]
 fn with_executable_subject<T>(
     options: &Options<'_>, entry: Address, abi: &arch_common::Abi<'_>,
-    spans: &[(u64, &[u8])], (label, digest): (String, &str), (phase, project): (bool, Option<&Project>),
+    spans: &[(u64, &[u8])], (label, digest, image_base): (String, &str, u64), (phase, project): (bool, Option<&Project>),
     mut decode: impl FnMut(Address, Address) -> Result<Option<arch_common::Lifted>, String>,
     use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -783,7 +790,7 @@ fn with_executable_subject<T>(
     let readonly = ReadOnlyImage::new(spans)?;
     let prepared = PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(abi), options.ordinary_ram)?;
     let subject = Subject {
-        entry: Some(entry), image_sha1: Some(digest.to_owned()), label, prepared, names: None, provenance,
+        entry: Some(entry), image_sha1: Some(digest.to_owned()), image_base, label, prepared, names: None, provenance,
         reentry_call: discovered.reentry_call(entry),
         redirected_calls: discovered.take_redirected_calls(entry),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
@@ -1099,7 +1106,7 @@ fn lift_with_receipts<'a, 'i>(
                 spec_sha1: record.spec_sha1.clone(), receipt_sha1: record.receipt_sha1.clone(), verification: record.verification.clone() })
         }).collect()
     } else { Vec::new() };
-    Ok(Subject { entry: Some(root), image_sha1: None, label, prepared, names: None, provenance: final_source, inlined, summarized, retained, windows,
+    Ok(Subject { entry: Some(root), image_sha1: None, image_base: 0, label, prepared, names: None, provenance: final_source, inlined, summarized, retained, windows,
         reentry_call: discovered.discovery().reentry_call(root), redirected_calls: Vec::new(), trampolines: recognized, guarded_calls, receipts })
 }
 
@@ -1299,14 +1306,15 @@ impl Drop for QueryWork<'_> {
 
 fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>) -> Result<ReportStatus, String> {
     let mut extra_work = (0, 0);
+    let mut seed = None;
     if !options.json {
-        return Ok(report_queries(out, options, subject, None, None, &mut extra_work)
+        return Ok(report_queries(out, options, subject, None, None, &mut extra_work, &mut seed)
             .map_or_else(ReportStatus::QueryError, ReportStatus::Verdict));
     }
     let mut observations = Vec::new();
     let mut detail = Vec::new();
     let mut guards = Vec::new();
-    let result = report_queries(&mut detail, options, subject, Some(&mut observations), Some(&mut guards), &mut extra_work);
+    let result = report_queries(&mut detail, options, subject, Some(&mut observations), Some(&mut guards), &mut extra_work, &mut seed);
     let (source, entry, isa) = if matches!(options.source, Source::Ir(_)) {
         (json!(crate::standalone::SOURCE), json!(subject.prepared.function().name), "ir")
     } else {
@@ -1335,7 +1343,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
         else if matches!(options.source, Source::Ir(_)) { "supplied_ir" }
         else { "canonical_l1" };
     let callee_summary = subject.uses_receipts() || options.summaries.is_some();
-    let record = json!({"format":JSON_FORMAT,"subject":{"source":source,"label":subject.label,"entry":entry,
+    let mut record = json!({"format":JSON_FORMAT,"subject":{"source":source,"label":subject.label,"entry":entry,
         "entry_address":subject.entry.map(ir_analysis::Pc::from),"isa":isa,"abi":options.source.abi().map(|abi|abi.name)},
         "view":view,
         "contract":{"bus":"ir_byte_addresses","readonly_tables":!subject.prepared.readonly().is_empty(),"private_stack":subject.prepared.frame().is_some(),
@@ -1365,6 +1373,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
         "observations":observations,"termination":"not_applicable",
         "verdict":match &result { Ok(Outcome::Holds)=>"holds", Ok(Outcome::Refuted)=>"refuted", Ok(Outcome::Unknown)=>"unknown", Err(_)=>"error" },
         "error":result.as_ref().err(),"report":String::from_utf8(detail).map_err(|e|e.to_string())?});
+    if let Some(seed) = seed { record["seed"] = seed; }
     serde_json::to_writer(&mut *out, &record).map_err(|e| e.to_string())?;
     writeln!(out).map_err(|e|e.to_string())?;
     Ok(result.map_or_else(ReportStatus::QueryError, ReportStatus::Verdict))
@@ -1393,7 +1402,7 @@ pub(super) fn explain_steps(steps: &[Value]) -> String {
 }
 
 fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, mut records: Option<&mut Vec<Value>>,
-    mut guards: Option<&mut Vec<Value>>, extra_work: &mut (usize, u64)) -> Result<Outcome, String> {
+    mut guards: Option<&mut Vec<Value>>, extra_work: &mut (usize, u64), seed: &mut Option<Value>) -> Result<Outcome, String> {
     let Subject { label, prepared, names, inlined, summarized, retained, trampolines, .. } = subject;
     let scope = Scope::new(prepared, options.limits);
     let scope = if let Some(calls) = &subject.guarded_calls { scope.with_guarded_calls(calls)? } else { scope };
@@ -1401,6 +1410,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     let scope = options.replay_steps.map_or(scope, |steps| scope.with_replay_steps(steps));
     let scope = if summarized.is_empty() { scope } else { scope.with_receipt_projection() };
     let scope = if options.ordinary_ram { scope } else { scope.without_ram_values() };
+    let scope = if options.seed.is_some() { scope.with_smt_witness_only() } else { scope };
     let (function, facts, readonly, frame) = (scope.function(), scope.facts(), scope.readonly(), scope.frame());
     let names = names.as_ref();
     let w = |e: std::io::Error| e.to_string();
@@ -1538,7 +1548,22 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 requires_closure = matches!(report.verdict, Verdict::Proved);
                 let (text, result) = match (report.verdict, report.loop_proof) {
                     // Reachability may be decided by abstract facts alone; don't call it SMT UNSAT.
-                    (Verdict::Witnessed(witness), _) => { decision = ("reachable", "witness"); if let Some(d) = &mut data { d["witness"] = witness_json(&witness); } (format!("REACHABLE; witness {}", entry(&witness)), Outcome::Holds) }
+                    (Verdict::Witnessed(witness), _) => {
+                        decision = ("reachable", "witness");
+                        if let Some(d) = &mut data { d["witness"] = witness_json(&witness); d["replayed"] = true.into(); }
+                        if let Some(output) = options.seed {
+                            let payload = reach_seed(options, subject, at_text, &witness)?;
+                            if let SeedOutput::File(path) = output {
+                                let mut file = std::fs::File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                                if let Err(e) = writeln!(file, "{payload}").and_then(|_| file.sync_all()) {
+                                    let _ = std::fs::remove_file(path);
+                                    return Err(format!("{}: {e}", path.display()));
+                                }
+                            }
+                            *seed = Some(payload);
+                        }
+                        (format!("REACHABLE; witness {}", entry(&witness)), Outcome::Holds)
+                    }
                     (Verdict::Proved, Some(proof)) => {
                         decision = ("unreachable", "inductive_proof");
                         if let Some(d) = &mut data { d["invariants"] = json!(proof.invariants); }
@@ -2116,6 +2141,51 @@ fn report_sinks(
     Ok(outcome)
 }
 
+pub(super) const SEED_PROVENANCE: &str = "smt-replayed-witness";
+
+fn reach_seed(options: &Options<'_>, subject: &Subject<'_, '_>, target: &str, w: &Witness) -> Result<Value, String> {
+    let entry = subject.entry.ok_or("seed requires a guest entry")?;
+    let digest = subject.image_sha1.as_deref().ok_or("seed requires a bound image")?;
+    let arch = options.source.arch().ok_or("seed requires a guest architecture")?;
+    let abi = options.source.abi().ok_or("seed requires a guest ABI")?;
+    let isa = match options.source {
+        Source::Real { .. } | Source::Bound { image: Image::Real { .. }, .. } => "gba",
+        Source::N64 { .. } | Source::Bound { image: Image::N64 { .. }, .. } => "mips",
+        Source::Executable { .. } | Source::Bound { image: Image::Elf(_) | Image::Pe(_), .. } => "x86",
+        Source::Ir(_) => return Err("seed requires a guest image".into()),
+    };
+    if subject.uses_receipts() || !w.params.is_empty() || options.inline_depth > 2 {
+        return Err("seed requires a replayable guest prefix without summary projections or SSA parameters and inline depth <= 2".into());
+    }
+    let mut registers = BTreeMap::new();
+    for (&id, value) in &w.registers {
+        let desc = arch.register(id).ok_or_else(|| format!("unknown seed register {}", id.0))?;
+        if desc.width != value.width() || registers.insert(desc.name, hex(value)).is_some() {
+            return Err("incompatible seed register".into());
+        }
+    }
+    let inputs = w.inputs.iter().map(|r| json!({"block":r.site.0.0,"inst":r.site.1,"source":r.source,
+        "width":r.value.width(),"value":hex(&r.value)})).collect::<Vec<_>>();
+    let pc = entry.pc | u64::from(isa == "gba" && entry.context == THUMB);
+    Ok(json!({"seed_version":1,"provenance":SEED_PROVENANCE,"replayed":true,
+        "entry":format!("{pc:#x}"),"image_sha1":digest,"image_base":format!("{:#x}",subject.image_base),
+        "isa":isa,"abi":abi.name,"target":target,"registers":registers,"memory":w.memory,"inputs":inputs,
+        "private_stack":subject.prepared.frame().is_some(),"ram":options.ordinary_ram,
+        "aligned":options.source.aligned(),"inline_depth":options.inline_depth,
+        "mxcsr":matches!(options.source,Source::Executable{assume_default_mxcsr:true,..} | Source::Bound{mxcsr:true,..})}))
+}
+
+pub(super) fn replay_seed(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>, target: &str,
+    witness: &Witness, max_steps: usize) -> Result<(), String> {
+    let site = if target.starts_with("0x") {
+        pc_site(&subject.provenance, subject.prepared.facts(), number(target, "PC")?)?.1
+    } else {
+        Site::Term(subject.resolve_query_block(target, abi)?)
+    };
+    let limits = Limits { max_blocks: max_steps, ..Limits::default() };
+    Scope::new(&subject.prepared, limits).with_replay_steps(max_steps).replay_reach(site, witness)
+}
+
 pub(super) fn witness_json(w: &Witness) -> Value {
     json!({"parameters":w.params.iter().map(hex).collect::<Vec<_>>(),
         "registers":w.registers.iter().map(|(r,b)| (r.0,hex(b))).collect::<Vec<_>>(),
@@ -2190,6 +2260,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     let (mut synthesize, mut telemetry) = (false, None);
     let mut require_reachable = false;
     let mut replay_steps = None;
+    let mut seed = None;
     let (mut rom, mut entry, mut project, mut aligned, mut json) = (None, None, None, false, false);
     let mut queries = Vec::new();
     let mut limits = Limits::default();
@@ -2228,6 +2299,9 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
             }
             "--callee-summary" => summaries = Some(Path::new(value()?)),
             "--emit-ir" => emit_ir = true,
+            "--emit-seed" => {
+                if seed.replace(SeedOutput::File(Path::new(value()?))).is_some() { return Err("repeated --emit-seed".into()); }
+            }
             "--require-reachable" => require_reachable = true,
             "--max-steps" => replay_steps = Some(size(value()?, flag)?),
             "--synthesize" => synthesize = true,
@@ -2298,12 +2372,15 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
         }
         private_stack = true;
     }
+    if seed.is_some() && (!matches!(queries.as_slice(), [("--reach", _)]) || matches!(source, Source::Ir(_))) {
+        return Err("--emit-seed requires exactly one image-backed --reach query".into());
+    }
     if queries.is_empty() && !emit_ir {
         return Err("no query: use --reach, --bounds, --assert, --sink or --depends-on (or --emit-ir)".into());
     }
     if telemetry.is_some() && !synthesize { return Err("--tactic-telemetry requires --synthesize".into()); }
     let replay_steps = Some(replay_steps.unwrap_or(DEFAULT_REPLAY_STEPS));
-    Ok(Some((Options { source, queries: Vec::new(), limits, budget: None, replay_steps, emit_ir, require_reachable,
+    Ok(Some((Options { source, queries: Vec::new(), limits, budget: None, replay_steps, emit_ir, seed, require_reachable,
         json, private_stack, ordinary_ram, inline_depth, summaries, synthesize, telemetry }, queries)))
 }
 
@@ -2571,7 +2648,7 @@ mod tests {
             ret
         }")?;
         let subject = Subject {
-            entry: None, image_sha1: None, label: "guarded projection".into(),
+            entry: None, image_sha1: None, image_base: 0, label: "guarded projection".into(),
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: Vec::new(), retained: Vec::new(),
             reentry_call: None,
@@ -2585,7 +2662,7 @@ mod tests {
         let options = Options {
             source: Source::Ir(None), queries: vec![Query::Reach("bb2")],
             limits, budget: Some(&budget), replay_steps: None, emit_ir: false, require_reachable: false, json: true,
-            synthesize: false, telemetry: None,
+            synthesize: false, telemetry: None, seed: None,
             private_stack: false, ordinary_ram: false, inline_depth: 0, summaries: None,
         };
         let mut out = Vec::new();
@@ -2613,7 +2690,7 @@ mod tests {
             ret
         }")?;
         let subject = Subject {
-            entry: None, image_sha1: None, label: "inlined caller".into(),
+            entry: None, image_sha1: None, image_base: 0, label: "inlined caller".into(),
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: vec!["callee".into()],
             reentry_call: None,
@@ -2627,7 +2704,7 @@ mod tests {
             let options = Options {
                 source: Source::Ir(None), queries: vec![Query::Reach("return"), Query::Reach("return")],
                 limits, budget: Some(&budget), replay_steps: None, emit_ir: false, require_reachable: false, json: true,
-                synthesize: false, telemetry: None,
+                synthesize: false, telemetry: None, seed: None,
                 private_stack: false, ordinary_ram: false, inline_depth: 1, summaries: None,
             };
             let mut out = Vec::new();

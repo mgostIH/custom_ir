@@ -66,7 +66,7 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let header = json!({"trace_version":1,"image_sha1":sha,"module_base":"0x9000","truncated":true});
     let mut rows = format!("{header}\n");
     let edge = |src, dst, kind| format!("{}\n", json!({"kind":"edge","src_rva":src,"dst_rva":dst,"edge_kind":kind,"count":1}));
-    for (src, dst) in [(1, 30), (2, 31), (3, 32), (4, 33), (7, 35), (11, 38), (12, 39), (13, 30), (13, 31)] {
+    for (src, dst) in [(1, 30), (2, 31), (3, 32), (4, 33), (13, 30)] {
         rows += &edge(src, dst, "indirect_call");
     }
     rows += &edge(5, 33, "direct_call");
@@ -76,16 +76,16 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
     let report: Value = serde_json::from_slice(&clean.stdout).expect("audit JSON");
     assert_eq!(report["truncated"], true);
-    assert_eq!(report["counts"], json!({"matched_closed":1,"matched_corroborated":2,"newly_witnessed_open":5,
+    assert_eq!(report["counts"], json!({"matched_closed":1,"matched_corroborated":2,"newly_witnessed_open":1,
         "unmatched_site":1,"discrepancies":0}));
-    for source in [0x500b, 0x500c, 0x500d] {
-        assert!(report["edges"].as_array().expect("edges").iter()
-            .any(|row| row["source"] == source && row["status"] == "newly_witnessed_open"), "{report}");
-    }
+    assert_eq!(report["open_sites"][0]["source"], 0x5003);
     let query = fixture::invoke(&["query", path(&index), "--indirect-sites", "--trace", path(&trace)]);
     assert!(query.status.success(), "{}", String::from_utf8_lossy(&query.stderr));
     let query = String::from_utf8(query.stdout).expect("query text");
     assert!(query.contains("0x5003/ctx0 ComputedCall Field Open targets=0\n  Corroborated (observed-trace) -> 0x5020 hit 1×"), "{query}");
+    // Missing corroborated candidates are inventory discrepancies, not
+    // impossibility proofs (especially for truncated or conditional scans).
+    for (src, dst) in [(7, 35), (11, 38), (12, 39), (13, 31)] { rows += &edge(src, dst, "indirect_call"); }
     rows += &edge(5, 33, "indirect_call");
     rows += &edge(6, 34, "indirect_call");
     for (src, dst) in [(8, 35), (9, 36), (10, 37)] { rows += &edge(src, dst, "indirect_call"); }
@@ -94,14 +94,15 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     assert_eq!(fail.status.code(), Some(1));
     let text = String::from_utf8(fail.stdout).expect("audit text");
     assert!(text.contains("Trace truncated: capture stopped at its stop budget."), "{text}");
-    assert_eq!(text.matches("DISCREPANCY (observed-trace)").count(), 4, "{text}");
+    assert_eq!(text.matches("DISCREPANCY (observed-trace)").count(), 9, "{text}");
+    assert_eq!(text.matches("not an exclusion proof").count(), 5);
     assert!(text.contains("Closed (Exhaustive)") && text.contains("RTTI/receiver-scoped"), "{text}");
     archive.header.contracts.push(ir_index::whole::rtti::TRUNCATED_NOTE.into());
     write(&archive);
     let partial = fixture::invoke(&args);
     let report: Value = serde_json::from_slice(&partial.stdout).expect("audit JSON");
-    assert_eq!(report["counts"]["discrepancies"], 4, "{report}");
-    assert_eq!(report["counts"]["newly_witnessed_open"], 6, "{report}");
+    assert_eq!(report["counts"]["discrepancies"], 9, "{report}");
+    assert_eq!(report["counts"]["newly_witnessed_open"], 1, "{report}");
     for target in [0x5021, 0x5022, 0x5023, 0x5025] {
         assert!(report["edges"].as_array().expect("edges").iter()
             .any(|row| row["target"] == target && row["status"] == "discrepancy"), "{report}");

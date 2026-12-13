@@ -18,6 +18,8 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
     --entry TARGET [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--stop-at PC] [--inspect-mem REG[:LEN]]... [--smt-concretize REG]
     [--alloc TARGET [--free TARGET]] [common options]
+  or: custom-ir eval (--pe|--elf|--real|--n64) PATH --seed FILE [--base HEX] [--entry ADDR]
+    [--max-steps N] [--format text|json]   replay a check witness up to its precise L1 target
   or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX|auto] [--index INDEX]
     --snapshot FILE --snapshot-id ID [--entry TARGET] [--reg NAME=VALUE]... [--max-steps N]
   or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] --index INDEX
@@ -1401,6 +1403,85 @@ pub(super) fn write_text(out: &mut impl Write, value: &Value) -> io::Result<()> 
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedInput {
+    block: u32,
+    inst: usize,
+    source: u32,
+    width: ir_core::ast::Width,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Seed {
+    seed_version: u32,
+    provenance: String,
+    replayed: bool,
+    entry: String,
+    image_sha1: String,
+    image_base: String,
+    isa: String,
+    abi: String,
+    target: String,
+    registers: BTreeMap<String, String>,
+    memory: BTreeMap<u64, u8>,
+    inputs: Vec<SeedInput>,
+    private_stack: bool,
+    ram: bool,
+    aligned: bool,
+    mxcsr: bool,
+    inline_depth: usize,
+}
+
+fn replay_seed(path: &str, image: Options, entry: Option<&Literal>, max_steps: usize) -> Result<Value, String> {
+    bounded("max_steps", max_steps, MAX_STEPS)?;
+    let data = ir_core::io::read_file(path.as_ref(), 16 << 20).map_err(|e| e.to_string())?;
+    let seed: Seed = serde_json::from_slice(&data).map_err(|e| format!("invalid reach seed: {e}"))?;
+    if seed.seed_version != 1 || seed.provenance != crate::check::SEED_PROVENANCE || !seed.replayed
+        || seed.inline_depth > 2 || seed.registers.len() > MAX_REGS || seed.memory.len() > 1 << 20 || seed.inputs.len() > MAX_STEPS {
+        return Err("unsupported or oversized reach seed".into());
+    }
+    let pc = image_bytes::parse_address(&seed.entry).ok_or("invalid seed entry")?;
+    let base = image_bytes::parse_address(&seed.image_base).ok_or("invalid seed base")?;
+    if image.base().is_some_and(|b| b != base) || entry.map(coordinate).transpose()?.is_some_and(|p| p != (pc, None)) {
+        return Err("seed entry or load base mismatch".into());
+    }
+    let image = image.load_bound(false, Some(&mut |digest| {
+        if digest != seed.image_sha1 { return Err("seed image_sha1 mismatch".into()); }
+        Ok(base)
+    }))?.ok_or("--seed requires a guest image")?;
+    let isa = match &image {
+        Image::Elf(_) | Image::Pe(_) => "x86",
+        Image::Real { .. } => "gba",
+        Image::N64 { .. } => "mips",
+    };
+    if image.load_base() != base || seed.isa != isa { return Err("seed placement or ISA mismatch".into()); }
+    crate::guest::with_image(&image, None, None, |bound| {
+        if bound.abi().name != seed.abi { return Err("seed ABI mismatch".into()); }
+        let settings = crate::check::BoundOptions { private_stack: seed.private_stack, ordinary_ram: seed.ram,
+            aligned: seed.aligned, mxcsr: seed.mxcsr, inline_depth: seed.inline_depth, ..Default::default() };
+        let root = format!("{pc:#x}");
+        bound.with_subject(root.as_str().into(), settings, false, |subject, arch, _| {
+            let mut witness = ir_sat::check::Witness { memory: seed.memory, ..Default::default() };
+            for (name, value) in &seed.registers {
+                let id = crate::check::register(name, Some(arch))?;
+                let reg = arch.register(id).ok_or("unknown seed register")?;
+                if name != reg.name { return Err("non-canonical seed register".into()); }
+                witness.registers.insert(id, Bits::parse(reg.width, value)?);
+            }
+            for input in seed.inputs {
+                witness.inputs.push(ir_sat::check::InputReply { site: (BlockId(input.block), input.inst),
+                    source: input.source, value: Bits::parse(input.width, &input.value)? });
+            }
+            crate::check::replay_seed(subject, bound.abi(), &seed.target, &witness, max_steps)?;
+            Ok(json!({"verdict":"reached","replayed":true,"entry":root,"target":seed.target,"image_sha1":image.digest(),
+                "provenance":seed.provenance,"witness":crate::check::witness_json(&witness)}))
+        })
+    })
+}
+
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let mut image = Options::default();
     let mut args = args.into_iter().peekable();
@@ -1411,6 +1492,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut allocator = Allocator::default();
     let (mut index, mut write_overlay, mut json) = (None, None, false);
     let (mut snapshot_file, mut snapshot_id) = (None, None);
+    let mut seed = None;
     let (mut ir, mut abi, mut ssa_args) = (None, None, BTreeMap::new());
     let mut inputs = BTreeMap::new();
     let mut auto = false;
@@ -1432,6 +1514,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--index" => index = Some(value()?),
             "--write-overlay" => write_overlay = Some(value()?),
             "--entry" => single.entry = Literal::Text(value()?),
+            "--seed" => seed = Some(value()?),
             "--snapshot" => snapshot_file = Some(value()?),
             "--snapshot-id" => snapshot_id = Some(value()?),
             "--eval-call-sites" => batch.target = Some(value()?),
@@ -1474,6 +1557,16 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--format" => json = match value()?.as_str() { "text" => false, "json" => true, _ => return Err("--format expects text or json".into()) },
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
+    }
+    if let Some(path) = seed {
+        if !single.regs.is_empty() || !single.buffers.is_empty() || !inputs.is_empty() || !ssa_args.is_empty()
+            || !single.inspect_mem.is_empty() || seen.iter().any(|f| !matches!(f.as_str(), "--seed" | "--entry" | "--base" | "--max-steps" | "--format")) {
+            return Err("--seed cannot be combined with state overrides or other evaluation modes".into());
+        }
+        let result = replay_seed(&path, image, seen.contains("--entry").then_some(&single.entry), single.max_steps)?;
+        return if json { write_json(out, &result) } else {
+            writeln!(out, "REACHED {} from {} (replayed seed)", result["target"], result["entry"]).map_err(|e| e.to_string())
+        };
     }
     if let Some(path) = &ir && image.is_set() && seen.contains("--entry") {
         if auto || !ssa_args.is_empty() || seen.iter().any(|flag| !matches!(flag.as_str(),

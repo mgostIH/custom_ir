@@ -199,6 +199,29 @@ class LinuxTraceTests(unittest.TestCase):
                     self.assertEqual(reads, [(0x1000, 0x1000), (allowed, 0x1000)])
                     self.assertEqual([row['addr'] for row in rows], ['0x1000', hex(allowed)])
 
+    def test_seed_binding_and_sample_coordinates(self):
+        sha = 'a' * 40
+        seed = dict(seed_version=1, image_sha1=sha, isa='x86', abi='sysv', entry='0x5010', image_base='0x5000',
+                    registers={'rdi': '0x42'}, memory={}, inputs=[], replayed=True, provenance='smt-replayed-witness')
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / 'seed'
+            path.write_text(json.dumps(seed))
+            self.assertEqual(linux_trace.seed_arguments(path, sha, None), (16, {'rdi': 66}))
+            with self.assertRaises(ValueError):
+                linux_trace.seed_arguments(path, sha, 0x5010)
+            for change in [dict(replayed=False), dict(image_sha1='f'*40), dict(seed_version=2), dict(abi='win64'),
+                           dict(registers={'rdi': '0x10000000000000000'}), dict(registers={'rsp': '0x1'})]:
+                path.write_text(json.dumps({**seed, **change}))
+                with self.assertRaises(ValueError):
+                    linux_trace.seed_arguments(path, sha, None)
+        config = dict(call_samples=True, mem_ranges=True, vptr_samples=True)
+        regs = {'rdi': '0xa000'}
+        for rva, key, expected in [(None, 'vptr_value', '0x9020'), (32, 'vptr_rva', '0x20')]:
+            call, mem, vptr = linux_trace.samples(config, 16, 24, regs, 0xa000, 0x9020, rva, 0xa008)
+            self.assertEqual(call, dict(kind='call_sample', site_rva='0x10', callee_rva='0x18', regs=regs))
+            self.assertEqual(mem, dict(kind='mem_range', pc_rva='0x10', min_addr='0xa008', max_addr='0xa00f', write=True))
+            self.assertEqual(vptr, dict(kind='vptr_sample', site_rva='0x10', receiver_addr='0xa000', **{key: expected}))
+
     @unittest.skipUnless(sys.platform == 'linux' and platform.machine() == 'x86_64'
                          and all(shutil.which(tool) for tool in ('cc', 'gdb', 'nm', 'objdump')),
                          'requires Linux x86-64 GDB and compiler tools')
@@ -238,7 +261,7 @@ target:
                 self.assertNotIn('ValueError', run.stderr)
                 self.assertIn('snapshot=entry native_rax=none truncated=true', run.stdout)
                 head, *rows = [json.loads(line) for line in out.read_text().splitlines()]
-                self.assertEqual(head['trace_version'], 1)
+                self.assertEqual(head['trace_version'], 2)
                 self.assertEqual(head['image_sha1'], linux_trace.digest_file(image))
                 self.assertIs(head['truncated'], True)
                 self.assertEqual(rows[0]['entry_rva'], rvas['capture'])
@@ -251,6 +274,15 @@ target:
                 {'kind': 'edge', 'src_rva': rvas['indirect'], 'dst_rva': rvas['target'],
                  'edge_kind': 'indirect_call', 'count': 2},
             ])
+            seed = Path(work) / 'seed.json'
+            seed.write_text(json.dumps(dict(seed_version=1, image_sha1=linux_trace.digest_file(image),
+                isa='x86', abi='sysv', entry=rvas['capture'], image_base='0x0', registers={'rdi': '0x42'},
+                memory={}, inputs=[], replayed=True, provenance='smt-replayed-witness')))
+            _, samples, _ = capture('sampled.jsonl', 2, '--call-samples', '--mem-ranges', '--seed', str(seed))
+            self.assertEqual(samples[-2]['regs']['rdi'], '0x42')
+            self.assertEqual(samples[-2]['callee_rva'], rvas['target'])
+            self.assertEqual(samples[-1]['kind'], 'mem_range')
+            self.assertEqual(int(samples[-1]['max_addr'], 16) - int(samples[-1]['min_addr'], 16), 7)
             randomized, branches, _ = capture('aslr.jsonl', 1, '--keep-aslr')
             self.assertEqual(branches, [])
             if 'Error disabling address space randomization' not in stderr and Path('/proc/sys/kernel/randomize_va_space').read_text().strip() != '0':
@@ -264,13 +296,36 @@ class MgbaTraceTests(unittest.TestCase):
             out = Path(work) / 'trace.ndjson'
             self.assertEqual(mgba_to_ir_trace.convert(FIXTURE, out), (5, 3, True))
             head, snapshot, *rows = [json.loads(row) for row in out.read_text().splitlines()]
-            self.assertEqual(head, {'trace_version': 1, 'image_sha1': '3484e9f6f3355023fb7bfc51c454e01291d6277c',
+            self.assertEqual(head, {'trace_version': 2, 'image_sha1': '3484e9f6f3355023fb7bfc51c454e01291d6277c',
                                     'module_base': '0x8000000'})
             self.assertEqual((snapshot['entry_rva'], snapshot['regs']['sp'], snapshot['regs']['t']), ('0x0', '0x3000020', '0x1'))
             self.assertEqual(snapshot['memory'][0], {'addr': '0x2000000', 'bytes_hex': '0000000000000000', 'writable': True})
             edges = [(row['src_rva'], row['dst_rva'], row['edge_kind']) for row in rows if row['kind'] == 'edge']
             self.assertEqual(edges, [('0x4', '0x8', 'indirect_jump'), ('0x8', '0xc', 'indirect_jump'),
                                      ('0xc', '0xc', 'indirect_jump')])
+            self.assertEqual([r for r in rows if r['kind'] == 'mem_range'], [
+                dict(kind='mem_range', pc_rva='0x0', min_addr='0x2000000', max_addr='0x2000003', write=False),
+                dict(kind='mem_range', pc_rva='0x2', min_addr='0x3000004', max_addr='0x3000007', write=True)])
+
+    def test_lua_adapter_schema(self):
+        # Exercise its actual NDJSON templates even on hosts without Lua/mGBA.
+        import re
+        script = Path(__file__).with_name('mgba_trace.lua').read_text()
+        templates = re.findall(r"'(\{[^'\n]+\})'", script)
+        rows = [json.loads(t.replace('%s', '1').replace(',1}', ',"vptr_rva":1}')) for t in templates]
+        self.assertIn(2, [row.get('trace_version') for row in rows])
+        kinds = {row['kind']: set(row) - {'kind'} for row in rows if 'kind' in row}
+        self.assertEqual(kinds['call_sample'], {'site_rva', 'callee_rva', 'regs'})
+        self.assertEqual(kinds['mem_range'], {'pc_rva', 'min_addr', 'max_addr', 'write'})
+        self.assertEqual(kinds['vptr_sample'], {'site_rva', 'receiver_addr', 'vptr_rva'})
+
+    def test_bus_access_overflow_is_not_published(self):
+        with tempfile.TemporaryDirectory() as work:
+            src, dst = Path(work) / 'bad.txt', Path(work) / 'run.ndjson'
+            src.write_bytes(FIXTURE.read_bytes().replace(b'read 4 02000000', b'read 4 fffffffe'))
+            with self.assertRaisesRegex(ValueError, 'bus access'):
+                mgba_to_ir_trace.convert(src, dst)
+            self.assertFalse(dst.exists())
 
     def test_inconsistent_edge_is_not_published(self):
         with tempfile.TemporaryDirectory() as work:

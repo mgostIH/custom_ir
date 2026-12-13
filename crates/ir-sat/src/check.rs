@@ -189,12 +189,13 @@ pub struct Scope<'a, 'i> {
     pub(crate) receipt_projection: bool,
     pub(crate) replay_steps: Option<usize>,
     synthesis: Option<&'a Synthesis>,
+    smt_witness_only: bool,
 }
 
 impl<'a, 'i> Scope<'a, 'i> {
     pub fn new(prepared: &'a PreparedFunction<'a, 'i>, limits: Limits) -> Self {
         Self { prepared, limits, budget: None, model_ram_values: prepared.ordinary_ram(), guarded_calls: None,
-            receipt_projection: false, replay_steps: None, synthesis: None }
+            receipt_projection: false, replay_steps: None, synthesis: None, smt_witness_only: false }
     }
 
     /// Try goal-directed induction on residual loop queries. The trace is output only.
@@ -244,6 +245,18 @@ impl<'a, 'i> Scope<'a, 'i> {
     pub fn with_replay_steps(mut self, steps: usize) -> Self {
         self.replay_steps = Some(steps);
         self
+    }
+
+    /// Do not label a concrete-only sampling fallback as an SMT model.
+    pub fn with_smt_witness_only(mut self) -> Self {
+        self.smt_witness_only = true;
+        self
+    }
+
+    /// Replay a detached reach witness through the same ir-eval host as the
+    /// solver. No missing register, input or RAM byte may be completed here.
+    pub fn replay_reach(&self, site: Site, witness: &Witness) -> Result<(), String> {
+        replay::recorded_reach(self, site, witness)
     }
 
     /// Share a request allowance with discovery and other observations.
@@ -691,6 +704,7 @@ fn search(
     let selected = &outputs.operands[outputs.operands.len() - selected_count..];
     let observed = replay::Outputs { operands: selected, registers: outputs.registers };
     let sample = |looping, evidence: &mut Evidence| {
+        if scope.smt_witness_only { return None; }
         const ZERO_RAM: &[(u64, u8)] = &[(0, 0), (1, 0), (u64::MAX, 0)];
         const NONZERO_RAM: &[(u64, u8)] = &[(1, 1), (u64::MAX, u8::MAX)];
         let extra = if looping { NONZERO_RAM } else { &[] };

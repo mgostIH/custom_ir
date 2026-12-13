@@ -373,6 +373,7 @@ fn tools(writable: bool) -> Value {
                 "assert":string,"bounds":string,"reach":string,"max_blocks":count(256)
             }}}), &["left_ir","right_ir"]),
         tool("index_stats", "Report index statistics and full index metadata.", json!({}), &[]),
+        tool("trace_audit", "Compare startup-bound runtime witnesses with the active static index.", json!({"format":format}), &[]),
         tool("audit", "Caller statistics, dead-branch & div0 SAT proofs, ROM-table target checks, or global write blast-radius on the startup image/index. No paths.",
             json!({"mode":{"enum":["outlier_callers","arithmetic_anomalies","rom_table_targets","blast_radius"]},"format":format,
                 "min_callers":{"type":"integer","minimum":2},"min_majority":{"type":"number","exclusiveMinimum":0.5,"maximum":1},
@@ -473,6 +474,10 @@ fn tools(writable: bool) -> Value {
             "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
         }), &["query"]);
         check["inputSchema"]["oneOf"].as_array_mut().expect("functional selectors").push(json!({"required":["ir"]}));
+        if name == "check_reach" {
+            check["inputSchema"]["properties"]["emit_seed"] = json!({"type":"boolean",
+                "description":"Include a replayed guest witness seed inline (JSON output only)."});
+        }
         if name != "check_depends_on" {
             check["inputSchema"]["properties"]["synthesize"] = json!({"type":"boolean",
                 "description":"Refine residual loop queries and return tactic outcomes inline; no output path."});
@@ -781,6 +786,7 @@ struct Check {
     query: String,
     #[serde(default, deserialize_with = "present_string")]
     block: Option<String>,
+    emit_seed: bool,
     max_steps: usize,
     max_blocks: usize,
     max_ops: usize,
@@ -801,7 +807,7 @@ struct Check {
 impl Default for Check {
     fn default() -> Self {
         let limits = ir_sat::path::Limits::default();
-        Self { target: None, ir: None, query: String::new(), block: None, max_steps: MAX_CHECK_STEPS, max_blocks: limits.max_blocks,
+        Self { target: None, ir: None, query: String::new(), block: None, emit_seed: false, max_steps: MAX_CHECK_STEPS, max_blocks: limits.max_blocks,
             max_ops: limits.max_ops, max_gates: limits.max_gates, max_calls: limits.max_calls, max_ticks: limits.max_ticks,
             max_table_bytes: limits.max_table_cells, inline_depth: 0, private_stack: false, ram: false,
             assume_aligned_loads: false, assume_default_mxcsr: false, format: Format::Json, require_reachable: false, synthesize: false }
@@ -825,6 +831,7 @@ impl Check {
             aligned: self.assume_aligned_loads, mxcsr: self.assume_default_mxcsr,
             require_reachable: self.require_reachable,
             synthesize: self.synthesize,
+            emit_seed: self.emit_seed,
         })
     }
 }
@@ -1113,6 +1120,18 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         "index_stats" | "index_scorecard" if arguments.as_object().is_none_or(|a| !a.is_empty()) =>
             return Err(invalid("tool takes no arguments")),
         "index_stats" => query("--stats", None, Format::Text, None),
+        "trace_audit" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct TraceAudit { #[serde(default)] format: Format }
+            let request: TraceAudit = parse(arguments)?;
+            with_active(active, |active| {
+                let trace = trace.ok_or("trace_audit requires a startup trace")?;
+                query_error = !crate::trace_audit::write(active.session.report_snapshot()?, trace.trace,
+                    request.format == Format::Json, &mut out)?;
+                Ok(())
+            })
+        }
         "audit" => {
             let request: audit::Request = parse(arguments)?;
             request.validate().map_err(invalid)?;
@@ -1185,7 +1204,13 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             if name == "check_depends_on" && arguments.get("synthesize").is_some() {
                 return Err(invalid("synthesis requires check_assert, check_bounds or check_reach"));
             }
+            if name != "check_reach" && arguments.get("emit_seed").is_some() {
+                return Err(invalid("emit_seed requires check_reach"));
+            }
             let request: Check = parse(arguments)?;
+            if request.emit_seed && (request.ir.is_some() || request.format != Format::Json) {
+                return Err(invalid("emit_seed requires an image-backed JSON check_reach"));
+            }
             selector(&request.query)?;
             let settings = request.options()?;
             let flag = match name.as_str() {
@@ -1257,10 +1282,11 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             let report = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
                 active.as_mut().ok_or_else(|| "indirect-site requires a startup index".to_owned())
                     .and_then(|active| why::indirect::report(&mut active.session, target.as_deref(),
-                        request.site.expect("validated site")))
+                        request.site.expect("validated site"), trace.map(|t| t.trace)))
             } else {
                 bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
-                    .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), target.as_deref(), request, settings))
+                    .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), target.as_deref(), request, settings,
+                        trace.map(|t| t.trace)))
             };
             report.and_then(|report| why::write(&mut out, &report, format))
         }

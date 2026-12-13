@@ -118,6 +118,11 @@ fn capture(
     Ok(())
 }
 
+pub(super) fn recorded_reach(scope: &Scope<'_, '_>, site: Site, witness: &Witness) -> Result<(), String> {
+    let executable = Executable::new(scope.function())?;
+    check_point(scope, &executable, super::observation_point(site), Outputs::default(), witness, Initial::Recorded)
+}
+
 fn check_point(
     scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: Outputs<'_>, witness: &Witness,
     initial: Initial<'_>,
