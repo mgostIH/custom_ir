@@ -41,7 +41,8 @@ Stage 2: relational behavior
       for ELF/PE (1..256). Selects exact symbolic lookup. Stores touching an overlay fault.
   --max-blocks N                 Per path or induction segment, 1..256 (default 64)
   --format text|json             Default text. Status 0 proof/agreement, 1 difference or
-      failed assertion, 2 unknown/error. No termination claim for lockstep proofs.";
+      failed assertion, 2 unknown/error. No termination or multi-iteration
+      canonical-trace existence claim for lockstep proofs.";
 
 const FORMAT: &str = "custom-ir-compare-v1";
 pub(super) const MAX_INLINE_BLOCKS: usize = 256;
@@ -356,7 +357,7 @@ fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi
         "inputs":"shared parameters by position, registers by id, mutable RAM by address, host reads by ordinal and width; devices/barriers replace registers by ordinal",
         "parameter_widths":l.function.params.iter().map(|p|p.width).collect::<Vec<_>>(),
         "return_widths":l.function.returns, "registers":c.registers.iter().map(|r|r.0).collect::<Vec<_>>(),
-        "exit":"kind, control target, returned values, selected nonfault registers, first fault address and access; no termination claim",
+        "exit":"kind, control target, returned values, selected nonfault registers, first fault address and access; no termination or multi-iteration canonical-trace existence claim for lockstep proofs",
         "events":if c.observe == Observe::Return { "hidden" } else { "ordered inputs/devices/barriers with public RAM; devices/barriers also see all registers" },
         "memory":"flat 64-bit byte RAM; misalignment, wrapped accesses and writes overlapping side-local immutable overlays fault",
         "final_public_ram":c.observe == Observe::Ram,

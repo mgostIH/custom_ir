@@ -253,8 +253,10 @@ pub(crate) fn induct(fs: [&Function; 2], headers: [usize; 2], c: &Contract, limi
         let hypothesis = s.and(&facts.iter().map(|f| f.hypothesis).collect::<Vec<_>>());
         let fails = s.or(&facts.iter().map(|f| f.fails).collect::<Vec<_>>());
         let Some(model) = solve(s, &[domain, hypothesis, again, fails])? else {
-            // The entry segment may satisfy its premises while the step (or the
-            // retained cut equalities together with it) admits no execution.
+            // The entry segment may satisfy its premises while the single abstract step
+            // (or the retained cut equalities together with it) admits no execution.
+            // Note: lockstep induction verifies single-step satisfiability only, not
+            // termination or multi-iteration canonical-trace existence from entry.
             if solve(s, &[domain, hypothesis])?.is_none() {
                 return Err("contract: empty paired step domain".into());
             }
