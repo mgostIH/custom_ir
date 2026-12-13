@@ -211,12 +211,10 @@ fn leaf_copy_to_scratch_register_keeps_callers_opaque_use_fault() {
     let native = fixture.checked(&["--entry","0x401370"]);
     assert_eq!(native["verdict"]["kind"], "UnmodeledEvent");
     assert_eq!(native["verdict"]["pc"], json!([0, 0x401375]));
-    // Pure arithmetic has no diagnostic-site directive in standalone IR.
-    let expected = json!({"kind":"UnmodeledEvent", "detail":native["verdict"]["detail"], "pc":null});
     for extra in [&["--closed-image","--inline-leaves"][..], &["--closed-image","--inline-leaves","--saturate"]] {
         let path = specialize(&fixture, "0x401370", extra);
         let replay = fixture.checked(&["--entry","0x401370","--ir",text(&path)]);
-        assert_eq!(replay["verdict"], expected);
+        assert_eq!(replay["verdict"], native["verdict"]);
         assert_eq!(replay["final_regs"], native["final_regs"]);
     }
 }
@@ -271,7 +269,7 @@ fn diagnostic_sites_are_typed_and_cannot_authorize_calls() {
     let args = ["--entry","0x401370","--ir",text(&path)];
     let fp = "// see the mem-site bb0 in the notes
 // Specialization: example-site bb0
-// fp-site bb0:0 0x401372
+// fp-site bb0:0 0x401372/ctx0
 fn @root() -> () {
     entry:
         %x:bv32, %f:bv5 = fsqrt[f32, ieee] 0:bv32, 7:bv3
@@ -280,7 +278,7 @@ fn @root() -> () {
     fs::write(&path, fp).expect("fp IR");
     let replay = fixture.checked(&args);
     assert_eq!(replay["verdict"]["pc"], json!([0, 0x401372]), "{replay}");
-    for bad in [fp.replace("fp-site", "input-site"), "// input-site bb0 0x401372
+    for bad in [fp.replace("fp-site", "input-site"), fp.replace("/ctx0", "/ctx1"), "// input-site bb0 0x401372/ctx0
 fn @root() -> () { entry: call 0:bv32, 0x401140:bv64, next
     next: ret }".to_owned()] {
         fs::write(&path, bad).expect("invalid site");
@@ -573,7 +571,7 @@ fn inline_resume_uses_only_this_calls_decoded_fallthrough() {
     let args = ["--entry","0x401370","--ir",text(&path)];
     // The spilled pointer matches B's annotation, but not the decoded
     // fallthrough of the call at A. The mismatch must stop before B.
-    let ir = "// call-site bb1 0x401375
+    let ir = "// call-site bb1 0x401375/ctx0
 fn @root() -> () {
   bb0:
     write_mem[bv64, le, align=1] 0x7fff0000fff0:bv64, 0x401375:bv64
@@ -588,7 +586,7 @@ fn @root() -> () {
     let missing = fixture.eval(&args);
     assert!(!missing.status.success() && String::from_utf8_lossy(&missing.stderr).contains("missing call-site"));
     for (a, stop) in [(0x40137a, 0x40137a), (0x401370, 0x401375)] {
-        fs::write(&path, format!("// call-site bb0 {a:#x}\n{ir}")).expect("annotated calls");
+        fs::write(&path, format!("// call-site bb0 {a:#x}/ctx0\n{ir}")).expect("annotated calls");
         let run = fixture.checked(&args);
         assert_eq!(run["verdict"]["kind"], "UnmodeledEvent", "{run}");
         assert_eq!(run["verdict"]["pc"], json!([0, stop]), "{run}");
@@ -600,7 +598,7 @@ fn @root() -> () {
 fn inline_call_metadata_requires_verified_loader_bytes() {
     let fixture = Fixture::new(false);
     let path = fixture.dir.join("relocated.ir");
-    fs::write(&path, "// call-site bb0 0x4010c0
+    fs::write(&path, "// call-site bb0 0x4010c0/ctx0
 fn @root() -> () {
   bb0:
     call 0:bv32, 0x401140:bv64, bb1
@@ -648,7 +646,7 @@ fn replay_accepts_shared_tail_continuations_only_for_identical_sources() {
     bytes[0x1370..0x137a].copy_from_slice(&[0xe9,0x0b,0xfe,0xff,0xff,0xe9,0x06,0xfe,0xff,0xff]);
     fs::write(&fixture.elf, bytes).expect("tail sites");
     let path = fixture.dir.join("shared.ir");
-    let root = "// call-site bb1 0x401370
+    let root = "// call-site bb1 0x401370/ctx0
 fn @root() -> () {
     bb0:
       %x:bv64 = read_reg[7, bv64]
@@ -661,13 +659,13 @@ fn @root() -> () {
     bb3:
       ret
 }";
-    fs::write(&path, format!("// call-site bb2 0x401370\n{root}")).expect("memoized tail");
+    fs::write(&path, format!("// call-site bb2 0x401370/ctx0\n{root}")).expect("memoized tail");
     for (input, value) in [("rdi=0", "0x0"), ("rdi=42", "0x2a")] {
         let result = fixture.checked(&["--entry","0x401370","--ir",text(&path),"--reg",input]);
         assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
         assert_eq!(result["final_regs"]["rax"], value);
     }
-    fs::write(&path, format!("// call-site bb2 0x401375\n{root}")).expect("conflicting sites");
+    fs::write(&path, format!("// call-site bb2 0x401375/ctx0\n{root}")).expect("conflicting sites");
     let run = fixture.eval(&["--entry","0x401370","--ir",text(&path),"--reg","rdi=42"]);
     assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("ambiguous tail continuation"));
 }
@@ -767,6 +765,8 @@ fn thumb_rom_load_and_paired_call_replay_from_the_first_halfword() {
         "--specialize","r0=0x08000114","--closed-image","--format","ir"]);
     assert!(residual.status.success(), "{}", String::from_utf8_lossy(&residual.stderr));
     assert!(String::from_utf8_lossy(&residual.stdout).contains("pruned_reads=1"));
+    let body = String::from_utf8_lossy(&residual.stdout);
+    assert!(body.contains("summarized_calls=1") && body.contains("0x8000104/ctx1"), "{body}");
     fs::write(&ir, residual.stdout).expect("specialized IR");
     let run = |extra: &[&str]| {
         let args = ["eval","--real",text(&rom),"--entry","0x08000101","--reg","r0=0x08000114","--format","json"];
@@ -1774,4 +1774,144 @@ fn trace_snapshot_thumb_mode_comes_from_effective_registers() {
         assert_eq!(result["entry"], json!([1,0x08000100]));
         assert_eq!(result["final_regs"]["r0"], "0x2a", "{result}");
     }
+}
+
+#[test]
+fn leaf_admission_observes_dead_arithmetic_and_status_uses() {
+    let fixture = Fixture::new(false);
+    for (body, pc, kind) in [
+        // xor ecx,ecx; lea rdx,[rbx+rcx]; mov edx,0; ret
+        (&[0x31,0xc9,0x48,0x8d,0x14,0x0b,0xba,0,0,0,0,0xc3][..], 2, "UnmodeledEvent"),
+        // mov eax,1; shl eax,2; cmovo eax,eax; ret
+        (&[0xb8,1,0,0,0,0xc1,0xe0,2,0x0f,0x40,0xc0,0xc3][..], 8, "Trapped"),
+    ] {
+        let mut bytes = fixture::image();
+        bytes[0x1370..0x1376].copy_from_slice(&[0xe8,0xdb,0xfd,0xff,0xff,0xc3]);
+        bytes[0x1150..0x1150 + body.len()].copy_from_slice(body);
+        fs::write(&fixture.elf, bytes).expect("leaf");
+        for entry in ["0x401370", "0x401150"] {
+            let native = fixture.checked(&["--entry",entry]);
+            assert_eq!(native["verdict"]["kind"], kind, "{native}");
+            assert_eq!(native["verdict"]["pc"], json!([0,0x401150 + pc]));
+            for extra in [&[][..], &["--closed-image","--inline-leaves","--saturate"]] {
+                let path = specialize(&fixture, entry, extra);
+                let replay = fixture.checked(&["--entry",entry,"--ir",text(&path)]);
+                assert_eq!(replay["verdict"], native["verdict"], "{entry} {extra:?}");
+                assert_eq!(replay["final_regs"], native["final_regs"]);
+                if entry == "0x401370" && kind == "UnmodeledEvent" {
+                    assert!(fs::read_to_string(path).expect("opaque residual").contains("    call "));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn guarded_leaf_with_defined_status_still_inlines() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    bytes[0x1370..0x1376].copy_from_slice(&[0xe8,0xdb,0xfd,0xff,0xff,0xc3]);
+    // test edi,edi; jz zero; mov eax,1; ret; zero: xor eax,eax; ret
+    bytes[0x1150..0x115d].copy_from_slice(&[0x85,0xff,0x74,6,0xb8,1,0,0,0,0xc3,0x31,0xc0,0xc3]);
+    fs::write(&fixture.elf, bytes).expect("guarded leaf");
+    let path = specialize(&fixture, "0x401370", &["--closed-image","--inline-leaves"]);
+    let body = fs::read_to_string(&path).expect("residual");
+    assert!(body.contains("inlined_calls=1") && !body.contains("    call "), "{body}");
+    for arg in ["rdi=0","rdi=1"] {
+        let native = fixture.checked(&["--entry","0x401370","--reg",arg]);
+        let replay = fixture.checked(&["--entry","0x401370","--reg",arg,"--ir",text(&path)]);
+        assert_eq!(native["verdict"]["kind"], "Returned");
+        assert_eq!(replay["verdict"], native["verdict"]);
+        assert_eq!(replay["final_regs"], native["final_regs"]);
+    }
+}
+
+fn console_eval(args: &[&str]) -> Value {
+    let out = fixture::invoke(&[&["eval","--format","json"][..], args].concat());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).expect("console evaluation")
+}
+
+#[test]
+fn thumb_slot_forwarding_cannot_cancel_opaque_xor() -> std::io::Result<()> {
+    let f = Fixture::new(false);
+    let rom = f.dir.join("opaque.gba");
+    let ir = f.dir.join("opaque.ir");
+    let mut image = vec![0; 0x100];
+    // push {r4}; pop {r0}; eors r0,r4; bx lr
+    image.extend([0xb410u16,0xbc01,0x4060,0x4770].into_iter().flat_map(u16::to_le_bytes));
+    fs::write(&rom, image)?;
+    let residual = fixture::invoke(&["inspect","--rom",text(&rom),"--thumb","--entry","08000100",
+        "--specialize","--closed-image","--saturate","--format","ir"]);
+    assert!(residual.status.success(), "{}", String::from_utf8_lossy(&residual.stderr));
+    fs::write(&ir, residual.stdout)?;
+    for (extra, kind) in [(&[][..], "UnmodeledEvent"), (&["--reg","r4=42"], "Returned")] {
+        let args = [&["--real",text(&rom),"--entry","0x08000101"][..],extra].concat();
+        let native = console_eval(&args);
+        let replay = console_eval(&[&args[..], &["--ir",text(&ir)]].concat());
+        assert_eq!(native["verdict"]["kind"], kind);
+        assert_eq!(replay["verdict"], native["verdict"]);
+        assert_eq!(replay["final_regs"], native["final_regs"]);
+        if extra.is_empty() { assert_eq!(replay["verdict"]["pc"], json!([1,0x08000104])); }
+    }
+    Ok(())
+}
+
+#[test]
+fn interworking_preserves_thumb_call_and_fault_addresses() -> Result<(), Box<dyn std::error::Error>> {
+    let f = Fixture::new(false);
+    let rom = f.dir.join("interwork.gba");
+    let ir = f.dir.join("interwork.ir");
+    // ARM add r3,pc,#1; bx r3. Thumb bl +4; ldr r0,[r0]; bx lr; bx lr
+    let mut image = vec![0; 0x100];
+    image.extend([0xe28f_3001u32,0xe12f_ff13].into_iter().flat_map(u32::to_le_bytes));
+    image.extend([0xf000u16,0xf802,0x6800,0x4770,0x4770].into_iter().flat_map(u16::to_le_bytes));
+    let digest = ir_cli::inspect::target::hex_digest(arch_common::image_sha1(&image));
+    fs::write(&rom, image)?;
+    fs::write(f.dir.join("manifest.json"), json!({
+        "version":1,"sha1":digest,"isa":"gba","abi":"aapcs",
+        "code":[{"context":0,"start":0x08000100,"end":0x08000108},
+                {"context":1,"start":0x08000108,"end":0x08000112}]
+    }).to_string())?;
+    fs::create_dir(f.dir.join("facts"))?;
+    fs::write(f.dir.join("facts/entries.jsonl"), "{\"address\":[0,134217984],\"name\":\"mixed\"}\n")?;
+    let out = fixture::invoke(&["inspect","--rom",text(&rom),"--project",text(&f.dir),"--function","mixed",
+        "--specialize","--format","ir"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let body = String::from_utf8(out.stdout)?;
+    assert!(body.contains("0x8000108/ctx1") && body.contains("0x800010c/ctx1"), "{body}");
+    fs::write(&ir, &body)?;
+    let args = ["--real",text(&rom),"--entry","0x08000100","--reg","r0=0x900000"];
+    let native = console_eval(&args);
+    let replay = console_eval(&[&args[..], &["--ir",text(&ir)]].concat());
+    assert_eq!(native["verdict"]["pc"], json!([1,0x0800010c]), "{native}");
+    assert_eq!(replay["verdict"], native["verdict"]);
+    assert_eq!(replay["final_regs"], native["final_regs"]);
+    fs::write(&ir, body.replace("/ctx1","/ctx2"))?;
+    assert!(!fixture::invoke(&[&["eval","--ir",text(&ir)][..], &args].concat()).status.success());
+    Ok(())
+}
+
+#[test]
+fn arm_and_thumb_tail_replay_checks_machine_destination() -> std::io::Result<()> {
+    let f = Fixture::new(false);
+    let rom = f.dir.join("tail.gba");
+    let ir = f.dir.join("tail.ir");
+    for (ctx, branch, leaf, entry) in [
+        (0, 0xea00_0002u32, 0xe12f_ff1eu32, "0x08000100"),
+        (1, 0xe006, 0x4770, "0x08000101"),
+    ] {
+        let mut image = vec![0; 0x114];
+        image[0x100..0x104].copy_from_slice(&branch.to_le_bytes());
+        image[0x110..].copy_from_slice(&leaf.to_le_bytes());
+        fs::write(&rom, image)?;
+        let body = format!("// call-site bb0 0x8000100/ctx{ctx}\nfn @tail() -> () {{
+            entry: call {ctx}:bv32, 0x8000110:bv32, done\n done: ret }}");
+        fs::write(&ir, &body)?;
+        let args = ["--real",text(&rom),"--entry",entry,"--ir",text(&ir)];
+        assert_eq!(console_eval(&args)["verdict"]["kind"], "Returned");
+        fs::write(&ir, body.replace("0x8000110","0x8000114"))?;
+        assert!(!fixture::invoke(&[&["eval"][..],&args].concat()).status.success());
+    }
+    Ok(())
 }

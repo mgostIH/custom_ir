@@ -237,6 +237,26 @@ fn branch(b: &mut Builder, ins: &Ins, len: u32) -> bool {
         false
     }
 }
+
+/// Match a branch rather than an unrelated instruction's implicit next PC.
+/// A register exchange may change instruction sets; a direct branch cannot.
+pub fn matches_tail_jump(source: &SourceInst, target: Address) -> bool {
+    let at = source.address;
+    let Ok(pc) = u32::try_from(at.pc) else { return false };
+    let pointer = target.pc | u64::from(target.context == THUMB);
+    if interwork_code_pointer(pointer) != Some(target) { return false; }
+    let options = Options { version: Version::V4T, extensions: unarm::Extensions::none(), ual: false, ..Options::default() };
+    let ins = match (at.context, source.bytes.as_ref()) {
+        (ARM, &[a,b,c,d]) => unarm::parse_arm(u32::from_le_bytes([a,b,c,d]), pc, &options),
+        (THUMB, &[a,b]) => unarm::parse_thumb(u32::from(u16::from_le_bytes([a,b])), pc, &options).0,
+        _ => return false,
+    };
+    if let Ins::B { target: branch, .. } = ins {
+        target.context == at.context && (target.pc == u64::from(branch.addr)
+            || ins.cond() != Cond::Al && target.pc == at.pc + source.bytes.len() as u64)
+    } else { matches!(ins, Ins::Bx { .. }) }
+}
+
 impl Lifter for Gba {
     fn register(&self, id: RegId) -> Option<RegDesc> {
         const NAMES: [&str; 21] = [

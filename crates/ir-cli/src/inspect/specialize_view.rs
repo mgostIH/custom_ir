@@ -106,14 +106,13 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
             private_bytes: 4096, arguments: abi.args, min_token_width: ir_core::ast::Width::B64,
             status_input: (arch_x86::UNDEFINED_FLAGS, ir_core::ast::Width::B16),
         });
-    let mut residual = if query.closed_image {
+    let calls = if query.closed_image {
         let immutable = ReadOnlyImage::new(image.readonly)?;
         let closed = specialize::Closed { stack_pointer: Some(abi.stack_pointer), immutable: Some(immutable),
             inline_leaves: query.inline_leaves, result_regs: [abi.results, abi.fp_results], leaf_abi };
-        specialize::specialize_closed(f, source, &bindings, &readonly, budget, closed, resolve)?
-    } else {
-        specialize::specialize(f, source, &bindings, &readonly, memory, budget)?
-    };
+        Some((closed, resolve))
+    } else { None };
+    let mut residual = specialize::specialize_replay(f, source, &bindings, &readonly, budget, calls)?;
     let origins: std::collections::BTreeSet<_> = residual.blocks.iter().copied().collect();
     let removed = f.blocks.len() - origins.len();
     // Both tracked transformations include dominator CSE and verified cleanup.
@@ -141,6 +140,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
             residual.blocks = cleanup.terminators.into_iter().map(|origin| residual.blocks[origin.0 as usize]).collect();
         }
     }
+    crate::eval_lift::lower_checks(&mut residual.function)?;
     ir_core::verify::verify(&residual.function)?;
     let stats = residual.stats;
     let premise = if query.closed_image {

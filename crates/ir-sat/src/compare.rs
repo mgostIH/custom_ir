@@ -86,13 +86,8 @@ impl Side<'_> {
         if s.bv_value(address).is_some() { return Ok(()); }
         let (lo, hi) = s.domain(address).map_or((0, u64::MAX), |d| (d.lo, d.hi));
         let last = hi.saturating_add(count as u64 - 1);
-        for (explicit, (base, bytes)) in self.image.0.iter().copied().map(|r| (false, r))
-            .chain(self.table.iter().map(|t| (true, (t.base, t.bytes.as_slice()))))
-        {
-            let from = lo.max(base);
-            let to = last.min(base + (bytes.len() - 1) as u64);
-            if from > to { continue; }
-            let key = (explicit, from, to);
+        let mut admit = |base: u64, bytes: &[u8], from: u64, to: u64| -> Result<(), String> {
+            let key = (from, to);
             let id = match roms.cache.entry(key) {
                 std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
                 std::collections::btree_map::Entry::Vacant(slot) => {
@@ -103,6 +98,23 @@ impl Side<'_> {
                 }
             };
             roms.active.push(id);
+            Ok(())
+        };
+        for &(base, bytes) in self.image.0 {
+            let from = lo.max(base);
+            let to = last.min(base + (bytes.len() - 1) as u64);
+            if from > to { continue; }
+            if let Some(t) = &self.table && t.base <= to && t.last() >= from {
+                // Charge only visible bytes. Strict inequalities keep the
+                // endpoints valid even at zero and the last machine address.
+                if from < t.base { admit(base, bytes, from, t.base - 1)?; }
+                if t.last() < to { admit(base, bytes, t.last() + 1, to)?; }
+            } else {
+                admit(base, bytes, from, to)?;
+            }
+        }
+        if let Some(t) = &self.table && lo <= t.last() && t.base <= last {
+            admit(t.base, &t.bytes, lo.max(t.base), last.min(t.last()))?;
         }
         Ok(())
     }
@@ -128,7 +140,7 @@ impl Side<'_> {
 
 #[derive(Default)]
 pub(crate) struct ReadTables {
-    cache: BTreeMap<(bool, u64, u64), RomId>,
+    cache: BTreeMap<(u64, u64), RomId>,
     active: Vec<RomId>,
 }
 

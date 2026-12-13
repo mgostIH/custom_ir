@@ -884,17 +884,13 @@ impl Engine {
                             })
                         }));
                         let write = matches!(inst.op, Op::WriteMem(_));
-                        if let Some(side) = overlay {
-                            let bytes = usize::from(access.width.bits() / 8);
-                            let spans = side.image.0.len() + usize::from(side.table.is_some());
-                            work = work.saturating_add(spans.saturating_mul(if write { 1 } else { bytes }));
+                        let count = usize::from(access.width.bits() / 8);
+                        let span_count = |side: &crate::compare::Side<'_>| side.image.0.len() + usize::from(side.table.is_some());
+                        if write && let Some(side) = overlay {
+                            work = work.saturating_add(span_count(side));
                             if work > SEGMENT_WORK { return Err("table work budget exhausted".into()); }
-                            if write {
-                                let overlap = side.overlap(&mut self.s, address, bytes);
-                                fault = self.s.or2(fault, overlap);
-                            } else {
-                                side.prepare_read(&mut self.s, address, bytes, &mut roms, &mut work)?;
-                            }
+                            let overlap = side.overlap(&mut self.s, address, count);
+                            fault = self.s.or2(fault, overlap);
                         }
                         let s = &mut self.s;
                         let faulted = s.and2(state.path, fault);
@@ -914,7 +910,6 @@ impl Engine {
                         if is_false(s, state.path) {
                             continue 'path;
                         }
-                        let count = usize::from(access.width.bits() / 8);
                         if let Op::WriteMem(_) = inst.op {
                             reserve_byte_stores(s, count as u64)?;
                             let value = state.operand(s, &inst.args[1]);
@@ -929,6 +924,11 @@ impl Engine {
                                 }
                             }
                         } else {
+                            if let Some(side) = overlay {
+                                work = work.saturating_add(span_count(side).saturating_mul(count));
+                                if work > SEGMENT_WORK { return Err("table work budget exhausted".into()); }
+                                side.prepare_read(s, address, count, &mut roms, &mut work)?;
+                            }
                             let mut value: Option<Term> = None;
                             for i in (0..count).rev() {
                                 let k = match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u64;

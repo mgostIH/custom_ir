@@ -1,6 +1,6 @@
 //! `custom-ir inspect`: one GBA (or fixture) guest address space; hardware mode
 //! also replays captured observations. `custom-ir query` reuses its index path.
-use std::{collections::BTreeMap, io::Write};
+use std::{collections::{BTreeMap, BTreeSet}, io::Write};
 
 use arch_common::{Abi, Lifted};
 use ir_report::{brief::CalleeIndex, dossier::{Image, Input, Supplements}};
@@ -197,22 +197,13 @@ fn inspect_static_with_audit(
         return audit.run(l3_audit::Source { entry, abi, view: IrView::Canonical, readonly: image.readonly,
             project, bodies: &declared.bodies, limits, tails, resolve_indirect, restrict_support: true }, decode);
     }
-    let normalize = options.specialize.enabled() && matches!(target, Target::X86 | Target::Win64);
-    let mut decode = |root, at| -> Result<_, String> {
-        let mut unit = decode(root, at)?;
-        // Match native replay for both roots and leaves. Discovery still
-        // needs the original call blocks to attach their continuations.
-        if normalize && let Some(unit) = &mut unit
-            && unit.direct_call.is_none() && unit.computed_call.is_none()
-        {
-            crate::eval_lift::normalize_x86(unit)?;
-        }
-        Ok(unit)
-    };
+    let mut lift = SpecializationLift::new(Inspection { frame, ..module }, options);
     let mut resolver = PathSatResolver::default();
     let mut discover_decode = |root, at| {
         if indexed_roots && !roots.contains(&root) { return Ok(None); }
-        decode(root, at)
+        let mut unit = decode(root, at)?;
+        if options.specialize.enabled() && let Some(unit) = &mut unit { lift.prepare(at, unit)?; }
+        Ok(unit)
     };
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let mut discovered = if let Some(project) = project {
@@ -226,8 +217,52 @@ fn inspect_static_with_audit(
     } else {
         discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
     };
+    discovered.diagnostics.retain(|d| !lift.status_guard(d));
     discovered.mark_proved_receipts(proved.bodies.keys().copied());
     report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, aligned)
+}
+
+struct SpecializationLift {
+    x86: bool,
+    token_widths: Option<Vec<ir_core::ast::Width>>,
+    guards: BTreeSet<Address>,
+}
+
+impl SpecializationLift {
+    fn new(module: Inspection<'_>, options: &Options) -> Self {
+        let presentation = options.format == Format::Pseudo && !options.pseudo_strict
+            && module.frame == FrameContract::AbiPrivateLocals;
+        Self {
+            x86: matches!(module.target, Target::X86 | Target::Win64),
+            token_widths: (options.specialize.enabled() && !presentation)
+                .then(|| crate::eval_lift::token_widths(module.abi, module.target.lifter())),
+            guards: BTreeSet::new(),
+        }
+    }
+
+    fn prepare(&mut self, at: Address, unit: &mut Lifted) -> Result<(), String> {
+        if let Some(widths) = &self.token_widths {
+            if self.x86 {
+                let unsupported = |unit: &Lifted| unit.function.blocks.iter().any(|b|
+                    matches!(b.term, ir_core::ast::Term::TrapExit(ir_core::ast::TrapReason::Unimplemented)));
+                let supported = !unsupported(unit);
+                crate::eval_lift::prepare_x86(unit)?;
+                if supported && unsupported(unit) { self.guards.insert(at); }
+            }
+            crate::eval_lift::preserve_uses(unit, widths)?;
+        } else if self.x86 && unit.direct_call.is_none() && unit.computed_call.is_none() {
+            crate::eval_lift::normalize_x86(unit)?;
+        }
+        Ok(())
+    }
+
+    // Discovery reports both unimplemented machine instructions and an
+    // explicit validity failure as UnsupportedInstruction. Only the latter
+    // was introduced here, and remains an executable, sourced trap edge.
+    fn status_guard(&self, d: &ir_analysis::discover::Diagnostic) -> bool {
+        d.kind == ir_analysis::discover::DiagnosticKind::UnsupportedInstruction
+            && d.target.is_none() && self.guards.contains(&d.source)
+    }
 }
 
 pub(crate) fn root_limits(mut limits: ir_analysis::discover::Limits, roots: &[Address], indexed_roots: bool) -> ir_analysis::discover::Limits {
@@ -277,7 +312,7 @@ fn report_discovery(
         }
         let mut leaves = BTreeMap::new();
         let mut resolve = |block, target| {
-            let source = discovered.provenance.get(&entry)?.get(&ir_core::provenance::Site::Term(block))?.last()?;
+            let source = discovered.provenance.get(&entry)?.get(&ir_core::provenance::Site::Term(block))?.first()?;
             let unit = decode(entry, source.address).ok()??;
             let resume = unit.direct_call.map(|c| c.resume).or_else(|| unit.computed_call.map(|c| c.resume))?;
             if leaves.len() >= 16 && !leaves.contains_key(&target) { return None; }
@@ -286,10 +321,15 @@ fn report_discovery(
                 // caller's current store facts, not the initial image anew.
                 let limits = ir_analysis::discover::Limits { max_functions: 1,
                     max_blocks_per_function: options.limits.max_blocks_per_function.min(256), max_indirect_targets: 0 };
+                let mut lift = SpecializationLift::new(module, options);
                 let mut leaf = ir_analysis::discover::discover_scoped_precise(&[target], abi, &[], limits, |root, at| {
-                    if root == target { decode(root, at) } else { Ok(None) }
+                    if root != target { return Ok(None); }
+                    let mut unit = decode(root, at)?;
+                    if let Some(unit) = &mut unit { lift.prepare(at, unit)?; }
+                    Ok(unit)
                 }, None, ir_analysis::discover::Tails::REFUSED).ok()?;
-                if leaf.diagnostics.iter().any(|d| !matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn)) {
+                if leaf.diagnostics.iter().any(|d| !lift.status_guard(d)
+                    && !matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn)) {
                     return None;
                 }
                 Some((std::sync::Arc::new(leaf.functions.remove(&target)?),

@@ -45,6 +45,27 @@ fn custom_ir(args: &[&str]) -> String {
 }
 
 #[test]
+fn branch_proof_does_not_assume_synthetic_import_alignment() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new()?;
+    let image = scratch.0.join("conditional.exe");
+    let index = scratch.0.join("conditional.index");
+    let mut bytes = fixture(false);
+    let at = pe_fixture::file_offset(&bytes, ENTRY_RVA);
+    // Load the imported pointer; return 0 or 1 according to its low bit.
+    let mut body = [0x48,0x8b,0x05,0,0,0,0, 0xa8,1, 0x74,6, 0xb8,1,0,0,0,0xc3, 0x31,0xc0,0xc3];
+    body[3..7].copy_from_slice(&(pe_fixture::NAMED_IAT_RVA - ENTRY_RVA - 7).to_le_bytes());
+    bytes[at..at + body.len()].copy_from_slice(&body);
+    fs::write(&image, bytes)?;
+    let (image, index) = (path_arg(&image), path_arg(&index));
+    custom_ir(&["pe", image, "--index-all", "--index-out", index]);
+    let r: Value = serde_json::from_str(&custom_ir(&["audit", index, "--arithmetic-anomalies",
+        "--pe", image, "--function", "entry_probe", "--format", "json"]))?;
+    assert_eq!(r["checked_branches"], 1, "{r}");
+    assert_eq!(r["dead_edges"], json!([]), "{r}");
+    Ok(())
+}
+
+#[test]
 fn pe_indexes_direct_and_thunk_iat_calls_and_callee_free_argument_writes() -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new()?;
     let image = scratch.0.join("fixture.exe");

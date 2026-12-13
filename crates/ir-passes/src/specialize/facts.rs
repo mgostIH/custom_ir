@@ -80,6 +80,13 @@ impl Scope {
         if let Operand::Value(id) = arg { self.frames.get(id).copied() } else { None }
     }
 
+    pub fn non_opaque(&self, arg: &Operand) -> bool {
+        match arg {
+            Operand::Imm(_) => true,
+            Operand::Value(id) => self.defined.contains(id) || self.frames.contains_key(id),
+        }
+    }
+
     pub fn fact(&self, arg: &Operand) -> Option<Fact> {
         match arg {
             Operand::Imm(bits) => Some(Fact::Constant(bits.clone())),

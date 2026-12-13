@@ -84,6 +84,7 @@ impl ImageIr<'_> {
         for inst in function.blocks.iter().flat_map(|b| &b.insts) {
             if let Op::ReadReg(id, width) | Op::WriteReg(id, width) = inst.op
                 && guest.lifter.register(id).is_none_or(|reg| reg.width != width)
+                && !(guest.x86() && width == Width::B1 && status::is_validity(id))
             {
                 return Err(format!("invalid machine register {} or width", id.0));
             }
@@ -97,8 +98,8 @@ impl ImageIr<'_> {
             cfg.inputs.insert(id, Bits::parse(width, &value.into_spelling())?);
         }
         let provenance = replay_provenance(self.text, &function, guest, entry)?;
-        // Validate architectural register IDs before introducing private
-        // shadows. Guarding also remaps provenance across split blocks.
+        // Never trust a marker to disable guarding. Supplied shadow writes
+        // can restrict validity but cannot revive an undefined carrier.
         let mut root = Lifted::new(function, provenance, 0);
         if guest.x86() { status::guard(&mut root)?; }
         Ok(ResolvedFunction { function: root.function.into(), provenance: root.provenance.into() })
@@ -110,11 +111,19 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
 {
     use ir_core::provenance::{Provenance, SourceInst};
     let mut provenance = Provenance::new();
-    let address = |pc| u64::from_str_radix(pc, 16).map(|pc| Address { pc, ..entry }).map_err(|_| "invalid site PC");
+    let address = |text: &str| -> Result<Address, String> {
+        let (pc, context) = text.split_once("/ctx").ok_or("missing site context")?;
+        let at = Address { pc: u64::from_str_radix(pc, 16).map_err(|_| "invalid site PC")?,
+            context: ir_core::ast::ContextId(context.parse().map_err(|_| "invalid site context")?) };
+        let pointer = if matches!(guest.image, Image::Real { .. }) { interwork_return(at).ok_or("invalid site context")? }
+            else { at.pc };
+        if (guest.abi.code_pointer)(pointer) != Some(at) { return Err("invalid site PC/context".into()); }
+        Ok(at)
+    };
     for line in text.lines() {
         if let Some((kind, line)) = line.strip_prefix("// ").and_then(|s| s.split_once("-site bb"))
             && matches!(kind, "mem" | "input" | "fp" | "device" | "barrier" | "trap" | "reg" | "havoc"
-                | "indirect" | "branch" | "return")
+                | "indirect" | "branch" | "return" | "use")
         {
             let (location, pc) = line.split_once(" 0x").ok_or("invalid diagnostic site metadata")?;
             let (block, index) = location.split_once(':').map_or((location, None), |(b, n)| (b, Some(n)));
@@ -175,8 +184,11 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
             let next = &function.blocks[continuation.block.0 as usize];
             let bundle = unit.provenance.get(&IrSite::Term(BlockId(0))).ok_or("missing tail provenance")?;
             let target = ir_analysis::extract::destination(term);
-            if !guest.x86() || !bundle.last().zip(target).is_some_and(|(s, target)| s.address == at && arch_x86::matches_tail_jump(s, target))
-                || !unit.function.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. }))
+            if !bundle.first().zip(target).is_some_and(|(s, target)| s.address == at && match guest.image {
+                Image::Elf(_) | Image::Pe(_) => arch_x86::matches_tail_jump(s, target),
+                Image::Real { .. } => arch_gba::matches_tail_jump(s, target),
+                Image::N64 { .. } => arch_mips::matches_tail_jump(s, target),
+            }) || !unit.function.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. }))
                 || !next.params.is_empty() || !next.insts.is_empty() || !matches!(&next.term, Term::Return(v) if v.is_empty())
             {
                 return Err("call-site PC is neither a machine call nor a matching tail jump".into());

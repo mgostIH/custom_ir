@@ -254,3 +254,45 @@ fn closed_boot_payload_specializes_big_endian_load_and_replays() -> Result<(), B
     assert_eq!(replay["final_regs"], native["final_regs"]);
     Ok(())
 }
+
+#[test]
+fn word_abi_opaque_identity_and_delayed_tail_replay() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::temp_dir().join(format!("n64-tail-{}.z64", std::process::id()));
+    let ir = path.with_extension("ir");
+    let mut image = rom(HEADER_PC, BOOT + 28);
+    // daddu t0,s0,zero; jr ra; nop
+    word(&mut image, BOOT, 0x0200_402d);
+    word(&mut image, BOOT + 4, 0x03e0_0008);
+    std::fs::write(&path, &image)?;
+    let file = path.to_str().ok_or("ROM path")?;
+    let run = |args: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(args).output();
+    let residual = run(&["n64","--n64",file,"--specialize","--closed-image","--format","ir"])?;
+    assert!(residual.status.success(), "{}", String::from_utf8_lossy(&residual.stderr));
+    std::fs::write(&ir, residual.stdout)?;
+    let args = ["eval","--n64",file,"--entry","0x80004200","--format","json"];
+    let replay = [&args[..],&["--ir",ir.to_str().ok_or("IR path")?]].concat();
+    let native: serde_json::Value = serde_json::from_slice(&run(&args)?.stdout)?;
+    let output: serde_json::Value = serde_json::from_slice(&run(&replay)?.stdout)?;
+    assert_eq!(native["verdict"]["kind"], "UnmodeledEvent");
+    assert_eq!(output["verdict"], native["verdict"]);
+    assert_eq!(output["final_regs"], native["final_regs"]);
+    // j 0x80004210; addiu v0,zero,0x1234; ...; jr ra; nop
+    word(&mut image, BOOT, 0x0800_1084);
+    word(&mut image, BOOT + 4, ADDIU);
+    word(&mut image, BOOT + 16, 0x03e0_0008);
+    std::fs::write(&path, image)?;
+    let body = "// call-site bb0 0xffffffff80004200/ctx0
+        fn @tail() -> () { entry:
+        write_reg[2, bv64] 0x1234:bv64
+        call 0:bv32, 0xffffffff80004210:bv64, next
+        next: ret }";
+    std::fs::write(&ir, body)?;
+    let output: serde_json::Value = serde_json::from_slice(&run(&replay)?.stdout)?;
+    assert_eq!(output["verdict"]["kind"], "Returned", "{output}");
+    assert_eq!(output["final_regs"]["$v0"], "0x1234");
+    std::fs::write(&ir, body.replace("80004210","80004214"))?;
+    assert!(!run(&replay)?.status.success());
+    std::fs::remove_file(ir)?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}

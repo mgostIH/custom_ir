@@ -156,6 +156,16 @@ impl Builder<'_, '_, '_> {
             for (point, inst) in block.insts.iter().enumerate() {
                 spend(&mut self.steps, inst.args.len() + inst.results.len())?;
                 let output = self.instruction(inst, &mut path.scope, Some(&mut path.state)).ok()?;
+                // A check records the original data use even if the
+                // expression that needed it has disappeared in cleanup.
+                if self.policy.replay && use_check(&inst.op) {
+                    if matches!(inst.args[0], Operand::Value(id)
+                        if matches!(path.scope.vars[&id], Operand::Value(v) if opaque.contains(&v)))
+                    {
+                        *splice = false;
+                    }
+                    continue;
+                }
                 if *splice && !path.safe_to_splice(inst, &mut opaque, abi, call) { *splice = false; }
                 if let Some(output) = output && *splice {
                     if let Some(bundle) = leaf.provenance.get(&Site::Inst(origin, point)) {

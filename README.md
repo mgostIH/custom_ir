@@ -295,6 +295,9 @@ effects; a possible clobber is not a definite result.
   and fault-free, unobservable immutable reads. For N64, opt into immutable
   boot bytes with `--immutable-boot-payload`; replay with `eval --ir` and
   `--include-initial-data`. Cartridge replay takes `eval --real PATH --ir FILE`.
+  Keep the emitted `0xPC/ctxN` site annotations with the IR: replay uses
+  the instruction set at each call and fault, including ARM/Thumb transitions.
+  Regenerate older PC-only exports before replay.
   ELF/PE `--inline-leaves` splices verified leaf paths with proved return
   targets, retaining calls with unresolved frame bounds or opaque data.
   The ABI premise excludes image aliases in the 4 KiB below entry SP.

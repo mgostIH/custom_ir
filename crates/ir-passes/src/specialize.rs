@@ -72,7 +72,7 @@ pub fn specialize(
     f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'_>,
     memory: MemoryContract, budget: Budget,
 ) -> Result<Residual, String> {
-    specialize_impl(f, source, bindings, image, budget, Policy { memory, closed: Closed::default(), resolve: None })
+    specialize_impl(f, source, bindings, image, budget, Policy { memory, closed: Closed::default(), resolve: None, replay: false })
 }
 
 /// Exact installed machine body and the call site's architectural resume point.
@@ -116,6 +116,7 @@ struct Policy<'a, 'i, 'r> {
     memory: MemoryContract,
     closed: Closed<'i>,
     resolve: Option<&'a mut ResolveLeaf<'r>>,
+    replay: bool,
 }
 
 /// Additional closed-image premises: ordinary accesses use flat, unaliased
@@ -128,7 +129,32 @@ pub fn specialize_closed<'i>(
     f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'i>,
     budget: Budget, closed: Closed<'i>, resolve: &mut ResolveLeaf<'_>,
 ) -> Result<Residual, String> {
-    specialize_impl(f, source, bindings, image, budget, Policy { memory: MemoryContract::PreciseFaults, closed, resolve: Some(resolve) })
+    specialize_impl(f, source, bindings, image, budget, Policy {
+        memory: MemoryContract::PreciseFaults, closed, resolve: Some(resolve), replay: false,
+    })
+}
+
+/// Private observation registers for machine replay. Writes commit the
+/// current bank without modeling a host call or changing architectural
+/// state. One disjoint register per supported opaque-token width.
+pub fn use_register(width: Width) -> Option<RegId> {
+    matches!(width.bits(), 32 | 64 | 128).then(|| RegId(0xf000 + width.bits()))
+}
+
+pub(crate) fn use_check(op: &Op) -> bool {
+    matches!(*op, Op::WriteReg(reg, width) if Some(reg) == use_register(width))
+}
+
+/// The caller reserves the observation registers in all supplied machine
+/// bodies and lowers the checks after the last optimizing pass.
+pub fn specialize_replay<'i>(
+    f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'i>,
+    budget: Budget, calls: Option<(Closed<'i>, &mut ResolveLeaf<'_>)>,
+) -> Result<Residual, String> {
+    let (closed, resolve) = calls.map_or_else(|| (Closed::default(), None), |(c, r)| (c, Some(r)));
+    specialize_impl(f, source, bindings, image, budget, Policy {
+        memory: MemoryContract::PreciseFaults, closed, resolve, replay: true,
+    })
 }
 
 fn specialize_impl<'i>(
@@ -197,7 +223,8 @@ fn specialize_impl<'i>(
     }).unzip();
     let mut function = Function { name: f.name.clone(), params, returns: f.returns.clone(), blocks };
     if let Some(sp) = builder.policy.closed.stack_pointer && !builder.stats.budget_hit {
-        (builder.stats.forwarded_slots, builder.stats.budget_hit) = forward::forward(&mut function, sp, &mut builder.steps);
+        (builder.stats.forwarded_slots, builder.stats.budget_hit) = forward::forward(&mut function, sp,
+            builder.policy.closed.leaf_abi, &mut builder.steps);
     }
     verify(&function)?;
     Ok(Residual { function, provenance: builder.provenance, blocks: origins, stats: builder.stats })
@@ -401,6 +428,10 @@ impl Builder<'_, '_, '_> {
         let op = &inst.op;
         let mut replace = None;
         if let Some(s) = state {
+            if self.policy.replay && use_check(op) {
+                if scope.non_opaque(&args[0]) { return Ok(None); }
+                return Ok(Some(Inst { results: Vec::new(), op: op.clone(), args }));
+            }
             if !op.is_total_pure() {
                 if let Op::ReadMem(access) = op && let Some(addr) = imm(&args[0])
                     && matches!(addr.width(), Width::B32 | Width::B64)

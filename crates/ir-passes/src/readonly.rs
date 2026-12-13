@@ -237,7 +237,11 @@ fn transform_with_sources(
     read: impl Fn(u64, Access) -> Option<Bits>,
 ) -> Result<ViewSources, String> {
     verify(f)?;
-    let keep = |op: &Op| if promotion.is_some() { tracked_event(op) } else { !op.is_total_pure() };
+    let keep = |op: &Op| match promotion {
+        Some(MemoryContract::PreciseFaults) => tracked_event(op) || crate::specialize::use_check(op),
+        Some(MemoryContract::Normal) => tracked_event(op),
+        None => !op.is_total_pure(),
+    };
     let precise_read = |op: &Op| promotion == Some(MemoryContract::PreciseFaults) && matches!(op, Op::ReadReg(..));
     let mut reads = HashMap::new();
     let mut origins: Vec<_> = f.blocks.iter().enumerate().map(|(index, block)| {

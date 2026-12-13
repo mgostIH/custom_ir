@@ -16,7 +16,7 @@ impl Scope {
 }
 
 /// Number of forwarded slots and whether the traversal ran out of fuel.
-pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> (usize, bool) {
+pub(super) fn forward(f: &mut Function, sp: RegId, abi: Option<LeafAbi<'_>>, steps: &mut usize) -> (usize, bool) {
     if spend(steps, f.blocks.len()).is_none() { return (0, true); }
     let mut incoming = vec![0; f.blocks.len()];
     for block in &f.blocks {
@@ -24,6 +24,7 @@ pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> (usize,
     }
     if incoming[0] != 0 { return (0, false); }
     let mut scope = Scope::default();
+    scope.defined.extend(f.params.iter().map(|p| p.id));
     let mut pending = vec![(0, Trace::default())];
     let mut forwarded = 0;
     'blocks: while let Some((index, mut trace)) = pending.pop() {
@@ -31,15 +32,25 @@ pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> (usize,
         for inst in &mut block.insts {
             if spend(steps, 1 + inst.args.len()).is_none() { return (forwarded, true); }
             for arg in &mut inst.args { scope.substitute(arg); }
+            // Copies can transport opaque register saves. Never introduce
+            // an SSA equality through one: an identity rewrite could erase
+            // the first arithmetic use, which must reject an opaque value.
+            if inst.op.is_total_pure() && inst.args.iter().all(|arg| scope.non_opaque(arg)) {
+                scope.defined.extend(inst.results.iter().map(|r| r.id));
+            }
             match inst.op {
                 // Replay consumes the guarded architectural value, not a
                 // preceding write's possibly undefined SSA carrier.
                 Op::ReadReg(_, Width::B1) => (),
                 Op::ReadReg(reg, width) => {
                     let id = inst.results[0].id;
-                    if let Some(value) = trace.regs.get(&reg) { scope.vars.insert(id, value.clone()); }
-                    else {
+                    if let Some(value) = trace.regs.get(&reg) {
+                        if scope.non_opaque(value) { scope.vars.insert(id, value.clone()); }
+                    } else {
                         if reg == sp && matches!(width, Width::B32 | Width::B64) { scope.frames.insert(id, Frame::entry(width)); }
+                        else if abi.is_some_and(|abi| abi.arguments.contains(&reg) || width.bits() < abi.min_token_width.bits()) {
+                            scope.defined.insert(id);
+                        }
                         trace.regs.insert(reg, Operand::Value(id));
                     }
                 }
@@ -52,9 +63,14 @@ pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> (usize,
                     // across offset zero or when the actual base is unaligned.
                     trace.slots.retain(|&start, (old, _)| start.same_base(offset) && start.distance(offset) >= len
                         && offset.distance(start) >= u64::from(old.width.bits() / 8));
-                    trace.slots.insert(offset, (access, inst.args[1].clone()));
+                    if scope.non_opaque(&inst.args[1]) {
+                        trace.slots.insert(offset, (access, inst.args[1].clone()));
+                    }
                 }
                 Op::ReadMem(access) => {
+                    if abi.is_some_and(|abi| access.width.bits() < abi.min_token_width.bits()) {
+                        scope.defined.insert(inst.results[0].id);
+                    }
                     if let Some(offset) = scope.frame(&inst.args[0])
                         && let Some((old, value)) = trace.slots.get(&offset)
                         && old.width == access.width && old.endian == access.endian

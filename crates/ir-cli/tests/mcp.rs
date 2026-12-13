@@ -1689,6 +1689,10 @@ fn audit_cli_and_mcp_share_index_budgets_and_json() {
     for args in [
         json!({"mode":"outlier_callers","index":index}), json!({"mode":"arithmetic_anomalies","elf":elf}),
         json!({"mode":"arithmetic_anomalies","max_functions":65}), json!({"mode":"outlier_callers","min_majority":0.5}),
+        json!({"mode":"outlier_callers","max_results":null}), json!({"mode":"outlier_callers","min_callers":null}),
+        json!({"mode":"outlier_callers","min_majority":null}), json!({"mode":"arithmetic_anomalies","max_functions":null}),
+        json!({"mode":"arithmetic_anomalies","max_ticks":null}), json!({"mode":"arithmetic_anomalies","min_callers":null}),
+        json!({"mode":"outlier_callers","max_ticks":null}),
     ] {
         let reply = mcp.request("tools/call", json!({"name":"audit","arguments":args}));
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
@@ -1789,8 +1793,8 @@ fn slice_and_specialize_match_cli_without_reopening_the_image() {
             fs::write(&path, &cli).expect("residual IR");
             assert!(cli.contains("summarized_calls=1") && cli.contains("call 0:bv32"), "{cli}");
             let with_mxcsr = cli_output(&["eval","--elf",elf,"--entry","inline_decode","--ir",path_text(&path),
-                "--input","0=0","--assume-default-mxcsr","--format","json"]);
-            let replay = mcp.tool("eval_ir", json!({"entry":"inline_decode","ir":cli,"inputs":{"0":0},
+                "--assume-default-mxcsr","--format","json"]);
+            let replay = mcp.tool("eval_ir", json!({"entry":"inline_decode","ir":cli,
                 "assume_default_mxcsr":true,"format":"json"}), false);
             assert_tool_bytes(&replay, &with_mxcsr);
             let result: Value = serde_json::from_str(&with_mxcsr).expect("MXCSR replay");
@@ -1798,8 +1802,8 @@ fn slice_and_specialize_match_cli_without_reopening_the_image() {
             assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
             for output_format in ["json", "text"] {
                 let eval = cli_output(&["eval","--elf",elf,"--entry","inline_decode","--ir",path_text(&path),
-                    "--input","0=0","--format",output_format]);
-                let replay = mcp.tool("eval_ir", json!({"entry":"inline_decode","ir":cli,"inputs":{"0":0},"format":output_format}), false);
+                    "--format",output_format]);
+                let replay = mcp.tool("eval_ir", json!({"entry":"inline_decode","ir":cli,"format":output_format}), false);
                 assert_tool_bytes(&replay, &eval);
                 if output_format == "json" {
                     let result: Value = serde_json::from_str(&eval).expect("replay");

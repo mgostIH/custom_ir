@@ -179,6 +179,19 @@ impl Control {
         Some(b.bin(op, l, r))
     }
 }
+/// Only decoded branches without a link may reuse the incoming return address.
+pub fn matches_tail_jump(source: &SourceInst, target: Address) -> bool {
+    let at = source.address;
+    if source.bytes.len() != 4 || at.context != target.context || o32_code_pointer(target.pc) != Some(target) {
+        return false;
+    }
+    let Some(ctrl) = word(&source.bytes).ok().and_then(|w| Control::decode(at.pc, w)) else { return false };
+    ctrl.link.is_none() && (match ctrl.target {
+        Target::Direct(pc) => target.pc == pc,
+        Target::Register(_) => true,
+    } || !matches!(ctrl.test, Test::Always) && target.pc == at.pc.wrapping_add(8))
+}
+
 fn bundle(address: Address, bytes: &[u8]) -> Bundle {
     vec![SourceInst {
         address,

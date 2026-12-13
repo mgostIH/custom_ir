@@ -629,10 +629,26 @@ impl BoundImage<'_, '_> {
     }
 
     /// Keep discovery and all projections for an index prefix on one allowance.
-    pub(super) fn with_budget<T>(&self, root: BoundRoot<'_>, settings: BoundOptions, budget: &SolverBudget,
+    pub(super) fn with_budget<T>(&self, entry: Address, settings: BoundOptions, budget: &SolverBudget,
         use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let options = self.options(root, settings, budget)?;
+        let thumb = matches!(self.image, Image::Real { .. }) && entry.context == arch_gba::THUMB;
+        let root = format!("{:#x}", entry.pc | u64::from(thumb));
+        let options = self.options(root.as_str().into(), settings, budget)?;
+        if matches!(self.image, Image::Elf(_) | Image::Pe(_)) {
+            // Index labels and analysis-only thunk redirects are not
+            // executable facts. Use replay's admission and immutable spans.
+            let lifter = crate::elf::analysis_lifter(false);
+            let spans = crate::eval::concrete_readonly(self.image);
+            return with_executable_subject(&options, entry, self.abi(), &spans,
+                (root.clone(), self.image.digest()), (false, None),
+                |root, at| crate::eval::guard_loader_bytes(self.image, at, || match self.image {
+                    Image::Elf(image) => executable::elf_decode(image, root, at, &lifter),
+                    Image::Pe(image) => image.decode_scoped(root, at, &lifter),
+                    Image::Real { .. } | Image::N64 { .. } => unreachable!(),
+                },
+                    |_, _| Err("instruction overlaps unverified loader bytes".into())), use_subject);
+        }
         self.prepare_subject(&options, false, use_subject)
     }
 

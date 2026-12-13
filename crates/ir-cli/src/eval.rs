@@ -346,7 +346,7 @@ impl<'a, 'e> Guest<'a, 'e> {
 
     pub(super) fn decode(&self, root: Address, at: Address) -> Result<Option<Lifted>, String> {
         let mut unit = self.decode_machine(root, at)?;
-        if self.x86() && let Some(unit) = &mut unit { status::guard(unit)?; }
+        if self.x86() && let Some(unit) = &mut unit { eval_lift::prepare_x86(unit)?; }
         Ok(unit)
     }
 
@@ -450,7 +450,7 @@ pub(crate) fn cartridge_elf(image: &Image) -> Result<Option<gba_image::Elf<'_>>,
     }
 }
 
-fn concrete_readonly(image: &Image) -> Vec<(u64, &[u8])> {
+pub(super) fn concrete_readonly(image: &Image) -> Vec<(u64, &[u8])> {
     match image {
         Image::Elf(image) => image.eval_readonly(),
         Image::Pe(image) => image.eval_readonly(),
@@ -505,7 +505,7 @@ pub(super) fn unverified_instruction(bundle: ir_core::provenance::Bundle, len: u
     Lifted::new(Function { name: String::new(), params: Vec::new(), returns: Vec::new(), blocks: vec![Block {
         params: Vec::new(), insts: vec![Inst { results: Vec::new(), op: Op::Trap(TrapReason::Unimplemented), args: Vec::new() }],
         term: Term::TrapExit(TrapReason::Unimplemented),
-    }] }, BTreeMap::from([(IrSite::Term(BlockId(0)), bundle)]), len)
+    }] }, BTreeMap::from([(IrSite::Inst(BlockId(0), 0), bundle.clone()), (IrSite::Term(BlockId(0)), bundle)]), len)
 }
 
 fn verified_instruction(image: &Image, at: Address, unit: &Lifted) -> bool {

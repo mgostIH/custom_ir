@@ -94,7 +94,9 @@ fn mutable_image_bytes_require_opt_in_and_disclose_the_premise() -> Result<(), B
     }
     for format in ["text", "ir", "pseudo"] {
         let text = String::from_utf8(stdout(&["inspect", "--elf", elf, "--function", "opaque", "--specialize", "rdi=3", "--format", format]))?;
-        assert!(text.contains("entry bindings: rdi=3") && text.contains("folded_branches=1") && !text.contains("99:bv64"), "{text}");
+        // Executable IR also folds status validity guards.
+        let result = if format == "pseudo" { "return 0x2a:bv64" } else { "write_reg[0, bv64] 42:bv64" };
+        assert!(text.contains("entry bindings: rdi=3") && text.contains(result) && !text.contains("99:bv64"), "{text}");
         if format != "pseudo" { ir_core::verify::verify(&ir_core::text::parse(&text)?)?; }
     }
     Ok(())

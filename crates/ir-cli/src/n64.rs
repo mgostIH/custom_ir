@@ -327,9 +327,14 @@ fn inspect(
             bodies: &bodies, limits, tails, resolve_indirect: false, restrict_support: false,
         }, |_, at| decode(at))?);
     }
+    let executable = output.specialize.enabled() && !(output.format == Format::Pseudo && !output.strict
+        && frame == ir_analysis::frame::FrameContract::AbiPrivateLocals);
+    let widths = if executable { crate::eval_lift::token_widths(&O32, &arch_mips::Vr4300) } else { vec![] };
     let mut scoped = |root, at| {
         if indexed_roots && !roots.contains(&root) { return Ok(None); }
-        decode(at)
+        let mut unit = decode(at)?;
+        if executable && let Some(unit) = &mut unit { crate::eval_lift::preserve_uses(unit, &widths)?; }
+        Ok(unit)
     };
     let mut d = if let Some(project) = scan.project {
         if output.specialize.enabled() {

@@ -17,7 +17,7 @@ Both: [--cache QIDX] [--max-results N] [--format text|json]
 
 Outliers: narrowest inclusive unsigned interval covering P (default 0.85,
 0.5 < P <= 1) of at least N (default 4) distinct known direct callers per
-callee input register. Ties are joined. Only exact V21 constants give site
+callee input register. Ties are joined. Only exact indexed constants give site
 intervals; unknowns count in the denominator. This is not a precondition.
 
 Arithmetic anomalies: dead conditional edges only. Re-lift the matching image
@@ -40,12 +40,17 @@ pub(super) struct Request {
     mode: Mode,
     #[serde(default)]
     format: TextFormat,
+    #[serde(default, deserialize_with = "crate::mcp::present_number")]
     max_results: Option<usize>,
+    #[serde(default, deserialize_with = "crate::mcp::present_number")]
     min_majority: Option<f64>,
+    #[serde(default, deserialize_with = "crate::mcp::present_number")]
     min_callers: Option<usize>,
     #[serde(default)]
     pub functions: Vec<String>,
+    #[serde(default, deserialize_with = "crate::mcp::present_number")]
     max_functions: Option<usize>,
+    #[serde(default, deserialize_with = "crate::mcp::present_number")]
     max_ticks: Option<u64>,
 }
 
@@ -173,24 +178,19 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
             continue;
         }
         let address = Address::from(f.entry);
-        let thumb = matches!(image.image, Image::Real { .. }) && address.context == arch_gba::THUMB;
-        let root = format!("{:#x}", address.pc | u64::from(thumb));
         let settings = BoundOptions { limits: policy.per_site, ..Default::default() };
-        let result = image.with_budget(root.as_str().into(), settings, &budget, |subject| {
+        let result = image.with_budget(address, settings, &budget, |subject| {
             if subject.entry != Some(address) { return Err("lifted entry context does not match index".into()); }
             if let Some(open) = check::open_transfer(subject, image.abi())? { return Err(open.to_string()); }
             let scope = Scope::new(&subject.prepared, policy.per_site).with_solver_budget(&budget);
-            let mut remaining = policy.sites;
-            for (i, block) in scope.function().blocks.iter().enumerate() {
-                let Term::BranchIf { yes, no, .. } = &block.term else { continue; };
-                if exhausted() || remaining == 0 { report.omitted_branches += 1; continue; }
-                remaining -= 1;
+            let candidates = ordered_branches(scope.function(), &subject.provenance, policy.sites, &mut report);
+            for (pc, at) in candidates {
+                if exhausted() { report.omitted_branches += 1; continue; }
                 report.checked_branches += 1;
-                let at = BlockId(i as u32);
                 let Some(live) = prune::constant_branch(&scope, at)? else { continue; };
                 report.dead_edge_count += 1;
                 if report.dead_edges.len() < limit {
-                    let pc = subject.provenance.get(&Site::Term(at)).and_then(|b| b.last()).map(|inst| inst.address.into());
+                    let Term::BranchIf { yes, no, .. } = &scope.function().blocks[at.0 as usize].term else { unreachable!() };
                     report.dead_edges.push(DeadEdge { function: f.entry, block: at.0, pc, dead_condition: !live,
                         dead_target: if live { no.block.0 } else { yes.block.0 } });
                 }
@@ -202,6 +202,25 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
     report.budget_exhausted = exhausted();
     (report.sat_calls, report.ticks) = budget.work();
     Ok(report)
+}
+
+fn ordered_branches(f: &ir_core::ast::Function, source: &ir_core::provenance::Provenance,
+    cap: usize, report: &mut BranchReport) -> Vec<(Option<Pc>, BlockId)> {
+    let mut sites: Vec<_> = f.blocks.iter().enumerate().filter_map(|(i, b)| {
+        if !matches!(b.term, Term::BranchIf { .. }) { return None; }
+        let at = BlockId(i as u32);
+        let pc = source.get(&Site::Term(at)).and_then(|b| b.last()).map(|inst| Pc::from(inst.address));
+        Some((pc, at))
+    }).collect();
+    // Unknown sites come after machine sites, with block ID breaking ties.
+    let key = |&(pc, at): &(Option<Pc>, BlockId)| (pc.is_none(), pc, at);
+    if sites.len() > cap {
+        report.omitted_branches += sites.len() - cap;
+        sites.select_nth_unstable_by_key(cap, key);
+        sites.truncate(cap);
+    }
+    sites.sort_unstable_by_key(key);
+    sites
 }
 
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
@@ -241,4 +260,22 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         Some(image) => guest::with_image(&image, None, None, |bound| request.execute(&mut session, Some(bound), out)),
         None => request.execute(&mut session, None, out),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn branch_allowance_prefers_machine_order_to_link_order() {
+    use ir_core::{ast::ContextId, provenance::{Provenance, SourceInst}};
+    let mut f = ir_core::text::parse("fn @f(%x:bv1) -> () { entry: br_if %x, yes, no\n yes: ret\n no: ret }").expect("branch");
+    f.blocks = vec![f.blocks[0].clone(); 18];
+    let mut source = Provenance::new();
+    for i in 0..18 {
+        let address = Address { context: ContextId(u32::from(i == 0)), pc: if i == 0 { 0 } else { (18 - i) as u64 / 2 } };
+        source.insert(Site::Term(BlockId(i)), [SourceInst { address, bytes: Box::default() }].into());
+    }
+    let mut report = BranchReport::default();
+    let sites = ordered_branches(&f, &source, 16, &mut report);
+    assert_eq!(report.omitted_branches, 2);
+    assert_eq!(sites.iter().map(|(_, b)| b.0).collect::<Vec<_>>(),
+        [17,15,16,13,14,11,12,9,10,7,8,5,6,3,4,1]);
 }

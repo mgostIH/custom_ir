@@ -58,6 +58,7 @@ pub(crate) fn diagnostic_kind(op: &ir_core::ast::Op) -> Option<&'static str> {
         Op::Trap(_) => Some("trap"),
         Op::ReadReg(..) | Op::WriteReg(..) => Some("reg"),
         Op::Havoc(_) => Some("havoc"),
+        Op::Unary(ir_core::ast::Unary::Not) => Some("use"),
         Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. }
         | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect => None,
     }
@@ -79,15 +80,15 @@ pub(crate) fn replay_sites(out: &mut impl Write, body: &Function, provenance: &P
         for (index, inst) in block.insts.iter().enumerate() {
             let Some(kind) = diagnostic_kind(&inst.op) else { continue };
             if let Some(at) = provenance.get(&Site::Inst(BlockId(i as u32), index)).and_then(|b| b.first()) {
-                writeln!(out, "// {kind}-site bb{i}:{index} {:#x}", at.address.pc)?;
+                writeln!(out, "// {kind}-site bb{i}:{index} {:#x}/ctx{}", at.address.pc, at.address.context.0)?;
             }
         }
         let Some(bundle) = provenance.get(&Site::Term(BlockId(i as u32))) else { continue };
         // A paired call must be decoded from its first instruction.
         if matches!(block.term, Term::Call { .. }) && let Some(at) = bundle.first() {
-            writeln!(out, "// call-site bb{i} {:#x}", at.address.pc)?;
+            writeln!(out, "// call-site bb{i} {:#x}/ctx{}", at.address.pc, at.address.context.0)?;
         } else if let Some(kind) = diagnostic_term(&block.term) && let Some(at) = bundle.first() {
-            writeln!(out, "// {kind}-site bb{i} {:#x}", at.address.pc)?;
+            writeln!(out, "// {kind}-site bb{i} {:#x}/ctx{}", at.address.pc, at.address.context.0)?;
         }
     }
     Ok(())

@@ -24,6 +24,10 @@ fn register_op(op: &Op, contract: MemoryContract) -> RegisterOp {
         Op::ReadReg(_, Width::B1) if contract == MemoryContract::PreciseFaults => {
             RegisterOp::Other(RegisterEffect::Observe)
         }
+        // The private replay bank is observation-only. Leave *both*
+        // directions in place, even for generic IR using the same IDs.
+        Op::ReadReg(r, w) | Op::WriteReg(r, w) if contract == MemoryContract::PreciseFaults
+            && Some(r) == crate::specialize::use_register(w) => RegisterOp::Other(RegisterEffect::Observe),
         Op::ReadReg(r, w) => RegisterOp::Read(r, w),
         Op::WriteReg(r, w) => RegisterOp::Write(r, w),
         Op::Const(_)

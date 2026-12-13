@@ -2,11 +2,88 @@
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::Arc};
 
 use arch_common::Lifted;
-use ir_core::{ast::{Bits, Block, BlockId, Edge, Operand, Term, Width}, provenance::{Address, Site}};
+use ir_core::{ast::{Binding, Bits, Block, BlockId, Edge, Function, Inst, Op, Operand, Term, Unary, ValueId, Width}, provenance::{Address, Site}};
 use ir_eval::sandbox::ResolvedFunction;
-use ir_passes::{ReadOnlyImage, canonicalize_observing_registers_with_sources, cfg};
+use ir_passes::{ReadOnlyImage, canonicalize_observing_registers_with_sources, cfg, specialize::use_register};
 
 pub(super) const MAX_BLOCKS: usize = 4096;
+
+/// Both native evaluation and executable specialization install validity
+/// guards before instruction-local normalization can erase a status read.
+pub(super) fn prepare_x86(unit: &mut Lifted) -> Result<(), String> {
+    crate::eval_status::guard(unit)?;
+    // Call metadata still refers to the decoded blocks until linking.
+    if unit.direct_call.is_none() && unit.computed_call.is_none() { normalize_x86(unit)?; }
+    Ok(())
+}
+
+pub(super) fn token_widths(abi: &arch_common::Abi<'_>, lifter: &dyn arch_common::Lifter) -> Vec<Width> {
+    let mut widths = Vec::new();
+    for &id in abi.callee_saved {
+        if let Some(reg) = lifter.register(id) && !widths.contains(&reg.width) { widths.push(reg.width); }
+    }
+    widths
+}
+
+/// An opaque value can travel through a register, a whole spill or an
+/// edge argument. The first arithmetic use on each path must check it,
+/// even if cross-instruction promotion later exposes an identity.
+pub(super) fn preserve_uses(unit: &mut Lifted, widths: &[Width]) -> Result<(), String> {
+    let mut sources = BTreeMap::new();
+    for block in &unit.function.blocks {
+        for inst in &block.insts {
+            if let Op::ReadReg(reg, w) | Op::WriteReg(reg, w) = inst.op && Some(reg) == use_register(w) {
+                return Err("reserved replay observation register".into());
+            }
+            if matches!(inst.op, Op::ReadReg(..) | Op::ReadMem(_)) {
+                let result = inst.results[0];
+                if widths.contains(&result.width) { sources.insert(result.id, result.width); }
+            }
+        }
+        for p in &block.params {
+            if widths.contains(&p.width) { sources.insert(p.id, p.width); }
+        }
+    }
+    if sources.is_empty() { return Ok(()); }
+    for (i, block) in unit.function.blocks.iter_mut().enumerate() {
+        let id = BlockId(i as u32);
+        if !block.insts.iter().any(|inst| inst.op.is_total_pure() && inst.args.iter().any(|arg|
+            matches!(arg, Operand::Value(v) if sources.contains_key(v)))) { continue; }
+        let original = std::mem::take(&mut block.insts);
+        let bundles: Vec<_> = (0..original.len()).map(|n| unit.provenance.remove(&Site::Inst(id, n))).collect();
+        let mut checks = BTreeSet::new();
+        block.insts.reserve(original.len() + sources.len());
+        for (inst, source) in original.into_iter().zip(bundles) {
+            if inst.op.is_total_pure() {
+                for arg in &inst.args {
+                    if let Operand::Value(v) = arg && let Some(&width) = sources.get(v) && checks.insert(*v) {
+                        if let Some(bundle) = &source { unit.provenance.insert(Site::Inst(id, block.insts.len()), bundle.clone()); }
+                        let reg = use_register(width).ok_or("unsupported opaque token width")?;
+                        block.insts.push(Inst { results: vec![], op: Op::WriteReg(reg, width), args: vec![arg.clone()] });
+                    }
+                }
+            }
+            if let Some(bundle) = source { unit.provenance.insert(Site::Inst(id, block.insts.len()), bundle); }
+            block.insts.push(inst);
+        }
+    }
+    Ok(())
+}
+
+/// Replay checks every pure operand before stepping. Consume the checked
+/// value without altering any architectural state, after the last rewrite.
+pub(super) fn lower_checks(f: &mut Function) -> Result<(), String> {
+    let mut next = f.params.iter().chain(f.blocks.iter().flat_map(|b| b.params.iter()
+        .chain(b.insts.iter().flat_map(|i| &i.results)))).map(|r| r.id.0).max().unwrap_or(0);
+    for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Op::WriteReg(reg, width) = inst.op && Some(reg) == use_register(width) {
+            next = next.checked_add(1).ok_or("no fresh SSA ID for replay check")?;
+            inst.op = Op::Unary(Unary::Not);
+            inst.results.push(Binding { id: ValueId(next), width });
+        }
+    }
+    Ok(())
+}
 
 /// Normalize reads of one machine instruction before linking. A zeroing
 /// XOR has no input; an earlier instruction reading that register still
@@ -33,7 +110,7 @@ pub(super) fn body(
     while let Some(at) = pending.pop_front() {
         let Some(mut unit) = decode(at)? else { continue };
         attach_call(&mut unit, width)?;
-        if x86 { normalize_x86(&mut unit)?; }
+        if x86 && (unit.direct_call.is_some() || unit.computed_call.is_some()) { normalize_x86(&mut unit)?; }
         let (blocks, exits) = cfg::window_exits(at, &unit)?;
         remaining = remaining.checked_sub(blocks).ok_or("eval lifted block limit reached")?;
         units.insert(at, unit);

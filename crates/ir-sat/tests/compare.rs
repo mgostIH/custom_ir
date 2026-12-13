@@ -363,3 +363,40 @@ fn symbolic_word_table_matches_arithmetic_until_high_entry_changes() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn large_overlay_charges_only_visible_loader_bytes() -> Result<(), String> {
+    let bytes = vec![3; 160_002];
+    let spans = [(0, bytes.as_slice())];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let contract = Contract { sides: [Side { image: (&image).into(),
+        table: Some(Table { base: 1, bytes: vec![7; 160_000] }) }, Side::default()], ..Default::default() };
+    let load = "fn @visible(%i:bv64) -> bv8 { entry:
+        %x:bv8 = read_mem[bv8, le, align=1] %i
+        ret 42:bv8
+    }";
+    let result = run(load, load, &contract)?;
+    assert!(matches!(result, Verdict::Equivalent(_)), "{result:?}");
+    for (i, expected) in [(0,3),(1,7),(160000,7),(160001,3)] {
+        let left = load.replace("%i\n", &format!("{i}:bv64\n")).replace("ret 42:bv8", "ret %x");
+        let right = load.replace("42:bv8", &format!("{expected}:bv8"));
+        assert!(matches!(run(&left, &right, &contract)?, Verdict::Equivalent(_)));
+    }
+    Ok(())
+}
+
+#[test]
+fn impossible_aligned_path_does_not_materialize_rom() -> Result<(), String> {
+    let bytes = vec![0; 300_000];
+    let spans = [(0, bytes.as_slice())];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let c = Contract { sides: [Side { image: (&image).into(), ..Default::default() }, Side::default()], ..Default::default() };
+    let load = "fn @misaligned(%i:bv64) -> bv32 { entry:
+        %odd:bv64 = or %i, 1:bv64
+        %x:bv32 = read_mem[bv32, le, align=4] %odd
+        ret %x
+    }";
+    let result = run(load, &load.replace("ret %x", "ret 7:bv32"), &c)?;
+    assert!(matches!(result, Verdict::Equivalent(_)), "{result:?}");
+    Ok(())
+}

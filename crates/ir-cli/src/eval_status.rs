@@ -14,6 +14,10 @@ pub(super) fn validity(reg: RegId) -> Option<RegId> {
     FLAGS.contains(&reg).then(|| RegId(u16::MAX - reg.0))
 }
 
+pub(super) fn is_validity(reg: RegId) -> bool {
+    FLAGS.contains(&RegId(u16::MAX - reg.0))
+}
+
 fn boolean(value: bool) -> Bits { Bits::from_u64(Width::B1, u64::from(value)) }
 
 fn is_imm_bool(op: &Operand, expected: bool) -> bool {
@@ -269,7 +273,7 @@ fn emit_guard(
 /// is unimplemented (not infeasible) for symbolic execution as well.
 #[allow(clippy::wildcard_enum_match_arm, reason = "only status register operations and their named undefined input are rewritten")]
 pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
-    let is_status = |op: &Op| matches!(op, Op::ReadReg(reg, _) | Op::WriteReg(reg, _) if validity(*reg).is_some())
+    let is_status = |op: &Op| matches!(op, Op::ReadReg(reg, _) | Op::WriteReg(reg, _) if validity(*reg).is_some() || is_validity(*reg))
         || matches!(op, Op::ReadInput(UNDEFINED_FLAGS, Width::B16));
     if !unit.function.blocks.iter().flat_map(|b| &b.insts).any(|i| is_status(&i.op)) { return Ok(()); }
     let mut alloc = Alloc::new(&unit.function);
@@ -288,6 +292,19 @@ pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
             match inst.op {
                 Op::ReadInput(UNDEFINED_FLAGS, Width::B16) if tracking.roots.contains(&inst.results[0].id) => {
                     inst.op = Op::Const(Bits::from_u64(Width::B16, 0));
+                }
+                Op::WriteReg(reg, Width::B1) if is_validity(reg) => {
+                    // Replayed residuals can publish a more restrictive
+                    // validity bit. Only a carrier write can restore it.
+                    if !is_imm_bool(&inst.args[0], false) {
+                        let prior = Binding { id: alloc.fresh()?, width: Width::B1 };
+                        let valid = Binding { id: alloc.fresh()?, width: Width::B1 };
+                        let out = &mut blocks[current.0 as usize].insts;
+                        out.push(Inst { results: vec![prior], op: Op::ReadReg(reg, Width::B1), args: vec![] });
+                        out.push(Inst { results: vec![valid], op: Op::Binary(Binary::And),
+                            args: vec![Operand::Value(prior.id), inst.args[0].clone()] });
+                        inst.args[0] = Operand::Value(valid.id);
+                    }
                 }
                 Op::WriteReg(reg, Width::B1) if validity(reg).is_some() => {
                     let shadow = validity(reg).expect("status register");
