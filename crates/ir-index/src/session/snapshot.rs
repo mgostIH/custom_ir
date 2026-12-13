@@ -287,6 +287,60 @@ mod tests {
     }
 
     #[test]
+    fn targeted_linked_rows_check_slot_geometry_and_target_window() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{Pc, whole::LinkedLibrary};
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("archive");
+        let cache = dir.path().join("cache");
+        let mut contract = crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default());
+        contract.linked_exports.push(LinkedLibrary {
+            name: "dependency".into(), sha1: "b".repeat(40), exports_sha256: "c".repeat(64), bound: 1, declared: false,
+            placement: ir_analysis::effects::Placement { start: 0, end: 0x1000, window: 0x2000 },
+        });
+        let entry = Pc(0, 0x1000);
+        let index = Index {
+            header: Header { semantic_contract: contract, contracts: vec![] },
+            functions: vec![FunctionSummary { entry, name: "entry".into(), blocks: 1, ..Default::default() }],
+            ..Default::default()
+        };
+        let mut archive = Vec::new();
+        index.write(&mut archive)?;
+        std::fs::write(&source, &archive)?;
+        let linked = Pc(0, 0x2100);
+        for exports in [false, true] {
+            for (offset, targets, valid) in [
+                (8, vec![linked], true), (-8, vec![linked], false), (4, vec![linked], false),
+                (1024, vec![linked], false), (8, vec![], false), (8, vec![Pc(0, 0x3000)], false),
+            ] {
+                let mut forged = index.clone();
+                let mut evidence = crate::IndirectEvidence {
+                    slot: Some(crate::DispatchSlot { offset, vptr: Some(0) }),
+                    conditions: crate::CodePtrConditions { linked_library: true, ..Default::default() },
+                    ..Default::default()
+                };
+                if exports {
+                    let stamp = ir_analysis::codeptr::flow::Stamp { returned: true, register: 0, offset: 0, table: 0x2000,
+                        writer: linked, store: linked, stack_frame: false, open_call_preservation: false };
+                    evidence.linked_exports.push(crate::LinkedStamp { binding: entry, entry: linked, stamp });
+                } else { evidence.linked_table = Some(0x2000); }
+                forged.functions[0].indirect_sites = Some(vec![crate::IndirectRecord {
+                    block: Some(0), source: Some(entry), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
+                    completeness: crate::Completeness::Corroborated, location: None, targets, reason: None, evidence,
+                }]);
+                write_snapshot(forged, digest(&archive), &mut File::create(&cache)?)?;
+                let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+                let mut out = Vec::new();
+                let result = session.query("--function", Some("entry"), &mut out);
+                if valid { result?; } else {
+                    let error = result.expect_err("malformed linked site");
+                    assert!(error.contains("invalid linked") && out.is_empty(), "{error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn matching_digests_do_not_make_an_invalid_row_valid() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("archive");

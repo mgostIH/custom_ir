@@ -260,8 +260,8 @@ fn transform_with_sources(
         |_| {},
         Some(&mut origins),
     )?;
-    if promotion.is_some() {
-        super::promote::drop_unused_reads(f);
+    if let Some(contract) = promotion {
+        super::promote::drop_unused_reads(f, contract);
     }
     verify(f)?;
     if origins.len() != f.blocks.len() {

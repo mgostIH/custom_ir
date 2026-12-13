@@ -83,11 +83,88 @@ fn unbound_specialization_retains_the_pre_fault_register_snapshot() {
 }
 
 #[test]
+fn cached_undefined_flags_trap_at_the_read_even_when_dead() {
+    let fixture = Fixture::new(false);
+    for (code, pc, reg) in [
+        // mul ecx; setp al; mov eax,7; ret
+        (&[0xf7,0xe1,0x0f,0x9a,0xc0,0xb8,7,0,0,0,0xc3][..], 0x401372, "rcx=3"),
+        // imul eax,edi; mov ebx,42; sete al; ret
+        (&[0x0f,0xaf,0xc7,0xbb,42,0,0,0,0x0f,0x94,0xc0,0xc3][..], 0x401378, "rdi=3"),
+    ] {
+        let mut bytes = fixture::image();
+        bytes[0x1370..0x1370 + code.len()].copy_from_slice(code);
+        fs::write(&fixture.elf, bytes).expect("status fixture");
+        let args = ["--entry","0x401370","--reg","rax=2","--reg",reg];
+        let native = fixture.checked(&args);
+        assert_eq!(native["verdict"]["kind"], "Trapped");
+        assert_eq!(native["verdict"]["pc"], json!([0, pc]));
+        if pc == 0x401378 { assert_eq!(native["final_regs"]["rbx"], "0x2a"); }
+        for extra in [&[][..], &["--closed-image","--inline-leaves","--saturate"]] {
+            let path = specialize(&fixture, "0x401370", extra);
+            let replay = fixture.checked(&[&args[..], &["--ir", text(&path)]].concat());
+            assert_eq!(replay["verdict"], native["verdict"]);
+            assert_eq!(replay["final_regs"], native["final_regs"]);
+        }
+    }
+}
+
+#[test]
+fn precise_joins_do_not_speculate_unbound_registers() {
+    let fixture = Fixture::new(false);
+    for (code, reg) in [
+        // test edi,edi; jz join; mov edx,7; join: mov eax,edx; ret
+        (&[0x85,0xff,0x74,5,0xba,7,0,0,0,0x89,0xd0,0xc3][..], "rdi=1"),
+        // test rdi,rdi; jz early; cmp edi,1; je join; mov edx,7;
+        // join: mov eax,edx; ret; early: mov eax,7; ret
+        (&[0x48,0x85,0xff,0x74,13,0x83,0xff,1,0x74,5,0xba,7,0,0,0,0x89,0xd0,0xc3,0xb8,7,0,0,0,0xc3][..], "rdi=0"),
+    ] {
+        let mut bytes = fixture::image();
+        bytes[0x1390..0x1390 + code.len()].copy_from_slice(code);
+        fs::write(&fixture.elf, bytes).expect("join fixture");
+        let args = ["--entry","0x401390","--reg",reg];
+        let native = fixture.checked(&args);
+        assert_eq!(native["verdict"]["kind"], "Returned", "{native}");
+        assert_eq!(native["final_regs"]["rax"], "0x7");
+        for extra in [&[][..], &["--closed-image"]] {
+            let path = specialize(&fixture, "0x401390", extra);
+            let replay = fixture.checked(&[&args[..], &["--ir", text(&path)]].concat());
+            assert_eq!(replay["verdict"], native["verdict"]);
+            assert_eq!(replay["final_regs"], native["final_regs"]);
+        }
+    }
+}
+
+#[test]
+fn leaf_return_observes_opaque_results_before_caller_overwrites_them() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    for (caller, leaf, pc) in [
+        // call 401180; mov eax,7; ret. The leaf copies RBX to RAX.
+        (&[0xe8,0x0b,0xfe,0xff,0xff,0xb8,7,0,0,0,0xc3][..], &[0x48,0x89,0xd8,0xc3][..], 0x401183),
+        // The same opaque result is already in RAX at the call.
+        (&[0x48,0x89,0xd8,0xe8,8,0xfe,0xff,0xff,0xb8,7,0,0,0,0xc3][..], &[0xc3][..], 0x401180),
+    ] {
+        bytes[0x1180..0x1180 + leaf.len()].copy_from_slice(leaf);
+        bytes[0x1370..0x1370 + caller.len()].copy_from_slice(caller);
+        fs::write(&fixture.elf, &bytes).expect("opaque result fixture");
+        let path = specialize(&fixture, "0x401370", &["--closed-image","--inline-leaves"]);
+        let native = fixture.checked(&["--entry","0x401370"]);
+        assert_eq!(native["verdict"]["kind"], "UnmodeledEvent");
+        assert_eq!(native["verdict"]["pc"], json!([0, pc]));
+        let replay = fixture.checked(&["--entry","0x401370","--ir",text(&path)]);
+        assert_eq!(replay["verdict"], native["verdict"]);
+        assert_eq!(replay["final_regs"], native["final_regs"]);
+    }
+}
+
+#[test]
 fn diagnostic_sites_are_typed_and_cannot_authorize_calls() {
     let fixture = Fixture::new(false);
     let path = fixture.dir.join("fp.ir");
     let args = ["--entry","0x401370","--ir",text(&path)];
-    let fp = "// fp-site bb0:0 0x401372
+    let fp = "// see the mem-site bb0 in the notes
+// Specialization: example-site bb0
+// fp-site bb0:0 0x401372
 fn @root() -> () {
     entry:
         %x:bv32, %f:bv5 = fsqrt[f32, ieee] 0:bv32, 7:bv3

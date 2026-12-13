@@ -86,7 +86,7 @@ impl World<'_, '_, '_> {
 
     // Only roots supplied by the exporting body are eligible. No caller
     // enumeration, foreign table, mutable registry or inferred membership.
-    fn stamps(&self, owner: Address, body: &Body, budget: &mut usize) -> Option<Vec<Stamp>> {
+    pub(super) fn stamps(&self, owner: Address, body: &Body, budget: &mut usize) -> Option<Vec<Stamp>> {
         let mut stamps = BTreeSet::new();
         let mut fields = BTreeSet::new();
         for store in body.blocks.iter().flat_map(|b| &b.stores) {

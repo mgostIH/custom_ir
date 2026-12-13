@@ -19,6 +19,11 @@ enum RegisterOp {
 
 fn register_op(op: &Op, contract: MemoryContract) -> RegisterOp {
     match *op {
+        // A replay validity guard observes the bank at the original read,
+        // irrespective of cached values or liveness of the result.
+        Op::ReadReg(_, Width::B1) if contract == MemoryContract::PreciseFaults => {
+            RegisterOp::Other(RegisterEffect::Observe)
+        }
         Op::ReadReg(r, w) => RegisterOp::Read(r, w),
         Op::WriteReg(r, w) => RegisterOp::Write(r, w),
         Op::Const(_)
@@ -223,12 +228,11 @@ fn flush(cache: &Cache, out: &mut Vec<Inst>, need: impl Fn(RegId) -> bool) {
     }
 }
 
-/// Remove every register read nothing uses: registers are initialized,
-/// infallible cells, so such a read observes nothing. After cleanup this
+/// Remove unused, infallible register reads. After cleanup this
 /// removes the reads of an idiom that ignores its operand (`xor eax, eax`),
 /// and promotion's entry reads where cleanup removed the paths that needed
 /// them; a read left behind would be a register input the function never had.
-pub(crate) fn drop_unused_reads(f: &mut Function) {
+pub(crate) fn drop_unused_reads(f: &mut Function, contract: MemoryContract) {
     let mut used = HashSet::new();
     let mut note = |operand: &Operand| {
         if let Operand::Value(id) = operand {
@@ -240,7 +244,8 @@ pub(crate) fn drop_unused_reads(f: &mut Function) {
         b.term.visit_operands(&mut note);
     }
     for b in &mut f.blocks {
-        b.insts.retain(|i| !matches!(i.op, Op::ReadReg(..)) || i.results.iter().any(|r| used.contains(&r.id)));
+        b.insts.retain(|i| !matches!(register_op(&i.op, contract), RegisterOp::Read(..))
+            || i.results.iter().any(|r| used.contains(&r.id)));
     }
 }
 
@@ -270,11 +275,13 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_term
         .map(|p| p.id)
         .collect();
     let mut candidate = 0u64;
-    let mut seeds = entry_live(f, contract, &incoming);
-    // Replay guards a status read at its original PC. Never speculate such
-    // a guard onto a path that does not consume the status.
-    if contract == MemoryContract::PreciseFaults { seeds.retain(|r| widths[r] != Width::B1); }
-    if !seeds.is_empty() && let Ok(seeded) = carried(f, contract, MAX_PROMOTED_ROWS, &seeds) {
+    // Executable replay may leave even general registers unbound. Never
+    // move a read to a path that need not execute it.
+    if contract == MemoryContract::Normal
+        && let seeds = entry_live(f, contract, &incoming)
+        && !seeds.is_empty()
+        && let Ok(seeded) = carried(f, contract, MAX_PROMOTED_ROWS, &seeds)
+    {
         let mut reads = Vec::with_capacity(seeds.len());
         for &r in &seeds {
             let id = loop {
@@ -322,10 +329,6 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_term
                     if let Some(cell) = cache.get(&r) {
                         aliases.insert(id, cell.value.clone());
                     } else {
-                        if contract == MemoryContract::PreciseFaults && width == Width::B1 {
-                            flush(&cache, &mut insts, |_| true);
-                            for cell in cache.values_mut() { cell.dirty = false; }
-                        }
                         cache.insert(
                             r,
                             Cell {

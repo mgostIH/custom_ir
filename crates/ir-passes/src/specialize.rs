@@ -93,6 +93,9 @@ pub struct Closed<'a> {
     /// read callbacks. Never include initial writable data here.
     pub immutable: Option<ReadOnlyImage<'a>>,
     pub inline_leaves: bool,
+    /// Integer and FP result banks checked for opaque values on each
+    /// machine return. Neither bank may hold opaque tokens at entry.
+    pub result_regs: [&'a [RegId]; 2],
 }
 
 struct Policy<'a, 'i, 'r> {
@@ -136,17 +139,12 @@ fn specialize_impl<'i>(
     let mut initial = State { image: !image.is_empty(), ..Default::default() };
     if let Some(sp) = policy.closed.stack_pointer { initial.regs.insert(sp, Fact::Frame(0)); }
     initial.regs.extend(bindings.iter().map(|(&reg, bits)| (reg, Fact::Constant(bits.clone()))));
-    let mut caller_input = false;
-    let mut caller_status_read = false;
-    if policy.closed.inline_leaves {
-        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-            caller_input |= matches!(inst.op, Op::ReadInput(..));
-            caller_status_read |= matches!(inst.op, Op::ReadReg(_, Width::B1));
-        }
-    }
+    let caller_copies = if policy.closed.inline_leaves {
+        leaf::copied_results(f, policy.closed.result_regs)
+    } else { Default::default() };
     let mut builder = Builder {
         input: f, source, image, policy, budget, steps,
-        caller_input, caller_status_read, leaf_visits: HashMap::new(),
+        caller_copies, leaf_visits: HashMap::new(),
         params: HashMap::with_capacity(f.params.len()),
         blocks: Vec::new(), provenance: Provenance::new(), pending: Vec::new(),
         general: vec![None; f.blocks.len()], variants: (0..f.blocks.len()).map(|_| Vec::new()).collect(),
@@ -249,8 +247,7 @@ struct Builder<'a, 'i, 'r> {
     policy: Policy<'a, 'i, 'r>,
     budget: Budget,
     steps: usize,
-    caller_input: bool,
-    caller_status_read: bool,
+    caller_copies: std::collections::BTreeSet<RegId>,
     leaf_visits: HashMap<(Address, BlockId), usize>,
     live: Vec<BTreeMap<ValueId, Width>>,
     params: HashMap<ValueId, Operand>,

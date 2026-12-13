@@ -22,6 +22,38 @@ pub(super) fn reserve_verification(f: &Function, steps: &mut usize) -> Option<()
     Some(())
 }
 
+/// Only register and memory reads can produce opaque tokens. A block
+/// parameter may carry one too. Check the caller as well: a leaf need
+/// not overwrite a result that is already opaque at the call site.
+pub(super) fn copied_results(f: &Function, results: [&[RegId]; 2]) -> std::collections::BTreeSet<RegId> {
+    let mut copies = std::collections::BTreeSet::new();
+    if results.iter().all(|bank| bank.is_empty()) { return copies; }
+    let mut sources = std::collections::HashSet::new();
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Op::WriteReg(reg, _) = inst.op && results.iter().any(|bank| bank.contains(&reg))
+            && let Operand::Value(id) = inst.args[0]
+        {
+            sources.insert(id);
+        }
+    }
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        if sources.is_empty() { return copies; }
+        if !matches!(inst.op, Op::ReadReg(..) | Op::ReadMem(_) | Op::Select) {
+            for binding in &inst.results { sources.remove(&binding.id); }
+        }
+    }
+    if !sources.is_empty() {
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let Op::WriteReg(reg, _) = inst.op && results.iter().any(|bank| bank.contains(&reg))
+                && let Operand::Value(id) = inst.args[0] && sources.contains(&id)
+            {
+                copies.insert(reg);
+            }
+        }
+    }
+    copies
+}
+
 #[derive(Default)]
 struct Tree {
     blocks: Vec<Block>,
@@ -113,13 +145,13 @@ impl Builder<'_, '_, '_> {
         term: &mut Term, forks: usize) -> Result<bool, String> {
         let Term::Call { continuation, .. } = term else { unreachable!() };
         let saved = (self.next, self.stats);
-        // Inputs belong to their machine frame. In addition, status validity
-        // is guarded at register reads *after* specialization. Don't forward
-        // an undefined caller bit across either erased boundary.
-        let splice = self.policy.closed.inline_leaves && !(self.caller_input && self.caller_status_read)
-            && !leaf.function.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i.op, Op::ReadInput(..)) || self.caller_input && matches!(i.op, Op::ReadReg(_, Width::B1))
-            });
+        // Inputs belong to their machine frame. Architectural status
+        // reads remain guarded even across a spliced boundary. A known
+        // register fact at this call rules out an earlier opaque copy.
+        let splice = self.policy.closed.inline_leaves
+            && self.caller_copies.iter().all(|reg| before.regs.contains_key(reg))
+            && !leaf.function.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::ReadInput(..)))
+            && copied_results(&leaf.function, self.policy.closed.result_regs).is_empty();
         let tree = self.trace(address, leaf, before, splice);
         let inline = splice && tree.as_ref().is_some_and(|tree| {
             tree.ops <= self.budget.max_ops - self.ops && tree.blocks.len() <= self.budget.max_blocks - self.stats.specialized_blocks

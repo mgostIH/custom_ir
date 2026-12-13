@@ -428,6 +428,7 @@ impl World<'_, '_, '_> {
     }
 
     fn enter_result(&self, d: Demand, block: BlockId, reg: RegId, work: &mut Work) -> Option<()> {
+        if work.exporting && d.possible_alias_write { return Some(()); }
         let call = &self.bodies[&d.owner].0.blocks[block.0 as usize];
         let Some(callee) = call.callee else { return work.stop(d, At::end(block), Blocker::ExternalBoundary) };
         let Some(&(body, row)) = self.bodies.get(&callee) else {
@@ -694,7 +695,7 @@ impl World<'_, '_, '_> {
         // A setter's entry-relative coordinate can still name a registry
         // cell through its active bindings. Keep the static policy there.
         let cell = self.registration_cell(&d);
-        let mode = if cell.is_some() { heap::ProbeMode::Strict } else { heap::ProbeMode::for_base(d.value.base) };
+        let mode = if cell.is_some() || work.exporting { heap::ProbeMode::Strict } else { heap::ProbeMode::for_base(d.value.base) };
         let mut pending = vec![(d.at, Kills::default(), BTreeSet::<[ir_core::ast::ValueId; 2]>::new())];
         let mut visited = BTreeSet::new();
         let mut fallback = None;
@@ -716,6 +717,10 @@ impl World<'_, '_, '_> {
             } else { None };
             for store in b.stores.iter().rev().filter(|s| s.index < at.index) {
                 if definition.is_some_and(|index| store.index <= index) { break; }
+                // Exported stamps carry no disjointness premise. A caller
+                // can pass the same object in distinct argument registers,
+                // or a callee can return an alias of a saved argument.
+                if work.exporting && body.disjoint_local(store, d.value.base) { continue; }
                 if matches!(d.value.base, Base::Result(..)) && store.address.is_none_or(|a| a.base != d.value.base) {
                     d.possible_alias_write = true;
                 }
@@ -739,7 +744,10 @@ impl World<'_, '_, '_> {
                     (a, b) if a == b => Some(address.offset),
                     _ => None,
                 };
-                let Some(delta) = delta else { continue };
+                let Some(delta) = delta else {
+                    if work.exporting { continue 'path; }
+                    continue;
+                };
                 if address.index.stride != 0 || d.value.index.stride != 0 {
                     // Carry per-path identical SSA indexed address kills across
                     // predecessor chains and CFG joins without strong-updating

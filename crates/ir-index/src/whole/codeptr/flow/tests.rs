@@ -1992,6 +1992,46 @@ fn identical_indexed_address_kills_only_its_own_previous_definition() -> Result<
 }
 
 #[test]
+fn exporting_a_stamp_requires_preservation_inside_the_exporter() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let mut stores = collected();
+    let site = Site::Inst(BlockId(0), 1);
+    stores.facts.table_stores.push((site, 0x4000));
+    stores.facts.table_store_offsets.push((site, 0));
+    let items = BTreeMap::from([(at(2), stores)]);
+    let loader = leaf::LeafVtables { word: &|slot| (slot == 0x4000).then_some(at(2)), leaf_end: &|_| None };
+    let runs = leaf::Runs::recover(loader, &items, &|_| true, &|_| Default::default(), None);
+    for (wrapper, overwrite, expected) in [
+        (true, "", true),
+        (true, "write_mem[bv64, le, align=1] %p, 0x5000:bv64", false),
+        (false, "%q: bv64 = read_reg[2, bv64]\nwrite_mem[bv64, le, align=1] %q, 0:bv64", false),
+        (false, "%q: bv64 = add %p, 8:bv64\nwrite_mem[bv64, le, align=1] %q, 0:bv64", true),
+    ] {
+        let maker = "write_mem[bv64, le, align=1] %p, 0x4000:bv64";
+        let (install, result) = if wrapper {
+            ("call 0:bv32, 2:bv64, after\nafter:\n%saved: bv64 = read_reg[0, bv64]", "%saved")
+        } else { (maker, "%p") };
+        let catalog = [
+            local(at(1), &format!("%p: bv64 = read_reg[1, bv64]
+                {install}
+                {overwrite}
+                write_reg[0, bv64] {result}
+                ret"), &image)?,
+            local(at(2), &format!("%p: bv64 = read_reg[1, bv64]
+                {maker}
+                write_reg[0, bv64] %p
+                ret"), &image)?,
+        ];
+        let world = test_world(&catalog, &image, &runs.tables);
+        let mut budget = MAX_IMAGE_WORK;
+        let stamps = world.stamps(at(1), world.bodies[&at(1)].0, &mut budget).expect("bounded");
+        assert_eq!(stamps.iter().any(|s| s.returned && s.table == 0x4000), expected, "{overwrite}");
+        if !expected { assert!(stamps.is_empty(), "{stamps:?}"); }
+    }
+    Ok(())
+}
+
+#[test]
 fn linked_return_may_alias_argument_overwritten_before_dereference() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let prefixes = BTreeMap::new();

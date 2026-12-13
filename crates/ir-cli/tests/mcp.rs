@@ -1640,6 +1640,32 @@ fn assert_tool_bytes(tool: &Value, cli: &str) {
 }
 
 #[test]
+fn specialization_respects_truncated_elf_symbols_at_roots_and_leaves() {
+    let dir = TempDir::new();
+    let path = dir.join("short.elf");
+    let mut bytes = eval_elf::image();
+    // consume has st_size = 1. Its first instruction now needs two bytes.
+    bytes[0x1140..0x1143].copy_from_slice(&[0x31,0xc0,0xc3]);
+    bytes[0x1370..0x1376].copy_from_slice(&[0xe8,0xcb,0xfd,0xff,0xff,0xc3]);
+    fs::write(&path, bytes).expect("short ELF fixture");
+    let elf = path_text(&path);
+    let mut client = Client::start(&["--elf", elf]);
+    client.initialize("2025-11-25");
+    let native = eval_elf::invoke(&["eval","--elf",elf,"--entry","0x401140","--format","json"]);
+    assert!(!native.status.success() || serde_json::from_slice::<Value>(&native.stdout).expect("eval")["verdict"]["kind"] != "Returned");
+    let root = eval_elf::invoke(&["inspect","--elf",elf,"--function","consume","--specialize","--format","ir"]);
+    assert!(!root.status.success(), "{}", String::from_utf8_lossy(&root.stdout));
+    client.tool("specialize_function", json!({"target":"consume","format":"ir"}), true);
+    let cli = cli_output(&["inspect","--elf",elf,"--entry","0x401370","--specialize",
+        "--closed-image","--inline-leaves","--format","ir"]);
+    assert!(cli.contains("summarized_calls=0") && cli.contains("    call "), "{cli}");
+    let tool = client.tool("specialize_function", json!({"target":"0x401370","format":"ir",
+        "closed_image":true,"inline_leaves":true}), false);
+    assert_tool_bytes(&tool, &cli);
+    client.finish();
+}
+
+#[test]
 fn slice_and_specialize_match_cli_without_reopening_the_image() {
     let dir = TempDir::new();
     let elf_path = dir.join("guest.elf");

@@ -131,7 +131,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 }), resources: resources_opt,
             }, |root, at| {
                 if options.specialize.enabled() {
-                    executable::admitted_decode(|len| image.overlaps_unverified_bytes(at.pc, len), || image.decode(at, None, &lifter))
+                    executable::admitted_elf_decode(image, root, at, &lifter)
                 } else if scoped { executable::elf_decode(image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
             }, true, false, audit)

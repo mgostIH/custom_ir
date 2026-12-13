@@ -132,6 +132,10 @@ fn synthetic_elf(scratch: &Scratch, code: &[u8], data: &[(usize, u64)]) -> std::
     let path = scratch.0.join("fixture.elf");
     let mut bytes = image();
     bytes[0x1370..0x1370 + code.len()].copy_from_slice(code);
+    // Replace the fixture's original symbol extent along with its code.
+    let symbol = bytes[0x3600..0x3900].as_chunks_mut::<24>().0.iter_mut()
+        .find(|sym| sym[8..16] == 0x401370u64.to_le_bytes()).expect("fixture symbol");
+    symbol[16..].copy_from_slice(&(code.len() as u64).to_le_bytes());
     for &(offset, value) in data { bytes[offset..offset+8].copy_from_slice(&value.to_le_bytes()); }
     fs::write(&path, bytes)?;
     Ok(path)
@@ -289,10 +293,15 @@ fn raw_project_selects_single_root_and_escapes_ir_header() -> Result<(), Box<dyn
 #[test]
 fn specialization_lifts_local_switch_cases_with_function_symbols() -> Result<(), Box<dyn std::error::Error>> {
     let scratch = fixture("symbol-switch")?;
-    let path = synthetic_elf(&scratch, &[0x83,0xff,1,0x77,9,0x89,0xff,0xff,0x24,0xfd,0x40,0x20,0x40,0,0xc3],
-        &[(0x2040,0x401140),(0x2048,0x401180)])?;
+    // An unsized root may jump to local cases that also have symbols.
+    let path = scratch.0.join("fixture.elf");
+    let mut bytes = image();
+    bytes[0x1390..0x139f].copy_from_slice(&[0x83,0xff,1,0x77,9,0x89,0xff,0xff,0x24,0xfd,0x40,0x20,0x40,0,0xc3]);
+    bytes[0x2040..0x2048].copy_from_slice(&0x401140u64.to_le_bytes());
+    bytes[0x2048..0x2050].copy_from_slice(&0x401180u64.to_le_bytes());
+    fs::write(&path, bytes)?;
     let text = String::from_utf8(stdout(&["inspect","--elf",path.to_str().ok_or("ELF path")?,
-        "--entry","401370","--specialize","rdi=1","--format","ir"]))?;
+        "--entry","401390","--specialize","rdi=1","--format","ir"]))?;
     let f = ir_core::text::parse(&text)?;
     ir_core::verify::verify(&f)?;
     assert!(text.contains("write_reg[0, bv64] 1:bv64"), "{text}");

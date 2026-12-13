@@ -19,6 +19,13 @@ pub struct DispatchTable {
     pub targets: Vec<Pc>,
 }
 
+/// Geometry available to targeted reads without opening the table record.
+pub(crate) fn slot_index(offset: i64, bits: u16) -> Option<usize> {
+    let offset = usize::try_from(offset).ok()?;
+    let step = match bits { 32 => 4, 64 => 8, _ => return None };
+    (offset.is_multiple_of(step) && offset / step < MAX_WORDS).then_some(offset / step)
+}
+
 impl DispatchTable {
     pub(crate) fn geometry(&self) -> Option<(u64, u64)> {
         let step = match self.bits { 32 => 4, 64 => 8, _ => return None };
@@ -48,10 +55,7 @@ impl DispatchTable {
     }
 
     pub(crate) fn slot(&self, offset: i64) -> Option<Pc> {
-        let offset = usize::try_from(offset).ok()?;
-        let step = usize::from(self.bits / 8);
-        if step == 0 || !offset.is_multiple_of(step) { return None; }
-        self.targets.get(offset / step).copied()
+        self.targets.get(slot_index(offset, self.bits)?).copied()
     }
 }
 

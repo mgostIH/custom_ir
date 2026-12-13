@@ -2071,15 +2071,32 @@ impl FunctionSummary {
         // Enforce all row-local witness constraints on that path too.
         for site in function.indirect_sites.iter().flatten() {
             let evidence = &site.evidence;
-            let placed = |addresses: &[u64]| header.semantic_contract.linked_exports.iter().any(|lib| {
-                let p = lib.placement;
-                addresses.iter().all(|pc| pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start))
-            });
+            let placed = |table: u64, addresses: &[u64]| {
+                let Some(slot) = evidence.slot else { return false };
+                let width = query::register_model(header).map(|(_, abi)| abi.pointer_width.bits());
+                // For an unknown ABI require at least one supported layout;
+                // full archive validation checks the actual table and word.
+                [32, 64].into_iter().any(|bits| {
+                    if width.is_some_and(|w| w != bits) || dispatch::slot_index(slot.offset, bits).is_none() {
+                        return false;
+                    }
+                    let step = u64::from(bits / 8);
+                    let Some(last) = table.checked_add_signed(slot.offset).and_then(|at| at.checked_add(step - 1)) else {
+                        return false;
+                    };
+                    table.is_multiple_of(step) && header.semantic_contract.linked_exports.iter().any(|lib| {
+                        let p = lib.placement;
+                        let inside = |pc: u64| pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start);
+                        inside(table) && inside(last) && addresses.iter().copied().all(inside)
+                            && site.targets.iter().any(|target| inside(target.1))
+                    })
+                })
+            };
             if !evidence.linked_exports.is_empty() && (site.completeness != Completeness::Corroborated
-                || !evidence.conditions.linked_library || evidence.slot.is_none() || evidence.linked_exports.len() > 16
+                || !evidence.conditions.linked_library || evidence.linked_exports.len() > 16
                 || evidence.linked_exports.iter().any(|e| {
                     let stamp = e.stamp;
-                    !placed(&[stamp.table, e.entry.1, stamp.writer.1, stamp.store.1])
+                    !placed(stamp.table, &[e.entry.1, stamp.writer.1, stamp.store.1])
                         || !(0..=65535).contains(&stamp.offset)
                         || stamp.stack_frame && !evidence.conditions.stack_frame
                         || stamp.open_call_preservation && !evidence.conditions.open_call_preservation
@@ -2087,9 +2104,9 @@ impl FunctionSummary {
                 return Err(format!("invalid linked export witness in {}", function.entry));
             }
             if let Some(table) = evidence.linked_table
-                && (!placed(&[table]) || !evidence.conditions.linked_library || site.origin != SiteOrigin::TableRun
+                && (!placed(table, &[]) || !evidence.conditions.linked_library || site.origin != SiteOrigin::TableRun
                     || site.completeness != Completeness::Corroborated || !evidence.writers.is_empty()
-                    || evidence.slot.is_none() || site.targets.len() != 1) {
+                    || site.targets.len() != 1) {
                 return Err(format!("invalid linked dispatch evidence in {}", function.entry));
             }
         }

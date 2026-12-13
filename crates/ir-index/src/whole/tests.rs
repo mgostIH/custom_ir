@@ -291,11 +291,57 @@ fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
         BuildOptions { reusable: Some("test"), exports: Some(&exports), ..Default::default() }, root)?;
     let record = &mut products.components[0];
     record.validate()?;
+    record.members[0].row.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
+        returned: false, register: 0, offset: 0, table: 0x4000, writer: GETTER.into(),
+        store: GETTER.into(), stack_frame: false, open_call_preservation: false,
+    });
+    assert!(record.validate().expect_err("post-join receiver").contains("post-join receiver stamps"));
+    record.members[0].row.receiver_stamps.clear();
     let summary = record.members[0].export.as_mut().expect("exported getter");
     summary.flow = Some(Box::new(ir_analysis::codeptr::flow::ExportFlow {
         entry: GETTER.into(), stamps: Vec::new(), extents: Vec::new(),
     }));
     assert!(record.validate().expect_err("post-join cache entry").contains("post-join export flow"));
+    Ok(())
+}
+
+#[test]
+fn writable_only_image_recovers_a_singleton_copy() -> Result<(), String> {
+    let abi = &arch_x86::WIN64;
+    let at = |pc| Address { context: arch_x86::LONG, pc };
+    let entries = [0x100, 0x200, 0x300].map(|pc| (at(pc), format!("f{pc}"))).into();
+    let source = 0x200u64.to_le_bytes();
+    let initial_data = [(0x4000, &[0; 8][..]), (0x5000, source.as_slice())];
+    let options = BuildOptions { initial_data: &initial_data, all_image_roots: Some(true), ..Default::default() };
+    let (rows, _) = build_once(&entries, abi, &[], Limits::default(), options, cache::Cache::new(options.cache),
+        None, false, None, None, |entry| {
+            let instructions = match entry.pc {
+                0x100 => "%t: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64
+                          call 0:bv32, %t, done
+                        done: ret",
+                0x200 => "ret",
+                0x300 => "%t: bv64 = read_mem[bv64, le, align=1] 0x5000:bv64
+                          write_mem[bv64, le, align=1] 0x4000:bv64, %t
+                          ret",
+                _ => return Err("unexpected entry".into()),
+            };
+            let f = parse(&format!("fn @body() -> () {{ entry: {instructions} }}"))?;
+            let mut source = Provenance::new();
+            for (i, block) in f.blocks.iter().enumerate() {
+                let id = BlockId(i as u32);
+                let bundle: Arc<[SourceInst]> = Arc::from([SourceInst { address: entry, bytes: Box::new([0]) }]);
+                source.insert(Site::Term(id), bundle.clone());
+                for j in 0..block.insts.len() { source.insert(Site::Inst(id, j), bundle.clone()); }
+            }
+            let mut found = Discovery::default();
+            found.functions.insert(entry, f);
+            found.provenance.insert(entry, source);
+            Ok(found)
+        })?;
+    let site = &rows[0].indirect_sites.as_ref().expect("indirect inventory")[0];
+    assert_eq!(site.completeness, crate::Completeness::Corroborated);
+    assert_eq!(site.targets, [crate::Pc(0, 0x200)]);
+    assert_eq!(site.evidence.writers[0].function, crate::Pc(0, 0x300));
     Ok(())
 }
 

@@ -25,8 +25,8 @@ pub fn canonicalize(l0: &Function) -> Result<Function, String> {
     canonicalize_with_contract(l0, MemoryContract::Normal)
 }
 
-/// Canonical L1: promoted registers, cleanup, then no register read that
-/// nothing uses (including promotion's entry reads).
+/// Canonical L1: promoted registers, cleanup, then removal of unused
+/// register reads that cannot fault under the selected contract.
 pub fn canonicalize_with_contract(
     l0: &Function,
     contract: MemoryContract,
@@ -35,7 +35,7 @@ pub fn canonicalize_with_contract(
     let mut l1 = l0.clone();
     promote::registers(&mut l1, contract, false)?;
     simplify::simplify(&mut l1)?;
-    promote::drop_unused_reads(&mut l1);
+    promote::drop_unused_reads(&mut l1, contract);
     verify(&l1)?;
     Ok(l1)
 }
@@ -49,7 +49,7 @@ pub fn optimize_with_contract(l0: &Function, contract: MemoryContract) -> Result
     let mut l1 = canonicalize_with_contract(l0, contract)?;
     saturate::saturate(&mut l1)?;
     simplify::simplify(&mut l1)?;
-    promote::drop_unused_reads(&mut l1);
+    promote::drop_unused_reads(&mut l1, contract);
     verify(&l1)?;
     Ok(l1)
 }

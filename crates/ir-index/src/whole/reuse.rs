@@ -175,6 +175,9 @@ impl SccRecord {
             code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
         }
         for member in &self.members {
+            if !member.row.receiver_stamps.is_empty() {
+                return Err(format!("post-join receiver stamps in component {}", self.digest));
+            }
             member.row.validate_out_writes()?;
             member.row.validate_refs()?;
             member.row.validate_input_observations(conservative)?;

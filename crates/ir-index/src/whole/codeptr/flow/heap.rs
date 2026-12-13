@@ -293,17 +293,19 @@ impl World<'_, '_, '_> {
                 WriteRoot::Unknown if mode == ProbeMode::Conditional => continue,
                 WriteRoot::Unknown => return Some(Probe::Conflict),
                 WriteRoot::Static => {
+                    if work.exporting && !matches!(base, Base::Static(_)) { return Some(Probe::Conflict); }
                     if !matches!(base, Base::Static(_)) { continue; }
                     (Base::Static(demand.start as u64), 0, Default::default(), None)
                 }
                 WriteRoot::Entry(reg) => {
                     let Some(arg) = call.argument(reg) else {
-                        if mode == ProbeMode::Strict { return Some(Probe::Conflict); }
+                        if work.exporting || mode == ProbeMode::Strict { return Some(Probe::Conflict); }
                         continue;
                     };
                     let (origin, bound) = match (base, arg.base) {
                         (Base::Static(_), Base::Static(other)) => (i128::from(other), Some(other)),
                         (a, b) if a == b => (i128::from(arg.offset), None),
+                        _ if work.exporting => return Some(Probe::Conflict),
                         (_, Base::Load(_) | Base::Result(..)) if mode == ProbeMode::Strict => return Some(Probe::Conflict),
                         _ => continue,
                     };

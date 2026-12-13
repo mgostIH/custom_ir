@@ -114,7 +114,8 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
     let address = |pc| u64::from_str_radix(pc, 16).map(|pc| Address { pc, ..entry }).map_err(|_| "invalid site PC");
     for line in text.lines() {
         if let Some((kind, line)) = line.strip_prefix("// ").and_then(|s| s.split_once("-site bb"))
-            && kind != "call"
+            && matches!(kind, "mem" | "input" | "fp" | "device" | "barrier" | "trap" | "reg" | "havoc"
+                | "indirect" | "branch" | "return")
         {
             let (location, pc) = line.split_once(" 0x").ok_or("invalid diagnostic site metadata")?;
             let (block, index) = location.split_once(':').map_or((location, None), |(b, n)| (b, Some(n)));

@@ -32,6 +32,9 @@ pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> (usize,
             if spend(steps, 1 + inst.args.len()).is_none() { return (forwarded, true); }
             for arg in &mut inst.args { scope.substitute(arg); }
             match inst.op {
+                // Replay consumes the guarded architectural value, not a
+                // preceding write's possibly undefined SSA carrier.
+                Op::ReadReg(_, Width::B1) => (),
                 Op::ReadReg(reg, width) => {
                     let id = inst.results[0].id;
                     if let Some(value) = trace.regs.get(&reg) { scope.vars.insert(id, value.clone()); }

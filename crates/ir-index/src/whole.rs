@@ -1549,7 +1549,8 @@ fn build_once(
     // image. Don't fall back to the unscoped field join for its BSS.
     let initial_data = (!initial_data.is_empty() || all_image_roots.is_some()).then_some(&initial_data);
     let all_image_roots = all_image_roots == Some(true);
-    let image = (!immutable.is_empty()).then_some(&immutable);
+    // The registry needs every body, even in a writable-only image.
+    let image = (!immutable.is_empty() || all_image_roots).then_some(&immutable);
     let mut peaks=memory::Tracker::new(sample_memory);
     peaks.sample("image_loaded",None,0);
     let guarded = specialization::RegisterContext { abi, image };
@@ -2625,8 +2626,7 @@ fn build_once(
         }
     };
     let mut joined = codeptr::join(&collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables, initial_data);
-    if image.is_some() || all_image_roots {
-        let image = &immutable;
+    if let Some(image) = image {
         let transport = codeptr::flow::Transport { all_image_roots, imports: linked, sources: linked_sources, tables: Some(linked_tables),
             products: products.as_deref_mut().filter(|_| exports.is_some()) };
         codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, leaf_vtables, &marked, transport);

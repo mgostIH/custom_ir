@@ -103,7 +103,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     let mut residual = if query.closed_image {
         let immutable = ReadOnlyImage::new(image.readonly)?;
         let closed = specialize::Closed { stack_pointer: Some(abi.stack_pointer), immutable: Some(immutable),
-            inline_leaves: query.inline_leaves };
+            inline_leaves: query.inline_leaves, result_regs: [abi.results, abi.fp_results] };
         specialize::specialize_closed(f, source, &bindings, &readonly, budget, closed, resolve)?
     } else {
         specialize::specialize(f, source, &bindings, &readonly, memory, budget)?

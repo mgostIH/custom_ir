@@ -103,6 +103,12 @@ pub(crate) fn elf_decode(
     image.decode(at, end, lifter)
 }
 
+pub(super) fn admitted_elf_decode(
+    image: &elf::Executable, root: Address, at: Address, lifter: &dyn Lifter,
+) -> Result<Option<Lifted>, String> {
+    admitted_decode(|len| image.overlaps_unverified_bytes(at.pc, len), || elf_decode(image, root, at, lifter))
+}
+
 // Specialization replays machine instructions, not analysis-only thunk redirects.
 pub(super) fn admitted_decode(
     overlaps: impl Fn(usize) -> bool, decode: impl FnOnce() -> Result<Option<Lifted>, String>,
@@ -341,7 +347,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 local_tables: Some(local_tables),
             }, |root, at| {
                 if specializing {
-                    admitted_decode(|len| image.overlaps_unverified_bytes(at.pc, len), || image.decode(at, None, &lifter))
+                    admitted_elf_decode(&image, root, at, &lifter)
                 } else if scoped { elf_decode(&image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
             })
