@@ -106,8 +106,9 @@ window are not ordinary bytes. `from_rom` requires matched backing bytes.
 Use `--export-ir FILE` for a single parseable function. `check --format json`
 reports path observations, not whole-function equivalence. Its `receipt_applications`,
 `guards` and `retained_calls` distinguish replacing a call from proving its guard.
-`--bounds return:r0` selects a unique explicit or frame-proved exit; choose `bbN`
-when exits are ambiguous. For O32 use `check --n64 ROM --entry ADDR`;
+`--bounds return:r0` joins all explicit or frame-proved semantic return exits
+(never falling back to a literal `return:` block label); choose `bbN` to
+inspect one specific exit. For O32 use `check --n64 ROM --entry ADDR`;
 quote operands such as `'return:$v0'` in the shell. Load checks keep their trap branches.
 
 `custom-ir check --require-reachable` requires a replayed site witness in
@@ -133,8 +134,11 @@ hides a frame; `[SP-BYTES, SP+8)` must be nonwrapping, disjoint from both
 immutable images and, for binaries, within one canonical half. Use
 `--left-table` or `--right-table` for explicit immutable bytes.
 See `help compare` for premises.
-`Equivalent` requires complete paths or lockstep induction. `Divergent` includes
-one input and two concrete replays. Incomplete checks return `Unknown` (exit 2).
+`Equivalent` requires complete paths (optionally after bounded loop
+specialization and explicit `--zero-extend REG:BITS` entry premises enforced in
+both SAT and replay) or lockstep induction. `Divergent` includes
+one input and two concrete replays (printed with architectural register names
+and hex values alongside exact JSON fields). Incomplete checks return `Unknown` (exit 2).
 `--assert`, `--bounds` and `--reach` instead run independent `check` queries.
 This byte-RAM host requires aligned, nonwrapping accesses but does not check
 48-bit canonical addresses for memory or near targets. Stores skip immutable
@@ -831,6 +835,8 @@ their regeneration commands.
 
 ## Further reading
 
+- [Round 34 report](REPORT.md#round-34-freeze-and-live-certification) and [measurements](PROFILE.md#36--round-34): V21/QIDX v6, `sat-smt` modular affine & prepared families, symbolic stack specialization + Probe-then-Prove, rolled-vs-unrolled `compare`, cross-DLL flow, bounded extents, and singleton global write accounting
+- [Round 33 report](REPORT.md#round-33-freeze-and-live-certification) and [measurements](PROFILE.md#35--round-33): object-lifetime heap flow, tactic engine, polyvariant specialization, and `compare`
 - [Round 29 report](REPORT.md#round-29-freeze-and-live-certification) and [measurements](PROFILE.md#31-round-29-certification-scaling-reuse-ab-and-kuna-comparison): L1 workbench, FSM learning, slicing, specialization, and CLI/MCP parity
 - [Round 30 report](REPORT.md#round-30-freeze-and-live-certification) and [measurements](PROFILE.md#32--round-30): V20/QIDX v5, compact pseudocode, proof and replay surfaces, and certification
 - [Round 23 report](REPORT.md#round-23-linked-dispatch-scoped-receipts-realigned-frames--seekable-queries--freeze-3742ce84dc58): V17 linked dispatch evidence, strict Win64 leaf roots, scoped receipts, dynamically realigned frames and seekable queries

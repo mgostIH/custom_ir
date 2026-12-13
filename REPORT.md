@@ -9,6 +9,59 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 34 freeze and live certification
+
+Frozen Rust commit on `master`: `b4a48761ef7334c942d5d760afb19f70818ffdec`.
+Release `custom-ir` SHA-256:
+`4e9dea58a7ee7dcfdda5e83299b6c39904dc3069a8cdeb5b11d8f10d481af74b`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`).
+Clean single-version cutover to **Schema V21** (`CURRENT_SCHEMA_VERSION = 21`)
+and **QIDX v6** (zero legacy V20 shims).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round34-b4a48761ef-evidence.tar.gz`
+(5,332,078 bytes; SHA-256
+`b824c6590662518309f5827d562ba36fdb5c7ab95724b07abf666d2294034b5c`).
+Fresh extraction passed `sha256sum --quiet -c contents.sha256` (exit 0):
+14 regular files (all 11 approved non-PE indexes, `cert_summary.md`,
+`r34_evaluation_summary.md`, and `contents.sha256`), 0 forbidden members,
+0 commercial PE indexes, and 0 guest magic headers. See
+[PROFILE §36](PROFILE.md#36--round-34) for full measurement tables.
+
+### Implementation summary (4 architectural pillars, V21 + QIDX v6)
+
+- **Pillar 1 — Demand-driven `../sat_solver` (`sat-smt`) co-design (`ee0e68e..654294b`, `f01ead3`, `af7905f`, `dc69b25`):**
+  - Added bounded word-level modular $\mathbb{Z}/2^w\mathbb{Z}$ ring/affine equality reasoning (`sat-smt/src/affine.rs`) handling carries, complementary masks, low-slice shifts, distributive products, and 2-adic divisibility contradictions before bit-blasting, strictly separated from eager DRAT CNF generation.
+  - Added prepared incremental assertion families (`Solver::begin_family()` / `end_family()`), caching prepared roots, substitutions, post-cancellation affine anchors, and blasted base CDCL literals; wired into `ir-sat/src/symabs.rs`.
+  - Hardened backend soundness and budgets: excluded internal array extensionality, recovery, and FP NaN backing choices from public `Model::assigned()`, public `Term` traversal, and public `Program` evaluator inputs; made array blasting transactional with sticky lifetime gate exhaustion; included engine init/retirement ticks and sibling new-gate budgeting; enforced cumulative `max_ticks` in DRAT mode before publishing verdicts.
+  - **Measured 12-workload release-IR benchmark (median of 11):** `8/12 → 12/12` solved; 4 previously tick-limited 64-bit MBA/offset/product queries dropped from `429–997 µs (Unknown)` to `7.1–13.7 µs`; guarded `symabs` bounds improved `874 → 459 µs` (`1.9×`); on `ir-fuzz` 128-bit `sdiv` (`case=51`), `symabs::tighten` solved completely in `74.3M` ticks vs. Round 33's `200M` timeout (`2.7×` faster).
+- **Pillar 2 — Symbolic stack specialization & sound Probe-then-Prove (`eb415cd`, `6c56a64`, `c0a5967`, `43a909c`, `b1c89c2`, `9bd42e2`):**
+  - Implemented symbolic `entry_rsp + const` private-stack byte forwarding, zero-argument automatic state/VPC discovery, trap-preserving immutable `.rodata` (`eval_readonly()`) load pruning, opt-in verified leaf-handler inlining with blanket forward may-opaque taint safety, `PreciseFaults` observation preservation across lifting modes, and typed diagnostic PC round-tripping in text residuals.
+  - Implemented budgeted 64-point Probe-then-Prove algebraic/MBA simplifier (`crates/ir-sat/src/probe.rs`), strictly gated on formal `sat-smt` UNSAT proofs while preserving live register writes and x86 undefined-status validity.
+  - **Live results:** `obf_easy` `mba_add` (`76 → 55`, 1 UNSAT 4.2 ms), `mba_sub` (`125 → 63`, 1 UNSAT 4.1 ms), `mba_xor` (`46 → 32`), nested masked address → `base - 8` (3 UNSAT 4.6 ms), sparse point triggers cleanly rejected (`2` & `4` SAT counterexamples, 0 false rewrites); `obf_medium::cff_checksum_transform` zero-arg (`6 → 4` branches, `5,578 → 1,375` steps, 14 immutable reads pruned); `obf_hard::vm_exec` ptr+len only under sound partial-RELRO mutability (`12,216 → 5,203` / `4,960` explicit `rsp` for len 35; `18,915 → 8,122` / `7,879` explicit `rsp` for len 55); `63/63` native vs. `eval --ir` matches including 9 faults, `40/40` CLI == MCP byte parity.
+- **Pillar 3 — Cross-pillar composition & Round 33 lab ergonomics (`159a40e`, `6c56a64`):**
+  - Composed bounded specialization inside `custom-ir compare` with explicit `--zero-extend` entry premises enforced in both SAT and concrete replay: GCC `-O0` rolled vs. Clang `-O2` unrolled 8-iteration `crc_step` proved `Equivalent` (19 residual blocks), while without `--zero-extend rsi:8` replay soundly caught Clang's 32-bit read divergence at `rdi=0x100, rsi=0x100`; mutated `crc_step` proved `Divergent` with readable hex witnesses (`rdi = 0xb8832100, rsi = 0x80` → `rax = 0xed000001` vs. `0xed000000`).
+  - Pure semantic multi-return `check --bounds return:REG` (zero literal `return:` label fallback): `sqlite3_strnicmp` and `c_sys_medium::buf_digest` both proved `[0, 0xffffffff]` with SAT-backed `--require-reachable` witnesses in 1 SAT call each.
+  - Sound `pseudo` readability polish (`- 0x8`, `bv64 *entry_rdi = ...`, `--pseudo-strict` byte-identical, `149` pseudo tests) and unified MCP schemas (`isError: true` on `Outcome::Refuted`, flat/grouped mutual-exclusion constraints, 100% CLI == MCP parity).
+- **Pillar 4 — Schema V21 / QIDX v6, cross-DLL value-flow, bounded extents & singleton registries (`2e80628`, `64e403a`, `c0a5967`, `479b5f2`, `43a909c`, `b1c89c2`, `9bd42e2`):**
+  - Implemented bounded callee pointer-access extent summaries (`ir-analysis/src/codeptr/flow/extent.rs`), cross-DLL `--link` dispatch-stamp transport with relocation-checked prefix validation and explicit alias/nested-writer vetoes, whole-image singleton global write accounting with fail-closed abstention and runtime-override disclosure, strict QIDX row & in-memory SCC ABI/width validation, and evidence-backed observed object-layout views in `query` / `why` (CLI == MCP).
+  - **Honest live census after full soundness auditing:** `GeometryDash.linked` cold `-1.9%` wall (`50.69s → 49.75s`), `-4.2%` RSS (`3.56 → 3.41 GiB`), `flow_sites` `5,197 → 5,209` (`+12` net verified cross-DLL singletons with explicit `open_call_preservation` + `linked_library` disclosure, `0` Exhaustive changes). Whole-image singleton write accounting honestly reopened `846` previously-corroborated ordinary field joins (`841` in `sqlite3.alone`, `3` in `fmod.alone`, `1` in `libcocos2d.alone`, `1` in `rust_hard`) where runtime writes lacked complete accounting, and empirically identified **allocator/factory freshness certificates** as the exact Round 35 primitive needed to soundly unlock the remaining `~4,100` cross-DLL factory sites across intervening calls (`96.45%` of caller-vetoed sites) and nested writers (`1,006` exporter-vetoed sites).
+
+### Certification gates (quiet host, `MemoryMax=32G`, `MemorySwapMax=0`, exit 0, total `1,435.39 s`)
+
+- `../sat_solver`: Clippy (`-D warnings`) clean; workspace tests (incl. DRAT): **412 passed, 0 failed, 7 ignored**; `tools/check_solver_pin.sh`: exit `0`.
+- `custom_ir`: Locked Clippy (`--all-targets -- -D warnings`): `0` diagnostics; full unfiltered `cargo test --locked --workspace`: **2,434 passed, 0 failed, 34 ignored**.
+- Lean 4 proofs (`ir-lean -- --ignored`): **17/17 passed**, `lean_escapes = 0`.
+- Native x86 differential: **1/1 passed** (`0` mismatches).
+- Release fuzz (`IR_FUZZ_CASES=256 IR_FUZZ_SEED=0xdee95eed`): **44 passed, 0 failed, 2 ignored**.
+- Extended `codeptr` (100/100 × 3 seeds) and `slot_join` (1/1 × 3 seeds `0x1`, `0x5eed2121`, `0xdee95eed`): all passed.
+- Targeted suites (`emerald_receipt` 3/3, `x86_benchmarks` 3/3, targeted `ir-cli` 126/126, targeted `ir-sat` 33/33, `trace_adapters` unittest OK): all passed.
+- Hygiene: `0` Lean escapes, `0` new `unsafe` outside `crates/ir-cranelift/`, `0` new external crate dependencies.
+- Scaling determinism: **39/39** `j1 == j4 == j12` byte-identical; synthetics: **7/7** `j1 == j12` byte-identical (`14/14` zero failures); cold/warm SCC reuse: **8/8** byte-identical, **0 warm misses**, `reuse_fallback: false` (`41,679` reused SCCs).
+- Trace audits: `c_sys_medium` (`matched_corroborated=6, discrepancies=0`), `cpp_hard` (`newly_witnessed_open=4, discrepancies=0`).
+
 ## Round 33 freeze and live certification
 
 Frozen Rust commit on `master`: `0f5e5b29d327c10cdc104e78773c6a12118e6d58`.
