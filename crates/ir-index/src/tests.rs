@@ -915,7 +915,7 @@ fn selector_breakdown_keeps_abi_arguments_and_ranks_scalar_selectors_first() -> 
 #[test]
 fn only_the_current_schema_reads() -> Result<(), String> {
     let v19 = r#"{"kind":"header","version":19,"header":{"sha1":"0123456789abcdef0123456789abcdef01234567","isa":"gba","abi":"aapcs","view":"canonical","contracts":[]},"annotations":{}}"#;
-    assert_eq!(Index::read(format!("{v19}\n").as_bytes()).expect_err("V19 header"), "unsupported index version 19 (expected 21)");
+    assert_eq!(Index::read(format!("{v19}\n").as_bytes()).expect_err("V19 header"), "unsupported index version 19 (expected 22)");
     let current = wire(&make_index());
     let text = std::str::from_utf8(&current).expect("UTF-8 index records");
     let version = format!("\"version\":{CURRENT_SCHEMA_VERSION}");
@@ -2602,5 +2602,42 @@ fn out_writes_require_a_valid_postcondition() -> Result<(), String> {
     index.functions[0].out_writes.pop();
     index.functions[0].effects.unknown_write = true;
     assert!(index.write(Vec::new()).expect_err("open write footprint").contains("requires a closed write footprint"));
+    Ok(())
+}
+
+#[test]
+fn local_fresh_witness_requires_one_sourced_matching_writer_and_an_aligned_slot() -> Result<(), String> {
+    let mut header = make_index().header;
+    let allocator = Pc(1, 0x200);
+    header.semantic_contract.declared.push(EntryIdentity { entry: allocator, sha1: "ff".repeat(20) });
+    header.semantic_contract.allocators.push((allocator, ir_analysis::project::Allocation::Allocate {
+        bytes: 0, count: None, result: 0, nullable: true, zeroed: false, exclusive: true }));
+    let mut caller = function(Pc(1, 0x100), "dispatch", vec![]);
+    caller.declared = true;
+    let conditions = CodePtrConditions { declared_body: true, fresh_unaliased: true, ..Default::default() };
+    let writer = FieldWriter { function: caller.entry, source: Some(caller.entry), block: 0, instruction: 0, base: 0x3000,
+        stride: 0, count: Some(1), target: Pc(1, 0x300), parameter: None, conditions };
+    caller.indirect_sites = Some(vec![IndirectRecord {
+        block: Some(0), source: Some(caller.entry), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
+        completeness: Completeness::Corroborated, location: None, reason: Some("fresh_object_declared_contract".into()),
+        targets: vec![writer.target], evidence: IndirectEvidence { conditions, writers: vec![writer],
+            slot: Some(DispatchSlot { offset: 0, vptr: Some(0) }),
+            fresh: Some(ir_analysis::memory::Freshness { allocator, bits: 32, register: 0, min_bytes: 8,
+                nullable: false, aliases: 0, depth: 0, fresh_unaliased: true }), ..Default::default() }
+    }]);
+    caller.validate_row(&header)?;
+    for change in 0..6 {
+        let mut altered = caller.clone();
+        let evidence = &mut altered.indirect_sites.as_mut().expect("sites")[0].evidence;
+        match change {
+            0 => evidence.writers[0].target = Pc(1, 0x304),
+            1 => evidence.writers[0].source = None,
+            2 => evidence.slot.as_mut().expect("slot").offset = -4,
+            3 => evidence.slot.as_mut().expect("slot").offset = 2,
+            4 => evidence.conditions.fresh_unaliased = false,
+            _ => evidence.fresh.as_mut().expect("origin").fresh_unaliased = false,
+        }
+        assert!(altered.validate_row(&header).is_err());
+    }
     Ok(())
 }

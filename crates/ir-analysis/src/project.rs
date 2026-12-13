@@ -56,6 +56,9 @@ pub struct Manifest {
     pub sha1: String,
     pub isa: String,
     pub abi: String,
+    /// Absolute loader coordinates used to bind generated declarations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_base: Option<u64>,
     #[serde(default)]
     pub contracts: Vec<String>,
     #[serde(default)]
@@ -396,6 +399,13 @@ impl Project {
         }
         if (self.manifest.isa.as_str(), self.manifest.abi.as_str()) != (isa, abi) {
             return Err(format!("project ISA/ABI mismatch: expected {}/{}, got {isa}/{abi}", self.manifest.isa, self.manifest.abi));
+        }
+        Ok(())
+    }
+
+    pub fn check_placement(&self, load_base: u64) -> Result<(), String> {
+        if let Some(expected) = self.manifest.load_base && expected != load_base {
+            return Err(format!("project loader placement mismatch: expected {expected:#x}, got {load_base:#x}"));
         }
         Ok(())
     }

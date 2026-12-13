@@ -379,6 +379,7 @@ fn join_conditions(into: &mut CodePtrConditions, from: CodePtrConditions) {
     into.open_call_preservation |= from.open_call_preservation;
     into.stack_frame |= from.stack_frame;
     into.declared_body |= from.declared_body;
+    into.fresh_unaliased |= from.fresh_unaliased;
     into.proved_receipt |= from.proved_receipt;
     into.linked_library |= from.linked_library;
     into.initial_data_section |= from.initial_data_section;

@@ -175,7 +175,8 @@ impl SccRecord {
             code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
         }
         for member in &self.members {
-            if member.row.indirect_sites.iter().flatten().any(|s| s.evidence.fresh.is_some()) {
+            if member.row.indirect_sites.iter().flatten().any(|s| s.evidence.fresh.is_some() || s.evidence.conditions.fresh_unaliased
+                || s.evidence.writers.iter().any(|w| w.conditions.fresh_unaliased)) {
                 return Err(format!("post-join freshness in component {}", self.digest));
             }
             if !member.row.receiver_stamps.is_empty() {

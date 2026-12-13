@@ -289,6 +289,7 @@ pub(super) fn build(
     let clipped;
     let readonly = if let Some(p) = project {
         p.check_image(sha1, isa, abi_name)?;
+        p.check_placement(image.placement.load_base())?;
         frame = project_contract(p, frame)?;
         roots.extend(p.entries.iter().map(|(&at, name)| (at, name.clone())));
         clipped = p.readonly(image.readonly);
@@ -349,6 +350,7 @@ pub(super) fn build(
         rtti_catalog_truncated: rtti_truncated, ..Default::default()
     };
     semantic.declared = ir_index::driver::declaration_identities(&declared, &allocators);
+    semantic.allocators = allocators.iter().map(|(&entry, &op)| (entry.into(), op)).collect();
     semantic.proved = ir_index::driver::receipt_identities(&options.proved);
     let linking = link(&links, &semantic, extent, &imports)?;
     if declared.is_empty() && linking.libraries.iter().any(|library| library.declared) {

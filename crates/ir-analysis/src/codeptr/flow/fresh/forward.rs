@@ -9,6 +9,7 @@ pub struct Forwarded {
     pub(super) result: RegId,
     pub(super) nullable: bool,
     pub(super) depth: u8,
+    pub(super) conditions: Conditions,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
@@ -17,7 +18,8 @@ enum CopyFrom { Register(At, RegId), Value(ValueId) }
 // Close the copy equations together: a loop-carried parameter may come
 // from a saved register which was itself assigned from that parameter.
 // Every path to an external definition must end at the same entry port.
-fn entry_size(trace: &Local<'_>, body: &Body, at: BlockId, register: RegId) -> Option<RegId> {
+fn entry_size(trace: &Local<'_>, body: &Body, at: BlockId, register: RegId,
+    preserves: &impl Fn(Address, RegId) -> bool, conditions: &mut Conditions) -> Option<RegId> {
     let mut pending = vec![CopyFrom::Register(At::end(at), register)];
     let mut seen = BTreeSet::new();
     let mut input = None;
@@ -48,8 +50,11 @@ fn entry_size(trace: &Local<'_>, body: &Body, at: BlockId, register: RegId) -> O
                 } else {
                     if pred.is_empty() { return None; }
                     for &p in pred {
-                        if matches!(trace.f.blocks[p.0 as usize].term, Term::Call { .. })
-                            && (!trace.abi.callee_saved.contains(&reg) || trace.abi.results.contains(&reg)) { return None; }
+                        if matches!(trace.f.blocks[p.0 as usize].term, Term::Call { .. }) {
+                            if !trace.abi.callee_saved.contains(&reg) || trace.abi.results.contains(&reg)
+                                || !preserves(body.blocks[p.0 as usize].callee?, reg) { return None; }
+                            conditions.open_call_preservation = true;
+                        }
                         pending.push(CopyFrom::Register(At::end(p), reg));
                     }
                 }
@@ -82,11 +87,13 @@ fn entry_size(trace: &Local<'_>, body: &Body, at: BlockId, register: RegId) -> O
 
 // A retry may be reached only on an explicit zero result. The success
 // continuation is the sole normal exit, has no other predecessors and
-// neither aliases nor changes the result. Failure callbacks need not be
-// modelled: they run before the sole successful generation exists.
-pub(super) fn prove(trace: &Local<'_>, body: &Body, id: BlockId, callee: Address, source: Source) -> Option<Forwarded> {
+// neither aliases nor changes the result. A failure callback precedes
+// the next generation, but must preserve every live size dependency.
+pub(super) fn prove(trace: &Local<'_>, body: &Body, id: BlockId, callee: Address, source: Source,
+    preserves: &impl Fn(Address, RegId) -> bool) -> Option<Forwarded> {
     let mut forwarded = match source {
-        Source::Declared(Allocation::Allocate { result, bytes, count: None, nullable, .. }) => Forwarded {
+        Source::Declared(Allocation::Allocate { result, bytes, count: None, nullable, exclusive: true, .. }) => Forwarded {
+            conditions: Conditions::default(),
             allocator: callee, result: RegId(result), size: RegId(bytes), nullable, depth: 0,
         },
         Source::Forwarded(summary) => summary,
@@ -126,7 +133,8 @@ pub(super) fn prove(trace: &Local<'_>, body: &Body, id: BlockId, callee: Address
     returning.term.visit_operands(|arg| internal &= local(arg));
     if !internal || body.blocks.iter().enumerate().any(|(i, b)| b.unresolved_tail
         || matches!(trace.f.blocks[i].term, Term::IndirectJump { .. }) && i != exit.0 as usize) { return None; }
-    forwarded.size = entry_size(trace, body, id, forwarded.size)?;
+    forwarded.conditions.stack_frame |= body.assumes_private_frame;
+    forwarded.size = entry_size(trace, body, id, forwarded.size, preserves, &mut forwarded.conditions)?;
     forwarded.depth += 1;
     Some(forwarded)
 }

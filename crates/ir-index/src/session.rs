@@ -126,6 +126,7 @@ impl WorkspaceSession {
         if let Some(project) = project {
             let header = self.header();
             project.check_image(&header.semantic_contract.sha1, &header.semantic_contract.isa, &header.semantic_contract.abi)?;
+            project.check_placement(header.semantic_contract.placement.load_base())?;
         }
         if option == "--stats" {
             if arg.is_some() { return Err("--stats takes no argument".into()); }

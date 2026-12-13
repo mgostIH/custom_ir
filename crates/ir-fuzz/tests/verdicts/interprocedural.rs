@@ -3472,7 +3472,7 @@ fn computed_transfer_capabilities_describe_only_observed_lanes() -> Result<(), S
 #[test]
 fn allocator_events_do_not_prove_a_live_cell_on_null_or_after_reuse() {
     use ir_analysis::project::Allocation;
-    let alloc = Allocation::Allocate { bytes: 1, count: None, result: 0, nullable: true, zeroed: false };
+    let alloc = Allocation::Allocate { bytes: 1, count: None, result: 0, nullable: true, zeroed: false, exclusive: false };
     let event = |op: Allocation, size, old, result| op.normal_return(Width::B32, |r| Some(if r == 1 {size} else {old}), |_| Some(result), None);
     assert_eq!(event(alloc, 16, 0, 0).expect("nullable failure").fresh, None);
     let resize = Allocation::Resize { bytes: 1, old: 2, result: 0 };

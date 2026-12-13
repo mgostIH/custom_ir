@@ -944,7 +944,7 @@ fn writing_through_a_second_factory_result_kills_the_first_results_field() -> Re
     ]);
     let (analysis, schemes) = analyze_fixture(&functions, abi, &BTreeMap::new(), None)?;
     let transfers = super::Transfers { allocators: BTreeMap::from([(alloc, Allocation::Allocate {
-        bytes: 7, count: None, result: 0, nullable: false, zeroed: false,
+        bytes: 7, count: None, result: 0, nullable: false, zeroed: false, exclusive: false,
     })]), ..Default::default() };
     let effects = super::summarize_region(&functions, &analysis, abi, &BTreeMap::new(), &transfers, &BTreeMap::new(), Default::default())?.effects;
     assert!(abi.results.iter().all(|reg| effects[&factory].out_writes.iter()
@@ -998,7 +998,7 @@ fn stale_write_after_reallocation_kills_dispatch_evidence() -> Result<(), String
             ret
     }")?;
     let transfers = super::Transfers { allocators: BTreeMap::from([
-        (alloc, Allocation::Allocate { bytes: 0, count: None, result: 0, nullable: false, zeroed: false }),
+        (alloc, Allocation::Allocate { bytes: 0, count: None, result: 0, nullable: false, zeroed: false, exclusive: false }),
         (release, Allocation::Release { pointer: 0, null_noop: true }),
     ]), ..Default::default() };
     let abi = &arch_gba::AAPCS;
@@ -1055,7 +1055,7 @@ fn counted_allocation_must_fit_the_pointer_width() -> Result<(), String> {
             ret
     }")?;
     let transfers = super::Transfers { allocators: BTreeMap::from([(alloc, Allocation::Allocate {
-        bytes: 0, count: Some(1), result: 0, nullable: false, zeroed: false,
+        bytes: 0, count: Some(1), result: 0, nullable: false, zeroed: false, exclusive: false,
     })]), ..Default::default() };
     let abi = &arch_gba::AAPCS;
     for (count, admitted) in [(65535, true), (65536, false)] {

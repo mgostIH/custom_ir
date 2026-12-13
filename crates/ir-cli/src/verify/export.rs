@@ -407,6 +407,7 @@ pub(super) fn append(
     check: impl FnOnce(&Project) -> Result<(), String>,
 ) -> Result<(), String> {
     let contents = Manifest {
+        load_base: None,
         version: 1, sha1: record.image_sha1.clone(), isa: identity.0.into(), abi: identity.1.into(),
         contracts: Vec::new(), rule_packs: Vec::new(), code: Vec::new(), memory: Vec::new(), linked_libraries: Vec::new(),
     };

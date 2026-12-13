@@ -124,12 +124,34 @@ pub struct Block {
     pub target_loss: Option<(Blocker, At)>,
     pub indirect_call: bool,
     pub unresolved_tail: bool,
+    control_word: Option<usize>,
     first_escape: usize,
 }
 
 impl Block {
     pub fn argument(&self, reg: RegId) -> Option<Path> {
         self.arguments.iter().find(|(r, _)| *r == reg).map(|&(_, path)| path)
+    }
+
+    fn call_setup(&self, trace: &Local<'_>, id: BlockId, start: usize, stack: &Stack, sp: i64) -> bool {
+        let abi = trace.abi;
+        // Canonical L1 may commit the SP, argument constants, PC and
+        // status flags after the memory operation that pushed the PC.
+        let pushed = self.control_word.is_some();
+        let mut adjusted = false;
+        for (i, inst) in trace.f.blocks[id.0 as usize].insts.iter().enumerate().skip(start) {
+            if inst.op.is_total_pure() || matches!(inst.op, Op::ReadReg(..)) || self.control_word == Some(i) { continue; }
+            let Op::WriteReg(r, w) = inst.op else { return false };
+            if r == abi.stack_pointer {
+                if adjusted || w != abi.pointer_width || stack.interval(trace, &inst.args[0], w).is_none_or(|cell| cell.end() != sp) {
+                    return false;
+                }
+                adjusted = true;
+            } else if (w.bits() != 1 || abi.is_arg_register(r)) && !matches!(inst.args[0], Operand::Imm(_)) {
+                return false;
+            }
+        }
+        pushed == adjusted
     }
 }
 
@@ -146,6 +168,9 @@ pub struct Body {
     pub requests: BTreeSet<(Address, RegId)>,
     pub bounded: Vec<(BlockId, RegId, Interval)>,
     pub blocks: Vec<Block>,
+    /// Raw load pair per transfer, independent of receiver reconstruction.
+    pub dispatches: BTreeMap<BlockId, DispatchRead>,
+    pub may_return_pointer: bool,
     pub reads: BTreeMap<At, (Path, Access)>,
     /// The consumer must check the entire source lane is stable.
     pub copies: BTreeMap<At, CopySource>,
@@ -155,6 +180,15 @@ pub struct Body {
     pub exits: Vec<BlockId>,
     pub results: Vec<(BlockId, RegId, Path)>,
     pub partial_writes: BTreeMap<At, (Option<Address>, Interval)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct DispatchRead {
+    pub target: At,
+    pub table: At,
+    pub offset: i64,
+    pub access: Access,
+    pub conditions: Conditions,
 }
 
 impl Body {
@@ -276,6 +310,21 @@ impl Stack {
         Some(stack)
     }
 
+    fn exit_sp(&self, trace: &Local<'_>, id: BlockId) -> Option<i64> {
+        let block = &trace.f.blocks[id.0 as usize];
+        let mut end = (id.0 as usize, 0);
+        for inst in block.insts.iter().rev() {
+            if let Op::WriteReg(reg, width) = inst.op && reg == trace.abi.stack_pointer {
+                if width != trace.abi.pointer_width { return None; }
+                end = trace.stack_address(&inst.args[0], &self.reads)?;
+                break;
+            }
+            if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return None; }
+        }
+        let Sp::Exact(sp) = self.entry[end.0] else { return None };
+        sp.checked_add(end.1)
+    }
+
     fn interval(&self, trace: &Local<'_>, address: &Operand, width: Width) -> Option<Interval> {
         let (id, displacement) = trace.stack_address(address, &self.reads)?;
         let Sp::Exact(base) = self.entry[id] else { return None };
@@ -377,10 +426,27 @@ struct Slice<'s, 'f> {
     reads: BTreeMap<At, (Path, Access)>,
     indexed_addresses: BTreeMap<At, [ValueId; 2]>,
     work: usize,
+    stop_at_load: bool,
     loss: Option<(Blocker, At)>,
 }
 
 impl Slice<'_, '_> {
+    /// Stop at each pointer load. Never use these paths in ordinary
+    /// resolution: only an exact forward certificate can bind the receiver.
+    fn dispatch(&mut self, target: &Operand, id: BlockId) -> Option<DispatchRead> {
+        let target = self.operand(target, id, 24, false)?;
+        let Base::Load(at) = target.base else { return None };
+        if target.offset != 0 || target.index.stride != 0 { return None; }
+        let inst = &self.trace.f.blocks[at.block.0 as usize].insts[at.index];
+        let Op::ReadMem(access) = inst.op else { return None };
+        let address = self.operand(&inst.args[0], at.block, 24, false)?;
+        let Base::Load(table) = address.base else { return None };
+        if address.index.stride != 0 { return None; }
+        let mut conditions = target.conditions;
+        conditions.include(address.conditions);
+        Some(DispatchRead { target: at, table, offset: address.offset, access, conditions })
+    }
+
     fn spend(&mut self, n: usize) -> Option<()> {
         self.work = self.work.saturating_sub(n);
         (self.work != 0).then_some(())
@@ -464,6 +530,7 @@ impl Slice<'_, '_> {
             (Op::ReadReg(reg, _), []) => self.register(at, *reg, depth - 1, nullable),
             (Op::ReadMem(access), [address]) => {
                 if access.endian != Endian::Little || access.width != width { return None; }
+                if self.stop_at_load { return Some(Path::new(Base::Load(at))); }
                 if let Some(stack) = self.stack && let Some(region) = stack.interval(t, address, width) {
                     if let Err(reason) = stack.private(t.abi, at, region) {
                         self.loss = Some((reason, at));
@@ -546,7 +613,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
     let trace = Local { f, abi, defs: definitions(f), pred, params: OnceCell::new() };
     let stack = if contract == FrameContract::AbiPrivateLocals { Stack::recover(&trace, &order, lookup) } else { None };
     let mut slice = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
-        indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None };
+        indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None, stop_at_load: false };
     let mut out = Body { extents: extent::extents(&trace), ..Default::default() };
     out.blocks.resize_with(f.blocks.len(), Block::default);
     for (n, b) in f.blocks.iter().enumerate() {
@@ -561,9 +628,11 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             let interval = stack.as_ref().and_then(|s| s.interval(&trace, &inst.args[0], access.width));
             let at = At { block: id, index };
             let region = interval.zip(stack.as_ref()).map(|(r, s)| s.private(abi, at, r));
-            if region == Some(Ok(())) || (region == Some(Err(Blocker::UnknownStackExtent))
+            let control = matches!(region, Some(Ok(()) | Err(Blocker::UnknownStackExtent)))
                 && access.width == abi.pointer_width && access.endian == Endian::Little
-                && interval.zip(stack.as_ref()).is_some_and(|(r, s)| s.control_word(&trace, at, r, sources))) {
+                && interval.zip(stack.as_ref()).is_some_and(|(r, s)| s.control_word(&trace, at, r, sources));
+            if control { block.control_word = Some(index); }
+            if region == Some(Ok(())) || control {
                 out.assumes_private_frame = true;
                 continue;
             }
@@ -604,6 +673,12 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
         }
         if block.machine_exit.is_some() || matches!(b.term, Term::Return(_)) {
             out.exits.push(id);
+            if let Some(&reg) = abi.results.first() {
+                out.may_return_pointer |= b.insts.iter().rev().find(|i| matches!(i.op, Op::WriteReg(r, _) if r == reg)
+                    || MemoryContract::Normal.register_effect(&i.op) == RegisterEffect::Clobber)
+                    .is_none_or(|i| matches!(i.op, Op::WriteReg(_, w) if w == abi.pointer_width)
+                        && matches!(i.args[0], Operand::Value(_)));
+            }
             for &reg in abi.results {
                 if let Some(result) = slice.register(At::end(id), reg, 24, true) { out.results.push((id, reg, result)); }
             }
@@ -626,6 +701,11 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                     out.partial_writes.insert(at, (source, region));
                 }
             }
+                // Independent fuel: an unsupported receiver must not change
+                // the ordinary slice or consume its remaining budget.
+                let mut raw = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
+                    indexed_addresses: BTreeMap::new(), work: 4096, loss: None, stop_at_load: true };
+                if let Some(read) = raw.dispatch(target, id) { out.dispatches.insert(id, read); }
             if block.callee.is_some() {
                 for &reg in abi.args {
                     if let Some(arg) = slice.register(At::end(id), reg, 24, false) { block.arguments.push((reg, arg)); }

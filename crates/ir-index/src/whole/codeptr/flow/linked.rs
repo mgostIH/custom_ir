@@ -43,6 +43,9 @@ impl<'a> Transport<'a> {
                     origin.allocator = allocator;
                     bindings.factories.insert(binding, ir_analysis::codeptr::flow::fresh::ObjectState {
                         origin, stamp: Some(linked.stamp), binding: Some(binding),
+                        conditions: ir_analysis::codeptr::Conditions {
+                            stack_frame: stamp.stack_frame, open_call_preservation: stamp.open_call_preservation,
+                        },
                     });
                     bindings.fresh_stamps.insert(binding, linked);
                 } else if !summary.uses_declared_contract() {

@@ -1119,9 +1119,24 @@ fn site_for<'a>(item: &'a Collected, row: &IndirectRecord) -> Option<&'a Indirec
 }
 
 impl World<'_, '_, '_> {
-    fn query(&self, owner: Address, site: &IndirectSite) -> Option<Query> {
+    fn query(&self, owner: Address, site: &IndirectSite, facts: &fresh::Facts) -> Option<Query> {
         if site.transfer != Some(Transfer::Context(owner.context)) || site.extension.is_some() { return None; }
         let body = self.bodies.get(&owner)?.0;
+        if let Some(read) = body.dispatches.get(&site.block) && facts.certified(owner, read.table) {
+            let bytes = u64::from(self.width.bits() / 8);
+            if read.offset < 0 || read.offset as u64 / bytes >= MAX_DISPATCH_WORDS
+                || !(read.offset as u64).is_multiple_of(bytes) || read.conditions.open_call_preservation
+                || site.conditions.open_call_preservation { return None; }
+            match &site.origin {
+                Some(Origin::Slot { offset, linked_table: None, access, .. }) if *offset == read.offset && *access == read.access => {}
+                None => {}
+                _ => return None,
+            }
+            let mut start = Demand::new(owner, read.target, Path::new(Base::Load(read.table)));
+            start.proof.include(site.conditions.into());
+            start.proof.include(read.conditions.into());
+            return Some(Query { start, offset: read.offset, access: read.access, dispatch: true, lookup: false });
+        }
         let target = body.blocks.get(site.block.0 as usize)?.target?;
         let Base::Load(at) = target.base else { return None };
         let &(mut value, access) = body.reads.get(&at)?;
@@ -1353,7 +1368,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 profile.open -= 1;
                 continue;
             }
-            let (Some(source), Some(site), Some(query)) = (row.source, site, site.and_then(|site| world.query(owner, site)))
+            let (Some(source), Some(site), Some(query)) = (row.source, site, site.and_then(|site| world.query(owner, site, &transport.facts)))
                 else {
                     let mut loss = FlowLoss::new(row, owner.into(), Blocker::UnresolvedReceiver);
                     if let Some(site) = site {

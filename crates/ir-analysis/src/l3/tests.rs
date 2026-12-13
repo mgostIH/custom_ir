@@ -76,6 +76,7 @@ fn bound_with_footprint(
         _ => ("gba", "aapcs"),
     };
     let manifest = Manifest {
+        load_base: None,
         version: 1, sha1: image_sha1(bytes).iter().map(|b| format!("{b:02x}")).collect(),
         isa: isa.into(), abi: abi_name.into(), contracts: vec![], rule_packs: vec![],
         code: vec![CodeRange { context: target.context.0, start: target.pc, end: target.pc + bytes.len() as u64 }], memory: vec![],

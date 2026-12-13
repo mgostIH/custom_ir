@@ -912,7 +912,8 @@ fn why_fresh(index: &str, pc: u64) -> Result<()> {
         let cli = invoke(&["why", "--indirect-site", "--index", index, "--site", &selector, "--format", format]);
         assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
         let cli = String::from_utf8(cli.stdout)?;
-        assert!(cli.contains("declared-contract") && cli.contains("factory_depth") && cli.contains("non_escape"), "{cli}");
+        assert!(cli.contains("declared-contract") && cli.contains("factory_depth") && cli.contains("non_escape")
+            && cli.contains("fresh_unaliased") && cli.contains("unrelated addresses"), "{cli}");
         let mut server = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["mcp", "--index", index])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
@@ -953,14 +954,15 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     let project = scratch.0.join("project");
     fs::create_dir_all(project.join("facts"))?;
     fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
-        "version":1,"isa":"x86","abi":"win64","sha1":bare.header.semantic_contract.sha1,"contracts":[DECLARED_CALLEE_CONTRACTS]
+        "version":1,"isa":"x86","abi":"win64","sha1":bare.header.semantic_contract.sha1,"load_base":LIBRARY_BASE,
+        "contracts":[DECLARED_CALLEE_CONTRACTS]
     }))?)?;
     let arg = arch_x86::WIN64.args[0].0;
     let reg = arch_x86::WIN64.results[0].0;
     let walk = DeclaredMemory::Ranges(vec![DeclaredRange::Walk(DeclaredWalk { walk: arg })]);
     let mut facts = String::new();
     for (name, allocator, mem, allocates) in [
-        ("heap.dll!alloc", Allocation::Allocate { bytes: arg, count: None, result: reg, nullable: true, zeroed: false }, DeclaredMemory::None, true),
+        ("heap.dll!alloc", Allocation::Allocate { bytes: arg, count: None, result: reg, nullable: true, zeroed: false, exclusive: true }, DeclaredMemory::None, true),
         ("heap.dll!release", Allocation::Release { pointer: arg, null_noop: true }, walk, false),
     ] {
         let address = bare.objects.iter().find(|object| object.name == name).expect("bound import").base;
@@ -973,9 +975,21 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     }
     fs::write(project.join("facts/contracts.jsonl"), facts)?;
     let p = project.to_str().expect("UTF-8 path");
+    refused(&["pe", &library, "--base", &format!("{:#x}", LIBRARY_BASE + 0x10000), "--project", p,
+        "--index-all", "--index-out", &index], "loader placement mismatch");
+    let parallel = scratch.path("parallel.index");
+    let profile = scratch.path("warm.json");
     custom_ir(&["pe", &library, "--project", p, "--index-all", "--index-exports", "--index-reusable", "--jobs", "1", "--index-out", &index]);
-    custom_ir(&["pe", &library, "--project", p, "--index-all", "--index-exports", "--reuse-index", &index, "--jobs", "12", "--index-out", &reused]);
-    assert_eq!(fs::read(&index)?, fs::read(&reused)?);
+    custom_ir(&["pe", &library, "--project", p, "--index-all", "--index-exports", "--index-reusable", "--jobs", "12", "--index-out", &parallel]);
+    custom_ir(&["pe", &library, "--project", p, "--index-all", "--index-exports", "--reuse-index", &parallel, "--jobs", "12",
+        "--profile-out", &profile, "--index-out", &reused]);
+    assert_eq!(fs::read(&index)?, fs::read(&parallel)?);
+    assert_eq!(fs::read(&parallel)?, fs::read(&reused)?);
+    let run = serde_json::from_slice::<serde_json::Value>(&fs::read(&profile)?)?["run"].take();
+    assert!(run["reused_sccs"].as_u64().is_some_and(|n| n > 0));
+    assert_eq!(run["reanalyzed_sccs"], 0);
+    assert_eq!(run["reuse_fallback"], false);
+    assert!(run["reuse_misses"].as_object().is_some_and(|m| !m.is_empty() && m.values().all(|n| n == 0)));
     let made = read(&index)?;
     let factory = row(&made, "make");
     assert!(factory.declared && factory.out_writes.iter().any(|f| f.register == reg && f.offset == 0
@@ -986,6 +1000,12 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
         .and_then(|e| e.summary.as_ref()?.flow.as_ref()).expect("fresh export");
     let origin = flow.fresh.expect("declared provenance");
     assert_eq!((origin.min_bytes, origin.depth, origin.nullable), (16, 1, true));
+    assert!(origin.fresh_unaliased && flow.stamps[0].stack_frame && flow.stamps[0].open_call_preservation);
+    let mut invalid = read(&index)?;
+    let release = invalid.header.semantic_contract.allocators.iter().find(|(_, op)| matches!(op, Allocation::Release { .. })).expect("release").0;
+    invalid.exports.as_mut().expect("exports").symbols.iter_mut()
+        .find_map(|e| e.summary.as_mut()?.flow.as_mut()?.fresh.as_mut()).expect("certificate").allocator = release;
+    assert!(invalid.write(Vec::new()).is_err());
     for (bits, depth, min_bytes) in [(32, 1, 16), (64, 0, 16), (64, 1, 7)] {
         let mut malformed = read(&index)?;
         let flow = malformed.exports.as_mut().expect("exports").symbols.iter_mut()
@@ -1006,6 +1026,11 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
             assert_eq!(site.evidence.fresh.expect("fresh witness").depth, 1);
             assert_eq!(site.targets[0].1 - site.evidence.linked_exports[0].entry.1, 0x70);
             why_fresh(&path, site.source.expect("source").1)?;
+            assert!(site.evidence.conditions.fresh_unaliased && site.evidence.conditions.stack_frame);
+            let mut wrong_width = read(&path)?;
+            let table = site.evidence.linked_exports[0].stamp.table;
+            wrong_width.linked_dispatch.iter_mut().find(|t| t.base == table).expect("placed table").bits = 32;
+            assert!(wrong_width.write(Vec::new()).is_err());
         } else {
             assert_eq!(site.completeness, ir_index::Completeness::Open, "{site:?}");
             assert!(site.evidence.fresh.is_none() && site.targets.is_empty());
@@ -1090,5 +1115,67 @@ fn copied_callbacks_replay_and_parallelize_without_closing_mutable_cells() -> Re
     let selected = read(&selected)?;
     assert_eq!(row(&selected, "use_first").indirect_sites.as_ref().expect("call")[0].completeness,
         ir_index::Completeness::Open);
+    Ok(())
+}
+
+#[test]
+fn aligned_out_proves_the_lifted_call_push_but_not_publication_of_the_cell() -> Result<()> {
+    let scratch = Scratch::new()?;
+    for (extra_store, expected) in [(false, true), (true, false)] {
+        let mut image = PeBuilder::new(true);
+        image.base = LIBRARY_BASE;
+        image.module_name = "out.dll";
+        image.imports = vec![ImportModule { name: "heap.dll", symbols: &[ImportSymbol::Name("aligned")] }];
+        image.exports = vec![Export { name: Some("make"), ordinal: 1, target: ExportTarget::Code(0x1000) },
+            Export { name: Some("method"), ordinal: 2, target: ExportTarget::Code(0x1070) }];
+        // Reserve home space and a separate, naturally aligned pointer cell.
+        let mut code = vec![0x48, 0x83, 0xec, 0x38, 0x41, 0xb8, 16, 0, 0, 0, 0xba, 8, 0, 0, 0,
+            0x48, 0x8d, 0x4c, 0x24, 0x20];
+        if extra_store { code.extend([0x48, 0x89, 0x4c, 0x24, 0x28]); } // publish the cell address
+        code.extend([0xff, 0x15]);
+        code.extend((0x1100 - code.len() as i32 - 4).to_le_bytes());
+        code.extend([0x48, 0x83, 0xf8, 0, 0x75, 0]); // cmp status,0; jne failure
+        let failure = code.len() - 1;
+        code.extend([0x48, 0x8b, 0x44, 0x24, 0x20, 0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        code.extend([0x48, 0x8d, 0x0d]);
+        code.extend((0x5000 - code.len() as i32 - 4).to_le_bytes());
+        code.extend([0x48, 0x89, 0x08, 0x48, 0x83, 0xc4, 0x38, 0xc3]);
+        code[failure] = (code.len() - failure - 1) as u8;
+        code.extend([0x31, 0xc0, 0x48, 0x83, 0xc4, 0x38, 0xc3]);
+        image.runtime_functions = vec![RuntimeFunction { code: 0x1000..0x1000 + code.len() as u32,
+            unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x62, 0, 0]) }];
+        code.resize(0x70, 0xcc);
+        code.extend([0xb8, 42, 0, 0, 0, 0xc3]);
+        image.section(".text", 0x1000, 0x200, CODE, code);
+        image.dir64.push(0x6000);
+        image.section(".rdata", 0x6000, 0x100, READ_ONLY, (LIBRARY_BASE + 0x1070).to_le_bytes().to_vec());
+        let library = scratch.path("out.dll");
+        let index = scratch.path("out.index");
+        fs::write(&library, image.build())?;
+        custom_ir(&["pe", &library, "--index-all", "--index-out", &index]);
+        let bare = read(&index)?;
+        let address = bare.objects.iter().find(|o| o.name == "heap.dll!aligned").expect("out import").base;
+        let project = scratch.0.join("project");
+        fs::create_dir_all(project.join("facts"))?;
+        fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+            "version":1,"isa":"x86","abi":"win64","sha1":bare.header.semantic_contract.sha1,
+            "contracts":["declared-callee-contracts"]
+        }))?)?;
+        let mut contract = serde_json::json!({"address":[0,address],"evidence":"synthetic aligned allocation",
+            "reads":[1,2,8],"writes":[0,1,2,8],"must_write":[0],"memory_reads":"none",
+            "memory_writes":{"ranges":[{"register":1,"start":0,"end":8}]},
+            "allocator":{"op":"aligned_out","slot":1,"alignment":2,"bytes":8,"status":0,"exclusive":true}});
+        let path = project.join("facts/contracts.jsonl");
+        let args = ["pe", &library, "--index-all", "--index-exports", "--project", project.to_str().expect("project"), "--index-out", &index];
+        fs::write(&path, serde_json::to_vec(&contract)?)?;
+        custom_ir(&args);
+        let made = read(&index)?;
+        let found = made.exports.as_ref().expect("exports").symbols.iter()
+            .find_map(|e| e.summary.as_ref()?.flow.as_ref()?.fresh);
+        assert_eq!(found.is_some(), expected, "{:?}", row(&made, "make"));
+        contract["memory_writes"] = serde_json::json!("unknown");
+        fs::write(path, serde_json::to_vec(&contract)?)?;
+        refused(&args, "exclusive allocation");
+    }
     Ok(())
 }

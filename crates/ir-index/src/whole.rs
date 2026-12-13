@@ -2644,7 +2644,7 @@ fn build_once(
     if let Some(image) = image {
         let mut transport = codeptr::flow::Transport { all_image_roots, imports: linked, sources: linked_sources, tables: Some(linked_tables),
             products: products.as_deref_mut().filter(|_| exports.is_some()), ..Default::default() };
-        transport.certify(options, abi, &catalog, &components, &indices, |entry| {
+        transport.certify(options, abi, &joined, &catalog, &components, &indices, |entry| {
             let f = load(entry).ok()?.functions.remove(&entry)?;
             let item = &catalog[indices[&entry]];
             (Footprint::of(&f) == item.size && direct_calls(&f).eq(item.direct.iter().copied())).then_some(f)

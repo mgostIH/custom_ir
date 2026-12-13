@@ -2,7 +2,7 @@
 //! conditional heap witness can substitute for a failed certificate.
 use super::*;
 use crate::whole::{BuildOptions, Products};
-use ir_analysis::{codeptr::flow::fresh::{self, ObjectState, Source}, effects::ExportSummary, project::Allocation};
+use ir_analysis::{codeptr::flow::fresh::{self, ObjectState, Source}, effects::ExportSummary};
 use ir_core::ast::Function;
 
 #[derive(Default)]
@@ -15,13 +15,13 @@ pub(in crate::whole) struct Facts {
 impl Transport<'_> {
     /// Rebuild after the SCC solve, including replay. Never retain the L1
     /// bodies of the image, or trust a cached post-join result.
-    pub(in crate::whole) fn certify(&mut self, options: BuildOptions<'_>, abi: &Abi<'_>,
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::whole) fn certify(&mut self, options: BuildOptions<'_>, abi: &Abi<'_>, joined: &Joined,
         catalog: &[CatalogEntry], components: &[Vec<usize>], indices: &BTreeMap<Address, usize>,
         mut load: impl FnMut(Address) -> Option<Function>) {
         let mut sources = BTreeMap::new();
         for (&entry, &op) in options.declared_allocators.into_iter().flatten() {
-            if options.declared.is_some_and(|b| b.contains_key(&entry))
-                && matches!(op, Allocation::Allocate { .. } | Allocation::AlignedOut { .. }) {
+            if op.exclusive() && options.declared.is_some_and(|b| b.contains_key(&entry)) {
                 sources.insert(entry, Source::Declared(op));
             }
         }
@@ -33,6 +33,31 @@ impl Transport<'_> {
         }
         if sources.is_empty() { return; }
         self.facts.sources.extend(sources.keys().copied());
+        // Demand flows from open transfers and exported results to possible
+        // result producers, in caller-first order. Neither seed requires a
+        // backward receiver slice, including for nullable phis.
+        let mut demanded = vec![false; catalog.len()];
+        for group in components.iter().rev() {
+            let [i] = group.as_slice() else { continue };
+            let item = &catalog[*i];
+            let Some(body) = item.flow.as_ref() else { continue };
+            let owner = Address::from(item.wire.entry);
+            let read = !body.dispatches.is_empty() && joined.records.get(&owner).is_some_and(|rows| rows.iter()
+                .any(|r| r.completeness == Completeness::Open && r.targets.is_empty()));
+            let result = body.may_return_pointer && !body.exits.is_empty()
+                && (demanded[*i] || options.exports.is_some_and(|set| set.contains(&owner)));
+            demanded[*i] = read || result;
+            if demanded[*i] {
+                for &(_, callee) in &item.direct {
+                    if let Some(&j) = indices.get(&callee) { demanded[j] = true; }
+                }
+            }
+        }
+        let preserves = |callee, reg: RegId| indices.get(&callee).is_some_and(|&i| {
+            let row = &catalog[i].wire;
+            !row.unmodeled && row.failure.is_none() && !row.effects.unknown_call && row.effects_mode.is_none()
+                && row.preserved.contains(&reg.0) && !row.outputs.contains(&reg.0)
+        });
         let mut budget = MAX_IMAGE_WORK;
         for group in components {
             let [i] = group.as_slice() else { continue };
@@ -49,11 +74,11 @@ impl Transport<'_> {
                 body.blocks[b.0 as usize].callee.is_some_and(|c| self.facts.sources.contains(&c)))) {
                 self.facts.sources.insert(owner);
             }
-            if !body.blocks.iter().any(|b| b.callee.is_some_and(|callee| sources.contains_key(&callee))) { continue; }
+            if !demanded[*i] || !body.blocks.iter().any(|b| b.callee.is_some_and(|callee| sources.contains_key(&callee))) { continue; }
             let Some(left) = budget.checked_sub(item.size.items) else { continue };
             budget = left;
             let Some(f) = load(owner) else { continue };
-            let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, |a| sources.get(&a).copied(), |callee| {
+            let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, |a| sources.get(&a).copied(), preserves, |callee| {
                 let item = &catalog[*indices.get(&callee)?];
                 let row = &item.wire;
                 let body = item.flow.as_ref()?;
@@ -76,6 +101,10 @@ impl Transport<'_> {
 }
 
 impl Facts {
+    pub(super) fn certified(&self, owner: Address, at: At) -> bool {
+        self.reads.contains_key(&(owner, at))
+    }
+
     pub(super) fn publish(&self, products: &mut Products, abi: &Abi<'_>, checked: impl Fn(u64) -> bool) {
         for (&entry, object) in &self.exports {
             if object.stamp.is_some_and(|s| checked(s.table)) {
@@ -89,18 +118,16 @@ impl Facts {
         let Base::Load(at) = start.value.base else { return false };
         if !query.dispatch { return false; }
         let body = world.bodies[&start.owner].0;
-        let Some(&(receiver, access)) = body.reads.get(&at) else { return false };
+        let receiver = body.reads.get(&at).map(|p| p.0);
         let Some(object) = self.reads.get(&(start.owner, at)) else {
-            return matches!(receiver.base, Base::Result(block, _) if body.blocks[block.0 as usize].callee
+            return matches!(receiver.map(|p| p.base), Some(Base::Result(block, _)) if body.blocks[block.0 as usize].callee
                 .is_some_and(|callee| self.sources.contains(&callee)));
         };
-        if access.width != world.width || access.endian != Endian::Little || receiver.index.stride != 0 { return true; }
         let Some(stamp) = object.stamp else { return true };
         let mut proof = start.proof;
         proof.include((world.premises)(start.owner));
-        proof.include(receiver.conditions.into());
-        proof.conditions.stack_frame |= stamp.stack_frame || body.assumes_private_frame;
-        proof.conditions.open_call_preservation |= stamp.open_call_preservation;
+        proof.include(object.conditions.into());
+        proof.conditions.fresh_unaliased = true;
         proof.conditions.declared_body = true;
         proof.fresh = Some(object.origin);
         if let Some(binding) = object.binding {

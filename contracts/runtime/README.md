@@ -13,11 +13,16 @@ custom-ir elf image.elf --index-all --project image.project --index-out image.ru
 ```
 
 For PE, use `custom-ir pe` and `win64.jsonl`. Keep the same loader
-`--base` (and analysis flags) on both runs: the project is bound to the
-image SHA-1 and records addresses for that placement. The generator needs
+`--base` (and analysis flags) on both runs: the indexer checks the image
+SHA-1 and loader base before applying generated declarations. The generator needs
 Python 3 only, creates a new project directory, and reports the number of
 matched bindings. By default it does not declare local symbols, unbound
 imports, PE delay-load slots or ordinals without an explicit match.
+
+`exclusive: true` declares the result register or aligned out-cell to be the
+only accessible reference at return, including all volatile registers and
+home slots. Only these declarations can support a `fresh_unaliased` dispatch
+witness. This is a separate premise from storage lifetime or a byte bound.
 
 Add `--include-local-symbols` to bind statically linked runtime functions from
 the index's function table as well. This is a separate opt-in assumption about

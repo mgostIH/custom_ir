@@ -111,6 +111,7 @@ impl Index {
     ) -> Result<(), String> {
         if let Some(project) = project {
             project.check_image(&self.header.semantic_contract.sha1, &self.header.semantic_contract.isa, &self.header.semantic_contract.abi)?;
+            project.check_placement(self.header.semantic_contract.placement.load_base())?;
         }
         let mut names = self.query_names(project, hardware);
         names.sidecar = options.overlay;

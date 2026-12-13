@@ -759,6 +759,9 @@ pub struct CodePtrConditions {
     /// rests on a function body the project declares (schema V8).
     #[serde(default, skip_serializing_if = "is_false")]
     pub declared_body: bool,
+    /// Until escape, an allocation can only be accessed via a derived reference.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fresh_unaliased: bool,
     /// A contribution was found using a receipt proved against the lifted code (schema V12).
     #[serde(default, skip_serializing_if = "is_false")]
     pub proved_receipt: bool,
@@ -772,7 +775,7 @@ pub struct CodePtrConditions {
 
 impl CodePtrConditions {
     pub fn is_empty(&self) -> bool {
-        !self.abi() && !self.declared_body && !self.proved_receipt && !self.linked_library && !self.initial_data_section
+        !self.abi() && !self.declared_body && !self.fresh_unaliased && !self.proved_receipt && !self.linked_library && !self.initial_data_section
     }
 
     /// Conditional on the ABI: these make an edge `indirect:abi`.
@@ -802,6 +805,10 @@ impl std::fmt::Display for CodePtrConditions {
         if self.initial_data_section {
             if self.abi() || self.declared_body || self.proved_receipt || self.linked_library { out.write_str("; ")?; }
             out.write_str("initial_data_section_not_exhaustive (candidate from writable initial data section)")?;
+        }
+        if self.fresh_unaliased {
+            if self.abi() || self.declared_body || self.proved_receipt || self.linked_library || self.initial_data_section { out.write_str("; ")?; }
+            out.write_str("fresh_unaliased (unrelated addresses and calls cannot access the unescaped allocation)")?;
         }
         Ok(())
     }
@@ -1323,7 +1330,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 21;
+pub const CURRENT_SCHEMA_VERSION: u32 = 22;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -1488,7 +1495,7 @@ impl ExportTable {
                 if let Some(flow) = &summary.flow && (Some(flow.entry) != export.entry
                     || !(start..end).contains(&flow.entry.1) || entries.get(&flow.entry).is_none_or(|row| row.failure.is_some())
                     || flow.fresh.is_some_and(|origin| {
-                        !entries[&flow.entry].declared || !header.semantic_contract.declared.iter().any(|id| id.entry == origin.allocator)
+                        !entries[&flow.entry].declared || !header.semantic_contract.exclusive_allocator(origin.allocator)
                             || !(start..end).contains(&origin.allocator.1)
                             || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi))
                             || flow.stamps.iter().any(|s| dispatch::layout(&self.tables, s.table)
@@ -2084,10 +2091,14 @@ impl FunctionSummary {
             let evidence = &site.evidence;
             if let Some(origin) = evidence.fresh {
                 let scoped = match evidence.linked_exports.as_slice() {
-                    [] => header.semantic_contract.declared.iter().any(|id| id.entry == origin.allocator)
-                        && evidence.writers.len() == 1 && evidence.writers[0].conditions.declared_body,
+                    [] => header.semantic_contract.exclusive_allocator(origin.allocator)
+                        && matches!(evidence.writers.as_slice(), [writer] if writer.conditions.declared_body
+                            && writer.conditions.fresh_unaliased && writer.source.is_some()
+                            && site.targets.as_slice() == [writer.target]),
                     [link] => origin.depth > 0 && link.stamp.returned && link.stamp.offset == 0
                         && link.stamp.register == origin.register && evidence.writers.is_empty()
+                        && (!link.stamp.stack_frame || evidence.conditions.stack_frame)
+                        && (!link.stamp.open_call_preservation || evidence.conditions.open_call_preservation)
                         && header.semantic_contract.linked_exports.iter().any(|lib| {
                             let p = lib.placement;
                             lib.declared && [link.entry.1, origin.allocator.1].iter()
@@ -2098,11 +2109,13 @@ impl FunctionSummary {
                 if !scoped || !function.declared || !evidence.conditions.declared_body
                     || site.completeness != Completeness::Corroborated || site.targets.len() != 1
                     || site.reason.as_deref() != Some("fresh_object_declared_contract")
-                    || evidence.linked_table.is_some() || evidence.slot.is_none()
+                    || !evidence.conditions.fresh_unaliased || evidence.linked_table.is_some()
+                    || evidence.slot.is_none_or(|s| dispatch::slot_index(s.offset, origin.bits).is_none())
                     || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi)) {
                     return Err(format!("invalid fresh object witness in {}", function.entry));
                 }
-            } else if site.reason.as_deref() == Some("fresh_object_declared_contract") {
+            } else if site.reason.as_deref() == Some("fresh_object_declared_contract") || evidence.conditions.fresh_unaliased
+                || evidence.writers.iter().any(|w| w.conditions.fresh_unaliased) {
                 return Err(format!("missing fresh object witness in {}", function.entry));
             }
             let placed = |table: u64, addresses: &[u64]| {
@@ -2301,6 +2314,7 @@ impl Index {
             for site in function.indirect_sites.iter().flatten() {
                 if site.evidence.linked_exports.iter().any(|e| {
                     dispatch::layout(&self.linked_dispatch, e.stamp.table)
+                        .filter(|t| site.evidence.fresh.is_none_or(|o| t.matches(o.bits, false)))
                         .and_then(|t| t.slot(site.evidence.slot?.offset))
                         .is_none_or(|target| !site.targets.contains(&target))
                 }) {

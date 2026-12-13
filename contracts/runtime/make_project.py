@@ -150,12 +150,18 @@ def bind(index, pack, include_local_symbols=False, *, elf=None):
         if first.get("kind") != "header":
             raise ValueError("expected a CLI index header")
         version = first.get("version")
-        if version != 21:
-            raise ValueError(f"unsupported index version {version} (expected 21)")
+        if version != 22:
+            raise ValueError(f"unsupported index version {version} (expected 22)")
         header = first["header"]["semantic_contract"]
         isa, abi = header["isa"], header["abi"]
         if (isa, abi) != (identity["isa"], identity["abi"]):
             raise ValueError(f"pack is for {identity['isa']}/{identity['abi']}, not {isa}/{abi}")
+        placement = header["placement"]
+        load_base = placement["load_base"]
+        if placement["kind"] != ("pe32_plus" if abi == "win64" else "elf64") or (
+            type(load_base) is not int or not 0 <= load_base < 1 << 64
+        ):
+            raise ValueError("invalid index loader placement")
         sha1 = header["sha1"]
         if not isinstance(sha1, str) or len(sha1) != 40 or any(c not in "0123456789abcdef" for c in sha1):
             raise ValueError("invalid image SHA-1 in index header")
@@ -198,7 +204,7 @@ def bind(index, pack, include_local_symbols=False, *, elf=None):
         if include_local_symbols and row["kind"] == "function":
             bind_local(chain((row,), rows), bound, imported, local, elf_names)
     manifest = {"version": 1, "sha1": sha1, "isa": isa, "abi": abi,
-                "contracts": ["declared-callee-contracts"]}
+                "load_base": load_base, "contracts": ["declared-callee-contracts"]}
     return manifest, bound
 
 

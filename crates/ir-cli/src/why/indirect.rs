@@ -81,6 +81,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
             p.start + (proof.allocator.1 - p.window)
         });
         json!({"basis":"declared-contract","allocator":format!("{allocator:#x}"),"factory_depth":proof.depth,
+            "fresh_unaliased":"only derived references can access this allocation; unrelated addresses and calls cannot read or write it before escape",
             "min_bytes":proof.min_bytes,"non_escape":"through dispatch-table load"})
     });
     Ok(json!({"schema":"custom-ir-why-v1", "kind":"indirect-site", "entry":function.entry,

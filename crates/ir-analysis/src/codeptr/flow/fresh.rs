@@ -13,8 +13,19 @@ use forward::Forwarded;
 pub struct ObjectState {
     pub origin: Freshness,
     pub stamp: Option<Stamp>,
+    pub conditions: Conditions,
     /// Import whose placed stamp is being observed. Not re-exportable.
     pub binding: Option<Address>,
+}
+
+impl ObjectState {
+    fn include(&mut self, conditions: Conditions) {
+        self.conditions.include(conditions);
+        if let Some(stamp) = &mut self.stamp {
+            stamp.stack_frame |= self.conditions.stack_frame;
+            stamp.open_call_preservation |= self.conditions.open_call_preservation;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -79,8 +90,9 @@ impl State {
         let Base::Static(table) = value.base else { return None };
         if table == 0 || value.index.stride != 0 || value.conditions.open_call_preservation { return None; }
         self.object.stamp = Some(Stamp { returned: true, register: self.object.origin.register, offset: 0,
-            table, writer: owner.into(), store: store.source?.into(), stack_frame: value.conditions.stack_frame,
+            table, writer: owner.into(), store: store.source?.into(), stack_frame: false,
             open_call_preservation: false });
+        self.object.include(value.conditions);
         Some(())
     }
 }
@@ -139,14 +151,23 @@ impl Walk<'_> {
         let block = &self.body.blocks[id.0 as usize];
         let mut registers = BTreeMap::new();
         let mut slot = None;
-        let object = match source {
+        // The size is a proof of an extent, not just a candidate address.
+        // A conditional ABI copy cannot establish that bound.
+        let mut conditions = Conditions::default();
+        let mut size = |reg| {
+            let arg = block.argument(reg)?;
+            let Base::Static(n) = arg.base else { return None };
+            if arg.index.stride != 0 || arg.offset != 0 || arg.conditions.open_call_preservation { return None; }
+            conditions.include(arg.conditions);
+            Some(n)
+        };
+        let mut object = match source {
             Source::Forwarded(summary) => {
-                let arg = block.argument(summary.size)?;
-                let Base::Static(min_bytes) = arg.base else { return None };
-                if arg.index.stride != 0 || arg.offset != 0 { return None; }
-                let origin = Freshness { allocator: summary.allocator.into(), bits: width.bits(),
+                let min_bytes = size(summary.size)?;
+                conditions.include(summary.conditions);
+                let origin = Freshness { allocator: summary.allocator.into(), fresh_unaliased: true, bits: width.bits(),
                     min_bytes, register: summary.result.0, nullable: summary.nullable, depth: summary.depth, aliases: 0 };
-                ObjectState { origin, stamp: None, binding: None }
+                ObjectState { origin, conditions, stamp: None, binding: None }
             }
             Source::Factory(object) => {
                 for bit in 0..64 {
@@ -155,6 +176,7 @@ impl Walk<'_> {
                 object
             }
             Source::Declared(op) => {
+                if !op.exclusive() { return None; }
                 let (register, nullable) = match op {
                     Allocation::Allocate { result, nullable, .. } => (result, nullable),
                     Allocation::AlignedOut { slot: port, status, .. } => {
@@ -168,22 +190,22 @@ impl Walk<'_> {
                         let Sp::Exact(sp) = stack.entry[next] else { return None };
                         if cell.end() > 0 || cell.start() < sp || stack.outgoing[next].intersects(cell)
                             || stack.exposed[id.0 as usize] != i
-                            || insts[i + 1..].iter().any(|inst| !inst.op.is_total_pure()) { return None; }
+                            || !block.call_setup(&self.trace, id, i + 1, stack, sp) { return None; }
                         slot = Some(cell);
                         registers.insert(RegId(status), Value::Status);
                         (self.trace.abi.results.first()?.0, false)
                     }
                     Allocation::Release { .. } | Allocation::Resize { .. } => return None,
                 };
-                let min_bytes = op.requested_extent(width, |r| {
-                    let arg = block.argument(RegId(r))?;
-                    if let Base::Static(n) = arg.base && arg.index.stride == 0 { Some(n) } else { None }
-                })?;
-                let origin = Freshness { allocator: callee.into(), bits: width.bits(), min_bytes, register, nullable, aliases: 0, depth: 0 };
-                ObjectState { origin, stamp: None, binding: None }
+                let min_bytes = op.requested_extent(width, |r| size(RegId(r)))?;
+                conditions.stack_frame |= slot.is_some();
+                let origin = Freshness { allocator: callee.into(), fresh_unaliased: true, bits: width.bits(),
+                    min_bytes, register, nullable, aliases: 0, depth: 0 };
+                ObjectState { origin, conditions, stamp: None, binding: None }
             }
         };
         if !object.origin.valid_for(self.trace.abi) { return None; }
+        object.include(Conditions { stack_frame: self.body.assumes_private_frame, ..Default::default() });
         if slot.is_none() { registers.insert(RegId(object.origin.register), Value::Pointer(0)); }
         Some(State { object, registers, values: BTreeMap::new(), slot, spill: None,
             success: !object.origin.nullable && slot.is_none() })
@@ -222,6 +244,7 @@ impl Walk<'_> {
                         let cell = self.cell(&inst.args[0], width)?;
                         self.stack.as_ref()?.private(self.trace.abi, at, cell).ok()?;
                         if cell.end() > 0 || state.spill.is_some_and(|(prev, _)| prev != cell) { return None; }
+                        state.object.include(Conditions { stack_frame: true, ..Default::default() });
                         state.spill = Some((cell, alias));
                     } else if let Some(slot) = state.slot {
                         let region = self.stack.as_ref()?.interval(&self.trace, &inst.args[0], access.width)?;
@@ -294,8 +317,10 @@ impl Walk<'_> {
 
 /// Every successful exit must return the same unescaped generation. A
 /// separate, explicit null return does not certify any storage.
+#[allow(clippy::too_many_arguments)]
 pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, frame: FrameContract,
-    source: impl Fn(Address) -> Option<Source>, mut load: impl FnMut(Address) -> Option<(&'a Body, Function)>) -> Certificates {
+    source: impl Fn(Address) -> Option<Source>, preserves: impl Fn(Address, RegId) -> bool,
+    mut load: impl FnMut(Address) -> Option<(&'a Body, Function)>) -> Certificates {
     let mut out = Certificates::default();
     if f.blocks.len() != body.blocks.len() || f.blocks.len() > 512 { return out; }
     let trace = Local { f, abi, defs: definitions(f), pred: Vec::new(), params: OnceCell::new() };
@@ -309,7 +334,7 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
         let Term::Call { continuation, .. } = &f.blocks[n].term else { continue };
         let Some(callee) = block.callee else { continue };
         let Some(birth) = source(callee) else { continue };
-        if !matches!(birth, Source::Factory(_)) && let Some(summary) = forward::prove(&walk.trace, body, id, callee, birth) {
+        if !matches!(birth, Source::Factory(_)) && let Some(summary) = forward::prove(&walk.trace, body, id, callee, birth, &preserves) {
             out.forwarded = Some(summary);
         }
         if repeated.contains(&n) { continue; }
@@ -368,7 +393,9 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             || matches!(f.blocks[i].term, Term::IndirectJump { .. }) && !body.exits.contains(&BlockId(i as u32))) { return out; }
     for &exit in &body.exits {
         if exits.contains_key(&exit) { continue; }
-        let zero = f.blocks[exit.0 as usize].insts.iter().rev().find(|inst| matches!(inst.op, Op::WriteReg(r, _) if r.0 == object.origin.register));
+        let zero = f.blocks[exit.0 as usize].insts.iter().rev().find(|inst|
+            matches!(inst.op, Op::WriteReg(r, _) if r.0 == object.origin.register)
+                || MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber);
         if !zero.is_some_and(|inst| matches!(inst.op, Op::WriteReg(_, w) if w == abi.pointer_width)
             && matches!(&inst.args[0], Operand::Imm(k) if k.low_u64() == 0)) { return out; }
         object.origin.nullable = true;

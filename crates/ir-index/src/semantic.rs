@@ -17,6 +17,9 @@ pub struct SemanticContract {
     pub view: SnapshotView,
     pub assumptions: AnalysisAssumptions,
     pub declared: Vec<EntryIdentity>,
+    /// Typed allocation declarations, a sorted subset of `declared`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allocators: Vec<(Pc, ir_analysis::project::Allocation)>,
     pub proved: Vec<EntryIdentity>,
     pub linked_exports: Vec<LinkedLibrary>,
 }
@@ -31,6 +34,10 @@ impl SemanticContract {
 
     pub fn has_declarations(&self) -> bool {
         !self.declared.is_empty() || self.linked_exports.iter().any(|library| library.declared)
+    }
+
+    pub(crate) fn exclusive_allocator(&self, entry: Pc) -> bool {
+        self.allocators.binary_search_by_key(&entry, |pair| pair.0).is_ok_and(|i| self.allocators[i].1.exclusive())
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -50,6 +57,10 @@ impl SemanticContract {
             if !identities.is_sorted_by(|a, b| a.entry < b.entry) || !identities.iter().all(|id| is_sha1(&id.sha1)) {
                 return Err(format!("invalid {label} identities in index header"));
             }
+        }
+        if !self.allocators.is_sorted_by(|a, b| a.0 < b.0)
+            || self.allocators.iter().any(|(entry, _)| self.declared.binary_search_by_key(entry, |id| id.entry).is_err()) {
+            return Err("unbound or duplicate allocator declaration in index header".into());
         }
         for library in &self.linked_exports { library.validate()?; }
         Ok(())

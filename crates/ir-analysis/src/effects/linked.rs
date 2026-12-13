@@ -640,7 +640,7 @@ impl ExportSummary {
         if let Some(flow) = &self.flow && (self.uses_declared_contract() != flow.fresh.is_some()
             || flow.fresh.is_some_and(|origin| {
                 !wire.flags.iter().any(|name| name == "declared") || self.returns.never
-                    || !flow.extents.is_empty() || origin.depth == 0 || origin.depth > 8
+                    || !origin.fresh_unaliased || !flow.extents.is_empty() || origin.depth == 0 || origin.depth > 8
                     || !matches!(origin.bits, 32 | 64) || origin.min_bytes < u64::from(origin.bits / 8)
                     || !matches!(flow.stamps.as_slice(), [s] if s.returned && s.register == origin.register && s.offset == 0)
             })

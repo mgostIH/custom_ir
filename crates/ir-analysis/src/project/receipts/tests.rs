@@ -160,6 +160,7 @@ fn project_with_receipt(verification: Verification, modify: impl FnOnce(&mut Ver
     modify(&mut record);
     record.receipt_sha1 = record.computed_seal()?;
     let manifest = Manifest {
+        load_base: None,
         version: 1, sha1: record.image_sha1.clone(), isa: "gba".into(), abi: "aapcs".into(),
         contracts: vec![], rule_packs: vec![], code: vec![], memory: vec![], linked_libraries: vec![],
     };
@@ -315,6 +316,7 @@ fn stack_return_admission_replays_the_original_frame_even_after_resealing() -> R
         }, Verification::ExactSatDrat { cnf_sha1: cnf_sha1.clone(), drat_sha1: drat_sha1.clone() },
         SummaryFootprint::default(), &legacy_abi)?;
     let manifest = Manifest {
+        load_base: None,
         version: 1, sha1: bound.record.image_sha1.clone(), isa: "x86".into(), abi: abi.name.into(),
         contracts: vec![], rule_packs: vec![], code: vec![], memory: vec![], linked_libraries: vec![],
     };

@@ -62,7 +62,13 @@ pub struct CalleeContract {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Allocation {
-    Allocate { bytes: u16, count: Option<u16>, result: u16, nullable: bool, zeroed: bool },
+    Allocate {
+        bytes: u16, count: Option<u16>, result: u16, nullable: bool, zeroed: bool,
+        /// On success the result is the only program-visible reference,
+        /// including all registers, private state and ABI home slots.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exclusive: bool,
+    },
     /// Zero size confers no ownership facts. On nonzero-size failure the
     /// old lifetime remains; on success it ends even at the same address.
     Resize { old: u16, bytes: u16, result: u16 },
@@ -70,7 +76,12 @@ pub enum Allocation {
     /// merely because their allocation calls came from the same site.
     Release { pointer: u16, null_noop: bool },
     /// Zero status installs a fresh pointer in a caller-supplied slot.
-    AlignedOut { slot: u16, alignment: u16, bytes: u16, status: u16 },
+    AlignedOut {
+        slot: u16, alignment: u16, bytes: u16, status: u16,
+        /// As for Allocate, with the out-cell as the sole reference.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exclusive: bool,
+    },
 }
 
 /// One dynamic normal-return event, never an identity keyed by call site or
@@ -85,12 +96,17 @@ pub struct LifetimeEvent {
 /// No event can be assumed when any required operand is unknown. A client
 /// tracking old generations must invalidate them in that case.
 impl Allocation {
+    /// Lifetime alone does not exclude additional aliases on return.
+    pub fn exclusive(self) -> bool {
+        matches!(self, Self::Allocate { exclusive: true, .. } | Self::AlignedOut { exclusive: true, .. })
+    }
+
     fn ports(self) -> ([Option<u16>; 3], Option<u16>) {
         match self {
             Self::Allocate { bytes, count, result, .. } => ([Some(bytes), count, None], Some(result)),
             Self::Resize { old, bytes, result } => ([Some(old), Some(bytes), None], Some(result)),
             Self::Release { pointer, .. } => ([Some(pointer), None, None], None),
-            Self::AlignedOut { slot, alignment, bytes, status } => ([Some(slot), Some(alignment), Some(bytes)], Some(status)),
+            Self::AlignedOut { slot, alignment, bytes, status, .. } => ([Some(slot), Some(alignment), Some(bytes)], Some(status)),
         }
     }
 
@@ -261,6 +277,29 @@ impl CalleeContract {
     /// Model the declaration with the stack effect of an ABI machine return.
     /// The return target itself is the call's structural IR continuation.
     pub fn model_for_abi(&self, abi: &arch_common::Abi<'_>, width: &dyn Fn(RegId) -> Option<Width>) -> Result<Function, String> {
+        if let Some(op) = self.allocator.filter(|op| op.exclusive()) {
+            let mut out = if let Allocation::AlignedOut { slot, .. } = op { Some(slot) } else { None };
+            let home = i64::from(abi.call_return_stack_adjust);
+            let allowed = |memory: &DeclaredMemory, out: &mut Option<u16>| match memory {
+                DeclaredMemory::None => true,
+                DeclaredMemory::Unknown => false,
+                DeclaredMemory::Ranges(ranges) => ranges.iter().all(|range| {
+                    let DeclaredRange::Relative(r) = range else { return false };
+                    if Some(r.register) == *out && r.start == 0 && r.end == i64::from(abi.pointer_width.bits() / 8) {
+                        *out = None;
+                        true
+                    } else {
+                        r.register == abi.stack_pointer.0 && r.start >= home && r.end <= home + i64::from(abi.call_stack_home)
+                    }
+                }),
+            };
+            if !allowed(&self.memory_reads, &mut None) || !allowed(&self.memory_writes, &mut out) || out.is_some()
+                || self.noreturn || op.ports().1.is_none_or(|r| !self.must_write.contains(&r) || !self.writes.contains(&r))
+                || op.ports().0.into_iter().flatten().any(|r| !self.reads.contains(&r) || !abi.args.contains(&RegId(r)))
+            {
+                return Err(format!("exclusive allocation at {} requires complete ports and only ABI home/out-cell accesses", self.address));
+            }
+        }
         let pop = (abi.call_return_stack_adjust != 0 && !self.noreturn)
             .then_some((abi.stack_pointer, abi.call_return_stack_adjust));
         if pop.is_some_and(|(sp, _)| self.writes.contains(&sp.0)) {

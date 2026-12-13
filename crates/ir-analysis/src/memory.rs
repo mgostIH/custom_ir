@@ -41,6 +41,9 @@ pub struct AccessExtent {
 #[serde(deny_unknown_fields)]
 pub struct Freshness {
     pub allocator: crate::Pc,
+    /// Explicit provenance premise: until escape, unrelated addresses
+    /// and calls cannot access this allocation, even in flat RAM.
+    pub fresh_unaliased: bool,
     pub bits: u16,
     pub register: u16,
     pub min_bytes: u64,
@@ -51,7 +54,7 @@ pub struct Freshness {
 
 impl Freshness {
     pub fn valid_for(self, abi: &arch_common::Abi<'_>) -> bool {
-        self.bits == abi.pointer_width.bits() && matches!(self.bits, 32 | 64)
+        self.fresh_unaliased && self.bits == abi.pointer_width.bits() && matches!(self.bits, 32 | 64)
             && self.min_bytes >= u64::from(self.bits / 8) && (self.bits == 64 || self.min_bytes <= u64::from(u32::MAX))
             && self.depth <= 8 && abi.results.contains(&RegId(self.register))
             && self.register < 64 && self.aliases & (1 << self.register) == 0

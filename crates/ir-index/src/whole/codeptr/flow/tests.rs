@@ -1704,7 +1704,7 @@ fn getter_and_wrapped_effects_must_preserve_the_callback() -> Result<(), String>
         let world = test_world(&catalog, &image, &prefixes);
         let site = IndirectSite { block: BlockId(1), transfer: Some(Transfer::Context(ContextId(0))),
             conditions: Default::default(), extension: None, origin: None };
-        let query = world.query(at(1), &site).expect("callback");
+        let query = world.query(at(1), &site, &super::fresh::Facts::default()).expect("callback");
         let mut work = Work::new(MAX_SITE_WORK);
         work.lookup = Some(query.offset);
         world.providers(query.start, &mut work).expect("bounded");

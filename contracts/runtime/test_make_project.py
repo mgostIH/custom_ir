@@ -34,7 +34,8 @@ class LocalElfSymbols(unittest.TestCase):
         identity = {"isa": "x86", "abi": "sysv"}
         with gzip.open(index, "wt", encoding="utf-8") as out:
             for row in [
-                {"kind": "header", "version": 21, "header": {"semantic_contract": {"sha1": sha1, **identity}}},
+                {"kind": "header", "version": 22, "header": {"semantic_contract": {
+                    "sha1": sha1, **identity, "placement": {"kind": "elf64", "load_base": 0}}}},
                 {"kind": "function", "data": {"name": "runtime", "entry": [0, entry]}},
                 {"kind": "function", "data": {"name": "other", "entry": [0, entry + 1]}},
                 {"kind": "end"},
@@ -59,6 +60,7 @@ class LocalElfSymbols(unittest.TestCase):
     def test_binds_an_unambiguous_name_only_with_its_original_elf(self):
         index, pack, elf, entry = self.fixture(hidden_alias=False)
         self.assertEqual(bind(index, pack)[1], {})
+        self.assertEqual(bind(index, pack)[0]["load_base"], 0)
         with self.assertRaisesRegex(ValueError, "requires --elf"):
             bind(index, pack, True)
         self.assertEqual(bind(index, pack, True, elf=elf)[1], {entry: {"address": [0, entry], "noreturn": True}})

@@ -32,6 +32,7 @@ impl Walk<'_> {
             let trace = Local { f: &f, abi, defs: definitions(&f), pred: Vec::new(), params: OnceCell::new() };
             let mut child = Walk { owner: callee, trace, body, stack: None, frame: self.frame, hidden, work: self.work };
             if hidden { child.recover_stack()?; }
+            state.object.include(Conditions { stack_frame: hidden || body.assumes_private_frame, ..Default::default() });
             let mut pending = vec![(BlockId(0), State { object: state.object,
                 registers: std::mem::take(&mut state.registers), values: BTreeMap::new(), slot: None,
                 spill: None, success: state.success })];
@@ -44,12 +45,8 @@ impl Walk<'_> {
                 if !b.params.is_empty() || body.blocks[at.0 as usize].unresolved_tail { return None; }
                 child.block(at, &mut borrowed, None)?;
                 if body.exits.contains(&at) {
-                    if hidden && b.insts.iter().any(|i| matches!(i.op, Op::WriteReg(r, _) if r == abi.stack_pointer)) {
-                        let inst = b.insts.iter().rev().find(|i| matches!(i.op, Op::WriteReg(r, _) if r == abi.stack_pointer))?;
-                        let stack = child.stack.as_ref()?;
-                        let (base, delta) = child.trace.stack_address(&inst.args[0], &stack.reads)?;
-                        let Sp::Exact(sp) = stack.entry[base] else { return None };
-                        if sp.checked_add(delta)? != i64::from(abi.call_return_stack_adjust) { return None; }
+                    if hidden && child.stack.as_ref()?.exit_sp(&child.trace, at)? != i64::from(abi.call_return_stack_adjust) {
+                        return None;
                     }
                     if borrowed.spill.is_some() { return None; }
                     let returned = (borrowed.object, borrowed.registers);
@@ -73,7 +70,7 @@ impl Walk<'_> {
             self.work = child.work;
             (state.object, state.registers) = result?;
         }
-        if let Some(stamp) = &mut state.object.stamp { stamp.open_call_preservation = true; }
+        state.object.include(Conditions { open_call_preservation: true, ..Default::default() });
         Some(())
     }
 }

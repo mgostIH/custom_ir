@@ -305,7 +305,7 @@ effects; a possible clobber is not a definite result.
   both it and `opt_ir` accept `probe`. Use `why --indirect-site`
   (and MCP `explain_why` with `kind: "indirect_site"`) to inspect flow evidence and loss frontiers on
   open indirect call/jump sites.
-- `mcp` serves a retained Schema V21 archive or QIDX v6 session over stdio.
+- `mcp` serves a retained Schema V22 archive or QIDX v7 session over stdio.
   Configure `--index`, optional `--cache`, the guest image, optional
   `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
   analysis accepts zero request-supplied filesystem paths. Tools include
@@ -732,9 +732,18 @@ custom-ir pe Game.exe --index-all --jobs 12 --index-out game.index
 
 ### Seekable index queries
 
-Indexes use Schema V21; rebuild older indexes rather than opening them with
-the V21 reader. `custom-ir query INDEX --write-query-cache PATH` builds a
-QIDX v6 sidecar bound to the archive's exact bytes, schema, and typed
+Runtime projects generated from an index bind absolute addresses to its loader
+base as well as the image SHA-1 and ABI. Regenerate them after rebasing.
+Only `allocate` and `aligned_out` declarations with `exclusive: true` assert
+that the sole visible pointer is the result or out-cell, with no copies in
+other registers, home slots, or shared state. Fresh dispatch evidence is
+corroborating only. Its `fresh_unaliased` premise excludes access through
+unrelated numeric addresses or calls until escape; this is not a theorem of
+flat memory. `why --indirect-site` records the premise and allocator origin.
+
+Indexes use Schema V22; rebuild older indexes rather than opening them with
+the V22 reader. `custom-ir query INDEX --write-query-cache PATH` builds a
+QIDX v7 sidecar bound to the archive's exact bytes, schema, and typed
 `SemanticContract`. It does not rewrite the archive. Use
 `custom-ir query INDEX --cache PATH --function NAME` for a
 targeted lookup or `custom-ir query INDEX --cache PATH --batch` for a
