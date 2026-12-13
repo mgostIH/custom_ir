@@ -722,8 +722,9 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
     let pc = |addr| Pc(0, addr);
     let sites = [Completeness::Corroborated, Completeness::Exhaustive].into_iter().enumerate().map(|(i, completeness)| {
         let mut site = IndirectRecord { block: None, source: Some(pc(0x1010 + i as u64 * 4)), kind: SiteKind::ComputedCall,
-            origin: SiteOrigin::TableRun, completeness, location: None, reason: None, targets: vec![pc(0x1100)], evidence: Default::default() };
-        site.evidence.slot = Some(DispatchSlot { offset: 4, vptr: Some(0) });
+            origin: SiteOrigin::TableRun, completeness, location: None, reason: None, targets: vec![pc(0x1100), pc(0x1104)], evidence: Default::default() };
+        site.evidence.slot = Some(DispatchSlot { offset: 4, vptr: Some(8) });
+        site.evidence.writers_truncated = true;
         site.evidence.writers.push(FieldWriter { function: pc(0x1000), source: Some(pc(0x1004)), block: 0, instruction: 0,
             target: pc(0x1100), base: 0x2004, stride: 0, count: Some(1), parameter: None, conditions: Default::default() });
         site
@@ -741,26 +742,70 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
     for bad in [false, true] {
         let mut records = vec![json!({"kind":"call_sample","site_rva":32,"callee_rva":256,"regs":{"r1":if bad { 41 } else { 42 }}})];
         for site in [16,20] {
-            records.extend([json!({"kind":"vptr_sample","site_rva":site,"receiver_addr":"0x9000","vptr_rva":if bad { 4097 } else { 4096 }}),
-                json!({"kind":"call_sample","site_rva":site,"callee_rva":if bad { 260 } else { 256 },"regs":{"r1":7}})]);
+            records.extend([json!({"kind":"vptr_sample","site_rva":site,"receiver_addr":"0x9000","vptr_rva":4096,"vptr_offset":8}),
+                json!({"kind":"edge","src_rva":site,"dst_rva":if bad { 260 } else { 256 },"vptr_rva":4096,"vptr_offset":8,"edge_kind":"indirect_call","count":1}),
+                // Generic and wrong-displacement probes do not contradict slot 8.
+                json!({"kind":"edge","src_rva":site,"dst_rva":260,"vptr_rva":4096,"edge_kind":"indirect_call","count":1}),
+                json!({"kind":"edge","src_rva":site,"dst_rva":260,"vptr_rva":4096,"vptr_offset":0,"edge_kind":"indirect_call","count":1}),
+                // Missing table B in the writer prefix is not an exclusion.
+                json!({"kind":"edge","src_rva":site,"dst_rva":260,"vptr_rva":8192,"vptr_offset":8,"edge_kind":"indirect_call","count":1}),
+                json!({"kind":"call_sample","site_rva":site,"callee_rva":if bad { 264 } else { 256 },"regs":{"r1":7}})]);
         }
-        fs::write(trace, json!({"trace_version":2,"image_sha1":sha,"module_base":"0x9000","records":records}).to_string()).expect("trace");
+        fs::write(trace, json!({"trace_version":2,"image_sha1":sha,"module_base":"0x1000","records":records}).to_string()).expect("trace");
         let mut mcp = Client::start(&["--index",index,"--trace",trace]);
         for site in ["0x1010","0x1014"] {
             let cli = cli_output(&["why","--indirect-site","--index",index,"--site",site,"--trace",trace,"--format","json"]);
             assert_tool_bytes(&mcp.tool("explain_why",json!({"kind":"indirect_site","site":site,"format":"json"}),false), &cli);
             let row = &serde_json::from_str::<Value>(&cli).expect("report")["observations"][0];
             assert_eq!(row["trace_consistency"], if bad { "discrepancy" } else { "consistent" });
-            assert_eq!(row["discrepancies"].as_array().expect("issues").len(), if bad { 2 } else { 0 });
-            assert_eq!(row["site"]["targets"], json!([pc(0x1100)]));
+            assert_eq!(row["discrepancies"].as_array().expect("issues").len(), if !bad { 0 } else if site == "0x1010" { 1 } else { 2 });
+            assert_eq!(row["site"]["targets"], json!([pc(0x1100),pc(0x1104)]));
         }
         let cli = eval_elf::invoke(&["trace-audit",index,trace,"--format","json"]);
         assert_eq!(cli.status.code(), Some(i32::from(bad)), "{cli:?}");
         let text = String::from_utf8(cli.stdout).expect("json");
         assert_tool_bytes(&mcp.tool("trace_audit",json!({"format":"json"}),bad), &text);
         let audit: Value = serde_json::from_str(&text).expect("audit");
-        assert_eq!(audit["counts"]["discrepancies"], if bad { 5 } else { 0 });
+        assert_eq!(audit["counts"]["discrepancies"], if bad { 4 } else { 0 });
+        assert_eq!(audit["counts"]["newly_witnessed_open"], usize::from(bad));
         if bad { assert!(text.contains("vptr disagrees") && text.contains("argument r1=")); }
+        mcp.finish();
+    }
+    let records = [json!({"kind":"edge","src_rva":20,"dst_rva":256,"edge_kind":"indirect_call","src_context":0,"dst_context":1,"count":1}),
+        json!({"kind":"call_sample","site_rva":20,"callee_rva":257,"regs":{"r1":7}}),
+        json!({"kind":"call_sample","site_rva":20,"site_context":1,"callee_rva":256,"regs":{"r1":7}})];
+    fs::write(trace,json!({"trace_version":2,"image_sha1":sha,"module_base":4096,"records":records}).to_string()).expect("contexts");
+    let run = eval_elf::invoke(&["trace-audit",index,trace,"--format","json"]);
+    let report: Value = serde_json::from_slice(&run.stdout).expect("context checks");
+    assert_eq!(report["counts"]["discrepancies"],2);
+    assert_eq!(report["counts"]["unmatched_site"],1);
+}
+
+#[test]
+fn unplaced_index_uses_startup_trace_base_and_does_not_compare_relocated_words() {
+    use ir_index::{CallEdge, CallSiteArg, CallArgValue, EdgeKind, RegisterFact};
+    let dir = TempDir::new();
+    let (index,trace) = (dir.join("raw.index"),dir.join("aslr.json"));
+    let sha = "b".repeat(40);
+    let mut caller = FunctionSummary { name:"caller".into(),entry:Pc(0,0x5000),blocks:1,ops:4,..Default::default() };
+    caller.calls.push(CallEdge { source:Pc(0,0x5008),target:Pc(0,0x5100),kind:EdgeKind::Direct,location:None,reads:None,
+        args:vec![CallSiteArg { register:arch_x86::SYSV.args[0].0,value:CallArgValue::Const { v:0x5200 } }] });
+    let callee = FunctionSummary { name:"callee".into(),entry:Pc(0,0x5100),blocks:1,ops:2, outputs:vec![0],
+        returns:vec![RegisterFact { register:0,bits:64,unsigned:(0x5200,0x5200),signed:(0x5200,0x5200),known_zero:0,known_one:0 }], ..Default::default() };
+    Index { header:Header { semantic_contract:ir_index::SemanticContract::new(&sha,"x86","sysv",ir_index::ImagePlacement::Unmapped),
+        ..Default::default() }, functions:vec![caller,callee], ..Default::default() }.write(File::create(&index).expect("index")).expect("write");
+    let (index,trace) = (path_text(&index),path_text(&trace));
+    for (base, bad) in [(0x9000,false),(0x5000,true)] {
+        fs::write(trace,json!({"trace_version":2,"image_sha1":sha,"module_base":base,"records":[
+            {"kind":"call_sample","site_rva":8,"callee_rva":256,"regs":{"rdi":"0x9200"},"return_reg":"0x9200"}]}).to_string()).expect("trace");
+        let cli = eval_elf::invoke(&["trace-audit",index,trace,"--base","0x5000","--format","json"]);
+        assert_eq!(cli.status.code(),Some(i32::from(bad)),"{cli:?}");
+        let mut mcp = Client::start(&["--index",index,"--trace",trace,"--trace-base","0x5000"]);
+        let text = String::from_utf8(cli.stdout).expect("report");
+        assert_tool_bytes(&mcp.tool("trace_audit",json!({"format":"json"}),bad),&text);
+        assert_eq!(text.contains("argument rdi="),bad);
+        assert_eq!(text.contains("return 0x9200"),bad);
+        assert_eq!(mcp.request("tools/call",json!({"name":"trace_audit","arguments":{"trace_base":"0x5000"}}))["error"]["code"],-32602);
         mcp.finish();
     }
 }
@@ -2453,6 +2498,18 @@ fn bound_n64_checks_preserve_unaligned_hex_project_names() {
         assert_eq!(report["subject"]["entry_address"], json!([0,pc]), "{report}");
         assert_eq!(report["verdict"], "holds", "{report}");
     }
+    let invalid = client.request("tools/call",json!({"name":"check_reach","arguments":{"target":"0x0001","query":"bb0","emit_seed":true}}));
+    assert_eq!(invalid["error"]["code"],-32602);
+    let seed = dir.join("mips.seed");
+    let (rom,seed) = (path_text(&rom),path_text(&seed));
+    let failure = eval_elf::invoke(&["check","--n64",rom,"--entry","0x80004200","--project",path_text(&project),"--reach","bb0","--emit-seed",seed]);
+    assert!(!failure.status.success() && !Path::new(seed).exists());
+    cli_output(&["check","--n64",rom,"--entry","0x80004200","--reach","bb0","--emit-seed",seed]);
+    for entry in ["0x80004200","0xffffffff80004200"] {
+        let output = cli_output(&["eval","--n64",rom,"--entry",entry,"--seed",seed,"--format","json"]);
+        assert_eq!(serde_json::from_str::<Value>(&output).expect("replayed")["verdict"],"reached");
+    }
+    assert!(!eval_elf::invoke(&["eval","--n64",rom,"--entry","0x80004208","--seed",seed]).status.success());
     client.finish();
 }
 
@@ -2764,6 +2821,7 @@ fn replayed_reach_seeds_bind_the_image_and_recheck_the_concrete_prefix() {
     assert_eq!(result["witness"], report["observations"][0]["witness"]);
     assert!(!eval_elf::invoke(&args).status.success());
     assert_eq!(fs::read(seed).expect("existing seed"), bytes);
+    assert!(!fs::read_dir(&dir.0).expect("files").flatten().any(|e| e.path().extension().is_some_and(|s| s == "tmp")));
     payload["memory"][addr.to_string()] = json!(41);
     fs::write(seed, payload.to_string()).expect("modified seed");
     assert!(!eval_elf::invoke(&replay).status.success(), "changed branch must not report replay");

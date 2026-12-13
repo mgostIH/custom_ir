@@ -674,6 +674,9 @@ impl BoundImage<'_, '_> {
 
     fn options<'a>(&'a self, root: BoundRoot<'a>, settings: BoundOptions, budget: &'a SolverBudget) -> Result<Options<'a>, String> {
         let BoundOptions { limits, replay_steps, inline_depth, private_stack, ordinary_ram, aligned, mxcsr, require_reachable, synthesize, emit_seed } = settings;
+        if emit_seed && (self.project_data.is_some() || self.receipts.is_some()) {
+            return Err("seed export requires an unmodified image without project or summary overrides".into());
+        }
         if mxcsr && !matches!(self.image, Image::Elf(_) | Image::Pe(_)) {
             return Err("assume_default_mxcsr requires an ELF or PE image".into());
         }
@@ -1554,11 +1557,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                         if let Some(output) = options.seed {
                             let payload = reach_seed(options, subject, at_text, &witness)?;
                             if let SeedOutput::File(path) = output {
-                                let mut file = std::fs::File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                                if let Err(e) = writeln!(file, "{payload}").and_then(|_| file.sync_all()) {
-                                    let _ = std::fs::remove_file(path);
-                                    return Err(format!("{}: {e}", path.display()));
-                                }
+                                publish_seed(path, &payload)?;
                             }
                             *seed = Some(payload);
                         }
@@ -2143,6 +2142,26 @@ fn report_sinks(
 
 pub(super) const SEED_PROVENANCE: &str = "smt-replayed-witness";
 
+/// Same-directory hard links publish a complete file without replacing an
+/// existing destination. Never remove the destination, even on an I/O error.
+fn publish_seed(path: &Path, payload: &Value) -> Result<(), String> {
+    let mut name = path.file_name().ok_or("seed output needs a filename")?.to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let mut file = std::fs::File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let result = (|| -> std::io::Result<()> {
+        let mut writer = std::io::BufWriter::new(&mut file);
+        writeln!(writer, "{payload}")?;
+        writer.flush()?;
+        drop(writer);
+        file.sync_all()?;
+        drop(file);
+        std::fs::hard_link(&tmp, path)
+    })();
+    let cleanup = std::fs::remove_file(&tmp);
+    result.and(cleanup).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn reach_seed(options: &Options<'_>, subject: &Subject<'_, '_>, target: &str, w: &Witness) -> Result<Value, String> {
     let entry = subject.entry.ok_or("seed requires a guest entry")?;
     let digest = subject.image_sha1.as_deref().ok_or("seed requires a bound image")?;
@@ -2371,6 +2390,9 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
             return Err("choose --project, --callee-summary or --inline-depth, not a combination".into());
         }
         private_stack = true;
+    }
+    if seed.is_some() && (project.is_some() || summaries.is_some()) {
+        return Err("--emit-seed requires an unmodified image without --project or --callee-summary".into());
     }
     if seed.is_some() && (!matches!(queries.as_slice(), [("--reach", _)]) || matches!(source, Source::Ir(_))) {
         return Err("--emit-seed requires exactly one image-backed --reach query".into());

@@ -144,6 +144,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             overlay.check_base(Some(placement))?;
             overlay.image_base = Some(placement);
             let trace = ir_index::trace::Trace::load(&source, &overlay.image_sha1, trace_base)?;
+            let isa = header.map(|h| h.semantic_contract.isa.as_str()).or_else(|| image.as_ref().map(crate::trace_audit::isa));
+            let trace = if let Some(isa) = isa { trace.bind_isa(isa)? } else { trace };
             let imported = import_observations(&mut overlay, trace)?;
             overlay.write_atomic(&path)?;
             writeln!(out, "imported {imported} observed-hypothesis record(s); not proof premises").map_err(|e| e.to_string())

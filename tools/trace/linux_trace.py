@@ -101,12 +101,14 @@ def digest_file(path):
         return hashlib.file_digest(binary, 'sha1').hexdigest()
 
 
-def trace_rows(hits, edges):
+def trace_rows(hits, edges, vptr_offset=None):
     yield from (dict(kind='hit', rva=hex(pc), count=count) for pc, count in sorted(hits.items()))
     for (src, dst, kind, vptr), count in sorted(edges.items(), key=lambda row: (*row[0][:3], row[0][3] is not None, row[0][3] or 0)):
         row = dict(kind='edge', src_rva=hex(src), dst_rva=hex(dst), edge_kind=kind, count=count)
         if vptr is not None:
             row['vptr_rva'] = hex(vptr)
+            if vptr_offset is not None:
+                row['vptr_offset'] = vptr_offset
         yield row
 
 
@@ -116,8 +118,20 @@ def seed_arguments(path, sha, entry):
         data = f.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
         raise ValueError('seed exceeds size cap')
-    seed = json.loads(data)
-    if not isinstance(seed, dict) or seed.get('seed_version') != 1 or seed.get('replayed') is not True or \
+    def unique(items):
+        obj = dict(items)
+        if len(obj) != len(items):
+            raise ValueError('duplicate seed key')
+        return obj
+
+    seed = json.loads(data, object_pairs_hook=unique)
+    flags = {'aligned', 'mxcsr', 'ram', 'private_stack', 'replayed'}
+    keys = flags | {'seed_version', 'provenance', 'image_sha1', 'image_base', 'entry', 'isa', 'abi', 'target',
+                    'registers', 'memory', 'inputs', 'inline_depth'}
+    if not isinstance(seed, dict) or set(seed) != keys or any(type(seed[k]) is not bool for k in flags) or \
+            type(seed['seed_version']) is not int or seed['seed_version'] != 1 or not seed['replayed'] or \
+            type(seed['inline_depth']) is not int or seed['inline_depth'] != 0 or seed['aligned'] or \
+            not isinstance(seed['target'], str) or not re.fullmatch(r'bb[0-9]+|return|0x[0-9a-fA-F]{1,16}', seed['target']) or \
             seed.get('provenance') != 'smt-replayed-witness' or seed.get('image_sha1') != sha or \
             seed.get('isa') != 'x86' or seed.get('abi') != 'sysv':
         raise ValueError('expected replayed x86 SysV seed for this image')
@@ -126,12 +140,28 @@ def seed_arguments(path, sha, entry):
         if not isinstance(value, str) or not re.fullmatch('0x[0-9a-fA-F]{1,16}', value):
             raise ValueError('invalid seed word')
         return int(value, 16)
+    memory = seed['memory']
+    if not isinstance(memory, dict) or len(memory) > 1 << 20 or any(
+            not re.fullmatch(r'0|[1-9][0-9]{0,19}', addr) or int(addr) >= 1 << 64 or
+            type(value) is not int or not 0 <= value <= 255 for addr, value in memory.items()):
+        raise ValueError('invalid seed bytes')
+    if not isinstance(seed['inputs'], list):
+        raise ValueError('invalid seed inputs')
+    for reply in seed['inputs']:
+        if not isinstance(reply, dict) or set(reply) != {'block', 'inst', 'source', 'width', 'value'} or \
+                any(type(reply[k]) is not int or not 0 <= reply[k] < 1 << 32 for k in ('block', 'inst', 'source', 'width')) or \
+                not 1 <= reply['width'] <= 1024 or not isinstance(reply['value'], str) or \
+                not re.fullmatch('0x[0-9a-fA-F]{1,256}', reply['value']) or int(reply['value'], 16).bit_length() > reply['width']:
+            raise ValueError('invalid seed input reply')
+
 
     rva = word(seed['entry']) - word(seed['image_base'])
     if rva < 0 or entry is not None and rva != entry:
         raise ValueError('seed entry mismatch')
     regs = seed['registers']
-    if not isinstance(regs, dict) or len(regs) > 64:
+    if not isinstance(regs, dict) or len(regs) > 64 or any(
+            not re.fullmatch(r'[a-z][a-z0-9_]*', name) or not isinstance(value, str) or
+            not re.fullmatch('0x[0-9a-fA-F]{1,32}', value) for name, value in regs.items()):
         raise ValueError('invalid seed registers')
     args = {name: word(regs[name]) for name in ARG_REGS if name in regs}
     if not args:
@@ -150,6 +180,8 @@ def samples(config, site, dst, regs, receiver, observed, vptr, sp):
         yield dict(kind='mem_range', pc_rva=hex(site), min_addr=hex(sp), max_addr=hex(sp + 7), write=True)
     if config['vptr_samples'] and observed is not None:
         pointer = dict(vptr_rva=hex(vptr)) if vptr is not None else dict(vptr_value=hex(observed))
+        if config.get('vptr_offset') is not None:
+            pointer['vptr_offset'] = config['vptr_offset']
         yield dict(kind='vptr_sample', site_rva=hex(site), receiver_addr=hex(receiver), **pointer)
 
 
@@ -336,6 +368,26 @@ def snapshot_memory(read_memory, maps, registers, config, *, image=None, immutab
     return [dict(addr=hex(lo), bytes_hex=data.hex(), writable=writable) for lo, data, writable in captured], note
 
 
+def step_transfer(gdb):
+    """Only a trap after this thread's instruction witnesses a transfer."""
+    thread = gdb.selected_thread().global_num
+    stops = []
+    callback = stops.append
+    gdb.events.stop.connect(callback)
+    try:
+        gdb.execute('stepi', to_string=True)
+    finally:
+        gdb.events.stop.disconnect(callback)
+    active = gdb.selected_thread()
+    if active is None or active.global_num != thread or len(stops) != 1:
+        raise ValueError('single-step did not stop on the initiating thread')
+    stop = stops[0]
+    signal = getattr(stop, 'stop_signal', None)
+    reason = getattr(stop, 'details', {}).get('reason')
+    if signal != 'SIGTRAP' and (signal is not None or reason not in ('end-stepping-range', 'breakpoint-hit')):
+        raise ValueError(f'indirect transfer did not complete: {signal or reason}')
+
+
 def capture(config):
     """Called in GDB's embedded Python. Bytes read only from selected inferior ranges."""
     import gdb
@@ -426,13 +478,14 @@ def capture(config):
             receiver = reg(config['receiver'])
             observed = None
             try:
-                observed = word(receiver)
+                addr = receiver + (config['vptr_offset'] or 0)
+                if not 0 <= addr <= (1 << 64) - 8:
+                    raise ValueError('receiver displacement overflow')
+                observed = word(addr)
                 vptr = observed - base if any(lo <= observed < hi for lo, hi in backing) else None
             except gdb.MemoryError:
                 vptr = None
-            gdb.execute('stepi', to_string=True)
-            if gdb.selected_thread() is None:
-                break
+            step_transfer(gdb)
             dst = reg('pc')
             in_image = any(lo <= dst - base < hi for lo, hi in config['code'])
             if in_image:
@@ -448,7 +501,8 @@ def capture(config):
     if not truncated and entry is not None and (snapshot is None or native is None):
         raise ValueError('selected entry did not complete a native return')
     rows = (row for row in (snapshot, observation) if row is not None)
-    write_trace(config['output'], config['image_sha1'], base, chain(rows, trace_rows(hits, edges), sampled), truncated=truncated)
+    write_trace(config['output'], config['image_sha1'], base,
+                chain(rows, trace_rows(hits, edges, config['vptr_offset']), sampled), truncated=truncated)
     if truncated:
         print(f'linux_trace: GDB stop budget ({config["max_stops"]}) exhausted; wrote a truncated trace', file=sys.stderr)
     print(f'ir-trace module_base={base:#x} edges={len(edges)} edge_hits={sum(edges.values())} '
@@ -478,11 +532,14 @@ def main():
                    help='maximum extra pages probed (default: 128; total snapshot capped at 1 MiB)')
     p.add_argument('--observe', action='append', default=[], choices=REGS, help='record this captured register as a hypothesis')
     p.add_argument('--receiver', choices=REGS, default='rdi', help='pointer to candidate vptr on an indirect branch')
+    p.add_argument('--vptr-offset', type=lambda s: int(s, 0), help='verified dispatch load displacement from receiver')
     p.add_argument('--max-stops', type=int, default=10000)
     p.add_argument('--keep-aslr', action='store_true', help='leave address-space randomization enabled in GDB')
     p.add_argument('args', nargs=argparse.REMAINDER, help='inferior arguments after --')
     args = p.parse_args()
     try:
+        if args.vptr_offset is not None and (args.perf_script or not -(1 << 63) <= args.vptr_offset < 1 << 63):
+            raise ValueError('--vptr-offset requires GDB and a signed 64-bit displacement')
         if args.perf_script and args.keep_aslr:
             raise ValueError('--keep-aslr cannot be combined with --perf-script')
         if args.perf_script and (args.seed or args.call_samples or args.mem_ranges or args.vptr_samples):
@@ -527,7 +584,7 @@ def main():
                 not 0 <= args.stack_bytes <= 1 << 20 or not 0 <= args.heap_bytes <= 1 << 20:
             raise ValueError('invalid stack/heap capture size or capture register')
         config = dict(image=str(path), image_sha1=sha, output=str(args.output.resolve()), origin=origin, pie=pie, code=code,
-                      protected=protected,
+                      protected=protected, vptr_offset=args.vptr_offset,
                       seed_args=seed_args, call_samples=args.call_samples, mem_ranges=args.mem_ranges, vptr_samples=args.vptr_samples,
                       sites=selected, entry=args.entry, snapshot_id=args.snapshot_id, receiver=args.receiver, memory=memory,
                       stack_bytes=args.stack_bytes, heap_bytes=args.heap_bytes, observe=args.observe, max_stops=args.max_stops,

@@ -18,7 +18,23 @@ pub(crate) fn index_base(header: &Header) -> Option<u64> {
 }
 
 pub(crate) fn load_indexed(path: &str, header: &Header) -> Result<Trace, String> {
-    Trace::load(Path::new(path), &header.semantic_contract.sha1, index_base(header).ok_or("cannot determine index image base for --trace")?)
+    load_at(path, header, None)
+}
+
+pub(super) fn load_at(path: &str, header: &Header, supplied: Option<u64>) -> Result<Trace, String> {
+    let base = match (index_base(header), supplied) {
+        (Some(expected), Some(base)) if base != expected => return Err(format!("--base {base:#x} disagrees with index image base {expected:#x}")),
+        (inferred, supplied) => supplied.or(inferred).ok_or("index image base unavailable; supply --base")?,
+    };
+    Trace::load(Path::new(path), &header.semantic_contract.sha1, base)?.bind_isa(&header.semantic_contract.isa)
+}
+
+pub(super) fn isa(image: &Image) -> &'static str {
+    match image {
+        Image::Real { .. } => "gba",
+        Image::N64 { .. } => "mips",
+        Image::Elf(_) | Image::Pe(_) => "x86",
+    }
 }
 
 pub(crate) fn image_base(image: &Image) -> u64 {
@@ -32,12 +48,12 @@ pub(crate) fn load_bound(path: &str, image: Option<&Image>, header: Option<&Head
         trace.check_image(&header.semantic_contract.sha1)?;
         image.check_index(header)?;
     }
-    Ok(trace)
+    trace.bind_isa(isa(image))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Status { MatchedClosed, MatchedCorroborated, NewlyWitnessedOpen, Discrepancy, UnmatchedSite }
+enum Status { MatchedClosed, MatchedCorroborated, NewlyWitnessedOpen, Ambiguous, Discrepancy, UnmatchedSite }
 
 impl Status {
     fn label(self) -> &'static str {
@@ -45,6 +61,7 @@ impl Status {
             Self::MatchedClosed => "matched_closed",
             Self::MatchedCorroborated => "matched_corroborated",
             Self::NewlyWitnessedOpen => "newly_witnessed_open",
+            Self::Ambiguous => "ambiguous",
             Self::UnmatchedSite => "unmatched_site",
             Self::Discrepancy => "DISCREPANCY",
         }
@@ -54,7 +71,8 @@ impl Status {
 #[derive(Clone, Copy, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Witness<'a> {
-    Edge { target: u64, edge_kind: EdgeKind, count: u64, vptr: Option<u64> },
+    Edge { target: u64, edge_kind: EdgeKind, count: u64, vptr: Option<u64>,
+        src_context: Option<u32>, dst_context: Option<u32>, vptr_offset: Option<i64> },
     CallSample { sample: &'a CallSample },
     VptrSample { sample: &'a VptrSample },
 }
@@ -65,6 +83,14 @@ impl Witness<'_> {
             Self::Edge { target, .. } => Some(target),
             Self::CallSample { sample } => Some(sample.callee),
             Self::VptrSample { .. } => None,
+        }
+    }
+
+    fn contexts(self) -> (Option<u32>, Option<u32>) {
+        match self {
+            Self::Edge { src_context, dst_context, .. } => (src_context, dst_context),
+            Self::CallSample { sample } => (sample.site_context, sample.callee_context),
+            Self::VptrSample { sample } => (sample.site_context, None),
         }
     }
 
@@ -79,7 +105,8 @@ impl Witness<'_> {
 
 fn witnesses(trace: &Trace, pc: u64) -> impl Iterator<Item = Witness<'_>> {
     let edges = trace.edges.get(&pc).into_iter().flatten().filter(|(e, _)| e.kind != EdgeKind::DirectCall)
-        .map(|(e, &count)| Witness::Edge { target: e.dst, edge_kind: e.kind, count, vptr: e.vptr });
+        .map(|(e, &count)| Witness::Edge { target: e.dst, edge_kind: e.kind, count, vptr: e.vptr,
+            src_context: e.src_context, dst_context: e.dst_context, vptr_offset: e.vptr_offset });
     let calls = trace.call_samples.get(&pc).into_iter().flatten().map(|sample| Witness::CallSample { sample });
     let receivers = trace.vptr_samples.get(&pc).into_iter().flatten().map(|sample| Witness::VptrSample { sample });
     edges.chain(calls).chain(receivers)
@@ -100,6 +127,7 @@ struct Counts {
     matched_closed: usize,
     matched_corroborated: usize,
     newly_witnessed_open: usize,
+    ambiguous: usize,
     unmatched_site: usize,
     discrepancies: usize,
 }
@@ -110,6 +138,7 @@ impl Counts {
             Status::MatchedClosed => &mut self.matched_closed,
             Status::MatchedCorroborated => &mut self.matched_corroborated,
             Status::NewlyWitnessedOpen => &mut self.newly_witnessed_open,
+            Status::Ambiguous => &mut self.ambiguous,
             Status::UnmatchedSite => &mut self.unmatched_site,
             Status::Discrepancy => &mut self.discrepancies,
         } += 1;
@@ -127,157 +156,201 @@ fn excludes_unlisted(site: &IndirectRecord) -> bool {
     }
 }
 
-/// Limit the extra directory to callees with observed normal return values.
-struct Premises<'a> {
+/// No runtime evidence is attributed by "best match". Only an unambiguous
+/// machine instruction and root can contradict a root-specific premise.
+#[derive(Default)]
+struct Sites<'a> {
+    indirect: Vec<(&'a FunctionSummary, &'a IndirectRecord)>,
+    direct: Vec<(&'a FunctionSummary, &'a ir_index::CallEdge)>,
+}
+
+struct Audit<'a> {
     index: &'a Index,
+    trace: &'a Trace,
     callees: BTreeMap<Pc, &'a FunctionSummary>,
+    remaining: usize,
 }
 
-impl<'a> Premises<'a> {
-    fn new(index: &'a Index, trace: &'a Trace) -> Self {
-        let returned: BTreeSet<_> = trace.call_samples.values().flatten().filter(|s| s.return_reg.is_some()).map(|s| s.callee).collect();
-        let mut callees = BTreeMap::new();
-        if !returned.is_empty() {
-            callees.extend(index.functions.iter().filter(|f| returned.contains(&f.entry.1)).map(|f| (f.entry, f)));
-        }
-        Self { index, callees }
+impl Audit<'_> {
+    fn charge(&mut self, n: usize) -> Result<(), String> {
+        self.remaining = self.remaining.checked_sub(n).ok_or("trace audit comparison budget exhausted")?;
+        Ok(())
     }
 
-    fn check(&self, owner: &FunctionSummary, site: &IndirectRecord, witness: Witness<'_>) -> (Status, Vec<String>) {
-        let mut reasons = Vec::new();
-        if site.completeness == Completeness::Open { return (Status::NewlyWitnessedOpen, reasons); }
-        let target = witness.target();
-        if let Some(dst) = target {
-            let mut matching = site.targets.iter().filter(|t| t.1 == dst);
-            if let Some(&callee) = matching.next() {
-                if let Witness::CallSample { sample } = witness && let Some(pc) = site.source && matching.next().is_none() {
-                    sample.check(&self.index.header, owner, pc, callee, self.callees.get(&callee).copied(), &mut reasons);
-                }
-            } else {
-                reasons.push(if site.completeness == Completeness::Exhaustive { "target excluded by Closed (Exhaustive) site" }
-                    else if excludes_unlisted(site) { "target excluded by static RTTI/receiver-scoped narrowing" }
-                    else { "target absent from corroborated inventory (not an exclusion proof)" }.into());
-            }
+    fn code(&self, pc: u64, context: Option<u32>) -> (u64, Option<u32>) {
+        match self.index.header.semantic_contract.isa.as_str() {
+            "gba" if pc & 1 != 0 => (pc & !1, Some(arch_gba::THUMB.0)),
+            "mips" => (pc as i32 as i64 as u64, context),
+            _ => (pc, context),
         }
-        let pointer = match witness {
-            Witness::Edge { vptr, .. } => vptr.map(Vptr::Module),
-            Witness::VptrSample { sample } => Some(sample.vptr),
-            Witness::CallSample { .. } => None,
-        };
-        let evidence = &site.evidence;
-        if let (Some(ptr), Some(slot)) = (pointer, evidence.slot) {
-            // Writer bases are slot addresses, not table starts. Never join
-            // independent sample rows as if they were the same invocation.
-            let mut tables = evidence.writers.iter()
-                .filter(|w| target.is_none_or(|t| w.target.1 == t))
-                .filter_map(|w| w.base.checked_add_signed(slot.offset.checked_neg()?)).peekable();
-            if evidence.linked_table.is_none() && tables.peek().is_some() && !tables.any(|t| ptr == Vptr::Module(t)) {
-                reasons.push("vptr disagrees with recorded dispatch table installation".into());
-            } else if evidence.linked_table.is_some() && matches!(ptr, Vptr::Module(_)) {
-                reasons.push("in-module vptr disagrees with linked-image dispatch table".into());
-            }
-            if let Some(word) = ptr.recorded_target(self.index, slot)
-                && (target.is_some_and(|t| word.1 != t) || !site.targets.contains(&word)) {
-                reasons.push(format!("vptr dispatch slot selects a different target: {word}"));
-            }
+    }
+
+    fn classify<'a>(&mut self, raw: u64, witness: Witness<'a>, sites: &Sites<'_>) -> Result<Row<'a>, String> {
+        self.charge(1 + sites.indirect.len() + sites.direct.len())?;
+        let (src_ctx, dst_ctx) = witness.contexts();
+        let (source, context) = self.code(raw, src_ctx);
+        let dst = witness.target().map(|n| self.code(n, dst_ctx));
+        let matches = |p: Pc| dst.is_some_and(|(n,c)| p.1 == n && c.is_none_or(|id| id == p.0));
+        let mut row = Row { source, witness, status: Status::UnmatchedSite, owner: None, reasons: Vec::new() };
+        let mut indirect = sites.indirect.iter().copied().filter(|(_, s)| witness.matches(s)
+            && context.is_none_or(|c| s.source.is_some_and(|p| p.0 == c)));
+        let mut direct = sites.direct.iter().copied().filter(|(_, e)| matches!(witness, Witness::CallSample { .. })
+            && context.is_none_or(|c| e.source.0 == c));
+        let site = indirect.next();
+        let edge = direct.next();
+        if indirect.next().is_some() || direct.next().is_some()
+            || matches!((site, edge), (Some((a,_)), Some((b,_))) if a.entry != b.entry) {
+            row.status = Status::Ambiguous;
+            row.reasons.push("multiple indexed owners or contexts; no root-specific contradiction".into());
+            return Ok(row);
         }
-        let status = if !reasons.is_empty() { Status::Discrepancy }
-            else if site.completeness == Completeness::Exhaustive { Status::MatchedClosed }
-            else { Status::MatchedCorroborated };
-        (status, reasons)
+        if let Some((owner, site)) = site {
+            row.owner = Some(owner.entry);
+            let evidence = &site.evidence;
+            self.charge(site.targets.len() * 2 + evidence.writers.len())?;
+            let mut matching = site.targets.iter().copied().filter(|&p| matches(p));
+            let target = matching.next();
+            let mut gap = site.completeness == Completeness::Open;
+            let excludes = excludes_unlisted(site);
+            if dst.is_some() && target.is_none() {
+                if excludes {
+                    row.reasons.push(if site.completeness == Completeness::Exhaustive { "target excluded by Closed (Exhaustive) site" }
+                        else { "target excluded by static RTTI/receiver-scoped narrowing" }.into());
+                } else { gap = true; }
+            }
+            if let Witness::CallSample { sample } = witness {
+                let facts = &owner.call_facts.computed;
+                let args = site.block.and_then(|b| facts.binary_search_by_key(&b, |f| f.0).ok())
+                    .map_or(&[][..], |i| facts[i].1.as_slice());
+                let callee = target.filter(|_| matching.next().is_none()).and_then(|p| self.callees.get(&p).copied());
+                self.charge(args.len() + callee.map_or(0, |f| f.returns.len()))?;
+                sample.check(&self.index.header, self.trace, args.iter().copied(), callee, &mut row.reasons);
+            }
+            let ptr = match witness {
+                Witness::Edge { vptr: Some(p), vptr_offset, .. } => Some((Vptr::Module(p), vptr_offset)),
+                Witness::VptrSample { sample } => Some((sample.vptr, sample.vptr_offset)),
+                Witness::Edge { .. } | Witness::CallSample { .. } => None,
+            };
+            // Writer inventories are display prefixes. A retained A -> X is
+            // positive evidence about A, never a proof that B is impossible.
+            if let (Some((ptr, Some(offset))), Some(slot)) = (ptr, evidence.slot)
+                && slot.vptr == Some(offset) {
+                let mut words = evidence.writers.iter().filter(|w| Vptr::Module(slot.table(w.base)) == ptr).map(|w| w.target);
+                let word = ptr.recorded_target(self.index, slot).or_else(|| {
+                    let first = words.next()?;
+                    words.all(|p| p == first).then_some(first)
+                });
+                if let Some(word) = word {
+                    if dst.is_some() && !matches(word) || excludes && !site.targets.contains(&word) {
+                        row.reasons.push(format!("vptr disagrees with recorded dispatch slot target {word}"));
+                    }
+                } else if evidence.linked_table.is_some() && matches!(ptr, Vptr::Module(_)) {
+                    row.reasons.push("in-module vptr disagrees with linked-image dispatch table".into());
+                } else if dst.is_none() { gap = true; }
+            } else if dst.is_none() { gap = true; }
+            row.status = if gap { Status::NewlyWitnessedOpen }
+                else if site.completeness == Completeness::Exhaustive { Status::MatchedClosed }
+                else { Status::MatchedCorroborated };
+        } else if let (Some((owner, edge)), Witness::CallSample { sample }) = (edge, witness) {
+            row.owner = Some(owner.entry);
+            let redirects = &owner.call_facts.redirects;
+            let original = redirects.binary_search_by_key(&edge.source, |r| r.0).ok().map(|i| redirects[i].2);
+            let machine = original.unwrap_or(edge.target);
+            let legacy_external = original.is_none() && edge.kind == ir_index::EdgeKind::DirectExternal
+                && matches!(self.index.header.semantic_contract.placement, ir_index::ImagePlacement::Pe32Plus { .. });
+            if !matches(machine) && !legacy_external { row.reasons.push("callee disagrees with machine call target".into()); }
+            let callee = self.callees.get(&machine).copied().filter(|_| matches(machine));
+            self.charge(edge.args.len() + callee.map_or(0, |f| f.returns.len()))?;
+            let args = edge.args.iter().filter_map(|a| {
+                if let ir_index::CallArgValue::Const { v } = a.value { Some((a.register, v)) } else { None }
+            });
+            sample.check(&self.index.header, self.trace, args, callee, &mut row.reasons);
+            row.status = if matches(machine) { Status::MatchedClosed } else { Status::NewlyWitnessedOpen };
+        }
+        if !row.reasons.is_empty() { row.status = Status::Discrepancy; }
+        Ok(row)
     }
 }
 
-pub(super) fn explain(index: &Index, trace: &Trace, owner: &FunctionSummary, site: &IndirectRecord, row: &mut Value) {
-    let premises = Premises::new(index, trace);
+pub(super) fn explain(index: &Index, trace: &Trace, site: &IndirectRecord, row: &mut Value) -> Result<(), String> {
     let mut targets = BTreeSet::new();
-    let mut calls = Vec::new();
-    let mut receivers = Vec::new();
-    let mut discrepancies = Vec::new();
-    let mut edges = Vec::new();
-    if let Some(pc) = site.source {
-        for witness in witnesses(trace, pc.1).filter(|w| w.matches(site)) {
-            targets.extend(witness.target());
-            match witness {
-                Witness::CallSample { sample } => calls.push(sample),
-                Witness::VptrSample { sample } => receivers.push(sample),
-                Witness::Edge { .. } => edges.push(witness),
-            }
-            let (status, reasons) = premises.check(owner, site, witness);
-            if status == Status::Discrepancy { discrepancies.push(json!({"witness":witness,"reasons":reasons})); }
+    let (mut calls, mut receivers, mut discrepancies, mut edges) = (Vec::new(),Vec::new(),Vec::new(),Vec::new());
+    let (mut ambiguous, mut newly) = (false, false);
+    for r in compare(index, trace, Some(site))?.rows {
+        targets.extend(r.witness.target());
+        match r.witness {
+            Witness::CallSample { sample } => calls.push(sample),
+            Witness::VptrSample { sample } => receivers.push(sample),
+            Witness::Edge { .. } => edges.push(r.witness),
+        }
+        match r.status {
+            Status::Discrepancy => discrepancies.push(json!({"witness":r.witness,"reasons":r.reasons})),
+            Status::Ambiguous => ambiguous = true,
+            Status::NewlyWitnessedOpen => newly = true,
+            Status::MatchedClosed | Status::MatchedCorroborated | Status::UnmatchedSite => (),
         }
     }
     row["provenance"] = PROVENANCE.into();
     row["trace_truncated"] = trace.truncated.into();
-    row["trace_consistency"] = if !discrepancies.is_empty() { "discrepancy" } else if targets.is_empty() && receivers.is_empty() {
-        "unobserved"
-    } else if site.completeness == Completeness::Open { "open" } else { "consistent" }.into();
+    row["trace_consistency"] = if !discrepancies.is_empty() { "discrepancy" } else if ambiguous { "ambiguous" }
+        else if targets.is_empty() && receivers.is_empty() { "unobserved" }
+        else if site.completeness == Completeness::Open { "open" }
+        else if newly { "newly_witnessed" } else { "consistent" }.into();
     row["observed_targets"] = json!(targets);
     row["observed_edges"] = json!(edges);
     row["call_samples"] = json!(calls);
     row["vptr_samples"] = json!(receivers);
     row["discrepancies"] = Value::Array(discrepancies);
+    Ok(())
 }
 
-fn compare<'a>(index: &Index, trace: &'a Trace) -> (Counts, Vec<Row<'a>>, Vec<Value>) {
-    let premises = Premises::new(index, trace);
-    let mut sites: BTreeMap<_, Vec<_>> = trace.edges.keys().chain(trace.call_samples.keys()).chain(trace.vptr_samples.keys())
-        .map(|&pc| (pc, Vec::new())).collect();
+#[derive(Default)]
+struct Comparison<'a> { counts: Counts, rows: Vec<Row<'a>>, open_sites: Vec<Value> }
+
+fn compare<'a>(index: &Index, trace: &'a Trace, selected: Option<&IndirectRecord>) -> Result<Comparison<'a>, String> {
+    let mut audit = Audit { index, trace, callees: BTreeMap::new(), remaining: 4_000_000 };
+    let mut sites = BTreeMap::new();
+    let sources: BTreeSet<_> = trace.edges.keys().chain(trace.call_samples.keys()).chain(trace.vptr_samples.keys())
+        .copied().filter(|&pc| selected.is_none_or(|s| s.source.is_some_and(|p| p.1 == audit.code(pc,None).0))).collect();
+    for &pc in &sources { sites.entry(audit.code(pc,None).0).or_insert_with(Sites::default); }
+    let returns = trace.call_samples.values().flatten().any(|s| s.return_reg.is_some());
     for f in &index.functions {
+        if returns { audit.callees.insert(f.entry, f); }
         for site in f.indirect_sites.iter().flatten() {
-            if let Some(src) = site.source && let Some(rows) = sites.get_mut(&src.1) { rows.push((f, site)); }
+            if let Some(src) = site.source && let Some(s) = sites.get_mut(&src.1) { s.indirect.push((f, site)); }
         }
-    }
-    let mut open_sites = Vec::new();
-    let mut direct = BTreeMap::<_, Vec<_>>::new();
-    if !trace.call_samples.is_empty() {
-        for f in &index.functions {
+        if !trace.call_samples.is_empty() {
             for edge in &f.calls {
                 if matches!(edge.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal)
-                    && trace.call_samples.contains_key(&edge.source.1) {
-                    direct.entry(edge.source.1).or_default().push((f, edge));
-                }
+                    && let Some(s) = sites.get_mut(&edge.source.1) { s.direct.push((f,edge)); }
             }
         }
     }
-    let mut counts = Counts::default();
-    let mut rows = Vec::new();
-    for (source, candidates) in sites {
-        let mut explained = BTreeSet::new();
-        for witness in witnesses(trace, source) {
-            // A PC can belong to several roots. A witness of one is not a
-            // counterexample to every other root's conditional derivation.
-            let mut row = Row { source, witness, status: Status::UnmatchedSite, owner: None, reasons: Vec::new() };
-            for &(owner, site) in candidates.iter().filter(|(_, s)| witness.matches(s)) {
-                let (status, reasons) = premises.check(owner, site, witness);
-                if status < row.status { row = Row { source, witness, status, owner: Some(owner.entry), reasons }; }
-            }
-            if row.status == Status::NewlyWitnessedOpen && let Some(owner) = row.owner
-                && let Some(&(f, site)) = candidates.iter().find(|(f, site)| f.entry == owner && witness.matches(site)
-                    && site.completeness == Completeness::Open)
-                && explained.insert((owner, site.block)) {
+    let mut result = Comparison::default();
+    let mut explained = BTreeSet::new();
+    for raw in sources {
+        let source = audit.code(raw,None).0;
+        let candidates = &sites[&source];
+        for witness in witnesses(trace, raw) {
+            let context = audit.code(raw, witness.contexts().0).1;
+            if let Some(site) = selected && (!witness.matches(site) || context.is_some_and(|c| site.source.is_none_or(|p| p.0 != c))) { continue; }
+            let row = audit.classify(raw, witness, candidates)?;
+            if selected.is_none() && row.status == Status::NewlyWitnessedOpen && let Some(owner) = row.owner
+                && let Some(&(f, site)) = candidates.indirect.iter().find(|(f, site)| f.entry == owner && witness.matches(site)
+                    && site.completeness == Completeness::Open && context.is_none_or(|c| site.source.is_some_and(|p| p.0 == c)))
+                && explained.insert((owner, source, site.block)) {
+                audit.charge(f.diagnostics.len())?;
                 let loss = FlowLoss::for_site(site, &f.diagnostics);
                 let missing = loss.as_ref().map(|l| crate::why::indirect::premise(l.blocker))
                     .unwrap_or("Establish a static reaching definition for the observed transfer; no narrower derivation was recorded.");
-                open_sites.push(json!({"source":source,"owner":owner,"block":site.block,"frontier":loss,
+                result.open_sites.push(json!({"source":source,"owner":owner,"block":site.block,"frontier":loss,
                     "blocker":loss.as_ref().map(|l| l.blocker),"missing_premise":missing}));
             }
-            if row.status == Status::UnmatchedSite && let Witness::CallSample { sample } = witness {
-                for &(owner, edge) in direct.get(&source).into_iter().flatten() {
-                    let mut reasons = Vec::new();
-                    if edge.target.1 == sample.callee {
-                        sample.check(&index.header, owner, edge.source, edge.target,
-                            premises.callees.get(&edge.target).copied(), &mut reasons);
-                    } else { reasons.push("callee disagrees with direct call target".into()); }
-                    let status = if reasons.is_empty() { Status::MatchedClosed } else { Status::Discrepancy };
-                    if status < row.status { row = Row { source, witness, status, owner: Some(owner.entry), reasons }; }
-                }
-            }
-            counts.add(row.status);
-            rows.push(row);
+            result.counts.add(row.status);
+            result.rows.push(row);
         }
     }
-    (counts, rows, open_sites)
+    Ok(result)
 }
 
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<bool, String> {
@@ -296,16 +369,12 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<bool, Strin
     }
     let mut session = WorkspaceSession::open(index)?;
     let index = session.report_snapshot()?;
-    let base = match (index_base(&index.header), base) {
-        (Some(expected), Some(base)) if base != expected => return Err(format!("--base {base:#x} disagrees with index image base {expected:#x}")),
-        (inferred, supplied) => supplied.or(inferred).ok_or("index image base unavailable; supply --base")?,
-    };
-    let trace = Trace::load(Path::new(&path), &index.header.semantic_contract.sha1, base)?;
+    let trace = load_at(&path, &index.header, base)?;
     write(index, &trace, json == Some(true), out)
 }
 
 pub(super) fn write(index: &Index, trace: &Trace, json: bool, out: &mut impl Write) -> Result<bool, String> {
-    let (counts, rows, open_sites) = compare(index, trace);
+    let Comparison { counts, rows, open_sites } = compare(index, trace, None)?;
     if json {
         serde_json::to_writer(&mut *out, &json!({"image_sha1":trace.image_sha1, "provenance":PROVENANCE, "truncated":trace.truncated,
             "counts":counts, "edges":rows, "open_sites":open_sites,
@@ -318,7 +387,7 @@ pub(super) fn write(index: &Index, trace: &Trace, json: bool, out: &mut impl Wri
         for row in rows {
             write!(out, "{} ({PROVENANCE}): {:#x} ", row.status.label(), row.source).map_err(|e| e.to_string())?;
             match row.witness {
-                Witness::Edge { target, edge_kind, count, vptr } => {
+                Witness::Edge { target, edge_kind, count, vptr, .. } => {
                     write!(out, "-> {target:#x} {edge_kind:?}, hit {count}×").map_err(|e| e.to_string())?;
                     if let Some(vptr) = vptr { write!(out, " vptr={vptr:#x}").map_err(|e| e.to_string())?; }
                 }
@@ -329,8 +398,8 @@ pub(super) fn write(index: &Index, trace: &Trace, json: bool, out: &mut impl Wri
             writeln!(out).map_err(|e| e.to_string())?;
         }
         for site in open_sites { writeln!(out, "Open frontier: {site}").map_err(|e| e.to_string())?; }
-        writeln!(out, "matched_closed={} matched_corroborated={} newly_witnessed_open={} unmatched_site={} discrepancies={}",
-            counts.matched_closed, counts.matched_corroborated, counts.newly_witnessed_open, counts.unmatched_site, counts.discrepancies).map_err(|e| e.to_string())?;
+        writeln!(out, "matched_closed={} matched_corroborated={} newly_witnessed_open={} ambiguous={} unmatched_site={} discrepancies={}",
+            counts.matched_closed, counts.matched_corroborated, counts.newly_witnessed_open, counts.ambiguous, counts.unmatched_site, counts.discrepancies).map_err(|e| e.to_string())?;
     }
     Ok(counts.discrepancies == 0)
 }

@@ -4,6 +4,60 @@ use std::{
 };
 
 use serde::{Deserialize, de::IgnoredAny};
+use crate::Pc;
+
+pub type ComputedArgs = (u32, Vec<(u16, u64)>);
+
+/// Computed arguments key on canonical block, not callee. Each redirect
+/// records (source, analysis destination, encoded machine destination).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallFacts {
+    pub computed: Vec<ComputedArgs>,
+    pub redirects: Vec<(Pc, Pc, Pc)>,
+}
+
+impl CallFacts {
+    pub(crate) fn is_empty(&self) -> bool { self.computed.is_empty() && self.redirects.is_empty() }
+
+    fn blocks(sites: &[crate::IndirectRecord]) -> BTreeSet<u32> {
+        sites.iter().filter(|s| EdgeKind::IndirectCall.matches(s.kind)).filter_map(|s| s.block).collect()
+    }
+
+    pub(crate) fn retain_sites(&mut self, sites: &[crate::IndirectRecord], calls: &[crate::CallEdge]) {
+        if !self.computed.is_empty() {
+            let blocks = Self::blocks(sites);
+            self.computed.retain(|(b, _)| blocks.contains(b));
+        }
+        if !self.redirects.is_empty() {
+            let direct: BTreeSet<_> = calls.iter().filter(|e| e.kind.is_direct()).map(|e| (e.source, e.target)).collect();
+            self.redirects.retain(|&(s,t,_)| direct.contains(&(s,t)));
+        }
+    }
+
+    pub(crate) fn validate<'a>(&self, row: &crate::FunctionSummary,
+        model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>,
+        calls: impl IntoIterator<Item=&'a crate::CallEdge>, joined: bool) -> Result<(), String> {
+        if self.is_empty() { return Ok(()); }
+        let error = || format!("invalid machine call facts in {}", row.entry);
+        let (arch, abi) = model.ok_or_else(error)?;
+        let blocks = (joined && !self.computed.is_empty()).then(|| Self::blocks(row.indirect_sites.as_deref().unwrap_or_default()));
+        if row.failure.is_some() || !self.computed.is_sorted_by(|a,b| a.0 < b.0)
+            || self.computed.iter().any(|(b, args)| *b >= row.blocks || blocks.as_ref().is_some_and(|s| !s.contains(b))
+                || args.is_empty() || args.len() > crate::MAX_CALL_SITE_ARGS || !args.is_sorted_by(|a,b| a.0 < b.0)
+                || args.iter().any(|&(r,v)| {
+                    let reg = ir_core::ast::RegId(r);
+                    !abi.is_arg_register(reg) || arch.register(reg).is_none_or(|d| u128::from(v) >> d.width.bits().min(64) != 0)
+                })) { return Err(error()); }
+        if !self.redirects.is_empty() {
+            let direct: BTreeSet<_> = calls.into_iter().filter(|e| e.kind.is_direct()).map(|e| (e.source, e.target)).collect();
+            if !self.redirects.is_sorted_by(|a,b| a.0 < b.0)
+                || self.redirects.iter().any(|&(s,t,m)| t == m || !direct.contains(&(s,t))
+                    || (abi.code_pointer)(m.1).is_none_or(|a| Pc::from(a) != m)) { return Err(error()); }
+        }
+        Ok(())
+    }
+}
 
 pub const VERSION: u32 = 2;
 pub const PROVENANCE: &str = "observed-trace";
@@ -30,6 +84,9 @@ pub struct Edge {
     pub dst: u64,
     pub kind: EdgeKind,
     pub vptr: Option<u64>,
+    pub src_context: Option<u32>,
+    pub dst_context: Option<u32>,
+    pub vptr_offset: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -68,21 +125,22 @@ pub struct CallSample {
     pub callee: u64,
     pub regs: BTreeMap<String, u64>,
     pub return_reg: Option<u64>,
+    pub site_context: Option<u32>,
+    pub callee_context: Option<u32>,
 }
 
 impl CallSample {
     /// Only actual arguments at this exact call are comparable. The callee's
     /// `caller_arguments` join describes known direct calls, not every caller.
-    pub fn check(&self, header: &crate::Header, owner: &crate::FunctionSummary, pc: crate::Pc,
-        target: crate::Pc, callee: Option<&crate::FunctionSummary>, issues: &mut Vec<String>) {
+    pub fn check(&self, header: &crate::Header, trace: &Trace, args: impl Iterator<Item=(u16, u64)>,
+        callee: Option<&crate::FunctionSummary>, issues: &mut Vec<String>) {
+        // V22 constants and bounds carry no relocation provenance.
+        if trace.module_base != trace.image_base { return; }
         let Some((arch, abi)) = crate::query::register_model(header) else { return };
-        for edge in owner.calls.iter().filter(|e| e.source == pc && e.target == target) {
-            for arg in &edge.args {
-                let crate::CallArgValue::Const { v } = arg.value else { continue };
-                let Some(reg) = arch.register(ir_core::ast::RegId(arg.register)) else { continue };
-                if let Some(&actual) = self.regs.get(reg.name) && actual != v {
-                    issues.push(format!("argument {}={actual:#x} disagrees with site constant {v:#x}", reg.name));
-                }
+        for (register, v) in args {
+            let Some(reg) = arch.register(ir_core::ast::RegId(register)) else { continue };
+            if let Some(&actual) = self.regs.get(reg.name) && actual != v {
+                issues.push(format!("argument {}={actual:#x} disagrees with site constant {v:#x}", reg.name));
             }
         }
         if let (Some(value), Some(result), Some(callee)) = (self.return_reg, abi.results.first(), callee)
@@ -121,6 +179,8 @@ impl Vptr {
 pub struct VptrSample {
     pub receiver_addr: u64,
     pub vptr: Vptr,
+    pub site_context: Option<u32>,
+    pub vptr_offset: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -218,13 +278,16 @@ fn document_records(mut input: &str, mut record: impl FnMut(usize, &str, Record)
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Record {
-    Edge { src_rva: Address, dst_rva: Address, edge_kind: EdgeKind, count: u64, vptr_rva: Option<Address> },
+    Edge { src_rva: Address, dst_rva: Address, edge_kind: EdgeKind, count: u64, vptr_rva: Option<Address>,
+        src_context: Option<u32>, dst_context: Option<u32>, vptr_offset: Option<i64> },
     Hit { rva: Address, count: u64 },
     Snapshot { id: String, entry_rva: Address, regs: BTreeMap<String, String>, memory: Vec<MemoryRow>, note: Option<String> },
     Observation { entry_rva: Address, site_rva: Option<Address>, reg_ranges: BTreeMap<String, [Address; 2]>, non_null_regs: BTreeSet<String> },
-    CallSample { site_rva: Address, callee_rva: Address, regs: SampleRegs, return_reg: Option<Address> },
+    CallSample { site_rva: Address, callee_rva: Address, regs: SampleRegs, return_reg: Option<Address>,
+        site_context: Option<u32>, callee_context: Option<u32> },
     MemRange { pc_rva: Address, min_addr: Address, max_addr: Address, stride: Option<Address>, write: bool },
-    VptrSample { site_rva: Address, receiver_addr: Address, vptr_rva: Option<Address>, vptr_value: Option<Address> },
+    VptrSample { site_rva: Address, receiver_addr: Address, vptr_rva: Option<Address>, vptr_value: Option<Address>,
+        site_context: Option<u32>, vptr_offset: Option<i64> },
 }
 
 struct SampleRegs(BTreeMap<String, u64>);
@@ -263,6 +326,29 @@ fn check_digest(digest: &str, expected: &str) -> Result<(), String> {
 }
 
 impl Trace {
+    /// Check both coordinate systems before any architecture-specific cast.
+    pub fn bind_isa(self, isa: &str) -> Result<Self, String> {
+        let narrow = matches!(isa, "gba" | "mips");
+        let word = |n: u64| !narrow || u32::try_from(n).is_ok();
+        let pc = |n: u64| word(n) && word(self.module_base + (n - self.image_base));
+        let context = |c: Option<u32>| c.is_none_or(|c| c == 0 || isa == "gba" && c == 1);
+        let code = |n, c| pc(n) && context(c) && !(isa == "gba" && n & 1 != 0 && c == Some(0));
+        if !word(self.module_base) || !word(self.image_base) || !self.hits.keys().copied().all(pc)
+            || self.edges.iter().any(|(&s, edges)| edges.keys().any(|e| !code(s,e.src_context)
+                || !code(e.dst,e.dst_context) || !e.vptr.is_none_or(pc)))
+            || self.call_samples.iter().any(|(&s, samples)| samples.iter().any(|c| !code(s,c.site_context)
+                || !code(c.callee,c.callee_context) || !c.return_reg.is_none_or(word) || !c.regs.values().copied().all(word)))
+            || self.vptr_samples.iter().any(|(&s, samples)| samples.iter().any(|v| !code(s,v.site_context)
+                || !word(v.receiver_addr) || !match v.vptr { Vptr::Module(p) => pc(p), Vptr::External(p) => word(p) }))
+            || self.mem_ranges.iter().any(|(&s, ranges)| !pc(s) || ranges.iter().any(|m| !word(m.max_addr) || !m.stride.is_none_or(word)))
+            || self.observations.values().any(|o| !pc(o.entry) || !o.site.is_none_or(pc) || o.reg_ranges.values().any(|r| !word(r[1])))
+            || self.snapshots.values().any(|s| !pc(s.entry) || narrow && (s.regs.values().any(|v| u32::from_str_radix(&v[2..],16).is_err())
+                || s.memory.iter().any(|m| !word(m.addr + (m.bytes.len() - 1) as u64)))) {
+            return Err(format!("invalid trace context or out-of-width coordinate/register for {isa}"));
+        }
+        Ok(self)
+    }
+
     pub fn load(path: &Path, image_sha1: &str, image_base: u64) -> Result<Self, String> {
         Self::load_with_binding(path, image_sha1, Some(image_base))
     }
@@ -340,9 +426,10 @@ impl Trace {
         match row {
             Record::CallSample { .. } | Record::MemRange { .. } | Record::VptrSample { .. } if self.trace_version < 2 =>
                 return Err("sample records require trace_version 2".into()),
-            Record::CallSample { site_rva, callee_rva, regs, return_reg } => {
+            Record::CallSample { site_rva, callee_rva, regs, return_reg, site_context, callee_context } => {
                 self.call_samples.entry(addr(site_rva)?).or_default().push(CallSample {
                     callee: addr(callee_rva)?, regs: regs.0, return_reg: return_reg.map(Address::get).transpose()?,
+                    site_context, callee_context,
                 });
             }
             Record::MemRange { pc_rva, min_addr, max_addr, stride, write } => {
@@ -352,16 +439,21 @@ impl Trace {
                     min_addr, max_addr, stride: stride.map(Address::get).transpose()?, write,
                 });
             }
-            Record::VptrSample { site_rva, receiver_addr, vptr_rva, vptr_value } => {
+            Record::VptrSample { site_rva, receiver_addr, vptr_rva, vptr_value, vptr_offset, site_context } => {
                 let vptr = match (vptr_rva, vptr_value) {
                     (Some(rva), None) => Vptr::Module(addr(rva)?),
                     (None, Some(value)) => Vptr::External(value.get()?),
                     _ => return Err("vptr sample requires exactly one of vptr_rva or vptr_value".into()),
                 };
-                self.vptr_samples.entry(addr(site_rva)?).or_default().push(VptrSample { receiver_addr: receiver_addr.get()?, vptr });
+                self.vptr_samples.entry(addr(site_rva)?).or_default().push(VptrSample {
+                    receiver_addr: receiver_addr.get()?, vptr, vptr_offset, site_context,
+                });
             }
-            Record::Edge { src_rva, dst_rva, edge_kind, count, vptr_rva } => {
-                let key = Edge { dst: addr(dst_rva)?, kind: edge_kind, vptr: vptr_rva.map(addr).transpose()? };
+            Record::Edge { src_rva, dst_rva, edge_kind, count, vptr_rva, src_context, dst_context, vptr_offset } => {
+                if self.trace_version == 1 && (src_context.is_some() || dst_context.is_some() || vptr_offset.is_some())
+                    || vptr_offset.is_some() && vptr_rva.is_none() { return Err("invalid edge context or vptr offset".into()); }
+                let key = Edge { dst: addr(dst_rva)?, kind: edge_kind, vptr: vptr_rva.map(addr).transpose()?,
+                    src_context, dst_context, vptr_offset };
                 add(self.edges.entry(addr(src_rva)?).or_default().entry(key).or_default(), count)?;
             }
             Record::Hit { rva, count } => add(self.hits.entry(addr(rva)?).or_default(), count)?,
@@ -436,6 +528,41 @@ mod tests {
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
     #[test]
+    fn narrow_bindings_check_raw_and_rebased_words() {
+        for record in [
+            r#"{"kind":"hit","rva":4294967295,"count":1}"#,
+            r#"{"kind":"edge","src_rva":4,"dst_rva":4294967296,"edge_kind":"indirect_call","count":1}"#,
+            r#"{"kind":"call_sample","site_rva":4,"callee_rva":8,"regs":{"r0":"0x100000000"}}"#,
+            r#"{"kind":"call_sample","site_rva":4,"callee_rva":8,"regs":{"r0":1},"return_reg":4294967296}"#,
+            r#"{"kind":"vptr_sample","site_rva":4,"receiver_addr":4294967296,"vptr_rva":12}"#,
+            r#"{"kind":"mem_range","pc_rva":4,"min_addr":4,"max_addr":4294967296,"write":false}"#,
+            r#"{"kind":"snapshot","id":"x","entry_rva":4,"regs":{"r0":"0x100000000"},"memory":[]}"#,
+        ] {
+            let text = format!(r#"{{"trace_version":2,"image_sha1":"{SHA}","module_base":16,"records":[{record}]}}"#);
+            for isa in ["gba", "mips", "x86"] {
+                assert_eq!(Trace::parse(&text,SHA,0).expect("wire").bind_isa(isa).is_ok(),isa=="x86","{record}");
+            }
+        }
+    }
+
+    #[test]
+    fn computed_facts_require_an_existing_call_and_unique_abi_arguments() {
+        let mut f = crate::FunctionSummary { blocks: 1, ..Default::default() };
+        let header = crate::Header { semantic_contract:crate::SemanticContract::new(SHA,"gba",arch_gba::AAPCS.name,
+            crate::ImagePlacement::Cartridge { load_base:0x0800_0000 }), ..Default::default() };
+        f.call_facts.computed.push((0,vec![(0,42)]));
+        assert!(f.validate_row(&header).is_err());
+        f.indirect_sites = Some(vec![crate::IndirectRecord { source:Some(Pc(0,0x0800_0000)),block:Some(0),
+            kind:crate::SiteKind::ComputedCall,completeness:crate::Completeness::Open,origin:crate::SiteOrigin::Field,
+            location:None,reason:None,targets:Vec::new(),evidence:Default::default() }]);
+        f.validate_row(&header).expect("call facts");
+        for bad in [vec![(0,1),(0,2)],vec![(0,1<<32)],vec![(u16::MAX,0)],vec![]] {
+            f.call_facts.computed[0].1 = bad;
+            assert!(f.validate_row(&header).is_err());
+        }
+    }
+
+    #[test]
     fn json_and_ndjson_rebase_non_memory_coordinates_and_merge_counts() {
         let h = format!(r#""trace_version":1,"image_sha1":"{SHA}","module_base":"0x9000""#);
         let a = r#"{"kind":"edge","src_rva":4,"dst_rva":"0x10","edge_kind":"indirect_call","count":2,"vptr_rva":20}"#;
@@ -443,7 +570,8 @@ mod tests {
         for input in [format!("{{{h},\n\"records\":[{a},{b},{a}]}}"), format!("{{{h}}}\n{a}\n{b}\n{a}\n")] {
             let trace = Trace::parse(&input, SHA, 0x1000).expect("valid trace");
             assert!(!trace.truncated);
-            assert_eq!(trace.edges[&0x1004][&Edge { dst: 0x1010, kind: EdgeKind::IndirectCall, vptr: Some(0x1014) }], 4);
+            assert_eq!(trace.edges[&0x1004][&Edge { dst: 0x1010, kind: EdgeKind::IndirectCall, vptr: Some(0x1014),
+                src_context: None, dst_context: None, vptr_offset: None }], 4);
             assert_eq!(trace.snapshots["capture"].entry, 0x1004);
             assert_eq!(trace.snapshots["capture"].memory[0].addr, 0x9100);
             assert_eq!(trace.snapshots["capture"].memory[0].bytes, [0xa1, 0xb2]);

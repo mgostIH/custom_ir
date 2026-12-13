@@ -96,7 +96,7 @@ def parse(infile):
                 if (src, smode) != step or (dst, dmode) != result:
                     raise ValueError('edge does not match the recorded step and result')
                 if ROM <= src < ROM_END and ROM <= dst < ROM_END:
-                    edges[src, dst] += 1
+                    edges[src, dst, smode, dmode] += 1
             case ['read' | 'write' as operation, size, address, value] if step and result is None:
                 addr, size = int(address, 16), int(size)
                 if size not in (1, 2, 4) or not 0 <= addr <= (1 << 32) - size or not 0 <= int(value, 16) < 1 << (size * 8):
@@ -138,8 +138,9 @@ def convert(src, dst):
         output.append(snapshot)
     output.extend(dict(kind='hit', rva=hex(pc - ROM), count=n) for pc, n in sorted(hits.items()))
     # The mGBA stream witnesses dynamic PC updates, not an ABI call/link classification.
-    output.extend(dict(kind='edge', src_rva=hex(src - ROM), dst_rva=hex(dst - ROM), edge_kind='indirect_jump', count=n)
-                  for (src, dst), n in sorted(edges.items()))
+    output.extend(dict(kind='edge', src_rva=hex(src - ROM), dst_rva=hex(dst - ROM), edge_kind='indirect_jump',
+                       src_context=int(smode == 't'), dst_context=int(dmode == 't'), count=n)
+                  for (src, dst, smode, dmode), n in sorted(edges.items()))
     output.extend(dict(kind='mem_range', pc_rva=hex(pc - ROM), min_addr=hex(lo), max_addr=hex(hi), write=write)
                   for pc, lo, hi, write in sorted(accesses))
     text = ''.join(json.dumps(row, separators=(',', ':'), sort_keys=True) + '\n' for row in output)

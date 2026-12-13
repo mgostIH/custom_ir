@@ -170,6 +170,11 @@ pub(super) struct Discovered {
 }
 
 impl Discovered {
+    pub(super) fn folded_call(&self, block: BlockId) -> bool {
+        // Discovery records these in canonical block order.
+        self.folded_calls.binary_search_by_key(&block, |c| c.0).is_ok()
+    }
+
     pub(super) fn new(owner: Address, found: &Discovery, function: &Function) -> Self {
         let mut jumps: Vec<_> = found.indirect_jumps(owner).iter().map(|jump| DiscoveredJump {
             block: jump.block,

@@ -1445,9 +1445,7 @@ fn replay_seed(path: &str, image: Options, entry: Option<&Literal>, max_steps: u
     }
     let pc = image_bytes::parse_address(&seed.entry).ok_or("invalid seed entry")?;
     let base = image_bytes::parse_address(&seed.image_base).ok_or("invalid seed base")?;
-    if image.base().is_some_and(|b| b != base) || entry.map(coordinate).transpose()?.is_some_and(|p| p != (pc, None)) {
-        return Err("seed entry or load base mismatch".into());
-    }
+    if image.base().is_some_and(|b| b != base) { return Err("seed load base mismatch".into()); }
     let image = image.load_bound(false, Some(&mut |digest| {
         if digest != seed.image_sha1 { return Err("seed image_sha1 mismatch".into()); }
         Ok(base)
@@ -1458,6 +1456,13 @@ fn replay_seed(path: &str, image: Options, entry: Option<&Literal>, max_steps: u
         Image::N64 { .. } => "mips",
     };
     if image.load_base() != base || seed.isa != isa { return Err("seed placement or ISA mismatch".into()); }
+    if let Some(selector) = entry {
+        let guest = Guest::new(&image, None)?;
+        let (raw, context) = coordinate(selector)?;
+        if guest.code_pc(raw, context)? != guest.code_pc(pc, None)? {
+            return Err("seed entry mismatch".into());
+        }
+    }
     crate::guest::with_image(&image, None, None, |bound| {
         if bound.abi().name != seed.abi { return Err("seed ABI mismatch".into()); }
         let settings = crate::check::BoundOptions { private_stack: seed.private_stack, ordinary_ram: seed.ram,
@@ -1652,6 +1657,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         capture = Some((trace, id));
         Ok(runtime)
     })) } else { image.load() }?.ok_or("eval requires --elf, --pe, --real or --n64")?;
+    if let Some((trace, id)) = capture.take() {
+        capture = Some((trace.bind_isa(crate::trace_audit::isa(&image))?, id));
+    }
     if snapshot_args.is_none() { index = open_index()?; }
     let overlay = write_overlay.as_deref().map(std::path::Path::new)
         .map(|path| {

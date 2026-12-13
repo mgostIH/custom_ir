@@ -526,6 +526,7 @@ impl CatalogEntry {
         self.wire.data_refs.clear();
         self.wire.data_refs_truncated = false;
         self.wire.call_args_truncated = false;
+        self.wire.call_facts = Default::default();
         for edge in &mut self.edges { edge.wire.args.clear(); }
         self.wire.unlisted = crate::RelativePlaces::default();
         self.wire.effects_mode = None;
@@ -637,10 +638,17 @@ fn catalog_entry(
 ) -> Prefetched {
     let mut item = CatalogEntry::new(entry, name);
     let start = Instant::now();
-    let found = load(entry);
+    let mut found = load(entry);
     let mut encoded = None;
-    if let Ok(found) = &found {
+    if let Ok(found) = &mut found {
         item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
+        if item.wire.failure.is_none() {
+            let redirects = &mut item.wire.call_facts.redirects;
+            redirects.extend(found.take_redirected_calls(entry).into_iter().map(|call|
+                (call.source.into(), call.linked_target.into(), call.original_target.into())));
+            redirects.sort_unstable();
+            redirects.dedup();
+        }
         if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
             if guarded.image.is_some() && let Some(source) = found.provenance.get(&entry) {
                 let start = Instant::now();
@@ -1118,6 +1126,7 @@ fn finalize(
             }
             same
         });
+        item.wire.call_facts.retain_sites(item.wire.indirect_sites.as_deref().unwrap_or_default(), &item.wire.calls);
         item.wire.diagnostics.sort();
         item.wire.diagnostics.dedup();
         item.times.aggregation += start.elapsed();
@@ -1837,7 +1846,7 @@ fn build_once(
                         let _ = writeln!(body, "{a:?} {:?}", item.content);
                     }
                     let wire = serde_json::to_string(&item.wire).map_err(|e| e.to_string())?;
-                    let _ = writeln!(evidence, "member {a:?} {wire} {:?} {:?} {:?} {:?} {:?} {} {} {}",
+                    let _ = writeln!(evidence, "machine-calls-v1 member {a:?} {wire} {:?} {:?} {:?} {:?} {:?} {} {} {}",
                         item.direct, item.dead, through[i], item.trampoline, item.code_discovery,
                         item.missing_register_paths, needed[i] != 0, exports.is_some_and(|set| set.contains(&a)));
                     for edge in &item.edges {
@@ -2251,6 +2260,23 @@ fn build_once(
                                 }
                             }
                             let mut summary = records.remove(&a).expect("checked coverage");
+                            summary.call_facts = std::mem::take(&mut item.wire.call_facts);
+                            // Site facts survive the SCC cache before the whole-image
+                            // join supplies targets. Never propagate these into caller joins.
+                            if !effect.linked && declared_body(&a).is_none() && proved_body(&a).is_none() {
+                                for (i, body) in fs[&a].blocks.iter().enumerate() {
+                                    if !matches!(body.term, Term::Call { .. }) { continue; }
+                                    let block = BlockId(i as u32);
+                                    if !ranges.reachable(block) || destination(&body.term).is_some()
+                                        && !item.code_discovery.folded_call(block) { continue; }
+                                    let args: Vec<_> = arg_registers.iter().filter_map(|&reg| {
+                                        let value = ranges.register(block, reg)?;
+                                        let (lo, hi) = value.unsigned()?;
+                                        (lo == hi && value.width().bits() <= 64).then_some((reg.0, lo))
+                                    }).take(crate::MAX_CALL_SITE_ARGS).collect();
+                                    if !args.is_empty() { summary.call_facts.computed.push((block.0, args)); }
+                                }
+                            }
                             if collect_data_refs && declared_body(&a).is_none() && proved_body(&a).is_none() {
                                 let mut accessed: Vec<_> = summary.accesses.iter()
                                     .filter_map(|access| Some((access.direct_addr()?, access.source))).collect();

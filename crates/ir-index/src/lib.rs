@@ -156,6 +156,9 @@ pub struct FunctionSummary {
     pub machine_return_sites: Vec<Pc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::calls")]
     pub calls: Vec<CallEdge>,
+    /// Machine-call premises for trace comparison, not caller summaries.
+    #[serde(default, skip_serializing_if = "trace::CallFacts::is_empty")]
+    pub call_facts: trace::CallFacts,
     /// None means no site inventory was collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indirect_sites: Option<Vec<IndirectRecord>>,
@@ -2326,6 +2329,7 @@ impl FunctionSummary {
     fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
         function.validate_refs()?;
+        function.call_facts.validate(function, query::register_model(header), &function.calls, true)?;
         function.validate_fields(query::register_model(header))?;
         function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
         if !self.fresh_stores.is_empty() && (!self.eligible_fresh_writer()

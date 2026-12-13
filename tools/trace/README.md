@@ -30,6 +30,15 @@ accepts scalar call arguments (1–64 distinct registers, optional scalar
 and receiver samples with exactly one of `vptr_rva` or `vptr_value` (outside
 the module). Only RVA fields move. Register values, `receiver_addr`,
 `vptr_value`, and memory range endpoints are raw runtime values.
+V2 `edge` accepts `src_context`/`dst_context`; samples use `site_context`
+and calls also accept `callee_context` (ARM 0, Thumb 1). Omitted contexts
+are unknown. Ambiguous owners are reported, not assigned by best match.
+For `edge` and `vptr_sample`, supply signed `vptr_offset` only for a verified
+receiver displacement. An untagged word cannot contradict a slot. Missing
+corroborated candidates without an exclusion premise are newly witnessed,
+not discrepancies. Untyped call constants are compared only at equal bases.
+For an unplaced index, use `trace-audit --base HEX` or index-only MCP startup
+`--trace FILE --trace-base HEX`.
 
 Edge kinds: `indirect_call`, `indirect_jump`, `direct_call`. `vptr_rva`, snapshot
 `note`, and observation `site_rva` are optional. `rva` fields are relative to the
@@ -75,7 +84,9 @@ custom-ir eval --elf "$IMAGE" --base "$RUNTIME_BASE" --snapshot run.ndjson --sna
 
 Add `--call-samples` for pre-call SysV integer arguments, `--mem-ranges`
 for CALL return-address stack writes, and `--vptr-samples` for readable
-receiver words (select a valid `--receiver` for the site). Use
+receiver words (select a valid `--receiver` for the site).
+`--vptr-offset N` reads the word at `receiver + N` and attests to that
+displacement; omit for generic observational probes. Use
 `custom-ir why --indirect-site --index "$INDEX" --site "$SITE_PC" --trace run.ndjson`
 to compare observations against the recorded derivation.
 
@@ -119,8 +130,11 @@ This advances up to 16384 instructions, marks the trace truncated, records
 ROM hits and samples the actual next PC at user-identified unconditional
 indirect transfer sites. Only mark an ABI call with `call=true`. Optional
 `receiver` reads an aligned word from work RAM or ROM; `mem_ranges` covers
-Thumb immediate-offset loads/stores only. Use a new output path. For bus
-events and initial RAM, convert a native instruction capture instead:
+Thumb immediate-offset loads/stores only (one byte on SRAM). Set
+`sites[callRva].vptr_offset` for a verified displacement. Output requires
+exclusive `wx` support; on Lua builds without it omit `output` and collect
+the returned NDJSON string with a host-side exclusive writer. For bus events
+and initial RAM, convert a native instruction capture instead:
 
 ```sh
 python3 tools/trace/mgba_to_ir_trace.py capture.txt run.ndjson

@@ -437,7 +437,7 @@ fn emit(
     let input = Input { supplements: Supplements { focus: &queried, ..input.supplements }, ..input };
     let trace = options.trace_path.as_deref().map(|path| ir_index::trace::Trace::load(std::path::Path::new(path),
         input.image.digest.ok_or("--trace requires an image SHA-1")?,
-        input.image.placement.load_base())).transpose()?;
+        input.image.placement.load_base())?.bind_isa(input.isa)).transpose()?;
     let input = Input { supplements: Supplements { trace: trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation {
         trace, classes: &options.trace_classes,
     }), ..input.supplements }, ..input };

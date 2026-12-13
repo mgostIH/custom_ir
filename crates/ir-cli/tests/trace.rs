@@ -76,15 +76,18 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
     let report: Value = serde_json::from_slice(&clean.stdout).expect("audit JSON");
     assert_eq!(report["truncated"], true);
-    assert_eq!(report["counts"], json!({"matched_closed":1,"matched_corroborated":2,"newly_witnessed_open":1,
+    assert_eq!(report["counts"], json!({"matched_closed":0,"ambiguous":1,"matched_corroborated":2,"newly_witnessed_open":1,
         "unmatched_site":1,"discrepancies":0}));
     assert_eq!(report["open_sites"][0]["source"], 0x5003);
+    let why = fixture::invoke(&["why","--indirect-site","--entry","0x5010","--site","0x5001","--index",path(&index),"--trace",path(&trace),"--format","json"]);
+    let explanation: Value = serde_json::from_slice(&why.stdout).expect("ambiguous site");
+    assert_eq!(explanation["observations"][0]["trace_consistency"], "ambiguous");
+    assert_eq!(explanation["observations"][0]["discrepancies"], json!([]));
     let query = fixture::invoke(&["query", path(&index), "--indirect-sites", "--trace", path(&trace)]);
     assert!(query.status.success(), "{}", String::from_utf8_lossy(&query.stderr));
     let query = String::from_utf8(query.stdout).expect("query text");
     assert!(query.contains("0x5003/ctx0 ComputedCall Field Open targets=0\n  Corroborated (observed-trace) -> 0x5020 hit 1×"), "{query}");
-    // Missing corroborated candidates are inventory discrepancies, not
-    // impossibility proofs (especially for truncated or conditional scans).
+    // Missing non-exclusive candidates add witnesses, never contradictions.
     for (src, dst) in [(7, 35), (11, 38), (12, 39), (13, 31)] { rows += &edge(src, dst, "indirect_call"); }
     rows += &edge(5, 33, "indirect_call");
     rows += &edge(6, 34, "indirect_call");
@@ -94,19 +97,63 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     assert_eq!(fail.status.code(), Some(1));
     let text = String::from_utf8(fail.stdout).expect("audit text");
     assert!(text.contains("Trace truncated: capture stopped at its stop budget."), "{text}");
-    assert_eq!(text.matches("DISCREPANCY (observed-trace)").count(), 9, "{text}");
-    assert_eq!(text.matches("not an exclusion proof").count(), 5);
+    assert_eq!(text.matches("DISCREPANCY (observed-trace)").count(), 4, "{text}");
     assert!(text.contains("Closed (Exhaustive)") && text.contains("RTTI/receiver-scoped"), "{text}");
     archive.header.contracts.push(ir_index::whole::rtti::TRUNCATED_NOTE.into());
     write(&archive);
     let partial = fixture::invoke(&args);
     let report: Value = serde_json::from_slice(&partial.stdout).expect("audit JSON");
-    assert_eq!(report["counts"]["discrepancies"], 9, "{report}");
-    assert_eq!(report["counts"]["newly_witnessed_open"], 1, "{report}");
+    assert_eq!(report["counts"]["discrepancies"], 4, "{report}");
+    assert_eq!(report["counts"]["newly_witnessed_open"], 6, "{report}");
     for target in [0x5021, 0x5022, 0x5023, 0x5025] {
         assert!(report["edges"].as_array().expect("edges").iter()
             .any(|row| row["target"] == target && row["status"] == "discrepancy"), "{report}");
     }
+}
+
+#[test]
+fn computed_call_argument_is_a_site_fact_even_without_a_known_target() {
+    let scratch = Scratch::new();
+    let elf = scratch.0.join("computed.elf");
+    let trace = scratch.0.join("runtime.json");
+    let index = scratch.0.join("computed.index");
+    let cache = scratch.0.join("computed.qidx");
+    let mut image = fixture::image();
+    // mov edi,42; call rax; ret
+    image[0x10c0..0x10c8].copy_from_slice(&[0xbf,42,0,0,0,0xff,0xd0,0xc3]);
+    fs::write(&elf, image).expect("fixture");
+    fixture::build_index(path(&elf), path(&index));
+    let archive = Index::read(fs::read(&index).expect("index").as_slice()).expect("read");
+    ir_index::WorkspaceSession::write_query_cache(&index, &cache).expect("cache");
+    for (actual, status) in [(42,0), (41,1)] {
+        fs::write(&trace, json!({"trace_version":2,"image_sha1":archive.header.semantic_contract.sha1,"module_base":0,
+            "records":[{"kind":"call_sample","site_rva":"0x4010c5","callee_rva":"0x401180","regs":{"rdi":actual}}]}).to_string()).expect("trace");
+        let audit = fixture::invoke(&["trace-audit",path(&index),path(&trace),"--format","json"]);
+        assert_eq!(audit.status.code(), Some(status), "{audit:?}");
+        let report = String::from_utf8(audit.stdout).expect("json");
+        assert_eq!(report.contains("argument rdi="), actual != 42, "{report}");
+    }
+}
+
+#[test]
+fn audit_comparison_budget_rejects_large_cross_products() {
+    let scratch = Scratch::new();
+    let index = scratch.0.join("bounded.index");
+    let trace = scratch.0.join("bounded.trace");
+    let sha = "e".repeat(40);
+    let sites = (0..256).map(|i| IndirectRecord { block: Some(i), source: Some(Pc(0,0x1000)),
+        kind:SiteKind::ComputedCall, origin:SiteOrigin::Field, completeness:Completeness::Open,
+        location:None, reason:None, targets:vec![], evidence:Default::default() }).collect();
+    Index { header: Header { semantic_contract:ir_index::SemanticContract::new(&sha,"gba",arch_gba::AAPCS.name,
+        ir_index::ImagePlacement::Cartridge { load_base:0x1000 }), ..Default::default() },
+        functions:vec![FunctionSummary { name:"owner".into(), entry:Pc(0,0x1000), blocks:256, ops:512,
+            indirect_sites:Some(sites), ..Default::default() }], ..Default::default() }
+        .write(fs::File::create(&index).expect("index")).expect("write");
+    let header = json!({"trace_version":2,"image_sha1":sha,"module_base":4096});
+    let sample = json!({"kind":"call_sample","site_rva":0,"callee_rva":16,"regs":{"r0":1}});
+    fs::write(&trace,format!("{header}\n{}",format!("{sample}\n").repeat(16_000))).expect("trace");
+    let run = fixture::invoke(&["trace-audit",path(&index),path(&trace)]);
+    assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("comparison budget"),"{run:?}");
 }
 
 #[test]

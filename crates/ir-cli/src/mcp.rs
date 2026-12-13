@@ -18,7 +18,7 @@ mod overlay;
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir mcp [--index PATH [--cache PATH]] [(--pe|--elf|--real|--n64) PATH] [--max-output-bytes N]
-                     [--project PATH] [--overlay PATH [--writable-overlay]] [--trace FILE]
+                     [--project PATH] [--overlay PATH [--writable-overlay]] [--trace FILE [--trace-base HEX]]
 
 Serve one read-only index bound by --index. An explicit QIDX cache must match that index.
 read_image_bytes reads only the guest image loaded at startup, if supplied.
@@ -61,6 +61,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let mut project = None;
     let mut overlay_path = None;
     let mut trace_path = None;
+    let mut trace_base = None;
     let mut writable_overlay = false;
     let mut image = ImageOptions::default();
     let mut args = args.into_iter();
@@ -74,6 +75,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             "--index" => &mut index,
             "--cache" => &mut cache,
             "--trace" => &mut trace_path,
+            "--trace-base" => &mut trace_base,
             "--overlay" => &mut overlay_path,
             "--project" => &mut project,
             "--max-output-bytes" => &mut cap,
@@ -91,6 +93,11 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let cap = cap.as_deref().map_or(Ok(DEFAULT_OUTPUT), str::parse::<usize>)
         .map_err(|_| "--max-output-bytes expects a nonnegative byte count")?.min(MAX_OUTPUT);
     let (image, source) = image.load_for_project(project.is_some())?;
+    let trace_base = trace_base.as_deref().map(|text| ir_index::overlay::parse_address(text)
+        .ok_or("--trace-base expects hex")).transpose()?;
+    if trace_base.is_some() && (trace_path.is_none() || image.is_some() || index.is_none()) {
+        return Err("--trace-base requires index-only startup with --trace".into());
+    }
     let project = project.as_deref().map(Path::new);
     let mut serve = |bound: Option<&BoundImage<'_, '_>>| {
         if let Some(bound) = bound
@@ -121,7 +128,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         let trace = trace_path.as_deref().map(|path| {
             let header = active.as_ref().map(|a| a.session.header());
             match (image, header) {
-                (None, Some(header)) => crate::trace_audit::load_indexed(path, header),
+                (None, Some(header)) => crate::trace_audit::load_at(path, header, trace_base),
                 _ => crate::trace_audit::load_bound(path, image, header),
             }
         }).transpose()?;
@@ -1210,6 +1217,9 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             let request: Check = parse(arguments)?;
             if request.emit_seed && (request.ir.is_some() || request.format != Format::Json) {
                 return Err(invalid("emit_seed requires an image-backed JSON check_reach"));
+            }
+            if request.emit_seed && project.is_some() {
+                return Err(invalid("emit_seed requires an image without project overrides"));
             }
             selector(&request.query)?;
             let settings = request.options()?;

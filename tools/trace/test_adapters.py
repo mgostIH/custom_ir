@@ -202,6 +202,7 @@ class LinuxTraceTests(unittest.TestCase):
     def test_seed_binding_and_sample_coordinates(self):
         sha = 'a' * 40
         seed = dict(seed_version=1, image_sha1=sha, isa='x86', abi='sysv', entry='0x5010', image_base='0x5000',
+                    private_stack=False, aligned=False, mxcsr=False, ram=False, inline_depth=0, target='bb0',
                     registers={'rdi': '0x42'}, memory={}, inputs=[], replayed=True, provenance='smt-replayed-witness')
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / 'seed'
@@ -210,10 +211,15 @@ class LinuxTraceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 linux_trace.seed_arguments(path, sha, 0x5010)
             for change in [dict(replayed=False), dict(image_sha1='f'*40), dict(seed_version=2), dict(abi='win64'),
+                           dict(seed_version=True), dict(seed_version=1.0), dict(unknown=0), dict(ram=1),
+                           dict(memory={'1': False}), dict(inputs=[{}]), dict(target=None),
                            dict(registers={'rdi': '0x10000000000000000'}), dict(registers={'rsp': '0x1'})]:
                 path.write_text(json.dumps({**seed, **change}))
                 with self.assertRaises(ValueError):
                     linux_trace.seed_arguments(path, sha, None)
+            path.write_text(json.dumps(seed).replace('"rdi":', '"rdi":"0x1","rdi":'))
+            with self.assertRaisesRegex(ValueError, 'duplicate'):
+                linux_trace.seed_arguments(path, sha, None)
         config = dict(call_samples=True, mem_ranges=True, vptr_samples=True)
         regs = {'rdi': '0xa000'}
         for rva, key, expected in [(None, 'vptr_value', '0x9020'), (32, 'vptr_rva', '0x20')]:
@@ -221,6 +227,22 @@ class LinuxTraceTests(unittest.TestCase):
             self.assertEqual(call, dict(kind='call_sample', site_rva='0x10', callee_rva='0x18', regs=regs))
             self.assertEqual(mem, dict(kind='mem_range', pc_rva='0x10', min_addr='0xa008', max_addr='0xa00f', write=True))
             self.assertEqual(vptr, dict(kind='vptr_sample', site_rva='0x10', receiver_addr='0xa000', **{key: expected}))
+        tagged = list(linux_trace.samples(dict(config, vptr_offset=8), 16, 24, regs, 0xa000, 0x9020, 32, None))
+        self.assertEqual(tagged[-1]['vptr_offset'], 8)
+
+    def test_fault_and_thread_switch_do_not_complete_the_transfer(self):
+        from types import SimpleNamespace
+        for signal, thread in [('SIGSEGV', 1), ('SIGBUS', 1), ('SIGTRAP', 2)]:
+            stops = []
+            handler = SimpleNamespace(connect=stops.append, disconnect=stops.remove)
+            current = SimpleNamespace(global_num=1)
+            def execute(cmd, to_string):
+                current.global_num = thread
+                stops[0](SimpleNamespace(stop_signal=signal))
+            gdb = SimpleNamespace(events=SimpleNamespace(stop=handler), selected_thread=lambda: current, execute=execute)
+            with self.assertRaises(ValueError):
+                linux_trace.step_transfer(gdb)
+            self.assertFalse(stops)
 
     @unittest.skipUnless(sys.platform == 'linux' and platform.machine() == 'x86_64'
                          and all(shutil.which(tool) for tool in ('cc', 'gdb', 'nm', 'objdump')),
@@ -277,6 +299,7 @@ target:
             seed = Path(work) / 'seed.json'
             seed.write_text(json.dumps(dict(seed_version=1, image_sha1=linux_trace.digest_file(image),
                 isa='x86', abi='sysv', entry=rvas['capture'], image_base='0x0', registers={'rdi': '0x42'},
+                private_stack=False, aligned=False, mxcsr=False, ram=False, inline_depth=0, target='bb0',
                 memory={}, inputs=[], replayed=True, provenance='smt-replayed-witness')))
             _, samples, _ = capture('sampled.jsonl', 2, '--call-samples', '--mem-ranges', '--seed', str(seed))
             self.assertEqual(samples[-2]['regs']['rdi'], '0x42')
@@ -303,6 +326,7 @@ class MgbaTraceTests(unittest.TestCase):
             edges = [(row['src_rva'], row['dst_rva'], row['edge_kind']) for row in rows if row['kind'] == 'edge']
             self.assertEqual(edges, [('0x4', '0x8', 'indirect_jump'), ('0x8', '0xc', 'indirect_jump'),
                                      ('0xc', '0xc', 'indirect_jump')])
+            self.assertEqual([(r['src_context'], r['dst_context']) for r in rows if r['kind'] == 'edge'][0], (1, 0))
             self.assertEqual([r for r in rows if r['kind'] == 'mem_range'], [
                 dict(kind='mem_range', pc_rva='0x0', min_addr='0x2000000', max_addr='0x2000003', write=False),
                 dict(kind='mem_range', pc_rva='0x2', min_addr='0x3000004', max_addr='0x3000007', write=True)])
@@ -315,9 +339,34 @@ class MgbaTraceTests(unittest.TestCase):
         rows = [json.loads(t.replace('%s', '1').replace(',1}', ',"vptr_rva":1}')) for t in templates]
         self.assertIn(2, [row.get('trace_version') for row in rows])
         kinds = {row['kind']: set(row) - {'kind'} for row in rows if 'kind' in row}
-        self.assertEqual(kinds['call_sample'], {'site_rva', 'callee_rva', 'regs'})
+        self.assertEqual(kinds['call_sample'], {'site_rva', 'callee_rva', 'regs', 'site_context', 'callee_context'})
         self.assertEqual(kinds['mem_range'], {'pc_rva', 'min_addr', 'max_addr', 'write'})
-        self.assertEqual(kinds['vptr_sample'], {'site_rva', 'receiver_addr', 'vptr_rva'})
+        self.assertEqual(kinds['vptr_sample'], {'site_rva', 'receiver_addr', 'vptr_rva', 'site_context'})
+
+    @unittest.skipUnless(shutil.which('lua') or shutil.which('rpm'), 'requires Lua or RPM embedded Lua')
+    def test_lua_save_bus_and_exclusive_output(self):
+        script = Path(__file__).with_name('mgba_trace.lua').resolve()
+        with tempfile.TemporaryDirectory() as work:
+            dest = Path(work) / 'capture'
+            dest.write_text('existing')
+            source = Path(work) / 'run.lua'
+            source.write_text(r"""
+                dofile('ADAPTER')
+                C = {PLATFORM = {GBA = 1}}
+                local pc = 0x08000002
+                emu = { platform=function() return 1 end, romSize=function() return 64 end,
+                    readRegister=function(_,k) return ({pc=pc,cpsr=32,r0=0x0e000003})[k] end,
+                    read16=function() return 0x6000 end, step=function() pc=pc+2 end }
+                local cfg = {image_sha1=string.rep('a',40),steps=1,mem_ranges=true}
+                print(irTrace(cfg))
+                cfg.output = 'capture'
+                assert(not pcall(irTrace,cfg))
+            """.replace('ADAPTER', str(script)))
+            cmd = ['lua', str(source)] if shutil.which('lua') else ['rpm', '--eval', "%{lua:dofile('run.lua')}"]
+            text = subprocess.check_output(cmd, cwd=work, text=True, timeout=5)
+            rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+            self.assertEqual((rows[-1]['min_addr'],rows[-1]['max_addr']), ('0xe000003','0xe000003'))
+            self.assertEqual(dest.read_text(), 'existing')
 
     def test_bus_access_overflow_is_not_published(self):
         with tempfile.TemporaryDirectory() as work:

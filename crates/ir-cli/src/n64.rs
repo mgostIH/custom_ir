@@ -828,7 +828,8 @@ pub fn run(
     }
     let overlay = overlay.load(index.project.as_deref(), image.digest)?;
     if let Some(overlay) = &overlay { overlay.check_base(Some(0))?; }
-    let trace = trace_path.as_deref().map(|path| ir_index::trace::Trace::load(path, image.digest.ok_or("--trace requires image digest")?, 0)).transpose()?;
+    let trace = trace_path.as_deref().map(|path| ir_index::trace::Trace::load(path, image.digest.ok_or("--trace requires image digest")?, 0)?
+        .bind_isa("mips")).transpose()?;
     let classes = BTreeMap::new();
     let scan = Scan { image, admission, project, rom, frame, bound: bound.as_ref(), proved: &proved,
         index: matched.as_ref(), overlay: overlay.as_ref(),

@@ -194,6 +194,7 @@ impl SccRecord {
             }
             member.row.validate_out_writes()?;
             member.row.validate_refs()?;
+            member.row.call_facts.validate(&member.row, model, member.edges.iter().map(|(_, edge)| edge), false)?;
             member.row.validate_fields(model)?;
             member.row.validate_input_observations(conservative)?;
             if member.row.calls.iter().chain(member.edges.iter().map(|(_, edge)| edge))

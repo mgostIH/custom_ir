@@ -98,7 +98,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     });
     if let Some(trace) = trace {
         let observation = &mut report["observations"][0];
-        crate::trace_audit::explain(snapshot, trace, function, row, observation);
+        crate::trace_audit::explain(snapshot, trace, row, observation)?;
         if row.completeness == Completeness::Open && missing.is_none() && observation["trace_consistency"] == "open" {
             observation["missing_premise"] = "Establish a static reaching definition for the observed transfer; no narrower derivation was recorded.".into();
         }

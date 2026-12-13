@@ -99,6 +99,12 @@ fn pe_indexes_direct_and_thunk_iat_calls_and_callee_free_argument_writes() -> Re
         edge.target
     });
     assert_ne!(targets[0], targets[1]);
+    let runtime = scratch.0.join("thunk.trace");
+    fs::write(&runtime, json!({"trace_version":2,"image_sha1":index.header.semantic_contract.sha1,"module_base":IMAGE_BASE,
+        "records":[{"kind":"call_sample","site_rva":ENTRY_RVA+14,"callee_rva":pe_fixture::THUNK_RVA,"regs":{"rcx":0}}]}).to_string())?;
+    let audit: Value = serde_json::from_str(&custom_ir(&["trace-audit", first, path_arg(&runtime), "--format", "json"]))?;
+    assert_eq!(audit["counts"]["matched_closed"], 1, "{audit}");
+    assert_eq!(audit["counts"]["discrepancies"], 0);
 
     // The ordinal-only export jumps to its own chained fragment, where it
     // writes to the first Win64 argument and returns without any callee.
