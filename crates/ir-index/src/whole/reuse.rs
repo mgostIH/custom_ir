@@ -163,8 +163,9 @@ pub struct SccRecord {
 impl SccRecord {
     /// A replayable record has a digest, members in ascending order, and
     /// valid code-pointer locations.
-    pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_model(None, false)
+    pub fn validate(&self, abi: &arch_common::Abi<'_>) -> Result<(), String> {
+        let lifter = crate::query::abi_lifter(abi).ok_or("unrecognized component register model")?;
+        self.validate_with_model(Some((lifter, abi)), false)
     }
 
     pub(crate) fn validate_with_model(

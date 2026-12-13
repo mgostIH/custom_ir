@@ -1154,8 +1154,8 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             let options = object_query(&name, arguments)?;
             with_active(active, |active| {
                 let hardware = crate::inspect::indexed_hardware(&active.session.header().semantic_contract.isa);
-                options.run_session_query_with_trace(&mut active.session, &mut out, hardware, None,
-                    overlay.value.as_ref(), trace.map(|t| t.trace))
+                options.run_bound_query(&mut active.session, &mut out, hardware, None,
+                    overlay.value.as_ref(), trace.map(|t| t.trace), project.map(|(loaded, _)| *loaded))
             })
         }
         "open_breakdown" => {

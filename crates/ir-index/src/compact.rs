@@ -287,7 +287,9 @@ pub(super) mod call_args {
                 CallArgValue::Const { .. } => (0, 2),
                 CallArgValue::Frame { off } => (1, 1 + usize::from(off != 0)),
                 CallArgValue::GlobalWord { off, .. } => (2, 2 + usize::from(off != 0)),
-                CallArgValue::Param { reg, off } => (3, 1 + usize::from(reg != register || off != 0) + usize::from(off != 0)),
+                CallArgValue::Param { reg, off, arithmetic } => (3, if crate::native(&arithmetic) {
+                    1 + usize::from(reg != register || off != 0) + usize::from(off != 0)
+                } else { 4 }),
             };
             let mut tuple = serializer.serialize_tuple(len)?;
             tuple.serialize_element(&(key + tag))?;
@@ -300,9 +302,10 @@ pub(super) mod call_args {
                     tuple.serialize_element(&base)?;
                     if off != 0 { tuple.serialize_element(&off)?; }
                 }
-                CallArgValue::Param { reg, off } => {
-                    if reg != register || off != 0 { tuple.serialize_element(&reg)?; }
-                    if off != 0 { tuple.serialize_element(&off)?; }
+                CallArgValue::Param { reg, off, arithmetic } => {
+                    if len > 1 { tuple.serialize_element(&reg)?; }
+                    if len > 2 { tuple.serialize_element(&off)?; }
+                    if !crate::native(&arithmetic) { tuple.serialize_element(&arithmetic)?; }
                 }
             }
             tuple.end()
@@ -325,7 +328,9 @@ pub(super) mod call_args {
                         2 => CallArgValue::GlobalWord { base: seq.next_element()?.ok_or_else(missing)?, off: seq.next_element()?.unwrap_or(0) },
                         3 => {
                             let reg = seq.next_element()?.unwrap_or(register);
-                            CallArgValue::Param { reg, off: seq.next_element()?.unwrap_or(0) }
+                            let off = seq.next_element()?.unwrap_or(0);
+                            let arithmetic = seq.next_element()?.unwrap_or_default();
+                            CallArgValue::Param { reg, off, arithmetic }
                         }
                         _ => unreachable!("two-bit tag"),
                     };

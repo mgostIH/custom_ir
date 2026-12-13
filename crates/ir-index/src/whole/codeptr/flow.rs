@@ -1269,18 +1269,12 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
     let word = abi.pointer_displacement.word_width(abi.pointer_width);
     let step = u64::from(word.bits() / 8);
     let loader = options.layout_loader.or(options.leaf_vtables);
-    // Include every independently verified prefix, even if its installer
-    // wasn't a retained receiver row or the target is a separate leaf root.
+    // Full PE discovery owns admission, including callback rejection and
+    // unsupported-body boundaries. The same prefix feeds both row passes.
+    let mut prefixes = BTreeMap::<u64, std::borrow::Cow<'_, [Address]>>::new();
     for (&table, run) in &joined.prefixes {
-        for (slot, &target) in run.words.iter().take(crate::dispatch::MAX_WORDS).enumerate() {
-            if let Some(leaf) = joined.leaf_vtables.get_mut(&target) {
-                if leaf.method_slots.len() < crate::MAX_METHOD_SLOTS {
-                    leaf.method_slots.push((table, slot as u16));
-                } else { leaf.method_slots_truncated = true; }
-            }
-        }
+        if run.admitted() { prefixes.insert(table, std::borrow::Cow::Borrowed(&run.words)); }
     }
-    let mut prefixes = BTreeMap::new();
     for item in &mut *catalog {
         let row = &mut item.wire;
         row.fresh_stores.sort_unstable();
@@ -1296,6 +1290,7 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
                 || store.access.width != word { continue; }
             // A PE prefix needs the loader's relocation checks. Else require
             // immutable words naming actual catalog entries.
+            if options.leaf_vtables.is_some() && !prefixes.contains_key(&table) { continue; }
             if prefixes.len() >= crate::dispatch::MAX_TABLES && !prefixes.contains_key(&table) {
                 row.method_slots_truncated = true;
                 continue;
@@ -1303,7 +1298,7 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
             let prefix = prefixes.entry(table).or_insert_with(|| {
                 let end = options.data_ranges.partition_point(|&(start, _)| start <= table).checked_sub(1)
                     .map(|i| options.data_ranges[i].1).filter(|&end| table < end);
-                if !options.data_ranges.is_empty() && end.is_none() { return Vec::new(); }
+                if !options.data_ranges.is_empty() && end.is_none() { return Default::default(); }
                 let next = options.object_bases.and_then(|bases| bases.range((std::ops::Bound::Excluded(table),
                     std::ops::Bound::Unbounded)).next().copied());
                 let limit = end.into_iter().chain(next).min().map_or(1u128 << abi.pointer_width.bits(), u128::from);
@@ -1314,7 +1309,7 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
                     let target = (abi.code_pointer)(raw)?;
                     if let Some(loader) = loader && (loader.word)(at) != Some(target) { return None; }
                     (indices.contains_key(&target) || joined.leaf_vtables.contains_key(&target)).then_some(target)
-                }).collect()
+                }).collect::<Vec<_>>().into()
             });
             if prefix.len() < 2 { continue; }
             if prefix.len() > crate::dispatch::MAX_WORDS { row.method_slots_truncated = true; }
@@ -1331,19 +1326,22 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
     // Two adjacent table starts may have no intervening null word.
     let mut admitted = BTreeSet::new();
     let mut tables = prefixes.into_iter().peekable();
-    while let Some((table, mut prefix)) = tables.next() {
-        if let Some((next, _)) = tables.peek() {
-            prefix.truncate(((next - table) / step).min(prefix.len() as u64) as usize);
-        }
+    while let Some((table, prefix)) = tables.next() {
+        let count = tables.peek().map_or(prefix.len(), |(next, _)| ((next - table) / step).min(prefix.len() as u64) as usize);
+        let prefix = &prefix[..count];
         if prefix.len() < 2 { continue; }
         admitted.insert(table);
-        for (slot, target) in prefix.into_iter().take(crate::dispatch::MAX_WORDS).enumerate() {
-            let Some(&i) = indices.get(&target) else { continue };
-            let row = &mut catalog[i].wire;
-            if row.failure.is_some() { continue; }
-            if row.method_slots.len() < crate::MAX_METHOD_SLOTS {
-                row.method_slots.push((table, slot as u16));
-            } else { row.method_slots_truncated = true; }
+        for (slot, &target) in prefix.iter().enumerate() {
+            let (slots, truncated) = if let Some(&i) = indices.get(&target) {
+                let row = &mut catalog[i].wire;
+                if row.failure.is_some() { continue; }
+                (&mut row.method_slots, &mut row.method_slots_truncated)
+            } else if let Some(leaf) = joined.leaf_vtables.get_mut(&target) {
+                (&mut leaf.method_slots, &mut leaf.method_slots_truncated)
+            } else { continue };
+            if slot < crate::dispatch::MAX_WORDS && slots.len() < crate::MAX_METHOD_SLOTS {
+                slots.push((table, slot as u16));
+            } else { *truncated = true; }
         }
     }
     for item in catalog {

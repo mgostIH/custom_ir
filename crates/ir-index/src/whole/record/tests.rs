@@ -150,7 +150,7 @@ fn direct_site_arguments_keep_exact_frame_loaded_word_and_forwarded_register_ori
     assert_eq!(args, [
         CallSiteArg { register: 0, value: CallArgValue::Frame { off: 16 } },
         CallSiteArg { register: 1, value: CallArgValue::GlobalWord { base: 8192, off: 8 } },
-        CallSiteArg { register: 2, value: CallArgValue::Param { reg: 3, off: 4 } },
+        CallSiteArg { register: 2, value: CallArgValue::Param { reg: 3, off: 4, arithmetic: Default::default() } },
         CallSiteArg { register: 3, value: CallArgValue::Const { v: 17 } },
     ]);
     Ok(())

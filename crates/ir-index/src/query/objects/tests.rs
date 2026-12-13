@@ -14,7 +14,7 @@ fn index(functions: Vec<FunctionSummary>) -> Index {
 }
 
 fn field(register: u16, offset: i64) -> ParamField {
-    ParamField { site: (1, 0), register, offset, width: 32, write: true, source: Some(pc(0x108)),
+    ParamField { site: (1, 0), register, offset, arithmetic: Default::default(), width: 32, write: true, source: Some(pc(0x108)),
         guarded: false, type_hint: None, guards: Vec::new() }
 }
 
@@ -37,7 +37,7 @@ fn query(index: &Index, option: &str, name: &str, hops: usize) -> Result<Value, 
 fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), String> {
     let mut leaf = function(0x100, "Accessor");
     leaf.param_fields = vec![field(0, 4), field(2, 4)];
-    let bind = |caller: u64, name, base, tail: Vec<(Pc, Option<Pc>)>| {
+    let bind = |caller: u64, name, base, tail: Vec<(Pc, u32, Option<Pc>)>| {
         let mut f = function(caller, name);
         let callee = if tail.is_empty() { 0x100 } else { 0x500 };
         let call = caller + 8;
@@ -48,9 +48,9 @@ fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), Str
         f
     };
     let mut relay = function(0x500, "Relay");
-    relay.calls.push(edge(0x508, 0x100, vec![CallSiteArg { register: 2, value: CallArgValue::Param { reg: 2, off: 0 } }]));
+    relay.calls.push(edge(0x508, 0x100, vec![CallSiteArg { register: 2, value: CallArgValue::Param { reg: 2, off: 0, arithmetic: Default::default() } }]));
     let idx = index(vec![leaf, bind(0x200, "First", 0x9000, vec![]), bind(0x300, "Second", 0xa000, vec![]),
-        bind(0x400, "Nested", 0x9000, vec![(pc(0x100), Some(pc(0x508)))]), relay]);
+        bind(0x400, "Nested", 0x9000, vec![(pc(0x100), 0, Some(pc(0x508)))]), relay]);
     let mut bytes = vec![];
     idx.write(&mut bytes)?;
     let idx = Index::read(bytes.as_slice())?;
@@ -74,7 +74,7 @@ fn forwarding_uses_native_displacements_and_exact_selector_edge() -> Result<(), 
     guarded.guards.push(FieldGuard { block: 0, register: 1, width: 8, equal: true, value: 7 });
     leaf.param_fields.push(guarded);
     let call = |at, value: Option<u64>| {
-        let mut args = vec![CallSiteArg { register: 0, value: CallArgValue::Param { reg: 0, off: -0x8000_0000 } }];
+        let mut args = vec![CallSiteArg { register: 0, value: CallArgValue::Param { reg: 0, off: -0x8000_0000, arithmetic: Default::default() } }];
         if let Some(v) = value { args.push(CallSiteArg { register: 1, value: CallArgValue::Const { v } }); }
         edge(at, 0x100, args)
     };
@@ -99,7 +99,11 @@ fn forwarding_uses_native_displacements_and_exact_selector_edge() -> Result<(), 
     assert_eq!(paths.len(), 2);
     assert_eq!(paths[1]["entry"], json!(pc(0x400)));
     assert_eq!(paths[1]["total_hops"], 1);
-    assert_eq!(compose(&arch_mips::O32, i64::from(i32::MAX), 1), None);
+    let word = ir_analysis::stride::AddressArithmetic::SignExtended { word: ir_core::ast::Width::B32, outer_offset: 0 };
+    let base = ir_analysis::effects::Place { base: ir_analysis::effects::RegionBase::Register(ir_core::ast::RegId(4)),
+        offset: i64::from(i32::MAX), arithmetic: word, width: arch_mips::O32.pointer_width, stride: None };
+    assert_eq!(base.project_field(Default::default(), 1), None);
+    assert_eq!(base.project_field(word, 1), Some(i64::from(i32::MIN)));
     Ok(())
 }
 
@@ -150,6 +154,12 @@ fn pointer_cells_do_not_inherit_the_enclosing_symbol_or_shadow_hex_names() -> Re
     assert!(query(&idx, "--layout", "fade", 0).is_err());
     assert_eq!(query(&idx, "--layout", "global:fade", 0)?["fields"].as_array().expect("fields").len(), 2);
     assert_eq!(query(&idx, "--layout", "fn:fade", 0)?["fields"][0]["offset"], 4);
+    idx.functions[0].accesses[1].offset = 8;
+    let fields = query(&idx, "--layout", "global:fade", 0)?["fields"].take();
+    for (i, base) in [0x9000, 0x9008].into_iter().enumerate() {
+        assert_eq!(fields[i]["cell"], json!({"address":base,"width":32}));
+        assert_eq!(fields[i]["writers"][0]["cell"], fields[i]["cell"]);
+    }
     Ok(())
 }
 
@@ -171,5 +181,20 @@ fn typed_call_targets_do_not_union_with_jumps_or_require_a_source() -> Result<()
     let path = paths("Unsourced")?;
     assert_eq!(path[1]["witnesses"][0]["calls"], json!([null]));
     assert_eq!(path[1]["witnesses"][0]["call_conditions"][0]["stack_frame"], true);
+    Ok(())
+}
+
+#[test]
+fn explicit_names_precede_coordinates_and_observed_lane_precedes_scalar_input() -> Result<(), String> {
+    for name in ["1234", "0x1000"] {
+        let mut owner = function(0x100, name);
+        owner.param_fields.push(field(1, 4));
+        let idx = index(vec![owner, function(0x1000, "Different"), function(0x1234, "Other")]);
+        for selector in [format!("fn:{name}"), format!("fn:{name}:r1"), format!("{name}:r1")] {
+            let result = query(&idx, "--field-accesses", &selector, 0)?;
+            assert_eq!(result["accesses"][0]["register"], 1, "{selector}");
+        }
+        assert_eq!(query(&idx, "--touches", &format!("fn:{name}"), 0)?["candidates"][0]["entry"], json!(pc(0x100)));
+    }
     Ok(())
 }

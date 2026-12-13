@@ -638,6 +638,7 @@ pub(super) fn local<'a, 'r>(
                 // evidence spends nothing more from the primary budget.
                 effects.parameter_accesses.insert(ParameterAccess {
                     region,
+                    terminal: None,
                     leaf: LeafAccess {
                         field: if let RegionBase::Register(reg) = region.base
                             && abi.is_arg_register(reg) && region.stride.is_none() {

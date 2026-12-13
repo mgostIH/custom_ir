@@ -2457,6 +2457,37 @@ fn bound_n64_checks_preserve_unaligned_hex_project_names() {
 }
 
 #[test]
+fn bound_object_queries_resolve_project_aliases_like_cli() {
+    let dir = TempDir::new();
+    let (rom, project, archive) = (dir.join("named.z64"), dir.join("project"), dir.join("named.index"));
+    let bytes = boot_payload(&[0x03e0_0008, 0x2402_0007]);
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&rom, bytes).expect("ROM");
+    fs::create_dir_all(project.join("facts")).expect("project");
+    fs::write(project.join("manifest.json"), json!({"version":1,"sha1":sha,"isa":"mips","abi":"o32"}).to_string()).expect("manifest");
+    let entry = Pc(0, 0xffff_ffff_8000_4200);
+    fs::write(project.join("facts/entries.jsonl"), json!({"address":entry,"name":"ProjectAlias"}).to_string()).expect("alias");
+    let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "mips", "o32", Default::default()),
+        ..Default::default() }, functions: vec![FunctionSummary { entry, name: "original".into(), ..Default::default() }], ..Default::default() };
+    index.write(File::create(&archive).expect("archive")).expect("index");
+    let (path, project) = (path_text(&archive), path_text(&project));
+    let mut client = Client::start(&["--index", path, "--n64", path_text(&rom), "--project", project]);
+    for (flag, name, args) in [
+        ("--layout", "query_layout", json!({"selector":"ProjectAlias"})),
+        ("--field-accesses", "query_field_accesses", json!({"selector":"ProjectAlias"})),
+        ("--touches", "query_touches", json!({"landmarks":["ProjectAlias"]})),
+    ] {
+        for format in ["text", "json"] {
+            let mut args = args.clone();
+            args["format"] = json!(format);
+            let expected = cli_output(&["query", path, "--project", project, flag, "ProjectAlias", "--format", format]);
+            assert_tool_bytes(&client.tool(name, args, false), &expected);
+        }
+    }
+    client.finish();
+}
+
+#[test]
 fn mcp_rejects_an_immutable_n64_project_at_startup() {
     let dir = TempDir::new();
     let rom = dir.join("boot.z64");
@@ -3009,6 +3040,7 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
         store: pc(0x1000 + offset as u64), returned: false, stack_frame: false, open_call_preservation: false };
     let global = |base| Access { base, width: 16, address_bits: 32, arithmetic: "native".into(), ..Default::default() };
     let param = |write| ParamField { site: (1, u32::from(write)), register: 0, offset: 4, width: 32, write,
+        arithmetic: Default::default(),
         source: Some(pc(if write { 0x2014 } else { 0x2010 })), type_hint: Some(FieldType::Ptr), guarded: false,
         guards: vec![FieldGuard { block: 0, register: 1, equal: true, width: 8, value: 7 }] };
     let digest = "a".repeat(40);

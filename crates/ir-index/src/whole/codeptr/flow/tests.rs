@@ -162,7 +162,8 @@ fn returned_constructor_replaces_base_and_requires_validated_prefix() -> Result<
         if expected && !catalogued {
             record_layouts(&mut [], &mut joined, &arch_x86::WIN64, &image,
                 &crate::whole::BuildOptions { leaf_vtables: Some(loader), ..Default::default() }, &BTreeMap::new());
-            assert_eq!(joined.leaf_vtables[&method].method_slots, [(0x2000, 1)]);
+            assert!(joined.leaf_vtables[&method].method_slots.is_empty(),
+                "conditional return-flow evidence alone does not admit a structural prefix");
         }
     }
     Ok(())

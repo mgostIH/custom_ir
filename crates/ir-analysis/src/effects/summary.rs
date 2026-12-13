@@ -29,10 +29,14 @@ pub struct ParameterAccess {
     /// The accessed address: its base is always [`RegionBase::Register`].
     pub(super) region: MemoryRegion,
     pub(super) leaf: LeafAccess,
+    /// Calls reaching a potentially guarded operation can certify different
+    /// selectors even if they project exactly the same receiver address.
+    pub(super) terminal: Option<(Address, BlockId)>,
 }
 
-/// Shortest recorded forwarding chain: (callee, call PC when sourced).
-pub type AccessPath = Box<[(Address, Option<Address>)]>;
+/// Canonical call identities (owner, terminator block). Discovery resolves
+/// their issuing PCs, including multi-instruction call bundles.
+pub type AccessPath = Box<[(Address, BlockId)]>;
 
 /// A callee's parameter-relative access placed at a direct call site of the
 /// caller: the region's base is a global address or a loaded pointer cell.
@@ -180,6 +184,23 @@ pub struct Place {
     pub arithmetic: AddressArithmetic,
     pub width: Width,
     pub stride: Option<Stride>,
+}
+
+impl Place {
+    /// Project the byte at a logical field offset using exactly the same
+    /// truncation, shift and extension rules as delegated memory evidence.
+    pub fn project_field(self, arithmetic: AddressArithmetic, logical: i64) -> Option<i64> {
+        if self.stride.is_some() { return None; }
+        let offset = match arithmetic {
+            AddressArithmetic::Native => logical,
+            AddressArithmetic::SignExtended { outer_offset, .. } => logical.checked_sub(outer_offset)?,
+        };
+        let base = super::origin::Location { offset: self.offset, arithmetic: self.arithmetic,
+            ..super::origin::Location::new(self.base, self.width) };
+        let field = MemoryRegion { base: self.base, offset, arithmetic, address_width: self.width,
+            width: Width::B8, stride: None }.based(base)?;
+        field.arithmetic.object_offset(field.offset)
+    }
 }
 
 /// Why a function's delegated `via_call` evidence is incomplete.
@@ -480,7 +501,7 @@ pub struct Effects {
     /// Not populated from transitive effects or inferred pointee types.
     pub exact_values: BTreeMap<ValueId, u64>,
     // Site-bearing proofs, separate from the may-region lattice and its widening.
-    // Keep one shortest simple forwarding path per location, not all paths.
+    // Keep the shortest simple path per location and selector-bearing call.
     pub parameter_accesses: BTreeMap<ParameterAccess, AccessPath>,
     /// `parameter_accesses` omits witnesses: a delegated walk stopped at its
     /// dedicated budget here or in an observed callee, or the export cap applied.

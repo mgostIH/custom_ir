@@ -719,17 +719,28 @@ impl IndexOptions {
         image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
         trace: Option<&crate::trace::Trace>,
     ) -> Result<(), String> {
+        let project = self.project.as_deref().map(Project::load).transpose()?;
+        self.run_bound_query(session, out, hardware, image, overlay, trace, project.as_ref())
+    }
+
+    /// Run with resources already bound by the caller. The session checks
+    /// the project's image, ABI and placement before resolving any names.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_bound_query(
+        &self, session: &mut WorkspaceSession, out: &mut impl Write, hardware: Option<HardwareNames<'_>>,
+        image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
+        trace: Option<&crate::trace::Trace>, project: Option<&Project>,
+    ) -> Result<(), String> {
         if let Some(trace) = trace { trace.check_image(&session.header().semantic_contract.sha1)?; }
         if image.is_some() && !self.queries.iter().any(|(flag, _)| flag == "--global-struct") {
             return Err("guest image flags require --global-struct".into());
         }
-        let project = self.project.as_deref().map(Project::load).transpose()?;
         if self.queries.is_empty() {
-            return session.query_with_options("--stats", None, out, project.as_ref(), hardware, self.query_options());
+            return session.query_with_options("--stats", None, out, project, hardware, self.query_options());
         }
         let options = QueryOptions { image, overlay, trace, ..self.query_options() };
         for (flag, value) in &self.queries {
-            session.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, options)?;
+            session.query_with_options(flag, value.as_deref(), &mut *out, project, hardware, options)?;
         }
         Ok(())
     }

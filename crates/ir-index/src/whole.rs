@@ -1793,7 +1793,7 @@ fn build_once(
         Some(fingerprint) => {
             use std::fmt::Write as _;
             let contract = reuse::hex_sha1(format!(
-                "arch-host-observer-v3/projected-call-footprint-v1/flow-v2/param-fields-v2\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
+                "arch-host-observer-v3/projected-call-footprint-v1/flow-v2/param-fields-v3\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
                  {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,
@@ -1991,7 +1991,17 @@ fn build_once(
     }
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
     let mut caller_arguments = BTreeMap::<Address, BTreeMap<u16, record::ArgumentUse>>::new();
+    // All component workers can resolve imported call identities without
+    // reloading another body or guessing the issuer of a Thumb BL bundle.
+    let mut call_sites = BTreeMap::new();
     for item in &catalog {
+        for edge in &item.edges {
+            if edge.wire.kind == EdgeKind::Direct && let Some(block) = edge.site {
+                call_sites.entry((item.wire.entry, block.0, edge.wire.target))
+                    .and_modify(|pc| { if *pc != Some(edge.wire.source) { *pc = None; } })
+                    .or_insert(Some(edge.wire.source));
+            }
+        }
         // Continuation reads at computed-call sites, and at transfers whose target is
         // only witnessed or hinted as an entry, are not aggregated (as at indirect sites
         // below): caller-dead conclusions for their targets would not cover them.
@@ -2250,23 +2260,12 @@ fn build_once(
                                     &fs[&a], sources.get(&a), ranges, &additional,
                                 );
                             }
-                            // A Thumb BL has two provenance halfwords. Discovery knows
-                            // which PC issued the call; a leaf-site bundle alone does not.
-                            if summary.delegated_accesses.iter().any(|d| d.access.source.is_none()) {
-                                let mut sites = BTreeMap::new();
-                                for edge in &item.edges {
-                                    if edge.wire.kind == EdgeKind::Direct && let Some(block) = edge.site {
-                                        sites.entry((block.0, edge.wire.target))
-                                            .and_modify(|pc| {
-                                                if *pc != Some(edge.wire.source) { *pc = None; }
-                                            })
-                                            .or_insert(Some(edge.wire.source));
-                                    }
-                                }
-                                for d in &mut summary.delegated_accesses {
-                                    if d.access.source.is_none() {
-                                        d.access.source = sites.get(&(d.block, d.callee)).copied().flatten();
-                                    }
+                            for d in &mut summary.delegated_accesses {
+                                d.access.source = call_sites.get(&(summary.entry, d.block, d.callee)).copied().flatten();
+                                let mut owner = d.callee;
+                                for (target, block, pc) in &mut d.tail {
+                                    *pc = call_sites.get(&(owner, *block, *target)).copied().flatten();
+                                    owner = *target;
                                 }
                             }
                             summary.name = std::mem::take(&mut item.wire.name);

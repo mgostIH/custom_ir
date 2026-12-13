@@ -15,10 +15,14 @@ pub(in crate::whole) fn call_site_args(
         let exact = value.and_then(exact_value).map(|v| CallArgValue::Const { v });
         let value = exact.or_else(|| {
             let place = places.iter().find(|(at, _)| *at == reg)?.1;
-            if place.stride.is_some() || place.arithmetic != AddressArithmetic::Native || place.width != abi.pointer_width {
+            if place.stride.is_some() || place.width != abi.pointer_width || !crate::valid_arithmetic(abi, place.arithmetic, place.offset) {
                 return None;
             }
             let off = place.offset;
+            if let RegionBase::Register(reg) = place.base && abi.is_arg_register(reg) {
+                return Some(CallArgValue::Param { reg: reg.0, off, arithmetic: place.arithmetic });
+            }
+            if place.arithmetic != AddressArithmetic::Native { return None; }
             match place.base {
                 RegionBase::Global(base) => {
                     let modulus = 1i128 << abi.pointer_width.bits();
@@ -27,7 +31,6 @@ pub(in crate::whole) fn call_site_args(
                 }
                 RegionBase::Stack => Some(CallArgValue::Frame { off }),
                 RegionBase::Loaded(cell) if cell.width == abi.pointer_width => Some(CallArgValue::GlobalWord { base: cell.address, off }),
-                RegionBase::Register(reg) if abi.is_arg_register(reg) => Some(CallArgValue::Param { reg: reg.0, off }),
                 RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) | RegionBase::Fresh(_) => None,
             }
         }).or_else(|| {

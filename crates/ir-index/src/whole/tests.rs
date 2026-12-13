@@ -320,7 +320,7 @@ fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
             BuildOptions { reuse: Some(table), ..options }, root)?;
         assert_eq!(rows, cold);
         assert_eq!(profile.reused_sccs, reused);
-        rebuilt.components[0].validate_with_model(Some((&arch_gba::Gba, &AAPCS)), false)
+        rebuilt.components[0].validate(&AAPCS)
     };
     check(&table, 1)?;
     let record = &mut table.components[0];
@@ -328,7 +328,7 @@ fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
         returned: false, register: 0, offset: 0, table: 0x4000, writer: GETTER.into(),
         store: GETTER.into(), stack_frame: false, open_call_preservation: false,
     });
-    assert!(record.validate().expect_err("post-join receiver").contains("post-join receiver stamps"));
+    assert!(record.validate(&AAPCS).expect_err("post-join receiver").contains("post-join receiver stamps"));
     check(&table, 0)?;
     let record = &mut table.components[0];
     record.members[0].row.receiver_stamps.clear();
@@ -336,7 +336,7 @@ fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
     summary.flow = Some(Box::new(ir_analysis::codeptr::flow::ExportFlow {
         entry: GETTER.into(), stamps: Vec::new(), extents: Vec::new(), fresh: None,
     }));
-    assert!(record.validate_with_model(Some((&arch_gba::Gba, &AAPCS)), false)
+    assert!(record.validate(&AAPCS)
         .expect_err("post-join cache entry").contains("post-join export flow"));
     check(&table, 0)?;
     Ok(())
@@ -396,7 +396,7 @@ fn replay_validates_direct_arguments_with_the_active_register_model() -> Result<
     assert_eq!(warm.reused_sccs, 2);
     for arg in [
         CallSiteArg { register: u16::MAX, value: CallArgValue::Const { v: 0 } },
-        CallSiteArg { register: 1, value: CallArgValue::Param { reg: u16::MAX, off: 0 } },
+        CallSiteArg { register: 1, value: CallArgValue::Param { reg: u16::MAX, off: 0, arithmetic: Default::default() } },
         CallSiteArg { register: 1, value: CallArgValue::Const { v: 1 << 32 } },
     ] {
         let caller = table.components.iter_mut().flat_map(|record| &mut record.members)

@@ -13,7 +13,7 @@ use crate::Analysis;
 use crate::globals::{self, CellGround, Globals};
 use crate::specialization::Key;
 use crate::stride::AddressArithmetic;
-use ir_core::ast::{Function, RegId, Width};
+use ir_core::ast::{BlockId, Function, RegId, Width};
 use ir_core::memory::MemoryContract;
 use ir_core::provenance::{Address, Provenance};
 use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map};
@@ -123,6 +123,7 @@ fn region(
                 !transfers.incomplete.contains(a) && !e.unresolved_indirect
             }
         }).collect();
+        let guarded: Vec<_> = addresses.iter().map(|a| effects[a].parameter_accesses.keys().any(guardable)).collect();
         let mut seen = vec![false; effects.len()];
         for members in components {
             for root in members {
@@ -137,7 +138,7 @@ fn region(
                     let granted = budget.0;
                     let mut walk = Delegation {
                         analysis, imports, calls: &calls, addresses: &addresses, effects: &effects,
-                        sources, chain: Vec::new(),
+                        guarded: &guarded, chain: Vec::new(),
                         component: &component, eligible: &eligible, root, ground: &ground,
                         width: abi.pointer_width, budget: &mut budget,
                         relative: &mut relative, concrete: &mut concrete,
@@ -210,6 +211,14 @@ type Forwarding = Box<[(RegId, Location)]>;
 /// `None` is the identity, at the first callee itself.
 type Projection = Option<Forwarding>;
 
+// Entry-block accesses have no incoming selector test. All other fixed
+// field sites retain the last call identity until query-time guard checks.
+fn guardable(access: &ParameterAccess) -> bool {
+    access.leaf.site.0 != 0 && access.leaf.field.is_some()
+}
+
+type State = (Node, Projection, Option<(Address, BlockId)>);
+
 /// `small ⊆ large` for sorted, duplicate-free slices.
 fn subset(small: &[usize], large: &[usize]) -> bool {
     let mut large = large.iter();
@@ -222,7 +231,7 @@ type Expansion = (usize, Box<[usize]>);
 /// Nonrepeating direct call paths of at most [`DELEGATED_HOPS`] hops from one root.
 /// Each distinct first callee is expanded once into its own entry frame; every root
 /// call site to it then grounds and forwards that frame. Below a first callee, a
-/// state (function, projection) is expanded again unless an earlier expansion
+/// state (function, projection, relevant last call) is expanded unless an earlier expansion
 /// covers it: no deeper, and blocking a subset of the SCC members on the current
 /// path. That expansion already walked every nonrepeating continuation of this
 /// one at no greater distance, so the witnesses are exactly those of the paths.
@@ -238,15 +247,15 @@ struct Delegation<'a, 'call> {
     ground: &'a CellGround,
     width: Width,
     budget: &'a mut Budget,
-    sources: &'a BTreeMap<Address, Provenance>,
-    chain: Vec<(Address, Option<Address>)>,
+    guarded: &'a [bool],
+    chain: Vec<(Address, BlockId)>,
     relative: &'a mut BTreeMap<ParameterAccess, AccessPath>,
     concrete: &'a mut BTreeSet<GroundedAccess>,
     /// Accesses in the current first callee's entry frame, at their shortest distance from the root.
     frame: BTreeMap<ParameterAccess, AccessPath>,
     /// Expansions of each state below the current first callee; none is
     /// dominated by another.
-    expanded: HashMap<(Node, Projection), Vec<Expansion>>,
+    expanded: HashMap<State, Vec<Expansion>>,
     /// The root and the members of its SCC on the current call path.
     path: Vec<usize>,
     /// An observed callee export was itself truncated.
@@ -314,7 +323,11 @@ impl Delegation<'_, '_> {
             }
             None => Box::default(),
         };
-        let prior = self.expanded.entry((node, projection.clone())).or_default();
+        let terminal = match node {
+            Node::Resident(i) if !self.guarded[i] => None,
+            Node::Resident(_) | Node::Imported(..) => self.chain.last().copied(),
+        };
+        let prior = self.expanded.entry((node, projection.clone(), terminal)).or_default();
         self.budget.spend(prior.len())?;
         if prior.iter().any(|(at, set)| *at <= depth && subset(set, &blocked)) {
             return Ok(());
@@ -344,13 +357,6 @@ impl Delegation<'_, '_> {
         }
     }
 
-    fn hop(&self, owner: usize, call: &Call<'_>) -> (Address, Option<Address>) {
-        let source = self.sources.get(&self.addresses[owner])
-            .and_then(|p| p.get(&ir_core::provenance::Site::Term(call.block)))
-            .and_then(|bundle| if let [inst] = bundle.as_ref() { Some(inst.address) } else { None });
-        (call.target, source)
-    }
-
     fn expand(&mut self, at: usize, projection: &Projection, depth: usize, seen: &mut [bool]) -> Result<(), String> {
         let (effects, calls) = (self.effects, self.calls);
         // A peer in this SCC might already have its own expanded export. Use
@@ -364,7 +370,7 @@ impl Delegation<'_, '_> {
             let Some(node) = self.node(call, seen) else { continue };
             // No register reaches the first callee: nothing below can project.
             let Some(next) = self.compose(projection, call)? else { continue };
-            self.chain.push(self.hop(at, call));
+            self.chain.push((self.addresses[at], call.block));
             self.enter(node, Some(next), depth + 1, seen)?;
             self.chain.pop();
         }
@@ -395,6 +401,7 @@ impl Delegation<'_, '_> {
                 continue;
             }
             let mut access = access;
+            if tail.is_empty() && guardable(&access) { access.terminal = self.chain.last().copied(); }
             if let Some(projection) = projection {
                 let Some(reg) = access.region.base.register() else { continue };
                 let Some(&(_, outer)) = projection.iter().find(|&&(r, _)| r == reg) else { continue };
@@ -441,10 +448,12 @@ impl Delegation<'_, '_> {
             self.concrete.insert(GroundedAccess { region, anchor, block: first.block, callee: first.target,
                 leaf: access.leaf, tail: tail.clone() });
         }
-        if self.eligible[self.root] && let Some(next) = first.parameter(access)
-            && self.relative.get(&next).is_none_or(|old| old.len() > tail.len() + 1) {
-            let first = self.hop(self.root, first);
-            self.relative.insert(next, std::iter::once(first).chain(tail.iter().copied()).collect());
+        if self.eligible[self.root] && let Some(mut next) = first.parameter(access) {
+            let first = (self.addresses[self.root], first.block);
+            if tail.is_empty() && guardable(&next) { next.terminal = Some(first); }
+            if self.relative.get(&next).is_none_or(|old| old.len() > tail.len() + 1) {
+                self.relative.insert(next, std::iter::once(first).chain(tail.iter().copied()).collect());
+            }
         }
     }
 }

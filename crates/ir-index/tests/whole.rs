@@ -1186,9 +1186,47 @@ fn canonical_thumb_money_wrapper_forwards_saved_pointer_to_read_and_write_leaves
         let (leaf, pc) = if w.access.write { (SET, SET + 10) } else { (GET, GET + 6) };
         assert_eq!(w.leaf, thumb(leaf).into());
         assert_eq!(w.leaf_source, Some(thumb(pc).into()));
+        let [(target, _, Some(source))] = w.tail.as_slice() else { panic!("missing second BL: {w:?}") };
+        assert_eq!(*target, w.leaf);
+        assert_eq!(*source, thumb(ADD + if w.access.write { 42 } else { 8 }).into());
     }
     assert!(f.delegated_accesses.iter().any(|w| w.access.write));
     assert!(f.delegated_accesses.iter().any(|w| !w.access.write));
+    Ok(())
+}
+
+#[test]
+fn forwarding_retains_both_terminal_selectors_for_the_same_placement() -> Result<(), String> {
+    let wrapper = "fn @wrapper() -> () {
+        entry:
+            %p: bv32 = read_reg[0, bv32]
+            %runtime: bv32 = read_input[1, bv32]
+            write_reg[1, bv32] %runtime
+            call 0:bv32, 12288:bv32, again
+        again:
+            write_reg[0, bv32] %p
+            write_reg[1, bv32] 7:bv32
+            call 0:bv32, 12288:bv32, done
+        done: ret
+    }";
+    let leaf = "fn @leaf() -> () {
+        entry:
+            %k: bv32 = read_reg[1, bv32]
+            %match: bv1 = eq %k, 7:bv32
+            br_if %match, read, done
+        read:
+            %p: bv32 = read_reg[0, bv32]
+            %field: bv32 = add %p, 4:bv32
+            %v: bv8 = read_mem[bv8, le, align=1] %field
+            jump done
+        done: ret
+    }";
+    let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(MAIN, CELL_CALLER), (CALLEE, wrapper), (OTHER, leaf)]))?;
+    let caller = summary(&functions, MAIN);
+    let paths = caller.delegated_accesses.iter().map(|d| d.tail[0].1).collect::<Vec<_>>();
+    assert_eq!(paths, [0, 1]);
+    assert_eq!(summary(&functions, OTHER).param_fields[0].guards[0].value, 7);
     Ok(())
 }
 
@@ -2345,6 +2383,13 @@ fn o32_word_sums_keep_their_arithmetic_and_unplaceable_witnesses_are_counted() -
     let origin = |kind, base, register, offset, word| ir_index::ArgumentOrigin { kind, base, register, offset, stride: 0, word, bounds: None, sites: 1 };
 
     let functions = o32_word_chain(8)?;
+    let relay = row(&functions, wrapper);
+    let arg = relay.calls[0].args.iter().find(|a| a.register == 4).expect("forwarded a0");
+    assert_eq!(arg.value, ir_index::CallArgValue::Param { reg: 4, off: 8,
+        arithmetic: ir_analysis::stride::AddressArithmetic::SignExtended { word: ir_core::ast::Width::B32, outer_offset: 0 } });
+    let encoded = serde_json::to_vec(&relay).map_err(|e| e.to_string())?;
+    let decoded: FunctionSummary = serde_json::from_slice(&encoded).map_err(|e| e.to_string())?;
+    assert_eq!(decoded.calls, relay.calls);
     // The loaded word is the register; the wrapper's sum is made in the word.
     assert_eq!(origins(&row(&functions, wrapper)), [origin(ir_index::OriginKind::LoadedWord, 0xffff_ffff_8036_1160, 0, 0, 0)]);
     assert_eq!(origins(&row(&functions, leaf)), [origin(ir_index::OriginKind::CallerParameter, 0, 4, 8, 32)]);

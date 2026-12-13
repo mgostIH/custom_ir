@@ -229,6 +229,7 @@ fn rebasing_only_the_first_load_keeps_the_plus_or_fails_closed() {
 
 fn access(n: u64) -> ParameterAccess {
     ParameterAccess {
+        terminal: None,
         region: Location::new(RegionBase::Register(RegId(0)), Width::B32)
             .shift(i64::try_from(n).expect("small offset")).region(Width::B32, None),
         leaf: LeafAccess {
@@ -244,7 +245,7 @@ fn access(n: u64) -> ParameterAccess {
 
 #[test]
 fn imported_parameter_accesses_are_capped_by_distance_then_order() {
-    let path = |hops| vec![(access(0).leaf.function, None); hops].into_boxed_slice();
+    let path = |hops| vec![(access(0).leaf.function, ir_core::ast::BlockId(0)); hops].into_boxed_slice();
     let total = PROPAGATED_PARAMETER_ACCESSES as u64 + 40;
     // Distances descend with the key, so key order alone would keep the farthest.
     let accesses: BTreeMap<_, _> = (0..total)

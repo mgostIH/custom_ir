@@ -51,6 +51,10 @@ pub(super) struct Run {
     writer: Option<FieldWriter>,
 }
 
+impl Run {
+    pub(super) fn admitted(&self) -> bool { self.writer.is_some() }
+}
+
 #[derive(Default)]
 struct Anchors {
     local: Option<FieldWriter>,
@@ -361,7 +365,7 @@ mod tests {
             let mut items = BTreeMap::from([(owner, reader.clone())]);
             if anchored { items.insert(installer_pc, installer(&[table])); }
             let known = |entry| entry == owner;
-            let joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0), &known,
+            let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0), &known,
                 &|pc| pc == owner.pc, None, &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
             let admitted = anchored && opcode == 0x01;
             let sites = &joined.records[&owner];
@@ -380,6 +384,16 @@ mod tests {
             if admitted {
                 let entry = &joined.leaf_vtables[&thunk];
                 assert_eq!((entry.end, entry.writer.base), (thunk.pc + thunk_code.len() as u64, table + 8));
+                let words = &mut joined.prefixes.get_mut(&table).expect("admitted run").words;
+                words.resize(crate::dispatch::MAX_WORDS, owner);
+                words.push(later);
+                super::super::flow::record_layouts(&mut [], &mut joined, &arch_x86::WIN64,
+                    &ir_passes::ReadOnlyImage::new(&[]).expect("empty image"),
+                    &crate::whole::BuildOptions { leaf_vtables: Some(loader), ..Default::default() }, &BTreeMap::new());
+                assert_eq!(joined.leaf_vtables[&thunk].method_slots, [(table, 1)]);
+                assert_eq!(joined.leaf_vtables[&later].method_slots, [(table, 2)]);
+                assert!(joined.leaf_vtables[&later].method_slots_truncated);
+                assert!(!joined.leaf_vtables[&thunk].method_slots_truncated);
             }
         }
     }

@@ -225,7 +225,12 @@ pub(super) fn render(lookup: &Lookup<'_, '_>, first: &str, options: QueryOptions
         if let Some((total, max)) = trees.iter().try_fold((0, 0), |(sum, max), t| {
             let d = t.guarded.get(&entry).or_else(|| t.paths.get(&entry))?.distance;
             Some((sum + d, max.max(d)))
-        }) { rank.push((total, max, entry.1, entry)); }
+        }) {
+            // Charge all output nodes before writing a byte. A linear
+            // chain has linear search cost but quadratic witness output.
+            charge(&mut work, total + landmarks.len())?;
+            rank.push((total, max, entry.1, entry));
+        }
     }
     rank.sort_unstable();
     let mut emit = || -> io::Result<()> {
@@ -278,5 +283,21 @@ fn repeated_overlapping_hits_are_metered_before_deduplication() -> Result<(), St
     assert!(matches!(lookup.paths("0x9000..0x9004", 0, &mut budget), Err(e) if e.contains("work cap")));
     let mut budget = 64;
     assert_eq!(lookup.paths("0x9000..0x9004", 0, &mut budget)?.paths.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn long_chain_exhausts_witness_budget_before_output() -> Result<(), String> {
+    let mut index = Index::default();
+    for i in 1..=4100 {
+        let mut row = FunctionSummary { entry: Pc(0, i), name: format!("node{i}"), ..Default::default() };
+        if i > 1 { row.calls.push(CallEdge { source: row.entry, target: Pc(0, i - 1), kind: crate::EdgeKind::Direct,
+            args: vec![], reads: None, location: None }); }
+        index.functions.push(row);
+    }
+    let mut output = Vec::new();
+    let err = index.query_with_options("--touches", Some("node1"), &mut output, None, None,
+        QueryOptions { hops: Some(4100), ..Default::default() }).expect_err("quadratic output");
+    assert!(err.contains("work cap") && output.is_empty(), "{err}");
     Ok(())
 }

@@ -24,6 +24,7 @@ pub mod symbol;
 pub mod trace;
 pub mod whole;
 
+use ir_analysis::stride::AddressArithmetic;
 use ir_analysis::{Pc, project::Annotations};
 pub use ir_analysis::effects::{RelativePlaces, UnknownCause, UnknownCauses};
 use ir_core::ast::Width;
@@ -1209,7 +1210,23 @@ pub enum CallArgValue {
     Const { v: u64 },
     Frame { off: i64 },
     GlobalWord { base: u64, off: i64 },
-    Param { reg: u16, off: i64 },
+    Param {
+        reg: u16, off: i64,
+        #[serde(default, skip_serializing_if = "native")]
+        arithmetic: AddressArithmetic,
+    },
+}
+
+fn native(arithmetic: &AddressArithmetic) -> bool { *arithmetic == AddressArithmetic::Native }
+
+fn valid_arithmetic(abi: &arch_common::Abi<'_>, arithmetic: AddressArithmetic, raw: i64) -> bool {
+    match arithmetic {
+        AddressArithmetic::Native => true,
+        AddressArithmetic::SignExtended { word, .. } => {
+            matches!(abi.pointer_displacement, arch_common::PointerDisplacement::SignExtended(w) if w == word)
+                && word == ir_core::ast::Width::B32 && i32::try_from(raw).is_ok()
+        }
+    }
 }
 
 impl CallEdge {
@@ -1217,11 +1234,14 @@ impl CallEdge {
         self.args.is_empty() || !failed && self.kind.is_direct()
             && self.args.len() <= MAX_CALL_SITE_ARGS
             && self.args.is_sorted_by(|a, b| a.register < b.register)
+            && (model.is_some() || !self.args.iter().any(|a| matches!(a.value,
+                CallArgValue::Param { arithmetic: AddressArithmetic::SignExtended { .. }, .. })))
             && model.is_none_or(|(lifter, abi)| self.args.iter().all(|arg| {
                 let register = ir_core::ast::RegId(arg.register);
                 abi.is_arg_register(register)
                     && match arg.value {
-                        CallArgValue::Param { reg, .. } => abi.is_arg_register(ir_core::ast::RegId(reg)),
+                        CallArgValue::Param { reg, off, arithmetic } => abi.is_arg_register(ir_core::ast::RegId(reg))
+                            && valid_arithmetic(abi, arithmetic, off),
                         CallArgValue::Const { v } => lifter.register(register)
                             .is_some_and(|desc| u128::from(v) >> desc.width.bits().min(64) == 0),
                         CallArgValue::Frame { .. } | CallArgValue::GlobalWord { .. } => true,
@@ -1287,6 +1307,9 @@ pub struct ParamField {
     pub site: (u32, u32),
     pub register: u16,
     pub offset: i64,
+    /// Arithmetic before converting the effective address to `offset`.
+    #[serde(default, skip_serializing_if = "native")]
+    pub arithmetic: AddressArithmetic,
     pub width: u16,
     pub write: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1347,9 +1370,9 @@ pub struct DelegatedAccess {
     /// Original fixed parameter lane and displacement, before projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_field: Option<(u16, i64)>,
-    /// Forwarding calls after `callee`: (target, call PC when known).
+    /// Calls after `callee`: (target, owner's terminator block, issuing PC).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tail: Vec<(Pc, Option<Pc>)>,
+    pub tail: Vec<(Pc, u32, Option<Pc>)>,
 }
 
 pub use ir_analysis::effects::MAX_CAUSE_SITES;
@@ -2136,17 +2159,61 @@ impl FunctionSummary {
             && self.input_types.get(&receiver).is_some_and(|ty| ty.contains(" -> S"))
     }
 
-    fn slot_claims(&self, bits: u16) -> impl Iterator<Item = (u64, u16, Pc)> + '_ {
-        let direct = self.method_slots.iter().map(|&(table, slot)| (table, slot, self.entry));
-        direct.chain(self.indirect_sites.iter().flatten().flat_map(move |site| {
-            site.evidence.writers.iter().filter_map(move |writer| {
-                let slot = site.evidence.slot?;
-                let ordinal = dispatch::slot_index(slot.offset, bits)?;
-                let table = writer.base.checked_sub(slot.offset as u64)?;
-                (writer.stride == 0 && writer.count == Some(1) && table != 0
-                    && table.is_multiple_of(u64::from(bits / 8))).then_some((table, ordinal as u16, writer.target))
-            })
-        }))
+    /// Combine independently admitted catalog and leaf-pass memberships.
+    pub fn merge_method_slots(&mut self, slots: &mut Vec<(u64, u16)>, truncated: bool) {
+        self.method_slots.append(slots);
+        self.method_slots.sort_unstable();
+        self.method_slots.dedup();
+        self.method_slots_truncated |= truncated || self.method_slots.len() > MAX_METHOD_SLOTS;
+        self.method_slots.truncate(MAX_METHOD_SLOTS);
+    }
+
+    // A conditional writer is not evidence that the underlying word was
+    // immutable, relocated or part of an admitted dispatch prefix.
+    fn slot_claims(&self) -> impl Iterator<Item = (u64, u16, Pc)> + '_ {
+        self.method_slots.iter().map(|&(table, slot)| (table, slot, self.entry))
+    }
+
+    fn validate_linked_slots(&self, tables: &[DispatchTable]) -> Result<(), String> {
+        for site in self.indirect_sites.iter().flatten() {
+            if site.evidence.linked_exports.iter().any(|e| {
+                dispatch::layout(tables, e.stamp.table)
+                    .filter(|t| site.evidence.fresh.is_none_or(|o| t.matches(o.bits, false)))
+                    .and_then(|t| t.slot(site.evidence.slot?.offset))
+                    .is_none_or(|target| !site.targets.contains(&target))
+            }) {
+                return Err(format!("invalid linked export witness in {}", self.entry));
+            }
+            if let Some(table) = site.evidence.linked_table
+                && !dispatch::layout(tables, table).and_then(|t| t.slot(site.evidence.slot?.offset))
+                    .is_some_and(|target| site.targets.as_slice() == [target]) {
+                return Err(format!("invalid linked dispatch evidence in {}", self.entry));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_delegations<'a>(&'a self, lookup: impl Fn(Pc) -> Option<&'a Self>) -> Result<(), String> {
+        let invalid = |e| format!("delegated access in {}: {e}", self.entry);
+        let mut seen = BTreeSet::new();
+        for d in &self.delegated_accesses {
+            if !seen.insert(d) { return Err(invalid("duplicate delegation")); }
+            let mut owner = self;
+            let mut visited = [self.entry; 9];
+            let first = (d.callee, d.block, d.access.source);
+            for (i, (target, block, source)) in std::iter::once(first).chain(d.tail.iter().copied()).enumerate() {
+                if owner.failure.is_some() || block >= owner.blocks { return Err(invalid("invalid caller block")); }
+                if visited[..=i].contains(&target) { return Err(invalid("cyclic forwarding path")); }
+                visited[i + 1] = target;
+                if let Some(pc) = source && !owner.calls.iter().any(|e| e.kind.is_direct() && e.source == pc && e.target == target) {
+                    return Err(invalid("disconnected direct call"));
+                }
+                owner = lookup(target).filter(|row| row.failure.is_none()).ok_or_else(|| invalid("missing or failed callee"))?;
+            }
+            let (block, op) = d.leaf_site;
+            if owner.entry != d.leaf || block >= owner.blocks || op >= owner.ops { return Err(invalid("invalid leaf site")); }
+        }
+        Ok(())
     }
 
     fn validate_fields(&self, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>) -> Result<(), String> {
@@ -2178,6 +2245,11 @@ impl FunctionSummary {
             })
             || self.param_fields.iter().any(|p| p.site.0 >= self.blocks || p.site.1 >= self.ops
                 || !valid_reg(p.register, 1) || p.width == 0 || p.guarded && !self.effects.guarded
+                || match p.arithmetic {
+                    AddressArithmetic::Native => false,
+                    AddressArithmetic::SignExtended { outer_offset, .. } => !p.offset.checked_sub(outer_offset)
+                        .is_some_and(|raw| valid_arithmetic(abi, p.arithmetic, raw) && p.arithmetic.object_offset(raw) == Some(p.offset)),
+                }
                 || p.guards.len() > MAX_FIELD_GUARDS || p.guards.iter().enumerate().any(|(i, g)|
                     g.block >= self.blocks || g.block == p.site.0 || g.register == p.register
                     || !(1..=64).contains(&g.width) || u128::from(g.value) >> g.width != 0
@@ -2429,14 +2501,9 @@ impl FunctionSummary {
 }
 
 impl Index {
-    fn slot_bits(&self) -> u16 {
-        query::register_model(&self.header).map_or(0, |(_, abi)| abi.pointer_displacement.word_width(abi.pointer_width).bits())
-    }
-
     /// A single ordering and identity for row, linked and export claims.
     fn slot_inventory(&self) -> Vec<(u64, u16, Pc)> {
-        let bits = self.slot_bits();
-        let mut slots: Vec<_> = self.functions.iter().flat_map(|f| f.slot_claims(bits)).collect();
+        let mut slots: Vec<_> = self.functions.iter().flat_map(FunctionSummary::slot_claims).collect();
         for table in self.linked_dispatch.iter().chain(self.exports.iter().flat_map(|e| &e.tables)) {
             slots.extend(table.targets.iter().enumerate().map(|(i, &pc)| (table.base, i as u16, pc)));
         }
@@ -2518,25 +2585,7 @@ impl Index {
             {
                 return Err(format!("invalid linked object initializer in {}", function.entry));
             }
-            for site in function.indirect_sites.iter().flatten() {
-                if site.evidence.linked_exports.iter().any(|e| {
-                    dispatch::layout(&self.linked_dispatch, e.stamp.table)
-                        .filter(|t| site.evidence.fresh.is_none_or(|o| t.matches(o.bits, false)))
-                        .and_then(|t| t.slot(site.evidence.slot?.offset))
-                        .is_none_or(|target| !site.targets.contains(&target))
-                }) {
-                    return Err(format!("invalid linked export witness in {}", function.entry));
-                }
-                if let Some(table) = site.evidence.linked_table {
-                    let valid = dispatch::layout(&self.linked_dispatch, table).is_some_and(|layout| {
-                        site.evidence.slot.and_then(|slot| layout.slot(slot.offset))
-                            .is_some_and(|target| site.targets.as_slice() == [target])
-                    });
-                    if !valid {
-                        return Err(format!("invalid linked dispatch evidence in {}", function.entry));
-                    }
-                }
-            }
+            function.validate_linked_slots(&self.linked_dispatch)?;
             for scope in function.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref())
                 .chain(function.remainder_uses.iter().map(|site| &site.claim.scoped)) {
                 if let ir_analysis::value::RemainderTransport::Linked { image_sha1 } = &scope.basis.transport
@@ -2548,28 +2597,7 @@ impl Index {
         for summary in self.exports.iter().flat_map(|t| &t.symbols).filter_map(|e| e.summary.as_ref()) {
             summary.validate_witness_sources(|image| witness_images.contains(&image))?;
         }
-        for caller in self.functions.iter().filter(|f| !f.delegated_accesses.is_empty()) {
-            let mut seen = BTreeSet::new();
-            for delegated in &caller.delegated_accesses {
-                let invalid = |e| format!("delegated access in {}: {e}", caller.entry);
-                if caller.failure.is_some() || delegated.block >= caller.blocks {
-                    return Err(invalid("invalid caller block"));
-                }
-                if !entries.get(&delegated.callee).is_some_and(|callee| callee.failure.is_none()) {
-                    return Err(invalid("missing or failed immediate callee"));
-                }
-                let (block, op) = delegated.leaf_site;
-                if !entries.get(&delegated.leaf).is_some_and(|leaf| leaf.failure.is_none() && block < leaf.blocks && op < leaf.ops) {
-                    return Err(invalid("invalid leaf site"));
-                }
-                if delegated.tail.iter().any(|(target, _)| !entries.get(target).is_some_and(|row| row.failure.is_none())) {
-                    return Err(invalid("missing forwarding target"));
-                }
-                if !seen.insert(delegated) {
-                    return Err(invalid("duplicate delegation"));
-                }
-            }
-        }
+        for caller in &self.functions { caller.validate_delegations(|pc| entries.get(&pc).copied())?; }
         let mut symbols = BTreeSet::new();
         for object in &self.objects {
             if object.name.trim().is_empty() || object.end() > 1u128 << 64

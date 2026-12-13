@@ -376,7 +376,12 @@ impl Index {
                     CallArgValue::Const { v } => write!(out, "{}", names.object_at(v))?,
                     CallArgValue::Frame { off } => write!(out, "entry_sp{}", Offset(i128::from(off)))?,
                     CallArgValue::GlobalWord { base, off } => write!(out, "*[{}]{}", names.object_at(base), Offset(i128::from(off)))?,
-                    CallArgValue::Param { reg, off } => write!(out, "entry_{}{}", names.register(reg), Offset(i128::from(off)))?,
+                    CallArgValue::Param { reg, off, arithmetic } => {
+                        write!(out, "entry_{}{}", names.register(reg), Offset(i128::from(off)))?;
+                        if let ir_analysis::stride::AddressArithmetic::SignExtended { word, outer_offset } = arithmetic {
+                            write!(out, " (sext{} then {outer_offset:+#x})", word.bits())?;
+                        }
+                    }
                 }
             }
             if row.call_args_truncated { write!(out, " [call arguments truncated in caller]")?; }

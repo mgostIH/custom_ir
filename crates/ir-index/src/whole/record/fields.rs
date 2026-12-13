@@ -9,12 +9,12 @@ pub(super) fn collect(f: &Function, summary: &RegionEffects, entry: Address, abi
     let mut truncated = false;
     let mut fields = Vec::new();
     let effects = &summary.effects[&entry];
-    for (_, leaf) in summary.local_parameter_accesses(entry) {
+    for (region, leaf) in summary.local_parameter_accesses(entry) {
         let Some((register, offset)) = leaf.field else { continue };
         if !abi.is_arg_register(RegId(register)) || inputs.binary_search(&register).is_err() { continue; }
         if fields.len() == MAX_PARAM_FIELDS { truncated = true; break; }
         let site = Site::Inst(BlockId(leaf.site.0), leaf.site.1 as usize);
-        fields.push(ParamField { site: leaf.site, register, offset, width: leaf.width.bits(),
+        fields.push(ParamField { site: leaf.site, register, offset, arithmetic: region.arithmetic, width: leaf.width.bits(),
             write: leaf.write, source: leaf.source.map(Into::into), type_hint: hint(site),
             guarded: effects.guarded_sites.contains(&site), guards: Vec::new() });
     }

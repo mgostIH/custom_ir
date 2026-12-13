@@ -31,6 +31,7 @@ struct Directory {
     selectors: Selectors,
     stats: String,
     slots: Vec<(u64, u16, crate::Pc)>,
+    linked_dispatch: Vec<crate::DispatchTable>,
 }
 
 struct Row {
@@ -95,8 +96,14 @@ impl Snapshot {
         let (size, bytes) = bytes.split_first_chunk().ok_or_else(|| invalid("missing query directory size"))?;
         let json_size = usize::try_from(u64::from_le_bytes(*size)).map_err(invalid)?;
         let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
-        let Directory { header: cache_header, annotations, objects, selectors, stats, slots } = serde_json::from_slice(json)?;
+        let Directory { header: cache_header, annotations, objects, selectors, stats, slots, linked_dispatch } = serde_json::from_slice(json)?;
         Index::validate_slots(&slots).map_err(invalid)?;
+        if linked_dispatch.len() > crate::dispatch::MAX_TABLES
+            || !linked_dispatch.is_sorted_by(|a, b| a.geometry().zip(b.geometry()).is_some_and(|((_, end), (start, _))| end <= start))
+            || linked_dispatch.iter().any(|t| t.geometry().is_none() || t.targets.iter().enumerate()
+                .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
+            return Err(invalid("linked dispatch disagrees with immutable slot directory"));
+        }
         source_header.semantic_contract.validate(&objects).map_err(invalid)?;
         if version != source_version || cache_header.semantic_contract != source_header.semantic_contract {
             return Err(invalid("query cache directory header disagrees with source archive"));
@@ -115,7 +122,7 @@ impl Snapshot {
             Ok(Row { end, digest: digest.try_into().expect("fixed record digest size") })
         }).collect::<io::Result<_>>()?;
         if previous != offset { return Err(invalid("query body extents do not reach the directory")); }
-        let index = Index { header: source_header, annotations, objects, version, ..Default::default() };
+        let index = Index { header: source_header, annotations, objects, linked_dispatch, version, ..Default::default() };
         Ok(Self { index, stats, selectors, rows, slots, cache, archive, archive_digest, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
     }
 
@@ -159,7 +166,8 @@ impl Snapshot {
                 return Err(invalid("query body identity does not match directory"));
             }
             body.validate_row(&self.index.header).map_err(invalid)?;
-            if body.slot_claims(self.index.slot_bits()).any(|claim| self.slots.binary_search(&claim).is_err()) {
+            body.validate_linked_slots(&self.index.linked_dispatch).map_err(invalid)?;
+            if body.slot_claims().any(|claim| self.slots.binary_search(&claim).is_err()) {
                 return Err(invalid("query body disagrees with immutable slot directory"));
             }
             row.insert(body);
@@ -173,14 +181,18 @@ impl Snapshot {
         let entry = self.selectors.select(&self.index, value)?;
         let body = if let Some(slot) = self.selectors.body_slot(entry) {
             self.decode(slot).map_err(|e| format!("{entry}: {e}"))?;
-            // Decode only directly referenced writer rows. Do not recurse
-            // through their own dispatches, including a self-reference.
-            let writers: std::collections::BTreeSet<_> = self.decoded[&slot].indirect_sites.iter().flatten()
-                .filter_map(crate::IndirectRecord::fresh_writer)
-                .filter_map(|(pc, _)| self.selectors.body_slot(pc)).collect();
-            for writer in writers { self.decode(writer).map_err(|e| format!("{entry}: {e}"))?; }
+            // Fetch only the witnesses of this row, not their transitive
+            // neighborhoods. A forwarding path has at most eight calls.
+            let row = &self.decoded[&slot];
+            let writers = row.indirect_sites.iter().flatten().filter_map(crate::IndirectRecord::fresh_writer).map(|w| w.0);
+            let callees = row.delegated_accesses.iter().flat_map(|d|
+                std::iter::once(d.callee).chain(d.tail.iter().map(|hop| hop.0)));
+            let dependencies: std::collections::BTreeSet<_> = writers.chain(callees)
+                .filter_map(|pc| self.selectors.body_slot(pc)).collect();
+            for dependency in dependencies { self.decode(dependency).map_err(|e| format!("{entry}: {e}"))?; }
             let record = &self.decoded[&slot];
             record.validate_fresh_writers(|pc| self.decoded.get(&self.selectors.body_slot(pc)?))?;
+            record.validate_delegations(|pc| self.decoded.get(&self.selectors.body_slot(pc)?))?;
             Some(record)
         } else { None };
         self.selectors.render_function(&self.index, entry, body, hardware, json, out)
@@ -208,6 +220,7 @@ fn write_snapshot(index: Index, fingerprint: [u8; 32], out: &mut (impl Write + S
     }
     let directory = Directory {
         slots: index.slot_inventory(),
+        linked_dispatch: index.linked_dispatch,
         header: index.header, annotations: index.annotations, objects: index.objects, selectors,
         stats: String::from_utf8(stats).map_err(invalid)?,
     };
@@ -261,6 +274,47 @@ mod tests {
     use crate::WorkspaceSession;
 
     #[test]
+    fn both_readers_check_each_forwarding_owner_and_leaf() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::Pc;
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("archive");
+        let cache = dir.path().join("cache");
+        let mut index = crate::tests::delegation_fixture();
+        let mut edge = index.functions[0].calls[0].clone();
+        edge.source = Pc(0, 0x210);
+        edge.target = index.functions[2].entry;
+        index.functions[1].calls.push(edge);
+        let caller = &mut index.functions[0];
+        caller.delegated_accesses.truncate(1);
+        caller.delegated_accesses[0].tail[0].2 = Some(Pc(0, 0x210));
+        let mut archive = Vec::new();
+        index.write(&mut archive)?;
+        std::fs::write(&source, &archive)?;
+        for case in 0..=6 {
+            let mut altered = index.clone();
+            let path = &mut altered.functions[0].delegated_accesses[0];
+            match case {
+                0 => (),
+                1 => path.tail[0].2 = Some(Pc(0, 0x110)), // valid only for the first caller
+                2 => path.tail[0].1 = 1,
+                3 => path.tail.insert(0, (path.callee, 0, None)),
+                4 => path.access.source = Some(Pc(0, 0x210)),
+                5 => path.leaf_site.1 = 4,
+                _ => path.block = 2,
+            }
+            let text = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[0])?,
+                &serde_json::to_string(&altered.functions[0])?);
+            let decoded = Index::read(text.as_bytes());
+            assert_eq!(decoded.is_ok(), case == 0, "archive case {case}: {:?}", decoded.err());
+            write_snapshot(altered, digest(&archive), &mut File::create(&cache)?)?;
+            let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+            let result = session.query("--function", Some("Caller"), &mut Vec::new());
+            assert_eq!(result.is_ok(), case == 0, "QIDX case {case}: {result:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn both_readers_validate_field_and_guard_geometry() -> Result<(), Box<dyn std::error::Error>> {
         use crate::{FieldGuard, ParamField, Pc};
         let dir = tempfile::tempdir()?;
@@ -272,6 +326,7 @@ mod tests {
             functions: vec![FunctionSummary { entry: Pc(0, 0x1000), name: "field".into(), blocks: 2, ops: 3,
                 inputs: vec![0, 1], method_slots: vec![(0x5000, 0)],
                 param_fields: vec![ParamField { site: (1, 0), register: 0, offset: 4, width: 32, write: true,
+                    arithmetic: Default::default(),
                     source: None, type_hint: None, guarded: false,
                     guards: vec![FieldGuard { block: 0, register: 1, width: 8, equal: true, value: 7 }] }],
                 ..Default::default() }], ..Default::default()
@@ -513,6 +568,9 @@ mod tests {
         let index = Index {
             header: Header { semantic_contract: contract, contracts: vec![] },
             functions: vec![FunctionSummary { entry, name: "entry".into(), blocks: 1, ..Default::default() }],
+            linked_dispatch: vec![crate::DispatchTable { base: 0x2000, bits: 64, big_endian: false,
+                targets: vec![Pc(0, 0x2110), Pc(0, 0x2100)] }],
+            linked_dispatch_entries: vec![Pc(0, 0x2100), Pc(0, 0x2110)],
             ..Default::default()
         };
         let mut archive = Vec::new();
@@ -523,7 +581,8 @@ mod tests {
             for (offset, targets, valid) in [
                 (8, vec![linked], true), (-8, vec![linked], false), (4, vec![linked], false),
                 (1024, vec![linked], false), (8, vec![], false), (8, vec![Pc(0, 0x3000)], false),
-                (8, vec![Pc(0, 0x2008)], false), (8, vec![Pc(0, 0x200f)], false), (8, vec![Pc(0, 0x2010)], true),
+                (8, vec![Pc(0, 0x2008)], false), (8, vec![Pc(0, 0x200f)], false), (8, vec![Pc(0, 0x2010)], false),
+                (8, vec![Pc(0, 0x2110)], false), (0, vec![Pc(0, 0x2110)], true), (16, vec![linked], false),
             ] {
                 let mut forged = index.clone();
                 let mut evidence = crate::IndirectEvidence {

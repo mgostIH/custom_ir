@@ -489,9 +489,9 @@ mod tests {
             FunctionSummary { entry: Pc(0, 0x1000), input_types: BTreeMap::from([(1, format!("code {LOCAL_TRANSFER}"))]),
                 calls: vec![
                     // This call can be on a different branch; PC order is not dominance.
-                    call(0x2000, 0x1010, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: -1 } }]),
-                    call(0x2000, 0x1020, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: i64::MAX } }]),
-                    call(0x3000, 0x1040, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: -1 } }]),
+                    call(0x2000, 0x1010, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: -1, arithmetic: Default::default() } }]),
+                    call(0x2000, 0x1020, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: i64::MAX, arithmetic: Default::default() } }]),
+                    call(0x3000, 0x1040, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: -1, arithmetic: Default::default() } }]),
                 ],
                 indirect_sites: Some(vec![sourced, unsourced, overflow]), ..Default::default() },
             FunctionSummary { entry: Pc(0, 0x2000), out_writes: vec![OutWrite { register: 1, return_min_bytes: None,

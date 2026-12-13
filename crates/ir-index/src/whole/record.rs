@@ -668,7 +668,10 @@ pub(super) fn summarize(
                 leaf_site: witness.leaf.site,
                 leaf_source: witness.leaf.source.map(Pc::from),
                 leaf_field: witness.leaf.field,
-                tail: witness.tail.iter().map(|&(target, pc)| (target.into(), pc.map(Pc::from))).collect(),
+                tail: witness.tail.iter().enumerate().map(|(i, &(_, block))| {
+                    let target = witness.tail.get(i + 1).map_or(witness.leaf.function, |hop| hop.0);
+                    (target.into(), block.0, None)
+                }).collect(),
             })
         }).collect();
         if delegated_accesses.len() != selected {

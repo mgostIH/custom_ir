@@ -484,8 +484,7 @@ pub(super) fn build(
         for row in &mut rows {
             let leaf = leaves.get_mut(&Address::from(row.entry)).expect("structural leaf");
             if row.failure.is_none() {
-                row.method_slots = std::mem::take(&mut leaf.method_slots);
-                row.method_slots_truncated = leaf.method_slots_truncated;
+                row.merge_method_slots(&mut leaf.method_slots, leaf.method_slots_truncated);
             }
             let writer = leaf.writer.source.expect("structural entry has a sourced vptr store");
             row.diagnostics.push(format!("pe-leaf-vtable: table={:#x} slot={:#x} vptr-store={:#x} body-end={:#x}",
