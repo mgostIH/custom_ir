@@ -1744,18 +1744,27 @@ fn indexed_read_uses_the_last_scalar_definition_on_each_path() -> Result<(), Str
 }
 
 #[test]
-fn returned_definition_must_follow_every_opaque_effect() -> Result<(), String> {
+fn only_nonstatic_returns_can_assume_preservation_across_opaque_effects() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let call = "call 0:bv32, 99:bv64, next\nnext:";
     let store = "%alias: bv64 = read_mem[bv64, le, align=1] 0x3000:bv64\nwrite_mem[bv8, le, align=1] %alias, 0:bv8";
-    for (before, after, intact) in [(call, "", true), ("", call, false), (store, "", true), ("", store, false)] {
+    let indirect = "call 0:bv32, %p, next\nnext:";
+    let kill = "write_mem[bv8, le, align=1] %p, 0:bv8";
+    for (binding, before, after, intact) in [
+        ("", call, "", true), ("", "", call, true), ("", "", indirect, true),
+        ("", store, "", true), ("", "", store, true), ("", call, kill, false),
+        ("write_reg[1, bv64] 0x2000:bv64", "", call, false),
+        ("write_reg[1, bv64] 0x2000:bv64", "", indirect, false),
+        ("write_reg[1, bv64] 0x2000:bv64", "", store, false),
+    ] {
         let catalog = [
-            local(at(1), "call 0:bv32, 2:bv64, use
+            local(at(1), &format!("{binding}
+                call 0:bv32, 2:bv64, use
               use:
                 %p: bv64 = read_reg[0, bv64]
                 %v: bv64 = read_mem[bv64, le, align=1] %p
                 write_reg[0, bv64] %v
-                ret", &image)?,
+                ret"), &image)?,
             local(at(2), &format!("%p: bv64 = read_reg[1, bv64]
                 {before}
                 write_mem[bv64, le, align=1] %p, 0x4000:bv64
@@ -1764,26 +1773,60 @@ fn returned_definition_must_follow_every_opaque_effect() -> Result<(), String> {
                 ret"), &image)?,
         ];
         let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
-        assert_eq!(got.contains_key(&0x4000), intact);
+        assert_eq!(got.contains_key(&0x4000), intact, "{binding} {before} {after}");
+        if intact { assert_eq!(got[&0x4000].reason(true), "returned_stamp_assuming_fields_unchanged"); }
     }
     Ok(())
 }
 
 #[test]
-fn bounded_leaf_discovery_does_not_assert_call_preservation() -> Result<(), String> {
+fn returned_out_write_remains_live_after_an_opaque_prefix() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let mut catalog = [
+        local(at(1), "call 0:bv32, 2:bv64, use
+          use:
+            %p: bv64 = read_reg[0, bv64]
+            %v: bv64 = read_mem[bv64, le, align=1] %p
+            write_reg[0, bv64] %v
+            ret", &image)?,
+        local(at(2), "call 0:bv32, 99:bv64, done
+          done:
+            %p: bv64 = read_reg[0, bv64]
+            write_mem[bv64, le, align=1] %p, 0x4000:bv64
+            write_reg[0, bv64] %p
+            ret", &image)?,
+    ];
+    catalog[1].wire.declared = true;
+    let value = crate::RegisterFact { register: 0, bits: 64, unsigned: (0x4000, 0x4000),
+        signed: (0x4000, 0x4000), known_zero: !0x4000, known_one: 0x4000 };
+    catalog[1].wire.out_writes.push(crate::OutWrite { register: 0, return_min_bytes: Some(8), offset: 0,
+        bits: 64, big_endian: false, value: Some(value), places: vec![], dispatch_table: None });
+    let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
+    assert!(got[&0x4000].postcondition);
+    Ok(())
+}
+
+#[test]
+fn bounded_leaf_is_independent_of_conditional_heap_admission() -> Result<(), String> {
+    check_leaf_after_call("", Completeness::Corroborated)?;
+    check_leaf_after_call("write_mem[bv8, le, align=1] %p, 0:bv8", Completeness::Open)
+}
+
+fn check_leaf_after_call(overwrite: &str, expected: Completeness) -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let owner = at(1);
-    let catalog = [local(owner, "call 0:bv32, 99:bv64, stamp
+    let catalog = [local(owner, &format!("call 0:bv32, 99:bv64, stamp
       stamp:
         %p: bv64 = read_reg[0, bv64]
         write_mem[bv64, le, align=1] %p, 0x4000:bv64
         call 0:bv32, 98:bv64, use
       use:
+        {overwrite}
         %table: bv64 = read_mem[bv64, le, align=1] %p
         %slot: bv64 = add %table, 8:bv64
         %target: bv64 = read_mem[bv64, le, align=1] %slot
         call 0:bv32, %target, done
-      done: ret", &image)?];
+      done: ret"), &image)?];
     let mut reader = collected();
     let block = BlockId(2);
     reader.sources.insert(block, owner.into());
@@ -1800,8 +1843,38 @@ fn bounded_leaf_discovery_does_not_assert_call_preservation() -> Result<(), Stri
         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
     resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, Some(loader), &|_| Default::default());
     let row = &joined.records[&owner][0];
-    assert_eq!(row.completeness, Completeness::Open);
-    assert!(row.targets.is_empty() && !joined.targets.contains(&at(2)));
+    assert_eq!(row.completeness, expected);
+    if expected == Completeness::Open {
+        assert!(row.targets.is_empty() && !joined.targets.contains(&at(2)));
+    } else {
+        assert_eq!(row.targets, [at(2).into()]);
+        assert_eq!(row.reason.as_deref(), Some("local_stamp_assuming_fields_unchanged"));
+    }
     assert_eq!(joined.leaf_vtables[&at(2)].writer.base, 0x4008);
+    Ok(())
+}
+
+#[test]
+fn conditional_call_still_checks_modeled_effects_alongside_opaque_effects() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for (offset, expected) in [(7, vec![]), (8, vec![0x4000])] {
+        let catalog = [
+            local(at(1), "%p: bv64 = read_reg[1, bv64]
+                write_mem[bv64, le, align=1] %p, 0x4000:bv64
+                call 0:bv32, 2:bv64, use
+              use:
+                %v: bv64 = read_mem[bv64, le, align=1] %p
+                write_reg[0, bv64] %v
+                ret", &image)?,
+            local(at(2), &format!("%p: bv64 = read_reg[1, bv64]
+                call 0:bv32, 99:bv64, write
+              write:
+                %addr: bv64 = add %p, {offset}:bv64
+                write_mem[bv8, le, align=1] %addr, 0:bv8
+                ret"), &image)?,
+        ];
+        let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
+        assert_eq!(got.into_keys().collect::<Vec<_>>(), expected);
+    }
     Ok(())
 }

@@ -443,11 +443,9 @@ impl World<'_, '_, '_> {
                         if self.alias_conflict(call, path.base, field, work)? { return Some(()); }
                     }
                 }
-                // A whole-call may-clobber can precede a fresh stamp. In
-                // that case require the actual backward walk from the exit;
-                // never substitute a summary for the ordered proof.
-                if !self.writes.contains_key(&(callee, WriteRoot::Unknown))
-                    && self.postcondition(row, reg, field, true, next, work)? { return Some(()); }
+                // Return out-writes describe the exit, not the union of
+                // earlier effects. Competing caller aliases were checked above.
+                if self.postcondition(row, reg, field, true, next, work)? { return Some(()); }
             }
             for &(exit, result, path) in &body.results {
                 if reg != result { continue; }
@@ -644,6 +642,10 @@ impl World<'_, '_, '_> {
         if let Base::Static(base) = d.value.base && !Span::scalar(offset, self.width.bits()).fits(base, self.width) {
             return work.stop(d, d.at, Blocker::UnknownAddressStore);
         }
+        // A setter's entry-relative coordinate can still name a registry
+        // cell through its active bindings. Keep the static policy there.
+        let cell = self.registration_cell(&d);
+        let mode = if cell.is_some() { heap::ProbeMode::Strict } else { heap::ProbeMode::for_base(d.value.base) };
         let mut pending = vec![(d.at, Kills::default())];
         let mut visited = BTreeSet::new();
         let mut fallback = None;
@@ -675,7 +677,8 @@ impl World<'_, '_, '_> {
                     work.stop(d, At { index: store.index, ..at }, Blocker::UnknownAddressStore)?;
                     continue 'path;
                 }
-                if d.depth != 0 && address.base != d.value.base && matches!(address.base, Base::Load(_) | Base::Result(..)) {
+                if d.depth != 0 && mode == heap::ProbeMode::Strict && address.base != d.value.base
+                    && matches!(address.base, Base::Load(_) | Base::Result(..)) {
                     work.stop(d, At { index: store.index, ..at }, Blocker::UnknownAddressStore)?;
                     continue 'path;
                 }
@@ -707,7 +710,7 @@ impl World<'_, '_, '_> {
                 {
                     if d.count > 1 && !self.ordered(d.owner, writer.at, d.at, work)? { continue 'path; }
                     let mut next = d.loaded(value, Some(writer));
-                    if let Some(cell) = self.registration_cell(&d) {
+                    if let Some(cell) = cell {
                         next.proof.registration = Some(cell);
                         work.publications += 1;
                     }
@@ -720,7 +723,7 @@ impl World<'_, '_, '_> {
             if definition.is_some() || at.block == BlockId(0) { killed.join(&mut fallback); continue; }
             for &prev in &b.predecessors {
                 if matches!(d.value.base, Base::Result(block, _) if block == prev) { killed.join(&mut fallback); continue; }
-                if self.call_write(d, prev, offset, work)? { continue; }
+                if self.call_write(d, prev, offset, mode, work)? { continue; }
                 pending.push((At::end(prev), killed));
             }
         }

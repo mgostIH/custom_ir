@@ -3,6 +3,21 @@
 use super::*;
 use ir_analysis::codeptr::flow::{Block, Subscript};
 
+// Only non-static heap witnesses may rely on the emitted unchanged-field
+// premise. Neither mode may ignore an overlap on a modeled coordinate.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ProbeMode { Strict, Conditional }
+
+impl ProbeMode {
+    pub(super) fn for_base(base: Base) -> Self {
+        if matches!(base, Base::Static(_)) { Self::Strict } else { Self::Conditional }
+    }
+
+    fn opaque(self) -> Probe {
+        match self { Self::Strict => Probe::Conflict, Self::Conditional => Probe::Clear }
+    }
+}
+
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Element {
     offset: i64,
@@ -251,17 +266,19 @@ impl World<'_, '_, '_> {
         Some(())
     }
 
+    // Constructor publication and initialized callbacks require actual
+    // preservation, even when checking a second, non-static name.
     pub(super) fn coordinate(&self, call: &Block, base: Base, offset: i64, work: &mut Work) -> Option<Probe> {
-        self.probe(call, base, offset, None, work)
+        self.probe(call, base, offset, None, ProbeMode::Strict, work)
     }
 
-    // Enumerate effects, not actuals: an absent binding must never hide
-    // a write. A returned alias already observes its own root in the body,
-    // but every competing root still has to be checked on that edge.
-    fn probe(&self, call: &Block, base: Base, offset: i64, own: Option<WriteRoot>, work: &mut Work) -> Option<Probe> {
-        if call.indirect_call { return Some(Probe::Conflict); }
+    // A returned alias observes its own root in the body. Project all
+    // competing writes on this edge, even if it also has opaque effects.
+    fn probe(&self, call: &Block, base: Base, offset: i64, own: Option<WriteRoot>,
+        mode: ProbeMode, work: &mut Work) -> Option<Probe> {
+        if call.indirect_call { return Some(mode.opaque()); }
         let Some(callee) = call.callee else { return Some(Probe::Clear) };
-        if !self.bodies.contains_key(&callee) { return Some(Probe::Conflict); }
+        if !self.bodies.contains_key(&callee) { return Some(mode.opaque()); }
         let mut demand = Span::scalar(offset, self.width.bits());
         if let Base::Static(address) = base {
             if !demand.fits(address, self.width) { return Some(Probe::Conflict); }
@@ -272,22 +289,21 @@ impl World<'_, '_, '_> {
             if owner != callee { break; }
             if Some(root) == own { continue; }
             let (coordinate, field, conditions, bound) = match root {
-                // Return replay checks opaque events in program order,
-                // stopping at the first definition. Only competing *bound*
-                // coordinates need the caller's alias projection. A probe
-                // for preservation (own == None) must check every effect.
-                WriteRoot::Unknown if own.is_some() => continue,
+                WriteRoot::Unknown if mode == ProbeMode::Conditional => continue,
                 WriteRoot::Unknown => return Some(Probe::Conflict),
                 WriteRoot::Static => {
                     if !matches!(base, Base::Static(_)) { continue; }
                     (Base::Static(demand.start as u64), 0, Default::default(), None)
                 }
                 WriteRoot::Entry(reg) => {
-                    let Some(arg) = call.argument(reg) else { return Some(Probe::Conflict) };
+                    let Some(arg) = call.argument(reg) else {
+                        if mode == ProbeMode::Strict { return Some(Probe::Conflict); }
+                        continue;
+                    };
                     let (origin, bound) = match (base, arg.base) {
                         (Base::Static(_), Base::Static(other)) => (i128::from(other), Some(other)),
                         (a, b) if a == b => (i128::from(arg.offset), None),
-                        (_, Base::Load(_) | Base::Result(..)) => return Some(Probe::Conflict),
+                        (_, Base::Load(_) | Base::Result(..)) if mode == ProbeMode::Strict => return Some(Probe::Conflict),
                         _ => continue,
                     };
                     if arg.index.stride != 0 { return Some(Probe::Conflict); }
@@ -313,7 +329,7 @@ impl World<'_, '_, '_> {
         // The returned root itself is replayed by the caller of this probe.
         let (own, actual, offset) = match base {
             Base::Entry(reg) => {
-                let Some(arg) = call.argument(reg) else { return Some(true) };
+                let Some(arg) = call.argument(reg) else { return Some(false) };
                 if arg.index.stride != 0 { return Some(true); }
                 let offset = native(i128::from(arg.offset) + i128::from(field), self.width);
                 (WriteRoot::Entry(reg), arg.base, offset)
@@ -321,10 +337,10 @@ impl World<'_, '_, '_> {
             Base::Static(_) => (WriteRoot::Static, base, field),
             Base::Load(_) | Base::Result(..) => return Some(false),
         };
-        Some(!matches!(self.probe(call, actual, offset, Some(own), work)?, Probe::Clear))
+        Some(!matches!(self.probe(call, actual, offset, Some(own), ProbeMode::for_base(actual), work)?, Probe::Clear))
     }
 
-    pub(super) fn call_write(&self, mut d: Demand, block: BlockId, offset: i64, work: &mut Work) -> Option<bool> {
+    pub(super) fn call_write(&self, mut d: Demand, block: BlockId, offset: i64, mode: ProbeMode, work: &mut Work) -> Option<bool> {
         let call = &self.bodies[&d.owner].0.blocks[block.0 as usize];
         if call.callee.is_none() && !call.indirect_call { return Some(false); }
         // A cursor names several possible observations; a setter affecting
@@ -334,14 +350,14 @@ impl World<'_, '_, '_> {
             for i in 0..=index.last {
                 work.charge(1)?;
                 let field = native(i128::from(offset) + i128::from(i) * i128::from(index.stride), self.width);
-                if !matches!(self.coordinate(call, d.value.base, field, work)?, Probe::Clear) {
+                if !matches!(self.probe(call, d.value.base, field, None, mode, work)?, Probe::Clear) {
                     work.stop(d, At::end(block), Blocker::InterveningCallClobber)?;
                     return Some(true);
                 }
             }
             return Some(false);
         }
-        let (base, field, conditions) = match self.coordinate(call, d.value.base, offset, work)? {
+        let (base, field, conditions) = match self.probe(call, d.value.base, offset, None, mode, work)? {
             Probe::Clear => return Some(false),
             Probe::Conflict => {
                 work.stop(d, At::end(block), Blocker::InterveningCallClobber)?;
