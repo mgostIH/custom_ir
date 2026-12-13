@@ -197,7 +197,7 @@ pub(crate) fn bound(
                     let trace = sat_check::Synthesis::default();
                     let scope = if synthesize { scope.with_synthesis(&trace) } else { scope };
                     let mut row = bounds(subject, arch, &scope, at, value, open)?;
-                    if synthesize { row["tactics"] = Value::Array(check::tactic_steps(&trace)); }
+                    if synthesize { row["tactics"] = Value::Array(check::tactic_steps(&trace, open.is_some())); }
                     (vec![row], "Bounds and site execution are distinct verdicts. An open CFG permits replayed witnesses, not universal bounds or unreachability.")
                 }
                 _ => {

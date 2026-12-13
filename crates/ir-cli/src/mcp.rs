@@ -923,12 +923,12 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 }))
         }
         "check_reach" | "check_bounds" | "check_assert" | "check_depends_on" => {
+            if name == "check_depends_on" && arguments.get("synthesize").is_some() {
+                return Err(invalid("synthesis requires check_assert, check_bounds or check_reach"));
+            }
             let request: Check = parse(arguments)?;
             selector(&request.query)?;
             let settings = request.options()?;
-            if name == "check_depends_on" && settings.synthesize {
-                return Err(invalid("synthesis requires check_assert, check_bounds or check_reach"));
-            }
             let flag = match name.as_str() {
                 "check_reach" => "--reach",
                 "check_bounds" => "--bounds",

@@ -626,17 +626,19 @@ fn search(
     };
     if matches!(encoded, Encode::Loop) {
         let kind = if checked == 0 { tactic::Kind::Reach } else { tactic::Kind::Assert(clauses) };
+        let at = match site { Site::Inst(at, _) | Site::Term(at) => at };
+        let goal = tactic::Goal { at, outputs: selected, kind };
+        let before = tactic::Start::snapshot(scope);
         if let Some(w) = sample(true, evidence) {
-            if let Site::Term(at) = site {
-                let before = scope.budget.map_or((0, 0), |b| b.work());
-                tactic::Goal { at, outputs: selected, kind }
-                    .record(scope, tactic::Tactic::Replay, before, "witnessed", true, vec![]);
-            }
+            goal.record(scope, tactic::Tactic::Replay, before, "witnessed", true, vec![]);
             return Ok(Verdict::Witnessed(w));
         }
-        let Site::Term(at) = site else { return Ok(Verdict::Unknown(Unknown::Loop)); };
-        if !outputs.registers.is_empty() { return Ok(Verdict::Unknown(Unknown::Loop)); }
-        return match induction::prove(scope, tactic::Goal { at, outputs: selected, kind }, &bad)? {
+        // The inductive block guard overapproximates every instruction
+        // prefix. Replay must still visit the requested pre-effect site.
+        if !outputs.registers.is_empty() || (matches!(site, Site::Inst(..)) && (checked != 0 || scope.synthesis.is_none())) {
+            return Ok(Verdict::Unknown(Unknown::Loop));
+        }
+        return match induction::prove(scope, goal, point, &bad)? {
             induction::Decision::Proved(report) => {
                 evidence.unreachable = report.site_unreachable;
                 evidence.proof = Some(report);

@@ -229,6 +229,67 @@ fn model_guided_entry_replay_uses_the_parameter_not_just_fixed_samples() -> Resu
 }
 
 #[test]
+fn entry_register_model_survives_overwrite_and_replays_at_the_instruction() -> Result<(), String> {
+    use ir_core::{ast::RegId, provenance::Site};
+    let ir = "fn @rare() -> bv8 {
+        entry:
+          %n: bv8 = read_reg[4, bv8]
+          write_reg[4, bv8] 0:bv8
+          jump header(0:bv8)
+        header(%i: bv8):
+          %more: bv1 = ult %i, %n
+          br_if %more, body, done
+        body:
+          %j: bv8 = add %i, 1:bv8
+          jump header(%j)
+        done:
+          %rare: bv1 = eq %n, 13:bv8
+          br_if %rare, hit, other
+        hit:
+          %byte: bv8 = read_mem[bv8, le, align=1] 16:bv32
+          ret %byte
+        other: ret %n
+    }";
+    subject(ir, |scope, trace| {
+        let n = Operand::Value(scope.function().blocks[0].insts[0].results[0].id);
+        let verdict = check::assert(&scope, BlockId(3), &n, Cmp::Ne, Rhs::constant(13))?;
+        let Verdict::Witnessed(run) = verdict else { panic!("{verdict:?}") };
+        assert_eq!(run.registers[&RegId(4)].low_u64(), 13);
+        assert_eq!(run.values[0], run.registers[&RegId(4)]);
+        assert_eq!(trace.take()[0].outcome, "inductive_model");
+        let (verdict, _) = check::reach_site(&scope, Site::Inst(BlockId(4), 0))?;
+        let Verdict::Witnessed(run) = verdict else { panic!("{verdict:?}") };
+        assert_eq!(run.registers[&RegId(4)].low_u64(), 13);
+        assert!(run.memory.is_empty());
+        assert!(trace.take().iter().any(|s| s.goal == "reach" && s.tactic == "entry_replay" && s.contributed));
+        Ok(())
+    })
+}
+
+#[test]
+fn tactic_budget_reports_the_start_even_if_the_backend_overruns() -> Result<(), String> {
+    let ir = "fn @square(%x: bv32, %again: bv1) -> bv32 {
+        entry: jump header
+        header:
+          %square: bv32 = mul %x, %x
+          br_if %again, header, done
+        done: ret %square
+    }";
+    subject(ir, |scope, trace| {
+        let budget = SolverBudget::new(32, 4);
+        let square = Operand::Value(scope.function().blocks[1].insts[0].results[0].id);
+        let verdict = check::assert(&scope.with_solver_budget(&budget), BlockId(1), &square, Cmp::Ne, Rhs::constant(169))?;
+        assert!(matches!(verdict, Verdict::Unknown(_)));
+        let steps = trace.take();
+        assert_eq!(steps[0].budget, (32, 4));
+        assert_eq!(steps[0].cost, budget.work());
+        assert!(steps[0].cost.1 > steps[0].budget.1, "expected term-boundary overrun: {steps:?}");
+        assert!(!steps[0].contributed);
+        Ok(())
+    })
+}
+
+#[test]
 fn trivial_queries_skip_search_and_exhaustion_cannot_admit_a_claim() -> Result<(), String> {
     subject(AFFINE, |scope, trace| {
         let base = Operand::Value(scope.function().params[0].id);

@@ -1847,6 +1847,11 @@ fn synthesis_steps_match_cli_and_only_cli_can_create_telemetry() {
         let response = mcp.request("tools/call", json!({"name":"check_bounds","arguments":args}));
         assert_eq!(response["error"]["code"], -32602);
     }
+    for synthesize in [false, true] {
+        let args = json!({"ir":ir,"query":"done:%i:p0","synthesize":synthesize});
+        let response = mcp.request("tools/call", json!({"name":"check_depends_on","arguments":args}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
     assert!(!disallowed.exists());
     mcp.finish();
 
@@ -1860,6 +1865,94 @@ fn synthesis_steps_match_cli_and_only_cli_can_create_telemetry() {
             "value":"rax","private_stack":true,"synthesize":true,"format":format}), false);
         assert_tool_bytes(&body, &cli);
         assert!(cli.contains("goal_recurrence"), "{cli}");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn unreachable_loop_bounds_retain_cutpoint_evidence() {
+    let ir = "fn @looping(%x: bv4) -> bv4 {
+        entry: jump header(0:bv4)
+        header(%i: bv4):
+          %more: bv1 = ult %i, 8:bv4
+          br_if %more, body, done
+        body:
+          %square: bv4 = mul %x, %x
+          %low: bv4 = and %square, 3:bv4
+          %impossible: bv1 = eq %low, 2:bv4
+          br_if %impossible, dead, next
+        next:
+          %increment: bv4 = add %i, 1:bv4
+          jump header(%increment)
+        dead: ret %i
+        done: ret %i
+    }";
+    let mut mcp = Client::start(&[]);
+    let body = mcp.tool("check_bounds", json!({"ir":ir,"query":"dead:%i","synthesize":true,"format":"json"}), false);
+    let report: Value = serde_json::from_str(output(&body)).expect("check report");
+    let row = &report["observations"][0];
+    assert_eq!(row["verdict"], "unreachable", "{report}");
+    assert_eq!(row["evidence_kind"], "cutpoint_induction_unreachable");
+    mcp.finish();
+}
+
+#[test]
+fn open_loop_retains_instruction_replay_but_scopes_universal_results() {
+    let dir = TempDir::new();
+    let path = dir.join("open.elf");
+    let elf = path_text(&path);
+    let mut image = eval_elf::image();
+    let code = [
+        0xb8, 0, 0, 0, 0,             // mov eax,0
+        0x88, 0x06,                   // loop: mov [rsi],al (retained pre-effect PC)
+        0x83, 0xc0, 1, 0x83, 0xf8, 3, // add eax,1; cmp eax,3
+        0x72, 0xf6,                   // jb loop
+        0x85, 0xff, 0x75, 0x01,       // test edi,edi; jne open
+        0xc3,                         // ret
+        0xff, 0xe7,                   // open: jmp rdi
+    ];
+    image[0x1150..0x1150 + code.len()].copy_from_slice(&code);
+    fs::write(&path, image).expect("ELF fixture");
+    let mut mcp = Client::start(&["--elf", elf]);
+    let base = ["check", "--elf", elf, "--symbol", "opaque", "--ram", "--format", "json", "--synthesize"];
+    let listing = cli_output(&[&base[..], &["--emit-ir"]].concat());
+    let listing: Value = serde_json::from_str(&listing).expect("IR report");
+    let text = listing["report"].as_str().expect("emitted IR");
+    let start = text.find("\nfn ").expect("function") + 1;
+    let end = start + text[start..].find("\n}").expect("function end") + 2;
+    let f = ir_core::text::parse(&text[start..end]).expect("lifted function");
+    let (n, header) = f.blocks.iter().enumerate().find(|(_, b)| !b.params.is_empty())
+        .unwrap_or_else(|| panic!("missing loop parameter: {text}"));
+    let v = header.params[0].id.0;
+    for (tool, flag, query, code) in [
+        ("check_assert", "--assert", format!("bb{n}:%{v} == %{v}"), 2),
+        ("check_bounds", "--bounds", format!("bb{n}:%{v}"), 2),
+        ("check_assert", "--assert", format!("bb{n}:%{v} != %{v}"), 1),
+        ("check_reach", "--reach", "0x401155".to_owned(), 0),
+    ] {
+        let cli = eval_elf::invoke(&[&base[..], &[flag, &query, "--require-reachable"]].concat());
+        let text = String::from_utf8(cli.stdout).expect("CLI UTF-8");
+        assert_eq!(cli.status.code(), Some(code), "{text} {}", String::from_utf8_lossy(&cli.stderr));
+        let body = mcp.tool(tool, json!({"target":"opaque","query":query,"synthesize":true,"ram":true,
+            "require_reachable":true,"format":"json"}), false);
+        assert_tool_bytes(&body, &text);
+        let report: Value = serde_json::from_str(&text).expect("check report");
+        let row = &report["observations"][0];
+        assert_eq!(row["site_reachability"], "witnessed", "{row} {listing}");
+        let steps = row["tactics"].as_array().expect("tactics");
+        if code == 2 {
+            assert_eq!(row["verdict"], "unknown", "{row}");
+            assert_eq!(row["proof_scope"], "lifted_cfg_only");
+            assert!(row["reason"].as_str().expect("reason").contains("unresolved indirect jump"));
+            assert!(steps.iter().any(|s| s["tactic"] != "entry_replay" && s["contributed"] == false), "{row}");
+            if flag == "--bounds" {
+                assert!(row["outer"].is_null() && row["lifted_cfg_outer"].is_object());
+                assert_eq!(row["projection_exact"], false);
+            }
+        } else {
+            assert_eq!(row["verdict"], if code == 1 { "refuted" } else { "reachable" });
+            assert!(steps.iter().any(|s| s["tactic"] == "entry_replay" && s["contributed"] == true), "{row}");
+        }
     }
     mcp.finish();
 }

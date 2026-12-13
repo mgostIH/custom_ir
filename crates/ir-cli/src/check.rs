@@ -1313,11 +1313,12 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
     Ok(result.map_or_else(ReportStatus::QueryError, ReportStatus::Verdict))
 }
 
-pub(super) fn tactic_steps(trace: &check::Synthesis) -> Vec<Value> {
+pub(super) fn tactic_steps(trace: &check::Synthesis, open: bool) -> Vec<Value> {
     trace.take().into_iter().map(|s| json!({
         "goal":{"kind":s.goal,"block":s.at.0,"operands":s.operands}, "tactic":s.tactic,
         "budget":{"calls":s.budget.0,"ticks":s.budget.1}, "cost":{"calls":s.cost.0,"ticks":s.cost.1},
-        "outcome":s.outcome, "contributed":s.contributed, "invariants":s.invariants,
+        "outcome":s.outcome, "contributed":s.contributed && (!open || s.outcome == "witnessed"),
+        "invariants":s.invariants,
     })).collect()
 }
 
@@ -1394,6 +1395,14 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     let returns = frame.or(strict_frame.as_ref());
     let resolve_query_block = |scope: &Scope<'_, '_>, text: &str| query_block(scope, text, names, returns, !inlined.is_empty());
     let aligned = options.source.aligned();
+    // Test closure only for universal machine claims. Opaque continuations
+    // cannot invalidate a concrete run through the retained instructions.
+    let closure_issue = std::cell::LazyCell::new(|| options.source.abi().and_then(|abi| {
+        match open_transfer(subject, abi) {
+            Ok(open) => open.map(|issue| issue.to_string()),
+            Err(reason) => Some(format!("could not establish machine CFG closure: {reason}")),
+        }
+    }));
     let mut outcome = Outcome::Holds;
     // A guarded summary's false edge keeps the original call: reaching it means the
     // precondition can fail there, and that path stays inexact (fail closed).
@@ -1443,6 +1452,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         let mut decision = ("unknown", "inconclusive");
         let mut reachability = SiteReachability::Undetermined;
         let mut reachability_unknown = None;
+        let mut requires_closure = false;
         let (mut line, mut result) = match query {
             Query::Reach(at_text) => {
                 let (at, site) = if at_text.starts_with("0x") {
@@ -1457,6 +1467,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 };
                 let report = check::reach_site_report(&scope, site)?;
                 reachability = report.site_reachability;
+                requires_closure = matches!(report.verdict, Verdict::Proved) && (options.synthesize || report.loop_proof.is_some());
                 let (text, result) = match (report.verdict, report.loop_proof) {
                     // Reachability may be decided by abstract facts alone; don't call it SMT UNSAT.
                     (Verdict::Witnessed(witness), _) => { decision = ("reachable", "witness"); if let Some(d) = &mut data { d["witness"] = witness_json(&witness); } (format!("REACHABLE; witness {}", entry(&witness)), Outcome::Holds) }
@@ -1481,6 +1492,8 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     return Err(format!("{shown} is not in scope at the terminator of bb{}", at.0));
                 }
                 let report = symabs::tighten(&scope, at, &operand)?;
+                let inductive = report.projection_origin == symabs::ProjectionOrigin::CutpointInduction;
+                requires_closure = options.synthesize || inductive;
                 reachability = if report.status == Status::Unreachable { SiteReachability::Unreachable }
                     else if report.witnesses.is_empty() { SiteReachability::Undetermined }
                     else { SiteReachability::Witnessed };
@@ -1495,6 +1508,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 let replay_failed = matches!(report.stopped, Some(check::Unknown::Replay(_)));
                 let why = report.stopped.as_ref().map_or_else(|| "no reason recorded".to_owned(), ToString::to_string);
                 decision = match report.status {
+                    Status::Unreachable if inductive => ("unreachable", "cutpoint_induction_unreachable"),
                     Status::Unreachable => ("unreachable","bounded_proof"), Status::NotProjected => ("not_projected","inconclusive"),
                     Status::Partial if replay_failed => ("unknown", "inconclusive"),
                     Status::Partial => ("sound_outer_bounds","partial_projection"), Status::Complete => ("complete_bounds","bounded_proof"),
@@ -1565,6 +1579,8 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     CheckOptions { require_reachable: options.require_reachable })?;
                 reachability = report.site_reachability;
                 reachability_unknown = report.reachability_unknown;
+                requires_closure = (options.synthesize || report.loop_proof.is_some())
+                    && (matches!(report.verdict, Verdict::Proved) || reachability == SiteReachability::Unreachable);
                 if let (Some(d), Some(witness)) = (&mut data, &report.reachability_witness) {
                     d["reachability_witness"] = witness_json(witness);
                 }
@@ -1673,9 +1689,31 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 (format!("depends-on {}:{shown}:{input_text}: {status}", shown_block(at, at_text)), result)
             }
         };
+        let open = if requires_closure { closure_issue.as_deref() } else { None };
+        if let Some(reason) = open {
+            if reachability == SiteReachability::Unreachable {
+                reachability = SiteReachability::Undetermined;
+                reachability_unknown = Some(check::Unknown::Incomplete(reason.to_owned()));
+            }
+            if let Some(row) = &mut data {
+                row["reason"] = reason.into();
+                row["proof_scope"] = "lifted_cfg_only".into();
+                row["lifted_cfg_verdict"] = decision.0.into();
+                for key in ["outer", "invariants", "strictly_increasing_backedge_lane"] {
+                    if let Some(value) = row.get_mut(key) {
+                        let local = value.take();
+                        row[format!("lifted_cfg_{key}")] = local;
+                    }
+                }
+                if matches!(query, Query::Bounds(..)) { row["projection_exact"] = false.into(); }
+            }
+            line = format!("UNKNOWN ({reason}); lifted CFG only: {line}");
+            decision = ("unknown", "inconclusive_open_cfg");
+            result = Outcome::Unknown;
+        }
         append_reachability(&mut line, &mut result, reachability, options.require_reachable, reachability_unknown.as_ref(), data.as_mut());
         if options.synthesize {
-            let steps = tactic_steps(&trace);
+            let steps = tactic_steps(&trace, open.is_some());
             if let Some(file) = &mut telemetry {
                 for step in &steps { writeln!(file, "{step}").map_err(w)?; }
             }

@@ -93,6 +93,50 @@ fn failed_exit_recovers_a_modular_slope_from_consecutive_visits() -> Result<(), 
     Ok(())
 }
 
+#[test]
+fn exit_refinement_pairs_header_visits_across_a_second_cut() -> Result<(), String> {
+    let binary = parse("fn @scale(%n: bv8) -> bv8 {
+        entry: jump header(0:bv8, 0:bv8)
+        header(%i: bv8, %acc: bv8):
+          %done: bv1 = eq %i, %n
+          br_if %done, exit, body(%i)
+        body(%j: bv8):
+          %next: bv8 = add %j, 1:bv8
+          %sum: bv8 = mul %next, 5:bv8
+          jump header(%next, %sum)
+        exit: ret %acc
+    }")?;
+    let spec = parse("fn @scale(%n: bv8) -> bv8 {
+        entry:
+          %d: bv8 = mul %n, 5:bv8
+          ret %d
+    }")?;
+    let truth = parse("fn @true() -> bv1 { entry: ret 1:bv1\n}")?;
+    // Both cuts see the same counter. Distinguish the two phases for the
+    // strict termination obligation, leaving their invariants unconstrained.
+    let rank = |base| parse(&format!("fn @rank(%i: bv8) -> bv16 {{
+        entry:
+          %x: bv16 = zext[bv16] %i
+          %twice: bv16 = add %x, %x
+          %m: bv16 = sub {base}:bv16, %twice
+          ret %m
+    }}"));
+    let args = vec![Source::Register(RegId(0))];
+    let contract = Contract {
+        registers: [(RegId(0), WordInit::Range { width: Width::B8, lo: 0, hi: 60 })].into(),
+        binary_args: args.clone(), spec_args: args, outputs: vec![(Output::Return(0), Output::Return(0))],
+        loops: [(1, rank(512)?), (2, rank(511)?)].map(|(header, function)| LoopAnnotation {
+            header, invariant: Predicate { function: truth.clone(), args: vec![] },
+            extra: vec![], variant: Some(Measure { function, args: vec![CutValue::Param(0)], signed: false }), split: None,
+        }).into(),
+        ..Contract::default()
+    };
+    let result = synthesize(&binary, &spec, &contract, ExactLimits::default(), HoudiniOptions::default())?;
+    assert!(proof(&result.verdict).0);
+    assert!(result.clauses[&1].iter().any(|c| c.contains("5 * p0")), "{:?}", result.clauses);
+    Ok(())
+}
+
 /// Saves r4 in r12 and the frame below sp before a loop that clobbers and restores
 /// r4 each iteration, then pops the frame: only the preserved registers are observed.
 const FRAME: &str = "fn @frame() -> () {

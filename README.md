@@ -434,6 +434,9 @@ blocks / 8192 instructions (`call retained: expansion budget`).
 `check --synthesize` tries additional loop invariants on residual `--assert`,
 `--reach` and `--bounds` queries. A failed cut-state proof can suggest inputs
 for an entry replay, but unsuccessful replay never proves unreachability.
+If an unresolved machine transfer could re-enter the lifted code, universal
+synthesis results are `unknown` with the local proof scoped to the lifted CFG.
+Replayed witnesses remain valid.
 Loop bounds are outer bounds, not evidence that an endpoint occurs. Use
 `why --bounds SITE:VALUE --synthesize` for the checked clauses and proof steps.
 With `--format json`, `observations[].tactics` lists outcomes in search order;

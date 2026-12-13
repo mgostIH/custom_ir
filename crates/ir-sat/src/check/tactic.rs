@@ -45,21 +45,35 @@ pub(super) struct Goal<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tactic { Replay, Houdini, Recurrence }
 
+/// Capture the allowance before solving: a backend can charge the last
+/// term past the tick limit, after which `remaining()` saturates at zero.
+#[derive(Clone, Copy)]
+pub(super) struct Start {
+    pub work: (usize, u64),
+    allowance: (usize, u64),
+}
+
+impl Start {
+    pub(super) fn snapshot(scope: &Scope<'_, '_>) -> Self {
+        let limits = scope.limits();
+        let (calls, ticks) = scope.budget.map_or((usize::MAX, u64::MAX), |b| b.remaining());
+        Self {
+            work: scope.budget.map_or((0, 0), |b| b.work()),
+            allowance: (calls.min(limits.max_calls), ticks.min(limits.max_ticks)),
+        }
+    }
+}
+
 impl Goal<'_> {
-    pub(super) fn record(self, scope: &Scope<'_, '_>, tactic: Tactic, before: (usize, u64),
+    pub(super) fn record(self, scope: &Scope<'_, '_>, tactic: Tactic, before: Start,
         outcome: &'static str, contributed: bool, invariants: Vec<String>) {
         let Some(trace) = scope.synthesis else { return };
-        let limits = scope.limits();
         let (calls, ticks) = scope.budget.map_or((0, 0), |b| b.work());
-        let budget = scope.budget.map_or((limits.max_calls, limits.max_ticks), |b| {
-            let (left, remaining) = b.remaining();
-            (left + calls - before.0, remaining.saturating_add(ticks - before.1))
-        });
         trace.0.borrow_mut().push(Step {
             at: self.at, operands: self.outputs.len(),
             goal: match self.kind { Kind::Reach => "reach", Kind::Assert(_) => "assert", Kind::Bounds => "bounds" },
             tactic: match tactic { Tactic::Replay => "entry_replay", Tactic::Houdini => "houdini", Tactic::Recurrence => "goal_recurrence" },
-            budget, cost: (calls - before.0, ticks - before.1), outcome, contributed, invariants,
+            budget: before.allowance, cost: (calls - before.work.0, ticks - before.work.1), outcome, contributed, invariants,
         });
     }
 }

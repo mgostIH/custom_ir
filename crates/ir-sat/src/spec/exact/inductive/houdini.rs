@@ -555,6 +555,16 @@ fn separator(
     None
 }
 
+/// Successive visits to one cut within one run; other cuts can intervene.
+fn transitions(run: &[(usize, Vec<u64>)], header: usize) -> impl Iterator<Item = (&[u64], &[u64])> {
+    let mut previous = None;
+    run.iter().filter_map(move |(h, state)| {
+        if *h != header { return None; }
+        let after = state.as_slice();
+        previous.replace(after).map(|before| (before, after))
+    })
+}
+
 /// Synthesizes clauses at the contract's annotated cut points (hybrid: the user's
 /// invariants, measures and splits stay), or, without annotations, at the binary's
 /// loop headers (automatic), and checks the result inductively.
@@ -767,14 +777,12 @@ pub(crate) fn synthesize(
             Verdict::InvariantFailed(failure) if failure.obligation == Obligation::Postcondition => {
                 let Some(from) = &failure.from else { return Ok(finish(verdict, &mut stats, &clauses)) };
                 let h = from.header;
-                let transition = runs.iter().flat_map(|run| run.windows(2)).find(|pair| {
-                    pair[0].0 == h && pair[1].0 == h && pair[0].1 != pair[1].1
-                });
+                let transition = runs.iter().flat_map(|run| transitions(run, h)).find(|(x, y)| x != y);
                 let Some(pair) = transition.filter(|_| clauses[&h].len() < options.max_clauses) else {
                     return Ok(finish(verdict, &mut stats, &clauses));
                 };
                 let failed = concrete(&base, h, &failure.inputs, from, &values[&h])?;
-                let Some(extra) = separator(&values[&h], &states[&h], (&pair[0].1, &pair[1].1), &failed,
+                let Some(extra) = separator(&values[&h], &states[&h], pair, &failed,
                     ever_dropped.entry(h).or_default(), &mut stats) else {
                     return Ok(finish(verdict, &mut stats, &clauses));
                 };
@@ -807,16 +815,8 @@ fn measure_candidates(
     let mut out = BTreeMap::new();
     let falls = |header: usize, index: usize, invert: bool, width: u16| {
         let m = mask(width);
-        let at = |h: usize, v: &[u64]| -> Option<u64> {
-            let i = if h == header { Some(index) } else { None }?;
-            Some(if invert { !v[i] & m } else { v[i] })
-        };
-        runs.iter().all(|run| {
-            run.windows(2).all(|pair| match (at(pair[0].0, &pair[0].1), at(pair[1].0, &pair[1].1)) {
-                (Some(before), Some(after)) => after < before,
-                _ => true,
-            })
-        })
+        let at = |v: &[u64]| if invert { !v[index] & m } else { v[index] };
+        runs.iter().all(|run| transitions(run, header).all(|(before, after)| at(after) < at(before)))
     };
     for &header in headers {
         let mut list = Vec::new();

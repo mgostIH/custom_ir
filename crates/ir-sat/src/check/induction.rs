@@ -7,7 +7,7 @@ use ir_analysis::stride;
 use ir_core::ast::{BlockId, Function, Op, Operand, RegId, Term as Exit, ValueId, Width};
 use sat_smt::{Config, Solver, Term, Terms};
 
-use super::{Budget, Cmp, Scope, Unknown, Witness, replay, tactic::{Goal, Kind, Premise, Search, Tactic, Word}};
+use super::{Budget, Cmp, Scope, Unknown, Witness, entry_witness, replay, tactic::{Goal, Kind, Premise, Search, Start, Tactic, Word}};
 use crate::{
     path::query::{Answer, Queries, QueryBudget},
     word,
@@ -183,6 +183,7 @@ struct Observation {
     guard: Term,
     words: Vec<Term>,
     params: Vec<Term>,
+    entry: Vec<(RegId, Term)>,
 }
 
 /// A checked overapproximation, not a witness or an assertion verdict. The
@@ -211,7 +212,7 @@ pub(crate) fn project_scalar<'a>(
 ) -> Result<Result<ScalarProjection<'a>, Stopped>, String> {
     let goal = Goal { at, outputs: &[target], kind: Kind::Bounds };
     let tactic = if scope.synthesis.is_some() { Tactic::Recurrence } else { Tactic::Houdini };
-    let before = scope.budget.map_or((0, 0), |b| b.work());
+    let before = Start::snapshot(scope);
     let CheckedClaim { mut query, observations, invariants, .. } = match build(scope, goal, tactic)? {
         Ok(projection) => projection,
         Err(stopped) => {
@@ -248,6 +249,7 @@ pub(super) enum Decision {
 pub(super) fn prove(
     scope: &Scope<'_, '_>,
     goal: Goal<'_>,
+    point: replay::Point,
     bad: &impl Fn(&mut Terms, &[Term]) -> Option<Term>,
 ) -> Result<Decision, String> {
     let limits = scope.limits();
@@ -255,11 +257,11 @@ pub(super) fn prove(
     let budget = scope.budget.unwrap_or(&local);
     let scope = &scope.with_solver_budget(budget);
     let mut remaining = *scope;
-    let Goal { at, outputs, .. } = goal;
+    let outputs = goal.outputs;
     let initial_calls = budget.work().0;
     let mut tactic = Tactic::Houdini;
     'refine: loop {
-        let before = budget.work();
+        let before = Start::snapshot(&remaining);
         let mut claim = match build(&remaining, goal, tactic)? {
             Ok(projection) => projection,
             Err((why, _)) => {
@@ -282,25 +284,26 @@ pub(super) fn prove(
                 Answer::Sat(model) => {
                     if scope.synthesis.is_some() {
                         goal.record(scope, tactic, before, "inductive_model", false, vec![]);
-                        let params = obs.params.iter().map(|&v| query.bits(&model, v)).collect::<Result<_, _>>()?;
-                        let witness = replay::from_cut_model(scope, at, outputs, params, |values| {
+                        let replay_start = Start::snapshot(&remaining);
+                        let inputs = entry_witness(query, &model, &obs.entry, &[], &BTreeMap::new(), &obs.params, &[])?;
+                        let witness = replay::from_cut_model(scope, point, outputs, inputs, |values| {
                             let mut t = Terms::new();
                             let words: Vec<_> = values.iter().map(|b| word::constant(&mut t, b)).collect();
                             bad(&mut t, &words).is_none_or(|x| t.bool_value(x) == Some(true))
                         });
                         if let Some(w) = witness {
-                            goal.record(scope, Tactic::Replay, budget.work(), "witnessed", true, vec![]);
+                            goal.record(scope, Tactic::Replay, replay_start, "witnessed", true, vec![]);
                             return Ok(Decision::Witnessed(w));
                         }
-                        goal.record(scope, Tactic::Replay, budget.work(), "not_reproduced", false, vec![]);
+                        goal.record(scope, Tactic::Replay, replay_start, "not_reproduced", false, vec![]);
                         if tactic == Tactic::Houdini {
                             // Restart from entry, not from assumptions or clauses
                             // of the failed attempt. Charge both encodings.
                             let (calls, ticks) = budget.work();
                             let (solver, _) = claim.query.into_parts();
                             remaining.limits.max_gates = limits.max_gates.saturating_sub(solver.stats().gates as usize);
-                            remaining.limits.max_calls = limits.max_calls.saturating_sub(calls - before.0);
-                            remaining.limits.max_ticks = limits.max_ticks.saturating_sub(ticks - before.1);
+                            remaining.limits.max_calls = limits.max_calls.saturating_sub(calls - before.work.0);
+                            remaining.limits.max_ticks = limits.max_ticks.saturating_sub(ticks - before.work.1);
                             tactic = Tactic::Recurrence;
                             continue 'refine;
                         }
@@ -333,6 +336,36 @@ fn ranking(scope: &Scope<'_, '_>, query: &mut Queries<'_>, ranking: Option<(Bloc
         }
     }
     Ok(increasing)
+}
+
+/// Entry reads retain their SSA names even after a write. A read elsewhere
+/// can also suggest an input for a register not assigned by the function.
+/// These are replay hints, never equalities assumed at a cut.
+fn entry_reads(f: &Function) -> Vec<(RegId, ValueId)> {
+    let mut written = BTreeSet::new();
+    let mut reads = Vec::new();
+    for inst in &f.blocks[0].insts {
+        if let Op::ReadReg(r, _) = inst.op && !written.contains(&r) {
+            reads.push((r, inst.results[0].id));
+        } else if let Op::WriteReg(r, _) = inst.op {
+            written.insert(r);
+        } else if matches!(inst.op, Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_)) {
+            return reads;
+        }
+    }
+    let rest = f.blocks[1..].iter().flat_map(|b| &b.insts);
+    for inst in rest.clone() {
+        if let Op::WriteReg(r, _) = inst.op { written.insert(r); }
+    }
+    for inst in rest {
+        if let Op::ReadReg(r, _) = inst.op && !written.contains(&r) {
+            reads.push((r, inst.results[0].id));
+        }
+    }
+    // entry_witness keeps the last assignment for a repeated register;
+    // prefer the original SSA read to a later segment-local copy.
+    reads.reverse();
+    reads
 }
 
 fn build<'a>(
@@ -370,6 +403,8 @@ fn build<'a>(
         return stopped(Unknown::Unsupported);
     }
     let recurrences = stride::inductions(f, scope.facts())?;
+    let replay_inputs = proof && scope.synthesis.is_some();
+    let reads = if replay_inputs { entry_reads(f) } else { Vec::new() };
     let search = (tactic == Tactic::Recurrence).then(|| Search::new(scope, goal, &widths, &recurrences));
     let imms: BTreeSet<_> = f
         .blocks
@@ -539,10 +574,11 @@ fn build<'a>(
                     .iter()
                     .map(|op| state.operand(t, &widths, op))
                     .collect();
-                let params = if proof && scope.synthesis.is_some() {
+                let params = if replay_inputs {
                     f.params.iter().map(|p| state.value(t, &widths, p.id)).collect()
                 } else { Vec::new() };
-                observations.push((source, Observation { guard, words, params }));
+                let entry = reads.iter().filter_map(|&(r, v)| state.values.get(&v).map(|&word| (r, word))).collect();
+                observations.push((source, Observation { guard, words, params, entry }));
             }
             let condition = if let Exit::BranchIf { cond, .. } = &block.term {
                 let x = state.operand(t, &widths, cond);

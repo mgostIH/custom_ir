@@ -181,11 +181,10 @@ pub(super) fn sample(
 /// An inductive model suggests only entry inputs. Observe the actual machine at
 /// every visit, including later iterations. A limit or failed execution proves nothing.
 pub(super) fn from_cut_model(
-    scope: &Scope<'_, '_>, at: BlockId, operands: &[&Operand], params: Vec<Bits>,
+    scope: &Scope<'_, '_>, point: Point, operands: &[&Operand], mut witness: Witness,
     accept: impl Fn(&[Bits]) -> bool,
 ) -> Option<Witness> {
     let executable = Executable::new(scope.function()).ok()?;
-    let mut witness = Witness { params, ..Witness::default() };
     complete_stack(scope, &mut witness);
     let mut registers = BTreeMap::new();
     let mut memory = BTreeMap::new();
@@ -195,7 +194,7 @@ pub(super) fn from_cut_model(
         inputs: None,
     };
     let outputs = Outputs { operands, registers: &[] };
-    witness.values = observe(scope, &executable, Point::Observe(Site::Term(at)), outputs, &witness, initial, (false, accept)).ok()?;
+    witness.values = observe(scope, &executable, point, outputs, &witness, initial, (false, accept)).ok()?;
     witness.registers.extend(registers);
     witness.memory = memory;
     Some(witness)
