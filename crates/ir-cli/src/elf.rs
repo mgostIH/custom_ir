@@ -69,6 +69,8 @@ pub struct Executable {
     static_relro: bool,
     /// Writable non-code spans with known initial bytes.
     initial_data: Vec<(u64, u64)>,
+    /// Runtime-writable non-executable segments (`PF_W && !PF_X`), minus verified RELRO.
+    writable_segments: Vec<(u64, u64)>,
     /// Byte spans touched by dynamic relocations, irrespective of resolution.
     relocation_spans: Vec<(u64, u64)>,
     unverified_ranges: Vec<(u64, u64)>,
@@ -293,6 +295,7 @@ impl Executable {
             function_aliases: BTreeSet::new(),
             constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
             initial_data: Vec::new(),
+            writable_segments: Vec::new(),
             relocation_spans: Vec::new(),
             unverified_ranges: Vec::new(),
             eval_readonly: Vec::new(),
@@ -315,6 +318,7 @@ impl Executable {
         writable_sections.extend(image.unverified_ranges.iter().copied());
         let concrete_relro = immutable(eval_relro.into_iter().collect(), &image.unverified_ranges);
         image.eval_relro = !concrete_relro.is_empty();
+        image.writable_segments = immutable(writable.clone(), &concrete_relro);
         image.eval_readonly = immutable(immutable(readonly.clone(), &writable_sections)
             .into_iter().chain(concrete_relro).collect(), &[]);
         if interpreter || (pie && header.e_entry(endian) == 0 && !executable_at_zero) {
@@ -738,10 +742,9 @@ impl Executable {
     }
 
     pub(crate) fn writable_ram_region(&self, address: u64) -> Option<&'static str> {
-        if self.immutable_bytes(address, 1) || self.code.iter().any(|&(s, e, _)| address >= s && address < e) {
-            return None;
-        }
-        self.data_ranges.iter().any(|&(s, e)| address >= s && address < e).then_some("writable_section")
+        self.writable_segments.partition_point(|&(s, _)| s <= address).checked_sub(1)
+            .filter(|&i| address < self.writable_segments[i].1)
+            .map(|_| "writable_section")
     }
 
     /// File offset and length of each decodable span.
@@ -991,6 +994,7 @@ mod tests {
             executable_segments: Vec::new(),
             function_aliases: BTreeSet::new(),
             initial_data: Vec::new(),
+            writable_segments: Vec::new(),
             eval_readonly: Vec::new(),
             eval_relro: false,
             static_relro: false,

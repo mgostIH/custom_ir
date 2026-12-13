@@ -1718,7 +1718,7 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     //    and dispatcher in `decrypt` (0x4010c0, size 25):
     //    cmp edi, 2; jae +12; mov edi, edi; mov rax, [rdi*8 + 0x402040]; jmp rax; ret
     bytes[0x2040..0x2048].copy_from_slice(&0x401140u64.to_le_bytes());
-    bytes[0x2048..0x2050].copy_from_slice(&0x401140u64.to_le_bytes());
+    bytes[0x2048..0x2050].copy_from_slice(&0x401180u64.to_le_bytes());
     bytes[0x2050..0x2058].copy_from_slice(&0x403000u64.to_le_bytes());
     bytes[0x10c0..0x10d2].copy_from_slice(&[
         0x83, 0xff, 0x02, 0x73, 0x0c, 0x89, 0xff,
@@ -1754,8 +1754,9 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     assert_eq!(rom["tables_checked"], 1, "{rom}");
     assert_eq!(rom["ram_target_count"], 1, "{rom}");
     assert_eq!(rom["ram_targets"][0]["table_base"], 0x402040);
-    assert_eq!(rom["ram_targets"][0]["in_bounds_count"], 2);
+    assert_eq!(rom["ram_targets"][0]["in_bounds_range"], json!([0, 1]));
     assert_eq!(rom["ram_targets"][0]["index"], 2);
+    assert_eq!(rom["ram_targets"][0]["target_context"], 0);
     assert_eq!(rom["ram_targets"][0]["target"], 0x403000);
     assert_eq!(rom["ram_targets"][0]["region"], "writable_section");
 
@@ -1765,7 +1766,7 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     let blast: Value = serde_json::from_str(&cli_blast).expect("blast json");
     assert_eq!(blast["overlap_count"], 1, "{blast}");
     assert_eq!(blast["overlaps"][0]["global_base"], 0x403000);
-    assert_eq!(blast["overlaps"][0]["overlap_span"], json!([0x403000, 0x403001]));
+    assert_eq!(blast["overlaps"][0]["overlap_inclusive"], json!([0x403000, 0x403000]));
     assert!(blast["overlaps"][0]["downstream_readers"].as_array().expect("readers")
         .iter().any(|r| r["name"] == "mutate_initial"), "{blast}");
     mcp.finish();

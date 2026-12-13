@@ -160,9 +160,10 @@ impl Progression {
         lo <= hi && self.first + (lo - self.first).div_ceil(self.step) * self.step <= hi
     }
 
-    /// Exact `[start, end)` byte envelope of the elements of this strided progression
-    /// that actually intersect `range` (never claiming untouched gaps).
-    pub(super) fn overlap_span(self, range: &Range<u128>) -> Option<(u64, u64)> {
+    /// Exact inclusive `[first_byte, last_byte]` envelope of the elements of this
+    /// strided progression that actually intersect `range` (never claiming untouched
+    /// gaps, and exact even when `range.end == 2^64`).
+    pub(super) fn overlap_inclusive(self, range: &Range<u128>) -> Option<(u64, u64)> {
         if range.start >= range.end { return None; }
         let lo = (range.start + 1).saturating_sub(self.width).max(self.first);
         let hi = (range.end - 1).min(self.last);
@@ -170,9 +171,34 @@ impl Progression {
         let first_elem = self.first + (lo - self.first).div_ceil(self.step) * self.step;
         if first_elem > hi { return None; }
         let last_elem = self.first + ((hi - self.first) / self.step) * self.step;
-        let ov_start = first_elem.max(range.start);
-        let ov_end = (last_elem + self.width).min(range.end);
-        (ov_start < ov_end).then_some((ov_start as u64, ov_end.min(u128::from(u64::MAX)) as u64))
+        let ov_first = first_elem.max(range.start);
+        let ov_last = (last_elem + self.width - 1).min(range.end - 1);
+        (ov_first <= ov_last).then_some((ov_first as u64, ov_last as u64))
+    }
+
+    /// Exact inclusive overlap `[first_byte, last_byte]` between two strided
+    /// progressions (returning `None` if their elements never touch, or `Err(())`
+    /// if the exact congruence search exceeds a bounded step count).
+    pub(super) fn overlap_progression(self, other: Self) -> Result<Option<(u64, u64)>, ()> {
+        let env_lo = self.first.max(other.first);
+        let env_hi = (self.last + self.width).min(other.last + other.width);
+        if env_lo >= env_hi { return Ok(None); }
+        let (a, b) = if self.step >= other.step { (self, other) } else { (other, self) };
+        let k_lo = (env_lo + 1).saturating_sub(a.width).saturating_sub(a.first).div_ceil(a.step);
+        let k_hi = (env_hi - 1).saturating_sub(a.first) / a.step;
+        let count = k_hi.saturating_sub(k_lo).saturating_add(1);
+        if count > 4096 { return Err(()); }
+        let mut first = None;
+        let mut last = 0u64;
+        for k in k_lo..=k_hi {
+            let elem_lo = a.first + k * a.step;
+            let elem_hi = (elem_lo + a.width).min(1u128 << 64);
+            if let Some((ov_lo, ov_hi)) = b.overlap_inclusive(&(elem_lo..elem_hi)) {
+                first = Some(first.map_or(ov_lo, |f: u64| f.min(ov_lo)));
+                last = last.max(ov_hi);
+            }
+        }
+        Ok(first.map(|lo| (lo, last)))
     }
 }
 

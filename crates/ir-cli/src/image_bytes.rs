@@ -201,7 +201,9 @@ impl Image {
         Some(self.preview(address, span, length))
     }
 
-    /// Read a concrete 4- or 8-byte word from immutable image bytes (or mapped N64 boot bytes).
+    /// Read a concrete 4- or 8-byte word from verified runtime-immutable image bytes.
+    /// N64 boot bytes reside in mutable RDRAM without an immutable-boot contract, so
+    /// they are intentionally excluded here.
     pub(crate) fn read_readonly_word(&self, address: u64, bytes: usize, big_endian: bool) -> Option<u64> {
         if !matches!(bytes, 4 | 8) { return None; }
         let (placed, span) = self.locate(address)?;
@@ -209,7 +211,7 @@ impl Image {
             Self::Pe(image) => image.immutable_bytes(placed, bytes),
             Self::Elf(image) => image.immutable_bytes(placed, bytes),
             Self::Real { .. } => placed >= gba_image::FOLDABLE_START,
-            Self::N64 { .. } => true,
+            Self::N64 { .. } => false,
         };
         if !immutable { return None; }
         let raw = span.bytes.get(..bytes)?;
@@ -222,7 +224,7 @@ impl Image {
         })
     }
 
-    /// Whether `address` lies inside a writable RAM region of this target's memory map.
+    /// Whether `address` lies inside a verified runtime-writable RAM region.
     pub(crate) fn writable_ram_region(&self, address: u64) -> Option<&'static str> {
         match self {
             Self::Pe(image) => image.writable_ram_region(address),
@@ -232,21 +234,44 @@ impl Image {
                 0x0300_0000..0x0300_8000 => Some("iwram"),
                 _ => None,
             },
-            Self::N64 { image, .. } => {
-                let addr = u32::try_from(address).map_or(address, |w| i64::from(w as i32) as u64);
-                let rdram = (0xffff_ffff_8000_0000..0xffff_ffff_8080_0000).contains(&addr)
-                    || (0xffff_ffff_a000_0000..0xffff_ffff_a080_0000).contains(&addr);
-                (rdram && !image.kernel_range().contains(&addr)).then_some("rdram")
+            Self::N64 { .. } => {
+                let rdram = (0xffff_ffff_8000_0000..0xffff_ffff_8080_0000).contains(&address)
+                    || (0xffff_ffff_a000_0000..0xffff_ffff_a080_0000).contains(&address);
+                rdram.then_some("rdram")
             }
         }
     }
 
-    /// Normalize a raw table entry word to a jump/call target address under ISA pointer rules.
-    pub(crate) fn normalize_code_target(&self, raw: u64) -> u64 {
+    /// Decode and validate a raw table entry word into an ISA `(context, pc)` target.
+    /// Rejects misaligned ARM/MIPS words and non-canonical 64-bit addresses.
+    pub(crate) fn decode_code_target(&self, raw: u64, ptr_bits: u16) -> Option<ir_core::provenance::Address> {
+        use ir_core::{ast::ContextId, provenance::Address};
         match self {
-            Self::Real { .. } => raw & !1,
-            Self::N64 { .. } => i64::from(raw as u32 as i32) as u64,
-            Self::Pe(_) | Self::Elf(_) => raw,
+            Self::Real { .. } => {
+                if ptr_bits != 32 || raw > u64::from(u32::MAX) { return None; }
+                if raw & 1 != 0 {
+                    Some(Address { context: arch_gba::THUMB, pc: raw & !1 })
+                } else {
+                    (raw & 3 == 0).then_some(Address { context: arch_gba::ARM, pc: raw })
+                }
+            }
+            Self::N64 { .. } => {
+                let addr = match ptr_bits {
+                    32 if raw <= u64::from(u32::MAX) => i64::from(raw as u32 as i32) as u64,
+                    64 => {
+                        let lo = i64::from(raw as u32 as i32) as u64;
+                        if raw != lo { return None; }
+                        raw
+                    }
+                    _ => return None,
+                };
+                (addr & 3 == 0).then_some(Address { context: ContextId(0), pc: addr })
+            }
+            Self::Pe(_) | Self::Elf(_) => {
+                if ptr_bits != 64 { return None; }
+                let hi = (raw as i64) >> 47;
+                (hi == 0 || hi == -1).then_some(Address { context: ContextId(0), pc: raw })
+            }
         }
     }
 

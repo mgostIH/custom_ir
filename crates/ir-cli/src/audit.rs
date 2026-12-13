@@ -44,6 +44,8 @@ All queries return up to 128 results by default (max 4096).";
 pub(super) const MAX_FUNCTIONS: usize = 64;
 pub(super) const MAX_RESULTS: usize = 4096;
 pub(super) const MAX_OOB_INDICES: usize = 4096;
+const MAX_TOTAL_OOB_ENTRIES: usize = 65_536;
+const MAX_OPTION_STR_LEN: usize = 64;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,15 +78,18 @@ pub(super) struct Request {
 }
 
 fn parse_u64_num(text: &str) -> Option<u64> {
-    let t = text.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+    if text.is_empty() || text != text.trim() { return None; }
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).ok()
     } else {
-        t.parse().ok()
+        text.parse().ok()
     }
 }
 
 fn parse_index_range(text: &str) -> Result<(u64, u64), String> {
+    if text.is_empty() || text.len() > MAX_OPTION_STR_LEN || text != text.trim() {
+        return Err(format!("invalid --index-range {text:?}: expected compact LO..=HI (max {MAX_OPTION_STR_LEN} bytes)"));
+    }
     let (lo, hi) = text.split_once("..=")
         .ok_or_else(|| format!("invalid --index-range {text:?}: expected LO..=HI"))?;
     let lo = parse_u64_num(lo).ok_or_else(|| format!("invalid lower bound in --index-range {text:?}"))?;
@@ -94,6 +99,9 @@ fn parse_index_range(text: &str) -> Result<(u64, u64), String> {
 }
 
 fn parse_site_pc(text: &str, default_ctx: u32) -> Result<Pc, String> {
+    if text.is_empty() || text.len() > MAX_OPTION_STR_LEN || text != text.trim() {
+        return Err(format!("invalid --site {text:?}: expected compact hex PC or CTX:PC (max {MAX_OPTION_STR_LEN} bytes)"));
+    }
     if let Some((ctx, pc)) = text.split_once(':') {
         let c: u32 = parse_u64_num(ctx).and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| format!("invalid context in --site {text:?}"))?;
@@ -217,13 +225,14 @@ impl Request {
                 image.image.check_index(session.header())?;
                 let report = rom_tables(session, image, &self.functions, self.max_oob_indices.unwrap_or(64), limit)?;
                 if self.format == TextFormat::Json { return json(out, self.mode, &report); }
-                writeln!(out, "Tables checked: {}; OOB entries checked: {}; writable RAM targets: {} (showing {})",
-                    report.tables_checked, report.entries_checked, report.ram_target_count, report.ram_targets.len())
+                writeln!(out, "Tables checked: {}; unknown-bound tables: {}; OOB entries checked: {}; writable RAM targets: {} (showing {}){}",
+                    report.tables_checked, report.unknown_bound_tables, report.entries_checked, report.ram_target_count,
+                    report.ram_targets.len(), if report.work_truncated { " [work cap reached]" } else { "" })
                     .map_err(|e| e.to_string())?;
                 for hit in report.ram_targets {
-                    write!(out, "table {:#x} (stride {}, in-bounds 0..{}) idx {} at {:#x} -> {:#x} ({}) in {}",
-                        hit.table_base, hit.stride, hit.in_bounds_count, hit.index, hit.entry_addr, hit.target,
-                        hit.region, hit.function).map_err(|e| e.to_string())?;
+                    write!(out, "table {:#x} (stride {}, in-bounds {}..={}) idx {} at {:#x} -> ctx{}:{:#x} ({}) in {}",
+                        hit.table_base, hit.stride, hit.in_bounds_range.0, hit.in_bounds_range.1, hit.index,
+                        hit.entry_addr, hit.target_context, hit.target, hit.region, hit.function).map_err(|e| e.to_string())?;
                     if let Some(pc) = hit.site_pc { write!(out, " site {pc}").map_err(|e| e.to_string())?; }
                     writeln!(out).map_err(|e| e.to_string())?;
                 }
@@ -235,14 +244,16 @@ impl Request {
                 let index = session.report_snapshot()?;
                 let report = blast_radius(index, entry, site, range, limit)?;
                 if self.format == TextFormat::Json { return json(out, self.mode, &report); }
-                writeln!(out, "Function {} ({}): writes {} (bounded {}, unbounded {}); overlapped globals: {} (showing {})",
+                writeln!(out, "Function {} ({}): writes {} (bounded {}, unbounded {}, unlisted {}, delegation_truncated={}); overlapped globals: {} (showing {})",
                     report.function, report.function_name, report.writes_considered, report.bounded_writes,
-                    report.unbounded_writes, report.overlap_count, report.overlaps.len()).map_err(|e| e.to_string())?;
+                    report.unbounded_writes, report.unlisted_writes, report.delegation_truncated,
+                    report.overlap_count, report.overlaps.len()).map_err(|e| e.to_string())?;
                 for ov in report.overlaps {
                     write!(out, "  global {:#x}", ov.global_base).map_err(|e| e.to_string())?;
                     if let Some(name) = &ov.global_name { write!(out, " ({name})").map_err(|e| e.to_string())?; }
-                    write!(out, " [{:#x}..{:#x}) overlap [{:#x}..{:#x}) readers({})",
-                        ov.global_span.0, ov.global_span.1, ov.overlap_span.0, ov.overlap_span.1,
+                    write!(out, " env[{:#x}..={:#x}] overlap[{:#x}..={:#x}] readers({})",
+                        ov.global_envelope_inclusive.0, ov.global_envelope_inclusive.1,
+                        ov.overlap_inclusive.0, ov.overlap_inclusive.1,
                         ov.downstream_readers.len()).map_err(|e| e.to_string())?;
                     if !ov.downstream_readers.is_empty() {
                         write!(out, ": ").map_err(|e| e.to_string())?;
@@ -316,10 +327,11 @@ struct RomTableHit {
     site_pc: Option<Pc>,
     table_base: u64,
     stride: u64,
-    in_bounds_count: u64,
+    in_bounds_range: (u64, u64),
     index: u64,
     entry_addr: u64,
     raw_word: u64,
+    target_context: u32,
     target: u64,
     region: &'static str,
 }
@@ -328,7 +340,9 @@ struct RomTableHit {
 struct RomTableReport {
     max_oob_indices: usize,
     tables_checked: usize,
+    unknown_bound_tables: usize,
     entries_checked: usize,
+    work_truncated: bool,
     ram_target_count: usize,
     ram_targets: Vec<RomTableHit>,
 }
@@ -346,20 +360,30 @@ fn rom_tables(
         if image.image.read_readonly_word(c.table_base, ptr_bytes, c.big_endian).is_none() {
             continue;
         }
+        let Some(bounds @ (_, hi)) = c.in_bounds_range else {
+            report.unknown_bound_tables += 1;
+            continue;
+        };
         report.tables_checked += 1;
-        let end = c.in_bounds_count.saturating_add(max_oob_indices as u64);
-        for idx in c.in_bounds_count..end {
+        let Some(start_idx) = hi.checked_add(1) else { continue; };
+        let end = start_idx.saturating_add(max_oob_indices as u64);
+        for idx in start_idx..end {
+            if report.entries_checked >= MAX_TOTAL_OOB_ENTRIES {
+                report.work_truncated = true;
+                return Ok(report);
+            }
             let Some(entry_addr) = idx.checked_mul(c.stride).and_then(|off| c.table_base.checked_add(off)) else { break; };
             let Some(raw_word) = image.image.read_readonly_word(entry_addr, ptr_bytes, c.big_endian) else { break; };
             report.entries_checked += 1;
-            let target = image.image.normalize_code_target(raw_word);
-            if let Some(region) = image.image.writable_ram_region(target) {
+            let Some(decoded) = image.image.decode_code_target(raw_word, c.ptr_bits) else { continue; };
+            if let Some(region) = image.image.writable_ram_region(decoded.pc) {
                 report.ram_target_count += 1;
                 if report.ram_targets.len() < limit {
                     report.ram_targets.push(RomTableHit {
                         function: c.function, site_pc: c.site_pc, table_base: c.table_base,
-                        stride: c.stride, in_bounds_count: c.in_bounds_count, index: idx,
-                        entry_addr, raw_word, target, region,
+                        stride: c.stride, in_bounds_range: bounds, index: idx,
+                        entry_addr, raw_word, target_context: decoded.context.0,
+                        target: decoded.pc, region,
                     });
                 }
             }
@@ -408,7 +432,11 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
             for (pc, at, idx, op_name) in div_sites {
                 if exhausted() { report.omitted_divisions += 1; continue; }
                 report.checked_divisions += 1;
-                let verdict = check_division_zero(&scope, at, idx)?;
+                let verdict = if op_name == "div_trap" {
+                    ir_sat::check::reach(&scope, at)?
+                } else {
+                    check_division_zero(&scope, at, idx)?
+                };
                 let Verdict::Witnessed(witness) = verdict else { continue; };
                 report.div_zero_count += 1;
                 if report.div_zeros.len() < limit {
@@ -476,13 +504,34 @@ fn is_zero_div_trap_block(b: &ir_core::ast::Block) -> bool {
         || b.insts.iter().any(|i| matches!(i.op, Op::Trap(_) | Op::ReadInput(..)))
 }
 
-fn division_guard_pred(f: &ir_core::ast::Function, at: BlockId) -> Option<(BlockId, &ir_core::ast::Operand)> {
+fn operand_matches_divisor(
+    f: &ir_core::ast::Function, candidate: &ir_core::ast::Operand, divisor: &ir_core::ast::Operand, depth: usize,
+) -> bool {
+    if candidate == divisor { return true; }
+    if depth == 0 { return false; }
+    let ir_core::ast::Operand::Value(div_id) = *divisor else { return false; };
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if inst.results.iter().any(|r| r.id == div_id) {
+                return matches!(inst.op, Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::Extract { .. })
+                    && inst.args.first().is_some_and(|a| operand_matches_divisor(f, candidate, a, depth - 1));
+            }
+        }
+    }
+    false
+}
+
+fn division_guard_pred<'a>(
+    f: &'a ir_core::ast::Function, at: BlockId, divisor: &ir_core::ast::Operand,
+) -> Option<(BlockId, &'a ir_core::ast::Operand)> {
     for (bi, b) in f.blocks.iter().enumerate() {
         let pred = BlockId(bi as u32);
         let Term::BranchIf { cond, yes, no } = &b.term else { continue; };
         let alt = if yes.block == at { no.block } else if no.block == at { yes.block } else { continue; };
         if !is_zero_div_trap_block(&f.blocks[alt.0 as usize]) { continue; }
-        if let Some(raw_divisor) = zero_compared_operand(f, cond, 3) {
+        if let Some(raw_divisor) = zero_compared_operand(f, cond, 3)
+            && operand_matches_divisor(f, raw_divisor, divisor, 3)
+        {
             return Some((pred, raw_divisor));
         }
     }
@@ -492,16 +541,16 @@ fn division_guard_pred(f: &ir_core::ast::Function, at: BlockId) -> Option<(Block
 /// Check whether a division/remainder instruction can execute with a zero divisor.
 /// Lifters (e.g. x86 `div`/`idiv`, MIPS `div`/`divu`) emit an internal
 /// zero-divisor guard branch to a trap/unpredictable block immediately before
-/// the `udiv`/`sdiv` block; when present, assert `divisor != 0` at that guard
-/// terminator so the check sees the pre-guard divisor rather than the non-zero arm.
+/// the `udiv`/`sdiv` block; when present and tied directly to the divisor operand,
+/// assert `divisor != 0` at that guard terminator.
 fn check_division_zero(
     scope: &Scope<'_, '_>, at: BlockId, idx: usize,
 ) -> Result<Verdict, String> {
     let f = scope.function();
-    if let Some((pred, raw_divisor)) = division_guard_pred(f, at) {
+    let divisor = &f.blocks[at.0 as usize].insts[idx].args[1];
+    if let Some((pred, raw_divisor)) = division_guard_pred(f, at, divisor) {
         return ir_sat::check::assert(scope, pred, raw_divisor, Cmp::Ne, Rhs::constant(0));
     }
-    let divisor = &f.blocks[at.0 as usize].insts[idx].args[1];
     ir_sat::check::assert_before(scope, Site::Inst(at, idx), divisor, Cmp::Ne, Rhs::constant(0))
 }
 
@@ -525,12 +574,26 @@ fn ordered_divisions(f: &ir_core::ast::Function, source: &ir_core::provenance::P
                 | Op::DeviceWrite(..) => continue,
             };
             let pc = source.get(&Site::Inst(at, ii))
-                .or_else(|| division_guard_pred(f, at).and_then(|(pred, _)| source.get(&Site::Term(pred))))
+                .or_else(|| division_guard_pred(f, at, &inst.args[1]).and_then(|(pred, _)| source.get(&Site::Term(pred))))
                 .or_else(|| source.get(&Site::Term(at)))
                 .and_then(|s| s.last()).map(|i| Pc::from(i.address));
             // One machine division instruction can emit both quotient and remainder ops across split blocks.
             if let Some(p) = pc && !seen_pcs.insert(p) { continue; }
             sites.push((pc, at, ii, op_name));
+        }
+    }
+    // Second pass: catch constant-zero divisions whose div/rem arm was pruned by cleanup, leaving a direct div-fault trap.
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let at = BlockId(bi as u32);
+        let trap_idx = b.insts.iter().position(|i| matches!(i.op, Op::Trap(ir_core::ast::TrapReason::Arch(6))))
+            .or_else(|| matches!(b.term, Term::TrapExit(ir_core::ast::TrapReason::Arch(6))).then_some(b.insts.len()));
+        if let Some(ti) = trap_idx {
+            let pc = source.get(&Site::Term(at)).and_then(|s| s.last()).map(|i| Pc::from(i.address));
+            let already_seen = pc.is_some_and(|p| seen_pcs.contains(&p));
+            if !already_seen {
+                if let Some(p) = pc { seen_pcs.insert(p); }
+                sites.push((pc, at, ti, "div_trap"));
+            }
         }
     }
     let key = |&(pc, at, ii, _): &(Option<Pc>, BlockId, usize, &'static str)| (pc.is_none(), pc, at, ii);
