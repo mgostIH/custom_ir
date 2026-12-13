@@ -130,10 +130,10 @@ impl Slice<'_, '_> {
                     self.loss = Some((Blocker::InterveningCallClobber, at));
                     return None;
                 };
-                let home = i64::from(trace.abi.call_stack_home);
-                if region.start() < sp || region.start() < sp.checked_add(home)? {
-                    self.loss = Some((if region.start() < sp { Blocker::InterveningCallClobber }
-                        else { Blocker::StackEscapeVeto }, at));
+                // Home exposures (including earlier calls at other depths)
+                // were checked at the observation by Stack::private.
+                if region.start() < sp {
+                    self.loss = Some((Blocker::InterveningCallClobber, at));
                     return None;
                 }
             }

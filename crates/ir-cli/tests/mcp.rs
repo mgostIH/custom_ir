@@ -316,6 +316,14 @@ fn why_indirect_site_uses_only_bound_index_and_matches_cli() {
     let bad = client.request("tools/call", json!({"name":"explain_why","arguments":{"kind":"indirect_site","site":block}}));
     assert_eq!(bad["error"]["code"], -32602);
     client.finish();
+    let mut bound = Client::start(&["--index",index,"--elf",elf]);
+    for format in ["json", "text"] {
+        let cli = cli_output(&["why","--elf",elf,"--index",index,"--indirect-site","--site","0x401180","--format",format]);
+        let args = json!({"kind":"indirect_site","site":"0x401180","format":format});
+        assert_tool_bytes(&bound.tool("explain_why", args, false), &cli);
+        if format == "json" { assert_eq!(cli, report); }
+    }
+    bound.finish();
 }
 
 #[test]

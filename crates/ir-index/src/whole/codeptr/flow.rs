@@ -172,7 +172,13 @@ impl Demand {
 // register. Use a wide intermediate for both signed displacements and
 // unsigned image addresses. Indexed spans are kills, not scalar stamps.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum WriteRoot { Static, Entry(RegId) }
+enum WriteRoot { Unknown, Static, Entry(RegId) }
+
+// Signed representative of a native displacement. Subtract before
+// reducing: adjacent byte ranges may straddle either signed endpoint.
+fn native(n: i128, width: Width) -> i64 {
+    if width == Width::B32 { i64::from(n as i32) } else { n as i64 }
+}
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Span {
@@ -191,12 +197,20 @@ impl Span {
         start >= 0 && start + i128::from(self.bytes) <= 1i128 << width.bits()
     }
 
+    fn overlaps(self, other: Self, width: Width) -> bool {
+        let delta = i128::from(native(other.start - self.start, width));
+        delta < i128::from(self.bytes) && -delta < i128::from(other.bytes)
+    }
+
     fn bind(mut self, path: Path, width: Width) -> Option<(WriteRoot, Option<Self>)> {
         self.start += i128::from(path.offset);
         self.bytes += u64::from(path.index.stride) * u64::from(path.index.last);
         self.indexed |= path.index.stride != 0;
         match path.base {
-            Base::Entry(reg) => Some((WriteRoot::Entry(reg), i64::try_from(self.start).is_ok().then_some(self))),
+            Base::Entry(reg) => {
+                self.start = i128::from(native(self.start, width));
+                Some((WriteRoot::Entry(reg), Some(self)))
+            }
             Base::Static(base) => {
                 self.start += i128::from(base);
                 Some((WriteRoot::Static, self.fits(0, width).then_some(self)))
@@ -233,10 +247,14 @@ struct World<'a, 'i, 'data> {
 }
 
 impl World<'_, '_, '_> {
+    fn overlap(&self, field: i64, offset: i64, bits: u16) -> bool {
+        Span::scalar(field, self.width.bits()).overlaps(Span::scalar(offset, bits), self.width)
+    }
+
     fn index(&mut self) {
         let mut effects = Vec::new();
         for (&owner, &(body, row)) in &self.bodies {
-            if row.unmodeled_here || row.effects_mode.is_some() { effects.push((owner, WriteRoot::Static, None)); }
+            if row.unmodeled_here || row.effects_mode.is_some() { effects.push((owner, WriteRoot::Unknown, None)); }
             for out in &row.out_writes {
                 if out.return_min_bytes.is_none() {
                     effects.push((owner, WriteRoot::Entry(RegId(out.register)), Some(Span::scalar(out.offset, out.bits))));
@@ -246,17 +264,21 @@ impl World<'_, '_, '_> {
                 let id = BlockId(i as u32);
                 if let Some(target) = block.callee && self.bodies.contains_key(&target) {
                     self.callers.entry(target).or_default().push((owner, id));
-                } else if block.callee.is_some() {
-                    effects.push((owner, WriteRoot::Static, None));
+                }
+                if block.indirect_call || block.clobber.is_some()
+                    || block.callee.is_some_and(|target| !self.bodies.contains_key(&target)) {
+                    effects.push((owner, WriteRoot::Unknown, None));
                 }
                 for store in &block.stores {
-                    if let Some(addr) = store.address
-                        && let Some((root, span)) = Span::scalar(0, store.access.width.bits()).bind(addr, self.width) {
+                    if store.local.is_none() {
+                        let (root, span) = store.address
+                            .and_then(|addr| Span::scalar(0, store.access.width.bits()).bind(addr, self.width))
+                            .unwrap_or((WriteRoot::Unknown, None));
                         effects.push((owner, root, span));
                     }
                     if row.unmodeled_here || block.clobber.is_some() { continue; }
                     if let Some(addr) = store.address && addr.base == Base::Entry(self.this)
-                        && overlap(0, self.width.bits(), addr.offset, store.access.width.bits()) {
+                        && self.overlap(0, addr.offset, store.access.width.bits()) {
                         self.rebound.insert(owner);
                     }
                     let (Some(object), Some(value), Some(writer)) = (store.address, store.value, Writer::new(owner, id, store)) else { continue };
@@ -297,19 +319,19 @@ impl World<'_, '_, '_> {
             let Some(callers) = self.callers.get(&owner) else { continue };
             for &(caller, id) in callers {
                 match root {
-                    WriteRoot::Static => effects.push((caller, root, effect)),
+                    WriteRoot::Unknown | WriteRoot::Static => effects.push((caller, root, effect)),
                     WriteRoot::Entry(reg) => {
                         let call = &self.bodies[&caller].0.blocks[id.0 as usize];
-                        let Some(arg) = call.argument(reg) else { continue };
-                        if let Some(span) = effect {
-                            if let Some((root, span)) = span.bind(arg, self.width) { effects.push((caller, root, span)); }
-                        } else {
-                            match arg.base {
-                                Base::Entry(r) => effects.push((caller, WriteRoot::Entry(r), None)),
-                                Base::Static(_) => effects.push((caller, WriteRoot::Static, None)),
-                                Base::Result(..) | Base::Load(_) => {}
-                            }
-                        }
+                        let bound = call.argument(reg).and_then(|arg| match effect {
+                            Some(span) => span.bind(arg, self.width),
+                            None => match arg.base {
+                                Base::Entry(r) => Some((WriteRoot::Entry(r), None)),
+                                Base::Static(_) => Some((WriteRoot::Static, None)),
+                                Base::Load(_) | Base::Result(..) => None,
+                            },
+                        });
+                        let (root, span) = bound.unwrap_or((WriteRoot::Unknown, None));
+                        effects.push((caller, root, span));
                     }
                 }
             }
@@ -413,15 +435,19 @@ impl World<'_, '_, '_> {
             work.push(Demand { value: Path { index: d.value.index, ..value }, proof: next.proof, ..d })?;
         } else {
             if d.count != 0 {
-                let Some(field) = d.value.offset.checked_add(d.fields[0]) else { return Some(()) };
+                let field = native(i128::from(d.value.offset) + i128::from(d.fields[0]), self.width);
                 for &(_, result, path) in &body.results {
                     if result != reg { continue; }
                     if matches!(path.base, Base::Entry(_) | Base::Static(_)) {
-                        let Some(field) = path.offset.checked_add(field) else { return Some(()) };
+                        let field = native(i128::from(path.offset) + i128::from(field), self.width);
                         if self.alias_conflict(call, path.base, field, work)? { return Some(()); }
                     }
                 }
-                if self.postcondition(row, reg, field, true, next, work)? { return Some(()); }
+                // A whole-call may-clobber can precede a fresh stamp. In
+                // that case require the actual backward walk from the exit;
+                // never substitute a summary for the ordered proof.
+                if !self.writes.contains_key(&(callee, WriteRoot::Unknown))
+                    && self.postcondition(row, reg, field, true, next, work)? { return Some(()); }
             }
             for &(exit, result, path) in &body.results {
                 if reg != result { continue; }
@@ -432,6 +458,20 @@ impl World<'_, '_, '_> {
             }
         }
         Some(())
+    }
+
+    // Trace an actual definition, not the may-write that selected a
+    // setter. A conditional setter can also return without publishing.
+    fn registration_cell(&self, d: &Demand) -> Option<u64> {
+        if d.count != 1 { return None; }
+        let mut path = d.value.shift(d.fields[0], self.width)?;
+        for &binding in d.bindings[..d.depth].iter().rev() {
+            let Base::Entry(reg) = path.base else { break };
+            let (caller, block) = binding?;
+            let call = &self.bodies[&caller].0.blocks[block.0 as usize];
+            path = call.argument(reg)?.shift(path.offset, self.width)?;
+        }
+        if let Base::Static(cell) = path.base && path.index.stride == 0 { Some(cell) } else { None }
     }
 
     // Only the exact, native-width singleton payload is a stamp. A different
@@ -445,7 +485,7 @@ impl World<'_, '_, '_> {
         let width = self.width.bits();
         for out in &row.out_writes {
             if out.register != reg.0 || returned != out.return_min_bytes.is_some()
-                || !overlap(offset, width, out.offset, out.bits) { continue; }
+                || !self.overlap(offset, out.offset, out.bits) { continue; }
             if out.offset == offset && out.bits == width && !out.big_endian && out.dispatch_table.is_none()
                 && out.return_min_bytes.is_none_or(|size| row.declared && u64::try_from(offset).ok()
                     .and_then(|n| n.checked_add(u64::from(width / 8))).is_some_and(|end| end <= size))
@@ -454,6 +494,10 @@ impl World<'_, '_, '_> {
                 // No synthetic store witness: the postcondition is a function
                 // summary, not an instruction in the caller.
                 let mut next = d.loaded(Path::new(Base::Static(value.unsigned.0)), None);
+                if !returned && let Some(cell) = self.registration_cell(&d) {
+                    next.proof.registration = Some(cell);
+                    work.publications += 1;
+                }
                 next.proof.writer = None;
                 next.proof.postcondition = true;
                 next.proof.returned = Some(row.entry.into());
@@ -476,7 +520,7 @@ impl World<'_, '_, '_> {
         }
         if reg == self.this && d.count != 0 && d.value.index.stride == 0 && let Some(anchors) = self.members.get(&d.owner) {
             if anchors.len() > MAX_ALTERNATIVES { return work.limit("member tables"); }
-            let offset = d.value.offset.checked_add(d.fields[0])?;
+            let offset = native(i128::from(d.value.offset) + i128::from(d.fields[0]), self.width);
             for &anchor in anchors {
                 work.charge(1)?;
                 let mut next = d;
@@ -540,7 +584,7 @@ impl World<'_, '_, '_> {
                     };
                     if address.base != anchor.object.base { continue; }
                     let at = At { block: id, index: store.index };
-                    if overlap(0, self.width.bits(), address.offset, store.access.width.bits()) {
+                    if self.overlap(0, address.offset, store.access.width.bits()) {
                         if at != anchor.writer.at { continue 'exit; }
                         let Some(write) = child else { continue 'exit };
                         let mut next = parent;
@@ -556,7 +600,7 @@ impl World<'_, '_, '_> {
                         }
                         continue 'exit;
                     }
-                    if child.is_none() && overlap(offset, self.width.bits(), address.offset, store.access.width.bits()) {
+                    if child.is_none() && self.overlap(offset, address.offset, store.access.width.bits()) {
                         if address.offset == offset && address.index.stride == 0 && store.access.width == self.width
                             && store.access.endian == Endian::Little && let Some(mut value) = store.value
                             && let Some(writer) = Writer::new(owner, id, store)
@@ -578,18 +622,15 @@ impl World<'_, '_, '_> {
                 };
                 id = *prev;
                 let call = &body.blocks[id.0 as usize];
-                if call.indirect_call || call.callee.is_some_and(|callee| !self.bodies.contains_key(&callee)) {
+                if !matches!(self.coordinate(call, anchor.object.base, 0, work)?, Probe::Clear) {
                     work.stop(parent, At::end(id), Blocker::InterveningCallClobber)?;
                     continue 'exit;
                 }
-                if call.callee.is_some() {
-                    if !matches!(self.coordinate(call, anchor.object.base, 0, work)?, Probe::Clear) { continue 'exit; }
-                    if child.is_none() {
-                        match self.coordinate(call, anchor.object.base, offset, work)? {
-                            Probe::Clear => {}
-                            Probe::One(Base::Entry(reg), field, conditions) => child = Some(Write::Call(id, reg, field, conditions)),
-                            Probe::Conflict | Probe::One(..) => continue 'exit,
-                        }
+                if child.is_none() && call.callee.is_some() {
+                    match self.coordinate(call, anchor.object.base, offset, work)? {
+                        Probe::Clear => {}
+                        Probe::One(Base::Entry(reg), field, conditions) => child = Some(Write::Call(id, reg, field, conditions)),
+                        Probe::Conflict | Probe::One(..) => continue 'exit,
                     }
                 }
             }
@@ -597,19 +638,19 @@ impl World<'_, '_, '_> {
         Some(())
     }
 
-    fn read(&self, mut d: Demand, work: &mut Work) -> Option<()> {
+    fn read(&self, d: Demand, work: &mut Work) -> Option<()> {
         let body = self.bodies[&d.owner].0;
-        let offset = d.value.offset.checked_add(d.fields[0])?;
+        let offset = native(i128::from(d.value.offset) + i128::from(d.fields[0]), self.width);
         if let Base::Static(base) = d.value.base && !Span::scalar(offset, self.width.bits()).fits(base, self.width) {
             return work.stop(d, d.at, Blocker::UnknownAddressStore);
         }
-        let mut pending = vec![d.at];
+        let mut pending = vec![(d.at, Kills::default())];
         let mut visited = BTreeSet::new();
-        let mut fallback = false;
-        'path: while let Some(at) = pending.pop() {
+        let mut fallback = None;
+        'path: while let Some((at, mut killed)) = pending.pop() {
             let b = &body.blocks[at.block.0 as usize];
             work.charge(1 + b.stores.len() + b.predecessors.len())?;
-            if !visited.insert(at) {
+            if !visited.insert((at, killed)) {
                 if b.predecessors.contains(&at.block) { work.stop(d, at, Blocker::LoopCarriedSummary)?; }
                 continue;
             }
@@ -634,15 +675,22 @@ impl World<'_, '_, '_> {
                     work.stop(d, At { index: store.index, ..at }, Blocker::UnknownAddressStore)?;
                     continue 'path;
                 }
+                if d.depth != 0 && address.base != d.value.base && matches!(address.base, Base::Load(_) | Base::Result(..)) {
+                    work.stop(d, At { index: store.index, ..at }, Blocker::UnknownAddressStore)?;
+                    continue 'path;
+                }
                 let delta = match (d.value.base, address.base) {
-                    (Base::Static(cell), Base::Static(other)) => i64::try_from(i128::from(other) - i128::from(cell)).ok(),
+                    (Base::Static(cell), Base::Static(other)) => Some(native(i128::from(other) - i128::from(cell), self.width)),
                     (a, b) if a == b => Some(address.offset),
                     _ => None,
                 };
                 let Some(delta) = delta else { continue };
                 if address.index.stride != 0 || d.value.index.stride != 0 {
-                    if !d.requires_element() && heap::matches_index(d.value, offset, address, delta)
-                        && store.access.width == self.width && store.access.endian == Endian::Little
+                    let Some(hit) = killed.match_store((d.value, offset), (address, delta), store.access, self.width, work)? else {
+                        work.stop(d, At { index: store.index, ..at }, Blocker::UnresolvedReceiver)?;
+                        continue 'path;
+                    };
+                    if hit && !d.requires_element()
                         && let Some(value) = store.value && let Some(writer) = Writer::new(d.owner, at.block, store) {
                         if d.count > 1 && !self.ordered(d.owner, writer.at, d.at, work)? { continue; }
                         let mut next = d.loaded(value, Some(writer));
@@ -653,13 +701,13 @@ impl World<'_, '_, '_> {
                     }
                     continue;
                 }
-                if !overlap(offset, self.width.bits(), delta, store.access.width.bits()) { continue; }
+                if !self.overlap(offset, delta, store.access.width.bits()) { continue; }
                 if !d.requires_element() && delta == offset && store.access.width == self.width && store.access.endian == Endian::Little
                     && let Some(value) = store.value && let Some(writer) = Writer::new(d.owner, at.block, store)
                 {
                     if d.count > 1 && !self.ordered(d.owner, writer.at, d.at, work)? { continue 'path; }
                     let mut next = d.loaded(value, Some(writer));
-                    if let Base::Static(cell) = address.base && next.count == 0 {
+                    if let Some(cell) = self.registration_cell(&d) {
                         next.proof.registration = Some(cell);
                         work.publications += 1;
                     }
@@ -669,14 +717,30 @@ impl World<'_, '_, '_> {
                 } else { work.stop(d, At { index: store.index, ..at }, Blocker::UnresolvedReceiver)?; }
                 continue 'path;
             }
-            if definition.is_some() || at.block == BlockId(0) { fallback = true; continue; }
+            if definition.is_some() || at.block == BlockId(0) { killed.join(&mut fallback); continue; }
             for &prev in &b.predecessors {
-                if matches!(d.value.base, Base::Result(block, _) if block == prev) { fallback = true; continue; }
+                if matches!(d.value.base, Base::Result(block, _) if block == prev) { killed.join(&mut fallback); continue; }
                 if self.call_write(d, prev, offset, work)? { continue; }
-                pending.push(At::end(prev));
+                pending.push((At::end(prev), killed));
             }
         }
-        if !fallback { return Some(()); }
+        let Some(killed) = fallback else { return Some(()) };
+        if killed == Kills::default() { return self.fallback(d, offset, work); }
+        // Project only surviving indices. Keep stride even on a singleton:
+        // its provenance is still an element family, never a scalar stamp.
+        let index = d.value.index;
+        for i in 0..=index.last {
+            if killed.contains(i) { continue; }
+            let Some(mut value) = d.value.shift(i64::from(i) * i64::from(index.stride), self.width) else { continue };
+            value.index.last = 0;
+            let field = native(i128::from(value.offset) + i128::from(d.fields[0]), self.width);
+            self.fallback(Demand { value, ..d }, field, work)?;
+        }
+        Some(())
+    }
+
+    fn fallback(&self, mut d: Demand, offset: i64, work: &mut Work) -> Option<()> {
+        let body = self.bodies[&d.owner].0;
         match d.value.base {
             Base::Entry(reg) => self.entry(d, reg, work),
             Base::Result(block, reg) => self.enter_result(d, block, reg, work),
@@ -756,7 +820,7 @@ impl World<'_, '_, '_> {
                     // is not a substitute for the publication witness.
                     if let Some(offset) = work.lookup {
                         if d.proof.registration.is_none() { continue; }
-                        if !self.initial_callback(start, table, offset, work)? { continue; }
+                        if !self.initial_callback(Demand { hops: d.hops + 1, ..start }, table, offset, work)? { continue; }
                     }
                     d.proof.installation = d.proof.writer.is_some_and(|writer| self.installation(writer, table));
                     work.tables.entry(table).and_modify(|proof| { proof.merge(d.proof); }).or_insert(d.proof);
@@ -785,9 +849,42 @@ impl World<'_, '_, '_> {
     }
 }
 
-fn overlap(a: i64, a_bits: u16, b: i64, b_bits: u16) -> bool {
-    i128::from(a) < i128::from(b) + i128::from(b_bits.div_ceil(8))
-        && i128::from(b) < i128::from(a) + i128::from(a_bits.div_ceil(8))
+// Subscript masks and zero extensions have at most 256 alternatives.
+// Only an exact scalar store kills a prior definition at that offset.
+// A join keeps a kill only when every path to the observation has it.
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct Kills([u64; 4]);
+
+impl Kills {
+    fn contains(self, i: u16) -> bool {
+        self.0[usize::from(i / 64)] & (1 << (i % 64)) != 0
+    }
+
+    fn join(self, fallback: &mut Option<Self>) {
+        if let Some(old) = fallback {
+            for (a, b) in old.0.iter_mut().zip(self.0) { *a &= b; }
+        } else { *fallback = Some(self); }
+    }
+
+    // Outer None is budget exhaustion, inner None is a partial overwrite.
+    fn match_store(&mut self, (read, offset): (Path, i64), (write, delta): (Path, i64),
+        access: Access, width: Width, work: &mut Work) -> Option<Option<bool>> {
+        let mut hit = false;
+        for i in 0..=read.index.last {
+            if self.contains(i) { continue; }
+            let field = i128::from(offset) + i128::from(i) * i128::from(read.index.stride);
+            work.charge(1 + usize::from(write.index.last))?;
+            for j in 0..=write.index.last {
+                let slot = i128::from(delta) + i128::from(j) * i128::from(write.index.stride);
+                let distance = native(slot - field, width);
+                if !Span::scalar(0, width.bits()).overlaps(Span::scalar(distance, access.width.bits()), width) { continue; }
+                if distance != 0 || access.width != width || access.endian != Endian::Little { return Some(None); }
+                if write.index.stride == 0 { self.0[usize::from(i / 64)] |= 1 << (i % 64); }
+                hit = true;
+            }
+        }
+        Some(Some(hit))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -908,6 +1005,38 @@ impl World<'_, '_, '_> {
         Some(Query { start, offset, access, dispatch, lookup: !dispatch && site.origin.is_none() })
     }
 
+    // Structural discovery and preservation answer different questions.
+    // As in Runs::recover, an installation and matching dispatch shape
+    // identify a table even if its value may change before the call. Only
+    // recover independently bounded bodies, never edges or site evidence.
+    fn structural_leaves(&self, shapes: &BTreeMap<(Address, Base), CodePtrConditions>,
+        leaves: &mut BTreeMap<Address, leaf::LeafVtableEntry>, known: &dyn Fn(Address) -> bool, capacity: usize) {
+        let Some(loader) = self.loader else { return };
+        for (&table, stamps) in &self.anchors {
+            let run = &self.prefixes[&table];
+            if run.words.len() < 2 { continue; }
+            let local = stamps.iter().find_map(|stamp| {
+                let conditions = shapes.get(&(stamp.writer.owner, stamp.object.base))?;
+                Some((stamp, conditions))
+            });
+            let Some((stamp, shape)) = local.or_else(|| {
+                let member = run.words.iter().find_map(|&owner| shapes.get(&(owner, Base::Entry(self.this))))?;
+                Some((stamps.first()?, member))
+            }) else { continue };
+            let mut conditions = stamp.conditions;
+            join_conditions(&mut conditions, *shape);
+            for (index, &target) in run.words.iter().enumerate() {
+                if leaves.len() == capacity { return; }
+                if known(target) || leaves.contains_key(&target) || target.context != stamp.writer.owner.context { continue; }
+                let Some(slot) = table.checked_add(index as u64 * u64::from(self.width.bits()/8)) else { break };
+                if (loader.word)(slot) != Some(target) { break; }
+                let Some(end) = (loader.leaf_end)(target) else { break };
+                let writer = stamp.writer.record(slot, target, conditions);
+                leaves.insert(target, leaf::LeafVtableEntry { end, table, writer });
+            }
+        }
+    }
+
     fn target(&self, owner: Address, table: u64, query: &Query, proof: &mut Evidence,
         known: &dyn Fn(Address) -> bool) -> Option<(Address, Option<u64>)> {
         let bytes = u64::from(self.width.bits()/8);
@@ -971,6 +1100,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     // Keep the original admission set frozen for every demand. A new
     // structural root cannot provide evidence for another demand.
     let mut leaves = BTreeMap::new();
+    let mut shapes = BTreeMap::new();
     let mut remaining = MAX_IMAGE_WORK;
     let profile = &mut joined.profile;
     for (&owner, rows) in &mut joined.records {
@@ -1023,6 +1153,15 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             if !row.targets.is_empty() {
                 record(FlowLoss::new(row, owner.into(), Blocker::UnresolvedReceiver));
                 continue;
+            }
+            if loader.is_some() && query.dispatch && let Base::Load(at) = query.start.value.base
+                && let Some(&(receiver, access)) = world.bodies[&owner].0.reads.get(&at)
+                && receiver.index.stride == 0 && receiver.offset == 0 && access.width == world.width
+                && access.endian == Endian::Little && (receiver.base == Base::Entry(this) || matches!(receiver.base, Base::Result(..))) {
+                let mut conditions = premises(owner);
+                join_conditions(&mut conditions, query.start.proof.conditions);
+                join_conditions(&mut conditions, receiver.conditions.into());
+                shapes.entry((owner, receiver.base)).or_insert(conditions);
             }
             let budget = MAX_SITE_WORK.min(remaining);
             let mut work = Work::new(budget);
@@ -1121,6 +1260,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             profile.open -= 1;
         }
     }
+    world.structural_leaves(&shapes, &mut leaves, &known, leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len()));
     profile.leaf_vtable_roots += leaves.len();
     joined.leaf_vtables.append(&mut leaves);
 }

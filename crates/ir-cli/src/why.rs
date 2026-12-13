@@ -142,7 +142,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         return write(out, &indirect::report(session, target, request.site.expect("validated site"))?, format);
     }
     input.run(|image, target, settings, format| {
-        write(out, &bound(image, session.as_mut(), Some(target), request, settings)?, format)
+        write(out, &bound(image, session.as_mut(), target, request, settings)?, format)
     })
 }
 

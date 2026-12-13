@@ -13,22 +13,22 @@ pub(super) struct Element {
 impl Element {
     pub(super) fn requires_match(self) -> bool { self.index.stride != 0 || self.cursor }
 
-    fn contains(self, offset: i64) -> bool {
-        let Some(delta) = offset.checked_sub(self.offset) else { return false };
+    fn contains(self, offset: i64, width: Width) -> bool {
+        let delta = native(i128::from(offset) - i128::from(self.offset), width);
         let stride = i64::from(self.index.stride);
         delta == 0 || (stride != 0 && delta > 0 && delta % stride == 0 && delta / stride <= i64::from(self.index.last))
     }
 
-    fn intersects(self, other: Self) -> bool {
+    fn intersects(self, other: Self, width: Width) -> bool {
         if self.cursor || other.cursor {
             // Store at the old end followed by end += sizeof(pointer),
             // paired only with a pop from end - sizeof(pointer).
             return self.cursor && other.cursor && self.offset < 0 && other.offset == 0;
         }
-        if self.index.stride == 0 { return other.contains(self.offset); }
-        if other.index.stride == 0 { return self.contains(other.offset); }
+        if self.index.stride == 0 { return other.contains(self.offset, width); }
+        if other.index.stride == 0 { return self.contains(other.offset, width); }
         // Don't widen incompatible element layouts into a byte-wise array.
-        self.index.stride == other.index.stride && (self.contains(other.offset) || other.contains(self.offset))
+        self.index.stride == other.index.stride && (self.contains(other.offset, width) || other.contains(self.offset, width))
     }
 }
 
@@ -151,7 +151,10 @@ impl World<'_, '_, '_> {
         let body = self.bodies[&d.owner].0;
         d.fields[0] = offset;
         d.count = 1;
-        let slot = i128::from(table) + i128::from(offset);
+        let Some((_, Some(slot))) = Span::scalar(offset, self.width.bits()).bind(Path::new(Base::Static(table)), self.width) else {
+            work.stop(d, d.at, Blocker::UnknownAddressStore)?;
+            return Some(false);
+        };
         let mut pending = vec![d.at];
         let mut seen = BTreeSet::new();
         while let Some(at) = pending.pop() {
@@ -174,18 +177,20 @@ impl World<'_, '_, '_> {
                         work.stop(d, point, Blocker::UnknownAddressStore)?;
                         return Some(false);
                     };
-                    if span.start >= slot + i128::from(self.width.bits()/8)
-                        || span.start + i128::from(span.bytes) <= slot { continue; }
-                } else if addr.base == d.value.base && addr.index.stride == 0
-                    && !overlap(offset, self.width.bits(), addr.offset, store.access.width.bits()) { continue; }
-                work.stop(d, point, Blocker::MutableRegistrationLookup)?;
+                    if !span.overlaps(slot, self.width) { continue; }
+                } else if addr.base == d.value.base && addr.index.stride == 0 {
+                    if !self.overlap(offset, addr.offset, store.access.width.bits()) { continue; }
+                } else {
+                    work.stop(d, point, Blocker::UnknownAddressStore)?;
+                    return Some(false);
+                }
+                work.stop(d, point, Blocker::CallbackSlotOverwrite)?;
                 return Some(false);
             }
             for &prev in &block.predecessors {
                 let call = &body.blocks[prev.0 as usize];
-                if call.indirect_call || (call.callee.is_some()
-                    && (!matches!(self.coordinate(call, Base::Static(table), offset, work)?, Probe::Clear)
-                        || !matches!(self.coordinate(call, d.value.base, offset, work)?, Probe::Clear))) {
+                if !matches!(self.coordinate(call, Base::Static(table), offset, work)?, Probe::Clear)
+                    || !matches!(self.coordinate(call, d.value.base, offset, work)?, Probe::Clear) {
                     work.stop(d, At::end(prev), Blocker::InterveningCallClobber)?;
                     return Some(false);
                 }
@@ -225,7 +230,7 @@ impl World<'_, '_, '_> {
             let mut next = d;
             if let Some(element) = put.element {
                 let Some(get) = d.element else { continue };
-                if d.count != 3 || !get.intersects(element) { continue; }
+                if d.count != 3 || !get.intersects(element, self.width) { continue; }
                 next.pop();
                 next.proof.container = Some((field, get.offset));
             } else if d.requires_element() {
@@ -246,101 +251,89 @@ impl World<'_, '_, '_> {
         Some(())
     }
 
-    // A probe follows just one coordinate. An indexed, opaque or
-    // competing write cannot be safely ordered by that walk.
-    fn coordinate_at(&self, callee: Address, root: WriteRoot, position: i128, bound: Option<u64>,
-        work: &mut Work) -> Option<Probe> {
-        let Some(writes) = self.writes.get(&(callee, root)) else { return Some(Probe::Clear) };
-        let Some(writes) = writes else { return Some(Probe::Conflict) };
-        work.charge(writes.len())?;
-        let end = position + i128::from(self.width.bits()/8);
-        let mut matched = false;
-        for span in writes {
-            // Compare only after proving this actual cannot wrap the
-            // native address space, including on an immediate call edge.
-            if bound.is_some_and(|base| !span.fits(base, self.width)) { return Some(Probe::Conflict); }
-            if span.start >= end || span.start + i128::from(span.bytes) <= position { continue; }
-            if span.indexed { return Some(Probe::Conflict); }
-            matched = true;
-        }
-        if !matched { return Some(Probe::Clear); }
-        let (base, offset) = match root {
-            WriteRoot::Static => (Base::Static(u64::try_from(position).ok()?), 0),
-            WriteRoot::Entry(reg) => (Base::Entry(reg), i64::try_from(position).ok()?),
-        };
-        Some(Probe::One(base, offset, Default::default()))
+    pub(super) fn coordinate(&self, call: &Block, base: Base, offset: i64, work: &mut Work) -> Option<Probe> {
+        self.probe(call, base, offset, None, work)
     }
 
-    pub(super) fn coordinate(&self, call: &Block, base: Base, offset: i64, work: &mut Work) -> Option<Probe> {
-        let callee = call.callee?;
-        let mut probe = if let Base::Static(address) = base {
-            if !self.bodies.contains_key(&callee) || !Span::scalar(offset, self.width.bits()).fits(address, self.width) {
-                return Some(Probe::Conflict);
-            }
-            self.coordinate_at(callee, WriteRoot::Static, i128::from(address) + i128::from(offset), None, work)?
-        } else { Probe::Clear };
-        for &(reg, arg) in &call.arguments {
-            let (field, bound) = match (base, arg.base) {
-                (Base::Static(address), Base::Static(other)) =>
-                    (i128::from(address) + i128::from(offset) - i128::from(other), Some(other)),
-                (a, b) if a == b => (i128::from(offset) - i128::from(arg.offset), None),
-                _ => continue,
-            };
-            match self.coordinate_at(callee, WriteRoot::Entry(reg), field, bound, work)? {
-                Probe::Clear => {}
-                Probe::One(base, field, _) if matches!(probe, Probe::Clear) => {
-                    probe = Probe::One(base, field, arg.conditions.into());
+    // Enumerate effects, not actuals: an absent binding must never hide
+    // a write. A returned alias already observes its own root in the body,
+    // but every competing root still has to be checked on that edge.
+    fn probe(&self, call: &Block, base: Base, offset: i64, own: Option<WriteRoot>, work: &mut Work) -> Option<Probe> {
+        if call.indirect_call { return Some(Probe::Conflict); }
+        let Some(callee) = call.callee else { return Some(Probe::Clear) };
+        if !self.bodies.contains_key(&callee) { return Some(Probe::Conflict); }
+        let mut demand = Span::scalar(offset, self.width.bits());
+        if let Base::Static(address) = base {
+            if !demand.fits(address, self.width) { return Some(Probe::Conflict); }
+            demand.start += i128::from(address);
+        }
+        let mut probe = Probe::Clear;
+        for (&(owner, root), writes) in self.writes.range((callee, WriteRoot::Unknown)..) {
+            if owner != callee { break; }
+            if Some(root) == own { continue; }
+            let (coordinate, field, conditions, bound) = match root {
+                // Return replay checks opaque events in program order,
+                // stopping at the first definition. Only competing *bound*
+                // coordinates need the caller's alias projection. A probe
+                // for preservation (own == None) must check every effect.
+                WriteRoot::Unknown if own.is_some() => continue,
+                WriteRoot::Unknown => return Some(Probe::Conflict),
+                WriteRoot::Static => {
+                    if !matches!(base, Base::Static(_)) { continue; }
+                    (Base::Static(demand.start as u64), 0, Default::default(), None)
                 }
-                Probe::Conflict | Probe::One(..) => return Some(Probe::Conflict),
+                WriteRoot::Entry(reg) => {
+                    let Some(arg) = call.argument(reg) else { return Some(Probe::Conflict) };
+                    let (origin, bound) = match (base, arg.base) {
+                        (Base::Static(_), Base::Static(other)) => (i128::from(other), Some(other)),
+                        (a, b) if a == b => (i128::from(arg.offset), None),
+                        (_, Base::Load(_) | Base::Result(..)) => return Some(Probe::Conflict),
+                        _ => continue,
+                    };
+                    if arg.index.stride != 0 { return Some(Probe::Conflict); }
+                    (Base::Entry(reg), native(demand.start - origin, self.width), arg.conditions.into(), bound)
+                }
+            };
+            let Some(writes) = writes else { return Some(Probe::Conflict) };
+            work.charge(writes.len())?;
+            let relative = if root == WriteRoot::Static { demand } else { Span::scalar(field, self.width.bits()) };
+            let mut matched = false;
+            for span in writes {
+                if bound.is_some_and(|address| !span.fits(address, self.width)) { return Some(Probe::Conflict); }
+                if !span.overlaps(relative, self.width) { continue; }
+                if span.indexed || !matches!(probe, Probe::Clear) { return Some(Probe::Conflict); }
+                matched = true;
             }
+            if matched { probe = Probe::One(coordinate, field, conditions); }
         }
         Some(probe)
     }
 
     pub(super) fn alias_conflict(&self, call: &Block, base: Base, field: i64, work: &mut Work) -> Option<bool> {
-        let callee = call.callee?;
+        // The returned root itself is replayed by the caller of this probe.
         let (own, actual, offset) = match base {
             Base::Entry(reg) => {
-                let Some(arg) = call.argument(reg) else { return Some(false) };
-                let Some(offset) = arg.offset.checked_add(field) else { return Some(true) };
+                let Some(arg) = call.argument(reg) else { return Some(true) };
+                if arg.index.stride != 0 { return Some(true); }
+                let offset = native(i128::from(arg.offset) + i128::from(field), self.width);
                 (WriteRoot::Entry(reg), arg.base, offset)
             }
             Base::Static(_) => (WriteRoot::Static, base, field),
             Base::Load(_) | Base::Result(..) => return Some(false),
         };
-        if own != WriteRoot::Static && let Base::Static(address) = actual {
-            if !self.bodies.contains_key(&callee) || !Span::scalar(offset, self.width.bits()).fits(address, self.width) {
-                return Some(true);
-            }
-            if !matches!(self.coordinate_at(callee, WriteRoot::Static, i128::from(address) + i128::from(offset), None, work)?, Probe::Clear) {
-                return Some(true);
-            }
-        }
-        for &(reg, arg) in &call.arguments {
-            if own == WriteRoot::Entry(reg) { continue; }
-            let (other_field, bound) = match (actual, arg.base) {
-                (Base::Static(address), Base::Static(other)) =>
-                    (i128::from(address) + i128::from(offset) - i128::from(other), Some(other)),
-                (a, b) if a == b => (i128::from(offset) - i128::from(arg.offset), None),
-                _ => continue,
-            };
-            if !matches!(self.coordinate_at(callee, WriteRoot::Entry(reg), other_field, bound, work)?, Probe::Clear) {
-                return Some(true);
-            }
-        }
-        Some(false)
+        Some(!matches!(self.probe(call, actual, offset, Some(own), work)?, Probe::Clear))
     }
 
     pub(super) fn call_write(&self, mut d: Demand, block: BlockId, offset: i64, work: &mut Work) -> Option<bool> {
         let call = &self.bodies[&d.owner].0.blocks[block.0 as usize];
-        let Some(callee) = call.callee else { return Some(false) };
+        if call.callee.is_none() && !call.indirect_call { return Some(false); }
         // A cursor names several possible observations; a setter affecting
         // even one cannot be replayed as a scalar update to the family.
         let index = d.value.index;
         if index.stride != 0 {
             for i in 0..=index.last {
                 work.charge(1)?;
-                let field = offset.checked_add(i64::from(i) * i64::from(index.stride))?;
+                let field = native(i128::from(offset) + i128::from(i) * i128::from(index.stride), self.width);
                 if !matches!(self.coordinate(call, d.value.base, field, work)?, Probe::Clear) {
                     work.stop(d, At::end(block), Blocker::InterveningCallClobber)?;
                     return Some(true);
@@ -357,6 +350,7 @@ impl World<'_, '_, '_> {
             Probe::One(base, field, conditions) => (base, field, conditions),
         };
         d.proof.include(conditions);
+        let callee = call.callee?;
         let row = self.bodies[&callee].1;
         // A setter before a backedge may have received another dynamic
         // instance of the captured argument. Check before rebinding it.
@@ -382,12 +376,4 @@ impl World<'_, '_, '_> {
         }
         Some(())
     }
-}
-
-/// Indexed accesses are weak even if their base is the same SSA value.
-/// No implicit next/previous-element alias for scalar or bounded callbacks.
-pub(super) fn matches_index(read: Path, offset: i64, write: Path, displacement: i64) -> bool {
-    let read = Element { offset, index: read.index, cursor: false };
-    let write = Element { offset: displacement, index: write.index, cursor: false };
-    read.intersects(write)
 }

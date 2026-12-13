@@ -523,6 +523,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
     let request = Request { observation, require_reachable };
     request.validate()?;
     input.run(|bound_image, target, mut settings, format| {
+        let target = target.ok_or("provide a function with --symbol NAME or --entry HEX")?;
         settings.limits = limits;
         let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_bound(path, Some(bound_image.image), None)).transpose()?;
         let overlay = overlay_path.as_deref().map(Path::new).map(Overlay::read).transpose()?;

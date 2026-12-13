@@ -10,6 +10,12 @@ impl World<'_, '_, '_> {
         let body = self.bodies[&owner].0;
         let parent = stamp.object.base;
         let Base::Result(def, _) = payload else { return Some(false) };
+        // The publication is itself a write, not part of either open
+        // interval checked by the prefix and suffix walks.
+        if self.overlap(field, 0, self.width.bits())
+            || (payload == parent && self.overlap(field, displacement, self.width.bits())) {
+            return Some(false);
+        }
         if !self.ordered(owner, At::end(def), put.at, work)? { return Some(false); }
         let mut at = put.at;
         loop {
@@ -21,14 +27,14 @@ impl World<'_, '_, '_> {
                 let Some(addr) = write.address else { return Some(false) };
                 if addr.base != parent { continue; }
                 if addr.index.stride != 0 { return Some(false); }
-                if overlap(addr.offset, write.access.width.bits(), 0, self.width.bits()) {
+                if self.overlap(0, addr.offset, write.access.width.bits()) {
                     if (At { index: write.index, ..at }) != stamp.writer.at { return Some(false); }
                     return self.clean_suffix(put, [(parent, 0), (parent, field), (payload, displacement)], work);
                 }
             }
             let [prev] = block.predecessors.as_slice() else { return Some(false) };
             let prev_block = &body.blocks[prev.0 as usize];
-            if prev_block.callee.is_some() && !matches!(self.coordinate(prev_block, parent, 0, work)?, Probe::Clear) {
+            if !matches!(self.coordinate(prev_block, parent, 0, work)?, Probe::Clear) {
                 return Some(false);
             }
             at = At::end(*prev);
@@ -44,19 +50,16 @@ impl World<'_, '_, '_> {
             if !seen.insert(id) { continue; }
             let block = &body.blocks[id.0 as usize];
             work.charge(1 + block.stores.len() + block.predecessors.len())?;
-            if block.clobber.is_some() || block.indirect_call { continue; }
-            if let Some(callee) = block.callee {
-                if !self.bodies.contains_key(&callee) { continue; }
-                for (root, offset) in cells {
-                    if !matches!(self.coordinate(block, root, offset, work)?, Probe::Clear) { continue 'path; }
-                }
+            if block.clobber.is_some() { continue; }
+            for (root, offset) in cells {
+                if !matches!(self.coordinate(block, root, offset, work)?, Probe::Clear) { continue 'path; }
             }
             for store in block.stores.iter().rev() {
                 if id == put.at.block && store.index == put.at.index { return Some(true); }
                 if body.disjoint_local(store, parent) && body.disjoint_local(store, payload) { continue; }
                 let Some(addr) = store.address else { continue 'path };
                 if cells.iter().any(|&(root, offset)| addr.base == root && (addr.index.stride != 0
-                    || overlap(offset, self.width.bits(), addr.offset, store.access.width.bits()))) { continue 'path; }
+                    || self.overlap(offset, addr.offset, store.access.width.bits()))) { continue 'path; }
             }
             pending.extend(block.predecessors.iter().copied());
         }

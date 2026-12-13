@@ -59,17 +59,16 @@ impl Input {
     }
 
     pub(super) fn run<T>(mut self,
-        f: impl FnOnce(&BoundImage<'_, '_>, &str, BoundOptions, TextFormat) -> Result<T, String>,
+        f: impl FnOnce(&BoundImage<'_, '_>, Option<&str>, BoundOptions, TextFormat) -> Result<T, String>,
     ) -> Result<T, String> {
         if self.checkout.is_some() && !self.real { return Err("--checkout requires --real".into()); }
         if self.real {
             let path = gba_image::checkout(self.checkout.map(Into::into))?;
             self.image.take("--real", &mut [path.into_os_string().into_string().map_err(|_| "non-UTF-8 image path")?].into_iter())?;
         }
-        let target = self.target.ok_or("provide a function with --symbol NAME or --entry HEX")?;
         let (image, source) = self.image.load_for_project(self.project.is_some())?;
         with_image(&image.ok_or(INPUT)?, source, self.project.as_deref().map(Path::new),
-            |bound| f(bound, &target, self.settings, self.format))
+            |bound| f(bound, self.target.as_deref(), self.settings, self.format))
     }
 }
 

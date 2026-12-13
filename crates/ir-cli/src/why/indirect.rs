@@ -17,6 +17,7 @@ fn premise(reason: Blocker) -> &'static str {
         Blocker::UnresolvedParentIdentity => "Identify the parent and a publication to this exact field.",
         Blocker::UnmatchedContainerPublication => "Match an insertion to this owner, field and element layout.",
         Blocker::MutableRegistrationLookup => "Link this lookup to a publication through the same registration cell.",
+        Blocker::CallbackSlotOverwrite => "Establish the callback word after the overlapping store to the registered descriptor.",
         Blocker::UnvalidatedTablePrefix => "Validate every table word through the requested slot.",
         Blocker::ExternalBoundary => "Supply an admitted in-image definition or target at the boundary.",
         Blocker::BudgetExhausted => "Complete the bounded derivation without dropping alternatives.",

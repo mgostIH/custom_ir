@@ -16,7 +16,7 @@ pub enum Blocker {
     MissingCallerBinding, IncompatibleBranchAlternatives, LoopCarriedSummary,
     InterveningCallClobber, UnresolvedParentIdentity, UnmatchedContainerPublication,
     MutableRegistrationLookup, UnvalidatedTablePrefix, ExternalBoundary, BudgetExhausted,
-    PartialStackOverwrite,
+    PartialStackOverwrite, CallbackSlotOverwrite,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -263,10 +263,6 @@ impl Stack {
 
     fn private(&self, abi: &Abi<'_>, at: At, region: Interval) -> Result<(), Blocker> {
         if self.outgoing[at.block.0 as usize].intersects(region) { return Err(Blocker::StackEscapeVeto); }
-        self.bounded(abi, at, region)
-    }
-
-    fn bounded(&self, abi: &Abi<'_>, at: At, region: Interval) -> Result<(), Blocker> {
         if at.index >= self.exposed[at.block.0 as usize] { return Err(Blocker::UnknownStackExtent); }
         Self::frame_region(abi, region).then_some(()).ok_or(Blocker::UnknownStackExtent)
     }
@@ -422,7 +418,7 @@ impl Slice<'_, '_> {
             (Op::ReadMem(access), [address]) => {
                 if access.endian != Endian::Little || access.width != width { return None; }
                 if let Some(stack) = self.stack && let Some(region) = stack.interval(t, address, width) {
-                    if let Err(reason) = stack.bounded(t.abi, at, region) {
+                    if let Err(reason) = stack.private(t.abi, at, region) {
                         self.loss = Some((reason, at));
                         return None;
                     }
