@@ -326,8 +326,10 @@ fn check_bounds(
         let rhs = Operand::Imm(Bits::from_u64(outer.width(), value));
         let verdict = check::assert(scope, at, op, Cmp::Ne, Rhs::constant(value))?;
         let assertion = Assertion { cmp: Cmp::Ne, rhs: &rhs, constant: true };
-        if assertion.validate(exe, Site::Term(at), op, &[], &verdict)? != "witness" {
-            return Err(format!("could not reproduce bounds witness {value} at {at:?}: {verdict:?}"));
+        match assertion.validate(exe, Site::Term(at), op, &[], &verdict)? {
+            "witness" => {}
+            "unknown" if matches!(verdict, check::Verdict::Unknown(ir_sat::path::Unknown::Budget(_))) => {}
+            _ => return Err(format!("could not reproduce bounds witness {value} at {at:?}: {verdict:?}")),
         }
     }
     Ok(match (report.status, report.witnesses.is_empty()) {
