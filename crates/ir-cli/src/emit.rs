@@ -1,6 +1,6 @@
 //! IR-only output consumes the selected view, not whole-module type inference.
 use ir_analysis::view::PreparedModule;
-use ir_core::provenance::Address;
+use ir_core::{ast::{BlockId, Function, Term}, provenance::{Address, Provenance, Site}};
 use ir_report::dossier::Supplements;
 use std::{io::Write, path::Path};
 
@@ -45,8 +45,22 @@ pub(crate) fn without_analysis(out: &mut impl Write, prepared: &PreparedModule<'
     }
 }
 
+pub(crate) fn call_sites(out: &mut impl Write, body: &Function, provenance: &Provenance) -> std::io::Result<()> {
+    for (i, block) in body.blocks.iter().enumerate() {
+        if matches!(block.term, Term::Call { .. })
+            && let Some(at) = provenance.get(&Site::Term(BlockId(i as u32))).and_then(|b| b.last())
+        {
+            writeln!(out, "// call-site bb{i} {:#x}", at.address.pc)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn export(path: &Path, root: Address, prepared: &PreparedModule<'_>) -> Result<(), String> {
     let body = prepared.functions.get(&root).ok_or_else(|| format!("root {root:?} has no lifted body"))?;
     let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
+    if let Some(source) = prepared.provenance.get(&root) {
+        call_sites(&mut out, body, source).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     write!(out, "{body}").and_then(|()| out.flush()).map_err(|e| format!("{}: {e}", path.display()))
 }

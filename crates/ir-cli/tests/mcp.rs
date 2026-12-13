@@ -1318,6 +1318,31 @@ fn slice_and_specialize_match_cli_without_reopening_the_image() {
             "include_initial_data":true,"assume_default_mxcsr":true,"verbose":format == "pseudo"}), false);
         assert_tool_bytes(&tool, &cli);
     }
+    for format in ["ir", "pseudo", "ir-json"] {
+        let mut flags = vec!["inspect","--elf",elf,"--function","inline_decode","--specialize","rsp=0x7fff0000fff8",
+            "--closed-image","--saturate","--format",format];
+        if format == "pseudo" { flags.push("--smt-prune"); }
+        let cli = cli_output(&flags);
+        let tool = mcp.tool("specialize_function", json!({"target":"inline_decode","regs":{"rsp":"0x7fff0000fff8"},
+            "closed_image":true,"saturate":true,"smt_prune":format=="pseudo","format":format}), false);
+        assert_tool_bytes(&tool, &cli);
+        if format == "ir" {
+            let path = dir.join("residual.ir");
+            fs::write(&path, &cli).expect("residual IR");
+            assert!(cli.contains("summarized_calls=1") && cli.contains("call 0:bv32"), "{cli}");
+            for output_format in ["json", "text"] {
+                let eval = cli_output(&["eval","--elf",elf,"--entry","inline_decode","--ir",path_text(&path),
+                    "--input","0=0","--format",output_format]);
+                let replay = mcp.tool("eval_ir", json!({"entry":"inline_decode","ir":cli,"inputs":{"0":0},"format":output_format}), false);
+                assert_tool_bytes(&replay, &eval);
+                if output_format == "json" {
+                    let result: Value = serde_json::from_str(&eval).expect("replay");
+                    assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
+                    assert_eq!(result["final_regs"]["rax"], "0x7");
+                }
+            }
+        }
+    }
     for (flag, reason) in [("strict_flat_memory", "strict flat memory"), ("full_memory", "non-normal memory contract")] {
         let mut args = json!({"target":"masked_result","direction":"backward","seed":"reg:rax","format":"text"});
         args[flag] = json!(true);
@@ -1392,8 +1417,8 @@ fn inline_opt_and_eval_match_cli_before_and_after_pruning() {
         }
     }
     for format in ["ir", "pseudo", "ir-json"] {
-        let cli = cli_output(&["opt",path_text(&source),"--simplify","--cse","--saturate","--smt-prune","--validate","--format",format]);
-        let tool = mcp.tool("opt_ir", json!({"ir":MBA,"simplify":true,"cse":true,"saturate":true,
+        let cli = cli_output(&["opt",path_text(&source),"--specialize","--simplify","--cse","--saturate","--smt-prune","--validate","--format",format]);
+        let tool = mcp.tool("opt_ir", json!({"ir":MBA,"specialize":true,"simplify":true,"cse":true,"saturate":true,
             "smt_prune":true,"validate":true,"format":format}), false);
         assert_tool_bytes(&tool, &cli);
         assert!(cli.contains("fixed_point") || cli.contains("budget_exhausted"), "{cli}");
@@ -1481,6 +1506,9 @@ fn analysis_tools_reject_unsafe_request_shapes_and_unbound_images() {
     rejected("eval_ir", json!({"ir":MBA,"buffers":buffers}));
     rejected("eval_ir", json!({"ir":MBA,"inspect_mem":vec!["r0:1"; 9]}));
     rejected("specialize_function", json!({"target":"masked_result","regs":regs}));
+    rejected("specialize_function", json!({"target":"masked_result","regs":{"rdi":1},"smt_prune":true,"format":"ir"}));
+    rejected("eval_ir", json!({"ir":MBA,"entry":"masked_result"}));
+    rejected("eval_ir", json!({"ir":MBA,"inputs":{"0":0}}));
     for seed in ["", "\u{0085}", &"a".repeat(1025)] {
         rejected("slice_function", json!({"target":"masked_result","direction":"forward","seed":seed}));
     }

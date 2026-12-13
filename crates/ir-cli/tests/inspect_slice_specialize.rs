@@ -119,6 +119,42 @@ fn write_manifest(scratch: &Scratch, path: &std::path::Path, isa: &str, abi: &st
 }
 
 #[test]
+fn closed_image_preserves_dynamic_byte_alias_and_store_fault() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("alias")?;
+    // Store a word through the bound pointer, then a byte through a dynamic
+    // pointer, and read the word. The two pointers can overlap.
+    let image = synthetic_elf(&scratch, &[0xc7,0x07,0x44,0x33,0x22,0x11,0xc6,0x06,0xaa,0x8b,0x07,0xc3], &[])?;
+    let path = image.to_str().ok_or("ELF path")?;
+    let ir = scratch.0.join("residual.ir");
+    let specialize = ["inspect","--elf",path,"--entry","401370","--format","ir",
+        "--specialize","rdi=0x700000000000","--closed-image","--saturate"];
+    let residual = stdout(&specialize);
+    assert_eq!(residual, stdout(&specialize));
+    fs::write(&ir, residual)?;
+    for (reg, expected) in [("rsi=0x700000000001", Some("0x1122aa44")), ("rsi=0x700000000004", None)] {
+        let args = ["eval","--elf",path,"--entry","0x401370","--reg",reg,"--buf","rdi=4","--format","json"];
+        let original: Value = serde_json::from_slice(&stdout(&args))?;
+        let replay: Vec<_> = args.into_iter().chain(["--ir",ir.to_str().ok_or("IR path")?]).collect();
+        let result: Value = serde_json::from_slice(&stdout(&replay))?;
+        assert_eq!(original["buffers"], result["buffers"]);
+        assert_eq!(original["verdict"]["kind"], result["verdict"]["kind"]);
+        if let Some(value) = expected {
+            assert_eq!(result["verdict"]["kind"], "Returned");
+            assert_eq!(result["final_regs"]["rax"], value);
+        } else {
+            assert_eq!(result["verdict"]["kind"], "UnmappedWrite");
+            assert_eq!(result["verdict"]["address"], 0x700000000004u64);
+            assert_eq!(result["buffers"]["rdi"]["preview"]["hex"], "44332211");
+        }
+    }
+    write_manifest(&scratch, &image, "x86", "sysv", serde_json::json!([{"kind":"mmio","start":4096,"end":4100}]))?;
+    let project: Vec<_> = specialize.into_iter().chain(["--project",scratch.0.to_str().ok_or("project path")?]).collect();
+    let result = invoke(&project);
+    assert!(!result.status.success() && result.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
 fn project_mmio_retains_prior_fifo_read() -> Result<(), Box<dyn std::error::Error>> {
     let scratch = fixture("fifo")?;
     let path = synthetic_elf(&scratch, &[0x8b, 0x07, 0x8b, 0x07, 0xc3], &[])?;

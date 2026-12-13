@@ -1,17 +1,22 @@
 //! Bounded executable specialization of verified L1. The input function is the
 //! general program, not a proof slice. Residual paths execute the same events.
-use std::collections::{BTreeMap, HashMap};
+use std::{collections::{BTreeMap, HashMap}, sync::Arc};
 
 use ir_core::{
     MemoryContract,
     ast::*,
     memory::RegisterEffect,
-    provenance::{Provenance, Site},
+    provenance::{Address, Provenance, Site},
     verify::verify,
 };
 use ir_eval::pure::eval_pure;
 
 use crate::ReadOnlyImage;
+
+mod control;
+mod facts;
+mod leaf;
+use facts::State;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -27,7 +32,7 @@ pub struct Budget {
 
 impl Default for Budget {
     fn default() -> Self {
-        Self { max_blocks: 256, max_ops: 16_384, max_visits_per_block: 32, max_steps: 65_536 }
+        Self { max_blocks: 512, max_ops: 16_384, max_visits_per_block: 64, max_steps: 524_288 }
     }
 }
 
@@ -38,6 +43,10 @@ pub struct Stats {
     pub folded_branches: usize,
     pub folded_reads: usize,
     pub folded_targets: usize,
+    pub memo_hits: usize,
+    pub widened: usize,
+    pub split_edges: usize,
+    pub summarized_calls: usize,
     pub budget_hit: bool,
 }
 
@@ -59,6 +68,35 @@ pub fn specialize(
     f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'_>,
     memory: MemoryContract, budget: Budget,
 ) -> Result<Residual, String> {
+    specialize_impl(f, source, bindings, image, memory, budget, None)
+}
+
+/// Exact installed machine body and the call site's architectural resume point.
+/// A normal exit must be a machine jump to this point; not an ABI prediction.
+pub struct Leaf {
+    pub function: Arc<Function>,
+    pub resume: Address,
+}
+
+pub type ResolveLeaf<'a> = dyn FnMut(BlockId, Address) -> Option<Leaf> + 'a;
+
+/// Additional closed-image premises: ordinary accesses use flat, unaliased
+/// byte RAM; input events do not change memory; each resolved call executes
+/// exactly the supplied verified body (no interposition or implicit effects).
+/// Only concrete, fully covered store bytes are forwarded. The address can be
+/// copied arbitrarily: every write through any unknown alias kills all facts.
+/// Unresolved calls always clobber. Calls and memory events stay in the IR.
+pub fn specialize_closed(
+    f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'_>,
+    budget: Budget, resolve: &mut ResolveLeaf<'_>,
+) -> Result<Residual, String> {
+    specialize_impl(f, source, bindings, image, MemoryContract::Normal, budget, Some(resolve))
+}
+
+fn specialize_impl(
+    f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'_>,
+    memory: MemoryContract, budget: Budget, resolve: Option<&mut ResolveLeaf<'_>>,
+) -> Result<Residual, String> {
     verify(f)?;
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
         if let Op::ReadReg(reg, width) | Op::WriteReg(reg, width) = inst.op
@@ -75,10 +113,11 @@ pub fn specialize(
     };
     let Some(live) = live_ins(f, &mut steps) else { return Ok(unchanged()) };
     let mut builder = Builder {
-        input: f, source, image, memory, budget, steps, live,
+        input: f, source, image, memory, budget, steps,
         params: HashMap::with_capacity(f.params.len()),
         blocks: Vec::new(), provenance: Provenance::new(), pending: Vec::new(),
-        general: vec![None; f.blocks.len()], visits: vec![0; f.blocks.len()],
+        general: vec![None; f.blocks.len()], variants: (0..f.blocks.len()).map(|_| Vec::new()).collect(),
+        selectors: f.blocks.iter().zip(&live).map(|(b, uses)| control::selectors(b, uses)).collect(), live, resolve,
         stats: Stats::default(), ops: 0, next: 0, scratch: Vec::new(),
     };
     let mut params = Vec::with_capacity(f.params.len());
@@ -87,7 +126,8 @@ pub fn specialize(
         builder.params.insert(param.id, Operand::Value(output.id));
         params.push(output);
     }
-    let entry = builder.admit(BlockId(0), Some(State { regs: bindings.clone(), bytes: !image.is_empty() }), Vec::new())?;
+    let initial = State { regs: bindings.clone(), image: !image.is_empty(), ..Default::default() };
+    let entry = builder.admit(BlockId(0), Some(initial), Vec::new(), 0)?;
     if entry.0 != 0 || builder.stats.budget_hit { return Ok(unchanged()); }
     while let Some(pending) = builder.pending.pop() { builder.emit(pending)?; }
     let (blocks, origins) = builder.blocks.into_iter().map(|(origin, block)| {
@@ -138,27 +178,36 @@ fn live_ins(f: &Function, steps: &mut usize) -> Option<Vec<BTreeMap<ValueId, Wid
             }
         }
     }
+    // Reserve room for explicit cross-block uses even on the general CFG.
+    for (i, predecessors) in pred.iter().enumerate() {
+        spend(steps, live[i].len().checked_mul(predecessors.len())?)?;
+    }
     Some(live)
 }
 
 fn spend(steps: &mut usize, work: usize) -> Option<()> {
-    *steps = steps.checked_sub(work)?;
+    let remaining = steps.checked_sub(work);
+    *steps = remaining.unwrap_or(0);
+    remaining?;
     Some(())
 }
 
-#[derive(Clone)]
-struct State {
-    regs: BTreeMap<RegId, Bits>,
-    bytes: bool,
+// Ordered by admission, never by hash iteration. Dynamic arguments are holes,
+// not residual SSA names; they still travel on every predecessor edge.
+struct Variant {
+    id: BlockId,
+    state: State,
+    incoming: Vec<Option<Bits>>,
+    forks: usize,
+    dynamic_branch: bool,
 }
 
 struct Pending {
     id: BlockId,
-    state: Option<State>,
-    incoming: Vec<Option<Bits>>,
+    variant: Option<usize>,
 }
 
-struct Builder<'a, 'i> {
+struct Builder<'a, 'i, 'r> {
     input: &'a Function,
     source: &'a Provenance,
     image: &'a ReadOnlyImage<'i>,
@@ -171,46 +220,95 @@ struct Builder<'a, 'i> {
     provenance: Provenance,
     pending: Vec<Pending>,
     general: Vec<Option<BlockId>>,
-    visits: Vec<usize>,
+    variants: Vec<Vec<Variant>>,
+    selectors: Vec<Vec<usize>>,
+    resolve: Option<&'a mut ResolveLeaf<'r>>,
     stats: Stats,
     ops: usize,
     next: u64,
     scratch: Vec<Bits>,
 }
 
-impl Builder<'_, '_> {
+impl Builder<'_, '_, '_> {
     fn binding(&mut self, width: Width) -> Result<Binding, String> {
         let id = ValueId(u32::try_from(self.next).map_err(|_| "residual has too many SSA definitions")?);
         self.next += 1;
         Ok(Binding { id, width })
     }
 
-    fn admit(&mut self, origin: BlockId, mut state: Option<State>, mut incoming: Vec<Option<Bits>>) -> Result<BlockId, String> {
+    fn admit(&mut self, origin: BlockId, state: Option<State>, mut incoming: Vec<Option<Bits>>, forks: usize) -> Result<BlockId, String> {
         let i = origin.0 as usize;
-        let ops = self.input.blocks[i].insts.len() + 1;
-        if let Some(s) = &state {
+        let block = &self.input.blocks[i];
+        let ops = block.insts.len() + 1;
+        let mut candidate = None;
+        if let Some(mut state) = state {
+            let variants = &self.variants[i];
+            let selectors = &self.selectors[i];
+            let cost = state.cost() + incoming.len();
+            let mut widen = None;
+            // Look up pending blocks too. In particular, a backedge can close
+            // a loop even when admitting another variant would exceed a cap.
+            for prior in variants {
+                if spend(&mut self.steps, 1 + incoming.len()).is_none() { break; }
+                if prior.incoming == incoming {
+                    if spend(&mut self.steps, cost).is_none() { break; }
+                    if prior.state == state {
+                        self.stats.memo_hits += 1;
+                        return Ok(prior.id);
+                    }
+                }
+                // Preserve selectors that resolved a branch (distinct switch
+                // states). If the test stayed dynamic, a changing selector
+                // can itself be the induction variable, as in i < input.
+                if forks > prior.forks && matches!(block.term, Term::BranchIf { .. })
+                    && (prior.dynamic_branch || selectors.iter().all(|&n| incoming[n] == prior.incoming[n]))
+                    && spend(&mut self.steps, cost).is_some()
+                    && prior.state.image == state.image && prior.state.ram == state.ram
+                {
+                    widen = Some(prior);
+                }
+            }
+            if let Some(prior) = widen {
+                for (value, old) in incoming.iter_mut().zip(&prior.incoming) {
+                    if value != old { *value = None; }
+                }
+                state.regs.retain(|r, v| prior.state.regs.get(r) == Some(v));
+                self.stats.widened += 1;
+                for prior in variants {
+                    if spend(&mut self.steps, cost).is_none() { break; }
+                    if prior.incoming == incoming && prior.state == state {
+                        self.stats.memo_hits += 1;
+                        return Ok(prior.id);
+                    }
+                }
+            }
+            let mut work = ops + cost + block.insts.iter().map(|inst| inst.args.len() + inst.results.len()).sum::<usize>()
+                + block.term.edges().map(|e| self.live[e.block.0 as usize].len()).sum::<usize>();
+            block.term.visit_operands(|_| work += 1);
             if self.stats.specialized_blocks >= self.budget.max_blocks
-                || self.visits[i] >= self.budget.max_visits_per_block
-                || ops > self.budget.max_ops - self.ops
-                || spend(&mut self.steps, ops.saturating_add(incoming.len()).saturating_add(s.regs.len())).is_none()
+                || variants.len() >= self.budget.max_visits_per_block
+                || ops > self.budget.max_ops - self.ops || spend(&mut self.steps, work).is_none()
             {
                 self.stats.budget_hit = true;
-                state = None;
-                incoming = Vec::new();
             } else {
                 self.stats.specialized_blocks += 1;
                 self.ops += ops;
-                self.visits[i] += 1;
+                candidate = Some(state);
             }
         }
-        if state.is_none() && let Some(id) = self.general[i] { return Ok(id); }
+        if candidate.is_none() && let Some(id) = self.general[i] { return Ok(id); }
         let id = BlockId(u32::try_from(self.blocks.len()).map_err(|_| "residual has too many blocks")?);
-        if state.is_none() {
+        let variant = if let Some(state) = candidate {
+            let n = self.variants[i].len();
+            self.variants[i].push(Variant { id, state, incoming, forks, dynamic_branch: false });
+            Some(n)
+        } else {
             self.stats.general_blocks += 1;
             self.general[i] = Some(id);
-        }
+            None
+        };
         self.blocks.push((origin, None));
-        self.pending.push(Pending { id, state, incoming });
+        self.pending.push(Pending { id, variant });
         Ok(id)
     }
 
@@ -221,26 +319,33 @@ impl Builder<'_, '_> {
         }
     }
 
-    fn edge(&mut self, edge: &mut Edge, vars: &HashMap<ValueId, Operand>, state: Option<State>) -> Result<(), String> {
+    fn edge(&mut self, edge: &mut Edge, vars: &HashMap<ValueId, Operand>, state: Option<State>, forks: usize) -> Result<(), String> {
         let origin = edge.block;
         edge.args.extend(self.live[origin.0 as usize].keys().map(|v| self.operand(&Operand::Value(*v), vars)));
         let incoming = if state.is_some() { edge.args.iter().map(|arg| imm(arg).cloned()).collect() } else { Vec::new() };
-        edge.block = self.admit(origin, state, incoming)?;
+        edge.block = self.admit(origin, state, incoming, forks)?;
         Ok(())
     }
 
     fn emit(&mut self, pending: Pending) -> Result<(), String> {
-        let Pending { id, mut state, incoming } = pending;
+        let Pending { id, variant } = pending;
         let origin = self.blocks[id.0 as usize].0;
         let input = self.input;
         let i = origin.0 as usize;
         let block = &input.blocks[i];
+        let variant = variant.map(|n| &self.variants[i][n]);
+        let mut state = variant.map(|v| v.state.clone());
+        let forks = variant.map_or(0, |v| v.forks);
+        let mut choices = control::Choices::default();
+        let track_choices = state.is_some() && self.ops < self.budget.max_ops
+            && block.term.edges().any(|e| !self.selectors[e.block.0 as usize].is_empty());
         let mut vars = HashMap::new();
         let mut params = Vec::with_capacity(block.params.len() + self.live[i].len());
         let live = std::mem::take(&mut self.live[i]);
         for (n, (key, width)) in block.params.iter().map(|b| (b.id, b.width)).chain(live.iter().map(|(&id, &w)| (id, w))).enumerate() {
             let param = self.binding(width)?;
-            let arg = incoming.get(n).and_then(|b| b.as_ref()).map_or(Operand::Value(param.id), |b| Operand::Imm(b.clone()));
+            let arg = pending.variant.and_then(|v| self.variants[i][v].incoming[n].as_ref())
+                .map_or(Operand::Value(param.id), |bits| Operand::Imm(bits.clone()));
             vars.insert(key, arg);
             params.push(param);
         }
@@ -252,24 +357,15 @@ impl Builder<'_, '_> {
             let mut replace = None;
             if let Some(s) = &mut state {
                 let op = &inst.op;
-                if self.memory.register_effect(op) == RegisterEffect::Clobber {
-                    s.regs.clear();
-                    s.bytes = false;
-                } else if let Op::ReadReg(reg, _) = op {
-                    replace = s.regs.get(reg).cloned();
-                } else if let Op::WriteReg(reg, _) = op {
-                    if let Some(value) = imm(&args[0]) { s.regs.insert(*reg, value.clone()); }
-                    else { s.regs.remove(reg); }
-                } else if let Op::ReadMem(access) = op {
-                    if s.bytes {
-                        replace = imm(&args[0]).and_then(|addr| self.image.read(addr.low_u64(), *access));
-                        self.stats.folded_reads += usize::from(replace.is_some());
-                    }
-                } else if let Op::WriteMem(access) = op {
-                    s.bytes &= imm(&args[0]).is_some_and(|addr| disjoint_store(self.image, addr, *access));
-                } else if matches!(op, Op::ReadInput(..)) {
-                    s.bytes = false;
-                } else if op.is_total_pure() {
+                if !op.is_total_pure() {
+                    let mut inputs = [None; 2];
+                    for (dst, arg) in inputs.iter_mut().zip(&args) { *dst = imm(arg); }
+                    replace = s.event(op, &inputs, self.image, self.memory, self.resolve.is_some());
+                    self.stats.folded_reads += usize::from(matches!(op, Op::ReadMem(_)) && replace.is_some());
+                } else if matches!(op, Op::Select) && let Some(test) = imm(&args[0]) {
+                    vars.insert(inst.results[0].id, args[if test.low_u64() == 0 { 2 } else { 1 }].clone());
+                    continue;
+                } else {
                     // L1 total pure operations have at most three operands.
                     let mut concrete = [None; 3];
                     if args.len() <= concrete.len() && args.iter().zip(&mut concrete).all(|(arg, out)| {
@@ -293,7 +389,9 @@ impl Builder<'_, '_> {
             if let Some(bundle) = self.source.get(&Site::Inst(origin, point)) {
                 self.provenance.insert(Site::Inst(id, insts.len()), bundle.clone());
             }
-            insts.push(Inst { results, op: inst.op.clone(), args });
+            let output = Inst { results, op: inst.op.clone(), args };
+            if track_choices && replace.is_none() { choices.record(&output, &mut self.scratch)?; }
+            insts.push(output);
         }
         let mut term = block.term.clone();
         term.visit_operands_mut(|arg| {
@@ -306,21 +404,50 @@ impl Builder<'_, '_> {
             self.stats.folded_branches += 1;
             term = Term::Jump(if taken { yes } else { no });
         }
-        if let Term::Call { target, .. } | Term::IndirectJump { target, .. } = &term {
-            if matches!(&block.term, Term::Call { target: Operand::Value(_), .. } | Term::IndirectJump { target: Operand::Value(_), .. })
-                && matches!(target, Operand::Imm(_))
+        if matches!(term, Term::BranchIf { .. }) && let Some(n) = pending.variant {
+            self.variants[i][n].dynamic_branch = true;
+        }
+        if let Term::Call { target, .. } | Term::IndirectJump { target, .. } = &term
+            && matches!(&block.term, Term::Call { target: Operand::Value(_), .. } | Term::IndirectJump { target: Operand::Value(_), .. })
+            && matches!(target, Operand::Imm(_))
+        {
+            self.stats.folded_targets += 1;
+        }
+        if let Term::Call { context, target, .. } = &term && let Some(s) = &mut state {
+            let before = std::mem::take(s);
+            if let (Some(resolve), Some(context), Some(target)) = (&mut self.resolve, imm(context), imm(target))
+                && let Some(leaf) = resolve(origin, Address { context: ContextId(context.low_u64() as u32), pc: target.low_u64() })
             {
-                self.stats.folded_targets += 1;
+                verify(&leaf.function)?;
+                if let Some(after) = leaf::transfer(&leaf, before, self.image, &mut self.steps) {
+                    *s = after;
+                    self.stats.summarized_calls += 1;
+                }
             }
-            if matches!(term, Term::Call { .. }) && let Some(s) = &mut state {
-                s.regs.clear();
-                s.bytes = false;
+        }
+        if track_choices && let Term::Jump(edge) = &mut term {
+            let dest = edge.block.0 as usize;
+            if spend(&mut self.steps, 1 + edge.args.len() + self.live[dest].len()).is_some()
+                && let Some((source, mut no)) = choices.split(edge, &self.selectors[dest])
+            {
+                let Term::Jump(mut yes) = term else { unreachable!() };
+                let cond = if source.width == Width::B1 { source.id } else {
+                    let test = self.binding(Width::B1)?;
+                    insts.push(Inst { results: vec![test], op: Op::Binary(Binary::Eq),
+                        args: vec![Operand::Value(source.id), Operand::Imm(Bits::from_u64(source.width, 0))] });
+                    self.ops += 1;
+                    std::mem::swap(&mut yes, &mut no);
+                    test.id
+                };
+                term = Term::BranchIf { cond: Operand::Value(cond), yes, no };
+                self.stats.split_edges += 1;
             }
         }
         {
+            let forks = forks + usize::from(matches!(term, Term::BranchIf { .. }));
             let mut edges = term.edges_mut().peekable();
             while let Some(edge) = edges.next() {
-                self.edge(edge, &vars, if edges.peek().is_some() { state.clone() } else { state.take() })?;
+                self.edge(edge, &vars, if edges.peek().is_some() { state.clone() } else { state.take() }, forks)?;
             }
         }
         if let Some(bundle) = self.source.get(&Site::Term(origin)) {
@@ -333,17 +460,6 @@ impl Builder<'_, '_> {
 
 fn imm(arg: &Operand) -> Option<&Bits> {
     if let Operand::Imm(bits) = arg { Some(bits) } else { None }
-}
-
-fn disjoint_store(image: &ReadOnlyImage<'_>, addr: &Bits, access: Access) -> bool {
-    let start = addr.low_u64();
-    let width = u64::from(access.width.bits() / 8);
-    if !start.is_multiple_of(width) || !start.is_multiple_of(u64::from(access.align)) { return false; }
-    let Some(last) = start.checked_add(width - 1) else { return false };
-    if addr.width().bits() < 64 && last >> addr.width().bits() != 0 { return false; }
-    let ranges = image.ranges();
-    let i = ranges.partition_point(|&(base, bytes)| base + (bytes.len() as u64 - 1) < start);
-    ranges.get(i).is_none_or(|&(base, _)| last < base)
 }
 
 #[cfg(test)]

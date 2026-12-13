@@ -65,6 +65,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
       --index may validate image identity but does not contribute dependencies
   --specialize REG=VAL          Bind an entry register to an unsigned decimal or hex value (repeatable)
                                 One canonical root; outputs verified residual L1 (text|ir|pseudo|ir-json)
+  --closed-image                ELF/PE specialization: flat byte RAM, nonmutating inputs and exact local calls
+  --saturate                    Apply algebraic saturation and cleanup to the specialized function
   --include-initial-data        ELF/PE specialization only: also assume the loader's initial writable bytes
   --summary-only                Brief evidence and per-function signature/effect headers, no L1
                                 blocks; requires --format brief; not with --slice-only
@@ -192,6 +194,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--verbose" => options.verbose = true,
             "--pseudo-strict" => options.pseudo_strict = true,
             "--smt-prune" => options.smt_prune = true,
+            "--closed-image" => options.specialize.closed_image = true,
+            "--saturate" => options.specialize.saturate = true,
             "--view" => {
                 let selected = match value()?.as_str() {
                     "canonical" => View::Canonical,
@@ -281,7 +285,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     let special = options.specialize.enabled();
     validate_analysis_formats(options.format, directional, &options.specialize, options.index.index_out.is_some(), options.pseudo_strict)?;
     if options.directional_or_specialized() && (options.export_ir.is_some() || !options.slices.is_empty()
-        || options.smt_prune || options.use_summaries || options.trace_path.is_some()
+        || directional && options.smt_prune || options.use_summaries || options.trace_path.is_some()
         || options.overlay.path.is_some() || options.overlay.allow_mismatch
         || directional && (options.emit_ir || options.verbose) || special && options.index_file.is_some())
     {
@@ -335,6 +339,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     let has_queries = !options.symbols.is_empty() || !options.entries.is_empty();
     let executable = matches!(source.as_deref(), Some("--elf" | "--pe"));
+    if options.specialize.closed_image && !executable {
+        return Err("--closed-image requires ELF or PE specialization".into());
+    }
     if options.specialize.include_initial_data && !executable {
         return Err("--include-initial-data requires ELF or PE specialization".into());
     }
@@ -449,6 +456,9 @@ pub(crate) fn validate_analysis_formats(format: Format, directional: bool, speci
 ) -> Result<(), String> {
     if specialize.include_initial_data && !specialize.enabled() {
         return Err("--include-initial-data requires --specialize".into());
+    }
+    if (specialize.closed_image || specialize.saturate) && !specialize.enabled() {
+        return Err("--closed-image and --saturate require --specialize".into());
     }
     if directional && specialize.enabled() {
         return Err("--slice-to/--slice-from and --specialize are mutually exclusive".into());

@@ -25,6 +25,8 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
   or: custom-ir eval --ir FILE.ir [--abi o32|aapcs|sysv|win64]
     [--arg NAME=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--inspect-mem REG[:LEN]]... [--max-steps N] [--format text|json]
+  or: custom-ir eval --ir FILE.ir (--elf|--pe) PATH --entry TARGET [--input ID=VALUE]... [common options]
+    Replay machine L1 with image mappings, stack, call-site provenance and explicit read_input values.
 
 For standalone IR, use name, %name or %N for SSA names or IDs, and N or pN for positions.
 Positions take precedence over bare SSA names. Registers use numeric IDs (N or rN), or
@@ -734,11 +736,12 @@ struct Allocator {
 }
 
 pub(super) fn single(image: &Image, index: Option<&mut WorkspaceSession>, opts: &SingleOptions) -> Result<Value, String> {
-    single_with_allocator(image, index, opts, Allocator::default(), None)
+    single_with_allocator(image, index, opts, Allocator::default(), None, None)
 }
 
 fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>, opts: &SingleOptions,
     allocator: Allocator, captured: Option<(&ir_index::trace::Snapshot, bool)>,
+    inline: Option<standalone_eval::ImageIr<'_>>,
 ) -> Result<Value, String> {
     if let Some(index) = &index { image.check_index(index.header())?; }
     let elf = cartridge_elf(image)?;
@@ -798,8 +801,17 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
     cfg.observed_regs.extend(concretize.iter().map(|reg| reg.id));
     let mut resolver = Resolver { guest: &guest, functions: BTreeMap::new(), analysis: BTreeMap::new(),
         captured_code: captured.map(|(snapshot, _)| snapshot.memory.as_slice()) };
-    let body = resolver.resolve(entry)?.ok_or_else(|| format!("no executable body at {}", Pc::from(entry)))?;
-    let run = sandbox::evaluate(&body.function, &body.provenance, entry, &cfg, &mut resolver)?;
+    let supplied = inline.is_some();
+    let body = if let Some(ir) = inline {
+        ir.prepare(&guest, entry, &mut cfg)?
+    } else {
+        resolver.resolve(entry)?.ok_or_else(|| format!("no executable body at {}", Pc::from(entry)))?
+    };
+    let run = if supplied {
+        sandbox::evaluate_inline(&body.function, &body.provenance, entry, &cfg, &mut resolver)?
+    } else {
+        sandbox::evaluate(&body.function, &body.provenance, entry, &cfg, &mut resolver)?
+    };
     let checked = concretize.map(|reg| smt(&guest, &body, entry, &cfg, reg, &mut resolver));
     let inputs = json!({"registers":registrations(&guest, &cfg.initial_regs), "buffers":cfg.buffers.iter().map(|(_, buffer)| {
         json!({"name":buffer.name, "size":buffer.size, "initial":preview(&buffer.initial_bytes, image_bytes::MAX_LENGTH),
@@ -809,6 +821,10 @@ fn single_with_allocator(image: &Image, mut index: Option<&mut WorkspaceSession>
     let mut result = json!({"image_sha1":image.digest(), "entry":Pc::from(entry), "inputs":inputs, "steps":run.steps,
         "verdict":guest.verdict(&run.verdict, captured.is_none() && !opts.include_initial_data), "final_regs":registrations(&guest, &run.state.registers), "buffers":buffers(&run),
         "inspected_memory":inspected, "contracts":contracts(&guest, &cfg, opts.include_initial_data), "smt_concretization":checked});
+    if supplied {
+        result["source"] = json!("image-backed-ir");
+        result["inputs"]["read_input"] = json!(cfg.inputs.iter().map(|(id, bits)| (id, bits_text(bits))).collect::<BTreeMap<_, _>>());
+    }
     // The stopping address is reported only when execution reached it.
     if run.verdict == Verdict::StoppedAtPc { result["stop_pc"] = json!(cfg.stop_at.map(Pc::from)); }
     Ok(result)
@@ -828,7 +844,7 @@ fn snapshot(image: &Image, index: Option<&mut WorkspaceSession>, trace: &ir_inde
         return Err("snapshot replay cannot map synthetic buffers or initial writable image data".into());
     }
     let capture = trace.snapshots.get(id).ok_or_else(|| format!("unknown trace snapshot id {id:?}"))?;
-    let mut result = single_with_allocator(image, index, opts, Allocator::default(), Some((capture, explicit_entry)))?;
+    let mut result = single_with_allocator(image, index, opts, Allocator::default(), Some((capture, explicit_entry)), None)?;
     result["snapshot_id"] = json!(id);
     result["provenance"] = json!(ir_index::trace::PROVENANCE);
     Ok(result)
@@ -1383,6 +1399,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let (mut index, mut write_overlay, mut json) = (None, None, false);
     let (mut snapshot_file, mut snapshot_id) = (None, None);
     let (mut ir, mut abi, mut ssa_args) = (None, None, BTreeMap::new());
+    let mut inputs = BTreeMap::new();
     let mut auto = false;
     let mut seen = BTreeSet::new();
     while let Some(flag) = args.next() {
@@ -1394,7 +1411,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         }
         if image.take(&flag, &mut args)? { continue; }
         let flag_text = flag.as_str();
-        if !matches!(flag_text, "--reg" | "--arg" | "--buf" | "--buf-hex" | "--inspect-mem") && !seen.insert(flag.clone()) {
+        if !matches!(flag_text, "--reg" | "--arg" | "--input" | "--buf" | "--buf-hex" | "--inspect-mem") && !seen.insert(flag.clone()) {
             return Err(format!("repeated {flag}"));
         }
         let mut value = || image_bytes::value(&flag, &mut args);
@@ -1407,6 +1424,12 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--eval-call-sites" => batch.target = Some(value()?),
             "--ir" => ir = Some(value()?),
             "--abi" => abi = Some(value()?),
+            "--input" => {
+                let pair = value()?;
+                let (id, raw) = pair.split_once('=').ok_or("--input expects ID=VALUE")?;
+                let id = id.parse::<u32>().map_err(|_| "--input expects a decimal input ID")?;
+                if inputs.insert(id, Literal::Text(raw.into())).is_some() { return Err(format!("duplicate input {id}")); }
+            }
             "--arg" => {
                 let pair = value()?;
                 let (name, value) = pair.split_once('=').ok_or("--arg expects NAME=VALUE")?;
@@ -1439,6 +1462,20 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
+    if let Some(path) = &ir && image.is_set() && seen.contains("--entry") {
+        if auto || !ssa_args.is_empty() || seen.iter().any(|flag| !matches!(flag.as_str(),
+            "--ir" | "--entry" | "--base" | "--max-steps" | "--format" | "--include-initial-data"))
+        {
+            return Err("image-backed --ir requires ordinary single-entry replay options".into());
+        }
+        let image = image.load()?.ok_or("image-backed --ir requires ELF or PE")?;
+        let data = ir_core::io::read_file(path.as_ref(), crate::standalone::MAX_INLINE_IR_BYTES)
+            .map_err(|e| e.to_string())?;
+        let text = std::str::from_utf8(&data).map_err(|e| e.to_string())?;
+        let result = standalone_eval::image_eval(&image, text, inputs, single)?;
+        return if json { write_json(out, &result) } else { write_text(out, &result).map_err(|e| e.to_string()) };
+    }
+    if !inputs.is_empty() { return Err("--input requires image-backed --ir and --entry".into()); }
     if let Some(path) = ir {
         if image.is_set() || seen.iter().any(|flag| !matches!(flag.as_str(), "--ir" | "--abi" | "--max-steps" | "--format")) {
             return Err("--ir cannot be combined with guest image or execution options".into());
@@ -1522,7 +1559,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     } else if call_sites {
         self::batch(&image, index.as_mut().expect("validated index option"), &batch)?
     } else {
-        single_with_allocator(&image, index.as_mut(), &single, allocator, None)?
+        single_with_allocator(&image, index.as_mut(), &single, allocator, None, None)?
     };
     if let Some((path, mut overlay)) = overlay
         && record_overlay(&mut overlay, &result)?

@@ -343,12 +343,14 @@ fn tools(writable: bool) -> Value {
         function_tool("specialize_function", "Specialize one canonical L1 root from the startup-bound image.",
             "target", json!({"regs": {"minProperties": 1, "type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal},
                 "format": ir_format, "include_initial_data": boolean, "verbose": boolean,
+                "closed_image": boolean, "saturate": boolean, "smt_prune": boolean,
                 "assume_default_mxcsr": boolean, "assume_aligned_loads": boolean}), &["regs"]),
         tool("opt_ir", "Optimize verified inline L1 IR without an image or disk access.",
-            json!({"ir": ir, "simplify": boolean, "cse": boolean, "saturate": boolean, "smt_prune": boolean, "validate": boolean,
+            json!({"ir": ir, "specialize": boolean, "simplify": boolean, "cse": boolean, "saturate": boolean, "smt_prune": boolean, "validate": boolean,
                 "format": ir_format}), &["ir"]),
-        tool("eval_ir", "Evaluate verified inline L1 IR in the standalone scratch-memory sandbox.",
+        tool("eval_ir", "Evaluate inline L1 in scratch memory, or with entry in the startup-bound ELF/PE sandbox.",
             json!({"ir": ir, "abi": abi_schema(), "args": regs, "regs": regs, "buffers": buffers,
+                "entry": literal, "inputs": regs, "include_initial_data": boolean,
                 "inspect_mem": inspections, "max_steps": count(eval::MAX_STEPS), "format": format}), &["ir"]),
         tool("learn_machine", "Learn a reset machine from the startup-bound image and a bounded inline contract; no bodies or paths.",
             json!({"contract": learn_schema(&literal, &regs), "assume_default_mxcsr": boolean,
@@ -542,6 +544,12 @@ struct Specialize {
     #[serde(default)]
     include_initial_data: bool,
     #[serde(default)]
+    closed_image: bool,
+    #[serde(default)]
+    saturate: bool,
+    #[serde(default)]
+    smt_prune: bool,
+    #[serde(default)]
     assume_default_mxcsr: bool,
     #[serde(default)]
     assume_aligned_loads: bool,
@@ -555,6 +563,8 @@ struct OptIr {
     ir: String,
     #[serde(default)]
     format: IrFormat,
+    #[serde(default)]
+    specialize: bool,
     #[serde(default)]
     simplify: bool,
     #[serde(default)]
@@ -611,14 +621,18 @@ fn inspect_options(name: &str, arguments: Value) -> Result<(String, InspectOptio
             (target, options)
         }
         "specialize_function" => {
-            let Specialize { target, regs, format, include_initial_data, assume_default_mxcsr, assume_aligned_loads, verbose } =
-                parse(arguments)?;
+            let Specialize { target, regs, format, include_initial_data, assume_default_mxcsr, assume_aligned_loads,
+                verbose, closed_image, saturate, smt_prune } = parse(arguments)?;
+            if smt_prune && !matches!(format, IrFormat::Pseudo) { return Err(invalid("smt_prune requires pseudo format")); }
             if !(1..=eval::MAX_REGS).contains(&regs.len()) {
                 return Err(invalid(format!("regs must have 1..={} bindings", eval::MAX_REGS)));
             }
             let mut options = InspectOptions::bound(format.into(), assume_default_mxcsr, assume_aligned_loads);
             options.verbose = verbose;
             options.specialize.include_initial_data = include_initial_data;
+            options.specialize.closed_image = closed_image;
+            options.specialize.saturate = saturate;
+            options.smt_prune = smt_prune;
             for (reg, literal) in regs {
                 let literal = literal.into_spelling();
                 selector(&reg)?;
@@ -1031,14 +1045,14 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             })
         }
         "opt_ir" => {
-            let OptIr { ir, format, simplify, cse, saturate, smt_prune, validate } = parse(arguments)?;
+            let OptIr { ir, format, specialize, simplify, cse, saturate, smt_prune, validate } = parse(arguments)?;
             let (function, _) = standalone::inline(&ir).map_err(invalid)?;
-            opt::optimize(function, opt::Passes { simplify, cse, saturate, smt_prune }, validate)
+            opt::optimize(function, opt::Passes { specialize, simplify, cse, saturate, smt_prune }, validate)
                 .and_then(|optimized| optimized.write(&mut out, format)).map(|_| ())
         }
         "eval_ir" => {
             let request: eval::standalone_eval::IrRequest = parse(arguments)?;
-            let (report, format) = request.run().map_err(invalid)?;
+            let (report, format) = request.run(image).map_err(invalid)?;
             if format == Format::Json { eval::write_json(&mut out, &report) }
             else { eval::write_text(&mut out, &report).map_err(|e| e.to_string()) }
         }

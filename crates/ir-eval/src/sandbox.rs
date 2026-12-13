@@ -779,7 +779,21 @@ pub fn evaluate_standalone<'a>(function: &Function, config: &'a SandboxConfig) -
     let machine = executable.start(&config.arguments)?;
     let abi = Abi::new(config)?;
     let state = prepare_state(config, None, abi)?;
-    run_prepared(machine, &Provenance::new(), config, abi, state, &mut NoCallees)
+    run_prepared(machine, &Provenance::new(), config, abi, state, &mut NoCallees, true)
+}
+
+/// Replay supplied L1 under the guest ABI, including normal call/return checks.
+/// Unlike trusted machine lifts, caller-selected widths, lanes and edge arity
+/// consume the same fuel as standalone inline IR.
+pub fn evaluate_inline<'a>(
+    function: &Function, provenance: &Provenance, entry: Address, config: &'a SandboxConfig,
+    resolver: &mut impl CalleeResolver,
+) -> Result<SandboxResult<'a>, String> {
+    let executable = Executable::new(function)?;
+    let machine = executable.start(&config.arguments)?;
+    let abi = Abi::new(config)?;
+    let state = prepare_state(config, Some(entry), abi)?;
+    run_prepared(machine, provenance, config, abi, state, resolver, true)
 }
 
 /// Evaluate with supplemental entry registers. `required_prepared` bindings
@@ -814,20 +828,22 @@ pub fn evaluate_with_registers<'a>(
         }
         state.registers.entry(reg).or_insert_with(|| bits.clone());
     }
-    let return_to = state.return_to.ok_or("missing guest return boundary")?;
-    check_return_provenance(provenance, return_to, config.addr_bits)?;
-    if config.captured_return.is_none() && resolver.resolve(return_to)?.is_some() {
-        return Err("sandbox return sentinel collides with resolvable code".into());
-    }
-    run_prepared(machine, provenance, config, abi, state, resolver)
+    run_prepared(machine, provenance, config, abi, state, resolver, false)
 }
 
 fn run_prepared<'a>(
     machine: crate::Machine<'_>, provenance: &Provenance, config: &'a SandboxConfig, abi: Abi,
-    state: SandboxState<'a>, resolver: &mut impl CalleeResolver,
+    state: SandboxState<'a>, resolver: &mut impl CalleeResolver, meter_ir: bool,
 ) -> Result<SandboxResult<'a>, String> {
     let return_to = state.return_to;
+    if let Some(boundary) = return_to {
+        check_return_provenance(provenance, boundary, config.addr_bits)?;
+        if config.captured_return.is_none() && resolver.resolve(boundary)?.is_some() {
+            return Err("sandbox return sentinel collides with resolvable code".into());
+        }
+    }
     let mut host = Host {
+        meter_ir,
         opaque_regs: config.callee_saved.iter()
             .filter(|(reg, _)| !state.registers.contains_key(reg))
             .map(|(&reg, &width)| (reg, Opaque { reg, width }))
@@ -857,6 +873,7 @@ fn run_prepared<'a>(
 }
 
 struct Host<'a> {
+    meter_ir: bool,
     state: SandboxState<'a>,
     config: &'a SandboxConfig,
     abi: Abi,
@@ -907,7 +924,6 @@ fn standalone_work(machine: &crate::Machine<'_>, site: Site) -> usize {
         Site::Term(block) => {
             let term = &machine.function.blocks[block.0 as usize].term;
             let edge_work = |edge: &Edge| edge.args.iter().map(operand).sum::<usize>();
-            // A call cannot run in the standalone sandbox.
             match term {
                 Term::Jump(edge) => edge_work(edge).max(1),
                 Term::BranchIf { cond, yes, no } => {
@@ -915,7 +931,8 @@ fn standalone_work(machine: &crate::Machine<'_>, site: Site) -> usize {
                     edge_work(edge).max(1)
                 }
                 Term::Return(values) => values.iter().map(operand).sum::<usize>().max(1),
-                Term::Call { .. } | Term::IndirectJump { .. } | Term::TrapExit(_) => 1,
+                Term::Call { continuation, .. } => edge_work(continuation).max(1),
+                Term::IndirectJump { .. } | Term::TrapExit(_) => 1,
             }
         }
     }
@@ -987,7 +1004,7 @@ impl Host<'_> {
                     StopMatch::No => {}
                 }
             }
-            let work = if return_to.is_none() { standalone_work(&machine, site) } else { 1 };
+            let work = if self.meter_ir { standalone_work(&machine, site) } else { 1 };
             if work > self.config.max_steps.saturating_sub(self.steps) {
                 return Err(Verdict::StepLimit { pc: self.pc });
             }

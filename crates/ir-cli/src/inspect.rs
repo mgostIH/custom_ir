@@ -254,12 +254,37 @@ fn report_discovery(
                 non_ram: slice_view::non_ram(project, matches!(target, Target::Gba)),
             }, query)?.write(out, options.format == Format::Json);
         }
+        if options.specialize.closed_image && project.is_some() {
+            return Err("--closed-image does not admit project memory or body replacements".into());
+        }
+        let mut leaves = BTreeMap::new();
+        let mut resolve = |block, target| {
+            let source = discovered.provenance.get(&entry)?.get(&ir_core::provenance::Site::Term(block))?.last()?;
+            let unit = decode(entry, source.address).ok()??;
+            let resume = unit.direct_call.map(|c| c.resume).or_else(|| unit.computed_call.map(|c| c.resume))?;
+            if leaves.len() >= 16 && !leaves.contains_key(&target) { return None; }
+            let function = leaves.entry(target).or_insert_with(|| {
+                // No ambient data assumptions in the leaf: transfer uses the
+                // caller's current store facts, not the initial image anew.
+                let limits = ir_analysis::discover::Limits { max_functions: 1,
+                    max_blocks_per_function: options.limits.max_blocks_per_function.min(256), max_indirect_targets: 0 };
+                let mut leaf = discover_scoped(&[target], abi, &[], limits, |root, at| {
+                    if root == target { decode(root, at) } else { Ok(None) }
+                }, None, ir_analysis::discover::Tails::REFUSED).ok()?;
+                if leaf.diagnostics.iter().any(|d| !matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn)) {
+                    return None;
+                }
+                leaf.functions.remove(&target).map(std::sync::Arc::new)
+            }).clone()?;
+            Some(ir_passes::specialize::Leaf { function, resume })
+        };
         return specialize_view::write(out, &options.specialize, options.format, specialize_view::Context {
             entry, module: label, image, initial_data: module.initial_data, target: target.identity(), lifter: target.lifter(),
             abi, discovery: discovered, names: Some(names), reg_names: target.reg_names(), frame, limits: options.limits,
             aligned_loads: aligned && matches!(target, Target::Gba), verbose: options.verbose,
             assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
-        });
+            smt_prune: options.smt_prune,
+        }, &mut resolve);
     }
     let bound = options.bound.as_ref();
     let support = if options.root_only && callee_index.is_some() { Default::default() } else {

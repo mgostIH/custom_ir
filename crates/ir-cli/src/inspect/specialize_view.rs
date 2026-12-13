@@ -1,8 +1,8 @@
 //! Bounded L1 specialization and premises for live inspection.
-use std::{collections::BTreeMap, io::Write};
+use std::{borrow::Cow, collections::BTreeMap, io::Write};
 
 use arch_common::{Abi, Lifter};
-use ir_analysis::{discover::{Discovery, Limits}, frame::FrameContract, view::IrView};
+use ir_analysis::{discover::{Discovery, Limits}, frame::FrameContract, view::{IrView, PreparedModule}};
 use ir_core::{MemoryContract, ast::{Bits, RegId}, provenance::Address};
 use ir_passes::{ReadOnlyImage, specialize::{self, Budget}};
 use ir_report::{dossier::{Image, Input, RegNameFn, Supplements}, pseudo::PseudoOptions};
@@ -14,6 +14,8 @@ use crate::format::Format;
 pub(crate) struct Query {
     values: Vec<(String, String)>,
     pub(crate) include_initial_data: bool,
+    pub(crate) closed_image: bool,
+    pub(crate) saturate: bool,
 }
 
 impl Query {
@@ -73,11 +75,14 @@ pub(crate) struct Context<'a> {
     pub(crate) aligned_loads: bool,
     pub(crate) assume_default_mxcsr: ir_index::MxcsrAssumption,
     pub(crate) verbose: bool,
+    pub(crate) smt_prune: bool,
 }
 
-pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context: Context<'_>) -> Result<(), String> {
+pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context: Context<'_>,
+    resolve: &mut specialize::ResolveLeaf<'_>,
+) -> Result<(), String> {
     let Context { entry, module, image, initial_data, target: (isa, abi_name), lifter, abi, discovery,
-        names, reg_names, frame, limits, aligned_loads, assume_default_mxcsr, verbose } = context;
+        names, reg_names, frame, limits, aligned_loads, assume_default_mxcsr, verbose, smt_prune } = context;
     if discovery.is_declared(entry) || discovery.is_proved_receipt(entry) {
         return Err("--specialize requires a lifted L1 body, not a declared or receipt replacement".into());
     }
@@ -92,16 +97,32 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     let readonly = ReadOnlyImage::new(ranges)?;
     let memory = MemoryContract::Normal;
     let budget = Budget::default();
-    let mut residual = specialize::specialize(f, source, &bindings, &readonly, memory, budget)?;
+    let mut residual = if query.closed_image {
+        specialize::specialize_closed(f, source, &bindings, &readonly, budget, resolve)?
+    } else {
+        specialize::specialize(f, source, &bindings, &readonly, memory, budget)?
+    };
     let origins: std::collections::BTreeSet<_> = residual.blocks.iter().copied().collect();
     let removed = f.blocks.len() - origins.len();
+    // Both tracked transformations include dominator CSE and verified cleanup.
+    for saturate in [false, true] {
+        if saturate && !query.saturate { break; }
+        let cleanup = if saturate {
+            ir_passes::saturate_with_pack_sources(&mut residual.function, &residual.provenance,
+                &Default::default(), ir_passes::saturate::RulePacks::IDIOMS)?
+        } else {
+            ir_passes::cleanup_with_sources(&mut residual.function, &residual.provenance)?
+        };
+        residual.provenance = cleanup.provenance;
+        residual.blocks = cleanup.terminators.into_iter().map(|origin| residual.blocks[origin.0 as usize]).collect();
+    }
     ir_core::verify::verify(&residual.function)?;
-    let cleanup = ir_passes::cleanup_with_sources(&mut residual.function, &residual.provenance)?;
-    ir_core::verify::verify(&residual.function)?;
-    residual.provenance = cleanup.provenance;
-    residual.blocks = cleanup.terminators.into_iter().map(|origin| residual.blocks[origin.0 as usize]).collect();
     let stats = residual.stats;
-    let premise = "Specified registers and byte spans match at function entry; ordinary memory is byte RAM within admitted spans, and disjoint ordinary accesses cannot change them. Original read events and faults are retained; opaque effects and possibly aliasing writes invalidate byte facts.";
+    let premise = if query.closed_image {
+        "Entry registers and spans match. Ordinary memory is flat byte RAM; input events do not change bytes. Local calls execute the exact linked bodies without interposition. Calls, accesses and faults are retained."
+    } else {
+        "Specified registers and byte spans match at function entry; ordinary memory is byte RAM within admitted spans, and disjoint ordinary accesses cannot change them. Original read events and faults are retained; opaque effects and possibly aliasing writes invalidate byte facts."
+    };
     let render_regs = || bindings.iter().map(|(&reg, value)| {
         (reg_names(reg).expect("binding was resolved by the target lifter"), value)
     });
@@ -117,10 +138,13 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         writeln!(out, "// original_blocks={}; removed_original_blocks={removed}; specialized_blocks={}; general_blocks={}; folded_branches={}; folded_reads={}; folded_targets={}; budget_hit={}",
             f.blocks.len(), stats.specialized_blocks, stats.general_blocks, stats.folded_branches, stats.folded_reads,
             stats.folded_targets, stats.budget_hit).map_err(io_error)?;
+        writeln!(out, "// closed_image={}; saturate={}; memo_hits={}; widened={}; split_edges={}; summarized_calls={}",
+            query.closed_image, query.saturate, stats.memo_hits, stats.widened, stats.split_edges, stats.summarized_calls).map_err(io_error)?;
         for issue in discovery.diagnostics.iter().filter(|d| d.function == entry) {
             writeln!(out, "// before specialization: {:?} at {:#x}/ctx{}", issue.kind, issue.source.pc, issue.source.context.0).map_err(io_error)?;
         }
         if matches!(format, Format::Text | Format::Ir) {
+            crate::emit::call_sites(out, &residual.function, &residual.provenance).map_err(io_error)?;
             writeln!(out, "{}", residual.function).map_err(io_error)?;
             return Ok(());
         }
@@ -153,17 +177,22 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     functions.insert(render_entry, residual.function);
     provenance.insert(render_entry, residual.provenance);
     let report_roots = [render_entry];
+    let mut module_view = PreparedModule { functions: Cow::Owned(functions), provenance: Cow::Owned(provenance), summary: None };
+    let proofs = smt_prune.then(|| super::smt_prune::prepare(&mut module_view, abi, IrView::Canonical,
+        FrameContract::StrictFlatMemory, &[], Some(&report_roots), Default::default())).transpose()?;
+    let functions = module_view.functions.as_ref();
+    let provenance = module_view.provenance.as_ref();
     // Do not feed entry-only bytes or the original CFG's computed-transfer
     // evidence back into render-time analyses of the residual site IDs.
-    let analysis = ir_analysis::analyze_with_options(&functions, abi, 100_000, &provenance, frame)?;
+    let analysis = ir_analysis::analyze_with_options(functions, abi, 100_000, provenance, frame)?;
     let input = Input {
         module, isa, abi_name, abi, image: Image { readonly: &[], ..image }, discovery: &Discovery::default(),
-        view: IrView::Canonical, functions: &functions, provenance: &provenance, analysis: &analysis, memory, frame, limits,
+        view: IrView::Canonical, functions, provenance, analysis: &analysis, memory, frame, limits,
         supplements: Supplements { names: render_names, reg_names: Some(reg_names), assume_aligned_loads: aligned_loads,
             assume_default_mxcsr, report_roots: Some(&report_roots), residual_entry, ..Default::default() },
     };
     if format == Format::Pseudo {
-        return super::write_pseudo(out, &input, PseudoOptions { verbose, ..Default::default() }, None);
+        return super::write_pseudo(out, &input, PseudoOptions { verbose, proofs: proofs.as_ref(), ..Default::default() }, None);
     }
     let metadata = json!({
         "premise": premise,
@@ -174,6 +203,9 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         "removed_original_blocks": removed,
         "folded_branches":stats.folded_branches,"folded_reads":stats.folded_reads,"folded_targets":stats.folded_targets,
         "budget_hit":stats.budget_hit,
+        "closed_image":query.closed_image, "saturate":query.saturate,
+        "memo_hits":stats.memo_hits, "widened":stats.widened, "split_edges":stats.split_edges,
+        "summarized_calls":stats.summarized_calls,
         "block_origins":residual.blocks,
         "discovery_diagnostics":discovery.diagnostics.iter().filter(|d| d.function == entry).map(|d| json!({
             "kind":format!("{:?}",d.kind),"source":format!("{:#x}",d.source.pc),"context":d.source.context.0,

@@ -364,7 +364,8 @@ fn inspect(
             lifter: &arch_mips::Vr4300, abi: &O32, discovery: &d, names, reg_names: &dossier::reg_name,
             frame, limits, aligned_loads: output.aligned, verbose: output.verbose,
             assume_default_mxcsr: ir_index::MxcsrAssumption::Checked,
-        })?);
+            smt_prune: output.smt_prune,
+        }, &mut |_, _| None)?);
     }
     let support=if indexed_roots { Default::default() } else { ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
         |entries,limits|discover_with_declared(entries,&O32,scan.image.readonly,limits,|_, at| decode(at),None,&bodies)) };
@@ -529,6 +530,7 @@ pub fn run(
             }
             Some("--specialize") => specialize.add(&args.next().and_then(|v| v.into_string().ok())
                 .filter(|v| !v.starts_with("--")).ok_or("--specialize requires REG=VAL")?)?,
+            Some("--saturate") if !specialize.saturate => specialize.saturate = true,
             Some("--include-initial-data") => return Err("--include-initial-data requires ELF or PE specialization".into()),
             Some("--slice-only") => slice_only = true,
             Some("--summary-only") => summary_only = true,
@@ -599,7 +601,7 @@ pub fn run(
     let special = output.specialize.enabled();
     let transform = directional || special;
     crate::inspect::options::validate_analysis_formats(output.format, directional, &output.specialize, index.index_out.is_some(), strict)?;
-    if transform && (output.export_ir.is_some() || !output.slices.is_empty() || smt_prune || use_summaries
+    if transform && (output.export_ir.is_some() || !output.slices.is_empty() || directional && smt_prune || use_summaries
         || trace_path.is_some() || overlay.path.is_some() || overlay.allow_mismatch || directional && (verbose || emit_ir)
         || special && (index_file.is_some() || output.view != IrView::Canonical))
     {

@@ -21,6 +21,12 @@ fn register(name: &str, abi: Option<GuestAbi>) -> Result<RegId, String> {
 pub(crate) struct IrRequest {
     ir: String,
     #[serde(default, deserialize_with = "present")]
+    entry: Option<Literal>,
+    #[serde(default)]
+    inputs: BTreeMap<u32, Literal>,
+    #[serde(default)]
+    include_initial_data: bool,
+    #[serde(default, deserialize_with = "present")]
     abi: Option<GuestAbi>,
     #[serde(default)]
     args: BTreeMap<String, Literal>,
@@ -37,12 +43,76 @@ pub(crate) struct IrRequest {
 }
 
 impl IrRequest {
-    pub(crate) fn run(self) -> Result<(Value, TextFormat), String> {
-        let Self { ir, abi, args, regs, buffers, inspect_mem, max_steps, format } = self;
+    pub(crate) fn run(self, image: Option<&Image>) -> Result<(Value, TextFormat), String> {
+        let Self { ir, entry, inputs, include_initial_data, abi, args, regs, buffers, inspect_mem, max_steps, format } = self;
+        if let Some(entry) = entry {
+            if abi.is_some() || !args.is_empty() { return Err("image-backed IR takes architectural inputs only".into()); }
+            let image = image.ok_or("no guest image was bound at MCP startup")?;
+            return image_eval(image, &ir, inputs, SingleOptions { entry, regs, buffers, inspect_mem, max_steps,
+                assume_default_mxcsr: false, stop_at: None, smt_concretize: None, include_initial_data }).map(|v| (v, format));
+        }
+        if !inputs.is_empty() || include_initial_data { return Err("inputs and include_initial_data require entry".into()); }
         let input = standalone::inline(&ir)?;
         evaluate(&input, abi, &args, SingleOptions { entry: Literal::Number(0), regs, buffers, inspect_mem,
             max_steps, assume_default_mxcsr: false, stop_at: None, smt_concretize: None, include_initial_data: false })
             .map(|report| (report, format))
+    }
+}
+
+pub(super) struct ImageIr<'a> {
+    text: &'a str,
+    inputs: BTreeMap<u32, Literal>,
+}
+
+pub(super) fn image_eval(image: &Image, text: &str, inputs: BTreeMap<u32, Literal>, opts: SingleOptions) -> Result<Value, String> {
+    opts.validate()?;
+    if !matches!(image, Image::Elf(_) | Image::Pe(_)) { return Err("image-backed IR requires ELF or PE".into()); }
+    if inputs.len() > MAX_REGS { return Err("too many read_input bindings".into()); }
+    single_with_allocator(image, None, &opts, Allocator::default(), None, Some(ImageIr { text, inputs }))
+}
+
+impl ImageIr<'_> {
+    pub(super) fn prepare(self, guest: &Guest<'_, '_>, entry: Address, cfg: &mut SandboxConfig) -> Result<ResolvedFunction, String> {
+        let (function, _) = standalone::inline(self.text)?;
+        if !function.params.is_empty() || !function.returns.is_empty() {
+            return Err("image-backed replay requires a machine L1 signature".into());
+        }
+        let mut widths = BTreeMap::new();
+        for inst in function.blocks.iter().flat_map(|b| &b.insts) {
+            if let Op::ReadReg(id, width) | Op::WriteReg(id, width) = inst.op
+                && guest.lifter.register(id).is_none_or(|reg| reg.width != width)
+            {
+                return Err(format!("invalid machine register {} or width", id.0));
+            }
+            if let Op::ReadInput(id, width) = inst.op && widths.insert(id, width).is_some_and(|w| w != width) {
+                return Err(format!("conflicting widths for input {id}"));
+            }
+        }
+        for (id, value) in self.inputs {
+            value.validate()?;
+            let width = *widths.get(&id).ok_or_else(|| format!("unknown input {id}"))?;
+            cfg.inputs.insert(id, Bits::parse(width, &value.into_spelling())?);
+        }
+        // A comment identifies a candidate, not an authority. Recover actual
+        // bytes from the bound decoder; the sandbox independently checks the
+        // spilled return pointer against this instruction's fallthrough.
+        let mut provenance = ir_core::provenance::Provenance::new();
+        for line in self.text.lines().filter_map(|s| s.strip_prefix("// call-site bb")) {
+            let (index, pc) = line.split_once(" 0x").ok_or("invalid call-site metadata")?;
+            let block = BlockId(index.parse().map_err(|_| "invalid call-site block")?);
+            let at = Address { pc: u64::from_str_radix(pc, 16).map_err(|_| "invalid call-site PC")?, ..entry };
+            if !matches!(function.blocks.get(block.0 as usize).map(|b| &b.term), Some(Term::Call { .. }))
+                || provenance.contains_key(&IrSite::Term(block))
+            {
+                return Err("invalid or duplicate call-site block".into());
+            }
+            let unit = guest.decode_machine(entry, at)?.ok_or("unavailable call site")?;
+            let site = unit.direct_call.map(|c| c.block).or_else(|| unit.computed_call.map(|c| c.block))
+                .ok_or("call-site PC is not a machine call")?;
+            let bundle = unit.provenance.get(&IrSite::Term(site)).ok_or("missing machine call provenance")?;
+            provenance.insert(IrSite::Term(block), bundle.clone());
+        }
+        Ok(ResolvedFunction { function: function.into(), provenance: provenance.into() })
     }
 }
 

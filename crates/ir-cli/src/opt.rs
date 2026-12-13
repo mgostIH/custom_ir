@@ -11,15 +11,16 @@ use serde_json::{Value, json};
 use crate::{format::IrFormat as Format, image_bytes::value, standalone};
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir opt FILE.ir [--simplify] [--cse] [--saturate] [--smt-prune] [--validate] [--format ir|pseudo|ir-json]
+Usage: custom-ir opt FILE.ir [--specialize] [--simplify] [--cse] [--saturate] [--smt-prune] [--validate] [--format ir|pseudo|ir-json]
 Verify one standalone L1 function. With no pass flags, print the input function unchanged except for formatting.
-Passes run in this order: simplify, CSE, algebraic saturation, bounded SMT pruning. Unknown proofs do not rewrite IR.
+Passes run in this order: polyvariant specialization (internal constants only), simplify, CSE, algebraic saturation, bounded SMT pruning. Unknown proofs do not rewrite IR.
 --validate checks each enabled pass against its input under the Normal memory contract, within fixed work limits.
 A refutation reports a replayable witness and exits nonzero; unsupported or inconclusive checks report why.
 The default format is ir. Standalone IR has no image, external callee bodies, or ABI assumptions.";
 
 #[derive(Default)]
 pub(super) struct Passes {
+    pub specialize: bool,
     pub simplify: bool,
     pub cse: bool,
     pub saturate: bool,
@@ -41,13 +42,14 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
                     _ => return Err("--format expects ir, pseudo or ir-json".into()),
                 };
             }
-            "--simplify" | "--cse" | "--saturate" | "--smt-prune" | "--validate" => (),
+            "--specialize" | "--simplify" | "--cse" | "--saturate" | "--smt-prune" | "--validate" => (),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
         if !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
     }
     let (f, _) = standalone::load(Path::new(&path))?;
     let passes = Passes {
+        specialize: seen.contains("--specialize"),
         simplify: seen.contains("--simplify"), cse: seen.contains("--cse"),
         saturate: seen.contains("--saturate"), smt_prune: seen.contains("--smt-prune"),
     };
@@ -69,11 +71,12 @@ impl Outcome {
 }
 
 #[derive(Clone, Copy)]
-enum Pass { Simplify, Cse, Saturate, SmtPrune }
+enum Pass { Specialize, Simplify, Cse, Saturate, SmtPrune }
 
 impl Pass {
     fn name(self) -> &'static str {
         match self {
+            Self::Specialize => "specialize",
             Self::Simplify => "simplify", Self::Cse => "cse",
             Self::Saturate => "saturate", Self::SmtPrune => "smt-prune",
         }
@@ -90,11 +93,17 @@ pub(super) fn optimize(mut function: Function, passes: Passes, validate: bool) -
     let mut report = OptReport { validate, passes: Vec::new() };
     let mut proofs = FunctionProofs::default();
     for (enabled, pass) in [
+        (passes.specialize, Pass::Specialize),
         (passes.simplify, Pass::Simplify), (passes.cse, Pass::Cse),
         (passes.saturate, Pass::Saturate), (passes.smt_prune, Pass::SmtPrune),
     ] {
         if !enabled { continue; }
         apply_pass(&mut function, &mut report, pass, |f| match pass {
+            Pass::Specialize => {
+                *f = ir_passes::specialize::specialize(f, &Provenance::new(), &BTreeMap::new(),
+                    &ReadOnlyImage::new(&[])?, MemoryContract::Normal, Default::default())?.function;
+                simplify::simplify(f).map(|()| None)
+            }
             Pass::Simplify => simplify::simplify(f).map(|()| None),
             Pass::Cse => simplify::cse(f).map(|()| None),
             Pass::Saturate => saturate::saturate(f).map(Some),
