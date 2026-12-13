@@ -3,6 +3,7 @@ mod aig;
 mod blast;
 mod frontier;
 pub mod check;
+pub mod compare;
 pub mod concolic;
 pub mod deobf;
 pub mod dep;

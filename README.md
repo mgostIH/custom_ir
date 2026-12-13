@@ -118,6 +118,21 @@ distinguishes value dependence (the observation differs on runs that both
 reach it) from execution dependence (the selected input changes whether the
 site is reached).
 
+`custom-ir compare --left-ir a.ir --right-ir b.ir --format json` compares
+verified L1, not file contents. For closed x86-64 discovery L1 use
+`--left-elf FILE --left-symbol NAME` and corresponding right options, or
+`--left-pe`/`--right-pe`. `--observe return` compares exits, including control
+targets, first memory faults, returned values and selected `--register` cells
+(default: first ABI result for binaries). `events` adds ordered host requests
+and snapshots; `ram` also compares final public RAM. Match inputs by parameter
+position, register ID, byte address and host-response ordinal. Use
+`--private-stack REG:BYTES:ALIGN` to hide a frame and `--left-table` or
+`--right-table` for relocated immutable bytes. See `help compare` for premises.
+`Equivalent` requires complete paths or lockstep induction. `Divergent` includes
+one input and two concrete replays. Incomplete checks return `Unknown` (exit 2).
+With `--assert`, `--bounds` or `--reach`, agreement means only that the two
+independent checks agree, not behavioral equivalence.
+
 `check --project DIR` admits proved receipts and uses guarded bounds only where
 the caller discharges the guard, without replacing the call. A reachable
 observation can report `INDEPENDENT` when the selected input register is unread.
@@ -255,7 +270,8 @@ effects; a possible clobber is not a definite result.
   analysis accepts zero request-supplied filesystem paths. Tools include
   `check_reach`, `check_bounds`, `check_assert`, `check_depends_on`,
   `decompile_pseudo` (with opt-in `smt_prune`), `export_ir`, `eval_snapshot`,
-  `slice_function`, `specialize_function`, `open_breakdown`, `opt_ir`, `eval_ir`, and
+  `slice_function`, `specialize_function`, `open_breakdown`, `opt_ir`, `eval_ir`,
+  `compare_functions` (inline `left_ir`, `right_ir`, optional `options`), and
   `learn_machine`. Index-backed responses carry compact metadata (`contracts_sha256`
   and `contracts_count`); full contract prose is exposed via `initialize`, `index_stats`,
   or opt-in `include_contracts: true`, while inline-IR `check_*` calls return `metadata: null`.

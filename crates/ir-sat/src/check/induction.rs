@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ir_analysis::stride;
-use ir_core::ast::{BlockId, Function, Op, Operand, RegId, Term as Exit, ValueId, Width};
+use ir_core::ast::{Binary, BlockId, Function, Op, Operand, RegId, Term as Exit, ValueId, Width};
 use sat_smt::{Config, Solver, Term, Terms};
 
 use super::{Budget, Cmp, Scope, Unknown, Witness, entry_witness, replay, tactic::{Goal, Kind, Premise, Search, Start, Tactic, Word}};
@@ -45,7 +45,7 @@ impl State {
 }
 
 impl Premise {
-    fn test(self, t: &mut Terms, s: &mut State, widths: &HashMap<ValueId, Width>) -> Term {
+    fn test(self, t: &mut Terms, s: &mut State, widths: &HashMap<ValueId, Width>, shifts: &HashMap<Term, (Term, u64)>) -> Term {
         let word = |t: &mut Terms, s: &mut State, op, lane| match op {
             Word::Value(v) => s.value(t, widths, v),
             Word::Literal(n) => t.bv_u64(n, widths[&lane].bits().into()),
@@ -83,16 +83,22 @@ impl Premise {
                 let a = s.value(t, widths, p);
                 let b = word(t, s, base, p);
                 let counter = s.value(t, widths, i);
+                // Normalize actual constant updates, not inferred strides. In the
+                // word ring, (a+x) = b+o+k*(i+y-first) iff a = b+(o+k*y-x)+k*(i-first).
+                // Equal increments then share the precondition's exact terms.
+                let (a, x) = shifts.get(&a).copied().unwrap_or((a, 0));
+                let (counter, y) = shifts.get(&counter).copied().unwrap_or((counter, 0));
+                let offset = offset.wrapping_add((stride as u64).wrapping_mul(y)).wrapping_sub(x);
                 let delta = if first == Word::Literal(0) { counter } else {
                     let init = word(t, s, first, i);
                     t.bvsub(counter, init)
                 };
-                let stride = t.bv_u64(stride as u64, w);
-                let scaled = t.bvmul(delta, stride);
+                let magnitude = t.bv_u64(stride.unsigned_abs(), w);
+                let scaled = t.bvmul(delta, magnitude);
                 let offset = t.bv_u64(offset, w);
                 let start = t.bvadd(b, offset);
-                let expected = t.bvadd(start, scaled);
-                t.eq(a, expected)
+                let distance = if stride < 0 { t.bvsub(start, a) } else { t.bvsub(a, start) };
+                t.eq(distance, scaled)
             }
             Self::Product { n, q, d, r } => {
                 let n = word(t, s, n, r);
@@ -506,6 +512,7 @@ fn build<'a>(
     let mut segments = Vec::new();
     let mut observations = Vec::new();
     let mut steps = 0usize;
+    let mut shifts = HashMap::new();
     for source in std::iter::once(None).chain(cuts.iter().copied().map(Some)) {
         let mut initial = State::default();
         let mut rank_start = Vec::new();
@@ -514,7 +521,7 @@ fn build<'a>(
                 id,
                 candidates[&id]
                     .iter()
-                    .map(|c| c.test(t, &mut initial, &widths))
+                    .map(|c| c.test(t, &mut initial, &widths, &shifts))
                     .collect::<Vec<_>>(),
             );
             if Some(id) == rank_cut {
@@ -534,7 +541,7 @@ fn build<'a>(
                 end: first,
                 post: candidates[&first]
                     .iter()
-                    .map(|c| c.test(t, &mut initial, &widths))
+                    .map(|c| c.test(t, &mut initial, &widths, &shifts))
                     .collect(),
                 ranks: vec![],
             });
@@ -603,6 +610,11 @@ fn build<'a>(
                             .collect()
                     }
                 };
+                if let (Op::Binary(op @ (Binary::Add | Binary::Sub)), [_, Operand::Imm(k)]) = (&inst.op, inst.args.as_slice()) {
+                    let n = k.low_u64();
+                    let by = if *op == Binary::Add { n } else { n.wrapping_neg() };
+                    shifts.insert(values[0], (args[0], by));
+                }
                 state
                     .values
                     .extend(inst.results.iter().zip(values).map(|(p, v)| (p.id, v)));
@@ -641,7 +653,7 @@ fn build<'a>(
                         .map(|(p, &v)| (p.id, v)),
                 );
                 if let Some(cs) = candidates.get(&e.block) {
-                    let post = cs.iter().map(|c| c.test(t, &mut next, &widths)).collect();
+                    let post = cs.iter().map(|c| c.test(t, &mut next, &widths, &shifts)).collect();
                     let ranks = if source == rank_cut && Some(e.block) == source {
                         rank_start
                             .iter()

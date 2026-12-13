@@ -1,0 +1,359 @@
+//! The CLI owns paths. The MCP entry accepts only two bounded, verified IR texts.
+use std::{collections::{BTreeMap, BTreeSet}, io::Write, path::Path};
+
+use ir_core::{ast::{Bits, Function, RegId}, text::Names};
+use ir_sat::{
+    compare::{self, Contract, Divergence, Fault, Observe, Proof, Side, Table, Verdict},
+    equiv::{PrivateStack, RamExit, RamLimits, RamOutcome},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, image_bytes::{self, Image}, standalone};
+
+pub(super) const USAGE: &str = "\
+Usage: custom-ir compare --left-ir FILE --right-ir FILE [OPTIONS]
+       custom-ir compare --left-elf FILE --left-symbol NAME --right-elf FILE --right-symbol NAME [OPTIONS]
+Each side also accepts --SIDE-pe FILE, --SIDE-entry 0xPC instead of a symbol, and --SIDE-base HEX.
+Compare supplied L1 or closed canonical x86-64 discovery L1 of one ABI, not whole images.
+  --assert BLOCK:FORMULA | --bounds BLOCK:OPERAND | --reach BLOCK
+      Independent check queries with byte RAM, synthesis and required site witnesses.
+      Agreement concerns only this property, not behavioral equivalence.
+  --observe return|events|ram     Cumulative: exit including target, returned values,
+      selected registers and first memory fault; then ordered host events with public
+      snapshots; then final public RAM. Default return. Host responses shared by ordinal.
+  --register REG                 Repeatable; defaults to first ABI result for binaries,
+      no registers for standalone IR. Use regN or an architectural name for binaries.
+  --private-stack REG:BYTES:ALIGN Hide [entry SP - BYTES, SP); aligned entry SP with room
+      for that frame and 8 bytes above it, disjoint from both tables. Aliases still modeled.
+  --left-table ADDR:DATA         Immutable overlay at hexadecimal ADDR. DATA: hex bytes
+  --right-table ADDR:DATA        for IR, decimal byte count from loader read-only ranges
+      for ELF/PE (1..256). Stores touching an overlay fault. Other L1 accesses use flat RAM.
+  --max-blocks N                 Per path or induction segment, 1..256 (default 64)
+  --format text|json             Default text. Status 0 proof/agreement, 1 difference or
+      failed assertion, 2 unknown/error. No termination claim for lockstep proofs.";
+
+const FORMAT: &str = "custom-ir-compare-v1";
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Options {
+    observe: Option<String>,
+    registers: Vec<String>,
+    private_stack: Option<String>,
+    left_table: Option<String>,
+    right_table: Option<String>,
+    assert: Option<String>,
+    bounds: Option<String>,
+    reach: Option<String>,
+    max_blocks: Option<usize>,
+    format: TextFormat,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Inline {
+    left_ir: String,
+    right_ir: String,
+    #[serde(default)] options: Options,
+}
+
+impl Inline {
+    pub(super) fn write(self, out: &mut impl Write) -> Result<(), String> {
+        let parse = |text: &str| {
+            let pair = standalone::inline(text)?;
+            if pair.0.blocks.len() > 256 || pair.0.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > 2048 {
+                return Err("inline comparison exceeds 256 blocks or 2048 instructions".to_owned());
+            }
+            Ok(Source::Ir(pair))
+        };
+        run([parse(&self.left_ir)?, parse(&self.right_ir)?], self.options, out).map(|_| ())
+    }
+}
+
+#[derive(Default)]
+struct Input {
+    ir: Option<String>,
+    image: image_bytes::Options,
+    target: Option<String>,
+}
+
+impl Input {
+    fn load(self) -> Result<Source, String> {
+        match (self.ir, self.image.is_set(), self.target) {
+            (Some(path), false, None) => Ok(Source::Ir(standalone::load(Path::new(&path))?)),
+            (None, true, Some(target)) => Ok(Source::Machine(Box::new(self.image.load()?.ok_or("missing image")?), target)),
+            _ => Err("each side needs one IR file or one ELF/PE with a symbol or entry".into()),
+        }
+    }
+}
+
+enum Source {
+    Ir((Function, Names)),
+    Machine(Box<Image>, String),
+}
+
+fn bound(image: &Image) -> BoundImage<'_, '_> {
+    BoundImage { image, readonly: None, cartridge: None, receipts: None, project_data: None, bound_summaries: None }
+}
+
+fn settings() -> BoundOptions { BoundOptions { ordinary_ram: true, ..BoundOptions::default() } }
+
+impl Source {
+    fn query(self, flag: &str, query: &str) -> Result<Value, String> {
+        let mut bytes = Vec::new();
+        let settings = BoundOptions { synthesize: true, require_reachable: true, ..settings() };
+        match self {
+            Self::Ir(pair) => check::check_inline(&mut bytes, pair, flag, query, settings, TextFormat::Json)?,
+            Self::Machine(img, target) => bound(&img).check(&mut bytes, &target, flag, query, settings, TextFormat::Json)?,
+        };
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
+
+    fn prepare(self, table: Option<&str>) -> Result<Subject, String> {
+        match self {
+            Self::Ir((function, _)) => {
+                let label = format!("standalone IR (@{})", function.name);
+                Ok(Subject { label, function, table: overlay(table, None)?, open: None })
+            }
+            Self::Machine(img, target) => {
+                let image = bound(&img);
+                image.with_subject(&target, settings(), false, |subject, _, _| {
+                    let open = check::open_transfer(subject, image.abi())?.map(|issue| issue.to_string());
+                    let table = overlay(table, Some(subject.prepared.readonly()))?;
+                    Ok(Subject { label: subject.label.clone(), function: subject.prepared.function().clone(), open, table })
+                })
+            }
+        }
+    }
+}
+
+struct Subject {
+    label: String,
+    function: Function,
+    open: Option<String>,
+    table: Option<Table>,
+}
+
+fn overlay(text: Option<&str>, image: Option<&ir_passes::ReadOnlyImage<'_>>) -> Result<Option<Table>, String> {
+    let Some(text) = text else { return Ok(None); };
+    let (address, data) = text.split_once(':').ok_or("expected table ADDR:DATA")?;
+    let base = image_bytes::parse_address(address).ok_or("invalid table address")?;
+    let bytes = if let Some(image) = image {
+        let n = data.parse::<usize>().ok().filter(|n| (1..=compare::MAX_TABLE).contains(n)).ok_or("invalid table length")?;
+        image.ranges().iter().find_map(|&(at, bytes)| {
+            let start = usize::try_from(base.checked_sub(at)?).ok()?;
+            bytes.get(start..)?.get(..n)
+        }).ok_or("table is not wholly in a loader read-only span")?.to_vec()
+    } else {
+        if data.is_empty() || data.len() > 2 * compare::MAX_TABLE || !data.len().is_multiple_of(2)
+            || !data.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid hexadecimal table bytes".into()); }
+        (0..data.len()).step_by(2).map(|i| u8::from_str_radix(&data[i..i+2], 16).expect("hex byte")).collect()
+    };
+    Ok(Some(Table { base, bytes }))
+}
+
+fn set(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), String> {
+    if slot.replace(value).is_some() { return Err(format!("repeated or conflicting {flag}")); }
+    Ok(())
+}
+
+pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String> {
+    let mut inputs = [Input::default(), Input::default()];
+    let mut o = Options::default();
+    let mut args = args.into_iter();
+    let mut seen = BTreeSet::new();
+    while let Some(flag) = args.next() {
+        if flag != "--register" && !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
+        let value = image_bytes::value(&flag, &mut args)?;
+        match flag.as_str() {
+            "--format" => o.format = match value.as_str() {
+                "text" => TextFormat::Text, "json" => TextFormat::Json, _ => return Err("expected text or json".into()),
+            },
+            "--observe" => o.observe = Some(value),
+            "--register" => o.registers.push(value),
+            "--private-stack" => o.private_stack = Some(value),
+            "--left-table" => o.left_table = Some(value),
+            "--right-table" => o.right_table = Some(value),
+            "--assert" => o.assert = Some(value),
+            "--reach" => o.reach = Some(value),
+            "--bounds" => o.bounds = Some(value),
+            "--max-blocks" => o.max_blocks = Some(value.parse().map_err(|_| "invalid block limit")?),
+            _ => {
+                let (input, field) = if let Some(field) = flag.strip_prefix("--left-") { (&mut inputs[0], field) }
+                    else if let Some(field) = flag.strip_prefix("--right-") { (&mut inputs[1], field) }
+                    else { return Err(format!("unknown option {flag}")); };
+                match field {
+                    "ir" => input.ir = Some(value),
+                    "symbol" => set(&mut input.target, value, &flag)?,
+                    "entry" => {
+                        let pc = image_bytes::parse_address(&value).ok_or("expected hexadecimal entry")?;
+                        set(&mut input.target, format!("0x{pc:x}"), &flag)?;
+                    }
+                    "elf" | "pe" | "base" => { input.image.take(&format!("--{field}"), &mut std::iter::once(value))?; }
+                    _ => return Err(format!("unknown option {flag}")),
+                }
+            }
+        }
+    }
+    let [l, r] = inputs;
+    run([l.load()?, r.load()?], o, out)
+}
+
+fn unknown(kind: &str, reason: &str) -> Value {
+    json!({"verdict":"Unknown","blocker":{"kind":kind,"reason":reason}})
+}
+
+fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, String> {
+    let mut queries = [("--assert", &o.assert), ("--bounds", &o.bounds), ("--reach", &o.reach)].into_iter()
+        .filter_map(|(flag, q)| q.as_deref().map(|v| (flag, v)));
+    let property = queries.next();
+    if queries.next().is_some() || property.is_some() && (o.private_stack.is_some() || !o.registers.is_empty()
+        || o.left_table.is_some() || o.right_table.is_some() || o.max_blocks.is_some() || o.observe.is_some()) {
+        return Err("select a single shared query or a behavioral contract, not both".into());
+    }
+    let matched = match &sources {
+        [Source::Ir((a, _)), Source::Ir((b, _))] => a.params.iter().map(|p| p.width).eq(b.params.iter().map(|p| p.width)) && a.returns == b.returns,
+        [Source::Machine(a, _), Source::Machine(b, _)] => bound(a).abi().name == bound(b).abi().name,
+        _ => false,
+    };
+    let mut report = if !matched { unknown("contract", "subject kind, ABI or signature mismatch") }
+        else if let Some((flag, query)) = property { property_report(sources, flag, query) }
+        else { behavioral(sources, &o)? };
+    report["format"] = FORMAT.into();
+    report["stage"] = if property.is_some() { "property" } else { "behavior" }.into();
+    let verdict = report["verdict"].as_str().expect("verdict");
+    let code = match verdict { "Equivalent" | "Agreement" => 0, "Unknown" => 2, _ => 1 };
+    if o.format == TextFormat::Json {
+        serde_json::to_writer(&mut *out, &report).map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())?;
+    } else {
+        writeln!(out, "{verdict} ({})", report["stage"].as_str().expect("stage")).map_err(|e| e.to_string())?;
+        for (k, v) in report.as_object().expect("report") {
+            if !matches!(k.as_str(), "format" | "stage" | "verdict") { writeln!(out, "{k}: {v}").map_err(|e| e.to_string())?; }
+        }
+    }
+    Ok(code)
+}
+
+fn property_report(sources: [Source; 2], flag: &str, query: &str) -> Value {
+    let widths = match &sources {
+        [Source::Ir((a, _)), Source::Ir((b, _))] => match compare::register_widths([a, b]) {
+            Ok(bank) => Some(bank),
+            Err(reason) => return unknown("contract", &reason),
+        },
+        _ => None, // Machine subjects already share one architectural ABI.
+    };
+    let [l, r] = sources.map(|s| s.query(flag, query).unwrap_or_else(|e| json!({"verdict":"error","error":e})));
+    let a = &l["observations"][0];
+    let b = &r["observations"][0];
+    let status = |side: &Value| match side["verdict"].as_str() {
+        Some("holds") => Some(true), Some("refuted") => Some(false), _ => None,
+    };
+    let mut report = match (status(&l), status(&r)) {
+        (Some(_), Some(_)) if flag != "--reach" && (a["site_reachability"] != "witnessed" || b["site_reachability"] != "witnessed") =>
+            unknown("reachability", "both observation sites require concrete witnesses"),
+        (Some(true), Some(true)) if flag == "--bounds" && a["outer"] != b["outer"] => json!({"verdict":"DifferentBounds"}),
+        (Some(true), Some(true)) => json!({"verdict":"Agreement"}),
+        (Some(false), Some(false)) => json!({"verdict":"BothFailed"}),
+        (Some(false), Some(true)) => json!({"verdict":"LeftFailed"}),
+        (Some(true), Some(false)) => json!({"verdict":"RightFailed"}),
+        _ => unknown("property", "at least one independent check was inconclusive"),
+    };
+    report["contract"] = json!({"query":flag,"expression":query,"scope":"independent check verdicts only; no relational claim"});
+    if let Some(bank) = widths { report["contract"]["register_widths"] = json!(bank); }
+    report["left"] = l;
+    report["right"] = r;
+    report
+}
+
+fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
+    let abi = match &sources[0] { Source::Ir(_) => None, Source::Machine(img, _) => Some(bound(img).abi()) };
+    let reg = |name| check::register(name, abi.map(|_| &arch_x86::X86 as &dyn arch_common::Lifter));
+    if o.registers.len() > 64 { return Err("at most 64 observed registers".into()); }
+    let mut registers = o.registers.iter().map(|name| reg(name)).collect::<Result<BTreeSet<_>, _>>()?;
+    if registers.is_empty() && let Some(abi) = abi { registers.extend(abi.results.first()); }
+    let private_stack = if let Some(stack) = &o.private_stack {
+        let mut parts = stack.split(':');
+        let sp = reg(parts.next().expect("register"))?;
+        let frame = parts.next().and_then(|v| v.parse().ok()).ok_or("invalid frame size")?;
+        let alignment = parts.next().and_then(|v| v.parse().ok()).ok_or("invalid alignment")?;
+        if parts.next().is_some() { return Err("expected REG:BYTES:ALIGN".into()); }
+        Some(PrivateStack { sp, frame, alignment })
+    } else { None };
+    let mode = o.observe.as_deref().unwrap_or("return");
+    let observe = match mode { "return" => Observe::Return, "events" => Observe::Events, "ram" => Observe::Ram,
+        _ => return Err("expected return, events or ram".into()) };
+    let max_blocks = o.max_blocks.unwrap_or(64);
+    if !(1..=256).contains(&max_blocks) { return Err("expected 1..256 blocks".into()); }
+    let limits = RamLimits { max_blocks, ..RamLimits::default() };
+    let [left, right] = sources;
+    let l = left.prepare(o.left_table.as_deref())?;
+    let r = right.prepare(o.right_table.as_deref())?;
+    let subjects = [&l, &r].map(|s| json!({"label":s.label,
+        "l1_sha1":crate::inspect::target::hex_digest(arch_common::image_sha1(s.function.to_string().as_bytes())),
+        "immutable_overlay":s.table.as_ref().map(|t| json!({"base":format!("{:#x}",t.base),"bytes":t.bytes}))}));
+    let c = Contract { registers, observe, private_stack, sides: [Side { table: l.table }, Side { table: r.table }] };
+    let mut report = if let Some(reason) = l.open.or(r.open) { unknown("open_cfg", &reason) } else {
+        match compare::compare(&l.function, &r.function, &c, limits) {
+            Verdict::Equivalent(proof) => {
+                let proof = match proof {
+                    Proof::Complete => json!({"method":"complete_paths"}),
+                    Proof::Lockstep { headers, equalities } => json!({"method":"lockstep_induction","headers":headers,"equalities":equalities}),
+                };
+                json!({"verdict":"Equivalent","proof":proof})
+            }
+            Verdict::Divergent(w) => divergence(&w),
+            Verdict::Unknown { kind, reason } => unknown(kind, &reason),
+        }
+    };
+    report["subjects"] = subjects.into();
+    report["contract"] = json!({
+        "scope":if abi.is_some() { "closed canonical x86-64 discovery L1; loader immutable folding; dynamic memory and near targets assumed canonical" }
+            else { "supplied L1; indirect jumps are terminal" },
+        "abi":abi.map(|abi| abi.name), "observe":mode,
+        "inputs":"shared parameters by position, registers by id, mutable RAM by address, host reads by ordinal and width; devices/barriers replace registers by ordinal",
+        "parameter_widths":l.function.params.iter().map(|p|p.width).collect::<Vec<_>>(),
+        "return_widths":l.function.returns, "registers":c.registers.iter().map(|r|r.0).collect::<Vec<_>>(),
+        "exit":"kind, control target, returned values, selected nonfault registers, first fault address and access; no termination claim",
+        "events":if observe == Observe::Return { "hidden" } else { "ordered inputs/devices/barriers with public RAM; devices/barriers also see all registers" },
+        "memory":"flat 64-bit byte RAM; misalignment, wrapped accesses and writes overlapping side-local immutable overlays fault",
+        "final_public_ram":observe == Observe::Ram,
+        "private_stack":private_stack.map(|p|json!({"register":p.sp.0,"bytes":p.frame,"alignment":p.alignment,
+            "premise":"[SP-bytes,SP+8) nonwrapping and disjoint from both overlays; [SP-bytes,SP) hidden; aliases modeled"})),
+        "limits":{"blocks_per_segment":limits.max_blocks,"states_per_segment":limits.max_states,"ticks":limits.max_ticks,"gates":limits.max_gates}
+    });
+    Ok(report)
+}
+
+fn bits(b: &Bits) -> Value { json!({"width_bits":b.width(),"value":b.to_string()}) }
+
+fn registers(bank: &BTreeMap<RegId, Bits>) -> Value {
+    Value::Object(bank.iter().map(|(r, b)| (format!("reg{}", r.0), bits(b))).collect())
+}
+
+fn execution(o: &RamOutcome, fault: Option<Fault>) -> Value {
+    let exit = match &o.exit {
+        RamExit::Return(values) => json!({"kind":"return","values":values.iter().map(bits).collect::<Vec<_>>()}),
+        RamExit::IndirectJump(a) => json!({"kind":"indirect_jump","target":format!("{:#x}",a.pc),"context":a.context.0}),
+        RamExit::Fault => {
+            let f = fault.expect("memory fault recorded by replay");
+            json!({"kind":"fault","address":format!("{:#x}",f.address),"write":f.write,"access":f.access})
+        }
+    };
+    let events: Vec<_> = o.events.iter().enumerate().map(|(i, (kind, value))| {
+        let state = &o.host_state[&i];
+        json!({"kind":format!("{kind:?}"),"value":value.as_ref().map(bits),"registers":registers(&state.registers),"public_ram":state.memory})
+    }).collect();
+    json!({"replayed_by":"ir-eval","exit":exit,"registers":registers(&o.registers),"events":events,"public_ram":o.memory})
+}
+
+fn divergence(d: &Divergence) -> Value {
+    let w = &d.replay;
+    json!({"verdict":"Divergent","first_difference":d.first,
+        "input":{"parameters":w.inputs.iter().map(bits).collect::<Vec<_>>(),"registers":registers(&w.registers),
+            "ram":w.memory,"default_byte":w.default_byte,
+            "host_reads":w.host_reads.iter().map(|(&(i,_),v)|json!({"ordinal":i,"bits":bits(v)})).collect::<Vec<_>>(),
+            "host_registers":w.host_registers.iter().map(|(i,r)|json!({"ordinal":i,"registers":registers(r)})).collect::<Vec<_>>()},
+        "left":execution(&w.left,d.faults[0]),"right":execution(&w.right,d.faults[1])})
+}

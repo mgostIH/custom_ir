@@ -28,6 +28,7 @@ use ir_core::{
 use crate::{Aig, Cdcl, Lit, Model, SatSolver, Word, blast, solver::Search};
 
 mod ram;
+pub(crate) use ram::relational;
 pub use ram::{
     CallContract, OpaqueCalls, PrivateStack, RamCall, RamCallResult, RamContract, RamCounterexample, RamExit, RamHostState,
     RamLimits, RamOutcome, verify_ram_equivalence,

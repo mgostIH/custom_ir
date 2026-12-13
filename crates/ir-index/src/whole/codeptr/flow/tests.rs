@@ -2,6 +2,8 @@ use super::*;
 use ir_analysis::{codeptr::{flow, Facts, Evaluations}, frame::FrameContract};
 use ir_core::{ast::{ContextId, Op}, provenance::{Provenance, Site, SourceInst}, text::parse};
 
+mod metamorphic;
+
 fn at(pc: u64) -> Address { Address { context: ContextId(0), pc } }
 
 fn local(owner: Address, text: &str, _image: &ReadOnlyImage<'_>) -> Result<CatalogEntry, String> {

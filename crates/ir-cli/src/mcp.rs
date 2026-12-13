@@ -26,7 +26,7 @@ eval_function, eval_call_sites, decompile_pseudo, export_ir, slice_function,
 specialize_function, learn_machine, check_*, challenge_observation and explain_why use only startup-bound resources.
 The check tools also accept verified inline L1 IR in place of a function selector.
 Call-site evaluation requires a matching startup index.
-opt_ir and eval_ir accept verified inline L1 IR (up to 256 KiB) without an image
+opt_ir, eval_ir and compare_functions accept verified inline L1 IR (up to 256 KiB each) without an image
 or filesystem access. learn_machine accepts a bounded inline JSON contract;
 file-backed bodies are forbidden. These analysis tools accept no filesystem paths.
 --project binds the inspection project and exact check receipts to the startup image.
@@ -302,6 +302,15 @@ fn tools(writable: bool) -> Value {
     let witness_limit = json!({"type": "integer", "minimum": 0, "description": "Cap witnesses; 0 suppresses examples."});
     let all_witnesses = json!({"type": "boolean", "description": "Show all witnesses; incompatible with witness_limit when true."});
     let mut tools = vec![
+        tool("compare_functions", "Compare two inline L1 functions. Independent check query or cumulative return/events/ram observations; no paths.",
+            json!({"left_ir":ir,"right_ir":ir,"options":{"type":"object","additionalProperties":false,"properties":{
+                "format":format,"observe":{"enum":["return","events","ram"]},
+                "registers":{"type":"array","items":string,"maxItems":64},
+                "private_stack":{"type":"string","description":"regN:frame_bytes:alignment"},
+                "left_table":{"type":"string","description":"hex_address:hex_bytes"},
+                "right_table":{"type":"string","description":"hex_address:hex_bytes"},
+                "assert":string,"bounds":string,"reach":string,"max_blocks":count(256)
+            }}}), &["left_ir","right_ir"]),
         tool("index_stats", "Report index statistics and full index metadata.", json!({}), &[]),
         tool("find_symbols", "Search raw and demangled function names and object names.",
             json!({"pattern": string, "json": {"type": "boolean"}}), &["pattern"]),
@@ -858,7 +867,7 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
 }
 
 fn has_index_metadata(name: &str) -> bool {
-    !matches!(name, "read_image_bytes" | "opt_ir" | "eval_ir" | "learn_machine")
+    !matches!(name, "read_image_bytes" | "opt_ir" | "eval_ir" | "learn_machine" | "compare_functions")
 }
 
 fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
@@ -1044,6 +1053,11 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 }
                 inspection::render(&mut out, image, session, &target, options, resources)
             })
+        }
+        "compare_functions" => {
+            let request: crate::compare::Inline = parse(arguments)?;
+            request.write(&mut out).map_err(invalid)?;
+            Ok(())
         }
         "opt_ir" => {
             let OptIr { ir, format, specialize, simplify, cse, saturate, smt_prune, validate } = parse(arguments)?;

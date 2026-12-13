@@ -1,0 +1,237 @@
+//! Paired acyclic segments over the RAM executor. Cut states are not terminal
+//! states: a proof covers every path to either an exit or the next paired cut.
+use super::*;
+use crate::compare::{Contract, Observe};
+
+pub(crate) fn header(f: &Function) -> Result<Option<usize>, ()> {
+    let ranks = rpo_ranks(f);
+    let mut cut = None;
+    for (from, block) in f.blocks.iter().enumerate() {
+        if ranks[from] == f.blocks.len() { continue; }
+        for edge in block.term.edges() {
+            let to = edge.block.0 as usize;
+            if back_edge(&ranks, from, to) && cut.replace(to).is_some_and(|prior| prior != to) { return Err(()); }
+        }
+    }
+    Ok(cut)
+}
+
+/// Joint entry bank for both shared-property and direct comparison.
+pub fn register_widths(fs: [&Function; 2]) -> Result<BTreeMap<RegId, Width>, String> {
+    let mut bank = BTreeMap::new();
+    for f in fs { registers(f, &mut bank).map_err(|e| format!("contract: {e}"))?; }
+    Ok(bank)
+}
+
+fn engine(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Engine, String> {
+    let bank = register_widths(fs)?;
+    if let Some(id) = c.registers.iter().find(|id| !bank.contains_key(id)) {
+        return Err(format!("contract: reg{} has no declared width", id.0));
+    }
+    if let Some(stack) = c.private_stack && (!bank.contains_key(&stack.sp) || !stack.alignment.is_power_of_two()) {
+        return Err("contract: expected a declared SP and power-of-two alignment".into());
+    }
+    let config = Config { tick_limit: Some(limits.max_ticks), gate_limit: limits.max_gates, ..Config::default() };
+    let contract = RamContract { private_stack: c.private_stack, calls: None };
+    let mut e = Engine::new(Solver::with_config(config), fs[0], &bank, &contract)?;
+    // Visibility only: even an arbitrary computed address can alias a frame slot.
+    e.deps = None;
+    if let Some((lo, _, sp)) = e.window {
+        let s = &mut e.s;
+        let sp = low(s, sp, 64);
+        let last = s.bv_u64(u64::MAX - 7, 64);
+        let room = s.bvuge(last, sp);
+        e.domain = s.and2(e.domain, room);
+        for table in c.sides.iter().filter_map(|side| side.table.as_ref()) {
+            let start = s.bv_u64(table.base, 64);
+            let end = s.bv_u64(table.last(), 64);
+            let seven = s.bv_u64(7, 64);
+            let top = s.bvadd(sp, seven);
+            let below = s.bvult(top, start);
+            let above = s.bvult(end, lo);
+            let outside = s.or2(below, above);
+            e.domain = s.and2(e.domain, outside);
+        }
+        if solve(s, &[e.domain])?.is_none() { return Err("contract: empty stack domain".into()); }
+    }
+    Ok(e)
+}
+
+fn solve(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, String> {
+    if s.over_limit() { return Err("solver term budget exhausted".into()); }
+    match s.check_sat_assuming(assumptions) {
+        SolveResult::Unsat(_) => Ok(None),
+        SolveResult::Sat(m) => Ok(Some(m)),
+        SolveResult::Unknown(reason) => Err(format!("solver inconclusive: {reason}")),
+    }
+}
+
+impl Engine {
+    fn pair(&mut self, fs: [&Function; 2], c: &Contract, limits: RamLimits, cuts: Option<[usize; 2]>,
+        starts: [Option<State>; 2]) -> Result<[Summary; 2], String> {
+        let mut run = |i: usize, start| {
+            let mut out = self.segment(fs[i], limits, cuts.map(|h| h[i]), start, Some(&c.sides[i]))?;
+            out.registers = self.initial.keys().zip(&out.registers)
+                .filter_map(|(id, &t)| c.registers.contains(id).then_some(t)).collect();
+            if c.observe != Observe::Ram { out.memory = self.memory; }
+            if c.observe == Observe::Return { out.events.clear(); }
+            Ok::<_, String>(out)
+        };
+        let [a, b] = starts;
+        Ok([run(0, a)?, run(1, b)?])
+    }
+
+    fn violation(&mut self, [l, r]: &[Summary; 2], c: &Contract) -> Term {
+        let s = &mut self.s;
+        let different = engine_difference(s, l, r, self.window);
+        let mut bad = vec![s.and2(l.covered, different), l.clipped, r.clipped];
+        for side in [l, r] {
+            let cut = side.cut.as_ref().map_or_else(|| s.ff(), |x| x.path);
+            let covered = s.or2(side.covered, cut);
+            bad.push(s.not(covered));
+        }
+        bad.push(s.xor(l.covered, r.covered));
+        if let (Some(a), Some(b)) = (&l.cut, &r.cut) {
+            // Even when requests are hidden, the next response ordinal must align.
+            if a.events.len() != b.events.len() { bad.push(a.path); }
+            if c.observe != Observe::Return {
+                for (i, (x, y)) in a.events.iter().zip(&b.events).enumerate() {
+                    let tag = unequal(s, x.tag, y.tag);
+                    let args = x.values_differ(s, y);
+                    let ram = visible_difference(s, x.ram, y.ram, self.window, &format!("cut_ram{i}"));
+                    let event = s.or(&[tag, args, ram]);
+                    bad.push(s.and2(a.path, event));
+                }
+            }
+        }
+        s.or(&bad)
+    }
+}
+
+type Replay = (RamCounterexample, [Option<Fault>; 2]);
+
+pub(crate) fn complete(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Option<Replay>, String> {
+    let mut e = engine(fs, c, limits)?;
+    let sides = e.pair(fs, c, limits, None, [None, None])?;
+    let [l, r] = &sides;
+    let bad = e.violation(&sides, c);
+    let Some(mut model) = solve(&mut e.s, &[e.domain, bad])? else { return Ok(None); };
+    if [l.covered, r.covered].iter().any(|&t| model.eval_bool(&e.s, t) != Some(true)) {
+        // A clipped path is not a counterexample. Look for an actual mismatch on
+        // the paths both sides finished, never infer equivalence from this query.
+        model = solve(&mut e.s, &[e.domain, bad, l.covered, r.covered])?
+            .ok_or("block or state budget exhausted")?;
+    }
+    e.witness(&model, fs, &BTreeMap::new(), limits, Some(c)).map(Some)
+}
+
+/// One candidate equality, true by construction on entry (identical terms).
+/// The two terms below are its hypothesis and its negated postcondition.
+struct Candidate { hypothesis: Term, fails: Term }
+
+fn fresh(s: &mut Terms, seed: &State, side: usize, memory: Term) -> State {
+    let mut new = |name: String, term| {
+        let width = s.width(term);
+        s.declare_bv(&format!("cut{side}_{name}"), width)
+    };
+    let mut keys: Vec<_> = seed.values.keys().copied().collect();
+    keys.sort_unstable();
+    let values = keys.into_iter().map(|id| (id, new(format!("v{}", id.0), seed.values[&id]))).collect();
+    let registers = seed.registers.iter().map(|(&id, &t)| (id, new(format!("r{}", id.0), t))).collect();
+    State { path: s.tt(), registers, values, memory, sp_branched: false, events: Vec::new() }
+}
+
+fn candidates(s: &mut Terms, seeds: [&State; 2], pre: &[State; 2], post: [&State; 2]) -> Vec<Candidate> {
+    let mut groups = HashMap::<Term, Vec<(Term, Term)>>::new();
+    let mut out = Vec::new();
+    // Try both loop constants and cross-side (including renamed) state cells.
+    // Capping each class only weakens the proposed invariant.
+    let mut add = |base: Term, before: Term, after: Term| {
+        let group = groups.entry(base).or_default();
+        for &(x, y) in group.iter().take(16).chain(std::iter::once(&(base, base))) {
+            out.push(Candidate { hypothesis: s.eq(x, before), fails: unequal(s, y, after) });
+        }
+        group.push((before, after));
+    };
+    for i in 0..2 {
+        let (a, b, d) = (seeds[i], &pre[i], post[i]);
+        for (&id, &t) in &b.registers { add(a.registers[&id], t, d.registers[&id]); }
+        let mut keys: Vec<_> = b.values.keys().copied().collect();
+        keys.sort_unstable();
+        for id in keys {
+            if let Some(&v) = d.values.get(&id) { add(a.values[&id], b.values[&id], v); }
+        }
+    }
+    out
+}
+
+pub(crate) fn induct(fs: [&Function; 2], headers: [usize; 2], c: &Contract, limits: RamLimits) -> Result<usize, String> {
+    let mut e = engine(fs, c, limits)?;
+    let entry = e.pair(fs, c, limits, Some(headers), [None, None])?;
+    let bad = e.violation(&entry, c);
+    if solve(&mut e.s, &[e.domain, bad])?.is_some() { return Err("entry segments did not align".into()); }
+    let [Some(a), Some(b)] = entry.each_ref().map(|x| x.cut.as_ref()) else { return Err("missing paired cut".into()); };
+    let domain = e.s.and2(e.domain, a.path);
+    let domain = e.s.and2(domain, b.path);
+    // At a cut we need public equality, not identical spill slots. One arbitrary
+    // array plus arbitrary right-hand frame bytes represents every such pair.
+    // Re-establish the same relation at each backedge, including aliasing stores.
+    let hide = e.window.filter(|&(_, size, _)| size <= 256 && size != 0
+        && fs.iter().any(|f| f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::WriteMem(_)))));
+    let coupled = if a.memory == b.memory { true } else if hide.is_some() {
+        let diff = visible_difference(&mut e.s, a.memory, b.memory, hide, "entry_ram");
+        solve(&mut e.s, &[domain, diff])?.is_none()
+    } else { false };
+    let memory = if coupled {
+        let s = &mut e.s;
+        let shared = s.declare_array("cut_memory", 64, 8);
+        let mut right = shared;
+        if let Some((lo, size, _)) = hide {
+            reserve_byte_stores(s, size)?;
+            for i in 0..size {
+                let offset = s.bv_u64(i, 64);
+                let address = s.bvadd(lo, offset);
+                let byte = s.declare_bv(&format!("frame{i}"), 8);
+                right = s.store(right, address, byte);
+            }
+        }
+        [shared, right]
+    } else {
+        // Distinct entry images may instead be preserved in full.
+        [a.memory, b.memory]
+    };
+    let pre = [fresh(&mut e.s, a, 0, memory[0]), fresh(&mut e.s, b, 1, memory[1])];
+    e.induction_step = true;
+    e.reads.clear();
+    e.host_registers.clear();
+    let step = e.pair(fs, c, limits, Some(headers), pre.clone().map(Some))?;
+    let mut bad = e.violation(&step, c);
+    let s = &mut e.s;
+    let mut facts = Vec::new();
+    let mut again = s.ff();
+    if let [Some(l), Some(r)] = step.each_ref().map(|x| x.cut.as_ref()) {
+        again = s.and2(l.path, r.path);
+        let changed = if coupled {
+            visible_difference(s, l.memory, r.memory, hide, "next_ram")
+        } else {
+            let left = visible_difference(s, a.memory, l.memory, None, "next_left");
+            let right = visible_difference(s, b.memory, r.memory, None, "next_right");
+            s.or2(left, right)
+        };
+        let lost = s.and2(again, changed);
+        bad = s.or2(bad, lost);
+        facts = candidates(s, [a, b], &pre, [l, r]);
+    }
+    // Houdini: a failed candidate is not a program difference. Keep only a
+    // conjunction whose simultaneous preservation is UNSAT to refute.
+    for _ in 0..32 {
+        let hypothesis = s.and(&facts.iter().map(|f| f.hypothesis).collect::<Vec<_>>());
+        let fails = s.or(&facts.iter().map(|f| f.fails).collect::<Vec<_>>());
+        let Some(model) = solve(s, &[domain, hypothesis, again, fails])? else {
+            if solve(s, &[domain, hypothesis, bad])?.is_none() { return Ok(facts.len()); }
+            return Err("paired cut, memory or exit relation not inductive".into());
+        };
+        facts.retain(|f| model.eval_bool(s, f.fails) == Some(false));
+    }
+    Err("induction refinement budget exhausted".into())
+}

@@ -159,6 +159,75 @@ fn path_text(path: &Path) -> &str { path.to_str().expect("UTF-8 path") }
 fn output(body: &Value) -> &str { body["output"].as_str().expect("query output") }
 
 #[test]
+fn compare_inline_matches_cli_bytes_and_refuses_paths() {
+    let dir = TempDir::new();
+    let left = dir.join("a.ir");
+    let right = dir.join("b.ir");
+    let a = "fn @f(%x:bv8) -> bv8 { entry:\n %y:bv8 = and %x, 7:bv8\n ret %y\n}";
+    let b = a.replace("7:bv8", "15:bv8");
+    fs::write(&left, a).expect("left");
+    let mut mcp = Client::start(&[]);
+    let list = mcp.request("tools/list", json!({}));
+    assert!(list["result"]["tools"].as_array().expect("tools").iter().any(|t| t["name"] == "compare_functions"));
+    for (rhs, flag, value, option, status, verdict) in [
+        (a, "--observe", "events", "observe", 0, "Equivalent"),
+        (&b, "--observe", "return", "observe", 1, "Divergent"),
+        (&b, "--assert", "return:%y<=7", "assert", 1, "RightFailed"),
+        (a, "--assert", "return:%y<=7", "assert", 0, "Agreement"),
+        (a, "--bounds", "return:%y", "bounds", 0, "Agreement"),
+        (a, "--assert", "return:%missing", "assert", 2, "Unknown"),
+    ] {
+        fs::write(&right, rhs).expect("right");
+        for format in ["json", "text"] {
+            let cli = binary().args(["compare","--left-ir",path_text(&left),"--right-ir",path_text(&right),
+                flag,value,"--format",format]).output().expect("CLI");
+            assert_eq!(cli.status.code(), Some(status), "{cli:?}");
+            let tool = mcp.tool("compare_functions", json!({"left_ir":a,"right_ir":rhs,"options":{(option):value,"format":format}}), false);
+            assert_tool_bytes(&tool, std::str::from_utf8(&cli.stdout).expect("CLI output"));
+            if format == "json" {
+                let report: Value = serde_json::from_slice(&cli.stdout).expect("comparison");
+                assert_eq!(report["verdict"], verdict, "{report}");
+            }
+        }
+    }
+    let narrow = "fn @g() -> () { entry:\n %v:bv8 = read_reg[3, bv8]\n ret\n}";
+    let wide = narrow.replace("bv8", "bv16");
+    let mismatch = mcp.tool("compare_functions", json!({
+        "left_ir":narrow,"right_ir":wide,"options":{"reach":"entry","format":"json"}
+    }), false);
+    let report: Value = serde_json::from_str(output(&mismatch)).expect("report");
+    assert_eq!(report["blocker"]["kind"], "contract", "{report}");
+    for arguments in [
+        json!({"left_ir":a,"right_ir":a,"path":left}),
+        json!({"left_ir":path_text(&left),"right_ir":a}),
+        json!({"left_ir":a,"right_ir":a,"options":{"left_elf":left}}),
+        json!({"left_ir":a,"right_ir":a,"options":{"max_blocks":257}}),
+        json!({"left_ir":a,"right_ir":"x".repeat(262145)}),
+    ] {
+        let reply = mcp.request("tools/call", json!({"name":"compare_functions","arguments":arguments}));
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn compare_binary_requires_closed_machine_control() {
+    let dir = TempDir::new();
+    let image = dir.join("pair.bin");
+    for (flag, target, bytes, expected) in [
+        ("elf", "masked_result", eval_elf::image(), "Equivalent"),
+        ("pe", "entry_probe", pe_fixture::fixture(false), "Unknown"),
+    ] {
+        fs::write(&image, bytes).expect("image");
+        let run = binary().args(["compare",&format!("--left-{flag}"),path_text(&image),"--left-symbol",target,
+            &format!("--right-{flag}"),path_text(&image),"--right-symbol",target,"--format","json"]).output().expect("CLI");
+        let report: Value = serde_json::from_slice(&run.stdout).unwrap_or_else(|_| panic!("{run:?}"));
+        assert_eq!(report["verdict"], expected, "{report}");
+        if expected == "Unknown" { assert_eq!(report["blocker"]["kind"], "open_cfg", "{report}"); }
+    }
+}
+
+#[test]
 fn check_tools_report_index_metadata_only_for_guest_queries() {
     let dir = TempDir::new();
     let (elf, archive) = (dir.join("guest.elf"), dir.join("guest.index"));

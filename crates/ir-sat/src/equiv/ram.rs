@@ -29,6 +29,9 @@ use sat_smt::{Config, Model, SolveResult, Solver, Term, Terms};
 use super::ObservationKind;
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
+use crate::compare::{Fault, Table};
+
+pub(crate) mod relational;
 
 /// The callee-private stack frame `[sp - frame, sp)` below the entry stack pointer, as in
 /// `ir_analysis::view::PRIVATE_STACK_CONTRACT`: its bytes are not visible at exit or to
@@ -238,7 +241,7 @@ pub fn verify_ram_equivalence(
     if holds(l.clipped) || holds(r.clipped) {
         return Err("RAM equivalence incomplete: block or path-state budget exhausted".into());
     }
-    let witness = engine.witness(&model, [left, right], bodies, limits)?;
+    let (witness, _) = engine.witness(&model, [left, right], bodies, limits, None)?;
     if witness.left == witness.right {
         return Err("RAM equivalence model did not replay as a difference".into());
     }
@@ -518,6 +521,8 @@ impl Paths {
 
 /// One side's exits merged over all paths.
 struct Summary {
+    /// States stopped at a relational cut, separate from terminal observations.
+    cut: Option<State>,
     covered: Term,
     clipped: Term,
     /// 0 return, 1 indirect jump, 2 fault.
@@ -560,6 +565,8 @@ struct Engine {
     after_calls: BTreeMap<usize, (BTreeMap<RegId, Term>, Term)>,
     /// Targets of the supplied callee bodies (see `CallContract::bodies`).
     bodies: Vec<Address>,
+    /// Relational segments use independent host replies after the cut.
+    induction_step: bool,
 }
 
 impl Engine {
@@ -600,6 +607,7 @@ impl Engine {
             opaque: contract.calls.as_ref().and_then(|calls| calls.opaque.clone()),
             after_calls: BTreeMap::new(),
             bodies: contract.calls.as_ref().map(|calls| calls.bodies.keys().copied().collect()).unwrap_or_default(),
+            induction_step: false,
         })
     }
 
@@ -611,7 +619,8 @@ impl Engine {
 
     fn read_value(&mut self, ordinal: usize, width: Width) -> Term {
         *self.reads.entry((ordinal, width)).or_insert_with(|| {
-            let value = self.s.declare_bv(&format!("host{ordinal}_{}", width.bits()), u32::from(width.bits()));
+            let prefix = if self.induction_step { "step" } else { "host" };
+            let value = self.s.declare_bv(&format!("{prefix}{ordinal}_{}", width.bits()), u32::from(width.bits()));
             if let Some(deps) = &mut self.deps {
                 deps.memo.insert(value, true);
             }
@@ -629,7 +638,8 @@ impl Engine {
             let replacements = self.host_registers.entry(ordinal).or_insert_with(|| {
                 self.initial.iter().map(|(&id, &r)| {
                     let width = self.s.width(r);
-                    let after = self.s.declare_bv(&format!("host{ordinal}_r{}", id.0), width);
+                    let prefix = if self.induction_step { "step" } else { "host" };
+                    let after = self.s.declare_bv(&format!("{prefix}{ordinal}_r{}", id.0), width);
                     if let Some(deps) = &mut self.deps {
                         deps.memo.insert(after, true);
                     }
@@ -766,7 +776,7 @@ impl Engine {
         // An empty frame has nothing to keep other accesses out of.
         if let Some((lo, size, _)) = self.window
             && size != 0
-            && !self.deps.as_mut().is_some_and(|deps| deps.derived(&self.s, raw))
+            && self.deps.as_mut().is_some_and(|deps| !deps.derived(&self.s, raw))
         {
             // Contract: this access stays outside the private frame.
             let s = &mut self.s;
@@ -792,26 +802,53 @@ impl Engine {
     }
 
     fn run(&mut self, f: &Function, limits: RamLimits) -> Result<Summary, String> {
+        self.segment(f, limits, None, None, None)
+    }
+
+    fn segment(&mut self, f: &Function, limits: RamLimits, header: Option<usize>, resume: Option<State>,
+        comparison: Option<&crate::compare::Side>,
+    ) -> Result<Summary, String> {
         let s = &mut self.s;
         let none = s.ff();
         let zero2 = s.bv_u64(RETURN, 2);
         let mut summary = Summary {
+            cut: None,
             covered: none, clipped: none, kind: zero2, returns: Vec::new(), context: s.bv_zero(32), target: s.bv_zero(64),
             registers: self.initial.values().copied().collect(), memory: self.memory, events: Vec::new(),
         };
-        let values = f.params.iter().map(|p| p.id).zip(self.params.iter().copied()).collect();
-        let start = State {
-            path: s.tt(), values, registers: self.initial.clone(), memory: self.memory, events: Vec::new(),
-            sp_branched: false,
-        };
+        let mut stepping = resume.is_some();
+        let first = if stepping { header.expect("resume at cut") } else { 0 };
+        let start = resume.unwrap_or_else(|| State {
+            path: s.tt(), registers: self.initial.clone(), memory: self.memory, events: Vec::new(), sp_branched: false,
+            values: f.params.iter().map(|p| p.id).zip(self.params.iter().copied()).collect(),
+        });
         let mut paths = Paths {
             frontier: Frontier::new(), rank: rpo_ranks(f), clipped: none, max_blocks: limits.max_blocks,
-            remaining: limits.max_states, merge: self.window.is_none(),
+            remaining: limits.max_states, merge: self.deps.is_none(),
         };
         let depths = Depths::new(s, 1);
-        paths.push(s, Cursor { state: start, block: 0, depths, epoch: 0 });
+        paths.push(s, Cursor { state: start, block: first, depths, epoch: 0 });
+        let table = comparison.and_then(|side| side.table.as_ref());
+        let mut work = 0usize;
         'path: while let Some(Cursor { mut state, block, depths, epoch }) = paths.pop(&mut self.s) {
+            if header == Some(block) && !stepping {
+                if let Some(cut) = &mut summary.cut {
+                    if cut.events.len() != state.events.len() || cut.join(&mut self.s, state).is_err() {
+                        return Err("non-lockstep paths to cut".into());
+                    }
+                } else {
+                    summary.cut = Some(state);
+                }
+                continue;
+            }
+            stepping = false;
             let body = &f.blocks[block];
+            if comparison.is_some() {
+                work = work.saturating_add(body.insts.len() + state.events.len() + state.values.len() + state.registers.len());
+                if work > 250_000 || self.s.over_limit() {
+                    return Err("segment work budget exhausted".into());
+                }
+            }
             for inst in &body.insts {
                 let s = &mut self.s;
                 match &inst.op {
@@ -825,14 +862,31 @@ impl Engine {
                     Op::ReadMem(access) | Op::WriteMem(access) => {
                         let raw = state.operand(s, &inst.args[0]);
                         let address = low(s, raw, 64);
-                        let fault = self.access(state.path, address, raw, state.sp_branched, *access)?;
+                        let mut fault = self.access(state.path, address, raw, state.sp_branched, *access)?;
+                        let write = matches!(inst.op, Op::WriteMem(_));
+                        if let Some(table) = table {
+                            let bytes = usize::from(access.width.bits() / 8);
+                            if write {
+                                let overlap = table.overlap(&mut self.s, address, bytes);
+                                fault = self.s.or2(fault, overlap);
+                            } else {
+                                work = work.saturating_add(bytes * table.bytes.len());
+                            }
+                            if work > 250_000 { return Err("table work budget exhausted".into()); }
+                        }
                         let s = &mut self.s;
                         let faulted = s.and2(state.path, fault);
                         if !is_false(s, faulted) {
                             let mut stopped = state.clone();
                             stopped.path = faulted;
-                            finish(s, &mut summary, stopped, FAULT, &[], None);
+                            let detail = if comparison.is_some() {
+                                let kind = if write { ObservationKind::WriteMem(*access) } else { ObservationKind::ReadMem(*access) };
+                                let tag = self.tag(kind);
+                                Some((low(&mut self.s, tag, 32), address))
+                            } else { Some((self.s.bv_zero(32), self.s.bv_zero(64))) };
+                            finish(&mut self.s, &mut summary, stopped, FAULT, &[], detail);
                         }
+                        let s = &mut self.s;
                         let fine = s.not(fault);
                         state.path = s.and2(state.path, fine);
                         if is_false(s, state.path) {
@@ -859,6 +913,7 @@ impl Engine {
                                 let offset = s.bv_u64(k, 64);
                                 let at = s.bvadd(address, offset);
                                 let byte = s.select(state.memory, at);
+                                let byte = table.map_or(byte, |t| t.load(s, at, byte));
                                 value = Some(match value { None => byte, Some(high) => s.concat(high, byte) });
                             }
                             let value = value.ok_or("empty memory access")?;
@@ -917,6 +972,10 @@ impl Engine {
                             }
                         }
                     }
+                }
+                if comparison.is_some() && (self.s.over_limit() || state.events.len() > 256
+                    || state.events.len().saturating_mul(state.registers.len()) > 65_536) {
+                    return Err("term or host snapshot budget exhausted".into());
                 }
                 if is_false(&self.s, state.path) {
                     continue 'path;
@@ -980,7 +1039,8 @@ impl Engine {
 
     fn witness(
         &self, model: &Model, functions: [&Function; 2], bodies: &BTreeMap<Address, Function>, limits: RamLimits,
-    ) -> Result<RamCounterexample, String> {
+        comparison: Option<&crate::compare::Contract>,
+    ) -> Result<(RamCounterexample, [Option<Fault>; 2]), String> {
         let s: &Terms = &self.s;
         let value = |t: Term| -> Result<Bits, String> {
             bits_of(&model.eval_bv(s, t).ok_or("missing model value")?)
@@ -1014,13 +1074,19 @@ impl Engine {
             frame: window.map(|(lo, size)| (lo.wrapping_add(size), size)), sp: self.sp_reg,
         };
         let initial_ram = ReplayRam { bytes: Rc::new(memory.clone()), default: default_byte };
-        let mut hosts = functions.map(|_| Host {
+        let tables = comparison.map_or([None; 2], |c| c.sides.each_ref().map(|side| side.table.as_ref()));
+        let mut hosts = tables.map(|table| Host {
             memory: initial_ram.clone(), registers: registers.clone(), reads: &host_reads, host_registers: &host_registers,
-            events: Vec::new(), faulted: false, calls: &calls, seen_calls: Vec::new(), seen_host: BTreeMap::new(),
+            events: Vec::new(), fault: None, table, calls: &calls, seen_calls: Vec::new(), seen_host: BTreeMap::new(),
         });
         let mut exits = Vec::new();
         for (f, host) in functions.into_iter().zip(&mut hosts) {
             exits.push(replay(f, bodies, &inputs, host, fuel)?);
+        }
+        if comparison.is_some() {
+            let events = hosts.iter().map(|h| h.events.len()).sum::<usize>();
+            let bytes = hosts.iter().map(|h| h.memory.bytes.len()).sum::<usize>();
+            if (events + 2).saturating_mul(bytes) > 250_000 { return Err("replay snapshot budget exhausted".into()); }
         }
         let visible = |a: u64| window.is_none_or(|(lo, size)| a.wrapping_sub(lo) >= size);
         let touched: BTreeSet<u64> = hosts.iter()
@@ -1030,6 +1096,7 @@ impl Engine {
             .flat_map(|ram| ram.bytes.keys().copied())
             .filter(|&a| visible(a)).collect();
         let [l, r] = hosts;
+        let faults = [l.fault, r.fault];
         let [le, re]: [RamExit; 2] = exits.try_into().map_err(|_| "missing replay exit")?;
         let outcome = |host: Host<'_>, exit: RamExit| {
             let memory = host.memory.at(&touched);
@@ -1045,7 +1112,7 @@ impl Engine {
             RamOutcome { exit, registers, events: host.events, host_state, calls, memory }
         };
         let (left, right) = (outcome(l, le), outcome(r, re));
-        Ok(RamCounterexample { inputs, registers, memory, default_byte, host_reads, host_registers, call_results, left, right })
+        Ok((RamCounterexample { inputs, registers, memory, default_byte, host_reads, host_registers, call_results, left, right }, faults))
     }
 }
 
@@ -1057,7 +1124,7 @@ fn replay(f: &Function, bodies: &BTreeMap<Address, Function>, inputs: &[Bits], h
         let machine = stack.last_mut().ok_or("RAM replay lost its call stack")?;
         let step = match machine.step(host) {
             Ok(step) => step,
-            Err(_) if host.faulted => return Ok(RamExit::Fault),
+            Err(_) if host.fault.is_some() => return Ok(RamExit::Fault),
             Err(error) => return Err(format!("RAM replay failed: {error}")),
         };
         match step {
@@ -1176,6 +1243,8 @@ fn engine_difference(s: &mut Terms, l: &Summary, r: &Summary, window: Option<(Te
         let fault = s.bv_u64(FAULT, 2);
         s.eq(l.kind, fault)
     };
+    // Relational mode records the first fault's access tag and address here.
+    same_kind.push(s.and2(faulted, exit));
     let regs: Vec<Term> = l.registers.iter().zip(&r.registers).map(|(&a, &b)| unequal(s, a, b)).collect();
     let regs = s.or(&regs);
     let live = s.not(faulted);
@@ -1222,17 +1291,20 @@ struct Host<'a> {
     reads: &'a BTreeMap<(usize, Width), Bits>,
     host_registers: &'a BTreeMap<usize, BTreeMap<RegId, Bits>>,
     events: Vec<(ObservationKind, Option<Bits>)>,
-    faulted: bool,
+    fault: Option<Fault>,
+    table: Option<&'a Table>,
     calls: &'a CallReplay<'a>,
     seen_calls: Vec<SeenCall>,
     seen_host: BTreeMap<usize, (ReplayRam, BTreeMap<RegId, Bits>)>,
 }
 
 impl Host<'_> {
-    fn range(&mut self, address: u64, access: Access) -> Result<u64, String> {
+    fn range(&mut self, address: u64, access: Access, write: bool) -> Result<u64, String> {
         let count = u64::from(access.width.bits() / 8);
-        if !address.is_multiple_of(u64::from(access.align)) || address.checked_add(count - 1).is_none() {
-            self.faulted = true;
+        if !address.is_multiple_of(u64::from(access.align)) || address.checked_add(count - 1).is_none()
+            || write && self.table.is_some_and(|t| address <= t.last() && address + (count - 1) >= t.base)
+        {
+            self.fault = Some(Fault { address, access, write });
             return Err(format!("memory fault at {address:#x}"));
         }
         Ok(count)
@@ -1313,15 +1385,18 @@ impl MachineEnv for Host<'_> {
                 None
             }
             Event::ReadMem(address, access) => {
-                let count = self.range(address, access)?;
-                let bytes: Vec<u8> = (0..count).map(|i| self.memory.byte(address + i)).collect();
+                let count = self.range(address, access, false)?;
+                let bytes: Vec<u8> = (0..count).map(|i| {
+                    let at = address + i;
+                    self.table.and_then(|t| t.byte(at)).unwrap_or_else(|| self.memory.byte(at))
+                }).collect();
                 Some(match access.endian {
                     Endian::Little => Bits::from_le_bytes(access.width, &bytes),
                     Endian::Big => Bits::from_be_bytes(access.width, &bytes),
                 })
             }
             Event::WriteMem(address, access, value) => {
-                let count = self.range(address, access)?;
+                let count = self.range(address, access, true)?;
                 let mut bytes = value.to_le_bytes();
                 bytes.resize(count as usize, 0);
                 if access.endian == Endian::Big {

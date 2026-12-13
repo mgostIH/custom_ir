@@ -11,6 +11,7 @@ use std::{
 
 mod challenge;
 pub mod check;
+mod compare;
 mod diff;
 pub mod elf;
 mod emit;
@@ -58,6 +59,7 @@ Commands:
   overlay  Initialize or import image-bound presentation metadata
   verify   Prove or test an explicit interface between a lifted guest and an IR spec
   check    Decide reachability, bounds and assertions at block terminators of one function
+  compare  Compare a shared property or relational behavior of two functions
   challenge  Check a witnessed claim at its machine instruction phase
   why       Explain guarded returns, retained calls and SMT proofs
   n64      Inspect the big-endian N64 boot payload (VR4300, O32)
@@ -157,6 +159,15 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 Ok(verify::Outcome::NotProved) => ExitCode::from(2),
             }
         }
+        Some((Some("compare"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("compare"), _)) => match strings(rest).and_then(|args|
+            CliOutput::run_to_verdict(io::stdout().lock(), |out| compare::cli(args, out))) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("custom-ir compare: {error}");
+                ExitCode::from(2)
+            }
+        },
         Some((Some("check"), _)) => {
             let args = match verdict_args(&rest, check::write_error) {
                 Ok(args) => args,
@@ -214,6 +225,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
             };
         }
         Some((Some("check"), _)) => check::USAGE,
+        Some((Some("compare"), _)) => compare::USAGE,
         Some((Some("challenge"), _)) => challenge::USAGE,
         Some((Some("why"), _)) => why::USAGE,
         Some((Some("n64"), _)) => return finish("help", stdout(|out| n64::usage(out).map_err(|e| e.to_string()))),
