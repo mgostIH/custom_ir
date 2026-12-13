@@ -213,7 +213,7 @@ pub(crate) fn project_scalar<'a>(
     let goal = Goal { at, outputs: &[target], kind: Kind::Bounds };
     let tactic = if scope.synthesis.is_some() { Tactic::Recurrence } else { Tactic::Houdini };
     let before = Start::snapshot(scope);
-    let CheckedClaim { mut query, observations, invariants, .. } = match build(scope, goal, tactic)? {
+    let CheckedClaim { mut query, observations, invariants, .. } = match build(scope, goal, tactic, None)? {
         Ok(projection) => projection,
         Err(stopped) => {
             goal.record(scope, tactic, before, "unknown", false, vec![]);
@@ -258,11 +258,15 @@ pub(super) fn prove(
     let scope = &scope.with_solver_budget(budget);
     let mut remaining = *scope;
     let outputs = goal.outputs;
+    let before_inst = match point.site() {
+        ir_core::provenance::Site::Inst(_, i) => Some(i),
+        ir_core::provenance::Site::Term(_) => None,
+    };
     let initial_calls = budget.work().0;
     let mut tactic = Tactic::Houdini;
     'refine: loop {
         let before = Start::snapshot(&remaining);
-        let mut claim = match build(&remaining, goal, tactic)? {
+        let mut claim = match build(&remaining, goal, tactic, before_inst)? {
             Ok(projection) => projection,
             Err((why, _)) => {
                 goal.record(scope, tactic, before, "unknown", false, vec![]);
@@ -338,38 +342,58 @@ fn ranking(scope: &Scope<'_, '_>, query: &mut Queries<'_>, ranking: Option<(Bloc
     Ok(increasing)
 }
 
-/// Entry reads retain their SSA names even after a write. A read elsewhere
-/// can also suggest an input for a register not assigned by the function.
-/// These are replay hints, never equalities assumed at a cut.
+/// An SSA read denotes an entry input only if no predecessor or earlier
+/// instruction can have assigned the register. Intersect at joins, including
+/// backedges, before collecting hints. This does not constrain the proof.
 fn entry_reads(f: &Function) -> Vec<(RegId, ValueId)> {
-    let mut written = BTreeSet::new();
+    let registers: BTreeSet<_> = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|inst| {
+        if let Op::ReadReg(r, _) = inst.op { Some(r) } else { None }
+    }).collect();
+    if registers.is_empty() { return Vec::new(); }
+    let transfer = |id: usize, live: &mut BTreeSet<RegId>, mut reads: Option<&mut Vec<(RegId, ValueId)>>| {
+        let block = &f.blocks[id];
+        for inst in &block.insts {
+            if let Op::ReadReg(r, _) = inst.op && let Some(out) = &mut reads && live.contains(&r) {
+                out.push((r, inst.results[0].id));
+            } else if let Op::WriteReg(r, _) = inst.op {
+                live.remove(&r);
+            } else if matches!(inst.op, Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_)) {
+                live.clear();
+                break;
+            }
+        }
+        if matches!(block.term, Exit::Call { .. }) { live.clear(); }
+    };
+    let mut incoming = vec![None; f.blocks.len()];
+    incoming[0] = Some(registers);
+    let mut pending = vec![0];
+    while let Some(id) = pending.pop() {
+        let mut live = incoming[id].as_ref().expect("reachable block").clone();
+        transfer(id, &mut live, None);
+        for edge in f.blocks[id].term.edges() {
+            let next = edge.block.0 as usize;
+            if let Some(previous) = &mut incoming[next] {
+                let old = previous.len();
+                previous.retain(|r| live.contains(r));
+                if previous.len() == old { continue; }
+            } else {
+                incoming[next] = Some(live.clone());
+            }
+            pending.push(next);
+        }
+    }
     let mut reads = Vec::new();
-    for inst in &f.blocks[0].insts {
-        if let Op::ReadReg(r, _) = inst.op && !written.contains(&r) {
-            reads.push((r, inst.results[0].id));
-        } else if let Op::WriteReg(r, _) = inst.op {
-            written.insert(r);
-        } else if matches!(inst.op, Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_)) {
-            return reads;
+    // entry_witness keeps the last assignment; prefer the entry SSA read.
+    for (id, live) in incoming.into_iter().enumerate().rev() {
+        if let Some(mut live) = live {
+            transfer(id, &mut live, Some(&mut reads));
         }
     }
-    let rest = f.blocks[1..].iter().flat_map(|b| &b.insts);
-    for inst in rest.clone() {
-        if let Op::WriteReg(r, _) = inst.op { written.insert(r); }
-    }
-    for inst in rest {
-        if let Op::ReadReg(r, _) = inst.op && !written.contains(&r) {
-            reads.push((r, inst.results[0].id));
-        }
-    }
-    // entry_witness keeps the last assignment for a repeated register;
-    // prefer the original SSA read to a later segment-local copy.
-    reads.reverse();
     reads
 }
 
 fn build<'a>(
-    scope: &Scope<'a, '_>, goal: Goal<'_>, tactic: Tactic,
+    scope: &Scope<'a, '_>, goal: Goal<'_>, tactic: Tactic, before_inst: Option<usize>,
 ) -> Result<Result<CheckedClaim<'a>, Stopped>, String> {
     let Goal { at, outputs, kind } = goal;
     let proof = !matches!(kind, Kind::Bounds);
@@ -526,7 +550,20 @@ fn build<'a>(
             if t.len() > limits.max_gates {
                 return stopped(Unknown::Budget(Budget::Gates));
             }
-            for inst in &block.insts {
+            let mut observe = |t: &mut Terms, state: &mut State| {
+                let words = outputs.iter().map(|op| state.operand(t, &widths, op)).collect();
+                let params = if replay_inputs {
+                    f.params.iter().map(|p| state.value(t, &widths, p.id)).collect()
+                } else { Vec::new() };
+                let entry = reads.iter().filter_map(|&(r, v)| state.values.get(&v).map(|&word| (r, word))).collect();
+                observations.push((source, Observation { guard, words, params, entry }));
+            };
+            let mut observed = false;
+            for (index, inst) in block.insts.iter().enumerate() {
+                if id == at && before_inst == Some(index) {
+                    observe(t, &mut state);
+                    observed = true;
+                }
                 let args: Vec<_> = inst
                     .args
                     .iter()
@@ -549,9 +586,10 @@ fn build<'a>(
                         Ok(words) => words,
                         Err(_) => return stopped(Unknown::Unsupported),
                     },
-                    // Any value, run by no executor: no replay could check a verdict through it.
-                    Op::Havoc(_) => return stopped(Unknown::Unsupported),
-                    Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_) |
+                    // A suffix after a pre-effect observation is not executed
+                    // by its replay. Still cover every possible successor.
+                    Op::Havoc(_) if !observed => return stopped(Unknown::Unsupported),
+                    Op::Havoc(_) | Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_) |
                     Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
                         if matches!(
                             inst.op,
@@ -569,17 +607,7 @@ fn build<'a>(
                     .values
                     .extend(inst.results.iter().zip(values).map(|(p, v)| (p.id, v)));
             }
-            if id == at {
-                let words: Vec<_> = outputs
-                    .iter()
-                    .map(|op| state.operand(t, &widths, op))
-                    .collect();
-                let params = if replay_inputs {
-                    f.params.iter().map(|p| state.value(t, &widths, p.id)).collect()
-                } else { Vec::new() };
-                let entry = reads.iter().filter_map(|&(r, v)| state.values.get(&v).map(|&word| (r, word))).collect();
-                observations.push((source, Observation { guard, words, params, entry }));
-            }
+            if id == at && before_inst.is_none() { observe(t, &mut state); }
             let condition = if let Exit::BranchIf { cond, .. } = &block.term {
                 let x = state.operand(t, &widths, cond);
                 Some(word::is_set(t, x))

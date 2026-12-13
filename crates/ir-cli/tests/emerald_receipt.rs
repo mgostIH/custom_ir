@@ -309,9 +309,10 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
         "check", "--real", "--checkout", path(&checkout), "--symbol", "GetNatureFromPersonality",
         "--project", path(&receipts), "--bounds", "return:r0", "--format", "json",
     ]).output()?;
-    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
     let check: Value = serde_json::from_slice(&result.stdout)?;
-    assert_eq!(check["observations"][0]["outer"]["unsigned"], json!([0,24]), "{check}");
+    assert_eq!(check["observations"][0]["evidence_kind"], "inconclusive_open_cfg", "{check}");
+    assert_eq!(check["observations"][0]["lifted_cfg_outer"]["unsigned"], json!([0,24]), "{check}");
     assert!(!check["guarded_receipt_calls"].as_array().ok_or("missing guarded calls")?.is_empty(), "{check}");
     let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["mcp", "--real", path(&checkout), "--project", path(&receipts)])
@@ -327,8 +328,9 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
     let response: Value = serde_json::from_slice(&result.stdout)?;
     let tool: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().ok_or("tool text")?)?;
     let bounds: Value = serde_json::from_str(tool["output"].as_str().ok_or("tool output")?)?;
-    assert_eq!(bounds["observations"][0]["verdict"], "complete_bounds", "{bounds}");
-    assert_eq!(bounds["observations"][0]["outer"]["unsigned"], json!([0,24]));
+    assert_eq!(bounds["observations"][0]["verdict"], "unknown", "{bounds}");
+    assert_eq!(bounds["observations"][0]["lifted_cfg_verdict"], "complete_bounds", "{bounds}");
+    assert_eq!(bounds["observations"][0]["lifted_cfg_outer"]["unsigned"], json!([0,24]));
     assert_eq!(bounds["guarded_receipts"][0]["entry_divisor_min"], 4);
     println!("Emerald MCP check_bounds: {bounds}");
     let pseudo = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args([

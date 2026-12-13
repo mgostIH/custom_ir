@@ -1415,15 +1415,26 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
             outcome = outcome.max(Outcome::Unknown);
         }
         for &fallback in &call.fallbacks {
-            let (text, result, status) = match check::reach(&scope, fallback)? {
-                Verdict::Proved => (format!("holds on every path (the original call at bb{} is unreachable)", fallback.0), Outcome::Holds, "unreachable"),
+            let verdict = check::reach(&scope, fallback)?;
+            let open = if matches!(verdict, Verdict::Proved) { closure_issue.as_deref() } else { None };
+            let (text, result, status) = match verdict {
+                Verdict::Proved => match open {
+                    Some(reason) => (format!("UNKNOWN ({reason}); bb{} unreachable only in the lifted CFG", fallback.0), Outcome::Unknown, "unknown"),
+                    None => (format!("holds on every path (the original call at bb{} is unreachable)", fallback.0), Outcome::Holds, "unreachable"),
+                },
                 Verdict::Witnessed(witness) => {
                     (format!("MAY FAIL: the original call at bb{} is reachable; witness {}", fallback.0, entry(&witness)), Outcome::Unknown, "reachable")
                 }
                 Verdict::Unknown(why) => (format!("UNKNOWN ({why}) at the original call at bb{}", fallback.0), Outcome::Unknown, "unknown"),
             };
             if let Some(events) = guards.as_deref_mut() {
-                events.push(json!({"entry":ir_analysis::Pc::from(call.entry),"pc":call.pc,"block":fallback.0,"status":status}));
+                let mut event = json!({"entry":ir_analysis::Pc::from(call.entry),"pc":call.pc,"block":fallback.0,"status":status});
+                if let Some(reason) = open {
+                    event["reason"] = reason.into();
+                    event["proof_scope"] = "lifted_cfg_only".into();
+                    event["lifted_cfg_status"] = "unreachable".into();
+                }
+                events.push(event);
             }
             writeln!(out, "precondition of {}: {text}", call.callee).map_err(w)?;
             outcome = outcome.max(result);
@@ -1452,7 +1463,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         let mut decision = ("unknown", "inconclusive");
         let mut reachability = SiteReachability::Undetermined;
         let mut reachability_unknown = None;
-        let mut requires_closure = false;
+        let requires_closure;
         let (mut line, mut result) = match query {
             Query::Reach(at_text) => {
                 let (at, site) = if at_text.starts_with("0x") {
@@ -1467,7 +1478,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 };
                 let report = check::reach_site_report(&scope, site)?;
                 reachability = report.site_reachability;
-                requires_closure = matches!(report.verdict, Verdict::Proved) && (options.synthesize || report.loop_proof.is_some());
+                requires_closure = matches!(report.verdict, Verdict::Proved);
                 let (text, result) = match (report.verdict, report.loop_proof) {
                     // Reachability may be decided by abstract facts alone; don't call it SMT UNSAT.
                     (Verdict::Witnessed(witness), _) => { decision = ("reachable", "witness"); if let Some(d) = &mut data { d["witness"] = witness_json(&witness); } (format!("REACHABLE; witness {}", entry(&witness)), Outcome::Holds) }
@@ -1493,7 +1504,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 }
                 let report = symabs::tighten(&scope, at, &operand)?;
                 let inductive = report.projection_origin == symabs::ProjectionOrigin::CutpointInduction;
-                requires_closure = options.synthesize || inductive;
+                requires_closure = true;
                 reachability = if report.status == Status::Unreachable { SiteReachability::Unreachable }
                     else if report.witnesses.is_empty() { SiteReachability::Undetermined }
                     else { SiteReachability::Witnessed };
@@ -1579,8 +1590,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     CheckOptions { require_reachable: options.require_reachable })?;
                 reachability = report.site_reachability;
                 reachability_unknown = report.reachability_unknown;
-                requires_closure = (options.synthesize || report.loop_proof.is_some())
-                    && (matches!(report.verdict, Verdict::Proved) || reachability == SiteReachability::Unreachable);
+                requires_closure = matches!(report.verdict, Verdict::Proved) || reachability == SiteReachability::Unreachable;
                 if let (Some(d), Some(witness)) = (&mut data, &report.reachability_witness) {
                     d["reachability_witness"] = witness_json(witness);
                 }
@@ -1621,7 +1631,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 };
                 let mut sites = records.as_ref().map(|_| Vec::new());
                 let result = report_sinks(out, &scope, (selector, text), trampolines, arch, returns,
-                    (aligned, options.require_reachable), sites.as_mut())?;
+                    (aligned, options.require_reachable), closure_issue.as_deref(), sites.as_mut())?;
                 if let (Some(rows), Some(sites)) = (records.as_deref_mut(), sites) {
                     rows.push(json!({"query":"sink","selector":text,"verdict":match result {Outcome::Holds=>"reported",Outcome::Refuted=>"includes_unreachable",Outcome::Unknown=>"incomplete"},"evidence_kind":"local_site_analysis","sites":sites}));
                 }
@@ -1636,7 +1646,9 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 let width = if let dep::Input::Register(reg, _) = input {
                     arch.and_then(|isa| isa.register(reg)).map(|r| r.width)
                 } else { None };
-                let (status, result) = match dep::analyze_with_register_width(&scope, at, &output, input, width)? {
+                let verdict = dep::analyze_with_register_width(&scope, at, &output, input, width)?;
+                requires_closure = matches!(verdict, dep::Verdict::UnreadRegister | dep::Verdict::Independent | dep::Verdict::Unreachable);
+                let (status, result) = match verdict {
                     dep::Verdict::UnreadRegister => {
                         reachability = SiteReachability::Witnessed;
                         decision = ("independent","unread_input");
@@ -1869,6 +1881,7 @@ fn report_sinks(
     arch: Option<&dyn Lifter>,
     returns: Option<&Frame>,
     (aligned, required): (bool, bool),
+    open: Option<&str>,
     mut records: Option<&mut Vec<Value>>,
 ) -> Result<Outcome, String> {
     let w = |e: std::io::Error| e.to_string();
@@ -1900,11 +1913,24 @@ fn report_sinks(
         );
         write!(out, "  {site} {} ({size}): ", report.kind).map_err(w)?;
         let mut row = records.as_ref().map(|_| json!({"site":site, "kind":report.kind}));
+        let scoped = open.filter(|_| match &report.result {
+            sink::Verdict::Unreachable => true,
+            sink::Verdict::Reachable { operands, .. } => !operands.is_empty(),
+            sink::Verdict::Unknown(_) => false,
+        });
+        if let Some(reason) = scoped {
+            outcome = Outcome::Unknown;
+            if let Some(d) = &mut row {
+                d["proof_scope"] = "lifted_cfg_only".into();
+                d["reason"] = reason.into();
+            }
+        }
         let reachability = match &report.result {
             sink::Verdict::Reachable { witness, .. } => {
                 if let Some(d) = &mut row { d["reachability_witness"] = witness_json(witness); }
                 SiteReachability::Witnessed
             }
+            sink::Verdict::Unreachable if scoped.is_some() => SiteReachability::Undetermined,
             sink::Verdict::Unreachable => SiteReachability::Unreachable,
             sink::Verdict::Unknown(_) => SiteReachability::Undetermined,
         };
@@ -1915,6 +1941,9 @@ fn report_sinks(
         match report.result {
             sink::Verdict::Reachable { witness, operands } => {
                 writeln!(out, "REACHABLE; witness {}{suffix}", witness_entry(&witness, arch)).map_err(w)?;
+                if let Some(reason) = scoped {
+                    writeln!(out, "    operand bounds UNKNOWN ({reason}); lifted CFG only:").map_err(w)?;
+                }
                 for (label, values) in operands {
                     let values = match values {
                         sink::Values::Constants(values) => format!("{{{}}}", values.iter().map(hex).collect::<Vec<_>>().join(", ")),
@@ -1928,8 +1957,12 @@ fn report_sinks(
                 }
             }
             sink::Verdict::Unreachable => {
-                writeln!(out, "UNREACHABLE (proved){suffix}").map_err(w)?;
-                outcome = outcome.max(Outcome::Refuted);
+                if let Some(reason) = scoped {
+                    writeln!(out, "UNKNOWN ({reason}); unreachable only in the lifted CFG{suffix}").map_err(w)?;
+                } else {
+                    writeln!(out, "UNREACHABLE (proved){suffix}").map_err(w)?;
+                    outcome = outcome.max(Outcome::Refuted);
+                }
             }
             sink::Verdict::Unknown(why) => {
                 writeln!(out, "UNKNOWN ({why}){suffix}").map_err(w)?;

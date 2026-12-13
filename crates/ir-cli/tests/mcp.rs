@@ -1897,6 +1897,43 @@ fn unreachable_loop_bounds_retain_cutpoint_evidence() {
 }
 
 #[test]
+fn ordinary_machine_queries_scope_proofs_but_keep_counterexamples() {
+    let dir = TempDir::new();
+    let path = dir.join("jump.elf");
+    let mut image = eval_elf::image();
+    let code = [0xb8, 7, 0, 0, 0, 0xff, 0xe7]; // mov eax,7; jmp rdi
+    image[0x1150..0x1150 + code.len()].copy_from_slice(&code);
+    fs::write(&path, image).expect("ELF fixture");
+    let elf = path_text(&path);
+    let mut mcp = Client::start(&["--elf", elf]);
+    for (tool, flag, query, expected) in [
+        ("check_bounds", "--bounds", "bb0:rax", 2),
+        ("check_assert", "--assert", "bb0:rax == 7", 2),
+        ("check_assert", "--assert", "bb0:rax != 7", 1),
+    ] {
+        let cli = eval_elf::invoke(&["check", "--elf", elf, "--symbol", "opaque", flag, query, "--format", "json"]);
+        let text = String::from_utf8(cli.stdout).expect("check report");
+        assert_eq!(cli.status.code(), Some(expected), "{text}");
+        let body = mcp.tool(tool, json!({"target":"opaque","query":query,"format":"json"}), false);
+        assert_tool_bytes(&body, &text);
+        let report: Value = serde_json::from_str(&text).expect("JSON");
+        let row = &report["observations"][0];
+        if expected == 2 {
+            assert_eq!(row["verdict"], "unknown", "{report}");
+            assert_eq!(row["evidence_kind"], "inconclusive_open_cfg");
+            if flag == "--bounds" {
+                assert!(row["outer"].is_null());
+                assert_eq!(row["lifted_cfg_outer"]["unsigned"], json!([7, 7]));
+            }
+        } else {
+            assert_eq!(row["replayed"], true);
+            assert_eq!(row["witness"]["values"], json!(["0x7"]));
+        }
+    }
+    mcp.finish();
+}
+
+#[test]
 fn open_loop_retains_instruction_replay_but_scopes_universal_results() {
     let dir = TempDir::new();
     let path = dir.join("open.elf");

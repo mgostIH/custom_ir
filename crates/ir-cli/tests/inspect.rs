@@ -1406,12 +1406,13 @@ fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<
         let predicate = format!("bb{branch}:r2 == %{saved}");
         let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode)
             .args(["--assert", "return:r2 == 9", "--assert", "return:r0 == 9", "--assert", &predicate]).output()?;
-        assert_eq!(out.status.code(), Some(1), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(2), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         let result: Value = serde_json::from_slice(&out.stdout)?;
         assert_eq!(result["receipt_applications"][0]["entry"], serde_json::to_value(entry)?, "{result}");
         assert_eq!(result["observations"][0]["verdict"], "refuted", "{result}");
         assert_eq!(result["observations"][0]["witness"]["values"], json!(["0x5"]), "{result}");
-        assert_eq!(result["observations"][1]["verdict"], "proved", "{result}");
+        assert_eq!(result["observations"][1]["verdict"], "unknown", "{result}");
+        assert_eq!(result["observations"][1]["lifted_cfg_verdict"], "proved", "{result}");
         let branch = &result["observations"][2];
         assert_eq!(branch["verdict"], "refuted", "{result}");
         let witness = &branch["witness"];
@@ -1458,11 +1459,13 @@ fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<
     assert!(child.wait()?.success());
     let [bounds, assertion, dependence] = checks.as_slice() else { return Err("expected three MCP check results".into()); };
     assert_eq!(bounds["receipt_applications"][0]["entry"], serde_json::to_value(entry)?);
-    assert_eq!(bounds["observations"][0]["verdict"], "complete_bounds", "{bounds}");
-    assert_eq!(bounds["observations"][0]["outer"]["unsigned"], json!([9,9]));
+    assert_eq!(bounds["observations"][0]["verdict"], "unknown", "{bounds}");
+    assert_eq!(bounds["observations"][0]["lifted_cfg_verdict"], "complete_bounds", "{bounds}");
+    assert_eq!(bounds["observations"][0]["lifted_cfg_outer"]["unsigned"], json!([9,9]));
     assert_eq!(assertion["observations"][0]["replayed"], true, "{assertion}");
     assert_eq!(assertion["observations"][0]["witness"]["values"], json!(["0x5"]));
-    assert_eq!(dependence["observations"][0]["verdict"], "independent", "{dependence}");
+    assert_eq!(dependence["observations"][0]["verdict"], "unknown", "{dependence}");
+    assert_eq!(dependence["observations"][0]["lifted_cfg_verdict"], "independent", "{dependence}");
     Ok(())
 }
 
@@ -1900,7 +1903,8 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
             // Startup still binds the check view even when inspection cannot
             // substitute this preconditioned body.
             assert_eq!(check["contract"]["private_stack"], true, "{check}");
-            assert_eq!(check["observations"][0]["verdict"], "complete_bounds", "{check}");
+            assert_eq!(check["observations"][0]["verdict"], "unknown", "{check}");
+            assert_eq!(check["observations"][0]["lifted_cfg_verdict"], "complete_bounds", "{check}");
         }
         let receipt = VerifiedSummary::seal_guarded(bound, GuardedReturnBound { result: 0, divisor: 1, min: 4 })?
             .record.with_executable_map(fingerprint)?;
@@ -1916,18 +1920,62 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
             assert_eq!(outcome.status.code(), Some(2), "{outcome:?}");
             assert!(report["error"].as_str().ok_or("error detail")?.contains("summary target SHA-1 mismatch"), "{report}");
         } else {
-            assert!(outcome.status.success(), "{report}");
+            assert_eq!(outcome.status.code(), Some(2), "{report}");
+            assert_eq!(report["observations"][0]["evidence_kind"], "inconclusive_open_cfg", "{report}");
             assert_eq!(report["guarded_receipt_calls"].as_array().ok_or("missing guarded calls")?.len(), 1, "{report}");
             assert_eq!(report["view"], "summary_l1", "{report}");
             assert_eq!(report["contract"]["callee_summary"], true, "{report}");
             let header = report["report"].as_str().ok_or("missing text report")?;
             assert!(header.contains("guarded receipt postconditions: 1") && !header.contains("calls stay calls"), "{header}");
-            let upper = report["observations"][0]["outer"]["unsigned"][1].as_u64().ok_or("missing bound")?;
+            let upper = report["observations"][0]["lifted_cfg_outer"]["unsigned"][1].as_u64().ok_or("missing bound")?;
             if divisor == Some(25) { assert_eq!(upper, 48, "{report}"); }
             else { assert!(upper > 48, "{report}"); }
             assert_eq!(report["observations"][0]["values"], json!([]), "{report}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn summary_guard_unreachable_only_in_the_lifted_cfg_is_not_discharged() -> Result<(), Box<dyn std::error::Error>> {
+    use arch_gba::AAPCS;
+    use ir_analysis::project::*;
+    use serde_json::json;
+    let dir = TestDir::new();
+    // The local path proves (x*x & 3) <= 1, but a substituted callee
+    // does not rule out re-entry with a different argument.
+    let caller = [
+        0x74, 0x46, 0x01, 0x00, 0x41, 0x43, // mov r4,lr; movs r1,r0; muls r1,r0
+        0x03, 0x22, 0x11, 0x40,             // movs r2,#3; ands r1,r2
+        0x00, 0xf0, 0x03, 0xf8, 0x20, 0x47, // bl helper; bx r4
+    ];
+    let rom = cartridge_fixture_with_code(&dir.0, &caller, &[0x08, 0x00, 0x70, 0x47]);
+    let at = 0x104 + caller.len();
+    let spec = "fn @copy(%x: bv32) -> bv32 { entry: ret %x }";
+    let receipt = VerifiedSummary::seal(ir_analysis::Pc(arch_gba::THUMB.0, 0x0800_0000 + at as u64), &rom, &rom[at..],
+        "specs/copy.ir".into(), spec, SummaryContract {
+            domain: "low residue".into(), test_domain: "fixture".into(),
+            parameters: vec![RegisterBinding { register: 1, width: 32 }],
+            results: vec![RegisterBinding { register: 0, width: 32 }],
+            preserved: AAPCS.callee_saved.iter().map(|r| r.0).chain([1]).collect(),
+            clobbers: vec![arch_gba::N.0, arch_gba::Z.0], stack: SummaryStack::None, bus: SummaryBus::Gba,
+            preconditions: vec![ValuePrecondition { register: 1, width: 32,
+                constraint: ValueConstraint::UnsignedRange { min: 0, max: 1 } }],
+        }, Verification::ExactSmtUnsat,
+        SummaryFootprint { register_reads: vec![1], register_writes: vec![0,arch_gba::N.0,arch_gba::Z.0], ..Default::default() }, &AAPCS)?
+        .with_executable_map(cartridge_fixture_fingerprint(&dir.0, &rom)?)?;
+    fs::create_dir_all(dir.0.join("facts/specs"))?;
+    fs::write(dir.0.join("manifest.json"), json!({"version":1,"sha1":receipt.image_sha1,"isa":"gba","abi":AAPCS.name}).to_string())?;
+    fs::write(dir.0.join("facts/specs/copy.ir"), spec)?;
+    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_vec(&receipt)?)?;
+    let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["check", "--real", "--checkout", dir.path(),
+        "--symbol", "arbitrary_root", "--callee-summary", dir.path(), "--private-stack", "--reach", "bb0", "--format", "json"]).output()?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(out.status.code(), Some(2), "{report}");
+    let guard = &report["guards"][0];
+    assert_eq!(guard["status"], "unknown", "{report}");
+    assert_eq!(guard["lifted_cfg_status"], "unreachable", "{report}");
+    assert!(guard["reason"].as_str().is_some_and(|s| s.contains("open CFG")), "{report}");
     Ok(())
 }
 

@@ -267,6 +267,62 @@ fn entry_register_model_survives_overwrite_and_replays_at_the_instruction() -> R
 }
 
 #[test]
+fn preheader_read_remains_an_entry_hint_after_a_write() -> Result<(), String> {
+    let ir = "fn @setup() -> bv8 {
+        entry: jump setup
+        setup:
+          %n: bv8 = read_reg[4, bv8]
+          write_reg[4, bv8] 0:bv8
+          jump header(0:bv8)
+        header(%i: bv8):
+          %more: bv1 = ult %i, %n
+          br_if %more, body, done
+        body:
+          %j: bv8 = add %i, 1:bv8
+          jump header(%j)
+        done: ret %n
+    }";
+    subject(ir, |scope, _| {
+        let n = Operand::Value(scope.function().blocks[1].insts[0].results[0].id);
+        let verdict = check::assert(&scope, BlockId(4), &n, Cmp::Ne, Rhs::constant(13))?;
+        let Verdict::Witnessed(run) = verdict else { panic!("{verdict:?}") };
+        assert_eq!(run.registers[&ir_core::ast::RegId(4)].low_u64(), 13);
+        assert_eq!(run.values[0].low_u64(), 13);
+        Ok(())
+    })
+}
+
+#[test]
+fn instruction_replay_stops_before_a_later_havoc() -> Result<(), String> {
+    use ir_core::provenance::Site;
+    let ir = "fn @prefix(%n: bv8) -> bv8 {
+        entry: jump header(0:bv8)
+        header(%i: bv8):
+          %more: bv1 = ult %i, %n
+          br_if %more, body, done
+        body:
+          %j: bv8 = add %i, 1:bv8
+          jump header(%j)
+        done:
+          %rare: bv1 = eq %n, 13:bv8
+          br_if %rare, hit, other
+        hit:
+          %copy: bv8 = add %n, 1:bv8
+          %abstract: bv8 = havoc[bv8]
+          ret %abstract
+        other: ret %n
+    }";
+    subject(ir, |scope, _| {
+        let hit = BlockId(4);
+        let report = check::reach_site_report(&scope, Site::Inst(hit, 0))?;
+        let Verdict::Witnessed(run) = report.verdict else { panic!("{report:?}") };
+        assert_eq!(run.params[0].low_u64(), 13);
+        assert!(matches!(check::reach(&scope, hit)?, Verdict::Unknown(_)));
+        Ok(())
+    })
+}
+
+#[test]
 fn tactic_budget_reports_the_start_even_if_the_backend_overruns() -> Result<(), String> {
     let ir = "fn @square(%x: bv32, %again: bv1) -> bv32 {
         entry: jump header

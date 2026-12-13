@@ -124,7 +124,8 @@ fn check_point(
 ) -> Result<(), String> {
     let site = point.site();
     let ignore_havoc = scope.receipt_projection && !matches!(point, Point::ReturnWithout(_));
-    let actual = observe(scope, executable, point, outputs, witness, initial, (ignore_havoc, |_: &[Bits]| true))?;
+    let entry = (witness, private_slots(scope, witness)?);
+    let actual = observe(scope, executable, point, outputs, entry, initial, (ignore_havoc, |_: &[Bits]| true))?;
     if actual != witness.values {
         return Err(format!("replay at {site:?}: model {:?}, execution {actual:?}", witness.values));
     }
@@ -173,7 +174,8 @@ pub(super) fn sample(
     } else {
         Initial::Recorded
     };
-    w.values = observe(scope, executable, point, outputs, &w, initial, (false, |_: &[Bits]| true)).ok()?;
+    let slots = private_slots(scope, &w).ok()?;
+    w.values = observe(scope, executable, point, outputs, (&w, slots), initial, (false, |_: &[Bits]| true)).ok()?;
     w.memory = initialized;
     Some(w)
 }
@@ -186,6 +188,14 @@ pub(super) fn from_cut_model(
 ) -> Option<Witness> {
     let executable = Executable::new(scope.function()).ok()?;
     complete_stack(scope, &mut witness);
+    // Cut models do not encode the frame contract. Keep a usable hint,
+    // otherwise complete just SP and validate the replacement before replay.
+    let slots = private_slots(scope, &witness).ok().or_else(|| {
+        let sp = private_frame(scope)?.stack_pointer()?;
+        witness.registers.remove(&sp);
+        complete_stack(scope, &mut witness);
+        private_slots(scope, &witness).ok()
+    })?;
     let mut registers = BTreeMap::new();
     let mut memory = BTreeMap::new();
     let initial = Initial::Complete {
@@ -194,7 +204,7 @@ pub(super) fn from_cut_model(
         inputs: None,
     };
     let outputs = Outputs { operands, registers: &[] };
-    witness.values = observe(scope, &executable, point, outputs, &witness, initial, (false, accept)).ok()?;
+    witness.values = observe(scope, &executable, point, outputs, (&witness, slots), initial, (false, accept)).ok()?;
     witness.registers.extend(registers);
     witness.memory = memory;
     Some(witness)
@@ -213,7 +223,7 @@ enum Initial<'a> {
 
 fn observe(
     scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: Outputs<'_>,
-    witness: &Witness, initial: Initial<'_>,
+    (witness, private_slots): (&Witness, Vec<PrivateSlot<'_>>), initial: Initial<'_>,
     (ignore_havoc, accept): (bool, impl Fn(&[Bits]) -> bool),
 ) -> Result<Vec<Bits>, String> {
     let site = point.site();
@@ -224,7 +234,7 @@ fn observe(
     }
     let mut host = Host {
         readonly: scope.readonly(),
-        private_slots: private_slots(scope, witness)?,
+        private_slots,
         witness,
         inputs,
         registers: HashMap::new(),

@@ -95,7 +95,16 @@ fn failed_exit_recovers_a_modular_slope_from_consecutive_visits() -> Result<(), 
 
 #[test]
 fn exit_refinement_pairs_header_visits_across_a_second_cut() -> Result<(), String> {
-    let binary = parse("fn @scale(%n: bv8) -> bv8 {
+    check_interleaved(false)
+}
+
+#[test]
+fn exit_refinement_proves_mutually_dependent_header_and_body_slopes() -> Result<(), String> {
+    check_interleaved(true)
+}
+
+fn check_interleaved(carry: bool) -> Result<(), String> {
+    let source = "fn @scale(%n: bv8) -> bv8 {
         entry: jump header(0:bv8, 0:bv8)
         header(%i: bv8, %acc: bv8):
           %done: bv1 = eq %i, %n
@@ -105,7 +114,12 @@ fn exit_refinement_pairs_header_visits_across_a_second_cut() -> Result<(), Strin
           %sum: bv8 = mul %next, 5:bv8
           jump header(%next, %sum)
         exit: ret %acc
-    }")?;
+    }";
+    let binary = if carry {
+        parse(&source.replace("body(%i)", "body(%i, %acc)")
+            .replace("body(%j: bv8)", "body(%j: bv8, %prior: bv8)")
+            .replace("mul %next, 5:bv8", "add %prior, 5:bv8"))?
+    } else { parse(source)? };
     let spec = parse("fn @scale(%n: bv8) -> bv8 {
         entry:
           %d: bv8 = mul %n, 5:bv8
@@ -134,6 +148,9 @@ fn exit_refinement_pairs_header_visits_across_a_second_cut() -> Result<(), Strin
     let result = synthesize(&binary, &spec, &contract, ExactLimits::default(), HoudiniOptions::default())?;
     assert!(proof(&result.verdict).0);
     assert!(result.clauses[&1].iter().any(|c| c.contains("5 * p0")), "{:?}", result.clauses);
+    if carry {
+        assert!(result.clauses[&2].iter().any(|c| c.contains("5 * p0")), "{:?}", result.clauses);
+    }
     Ok(())
 }
 

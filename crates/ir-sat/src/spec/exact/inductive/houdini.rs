@@ -520,19 +520,17 @@ fn always_true() -> Result<Predicate, String> {
     Ok(Predicate { function: ir_core::text::parse("fn @true() -> bv1 {\n  entry:\n    ret 1:bv1\n}")?, args: Vec::new() })
 }
 
-/// Refine a failed exit obligation, not the concrete input domain. A pair of
-/// successive visits proposes a slope or divisor. Require a separator of the
-/// failing cut state from *all* recorded visits; the next round still checks
-/// initiation and consecution. Bound the nonlinear search independently of arity.
+/// Enumerate recurrences from a pair of successive visits. All proposals
+/// must hold at every recorded visit; only the checker admits them.
 fn separator(
-    values: &[Value], states: &[Vec<u64>], (x, y): (&[u64], &[u64]), failed: &[u64],
-    dropped: &BTreeSet<Clause>, stats: &mut HoudiniStats,
+    values: &[Value], states: &[Vec<u64>], (x, y): (&[u64], &[u64]),
+    eligible: impl Fn(Clause) -> bool, stats: &mut HoudiniStats,
 ) -> Option<Clause> {
     let mut remaining = GENERATION_WORK;
     let mut separates = |c: Clause| {
         remaining = remaining.checked_sub(1)?;
         stats.generated += 1;
-        Some(!dropped.contains(&c) && !c.holds(failed, values) && states.iter().all(|v| c.holds(v, values)))
+        Some(eligible(c) && states.iter().all(|v| c.holds(v, values)))
     };
     for (i, counter) in values.iter().enumerate().filter(|(_, v)| v.state).take(32) {
         let m = mask(counter.width);
@@ -782,12 +780,43 @@ pub(crate) fn synthesize(
                     return Ok(finish(verdict, &mut stats, &clauses));
                 };
                 let failed = concrete(&base, h, &failure.inputs, from, &values[&h])?;
-                let Some(extra) = separator(&values[&h], &states[&h], pair, &failed,
-                    ever_dropped.entry(h).or_default(), &mut stats) else {
+                let dropped = ever_dropped.entry(h).or_default();
+                let Some(extra) = separator(&values[&h], &states[&h], pair,
+                    |c| !dropped.contains(&c) && !c.holds(&failed, &values[&h]), &mut stats) else {
                     return Ok(finish(verdict, &mut stats, &clauses));
                 };
                 clauses.get_mut(&h).expect("annotated cut").push(extra);
                 stats.after_runs += 1;
+                // Install mutually supporting premises in the same round.
+                // A cut between visits to h belongs to its cycle. Infer its
+                // own lanes and offset, not the indices at the failing cut.
+                if headers.len() == 1 { continue; }
+                let mut peers = BTreeSet::new();
+                for run in &runs {
+                    if let Some(first) = run.iter().position(|v| v.0 == h)
+                        && let Some(last) = run.iter().rposition(|v| v.0 == h)
+                    {
+                        peers.extend(run[first..last].iter().map(|v| v.0).filter(|&k| k != h));
+                    }
+                }
+                for k in peers {
+                    let list = clauses.get_mut(&k).expect("recorded cut");
+                    if list.len() >= options.max_clauses { continue; }
+                    let Some(pair) = runs.iter().flat_map(|run| transitions(run, k)).find(|(x, y)| x != y) else { continue };
+                    let dropped = ever_dropped.entry(k).or_default();
+                    let supports = |c| {
+                        let same = matches!((extra, c),
+                            (Clause::Affine { stride, i, .. }, Clause::Affine { stride: s, i: j, .. })
+                                if stride == s && values[&h][i].width == values[&k][j].width)
+                            || matches!((extra, c), (Clause::Product { q, .. }, Clause::Product { q: j, .. })
+                                if values[&h][q].width == values[&k][j].width);
+                        same && !dropped.contains(&c) && !list.contains(&c)
+                    };
+                    if let Some(support) = separator(&values[&k], &states[&k], pair, supports, &mut stats) {
+                        list.push(support);
+                        stats.after_runs += 1;
+                    }
+                }
             }
             Verdict::InvariantFailed(_)
             | Verdict::ProvedPartial { .. }

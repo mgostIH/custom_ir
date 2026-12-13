@@ -457,6 +457,39 @@ fn concrete_loop_sample_uses_an_aligned_sign_extended_entry_stack_pointer() -> R
 }
 
 #[test]
+fn model_guided_loop_replay_completes_an_invalid_private_stack_hint() -> Result<(), String> {
+    let f = parse("fn @stack(%n: bv8) -> bv8 {
+        entry:
+            %sp: bv8 = read_reg[7, bv8]
+            %slot: bv8 = sub %sp, 1:bv8
+            write_mem[bv8, le, align=1] %slot, %n
+            jump loop(0:bv8)
+        loop(%i: bv8):
+            %more: bv1 = ult %i, %n
+            br_if %more, body, done
+        body:
+            %next: bv8 = add %i, 1:bv8
+            jump loop(%next)
+        done: ret %n
+    }")?;
+    let abi = byte_stack_abi(arch_common::PointerDisplacement::Native, 1);
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, Some(&abi), false)?;
+    let trace = ir_sat::check::Synthesis::default();
+    let scope = Scope::new(&prepared, Limits::default()).with_synthesis(&trace);
+    let n = value(0);
+    let sp = value(1);
+    let (verdict, _) = ir_sat::check::assert_formula(&scope, BlockId(3), &[
+        vec![(&n, Cmp::Ne, Rhs::constant(13))],
+        vec![(&sp, Cmp::Ne, Rhs::Value(&sp))],
+    ])?;
+    let Verdict::Witnessed(w) = verdict else { panic!("{verdict:?}") };
+    assert_eq!(w.params[0].low_u64(), 13);
+    assert_ne!(w.registers[&ir_core::ast::RegId(7)].low_u64(), 0);
+    Ok(())
+}
+
+#[test]
 fn reported_sample_branches_need_a_recorded_or_determined_reply() -> Result<(), String> {
     use ir_sat::check::{CheckOptions, SiteReachability, assert_formula_report};
 
