@@ -1,5 +1,5 @@
 //! Preserve defined x86 status bits without choosing architecturally undefined ones.
-use std::{collections::BTreeSet, mem};
+use std::{collections::{BTreeMap, BTreeSet}, mem};
 
 use arch_common::Lifted;
 use arch_x86::{AF, CF, OF, PF, SF, UNDEFINED_FLAGS, ZF};
@@ -16,32 +16,78 @@ fn boolean(value: bool) -> Bits { Bits::from_u64(Width::B1, u64::from(value)) }
 /// The lifter exposes undefined status bits as direct extracts from a host input.
 /// Replace that input only when none of its values can escape a status write.
 /// More complicated undefined expressions remain a fail-closed sandbox event.
-fn isolated_flags(unit: &Lifted) -> Option<(BTreeSet<ValueId>, BTreeSet<ValueId>)> {
+fn isolated_flags(unit: &mut Lifted, next: &mut u32) -> Option<(BTreeSet<ValueId>, BTreeMap<ValueId, Operand>)> {
     let insts = || unit.function.blocks.iter().flat_map(|b| &b.insts);
     let roots: BTreeSet<_> = insts().filter(|i| i.op == Op::ReadInput(UNDEFINED_FLAGS, Width::B16))
         .flat_map(|i| i.results.iter().map(|r| r.id)).collect();
-    let mut bits = BTreeSet::new();
+    let mut shadows = BTreeMap::new();
     if !roots.is_empty() {
         let has_root = |arg: &Operand| matches!(arg, Operand::Value(id) if roots.contains(id));
         for inst in insts().filter(|inst| inst.args.iter().any(has_root)) {
             if !matches!((&inst.op, inst.args.as_slice()), (Op::Extract { width: Width::B1, .. }, [Operand::Value(_)])) {
                 return None;
             }
-            bits.extend(inst.results.iter().map(|r| r.id));
+            for result in &inst.results { shadows.insert(result.id, Operand::Imm(boolean(false))); }
         }
-        let has_bit = |arg: &Operand| matches!(arg, Operand::Value(id) if bits.contains(id));
+        // Linked L1 may route status values through joins. Track the
+        // transitive parameter uses, including cycles, before rewriting.
+        let mut forwards = BTreeMap::<ValueId, Vec<ValueId>>::new();
+        for edge in unit.function.blocks.iter().flat_map(|b| b.term.edges()) {
+            for (arg, param) in edge.args.iter().zip(&unit.function.blocks[edge.block.0 as usize].params) {
+                if has_root(arg) { return None; }
+                if param.width == Width::B1 && let Operand::Value(id) = arg {
+                    forwards.entry(*id).or_default().push(param.id);
+                }
+            }
+        }
+        let mut pending: Vec<_> = shadows.keys().copied().collect();
+        while let Some(id) = pending.pop() {
+            for &param in forwards.get(&id).into_iter().flatten() {
+                if let std::collections::btree_map::Entry::Vacant(slot) = shadows.entry(param) {
+                    slot.insert(Operand::Value(ValueId(*next)));
+                    *next += 1;
+                    pending.push(param);
+                }
+            }
+        }
+        let has_bit = |arg: &Operand| matches!(arg, Operand::Value(id) if shadows.contains_key(id));
         for inst in insts().filter(|inst| inst.args.iter().any(has_bit)) {
             if !matches!(inst.op, Op::WriteReg(reg, Width::B1) if validity(reg).is_some()) {
                 return None;
             }
         }
         for block in &unit.function.blocks {
-            let mut escapes = false;
-            block.term.visit_operands(|arg| escapes |= has_root(arg) || has_bit(arg));
-            if escapes { return None; }
+            let escapes = |arg: &Operand| has_root(arg) || has_bit(arg);
+            if match &block.term {
+                Term::BranchIf { cond, .. } => escapes(cond),
+                Term::Return(values) => values.iter().any(escapes),
+                Term::Call { context, target, .. } | Term::IndirectJump { context, target } => escapes(context) || escapes(target),
+                Term::Jump(_) | Term::TrapExit(_) => false,
+            } { return None; }
+        }
+        // A joined bit is undefined only on the incoming paths which
+        // actually supplied an undefined value.
+        let mut slots = BTreeMap::<BlockId, Vec<usize>>::new();
+        for (i, block) in unit.function.blocks.iter_mut().enumerate() {
+            for n in 0..block.params.len() {
+                if let Some(&Operand::Value(id)) = shadows.get(&block.params[n].id) {
+                    slots.entry(BlockId(i as u32)).or_default().push(n);
+                    block.params.push(Binding { id, width: Width::B1 });
+                }
+            }
+        }
+        for edge in unit.function.blocks.iter_mut().flat_map(|b| b.term.edges_mut()) {
+            if let Some(indices) = slots.get(&edge.block) {
+                for &n in indices { edge.args.push(status_bit_validity(&edge.args[n], &shadows)); }
+            }
         }
     }
-    Some((roots, bits))
+    Some((roots, shadows))
+}
+
+fn status_bit_validity(value: &Operand, shadows: &BTreeMap<ValueId, Operand>) -> Operand {
+    if let Operand::Value(id) = value && let Some(valid) = shadows.get(id) { return valid.clone(); }
+    Operand::Imm(boolean(true))
 }
 
 /// A validity shadow survives calls and stop snapshots like a register. The trap
@@ -50,10 +96,10 @@ fn isolated_flags(unit: &Lifted) -> Option<(BTreeSet<ValueId>, BTreeSet<ValueId>
 pub(super) fn guard(unit: &mut Lifted) {
     let is_status = |op: &Op| matches!(op, Op::ReadReg(reg, _) | Op::WriteReg(reg, _) if validity(*reg).is_some());
     if !unit.function.blocks.iter().flat_map(|b| &b.insts).any(|i| is_status(&i.op)) { return; }
-    let (roots, bits) = isolated_flags(unit).unwrap_or_default();
     let mut next = unit.function.params.iter().chain(unit.function.blocks.iter().flat_map(|b| {
         b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
     })).map(|r| r.id.0).max().map_or(0, |max| max + 1);
+    let (roots, shadows) = isolated_flags(unit, &mut next).unwrap_or_default();
     let mut source = mem::take(&mut unit.provenance);
     let blocks = &mut unit.function.blocks;
     for ordinal in 0..blocks.len() {
@@ -70,11 +116,12 @@ pub(super) fn guard(unit: &mut Lifted) {
                 }
                 Op::WriteReg(reg, Width::B1) if validity(reg).is_some() => {
                     let shadow = validity(reg).expect("status register");
-                    if matches!(inst.args.as_slice(), [Operand::Value(id)] if bits.contains(id)) {
+                    let valid = status_bit_validity(&inst.args[0], &shadows);
+                    if matches!(&valid, Operand::Imm(bits) if bits.low_u64() == 0) {
                         inst.op = Op::WriteReg(shadow, Width::B1);
-                        inst.args[0] = Operand::Imm(boolean(false));
+                        inst.args[0] = valid;
                     } else {
-                        shadow_write = Some(Inst { results: Vec::new(), op: Op::WriteReg(shadow, Width::B1), args: vec![Operand::Imm(boolean(true))] });
+                        shadow_write = Some(Inst { results: Vec::new(), op: Op::WriteReg(shadow, Width::B1), args: vec![valid] });
                     }
                 }
                 Op::ReadReg(reg, Width::B1) if validity(reg).is_some() => {

@@ -144,7 +144,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
             writeln!(out, "// before specialization: {:?} at {:#x}/ctx{}", issue.kind, issue.source.pc, issue.source.context.0).map_err(io_error)?;
         }
         if matches!(format, Format::Text | Format::Ir) {
-            crate::emit::call_sites(out, &residual.function, &residual.provenance).map_err(io_error)?;
+            crate::emit::replay_sites(out, &residual.function, &residual.provenance).map_err(io_error)?;
             writeln!(out, "{}", residual.function).map_err(io_error)?;
             return Ok(());
         }

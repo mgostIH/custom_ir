@@ -26,6 +26,8 @@ pub(crate) struct IrRequest {
     inputs: BTreeMap<u32, Literal>,
     #[serde(default)]
     include_initial_data: bool,
+    #[serde(default)]
+    assume_default_mxcsr: bool,
     #[serde(default, deserialize_with = "present")]
     abi: Option<GuestAbi>,
     #[serde(default)]
@@ -44,14 +46,16 @@ pub(crate) struct IrRequest {
 
 impl IrRequest {
     pub(crate) fn run(self, image: Option<&Image>) -> Result<(Value, TextFormat), String> {
-        let Self { ir, entry, inputs, include_initial_data, abi, args, regs, buffers, inspect_mem, max_steps, format } = self;
+        let Self { ir, entry, inputs, include_initial_data, assume_default_mxcsr, abi, args, regs, buffers, inspect_mem, max_steps, format } = self;
         if let Some(entry) = entry {
             if abi.is_some() || !args.is_empty() { return Err("image-backed IR takes architectural inputs only".into()); }
             let image = image.ok_or("no guest image was bound at MCP startup")?;
             return image_eval(image, &ir, inputs, SingleOptions { entry, regs, buffers, inspect_mem, max_steps,
-                assume_default_mxcsr: false, stop_at: None, smt_concretize: None, include_initial_data }).map(|v| (v, format));
+                assume_default_mxcsr, stop_at: None, smt_concretize: None, include_initial_data }).map(|v| (v, format));
         }
-        if !inputs.is_empty() || include_initial_data { return Err("inputs and include_initial_data require entry".into()); }
+        if !inputs.is_empty() || include_initial_data || assume_default_mxcsr {
+            return Err("inputs, include_initial_data and assume_default_mxcsr require entry".into());
+        }
         let input = standalone::inline(&ir)?;
         evaluate(&input, abi, &args, SingleOptions { entry: Literal::Number(0), regs, buffers, inspect_mem,
             max_steps, assume_default_mxcsr: false, stop_at: None, smt_concretize: None, include_initial_data: false })
@@ -93,27 +97,81 @@ impl ImageIr<'_> {
             let width = *widths.get(&id).ok_or_else(|| format!("unknown input {id}"))?;
             cfg.inputs.insert(id, Bits::parse(width, &value.into_spelling())?);
         }
-        // A comment identifies a candidate, not an authority. Recover actual
-        // bytes from the bound decoder; the sandbox independently checks the
-        // spilled return pointer against this instruction's fallthrough.
-        let mut provenance = ir_core::provenance::Provenance::new();
-        for line in self.text.lines().filter_map(|s| s.strip_prefix("// call-site bb")) {
-            let (index, pc) = line.split_once(" 0x").ok_or("invalid call-site metadata")?;
-            let block = BlockId(index.parse().map_err(|_| "invalid call-site block")?);
-            let at = Address { pc: u64::from_str_radix(pc, 16).map_err(|_| "invalid call-site PC")?, ..entry };
-            if !matches!(function.blocks.get(block.0 as usize).map(|b| &b.term), Some(Term::Call { .. }))
-                || provenance.contains_key(&IrSite::Term(block))
-            {
-                return Err("invalid or duplicate call-site block".into());
-            }
-            let unit = guest.decode_machine(entry, at)?.ok_or("unavailable call site")?;
-            let site = unit.direct_call.map(|c| c.block).or_else(|| unit.computed_call.map(|c| c.block))
-                .ok_or("call-site PC is not a machine call")?;
-            let bundle = unit.provenance.get(&IrSite::Term(site)).ok_or("missing machine call provenance")?;
-            provenance.insert(IrSite::Term(block), bundle.clone());
-        }
-        Ok(ResolvedFunction { function: function.into(), provenance: provenance.into() })
+        let provenance = replay_provenance(self.text, &function, guest, entry)?;
+        // Validate architectural register IDs before introducing private
+        // shadows. Guarding also remaps provenance across split blocks.
+        let mut root = Lifted::new(function, provenance, 0);
+        if guest.x86() { status::guard(&mut root); }
+        Ok(ResolvedFunction { function: root.function.into(), provenance: root.provenance.into() })
     }
+}
+
+fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, entry: Address)
+    -> Result<ir_core::provenance::Provenance, String>
+{
+    use ir_core::provenance::{Provenance, SourceInst};
+    let mut provenance = Provenance::new();
+    let address = |pc| u64::from_str_radix(pc, 16).map(|pc| Address { pc, ..entry }).map_err(|_| "invalid site PC");
+    for line in text.lines() {
+        if let Some(line) = line.strip_prefix("// mem-site bb") {
+            let (location, pc) = line.split_once(" 0x").ok_or("invalid mem-site metadata")?;
+            let (block, index) = location.split_once(':').ok_or("invalid mem-site location")?;
+            let block = BlockId(block.parse().map_err(|_| "invalid mem-site block")?);
+            let index: usize = index.parse().map_err(|_| "invalid mem-site index")?;
+            let inst = function.blocks.get(block.0 as usize).and_then(|b| b.insts.get(index));
+            if !matches!(inst.map(|i| &i.op), Some(Op::ReadMem(_) | Op::WriteMem(_))) {
+                return Err("mem-site does not identify a memory operation".into());
+            }
+            // Diagnostic attribution only. No instruction bytes or transfer
+            // authority are inferred from this comment.
+            let point = SourceInst { address: address(pc)?, bytes: Box::default() };
+            if provenance.insert(IrSite::Inst(block, index), [point].into()).is_some() {
+                return Err("duplicate mem-site".into());
+            }
+            continue;
+        }
+        let Some(line) = line.strip_prefix("// call-site bb") else { continue };
+        let (index, pc) = line.split_once(" 0x").ok_or("invalid call-site metadata")?;
+        let block = BlockId(index.parse().map_err(|_| "invalid call-site block")?);
+        let at = address(pc)?;
+        let Some(term @ Term::Call { continuation, .. }) = function.blocks.get(block.0 as usize).map(|b| &b.term)
+            else { return Err("invalid call-site block".into()) };
+        if provenance.contains_key(&IrSite::Term(block)) { return Err("duplicate call-site block".into()); }
+        let unit = guard_loader_bytes(guest.image, at, || guest.decode_machine(entry, at),
+            |_, _| Err("call-site overlaps unverified loader bytes".into()))?.ok_or("unavailable call site")?;
+        let call = unit.direct_call.map(|c| (c.block, c.resume)).or_else(|| unit.computed_call.map(|c| (c.block, c.resume)));
+        let bundle = if let Some((site, resume)) = call {
+            let bundle = unit.provenance.get(&IrSite::Term(site)).ok_or("missing machine call provenance")?;
+            if !bundle.last().is_some_and(|s| s.address == at && !s.bytes.is_empty() && resume.context == at.context
+                && at.pc.checked_add(s.bytes.len() as u64) == Some(resume.pc))
+            {
+                return Err("call-site fallthrough differs from decoded resume".into());
+            }
+            bundle
+        } else {
+            // Discovery links an eligible jump as a call and a synthetic
+            // empty return with identical source. Reconstruct only that pair.
+            let next = &function.blocks[continuation.block.0 as usize];
+            let bundle = unit.provenance.get(&IrSite::Term(BlockId(0))).ok_or("missing tail provenance")?;
+            let target = bundle.last().filter(|s| s.address == at).and_then(arch_x86::direct_jump_target);
+            if target.is_none() || target != ir_analysis::extract::destination(term)
+                || !next.params.is_empty() || !next.insts.is_empty() || !matches!(&next.term, Term::Return(v) if v.is_empty())
+            {
+                return Err("call-site PC is neither a machine call nor a matching tail jump".into());
+            }
+            if provenance.insert(IrSite::Term(continuation.block), bundle.clone()).is_some() {
+                return Err("ambiguous tail continuation".into());
+            }
+            bundle
+        };
+        provenance.insert(IrSite::Term(block), bundle.clone());
+    }
+    if function.blocks.iter().enumerate().any(|(i, b)| matches!(b.term, Term::Call { .. })
+        && !provenance.contains_key(&IrSite::Term(BlockId(i as u32))))
+    {
+        return Err("missing call-site metadata".into());
+    }
+    Ok(provenance)
 }
 
 pub(super) fn parse_abi(text: &str) -> Result<GuestAbi, String> {

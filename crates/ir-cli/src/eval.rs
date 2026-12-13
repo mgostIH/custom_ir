@@ -25,14 +25,17 @@ Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX
   or: custom-ir eval --ir FILE.ir [--abi o32|aapcs|sysv|win64]
     [--arg NAME=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--inspect-mem REG[:LEN]]... [--max-steps N] [--format text|json]
-  or: custom-ir eval --ir FILE.ir (--elf|--pe) PATH --entry TARGET [--input ID=VALUE]... [common options]
+  or: custom-ir eval --ir FILE.ir (--elf|--pe) PATH [--base HEX] --entry TARGET
+    [--input ID=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
+    [--inspect-mem REG[:LEN]]... [--assume-default-mxcsr] [--include-initial-data]
+    [--max-steps N] [--format text|json]
     Replay machine L1 with image mappings, stack, call-site provenance and explicit read_input values.
 
 For standalone IR, use name, %name or %N for SSA names or IDs, and N or pN for positions.
 Positions take precedence over bare SSA names. Registers use numeric IDs (N or rN), or
 architectural names with --abi. Only scratch buffers are mapped; they bind registers, not SSA parameters.
 
-Common options: --max-steps N --assume-default-mxcsr --include-initial-data --format text|json --write-overlay PATH
+Common machine options (without --ir): --max-steps N --assume-default-mxcsr --include-initial-data --format text|json --write-overlay PATH
 Default: 100000 IR steps/run, 2000000 steps/batch, at most 256 sites. Buffers: 64 KiB each.
 Only immutable image data is mapped by default. Initial writable data and allocation are opt-in.
 --write-overlay saves observed bytes and decoded text from successful runs as presentation-only site notes.
@@ -1464,7 +1467,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     }
     if let Some(path) = &ir && image.is_set() && seen.contains("--entry") {
         if auto || !ssa_args.is_empty() || seen.iter().any(|flag| !matches!(flag.as_str(),
-            "--ir" | "--entry" | "--base" | "--max-steps" | "--format" | "--include-initial-data"))
+            "--ir" | "--entry" | "--base" | "--max-steps" | "--format" | "--include-initial-data" | "--assume-default-mxcsr"))
         {
             return Err("image-backed --ir requires ordinary single-entry replay options".into());
         }

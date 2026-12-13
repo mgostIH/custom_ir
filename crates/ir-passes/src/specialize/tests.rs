@@ -389,6 +389,34 @@ fn different_memory_histories_cannot_share_a_specialized_join() -> Result<(), St
 }
 
 #[test]
+fn exhausted_work_skips_leaf_resolution_and_verification() -> Result<(), String> {
+    let caller = parse("fn @caller() -> () {
+        entry:
+          call 0:bv32, 100:bv64, resume
+        resume:
+          indirect_jump 0:bv32, 123:bv64
+    }")?;
+    // Planning and the first block consume ten units. One further unit
+    // admits the lookup, but not even the header of the returned function.
+    let mut invalid = caller.clone();
+    invalid.blocks.pop();
+    let invalid = Arc::new(invalid);
+    for (max_steps, expected) in [(10, 0), (11, 1)] {
+        let mut lookups = 0;
+        let budget = Budget { max_steps, ..Budget::default() };
+        let r = specialize_closed(&caller, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, budget,
+            &mut |_, _| {
+                lookups += 1;
+                Some(Leaf { function: invalid.clone(), resume: Address { context: ContextId(0), pc: 123 } })
+            })?;
+        assert_eq!(lookups, expected);
+        assert!(r.stats.budget_hit && r.stats.specialized_blocks == 1 && r.stats.general_blocks == 1);
+        assert_eq!(replay(&r.function, Host::default(), &[])?, replay(&caller, Host::default(), &[])?);
+    }
+    Ok(())
+}
+
+#[test]
 fn leaf_exit_must_match_the_resume_and_every_path_must_agree() -> Result<(), String> {
     let f = parse("fn @caller() -> bv64 {
         entry:

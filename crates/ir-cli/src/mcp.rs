@@ -350,7 +350,7 @@ fn tools(writable: bool) -> Value {
                 "format": ir_format}), &["ir"]),
         tool("eval_ir", "Evaluate inline L1 in scratch memory, or with entry in the startup-bound ELF/PE sandbox.",
             json!({"ir": ir, "abi": abi_schema(), "args": regs, "regs": regs, "buffers": buffers,
-                "entry": literal, "inputs": regs, "include_initial_data": boolean,
+                "entry": literal, "inputs": regs, "include_initial_data": boolean, "assume_default_mxcsr": boolean,
                 "inspect_mem": inspections, "max_steps": count(eval::MAX_STEPS), "format": format}), &["ir"]),
         tool("learn_machine", "Learn a reset machine from the startup-bound image and a bounded inline contract; no bodies or paths.",
             json!({"contract": learn_schema(&literal, &regs), "assume_default_mxcsr": boolean,
@@ -623,6 +623,7 @@ fn inspect_options(name: &str, arguments: Value) -> Result<(String, InspectOptio
         "specialize_function" => {
             let Specialize { target, regs, format, include_initial_data, assume_default_mxcsr, assume_aligned_loads,
                 verbose, closed_image, saturate, smt_prune } = parse(arguments)?;
+            if verbose && !matches!(format, IrFormat::Pseudo) { return Err(invalid("verbose requires pseudo format")); }
             if smt_prune && !matches!(format, IrFormat::Pseudo) { return Err(invalid("smt_prune requires pseudo format")); }
             if !(1..=eval::MAX_REGS).contains(&regs.len()) {
                 return Err(invalid(format!("regs must have 1..={} bindings", eval::MAX_REGS)));

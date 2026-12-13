@@ -24,6 +24,14 @@ pub fn instruction_starts(bytes: &[u8], entry: u64) -> impl Iterator<Item = u64>
         .map_while(|inst| (!inst.is_invalid()).then(|| inst.ip()))
 }
 
+/// Recognize a single direct near jump, not the implicit fallthrough of
+/// another instruction whose lifted terminator also has a constant target.
+pub fn direct_jump_target(source: &SourceInst) -> Option<Address> {
+    let inst = Decoder::with_ip(64, &source.bytes, source.address.pc, DecoderOptions::NONE).decode();
+    (inst.len() == source.bytes.len() && matches!(inst.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64))
+        .then(|| Address { context: LONG, pc: inst.near_branch_target() })
+}
+
 /// Lossless x86-64 lifter. Use this to retain the original L0 and byte provenance.
 pub struct X86;
 

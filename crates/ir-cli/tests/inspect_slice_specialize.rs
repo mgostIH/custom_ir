@@ -144,6 +144,8 @@ fn closed_image_preserves_dynamic_byte_alias_and_store_fault() -> Result<(), Box
         } else {
             assert_eq!(result["verdict"]["kind"], "UnmappedWrite");
             assert_eq!(result["verdict"]["address"], 0x700000000004u64);
+            assert_eq!(result["verdict"]["pc"], serde_json::json!([0, 0x401376]));
+            assert_eq!(result["verdict"], original["verdict"]);
             assert_eq!(result["buffers"]["rdi"]["preview"]["hex"], "44332211");
         }
     }

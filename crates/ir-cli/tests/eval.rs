@@ -49,6 +49,157 @@ impl Drop for Fixture {
 
 fn text(path: &Path) -> &str { path.to_str().expect("UTF-8 path") }
 
+fn export(fixture: &Fixture, entry: &str) -> PathBuf {
+    let path = fixture.dir.join("root.ir");
+    let run = fixture::invoke(&["inspect", "--elf", text(&fixture.elf), "--entry", entry, "--export-ir", text(&path)]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    path
+}
+
+#[test]
+fn joined_status_keeps_path_specific_validity_across_inline_blocks() {
+    let fixture = Fixture::new(false);
+    let path = fixture.dir.join("join.ir");
+    fs::write(&path, "fn @join() -> () {
+      entry:
+        %x:bv64 = read_reg[7, bv64]
+        %choose:bv1 = eq %x, 0:bv64
+        %flags:bv16 = read_input[0, bv16]
+        %undefined:bv1 = extract[6, bv1] %flags
+        br_if %choose, forward(%undefined), join(1:bv1)
+      forward(%v:bv1):
+        jump join(%v)
+      join(%zf:bv1):
+        write_reg[20, bv1] %zf
+        %r:bv1 = read_reg[20, bv1]
+        %result:bv64 = zext[bv64] %r
+        write_reg[0, bv64] %result
+        %sp:bv64 = read_reg[4, bv64]
+        %target:bv64 = read_mem[bv64, le, align=1] %sp
+        %next:bv64 = add %sp, 8:bv64
+        write_reg[4, bv64] %next
+        indirect_jump 0:bv32, %target
+    }").expect("inline status join");
+    let replay = |reg| fixture.checked(&["--entry","0x401370","--ir",text(&path),"--reg",reg,"--input","0=0"]);
+    let defined = replay("rdi=1");
+    assert_eq!(defined["verdict"]["kind"], "Returned", "{defined}");
+    assert_eq!(defined["final_regs"]["rax"], "0x1");
+    let undefined = replay("rdi=0");
+    assert_eq!(undefined["verdict"]["kind"], "Trapped", "{undefined}");
+    assert!(undefined["final_regs"]["zf"].is_null());
+}
+
+#[test]
+fn inline_and_native_frames_share_status_validity_in_both_directions() {
+    for redefine in [true, false] {
+        let fixture = Fixture::new(false);
+        let mut bytes = fixture::image();
+        // The first native leaf invalidates ZF. Either redefine it in
+        // the root and read it in another leaf, or read it immediately.
+        bytes[0x1280..0x1284].copy_from_slice(&[0x0f,0xaf,0xc7,0xc3]); // imul eax,edi; ret
+        let read = [0x0f,0x94,0xc0,0x0f,0xb6,0xc0,0xc3]; // sete al; movzx eax,al; ret
+        bytes[0x1150..0x1157].copy_from_slice(&read);
+        bytes[0x1370..0x1377].copy_from_slice(&[0x39,0xff,0xe8,0x09,0xff,0xff,0xff]); // cmp edi,edi; call 401280
+        if redefine {
+            bytes[0x1377..0x137f].copy_from_slice(&[0x39,0xff,0xe8,0xd2,0xfd,0xff,0xff,0xc3]); // cmp edi,edi; call 401150; ret
+        } else {
+            bytes[0x1377..0x137e].copy_from_slice(&read);
+        }
+        fs::write(&fixture.elf, bytes).expect("status fixture");
+        let path = export(&fixture, "0x401370");
+        let args = ["--entry","0x401370","--reg","rax=3","--reg","rdi=2"];
+        let native = fixture.checked(&args);
+        let inline = fixture.checked(&[&args[..], &["--ir", text(&path)]].concat());
+        assert_eq!(native["verdict"]["kind"], inline["verdict"]["kind"], "{native} / {inline}");
+        if redefine {
+            assert_eq!(inline["verdict"]["kind"], "Returned", "{inline}");
+            assert_eq!(inline["final_regs"]["rax"], "0x1");
+        } else {
+            assert_eq!(inline["verdict"]["kind"], "Trapped", "{inline}");
+        }
+    }
+}
+
+#[test]
+fn inline_resume_uses_only_this_calls_decoded_fallthrough() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    for at in [0x1370usize, 0x1375, 0x137a] {
+        bytes[at] = 0xe8;
+        bytes[at+1..at+5].copy_from_slice(&(0x1140 - (at + 5) as i32).to_le_bytes());
+    }
+    fs::write(&fixture.elf, bytes).expect("call fixture");
+    let path = fixture.dir.join("calls.ir");
+    let args = ["--entry","0x401370","--ir",text(&path)];
+    // The spilled pointer matches B's annotation, but not the decoded
+    // fallthrough of the call at A. The mismatch must stop before B.
+    let ir = "// call-site bb1 0x401375
+fn @root() -> () {
+  bb0:
+    write_mem[bv64, le, align=1] 0x7fff0000fff0:bv64, 0x401375:bv64
+    write_reg[4, bv64] 0x7fff0000fff0:bv64
+    call 0:bv32, 0x401140:bv64, bb1
+  bb1:
+    call 0:bv32, 0x401140:bv64, bb2
+  bb2:
+    indirect_jump 0:bv32, 0:bv64
+}";
+    fs::write(&path, ir).expect("missing annotation");
+    let missing = fixture.eval(&args);
+    assert!(!missing.status.success() && String::from_utf8_lossy(&missing.stderr).contains("missing call-site"));
+    for (a, stop) in [(0x40137a, 0x40137a), (0x401370, 0x401375)] {
+        fs::write(&path, format!("// call-site bb0 {a:#x}\n{ir}")).expect("annotated calls");
+        let run = fixture.checked(&args);
+        assert_eq!(run["verdict"]["kind"], "UnmodeledEvent", "{run}");
+        assert_eq!(run["verdict"]["pc"], json!([0, stop]), "{run}");
+        assert!(run["verdict"]["detail"].as_str().is_some_and(|s| s.contains("return pointer")), "{run}");
+    }
+}
+
+#[test]
+fn inline_call_metadata_requires_verified_loader_bytes() {
+    let fixture = Fixture::new(false);
+    let path = fixture.dir.join("relocated.ir");
+    fs::write(&path, "// call-site bb0 0x4010c0
+fn @root() -> () {
+  bb0:
+    call 0:bv32, 0x401140:bv64, bb1
+  bb1:
+    indirect_jump 0:bv32, 0:bv64
+}").expect("inline root");
+    for offset in [0, 1] {
+        let mut bytes = fixture::relro_with_external_function();
+        bytes[0x2300..0x2308].copy_from_slice(&(fixture::DECRYPT + offset).to_le_bytes());
+        bytes[0x2308..0x2310].copy_from_slice(&37u64.to_le_bytes()); // R_X86_64_IRELATIVE
+        bytes[0x10c0..0x10c5].copy_from_slice(&[0xe8,0x7b,0,0,0]);
+        fs::write(&fixture.elf, bytes).expect("relocated call");
+        let run = fixture.eval(&["--base","0","--entry","0x4010c0","--ir",text(&path)]);
+        let error = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && error.contains("unverified loader bytes"), "{error}");
+    }
+}
+
+#[test]
+fn exported_tail_call_reuses_the_callers_return_boundary() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    bytes[0x1370..0x1375].copy_from_slice(&[0xe9,0x0b,0xfe,0xff,0xff]); // jmp 401180
+    fs::write(&fixture.elf, &bytes).expect("tail fixture");
+    let path = export(&fixture, "0x401370");
+    let ir = fs::read_to_string(&path).expect("linked tail");
+    assert!(ir.contains("call 0:bv32"), "{ir}");
+    let args = ["--entry","0x401370","--reg","rdi=79"];
+    let native = fixture.checked(&args);
+    let inline = fixture.checked(&[&args[..], &["--ir", text(&path)]].concat());
+    assert_eq!(inline["verdict"]["kind"], "Returned", "{inline}");
+    assert_eq!(inline["final_regs"]["rax"], "0x4f");
+    assert_eq!(inline["final_regs"]["rsp"], native["final_regs"]["rsp"]);
+    bytes[0x1371] = 0x0c; // Same instruction, different target.
+    fs::write(&fixture.elf, bytes).expect("other tail");
+    let run = fixture.eval(&["--entry","0x401370","--ir",text(&path)]);
+    assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("matching tail jump"));
+}
+
 #[test]
 fn thumb_eval_preserves_opaque_callee_saved_spills_but_rejects_data_use() {
     let fixture = Fixture::new(false);

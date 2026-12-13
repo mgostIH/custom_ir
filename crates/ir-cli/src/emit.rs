@@ -45,8 +45,15 @@ pub(crate) fn without_analysis(out: &mut impl Write, prepared: &PreparedModule<'
     }
 }
 
-pub(crate) fn call_sites(out: &mut impl Write, body: &Function, provenance: &Provenance) -> std::io::Result<()> {
+pub(crate) fn replay_sites(out: &mut impl Write, body: &Function, provenance: &Provenance) -> std::io::Result<()> {
     for (i, block) in body.blocks.iter().enumerate() {
+        for (index, inst) in block.insts.iter().enumerate() {
+            if matches!(inst.op, ir_core::ast::Op::ReadMem(_) | ir_core::ast::Op::WriteMem(_))
+                && let Some(at) = provenance.get(&Site::Inst(BlockId(i as u32), index)).and_then(|b| b.first())
+            {
+                writeln!(out, "// mem-site bb{i}:{index} {:#x}", at.address.pc)?;
+            }
+        }
         if matches!(block.term, Term::Call { .. })
             && let Some(at) = provenance.get(&Site::Term(BlockId(i as u32))).and_then(|b| b.last())
         {
@@ -60,7 +67,7 @@ pub(crate) fn export(path: &Path, root: Address, prepared: &PreparedModule<'_>) 
     let body = prepared.functions.get(&root).ok_or_else(|| format!("root {root:?} has no lifted body"))?;
     let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
     if let Some(source) = prepared.provenance.get(&root) {
-        call_sites(&mut out, body, source).map_err(|e| format!("{}: {e}", path.display()))?;
+        replay_sites(&mut out, body, source).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     write!(out, "{body}").and_then(|()| out.flush()).map_err(|e| format!("{}: {e}", path.display()))
 }

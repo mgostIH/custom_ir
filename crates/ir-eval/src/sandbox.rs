@@ -947,7 +947,8 @@ impl Host<'_> {
         depth: usize,
         resolver: &mut impl CalleeResolver,
     ) -> Run<Vec<Bits>> {
-        let mut transfer = self.frame(machine, provenance, return_to, depth, resolver)?;
+        let inline_root = self.meter_ir && depth == 0;
+        let mut transfer = self.frame(machine, provenance, return_to, depth, resolver, inline_root)?;
         loop {
             match transfer {
                 Transfer::Returned(values) => return Ok(values),
@@ -963,7 +964,7 @@ impl Host<'_> {
                     let callee = self.resolve(target, resolver)?;
                     let machine = self.start(&callee.function)?;
                     transfer =
-                        self.frame(machine, &callee.provenance, return_to, depth, resolver)?;
+                        self.frame(machine, &callee.provenance, return_to, depth, resolver, false)?;
                 }
             }
         }
@@ -976,6 +977,7 @@ impl Host<'_> {
         return_to: Option<Address>,
         depth: usize,
         resolver: &mut impl CalleeResolver,
+        inline_root: bool,
     ) -> Run<Transfer> {
         let mut opaque = BTreeMap::new();
         let mut edge_tokens = Vec::new();
@@ -1049,7 +1051,7 @@ impl Host<'_> {
                         Some(self.resolve(target, resolver)?)
                     };
                     let (exact, fallback) =
-                        resume_addresses(&machine, provenance, site, self.config.addr_bits)
+                        resume_addresses(&machine, provenance, site, self.config.addr_bits, inline_root)
                             .map_err(|detail| self.unmodeled(detail))?;
                     let resume = if self.config.implicit_call_setup {
                         exact
@@ -1540,6 +1542,7 @@ fn resume_addresses(
     provenance: &Provenance,
     call: Site,
     addr_bits: u16,
+    inline_root: bool,
 ) -> Result<(Option<Address>, Option<Address>), &'static str> {
     let source = provenance.get(&call);
     let fallthrough = source
@@ -1551,6 +1554,10 @@ fn resume_addresses(
                 ..s.address
             })
         });
+    // Supplied IR can rearrange or remove every instruction between calls.
+    // Only the independently decoded call itself identifies its resume PC;
+    // a later operation or call at the continuation is not evidence.
+    if inline_root { return Ok((fallthrough, None)); }
     let Some(next) = machine.site() else {
         return Ok((None, None));
     };

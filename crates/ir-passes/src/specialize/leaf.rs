@@ -23,6 +23,19 @@ impl Path {
     }
 }
 
+// Verification inspects the whole body, not just the feasible paths explored
+// by transfer. Charge from collection lengths before visiting their contents.
+pub(super) fn reserve_verification(f: &Function, steps: &mut usize) -> Option<()> {
+    spend(steps, 1 + f.params.len() + f.returns.len() + f.blocks.len())?;
+    for block in &f.blocks {
+        spend(steps, block.params.len() + block.insts.len())?;
+        for inst in &block.insts { spend(steps, inst.args.len() + inst.results.len())?; }
+        for edge in block.term.edges() { spend(steps, edge.args.len())?; }
+        if let Term::Return(args) = &block.term { spend(steps, args.len())?; }
+    }
+    Some(())
+}
+
 pub(super) fn transfer(leaf: &Leaf, state: State, image: &ReadOnlyImage<'_>, steps: &mut usize) -> Option<State> {
     let f = &leaf.function;
     if !f.params.is_empty() || !f.returns.is_empty() { return None; }

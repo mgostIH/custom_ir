@@ -1300,6 +1300,15 @@ fn slice_and_specialize_match_cli_without_reopening_the_image() {
     let mut mcp = Client::start(&["--elf", path_text(&bound_path), "--max-output-bytes", "4194304"]);
     mcp.initialize("2025-11-25");
     fs::remove_file(bound_path).expect("unlink startup image");
+    for format in ["ir", "ir-json"] {
+        let cli = eval_elf::invoke(&["inspect","--elf",elf,"--function","masked_result",
+            "--specialize","rdi=42","--verbose","--format",format]);
+        assert!(!cli.status.success() && String::from_utf8_lossy(&cli.stderr).contains("--verbose"));
+        let m = mcp.request("tools/call", json!({"name":"specialize_function","arguments":{
+            "target":"masked_result","regs":{"rdi":42},"verbose":true,"format":format}}));
+        assert_eq!(m["error"]["code"], -32602, "{m}");
+        assert!(m["error"]["message"].as_str().is_some_and(|s| s.contains("verbose")), "{m}");
+    }
     for (direction, flag, seed) in [("backward", "--slice-to", "return"), ("forward", "--slice-from", "reg:rdi")] {
         for format in ["text", "json"] {
             let cli = cli_output(&["inspect","--elf",elf,"--function","masked_result",flag,seed,"--format",format,
@@ -1330,6 +1339,14 @@ fn slice_and_specialize_match_cli_without_reopening_the_image() {
             let path = dir.join("residual.ir");
             fs::write(&path, &cli).expect("residual IR");
             assert!(cli.contains("summarized_calls=1") && cli.contains("call 0:bv32"), "{cli}");
+            let with_mxcsr = cli_output(&["eval","--elf",elf,"--entry","inline_decode","--ir",path_text(&path),
+                "--input","0=0","--assume-default-mxcsr","--format","json"]);
+            let replay = mcp.tool("eval_ir", json!({"entry":"inline_decode","ir":cli,"inputs":{"0":0},
+                "assume_default_mxcsr":true,"format":"json"}), false);
+            assert_tool_bytes(&replay, &with_mxcsr);
+            let result: Value = serde_json::from_str(&with_mxcsr).expect("MXCSR replay");
+            assert_eq!(result["contracts"]["assume_default_mxcsr"], true);
+            assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
             for output_format in ["json", "text"] {
                 let eval = cli_output(&["eval","--elf",elf,"--entry","inline_decode","--ir",path_text(&path),
                     "--input","0=0","--format",output_format]);

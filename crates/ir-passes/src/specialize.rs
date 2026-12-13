@@ -416,7 +416,9 @@ impl Builder<'_, '_, '_> {
         if let Term::Call { context, target, .. } = &term && let Some(s) = &mut state {
             let before = std::mem::take(s);
             if let (Some(resolve), Some(context), Some(target)) = (&mut self.resolve, imm(context), imm(target))
+                && spend(&mut self.steps, 1).is_some()
                 && let Some(leaf) = resolve(origin, Address { context: ContextId(context.low_u64() as u32), pc: target.low_u64() })
+                && leaf::reserve_verification(&leaf.function, &mut self.steps).is_some()
             {
                 verify(&leaf.function)?;
                 if let Some(after) = leaf::transfer(&leaf, before, self.image, &mut self.steps) {
