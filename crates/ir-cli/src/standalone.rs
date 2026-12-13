@@ -5,8 +5,8 @@ use arch_common::{Abi, ArgBankLayout, PointerDisplacement, ReturnAddress};
 use ir_core::{ast::{ContextId, Function, Op, Operand, RegId, ValueId, Width}, provenance::Address, text::{Names, parse_with_names}};
 
 pub(super) const MAX_INLINE_IR_BYTES: usize = 256 * 1024;
-const MAX_INLINE_WIDTH: u16 = 1024;
-const MAX_INLINE_LANES: u16 = 256;
+pub(super) const MAX_INLINE_WIDTH: u16 = 1024;
+pub(super) const MAX_INLINE_LANES: u16 = 256;
 pub(super) const SOURCE: &str = "standalone-ir";
 pub(super) const ENTRY: Address = Address { pc: 0, context: ContextId(0) };
 

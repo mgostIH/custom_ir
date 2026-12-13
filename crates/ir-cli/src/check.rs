@@ -177,10 +177,21 @@ pub(super) enum Operand2<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum ElfRoot<'a> { Symbol(&'a str), Entry(u64) }
 
-// Only selectors without an explicit --symbol/--entry distinction infer a PC.
-impl<'a> From<&'a str> for ElfRoot<'a> {
-    fn from(text: &'a str) -> Self {
-        explicit_pc(text).map_or(Self::Symbol(text), Self::Entry)
+/// An automatic selector retains its spelling until the image-specific resolver
+/// decides whether the text denotes a valid PC or an exact project name.
+#[derive(Clone, Copy)]
+pub(super) enum BoundRoot<'a> { Auto(&'a str), Explicit(ElfRoot<'a>) }
+
+impl<'a> From<&'a str> for BoundRoot<'a> {
+    fn from(text: &'a str) -> Self { Self::Auto(text) }
+}
+
+impl<'a> BoundRoot<'a> {
+    fn executable(self) -> ElfRoot<'a> {
+        match self {
+            Self::Auto(text) => explicit_pc(text).map_or(ElfRoot::Symbol(text), ElfRoot::Entry),
+            Self::Explicit(root) => root,
+        }
     }
 }
 
@@ -189,7 +200,7 @@ enum Source<'a> {
     Real { checkout: Option<PathBuf>, root: ElfRoot<'a>, project: Option<&'a Path> },
     N64 { rom: &'a Path, entry: &'a str, project: Option<&'a Path>, aligned: bool },
     Executable { kind: Kind, path: &'a Path, root: ElfRoot<'a>, base: Option<u64>, assume_default_mxcsr: bool },
-    Bound { image: &'a Image, root: ElfRoot<'a>, aligned: bool, mxcsr: bool },
+    Bound { image: &'a Image, root: BoundRoot<'a>, aligned: bool, mxcsr: bool },
 }
 
 impl Source<'_> {
@@ -597,7 +608,7 @@ impl Default for BoundOptions {
 impl BoundImage<'_, '_> {
     pub(super) fn abi(&self) -> &'static arch_common::Abi<'static> { image_abi(self.image) }
 
-    pub(super) fn check(&self, out: &mut impl Write, root: ElfRoot<'_>, flag: &str, query: &str,
+    pub(super) fn check(&self, out: &mut impl Write, root: BoundRoot<'_>, flag: &str, query: &str,
         settings: BoundOptions, format: crate::format::TextFormat,
     ) -> Result<ReportStatus, String> {
         let budget = SolverBudget::new(settings.limits.max_calls, settings.limits.max_ticks);
@@ -607,7 +618,7 @@ impl BoundImage<'_, '_> {
         self.prepare_subject(&options, false, |subject| report(out, &options, subject))
     }
 
-    pub(super) fn with_subject<T>(&self, root: ElfRoot<'_>, settings: BoundOptions, phase: bool,
+    pub(super) fn with_subject<T>(&self, root: BoundRoot<'_>, settings: BoundOptions, phase: bool,
         use_subject: impl FnOnce(&Subject<'_, '_>, &dyn Lifter, &SolverBudget) -> Result<T, String>,
     ) -> Result<T, String> {
         let budget = SolverBudget::new(settings.limits.max_calls, settings.limits.max_ticks);
@@ -616,7 +627,7 @@ impl BoundImage<'_, '_> {
         self.prepare_subject(&options, phase, |subject| use_subject(subject, arch, &budget))
     }
 
-    fn options<'a>(&'a self, root: ElfRoot<'a>, settings: BoundOptions, budget: &'a SolverBudget) -> Result<Options<'a>, String> {
+    fn options<'a>(&'a self, root: BoundRoot<'a>, settings: BoundOptions, budget: &'a SolverBudget) -> Result<Options<'a>, String> {
         let BoundOptions { limits, replay_steps, inline_depth, private_stack, ordinary_ram, aligned, mxcsr, require_reachable, synthesize } = settings;
         if mxcsr && !matches!(self.image, Image::Elf(_) | Image::Pe(_)) {
             return Err("assume_default_mxcsr requires an ELF or PE image".into());
@@ -640,8 +651,8 @@ impl BoundImage<'_, '_> {
     ) -> Result<T, String> {
         let Source::Bound { root, mxcsr, aligned, .. } = options.source else { unreachable!("bound source") };
         match self.image {
-            Image::Elf(image) => with_loaded_executable(options, root, mxcsr, LoadedExecutable::Elf(image), (phase, self.project_data), use_subject),
-            Image::Pe(image) => with_loaded_executable(options, root, mxcsr, LoadedExecutable::Pe(image), (phase, self.project_data), use_subject),
+            Image::Elf(image) => with_loaded_executable(options, root.executable(), mxcsr, LoadedExecutable::Elf(image), (phase, self.project_data), use_subject),
+            Image::Pe(image) => with_loaded_executable(options, root.executable(), mxcsr, LoadedExecutable::Pe(image), (phase, self.project_data), use_subject),
             Image::Real { digest, .. } => {
                 let cartridge = self.cartridge.ok_or("guest analysis requires a matched cartridge ELF and ROM")?;
                 let fallback_image;
@@ -652,14 +663,14 @@ impl BoundImage<'_, '_> {
                 let memory = Memory { readonly, private_stack: options.private_stack, ordinary_ram: options.ordinary_ram };
                 // A receipt's boundary relation does not certify intermediate machine phases.
                 let receipts = self.receipts.filter(|_| !phase);
-                let mut subject = lift_with_receipts(cartridge, root, memory, options.inline_depth, receipts, false,
+                let mut subject = lift_with_receipts(cartridge, root.executable(), memory, options.inline_depth, receipts, false,
                     LiftMode { receipts: if receipts.is_some() { ReceiptUse::Project } else { ReceiptUse::Check },
                         solver: options.budget.map(|budget| (options.limits, budget)), bounded: true, phase })?;
                 subject.image_sha1 = Some(digest.clone());
                 use_subject(&subject)
             }
             Image::N64 { image, .. } => {
-                let target = match root { ElfRoot::Symbol(s) => s, ElfRoot::Entry(pc) => &format!("{pc:#x}") };
+                let BoundRoot::Auto(target) = root else { return Err("N64 requires a raw entry selector".into()); };
                 let root = crate::n64::check_loaded_root(image, target, self.project_data, aligned, discovery_limits(true), phase)?;
                 with_n64_subject(options, root, use_subject)
             }
@@ -1269,13 +1280,14 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
             Source::Ir(_) => unreachable!("guest source"),
         };
         let resolved_pc = || json!(subject.entry.map(|entry| format!("{:#x}", entry.pc)));
+        let show = |root| match root {
+            ElfRoot::Symbol(s) => json!(s), ElfRoot::Entry(_) => resolved_pc(),
+        };
         let entry = match &options.source {
-            Source::Bound { image: Image::N64 { .. }, root: ElfRoot::Symbol(s), .. }
-                if crate::image_bytes::parse_address(s).is_some() => resolved_pc(),
-            Source::Real { root, .. } | Source::Executable { root, .. } | Source::Bound { root, .. } => match root {
-                ElfRoot::Symbol(s) => json!(s), ElfRoot::Entry(_) => resolved_pc(),
-            },
-            Source::N64 { entry, .. } => if crate::image_bytes::parse_address(entry).is_some() { resolved_pc() } else { json!(entry) },
+            Source::Bound { image: Image::N64 { .. }, root: BoundRoot::Auto(entry), .. } | Source::N64 { entry, .. } =>
+                if crate::n64::address(entry).is_ok() { resolved_pc() } else { json!(entry) },
+            Source::Real { root, .. } | Source::Executable { root, .. } => show(*root),
+            Source::Bound { root, .. } => show(root.executable()),
             Source::Ir(_) => unreachable!("guest source"),
         };
         (json!({"kind":kind,"sha1":subject.image_sha1}), entry, isa)

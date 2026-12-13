@@ -253,6 +253,11 @@ pub(crate) fn induct(fs: [&Function; 2], headers: [usize; 2], c: &Contract, limi
         let hypothesis = s.and(&facts.iter().map(|f| f.hypothesis).collect::<Vec<_>>());
         let fails = s.or(&facts.iter().map(|f| f.fails).collect::<Vec<_>>());
         let Some(model) = solve(s, &[domain, hypothesis, again, fails])? else {
+            // The entry segment may satisfy its premises while the step (or the
+            // retained cut equalities together with it) admits no execution.
+            if solve(s, &[domain, hypothesis])?.is_none() {
+                return Err("contract: empty paired step domain".into());
+            }
             if solve(s, &[domain, hypothesis, bad])?.is_none() { return Ok(facts.len()); }
             return Err("paired cut, memory or exit relation not inductive".into());
         };

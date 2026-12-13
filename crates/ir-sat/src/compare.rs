@@ -123,11 +123,13 @@ pub struct Contract<'a> {
     pub registers: BTreeSet<RegId>,
     /// Register widths supplied by the ABI, even when both bodies preserve a cell.
     pub entry_widths: BTreeMap<RegId, Width>,
-    /// Require every addressed byte and indirect jump target to be sign-extended from bit 47.
+    /// Nonwrapping accesses and indirect targets must be sign-extended from bit 47.
+    /// An access wrapping the 64-bit address space faults unconditionally.
     pub canonical_48: bool,
     /// Only hides the window from observation, without assuming away any aliases.
     /// SP is aligned, with room for the frame below and eight bytes above; this
-    /// whole stack range must be disjoint from both immutable overlays.
+    /// whole stack range must be disjoint from both immutable overlays and,
+    /// with `canonical_48`, must lie within one canonical half.
     pub private_stack: Option<PrivateStack>,
     pub sides: [Side<'a>; 2],
 }

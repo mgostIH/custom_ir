@@ -173,6 +173,7 @@ fn compare_inline_matches_cli_bytes_and_refuses_paths() {
     for side in ["left_ir", "right_ir"] {
         let description = schema["inputSchema"]["properties"][side]["description"].as_str().expect("description");
         assert!(description.contains("2048 instructions") && description.contains("256 blocks"), "{description}");
+        assert!(description.contains("1024 bits") && description.contains("256 lanes"), "{description}");
     }
     for (rhs, flag, value, option, status, verdict) in [
         (a, "--observe", "events", "observe", 0, "Equivalent"),
@@ -223,6 +224,30 @@ fn compare_inline_matches_cli_bytes_and_refuses_paths() {
 }
 
 #[test]
+fn compare_inline_admits_boundary_widths_and_lane_counts_only() {
+    let mut mcp = Client::start(&[]);
+    let vector = |width, lane| format!("fn @map(%x:bv{width}) -> bv{width} {{
+        entry:
+          %v:bv{width} = lane_map[bv{lane}, xor] %x, 0:bv{width}
+          ret %v
+    }}");
+    let good = vector(1024, 4);
+    let body = mcp.tool("compare_functions", json!({
+        "left_ir":good,"right_ir":"fn @id(%x:bv1024) -> bv1024 { entry: ret %x }","options":{"format":"json"}
+    }), false);
+    assert_eq!(serde_json::from_str::<Value>(output(&body)).expect("comparison")["verdict"], "Equivalent");
+    for (side, bad, limit) in [("left_ir", vector(1025, 5), "1024"), ("right_ir", vector(257, 1), "256")] {
+        let mut args = json!({"left_ir":good,"right_ir":good});
+        args[side] = bad.into();
+        let reply = mcp.request("tools/call", json!({"name":"compare_functions","arguments":args}));
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        let message = reply["error"]["message"].as_str().expect("limit");
+        assert!(message.contains(side) && message.contains(limit), "{reply}");
+    }
+    mcp.finish();
+}
+
+#[test]
 fn compare_binary_requires_closed_machine_control() {
     let dir = TempDir::new();
     let image = dir.join("pair.bin");
@@ -263,6 +288,55 @@ fn compare_preserves_hex_symbol_identity_and_unchanged_abi_result() {
         let report = compare("consume", "0x401140", extra);
         assert_eq!(report["verdict"], "Equivalent", "{report}");
         assert_eq!(report["contract"]["abi_register_widths"]["0"], 64);
+    }
+    let report = compare("consume", "0x401140", &["--register","rbx","--register","xmm0","--register","cf"]);
+    assert_eq!(report["verdict"], "Equivalent", "{report}");
+    assert_eq!(report["contract"]["abi_register_widths"], json!({"3":64,"32":128,"17":1}));
+    let report = compare("consume", "0x401140", &["--private-stack","rsp:64:8"]);
+    assert_eq!(report["contract"]["private_stack"]["single_canonical_half"], true);
+    // No half of the 48-bit canonical space can hold 2^47 frame bytes plus the return slot.
+    let impossible = compare("consume", "0x401140", &["--private-stack","rsp:140737488355328:8"]);
+    assert_eq!(impossible["blocker"]["kind"], "contract", "{impossible}");
+}
+
+#[test]
+fn compare_property_queries_report_the_independent_check_memory_host() {
+    let dir = TempDir::new();
+    let path = dir.join("properties.elf");
+    let mut image = eval_elf::image();
+    // Left reads a noncanonical address, right stores into a loader-immutable byte.
+    // The independent check host admits both and observes the subsequent result.
+    let left = [0x48,0xb8,0,0,0,0,0,0x80,0,0,0x0f,0xb6,0x00,0xb8,7,0,0,0,0xc3];
+    let right = [0xc6,0x05,0x19,0x0c,0,0,1,0xb8,7,0,0,0,0xc3];
+    image[0x1380..0x1386].copy_from_slice(&[0xb8,7,0,0,0,0xc3]);
+    image[0x13c0..0x13c0 + left.len()].copy_from_slice(&left);
+    image[0x13e0..0x13e0 + right.len()].copy_from_slice(&right);
+    fs::write(&path, image).expect("image");
+    let file = path_text(&path);
+    // The store may alias the saved return address under frame analysis.
+    // Check its concrete reachability, not an unproved machine-return classification.
+    for (flag, query, rhs) in [
+        ("--assert","return:rax==7","0x401380"), ("--bounds","return:rax","0x401380"), ("--reach","bb0","0x4013e0")
+    ] {
+        let args = ["compare","--left-elf",file,"--left-entry","0x4013c0","--right-elf",file,"--right-entry",rhs,flag,query];
+        let read = |format| {
+            let run = binary().args(args).args(["--format",format]).output().expect("CLI");
+            assert!(run.status.success(), "{run:?}");
+            String::from_utf8(run.stdout).expect("UTF-8")
+        };
+        let report: Value = serde_json::from_str(&read("json")).expect("comparison");
+        assert_eq!(report["verdict"], "Agreement", "{report}");
+        if flag == "--reach" {
+            assert_eq!(report["right"]["observations"][0]["site_reachability"], "witnessed");
+            assert!(report["left"]["observations"][0]["witness"]["memory"].get("140737488355328").is_some(), "{report}");
+        }
+        let host = &report["contract"]["host"];
+        assert_eq!(host["model"], "check_byte_ram");
+        assert_eq!(host["canonical_48"], false);
+        assert!(host["immutable_store"].as_str().is_some_and(|s| s.contains("unchanged")));
+        let text = read("text");
+        let contract = text.lines().find_map(|line| line.strip_prefix("contract: ")).expect("text contract");
+        assert_eq!(serde_json::from_str::<Value>(contract).expect("contract"), report["contract"]);
     }
 }
 
@@ -1946,6 +2020,32 @@ fn bound_reports_reject_mismatched_mxcsr_and_n64_immutability_contracts() {
         assert!(output(&body).contains("snapshot immutable boot payload contract differs from the live view"), "{body}");
     }
     mcp.finish();
+}
+
+#[test]
+fn bound_n64_checks_preserve_unaligned_hex_project_names() {
+    let dir = TempDir::new();
+    let rom = dir.join("named.z64");
+    let project = dir.join("project");
+    let bytes = boot_payload(&[0x03e0_0008, 0x2402_0007, 0x03e0_0008, 0x2402_0009]);
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&rom, bytes).expect("boot ROM");
+    fs::create_dir_all(project.join("facts")).expect("project");
+    fs::write(project.join("manifest.json"), json!({"version":1,"sha1":sha,"isa":"mips","abi":"o32"}).to_string()).expect("manifest");
+    let entries = [("0x0001",0xffff_ffff_8000_4200u64,7), ("0x1",0xffff_ffff_8000_4208,9)];
+    let facts = entries.map(|(name, pc, _)| json!({"address":[0,pc],"name":name}).to_string());
+    fs::write(project.join("facts/entries.jsonl"), facts.join("\n")).expect("entries");
+    let mut client = Client::start(&["--n64",path_text(&rom),"--project",path_text(&project)]);
+    for (name, pc, value) in entries {
+        let body = client.tool("check_assert", json!({
+            "target": name, "query":format!("return:reg2=={value}"), "format":"json"
+        }), false);
+        let report: Value = serde_json::from_str(output(&body)).expect("check report");
+        assert_eq!(report["subject"]["entry"], name, "{report}");
+        assert_eq!(report["subject"]["entry_address"], json!([0,pc]), "{report}");
+        assert_eq!(report["verdict"], "holds", "{report}");
+    }
+    client.finish();
 }
 
 #[test]

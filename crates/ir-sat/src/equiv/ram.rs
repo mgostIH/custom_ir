@@ -777,8 +777,8 @@ impl Engine {
         if self.canonical_48 {
             let last = s.extract(end, 63, 0);
             let valid = canonical_interval(s, address, last);
-            let no_wrap = s.not(wraps);
-            let valid = s.and2(valid, no_wrap);
+            // Wrapping is an observable fault, not an excluded input.
+            let valid = s.or2(wraps, valid);
             let premise = s.implies(path, valid);
             self.domain = s.and2(self.domain, premise);
         }
@@ -1345,13 +1345,13 @@ struct Host<'a> {
 impl Host<'_> {
     fn range(&mut self, address: u64, access: Access, write: bool) -> Result<u64, String> {
         let count = u64::from(access.width.bits() / 8);
-        if self.canonical_48 && (!canonical_address(address)
-            || !address.checked_add(count - 1).is_some_and(canonical_address))
+        let last = address.checked_add(count - 1);
+        if self.canonical_48 && let Some(end) = last && (!canonical_address(address) || !canonical_address(end))
         {
             return Err("RAM replay: noncanonical memory range".into());
         }
-        if !address.is_multiple_of(u64::from(access.align)) || address.checked_add(count - 1).is_none()
-            || write && self.side.is_some_and(|s| s.ranges().any(|(lo, hi)| address <= hi && address + (count - 1) >= lo))
+        if !address.is_multiple_of(u64::from(access.align)) || last.is_none_or(|end|
+            write && self.side.is_some_and(|s| s.ranges().any(|(lo, hi)| address <= hi && end >= lo)))
         {
             self.fault = Some(Fault { address, access, write });
             return Err(format!("memory fault at {address:#x}"));

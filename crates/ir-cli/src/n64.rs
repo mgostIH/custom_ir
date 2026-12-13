@@ -181,7 +181,7 @@ struct Output {
     specialize: specialize_view::Query,
 }
 
-fn address(s: &str) -> Result<Address, String> {
+pub(super) fn address(s: &str) -> Result<Address, String> {
     let digits = s
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))

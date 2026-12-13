@@ -124,6 +124,45 @@ fn private_spills_across_a_table_lowering_need_only_public_ram_equality() -> Res
 }
 
 #[test]
+fn wrapping_access_is_an_observed_fault_even_with_canonical_addresses() -> Result<(), String> {
+    let c = Contract { canonical_48: true, ..Contract::default() };
+    for (access, write) in [
+        ("%v:bv16 = read_mem[bv16, le, align=1] 0xffffffffffffffff:bv64", false),
+        ("write_mem[bv16, le, align=1] 0xffffffffffffffff:bv64, 1:bv16", true),
+    ] {
+        let left = format!("fn @wrap() -> () {{ entry:\n {access}\n ret\n}}");
+        let result = run(&left, "fn @plain() -> () { entry: ret }", &c)?;
+        let Verdict::Divergent(d) = result else { panic!("{result:?}") };
+        assert_eq!(d.first, "exit.fault");
+        let fault = d.faults[0].expect("fault in the left execution");
+        assert_eq!((fault.address, fault.access.width, fault.write), (u64::MAX, Width::B16, write));
+        assert_eq!(d.replay.left.exit, RamExit::Fault);
+        assert_eq!(d.replay.right.exit, RamExit::Return(vec![]));
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_canonical_step_domain_cannot_prove_a_loop() -> Result<(), String> {
+    let c = Contract { canonical_48: true, ..Contract::default() };
+    // The second address is symbolic at the cut. Only the retained equality
+    // with its initial value makes the canonical step domain empty.
+    for address in ["0x800000000000:bv64", "%addr"] {
+        let program = format!("fn @loop() -> () {{
+            entry: jump header(0x800000000000:bv64)
+            header(%addr:bv64):
+              %x:bv8 = read_mem[bv8, le, align=1] {address}
+              jump header(%addr)
+        }}");
+        let result = run(&program, &program, &c)?;
+        assert!(matches!(result, Verdict::Unknown { kind: "loop", .. }), "{result:?}");
+        let valid = program.replace("0x800000000000", "0xffff800000000000");
+        assert!(matches!(run(&valid, &valid, &c)?, Verdict::Equivalent(Proof::Lockstep { .. })));
+    }
+    Ok(())
+}
+
+#[test]
 fn canonical_domain_guards_access_endpoints_stores_and_near_targets() -> Result<(), String> {
     let binary = Contract { canonical_48: true, ..Contract::default() };
     for (op, addr) in [

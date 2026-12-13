@@ -301,8 +301,10 @@ fn tools(writable: bool) -> Value {
         "description": "Verified L1 IR text, at most 262144 UTF-8 bytes."});
     let mut comparison_ir = ir.clone();
     comparison_ir["description"] = json!(format!(
-        "Verified inline L1 IR, at most {} UTF-8 bytes, {} blocks and {} instructions per function.",
-        standalone::MAX_INLINE_IR_BYTES, crate::compare::MAX_INLINE_BLOCKS, crate::compare::MAX_INLINE_INSTS));
+        "Verified inline L1 IR, at most {} UTF-8 bytes, {} blocks and {} instructions per function; \
+         at most {} bits per value and {} lanes per lane_map result.",
+        standalone::MAX_INLINE_IR_BYTES, crate::compare::MAX_INLINE_BLOCKS, crate::compare::MAX_INLINE_INSTS,
+        standalone::MAX_INLINE_WIDTH, standalone::MAX_INLINE_LANES));
     let witness_limit = json!({"type": "integer", "minimum": 0, "description": "Cap witnesses; 0 suppresses examples."});
     let all_witnesses = json!({"type": "boolean", "description": "Show all witnesses; incompatible with witness_limit when true."});
     let mut tools = vec![

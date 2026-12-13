@@ -125,17 +125,22 @@ verified L1, not file contents. For closed x86-64 discovery L1 use
 targets, first memory faults, returned values and selected `--register` cells
 (default: first ABI result for binaries). `events` adds ordered host requests
 and snapshots; `ram` also compares final public RAM. Match inputs by parameter
-position, register ID, byte address and host-read `(ordinal, width)`. Binary
-comparisons require 48-bit canonical access ranges and near targets. Loader
-immutable bytes override RAM on each side; stores touching them fault. Use
-`--private-stack REG:BYTES:ALIGN` to hide a frame disjoint from immutable
-memory and `--left-table` or `--right-table` for explicit immutable bytes.
+position, register ID, byte address and host-read `(ordinal, width)`. For
+relational binary comparison, nonwrapping accesses and near targets must be
+48-bit canonical. Wrapping accesses fault. Loader immutable bytes override
+RAM on each side; stores touching them fault. `--private-stack REG:BYTES:ALIGN`
+hides a frame; `[SP-BYTES, SP+8)` must be nonwrapping, disjoint from both
+immutable images and, for binaries, within one canonical half. Use
+`--left-table` or `--right-table` for explicit immutable bytes.
 See `help compare` for premises.
 `Equivalent` requires complete paths or lockstep induction. `Divergent` includes
 one input and two concrete replays. Incomplete checks return `Unknown` (exit 2).
-With `--assert`, `--bounds` or `--reach`, agreement means only that the two
-independent checks agree, not behavioral equivalence. `DifferentOuterBounds`
-reports unequal enclosures, not necessarily different reachable values.
+`--assert`, `--bounds` and `--reach` instead run independent `check` queries.
+This byte-RAM host requires aligned, nonwrapping accesses but does not check
+48-bit canonical addresses for memory or near targets. Stores skip immutable
+bytes without faulting on immutability, updating the other bytes. Agreement
+is not behavioral equivalence. `DifferentOuterBounds` reports unequal
+enclosures, not necessarily different reachable values.
 
 `check --project DIR` admits proved receipts and uses guarded bounds only where
 the caller discharges the guard, without replacing the call. A reachable

@@ -16,12 +16,18 @@ Usage: custom-ir compare --left-ir FILE --right-ir FILE [OPTIONS]
        custom-ir compare --left-elf FILE --left-symbol NAME --right-elf FILE --right-symbol NAME [OPTIONS]
 Each side also accepts --SIDE-pe FILE, --SIDE-entry 0xPC instead of a symbol, and --SIDE-base HEX.
 Compare supplied L1 or closed canonical x86-64 discovery L1 of one ABI, not whole images.
-Binary inputs require 48-bit canonical access ranges and near targets. Immutable
-loader bytes override shared mutable RAM on each side. Writes to them fault.
+Stage 1: independent properties (check host)
   --assert BLOCK:FORMULA | --bounds BLOCK:OPERAND | --reach BLOCK
       Independent check queries with byte RAM, synthesis and required site witnesses.
+      No 48-bit canonical-address checks on memory or near targets. Accesses must
+      be aligned and nonwrapping. Stores leave immutable bytes unchanged without
+      faulting on immutability; other bytes in the same store are updated.
       Agreement concerns only this property, not behavioral equivalence.
       DifferentOuterBounds compares enclosures only, not exact reachable ranges.
+Stage 2: relational behavior
+  For binaries, nonwrapping access ranges and near targets must be 48-bit
+  canonical. Wrapping accesses fault. Immutable loader bytes override shared
+  mutable RAM on each side; any store overlapping immutable bytes faults.
   --observe return|events|ram     Cumulative: exit including target, returned values,
       selected registers and first memory fault; then ordered host events with public
       snapshots; then final public RAM. Default return. Host reads match by (ordinal, width).
@@ -29,6 +35,7 @@ loader bytes override shared mutable RAM on each side. Writes to them fault.
       no registers for standalone IR. Use regN or an architectural name for binaries.
   --private-stack REG:BYTES:ALIGN Hide [entry SP - BYTES, SP); aligned entry SP with room
       for that frame and 8 bytes above it, disjoint from immutable bytes. Aliases still modeled.
+      For binaries [SP - BYTES, SP + 8) must lie in one 48-bit canonical half.
   --left-table ADDR:DATA         Immutable overlay at hexadecimal ADDR. DATA: hex bytes
   --right-table ADDR:DATA        for IR, decimal byte count from loader read-only ranges
       for ELF/PE (1..256). Selects exact symbolic lookup. Stores touching an overlay fault.
@@ -65,22 +72,22 @@ pub(super) struct Inline {
 
 impl Inline {
     pub(super) fn write(self, out: &mut impl Write) -> Result<(), String> {
-        let parse = |text: &str| {
-            let pair = standalone::inline(text)?;
+        let parse = |field: &str, text: &str| {
+            let pair = standalone::inline(text).map_err(|e| format!("{field}: {e}"))?;
             if pair.0.blocks.len() > MAX_INLINE_BLOCKS || pair.0.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > MAX_INLINE_INSTS {
-                return Err(format!("inline comparison exceeds {MAX_INLINE_BLOCKS} blocks or {MAX_INLINE_INSTS} instructions"));
+                return Err(format!("{field}: inline comparison exceeds {MAX_INLINE_BLOCKS} blocks or {MAX_INLINE_INSTS} instructions"));
             }
             Ok(Source::Ir(pair))
         };
-        run([parse(&self.left_ir)?, parse(&self.right_ir)?], self.options, out).map(|_| ())
+        run([parse("left_ir", &self.left_ir)?, parse("right_ir", &self.right_ir)?], self.options, out).map(|_| ())
     }
 }
 
 enum Target { Symbol(String), Entry(u64) }
 
 impl Target {
-    fn root(&self) -> ElfRoot<'_> {
-        match self { Self::Symbol(name) => ElfRoot::Symbol(name), Self::Entry(pc) => ElfRoot::Entry(*pc) }
+    fn root(&self) -> check::BoundRoot<'_> {
+        check::BoundRoot::Explicit(match self { Self::Symbol(name) => ElfRoot::Symbol(name), Self::Entry(pc) => ElfRoot::Entry(*pc) })
     }
 }
 
@@ -281,7 +288,12 @@ fn property_report(sources: [Source; 2], flag: &str, query: &str) -> Value {
         (Some(true), Some(false)) => json!({"verdict":"RightFailed"}),
         _ => unknown("property", "at least one independent check was inconclusive"),
     };
-    report["contract"] = json!({"query":flag,"expression":query,"scope":"independent check verdicts only; no relational claim"});
+    report["contract"] = json!({
+        "query":flag, "expression":query, "scope":"independent check verdicts only; no relational claim",
+        "host":{"model":"check_byte_ram","canonical_48":false,
+            "access":"aligned, nonwrapping byte RAM; no canonical-address check for memory or near targets",
+            "immutable_store":"immutable bytes unchanged without faulting on immutability; other bytes updated"}
+    });
     if let Some(bank) = widths { report["contract"]["register_widths"] = json!(bank); }
     report["left"] = l;
     report["right"] = r;
@@ -290,12 +302,11 @@ fn property_report(sources: [Source; 2], flag: &str, query: &str) -> Value {
 
 fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     let abi = match &sources[0] { Source::Ir(_) => None, Source::Machine(img, _) => Some(bound(img).abi()) };
-    let reg = |name| check::register(name, abi.map(|_| &arch_x86::X86 as &dyn arch_common::Lifter));
+    let arch = abi.map(|_| &arch_x86::X86 as &dyn arch_common::Lifter);
+    let reg = |name| check::register(name, arch);
     if o.registers.len() > 64 { return Err("at most 64 observed registers".into()); }
     let mut registers = o.registers.iter().map(|name| reg(name)).collect::<Result<BTreeSet<_>, _>>()?;
     if registers.is_empty() && let Some(abi) = abi { registers.extend(abi.results.first()); }
-    let entry_widths = abi.into_iter().flat_map(|abi| abi.results.iter().copied()
-        .filter(|id| registers.contains(id)).map(|id| (id, abi.pointer_width))).collect();
     let private_stack = if let Some(stack) = &o.private_stack {
         let mut parts = stack.split(':');
         let sp = reg(parts.next().expect("register"))?;
@@ -304,6 +315,8 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
         if parts.next().is_some() { return Err("expected REG:BYTES:ALIGN".into()); }
         Some(PrivateStack { sp, frame, alignment })
     } else { None };
+    let entry_widths = registers.iter().copied().chain(private_stack.map(|p| p.sp))
+        .filter_map(|id| arch?.register(id).map(|desc| (id, desc.width))).collect();
     let mode = o.observe.as_deref().unwrap_or("return");
     let observe = match mode { "return" => Observe::Return, "events" => Observe::Events, "ram" => Observe::Ram,
         _ => return Err("expected return, events or ram".into()) };
@@ -337,7 +350,7 @@ fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi
     };
     report["subjects"] = subjects.into();
     report["contract"] = json!({
-        "scope":if abi.is_some() { "closed canonical x86-64 discovery L1; loader immutable bytes override mutable RAM; access ranges and near targets sign-extended from bit 47" }
+        "scope":if abi.is_some() { "closed canonical x86-64 discovery L1; loader immutable bytes override mutable RAM; nonwrapping access ranges and near targets sign-extended from bit 47" }
             else { "supplied L1; indirect jumps are terminal" },
         "abi":abi, "observe":mode, "abi_register_widths":c.entry_widths,
         "inputs":"shared parameters by position, registers by id, mutable RAM by address, host reads by ordinal and width; devices/barriers replace registers by ordinal",
@@ -348,6 +361,7 @@ fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi
         "memory":"flat 64-bit byte RAM; misalignment, wrapped accesses and writes overlapping side-local immutable overlays fault",
         "final_public_ram":c.observe == Observe::Ram,
         "private_stack":c.private_stack.map(|p|json!({"register":p.sp.0,"bytes":p.frame,"alignment":p.alignment,
+            "single_canonical_half":c.canonical_48,
             "premise":"[SP-bytes,SP+8) nonwrapping and disjoint from immutable bytes on both sides; [SP-bytes,SP) hidden; aliases modeled"})),
         "limits":{"blocks_per_segment":limits.max_blocks,"states_per_segment":limits.max_states,"ticks":limits.max_ticks,"gates":limits.max_gates}
     });
