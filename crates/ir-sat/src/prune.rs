@@ -168,6 +168,19 @@ fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<Option<B
     Ok(matches!(q.solve(&[p.guard, different])?, Answer::Unsat).then_some(candidate))
 }
 
+/// Surviving condition of a reachable branch in the supplied IR. Unlike a
+/// detached rewrite plan this borrows the subject and examines only one edge.
+/// Machine clients must rule out transfers missing from the CFG separately.
+pub fn constant_branch(scope: &Scope<'_, '_>, at: BlockId) -> Result<Option<bool>, String> {
+    if scope.guarded_calls.is_some() || scope.receipt_projection {
+        return Err("branch proofs require a subject without receipt projections".into());
+    }
+    let Some(Term::BranchIf { cond, .. }) = scope.function().blocks.get(at.0 as usize).map(|b| &b.term) else {
+        return Err(format!("bb{} is not a conditional branch", at.0));
+    };
+    Ok(unique(scope, Site::Term(at), cond)?.map(|bit| bit.low_u64() != 0))
+}
+
 /// Select branch conditions first, then candidate SSA values consumed by returns
 /// and calls. A folded value is established at its definition, not at a later
 /// particular use: the renderer may inline it into any use.
@@ -281,6 +294,31 @@ mod tests {
     use ir_core::{provenance::SourceInst, text::parse};
 
     use super::*;
+
+    #[test]
+    fn audit_branch_requires_feasibility_and_unsat_alternative() -> Result<(), String> {
+        let f = parse("fn @guards(%x: bv8) -> bv8 {
+            entry:
+                %small: bv1 = ult %x, 5:bv8
+                br_if %small, inner, exit
+            inner:
+                %large: bv1 = ult 10:bv8, %x
+                br_if %large, impossible, exit
+            impossible:
+                br_if %large, exit, other
+            exit: ret 1:bv8
+            other: ret 2:bv8
+        }")?;
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+        let scope = Scope::new(&prepared, Limits::default());
+        assert_eq!(constant_branch(&scope, BlockId(0))?, None);
+        assert_eq!(constant_branch(&scope, BlockId(1))?, Some(false));
+        assert_eq!(constant_branch(&scope, BlockId(2))?, None);
+        let budget = path::SolverBudget::new(1, Limits::default().max_ticks);
+        assert_eq!(constant_branch(&scope.with_solver_budget(&budget), BlockId(1))?, None);
+        Ok(())
+    }
 
     #[test]
     fn detached_plan_requires_its_original_body_and_contract() -> Result<(), String> {

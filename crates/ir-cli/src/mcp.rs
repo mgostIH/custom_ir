@@ -12,7 +12,7 @@ use crate::eval;
 use crate::format::{Format as InspectFormat, IrFormat, TextFormat as Format};
 use crate::image_bytes::{self, Image, Options as ImageOptions};
 use crate::inspect::{bound as inspection, options::{Options as InspectOptions, View}, slice_view};
-use crate::{challenge, guest, learn, opt, standalone, why};
+use crate::{audit, challenge, guest, learn, opt, standalone, why};
 
 mod overlay;
 
@@ -26,6 +26,7 @@ eval_function, eval_call_sites, decompile_pseudo, export_ir, slice_function,
 specialize_function, learn_machine, check_*, challenge_observation and explain_why use only startup-bound resources.
 The check tools also accept verified inline L1 IR in place of a function selector.
 Call-site evaluation requires a matching startup index.
+audit reads the bound index; dead branch proofs also require a matching startup image.
 opt_ir, eval_ir and compare_functions accept verified inline L1 IR (up to 256 KiB each) without an image
 or filesystem access. learn_machine accepts a bounded inline JSON contract;
 file-backed bodies are forbidden. These analysis tools accept no filesystem paths.
@@ -319,6 +320,13 @@ fn tools(writable: bool) -> Value {
                 "assert":string,"bounds":string,"reach":string,"max_blocks":count(256)
             }}}), &["left_ir","right_ir"]),
         tool("index_stats", "Report index statistics and full index metadata.", json!({}), &[]),
+        tool("audit", "Known direct caller statistics or dead branch proofs on the matching startup image. No paths.",
+            json!({"mode":{"enum":["outlier_callers","arithmetic_anomalies"]},"format":format,
+                "min_callers":{"type":"integer","minimum":2},"min_majority":{"type":"number","exclusiveMinimum":0.5,"maximum":1},
+                "functions":{"type":"array","maxItems":audit::MAX_FUNCTIONS,
+                    "items":{"type":"string","maxLength":SELECTOR_BYTES,"pattern":NON_BLANK}},
+                "max_functions":count(audit::MAX_FUNCTIONS),"max_results":count(audit::MAX_RESULTS),
+                "max_ticks":{"type":"integer","minimum":1,"maximum":ir_sat::path::Limits::default().max_ticks}}), &["mode"]),
         tool("find_symbols", "Search raw and demangled function names and object names.",
             json!({"pattern": string, "json": {"type": "boolean"}}), &["pattern"]),
         function_tool("query_function", "Report a function's recorded signature, effects, accesses, returns and shapes.",
@@ -972,6 +980,12 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         "index_stats" | "index_scorecard" if arguments.as_object().is_none_or(|a| !a.is_empty()) =>
             return Err(invalid("tool takes no arguments")),
         "index_stats" => query("--stats", None, Format::Text, None),
+        "audit" => {
+            let request: audit::Request = parse(arguments)?;
+            request.validate().map_err(invalid)?;
+            for target in &request.functions { selector(target)?; }
+            with_active(active, |active| request.execute(&mut active.session, bound, &mut out))
+        }
         "find_symbols" => {
             let Find { pattern, json } = parse(arguments)?;
             query("--find", Some(&pattern), if json { Format::Json } else { Format::Text }, None)

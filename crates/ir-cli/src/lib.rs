@@ -9,6 +9,7 @@ use std::{
     process::ExitCode,
 };
 
+mod audit;
 mod challenge;
 pub mod check;
 mod compare;
@@ -49,6 +50,7 @@ Commands:
            (the same as custom-ir inspect --pe PATH ...)
   query    Query an index without lifting: custom-ir query INDEX --who-touches SELECTOR ...
            (the same as custom-ir inspect --query-index INDEX ...)
+  audit    Check indexed caller consistency or prove dead conditional edges
   read-bytes  Read a bounded byte preview from a supplied guest image
   eval     Evaluate guest functions, recorded call sites, or standalone IR in a bounded sandbox
   opt      Verify and optionally optimize a standalone L1 IR function
@@ -114,6 +116,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some((Some("query"), _)) => {
             finish("query", strings(rest).and_then(|args| stdout(|out| query::run(args, io::stdin().lock(), out))))
         }
+        Some((Some("audit"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("audit"), _)) => finish("audit", strings(rest).and_then(|args| stdout(|out| audit::run(args, out)))),
         Some((Some("read-bytes"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("read-bytes"), _)) => finish("read-bytes", strings(rest).and_then(|args| stdout(|out| image_bytes::run(args, out)))),
         Some((Some("eval"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
@@ -209,6 +213,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
                 writeln!(out, "{QUERY_USAGE}\n{}", ir_index::driver::QUERY_USAGE).map_err(|e| e.to_string())
             }));
         }
+        Some((Some("audit"), _)) => audit::USAGE,
         Some((Some("read-bytes"), _)) => image_bytes::USAGE,
         Some((Some("eval"), _)) => eval::USAGE,
         Some((Some("opt"), _)) => opt::USAGE,

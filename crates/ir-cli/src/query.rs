@@ -131,7 +131,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     }
 }
 
-fn open(source: &str, cache: Option<&str>) -> Result<WorkspaceSession, String> {
+pub(super) fn open(source: &str, cache: Option<&str>) -> Result<WorkspaceSession, String> {
     match cache {
         Some(cache) => WorkspaceSession::open_with_cache(source, cache),
         None => WorkspaceSession::open(source),

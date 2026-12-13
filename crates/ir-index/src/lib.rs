@@ -2,6 +2,7 @@
 //! No lifted program or analysis graph is needed to query a written index.
 //! [`whole`] builds summaries one strongly connected region at a time; this
 //! module defines the gzipped NDJSON wire schema; [`driver`] is the CLI glue.
+pub mod audit;
 mod compact;
 mod dispatch;
 pub use dispatch::DispatchTable;

@@ -628,6 +628,14 @@ impl BoundImage<'_, '_> {
         self.prepare_subject(&options, phase, |subject| use_subject(subject, arch, &budget))
     }
 
+    /// Keep discovery and all projections for an index prefix on one allowance.
+    pub(super) fn with_budget<T>(&self, root: BoundRoot<'_>, settings: BoundOptions, budget: &SolverBudget,
+        use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let options = self.options(root, settings, budget)?;
+        self.prepare_subject(&options, false, use_subject)
+    }
+
     fn options<'a>(&'a self, root: BoundRoot<'a>, settings: BoundOptions, budget: &'a SolverBudget) -> Result<Options<'a>, String> {
         let BoundOptions { limits, replay_steps, inline_depth, private_stack, ordinary_ram, aligned, mxcsr, require_reachable, synthesize } = settings;
         if mxcsr && !matches!(self.image, Image::Elf(_) | Image::Pe(_)) {

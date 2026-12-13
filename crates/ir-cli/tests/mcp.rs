@@ -1640,6 +1640,63 @@ fn assert_tool_bytes(tool: &Value, cli: &str) {
 }
 
 #[test]
+fn audit_cli_and_mcp_share_index_budgets_and_json() {
+    let dir = TempDir::new();
+    let elf_path = dir.join("synthetic.elf");
+    let index_path = dir.join("synthetic.index");
+    let cache_path = dir.join("synthetic.qidx");
+    let (elf, index, cache) = (path_text(&elf_path), path_text(&index_path), path_text(&cache_path));
+    fs::write(elf, eval_elf::image()).expect("write fixture");
+    eval_elf::build_index(elf, index);
+    cli_output(&["query", index, "--write-query-cache", cache]);
+    let mut mcp = Client::start(&["--index", index, "--cache", cache, "--elf", elf]);
+    mcp.initialize("2025-11-25");
+    let cases: [(&[&str], Value); 4] = [
+        (&["--outlier-callers", "--min-majority", "0.66", "--min-callers", "3"],
+            json!({"mode":"outlier_callers","min_majority":0.66,"min_callers":3})),
+        (&["--arithmetic-anomalies", "--elf", elf, "--function", "opaque"],
+            json!({"mode":"arithmetic_anomalies","functions":["opaque"]})),
+        (&["--arithmetic-anomalies", "--elf", elf, "--function", "opaque", "--max-ticks", "1"],
+            json!({"mode":"arithmetic_anomalies","functions":["opaque"],"max_ticks":1})),
+        (&["--arithmetic-anomalies", "--elf", elf, "--function", "input_dependent"],
+            json!({"mode":"arithmetic_anomalies","functions":["input_dependent"]})),
+    ];
+    let mut reports = Vec::new();
+    for (flags, mut request) in cases {
+        let cli = cli_output(&[&["audit", index, "--format", "json"][..], flags].concat());
+        request["format"] = json!("json");
+        assert_tool_bytes(&mcp.tool("audit", request, false), &cli);
+        reports.push(serde_json::from_str::<Value>(&cli).expect("audit report"));
+    }
+    let outliers = reports[0]["outliers"].as_array().expect("outlier rows");
+    assert_eq!(outliers.len(), 2, "{outliers:?}");
+    for r in outliers {
+        assert_eq!(r["caller"][1], 0x401040);
+        assert_eq!(r["call_pc"][1], 0x401057);
+        assert_eq!(r["callee"][1], eval_elf::DECRYPT);
+        assert_eq!((r["supporting_callers"].as_u64(), r["callers"].as_u64()), (Some(2), Some(3)));
+    }
+    assert!(outliers.iter().any(|r| r["majority_interval"] == json!([6,6]) && r["site_interval"] == json!([8,8])));
+    assert!(outliers.iter().any(|r| r["majority_interval"] == json!([90,90]) && r["site_interval"] == json!([49,49])));
+    assert_eq!(reports[1]["dead_edge_count"], 1, "{}", reports[1]);
+    assert_eq!(reports[1]["dead_edges"][0]["pc"][1], 0x401158);
+    assert_eq!(reports[2]["budget_exhausted"], true);
+    assert_eq!(reports[2]["sat_calls"], 0);
+    for report in &reports[2..] { assert_eq!(report["dead_edges"], json!([])); }
+    assert_eq!(reports[3]["skipped"], json!([]));
+    let clean: Value = serde_json::from_str(&cli_output(&["audit",index,"--outlier-callers","--format","json"])).expect("clean");
+    assert_eq!(clean["outliers"], json!([]));
+    for args in [
+        json!({"mode":"outlier_callers","index":index}), json!({"mode":"arithmetic_anomalies","elf":elf}),
+        json!({"mode":"arithmetic_anomalies","max_functions":65}), json!({"mode":"outlier_callers","min_majority":0.5}),
+    ] {
+        let reply = mcp.request("tools/call", json!({"name":"audit","arguments":args}));
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    mcp.finish();
+}
+
+#[test]
 fn specialization_respects_truncated_elf_symbols_at_roots_and_leaves() {
     let dir = TempDir::new();
     let path = dir.join("short.elf");
