@@ -982,10 +982,11 @@ fn writable_struct_initializers_corroborate_only_observed_callback_loads() -> Re
     let row = summary(&rows, MAIN);
     let sites = row.indirect_sites.as_ref().ok_or("missing computed calls")?;
     assert_eq!(sites.len(), 3);
-    for (site, target) in sites[..2].iter().zip([at(CALLEE), at(OTHER)]) {
-        assert_eq!((site.completeness, site.targets.as_slice()), (Completeness::Corroborated, &[target.into()][..]));
-        assert!(site.evidence.conditions.initial_data_section && site.evidence.writers.is_empty());
-    }
+    assert_eq!(sites[0].completeness, Completeness::Open, "singleton lacks whole-image closure");
+    assert!(sites[0].targets.is_empty() && !sites[0].evidence.conditions.initial_data_section);
+    assert_eq!(sites[1].completeness, Completeness::Corroborated);
+    assert_eq!(sites[1].targets, [Pc::from(at(OTHER))]);
+    assert!(sites[1].evidence.conditions.initial_data_section && sites[1].evidence.writers.is_empty());
     assert!(sites[2].targets.is_empty() && !sites[2].evidence.conditions.initial_data_section);
     assert!(sites.iter().all(|site| !site.targets.contains(&at(MAIN).into())), "unreferenced data word");
     let without_data = summary(&baseline, MAIN);
@@ -995,7 +996,7 @@ fn writable_struct_initializers_corroborate_only_observed_callback_loads() -> Re
     let mut wire = Vec::new();
     cause_index(rows).write(&mut wire)?;
     let decoded = Index::read(wire.as_slice())?;
-    assert!(summary(&decoded.functions, MAIN).indirect_sites.as_ref().ok_or("missing decoded sites")?[0]
+    assert!(summary(&decoded.functions, MAIN).indirect_sites.as_ref().ok_or("missing decoded sites")?[1]
         .evidence.conditions.initial_data_section);
     Ok(())
 }

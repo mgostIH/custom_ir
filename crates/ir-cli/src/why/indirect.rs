@@ -41,11 +41,17 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     let loss = if row.completeness == Completeness::Open { FlowLoss::for_site(row, &function.diagnostics) } else { None };
     let missing = loss.as_ref().map(|l| premise(l.blocker));
     let contract = &snapshot.header.semantic_contract;
+    let library_for = |pc: u64| contract.linked_exports.iter().find(|lib| {
+        let p = lib.placement;
+        pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start)
+    });
+    let linked_table = row.evidence.linked_table.and_then(|table| {
+        let library = library_for(table)?;
+        let p = library.placement;
+        Some(json!({"library":library.name,"image_sha1":library.sha1,"table":format!("{:#x}",p.start + (table - p.window))}))
+    });
     let linked: Vec<_> = row.evidence.linked_exports.iter().filter_map(|e| {
-        let library = contract.linked_exports.iter().find(|lib| {
-            let p = lib.placement;
-            e.entry.1.checked_sub(p.window).is_some_and(|off| off < p.end - p.start)
-        })?;
+        let library = library_for(e.entry.1)?;
         let p = library.placement;
         let native = |pc: u64| pc.checked_sub(p.window).filter(|off| *off < p.end - p.start).map(|off| format!("{:#x}", p.start + off));
         Some(json!({"library":library.name,"image_sha1":library.sha1,"binding":e.binding,
@@ -59,9 +65,10 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
             for stamp in &owner.receiver_stamps {
                 if Some(stamp.store) != writer.source || slot.table(writer.base) != stamp.table { continue; }
                 let Some(ty) = owner.input_types.get(&stamp.register) else { continue };
-                let Some(id) = ty.rsplit_once(" -> S").and_then(|(_, n)| n.parse::<usize>().ok()) else { continue };
+                let Some((id, displacement)) = shape_view(ty) else { continue };
                 let Some(shape) = owner.shapes.get(id) else { continue };
-                layouts.push(json!({"installation":stamp,"input_type":ty,"shape":shape,"observed_stamps":owner.receiver_stamps}));
+                layouts.push(json!({"installation":stamp,"input_type":ty,"shape_id":id,"interior_offset":displacement,
+                    "shape":shape,"observed_stamps":owner.receiver_stamps}));
             }
         }
     }
@@ -72,10 +79,26 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
         "function":function.name,"image_sha1":contract.sha1,
         "contract":{"isa":contract.isa,"abi":contract.abi,"assumptions":contract.assumptions},
         "observations":[{"block":row.block, "pc":row.source.map(|p| format!("{:#x}",p.1)),
-            "linked_exports":linked,"object_layouts":layouts,"registration_assumption":registration,"function_stack_extents":bounded,
+            "linked_exports":linked,"linked_table":linked_table,"object_layouts":layouts,
+            "registration_assumption":registration,"function_stack_extents":bounded,
             "site":row,"blocker":loss.as_ref().map(|l| l.blocker),"missing_premise":missing,"frontier":loss}],
         "note": if row.completeness == Completeness::Open && loss.is_none() {
             "This snapshot has no recorded value-flow derivation for the open site."
         } else { "Open and corroborated sites do not exclude other targets. The frontier is one conditional derivation, not a proof of reachability." }
     }))
+}
+
+fn shape_view(ty: &str) -> Option<(usize, i64)> {
+    let (_, suffix) = ty.rsplit_once(" -> S")?;
+    let (id, offset) = suffix.split_at(suffix.find(['+', '-']).unwrap_or(suffix.len()));
+    Some((id.parse().ok()?, if offset.is_empty() { 0 } else { offset.parse().ok()? }))
+}
+
+#[test]
+fn interior_receiver_keeps_root_and_signed_displacement() {
+    assert_eq!(shape_view("ptr -> S0+8"), Some((0, 8)));
+    assert_eq!(shape_view("ptr -> S3+16"), Some((3, 16)));
+    assert_eq!(shape_view("ptr -> S12-8"), Some((12, -8)));
+    assert_eq!(shape_view("ptr -> S42"), Some((42, 0)));
+    assert_eq!(shape_view("ptr -> S0+"), None);
 }

@@ -204,9 +204,11 @@ these observations are not declarations of C types.
 
 An exact, nonescaping pointer argument to a leaf helper can leave unrelated
 stack slots private. Unknown extents and live return aliases do not qualify.
-A singleton callback cell needs an accounted write set; an unknown store or
-unresolved writer prevents that inference. Its candidates assume no external
-runtime registration override. All value-flow candidates are `Corroborated`,
+A singleton callback cell needs an accounted write set across the catalog
+discovered from all loader roots, not a claim that every image byte was
+decoded. Selected roots, explicit function limits, project overlays, unknown
+stores and unresolved transfers disable this inference. Candidates assume
+no external runtime registration override. All value-flow candidates are `Corroborated`,
 never `Exhaustive`; they cannot exclude other runtime targets.
 
 V18 carries bounded fresh-object evidence. Runtime packs are opt-in declarations,

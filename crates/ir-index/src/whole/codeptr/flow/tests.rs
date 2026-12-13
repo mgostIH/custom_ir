@@ -1992,6 +1992,32 @@ fn identical_indexed_address_kills_only_its_own_previous_definition() -> Result<
 }
 
 #[test]
+fn linked_return_may_alias_argument_overwritten_before_dereference() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let prefixes = BTreeMap::new();
+    for arg in ["0x4000:bv64", "%p"] {
+        for overwritten in [false, true] {
+            let kill = if overwritten { format!("write_mem[bv8, le, align=1] {arg}, 0:bv8") } else { String::new() };
+            let catalog = [local(at(1), &format!("%p: bv64 = read_reg[1, bv64]
+                write_reg[1, bv64] {arg}
+                call 0:bv32, 2:bv64, after
+              after:
+                %q: bv64 = read_reg[0, bv64]
+                {kill}
+                %table: bv64 = read_mem[bv64, le, align=1] %q
+                write_reg[0, bv64] %table
+                ret"), &image)?];
+            let mut world = test_world(&catalog, &image, &prefixes);
+            world.links.stamps.insert(at(2), vec![crate::LinkedStamp { binding: at(2).into(), entry: at(3).into(),
+                stamp: flow::Stamp { register: 0, returned: true, offset: 0, table: 0x2000, writer: at(3).into(),
+                    store: at(4).into(), stack_frame: false, open_call_preservation: false } }]);
+            assert_eq!(returned(&world, at(1)).contains_key(&0x2000), !overwritten, "{arg} {kill}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn bounded_argument_isolates_only_siblings_after_alias_kill() -> Result<(), String> {
     let abi = &arch_x86::WIN64;
     let leaf = local_abi(at(2), "%p: bv64 = read_reg[1, bv64]
@@ -2002,7 +2028,10 @@ fn bounded_argument_isolates_only_siblings_after_alias_kill() -> Result<(), Stri
         ret", abi)?.flow.expect("leaf slice");
     let [extent] = leaf.extents.as_slice() else { panic!("no unique extent") };
     assert_eq!((extent.register, extent.bytes, extent.alias), (1, 8, Some(0)));
-    for (delta, kill, expected) in [(24, true, true), (20, true, false), (24, false, false)] {
+    let observe = "%r: bv32, %f: bv5 = fsqrt[f32, ieee] 0:bv32, 0:bv3";
+    for (delta, kill, trap, expected) in [(24, true, false, true), (20, true, false, false),
+        (24, false, false, false), (24, true, true, false)] {
+        let before_kill = if trap { observe } else { "" };
         let reset = if kill { "write_reg[0, bv64] 0:bv64" } else { "" };
         let body = parse(&format!("fn @borrow() -> () {{ entry:
             %sp: bv64 = read_reg[4, bv64]
@@ -2015,6 +2044,7 @@ fn bounded_argument_isolates_only_siblings_after_alias_kill() -> Result<(), Stri
             call 0:bv32, 2:bv64, after
           after:
             write_reg[1, bv64] 0:bv64
+            {before_kill}
             {reset}
             %callback: bv64 = read_mem[bv64, le, align=1] %slot
             call 0:bv32, %callback, done
@@ -2023,7 +2053,7 @@ fn bounded_argument_isolates_only_siblings_after_alias_kill() -> Result<(), Stri
             &|a, r| (a == at(2) && r == RegId(1)).then_some(*extent)).expect("caller slice");
         assert_eq!(body.blocks[1].target.map(|p| p.base), expected.then_some(Base::Static(0x4000)), "{delta} {kill}");
     }
-    for escape in ["write_mem[bv64, le, align=1] 0x5000:bv64, %p",
+    for escape in [observe, "write_mem[bv64, le, align=1] 0x5000:bv64, %p",
         "%q: bv64 = sub %p, 1:bv64\nwrite_mem[bv32, le, align=1] %q, 0:bv32",
         "write_reg[3, bv64] %p", "call 0:bv32, %p, done\ndone:"] {
         let body = local_abi(at(2), &format!("%p: bv64 = read_reg[1, bv64]
@@ -2063,13 +2093,76 @@ fn singleton_copy_requires_all_writes_and_all_targets() -> Result<(), String> {
             origin: Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4000, 8, false))) });
         let items = BTreeMap::from([(at(0x100), reader), (at(0x200), collected()), (at(0x300), collected())]);
         let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
-            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
-        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, Some(&initial), None, &|_| Default::default(), Transport::default());
+            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, Some(&initial));
+        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, Some(&initial), None, &|_| Default::default(),
+            Transport { all_image_roots: true, ..Default::default() });
         let site = &joined.records[&at(0x100)][0];
         assert_eq!(site.completeness, if allowed { Completeness::Corroborated } else { Completeness::Open }, "{extra}");
         if allowed {
             assert_eq!(site.targets, [crate::Pc(0, 0x200)]);
             assert_eq!(site.evidence.writers[0].function, crate::Pc(0, 0x300));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn singleton_closure_preempts_partial_field_joins_and_checks_every_transfer() -> Result<(), String> {
+    use ir_analysis::codeptr::Location;
+    let image = ReadOnlyImage::new(&[])?;
+    let bytes = [0x200u64, 0x300].map(u64::to_le_bytes).concat();
+    let cells = [(0x4000, bytes.as_slice())];
+    let initial = ReadOnlyImage::new(&cells)?;
+    let normal = Some(Transfer::Context(ContextId(0)));
+    for (extra, transfer, all_image_roots, valid) in [
+        ("", normal, true, true), ("", normal, false, false), ("", None, true, false),
+        ("", Some(Transfer::Context(ContextId(1))), true, false),
+        ("write_mem[bv8, le, align=1] 0x4001:bv64, 0:bv8", normal, true, false),
+        ("%addr: bv64 = read_reg[1, bv64]\nwrite_mem[bv64, le, align=1] %addr, 0:bv64", normal, true, false),
+    ] {
+        let read = "%t: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64\ncall 0:bv32, %t, done\ndone: ret";
+        let mut catalog = [
+            local(at(0x100), read, &image)?, local(at(0x110), read, &image)?,
+            local(at(0x200), "ret", &image)?, local(at(0x300), "ret", &image)?,
+            local(at(0x400), &format!("write_mem[bv64, le, align=1] 0x4000:bv64, 0x200:bv64
+                %copy: bv64 = read_mem[bv64, le, align=1] 0x4008:bv64
+                write_mem[bv64, le, align=1] 0x4000:bv64, %copy
+                {extra}
+                ret"), &image)?,
+            local(at(0x500), "write_mem[bv8, le, align=1] 0x5000:bv64, 1:bv8\nret", &image)?,
+        ];
+        let disjoint = catalog[5].flow.as_mut().expect("disjoint write");
+        disjoint.assumes_private_frame = true;
+        disjoint.blocks[0].stores[0].address.as_mut().expect("address").conditions.open_call_preservation = true;
+        let location = Location::cell(0x4000, 8, false);
+        let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.wire.entry), collected())).collect();
+        for (addr, transfer) in [(at(0x100), normal), (at(0x110), transfer)] {
+            let reader = items.get_mut(&addr).expect("reader");
+            reader.sources.insert(BlockId(0), addr.into());
+            reader.facts.sites.push(IndirectSite { block: BlockId(0), transfer, conditions: Default::default(),
+                extension: None, origin: Some(Origin::Field(location)) });
+        }
+        let writer = items.get_mut(&at(0x400)).expect("writer");
+        let point = Site::Inst(BlockId(0), 0);
+        writer.facts.stores.push((point, location, 0x200));
+        writer.writer_sources.insert(point, at(0x400).into());
+        let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|a| items.contains_key(&a), &|pc| items.contains_key(&at(pc)), Some(&image), &|_| Default::default(),
+            &BTreeMap::new(), None, Some(&initial));
+        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, Some(&initial), None, &|_| Default::default(),
+            Transport { all_image_roots, ..Default::default() });
+        let site = &joined.records[&at(0x100)][0];
+        if valid {
+            assert_eq!(site.completeness, Completeness::Corroborated);
+            assert_eq!(site.targets, [at(0x200).into(), at(0x300).into()]);
+            assert_eq!(site.reason.as_deref(), Some("singleton_global_assuming_no_external_runtime_registration_override"));
+            assert!(site.evidence.conditions.stack_frame && site.evidence.conditions.open_call_preservation);
+            let edges = &joined.edges[&at(0x100)];
+            assert_eq!(edges[0].kind, EdgeKind::IndirectAbi);
+            assert_eq!(edges[1].kind, EdgeKind::IndirectInitialData);
+        } else {
+            assert_eq!(site.completeness, Completeness::Open, "{extra} {transfer:?}");
+            assert!(site.targets.is_empty() && site.evidence.writers.is_empty());
         }
     }
     Ok(())

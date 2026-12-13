@@ -300,6 +300,30 @@ mod tests {
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
         let fingerprint = digest(&archive);
+        // The body and directory digests match. A targeted query must
+        // still reject impossible linked evidence without opening all rows.
+        for completeness in [crate::Completeness::Exhaustive, crate::Completeness::Corroborated] {
+            let mut forged = index.clone();
+            let row = &mut forged.functions[0];
+            let entry = row.entry;
+            let stamp = ir_analysis::codeptr::flow::Stamp { returned: true, register: 0, offset: 0, table: 0x2000,
+                writer: entry, store: entry, stack_frame: false, open_call_preservation: false };
+            row.blocks = 1;
+            row.indirect_sites = Some(vec![crate::IndirectRecord {
+                block: Some(0), source: Some(entry), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
+                completeness, location: None, targets: vec![entry], reason: None,
+                evidence: crate::IndirectEvidence {
+                    linked_exports: vec![crate::LinkedStamp { binding: entry, entry, stamp }],
+                    conditions: crate::CodePtrConditions { linked_library: true, ..Default::default() },
+                    slot: Some(crate::DispatchSlot { offset: 0, vptr: Some(0) }), ..Default::default()
+                },
+            }]);
+            write_snapshot(forged, fingerprint, &mut File::create(&cache)?)?;
+            let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+            let mut out = Vec::new();
+            let error = session.query("--function", Some("entry"), &mut out).expect_err("invalid cached witness");
+            assert!(error.contains("invalid linked export witness") && out.is_empty(), "{error}");
+        }
         for (invalid_geometry, expected) in [(false, "proved-receipt mark"), (true, "invalid address or access width")] {
             let mut index = index.clone();
             let row = &mut index.functions[0];

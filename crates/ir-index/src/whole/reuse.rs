@@ -184,6 +184,9 @@ impl SccRecord {
                 return Err(format!("invalid direct call-site arguments in component {}", self.digest));
             }
             if let Some(export) = &member.export {
+                if export.flow.is_some() {
+                    return Err(format!("post-join export flow in component {}", self.digest));
+                }
                 export.validate()?;
                 if conservative {
                     export.validate_conservative_unmodeled()?;

@@ -130,6 +130,12 @@ impl Block {
     }
 }
 
+/// Same-width static copy before or after immutable-load folding.
+pub enum CopySource {
+    Memory(u64),
+    Literal(u128),
+}
+
 #[derive(Default)]
 pub struct Body {
     pub assumes_private_frame: bool,
@@ -138,9 +144,8 @@ pub struct Body {
     pub bounded: Vec<(BlockId, RegId, Interval)>,
     pub blocks: Vec<Block>,
     pub reads: BTreeMap<At, (Path, Access)>,
-    /// Direct same-width copies from a constant address. The consumer
-    /// still has to verify the source bytes are immutable.
-    pub copies: BTreeMap<At, u64>,
+    /// The consumer must check the entire source lane is stable.
+    pub copies: BTreeMap<At, CopySource>,
     /// Function-local SSA operands of a scaled address addition. Absent
     /// for loop cursors: a repeated cursor may name a different element.
     pub indexed_addresses: BTreeMap<At, [ValueId; 2]>,
@@ -570,7 +575,13 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 && let Op::ReadMem(src) = read.op && src.width == access.width && src.endian == access.endian
                 && let [Operand::Imm(base)] = read.args.as_slice() && base.width() == abi.pointer_width
             {
-                out.copies.insert(at, base.low_u64());
+                out.copies.insert(at, CopySource::Memory(base.low_u64()));
+            } else if matches!(address, Some(Path { base: Base::Static(_), .. }))
+                && access.width.bits() > abi.pointer_width.bits() && access.width.bits() <= 128
+                && let Operand::Imm(bits) = &inst.args[1] && bits.width() == access.width
+            {
+                let high = bits.as_biguint().and_then(|b| b.iter_u64_digits().nth(1)).unwrap_or_default();
+                out.copies.insert(at, CopySource::Literal(u128::from(high) << 64 | u128::from(bits.low_u64())));
             }
             let source = sources.get(&site).and_then(|bundle| match bundle.as_ref() {
                 [single] => Some(single.address), _ => None,

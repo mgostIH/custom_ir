@@ -1272,6 +1272,10 @@ pub struct BuildOptions<'a> {
     /// data. These ranges must be disjoint from `readonly`; they are only used
     /// to corroborate observed callback loads, never as semantic memory.
     pub initial_data: &'a [(u64, &'a [u8])],
+    /// Root coverage for an executable with a writable initializer model.
+    /// Some(true) certifies all loader roots, Some(false) a restricted set.
+    /// None supplies no coverage certificate (e.g. cartridge RAM).
+    pub all_image_roots: Option<bool>,
     /// Sorted, disjoint mapped non-executable byte extents `[start, end)`.
     pub data_ranges: &'a [(u64, u64)],
     /// Exact object labels, including import and vtable address points.
@@ -1485,7 +1489,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, data_ranges, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, data_ranges, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables } = options;
     let mut arg_registers: Vec<_> = abi.all_arg_registers().collect();
     arg_registers.sort_unstable();
     arg_registers.dedup();
@@ -1529,20 +1533,23 @@ fn build_once(
                 .map_err(|error| format!("declared bodies: {}: {error}", address(entry)))?;
         }
     }
-    let image = ReadOnlyImage::new(readonly)?;
+    let immutable = ReadOnlyImage::new(readonly)?;
     let initial_data = ReadOnlyImage::new(initial_data)?;
     if initial_data.ranges().iter().any(|&(base, bytes)| {
         let last = base + (bytes.len() - 1) as u64;
-        image.ranges().partition_point(|&(start, _)| start <= last).checked_sub(1)
+        immutable.ranges().partition_point(|&(start, _)| start <= last).checked_sub(1)
             .is_some_and(|i| {
-                let (start, bytes) = image.ranges()[i];
+                let (start, bytes) = immutable.ranges()[i];
                 start + (bytes.len() - 1) as u64 >= base
             })
     }) {
         return Err("writable initial data overlaps immutable image bytes".into());
     }
-    let initial_data = (!initial_data.is_empty()).then_some(&initial_data);
-    let image = (!image.is_empty()).then_some(&image);
+    // A mapped image without any initialized writable bytes is still an
+    // image. Don't fall back to the unscoped field join for its BSS.
+    let initial_data = (!initial_data.is_empty() || all_image_roots.is_some()).then_some(&initial_data);
+    let all_image_roots = all_image_roots == Some(true);
+    let image = (!immutable.is_empty()).then_some(&immutable);
     let mut peaks=memory::Tracker::new(sample_memory);
     peaks.sample("image_loaded",None,0);
     let guarded = specialization::RegisterContext { abi, image };
@@ -2548,7 +2555,7 @@ fn build_once(
     let mut export_summaries = BTreeMap::new();
     for export in exports.into_iter().flatten() {
         let scheme = published.schemes.remove(export);
-        let summary = published.imports.get(export).filter(|e| !e.proved_receipt).zip(scheme.as_deref())
+        let mut summary = published.imports.get(export).filter(|e| !e.proved_receipt).zip(scheme.as_deref())
             .and_then(|(effects, scheme)| {
                 if effects.declared_noreturn || (!effects.has_returned_out_writes()
                     && (effects.declared || scheme.return_values().remainder_claims().any(|claim| claim.scoped.basis.depends_on_declarations)))
@@ -2559,6 +2566,8 @@ fn build_once(
                 }
             })
             .or_else(|| cached_exports.remove(export).flatten());
+        // Flow is a post-join product, never an SCC input or result.
+        if let Some(summary) = &mut summary { summary.flow = None; }
         export_summaries.insert(*export, summary);
     }
     for member in records.iter_mut().flat_map(|record| &mut record.members) {
@@ -2616,8 +2625,9 @@ fn build_once(
         }
     };
     let mut joined = codeptr::join(&collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables, initial_data);
-    if let Some(image) = image {
-        let transport = codeptr::flow::Transport { imports: linked, sources: linked_sources, tables: Some(linked_tables),
+    if image.is_some() || all_image_roots {
+        let image = &immutable;
+        let transport = codeptr::flow::Transport { all_image_roots, imports: linked, sources: linked_sources, tables: Some(linked_tables),
             products: products.as_deref_mut().filter(|_| exports.is_some()) };
         codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, leaf_vtables, &marked, transport);
         codeptr::flow::record_layouts(&mut catalog, &joined, abi);

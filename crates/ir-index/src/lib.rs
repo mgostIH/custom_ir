@@ -2067,6 +2067,32 @@ impl FunctionSummary {
                 || !function.input_types.contains_key(&s.register)) {
             return Err(format!("invalid receiver layout in {}", function.entry));
         }
+        // Targeted QIDX reads have the header but not the dispatch tables.
+        // Enforce all row-local witness constraints on that path too.
+        for site in function.indirect_sites.iter().flatten() {
+            let evidence = &site.evidence;
+            let placed = |addresses: &[u64]| header.semantic_contract.linked_exports.iter().any(|lib| {
+                let p = lib.placement;
+                addresses.iter().all(|pc| pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start))
+            });
+            if !evidence.linked_exports.is_empty() && (site.completeness != Completeness::Corroborated
+                || !evidence.conditions.linked_library || evidence.slot.is_none() || evidence.linked_exports.len() > 16
+                || evidence.linked_exports.iter().any(|e| {
+                    let stamp = e.stamp;
+                    !placed(&[stamp.table, e.entry.1, stamp.writer.1, stamp.store.1])
+                        || !(0..=65535).contains(&stamp.offset)
+                        || stamp.stack_frame && !evidence.conditions.stack_frame
+                        || stamp.open_call_preservation && !evidence.conditions.open_call_preservation
+                })) {
+                return Err(format!("invalid linked export witness in {}", function.entry));
+            }
+            if let Some(table) = evidence.linked_table
+                && (!placed(&[table]) || !evidence.conditions.linked_library || site.origin != SiteOrigin::TableRun
+                    || site.completeness != Completeness::Corroborated || !evidence.writers.is_empty()
+                    || evidence.slot.is_none() || site.targets.len() != 1) {
+                return Err(format!("invalid linked dispatch evidence in {}", function.entry));
+            }
+        }
         if function.call_args_truncated && !function.calls.iter().any(|edge| edge.kind.is_direct()) {
             return Err(format!("invalid call-site argument truncation in {}", function.entry));
         }
@@ -2222,19 +2248,11 @@ impl Index {
                 return Err(format!("invalid linked object initializer in {}", function.entry));
             }
             for site in function.indirect_sites.iter().flatten() {
-                if !site.evidence.linked_exports.is_empty() && (site.completeness != Completeness::Corroborated
-                    || !site.evidence.conditions.linked_library || site.evidence.linked_exports.len() > 16
-                    || site.evidence.linked_exports.iter().any(|e| {
-                        let stamp = e.stamp;
-                        let Some(range) = window(stamp.table) else { return true };
-                        [e.entry, stamp.writer, stamp.store].iter().any(|pc| window(pc.1) != Some(range))
-                            || !(0..=65535).contains(&stamp.offset)
-                            || stamp.stack_frame && !site.evidence.conditions.stack_frame
-                            || stamp.open_call_preservation && !site.evidence.conditions.open_call_preservation
-                            || dispatch::layout(&self.linked_dispatch, stamp.table)
-                                .and_then(|t| t.slot(site.evidence.slot?.offset))
-                                .is_none_or(|target| !site.targets.contains(&target))
-                    })) {
+                if site.evidence.linked_exports.iter().any(|e| {
+                    dispatch::layout(&self.linked_dispatch, e.stamp.table)
+                        .and_then(|t| t.slot(site.evidence.slot?.offset))
+                        .is_none_or(|target| !site.targets.contains(&target))
+                }) {
                     return Err(format!("invalid linked export witness in {}", function.entry));
                 }
                 if let Some(table) = site.evidence.linked_table {
@@ -2242,9 +2260,7 @@ impl Index {
                         site.evidence.slot.and_then(|slot| layout.slot(slot.offset))
                             .is_some_and(|target| site.targets.as_slice() == [target])
                     });
-                    if !valid || !site.evidence.conditions.linked_library || site.origin != SiteOrigin::TableRun
-                        || site.completeness != Completeness::Corroborated || !site.evidence.writers.is_empty()
-                    {
+                    if !valid {
                         return Err(format!("invalid linked dispatch evidence in {}", function.entry));
                     }
                 }

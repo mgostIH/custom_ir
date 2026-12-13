@@ -124,6 +124,9 @@ struct Demand {
     // A cross-function registry publication is a second observation of
     // the initialized slot, independent of how its payload is resolved.
     publisher: Option<(Address, At)>,
+    // A Result is not necessarily fresh. Remember stores the ordinary
+    // walk could skip only by distinguishing it from other roots.
+    possible_alias_write: bool,
     hops: usize,
     proof: Evidence,
 }
@@ -135,7 +138,7 @@ impl Demand {
 
     fn new(owner: Address, at: At, value: Path) -> Self {
         Self { owner, at, value, fields: [0; 3], count: 0, bindings: [None; MAX_CALLS], depth: 0,
-            hops: 0, proof: Evidence::default(), element: None, observations: [None; 3], publisher: None }
+            hops: 0, proof: Evidence::default(), element: None, observations: [None; 3], publisher: None, possible_alias_write: false }
     }
 
     fn prepend(mut self, offset: i64) -> Option<Self> {
@@ -671,7 +674,7 @@ impl World<'_, '_, '_> {
         Some(())
     }
 
-    fn read(&self, d: Demand, work: &mut Work) -> Option<()> {
+    fn read(&self, mut d: Demand, work: &mut Work) -> Option<()> {
         let body = self.bodies[&d.owner].0;
         // If this read dereferences a direct call that returns a fixed static
         // address, normalize to the static cell *before* scanning local stores
@@ -713,6 +716,9 @@ impl World<'_, '_, '_> {
             } else { None };
             for store in b.stores.iter().rev().filter(|s| s.index < at.index) {
                 if definition.is_some_and(|index| store.index <= index) { break; }
+                if matches!(d.value.base, Base::Result(..)) && store.address.is_none_or(|a| a.base != d.value.base) {
+                    d.possible_alias_write = true;
+                }
                 let Some(address) = store.address else {
                     if body.disjoint_local(store, d.value.base) { continue; }
                     work.stop(d, At { index: store.index, ..at }, store.address_loss.unwrap_or(Blocker::UnknownAddressStore))?;
@@ -784,6 +790,10 @@ impl World<'_, '_, '_> {
             if definition.is_some() || at.block == BlockId(0) { killed.join(&mut fallback); continue; }
             for &prev in &b.predecessors {
                 if matches!(d.value.base, Base::Result(block, _) if block == prev) { killed.join(&mut fallback); continue; }
+                if matches!(d.value.base, Base::Result(..)) {
+                    let call = &body.blocks[prev.0 as usize];
+                    d.possible_alias_write |= call.callee.is_some() || call.indirect_call;
+                }
                 if self.call_write(d, prev, offset, mode, work)? { continue; }
                 pending.push((At::end(prev), killed, local_defs.clone()));
             }
@@ -874,7 +884,7 @@ impl World<'_, '_, '_> {
             d.proof.include(d.value.conditions.into());
             if !seen.insert((d.owner, d.at, d.value.base, d.value.offset, d.value.index, d.fields, d.element,
                 d.count, d.bindings, d.observations, (d.proof.conditions, d.proof.container, d.proof.writer,
-                    d.proof.initialized, d.proof.attributed(), d.proof.registration, d.publisher))) { continue; }
+                    d.proof.initialized, d.proof.attributed(), d.proof.registration, d.publisher, d.possible_alias_write))) { continue; }
             if d.observations[0].is_some() {
                 self.resume(d, work)?;
                 continue;
@@ -1213,7 +1223,9 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
         writes: BTreeMap::new(), links: transport.bind(abi),
         prefixes: &joined.prefixes, tables, image, initial, loader, premises, this, width: abi.pointer_width };
     world.index();
-    let registry = registry::Registry::build(&world, catalog);
+    let registry = if transport.all_image_roots && joined.leaf_vtables.is_empty() {
+        registry::Registry::build(&world, catalog, collected, abi)
+    } else { registry::Registry::default() };
     for (&owner, &(body, _)) in &world.bodies {
         for &(id, reg, region) in &body.bounded {
             let Some(callee) = body.blocks[id.0 as usize].callee else { continue };
@@ -1263,9 +1275,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 row.reason = Some("singleton_global_assuming_no_external_runtime_registration_override".into());
                 row.completeness = Completeness::Corroborated;
                 row.evidence.writers.clone_from(&cell.writers);
-                for &target in &cell.targets {
+                let kind = if row.evidence.conditions.abi() { EdgeKind::IndirectAbi } else { EdgeKind::IndirectField };
+                for (&target, &initial_only) in &cell.targets {
                     row.targets.push(target.into());
-                    let kind = joined_edge_kind(EdgeKind::IndirectField, cell.conditions.initial_data_section, false);
+                    let kind = joined_edge_kind(kind, initial_only, false);
                     joined.edges.entry(owner).or_default().push(CallEdge { target: target.into(), kind,
                         source, reads: None, location: row.location, args: Vec::new() });
                     joined.targets.insert(target);

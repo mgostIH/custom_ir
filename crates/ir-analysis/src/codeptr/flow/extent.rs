@@ -1,4 +1,6 @@
 //! Leaf proof over *all* uses, not just the successfully sliced accesses.
+//! Intervals bound L1 PlainRam effective addresses; on GBA they do not
+//! describe physical bus lanes after alignment, rotation or mirroring.
 use super::*;
 use crate::memory::AccessExtent;
 
@@ -6,8 +8,9 @@ use crate::memory::AccessExtent;
 pub(super) fn extents(trace: &Local<'_>) -> Vec<AccessExtent> {
     let [block] = trace.f.blocks.as_slice() else { return Vec::new() };
     if block.insts.len() > 512 || !matches!(block.term, Term::Return(_) | Term::IndirectJump { .. })
-        || block.insts.iter().any(|inst| !inst.op.is_pure() && !matches!(inst.op,
-            Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_))) {
+        || block.insts.iter().any(|inst| MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Preserve
+            || !inst.op.is_pure() && !matches!(inst.op,
+                Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_))) {
         return Vec::new();
     }
     let width = trace.abi.pointer_width;
@@ -81,7 +84,7 @@ impl Stack {
         let Sp::Exact(floor) = self.entry[continuation.block.0 as usize] else { return None };
         if !Self::frame_region(abi, region) || region.start() < floor.checked_add(i64::from(abi.call_stack_home))? { return None; }
         let uses = |op: &Op, register| matches!(op, Op::ReadReg(r, _) | Op::WriteReg(r, _) if *r == register)
-            || MemoryContract::Normal.register_effect(op) == RegisterEffect::Clobber;
+            || MemoryContract::Normal.register_effect(op) != RegisterEffect::Preserve;
         let suffix = &block.insts[at.index + 1..];
         if suffix.len() > 128 || suffix.iter().any(|i| uses(&i.op, reg)) { return None; }
         let next = &trace.f.blocks[continuation.block.0 as usize];

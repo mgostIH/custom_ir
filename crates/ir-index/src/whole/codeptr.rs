@@ -538,6 +538,12 @@ pub(super) fn join(
     // Decode raw values through this consumer. A writer witness names the store
     // and its specific decoded candidate; it is not an alias or reachability proof.
     let mut stored = |location: &Location, align: Option<u16>, decode: &dyn Fn(u64) -> Option<Address>, cap: usize| {
+        // For images with writable data, a singleton is owned exclusively
+        // by the checked registry join. A subset of recognized stores (or
+        // an initializer alone) must not preempt the whole-catalog veto.
+        if location.considered() == 1 && initial_data.is_some() {
+            return Some(Default::default());
+        }
         let (bytes, order) = (location.bytes, location.big_endian);
         let near = cells.get(&(bytes, order)).into_iter().flat_map(|cells| cells.range(location.base..=location.last()))
             .map(|(&base, &writers)| (Location::cell(base, bytes, order), writers));

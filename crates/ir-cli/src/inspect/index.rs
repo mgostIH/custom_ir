@@ -329,6 +329,8 @@ pub(super) fn build(
         );
     }
     let mut build = options.index.build_options(frame, &mut contracts)?;
+    build.all_image_roots = (!matches!(target, Target::Gba)).then_some(options.entries.is_empty() && options.symbols.is_empty()
+        && !options.index.max_functions_explicit && project.is_none());
     let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
     let allocators = ir_index::driver::declared_allocators(project);
     ir_index::driver::proved_receipt_contracts(&options.proved, &mut contracts);
@@ -428,7 +430,7 @@ pub(super) fn build(
     };
     let discover = |root| discover_scoped_root(root, None);
     build.discover = concurrent.then_some(whole::Discoverer(&discover));
-    let (mut functions, mut profile, products) = whole::build_exporting(&roots, abi, readonly, limits, build, &discover)?;
+    let (mut functions, mut profile, mut products) = whole::build_exporting(&roots, abi, readonly, limits, build, &discover)?;
     for f in &mut functions {
         if let Some(name) = roots
             .get(&f.entry.into())
@@ -447,6 +449,7 @@ pub(super) fn build(
         // independently and their rows state why the entry was analyzed.
         let options = whole::BuildOptions {
             frame_contract: frame,
+            all_image_roots: Some(false),
             jobs: build.jobs,
             data_ranges,
             object_bases: Some(&object_bases),
@@ -481,6 +484,14 @@ pub(super) fn build(
                 } else {
                     row.caller_arguments_incomplete = true;
                 }
+            }
+        }
+        if !products.dispatch_tables.is_empty() {
+            let successful: BTreeSet<_> = rows.iter().filter(|row| row.failure.is_none()).map(|row| row.entry).collect();
+            reconcile_leaves(&mut products.dispatch_tables, products.exports.values_mut().filter_map(|s| s.flow.as_deref_mut()),
+                |pc| !leaves.contains_key(&Address::from(pc)) || successful.contains(&pc));
+            for summary in products.exports.values_mut() {
+                if summary.flow.as_ref().is_some_and(|f| f.stamps.is_empty() && f.extents.is_empty()) { summary.flow = None; }
             }
         }
         functions.extend(rows);
@@ -531,4 +542,32 @@ pub(super) fn build(
         },
         out,
     )
+}
+
+// Structural roots are tentative until the separate leaf pass succeeds.
+// Truncate rather than compact: every later slot has a fixed byte offset.
+fn reconcile_leaves<'a>(tables: &mut Vec<DispatchTable>,
+    flows: impl Iterator<Item = &'a mut ir_analysis::codeptr::flow::ExportFlow>,
+    admitted: impl Fn(ir_analysis::Pc) -> bool) {
+    tables.retain_mut(|table| {
+        if let Some(i) = table.targets.iter().position(|&pc| !admitted(pc)) { table.targets.truncate(i); }
+        !table.targets.is_empty()
+    });
+    for flow in flows {
+        flow.stamps.retain(|stamp| tables.binary_search_by_key(&stamp.table, |t| t.base).is_ok());
+    }
+}
+
+#[test]
+fn failed_leaf_truncates_slots_and_invalidates_empty_stamps() {
+    use ir_analysis::{Pc, codeptr::flow::{ExportFlow, Stamp}};
+    let (first, failed, later) = (Pc(0, 1), Pc(0, 2), Pc(0, 3));
+    let layout = |base, targets| DispatchTable { base, targets, bits: 64, big_endian: false };
+    let mut tables = vec![layout(0x1000, vec![first, failed, later]), layout(0x2000, vec![failed, later])];
+    let stamp = |table| Stamp { register: 0, returned: true, offset: 0, writer: first, store: first, table,
+        stack_frame: false, open_call_preservation: false };
+    let mut flow = ExportFlow { entry: first, stamps: vec![stamp(0x1000), stamp(0x2000)], extents: vec![] };
+    reconcile_leaves(&mut tables, [&mut flow].into_iter(), |pc| pc != failed);
+    assert_eq!(tables, [layout(0x1000, vec![first])]);
+    assert_eq!(flow.stamps, [stamp(0x1000)]);
 }

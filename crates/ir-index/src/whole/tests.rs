@@ -284,6 +284,22 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
 }
 
 #[test]
+fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
+    let entries = BTreeMap::from([(GETTER, "getter".to_owned())]);
+    let exports = BTreeSet::from([GETTER]);
+    let (_, _, mut products) = build_exporting(&entries, &AAPCS, &[], Limits::default(),
+        BuildOptions { reusable: Some("test"), exports: Some(&exports), ..Default::default() }, root)?;
+    let record = &mut products.components[0];
+    record.validate()?;
+    let summary = record.members[0].export.as_mut().expect("exported getter");
+    summary.flow = Some(Box::new(ir_analysis::codeptr::flow::ExportFlow {
+        entry: GETTER.into(), stamps: Vec::new(), extents: Vec::new(),
+    }));
+    assert!(record.validate().expect_err("post-join cache entry").contains("post-join export flow"));
+    Ok(())
+}
+
+#[test]
 fn reuse_attributes_a_changed_specialization_request_to_its_callee() -> Result<(), String> {
     let entries = BTreeMap::from([(CALLER, "caller".to_owned())]);
     let build = |selector, reuse| {

@@ -834,12 +834,13 @@ mod tests {
                 &BTreeMap::new(), None, Some(&data));
             let sites = &joined.records[&owner];
             assert_eq!(sites.len(), 2);
-            for site in sites {
-                assert_eq!(site.targets.as_slice(), &[target.into()][..usize::from(align == 8)]);
-                assert_eq!(site.evidence.conditions.initial_data_section, align == 8);
-            }
+            // Direct cells require catalog closure. The independent
+            // descriptor load still observes the initializer's alignment.
+            assert!(sites[0].targets.is_empty() && sites[0].completeness == Completeness::Open);
+            assert_eq!(sites[1].targets.as_slice(), &[target.into()][..usize::from(align == 8)]);
+            assert_eq!(sites[1].evidence.conditions.initial_data_section, align == 8);
             let edges = joined.edges.get(&owner).map_or(&[][..], Vec::as_slice);
-            assert_eq!(edges.len(), if align == 8 { 2 } else { 0 });
+            assert_eq!(edges.len(), usize::from(align == 8));
             assert!(edges.iter().all(|edge| edge.target == target.into() && edge.kind == EdgeKind::IndirectInitialData));
             if align == 8 {
                 let mut collected = collected;

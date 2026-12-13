@@ -663,7 +663,7 @@ impl Index {
             writeln!(out, "    range-specialized-effects: {}", crate::RANGE_SPECIALIZED_SCOPE)?;
         }
         for s in &f.receiver_stamps {
-            writeln!(out, "  observed object layout: r{} ({}) {:+} vtable={:#x} store={} (conditional)",
+            writeln!(out, "  observed object layout: r{} ({}) {:+} code-pointer-table={:#x} store={} (conditional)",
                 s.register, f.input_types[&s.register], s.offset, s.table, s.store)?;
         }
         if !f.shapes.is_empty() {

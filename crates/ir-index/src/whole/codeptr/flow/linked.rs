@@ -7,6 +7,7 @@ use ir_analysis::effects::{ExportSummary, Placement};
 
 #[derive(Default)]
 pub(in crate::whole) struct Transport<'a> {
+    pub all_image_roots: bool,
     pub imports: Option<&'a BTreeMap<Address, (ExportSummary, Vec<Placement>)>>,
     pub sources: Option<&'a BTreeMap<Address, String>>,
     pub tables: Option<&'a BTreeMap<u64, DispatchTable>>,
@@ -41,11 +42,20 @@ impl<'a> Transport<'a> {
     }
 }
 
+fn validated_prefix(table: &DispatchTable, words: &[Address]) -> bool {
+    !table.targets.is_empty() && table.targets.iter().copied()
+        .eq(words.iter().take(table.targets.len()).copied().map(Pc::from))
+}
+
 impl World<'_, '_, '_> {
     // Consume a stamp only after the normal backward walk has ruled out
     // later overlapping stores. Never re-use it as an intermediate object.
     pub(super) fn linked_stamp(&self, call: &Block, result: Option<RegId>, d: Demand, work: &mut Work) -> Option<bool> {
         if work.exporting || d.count != 1 || d.value.index.stride != 0 || d.requires_element() { return Some(false); }
+        // A returned installation need not be fresh: it may be on any
+        // argument, even through forwarding wrappers. The linked summary
+        // has no must-alias certificate with which to replay those writes.
+        if result.is_some() && d.possible_alias_write { return Some(false); }
         let Some(stamps) = call.callee.and_then(|a| self.links.stamps.get(&a)) else { return Some(false) };
         let Some(field) = d.value.offset.checked_add(d.fields[0]) else { return Some(false) };
         let mut matched = false;
@@ -121,13 +131,19 @@ impl World<'_, '_, '_> {
         let mut budget = MAX_IMAGE_WORK / 4;
         let mut tables = BTreeMap::new();
         for (&entry, summary) in &mut products.exports {
+            summary.flow = None;
             let Some(&(body, row)) = self.bodies.get(&entry) else { continue };
             if row.unmodeled_here || row.declared || row.proved_receipt || row.effects_mode.is_some()
                 || row.returns_mode.is_some() || body.exits.is_empty() || summary.uses_declared_contract() { continue; }
             let mut stamps = if self.prefixes.is_empty() { Vec::new() } else { self.stamps(entry, body, &mut budget).unwrap_or_default() };
             stamps.retain(|stamp| {
                 let base = stamp.table;
-                if crate::dispatch::layout(&products.dispatch_tables, base).is_some() || tables.contains_key(&base) { return true; }
+                // Ordinary out-writes need not have proved relocations for
+                // every word. A stamp must never inherit an unchecked tail.
+                if let Some(layout) = crate::dispatch::layout(&products.dispatch_tables, base) {
+                    return layout.matches(self.width.bits(), false) && validated_prefix(layout, &self.prefixes[&base].words);
+                }
+                if tables.contains_key(&base) { return true; }
                 if products.dispatch_tables.len() + tables.len() >= crate::dispatch::MAX_TABLES { return false; }
                 let targets: Vec<_> = self.prefixes[&base].words.iter().take(crate::dispatch::MAX_WORDS)
                     .take_while(|target| collected.contains_key(target) || leaves.contains_key(target))
@@ -148,4 +164,14 @@ impl World<'_, '_, '_> {
         products.dispatch_tables.extend(tables.into_values());
         products.dispatch_tables.sort_unstable_by_key(|t| t.base);
     }
+}
+
+#[test]
+fn ordinary_layout_cannot_extend_a_stamps_relocated_prefix() {
+    let mut table = DispatchTable { base: 0x1000, bits: 64, big_endian: false, targets: vec![Pc(0, 1), Pc(0, 2)] };
+    let checked = [Address::from(Pc(0, 1))];
+    assert!(!validated_prefix(&table, &checked));
+    table.targets.pop();
+    assert!(validated_prefix(&table, &checked));
+    assert!(!validated_prefix(&table, &[Address::from(Pc(0, 2))]));
 }

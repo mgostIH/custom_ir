@@ -742,6 +742,14 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     let site = virtual_site(caller);
     assert_eq!(site.targets, [ir_analysis::Pc(method.0, relocate(method.1))]);
     assert_eq!(site.evidence.linked_table, Some(init.table));
+    let pc = format!("{:#x}", site.source.expect("linked call").1);
+    let output = invoke(&["why", "--indirect-site", "--index", &serial, "--site", &pc, "--format", "json"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let why: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let evidence = &why["observations"][0]["linked_table"];
+    assert_eq!(evidence["library"], dependency.name);
+    assert_eq!(evidence["table"], format!("{:#x}", tables[0].base));
+    assert!(evidence.get("store").is_none() && evidence.get("export").is_none());
     assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
     assert!(site.evidence.conditions.linked_library && !site.evidence.conditions.proved_receipt);
     assert!(caller.effects.unknown_call, "a structural candidate must not discharge an unknown call");
@@ -994,8 +1002,15 @@ fn copied_callbacks_replay_and_parallelize_without_closing_mutable_cells() -> Re
         assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
         assert_eq!(site.targets, [row(&index, target).entry]);
         assert_eq!(site.evidence.writers[0].source, Some(ir_analysis::Pc(0, base + 0x1007)));
+        assert_eq!(site.reason.as_deref(), Some("singleton_global_assuming_no_external_runtime_registration_override"));
     }
     let adjacent = row(&index, "use_adjacent").indirect_sites.as_deref().unwrap_or(&[]);
     assert_eq!(adjacent[0].completeness, ir_index::Completeness::Open);
+    let selected = scratch.path("selected.index");
+    custom_ir(&["pe", &guest, "--entry", &format!("{:#x}", base + 0x1000), "--symbol", "use_first",
+        "--symbol", "first_callback", "--symbol", "second_callback", "--index-all", "--index-out", &selected]);
+    let selected = read(&selected)?;
+    assert_eq!(row(&selected, "use_first").indirect_sites.as_ref().expect("call")[0].completeness,
+        ir_index::Completeness::Open);
     Ok(())
 }
